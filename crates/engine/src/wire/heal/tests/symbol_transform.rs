@@ -268,6 +268,116 @@ fn label_wires_stay_apart_and_go_away_when_the_part_turns_back() {
     }
 }
 
+/// Two labelled parts with a wire drawn between the labels themselves move together: both labels
+/// travel and the wire keeps ending on them.
+#[test]
+fn a_wire_between_two_carried_labels_moves_with_them() {
+    for auto_heal in [false, true] {
+        let mut s = labelled_symbol(false);
+        run(&mut s, PLACE_SYMBOL, json!({"definition":"resistor","x_nm":0,"y_nm":p(0, 10).y_nm}));
+        let at = s.project().unwrap().symbols()[1].pins()[0];
+        run(&mut s, crate::net_labels::ADD, json!({"name":"OTHER","style":"local","x_nm":at.x_nm,"y_nm":at.y_nm}));
+        let labels: Vec<_> = s.project().unwrap().net_labels().iter().map(|label| WireEndpoint::NetLabel(label.id)).collect();
+        run(&mut s, DRAW_WIRE, json!({"from":labels[0].inspect(),"to":labels[1].inspect(),"bends":[],"auto_heal":false}));
+        let before = s.snapshot().unwrap();
+        assert_eq!(before.wires()[0].endpoints(), [labels[0], labels[1]]);
+        let ids: Vec<_> = before.symbols().iter().map(|symbol| symbol.id()).collect();
+        run(&mut s, MOVE_ITEMS, json!({"items":{"symbols":ids},"dx_nm":p(6, 0).x_nm,"dy_nm":p(0, 3).y_nm,"auto_heal":auto_heal}));
+        let after = s.project().unwrap();
+        for index in 0..2 {
+            assert_eq!(after.net_labels()[index].at, after.symbols()[index].pins()[0], "heal {auto_heal}");
+        }
+        assert_eq!(after.wires().len(), 1, "heal {auto_heal}");
+        let nets = after.connectivity();
+        let pin = |index: usize| nets.net_index_for(after.symbols()[index].terminals()[0]);
+        assert!(pin(0).is_some() && pin(0) == pin(1), "heal {auto_heal}");
+    }
+}
+
+/// A half turn puts the other pin on the label it leaves; the wire back would short the part, so
+/// the turn is refused, for a net label and a hierarchical label.
+#[test]
+fn a_half_turn_that_would_short_the_part_through_its_label_is_refused() {
+    for port in [false, true] {
+        let mut s = session();
+        run(&mut s, PLACE_SYMBOL, json!({"definition":"resistor","x_nm":0,"y_nm":0}));
+        let symbol = s.project().unwrap().symbols()[0].clone();
+        let at = symbol.pins()[0];
+        if port {
+            run(&mut s, crate::hierarchy::ADD_LABEL, json!({"name":"SIG","direction":"input","x_nm":at.x_nm,"y_nm":at.y_nm}));
+        } else {
+            run(&mut s, crate::net_labels::ADD, json!({"name":"SIG","style":"local","x_nm":at.x_nm,"y_nm":at.y_nm}));
+        }
+        let (before, revision) = (s.snapshot().unwrap(), s.revision());
+        let turn = json!({"symbol":symbol.id(),"x_nm":0,"y_nm":0,"rotation":180,"expected_revision":revision});
+        let error = s.apply(MOVE_SYMBOL, &turn).unwrap_err().to_string();
+        assert!(error.contains("SIG would land on pin 2 of R1 and join two nets"), "port {port}: {error}");
+        assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()), "port {port}");
+    }
+}
+
+/// Which labels travel does not depend on the order in which the wires were drawn: a label that
+/// stays holds the wire to it, which in turn holds the label at its other end.
+#[test]
+fn carried_labels_do_not_depend_on_wire_order() {
+    let mut results = Vec::new();
+    for held_first in [false, true] {
+        let mut s = labelled_symbol(false);
+        let symbol = s.project().unwrap().symbols()[0].clone();
+        let pins = symbol.pins();
+        run(&mut s, crate::net_labels::ADD, json!({"name":"SIG","style":"local","x_nm":pins[1].x_nm,"y_nm":pins[1].y_nm}));
+        let labels: Vec<_> = s.project().unwrap().net_labels().iter().map(|label| WireEndpoint::NetLabel(label.id)).collect();
+        for held in [held_first, !held_first] {
+            let from = labels[0].inspect();
+            let to = if held { json!(Point { x_nm: pins[0].x_nm, y_nm: pins[0].y_nm + p(0, -10).y_nm }) } else { labels[1].inspect() };
+            run(&mut s, DRAW_WIRE, json!({"from":from,"to":to,"bends":[],"auto_heal":false}));
+        }
+        run(&mut s, MOVE_ITEMS, json!({"items":{"symbols":[symbol.id()]},"dx_nm":0,"dy_nm":p(0, 10).y_nm}));
+        let after = s.project().unwrap();
+        let at: Vec<_> = after.net_labels().iter().map(|label| label.at).collect();
+        assert_eq!(at, pins, "held first {held_first}: both labels stay");
+        let nets = after.connectivity();
+        for (label, pin) in labels.iter().zip(after.symbols()[0].terminals()) {
+            assert!(nets.net_index_for(pin).is_some(), "held first {held_first}");
+            assert_eq!(nets.net_index_for_endpoint(*label), nets.net_index_for(pin), "held first {held_first}");
+        }
+        results.push(at);
+    }
+    assert_eq!(results[0], results[1]);
+}
+
+/// A label carried onto a label of another net joins the two, so the move is refused as a landing
+/// pin's would be, until `join_nets` accepts it. A label of the same name joins nothing new.
+#[test]
+fn a_carried_label_that_joins_another_net_is_reviewed() {
+    let to = p(0, 10);
+    for name in ["OTHER", "SIG"] {
+        let mut s = labelled_symbol(false);
+        let symbol = s.project().unwrap().symbols()[0].clone();
+        let at = symbol.pins()[0];
+        run(&mut s, crate::net_labels::ADD, json!({"name":name,"style":"local","x_nm":at.x_nm + to.x_nm,"y_nm":at.y_nm + to.y_nm}));
+        let before = s.snapshot().unwrap();
+        for (command, params) in [
+            (MOVE_SYMBOL, json!({"symbol":symbol.id(),"x_nm":to.x_nm,"y_nm":to.y_nm})),
+            (MOVE_ITEMS, json!({"items":{"symbols":[symbol.id()]},"dx_nm":to.x_nm,"dy_nm":to.y_nm})),
+        ] {
+            if name == "OTHER" {
+                let (mut refused, revision) = (params.clone(), s.revision());
+                refused["expected_revision"] = json!(revision);
+                let error = s.apply(command, &refused).unwrap_err();
+                assert!(matches!(&error, CommandError::JoinsNets { message, .. } if message.contains("pin 1 of R1")), "{command}: {error:?}");
+                assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()), "{command}");
+                assert_eq!(s.revision(), revision, "{command}");
+            }
+            let mut accepted = params;
+            accepted["join_nets"] = json!(name == "OTHER");
+            run(&mut s, command, accepted);
+            assert!(labelled(s.project().unwrap(), name, 0), "{command} {name}");
+            s.apply("edit.undo", &Value::Null).unwrap();
+        }
+    }
+}
+
 /// When other nets close in every way out of the label, a turn is refused and changes nothing.
 #[test]
 fn a_turn_without_a_clear_route_to_the_label_is_refused() {

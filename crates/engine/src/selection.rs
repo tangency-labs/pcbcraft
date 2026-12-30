@@ -406,6 +406,9 @@ impl Selection {
         let healing = healing.into();
         let next = moved.healed(&base, revision, healing)?;
         next.check_followed_wires(project, &self.wires, healing.landing)?;
+        if !disconnect {
+            next.review_carried_labels(&base, &self.net_labels, healing.landing)?;
+        }
         Ok(next)
     }
 
