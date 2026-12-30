@@ -611,7 +611,10 @@ fn erc_run_and_report_are_shared_with_mcp() {
     assert_eq!(ran["erc_report"]["rules"][6]["rule"], "voltage_rating");
     assert_eq!(ran["erc_report"]["rules"][7]["rule"], "capacitor_polarity");
     crate::backend::call_session(&mut s, "engine.execute", &json!({"command":"project.rename","params":{"name":"Changed"},"inspect":false})).unwrap();
-    assert_eq!(call(&mut s, erc::REPORT), json!({"revision":s.revision(),"status":"stale","report_revision":revision,"rerun":erc::RUN}));
+    assert_eq!(
+        call(&mut s, erc::REPORT),
+        json!({"revision":s.revision(),"status":"stale","report_revision":revision,"strict":false,"rerun":erc::RUN,"rerun_params":{"strict":false}})
+    );
 }
 
 /// Hierarchy pairing findings are returned through the shared `schematic.run_erc` and
@@ -650,6 +653,55 @@ fn erc_commands_report_hierarchy_pairing_findings_through_mcp() {
     assert_eq!(finding["name"], "EN");
     assert_eq!(finding["child"]["sheet"]["path"], "Power");
     assert!(finding.get("parent").is_none());
+}
+
+/// Multiple-net-names findings (`SDA` wired to `I2C_DATA`) are returned through `schematic.run_erc`
+/// and `schematic.erc_report` with both names, both anchor positions, resolved display name
+/// `I2C_DATA`, and `resolution: "bytewise_smallest_name"`, without editing the project.
+#[test]
+fn erc_commands_report_multiple_net_names_resolution_through_mcp() {
+    use pcbcraft_engine::{CONNECT_PINS, PLACE_SYMBOL, erc, net_labels};
+
+    let mut s = Session::default();
+    s.apply("project.new", &json!({"create_board": false})).unwrap();
+    for x_nm in [0, 20 * 1_270_000] {
+        s.apply(PLACE_SYMBOL, &json!({"definition": "resistor", "x_nm": x_nm, "y_nm": 0, "expected_revision": s.revision()})).unwrap();
+    }
+    let symbols = s.project().unwrap().symbols();
+    let (left, right) = (symbols[0].id(), symbols[1].id());
+    let (left_at, right_at) = (symbols[0].pins()[1], symbols[1].pins()[0]);
+    s.apply(
+        CONNECT_PINS,
+        &json!({"from": {"symbol": left, "terminal": "2"}, "to": {"symbol": right, "terminal": "1"}, "expected_revision": s.revision()}),
+    )
+    .unwrap();
+    for (name, at) in [("SDA", left_at), ("I2C_DATA", right_at)] {
+        s.apply(net_labels::ADD, &json!({"name": name, "style": "local", "x_nm": at.x_nm, "y_nm": at.y_nm, "expected_revision": s.revision()}))
+            .unwrap();
+    }
+
+    let call = |s: &mut Session, command: &str| {
+        crate::backend::call_session(s, "engine.execute", &json!({"command": command, "params": {}, "inspect": false})).unwrap()
+    };
+    let before = s.snapshot().unwrap();
+    let revision = s.revision();
+    let ran = call(&mut s, erc::RUN);
+    assert_eq!(s.revision(), revision);
+    assert!(std::sync::Arc::ptr_eq(&before, &s.snapshot().unwrap()));
+    assert_eq!(call(&mut s, erc::REPORT), ran);
+    let rule = ran["erc_report"]["rules"].as_array().unwrap().iter().find(|entry| entry["rule"] == "multiple_net_names").unwrap();
+    assert_eq!(rule["total_findings"], 1);
+    let finding = &rule["result"]["multiple_net_names_check"]["findings"][0];
+    assert_eq!(finding["severity"], "warning");
+    assert_eq!(finding["net_name"], "I2C_DATA");
+    assert_eq!(finding["resolution"], "bytewise_smallest_name");
+    assert_eq!(finding["names"], json!(["I2C_DATA", "SDA"]));
+    let anchors = finding["anchors"].as_array().unwrap();
+    assert_eq!(anchors.len(), 2);
+    assert_eq!(anchors[0]["name"], "I2C_DATA");
+    assert_eq!(anchors[0]["at"], json!({"x_nm": right_at.x_nm, "y_nm": right_at.y_nm}));
+    assert_eq!(anchors[1]["name"], "SDA");
+    assert_eq!(anchors[1]["at"], json!({"x_nm": left_at.x_nm, "y_nm": left_at.y_nm}));
 }
 
 /// `schematic.power_tree` returns deterministic byte-identical JSON through MCP matching

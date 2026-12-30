@@ -126,7 +126,8 @@ fn vertical_align(align: VerticalAlign) -> egui::Align {
 
 /// Draw the field text after bodies and wires. `painted` receives the bounds of each text as it is
 /// drawn, so the editor can mark the one under the pointer; text open in an inline editor is left
-/// out.
+/// out. The fields of a part that `build` (None is Base) does not populate are dimmed unless selected or highlighted, and a `DNP`
+/// tag in the full ink follows its reference, or its body when the reference is hidden.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn paint(
     painter: &Painter,
@@ -137,18 +138,24 @@ pub(super) fn paint(
     highlighted: &Selection,
     editing: Option<&crate::inline_text::Target>,
     sources: &SourceLabels,
+    build: Option<&pcbcraft_engine::board::assembly::variants::Variant>,
     preview: Option<&Drag>,
     mut painted: impl FnMut(Rect),
 ) {
     for symbol in project.symbols() {
-        let color = if selected.symbols.contains(&symbol.id()) {
-            Tokens::drawing().accent
+        let (color, emphasised) = if selected.symbols.contains(&symbol.id()) {
+            (Tokens::drawing().accent, true)
         } else if highlighted.symbols.contains(&symbol.id()) {
-            Tokens::drawing().schematic_highlight
+            (Tokens::drawing().schematic_highlight, true)
         } else {
-            Tokens::drawing().text
+            (Tokens::drawing().text, false)
         };
-        for field in instance_ink(painter, project, symbol, camera, rect, color, sources) {
+        let unfitted = dnp::marked(project, symbol, build);
+        let mut reference = None;
+        for field in instance_ink(painter, project, symbol, camera, rect, dnp::ink(color, unfitted, emphasised), sources) {
+            if unfitted && field.id == "reference" {
+                reference = Some((field.shape.clone(), field.height));
+            }
             if matches!(editing,Some(crate::inline_text::Target::Symbol {symbol:owner,field:id}) if *owner==symbol.id() && *id==field.id) {
                 continue;
             }
@@ -158,6 +165,14 @@ pub(super) fn paint(
                 }
                 painter.add(field.shape);
                 painted(field.bounds);
+            }
+        }
+        // Fields are not drawn when zoomed far out, and neither is the tag that reads with them.
+        if unfitted && camera.unit_step() >= theme::SCHEMATIC_MIN_GRID_SPACING {
+            let center = camera.screen(symbol.position, rect);
+            let tag = dnp::tag(painter, reference.as_ref().map(|(shape, height)| (shape, *height)), symbol, center, camera.unit_step(), color);
+            if rect.intersects(tag.visual_bounding_rect()) {
+                painter.add(tag);
             }
         }
     }

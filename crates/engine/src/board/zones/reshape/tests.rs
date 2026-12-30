@@ -218,6 +218,20 @@ fn subtracting_leaves_cutouts_or_pieces() {
     assert_eq!((zone(&s, id).holes.len(), zone(&s, other).holes.len()), (0, 1));
 }
 
+/// A shape smaller than the 1 µm² zone minimum can still notch a zone's edge: the shape is never
+/// stored, and the zone it leaves is checked as usual.
+#[test]
+fn a_shape_below_the_zone_minimum_notches_the_edge() {
+    let mut s = board();
+    let outline = mm(&[(0, 0), (10, 0), (10, 10), (0, 10)]);
+    let id = add(&mut s, 0, &outline);
+    let at = |x_nm, y_nm| Point { x_nm, y_nm };
+    let notch = [at(-250, 5_000), at(250, 5_000), at(250, 6_000), at(-250, 6_000)];
+    run(&mut s, SUBTRACT_FROM_ZONE, json!({"zone":id,"points":notch})).unwrap();
+    let cut = zone(&s, id);
+    assert!(cut.holes.is_empty() && cut.points.len() > 4, "{:?}", cut.points);
+}
+
 /// Copies are separate zones on the named layers; a zone on several layers splits into one per
 /// layer with its identity on the first in the stack.
 #[test]
