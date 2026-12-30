@@ -237,8 +237,15 @@ pub(super) fn paint(
         for pin in project.sheet_pins(block) {
             let point = Point { x_nm: pin.at.x_nm + at.x_nm - block.at.x_nm, y_nm: pin.at.y_nm + at.y_nm - block.at.y_nm };
             let chosen = selected == Some((Kind::SheetPin, pin.label.id));
-            let (stroke, text_color) =
-                if chosen { (Stroke::new(theme::SCHEMATIC_SYMBOL_STROKE, tokens.accent), tokens.accent) } else { (stroke, tokens.text) };
+            let text_color = if chosen { tokens.accent } else { tokens.text };
+            let stroke = if pin.label.bus {
+                let ink = if chosen || selected == Some((Kind::Sheet, block.id)) { tokens.accent } else { tokens.schematic_wire };
+                Stroke::new(theme::SCHEMATIC_SYMBOL_STROKE * 3.0, ink)
+            } else if chosen {
+                Stroke::new(theme::SCHEMATIC_SYMBOL_STROKE, tokens.accent)
+            } else {
+                stroke
+            };
             let ink = pin_ink(
                 painter,
                 bounds,

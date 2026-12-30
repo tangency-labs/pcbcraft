@@ -990,6 +990,26 @@ fn local_member(s: &mut Session, sheet: SheetTarget, name: &str, y: i64) -> Term
     pin
 }
 
+/// The count is the number of individual signals, independent of grouping and order.
+#[test]
+fn width_marks_require_space_and_agreeing_ports() {
+    for (distance, sink, width) in [(40, "LINK{CLK D[3..0]}", Some(5)), (4, "LINK{CLK D[3..0]}", None), (40, "LINK{CLK X[0..3]}", None)] {
+        let mut s = session();
+        let main = s.project().unwrap().sheet_target();
+        let (_, a) = port_fixture(&mut s, main, 0, "Source", "LINK{D[0..3] CLK}");
+        let (_, b) = port_fixture(&mut s, main, distance * G, "Sink", sink);
+        apply(&mut s, DRAW, json!({"sheet":main.id(),"points":[a,b]}));
+        let marks = s.project().unwrap().bus_width_marks();
+        assert_eq!(marks.first().map(|m| m.width), width);
+        if let Some(mark) = marks.first() {
+            assert!(mark.count_at.y_nm < a.y_nm);
+            assert!(mark.slash[0].y_nm > a.y_nm && mark.slash[1].y_nm < a.y_nm);
+            apply(&mut s, DRAW, json!({"sheet":main.id(),"points":[point(20*G,0), point(20*G,10*G)]}));
+            assert!(s.project().unwrap().bus_width_marks().is_empty());
+        }
+    }
+}
+
 /// A trunk can cross a sheet with no component and no breakout. Adding one
 /// local member on the middle sheet must not change any other member.
 #[test]

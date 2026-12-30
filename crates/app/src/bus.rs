@@ -6,7 +6,7 @@ use crate::{
     schematic_canvas::{Camera, Click, Tool, hatched_route, surface_underlay},
 };
 use egui::{Key, Modifiers, Painter, Pos2, Rect, Response, Stroke, Ui};
-use pcbcraft_chrome::{Tokens, theme};
+use pcbcraft_chrome::{Tokens, canvas_text, theme};
 use pcbcraft_engine::{
     Project,
     buses::{self as engine, Direction},
@@ -226,6 +226,24 @@ pub(crate) fn paint(
             hatched_route(painter, &points, Stroke::new(heavy, color(item)), paper);
         } else {
             line(points, Stroke::new(heavy, color(item)));
+        }
+    }
+    let step = camera.unit_step();
+    if step >= theme::SCHEMATIC_MIN_GRID_SPACING {
+        for mark in project.bus_width_marks() {
+            let item = Item::Bus(mark.bus_id);
+            if moved(item) {
+                continue;
+            }
+            let ink = color(item);
+            let ends = mark.slash.map(|p| screen(shift(item, p)));
+            line(ends.to_vec(), Stroke::new(theme::SCHEMATIC_SYMBOL_STROKE * 2.0, ink));
+            // At overview scale the number would run into the fixed-width bus stroke.
+            if step >= 8.0 {
+                let galley = canvas_text::layout_no_wrap(painter, mark.width.to_string(), egui::FontId::proportional(step * 0.85), ink);
+                let center = screen(shift(item, mark.count_at));
+                painter.galley(center - galley.size() * 0.5, galley, ink);
+            }
         }
     }
     for entry in project.bus_entries() {
@@ -719,6 +737,65 @@ mod tests {
         assert_eq!(nearest(Some((0.0, entry)), Some((4.0, bus))), Some(entry));
         assert_eq!(nearest(None, Some((4.0, bus))), Some(bus));
         assert_eq!(nearest(None, None), None);
+    }
+
+    /// A direct sheet bus has heavy inward stubs and a single count that follows
+    /// selection. At overview zoom only the strokes should remain.
+    #[test]
+    fn sheet_bus_ink_and_width_at_two_scales() {
+        use pcbcraft_engine::{hierarchy, schematic::GRID_NM as G};
+        let mut session = pcbcraft_engine::Session::default();
+        session.apply("project.new", &json!({})).unwrap();
+        let main = session.project().unwrap().sheet_target();
+        let apply = |s: &mut pcbcraft_engine::Session, command, mut args: serde_json::Value| {
+            args["expected_revision"] = json!(s.revision());
+            s.apply(command, &args).unwrap();
+        };
+        for (x, name) in [(-15, "Source"), (10, "Sink")] {
+            apply(&mut session, hierarchy::CREATE_CHILD, json!({"sheet":main.id(),"name":name,"x_nm":x*G,"y_nm":0}));
+            let child = session.project().unwrap().sheets().last().unwrap().target;
+            apply(
+                &mut session,
+                hierarchy::ADD_LABEL,
+                json!({"sheet":child.id(),"name":"DATA[0..7]","direction":"input","bus":true,"x_nm":0,"y_nm":4*G}),
+            );
+        }
+        let view = session.project().unwrap().for_sheet(main).unwrap();
+        let points: Vec<_> = view.sheet_symbols().iter().map(|block| view.sheet_pins(block).next().unwrap().at).collect();
+        apply(&mut session, engine::DRAW, json!({"sheet":main.id(),"points":points}));
+        let view = session.project().unwrap().for_sheet(main).unwrap();
+        let selected = Item::Bus(view.buses()[0].id).selection();
+        let ctx = egui::Context::default();
+        pcbcraft_chrome::install(&ctx);
+        let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(800., 600.));
+        for (zoom, count) in [(1., 1), (0.6, 0)] {
+            let mut camera = Camera::default();
+            camera.set_zoom(zoom);
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                let painter = ui.painter_at(rect);
+                paint(&painter, rect, &camera, &view, None, None, &selected, Default::default(), false, false);
+                crate::hierarchy::paint(&painter, rect, &camera, &view, None, None, None, false, false, &Default::default());
+            });
+            output.textures_delta.clear();
+            let tokens = Tokens::drawing();
+            let mut stubs = 0;
+            let mut counts = 0;
+            for shape in output.shapes {
+                match shape.shape {
+                    egui::Shape::Text(text) if text.galley.text() == "8" => {
+                        assert_eq!(text.fallback_color, tokens.accent);
+                        counts += 1;
+                    }
+                    egui::Shape::LineSegment { stroke, .. }
+                        if stroke.color == tokens.schematic_wire && stroke.width == 3. * theme::SCHEMATIC_SYMBOL_STROKE =>
+                    {
+                        stubs += 1
+                    }
+                    _ => {}
+                }
+            }
+            assert_eq!((stubs, counts), (2, count));
+        }
     }
 
     /// With hatched previews on, the bus points already clicked stay solid in the placed bus

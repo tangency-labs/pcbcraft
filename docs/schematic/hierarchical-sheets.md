@@ -24,6 +24,11 @@ stays in the **Name** field and determines connectivity. A short name must be
 distinct on that sheet. Two pins sharing a caption across sheets still need
 compatible member names and a bus connecting them.
 
+Bus pins carry the heavy bus line into the sheet symbol. On a clear, direct
+connection between matching bus pins, a slash and number show how many signals
+the bus carries. For example, four differential pairs count as eight signals.
+The editor hides the number when you zoom out too far to read it.
+
 A child can pass the bus to another sheet by drawing a bus from its own port to
 the nested sheet pin. To use individual members, give the local wires their
 member names. For example, the two wires in `USB{DP DM}` are `USB.DP` and

@@ -212,7 +212,7 @@ fn draw_page(
         page.pdf.set_ink(WIRE_INK);
     }
     draw_wires(sheet, &mut page);
-    draw_buses(sheet, &mut page);
+    draw_buses(sheet, &mut page)?;
     if style == PrintStyle::Color {
         page.pdf.set_ink(SYMBOL_INK);
     }
@@ -235,13 +235,18 @@ fn ellipsis() -> &'static str {
 }
 
 /// Draw buses as heavy lines and bus entries as plain diagonal strokes.
-fn draw_buses(sheet: &Project, page: &mut Drawing) {
+fn draw_buses(sheet: &Project, page: &mut Drawing) -> Result<(), PdfError> {
     for bus in sheet.buses() {
         page.path(bus.points.iter().copied(), 3 * STROKE_NM, false, Fill::None);
     }
     for entry in sheet.bus_entries() {
         page.path([entry.at, entry.wire_end()], STROKE_NM, false, Fill::None);
     }
+    for mark in sheet.bus_width_marks() {
+        page.path(mark.slash, 2 * STROKE_NM, false, Fill::None);
+        page.text(mark.count_at, LABEL_NM * 4 / 5, 0, TextAlign::Middle, &mark.width.to_string())?;
+    }
+    Ok(())
 }
 
 /// Draw the sheet's free text notes as searchable text, upright like the canvas, each line of
@@ -816,7 +821,8 @@ fn draw_labels(sheet: &Project, page: &mut Drawing, nav: Option<(&navigation::Na
                 PinEdge::Top => (0, GRID_NM, along, LABEL_NM),
                 PinEdge::Bottom => (0, -GRID_NM, along, -LABEL_NM),
             };
-            page.path([pin.at, add(pin.at, dx, dy)], STROKE_NM, false, Fill::None);
+            let (tip, stroke) = if pin.label.bus { (add(pin.at, dx * 2 / 3, dy * 2 / 3), 3 * STROKE_NM) } else { (add(pin.at, dx, dy), STROKE_NM) };
+            page.path([pin.at, tip], stroke, false, Fill::None);
             page.text(add(pin.at, dx, dy + gap), LABEL_NM, 0, align, &sheet.resolved_sheet_pin_name(block, pin.label.display_name()))?;
             let (offset, degrees, align) = crate::page_references::beside_pin(pin.edge);
             refer(page, WireEndpoint::SheetPin(pin.label.id), add(pin.at, offset.x_nm, offset.y_nm), (degrees, align))?;

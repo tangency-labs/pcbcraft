@@ -10,7 +10,10 @@
 //! member a named wire reaches, without making scalar contacts along the bus.
 //! Inspection and ERC share the declaration and entry checks.
 
+mod marks;
 mod ports;
+
+pub use marks::BusWidthMark;
 
 use crate::erc::waivers::{self, Screen};
 use crate::net_labels::{Style, bus};
