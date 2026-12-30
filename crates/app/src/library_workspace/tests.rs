@@ -2713,7 +2713,7 @@ fn adoption_review_back_closes_review_and_restores_parts_library_browser() {
     assert!(h.state().views.active.library.as_ref().unwrap().adoption.is_none(), "Back must close the adoption review");
     assert_eq!(h.state().message, None, "Back must clear the adoption notice");
     assert!(
-        h.query_by_label("Review library updates").is_none(),
+        h.query_by_label("Native Parts Demo").is_none(),
         "Back must not fall through to render the Parts Library browser into the exhausted pane rect on the same frame"
     );
     assert_eq!(
