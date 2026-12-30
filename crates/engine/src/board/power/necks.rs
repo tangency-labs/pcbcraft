@@ -211,9 +211,9 @@ fn pinch_midpoint(part: &Regions, last_ok: &Regions, first_split: &Regions) -> O
         return None;
     }
     let valid = |point: [i64; 2]| {
-        (matches!(part.contains(point), Ok(Some(true)))
-            && last_ok.signed_point_margin_nm([point[0] as f64, point[1] as f64]).ok().flatten().is_some_and(|margin| margin <= 4.0))
-        .then_some(Point { x_nm: point[0], y_nm: point[1] })
+        let on_part = part.contains(point).ok()? == Some(true);
+        let near_ok = last_ok.signed_point_margin_nm([point[0] as f64, point[1] as f64]).ok()?? <= 4.0;
+        (on_part && near_ok).then_some(Point { x_nm: point[0], y_nm: point[1] })
     };
     let touching_vertex = |a: &Regions, b: &Regions| {
         let boundaries = a.boundaries().ok()?;
@@ -230,12 +230,12 @@ fn pinch_midpoint(part: &Regions, last_ok: &Regions, first_split: &Regions) -> O
         None
     };
     let mut pairs = Vec::new();
-    for i in 0..survivors.len() {
-        for j in (i + 1)..survivors.len() {
-            match survivors[i].nearest_boundary_points_nm(&survivors[j]) {
+    for (i, left) in survivors.iter().enumerate() {
+        for right in &survivors[i + 1..] {
+            match left.nearest_boundary_points_nm(right) {
                 Ok(Some([p, q])) => pairs.push(((q[0] - p[0]).hypot(q[1] - p[1]), p, q)),
-                Ok(None) if survivors[i].material_gap_nm(&survivors[j]).ok().flatten() == Some(0.0) => {
-                    if let Some(point) = touching_vertex(&survivors[i], &survivors[j]).or_else(|| touching_vertex(&survivors[j], &survivors[i])) {
+                Ok(None) if left.material_gap_nm(right).ok().flatten() == Some(0.0) => {
+                    if let Some(point) = touching_vertex(left, right).or_else(|| touching_vertex(right, left)) {
                         return Some(point);
                     }
                 }
