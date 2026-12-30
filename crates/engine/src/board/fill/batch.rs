@@ -87,6 +87,8 @@ thread_local! {
     static TEST_FORCE_NO_POOL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+/// Run `f` with the shared native fill thread pool forced unavailable on the current test thread,
+/// restoring the previous override on return or panic.
 #[cfg(all(test, not(target_arch = "wasm32")))]
 pub(super) fn with_unavailable_pool<R>(f: impl FnOnce() -> R) -> R {
     struct Reset(bool);

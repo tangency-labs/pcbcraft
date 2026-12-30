@@ -1071,6 +1071,8 @@ thread_local! {
     static GEOMETRY_WORKER_REQUESTS: std::cell::RefCell<Option<Vec<usize>>> = const { std::cell::RefCell::new(None) };
 }
 
+/// Record a board-geometry worker request when `capture_geometry_worker_requests` is active on
+/// the current test thread; otherwise do nothing.
 #[cfg(test)]
 fn record_geometry_workers(workers: usize) {
     GEOMETRY_WORKER_REQUESTS.with(|requests| {
@@ -1080,6 +1082,8 @@ fn record_geometry_workers(workers: usize) {
     });
 }
 
+/// Run `f` while recording every board-geometry worker limit requested on the current test thread,
+/// restoring any enclosing capture log on return or panic.
 #[cfg(test)]
 pub(in crate::board) fn capture_geometry_worker_requests<R>(f: impl FnOnce() -> R) -> (R, Vec<usize>) {
     struct Reset(Option<Vec<usize>>);

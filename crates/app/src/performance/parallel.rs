@@ -91,6 +91,12 @@ pub fn run(artifact_json: &str, environment: Environment, iterations: usize, thr
         if view.filled_zones().is_some() {
             return Err("expected a cold fill slot before connectivity scaling".into());
         }
+        // Warm the footprint graphics cache outside the timed samples without populating the
+        // fill slot, so both copper arms reuse the same cached footprint paths.
+        view.copper_with_workers(1)?;
+        if view.filled_zones().is_some() {
+            return Err("graphics warm-up unexpectedly populated the fill slot".into());
+        }
 
         // Measure copper and ratsnest before warming the fill cache so both arms run island
         // construction with their requested worker counts instead of cloning cached fill.

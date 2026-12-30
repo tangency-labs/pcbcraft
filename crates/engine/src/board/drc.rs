@@ -1184,6 +1184,8 @@ impl BoardView<'_> {
         self.check_design_with_connectivity(effective, page).0
     }
 
+    /// Run a resolved design check using at most `workers` native threads (`0` requests available
+    /// cores, capped at 16; WebAssembly runs single-threaded) and return its report.
     fn check_design_resolved_with_workers(self, effective: super::rules::Effective, page: Page, workers: usize) -> Report {
         self.check_design_with_connectivity_and_workers(effective, page, workers).0
     }
@@ -1193,6 +1195,20 @@ impl BoardView<'_> {
         self.check_design_with_connectivity_and_workers(effective, page, super::parallel::default_worker_count())
     }
 
+    /// Run all synchronous design checks and return the paginated report alongside connectivity
+    /// counts from the same ratsnest.
+    ///
+    /// Parallel geometry preparation, zone fill, clearance, ratsnest, outline, courtyard, and
+    /// matching-group phases use at most `workers` native threads (`0` requests available cores,
+    /// capped at 16); `workers == 1`, small workloads, cursor-paginated or waiver-matched DRC
+    /// phases, and WebAssembly run sequentially on the calling thread.
+    ///
+    /// If post-machining, pad-group geometry, teardrop, or arc/copper preparation fails, returns
+    /// early via `unsupported_geometry` with a single `UnsupportedGeometry` finding (no partial
+    /// findings) and `None` for connectivity counts. Connectivity counts are also `None` when the
+    /// ratsnest cannot be built (for example, missing accepted connectivity or unresolved pad
+    /// material), in which case `UnconnectedUnavailable` is recorded for boards with footprints
+    /// without aborting the remaining checks.
     fn check_design_with_connectivity_and_workers(
         self,
         effective: super::rules::Effective,
