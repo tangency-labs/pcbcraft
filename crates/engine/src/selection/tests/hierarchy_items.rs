@@ -716,3 +716,60 @@ fn clockwise_and_counterclockwise_undo_each_other_on_an_odd_span() {
         }
     }
 }
+
+/// A net label that sits on a sheet pin without a wire is not taken off it by a grab, rotate or
+/// mirror that leaves the sheet, and **M** still takes it off.
+#[test]
+fn a_net_label_is_not_pulled_off_an_unselected_sheet_pin() {
+    let mut f = fixture();
+    let (parent, input) = (f.parent, f.input());
+    let pin = f.parent().endpoint_position(WireEndpoint::SheetPin(input)).unwrap();
+    let params = json!({"sheet":parent.id(),"name":"ON_SHEET","style":"local","x_nm":pin.x_nm,"y_nm":pin.y_nm,"expected_revision":f.s.revision()});
+    f.s.apply(crate::net_labels::ADD, &params).unwrap();
+    let p = f.parent();
+    let label = p.net_labels().iter().find(|label| label.name == "ON_SHEET").unwrap();
+    let nets = p.connectivity();
+    let net = nets.net_index_for_endpoint(WireEndpoint::NetLabel(label.id));
+    assert!(net.is_some() && net == nets.net_index_for_endpoint(WireEndpoint::SheetPin(input)));
+    let mut items = Selection::one_net_label(label.id);
+    items.symbols.insert(f.symbol.clone());
+    let before = f.s.snapshot().unwrap();
+    for (verb, result) in [
+        ("Grabbing", f.move_parent(&items, 0, 20 * G)),
+        ("Rotating", f.transform(parent, ROTATE_ITEMS, &items, None)),
+        ("Mirroring", f.transform(parent, MIRROR_ITEMS, &items, Some("horizontal"))),
+    ] {
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains(&format!("{verb} would disconnect label ON_SHEET from an unselected pin")), "{error}");
+    }
+    assert!(Arc::ptr_eq(&before, &f.s.snapshot().unwrap()));
+    f.move_disconnected(parent, &items, 20 * G, false).unwrap();
+    assert_eq!(f.parent().net_labels()[0].at, Point { x_nm: pin.x_nm, y_nm: pin.y_nm + 20 * G });
+}
+
+/// A grab may move a label off a pin when the selected wire on that pin moves with the label and
+/// stretches back to the pin, since the two stay connected.
+#[test]
+fn a_grab_with_the_pins_wire_keeps_the_label_connected() {
+    let mut f = fixture();
+    let child = f.child;
+    let c = f.child();
+    let part = &c.symbols()[0];
+    let (index, pin) = part.pins().into_iter().enumerate().max_by_key(|(_, pin)| pin.x_nm).unwrap();
+    let terminal = part.terminals()[index];
+    let params = json!({"sheet":child.id(),"from":{"symbol":part.id(),"terminal":terminal.number()},"to":{"x_nm":pin.x_nm+10*G,"y_nm":pin.y_nm},"bends":[],"auto_heal":false,"expected_revision":f.s.revision()});
+    f.s.apply(DRAW_WIRE, &params).unwrap();
+    let label = f.add_label("BESIDE", pin);
+    let c = f.child();
+    let wire = c.wires().iter().find(|wire| wire.endpoints().contains(&WireEndpoint::Terminal(terminal))).unwrap();
+    assert!(!wire.endpoints().contains(&WireEndpoint::Label(label)));
+    let mut items = Selection::one_hierarchical_label(label);
+    assert!(f.grab_child(&items, 2 * G).unwrap_err().to_string().contains("BESIDE"));
+    items.wires.insert(wire.id());
+    f.grab_child(&items, 2 * G).unwrap();
+    assert_eq!(f.anchor(label), Point { x_nm: pin.x_nm, y_nm: pin.y_nm + 2 * G });
+    let c = f.child();
+    let nets = c.connectivity();
+    let net = nets.net_index_for_endpoint(WireEndpoint::Label(label));
+    assert!(net.is_some() && net == nets.net_index_for_endpoint(WireEndpoint::Terminal(terminal)));
+}
