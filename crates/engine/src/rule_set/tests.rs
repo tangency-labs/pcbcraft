@@ -959,6 +959,53 @@ fn only_scoped_rules_that_limit_something_are_kept() {
         assert!(session.project().unwrap().design_rules().is_empty());
     }
 }
+/// A net class named by a schematic directive cannot be removed by `rule_set.import`, and
+/// `rule_set.preview` reports the directive alongside any other class-in-use error.
+#[test]
+fn a_removed_class_referenced_by_a_schematic_directive_is_refused() {
+    let mut session = empty();
+    let dir_class = class(&mut session, "DirectiveClass", json!({}));
+    let other_class = class(&mut session, "OtherClass", json!({}));
+    rule(&mut session, "Other rule", json!({"net_classes":[other_class]}));
+    edit(&mut session, crate::net_labels::ADD, json!({"name":"SIG","style":"local","x_nm":0,"y_nm":0})).unwrap();
+    let project = session.project().unwrap();
+    let project_id = project.id();
+    let net = project.net_registry.records.iter().find(|record| record.primary.object == project.net_labels()[0].id).unwrap().id;
+    let directive = crate::directives::Directive {
+        id: Uuid::from_u128(77),
+        net,
+        entries: vec![crate::directives::Entry::Class { class: dir_class }],
+        topology_changed: false,
+    };
+    let rev = session.revision();
+    session.set_schematic_directives(project_id, rev, vec![directive.clone()]).unwrap();
+
+    let mut classes_only = export(&mut empty());
+    classes_only.as_object_mut().unwrap().remove("scoped_rules");
+    // Both removed classes are reported together so another error never hides the directive user.
+    let review = refused(&mut session, &classes_only, json!({"remove_missing":true}));
+    let errors: Vec<&str> = review["errors"].as_array().unwrap().iter().map(|e| e.as_str().unwrap()).collect();
+    assert_eq!(errors.len(), 2, "{review}");
+    assert!(errors.iter().any(|e| e.contains("\"DirectiveClass\"") && e.contains(&format!("schematic directive {}", directive.id))), "{review}");
+    assert!(errors.iter().any(|e| e.contains("\"OtherClass\"") && e.contains("design rule \"Other rule\"")), "{review}");
+
+    // When only the directive-referenced class would be removed, preview and import still refuse
+    // with the directive message rather than a raw encoder error.
+    let mut keep_other = export(&mut session);
+    keep_other.as_object_mut().unwrap().remove("scoped_rules");
+    keep_other["net_classes"].as_array_mut().unwrap().retain(|c| c["name"] != "DirectiveClass");
+    let review = refused(&mut session, &keep_other, json!({"remove_missing":true}));
+    let errors: Vec<&str> = review["errors"].as_array().unwrap().iter().map(|e| e.as_str().unwrap()).collect();
+    assert_eq!(errors.len(), 1, "{review}");
+    assert!(errors[0].contains("\"DirectiveClass\"") && errors[0].contains(&format!("schematic directive {}", directive.id)), "{review}");
+
+    // Removing the schematic directive allows the unused class to be removed on import.
+    let rev = session.revision();
+    session.set_schematic_directives(project_id, rev, vec![]).unwrap();
+    import(&mut session, &keep_other, json!({"remove_missing":true}));
+    assert_eq!(session.project().unwrap().net_classes().definitions.len(), 1);
+    assert_eq!(session.project().unwrap().net_classes().definitions[0].name, "OtherClass");
+}
 
 /// Unsupported scope selectors and non-portable rule kinds fail decoding by name and never
 /// broaden a rule or appear as ordinary unresolved IDs. Mismatched version labels are refused in

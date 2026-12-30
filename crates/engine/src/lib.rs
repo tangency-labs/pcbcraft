@@ -20,6 +20,7 @@ pub mod command_rank;
 pub mod command_search;
 pub mod decoupling;
 pub mod design_rules;
+pub mod directives;
 pub mod easyeda_export;
 pub mod easyeda_import;
 pub mod edits;
@@ -750,6 +751,8 @@ enum ParamKind {
     DesignRuleQuery,
     /// A design rule UUID from inspection.
     DesignRuleId,
+    DirectiveProject,
+    SchematicDirectives,
     IntentVersion,
     IntentTarget,
     AuthoredIntent,
@@ -1314,6 +1317,8 @@ impl ParamKind {
             Self::ClassAssignments => nets::class_assignments_schema(),
             Self::PartGroupAssignments => part_groups::assignments_schema(),
             Self::ClassId => json!({"type":"string","format":"uuid"}),
+            Self::DirectiveProject => non_nil_uuid_schema(),
+            Self::SchematicDirectives => directives::schema(),
             Self::DesignRuleDraft => design_rules::draft_schema(),
             Self::DesignRuleQuery => design_rules::query_schema(),
             Self::DesignRuleId => json!({"type":"string","format":"uuid"}),
@@ -2282,6 +2287,8 @@ impl ParamKind {
                 .filter(|id| !id.is_nil())
                 .map(|_| ())
                 .ok_or("must identify a class by non-nil UUID"),
+            Self::DirectiveProject => serde_json::from_value::<uuid::Uuid>(value.clone()).ok().filter(|id| !id.is_nil()).map(|_| ()).ok_or("must identify the project by non-nil UUID"),
+            Self::SchematicDirectives => serde_json::from_value::<Vec<directives::Directive>>(value.clone()).ok().filter(|list| list.len() <= directives::MAX_DIRECTIVES).map(|_| ()).ok_or("must list schematic directives"),
             Self::DesignRuleDraft => design_rules::parse_draft(value).map(|_| ()).map_err(|_| "must contain a complete design rule definition"),
             Self::DesignRuleQuery => design_rules::parse_query(value).map(|_| ()).map_err(|_| "must identify a board, optional net, kind and mode"),
             Self::DesignRuleId => serde_json::from_value::<uuid::Uuid>(value.clone())
@@ -7270,6 +7277,21 @@ evaluates one width or gap trial; returns one status, the method block, the cove
         ],
     },
     Command {
+        id: directives::SET,
+        title: "Set Schematic Directives",
+        summary: "Replace schematic routing requests. Pass the complete list, or an empty list to clear it. Requests are not verified board rules.",
+        params: &[
+            EXPECTED_REVISION,
+            Param { name: "project", kind: ParamKind::DirectiveProject, required: true, summary: "Project UUID from inspection" },
+            Param {
+                name: "directives",
+                kind: ParamKind::SchematicDirectives,
+                required: true,
+                summary: "Requests with stable UUIDs; retain topology_changed until reviewed",
+            },
+        ],
+    },
+    Command {
         id: design_rules::CREATE,
         title: "Create Design Rule",
         summary: "Add a scoped project design rule. Assigns a fresh stable UUID in one undo step.",
@@ -9892,6 +9914,8 @@ pub struct Project {
     net_classes: Arc<net_classes::Catalog>,
     /// Scoped design rules in ascending identity order, owned by the project beside its classes.
     design_rules: Arc<Vec<Arc<design_rules::Rule>>>,
+    /// Project-owned schematic intent keyed by stable directive UUID.
+    schematic_directives: Arc<Vec<directives::Directive>>,
     /// The project's own parameter values, `@project.Name`; stored only from project/22.
     parameters: Arc<parameters::Parameters>,
     /// Immutable profile payloads are shared across project snapshots and history.
@@ -10245,6 +10269,11 @@ impl Project {
             }
             next.reconcile_nets(Some(self))?;
             Session::finalize_relations(Some(self), &mut next, revision, &board::relations::RelationInput::default())?.require_no_decisions()?;
+            if Session::needs_directives_size_check(Some(self), &next) {
+                let checked = Arc::new(next);
+                persistence::check_documents_size(checked.clone()).map_err(CommandError::InvalidParams)?;
+                next = Arc::unwrap_or_clone(checked);
+            }
         }
         Ok(next)
     }
@@ -10829,6 +10858,7 @@ impl Session {
             | net_classes::REMOVE
             | net_classes::INSPECT
             | net_classes::RESOLVE
+            | directives::SET
             | design_rules::CREATE
             | design_rules::UPDATE
             | design_rules::REMOVE
@@ -11168,6 +11198,8 @@ impl Session {
                 "name": p.name,
                 "assembly_profiles":p.assembly_profiles(),
                 "design_rules":p.design_rules(),
+                "schematic_directives":p.schematic_directives(),
+                "directives_needing_review":p.schematic_directives().iter().filter(|d| d.needs_review(p)).map(|d| d.id).collect::<Vec<_>>(),
                 "boards": p.boards().map(|board| {
                     let routed = prepared.take_if(|(target, _)| *target == board.target).map_or_else(|| board.inspect_routed(), |(_, routed)| routed);
                     let mut value = json!({"id":board.target.board, "name":board.name(), "file":p.board_document_path(), "layers":board.layers(), "drawings":board.drawings(), "footprint_outline":board.footprint_outline().collect::<Vec<_>>(), "zones":p.inspect_zones(), "reference_intent":board.reference_intent(), "reference_bindings_needing_review":board.reference_bindings_needing_review().map(|(binding,state)| json!({"binding":binding,"state":state.as_str()})).collect::<Vec<_>>(), "pour_keepouts":board.pour_keepouts(), "tracks":routed.tracks, "arcs":routed.arcs, "teardrops":board.teardrops(), "geometry_supported":board.require_linear_copper().is_ok(), "vias":routed.vias, "via_protection":{"default":board.via_protection_default()}, "rules":{"authored":board.authored_rules(),"effective":board.effective_rules()}, "placement_origin":{"authored":board.authored_placement_origin(),"effective":board.placement_origin().ok()}, "assembly_profiles":board.assembly_profiles()});
@@ -12932,6 +12964,7 @@ impl Session {
                 | net_classes::UPDATE
                 | net_classes::REMOVE
                 | net_classes::INSPECT
+                | directives::SET
                 | design_rules::CREATE
                 | design_rules::UPDATE
                 | design_rules::REMOVE
@@ -13116,6 +13149,7 @@ impl Session {
                     net_records_proof: Default::default(),
                     net_classes: Arc::default(),
                     design_rules: Arc::default(),
+                    schematic_directives: Arc::default(),
                     parameters: Arc::default(),
                     assembly_profiles: Arc::default(),
                     local_library: Arc::default(),
@@ -13413,6 +13447,7 @@ impl Session {
             }
             CANCEL_BOARD_SETUP_PREVIEW => self.cancel_board_setup_preview(params)?,
             SET_RULES => self.set_rules(params)?,
+            directives::SET => self.edit_directives(params)?,
             design_rules::CREATE | design_rules::UPDATE | design_rules::REMOVE => self.edit_design_rule(id, params)?,
             design_rules::KINDS => {
                 self.open_project()?;
@@ -14304,6 +14339,11 @@ impl Session {
             )?)?;
         }
         Self::check_snapshot_size(source.map(Arc::as_ref), &project, outer)?;
+        if Self::needs_directives_size_check(source.map(Arc::as_ref), &project) {
+            let checked = Arc::new(project);
+            persistence::check_documents_size(checked.clone()).map_err(CommandError::InvalidParams)?;
+            project = Arc::unwrap_or_clone(checked);
+        }
         Ok((project, highest))
     }
 
@@ -14326,6 +14366,16 @@ impl Session {
                 || project.board.has_test_points()
                 || !project.board.reference_intent.is_empty()
                 || relations && project.board.relations.is_some())
+    }
+
+    /// Recheck native document and folder limits when directives or their registry change.
+    /// Reconciliation can add a review flag or grow the registry after geometry preflight,
+    /// even if a previous split already flagged the directive.
+    fn needs_directives_size_check(source: Option<&Project>, project: &Project) -> bool {
+        !project.schematic_directives.is_empty()
+            && source.is_none_or(|old| {
+                !Arc::ptr_eq(&old.schematic_directives, &project.schematic_directives) || !Arc::ptr_eq(&old.net_registry, &project.net_registry)
+            })
     }
 
     /// Copper, package maps, test-point marks and (when finalized) relations can exhaust the
@@ -14633,6 +14683,11 @@ impl Session {
         } else {
             if !native {
                 phase_timing::timed("size_check", || check_size(&project))?;
+            }
+            if Self::needs_directives_size_check(self.project.as_deref(), &project) {
+                phase_timing::timed("directives_size_check", || {
+                    persistence::check_documents_size(project.clone()).map_err(CommandError::InvalidParams)
+                })?;
             }
             None
         };
