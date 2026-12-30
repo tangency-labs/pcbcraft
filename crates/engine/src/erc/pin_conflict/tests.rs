@@ -469,6 +469,13 @@ fn power_symbols_act_as_net_labels_not_power_in_pins() {
     let clean = session.project().unwrap().check_pin_conflicts(session.revision());
     assert_eq!(clean.total_findings, 0, "power symbols must not produce power_in:tri_state warnings: {:?}", clean.findings);
 
+    // Only GND has a physical pin; neither the supply declaration nor a sheet port counts.
+    let population = run(session.project().unwrap(), session.revision());
+    let single = population.single_pin_net().unwrap();
+    assert_eq!(single.total_findings, 1);
+    assert_eq!(single.findings[0].total_pins, 1);
+    assert_eq!(single.findings[0].pins[0].target.terminal, "HIZ");
+
     // 3) Connect a real component `power_in` pin (`op-amp` V-) onto `GND` via a second `GND`
     //    power symbol -> `power_in:tri_state` warning with exact count 2 (only the 2 real pins).
     let opamp_idx = session.project().unwrap().for_sheet(parent).unwrap().symbols().len();
@@ -539,6 +546,11 @@ fn multi_unit_shared_terminal_counts_once_and_preserves_appearances() {
     let unit_b_out = pin_of(&session, sheet, 1, "3");
     let resistor_pin = pin_of(&session, sheet, 2, "1");
     wire_endpoints(&mut session, sheet, WireEndpoint::Terminal(unit_a_out), WireEndpoint::Terminal(unit_b_out));
+    let population = run(session.project().unwrap(), session.revision());
+    let single = population.single_pin_net().unwrap();
+    assert_eq!(single.total_findings, 1);
+    assert_eq!(single.findings[0].total_pins, 1);
+    assert_eq!(single.findings[0].pins[0].appearances.len(), 2);
     wire_endpoints(&mut session, sheet, WireEndpoint::Terminal(unit_a_out), WireEndpoint::Terminal(resistor_pin));
 
     // Only one logical output + one passive pin share the net -> no `output:output` self-conflict.

@@ -1447,11 +1447,13 @@ fn convert_footprint_keepouts(
             reject(report, "unknown or non-copper layer");
             continue;
         };
+        let mut holes = source.holes.iter().map(|ring| ring.iter().copied().map(at).collect()).collect();
+        zones::note_negligible_holes(&source.label, &mut holes, report);
         let area = RuleArea {
             id: format!("rule-area-{}", index + 1),
             name: source.name.clone(),
             boundary: source.points.iter().copied().map(at).collect(),
-            holes: source.holes.iter().map(|ring| ring.iter().copied().map(at).collect()).collect(),
+            holes,
             layers: layers.into_iter().collect(),
             disallow: [
                 source.pours.then_some(Restriction::Pours),
@@ -4791,6 +4793,37 @@ mod tests {
         assert_eq!(partial.project.boards().next().unwrap().pour_keepouts().len(), 1);
         assert!(partial.report.notes().any(|(note, _)| note.contains("Clear beside route") && note.contains("restrictions left out (tracks)")));
         assert!(!partial.report.notes().any(|(note, _)| note.contains("native refill matches")));
+    }
+
+    /// A negligible hole in a source keepout, board-level or in a footprint, is filled in with a
+    /// note, so the protected area is imported whole; a real hole beside it is kept.
+    #[test]
+    fn imported_keepouts_survive_a_negligible_hole() {
+        for tiny in ["(xy 15 5) (xy 15.0005 5) (xy 15.0005 5.0005) (xy 15 5.0005)", "(xy 15 5) (xy 15.000002 5) (xy 15 5.000002)"] {
+            let rules = "(keepout (tracks allowed) (vias allowed) (pads allowed) (copperpour not_allowed) (footprints allowed))";
+            let rings = format!(
+                "(polygon (pts (xy 14 4) (xy 20 4) (xy 20 11) (xy 14 11))) (polygon (pts {tiny})) (polygon (pts (xy 17 8) (xy 18 8) (xy 18 9) (xy 17 9)))"
+            );
+            let source = format!(
+                r#"{}{OUTLINE}
+                (zone (net 0) (layer "F.Cu") (name "Board area") {rules} {rings})
+                (footprint "Original:RuleArea" (layer "F.Cu") (at 12 12) (attr board_only) (property "Reference" "H1")
+                  (zone (net 0) (layer "F.Cu") (name "Part area") {rules} {rings})))"#,
+                ROUTED_BOARD.strip_suffix(')').unwrap()
+            );
+            let imported = import(super::super::import(SCHEMATIC, "Negligible hole").unwrap(), &source).unwrap();
+            let notes: Vec<_> = imported.report.notes().map(|(note, _)| note.to_owned()).collect();
+            for name in ["\"Board area\"", "\"H1\" rule area 1"] {
+                assert!(notes.iter().any(|note| note.contains(name) && note.contains("a hole smaller than 1 µm² was filled in")), "{notes:?}");
+                assert!(!notes.iter().any(|note| note.contains(name) && note.contains("keepout left out")), "{notes:?}");
+            }
+            let bytes = crate::persistence::encode_packed(imported.project).unwrap();
+            let project = crate::persistence::decode_packed(&bytes).unwrap().project;
+            let [keepout] = project.boards().next().unwrap().pour_keepouts() else { panic!("expected the board keepout") };
+            assert_eq!((keepout.points.len(), keepout.holes.len()), (4, 1));
+            let area = project.board.definitions.values().find_map(|definition| definition.rule_areas.first()).unwrap();
+            assert_eq!((area.boundary.len(), area.holes.len()), (4, 1));
+        }
     }
 
     #[test]

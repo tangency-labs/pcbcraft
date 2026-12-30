@@ -11,8 +11,11 @@ and the day in the profile's `provenance` and `version_date`, because such limit
 ## Check in PCB Layout
 
 1. Choose **Analyze → Reports → Fab Check**, then **Open profile…** and the profile's JSON file.
-2. Read the results. **Passed** means the whole board stays within the limit. Select a limit to
-   list only its places, or to read why it is incomplete.
+2. Read the results. **Passed** means the whole board stays within the limit. Copper
+   spacing, copper-to-edge and hole clearance limits allow 3 nm for the rounding of rotated
+   corners to whole nanometres, as the [design check does](../pcb/board-rules.md#rounding-slack);
+   silkscreen-to-mask clearance does not. Select a limit to list only
+   its places, or to read why it is incomplete.
 3. Click a place to close the window and go to it on the board.
 
 Open several profiles to compare them: the **Profile** list shows each one's result. They stay

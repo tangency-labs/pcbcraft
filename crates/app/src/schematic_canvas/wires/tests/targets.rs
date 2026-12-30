@@ -13,8 +13,10 @@ fn click_at(h: &mut Harness<'_, PcbApp>, pos: Pos2) {
     }
 }
 
-/// W arms drawing at any hover target; only the first click anchors a draft. Escape
-/// discards that draft while retaining Wire mode, then exits without publishing an edit.
+/// W over empty space or a wire's middle arms drawing; only the first click anchors a draft.
+/// Over an unconnected pin, W starts there as a click would, and Escape drops that start while
+/// keeping Wire mode; W over the pin again, now with the tool armed, starts there once more.
+/// Escape discards a draft while retaining Wire mode, then exits without publishing an edit.
 #[test]
 fn wire_shortcut_waits_for_a_click_and_escape_cancels_in_two_stages() {
     for hover in ["space", "pin", "wire"] {
@@ -40,6 +42,24 @@ fn wire_shortcut_waits_for_a_click_and_escape_cancels_in_two_stages() {
         h.run();
         h.key_press(egui::Key::W);
         h.run();
+        if hover == "pin" {
+            let project = h.state().session.snapshot().unwrap();
+            for armed in [false, true] {
+                if armed {
+                    h.key_press(egui::Key::W);
+                    h.run();
+                }
+                assert!(
+                    matches!(&h.state().views.active.schematic.tool,
+                        Some(Tool::Wire { start: Some(anchor), .. })
+                        if !matches!(anchor, Anchor::Free(_)) && anchor.position(&project) == Some(point)),
+                    "W over a pin starts there (armed: {armed}): {:?}",
+                    h.state().views.active.schematic.tool
+                );
+                h.key_press(egui::Key::Escape);
+                h.run();
+            }
+        }
         assert!(matches!(h.state().views.active.schematic.tool, Some(Tool::Wire { start: None, .. })), "W anchored at {hover}");
         let chosen = grid(-14, -10);
         h.hover_at(screen(&h, chosen));

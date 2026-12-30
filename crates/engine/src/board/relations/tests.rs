@@ -2304,6 +2304,10 @@ fn a_eco_compat_exact_base_command_contracts() {
             crate::SET_SYMBOL_FIELDS => {
                 assert_eq!(props.remove("simulation_source"), Some(crate::schematic::source::schema()));
             }
+            // Optional chart selection (#305); the original inputs and required list stay intact.
+            board::power::TRACK_CAPACITY => {
+                assert_eq!(props.remove("method"), Some(board::power::chart::schema()), "{name}");
+            }
             // Optional zone connection settings of a net class (#304) and per-hole-kind plated
             // drill/slot rules.
             crate::net_classes::CREATE | crate::net_classes::UPDATE => {
@@ -2342,6 +2346,8 @@ fn a_eco_compat_exact_base_command_contracts() {
                 assert_eq!(row.remove("tolerance"), Some(json!({"type": "string", "maxLength": 2048})));
                 // Optional ranked alternate parts (#1377).
                 assert_eq!(row.remove("alternates"), Some(crate::part_instances::alternates::schema()));
+                // Optional attached BOM-only parts (#1272).
+                assert_eq!(row.remove("bom_parts"), Some(crate::part_instances::bom_parts::schema()));
             }
             // Optional copper layer list of a zone on several layers (#1062). Creation takes
             // exactly one of `layer` or `layers`, so `layer` is no longer required there; editing
@@ -2382,6 +2388,10 @@ fn a_eco_compat_exact_base_command_contracts() {
             // Sheet pins that land on another net ask first, as part pins do (#1903).
             crate::hierarchy::MOVE_SHEET | crate::hierarchy::RESIZE_SHEET => {
                 assert_eq!(props.remove("join_nets"), Some(json!({"type": "boolean"})), "{name}");
+            }
+            // Optional label facing (#2066); omission keeps the direction's default facing.
+            crate::hierarchy::ADD_LABEL | crate::hierarchy::EDIT_LABEL => {
+                assert_eq!(props.remove("orientation"), Some(json!({"type":"string", "enum":["right", "down", "left", "up"]})), "{name}");
             }
             // Optional DC trial supply (#1270) has the same quantity schema as the drop limit.
             board::power::VOLTAGE_DROP => {
