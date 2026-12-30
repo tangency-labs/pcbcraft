@@ -360,6 +360,40 @@ fn local_history_needs_no_git() {
     assert!(state["local"]["error"].as_str().unwrap().contains("unused destination"), "{state}");
 }
 
+/// A live client writes an archive version in its stored format unless it asks for a folder with
+/// `as_folder`. Both copies hold the same documents, and the open project stays as it is.
+#[test]
+fn a_live_client_exports_an_archive_version_as_a_folder() {
+    let history = private_history();
+    let mut h = crate::tests::harness();
+    h.state_mut().session.apply("project.new", &json!({"name":"Board"})).unwrap();
+    let project = h.state().session.snapshot().unwrap();
+    let retention = pcbcraft_storage::history::Retention::new(20, 30).unwrap();
+    let store = Store::new(history.path(), &project.id().to_string(), retention).unwrap();
+    let documents = encode_documents(project).unwrap();
+    let archive = pcbcraft_engine::persistence::encode_packed_documents(documents.clone()).unwrap();
+    store.record(pcbcraft_storage::history::Previous::Archive(&archive), minutes_ago(1)).unwrap();
+    let id = store.list().unwrap().remove(0).id;
+    let revision = h.state().session.revision();
+    let destination = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(destination.path()).unwrap();
+
+    let (stored, unset, folder) = (root.join("stored.pc"), root.join("unset.pc"), root.join("folder"));
+    for (copy, params) in [
+        (&stored, json!({"id": id, "destination": stored})),
+        (&unset, json!({"id": id, "destination": unset, "as_folder": false})),
+        (&folder, json!({"id": id, "destination": folder, "as_folder": true})),
+    ] {
+        run(&mut h, "file.restore_local_version", &params).unwrap();
+        let state = settle_local(&mut h);
+        assert_eq!((&state["local"]["copied"], &state["local"]["error"]), (&json!(copy), &Value::Null), "{state}");
+    }
+    assert_eq!(std::fs::read(&stored).unwrap(), archive);
+    assert_eq!(std::fs::read(&unset).unwrap(), archive);
+    assert_eq!(pcbcraft_storage::load(&folder).unwrap(), documents);
+    assert_eq!(h.state().session.revision(), revision);
+}
+
 /// Restore as Copy names where the copy goes before it is pressed: beside the saved project,
 /// named after it and the version. It writes a separate project there and leaves the open
 /// project alone; a second copy of the same version gets the next free name.

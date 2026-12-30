@@ -362,13 +362,22 @@ fn check_lane(
     let touching: BTreeSet<usize> =
         query.probe(&source.contour, &source.layers, Some(lane.index))?.decisions.iter().filter(|d| d.touches).map(|d| d.second).collect();
     let outline = view.outline_edges();
-    let edge_clearance = query.authority().rules().values.edge_clearance_nm;
+    let baseline = query.authority().rules().values;
+    if let Some(joined) = single::left_behind(query, &touching, |index| pair_indexes.contains(&index), points, track.width_nm) {
+        return Err(CommandError::InvalidParams(format!(
+            "{} joins the {} track partway along, and its meander would lift the track off it; change side or tune another run",
+            single::describe(view, &query.objects()[joined]),
+            lane.role
+        )));
+    }
     for pair in points.windows(2).filter(|pair| !single::on_line(track.start, track.end, pair)) {
         let contour = PadContour::capsule(pair[0], pair[1], track.width_nm as f64 / 2.);
         // Both original tracks leave the candidate set before contacted memberships are
         // combined, so a bump crossing the other side's old track does not merge its net into
         // the probe and report a short against copper that stays.
         let probe = query.probe_membership_excluding(&contour, &[track.layer], &lane.nets, |index| pair_indexes.contains(&index))?;
+        // The edge clearance is the net class's when it has one, as in DRC.
+        let edge_clearance = probe.probe_rules.as_ref().map_or(baseline, |applied| applied.hard_values(baseline)).edge_clearance_nm;
         if let Some(decision) = single::blocking(query, &probe.decisions, &lane.nets) {
             return Err(CommandError::InvalidParams(format!(
                 "the {} track's meander would {}, inside the {} nm clearance; lower amplitude_max_nm, change side or tune another run",
@@ -515,7 +524,7 @@ pub(crate) fn plan(source: &Source, params: &Value) -> Result<TunePlan, CommandE
         )
     };
     if at_most {
-        spec.add_nm = add.min(meander::capacity(&spec).map_err(stretch)?);
+        spec.add_nm = meander::at_most(&spec, add).map_err(stretch)?;
     }
     let add = spec.add_nm;
     let plan = meander::plan(&spec).map_err(stretch)?;

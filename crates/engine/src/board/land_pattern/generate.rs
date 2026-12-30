@@ -21,7 +21,11 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use super::{Land, LandPattern, LandPatternInput, Limits, PackageFamily, STANDARD_EDITION, calculate, deviation::validate_input_value};
+use super::{
+    Land, LandPattern, LandPatternInput, Limits, PackageFamily, STANDARD_EDITION, calculate,
+    deviation::validate_input_value,
+    presets::{self, Preset, PresetReference, PresetRequest},
+};
 use crate::{
     authoring::{GeneratedIdentity, Item, Primitive},
     board::assembly_profile::normalize_number,
@@ -63,6 +67,9 @@ pub struct FootprintRequest {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct GeneratedFootprint {
     pub standard_edition: &'static str,
+    /// The package preset the dimensions came from; absent for typed dimensions.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub preset: Option<PresetReference>,
     pub pattern: LandPattern,
     pub item: Item,
     /// Always false: generation never writes a library or project.
@@ -76,6 +83,21 @@ pub struct GeneratedFootprint {
 /// `body_length`, body limits that are reversed or outside 1 nm to 100 mm, or an identity,
 /// name or prefix the native footprint validation refuses.
 pub fn generate(input: &LandPatternInput, request: &FootprintRequest) -> Result<GeneratedFootprint, String> {
+    build(input, request, None)
+}
+
+/// Generate a footprint draft from the built-in package preset `preset` names.
+///
+/// The draft equals [`generate()`] with the preset's dimensions typed in; its source text and the
+/// reply also name the preset. Errors are an unknown preset ID and any [`generate()`] refusal.
+pub fn generate_from_preset(preset: &PresetRequest, request: &FootprintRequest) -> Result<GeneratedFootprint, String> {
+    let found = presets::find(&preset.id)?;
+    let input = found.input(preset.density, preset.fabrication_tolerance_nm, preset.placement_tolerance_nm);
+    build(&input, request, Some(found))
+}
+
+/// Build the draft for `input`, recording the preset it came from, if any.
+fn build(input: &LandPatternInput, request: &FootprintRequest, preset: Option<&Preset>) -> Result<GeneratedFootprint, String> {
     let pattern = calculate(input)?;
     let (body_x, body_y) = body(input, request)?;
     let mut primitives: Vec<Primitive> = pattern.lands.iter().map(pad).collect();
@@ -84,11 +106,17 @@ pub fn generate(input: &LandPatternInput, request: &FootprintRequest) -> Result<
     primitives.push(rect(GraphicPurpose::Courtyard, 2 * court_x, 2 * court_y));
     primitives.extend(silkscreen(input.family, &pattern.lands, body_x, body_y));
     let density = serde_json::to_value(input.density).map_err(|error| error.to_string())?;
-    let source = format!(
+    let mut source = format!(
         "Generated from {STANDARD_EDITION} land pattern equations, table {}, density level {}; values before round-off",
         pattern.goals.table,
         density.as_str().unwrap_or_default().to_uppercase()
     );
+    if let Some(Preset { id, revision, source: sheet, .. }) = preset {
+        source.push_str(&format!(
+            "; package preset {id} r{revision} from {} {}, {}, page {}, {}",
+            sheet.manufacturer, sheet.document, sheet.edition, sheet.page, sheet.table
+        ));
+    }
     let identity = GeneratedIdentity {
         id: &request.id,
         name: &request.name,
@@ -97,15 +125,20 @@ pub fn generate(input: &LandPatternInput, request: &FootprintRequest) -> Result<
         default_value: request.default_value.as_deref().unwrap_or(&request.name),
     };
     let item = Item::generated_footprint(identity, primitives).map_err(|error| format!("the generated footprint is invalid: {error}"))?;
-    Ok(GeneratedFootprint { standard_edition: STANDARD_EDITION, pattern, item, saved: false })
+    Ok(GeneratedFootprint { standard_edition: STANDARD_EDITION, preset: preset.map(Preset::reference), pattern, item, saved: false })
 }
 
 /// Execute `library.generate_land_pattern_footprint` from validated command parameters. Reads no
-/// library, document or project state and changes none.
+/// library, document or project state and changes none. Dimensions come from exactly one of
+/// `input` and `preset`.
 pub(crate) fn generate_from_params(params: &Value) -> Result<Value, String> {
-    let input = validate_input_value(&params["input"])?;
     let request = validate_request_value(&params["footprint"])?;
-    serde_json::to_value(generate(&input, &request)?).map_err(|error| error.to_string())
+    let generated = match (params.get("input"), params.get("preset")) {
+        (Some(input), None) => generate(&validate_input_value(input)?, &request)?,
+        (None, Some(preset)) => generate_from_preset(&presets::validate_request_value(preset)?, &request)?,
+        _ => return Err("provide exactly one of `input` and `preset`".into()),
+    };
+    serde_json::to_value(generated).map_err(|error| error.to_string())
 }
 
 /// JSON schema of the `footprint` parameter.

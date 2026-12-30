@@ -37,7 +37,17 @@ occurrence; while repeated instances are refused, every sheet has exactly one. S
 Names are case-sensitive and unique within a child. Label properties (**E** while
 hovering, or **Properties…** in its context menu) update the parent pin's name
 and direction without changing its identity. Input, bidirectional and passive
-pins occupy the left edge; output and tri-state pins occupy the right. **Analyze → ERC**
+pins occupy the left edge; output and tri-state pins occupy the right.
+
+On the child sheet, output and tri-state labels face right from their anchor and
+other labels face left. `schematic.add_hierarchical_label` and
+`schematic.edit_hierarchical_label` take an optional `orientation` of `right`,
+`down`, `left` or `up` to choose another way, for example to keep the name off a
+wire coming from the left. Without it, add uses the direction's facing; edit keeps
+a facing that was set explicitly, while a label without one follows its direction, so
+changing the direction can turn it; another value is refused with `invalid_params`.
+Each entry of `hierarchical_labels` in `inspect_project` reports its
+`orientation`. **Analyze → ERC**
 (`schematic.run_erc`) reports hierarchical labels on sheets that have no parent sheet-symbol
 placement (`unmatched_hierarchical_label`). Because parent sheet pins are derived directly from
 the placed child sheet's labels, deleting a child label removes its derived parent pin and
@@ -127,6 +137,9 @@ on their own. The reply lists:
   end outside is cut even when it is selected, and a selected wire with neither
   end inside is listed in `staying_wires`; selected no-connect markers whose pin
   or wire end stays are listed in `staying_no_connects`;
+- selected free text notes (`texts`), drawings (`graphics`), buses (`buses`)
+  and bus entries (`bus_entries`), each omitted when empty; they move with the
+  selection, keep their IDs and coordinates, and cannot move on their own;
 - the `ports`: each net with members on both sides becomes one hierarchical
   label and sheet pin, named with the net's authored name (the first in
   alphabetical order when it has several), without the sheet path that may be

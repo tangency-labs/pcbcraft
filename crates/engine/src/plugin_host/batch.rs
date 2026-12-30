@@ -15,14 +15,15 @@ use web_time::Instant;
 
 use super::{RunReport, SessionHost};
 use crate::{
-    CommandError, EXPECTED_REVISION, PLACE_SYMBOL, Session, annotation, command, error_codes::ErrorCode, schematic::sheet_inspect::INSPECT_SHEET,
+    CommandError, EXPECTED_REVISION, PLACE_SYMBOL, SET_PROPERTY, Session, annotation, command, error_codes::ErrorCode,
+    schematic::sheet_inspect::INSPECT_SHEET,
 };
 
 /// Strict subset of [`super::COMMANDS`] allowed in `engine.execute_batch`.
 ///
 /// `annotate.apply` is excluded because JSON batch steps have fixed arguments (no intra-batch
 /// token forwarding) and review tokens remain isolated to the disposable scratch session.
-pub const BATCH_COMMANDS: &[&str] = &[INSPECT_SHEET, "project.rename", PLACE_SYMBOL, annotation::PREVIEW];
+pub const BATCH_COMMANDS: &[&str] = &[INSPECT_SHEET, "project.rename", PLACE_SYMBOL, annotation::PREVIEW, SET_PROPERTY];
 
 /// Tool and journal command name (RFC `docs/RFC/plugin-host.md` §11 question 8).
 pub const EXECUTE_BATCH: &str = "engine.execute_batch";
@@ -332,6 +333,8 @@ fn preview_changes(tx: &super::Transaction) -> Option<Value> {
         "no_connect_end": counts(no_connect_ends(before), no_connect_ends(after)),
         "net": counts(before.net_registry.records.iter().map(|n| (n.id, n)), after.net_registry.records.iter().map(|n| (n.id, n))),
         "pair": counts(before.net_registry.pairs.iter().map(|p| (p.id, p)), after.net_registry.pairs.iter().map(|p| (p.id, p))),
+        "track": counts(before.board.tracks.iter().map(|t| (t.id, t)), after.board.tracks.iter().map(|t| (t.id, t))),
+        "via": counts(before.board.vias.iter().map(|v| (v.id, v)), after.board.vias.iter().map(|v| (v.id, v))),
     }))
 }
 
