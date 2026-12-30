@@ -379,6 +379,8 @@ pub(crate) enum SymbolAction {
 /// matching held group dragging. Both preserve contacts within the selected group.
 /// Symbol move previews also include their pending quarter turns; painted wire contacts use
 /// that transformed snapshot, and cancellation discards both position and orientation.
+/// Placing a symbol on the canvas returns `FinishMove(Some(point))` even without a preview, so
+/// the command reports why the engine refuses it; cancelling returns `FinishMove(None)`.
 /// `display` sets paper appearance and how the grid is drawn: its strength and whether it continues outside
 /// the paper. It never changes where points snap. The camera's snap spacing sets both the drawn grid and every snapped point;
 /// pins and junctions are picked by distance, so they stay reachable at any spacing.
