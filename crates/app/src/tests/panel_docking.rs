@@ -1080,3 +1080,49 @@ fn voltage_drop_docks_floats_and_resizes_beside_the_other_cards() {
     assert_eq!(older.restore()[VOLTAGE_DROP].position(), Position::Right);
     assert_eq!(document(&h), before);
 }
+
+/// Reordering two other cards leaves the hidden Voltage Drop in its default slot, so a build
+/// without that panel still reads the record. Once Voltage Drop itself moves, its place is saved
+/// and restored.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn voltage_drop_is_saved_only_once_it_leaves_its_default_slot() {
+    use crate::workspace_panels::{SavedPanels, VOLTAGE_DROP, order};
+    let mut h = fixture(true);
+    h.set_size(egui::vec2(1600., 1300.));
+    h.run();
+    let before = document(&h);
+    let canvas = h.get_by_label("PCB canvas").rect();
+    let drop = |h: &mut Harness<'_, PcbApp>, label: &str, y: f32| {
+        let start = h.get_by_label(label).rect().center();
+        let target = egui::pos2(canvas.right() - 175., y);
+        h.drag_at(start);
+        h.run();
+        h.hover_at(target);
+        h.run();
+        h.drop_at(target);
+        h.run();
+    };
+    let record = |h: &Harness<'_, PcbApp>| serde_json::to_value(SavedPanels::capture(&h.state().views.active.panels)).unwrap();
+    let restored = |record: Value| serde_json::from_value::<SavedPanels>(record).unwrap().restore();
+
+    let original = order(&h.state().views.active.panels);
+    drop(&mut h, "Move Properties", canvas.bottom() - 150.);
+    let reordered = order(&h.state().views.active.panels);
+    assert_ne!(reordered, original, "Properties and Selection filters changed places");
+    assert!(h.state().views.active.panels[VOLTAGE_DROP].saved_state().dock_index.is_some());
+    let saved = record(&h);
+    assert!(saved.get("voltage_drop").is_none(), "{saved}");
+    assert_eq!(order(&restored(saved)), reordered);
+
+    h.state_mut().views.active.board.voltage_drop.open = true;
+    h.run();
+    drop(&mut h, "Move Voltage Drop", canvas.top() + 20.);
+    let moved = order(&h.state().views.active.panels);
+    let rank = |order: &[usize]| order.iter().position(|&id| id == VOLTAGE_DROP).unwrap();
+    assert!(rank(&moved) < rank(&reordered), "{moved:?} {reordered:?}");
+    let saved = record(&h);
+    assert!(saved.get("voltage_drop").is_some(), "{saved}");
+    assert_eq!(order(&restored(saved)), moved);
+    assert_eq!(document(&h), before);
+}

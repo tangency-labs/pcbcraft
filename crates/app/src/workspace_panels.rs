@@ -55,13 +55,16 @@ pub(super) struct SavedPanels {
     comments: PanelState,
     pour_inspector: PanelState,
     /// Left out while it has its default place, so builds without this panel still read the record.
-    #[serde(skip_serializing_if = "is_default_right")]
+    #[serde(skip_serializing_if = "is_default_voltage_drop")]
     voltage_drop: PanelState,
 }
 
-/// Whether a card that starts docked right was never placed elsewhere.
-fn is_default_right(state: &PanelState) -> bool {
-    *state == Panel::new(Position::Right).saved_state()
+/// Whether the Voltage Drop card has its default place. Dropping any card gives every card an
+/// explicit rank ([`insert_card`]); its own default rank orders it as no rank does ([`order`]).
+fn is_default_voltage_drop(state: &PanelState) -> bool {
+    let default_rank = STACK.iter().position(|&id| id == VOLTAGE_DROP);
+    let dock_index = state.dock_index.filter(|&rank| Some(usize::from(rank)) != default_rank);
+    PanelState { dock_index, ..*state } == Panel::new(Position::Right).saved_state()
 }
 
 impl Default for SavedPanels {
