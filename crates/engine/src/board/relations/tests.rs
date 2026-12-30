@@ -2414,6 +2414,10 @@ fn a_eco_compat_exact_base_command_contracts() {
             }
             // Optional label facing (#2066); omission keeps the direction's default facing.
             crate::hierarchy::ADD_LABEL | crate::hierarchy::EDIT_LABEL => {
+                // Optional route cleanup when an edit moves the label (#2123).
+                if name.as_str() == crate::hierarchy::EDIT_LABEL {
+                    assert_eq!(props.remove("auto_heal"), Some(json!({"type": "boolean", "default": true})));
+                }
                 assert_eq!(props.remove("orientation"), Some(json!({"type":"string", "enum":["right", "down", "left", "up"]})), "{name}");
             }
             // Optional DC trial supply (#1270) has the same quantity schema as the drop limit.

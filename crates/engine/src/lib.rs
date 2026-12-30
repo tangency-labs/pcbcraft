@@ -4126,7 +4126,7 @@ const CATALOG: &[Command] = &[
         id: hierarchy::EDIT_LABEL,
         title: "Edit Hierarchical Label",
         summary: "Rename, change direction or orientation, or move a hierarchical label and its parent pin. Undoable.",
-        params: &[HIERARCHY_OBJECT, INTERFACE_NAME, DIRECTION, ANCHOR_X, ANCHOR_Y, LABEL_ORIENTATION, EXPECTED_REVISION],
+        params: &[HIERARCHY_OBJECT, INTERFACE_NAME, DIRECTION, ANCHOR_X, ANCHOR_Y, LABEL_ORIENTATION, AUTO_HEAL, EXPECTED_REVISION],
     },
     Command {
         id: hierarchy::DELETE_LABEL,

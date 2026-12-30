@@ -186,7 +186,9 @@ impl Selection {
     /// is on a whole one, and a clockwise turn steps up and down. A turn flips which it is, so
     /// the next turn the same way undoes the shift, four turns restore the group, and a turn the
     /// other way uses the same pivot and restores it at once. A group whose center is already
-    /// such a point keeps it as its pivot, with the same results.
+    /// such a point keeps it as its pivot, with the same results. A selected wire with
+    /// an end that stays put is the exception: its route changes with each turn, which can move
+    /// the next pivot.
     ///
     /// # Errors
     /// `InvalidParams` for a selection with no placed points or an overflowing pivot.

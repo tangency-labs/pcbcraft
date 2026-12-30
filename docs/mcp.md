@@ -279,10 +279,13 @@ that would lay an attached wire along another net's wire or across another
 net's pin is refused unchanged; reroute the wire first.
 `schematic.mirror_items` mirrors an `items` selection (the shape `schematic.move_items`
 takes) across `axis` as one revision-checked undo step. The pivot is the center of
-the selected symbol origins, net-label anchors, wire vertices and bus points, snapped so grid
-points stay on the grid; mirroring twice on the same axis restores the group, unless
-a selected sheet pin landed elsewhere than its reflected position (off its sheet outline,
-or snapped to the grid), which can also shift the second mirror's center. An
+the box around the selected symbol origins, net-label and hierarchical label anchors, text
+note anchors, drawing points, wire vertices, bus points, bus entry ends and sheet pins whose
+sheet is not selected, snapped so grid points stay on the grid. Mirroring twice on the same
+axis restores the group, with two exceptions, which can also shift the second mirror's
+center: a selected sheet pin that landed elsewhere than its reflected position (off its sheet
+outline, or snapped to the grid), and a selected wire with an end that is not selected, whose
+route changes as only its other end moves. An
 empty selection, an unknown ID or an item on another sheet is refused unchanged.
 `schematic.rotate_items` turns the same kind of selection a quarter turn
 counterclockwise, or clockwise with `clockwise: true` (which `schematic.rotate_symbol` takes

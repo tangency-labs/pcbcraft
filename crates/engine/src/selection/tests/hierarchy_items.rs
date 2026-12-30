@@ -513,6 +513,31 @@ fn a_hierarchical_label_edited_onto_a_wire_end_joins_it() {
     assert!(Arc::ptr_eq(&before, &f.s.snapshot().unwrap()));
 }
 
+/// Moving a label by editing its position cleans up a redundant loop on its wires, unless
+/// `auto_heal` is false; the label joins its wires either way.
+#[test]
+fn editing_a_label_position_honors_auto_heal() {
+    for (auto_heal, wires) in [(None, 1), (Some(true), 1), (Some(false), 2)] {
+        let mut f = fixture();
+        let child = f.child;
+        let label = f.add_label("LOOP", at(0, 40));
+        let from = WireEndpoint::Label(label).inspect();
+        for bends in [json!([]), json!([{"x_nm":0,"y_nm":45*G},{"x_nm":10*G,"y_nm":45*G}])] {
+            let params = json!({"sheet":child.id(),"from":from,"to":{"x_nm":10*G,"y_nm":40*G},"bends":bends,"auto_heal":false,"expected_revision":f.s.revision()});
+            f.s.apply(DRAW_WIRE, &params).unwrap();
+        }
+        let on_label = |p: &Project| p.wires().iter().filter(|wire| wire.endpoints().contains(&WireEndpoint::Label(label))).count();
+        assert_eq!(on_label(&f.child()), 2);
+        let mut params = json!({"sheet":child.id(),"id":format!("label-{label}"),"name":"LOOP","direction":"input","x_nm":-2*G,"y_nm":40*G,"expected_revision":f.s.revision()});
+        if let Some(auto_heal) = auto_heal {
+            params["auto_heal"] = json!(auto_heal);
+        }
+        f.s.apply(EDIT_LABEL, &params).unwrap();
+        assert_eq!(f.anchor(label), at(-2, 40));
+        assert_eq!(on_label(&f.child()), wires, "auto_heal {auto_heal:?}");
+    }
+}
+
 /// A sheet pin moved away with **M** leaves its wire with a free end; moved back onto that end it
 /// joins it again, as a part's pin would. The wire's net is established, so the landing is
 /// accepted with `join_nets`, as any sheet pin joining another net is.

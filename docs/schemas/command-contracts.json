@@ -39327,6 +39327,10 @@
       "params": {
         "additionalProperties": false,
         "properties": {
+          "auto_heal": {
+            "default": true,
+            "type": "boolean"
+          },
           "direction": {
             "enum": [
               "input",

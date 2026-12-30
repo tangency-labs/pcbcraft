@@ -6777,6 +6777,7 @@ export interface CommandSignatures {
     });
   }): unknown;
   "schematic.edit_hierarchical_label"(options: {
+    "auto_heal"?: boolean;
     "direction": ("input" | "output" | "bidirectional" | "tri_state" | "passive");
     "expected_revision": number;
     "id": string;

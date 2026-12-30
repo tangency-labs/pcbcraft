@@ -4286,7 +4286,12 @@ impl PcbApp {
                     self.views.active.schematic.mirror_requested = Some(pcbcraft_engine::schematic::MirrorAxis::Vertical);
                 }
             }
-            if !hierarchy_hovered && self.views.active.schematic.tool.is_none() && self.keymap.consume(ctx, keymap::SCHEMATIC_EDIT) {
+            // The canvas opens the editor of a label or sheet selected on its own.
+            if !hierarchy_hovered
+                && self.views.active.schematic.tool.is_none()
+                && hierarchy::lone_item(&self.views.active.schematic.selection).is_none()
+                && self.keymap.consume(ctx, keymap::SCHEMATIC_EDIT)
+            {
                 self.views.active.schematic.edit_requested = true;
             }
             // Shift+N first: an unshifted pattern also matches a shifted key.

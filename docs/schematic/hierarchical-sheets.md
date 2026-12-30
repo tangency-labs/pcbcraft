@@ -165,7 +165,8 @@ label's ID).
   takes every free wire end at its anchor and leaves a crossing as it is, since it
   names every wire through its anchor anyway; a pin that meets two different wires
   there is refused, as a part's pin is. Moving one label by editing its position
-  (`schematic.edit_hierarchical_label`) joins the same way.
+  (`schematic.edit_hierarchical_label`) joins the same way, and cleans up the routes
+  of its wires unless `auto_heal` is false.
 - **Delete.** A selected label is removed as **Delete Hierarchical Label** removes
   it: its pin on the parent sheet symbol and the wires on either end go too. A sheet
   pin is never deleted on its own, because it is its child label; the rest of the
