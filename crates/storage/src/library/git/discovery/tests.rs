@@ -144,6 +144,9 @@ fn discovery_large_library_preview_peak_and_revision_choices() -> Result<(), Str
     selection.reference = "refs/heads/production".into();
     assert_eq!(discover(&selection, &cancel)?.libraries[0].folder, "second");
 
+    // Building the second fixture is a new operation. The first fixture's deadline
+    // can expire during the independent discovery, fetch and 4096-tag checks above.
+    let git = Fetch { root: root.path(), cancel: &cancel, start: Instant::now() };
     // Repeat one subtree under long names to exceed 4 MiB without creating thousands of files.
     let raw_tree = |id: &str, prefix: &str, count: usize| -> Result<String, String> {
         let mut data = Vec::new();

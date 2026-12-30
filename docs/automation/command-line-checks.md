@@ -37,7 +37,12 @@ count; the summary says how many there are.
 Waivers are saved in the project, in the `erc_waivers` list of `project.json`,
 so a pull request that adds one shows it in its diff. Review those lines like
 any other design change. To fail on waived findings as well, read `erc.waived`
-in the JSON report: it lists every waived finding with its `severity`.
+in the JSON report: it lists every waived finding from the default ERC rules with
+its `severity`. Because `pcbcraft-cli check` runs `schematic.run_erc` with
+default (non-strict) parameters, it checks `single_pin_net` and the other
+default rules, while opt-in `passive_only_net` findings and their waivers are
+omitted (`enabled: false`); to audit `passive_only_net` findings or waivers in
+automation, run `schematic.run_erc` with `{"strict":true}` through MCP.
 
 Without either option, a project without a board is checked by ERC alone, and
 the summary says so. Asking for `--drc` on such a project fails with status 1,
@@ -48,8 +53,10 @@ its own the ERC findings that the JSON report leaves out too. The JSON report ha
 
 - `format` (`pcbcraft-check/1`), `pcbcraft` (the program's version) and `project`;
 - `fail_on`, `failed`, and the total number of `errors` and `warnings`;
-- `erc`: the report `schematic.run_erc` returns, with its own limits on listed
-  findings, or null when ERC did not run;
+- `erc`: the default (non-strict) report `schematic.run_erc` returns (all
+  default ERC rules including `single_pin_net`, with `passive_only_net`
+  disabled), with its own limits on listed findings, or null when ERC did not
+  run;
 - `drc`: the report `pcb.check_design` returns, with every finding listed, or
   null when DRC did not run.
 

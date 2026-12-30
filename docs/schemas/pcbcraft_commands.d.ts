@@ -1639,6 +1639,15 @@ export interface CommandSignatures {
         "mpn": string;
         "note"?: string;
       }>;
+      "bom_parts"?: Array<{
+        "datasheet"?: string;
+        "description"?: string;
+        "fields"?: Record<string, string>;
+        "manufacturer"?: string;
+        "mpn"?: string;
+        "quantity": number;
+        "value": string;
+      }>;
       "component": string;
       "fields"?: Record<string, (null | {
         "name": string;
@@ -2070,6 +2079,22 @@ export interface CommandSignatures {
       "unit": "A";
       "value": string;
     };
+    "method"?: ({
+      "chart_file"?: never;
+      "name": "ipc2221_v1";
+    } | {
+      "chart_file": {
+        "rise_k": string;
+        "rows": Array<{
+          "capacity_a": string;
+          "layer_class": ("inner" | "outer");
+          "thickness_nm": number;
+          "width_nm": number;
+        }>;
+        "source": string;
+      };
+      "name": "ipc2152_v1";
+    });
     "target": ({
       "anchor"?: never;
       "kind": "persistent";
@@ -3087,6 +3112,9 @@ export interface CommandSignatures {
     "variant"?: (null | string);
   }): unknown;
   "pcb.export_fabrication_drawing"(options: {
+    "board"?: string;
+  }): unknown;
+  "pcb.export_idf"(options: {
     "board"?: string;
   }): unknown;
   "pcb.export_ipc2581"(options: {
@@ -6112,6 +6140,7 @@ export interface CommandSignatures {
     "direction": ("input" | "output" | "bidirectional" | "tri_state" | "passive");
     "expected_revision": number;
     "name": string;
+    "orientation"?: ("right" | "down" | "left" | "up");
     "sheet"?: string;
     "x_nm": number;
     "y_nm": number;
@@ -6601,6 +6630,7 @@ export interface CommandSignatures {
     "expected_revision": number;
     "id": string;
     "name": string;
+    "orientation"?: ("right" | "down" | "left" | "up");
     "sheet"?: string;
     "x_nm": number;
     "y_nm": number;
@@ -7144,7 +7174,9 @@ export interface CommandSignatures {
       "terminal": string;
     };
   }): unknown;
-  "schematic.run_erc"(options: Record<string, never>): unknown;
+  "schematic.run_erc"(options: {
+    "strict"?: boolean;
+  }): unknown;
   "schematic.set_bus"(options: {
     "dry_run"?: boolean;
     "expected_revision": number;

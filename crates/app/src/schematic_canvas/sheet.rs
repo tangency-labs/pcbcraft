@@ -32,6 +32,8 @@ pub(super) struct Overlay<'a> {
     pub editing: Option<&'a crate::inline_text::Target>,
     /// Values shown instead of the saved ones, by component.
     pub sources: &'a fields::SourceLabels,
+    /// The previewed assembly variant, whose fitted choices the [`dnp`] marks follow. None is Base.
+    pub build: Option<&'a pcbcraft_engine::board::assembly::variants::Variant>,
     pub graphic_at: Option<Point>,
     pub bus_at: Option<Point>,
     pub label_at: Option<crate::net_labels::Placement>,
@@ -104,7 +106,8 @@ impl Sheet<'_> {
     }
 
     /// Paint the symbols, the selected ones on top, then their reference, value and other text.
-    /// `text` receives the bounds of each painted text.
+    /// A part that the shown build does not populate is drawn in dimmed ink with a thin cross over its body in the full
+    /// ink (see [`dnp`]). `text` receives the bounds of each painted text.
     pub(super) fn symbols(&self, overlay: &Overlay<'_>, text: impl FnMut(Rect)) {
         let Self { painter, project, camera, rect, display, .. } = *self;
         let (tokens, unit_step, selected) = (Tokens::drawing(), camera.unit_step(), overlay.selected);
@@ -118,13 +121,14 @@ impl Sheet<'_> {
             let position = overlay.moved.filter(|(moving, _)| moving.id() == symbol.id()).map_or(symbol.position, |(_, point)| *point);
             let center = camera.screen(position, rect);
             if let Some(graphics) = visible_symbol_graphics(painter.ctx(), project, symbol, center, visible, unit_step) {
-                let color = if selected.symbols.contains(&symbol.id()) {
-                    tokens.accent
+                let (color, emphasised) = if selected.symbols.contains(&symbol.id()) {
+                    (tokens.accent, true)
                 } else if overlay.highlighted.symbols.contains(&symbol.id()) {
-                    tokens.schematic_highlight
+                    (tokens.schematic_highlight, true)
                 } else {
-                    tokens.text
+                    (tokens.text, false)
                 };
+                let unfitted = dnp::marked(project, symbol, overlay.build);
                 let preview = overlay.moved.is_some_and(|(moving, _)| moving.id() == symbol.id())
                     || (overlay.moving_selection() && selected.symbols.contains(&symbol.id()));
                 paint_symbol_with_state(
@@ -134,13 +138,28 @@ impl Sheet<'_> {
                     unit_step,
                     symbol.turns(),
                     symbol.is_mirrored(),
-                    Stroke::new(theme::SCHEMATIC_SYMBOL_STROKE, color),
+                    Stroke::new(theme::SCHEMATIC_SYMBOL_STROKE, dnp::ink(color, unfitted, emphasised)),
                     surface_at(project, symbol.position, display.appearance),
                     pcbcraft_chrome::preview_style::PreviewState::commit(display.hatch_unconfirmed_previews && preview),
                 );
+                if unfitted {
+                    dnp::paint_cross(painter, symbol, center, unit_step, color);
+                }
             }
         }
-        fields::paint(painter, project, camera, rect, selected, overlay.highlighted, overlay.editing, overlay.sources, overlay.preview_field, text);
+        fields::paint(
+            painter,
+            project,
+            camera,
+            rect,
+            selected,
+            overlay.highlighted,
+            overlay.editing,
+            overlay.sources,
+            overlay.build,
+            overlay.preview_field,
+            text,
+        );
     }
 
     /// Paint what lies over the symbols: no-connect marks, net labels, notes, sheet symbols and
@@ -212,6 +231,7 @@ impl Sheet<'_> {
             net: None,
             editing: None,
             sources: &sources,
+            build: None,
             graphic_at: None,
             bus_at: None,
             label_at: None,

@@ -1083,7 +1083,8 @@ fn command_segment_width_arity_matches_schema_cases() {
 /// Planner certification and a fresh revision on an ordinary raw edit are distinct.
 #[test]
 fn command_raw_mixed_width_add_is_not_a_clearance_certificate() {
-    let fixture = neck_down_board(200_000, 25_001);
+    // 4 nm beyond the 25 µm gap: past the design check's rounding slack.
+    let fixture = neck_down_board(200_000, 25_004);
     let mut s = Session::default();
     s.open_snapshot(fixture.snapshot().unwrap());
     let rev = s.revision();
@@ -2101,5 +2102,55 @@ fn a_back_section_after_a_via_ignores_front_smd_pads_when_shoving() {
                 assert!(plan.replacements.is_empty() && plan.via_moves.is_empty(), "{mode:?} to {target:?} displaces nothing");
             }
         }
+    }
+}
+
+/// A route continued in free space after a fixed segment from a classed pad, with or without a
+/// via, keeps the class's preferred width; a route started in free space keeps the board's
+/// (#1958).
+#[test]
+fn a_continued_route_keeps_its_class_width() {
+    let mut s = board();
+    let layer = copper_layers(&s)[0];
+    let b = pad(&s, "footprint-8", "1");
+    let target = view(&s).net_class_target_for_copper("footprint-8:1").unwrap().unwrap();
+    add(&mut s, crate::net_classes::CREATE, json!({"name":"Continued","rules":{"min_track_width_nm":400_000,"preferred_track_width_nm":500_000}}));
+    let class = s.project().unwrap().net_classes().definitions.iter().find(|c| c.name == "Continued").unwrap().id;
+    add(&mut s, crate::nets::SET_CLASSES, json!({"target":target,"classes":[class]}));
+    let bend = p(b.x_nm, 6_000_000);
+    let segment = json!({"kind":"segment","start":b,"end":bend,"layer":layer,"width_nm":500_000});
+    let width = |s: &mut Session, fixed: Value| {
+        let params = json!({"from":bend,"to":p(-2_000_000, 6_000_000),"layer":layer,"fixed":fixed});
+        s.execute(PLAN_ROUTE, &params).unwrap()["route_plan"]["width_nm"].as_i64().unwrap()
+    };
+    assert_eq!(width(&mut s, json!([segment])), 500_000);
+    assert_eq!(width(&mut s, json!([segment, {"kind":"via","at":bend,"diameter_nm":600_000}])), 500_000);
+    assert_ne!(width(&mut s, json!([])), 500_000, "free space without a pickup uses board defaults");
+}
+
+/// A continuation prepared before its pickup's class minimum rose answers stale, not a width
+/// error, with or without class copper under the head; at the current revision the same width is
+/// refused.
+#[test]
+fn a_stale_continuation_is_stale_before_the_new_class_width_applies() {
+    let mut s = board();
+    let layer = copper_layers(&s)[0];
+    let b = pad(&s, "footprint-8", "1");
+    let target = view(&s).net_class_target_for_copper("footprint-8:1").unwrap().unwrap();
+    let bend = p(b.x_nm, 6_000_000);
+    let segment = json!({"kind":"segment","start":b,"end":bend,"layer":layer,"width_nm":250_000});
+    let started = s.revision();
+    let plan = |from: Point, revision: u64| json!({"from":from,"to":p(-2_000_000, 6_000_000),"layer":layer,"fixed":[segment],"width_nm":250_000,"expected_revision":revision});
+    assert_ne!(s.execute(PLAN_ROUTE, &plan(bend, started)).unwrap()["route_plan"]["outcome"]["kind"], "stale");
+    add(&mut s, crate::net_classes::CREATE, json!({"name":"Raised","rules":{"min_track_width_nm":400_000,"preferred_track_width_nm":500_000}}));
+    let class = s.project().unwrap().net_classes().definitions.iter().find(|c| c.name == "Raised").unwrap().id;
+    add(&mut s, crate::nets::SET_CLASSES, json!({"target":target,"classes":[class]}));
+    let current = s.revision();
+    for head in [bend, b] {
+        let reply = s.execute(PLAN_ROUTE, &plan(head, started)).unwrap();
+        assert_eq!(reply["revision"], current);
+        assert_eq!(reply["route_plan"]["outcome"]["kind"], "stale");
+        assert_eq!(reply["route_plan"]["points"], json!([]));
+        assert!(matches!(s.execute(PLAN_ROUTE, &plan(head, current)), Err(CommandError::InvalidParams(why)) if why.contains("minimum")));
     }
 }

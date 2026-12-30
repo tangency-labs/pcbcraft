@@ -1901,6 +1901,11 @@ impl PcbApp {
     }
     /// Expanded and compact properties operate on the same revision-bound field draft.
     /// A committed edit replaces the previous shell message and library notice.
+    ///
+    /// Closing the dialog (Close, the header close, Escape or a click outside) discards the
+    /// fields it left unapplied, as Cancel does in a properties dialog. A dirty draft refuses
+    /// every canvas selection, drag and edit, so keeping it after the dialog has gone would
+    /// leave the canvas silently unresponsive.
     pub(super) fn library_properties_dialog(&mut self, ctx: &Context, id: u64, view: crate::ViewId) {
         if self.bind_library_view(view) != Some(id) {
             return;
@@ -1916,7 +1921,12 @@ impl PcbApp {
             self.message = None;
             self.library_editors.notice = None;
         }
-        if !(close || dismissed) {
+        if close || dismissed {
+            if doc.pending() {
+                doc.draft = None;
+                doc.error = None;
+            }
+        } else {
             self.dialog = Dialog::LibraryProperties(id, view);
         }
     }

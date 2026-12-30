@@ -5497,6 +5497,53 @@
                   "maxItems": 16,
                   "type": "array"
                 },
+                "bom_parts": {
+                  "items": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "datasheet": {
+                        "maxLength": 2048,
+                        "type": "string"
+                      },
+                      "description": {
+                        "maxLength": 2048,
+                        "type": "string"
+                      },
+                      "fields": {
+                        "additionalProperties": {
+                          "maxLength": 2048,
+                          "type": "string"
+                        },
+                        "maxProperties": 64,
+                        "type": "object"
+                      },
+                      "manufacturer": {
+                        "maxLength": 2048,
+                        "type": "string"
+                      },
+                      "mpn": {
+                        "maxLength": 2048,
+                        "type": "string"
+                      },
+                      "quantity": {
+                        "maximum": 10000,
+                        "minimum": 1,
+                        "type": "integer"
+                      },
+                      "value": {
+                        "maxLength": 2048,
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "value",
+                      "quantity"
+                    ],
+                    "type": "object"
+                  },
+                  "maxItems": 32,
+                  "type": "array"
+                },
                 "component": {
                   "pattern": "^component-[1-9][0-9]*$",
                   "type": "string"
@@ -10747,6 +10794,93 @@
               "unit"
             ],
             "type": "object"
+          },
+          "method": {
+            "oneOf": [
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "name": {
+                    "const": "ipc2221_v1"
+                  }
+                },
+                "required": [
+                  "name"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "chart_file": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "rise_k": {
+                        "maxLength": 38,
+                        "type": "string"
+                      },
+                      "rows": {
+                        "items": {
+                          "additionalProperties": false,
+                          "properties": {
+                            "capacity_a": {
+                              "maxLength": 38,
+                              "type": "string"
+                            },
+                            "layer_class": {
+                              "enum": [
+                                "inner",
+                                "outer"
+                              ],
+                              "type": "string"
+                            },
+                            "thickness_nm": {
+                              "maximum": 9223372036854775807,
+                              "minimum": 1,
+                              "type": "integer"
+                            },
+                            "width_nm": {
+                              "maximum": 9223372036854775807,
+                              "minimum": 1,
+                              "type": "integer"
+                            }
+                          },
+                          "required": [
+                            "layer_class",
+                            "thickness_nm",
+                            "width_nm",
+                            "capacity_a"
+                          ],
+                          "type": "object"
+                        },
+                        "maxItems": 4096,
+                        "minItems": 1,
+                        "type": "array"
+                      },
+                      "source": {
+                        "maxLength": 128,
+                        "minLength": 1,
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "source",
+                      "rise_k",
+                      "rows"
+                    ],
+                    "type": "object"
+                  },
+                  "name": {
+                    "const": "ipc2152_v1"
+                  }
+                },
+                "required": [
+                  "name",
+                  "chart_file"
+                ],
+                "type": "object"
+              }
+            ]
           },
           "target": {
             "oneOf": [
@@ -16701,6 +16835,19 @@
       }
     },
     "pcb.export_fabrication_drawing": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "board": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [],
+        "type": "object"
+      }
+    },
+    "pcb.export_idf": {
       "params": {
         "additionalProperties": false,
         "properties": {
@@ -36527,6 +36674,15 @@
           "name": {
             "type": "string"
           },
+          "orientation": {
+            "enum": [
+              "right",
+              "down",
+              "left",
+              "up"
+            ],
+            "type": "string"
+          },
           "sheet": {
             "format": "uuid",
             "type": "string"
@@ -38384,6 +38540,15 @@
             "type": "string"
           },
           "name": {
+            "type": "string"
+          },
+          "orientation": {
+            "enum": [
+              "right",
+              "down",
+              "left",
+              "up"
+            ],
             "type": "string"
           },
           "sheet": {
@@ -41266,7 +41431,12 @@
     "schematic.run_erc": {
       "params": {
         "additionalProperties": false,
-        "properties": {},
+        "properties": {
+          "strict": {
+            "default": false,
+            "type": "boolean"
+          }
+        },
         "required": [],
         "type": "object"
       }

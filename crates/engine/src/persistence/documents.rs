@@ -110,6 +110,9 @@ pub(crate) const SIZING_PROJECT_FORMAT: &str = "pcbcraft-project/86";
 /// Project/86 with every one of its records optional, sizing targets included, and at least one
 /// repeated-board recipe.
 pub const PANEL_PROJECT_FORMAT: &str = "pcbcraft-project/87";
+/// Project/87 with every one of its records optional, panel recipes included, plus required
+/// BOM-only parts on at least one component.
+pub const BOM_PARTS_PROJECT_FORMAT: &str = "pcbcraft-project/88";
 /// Formats after project/79. They own the `comments` folder only when their `comments` field is true.
 pub(crate) const COMMENT_FLAG_FORMATS: &[&str] = &[
     DECOUPLING_PROJECT_FORMAT,
@@ -120,6 +123,7 @@ pub(crate) const COMMENT_FLAG_FORMATS: &[&str] = &[
     MATCHING_PROJECT_FORMAT,
     SIZING_PROJECT_FORMAT,
     PANEL_PROJECT_FORMAT,
+    BOM_PARTS_PROJECT_FORMAT,
 ];
 /// Project-relative file owned by an entry point with authored Simulation settings.
 pub const SIMULATION_SETUP_PATH: &str = "simulation.json";
@@ -501,12 +505,13 @@ pub fn project_owns_variants(entry: &[u8]) -> bool {
                     | MATCHING_PROJECT_FORMAT
                     | SIZING_PROJECT_FORMAT
                     | PANEL_PROJECT_FORMAT
+                    | BOM_PARTS_PROJECT_FORMAT
             ) && header.assembly_variants.is_some())
     })
 }
 
 /// Whether a project of `format` claims the Simulation setup document through its
-/// `simulation_setup` field, true when present: `/75`, `/76` and `/78` to `/87`. `/74` claims it without
+/// `simulation_setup` field, true when present: `/75`, `/76` and `/78` to `/88`. `/74` claims it without
 /// the field, and other formats cannot hold a setup.
 pub(crate) fn simulation_setup_flagged(format: &str) -> bool {
     matches!(
@@ -523,11 +528,12 @@ pub(crate) fn simulation_setup_flagged(format: &str) -> bool {
             | MATCHING_PROJECT_FORMAT
             | SIZING_PROJECT_FORMAT
             | PANEL_PROJECT_FORMAT
+            | BOM_PARTS_PROJECT_FORMAT
     )
 }
 
 /// Whether this entry point claims the Simulation setup member of its folder or archive:
-/// `pcbcraft-project/74` always does, and `/75`, `/76` and `/78` to `/87` do when their
+/// `pcbcraft-project/74` always does, and `/75`, `/76` and `/78` to `/88` do when their
 /// `simulation_setup` field is true.
 pub fn project_owns_simulation_setup(entry: &[u8]) -> bool {
     #[derive(Deserialize)]
@@ -542,7 +548,7 @@ pub fn project_owns_simulation_setup(entry: &[u8]) -> bool {
 }
 
 /// Whether this entry point owns the top-level `comments` folder: `pcbcraft-project/79` always
-/// does, and `/80` to `/87` do when their `comments` field is true. In other projects that folder
+/// does, and `/80` to `/88` do when their `comments` field is true. In other projects that folder
 /// belongs to the user.
 pub fn project_owns_comments(entry: &[u8]) -> bool {
     #[derive(Deserialize)]
@@ -590,11 +596,15 @@ struct EnvelopeNeeds {
     sizing: bool,
     /// Repeated-board panel configuration in at least one output recipe.
     panels: bool,
+    /// Attached BOM-only parts on at least one component.
+    bom_parts: bool,
 }
 
 /// Select the oldest current envelope that represents all authored data.
 fn project_write_format_for(needs: &EnvelopeNeeds) -> &'static str {
-    if needs.panels {
+    if needs.bom_parts {
+        BOM_PARTS_PROJECT_FORMAT
+    } else if needs.panels {
         PANEL_PROJECT_FORMAT
     } else if needs.sizing {
         SIZING_PROJECT_FORMAT
@@ -675,6 +685,7 @@ fn project_write_format(project: &Project) -> &'static str {
         panels: has_panels(project),
         matching_groups: !project.schematic_matching_groups().is_empty(),
         sizing: project.net_registry.has_sizing() || project.net_classes.has_sizing(),
+        bom_parts: project.components.values().any(|part| !part.bom_parts.is_empty()),
     })
 }
 
@@ -906,7 +917,8 @@ impl ProjectDocument {
             | CLASS_HOLE_PROJECT_FORMAT
             | MATCHING_PROJECT_FORMAT
             | SIZING_PROJECT_FORMAT
-            | PANEL_PROJECT_FORMAT => PIN_FUNCTION_LOCK_PROJECT_FORMAT,
+            | PANEL_PROJECT_FORMAT
+            | BOM_PARTS_PROJECT_FORMAT => PIN_FUNCTION_LOCK_PROJECT_FORMAT,
             OUTPUT_RECIPE_PROJECT_FORMAT => ASSEMBLY_PROFILE_PROJECT_FORMAT,
             RECIPE_LOCK_PROJECT_FORMAT => DESIGNATOR_LOCK_PROJECT_FORMAT,
             RECIPE_PIN_FUNCTION_PROJECT_FORMAT => PIN_FUNCTION_LOCK_PROJECT_FORMAT,
@@ -1246,6 +1258,7 @@ fn decode_comments(documents: &Documents, owned: bool) -> Result<crate::review_c
 /// Project/85 makes class hole limits optional as well and requires `matching_groups` and no registered board.
 /// Project/86 makes the groups optional and requires a current or temperature-rise target on a net or net class.
 /// Project/87 makes those optional too and requires a panel recipe referencing a registered board.
+/// Project/88 makes panel recipes optional too and requires BOM-only parts on at least one component.
 /// They own the comment documents only when their `comments` field is true;
 /// false is refused, and so is the field in project/79 and earlier.
 /// Board format 24 requires explicit via intent and accepts optional extended stack fields
@@ -1328,16 +1341,23 @@ fn decode_documents_inner(documents: &Documents, read_early_relations: bool, che
     // Project/86 makes the groups optional and requires a current or temperature-rise target, which is
     // also checked once the registry and the class catalog are loaded.
     // Project/87 makes sizing targets optional too and requires a panel recipe referencing a registered board.
+    // Project/88 makes panel recipes optional too and requires BOM-only parts on at least one component.
+    let bom_parts_format = project.format == BOM_PARTS_PROJECT_FORMAT;
+    match (bom_parts_format, project.components.iter().any(|part| part.bom_parts.is_some())) {
+        (false, true) => return Err(format!("{ENTRY_POINT}: BOM-only parts require {BOM_PARTS_PROJECT_FORMAT}.")),
+        (true, false) => return Err(format!("{ENTRY_POINT}: {BOM_PARTS_PROJECT_FORMAT} holds BOM-only parts, and that format requires them.")),
+        _ => {}
+    }
     let panel_format = project.format == PANEL_PROJECT_FORMAT;
     let sizing_format = project.format == SIZING_PROJECT_FORMAT;
     let matching_format = project.format == MATCHING_PROJECT_FORMAT;
     let schematic_groups = project.matching_groups.take();
-    if !panel_format && !sizing_format && matching_format != schematic_groups.is_some() {
+    if !bom_parts_format && !panel_format && !sizing_format && matching_format != schematic_groups.is_some() {
         check_project_field(&project.format, "matching_groups", matching_format, schematic_groups.is_some())?;
     }
     let class_hole_format = project.format == CLASS_HOLE_PROJECT_FORMAT;
     let requires_columns = project.format == PLACEMENT_COLUMNS_PROJECT_FORMAT;
-    let placement_format = panel_format || sizing_format || matching_format || class_hole_format || requires_columns;
+    let placement_format = bom_parts_format || panel_format || sizing_format || matching_format || class_hole_format || requires_columns;
     let waiver_format = placement_format || project.format == WAIVER_PROJECT_FORMAT;
     let erc_waivers = match (waiver_format, project.erc_waivers.take()) {
         (true, None) if placement_format => Vec::new(),
@@ -1407,7 +1427,8 @@ fn decode_documents_inner(documents: &Documents, read_early_relations: bool, che
             | CLASS_HOLE_PROJECT_FORMAT
             | MATCHING_PROJECT_FORMAT
             | SIZING_PROJECT_FORMAT
-            | PANEL_PROJECT_FORMAT,
+            | PANEL_PROJECT_FORMAT
+            | BOM_PARTS_PROJECT_FORMAT,
             Some(true),
         ) => true,
         (
@@ -1422,7 +1443,8 @@ fn decode_documents_inner(documents: &Documents, read_early_relations: bool, che
             | CLASS_HOLE_PROJECT_FORMAT
             | MATCHING_PROJECT_FORMAT
             | SIZING_PROJECT_FORMAT
-            | PANEL_PROJECT_FORMAT,
+            | PANEL_PROJECT_FORMAT
+            | BOM_PARTS_PROJECT_FORMAT,
             Some(false),
         ) => {
             return Err(format!("{ENTRY_POINT}: simulation_setup is true or omitted."));
@@ -1451,7 +1473,7 @@ fn decode_documents_inner(documents: &Documents, read_early_relations: bool, che
         }
         (true, false) | (false, true) => {
             return Err(format!(
-                "{SIMULATION_SETUP_PATH} and {SIMULATION_SETUP_PROJECT_FORMAT}, or simulation_setup in {CLASS_THERMAL_PROJECT_FORMAT}, {ALTERNATES_PROJECT_FORMAT}, {PAGE_REFERENCE_PROJECT_FORMAT}, {COMMENT_PROJECT_FORMAT}, {DECOUPLING_PROJECT_FORMAT}, {RATING_PROJECT_FORMAT}, {WAIVER_PROJECT_FORMAT}, {PLACEMENT_COLUMNS_PROJECT_FORMAT}, {CLASS_HOLE_PROJECT_FORMAT}, {MATCHING_PROJECT_FORMAT}, {SIZING_PROJECT_FORMAT} or {PANEL_PROJECT_FORMAT}, require each other."
+                "{SIMULATION_SETUP_PATH} and {SIMULATION_SETUP_PROJECT_FORMAT}, or simulation_setup in {CLASS_THERMAL_PROJECT_FORMAT}, {ALTERNATES_PROJECT_FORMAT}, {PAGE_REFERENCE_PROJECT_FORMAT}, {COMMENT_PROJECT_FORMAT}, {DECOUPLING_PROJECT_FORMAT}, {RATING_PROJECT_FORMAT}, {WAIVER_PROJECT_FORMAT}, {PLACEMENT_COLUMNS_PROJECT_FORMAT}, {CLASS_HOLE_PROJECT_FORMAT}, {MATCHING_PROJECT_FORMAT}, {SIZING_PROJECT_FORMAT}, {PANEL_PROJECT_FORMAT} or {BOM_PARTS_PROJECT_FORMAT}, require each other."
             ));
         }
         (false, false) => Default::default(),
@@ -1549,8 +1571,11 @@ fn decode_documents_inner(documents: &Documents, read_early_relations: bool, che
         );
     }
     let mut output_recipes = project.output_recipes.take().unwrap_or_default();
-    if panel_format != output_recipes.iter().any(|recipe| recipe.content.panel.is_some()) {
-        return Err(format!("{ENTRY_POINT}: panel recipes require {PANEL_PROJECT_FORMAT}, which requires at least one panel recipe."));
+    let has_panel = output_recipes.iter().any(|recipe| recipe.content.panel.is_some());
+    if (panel_format && !has_panel) || (has_panel && !panel_format && !bom_parts_format) {
+        return Err(format!(
+            "{ENTRY_POINT}: panel recipes require {PANEL_PROJECT_FORMAT} or {BOM_PARTS_PROJECT_FORMAT}, and {PANEL_PROJECT_FORMAT} requires at least one panel recipe."
+        ));
     }
     let mut has_columns = false;
     for columns in output_recipes.iter().filter_map(|recipe| recipe.content.placement_columns.as_deref()) {
@@ -1921,21 +1946,23 @@ fn decode_documents_inner(documents: &Documents, read_early_relations: bool, che
     }
     let sizing =
         stored_registry.is_some_and(crate::nets::Registry::has_sizing) || net_classes.as_ref().is_some_and(crate::net_classes::Catalog::has_sizing);
-    if (sizing_format && !sizing) || (sizing && !sizing_format && !panel_format) {
+    if (sizing_format && !sizing) || (sizing && !sizing_format && !panel_format && !bom_parts_format) {
         return Err(format!(
-            "Current and temperature-rise targets require {SIZING_PROJECT_FORMAT} or {PANEL_PROJECT_FORMAT}, and {SIZING_PROJECT_FORMAT} requires at least one target."
+            "Current and temperature-rise targets require {SIZING_PROJECT_FORMAT}, {PANEL_PROJECT_FORMAT} or {BOM_PARTS_PROJECT_FORMAT}, and {SIZING_PROJECT_FORMAT} requires at least one target."
         ));
     }
     let class_holes = net_classes.as_ref().is_some_and(crate::net_classes::Catalog::has_hole_limits);
-    if (class_hole_format && !class_holes) || (class_holes && !class_hole_format && !matching_format && !sizing_format && !panel_format) {
+    if (class_hole_format && !class_holes)
+        || (class_holes && !class_hole_format && !matching_format && !sizing_format && !panel_format && !bom_parts_format)
+    {
         return Err(format!(
-            "Class drill and slot limits require {CLASS_HOLE_PROJECT_FORMAT}, {MATCHING_PROJECT_FORMAT}, {SIZING_PROJECT_FORMAT} or {PANEL_PROJECT_FORMAT}, and {CLASS_HOLE_PROJECT_FORMAT} requires at least one limit."
+            "Class drill and slot limits require {CLASS_HOLE_PROJECT_FORMAT}, {MATCHING_PROJECT_FORMAT}, {SIZING_PROJECT_FORMAT}, {PANEL_PROJECT_FORMAT} or {BOM_PARTS_PROJECT_FORMAT}, and {CLASS_HOLE_PROJECT_FORMAT} requires at least one limit."
         ));
     }
     let has_thermal = net_classes.as_ref().is_some_and(crate::net_classes::Catalog::has_thermal);
     if has_thermal && !class_thermal_format && !alternates_format && !open_format {
         return Err(format!(
-            "Class thermal settings require {CLASS_THERMAL_PROJECT_FORMAT}, {ALTERNATES_PROJECT_FORMAT} or {PAGE_REFERENCE_PROJECT_FORMAT}."
+            "Class thermal settings require {CLASS_THERMAL_PROJECT_FORMAT}, {ALTERNATES_PROJECT_FORMAT}, {PAGE_REFERENCE_PROJECT_FORMAT}, {COMMENT_PROJECT_FORMAT}, {DECOUPLING_PROJECT_FORMAT}, {RATING_PROJECT_FORMAT}, {WAIVER_PROJECT_FORMAT}, {PLACEMENT_COLUMNS_PROJECT_FORMAT}, {CLASS_HOLE_PROJECT_FORMAT}, {MATCHING_PROJECT_FORMAT}, {SIZING_PROJECT_FORMAT}, {PANEL_PROJECT_FORMAT} or {BOM_PARTS_PROJECT_FORMAT}."
         ));
     }
     if class_thermal_format && !has_thermal {
@@ -3219,6 +3246,7 @@ fn decode_documents_inner(documents: &Documents, read_early_relations: bool, che
     let mut function_count = 0;
     let mut designator_locks = BTreeSet::new();
     let mut alternates = BTreeMap::new();
+    let mut bom_parts = BTreeMap::new();
     let mut marker_count = layouts.iter().map(|(_, _, _, _, _, ends)| ends.len()).sum::<usize>();
     for component in &mut project.components {
         if let Some(records) = component.pin_functions.take() {
@@ -3237,6 +3265,13 @@ fn decode_documents_inner(documents: &Documents, read_early_relations: bool, che
             }
             crate::part_instances::alternates::validate(&list).map_err(|error| format!("{ENTRY_POINT}: {error}"))?;
             alternates.insert(component.id, list);
+        }
+        if let Some(list) = component.bom_parts.take() {
+            if list.is_empty() {
+                return Err(format!("{ENTRY_POINT}: BOM-only parts are a nonempty list; omit an empty one."));
+            }
+            crate::part_instances::bom_parts::validate(&list).map_err(|error| format!("{ENTRY_POINT}: {error}"))?;
+            bom_parts.insert(component.id, list);
         }
         if let Some(records) = component.no_connects.take() {
             let intents = crate::no_connect::read_intents(records)?;
@@ -3457,6 +3492,10 @@ fn decode_documents_inner(documents: &Documents, read_early_relations: bool, che
     for (id, list) in alternates {
         let part = Arc::make_mut(&mut project_data.components).get_mut(&id).ok_or("Missing alternate-part owner.")?;
         part.alternates = list;
+    }
+    for (id, list) in bom_parts {
+        let part = Arc::make_mut(&mut project_data.components).get_mut(&id).ok_or("Missing BOM-only part owner.")?;
+        part.bom_parts = list;
     }
     for (id, intents) in no_connects {
         let part = Arc::make_mut(&mut project_data.components).get_mut(&id).ok_or("Missing no-connect part.")?;
@@ -3856,7 +3895,7 @@ trait Versioned {
 }
 
 impl Versioned for ProjectDocument {
-    const NEWEST: &'static str = PANEL_PROJECT_FORMAT;
+    const NEWEST: &'static str = BOM_PARTS_PROJECT_FORMAT;
     fn format(&self) -> &str {
         &self.format
     }
@@ -3947,7 +3986,7 @@ const COMMENTS_FLAG_FIELD: &[u8] = b"  \"comments\": true,\n";
 const SIMULATION_SETUP_FLAG_FIELD: &[u8] = b"  \"simulation_setup\": true,\n";
 
 /// Whether `project.json` writes `"comments": true` because a newer format takes precedence over project/79.
-fn writes_comments_flag(p: &Project, has_sizing: bool) -> bool {
+fn writes_comments_flag(p: &Project, has_sizing: bool, has_bom_parts: bool) -> bool {
     p.owns_comments
         && (!p.decoupling.is_empty()
             || !p.rating_rules.is_empty()
@@ -3956,11 +3995,12 @@ fn writes_comments_flag(p: &Project, has_sizing: bool) -> bool {
             || has_panels(p)
             || p.net_classes.has_hole_limits()
             || !p.schematic_matching_groups().is_empty()
-            || has_sizing)
+            || has_sizing
+            || has_bom_parts)
 }
 
 /// Whether `project.json` writes `"simulation_setup": true` because a newer format takes precedence over project/74.
-fn writes_simulation_setup_flag(p: &Project, has_alternates: bool, has_sizing: bool) -> bool {
+fn writes_simulation_setup_flag(p: &Project, has_alternates: bool, has_sizing: bool, has_bom_parts: bool) -> bool {
     (p.net_classes.has_thermal()
         || has_alternates
         || p.page_reference_settings.is_some()
@@ -3972,7 +4012,8 @@ fn writes_simulation_setup_flag(p: &Project, has_alternates: bool, has_sizing: b
         || has_panels(p)
         || p.net_classes.has_hole_limits()
         || !p.schematic_matching_groups().is_empty()
-        || has_sizing)
+        || has_sizing
+        || has_bom_parts)
         && !p.simulation_setups.is_empty()
 }
 
@@ -4008,14 +4049,17 @@ pub(crate) fn omitted_entry_bytes(full_project: &Project, stripped_project: &Pro
         return Ok(rule_bytes.saturating_add(watermark_delta));
     }
     let format_delta = project_write_format(full_project).len().saturating_sub(project_write_format(stripped_project).len());
-    let comments_delta = if writes_comments_flag(full_project, full_sizing) && !writes_comments_flag(stripped_project, stripped_sizing) {
+    let has_bom_parts = full_project.components.values().any(|part| !part.bom_parts.is_empty());
+    let comments_delta = if writes_comments_flag(full_project, full_sizing, has_bom_parts)
+        && !writes_comments_flag(stripped_project, stripped_sizing, has_bom_parts)
+    {
         COMMENTS_FLAG_FIELD.len()
     } else {
         0
     };
     let has_alternates = full_project.components.values().any(|part| !part.alternates.is_empty());
-    let simulation_delta = if writes_simulation_setup_flag(full_project, has_alternates, full_sizing)
-        && !writes_simulation_setup_flag(stripped_project, has_alternates, stripped_sizing)
+    let simulation_delta = if writes_simulation_setup_flag(full_project, has_alternates, full_sizing, has_bom_parts)
+        && !writes_simulation_setup_flag(stripped_project, has_alternates, stripped_sizing, has_bom_parts)
     {
         SIMULATION_SETUP_FLAG_FIELD.len()
     } else {
@@ -4357,6 +4401,7 @@ struct ProjectHeaderFacts {
     has_source_settings: bool,
     has_variable_names: bool,
     has_alternates: bool,
+    has_bom_parts: bool,
     /// A net or net class carries a current or temperature-rise target.
     has_sizing: bool,
     marker_count: usize,
@@ -4731,8 +4776,8 @@ impl DocumentsEncoder {
             .iter()
             .map(|sheet| SheetReference { id: sheet.sheet_id, name: sheet.sheet_name.clone(), file: format!("sheets/{}.json", sheet.sheet_id) })
             .collect::<Vec<_>>();
-        // /75, /76 and /78 to /87 own the setup document only through this flag; /74 owns it implicitly.
-        if writes_simulation_setup_flag(p, self.header.has_alternates, self.header.has_sizing) {
+        // /75, /76 and /78 to /88 own the setup document only through this flag; /74 owns it implicitly.
+        if writes_simulation_setup_flag(p, self.header.has_alternates, self.header.has_sizing, self.header.has_bom_parts) {
             self.bytes.extend_from_slice(SIMULATION_SETUP_FLAG_FIELD);
         }
         write_parameters(&mut self.bytes, &p.parameters)?;
@@ -4754,6 +4799,7 @@ impl DocumentsEncoder {
                         self.header.has_pinned_models |= part.part.as_ref().is_some_and(|selection| !selection.resolved.models.is_empty());
                         self.header.has_source_settings |= part.simulation_source.is_some();
                         self.header.has_alternates |= !part.alternates.is_empty();
+                        self.header.has_bom_parts |= !part.bom_parts.is_empty();
                         self.header.has_variable_names |= part.definition.power_terminal().is_some() && part.value().contains("${");
                         if !crate::no_connect::valid_terminal_markers(part) {
                             return Err("No-connect intent exceeds its terminal or project limits.".into());
@@ -4963,6 +5009,7 @@ impl DocumentsEncoder {
                         panels: has_panels(p),
                         matching_groups: !p.schematic_matching_groups().is_empty(),
                         sizing: self.header.has_sizing,
+                        bom_parts: self.header.has_bom_parts,
                     });
                     for (id, bytes) in crate::review_comments::encoded(p.review_comments())? {
                         self.metered_bytes = self.metered_bytes.saturating_add(bytes.len());
@@ -5034,8 +5081,8 @@ impl DocumentsEncoder {
                     if let Some(settings) = p.page_reference_settings {
                         writeln!(self.bytes, "  \"page_references\": {},", json(&settings)?).map_err(|e| e.to_string())?;
                     }
-                    // /80 to /87 own the `comments` folder only through this flag; /79 owns it implicitly.
-                    if writes_comments_flag(p, self.header.has_sizing) {
+                    // /80 to /88 own the `comments` folder only through this flag; /79 owns it implicitly.
+                    if writes_comments_flag(p, self.header.has_sizing, self.header.has_bom_parts) {
                         self.bytes.extend_from_slice(COMMENTS_FLAG_FIELD);
                     }
                     let ties = !p.decoupling.is_empty();
@@ -5139,6 +5186,7 @@ impl DocumentsEncoder {
                                 pin_functions: self.project.pin_functions.owner(c.ordinal).and_then(crate::pin_functions::write_choices),
                                 designator_locked: c.designator_locked.then_some(true),
                                 alternates: (!c.alternates.is_empty()).then(|| c.alternates.clone()),
+                                bom_parts: (!c.bom_parts.is_empty()).then(|| c.bom_parts.clone()),
                             },
                         )?;
                         if c.part.is_some() {

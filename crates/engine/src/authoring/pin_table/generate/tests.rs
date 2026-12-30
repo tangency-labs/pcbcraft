@@ -620,3 +620,119 @@ fn long_pin_names_never_overlap_their_neighbours_in_any_layout() {
         }
     }
 }
+
+/// Drawn extents of every pin name of a unit, stroke width included, as `(name, side, min, max)`,
+/// taken from the same graphics the editors paint.
+fn drawn_names(unit: &GeneratedUnit) -> Vec<(String, PinSide, Point, Point)> {
+    use crate::library_graphics::Geometry;
+
+    let mut names = Vec::new();
+    for pin in &unit.pins {
+        let Some(name) = &pin.name else { continue };
+        let graphics = pin.appearance.graphics(pin.at, &pin.number, Some(name));
+        let label = graphics.iter().rfind(|graphic| matches!(graphic.geometry, Geometry::Text { .. })).unwrap();
+        assert!(matches!(&label.geometry, Geometry::Text { text, .. } if text == name));
+        let ink: Vec<Point> = label.paths().into_iter().flatten().collect();
+        let pen = label.stroke_nm / 2;
+        let xs = || ink.iter().map(|p| p.x_nm);
+        let ys = || ink.iter().map(|p| p.y_nm);
+        names.push((
+            name.clone(),
+            pin.side,
+            Point { x_nm: xs().min().unwrap() - pen, y_nm: ys().min().unwrap() - pen },
+            Point { x_nm: xs().max().unwrap() + pen, y_nm: ys().max().unwrap() + pen },
+        ));
+    }
+    names
+}
+
+/// Lay out one unit with these names on its left, right, top and bottom sides.
+fn named_unit(names: [&[&str]; 4]) -> GeneratedUnit {
+    let mut csv = String::from("Number,Name,Type,Side\n");
+    let mut number = 0;
+    for (side, names) in SIDES.iter().zip(names) {
+        for name in names {
+            number += 1;
+            csv.push_str(&format!("{number},{name},input,{side}\n"));
+        }
+    }
+    layout_units(&planned(&csv)).unwrap().remove(0)
+}
+
+/// Body width and height in grid steps.
+fn body_size(unit: &GeneratedUnit) -> (i64, i64) {
+    ((unit.body_max.x_nm - unit.body_min.x_nm) / GRID_NM, (unit.body_max.y_nm - unit.body_min.y_nm) / GRID_NM)
+}
+
+/// The body grows until names from different sides are clear of each other and inside it, and no
+/// further: names that fit the smallest body keep it. Pins keep the pitch, leads and order their
+/// counts give them and stay within the 12.7 mm limit.
+#[test]
+fn body_grows_until_pin_names_of_different_sides_are_clear() {
+    let twelve = ["ADDRESS_BUS0"; 12];
+    /// Label, names per side, pin pitch and expected body size in grid steps.
+    type Case<'a> = (&'a str, [&'a [&'a str]; 4], i64, (i64, i64));
+    let cases: [Case<'_>; 7] = [
+        ("short names", [&["IN1", "IN2"], &["OUT1", "OUT2"], &["VDD"], &["GND"]], 2, (8, 8)),
+        ("facing names", [&["CHIP_SELECT", "CLOCK_IN"], &["INTERRUPT_N", "DATA_READY"], &[], &[]], 2, (16, 8)),
+        ("names in the corners", [&["IN1", "IN2"], &["OUT1", "OUT2", "OUT3"], &["VDD", "VDDIO"], &["GND"]], 2, (10, 8)),
+        ("top against bottom", [&[], &[], &["SUPPLY_MAIN"], &["GROUND_MAIN"]], 2, (8, 16)),
+        ("one side alone", [&["OSCILLATOR_INPUT"], &[], &[], &[]], 2, (12, 8)),
+        ("narrow letters", [&["IIIIIIIIIIII"], &["IIIIIIIIIIII"], &[], &[]], 2, (8, 8)),
+        ("dense sides", [&twelve, &twelve, &[], &[]], 1, (14, 14)),
+    ];
+    let mut sizes = Vec::new();
+    for (label, names, pitch, expected) in cases {
+        let unit = named_unit(names);
+        assert_eq!((unit.pin_pitch_nm, unit.lead_length_nm), (pitch * GRID_NM, 2 * GRID_NM), "{label}");
+        let numbers: Vec<_> = unit.pins.iter().map(|pin| pin.number.parse::<usize>().unwrap()).collect();
+        assert_eq!(numbers, (1..=unit.pins.len()).collect::<Vec<_>>(), "{label}");
+        for pin in &unit.pins {
+            pin.appearance.validate(pin.at, MAX_PIN_OFFSET_NM).unwrap();
+            assert!(pin.at.x_nm.abs() <= MAX_PIN_OFFSET_NM && pin.at.y_nm.abs() <= MAX_PIN_OFFSET_NM, "{label}");
+            let end = pin.appearance.end(pin.at);
+            let on_edge = match pin.side {
+                PinSide::Left => end.x_nm == unit.body_min.x_nm,
+                PinSide::Right => end.x_nm == unit.body_max.x_nm,
+                PinSide::Top => end.y_nm == unit.body_min.y_nm,
+                PinSide::Bottom => end.y_nm == unit.body_max.y_nm,
+            };
+            assert!(on_edge, "{label}: pin {} leaves its body edge", pin.number);
+        }
+        let drawn = drawn_names(&unit);
+        for (index, (name, side, min, max)) in drawn.iter().enumerate() {
+            assert!(min.x_nm > unit.body_min.x_nm && max.x_nm < unit.body_max.x_nm, "{label}: {name} leaves the body");
+            assert!(min.y_nm > unit.body_min.y_nm && max.y_nm < unit.body_max.y_nm, "{label}: {name} leaves the body");
+            for (other, other_side, other_min, other_max) in &drawn[index + 1..] {
+                // The widest gap on either axis; stated here so a smaller clearance in the code fails.
+                let gap = [other_min.x_nm - max.x_nm, min.x_nm - other_max.x_nm, other_min.y_nm - max.y_nm, min.y_nm - other_max.y_nm];
+                assert!(side == other_side || gap.iter().any(|gap| *gap >= 400_000), "{label}: {name} is too close to {other}");
+            }
+        }
+        sizes.push((label, body_size(&unit), expected));
+    }
+    assert!(sizes.iter().all(|(_, actual, expected)| actual == expected), "{sizes:?}");
+}
+
+/// Names too long for the largest body still generate a symbol inside the pin limit. The body
+/// only grows when that separates some names or brings some inside.
+#[test]
+fn names_too_long_for_the_largest_body_still_generate() {
+    let long = "W".repeat(MAX_PIN_NAME_CHARS);
+    let hopeless = named_unit([&[&long], &[&long], &[], &[]]);
+    assert_eq!(body_size(&hopeless), (8, 8));
+
+    let mixed = named_unit([&[&long, "CHIP_SELECT"], &[&long, "INTERRUPT_N"], &[], &[]]);
+    assert_eq!(body_size(&mixed), (16, 8));
+    assert!(mixed.pins.iter().all(|pin| pin.at.x_nm.abs() <= MAX_PIN_OFFSET_NM));
+}
+
+/// Pins without names take no room, so they leave the smallest body unchanged.
+#[test]
+fn unnamed_pins_keep_the_smallest_body() {
+    let mut pins = planned(&table(1, [2, 2, 1, 1]));
+    for pin in &mut pins {
+        pin.name = None;
+    }
+    assert_eq!(body_size(&layout_units(&pins).unwrap()[0]), (8, 8));
+}

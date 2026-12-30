@@ -363,6 +363,13 @@ fn check_lane(
         query.probe(&source.contour, &source.layers, Some(lane.index))?.decisions.iter().filter(|d| d.touches).map(|d| d.second).collect();
     let outline = view.outline_edges();
     let baseline = query.authority().rules().values;
+    if let Some(joined) = single::left_behind(query, &touching, |index| pair_indexes.contains(&index), points, track.width_nm) {
+        return Err(CommandError::InvalidParams(format!(
+            "{} joins the {} track partway along, and its meander would lift the track off it; change side or tune another run",
+            single::describe(view, &query.objects()[joined]),
+            lane.role
+        )));
+    }
     for pair in points.windows(2).filter(|pair| !single::on_line(track.start, track.end, pair)) {
         let contour = PadContour::capsule(pair[0], pair[1], track.width_nm as f64 / 2.);
         // Both original tracks leave the candidate set before contacted memberships are
@@ -517,7 +524,7 @@ pub(crate) fn plan(source: &Source, params: &Value) -> Result<TunePlan, CommandE
         )
     };
     if at_most {
-        spec.add_nm = add.min(meander::capacity(&spec).map_err(stretch)?);
+        spec.add_nm = meander::at_most(&spec, add).map_err(stretch)?;
     }
     let add = spec.add_nm;
     let plan = meander::plan(&spec).map_err(stretch)?;

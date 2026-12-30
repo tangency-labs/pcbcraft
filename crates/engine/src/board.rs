@@ -39,6 +39,7 @@ pub(crate) mod gap_text;
 pub mod geometry;
 pub mod height;
 pub mod identity;
+pub mod idf;
 pub mod impedance;
 pub mod land_pattern;
 mod layer_copper;

@@ -2665,6 +2665,7 @@ impl PcbApp {
                                     ui,
                                     &project,
                                     &sources,
+                                    &view.schematic.variant_preview,
                                     self.session.revision(),
                                     view.id(),
                                     &mut view.camera,

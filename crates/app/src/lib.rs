@@ -1334,6 +1334,28 @@ impl PcbApp {
         self.views.active.schematic.tool = Some(Tool::Wire { revision: self.session.revision(), start: None });
     }
 
+    /// Apply the Draw wire shortcut (W) to the active schematic view. With the Wire tool already
+    /// active, W keeps the route in progress and flags [`schematic_canvas::KeyClick::Wire`], so the
+    /// canvas handles it as a primary click at the pointer: it starts a wire, places a corner or ends
+    /// the wire on a target. With no tool active it arms the tool and flags
+    /// [`schematic_canvas::KeyClick::Idle`], so a hovered wire start begins the wire there. With
+    /// another tool active it replaces that tool and only arms. Outside the schematic workspace it
+    /// does nothing, so no flag waits for a later frame.
+    fn draw_wire_shortcut(&mut self) {
+        if self.views.active.workspace != Workspace::Schematic {
+            return;
+        }
+        let click = match self.views.active.schematic.tool {
+            Some(Tool::Wire { .. }) => Some(schematic_canvas::KeyClick::Wire),
+            None => Some(schematic_canvas::KeyClick::Idle),
+            Some(_) => None,
+        };
+        if click != Some(schematic_canvas::KeyClick::Wire) {
+            self.begin_wire();
+        }
+        self.views.active.schematic.wire_draft.click_requested = click;
+    }
+
     /// Start a new project, first asking whether to save any unsaved changes it would replace.
     fn new_project(&mut self, ctx: &egui::Context) {
         self.unless_unsaved(unsaved::Then::New, ctx);
@@ -3257,6 +3279,7 @@ impl PcbApp {
                             ui,
                             project,
                             &sources,
+                            &self.views.active.schematic.variant_preview,
                             self.session.revision(),
                             self.views.active.id(),
                             &mut self.views.active.camera,
@@ -3307,6 +3330,7 @@ impl PcbApp {
             })
             .inner;
         self.views.active.schematic.wire_draft.finish_requested = false;
+        self.views.active.schematic.wire_draft.click_requested = None;
         if let (Some(source), Some(click)) = (source, click) {
             self.view_click(source, click);
             if matches!(self.dialog, Dialog::Hierarchy(_) | Dialog::Sheet(_)) {
@@ -3490,7 +3514,8 @@ impl PcbApp {
             (Some(Tool::Wire { revision, start: None }), Click::WirePoint(anchor, _)) => {
                 self.views.active.schematic.tool = Some(Tool::Wire { revision, start: Some(anchor) });
             }
-            (None, Click::StartWire(anchor)) => {
+            // A click with no tool, or the Draw wire shortcut that just armed the tool over a target.
+            (None | Some(Tool::Wire { start: None, .. }), Click::StartWire(anchor)) => {
                 self.begin_wire();
                 self.views.active.schematic.tool = Some(Tool::Wire { revision: self.session.revision(), start: Some(anchor) });
             }
@@ -4210,7 +4235,7 @@ impl PcbApp {
                 self.parts.focus_search();
             }
             if self.session.available(CONNECT_PINS) && self.keymap.consume(ctx, keymap::SCHEMATIC_DRAW_WIRE) {
-                self.begin_wire();
+                self.draw_wire_shortcut();
             }
         }
         // Check Redo before Undo so a shifted Redo chord (Ctrl+Shift+Z) wins over Undo.
