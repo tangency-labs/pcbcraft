@@ -1774,7 +1774,7 @@ fn csv_import_protects_membership_targeted_by_incoming_pair_clearance() {
 fn csv_decode_stops_at_first_malformed_row_preserving_errors_and_lines() {
     let header = CSV_HEADER.join(",");
     let expected_header_err = format!("Line 1: expected CSV header \"{header}\".");
-    let session = empty();
+    let mut session = empty();
     let board_id = board(&session);
 
     // 1 MiB newline-only file stops immediately on line 1 with the header error.
