@@ -872,6 +872,16 @@ pub(crate) fn show(
         return (input_enabled && valid_position(point)).then(|| Click::Drop(PartDrag::clone(&drag), point));
     }
 
+    // A sheet, hierarchical label or sheet pin picked alone joins a Shift or Ctrl click or box
+    // as an ordinary selected item.
+    let joined = match selected_hierarchy {
+        Some((kind, id)) if kind.allowed(filters) && selected.is_empty() => std::borrow::Cow::Owned(match kind {
+            crate::hierarchy::Kind::Sheet => Selection::one_sheet(id),
+            crate::hierarchy::Kind::Label => Selection::one_hierarchical_label(id),
+            crate::hierarchy::Kind::SheetPin => Selection::one_sheet_pin(id),
+        }),
+        _ => std::borrow::Cow::Borrowed(selected),
+    };
     if let Some(click) = crate::net_labels::input(
         ui,
         &response,
@@ -881,7 +891,7 @@ pub(crate) fn show(
         project,
         tool.as_ref(),
         input_enabled,
-        selected,
+        &joined,
         label_placement,
         filters,
         keymap,
@@ -889,7 +899,7 @@ pub(crate) fn show(
         return click;
     }
     if let Some(click) =
-        crate::sheet_text::input(ui, &response, view_id, rect, camera, project, tool.as_ref(), input_enabled, selected, text_pointer, filters, keymap)
+        crate::sheet_text::input(ui, &response, view_id, rect, camera, project, tool.as_ref(), input_enabled, &joined, text_pointer, filters, keymap)
     {
         return click;
     }
@@ -935,7 +945,7 @@ pub(crate) fn show(
         project,
         tool.as_ref(),
         input_enabled,
-        selected,
+        &joined,
         graphic_pointer,
         picked_graphic,
         handle_obstructed,
@@ -943,16 +953,6 @@ pub(crate) fn show(
     ) {
         return click;
     }
-    // A sheet, hierarchical label or sheet pin picked alone joins a Shift or Ctrl click or box
-    // as an ordinary selected item.
-    let joined = match selected_hierarchy {
-        Some((kind, id)) if kind.allowed(filters) && selected.is_empty() => std::borrow::Cow::Owned(match kind {
-            crate::hierarchy::Kind::Sheet => Selection::one_sheet(id),
-            crate::hierarchy::Kind::Label => Selection::one_hierarchical_label(id),
-            crate::hierarchy::Kind::SheetPin => Selection::one_sheet_pin(id),
-        }),
-        _ => std::borrow::Cow::Borrowed(selected),
-    };
     // Wires, pins, labels, notes, symbols and symbol fields under the pointer keep their own
     // clicks and drags.
     let occupied = |p: Pos2| {
@@ -961,7 +961,7 @@ pub(crate) fn show(
             || (filters.symbols && fields::at(ui, project, camera, rect, p, sources).is_some())
     };
     if let Some(click) =
-        crate::bus::input(ui, &response, rect, camera, project, tool.as_ref(), input_enabled, filters.wires, bus_pointer, selected, occupied)
+        crate::bus::input(ui, &response, rect, camera, project, tool.as_ref(), input_enabled, filters.wires, bus_pointer, &joined, occupied)
     {
         return click;
     }
@@ -1109,8 +1109,10 @@ pub(crate) fn show(
         }
         let hit = selection::at(ui, project, camera, rect, origin, filters, &appearances);
         // Hierarchy input already took a drag it moves; one it left on a lone label or pin
-        // outside the group, such as at a label's wire anchor, still starts a box.
-        let loose_hierarchy = (hit.single_hierarchical_label().is_some() || hit.single_sheet_pin().is_some()) && !hit.is_subset(selected);
+        // outside the group, such as at a label's wire anchor, still starts a box, also when it is
+        // the whole selection.
+        let loose_hierarchy =
+            (hit.single_hierarchical_label().is_some() || hit.single_sheet_pin().is_some()) && (selected.len() <= 1 || !hit.is_subset(selected));
         if right || hit.is_empty() || loose_hierarchy || modifiers.shift || modifiers.ctrl || modifiers.command {
             return Some(Click::StartBox(BoxDrag {
                 start: origin,

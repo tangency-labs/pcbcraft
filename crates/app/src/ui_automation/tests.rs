@@ -1604,6 +1604,7 @@ fn named_input_moves_a_sheet_pin_by_its_menu_and_by_a_drag() {
     assert!(handles.iter().any(|target| target["name"] == format!("{scope}Move") && target["enabled"] == true), "{handles:?}");
     // A pin on the right edge offers Move and the mirror that moves it, X (#2124).
     let names = [format!("{scope}Move"), format!("{scope}Mirror X")];
+    assert!(handles.iter().any(|target| target["name"] == names[1] && target["enabled"] == true), "{handles:?}");
     assert!(handles.iter().all(|target| names.iter().any(|name| target["name"] == *name)), "a right-edge pin offers Move and Mirror X: {handles:?}");
     let revision = h.state().session.revision();
     click_handle(&mut h, &format!("{scope}Move"));

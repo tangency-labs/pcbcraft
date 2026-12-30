@@ -538,10 +538,16 @@ impl Selection {
         if delta == (Point { x_nm: 0, y_nm: 0 }) {
             return Ok(project.clone());
         }
-        let base = if disconnect { project.detached_selection(self, revision)? } else { project.clone() };
+        let base = if disconnect {
+            project.detached_selection(self, &self.resting_sheet_pins(project, |at| translated(at, delta)), revision)?
+        } else {
+            project.clone()
+        };
         let moved = self.moved(&base, delta)?.kept_anchor_routes(&base)?;
         if !disconnect {
-            self.check_selected_label_contacts(&base, &moved)?;
+            let labels = base.net_labels().iter().filter(|label| label.style.contact() && self.net_labels.contains(&label.object_id()));
+            let labels = labels.map(|label| (WireEndpoint::NetLabel(label.id), label.name.as_str(), label.at));
+            self.check_selected_label_contacts(&base, &moved, labels.chain(self.selected_ports(&base)), "Grabbing")?;
         }
         let healing = healing.into();
         let next = moved.healed(&base, revision, healing)?;
@@ -550,6 +556,33 @@ impl Selection {
             next.review_sheet_pins(project, healing.landing)?;
         }
         Ok(next)
+    }
+
+    /// Loose selected sheet pins that `map` leaves where they are, by child label ID, because the
+    /// outline point nearest their image is the one they already hold
+    /// ([`Self::place_sheet_pins`]). A pin whose image or target is invalid is left out; placing
+    /// it reports the error.
+    fn resting_sheet_pins(&self, project: &Project, map: impl Fn(Point) -> Result<Point, CommandError>) -> BTreeSet<u64> {
+        let loose = self.loose_sheet_pins(project);
+        let mut resting = BTreeSet::new();
+        if !loose.is_empty() {
+            for block in project.sheet_symbols() {
+                let pins = project.sheet_pins(block).filter(|pin| loose.contains(&pin.label.id));
+                let rests = pins.filter(|pin| map(pin.at).ok().and_then(|to| project.sheet_pin_target(block, to)) == Some(pin.at));
+                resting.extend(rests.map(|pin| pin.label.id));
+            }
+        }
+        resting
+    }
+
+    /// The selected hierarchical labels on the active sheet: endpoint, name and anchor.
+    fn selected_ports<'a>(&self, project: &'a Project) -> impl Iterator<Item = (WireEndpoint, &'a str, Point)> {
+        let ids = self.hierarchical_label_ids();
+        project
+            .hierarchical_labels()
+            .iter()
+            .filter(move |label| ids.contains(&label.id))
+            .map(|label| (WireEndpoint::Label(label.id), label.name.as_str(), label.at))
     }
 
     /// Move each loose selected sheet pin (one whose sheet symbol is not selected) to the grid
@@ -624,25 +657,34 @@ impl Selection {
         next.validate_hierarchy().map_err(CommandError::InvalidParams)
     }
 
-    /// Refuse a connected grab that would pull a selected label off a wire it sat on partway
-    /// along, when that wire stays behind. Only the wire's end legs follow a grab, so the
-    /// label would silently leave the net; selecting the wire too, or a disconnecting move,
-    /// is the deliberate way to do that. A label that ends the wire stretches with it.
-    fn check_selected_label_contacts(&self, before: &Project, after: &Project) -> Result<(), CommandError> {
-        for label in before.net_labels().iter().filter(|label| label.style.contact() && self.net_labels.contains(&label.object_id())) {
-            let Some(at) = after.endpoint_position(WireEndpoint::NetLabel(label.id)) else { continue };
-            for (old, new) in before.wires().iter().zip(after.wires()) {
-                if self.wires.contains(&old.id())
-                    || old.endpoints().contains(&WireEndpoint::NetLabel(label.id))
-                    || !crate::wire::path_contains_point(&before.wire_path(old), label.at)
-                    || crate::wire::path_contains_point(&after.wire_path(new), at)
-                {
+    /// Refuse an edit that would pull one of the selected `labels` (endpoint, name and anchor in
+    /// `before`) off a wire it sat on partway along, when that wire is not selected. Only the
+    /// wire's end legs follow the edit, so the label would silently leave the net; selecting the
+    /// wire too, or a disconnecting move, is the deliberate way to do that. A label that ends
+    /// the wire stretches with it. A wire that `after` split at a contact is followed into the
+    /// parts `before` did not have. `verb` (such as "Grabbing") starts the refusal.
+    fn check_selected_label_contacts<'a>(
+        &self,
+        before: &Project,
+        after: &Project,
+        labels: impl Iterator<Item = (WireEndpoint, &'a str, Point)>,
+        verb: &str,
+    ) -> Result<(), CommandError> {
+        for (end, name, from) in labels {
+            let Some(at) = after.endpoint_position(end) else { continue };
+            for old in before.wires().iter().filter(|wire| !self.wires.contains(&wire.id()) && !wire.endpoints().contains(&end)) {
+                if !crate::wire::path_contains_point(&before.wire_path(old), from) {
                     continue;
                 }
-                return Err(CommandError::InvalidParams(format!(
-                    "Grabbing would pull label {} off an unselected wire and disconnect it. Select the wire too.",
-                    label.name
-                )));
+                let kept = after.wires().iter().any(|new| {
+                    (new.ordinal() == old.ordinal() || before.wires().iter().all(|wire| wire.ordinal() != new.ordinal()))
+                        && crate::wire::path_contains_point(&after.wire_path(new), at)
+                });
+                if !kept {
+                    return Err(CommandError::InvalidParams(format!(
+                        "{verb} would pull label {name} off an unselected wire and disconnect it. Select the wire too."
+                    )));
+                }
             }
         }
         Ok(())
@@ -772,7 +814,8 @@ impl Selection {
 
     /// Reflect the group across one screen axis about its grid-snapped center
     /// ([`Self::doubled_pivot`]), so grid points stay on the grid and the same mirror twice
-    /// restores it. Symbols compose the reflection with their pose as Mirror Symbol does,
+    /// restores it, except for loose sheet pins that had to land elsewhere on their outline than
+    /// their reflected position. Symbols compose the reflection with their pose as Mirror Symbol does,
     /// named-net anchors flip their text direction, hierarchical labels flip their facing
     /// across the axis, loose sheet pins land on the outline grid point nearest their reflected
     /// position, and buses and entries reflect rigidly; wires and refusals follow

@@ -222,12 +222,18 @@ fn copy_takes_labels_and_refuses_loose_pins() {
     let pins = json!({"sheet":f.parent.id(),"items":f.pin_items(true),"expected_revision":f.s.revision()});
     assert!(f.s.execute(COPY, &pins).is_err());
     assert!(f.s.apply(CUT, &pins).is_err());
+    // Naming the sheet in `objects` takes the pin along too, for both commands.
+    let named = json!({"sheet":f.parent.id(),"items":f.pin_items(false),"objects":[f.block],"expected_revision":f.s.revision()});
+    let copied = f.s.execute(COPY, &named).unwrap();
+    assert_eq!(Fragment::from_text(copied["clipboard"].as_str().unwrap()).unwrap().hierarchy_counts().0, 1);
     // With its sheet the pin comes along, as the sheet's own pins do.
     let mut with_sheet = f.pin_items(false);
     with_sheet.sheets.insert(f.block.clone());
     let copied = f.s.execute(COPY, &json!({"sheet":f.parent.id(),"items":with_sheet,"expected_revision":f.s.revision()})).unwrap();
     assert_eq!(Fragment::from_text(copied["clipboard"].as_str().unwrap()).unwrap().hierarchy_counts().0, 1);
     assert!(Arc::ptr_eq(&before, &f.s.snapshot().unwrap()));
+    f.s.apply(CUT, &named).unwrap();
+    assert!(f.parent().sheet_symbols().is_empty());
 }
 
 /// The optional lists parse canonical label IDs only, and a label or pin from another sheet
@@ -289,6 +295,8 @@ impl Fixture {
         })
     }
 
+    /// Apply the rotate or mirror `command` to `items` on `sheet`; `axis` is the mirror's axis and
+    /// `None` for a rotation. Returns the new revision, or the command's refusal.
     fn transform(&mut self, sheet: SheetTarget, command: &str, items: &Selection, axis: Option<&str>) -> Result<u64, CommandError> {
         let mut params = json!({"sheet":sheet.id(),"items":items,"expected_revision":self.s.revision()});
         if let Some(axis) = axis {
@@ -498,4 +506,122 @@ fn a_sheet_pin_moved_back_onto_its_wire_end_rejoins_it() {
     let wire = p.wires().iter().find(|wire| wire.endpoints().contains(&WireEndpoint::SheetPin(out))).unwrap();
     assert_eq!(p.wire_path(wire).first(), Some(&old_pin));
     assert!(p.junctions().all(|(_, point)| point != old_pin));
+}
+
+impl Fixture {
+    /// Move `items` on the child sheet by `dy_nm` with **G**, which keeps outside connections.
+    fn grab_child(&mut self, items: &Selection, dy_nm: i64) -> Result<u64, CommandError> {
+        let params = json!({"sheet":self.child.id(),"items":items,"dx_nm":0,"dy_nm":dy_nm,"expected_revision":self.s.revision()});
+        self.s.apply(MOVE_ITEMS, &params)
+    }
+
+    /// Add a hierarchical label to the child sheet and return its ID.
+    fn add_label(&mut self, name: &str, anchor: Point) -> u64 {
+        let params = json!({"sheet":self.child.id(),"name":name,"direction":"input","x_nm":anchor.x_nm,"y_nm":anchor.y_nm,"expected_revision":self.s.revision()});
+        self.s.apply(ADD_LABEL, &params).unwrap();
+        self.child().hierarchical_labels().iter().find(|label| label.name == name).unwrap().id
+    }
+
+    /// The child sheet anchor of the hierarchical label `id`.
+    fn anchor(&self, id: u64) -> Point {
+        self.child().endpoint_position(WireEndpoint::Label(id)).unwrap()
+    }
+}
+
+/// A grab, rotate or mirror that would pull a hierarchical label off an unselected wire it sits
+/// partway along is refused and changes nothing. With the wire selected it goes through, and a
+/// label that ends its wire is grabbed freely, since the wire stretches with it.
+#[test]
+fn a_hierarchical_label_is_not_pulled_off_a_wire_it_sits_along() {
+    let mut f = fixture();
+    let (child, input) = (f.child, f.input());
+    let params = json!({"sheet":child.id(),"from":{"x_nm":-5*G,"y_nm":10*G},"to":{"x_nm":5*G,"y_nm":10*G},"bends":[],"auto_heal":false,"expected_revision":f.s.revision()});
+    f.s.apply(DRAW_WIRE, &params).unwrap();
+    let c = f.child();
+    let wire = c.wires().iter().find(|wire| crate::wire::path_contains_point(&c.wire_path(wire), at(0, 10))).unwrap();
+    assert!(!wire.endpoints().contains(&WireEndpoint::Label(input)));
+    let nets = c.connectivity();
+    assert_eq!(nets.net_index_for_endpoint(WireEndpoint::Label(input)), nets.net_index_for_endpoint(wire.endpoints()[0]));
+    let mut items = Selection { symbols: [f.child_symbol.clone()].into(), ..Selection::one_hierarchical_label(input) };
+    let before = f.s.snapshot().unwrap();
+    for (verb, result) in [
+        ("Grabbing", f.grab_child(&items, 2 * G)),
+        ("Rotating", f.transform(child, ROTATE_ITEMS, &items, None)),
+        ("Mirroring", f.transform(child, MIRROR_ITEMS, &items, Some("horizontal"))),
+    ] {
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains(&format!("{verb} would pull label IN off an unselected wire")), "{error}");
+    }
+    assert!(Arc::ptr_eq(&before, &f.s.snapshot().unwrap()));
+    items.wires.insert(wire.id());
+    f.grab_child(&items, 2 * G).unwrap();
+    assert_eq!(f.anchor(input), at(0, 12));
+    f.grab_child(&Selection::one_hierarchical_label(f.out), -2 * G).unwrap();
+    assert_eq!(f.anchor(f.out), at(0, -2));
+    assert!(f.child().wires().iter().any(|wire| wire.endpoints().contains(&WireEndpoint::Label(f.out))));
+}
+
+/// Rotating or mirroring a group that holds a hierarchical label but not the part whose pin it
+/// sits on is refused, as for a net label.
+#[test]
+fn a_hierarchical_label_is_not_turned_off_an_unselected_pin() {
+    let mut f = fixture();
+    let child = f.child;
+    f.s.apply(PLACE_SYMBOL, &json!({"sheet":child.id(),"definition":"resistor","x_nm":40*G,"y_nm":20*G,"expected_revision":f.s.revision()})).unwrap();
+    let c = f.child();
+    let part = c.symbols().iter().find(|symbol| symbol.position == at(40, 20)).unwrap();
+    let (pin, terminal) = (part.pins()[0], WireEndpoint::Terminal(part.terminals()[0]));
+    let label = f.add_label("ON_PIN", pin);
+    let c = f.child();
+    let nets = c.connectivity();
+    assert_eq!(nets.net_index_for_endpoint(WireEndpoint::Label(label)), nets.net_index_for_endpoint(terminal));
+    assert!(nets.net_index_for_endpoint(terminal).is_some());
+    let items = Selection { symbols: [f.child_symbol.clone()].into(), ..Selection::one_hierarchical_label(label) };
+    let before = f.s.snapshot().unwrap();
+    for (verb, result) in
+        [("Rotating", f.transform(child, ROTATE_ITEMS, &items, None)), ("Mirroring", f.transform(child, MIRROR_ITEMS, &items, Some("horizontal")))]
+    {
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains(&format!("{verb} would disconnect label ON_PIN from an unselected pin")), "{error}");
+    }
+    assert!(Arc::ptr_eq(&before, &f.s.snapshot().unwrap()));
+}
+
+/// Four turns restore a group whose exact center lies on a whole step on one axis and a half
+/// step on the other, whichever axis that is, so repeated turns do not walk it across the sheet.
+#[test]
+fn four_turns_restore_a_group_with_an_odd_span() {
+    for (name, second) in [("half step in x", at(33, 30)), ("half step in y", at(30, 33)), ("odd whole step", at(32, 33))] {
+        let mut f = fixture();
+        let ids = [f.add_label("A", at(30, 30)), f.add_label("B", second)];
+        let items = Selection { hierarchical_labels: ids.iter().map(|id| format!("label-{id}")).collect(), ..Selection::default() };
+        for turn in 1..=4 {
+            f.transform(f.child, ROTATE_ITEMS, &items, None).unwrap();
+            assert_eq!(ids.map(|id| f.anchor(id)) == [at(30, 30), second], turn == 4, "{name}, turn {turn}");
+        }
+    }
+}
+
+/// A disconnecting move cuts an unselected wire from a sheet pin only when the pin moves: one
+/// taken straight off its edge stays where it is and keeps its wire, while the part at the other
+/// end leaves the wire behind.
+#[test]
+fn a_sheet_pin_that_stays_put_keeps_its_wire() {
+    let mut f = fixture();
+    let (parent, items, old_pin) = (f.parent, f.pin_items(true), f.pin());
+    let p = f.parent();
+    let (wire, path) = (p.wires()[0].id(), p.wire_path(&p.wires()[0]));
+    let mut away = |dx: i64, dy: i64| {
+        let params = json!({"sheet":parent.id(),"items":items,"dx_nm":dx,"dy_nm":dy,"disconnect":true,"expected_revision":f.s.revision()});
+        f.s.apply(MOVE_ITEMS, &params).unwrap();
+        let p = f.parent();
+        let kept = p.wires().iter().find(|candidate| candidate.id() == wire).unwrap();
+        assert_eq!(p.wire_path(kept), path);
+        assert!(!kept.endpoints().iter().any(|end| matches!(end, WireEndpoint::Terminal(_))), "the part leaves the wire");
+        let result = (f.pin(), kept.endpoints().contains(&WireEndpoint::SheetPin(f.out)));
+        f.s.apply("edit.undo", &Value::Null).unwrap();
+        result
+    };
+    assert_eq!(away(5 * G, 0), (old_pin, true));
+    assert_eq!(away(5 * G, 2 * G), (Point { x_nm: old_pin.x_nm, y_nm: old_pin.y_nm + 2 * G }, false));
 }

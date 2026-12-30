@@ -796,7 +796,9 @@ fn moving_a_lone_selected_sheet_disconnects_from_every_entry() {
         let p = h.state().session.project().unwrap();
         assert_ne!(p.sheet_symbols()[0].at, before.sheet_symbols()[0].at, "{entry}");
         assert!(p.wires().iter().all(|wire| !wire.endpoints().contains(&WireEndpoint::SheetPin(out))), "{entry}: the wire stays behind");
-        assert_eq!(p.wire_path(&p.wires()[0]), before.wire_path(&before.wires()[0]), "{entry}");
+        let attached = before.wires().iter().find(|wire| wire.endpoints().contains(&WireEndpoint::SheetPin(out))).unwrap();
+        let kept = p.wires().iter().find(|wire| wire.id() == attached.id()).unwrap();
+        assert_eq!(p.wire_path(kept), before.wire_path(attached), "{entry}");
     }
 }
 
@@ -822,4 +824,85 @@ fn moving_a_lone_selected_label_disconnects_from_every_entry() {
         }
         assert!(matches!(h.state().views.active.schematic.tool, Some(Tool::MoveItems { disconnect: true, pickup: true, .. })), "{entry}");
     }
+}
+
+/// The ribbon's Move picks up a selection that holds only sheet symbols.
+#[test]
+fn the_ribbon_moves_a_selection_of_only_sheets() {
+    let (mut h, block, _) = sheet_harness();
+    let app = h.state_mut();
+    let parent = app.session.project().unwrap().sheet_target();
+    let revision = app.session.revision();
+    app.session
+        .apply(
+            pcbcraft_engine::hierarchy::CREATE_CHILD,
+            &json!({"sheet":parent.id(),"name":"Other","x_nm":-8*GRID_NM,"y_nm":30*GRID_NM,"expected_revision":revision}),
+        )
+        .unwrap();
+    let sheets: std::collections::BTreeSet<_> =
+        app.session.project().unwrap().sheet_symbols().iter().map(|block| format!("sheet-symbol-{}", block.id)).collect();
+    assert!(sheets.len() == 2 && sheets.contains(&block));
+    app.select(crate::Selection { sheets, ..Default::default() });
+    h.run();
+    crate::tests::click_tab(&mut h, "Capture");
+    click(&mut h, "Move selected object (M)");
+    let tool = &h.state().views.active.schematic.tool;
+    assert!(matches!(tool, Some(Tool::MoveItems { items, disconnect: true, pickup: true, .. }) if items.sheets.len() == 2));
+}
+
+/// M away from a sheet pin selected alone picks the pin up as M over it does, so its wires follow.
+#[test]
+fn m_away_from_a_lone_selected_sheet_pin_keeps_its_wires() {
+    let (mut h, _, out) = sheet_harness();
+    h.state_mut().select(crate::Selection::one_sheet_pin(out));
+    h.run();
+    let away = point(&h, 0, -8);
+    h.hover_at(away);
+    h.run();
+    h.key_press(Key::M);
+    h.run();
+    assert!(matches!(&h.state().views.active.schematic.tool, Some(Tool::SheetGesture { drag, .. }) if drag.pin == Some(out)));
+}
+
+/// A drag from the wire anchor of a hierarchical label starts a selection box whether or not the
+/// label is already the whole selection.
+#[test]
+fn a_drag_from_a_label_anchor_starts_a_box_when_the_label_is_selected_alone() {
+    for selected in [false, true] {
+        let (mut h, child, out) = label_harness();
+        show_child(&mut h, child);
+        if selected {
+            h.state_mut().select(crate::Selection::one_hierarchical_label(out));
+            h.run();
+        }
+        let before = h.state().session.inspect();
+        let (from, to) = (point(&h, 0, 0), point(&h, -4, -4));
+        start(&mut h, from, to, PointerButton::Primary, Modifiers::NONE);
+        assert!(matches!(h.state().views.active.schematic.tool, Some(Tool::BoxSelect { .. })), "selected: {selected}");
+        release(&mut h, to, PointerButton::Primary, Modifiers::NONE);
+        assert_eq!(h.state().session.inspect(), before);
+    }
+}
+
+/// A sheet symbol picked alone by a plain click joins a Ctrl click on a net label's name, which
+/// the label's own click handling takes.
+#[test]
+fn a_picked_sheet_joins_a_ctrl_click_on_a_net_label_name() {
+    let (mut h, block, _) = sheet_harness();
+    let revision = h.state().session.revision();
+    let sheet = h.state().session.project().unwrap().sheet_target();
+    let params = json!({"sheet":sheet.id(),"name":"LONG_NAME","style":"local","x_nm":0,"y_nm":-10*GRID_NM,"expected_revision":revision});
+    h.state_mut().session.apply(pcbcraft_engine::net_labels::ADD, &params).unwrap();
+    h.run();
+    let body = point(&h, 0, 15);
+    click_with(&mut h, body, Modifiers::NONE);
+    assert!(matches!(h.state().views.active.schematic.selected_hierarchy, Some((crate::hierarchy::Kind::Sheet, _))));
+    let project = h.state().session.snapshot().unwrap();
+    let label = &project.net_labels()[0];
+    let canvas = h.get_by_label("Schematic canvas").rect();
+    let name = crate::net_labels::bounds(&project, &h.ctx.debug_painter(), &h.state().views.active.camera, canvas, label).center();
+    assert!(name.distance(point(&h, 0, -10)) > 6., "the click lands on the name, not on the anchor");
+    click_with(&mut h, name, Modifiers::CTRL);
+    let selection = &h.state().views.active.schematic.selection;
+    assert_eq!((selection.sheets.clone(), selection.net_labels.clone()), ([block].into(), [label.object_id()].into()));
 }
