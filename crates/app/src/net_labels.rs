@@ -528,7 +528,7 @@ impl PcbApp {
         edit.set_units(self.preferences.units);
         let title = if edit.label.id == 0 { "Place net label" } else { "Net label properties" };
         let mut submit = false;
-        let named = !edit.label.name.is_empty();
+        let named = !edit.label.name.trim().is_empty();
         let action = pcbcraft_chrome::catalog::property_form_enabled(
             ctx,
             "net_label_properties",
@@ -552,7 +552,7 @@ impl PcbApp {
         submit |= action.primary;
         // Typing into an empty field enables the action from the next frame; this frame's
         // Enter still needs a name.
-        submit &= !edit.label.name.is_empty();
+        submit &= !edit.label.name.trim().is_empty();
         if submit {
             if !self.views.view(edit.source.view()).is_some_and(|v| v.control_input(&self.session) == Some(edit.source)) {
                 self.message = Some("View or project changed; reopen the label action to continue.".into());
@@ -727,6 +727,10 @@ fn label_fields(ui: &mut Ui, edit: &mut Edit, focus: bool) -> bool {
         edit.focused = true;
     }
     let enter = name.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+    // A blocked Enter on an empty name keeps typing in the field.
+    if enter && edit.label.name.trim().is_empty() {
+        name.request_focus();
+    }
     let mut key = match edit.label.style {
         Style::Local => "local",
         Style::Global => "global",

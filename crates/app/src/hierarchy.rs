@@ -1316,7 +1316,7 @@ impl PcbApp {
         let mut submit = false;
         let mut cancel = false;
         // An existing child sheet supplies its own name; otherwise the field must not be empty.
-        let named = |edit: &Edit| edit.child.is_some() || !edit.name.is_empty();
+        let named = |edit: &Edit| edit.child.is_some() || !edit.name.trim().is_empty();
         let closing =
             shell::dialog(ctx, "hierarchy_dialog", if edit.kind == Kind::Sheet { "Hierarchical Sheet" } else { "Hierarchical Label" }, |ui| {
                 if edit.kind == Kind::Sheet {
@@ -1343,6 +1343,10 @@ impl PcbApp {
                         edit.focused = true;
                     }
                     submit = field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                    // A blocked Enter on an empty name keeps typing in the field.
+                    if submit && edit.name.trim().is_empty() {
+                        field.request_focus();
+                    }
                 }
                 if edit.kind == Kind::Label {
                     let response = controls::Choice::from_label("Direction").selected_text(direction_name(edit.direction)).show_ui(ui, |ui| {
