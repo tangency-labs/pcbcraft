@@ -73,6 +73,7 @@ mod display_units;
 #[cfg(not(target_arch = "wasm32"))]
 mod easyeda_import;
 mod editor_views;
+mod enter_places;
 #[cfg(not(target_arch = "wasm32"))]
 mod example_projects;
 mod fabrication_check;

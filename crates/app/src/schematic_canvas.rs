@@ -143,6 +143,20 @@ pub(crate) enum Tool {
 }
 
 impl Tool {
+    /// Whether an item follows the pointer until a click places it, so Enter places it too. False
+    /// for held drags, which end on release, and for drawing tools, which give Enter their own use.
+    pub(crate) fn places_on_click(&self) -> bool {
+        match self {
+            Self::Move { pickup, .. } | Self::MoveItems { pickup, .. } => *pickup,
+            Self::Reshape { drag, .. } => drag.pickup,
+            Self::SheetGesture { drag, .. } => drag.pickup,
+            Self::Hierarchy { held, .. } => !held,
+            Self::NetLabel { drag, .. } => drag.is_none(),
+            Self::Text { .. } | Self::PlaceSymbol { .. } => true,
+            _ => false,
+        }
+    }
+
     /// Return the revision used to reject stale canvas actions.
     pub(crate) fn revision(&self) -> u64 {
         match self {
@@ -354,12 +368,15 @@ pub(crate) enum SymbolAction {
 /// input. Empty canvas offers drawing, selection and navigation actions.
 ///
 /// With canvas input enabled, a primary press during
-/// placement returns `Click::Place` at a valid snapped point. In Wire mode,
+/// placement returns `Click::Place` at a valid snapped point. A queued Enter request
+/// (`Draft::finish_requested`) with the pointer over the canvas places the item that follows it
+/// ([`Tool::places_on_click`]), as a click there does; elsewhere it leaves the item picked up.
+/// Held drags still end on the mouse release. In Wire mode,
 /// primary clicks return `Click::WirePoint` for pins, junctions or snapped free points;
 /// double-click or a queued Enter request marks the route complete.
 /// A browser part dragged over the canvas previews at the snapped pointer position; releasing
 /// it returns `Click::Drop`. Blocked input or an out-of-bounds position suppresses both.
-/// Return `None` for a preview without a valid click, an inactive tool, or
+/// Return `None` for a preview without a valid click or placing Enter, an inactive tool, or
 /// blocked or dragged canvas input when the wire menu did not cancel.
 ///
 /// With no tool, double-click a body for properties or visible text for an in-place editor.
@@ -872,6 +889,9 @@ pub(crate) fn show(
         return (input_enabled && valid_position(point)).then(|| Click::Drop(PartDrag::clone(&drag), point));
     }
 
+    // Enter places the item that follows the pointer, as a click there does. Off the canvas it
+    // does nothing: finishing without a position would cancel the move.
+    let place = draft.finish_requested && response.contains_pointer() && tool.as_ref().is_some_and(Tool::places_on_click);
     if let Some(click) = crate::net_labels::input(
         ui,
         &response,
@@ -885,17 +905,41 @@ pub(crate) fn show(
         label_placement,
         filters,
         keymap,
+        place,
     ) {
         return click;
     }
-    if let Some(click) =
-        crate::sheet_text::input(ui, &response, view_id, rect, camera, project, tool.as_ref(), input_enabled, selected, text_pointer, filters, keymap)
-    {
+    if let Some(click) = crate::sheet_text::input(
+        ui,
+        &response,
+        view_id,
+        rect,
+        camera,
+        project,
+        tool.as_ref(),
+        input_enabled,
+        selected,
+        text_pointer,
+        filters,
+        keymap,
+        place,
+    ) {
         return click;
     }
-    if let Some(click) =
-        crate::hierarchy::input(ui, &response, view_id, project, camera, rect, tool.as_ref(), input_enabled, selected_hierarchy, filters, keymap)
-    {
+    if let Some(click) = crate::hierarchy::input(
+        ui,
+        &response,
+        view_id,
+        project,
+        camera,
+        rect,
+        tool.as_ref(),
+        input_enabled,
+        selected_hierarchy,
+        filters,
+        keymap,
+        place,
+    ) {
         return click;
     }
     // Only a right-click needs the drawing under the pointer, resolved with every object's
@@ -995,7 +1039,7 @@ pub(crate) fn show(
             return Some(Click::FinishReshape(None));
         }
         if if drag.pickup {
-            response.clicked_by(egui::PointerButton::Primary)
+            response.clicked_by(egui::PointerButton::Primary) || place
         } else {
             ui.input(|i| i.pointer.button_released(egui::PointerButton::Primary))
         } {
@@ -1008,11 +1052,13 @@ pub(crate) fn show(
             return Some(Click::FinishItems(None));
         }
         if if *pickup {
-            response.clicked_by(egui::PointerButton::Primary)
+            response.clicked_by(egui::PointerButton::Primary) || place
         } else {
             ui.input(|i| i.pointer.button_released(egui::PointerButton::Primary))
         } {
-            return Some(Click::FinishItems(group_delta.filter(|_| input_enabled && response.contains_pointer() && group_preview.is_some())));
+            // Without a preview the engine refuses this move. It is sent all the same, so the
+            // command reports the reason instead of the pickup ending in silence.
+            return Some(Click::FinishItems(group_delta.filter(|_| input_enabled && response.contains_pointer())));
         }
         return None;
     }
@@ -1399,7 +1445,7 @@ pub(crate) fn show(
     if symbol_move && (lost_focus || response.secondary_clicked()) {
         return Some(Click::FinishMove(None));
     }
-    if (pickup && response.clicked_by(egui::PointerButton::Primary))
+    if (pickup && (response.clicked_by(egui::PointerButton::Primary) || place))
         || (symbol_move && !pickup && response.drag_stopped_by(egui::PointerButton::Primary))
     {
         return Some(Click::FinishMove(
@@ -1792,6 +1838,8 @@ fn valid_position(point: Point) -> bool {
 
 /// Place on the primary press so a fast release or incidental motion cannot discard the click.
 /// Explicit placement owns this press; the following release never places a second symbol.
+/// A queued Enter request (`draft.finish_requested`) also places, while the pointer is over the
+/// canvas. Returns the snapped point in either case, else `None`.
 #[allow(clippy::too_many_arguments)]
 fn placement_preview(
     ui: &mut Ui,
@@ -1829,12 +1877,13 @@ fn placement_preview(
     );
     landing::paint_placement(&ui.painter_at(rect), rect, camera, project, &preview, point);
     overlaps.preview(ui, camera, rect, preview.unit_definition(), turns, false, point);
-    let pressed = response.contains_pointer() && response.ctx.input(|input| input.pointer.primary_pressed());
+    let hovered = response.contains_pointer();
+    let pressed = hovered && response.ctx.input(|input| input.pointer.primary_pressed());
     if pressed && response.ctx.input(|input| input.pointer.primary_down()) {
         response.ctx.data_mut(|data| data.insert_temp(response.id.with("placed_on_press"), true));
     }
     response.on_hover_cursor(egui::CursorIcon::Crosshair);
-    pressed.then_some(point)
+    (pressed || (draft.finish_requested && hovered)).then_some(point)
 }
 
 /// Preview the selected drawing with the same fields and geometry as its committed placement.
