@@ -47,7 +47,7 @@
 ## Download
 
 - **Windows:** the [portable zip][windows-zip] (x64). Unzip it and run `pcbcraft.exe`.
-- **macOS:** the [disk image][macos-dmg] (Apple silicon, macOS 11 or later).
+- **macOS:** the [disk image][macos-dmg] (Intel and Apple silicon, macOS 11 or later).
 - **Linux:** the [AppImage][linux-appimage], a [.deb][linux-deb] or [.rpm][linux-rpm] package,
   or a [portable archive][linux-tar] (x86_64).
 - **Web:** [try it in your browser][web-app], no install.
@@ -306,7 +306,7 @@ retain their documented licenses.
 [badge-linux]: https://img.shields.io/badge/Linux-AppImage-E95420?style=for-the-badge&logo=linux&logoColor=white
 [badge-web]: https://img.shields.io/badge/Web-Try_in_browser-2EA44F?style=for-the-badge&logo=webassembly&logoColor=white
 [windows-zip]: https://github.com/tangency-labs/pcbcraft/releases/latest/download/pcbcraft-windows-x64.zip
-[macos-dmg]: https://github.com/tangency-labs/pcbcraft/releases/latest/download/pcbcraft-macos-aarch64.dmg
+[macos-dmg]: https://github.com/tangency-labs/pcbcraft/releases/latest/download/pcbcraft-macos-universal.dmg
 [linux-appimage]: https://github.com/tangency-labs/pcbcraft/releases/latest/download/pcbcraft-linux-x86_64.AppImage
 [linux-deb]: https://github.com/tangency-labs/pcbcraft/releases/latest/download/pcbcraft-linux-x86_64.deb
 [linux-rpm]: https://github.com/tangency-labs/pcbcraft/releases/latest/download/pcbcraft-linux-x86_64.rpm
