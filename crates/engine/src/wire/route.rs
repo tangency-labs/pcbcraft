@@ -236,9 +236,7 @@ impl Project {
         if joined {
             return Err(CommandError::InvalidParams("these terminals are already joined by a wire".to_owned()));
         }
-        if self.wires.len() >= MAX_WIRES {
-            return Err(CommandError::CapExceeded(format!("the schematic already has {MAX_WIRES} wires")));
-        }
+        crate::limits::check("wires", MAX_WIRES, self.wires.len() + 1).map_err(CommandError::CapExceeded)?;
         Ok(terminals)
     }
 

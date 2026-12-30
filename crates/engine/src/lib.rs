@@ -36,6 +36,7 @@ pub mod instances;
 pub mod kicad_import;
 pub mod library;
 pub mod library_graphics;
+mod limits;
 mod named_catalog;
 pub mod net_classes;
 pub mod net_labels;
@@ -13480,9 +13481,7 @@ impl Session {
     fn place_symbol_from(&mut self, definition: Arc<SymbolDefinition>, params: &Value, catalog: bool) -> Result<(), CommandError> {
         self.check_revision(params)?;
         let project = self.open_project()?;
-        if project.all_symbols().count() >= MAX_SYMBOLS {
-            return Err(CommandError::CapExceeded(format!("the schematic already has {MAX_SYMBOLS} symbols")));
-        }
+        limits::check("symbols", MAX_SYMBOLS, project.all_symbols().count() + 1).map_err(CommandError::CapExceeded)?;
         // A project keeps one copy per library, ID and revision: reuse the one it already saves.
         let same = |saved: &&Arc<SymbolDefinition>| {
             (&saved.library, &saved.id, saved.revision()) == (&definition.library, &definition.id, definition.revision())
@@ -14813,6 +14812,9 @@ fn declared_value<'a>(command: &Command, param: &Param, given: &'a Map<String, V
 }
 
 fn check_param_value(command: &Command, param: &Param, value: &Value) -> Result<(), CommandError> {
+    if let (ParamKind::TrackPath, Some(points)) = (param.kind, value.as_array()) {
+        board::track::validate_path_point_count(points.len()).map_err(CommandError::InvalidParams)?;
+    }
     if let Some(message) = param.kind.footprint_size_error(value) {
         return Err(CommandError::InvalidParams(format!("`{}` {message}", param.name)));
     }

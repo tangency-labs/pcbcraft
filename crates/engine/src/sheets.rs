@@ -334,9 +334,8 @@ impl Session {
             return Ok(None);
         }
         let mut project = transaction.open_project()?.clone();
-        if project.components.len() > MAX_SYMBOLS || project.sheets.iter().map(|s| s.wires.len()).sum::<usize>() > MAX_WIRES {
-            return Err(CommandError::CapExceeded("project exceeds the symbol or wire limit".into()));
-        }
+        crate::limits::check("part_instances", MAX_SYMBOLS, project.components.len()).map_err(CommandError::CapExceeded)?;
+        crate::limits::check("wires", MAX_WIRES, project.sheets.iter().map(|s| s.wires.len()).sum()).map_err(CommandError::CapExceeded)?;
         project.sheet_index = 0;
         Ok(Some((project, transaction)))
     }

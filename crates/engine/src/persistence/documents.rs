@@ -66,7 +66,13 @@ pub const MAX_STORED_BYTES: usize = MAX_DOCUMENTS_BYTES + super::assets::MAX_MOD
 
 /// The size limit of one project file: an embedded model asset, or any other document or asset.
 pub fn document_limit(path: &str) -> usize {
-    if super::assets::is_model_asset_path(path) { super::assets::MAX_MODEL_ASSET_BYTES } else { MAX_DOCUMENT_BYTES }
+    if super::assets::is_model_asset_path(path) {
+        super::assets::MAX_MODEL_ASSET_BYTES
+    } else if super::assets::is_asset_path(path) {
+        super::assets::MAX_ASSET_BYTES
+    } else {
+        MAX_DOCUMENT_BYTES
+    }
 }
 /// Adds the required authored Simulation setup document to the native project.
 pub(super) const SIMULATION_SETUP_PROJECT_FORMAT: &str = "pcbcraft-project/74";
@@ -3793,10 +3799,7 @@ fn check_document_entry(path: &str, bytes: &[u8]) -> Result<(), String> {
     if !is_document_path(path) {
         return Err(format!("{path}: unexpected project path"));
     }
-    if bytes.len() > MAX_DOCUMENT_BYTES {
-        return Err(format!("{path}: document exceeds its size limit"));
-    }
-    Ok(())
+    crate::limits::check("document_bytes", MAX_DOCUMENT_BYTES, bytes.len()).map_err(|error| format!("{path}: {error}"))
 }
 
 /// Report required or forbidden fields using the incoming envelope, not its layout alias.
@@ -4214,18 +4217,16 @@ pub(crate) fn check_omitted_document_bytes(
         let Some(document) = documents.get(path) else {
             return Ok(());
         };
-        if document.len().saturating_add(extra) > MAX_DOCUMENT_BYTES {
-            return Err(format!("{path}: document exceeds its size limit"));
-        }
+        crate::limits::check("document_bytes", MAX_DOCUMENT_BYTES, document.len().saturating_add(extra))
+            .map_err(|error| format!("{path}: {error}"))?;
         extra_total = extra_total.saturating_add(extra);
         Ok(())
     };
     check_extra(omitted_instances)?;
     check_extra(omitted_board)?;
     let entry = documents.get(ENTRY_POINT).map_or(0, Vec::len);
-    if entry.saturating_add(entry_extra) > MAX_DOCUMENT_BYTES {
-        return Err(format!("{ENTRY_POINT}: document exceeds its size limit"));
-    }
+    crate::limits::check("document_bytes", MAX_DOCUMENT_BYTES, entry.saturating_add(entry_extra))
+        .map_err(|error| format!("{ENTRY_POINT}: {error}"))?;
     let models = super::assets::model_bytes(documents.iter().map(|(path, bytes)| (path.as_str(), bytes.len())));
     let total = documents.values().map(Vec::len).sum::<usize>() - models;
     if total.saturating_add(extra_total) > MAX_DOCUMENTS_BYTES {
@@ -5631,10 +5632,7 @@ impl DocumentsEncoder {
                 }
                 _ => return Err("document encoding is already complete".to_owned()),
             }
-            if self.bytes.len() > document_byte_limit {
-                self.size_limit_exceeded = true;
-                return Err("encoded document exceeds its size limit".to_owned());
-            }
+            self.check_document_size(document_byte_limit)?;
         }
         Ok(None)
     }
@@ -5699,10 +5697,7 @@ impl DocumentsEncoder {
     fn finish_instance_document(&mut self, tail: InstanceTail) -> Result<(), String> {
         let path = self.project.instances_document_path();
         self.bytes.extend_from_slice(instance_document_tail(path.is_some(), tail));
-        if self.bytes.len() > MAX_DOCUMENT_BYTES {
-            self.size_limit_exceeded = true;
-            return Err("Encoded instance document exceeds its size limit.".into());
-        }
+        self.check_document_size(MAX_DOCUMENT_BYTES)?;
         self.store_buffer(path.unwrap_or_else(|| ENTRY_POINT.into()));
         self.start_sheet()?;
         Ok(())
@@ -5840,13 +5835,15 @@ impl DocumentsEncoder {
         self.first = true;
     }
 
+    /// Remember a byte-limit refusal so the encoder can retry with compact memberships.
+    fn check_document_size(&mut self, maximum: usize) -> Result<(), String> {
+        crate::limits::check("document_bytes", maximum, self.bytes.len()).inspect_err(|_| self.size_limit_exceeded = true)
+    }
+
     /// Close the last array and object and retain the exact bytes under the document's path.
     fn finish_document(&mut self, path: String) -> Result<(), String> {
         self.bytes.extend_from_slice(DOCUMENT_END);
-        if self.bytes.len() > MAX_DOCUMENT_BYTES {
-            self.size_limit_exceeded = true;
-            return Err(format!("{path}: encoded document exceeds its size limit"));
-        }
+        self.check_document_size(MAX_DOCUMENT_BYTES).map_err(|error| format!("{path}: {error}"))?;
         self.store_buffer(path);
         Ok(())
     }
@@ -5897,10 +5894,9 @@ struct BoardByteCounter(usize);
 impl Write for BoardByteCounter {
     /// Refuse the first excess byte; never return a partial successful write.
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        if bytes.len() > MAX_DOCUMENT_BYTES - self.0 {
-            return Err(std::io::Error::other(format!("board document exceeds the {} MiB limit", MAX_DOCUMENT_BYTES / (1024 * 1024))));
-        }
-        self.0 += bytes.len();
+        let count = self.0 + bytes.len();
+        crate::limits::check("document_bytes", MAX_DOCUMENT_BYTES, count).map_err(std::io::Error::other)?;
+        self.0 = count;
         Ok(bytes.len())
     }
 
@@ -7459,7 +7455,10 @@ mod tests {
                 assert!(too_large.step_records(1, written).unwrap().is_none());
                 return false;
             }
-            assert_eq!(too_large.step_records(1, written - 1).unwrap_err(), "encoded document exceeds its size limit");
+            assert_eq!(
+                too_large.step_records(1, written - 1).unwrap_err(),
+                format!("limit document_bytes ({}) exceeded: count {written}", written - 1)
+            );
             assert!(too_large.size_limit_exceeded);
             assert_eq!(too_large.phase, 34);
             true
@@ -7543,7 +7542,8 @@ mod tests {
         let written = reference.bytes.len();
         assert!(fits.step_records(1, written).unwrap().is_none());
         assert_eq!(fits.bytes, reference.bytes);
-        assert_eq!(too_large.step_records(1, written - 1).unwrap_err(), "encoded document exceeds its size limit");
+        let expected = format!("limit document_bytes ({}) exceeded: count {written}", written - 1);
+        assert_eq!(too_large.step_records(1, written - 1).unwrap_err(), expected);
         assert!(too_large.size_limit_exceeded);
         assert_eq!(too_large.phase, super::BOARD_RELATIONS);
         assert!(reference.step(1).unwrap().is_none());
@@ -7885,18 +7885,21 @@ mod tests {
         docs.insert(ENTRY_POINT.to_owned(), vec![b' '; MAX_DOCUMENT_BYTES]);
         docs.insert(instances_path.clone(), vec![b' '; MAX_DOCUMENT_BYTES - 8]);
         assert!(check_omitted_document_bytes(&docs, 0, Some((&instances_path, 8)), None).is_ok());
-        assert!(check_omitted_document_bytes(&docs, 0, Some((&instances_path, 9)), None).unwrap_err().contains(&instances_path));
+        let instances_err = check_omitted_document_bytes(&docs, 0, Some((&instances_path, 9)), None).unwrap_err();
+        assert!(instances_err.contains(&instances_path) && crate::limits::reports_document_overflow(&instances_err), "{instances_err}");
 
         docs.remove(&instances_path);
         docs.insert(board_path.clone(), vec![b' '; MAX_DOCUMENT_BYTES - 10]);
         assert!(check_omitted_document_bytes(&docs, 0, None, Some((&board_path, 10))).is_ok());
-        assert!(check_omitted_document_bytes(&docs, 0, None, Some((&board_path, 11))).unwrap_err().contains(&board_path));
+        let board_err = check_omitted_document_bytes(&docs, 0, None, Some((&board_path, 11))).unwrap_err();
+        assert!(board_err.contains(&board_path) && crate::limits::reports_document_overflow(&board_err), "{board_err}");
 
         // When instances are embedded in project.json (schematic-only), omitted instances bytes
         // share project.json's per-document limit with omitted entry bytes.
         docs.insert(ENTRY_POINT.to_owned(), vec![b' '; MAX_DOCUMENT_BYTES - 12]);
         assert!(check_omitted_document_bytes(&docs, 5, Some((ENTRY_POINT, 7)), None).is_ok());
-        assert!(check_omitted_document_bytes(&docs, 5, Some((ENTRY_POINT, 8)), None).unwrap_err().contains(ENTRY_POINT));
+        let entry_err = check_omitted_document_bytes(&docs, 5, Some((ENTRY_POINT, 8)), None).unwrap_err();
+        assert!(entry_err.contains(ENTRY_POINT) && crate::limits::reports_document_overflow(&entry_err), "{entry_err}");
 
         // Folder total counts omitted project.json, instances.json, and board.json bytes.
         docs.insert(ENTRY_POINT.to_owned(), vec![b' '; 10]);
@@ -8920,7 +8923,7 @@ mod tests {
         assert_eq!(header.index, 1, "exactly the first group record fit");
         let mut capped_whole = super::BoardByteCounter(super::MAX_DOCUMENT_BYTES - allowed);
         assert_eq!(board_metadata_header(&mut capped_whole, &project, super::CURRENT_BOARD_FORMAT).unwrap_err(), error);
-        assert!(error.contains(&format!("{} MiB", super::MAX_DOCUMENT_BYTES / (1024 * 1024))), "{error}");
+        assert!(crate::limits::reports_document_overflow(&error), "{error}");
     }
 
     /// In the copper job's size check (not only the Save codec), a saved baseline with many net
@@ -8994,5 +8997,42 @@ mod tests {
         // silent, so at least two units per name and three per terminal write nothing.
         assert!(silent_units >= 2 * NAMES + 3 * PARTS as usize, "{silent_units} silent units");
         assert!(baseline_units >= 3 * NAMES + 4 * PARTS as usize);
+    }
+}
+
+#[cfg(test)]
+mod byte_limit_tests {
+    use super::*;
+
+    /// Exactly the cap fits; a failed one-byte write reports the attempted count and accepts nothing.
+    #[test]
+    fn board_byte_counter_reports_the_first_excess_byte() {
+        let maximum = MAX_DOCUMENT_BYTES;
+        let mut counter = BoardByteCounter(maximum - 1);
+        assert_eq!(counter.write(b" ").unwrap(), 1);
+        assert_eq!(counter.0, maximum);
+        let error = counter.write(b" ").unwrap_err();
+        assert_eq!(error.to_string(), format!("limit document_bytes ({maximum}) exceeded: count {}", maximum + 1));
+        assert_eq!(counter.0, maximum);
+    }
+
+    /// The buffered writer counts closing bytes before retaining the finished document.
+    #[test]
+    fn document_encoder_reports_the_first_excess_byte() {
+        let mut session = crate::Session::default();
+        session.apply("project.new", &serde_json::json!({})).unwrap();
+        let mut encoder = DocumentsEncoder::new(session.snapshot().unwrap());
+        let maximum = MAX_DOCUMENT_BYTES;
+        let body = maximum - DOCUMENT_END.len();
+        encoder.bytes.resize(body, b' ');
+        encoder.finish_document(ENTRY_POINT.into()).unwrap();
+        assert_eq!(encoder.documents[ENTRY_POINT].len(), maximum);
+        assert!(!encoder.size_limit_exceeded);
+        encoder.bytes = encoder.documents.remove(ENTRY_POINT).unwrap();
+        encoder.bytes.truncate(body + 1);
+        let error = encoder.finish_document(ENTRY_POINT.into()).unwrap_err();
+        assert_eq!(error, format!("{ENTRY_POINT}: limit document_bytes ({maximum}) exceeded: count {}", maximum + 1));
+        assert!(encoder.size_limit_exceeded);
+        assert!(!encoder.documents.contains_key(ENTRY_POINT));
     }
 }
