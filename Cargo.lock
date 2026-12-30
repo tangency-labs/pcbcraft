@@ -3984,6 +3984,7 @@ dependencies = [
  "js-sys",
  "keyring",
  "log",
+ "muda",
  "pcbcraft-board-solid",
  "pcbcraft-chrome",
  "pcbcraft-engine",

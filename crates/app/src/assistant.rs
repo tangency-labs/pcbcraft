@@ -316,6 +316,8 @@ impl Assistant {
         }
         self.window_placed = true;
         ctx.show_viewport_immediate(egui::ViewportId::from_hash_of("pcbcraft_assistant"), builder, |ui, class| {
+            #[cfg(target_os = "macos")]
+            crate::menu_bar::deliver(ui.ctx(), keymap);
             if class != egui::ViewportClass::EmbeddedWindow {
                 let (outer, inner, close) = ui.ctx().input(|input| {
                     let viewport = input.viewport();

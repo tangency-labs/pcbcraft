@@ -111,6 +111,8 @@ mod live_control;
 mod live_editor;
 mod manufacturing;
 mod matching_group_editor;
+#[cfg(any(target_os = "macos", test))]
+mod menu_bar;
 mod model_frame;
 #[cfg(not(target_arch = "wasm32"))]
 mod model_preview;
@@ -638,6 +640,14 @@ pub struct PcbApp {
     integrated_titlebar: bool,
     #[cfg(not(target_arch = "wasm32"))]
     assistant: assistant::Assistant,
+    #[cfg(target_os = "macos")]
+    menu_bar: Option<menu_bar::Installed>,
+    /// A text field of the focused window has the keyboard, so Undo is the field's.
+    #[cfg(any(target_os = "macos", test))]
+    menu_typing: bool,
+    /// Menu choices without a key, for the library editor of the window being drawn.
+    #[cfg(any(target_os = "macos", test))]
+    menu_unbound: Vec<&'static str>,
     session: Session,
     library_editors: library_editors::Editors,
     pending_part_navigation: Option<u64>,
@@ -5030,6 +5040,8 @@ impl PcbApp {
         self.poll_route_previews();
         #[cfg(not(target_arch = "wasm32"))]
         self.present_package_status();
+        #[cfg(target_os = "macos")]
+        self.menu_bar_tick(&ctx);
         if self.views.hosts.contains_key(&editor_layout::HostId::ROOT) {
             self.editor_host_frame(ui, self.integrated_titlebar);
             let loading = self.startup_loading();
@@ -5135,6 +5147,8 @@ impl PcbApp {
         #[cfg(not(target_arch = "wasm32"))]
         let painted_dialog = std::mem::discriminant(&self.dialog);
         pcbcraft_chrome::automation::begin(ui.ctx(), observing);
+        #[cfg(any(target_os = "macos", test))]
+        self.deliver_menu_actions(&ctx);
         let workspace = self.editor_host_contents(ui, integrated_titlebar);
         self.paint_frame_rate(ui, workspace);
         // Native host gestures remain outside every workspace's early return,
@@ -5429,6 +5443,8 @@ impl eframe::App for PcbApp {
             let _pass = diagnostics::ui_pass(ctx);
             let now = self.autosave.now();
             self.native_project_tick(ctx, now);
+            #[cfg(target_os = "macos")]
+            self.menu_bar_tick(ctx);
         }
     }
 

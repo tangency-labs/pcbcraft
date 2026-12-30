@@ -377,7 +377,7 @@ fn select_symbol(harness: &mut Harness<'_, PcbApp>, name: &str) {
 
 /// Create through the File menu, then give editing fixtures their fixed zoom and origin.
 /// Startup tests use the Home card directly to exercise the shipped initial framing.
-fn new_project(harness: &mut Harness<'_, PcbApp>) {
+pub(super) fn new_project(harness: &mut Harness<'_, PcbApp>) {
     choose(harness, "File", "New Project");
     harness.state_mut().views.active.camera = canvas_camera::Camera::default();
     harness.run();
