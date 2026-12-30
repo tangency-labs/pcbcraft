@@ -117,6 +117,7 @@ supported versions and deferred work before extending a format or consumer.
 | EasyEDA Pro interchange | [Overview](formats/easyeda-pro-interchange.md) · [EasyEDA Pro board and schematic reader and import](formats/easyeda-pro-reader.md): `.epru`/`.epro2` framing, supported board/footprint and schematic conversion, reported omissions and refusals · [Board export](formats/easyeda-pro-export.md): `pcb.export_easyeda_pro` and `pcbcraft-cli export-easyeda` |
 | EasyEDA Pro schematic export | [Schematic export, observed format and unverified areas](formats/easyeda-pro-schematic-export.md) |
 | Specctra interchange | [DSN export for external autorouters](formats/specctra-dsn-export.md) |
+| IDF interchange | [IDF 3.0 board and library export for mechanical tools](formats/idf-export.md) |
 | Netlist export | [JSON netlist format](formats/netlist-format.md) · [Schema, format 1](schemas/netlist-v1.schema.json) · [Schema, format 2 (board)](schemas/netlist-v2.schema.json) |
 | Schematic document output | [Schematic PDF](manufacturing/schematic-pdf.md) |
 | Object identities | [Identity inventory](formats/object-identity.md) |

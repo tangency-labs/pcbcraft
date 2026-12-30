@@ -998,7 +998,8 @@ Library and View ribbon tabs, canvas, Browser and Properties. Switch back to
 **Schematic** or **PCB layout** through the same picker; the definition's history
 and pending fields remain available when you return. Select a primitive
 on the canvas or in Browser, edit its Properties and choose **Apply**.
-**More properties…** expands the same draft; lengths accept mm, mil or inches.
+**More properties…** expands the same draft; closing it without **Apply**
+discards the unapplied fields. Lengths accept mm, mil or inches.
 All four editors share wheel/pinch zoom up to 102400%; **View → Fit**
 frames the definition in the canvas clear of the panels.
 The picker’s split and window icons open a definition beside the current pane

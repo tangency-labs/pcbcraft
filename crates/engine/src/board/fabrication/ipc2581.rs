@@ -481,8 +481,9 @@ impl BoardView<'_> {
     ///
     /// # Errors
     ///
-    /// Refuses what the Gerber export refuses, a board in more than one piece, and a board whose
-    /// parts no longer match the schematic, whose bill of materials would be wrong.
+    /// Refuses what the Gerber export refuses, a board in more than one piece, a board whose
+    /// parts no longer match the schematic, whose bill of materials would be wrong, and duplicate
+    /// references in the exported bill of materials or placements.
     fn ipc2581(self, variant: Option<&assembly::variants::Variant>) -> Result<Export, CommandError> {
         let project = self.project();
         assembly::unsynchronized(project)?;
@@ -493,6 +494,7 @@ impl BoardView<'_> {
         let frame = fabrication.origin.frame();
         let profile = self.one_piece(frame).map_err(CommandError::Unavailable)?;
         let tables = Tables::new(project, variant)?;
+        tables.check_assembly_references()?;
         let rows = tables.bom_rows();
         let mut findings = Vec::new();
 
@@ -633,13 +635,15 @@ impl BoardView<'_> {
     }
 }
 
-/// BOM rows that order the same part, in row order. Rows with the same cells but different
-/// `packages` stay apart: two footprints can share a name, and each line states one pin count.
+/// BOM rows that order the same part, in row order. Component rows with the same cells but
+/// different `packages` stay apart: two footprints can share a name, and each line states one pin
+/// count. Attached `bom_only` rows ignore their owners' packages and group by cells alone.
 fn bom_lines<'r>(rows: &'r [BomRow], packages: &BTreeMap<u64, Key>) -> Vec<Vec<&'r BomRow>> {
     let mut lines: Vec<Vec<&BomRow>> = Vec::new();
     let mut index = BTreeMap::new();
     for row in rows {
-        let line = *index.entry((&row.cells, packages.get(&row.ordinal))).or_insert_with(|| {
+        let package = if row.bom_only { None } else { packages.get(&row.ordinal) };
+        let line = *index.entry((&row.cells, package)).or_insert_with(|| {
             lines.push(Vec::new());
             lines.len() - 1
         });
@@ -661,6 +665,8 @@ struct PartNumbers<'a> {
 impl<'a> PartNumbers<'a> {
     /// Name each line by its MPN, or by its value and footprint without one. A name the format
     /// cannot hold is changed, and a taken one gets a suffix; both are added to `findings`.
+    /// Attached `bom_only` rows receive their own line IDs but are omitted from `line_of` so they
+    /// never map their owner's placement ordinal to an attachment line.
     fn new(lines: Vec<Vec<&'a BomRow>>, findings: &mut Vec<Value>) -> Self {
         let mut names = Names::default();
         let mut line_of = BTreeMap::new();
@@ -669,7 +675,7 @@ impl<'a> PartNumbers<'a> {
             let cell =
                 |header: &str| line.first().and_then(|row| row.cells.iter().find(|(name, _)| name == header)).map_or("", |(_, value)| value.as_str());
             let wanted = if cell("MPN").is_empty() { format!("{} {}", cell("Value"), cell("Footprint")) } else { cell("MPN").to_owned() };
-            line_of.extend(line.iter().map(|row| (row.ordinal, index)));
+            line_of.extend(line.iter().filter(|row| !row.bom_only).map(|row| (row.ordinal, index)));
             let number = names.allocate(wanted.trim(), "Part");
             // A line without an MPN, value or footprint has no name of its own to change.
             if !wanted.trim().is_empty() {
@@ -752,8 +758,11 @@ impl<'a> Sheet<'a> {
         Some((self.references.get(reference)?, pin))
     }
 
-    /// Write the bill of materials: one line per group, then the placed parts it excludes, which
-    /// the format still needs listed. Returns the number of lines.
+    /// Write the bill of materials: one line per group (summing each fitted row's stored
+    /// `quantity`), then the placed parts it excludes, which the format still needs listed.
+    /// Attached `bom_only` lines use category `MECHANICAL`, omit `pinCount`, allocate
+    /// `<reference>-BOM` references without claiming their owner's placement, and are excluded
+    /// from `unplaced_part` counts. Returns the number of lines.
     fn bom(&self, xml: &mut Xml, name: &str, step: &str, assembly: &str, numbers: &PartNumbers<'_>, findings: &mut Vec<Value>) -> usize {
         let placed: BTreeMap<_, _> = self.components.iter().map(|component| (component.placement.component, component)).collect();
         // Parts of the BOM without a placement still need a reference of their own.
@@ -767,19 +776,26 @@ impl<'a> Sheet<'a> {
         for (number, line) in &numbers.lines {
             let Some(first) = line.first() else { continue };
             let cell = |header: &str| first.cells.iter().find(|(name, _)| name == header).map_or("", |(_, value)| value.as_str());
-            let quantity = line.iter().filter(|row| row.fitted).count().to_string();
+            let quantity = line.iter().filter(|row| row.fitted).map(|row| row.quantity as u64).sum::<u64>().to_string();
+            let category = if first.bom_only { "MECHANICAL" } else { "ELECTRICAL" };
             let mut attributes = vec![("OEMDesignNumberRef", number.clone()), ("quantity", quantity)];
-            if let Some(component) = placed.get(&first.ordinal) {
+            if !first.bom_only
+                && let Some(component) = placed.get(&first.ordinal)
+            {
                 attributes.push(("pinCount", self.packages[component.package].pads.len().to_string()));
             }
-            attributes.push(("category", "ELECTRICAL".into()));
+            attributes.push(("category", category.into()));
             if !cell("Description").is_empty() {
                 attributes.push(("description", cell("Description").to_owned()));
             }
             xml.open("BomItem", &attributes.iter().map(|(name, value)| (*name, value.as_str())).collect::<Vec<_>>());
             for row in line {
                 let populate = row.fitted.to_string();
-                if let Some(component) = placed.get(&row.ordinal) {
+                if row.bom_only {
+                    // Identify the attachment without claiming its owner's package or placement.
+                    let written = names.allocate(&format!("{}-BOM", row.reference), "Part");
+                    xml.empty("RefDes", &[("name", &written), ("populate", &populate)]);
+                } else if let Some(component) = placed.get(&row.ordinal) {
                     listed.insert(row.ordinal);
                     self.ref_des(xml, component, &populate);
                 } else {
@@ -789,7 +805,7 @@ impl<'a> Sheet<'a> {
                     xml.empty("RefDes", &[("name", &written), ("populate", &populate)]);
                 }
             }
-            xml.open("Characteristics", &[("category", "ELECTRICAL")]);
+            xml.open("Characteristics", &[("category", category)]);
             for (header, value) in first.cells.iter().filter(|(header, value)| !value.is_empty() && header != "Description") {
                 textual(xml, header, value);
             }

@@ -761,7 +761,7 @@ fn clearance_message(a: &Item, b: &Item, distance: f64, clearance_nm: i64) -> St
 
 /// Use the full check's item order for text and a canonical item key for the report.
 fn clearance_finding(items: &[Item], decision: super::clearance::Decision) -> Option<Violation> {
-    if !decision.clearance_violation {
+    if !decision.reportable() {
         return None;
     }
     let (a, b) = (&items[decision.first?], &items[decision.second]);
@@ -1792,7 +1792,9 @@ impl BoardView<'_> {
     }
 
     /// Require a closed Board Outline, every copper item on the board, and copper at least the
-    /// edge clearance from every outline segment. Closed contours whose boundaries meet are
+    /// edge clearance from every outline segment. A gap short of the edge clearance by no more
+    /// than the whole-nanometre rounding slack
+    /// ([`ROUNDING_SLACK_NM`](super::clearance::ROUNDING_SLACK_NM)) passes. Closed contours whose boundaries meet are
     /// grouped into one union component and reported as `ambiguous_outline`, while disjoint
     /// contours continue to nest by even-odd parity so a cut-out away from an overlap stays a
     /// cut-out and names its drawing. Penetration remains a finding at zero required clearance.
@@ -1863,11 +1865,7 @@ impl BoardView<'_> {
             }
             let (distance, crosses) = edge_gap(edges, &item.contour);
             let required = rules.edge_clearance_nm as f64;
-            let below = if item.contour.arc_geometry().is_some() {
-                distance < required - super::arc::geometry::CONTACT_TOLERANCE_NM
-            } else {
-                distance < required
-            };
+            let below = super::clearance::short_of_rule(distance, required);
             if crosses || below {
                 found.push(Violation {
                     origin: Origin::Standard,
@@ -2828,7 +2826,7 @@ mod mask_tests;
 #[cfg(test)]
 mod parallel_tests;
 
-mod courtyard;
+pub(super) mod courtyard;
 pub(super) mod curved_outline;
 mod holes;
 pub(in crate::board) use holes::{drilled_holes, same_net as same_drill_net, violates as violates_drill_spacing};

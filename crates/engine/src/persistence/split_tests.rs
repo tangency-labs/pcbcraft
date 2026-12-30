@@ -756,6 +756,119 @@ fn project_with_sizing_target_and_panel_round_trips_and_keeps_format_86_readable
     assert_eq!(without_panel, sizing_only);
 }
 
+/// A project with sizing targets (/86) and a panel recipe (/87) advances to project/88 only when
+/// BOM-only parts are present, round-trips all three settings intact (including with either sizing
+/// or panel omitted), and returns to /87 and /86 as BOM-only parts and the panel are removed.
+#[test]
+fn project_with_sizing_panel_and_bom_only_parts_round_trips_format_88() {
+    use super::documents::{BOM_PARTS_PROJECT_FORMAT, PANEL_PROJECT_FORMAT, refuse_newer_format};
+    let mut s = Session::default();
+    s.apply("project.new", &json!({"create_board":true})).unwrap();
+    apply(&mut s, PLACE_SYMBOL, json!({"definition":"resistor","x_nm":0,"y_nm":0}));
+    apply(&mut s, crate::net_labels::ADD, json!({"name":"VIN","style":"local","x_nm":0,"y_nm":10_160_000}));
+    apply(&mut s, crate::net_classes::CREATE, json!({"name":"Power","rules":{}}));
+    let (board, component_id, class_target, net_target) = {
+        use crate::nets::{AnchorKind, NetAddress};
+        let project = s.project().unwrap();
+        let board = project.board_target().unwrap().board;
+        let component_id = project.components().next().unwrap().id();
+        let class_id = project.net_classes().definitions[0].id;
+        let label = project.net_labels().iter().find(|label| label.name == "VIN").unwrap();
+        let net_id = project.net_registry.records.iter().find(|r| r.primary.kind == AnchorKind::Label && r.primary.object == label.id).unwrap().id;
+        let net_address = NetAddress { project: project.id(), scope: project.net_scope(), net: net_id };
+        (board, component_id, json!({"kind":"net_class","project":project.id(),"class":class_id}), json!({"kind":"net","address":net_address}))
+    };
+
+    // Sizing targets select project/86.
+    let class_intent = json!({"allowed_temperature_rise":{"value":"10","unit":"K"}});
+    let net_intent = json!({"maximum_continuous_current":{"value":"3","unit":"A"}});
+    apply(&mut s, crate::nets::intent::SET, json!({"version":1,"target":class_target,"intent":class_intent}));
+    apply(&mut s, crate::nets::intent::SET, json!({"version":1,"target":net_target,"intent":net_intent}));
+    let sizing_only = documents(&s);
+    assert_eq!(document_format(&sizing_only[ENTRY_POINT]).as_deref(), Some("pcbcraft-project/86"));
+
+    // Adding a panel recipe advances to project/87 without using /88.
+    let recipe = Uuid::from_u128(0x88);
+    let panel_content = json!({
+        "name":"Panel","board":board,"units":"mm","file_stem":"panel","gerber_layers":[],"drill":true,
+        "panel":{
+            "rows":2,"columns":3,"spacing_nm":1_000_000,"rotations":[0,90],
+            "rails_nm":[4_000_000,0,0,0],"fiducials":[[2_000_000,2_000_000,1_000_000]],
+            "tooling_holes":[[6_000_000,2_000_000,2_000_000]]
+        }
+    });
+    apply(&mut s, crate::SET_OUTPUT_RECIPE, json!({"recipe":recipe,"content":panel_content}));
+    let sizing_and_panel = documents(&s);
+    assert_eq!(document_format(&sizing_and_panel[ENTRY_POINT]).as_deref(), Some("pcbcraft-project/87"));
+
+    // Attaching BOM-only parts advances to project/88 while keeping sizing targets and panel recipe.
+    let screw = json!({
+        "value":"M3 screw",
+        "quantity":4,
+        "manufacturer":"McMaster-Carr",
+        "mpn":"91292A113",
+        "description":"M3x8 socket head screw",
+        "fields":{"Cost":"$0.05"}
+    });
+    apply(&mut s, crate::part_instances::SET_FIELDS, json!({"edits":[{"component":component_id,"bom_parts":[screw]}]}));
+    let combined = documents(&s);
+    assert_eq!(document_format(&combined[ENTRY_POINT]).as_deref(), Some(BOM_PARTS_PROJECT_FORMAT));
+    assert_eq!(BOM_PARTS_PROJECT_FORMAT, "pcbcraft-project/88");
+
+    let reopened = decode_documents(&combined).unwrap();
+    assert!(has_current_write_formats(&combined, &reopened));
+    assert_eq!(reopened.net_classes(), s.project().unwrap().net_classes());
+    assert_eq!(reopened.net_registry, s.project().unwrap().net_registry);
+    assert_eq!(reopened.output_recipes(), s.project().unwrap().output_recipes());
+    assert_eq!(reopened.components().next().unwrap().bom_parts, s.project().unwrap().components().next().unwrap().bom_parts);
+    assert_eq!(encode_documents(reopened.clone()).unwrap(), combined);
+
+    let mut reopened_session = Session::default();
+    reopened_session.open_snapshot(reopened);
+    let class_report = reopened_session.execute(crate::nets::intent::INSPECT, &json!({"version":1,"target":class_target})).unwrap();
+    let net_report = reopened_session.execute(crate::nets::intent::INSPECT, &json!({"version":1,"target":net_target})).unwrap();
+    assert_eq!(class_report["intent"]["allowed_temperature_rise"], json!({"value":"10","unit":"K"}));
+    assert_eq!(net_report["intent"]["maximum_continuous_current"], json!({"value":"3","unit":"A"}));
+    let bom = reopened_session.execute(crate::EXPORT_BOM, &json!({"format":"csv","grouped":false})).unwrap();
+    assert!(bom["file"]["contents"].as_str().unwrap().contains("M3 screw"));
+
+    // A reader up to project/87 refuses project/88 as newer.
+    let refused_reader = refuse_newer_format(ENTRY_POINT, BOM_PARTS_PROJECT_FORMAT, PANEL_PROJECT_FORMAT).unwrap_err();
+    assert_eq!(refused_reader, newer(ENTRY_POINT, "pcbcraft-project/88", "pcbcraft-project/87"));
+
+    // Earlier formats refuse BOM-only parts; project/88 refuses missing BOM-only parts.
+    for earlier in ["pcbcraft-project/86", "pcbcraft-project/87"] {
+        let mut downgraded = combined.clone();
+        edit(&mut downgraded, ENTRY_POINT, |v| v["format"] = json!(earlier));
+        assert!(decode_documents(&downgraded).unwrap_err().contains("BOM-only parts require pcbcraft-project/88"));
+    }
+    let mut without_bom = combined.clone();
+    edit(&mut without_bom, ENTRY_POINT, |v| {
+        v["components"][0].as_object_mut().unwrap().remove("bom_parts");
+    });
+    assert!(decode_documents(&without_bom).unwrap_err().contains("that format requires them"));
+
+    // Panel recipes and sizing targets are each independently optional inside project/88.
+    apply(&mut s, crate::SET_OUTPUT_RECIPE, json!({"recipe":recipe,"content":Value::Null}));
+    let sizing_and_bom = documents(&s);
+    assert_eq!(document_format(&sizing_and_bom[ENTRY_POINT]).as_deref(), Some(BOM_PARTS_PROJECT_FORMAT));
+    assert_eq!(encode_documents(decode_documents(&sizing_and_bom).unwrap()).unwrap(), sizing_and_bom);
+    apply(&mut s, crate::SET_OUTPUT_RECIPE, json!({"recipe":recipe,"content":panel_content}));
+    assert_eq!(documents(&s), combined);
+
+    // Clearing BOM-only parts returns to project/87 with sizing + panel bytes unchanged.
+    apply(&mut s, crate::part_instances::SET_FIELDS, json!({"edits":[{"component":component_id,"bom_parts":[]}]}));
+    let after_clearing_bom = documents(&s);
+    assert_eq!(document_format(&after_clearing_bom[ENTRY_POINT]).as_deref(), Some("pcbcraft-project/87"));
+    assert_eq!(after_clearing_bom, sizing_and_panel);
+
+    // Removing the panel recipe returns to project/86 with sizing bytes unchanged.
+    apply(&mut s, crate::SET_OUTPUT_RECIPE, json!({"recipe":recipe,"content":Value::Null}));
+    let after_clearing_panel = documents(&s);
+    assert_eq!(document_format(&after_clearing_panel[ENTRY_POINT]).as_deref(), Some("pcbcraft-project/86"));
+    assert_eq!(after_clearing_panel, sizing_only);
+}
+
 /// A project saved with custom placement columns writes `pcbcraft-project/83`, so a reader that
 /// stops at `pcbcraft-project/82` refuses it as saved by a newer PCBCraft before inspecting the
 /// unknown `placement_columns` recipe field.
@@ -863,7 +976,7 @@ fn newer_document_formats_are_refused_as_newer() {
     apply(&mut s, PLACE_FOOTPRINT, json!({"symbol":symbol,"definition":"resistor-0402","mapping":{"1":"1","2":"2"},"x_nm":0,"y_nm":0}));
     let saved = documents(&s);
     let newest = |path: &str| match path {
-        ENTRY_POINT => super::documents::PANEL_PROJECT_FORMAT,
+        ENTRY_POINT => super::documents::BOM_PARTS_PROJECT_FORMAT,
         path if path.ends_with("/instances.json") => CURRENT_INSTANCES_FORMAT,
         path if path.ends_with("/board.json") => super::documents::TIED_PLANE_BOARD_FORMAT,
         path if path.starts_with("sheets/") => super::documents::DRAWING_LOCK_SHEET_FORMAT,
