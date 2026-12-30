@@ -76,7 +76,9 @@ together in one folder, for example in Git.
 **Capture → Ground** starts an ordinary GND symbol placement. **P** opens the
 **Parts Catalog** at the Power library, including GND, VCC, VCC (bar), +3V3 and
 +5V. The two VCC choices have different drawings and the same initial Value.
-Edit **Value** before placement to name the global rail. Power uses the same
+Edit **Value** before placement to name the global rail. You can also
+[make your own power symbol](libraries/properties-and-library-editors.md#make-a-power-symbol)
+in the Symbol Editor. Power uses the same
 component properties, independent fields and G/M/R tools as other symbols;
 **G** keeps connections while **M** leaves existing wiring in place.
 
@@ -438,6 +440,9 @@ form, the catalog closes and leaves a preview on the canvas; click to place it,
 the sheet, including Power entries with their chosen net name. **Cancel**, **Esc** or the header's **×** closes the large form without
 changing the project. On narrower hosts, a Library selector replaces its
 navigation pane; the smallest forms have Parts and Preview tabs.
+Drag a divider in the results table's header to widen a column and
+double-click it to restore the automatic width; the catalog remembers the
+widths, and each divider is the live target `dialog:column_divider:catalog_parts:{index}`.
 
 **Repeat placement**, enabled by default for new settings, keeps the chosen part or power symbol
 active after each placement, preserving its rotation until **Esc**. With it off,
@@ -463,6 +468,9 @@ A live MCP client reads each window's search text in `inspect_editor` as
 `catalog_query` and sets it with `window.set_catalog_query`, in either
 presentation. The command leaves the catalog as typing in **Search parts**
 does and places nothing; see [editing through live MCP](mcp.md#editing-through-live-mcp).
+It reads each window's library choice as `catalog_collection` and sets it with
+`window.set_catalog_collection`, which leaves the catalog as choosing the library
+there does.
 
 Drag the compact header to float the catalog or release it near an edge to dock.
 Its **…** menu also offers **Float**, **Dock left** and **Dock right**. The chevron
@@ -558,6 +566,9 @@ undriven inputs, conflicting drivers, open-collector or open-emitter nets withou
 [pin-type and interface conflicts](schematic/erc-pin-conflict-table.md),
 and, for part categories with a rating rule, [voltage ratings](schematic/voltage-ratings.md)
 against the declared net voltages. Parts it cannot compare are listed as not checked.
+An input tied to a power symbol, or held through a resistor to one or to a driven net, is not
+reported as undriven. The resistor is recognised as for a pull, below, but one marked
+do-not-populate does not count here.
 For open-collector and open-emitter nets, a pull must be a bundled resistor or a two-pin passive
 symbol with a resistor simulation model connecting the net to a power symbol or a net with a
 `power_out` pin (see the [ERC rule reference](automation/board-commands.md#electrical-rules-check)).
@@ -747,7 +758,9 @@ corner, and finishing keeps the shortened route in one undo step.
 user preference; the Modify menu offers the same toggle. Turn it off to keep detours and loops during editing, then use **Heal**
 on selected wires when you want cleanup. Commands that draw, place, move or attach
 support the optional `auto_heal` boolean with the same default; `schematic.heal_wires`
-always performs cleanup.
+always performs cleanup. A live MCP client reads the preference in `inspect_editor`
+under `preferences` and sets it with `app.set_preferences`, as `auto_heal_wires`; its
+own commands do not follow the preference and keep their `auto_heal` default.
 Crossings and nearby geometry remain disconnected. **Heal** applies the same cleanup
 to selected wires and connects old endpoints that exactly touch a pin; agents use
 `schematic.heal_wires` with `items` and `expected_revision`. Healing is part of the
@@ -862,6 +875,45 @@ or the single selected component when the pointer is elsewhere. Opening a link
 changes neither the project nor undo history; text entry, dialogs and active tools
 retain their keyboard input. Local document paths remain plain field values.
 
+### BOM-only parts
+
+The **BOM-only parts** tab of the expanded form attaches hardware such as screws,
+standoffs and heatsinks to the component. It is listed in the
+[bill of materials](manufacturing/bom-and-placement.md#bom-only-parts) without a
+symbol or footprint of its own, and stays out of the netlist and the placement file.
+
+1. Choose **Add BOM-only part** and enter its **Value** and **Quantity**, such as
+   `M3 screw` and `4`. **Manufacturer**, **MPN**, **Datasheet** and **Description** are optional.
+2. Choose **Save BOM-only parts**. If you also edited **General**, then choose **OK** to
+   apply those edits; **OK** asks you to save or reset the BOM-only parts first.
+   If only the BOM-only parts changed, **OK** saves them by itself.
+
+A component holds up to 32 BOM-only parts, each with a whole quantity from 1 to 10,000.
+Identical entries are refused; increase the quantity instead. **Remove** drops an entry
+and **Reset BOM-only parts** restores the saved list. When an entry is refused, your
+entries stay in the form with the reason. Deleting the component removes its BOM-only
+parts, and Undo restores both. The compact **Properties** card shows a summary of the
+saved parts. Agents use `bom_parts` in
+[`part.set_fields`](automation/part-commands.md), which can also
+set custom fields on them.
+
+Saving a project with BOM-only parts uses `pcbcraft-project/88`; removing the last
+BOM-only part and saving again returns to the format required by the remaining
+features. When desktop **Recovery snapshots** is enabled, attaching a BOM-only part
+can record a `/88` recovery state before you save, without changing the saved
+project. After a crash and a return to a `/87` or earlier build, that older build
+may still open the last saved project, yet it cannot recover any unsaved work
+(including unrelated edits) from a recovery entry whose replayed state contains an
+attachment, because recovery decodes the resulting project as a whole. A failed
+recovery leaves the entry intact; choose **Keep for later** rather than **Discard**,
+and recover the entry in a `/88`-capable build or copy its recovery files to a
+separate location before continuing on the older build, because **Keep for later**
+does not protect an unlocked entry from automatic cleanup (more than 14 days old or
+outside the newest 16 entries). See
+[native project storage](formats/native-project-storage.md#bom-only-part-records).
+
+### Library data, field text and attributes
+
 Placing a native part, or choosing or clearing its orderable part, fills these
 fields from the pinned library records in the same undo step. See
 [library data in instance fields](libraries/part-schema.md#library-data-in-instance-fields).
@@ -885,11 +937,19 @@ dragging; release commits its position and angle together, and Escape discards b
 restores automatic placement and default appearance for that field.
 
 The attributes beside placement record population and output/simulation exclusions.
+A part with **Do not populate** stays wired and connected as before, but the canvas draws
+each of its units in dimmed ink with a thin cross over the body and a small **DNP** tag after
+the reference (beside the body's top right corner when the reference is hidden). Selection and
+highlight colours still apply over the dimming. While a variant is previewed, the marks follow
+what that build fits instead. The Properties card shows the part's own *Do not populate* setting
+under the reference and value, and the [schematic PDF](manufacturing/schematic-pdf.md#fitted-parts-and-variants)
+prints the same marks.
 Board
 exclusion prevents new placement. With reviewed board updates enabled, excluding
 an existing placement stages its removal for Apply; otherwise remove its footprint before excluding
 its component. **Exclude from bill of materials** leaves the part out of both
-[BOM files](manufacturing/bom-and-placement.md) and **Exclude from pick-and-place files** out of
+[BOM files](manufacturing/bom-and-placement.md), though its attached
+[BOM-only parts](#bom-only-parts) stay listed, and **Exclude from pick-and-place files** out of
 the placement file only. **Exclude from simulation** leaves the part's model out of
 [Simulation](schematic/simulation.md) while its wires still define their nets. Power symbols
 such as GND and VCC still join their nets with this setting enabled, and GND can still set the
@@ -1053,8 +1113,15 @@ in the view. See
 [hiding one net's airwires](pcb/board-ratsnest.md#hiding-one-nets-airwires). Each ribbon group's caption, such as
 **Place ⌄**, opens a menu of the same actions.
 
+The arrow beside a net in the schematic Net Inspector folds its pins, or its
+sheets under **Across sheets**. A live MCP client reads the folding rows a
+window's card shows in `inspect_editor` as `net_inspector_rows`, and expands or
+folds one with `window.set_net_inspector_row`; see
+[editing through live MCP](mcp.md#editing-through-live-mcp).
+
 A project supports up to 64 sheets, either at the project root or nested under a parent. Right-click **Sheets** or a sheet row
 to create a sheet, or use **Sheets → New sheet**; a sheet row also offers **Rename Sheet…** and **Delete Sheet…**.
+The name field opens with a free **Sheet N** suggestion or the current name selected, so typing replaces it.
 Deleting a sheet removes its symbols and wires in one undo step. Parts with
 symbols on other sheets keep their footprints. When a part loses its last
 placed symbol, its footprint is removed immediately if it is outside the

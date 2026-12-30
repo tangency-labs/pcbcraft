@@ -32,7 +32,7 @@ mod drill_chart;
 mod file_attributes;
 pub mod ipc2581;
 mod object_attributes;
-mod opening_area;
+pub(crate) mod opening_area;
 mod opening_report;
 mod outline_view;
 mod plot;

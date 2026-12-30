@@ -2,6 +2,7 @@
 use super::*;
 use egui_kittest::{Harness, kittest::Queryable};
 
+mod auto_heal_preference;
 #[cfg(target_os = "linux")]
 mod native;
 #[cfg(target_os = "linux")]
@@ -2418,6 +2419,94 @@ fn named_board_setup_stages_layers_and_materials_until_apply() {
     }
 }
 
+/// IPC-2581 stackup controls on Profiles publish stable live targets and obey disabled/discard state.
+#[test]
+fn named_board_setup_ipc2581_controls_publish_live_targets() {
+    use pcbcraft_engine::{
+        EXPORT_STACKUP_IPC2581, INITIALIZE_BOARD_SETUP, SET_BOARD_SETUP, board::materials::Material, persistence::encode_documents,
+    };
+
+    for (width, compact, theme) in [(1600., false, crate::ThemeChoice::Dark), (700., true, crate::ThemeChoice::Light)] {
+        let mut h = ready_board();
+        h.set_size(egui::vec2(width, 1050.));
+        h.state_mut().preferences.theme = theme;
+        {
+            let session = &mut h.state_mut().session;
+            session
+                .apply(INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"resolve_existing_footprints":true,"expected_revision":session.revision()}))
+                .unwrap();
+            let mut setup = json!(session.project().unwrap().board_setup().unwrap());
+            let material = Material::new("Synthetic laminate".into()).unwrap();
+            let reference = material.reference();
+            setup["materials"] = json!([material]);
+            for (index, stratum) in setup["stackup"]["strata"].as_array_mut().unwrap().iter_mut().enumerate() {
+                if index.is_multiple_of(2) {
+                    stratum["thickness_nm"] = json!(35_001);
+                    stratum["thickness_tolerance_nm"] = json!(100);
+                    stratum["role"] = json!("signal");
+                    stratum["base_copper"] = json!({"weight_milli_oz":1001});
+                } else {
+                    stratum["thickness_nm"] = json!(200_003);
+                    stratum["thickness_tolerance_nm"] = json!(1001);
+                    stratum["construction"] = json!({"kind":"core","material":reference});
+                }
+            }
+            setup["stackup"]["finished_thickness_nm"] = json!(270_005);
+            setup["stackup"]["finished_thickness_tolerance_nm"] = json!(100_001);
+            let rev = session.revision();
+            session.apply(SET_BOARD_SETUP, &json!({"setup":setup,"expected_revision":rev})).unwrap();
+        }
+        let xml = {
+            let session = &mut h.state_mut().session;
+            let exported =
+                session.execute(EXPORT_STACKUP_IPC2581, &json!({"timestamp":"2026-01-01T00:00:00Z","expected_revision":session.revision()})).unwrap();
+            exported["ipc2581"]["xml"].as_str().unwrap().to_owned()
+        };
+        let revision = h.state().session.revision();
+        let before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+        let view = h.state().views.active.id().0;
+        h.run();
+
+        click_handle(&mut h, &format!("board_layers:{view}:setup"));
+        if compact {
+            click_handle(&mut h, "board_setup:page");
+        }
+        click_handle(&mut h, "board_setup:page:profiles");
+
+        let handles = command(&mut h, "ui.handles", json!({"window":0,"prefix":"board_setup:profiles:ipc2581:"})).unwrap();
+        let names: Vec<_> = handles["handles"].as_array().unwrap().iter().filter_map(|row| row["name"].as_str()).collect();
+        for expected in ["name", "import", "export"] {
+            let handle = format!("board_setup:profiles:ipc2581:{expected}");
+            assert!(names.contains(&handle.as_str()), "{handles}");
+            assert!(command(&mut h, "ui.at", json!({"window":0,"handle":handle})).is_ok());
+        }
+        assert!(!names.contains(&"board_setup:profiles:ipc2581:discard"), "{handles}");
+
+        replace_named_text(&mut h, "board_setup:profiles:ipc2581:name", "stackup");
+        assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+
+        h.state_mut().deliver_ipc2581_import_for_test(xml);
+        h.run();
+        assert!(h.state().session.board_setup_preview().is_some());
+        assert!(command(&mut h, "ui.at", json!({"window":0,"handle":"board_setup:profiles:ipc2581:export"})).unwrap_err().contains("disabled"));
+
+        let discard = "board_setup:profiles:ipc2581:discard";
+        if command(&mut h, "ui.at", json!({"window":0,"handle":discard})).is_err() {
+            command(&mut h, "ui.scroll", json!({"window":0,"target":{"handle":"board_setup:profiles:ipc2581:name"},"delta_x":0,"delta_y":-640}))
+                .unwrap();
+            assert_eq!(finish(&mut h)["state"], "completed");
+            h.run();
+        }
+        click_handle(&mut h, discard);
+        assert!(h.state().session.board_setup_preview().is_none());
+        assert!(command(&mut h, "ui.at", json!({"window":0,"handle":discard})).is_err());
+        assert!(command(&mut h, "ui.at", json!({"window":0,"handle":"board_setup:profiles:ipc2581:export"})).is_ok());
+        assert_eq!(h.state().session.revision(), revision);
+        assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+        click_handle(&mut h, "button:Cancel");
+    }
+}
+
 /// Scroll the Board Setup page by its lowest visible stackup control until `handle` is published.
 fn reveal_stackup_handle(h: &mut Harness<'_, PcbApp>, handle: &str) {
     for _ in 0..20 {
@@ -4774,6 +4863,51 @@ fn named_pin_map_terminal_rows_and_released_pad_controls_work_through_ui_handles
     assert!(h.state().library_editors.parts[&id].has_pending_pin_map());
     click_handle(&mut h, &format!("{pin_map}:cancel"));
     assert!(!h.state().library_editors.parts[&id].has_pending_pin_map());
+}
+
+/// Each pad's terminal menu in the part editor is a live target, and so is each of its choices,
+/// keyed by terminal ID or `unassigned` and `unconnected`; a named pick edits the mapping.
+#[test]
+fn named_pad_terminal_menu_and_choices_work_through_ui_handles() {
+    use pcbcraft_engine::library::parts::{Package, Reference};
+    let mut h = ready();
+    h.set_size(egui::vec2(1600.0, 1400.0));
+    let ctx = h.ctx.clone();
+    let symbol = h.state().session.libraries().latest_symbol("basic-components", "connector").unwrap();
+    let symbol = Reference { library: symbol.library.clone(), id: symbol.id.clone(), revision: symbol.revision() };
+    let id = h.state_mut().new_part_document(&ctx, Some(symbol)).unwrap();
+    let mut record = h.state().library_editors.parts[&id].session.record().clone();
+    let pcbcraft_engine::part_authoring::Record::Part(part) = &mut record else { panic!() };
+    part.packages.insert(
+        "header".into(),
+        Package {
+            model: None,
+            name: "Header".into(),
+            footprint: Reference { library: "basic-components".into(), id: "header-1x02-254".into(), revision: 3 },
+            mapping: std::collections::BTreeMap::from([("1".into(), vec!["1".into()]), ("2".into(), vec!["2".into()])]),
+            unconnected_pads: Vec::new(),
+        },
+    );
+    let revision = h.state().library_editors.parts[&id].session.revision();
+    h.state_mut().replace_part_document(id, revision, record).unwrap();
+    h.run();
+    let names = |h: &mut Harness<'_, PcbApp>, prefix: &str| -> Vec<String> {
+        let handles = command(h, "ui.handles", json!({"window":0,"prefix":prefix})).unwrap();
+        handles["handles"].as_array().unwrap().iter().filter_map(|row| row["name"].as_str().map(str::to_owned)).collect()
+    };
+
+    let pad = format!("part_document:{id}:package:header:pad:1");
+    assert!(names(&mut h, &pad).contains(&pad), "missing {pad}");
+    click_handle(&mut h, &pad);
+    let options = names(&mut h, &format!("{pad}:option:"));
+    for key in ["unassigned", "unconnected", "1", "2"] {
+        let handle = format!("{pad}:option:{key}");
+        assert!(options.contains(&handle), "missing {handle} in {options:?}");
+    }
+    click_handle(&mut h, &format!("{pad}:option:unconnected"));
+    let pcbcraft_engine::part_authoring::Record::Part(part) = h.state().library_editors.parts[&id].session.record() else { panic!() };
+    assert_eq!(part.packages["header"].unconnected_pads, ["1"]);
+    assert!(!part.packages["header"].mapping.contains_key("1"));
 }
 
 /// Route › Pair is a live target: the Route menu row arms the tool, its width and gap are named

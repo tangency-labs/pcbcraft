@@ -298,6 +298,32 @@ fn a_bump_crossing_a_joined_spur_away_from_its_joint_is_refused() {
     assert_eq!((s.revision(), encode_documents(s.snapshot().unwrap()).unwrap()), (revision, before));
 }
 
+/// Copper that joins the segment partway along, on the side away from the bumps, would be
+/// left behind by a bump that lifts the track off it: the tuner refuses with its own reason
+/// and a hint, and the same tune clear of the joint is planned (#2100).
+#[test]
+fn a_meander_lifting_the_track_off_a_partway_joint_is_refused() {
+    let (mut s, _, _, _, middle, away) = tunable();
+    let segment = view(&s).tracks().iter().find(|t| t.id == middle).cloned().unwrap();
+    let length = (segment.end.x_nm - segment.start.x_nm).abs();
+    let mid = Point { x_nm: (segment.start.x_nm + segment.end.x_nm) / 2, y_nm: segment.start.y_nm };
+    // The spur leaves the middle of the segment toward the pads, opposite the bumps.
+    let spur_end = Point { x_nm: mid.x_nm, y_nm: mid.y_nm - 800_000 };
+    route(&mut s, segment.layer, &[mid, spur_end]).unwrap();
+    let spur = view(&s).tracks().iter().find(|t| (t.start, t.end) == (mid, spur_end)).unwrap().id;
+    let before = encode_documents(s.snapshot().unwrap()).unwrap();
+    let revision = s.revision();
+    let request = json!({"track":middle,"add_length_nm":2_000_000,"amplitude_max_nm":3_000_000,"layout":"packed","side":away,"dry_run":true});
+    let error = tune(&mut s, request).unwrap_err();
+    assert!(error.contains(&format!("track {spur}")) && error.contains("joins the segment partway along") && error.contains("from_nm"), "{error}");
+    assert_eq!((s.revision(), encode_documents(s.snapshot().unwrap()).unwrap()), (revision, before));
+    // A smaller bump in the first 3 mm leaves the joint, 4 mm along, on straight track.
+    assert!(length >= 8_000_000, "the fixture's segment is {length} nm");
+    let clear = json!({"track":middle,"add_length_nm":1_000_000,"amplitude_max_nm":3_000_000,"layout":"packed","side":away,
+        "spacing_nm":segment.width_nm,"from_nm":0,"to_nm":3_000_000,"dry_run":true});
+    tune(&mut s, clear).unwrap();
+}
+
 /// The same refusal for a joined arc track: a quarter circle of 3 mm radius leaves the segment's
 /// start toward the bump side, and the first bump, 2 mm along and over 2 mm tall, crosses it.
 #[test]

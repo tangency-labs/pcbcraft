@@ -87,33 +87,35 @@ fn fixture_on(layer_count: usize) -> Fixture {
     let pad = |s: &Session, at: (i64, i64), number: &str| json!({"footprint":footprint_at(s, at),"pad":number});
     let start = [pad(&s, places[0], "2"), pad(&s, places[1], "2")];
     let end = [pad(&s, places[2], "1"), pad(&s, places[3], "1")];
-    let net_of = |s: &Session, address: &Value| {
-        let board = view(s);
-        let membership = board
-            .footprints()
-            .find(|footprint| footprint.id == address["footprint"])
-            .and_then(|footprint| footprint.pads.into_iter().find(|pad| pad.number == address["pad"]))
-            .and_then(|pad| pad.net_membership)
-            .unwrap();
-        let project = s.project().unwrap();
-        project
-            .net_registry
-            .records
-            .iter()
-            .filter(|record| matches!(record.state, State::Active {}))
-            .find(|record| {
-                let target = ClassTarget::Persistent { project: project.id, scope: project.net_scope(), net: record.id };
-                matches!(resolve_net_membership(project, board, &target), Ok((resolved, _)) if resolved == membership)
-            })
-            .unwrap()
-            .id
-    };
     let (positive, negative) = (net_of(&s, &start[0]), net_of(&s, &start[1]));
     let pair = new_pair_id().unwrap();
     apply(&mut s, CREATE_PAIR, json!({"pair":pair,"name":"USB_D","positive":positive,"negative":negative}));
     let layer = copper_layers(&s)[0];
     let spare = footprint_at(&s, places[4]);
     Fixture { s, pair, layer, start, end, spare }
+}
+
+/// The active net record of the pad at `address`.
+fn net_of(s: &Session, address: &Value) -> Uuid {
+    let board = view(s);
+    let membership = board
+        .footprints()
+        .find(|footprint| footprint.id == address["footprint"])
+        .and_then(|footprint| footprint.pads.into_iter().find(|pad| pad.number == address["pad"]))
+        .and_then(|pad| pad.net_membership)
+        .unwrap();
+    let project = s.project().unwrap();
+    project
+        .net_registry
+        .records
+        .iter()
+        .filter(|record| matches!(record.state, State::Active {}))
+        .find(|record| {
+            let target = ClassTarget::Persistent { project: project.id, scope: project.net_scope(), net: record.id };
+            matches!(resolve_net_membership(project, board, &target), Ok((resolved, _)) if resolved == membership)
+        })
+        .unwrap()
+        .id
 }
 
 /// A route request along `centerline` at 0.2 mm width and 0.2 mm gap, from the start pads.
@@ -868,6 +870,38 @@ fn turns_straight_back_at_a_via_pair() {
     assert!(refused.contains("more than 90°"), "{refused}");
 }
 
+/// End pads in the opposite lane order to the start pads would make the tracks cross. The
+/// refusal says so and names the sides instead of reporting a clearance conflict that moving the
+/// centerline cannot fix (#2107). End pads in the start pads' order still route.
+#[test]
+fn refuses_end_pads_in_the_opposite_lane_order() {
+    let mut f = fixture();
+    let positive_end = f.end[0]["footprint"].clone();
+    let centerline = [p(7 * MM, 6 * MM), p(23 * MM, 6 * MM)];
+    let ended = |f: &Fixture| {
+        let mut params = request(f, &centerline);
+        params["end_positive"] = f.end[0].clone();
+        params["end_negative"] = f.end[1].clone();
+        params["dry_run"] = json!(true);
+        params
+    };
+    // The positive end pad moves from above the negative one to below it.
+    apply(&mut f.s, SET_FOOTPRINT_TRANSFORM, json!({"footprint":positive_end,"x_nm":25 * MM,"y_nm":9 * MM,"rotation":0}));
+    let revision = f.s.revision();
+    let params = ended(&f);
+    let refused = route(&mut f.s, params).unwrap_err();
+    assert!(refused.contains("opposite lane order"), "{refused}");
+    assert!(refused.contains("arrives on the left") && refused.contains("lies on the right"), "{refused}");
+    assert!(!refused.contains("clearance"), "{refused}");
+    assert_eq!(f.s.revision(), revision, "a refusal changes nothing");
+
+    // Back above it, on the other side of the centerline, the order matches and the pair routes.
+    apply(&mut f.s, SET_FOOTPRINT_TRANSFORM, json!({"footprint":positive_end,"x_nm":25 * MM,"y_nm":3 * MM,"rotation":0}));
+    let params = ended(&f);
+    let reply = route(&mut f.s, params).unwrap();
+    assert_eq!(reply["route_pair"]["positive_side"], "left");
+}
+
 /// A centerline vertex as a `layer_changes` row: the via pair at `at` takes both tracks to `layer`.
 fn change(at: usize, layer: Uuid) -> Value {
     json!({"at": at, "layer": layer})
@@ -1608,4 +1642,49 @@ fn measure_routes_with_only_a_pair_reports_a_retired_positive_side() {
     let target = serde_json::to_value(ClassTarget::Persistent { project: project.id, scope: project.net_scope(), net: positive }).unwrap();
     let explicit = route_length::measure_routes(&project, &json!({"pair": f.pair, "target": target}));
     assert!(matches!(explicit, Err(CommandError::Unavailable(_))), "{explicit:?}");
+}
+
+/// A fan never joins the coupled run through a stub: on the sensor-node example with its copper
+/// removed and header J3 moved so its first two pins sit 1.27 mm either side of the centerline's
+/// start, the pads are so close to a sharp first bend that the coupled start could only move up to
+/// a few nanometres before it. The route is either refused as turning
+/// back or has no leg under a micrometre and no turn sharper than 90° (#2106).
+#[test]
+fn a_fan_never_joins_the_coupled_run_through_a_stub() {
+    let mut s = Session::default();
+    s.open_snapshot(crate::persistence::decode_packed(include_bytes!("../../../../../../examples/sensor-node.pc")).unwrap().project);
+    let tracks: Vec<Uuid> = view(&s).tracks().iter().map(|track| track.id).collect();
+    let vias: Vec<Uuid> = view(&s).vias().iter().map(|via| via.id).collect();
+    apply(&mut s, "pcb.delete_tracks", json!({"tracks":tracks,"vias":vias}));
+    let pair = new_pair_id().unwrap();
+    // J3's pins 1 and 2, 2.54 mm apart, are on two nets; turned round, they sit at x -15.73 and
+    // -18.27 mm with the rest of the header farther left.
+    let (start_positive, start_negative) = (json!({"footprint":"footprint-242","pad":"1"}), json!({"footprint":"footprint-242","pad":"2"}));
+    let (positive, negative) = (net_of(&s, &start_positive), net_of(&s, &start_negative));
+    apply(&mut s, CREATE_PAIR, json!({"pair":pair,"name":"TP","positive":positive,"negative":negative}));
+    apply(&mut s, SET_FOOTPRINT_TRANSFORM, json!({"footprint":"footprint-242","x_nm":-20_810_000,"y_nm":9 * MM,"rotation":270}));
+    assert_eq!((pad_center(&s, &start_positive), pad_center(&s, &start_negative)), (p(-15_730_000, 9 * MM), p(-18_270_000, 9 * MM)));
+    let layer = copper_layers(&s)[0];
+    let request = json!({"pair":pair,"layer":layer,"width_nm":150_000,"gap_nm":300_000,
+        "centerline":[p(-17 * MM, 9 * MM), p(-15 * MM, 11 * MM), p(-11 * MM, 7 * MM)],
+        "start_positive":start_positive,"start_negative":start_negative,"dry_run":true});
+    match route(&mut s, request) {
+        Err(error) => assert!(error.contains("turn back"), "{error}"),
+        Ok(reply) => {
+            for member in ["positive", "negative"] {
+                let track = points(&reply, member);
+                for leg in track.windows(2) {
+                    assert!(
+                        geometry::distance(leg[0], leg[1]) >= 1_000.,
+                        "{member}: a {:.0} nm leg in {track:?}",
+                        geometry::distance(leg[0], leg[1])
+                    );
+                }
+                for corner in track.windows(3) {
+                    let turn = geometry::dot(geometry::direction(corner[0], corner[1]), geometry::direction(corner[1], corner[2]));
+                    assert!(turn >= -1e-9, "{member}: a turn of more than 90° at {:?} in {track:?}", corner[1]);
+                }
+            }
+        }
+    }
 }

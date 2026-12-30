@@ -22,7 +22,8 @@ use sha2::{Digest, Sha256};
 /// The command API compatibility version. Raise it only by an explicit decision that a published
 /// change breaks existing callers; backward-compatible catalog additions change
 /// [`catalog_revision`] instead, and the version never falls.
-pub const COMMAND_API_VERSION: u32 = 4;
+/// Version 5 requires explicit confirmation above the board removal limit.
+pub const COMMAND_API_VERSION: u32 = 5;
 
 /// The optional protocol features this build offers, so a client can check before relying on
 /// one. Features are only ever appended.

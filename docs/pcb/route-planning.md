@@ -688,6 +688,11 @@ The command refuses, with the board, revision and history unchanged:
   or the layer the route is already on), a change where the centerline turns, a change at the
   last vertex together with end pads, and a via pair without enough straight centerline either
   side for its via pitch (the vertex, segment, pitch and via size are named);
+- end pads in the opposite lane order to the start pads, so the two tracks would have to cross
+  (the side each track arrives on and the side its end pad lies on are named). Moving the
+  centerline cannot fix this: check the end pads, route to the pads at the other end of the pair,
+  or leave the end pads out and add the crossover by hand. Pads that do not sit clearly side by
+  side across the route at either end are not checked for order;
 - a fan that would turn back into the coupled run, or tracks and vias of the two members that
   come within their clearance of each other;
 - a new via drill that would overlap or touch an existing hole, of any net, or come closer

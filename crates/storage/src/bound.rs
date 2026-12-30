@@ -20,6 +20,13 @@ use std::{
     time::Instant,
 };
 
+#[derive(Clone, Copy)]
+enum ReadKind {
+    Document,
+    Asset,
+    Recovery,
+}
+
 #[cfg(test)]
 type OutputCheckpoint = Box<dyn FnMut(&str) -> io::Result<()>>;
 
@@ -297,11 +304,30 @@ impl Directory {
 
     /// Read a bounded regular leaf through its captured parent; an absent leaf remains absent.
     pub(super) fn read(&self, name: &str, limit: usize) -> io::Result<Option<Vec<u8>>> {
+        self.read_bounded(name, limit, ReadKind::Recovery)
+    }
+
+    /// The size error reports the observed document prefix, not the unchecked file length.
+    pub(super) fn read_document(&self, name: &str) -> io::Result<Option<Vec<u8>>> {
+        self.read_bounded(name, pcbcraft_engine::persistence::MAX_DOCUMENT_BYTES, ReadKind::Document)
+    }
+
+    /// Read a binary project asset up to `MAX_ASSET_BYTES` without reporting `document_bytes`.
+    pub(super) fn read_asset(&self, name: &str) -> io::Result<Option<Vec<u8>>> {
+        self.read_bounded(name, pcbcraft_engine::persistence::MAX_ASSET_BYTES, ReadKind::Asset)
+    }
+
+    /// Share the no-follow read while keeping document, asset and recovery diagnostics distinct.
+    fn read_bounded(&self, name: &str, limit: usize, kind: ReadKind) -> io::Result<Option<Vec<u8>>> {
         let Some(file) = self.open_file(name)? else { return Ok(None) };
         let mut bytes = Vec::new();
         file.take(limit as u64 + 1).read_to_end(&mut bytes)?;
         if bytes.len() > limit {
-            return Err(io::Error::other("Document exceeds size limit"));
+            return Err(io::Error::other(match kind {
+                ReadKind::Document => crate::document_size_error(limit, bytes.len()),
+                ReadKind::Asset => "asset payload is empty or exceeds its size limit".into(),
+                ReadKind::Recovery => "Document exceeds size limit".into(),
+            }));
         }
         Ok(Some(bytes))
     }
