@@ -44627,6 +44627,9 @@
       "params": {
         "additionalProperties": false,
         "properties": {
+          "auto_heal_wires": {
+            "type": "boolean"
+          },
           "autosave_minutes": {
             "enum": [
               0,
