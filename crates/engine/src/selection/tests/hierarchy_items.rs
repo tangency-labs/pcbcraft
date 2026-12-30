@@ -717,6 +717,29 @@ fn clockwise_and_counterclockwise_undo_each_other_on_an_odd_span() {
     }
 }
 
+/// Healing does not reuse the earlier nets when a label leaves its pin, even though every wire,
+/// including the stretched one of a part that moves too, keeps its ends.
+#[test]
+fn healing_rebuilds_the_nets_when_a_label_leaves_its_pin() {
+    let mut f = fixture();
+    let input = f.input();
+    let pin = f.parent().endpoint_position(WireEndpoint::SheetPin(input)).unwrap();
+    let params = json!({"sheet":f.parent.id(),"name":"ON_SHEET","style":"local","x_nm":pin.x_nm,"y_nm":pin.y_nm,"expected_revision":f.s.revision()});
+    f.s.apply(crate::net_labels::ADD, &params).unwrap();
+    let before = f.parent();
+    let label = before.net_labels()[0].id;
+    let joined = |p: &Project| {
+        let nets = p.connectivity();
+        nets.net_index_for_endpoint(WireEndpoint::NetLabel(label)) == nets.net_index_for_endpoint(WireEndpoint::SheetPin(input))
+    };
+    assert!(joined(&before));
+    let mut items = Selection::one_net_label(label);
+    items.symbols.insert(f.symbol.clone());
+    let moved = items.moved(&before, Point { x_nm: 0, y_nm: 20 * G }).unwrap();
+    let healed = moved.healed(&before, f.s.revision(), true).unwrap();
+    assert!(!joined(&healed));
+}
+
 /// A net label that sits on a sheet pin without a wire is not taken off it by a grab, rotate or
 /// mirror that leaves the sheet, and **M** still takes it off.
 #[test]
@@ -740,9 +763,16 @@ fn a_net_label_is_not_pulled_off_an_unselected_sheet_pin() {
         ("Mirroring", f.transform(parent, MIRROR_ITEMS, &items, Some("horizontal"))),
     ] {
         let error = result.unwrap_err().to_string();
-        assert!(error.contains(&format!("{verb} would disconnect label ON_SHEET from an unselected pin")), "{error}");
+        assert!(error.contains(&format!("{verb} would disconnect label ON_SHEET from a sheet pin. Select its sheet symbol too.")), "{error}");
     }
     assert!(Arc::ptr_eq(&before, &f.s.snapshot().unwrap()));
+    // Selecting the pin itself does not help when it slides along its edge and the label does not.
+    let mut both = Selection::one_net_label(label.id);
+    both.sheet_pins.insert(format!("label-{input}"));
+    let error = f.move_parent(&both, 2 * G, G).unwrap_err().to_string();
+    assert!(error.contains("Grabbing would disconnect label ON_SHEET from a sheet pin"), "{error}");
+    f.move_parent(&both, 0, G).unwrap();
+    f.s.apply("edit.undo", &Value::Null).unwrap();
     f.move_disconnected(parent, &items, 20 * G, false).unwrap();
     assert_eq!(f.parent().net_labels()[0].at, Point { x_nm: pin.x_nm, y_nm: pin.y_nm + 20 * G });
 }
@@ -766,6 +796,17 @@ fn a_grab_with_the_pins_wire_keeps_the_label_connected() {
     let mut items = Selection::one_hierarchical_label(label);
     assert!(f.grab_child(&items, 2 * G).unwrap_err().to_string().contains("BESIDE"));
     items.wires.insert(wire.id());
+    // A part that lands in the stretched run cuts it between its pins, and so the label's contact.
+    let params =
+        json!({"sheet":child.id(),"definition":"resistor","x_nm":pin.x_nm,"y_nm":pin.y_nm-10*G,"rotation":90,"expected_revision":f.s.revision()});
+    f.s.apply(PLACE_SYMBOL, &params).unwrap();
+    let c = f.child();
+    let part = c.symbols().iter().find(|symbol| symbol.position.y_nm == pin.y_nm - 10 * G).unwrap();
+    assert!(part.pins().iter().all(|at| at.x_nm == pin.x_nm && at.y_nm < pin.y_nm));
+    let mut cutting = items.clone();
+    cutting.symbols.insert(part.id());
+    let error = f.grab_child(&cutting, 20 * G).unwrap_err().to_string();
+    assert!(error.contains("Grabbing would disconnect label BESIDE from an unselected pin"), "{error}");
     f.grab_child(&items, 2 * G).unwrap();
     assert_eq!(f.anchor(label), Point { x_nm: pin.x_nm, y_nm: pin.y_nm + 2 * G });
     let c = f.child();
