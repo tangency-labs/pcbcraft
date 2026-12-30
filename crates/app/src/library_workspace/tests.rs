@@ -2694,6 +2694,42 @@ fn adoption_review_in_short_split_pane_scrolls_to_notes_fields_and_refusal() {
     assert_eq!(h.get_by_label("Back to Parts Library").rect(), back, "header Back must stay fixed while scrolling refusal");
 }
 
+/// Clicking Back to Parts Library finishes the click frame cleanly without falling through
+/// into an exhausted rect, requests an immediate repaint, and restores the Parts Library
+/// browser in the full pane on the next frame.
+#[test]
+fn adoption_review_back_closes_review_and_restores_parts_library_browser() {
+    let mut h = adoption_fixture();
+    h.state_mut().message = Some("Pending adoption notice".into());
+    h.run();
+
+    let pos = h.get_by_label("Back to Parts Library").rect().center();
+    h.hover_at(pos);
+    h.run();
+    let button = |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+    h.input_mut().events.extend([button(true), button(false)]);
+    h.step();
+
+    assert!(h.state().views.active.library.as_ref().unwrap().adoption.is_none(), "Back must close the adoption review");
+    assert_eq!(h.state().message, None, "Back must clear the adoption notice");
+    assert!(
+        h.query_by_label("Review library updates").is_none(),
+        "Back must not fall through to render the Parts Library browser into the exhausted pane rect on the same frame"
+    );
+    assert_eq!(
+        h.output().viewport_output[&egui::ViewportId::ROOT].repaint_delay,
+        std::time::Duration::ZERO,
+        "Back must request an immediate repaint so the Parts Library browser appears on the next frame"
+    );
+
+    h.run();
+    assert!(h.query_by_label("Back to Parts Library").is_none());
+    assert!(h.query_by_label("Review selected updates").is_none());
+    assert!(crate::tests::fully_visible(&h, "Review library updates"), "Parts Library browser must render cleanly in the pane");
+    let source = h.get_by_label("Native Parts Demo").rect();
+    assert!(source.is_positive() && source.height() > 0.0, "Parts Library tree must render with positive bounds: {source:?}");
+}
+
 /// Library notices sit in the painted status bar at the bottom of the window, not in the
 /// unpainted band under the ribbon, and the next Parts Library action replaces an old one
 /// so it no longer looks current (#614).

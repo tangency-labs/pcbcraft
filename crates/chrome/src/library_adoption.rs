@@ -165,16 +165,10 @@ pub fn section_bar(ui: &mut Ui, title: &str, controls_right: impl FnOnce(&mut Ui
 }
 
 /// Render one part's adoption change card: part reference and revision transition at
-/// the top, wrapped publisher notes grouped directly underneath, optional drawing
-/// notice, and aligned `Field` / `Before` / `After` columns below.
-pub fn change_card(
-    ui: &mut Ui,
-    header: &str,
-    drawing_changed: bool,
-    notes_header: impl FnOnce(&mut Ui),
-    notes: &[NoteEntry<'_>],
-    fields: &[FieldChange<'_>],
-) {
+/// the top, wrapped publisher notes (and any note paging controls) via `notes_section`
+/// directly underneath, optional drawing notice, and aligned `Field` / `Before` /
+/// `After` columns below.
+pub fn change_card(ui: &mut Ui, header: &str, drawing_changed: bool, notes_section: impl FnOnce(&mut Ui), fields: &[FieldChange<'_>]) {
     let t = Tokens::get();
     egui::Frame::new().fill(t.panel).stroke(Stroke::new(1.0, t.border)).corner_radius(t.radius_md).inner_margin(t.space_12).show(ui, |ui| {
         ui.set_width(ui.available_width().max(0.0));
@@ -182,8 +176,7 @@ pub fn change_card(
 
         ui.add(Label::new(RichText::new(header).font(fonts::interface_heading(ui, t.font_label)).color(t.text)).wrap());
 
-        notes_header(ui);
-        notes_box(ui, notes);
+        notes_section(ui);
 
         if drawing_changed {
             ui.add(Label::new(RichText::new("Drawing changed; pins and connection points stay the same.").color(t.form_dim)).wrap());
@@ -310,7 +303,7 @@ mod tests {
                                     FieldChange { field: "name".into(), before: long_before, after: long_after },
                                     FieldChange { field: "default_value".into(), before: "BME280_OLD", after: "BME280" },
                                 ];
-                                change_card(ui, "U5: sensor/bme280 r1 → r2", false, |_| {}, &notes, &fields);
+                                change_card(ui, "U5: sensor/bme280 r1 → r2", false, |ui| notes_box(ui, &notes), &fields);
                             },
                             |ui| {
                                 let _ = footer_button(ui, true, true, "Undo adoption");

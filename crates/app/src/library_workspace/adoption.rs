@@ -181,7 +181,8 @@ pub(super) fn panel(ui: &mut egui::Ui, app: &mut PcbApp, state: &mut Option<Revi
     if header.back {
         *state = None;
         app.message = None;
-        return false;
+        ui.ctx().request_repaint();
+        return true;
     }
     if header.reload {
         review.start(app, ui.ctx(), PendingKind::Discover, Value::Null);
@@ -470,11 +471,17 @@ fn show_changes(ui: &mut egui::Ui, id_salt: &str, section_title: Option<&str>, r
     if section_title.is_some() || page_count > 1 {
         library_adoption::section_bar(ui, section_title.unwrap_or("Adopted changes"), |ui| {
             if page_count > 1 {
+                let mut changed = false;
                 if library_adoption::enabled_button(ui, *page + 1 < page_count, "Next change page").clicked() {
                     *page += 1;
+                    changed = true;
                 }
                 if library_adoption::enabled_button(ui, *page > 0, "Previous change page").clicked() {
                     *page -= 1;
+                    changed = true;
+                }
+                if changed {
+                    ui.ctx().request_repaint();
                 }
                 ui.label(format!("Change page {} of {page_count}", *page + 1));
             }
@@ -531,28 +538,25 @@ fn show_change_row(ui: &mut egui::Ui, report: &Value, row: &Value) {
         })
         .collect();
     let note_slice = publisher_notes_after_pin(report, row);
-    let mut offset = note_page_offset(ui, report, row, note_slice.len());
-    let mut paging_clicked = false;
-    let notes: Vec<_> = note_slice.iter().skip(offset).take(CHANGES_PER_PAGE).filter_map(parse_note_entry).collect();
     library_adoption::change_card(
         ui,
         &header,
         row["drawing_changed"] == true,
         |ui| {
+            let mut offset = note_page_offset(ui, report, row, note_slice.len());
             if note_slice.len() > CHANGES_PER_PAGE {
                 let id = note_page_id(ui, report, row);
-                ui.push_id(id, |ui| {
-                    paging_clicked = note_paging_bar(ui, &mut offset, note_slice.len());
-                });
+                let changed = ui.push_id(id, |ui| note_paging_bar(ui, &mut offset, note_slice.len())).inner;
+                if changed {
+                    ui.data_mut(|data| data.insert_temp(id, offset));
+                    ui.ctx().request_repaint();
+                }
             }
+            let notes: Vec<_> = note_slice.iter().skip(offset).take(CHANGES_PER_PAGE).filter_map(parse_note_entry).collect();
+            library_adoption::notes_box(ui, &notes);
         },
-        &notes,
         &fields,
     );
-    if paging_clicked {
-        let id = note_page_id(ui, report, row);
-        ui.data_mut(|data| data.insert_temp(id, offset));
-    }
 }
 
 /// Return the slice of publisher notes strictly after `row`'s pinned revision.
@@ -603,22 +607,6 @@ fn note_paging_bar(ui: &mut egui::Ui, offset: &mut usize, total: usize) -> bool 
     changed
 }
 
-/// Rows sharing a target may start at different pins. Page long histories independently.
-#[cfg(test)]
-fn show_publisher_notes(ui: &mut egui::Ui, report: &Value, row: &Value) {
-    let note_slice = publisher_notes_after_pin(report, row);
-    let mut offset = note_page_offset(ui, report, row, note_slice.len());
-    if note_slice.len() > CHANGES_PER_PAGE {
-        let id = note_page_id(ui, report, row);
-        let changed = ui.push_id(id, |ui| note_paging_bar(ui, &mut offset, note_slice.len())).inner;
-        if changed {
-            ui.data_mut(|data| data.insert_temp(id, offset));
-        }
-    }
-    let notes: Vec<_> = note_slice.iter().skip(offset).take(CHANGES_PER_PAGE).filter_map(parse_note_entry).collect();
-    library_adoption::notes_box(ui, &notes);
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -627,25 +615,66 @@ mod tests {
         kittest::{NodeT, Queryable},
     };
 
-    /// A row never includes notes at or before its own pin, even with a shared history.
+    /// A row never includes notes at or before its own pin, even with a shared history, and
+    /// clicking Next/Previous notes updates both the range label and rendered notes on the
+    /// same frame while requesting an immediate repaint.
     #[test]
     fn publisher_notes_start_after_the_placed_revision_and_page_in_order() {
         let notes: Vec<_> = (2..=11).map(|r| json!({"revision":r,"reason":"customer","note":format!("Request {r}")})).collect();
-        let report = json!({"publisher_notes":[notes]});
-        let row = json!({"history":0,"from":{"revision":2}});
+        let report = json!({
+            "preview": "tok-1",
+            "changes": [{
+                "part_instance": "c1",
+                "reference": "U1",
+                "from": {"revision": 2},
+                "to": {"library": "demo", "id": "part", "revision": 11},
+                "history": 0
+            }],
+            "publisher_notes": [notes]
+        });
         let mut harness = Harness::builder()
             .with_size(egui::vec2(900., 800.))
             .with_context_setup(pcbcraft_chrome::install)
-            .build_ui(move |ui| show_publisher_notes(ui, &report, &row));
+            .build_ui(move |ui| show_report(ui, &report));
         harness.run();
         assert!(harness.query_by_label("Request 2").is_none());
+        harness.get_by_label("Notes 1–8 of 9");
         harness.get_by_label("Publisher note r3 — Customer");
+        harness.get_by_label("Request 3");
         harness.get_by_label("Request 10");
         assert!(harness.query_by_label("Request 11").is_none());
-        harness.get_by_label("Next notes").click();
-        harness.run();
+        assert!(harness.get_by_label("Previous notes").accesskit_node().is_disabled());
+        assert!(!harness.get_by_label("Next notes").accesskit_node().is_disabled());
+
+        let click_once = |harness: &mut Harness<'_>, label: &str| {
+            let at = harness.get_by_label(label).rect().center();
+            harness.hover_at(at);
+            harness.run();
+            let button =
+                |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+            harness.input_mut().events.extend([button(true), button(false)]);
+            harness.step();
+        };
+
+        // Single click frame: label and rendered notes advance together and schedule a repaint.
+        click_once(&mut harness, "Next notes");
+        harness.get_by_label("Notes 9–9 of 9");
+        harness.get_by_label("Publisher note r11 — Customer");
         harness.get_by_label("Request 11");
         assert!(harness.query_by_label("Request 3").is_none());
+        assert!(harness.query_by_label("Request 10").is_none());
+        assert_eq!(harness.output().viewport_output[&egui::ViewportId::ROOT].repaint_delay, std::time::Duration::ZERO);
+
+        harness.step();
+        assert!(harness.get_by_label("Next notes").accesskit_node().is_disabled());
+        assert!(!harness.get_by_label("Previous notes").accesskit_node().is_disabled());
+
+        click_once(&mut harness, "Previous notes");
+        harness.get_by_label("Notes 1–8 of 9");
+        harness.get_by_label("Request 3");
+        harness.get_by_label("Request 10");
+        assert!(harness.query_by_label("Request 11").is_none());
+        assert_eq!(harness.output().viewport_output[&egui::ViewportId::ROOT].repaint_delay, std::time::Duration::ZERO);
     }
 
     /// Exercise the shared preview/result renderer at the 4,096-instance limit with full notes
