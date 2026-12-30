@@ -119,7 +119,7 @@ middle-button drag pans by default; **Navigation → Middle-button drag** can ma
 zoom up and down about the press point instead, with the wheel still following its
 own setting. **Right-button drag** can pan instead of starting a selection box;
 right-click menus and tool cancellation are unchanged. Under **Mouse wheel**,
-**Reverse horizontal pan direction** and **Reverse vertical pan direction** each
+the **Horizontal pan** and **Vertical pan** rows' **Reversed** checkboxes each
 flip one axis of scroll panning, whether the scroll comes from a mouse wheel or
 a trackpad; both are off by default and apply only while **Scrolling** is set to
 **Pans**. Middle-button drag, right-button drag, pinch zoom and wheel zoom are

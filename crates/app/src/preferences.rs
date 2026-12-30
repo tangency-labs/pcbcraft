@@ -2208,12 +2208,12 @@ fn navigation(ui: &mut Ui, data: &mut PageData<'_>) {
         if navigation.scroll == ScrollAction::Pan {
             settings::hint(ui, "Hold Ctrl and scroll to zoom. Pinch zooms on a trackpad.");
         }
-        settings::row_with_keywords(ui, "Reverse horizontal pan direction", &["pan", "reverse", "invert", "direction", "trackpad", "scroll"], |ui| {
-            let response = settings::checkbox(ui, "Enabled", "Reverse horizontal pan direction", &mut navigation.pan_reverse_x);
+        settings::row_with_keywords(ui, "Horizontal pan", &["pan", "reverse", "invert", "direction", "trackpad", "scroll"], |ui| {
+            let response = settings::checkbox(ui, "Reversed", "Reverse horizontal pan direction", &mut navigation.pan_reverse_x);
             pcbcraft_chrome::automation::publish(ui, &response, "prefs:pan_reverse_x");
         });
-        settings::row_with_keywords(ui, "Reverse vertical pan direction", &["pan", "reverse", "invert", "direction", "trackpad", "scroll"], |ui| {
-            let response = settings::checkbox(ui, "Enabled", "Reverse vertical pan direction", &mut navigation.pan_reverse_y);
+        settings::row_with_keywords(ui, "Vertical pan", &["pan", "reverse", "invert", "direction", "trackpad", "scroll"], |ui| {
+            let response = settings::checkbox(ui, "Reversed", "Reverse vertical pan direction", &mut navigation.pan_reverse_y);
             pcbcraft_chrome::automation::publish(ui, &response, "prefs:pan_reverse_y");
         });
         settings::hint(ui, "Applies to scrolling that pans. On macOS the system's natural scrolling setting is applied first.");
@@ -2827,6 +2827,26 @@ mod tests {
         assert_eq!((older.scroll, older.reverse_zoom), (ScrollAction::Pan, true));
         assert!(!older.pan_reverse_x && !older.pan_reverse_y);
         assert_eq!(Navigation::default().pan_signs(), egui::vec2(1.0, 1.0));
+    }
+
+    /// Every row label on the Navigation page fits `settings::row_with_keywords`'s fixed label
+    /// column at the default label font, so a future long label fails here instead of silently
+    /// truncating with an ellipsis.
+    #[test]
+    fn navigation_row_labels_fit_the_settings_label_column() {
+        let ctx = egui::Context::default();
+        pcbcraft_chrome::install(&ctx);
+        let labels =
+            ["Scrolling", "Horizontal pan", "Vertical pan", "Zoom direction", "Zoom speed", "Zoom around", "Middle-button drag", "Right-button drag"];
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let t = pcbcraft_chrome::Tokens::get();
+            let column = t.form_label_width * 2.0 + t.space_8;
+            for label in labels {
+                let width = ui.painter().layout_no_wrap(label.into(), egui::FontId::proportional(t.font_label), t.text).size().x;
+                assert!(width <= column, "{label:?} is {width} wide, wider than the {column}-wide label column");
+            }
+        });
+        output.textures_delta.clear();
     }
 
     /// Unoffered u8 intervals reset only that setting; unreadable types reset the whole file.
