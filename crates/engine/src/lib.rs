@@ -407,6 +407,7 @@ enum ParamKind {
     CircleFootprintIds,
     PartIds,
     BoardUpdateChangeIds,
+    RemovalLimit,
     ResolveExistingFootprints,
     BoardRotation,
     PadNumber,
@@ -1423,6 +1424,7 @@ impl ParamKind {
                 json!({"type":"array","minItems":1,"maxItems":MAX_SYMBOLS,"uniqueItems":true,"items":{"type":"string","pattern":"^component-[1-9][0-9]*$"}})
             }
             Self::FootprintIds => json!({"type":"array","minItems":1,"maxItems":MAX_SYMBOLS,"uniqueItems":true,"items":Self::FootprintId.schema()}),
+            Self::RemovalLimit => json!({"type":"integer","minimum":0,"maximum":u32::MAX}),
             Self::BoardUpdateChangeIds => json!({"type":"array","uniqueItems":true,"items":{"type":"integer","minimum":1,"maximum":u32::MAX}}),
             Self::CircleFootprintIds => json!({
                 "type":"array",
@@ -2672,6 +2674,7 @@ impl ParamKind {
                 Ok(())
             }
             Self::PartIds if board::assignment::component_ids(value).is_some() => Ok(()),
+            Self::RemovalLimit => board::update::parse_removal_limit(value).map(|_| ()),
             Self::BoardUpdateChangeIds if board::update::parse_exclude_changes(value).is_ok() => Ok(()),
             Self::ResolveExistingFootprints if value.is_boolean() => Ok(()),
             Self::PadNumber if matches!(value.as_u64(), Some(1 | 2)) => Ok(()),
@@ -3181,7 +3184,7 @@ pub use board::transform::array::{self as footprint_array, PLACE_FOOTPRINT_ARRAY
 pub use board::transform::circle::{self as footprint_circle, ARRANGE_ON_CIRCLE};
 pub use board::transform::{ALIGN_FOOTPRINTS, ALIGN_MODES, AlignMode, SWAP_FOOTPRINTS};
 pub use board::update::INITIALIZE_BASELINE as INITIALIZE_UPDATE_BASELINE;
-pub use board::update::{APPLY_UPDATE, CANCEL_UPDATE, PREVIEW_UPDATE};
+pub use board::update::{APPLY_UPDATE, CANCEL_UPDATE, PREVIEW_UPDATE, SET_REMOVAL_LIMIT};
 pub use library::sources::{APPLY_FOOTPRINT_REVISION, APPLY_FOOTPRINT_REVISIONS, is_footprint_revision};
 /// Set a footprint's board-local position and counterclockwise whole-degree orientation atomically.
 pub const SET_FOOTPRINT_TRANSFORM: &str = "pcb.set_footprint_transform";
@@ -4874,6 +4877,16 @@ const CATALOG: &[Command] = &[
         ],
     },
     Command {
+        id: SET_REMOVAL_LIMIT,
+        title: "Set Board Removal Limit",
+        summary: "Set the board's removal limit for Update PCB. Confirm only when selected removals exceed this count. Set 10 to restore the default.",
+        params: &[
+            BOARD,
+            EXPECTED_REVISION,
+            Param { required: true, name: "limit", summary: "Maximum unconfirmed removals", kind: ParamKind::RemovalLimit },
+        ],
+    },
+    Command {
         id: APPLY_UPDATE,
         title: "Apply Board Update",
         summary: "Accept one current preview atomically, preserving unchanged footprint placement and optionally excluding named changes. A blocked preview is refused unless Preview or Apply supplied exclude_changes. The reply's board_update_result says whether the board is complete and how many changes remain. Stale, replaced or foreign-session tokens are refused.",
@@ -4883,6 +4896,12 @@ const CATALOG: &[Command] = &[
             UPDATE_PLAN_TOKEN,
             board::relations::commands::ACCEPT_LOSS,
             board::relations::commands::CONFIRM_REMAPS,
+            Param {
+                required: false,
+                name: "confirm_removals",
+                summary: "Confirm removals above the board limit; does not override locks",
+                kind: ParamKind::Flag,
+            },
             Param {
                 required: false,
                 name: "exclude_changes",
@@ -10666,6 +10685,7 @@ impl Session {
             | PREVIEW_REFERENCE_RENUMBER
             | APPLY_REFERENCE_RENAME
             | APPLY_UPDATE
+            | SET_REMOVAL_LIMIT
             | APPLY_FOOTPRINT_REVISION
             | APPLY_FOOTPRINT_REVISIONS
             | CANCEL_UPDATE
@@ -12440,6 +12460,8 @@ impl Session {
                     // Edit only the waiver list, which never changes copper, so teardrops never block them.
                     | board::drc::waivers::WAIVE_FINDING
                     | board::drc::waivers::REMOVE_WAIVER
+                    // Edits only the removal limit, which never changes copper, so teardrops never block it.
+                    | SET_REMOVAL_LIMIT
             );
         if board::arc::lacks_support(id)
             && let Some(project) = self.project().filter(|p| !p.board.arcs.is_empty())
@@ -12482,6 +12504,7 @@ impl Session {
                 | PREVIEW_REFERENCE_RENUMBER
                 | APPLY_REFERENCE_RENAME
                 | APPLY_UPDATE
+                | SET_REMOVAL_LIMIT
                 | APPLY_FOOTPRINT_REVISION
                 | APPLY_FOOTPRINT_REVISIONS
                 | PLACE_ASSIGNED_FOOTPRINT
@@ -12752,6 +12775,7 @@ impl Session {
                 | PREVIEW_REFERENCE_RENUMBER
                 | APPLY_REFERENCE_RENAME
                 | APPLY_UPDATE
+                | SET_REMOVAL_LIMIT
                 | APPLY_FOOTPRINT_REVISION
                 | APPLY_FOOTPRINT_REVISIONS
                 | CANCEL_UPDATE
@@ -13107,6 +13131,7 @@ impl Session {
                 self.preview_reference_rename(params)?;
             }
             APPLY_UPDATE => self.apply_board_update(params)?,
+            SET_REMOVAL_LIMIT => self.set_removal_limit(params)?,
             APPLY_FOOTPRINT_REVISION => self.apply_footprint_revision(params)?,
             APPLY_FOOTPRINT_REVISIONS => self.apply_footprint_revisions(APPLY_FOOTPRINT_REVISIONS, params)?,
             CANCEL_UPDATE => self.cancel_board_update(params)?,
@@ -14362,10 +14387,11 @@ impl Session {
     }
 
     /// The teardrop guard rejects all other board changes, because it cannot revalidate
-    /// existing teardrop geometry. Reference intent, the dimension follow setting, DRC waivers and
-    /// parallel run limits do not affect physical copper, so compare the complete candidate with
-    /// only those fields temporarily restored to their old values. Saving a first limit also
-    /// writes board defaults; they count as unchanged while they equal the built-in ones.
+    /// existing teardrop geometry. Reference intent, the dimension follow setting, the removal
+    /// limit, DRC waivers and parallel run limits do not affect physical copper, so compare the
+    /// complete candidate with only those fields temporarily restored to their old values. Saving
+    /// a first limit also writes board defaults; they count as unchanged while they equal the
+    /// built-in ones.
     /// The comparison runs on a private copy and never disturbs the shared board.
     fn board_changed_beyond_reference_intent(before: &Arc<board::Board>, after: &Arc<board::Board>) -> bool {
         if Arc::ptr_eq(before, after) {
@@ -14373,6 +14399,7 @@ impl Session {
         }
         if before.reference_intent == after.reference_intent
             && before.dimension_follow == after.dimension_follow
+            && before.removal_limit == after.removal_limit
             && before.rules == after.rules
             && before.waivers == after.waivers
         {
@@ -14381,6 +14408,7 @@ impl Session {
         let mut candidate = (**after).clone();
         candidate.reference_intent = before.reference_intent.clone();
         candidate.dimension_follow = before.dimension_follow;
+        candidate.removal_limit = before.removal_limit;
         candidate.waivers = Arc::clone(&before.waivers);
         let copper = |rules: &Option<board::rules::Settings>| {
             let rules = rules.as_ref();

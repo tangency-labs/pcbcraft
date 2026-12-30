@@ -1,5 +1,5 @@
 {
-  "command_api_version": 4,
+  "command_api_version": 5,
   "commands": {
     "annotate.apply": {
       "params": {
@@ -11687,6 +11687,9 @@
             "maxItems": 4096,
             "type": "array",
             "uniqueItems": true
+          },
+          "confirm_removals": {
+            "type": "boolean"
           },
           "exclude_changes": {
             "items": {
@@ -32330,6 +32333,31 @@
           "ids",
           "property",
           "value"
+        ],
+        "type": "object"
+      }
+    },
+    "pcb.set_removal_limit": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "board": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "expected_revision": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "limit": {
+            "maximum": 4294967295,
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "expected_revision",
+          "limit"
         ],
         "type": "object"
       }

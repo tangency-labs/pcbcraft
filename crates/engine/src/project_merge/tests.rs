@@ -1160,3 +1160,31 @@ fn decoupling_ties_merge_one_by_one() {
     let merged = merge(&added, &edit(&added, json!({"remove":[ids[0]]})), &edit(&added, json!({"remove":[ids[1]]})), None).unwrap();
     assert!(decode_documents(&merged.documents).unwrap().decoupling().is_empty());
 }
+
+/// A non-default `removal_limit` whose value falls inside the renumbered object-ID range `(after,
+/// last]` is treated as a plain count and survives three-way merge renumbering unchanged.
+#[test]
+fn removal_limit_in_renumbered_id_range_survives_merge() {
+    let base = base();
+    let after = parse(&base).unwrap()[ENTRY_POINT]["numeric_id_high_water"].as_u64().unwrap();
+    let ours = edited(&base, |session| {
+        let symbol = resistor(session, 3);
+        rename(session, &symbol, "R50");
+        update_board(session);
+    });
+    let mut chosen = 0u32;
+    let theirs = edited(&base, |session| {
+        let symbol = resistor(session, 4);
+        rename(session, &symbol, "R60");
+        update_board(session);
+        let last = session.project().unwrap().numeric_id_high_water.unwrap();
+        let limit = (after + 1..=last).find(|&n| n != u64::from(crate::board::update::DEFAULT_REMOVAL_LIMIT)).unwrap();
+        chosen = u32::try_from(limit).unwrap();
+        apply(session, crate::SET_REMOVAL_LIMIT, json!({"limit":chosen}));
+    });
+    assert!(u64::from(chosen) > after);
+    let merged = merge(&base, &ours, &theirs, None).unwrap();
+    assert!(merged.renumbered > 0);
+    let project = decode_documents(&merged.documents).unwrap();
+    assert_eq!(project.board.removal_limit, Some(chosen));
+}

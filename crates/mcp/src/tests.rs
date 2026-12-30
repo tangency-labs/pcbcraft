@@ -1525,6 +1525,37 @@ fn reviewed_board_updates_share_headless_and_live_authority_rules() {
     );
 }
 
+/// A configured board requires identical removal confirmation through MCP and the native review.
+#[test]
+fn removal_confirmation_matches_the_native_review() {
+    use crate::Backend;
+    let mut setup = Session::default();
+    setup.apply("project.new", &json!({"create_board":true})).unwrap();
+    setup.apply(PLACE_RESISTOR, &json!({"x_nm":0,"y_nm":0,"expected_revision":setup.revision()})).unwrap();
+    let component = setup.project().unwrap().components().next().unwrap().id();
+    let definition = setup.project().unwrap().footprint_catalog().into_iter().find(|definition| definition.id == "resistor-0402").unwrap();
+    setup.apply(pcbcraft_engine::ASSIGN_FOOTPRINT, &json!({"component":component,"library":definition.library,"definition":definition.id,"definition_revision":definition.revision,"mapping":{"1":"1","2":"2"},"expected_revision":setup.revision()})).unwrap();
+    setup.apply(pcbcraft_engine::INITIALIZE_UPDATE_BASELINE, &json!({"expected_revision":setup.revision()})).unwrap();
+    let symbol = setup.project().unwrap().symbols()[0].id();
+    setup.apply(pcbcraft_engine::DELETE_SYMBOL, &json!({"symbol":symbol,"expected_revision":setup.revision()})).unwrap();
+    let mut headless = Headless::with_project(setup.snapshot().unwrap());
+    let revision = headless.call("project.inspect", json!({})).unwrap()["revision"].clone();
+    headless.call("engine.execute", json!({"command":"pcb.set_removal_limit","params":{"limit":0,"expected_revision":revision}})).unwrap();
+    setup.apply(pcbcraft_engine::SET_REMOVAL_LIMIT, &json!({"limit":0,"expected_revision":setup.revision()})).unwrap();
+    setup.apply(pcbcraft_engine::PREVIEW_UPDATE, &json!({"expected_revision":setup.revision()})).unwrap();
+    let native = setup.cached_board_update().unwrap();
+    let revision = headless.call("project.inspect", json!({})).unwrap()["revision"].clone();
+    let result = headless.call("engine.execute", json!({"command":"pcb.preview_update","params":{"expected_revision":revision}})).unwrap();
+    let report = &result["board_update_preview"];
+    assert_eq!(report["removal_safety"], json!(native.removal_safety));
+    assert_eq!(report["removal_safety"]["parts"][0]["part_id"], component);
+    assert_eq!(report["removal_safety"]["parts"][0]["reference"], "R1");
+    let mut apply = json!({"command":"pcb.apply_update","params":{"expected_revision":revision,"plan_token":report["plan_token"]}});
+    assert!(headless.call("engine.execute", apply.clone()).unwrap_err().message().contains("confirm_removals"));
+    apply["params"]["confirm_removals"] = json!(true);
+    headless.call("engine.execute", apply).unwrap();
+}
+
 /// Headless clients discover Board Outline layers and create/update/delete their graphics through
 /// revision-checked transactions rather than editing a rectangle settings object.
 #[test]
@@ -8218,7 +8249,7 @@ fn workflow_guide_names_catalog_commands_that_its_bounded_describe_calls_fetch()
     assert_eq!(read["result"]["contents"][0]["uri"], uri, "{read}");
     assert_eq!(read["result"]["contents"][0]["mimeType"], "text/markdown");
     let guide = read["result"]["contents"][0]["text"].as_str().unwrap();
-    for topic in ["part", "wir", "footprint", "board", "rout", "check"] {
+    for topic in ["part", "wir", "footprint", "board", "rout", "check", "removal_safety", "confirm_removals", "exclude_changes"] {
         assert!(guide.to_lowercase().contains(topic), "guide covers {topic}: {guide}");
     }
 

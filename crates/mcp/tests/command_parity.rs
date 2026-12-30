@@ -1696,6 +1696,8 @@ const EXCLUSIONS: &[(&str, &[&str])] = &[
             "pcb.preview_board_setup",
             "pcb.preview_plane_zone",
             "pcb.preview_update",
+            // The limit is visible in the review, not project.inspect; see removal_confirmation_matches_the_native_review.
+            "pcb.set_removal_limit",
         ],
     ),
     (

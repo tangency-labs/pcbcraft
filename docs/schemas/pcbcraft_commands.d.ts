@@ -1,5 +1,5 @@
 // Generated from command-contracts.json by python scripts/generate_command_types.py. Do not edit.
-// Command API version 4
+// Command API version 5
 // Payload signatures only. Check list_commands for availability in this session.
 // Window commands need a live editor. Results without schemas are unknown.
 // Interfaces need no index signature; fresh literals may include extra keys.
@@ -2240,6 +2240,7 @@ export interface CommandSignatures {
     "accept_loss"?: Array<string>;
     "board"?: string;
     "confirm_remaps"?: Array<string>;
+    "confirm_removals"?: boolean;
     "exclude_changes"?: Array<number>;
     "expected_revision": number;
     "plan_token": string;
@@ -5424,6 +5425,11 @@ export interface CommandSignatures {
     "ids": Array<string>;
     "property": ("width_nm" | "diameter_nm" | "drill_nm" | "locked");
     "value": (number | boolean);
+  }): unknown;
+  "pcb.set_removal_limit"(options: {
+    "board"?: string;
+    "expected_revision": number;
+    "limit": number;
   }): unknown;
   "pcb.set_rules"(options: {
     "board": string;

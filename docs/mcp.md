@@ -705,7 +705,7 @@ The edit promotes an eligible derived net in the same Undo step and rejects stal
 revisions. The commands work in live and headless sessions and share the command
 path used by schematic Properties. The overrides are persisted against the
 [logical net registry](formats/native-project-storage.md#net-wire-appearance).
-These are additions to command API version 1.
+These commands were introduced as compatible additions in command API version 1.
 
 Use `nets.set_properties` to edit up to 64 distinct current logical nets in one
 Undo step. Send `targets`, `expected_revision` and a `changes` object with an
