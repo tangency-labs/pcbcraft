@@ -362,6 +362,14 @@ impl PcbApp {
                 .collect::<Vec<_>>()
         )
     }
+    /// Bind the retry to the captured source before starting the worker. The current destination
+    /// selection cannot grant permission to write the original folder.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn publication_verifier(&self, request: Request) -> impl FnOnce() -> Result<Completion, String> + use<> {
+        let confirm_only = self.library_sources.kept_last_loaded(self.session.libraries(), &request.source);
+        move || verify_publication(request, confirm_only)
+    }
+
     /// Only available, registered native folders with nonreserved identities advertise publication.
     pub(crate) fn writable_libraries(&self) -> Vec<(String, String)> {
         let mut destinations = self.library_access().writable();
@@ -659,7 +667,8 @@ impl PcbApp {
                 if recovery.document != document {
                     return Err("Verify the previous uncertain publication before publishing another item.".into());
                 }
-                let result = self.library_editors.publisher.start(ctx, move |_| verify_publication(recovery));
+                let verify = self.publication_verifier(recovery);
+                let result = self.library_editors.publisher.start(ctx, move |_| verify());
                 if result.is_ok() {
                     self.message = None;
                     self.library_editors.notice = Some("Verifying published revision…".into());
@@ -766,12 +775,13 @@ impl PcbApp {
                 && model_import::Metadata::parse(&params["metadata"]).is_ok_and(|metadata| captured.matches(&metadata));
             let file = params["path"].as_str().filter(|_| retry).ok_or(refusal.clone())?;
             let (file, digest) = (std::path::PathBuf::from(file), captured.record().geometry.sha256.clone());
+            let verify = self.publication_verifier(recovery);
             return self.start_model_verify(ctx, move || {
                 use sha2::{Digest, Sha256};
                 if format!("{:x}", Sha256::digest(read_model(&file)?)) != digest {
                     return Err(refusal);
                 }
-                verify_publication(recovery)
+                verify()
             });
         }
         let source = params["source"].as_str().ok_or("A destination source is required.")?.to_owned();
@@ -831,7 +841,8 @@ impl PcbApp {
         }
         let recovery = self.library_editors.publisher.recovery.clone();
         let recovery = recovery.filter(|recovery| matches!(recovery.prepared, Capture::Model(_))).ok_or("No 3D model import is unconfirmed.")?;
-        self.start_model_verify(ctx, move || verify_publication(recovery))
+        let verify = self.publication_verifier(recovery);
+        self.start_model_verify(ctx, verify)
     }
 
     /// Import the chosen `params["symbols"]` of the KiCad symbol library at `params["path"]`, a
@@ -1673,13 +1684,22 @@ pub(crate) fn refresh_publication(request: Request) -> Completion {
     Completion::Published(request, refresh)
 }
 
-/// An uncertain save retries confirmation of the same exact bytes, never publication allocation.
+/// Retry the captured revision. A failed refresh allows confirmation of existing bytes only,
+/// because recovery would otherwise publish a missing record.
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn verify_publication(request: Request) -> Result<Completion, String> {
-    match pcbcraft_storage::library::publishing::recover(std::path::Path::new(&request.path), &request.prepared) {
+fn verify_publication(request: Request, confirm_only: bool) -> Result<Completion, String> {
+    use pcbcraft_storage::library::publishing::{Failure, confirm, recover};
+    let path = std::path::Path::new(&request.path);
+    let result = if confirm_only {
+        confirm(path, &request.prepared).map_err(|error| format!("{error} Refresh the library successfully before retrying publication"))
+    } else {
+        recover(path, &request.prepared).map_err(|failure| match failure {
+            Failure::Published(error) | Failure::BeforeWrite(error) => error,
+        })
+    };
+    match result {
         Ok(()) => Ok(refresh_publication(request)),
-        Err(pcbcraft_storage::library::publishing::Failure::Published(error)) => Ok(Completion::Unconfirmed(request, error)),
-        Err(pcbcraft_storage::library::publishing::Failure::BeforeWrite(error)) => Ok(Completion::Unconfirmed(request, error)),
+        Err(error) => Ok(Completion::Unconfirmed(request, error)),
     }
 }
 

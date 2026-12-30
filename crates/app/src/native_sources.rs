@@ -934,11 +934,20 @@ impl PcbApp {
     }
 
     /// Poll the shared catalog service once per root frame, independently of project replacement.
+    /// A successful reread of the captured folder lets a later publication retry update that entry.
     pub(super) fn poll_library_sources(&mut self, ctx: &egui::Context) {
         self.poll_library_mutation(ctx);
         let generation = self.session.libraries().generation();
         if !self.library_editors.publisher.busy() {
             self.library_sources.poll(&mut self.session, ctx);
+            #[cfg(not(target_arch = "wasm32"))]
+            if self.session.libraries().generation() != generation
+                && let Some(request) = self.library_editors.publisher.recovery.as_mut()
+                && self.session.libraries().source_generation(&request.source) == Some(self.session.libraries().generation())
+                && self.library_sources.registered.iter().any(|r| r.source == request.source && r.path == request.path)
+            {
+                request.generation = self.session.libraries().generation();
+            }
         }
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(outcome) = self.library_sources.git.preview_outcome.take()

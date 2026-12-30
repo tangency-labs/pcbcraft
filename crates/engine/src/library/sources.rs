@@ -2419,6 +2419,9 @@ impl Catalog {
         self.sources.iter().find(|(_, peer)| !std::ptr::eq(source, peer.as_ref()) && holds(peer)).map(|(id, _)| id)
     }
 
+    /// Reject invalid or protected IDs, budget overruns and malformed or conflicting Git history.
+    /// On success, retain revision and assertion history, mark the new entry available, rebuild
+    /// conflicts and record the advanced catalog generation as this entry’s installation generation.
     fn install_inner(&mut self, id: &str, source: Arc<NativeSource>) -> Result<(), CommandError> {
         self.check_writable(id).map_err(CommandError::InvalidParams)?;
         if !crate::board::definition::valid_id(id) {

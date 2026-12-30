@@ -3,7 +3,7 @@ use super::*;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::library_editors::publishing::Capture;
 #[cfg(not(target_arch = "wasm32"))]
-use crate::library_editors::publishing::{Completion, Event, Request, refresh_publication, verify_publication};
+use crate::library_editors::publishing::{Completion, Event, Request, refresh_publication};
 use crate::library_editors::publishing::{Draft, NewLibrary};
 #[cfg(not(target_arch = "wasm32"))]
 use pcbcraft_engine::authoring::publishing as engine;
@@ -180,7 +180,8 @@ impl PcbApp {
                 if recovery.document != id {
                     return Err("Verify the preceding uncertain publication first.".into());
                 }
-                return self.library_editors.publisher.start(ctx, move |_| verify_publication(recovery));
+                let verify = self.publication_verifier(recovery);
+                return self.library_editors.publisher.start(ctx, move |_| verify());
             }
             if !self.writable_libraries().iter().any(|(id, _)| id == source) {
                 return Err("Choose an available writable native library.".into());

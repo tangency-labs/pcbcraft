@@ -130,6 +130,11 @@ or delete the library until a refresh or relocation succeeds. Restoring the
 folder alone is not enough. A refused or discarded retry keeps the notice,
 even if another library changed during the read.
 
+If a publication or 3D model import was interrupted, you can still verify
+files that already match the captured revision exactly. Verification cannot
+create missing files while the last loaded copy is read-only. Refresh the
+folder successfully, then retry to finish the same revision.
+
 A live `library.load_source` that replaces the entry under the same source ID
 does not inherit the old warning or the restriction. A reader that disconnects
 before reporting a result still withdraws the source unless it was already
@@ -1159,7 +1164,9 @@ save the model, so follow it up as below rather than assuming nothing changed.
 Without `wait`, poll `inspect_editor` until `library_editors.publication.busy`
 is false, then read `library_editors.notice`.
 While it is unconfirmed, `app.library_verify_model_import` (no parameters)
-verifies it: it writes or confirms that same captured revision, never another.
+verifies that same captured revision. It can write missing files only after
+the destination has loaded successfully. A failed refresh allows confirmation
+of existing files only.
 In the desktop app, **New › 3D model** becomes **Verify unconfirmed 3D model
 import** for this, and **Review edits** in the close prompt runs it too when no
 part or library document is unsaved. Importing the captured request again (same

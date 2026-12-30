@@ -944,7 +944,7 @@ impl PcbApp {
         if offline {
             std::fs::rename(&root, &away).unwrap();
         }
-        self.library_sources.load_path(registration.source.clone(), registration.path, ctx, self.session.libraries().generation()).unwrap();
+        self.library_workspace_command(ctx, "app.library_source", &json!({"action":"refresh","source":registration.source})).unwrap();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         while self.library_sources.busy() && std::time::Instant::now() < deadline {
             self.poll_library_sources(ctx);
