@@ -26,6 +26,8 @@ struct Row {
 pub(super) struct Edit {
     /// The sheet view that opened the form.
     source: ViewInput,
+    /// Keep the opening check's mode when OK refreshes the report.
+    strict: bool,
     /// The revision the categories were read at.
     revision: u64,
     rows: Vec<Row>,
@@ -72,8 +74,9 @@ impl PcbApp {
             Row { category, field, percent: rule.map_or(100, |rule| rule.percent).to_string() }
         };
         let rows = categories.into_iter().map(row).collect();
+        let strict = self.session.erc_report().is_some_and(|(report, _)| report.strict);
         self.message = None;
-        self.dialog = Dialog::RatingRules(Box::new(Edit { source, revision: self.session.revision(), rows, kept, refused: None }));
+        self.dialog = Dialog::RatingRules(Box::new(Edit { source, strict, revision: self.session.revision(), rows, kept, refused: None }));
     }
 
     /// Render the form. OK stores the list through the shared engine command, when it changed, and
@@ -109,7 +112,7 @@ impl PcbApp {
         {
             match self.run_project_command(SET, &json!({"rules":rules,"expected_revision":edit.revision}), None) {
                 None => {
-                    self.run_erc_from(edit.source);
+                    self.run_erc_strict(edit.source, edit.strict);
                     return;
                 }
                 Some(error) => {

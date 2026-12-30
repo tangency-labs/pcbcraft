@@ -320,6 +320,17 @@ reports. The result is `revision` plus `straighten_tracks`: `nets`, one entry pe
 `dry_run`. A dry run leaves `added` empty and gives new tracks no `id`. See
 [Straighten tracks](../pcb/straighten-tracks.md).
 
+`pcb.widen_necks` takes an optional `board`, `expected_revision`, and at most one of
+`tracks` (unique UUIDs) or `target` (a net class target); without either, a preview
+covers the whole board. With `dry_run` true it reports which straight segments
+narrower than their net's preferred width can take that width. Applying requires
+`tracks`, the reviewed sections, and refuses the whole edit with `invalid_params`
+when any of them no longer widens. The result is `revision` plus `widen_necks`:
+`sections` (each with `track`, `net`, `layer`, `start`, `end`, `length_nm`,
+`width_nm`, `preferred_width_nm`, `widens` and `limit`), `widened`, `skipped`
+tracks with a `reason`, `changed` and `dry_run`. See
+[Widen necked tracks](../pcb/widen-necks.md).
+
 `pcb.set_via_stitch_group` requires an explicit `board` UUID, `expected_revision`
 and `vias` (unique UUIDs of existing vias), plus exactly one of `group` (a non-nil
 UUID the caller chooses) or `clear: true`. It puts the vias into that stitch group,
@@ -493,7 +504,8 @@ keeping layers and widths; a collapsed segment is refused. `pcb.set_track_width`
 `pcb.set_via_size` gives `vias` one `via_diameter_nm` and `via_drill_nm`, and
 `pcb.set_via_span` gives them one [`span`](#blind-and-buried-vias). Each is one
 undo step, checks shorts for the copper it changes, and is not an edit when nothing
-changes. Deleting takes `tracks` and/or `vias`, unique UUIDs from `project.boards[].tracks`
+changes. To change one property on a list of tracks and vias, use
+[`pcb.set_property`](#set-one-property-on-many-objects). Deleting takes `tracks` and/or `vias`, unique UUIDs from `project.boards[].tracks`
 and `.vias`; at least one item is required, and deleting a via keeps its tracks. A route is refused whole when a point is out of range,
 neighbors repeat, the layer is not copper in the board setup, or its copper would
 join pads on two different nets (the error names both, and its `details` locate the
@@ -607,6 +619,38 @@ unavailable states at a captured revision; see [pin/pad correspondence](../forma
 for qualified addresses and the versioned response. `cross_probe` retains its
 singular compatibility response.
 
+### Set one property on many objects
+
+`pcb.set_property` sets one `property` to one `value` on every track and via in `ids`,
+in one undo step. `ids` lists 1 to 65536 unique UUIDs from
+`project.boards[].tracks` and `.vias`.
+
+| `property` | Applies to | `value` |
+| --- | --- | --- |
+| `width_nm` | Straight tracks | Integer nanometers |
+| `diameter_nm` | Vias; the drill stays as it is | Integer nanometers |
+| `drill_nm` | Vias; the diameter stays as it is | Integer nanometers |
+| `locked` | Straight tracks and vias | `true` or `false` |
+
+```json
+{"command": "pcb.set_property", "params": {"ids": ["<track>", "<track>"],
+  "property": "width_nm", "value": 400000, "dry_run": true, "expected_revision": 12}}
+```
+
+The result is `revision` plus `set_property`: `board`, `property`, `dry_run` and
+`changes`, with the `id`, `old` and `new` value of each object that changes. Objects
+that already have the value are left out, and an edit that changes nothing adds no
+revision or undo step.
+
+The edit is refused whole, with nothing changed, if an ID is unknown or repeated, an
+object does not have the property, a via's drill would not be smaller than its diameter,
+resized copper would join two different nets, or a resized object is locked. With
+`dry_run` true the same checks run and nothing changes. Circular arc tracks are not
+accepted. On boards with active teardrops, the browser can change `locked` without
+regenerating copper, but cannot change widths, diameters or drills. An open editor
+prepares the edit off the editor thread, and headless [ordered batches](#ordered-batches)
+accept it as a step.
+
 ### Blind and buried vias
 
 A via goes through the whole board unless it has a `span`: the UUIDs of the first and last copper
@@ -628,12 +672,13 @@ whole board from then on, also when layers are added again later. Undo brings th
 the spans with the ones the fabricator offers; without a profile any two layers are accepted.
 
 Until they support these vias, the following are refused on a board that has one, with the via
-named: IPC-2581 export, the fabrication drawing, Specctra export, DXF export of holes,
+named: IPC-2581 export, Specctra export, DXF export of holes,
 copying the via or a block's layout, and guided, pair and group routing and length tuning. Fan-out
 and signal escape work on such a board: they add through vias, keep clearance to a blind or
 buried via's copper on its own layers, and measure hole-to-copper spacing to its hole only on the
 layers the hole passes. Fabrication files write each pair of layers such vias join to its own
-[plated drill file](../manufacturing/drill-files.md#blind-and-buried-vias). The 2D board view draws such a via
+[plated drill file](../manufacturing/drill-files.md#blind-and-buried-vias), and the fabrication drawing lists them
+under those files' tools. The 2D board view draws such a via
 like any other. The 3D view shows its copper on the layers it reaches, and its hole with a
 copper-coloured wall from its first to its last layer. The exported board model drills the same hole
 in the substrate but has no separate plating body. A blind hole opens one face, a buried one is
@@ -781,6 +826,37 @@ a disk read that the system cannot interrupt ends only when that read returns, s
 can wait longer in that case. A commit that holds a different
 project in the same place returns `invalid_params`.
 
+#### Restore a version from local history
+
+When a desktop Save replaces a project, it tries to keep the previous version on this computer,
+with or without Git. See [when history can be skipped and how long versions are kept](../formats/native-project-storage.md#local-history-of-saved-versions).
+An editable headless session started with `--project P` can list those versions of `P` and write
+one of them as a separate project:
+
+```json
+{"command":"file.local_versions","params":{}}
+{"command":"file.restore_local_version","params":{"id":"<id>","destination":"/absolute/path/earlier-board"}}
+```
+
+`file.local_versions` returns `versions`, newest first. Each has its `id`, `saved_until` (Unix
+milliseconds when a later save replaced it) and stored `format`, `folder` or `archive`. These are
+the versions and IDs that `pcbcraft-cli project.list_history` lists; the list is empty when none
+are kept. `file.versions` lists Git commits instead. Only desktop saves add versions: `file.save`
+in a headless session does not.
+
+`file.restore_local_version` works like the [live command](../mcp.md) and returns when the copy is
+written. `destination` must be absolute and unused. An archive version is written as the original
+`.pc` bytes and a folder version as a project folder. Set `as_folder` to `true` to export an archive
+version as a portable project folder instead; it is `false` by default. The reply gives the `id`,
+the written `path` and `format`, and the session `revision`. The session's project, its revision,
+its Undo history and its saved files do not change; open the copy in another session to use it.
+
+A destination that exists, is relative, or is inside a project folder or the history store returns
+`invalid_params`, as does an `id` that is not 64 lowercase hexadecimal digits. An unknown or expired
+version, a store that is busy with another save or restore (try again), a missing parent folder, a
+session started without a project file and a session whose project was replaced by `project.new`
+return `unavailable`. These refusals write nothing.
+
 #### Compare with an earlier copy
 
 To see what changed on the board since an earlier version, compare it with
@@ -793,8 +869,13 @@ another saved copy of the project:
 The copy is only read. The session's unsaved edits are part of the comparison,
 which lists added, removed and changed objects with their old and new values
 ([what is compared](../pcb/board-object-diff.md)). `limit` takes 0 to 256 changes, 256 by
-default, and `counts` is complete either way. A copy that cannot be opened returns
-`unavailable`; a project without this board returns `invalid_params`.
+default, and `counts` is complete either way. Pass `"electrical": true` to also
+include an `electrical` section with routed length and connectivity changes per
+matched net (off by default, so omitting it or passing `false` leaves the reply
+unchanged). A copy that cannot be opened returns `unavailable`; a project
+without this board returns `invalid_params`. When `electrical` is `true`, boards
+with arc tracks, via teardrops, unsupported post-machining or unresolved pad
+geometry also return `unavailable`.
 
 To compare the open board's **accepted schematic baseline** with the schematic
 and embedded footprints in a saved copy of this project, use:
@@ -823,9 +904,112 @@ No plan is created or applied. An empty board without a baseline starts from emp
 input with a notice; a populated board without one returns `unavailable`.
 Neither source measures copper connectivity or routed lengths.
 
+#### Import a KiCad project
+
+An editable session can import KiCad files from disk with `file.import_kicad`, using
+the live command's `path` and `board` parameters. The session then holds the imported
+project, so the next request can inspect it, check it or edit it. It works with or
+without `--project`:
+
+```sh
+pcbcraft-cli mcp
+```
+
+```json
+{"command":"file.import_kicad","params":{"path":"/absolute/path/Amplifier.kicad_pro"}}
+{"command":"file.import_kicad","params":{"path":"/absolute/path/Amplifier.kicad_sch"}}
+{"command":"file.import_kicad","params":{"path":"/absolute/path/Amplifier.kicad_sch","board":"/absolute/path/layout/Routed.kicad_pcb"}}
+{"command":"file.import_kicad","params":{"path":"/absolute/path/Amplifier.kicad_pcb"}}
+```
+
+| Input | What is read |
+| --- | --- |
+| `.kicad_pro` | The project settings, the same-name `.kicad_sch` with its child sheets and, when it exists, the same-name `.kicad_pcb` |
+| Root `.kicad_sch` | The schematic and its child sheets |
+| Standalone `.kicad_pcb` | The board alone, without a schematic |
+| Any other name | The file as a root schematic, with its child sheets |
+
+`path` and `board` must be absolute. `board` pairs a project file or a root schematic
+with a `.kicad_pcb` of any name in any folder; a standalone board takes no `board`.
+
+Before a file is read, the session checks only the form of the parameters: `path` is
+present, `path` and a given `board` are absolute and at most 4096 characters, and no
+other parameter is sent. It does not check a file's name or type first. The suffix of
+`path` selects how the file is read, in any letter case: `.kicad_pro` as project
+settings, `.kicad_pcb` as a standalone board and every other name, with or without a
+suffix, as a root schematic. `board` is read as a board whatever its name.
+
+Each reader then checks the content only as far as it needs it, after the file was
+read. A schematic or a board that does not parse as one returns `invalid_params`, and
+a board that is not UTF-8 text returns `unavailable`. Project settings need only be a
+JSON object: other JSON returns `invalid_params`, but a `.kicad_pro` that holds an
+unrelated JSON object is accepted, and the import goes on with the same-name
+schematic and the settings the object does not give left at their defaults. So a mistyped
+path can make the session read another file the process may read, up to the size
+limit of the kind it is read as.
+
+The conversion, its limits and its refusals are the ones of the
+[KiCad import](../schematic/kicad-import.md) on the desktop and in
+`pcbcraft-cli import-kicad`, and the session holds the same project those write.
+The reply is complete when the call returns, also with `inspect: false`:
+
+```json
+{"revision":31,"report":[{"what":"other board drawings left out","count":1}]}
+```
+
+`report` lists what the import left out or changed, as
+`project.import_kicad_schematic` does: the `[{what, count}]` shape is stable and the
+descriptions may be reworded. A project file without a same-name board imports the
+schematic and reports `matching KiCad board file not found`.
+
+The import is one edit, so `edit.undo` returns to the project that was open. The
+session's saved location does not change: write the imported project with
+`file.save_as`. `file.save` refuses after an import, also when the import gives
+the same document the session opened, so it never writes over the opened
+project; after `edit.undo` back to that project it works again. Model files are linked, not embedded, as `import-kicad` does
+without `--models`.
+
+Importing the same files again replaces the project with the same document: the
+object IDs the session reserved in between stay reserved, so a later save never
+gives a retired ID to a new object.
+
+The session finishes an import it has started, also when the client stops waiting
+for the reply. If no reply arrives, read `revision` and `project` with
+`inspect_project` before sending the import again: a second import is a second
+edit and a second Undo step.
+
+The session reads every file with the permissions of the `pcbcraft-cli` process.
+It reads the inputs in the table above and, for a board, the 3D model files its
+footprints name: files beside the board, and stock models through the KiCad
+preferences and `*_3DMODEL_DIR` environment variables of that process, as
+[STEP models](../schematic/kicad-import.md#step-models) describes. A linked model
+adds its SHA-256 and size to the project, not its bytes. Child sheets must be
+regular files inside the root schematic's folder. On Linux and macOS a sheet or a folder that is replaced by a
+link while the import runs is refused, not read from outside that folder. Nothing
+is written or locked. The import fails as a whole, and
+the open project, its revision and its Undo history stay as they were, when:
+
+- `path` is missing, `path` or a given `board` is relative or longer than 4096
+  characters, or another parameter is sent: `invalid_params`. `board` is optional.
+- The input or the same-name schematic of a project file is missing, or a project
+  file or a board may not be read or is not a regular file, such as a folder or a
+  pipe: `unavailable`, with the file and the reason. A pipe is refused without
+  being read, so it cannot hold up the session.
+- The importer refuses the design, a schematic or child sheet may not be read, a
+  child sheet is missing or lies outside the root schematic's folder, or the
+  project settings are not a JSON object: `invalid_params`, with every reason the
+  importer found.
+- Project settings are over 4 MiB, a sheet is over 8 MiB, or another schematic or
+  conversion limit is exceeded: `cap_exceeded`.
+- The board is over a limit of the board reader, such as an ASCII `.kicad_pcb` over
+  96 MiB (`the board is larger than 96 MiB`) or one with more footprints, pads or zone
+  records than it reads: `invalid_params`, not `cap_exceeded`, with the limit in the
+  message. Do not tell a board size limit from a refused board by the code.
+
 Every other `file.` command still returns `needs_live_editor`. `list_commands`,
 `describe_command` and `describe_commands` list `file.save`, `file.save_as`, `file.versions`,
-`file.restore_version`, `file.compare_board` and `file.compare_design` with the session's scope; a `--read-only`
+`file.restore_version`, `file.local_versions`, `file.restore_local_version`,
+`file.compare_board`, `file.compare_design` and `file.import_kicad` with the session's scope; a `--read-only`
 session refuses them with `out_of_scope`.
 
 To give a reviewer only command-level read access, start a separate headless process:
@@ -943,8 +1127,10 @@ counterclockwise degrees, defaulting to 0.
 
 `schematic.move_items` and `schematic.delete_items` perform the same atomic group
 edits as the editor. Both accept `items: {"symbols": ["symbol-2"], "wires": []}`
-and `expected_revision`; moving also takes `dx_nm` and `dy_nm`. Obtain IDs from
-inspection. Missing IDs, stale revisions and invalid geometry reject the complete
+and `expected_revision`; moving also takes `dx_nm` and `dy_nm`. Optional
+`net_labels`, `no_connects`, `texts`, `graphics`, `buses` and `bus_entries` lists
+add those objects; buses and bus entries move rigidly and are deleted with the rest.
+Obtain IDs from inspection. Missing IDs, stale revisions and invalid geometry reject the complete
 operation. Selecting a group and the live rectangle remain window state. Moves
 report the nets they split, join or rename; see
 [net changes from schematic moves](#net-changes-from-schematic-moves).
@@ -988,6 +1174,8 @@ change the arrangement instead. See
 reports the nets that join or split; see [find and replace text](../schematic/find-and-replace.md).
 `schematic.label_pins` labels many pins of one symbol in one step; see
 [label pins](../schematic/label-pins.md).
+`schematic.swap_units` exchanges two equivalent units of one component; see
+[swap units](../schematic/swap-units.md).
 
 `schematic.place_fields` moves overlapping reference and value text to a clear spot; see
 [place symbol fields](../schematic/place-fields.md).
@@ -1080,6 +1268,9 @@ optional whole-degree `rotation` and `side` (`front` or `back`) with the same
 short check, in one undo step. The native
 Update PCB cursor handoff commits through this same command. Inspect and describe
 the command before supplying IDs or coordinates; spacing is not a DRC result.
+The reply of both commands and of `pcb.place_footprint` lists the
+[courtyard overlaps](board-commands.md#footprint-moves-and-dragged-tracks) of the placed
+footprints as warnings.
 
 ## Headless recovery
 
@@ -1219,7 +1410,8 @@ this release; live editor sessions do not list it and return `unavailable`).
   The reply adds `dry_run: true` and `changes` with `{created, changed, deleted}`
   counts for `project` (name), `component` (logical part), `symbol` (placed
   unit), `wire`, `junction` (including free ends), `no_connect_end`, `net`
-  (persistent registry record) and `pair` (differential pair). Counts compare
+  (persistent registry record), `pair` (differential pair), `track` (straight
+  board track) and `via`. Counts compare
   the final scratch state with the starting snapshot by stable ID, including
   wire healing and net reconciliation during placement. A retained net that
   becomes retired or a pair flagged for review counts as changed, not deleted.

@@ -179,16 +179,16 @@ fn clearance_between_different_nets_is_measured_edge_to_edge() {
     assert_eq!(count(&report, Kind::TrackWidth), 1, "0.1 mm is below the 0.15 mm minimum");
 }
 
-/// A gap 1 nm below the 0.2 mm clearance reads `0.199 mm`, not the rule value rounded up
-/// (#1871). The track sits 24 999 nm nearer the second pad than in the edge-to-edge test, so
-/// the first pad's gap grows from 175 000 nm to 199 999 nm.
+/// A gap 4 nm below the 0.2 mm clearance, just past the 3 nm rounding slack, reads `0.199 mm`,
+/// not the rule value rounded up (#1871). The track sits 24 996 nm nearer the second pad than in
+/// the edge-to-edge test, so the first pad's gap grows from 175 000 nm to 199 996 nm.
 #[test]
 fn a_gap_just_below_the_clearance_never_reads_as_the_rule() {
     let mut s = routed_fixture();
     outline(&mut s);
     let front = copper_layers(&s)[0];
     let (a, b) = two_net_pads(&s);
-    let x = (a.x_nm + b.x_nm) / 2 + (b.x_nm - a.x_nm).signum() * 24_999;
+    let x = (a.x_nm + b.x_nm) / 2 + (b.x_nm - a.x_nm).signum() * 24_996;
     s.apply(
         ADD_TRACKS,
         &json!({"layer":front,"width_nm":100_000,"points":[{"x_nm":x,"y_nm":a.y_nm - 2_000_000},{"x_nm":x,"y_nm":a.y_nm + 2_000_000}],"expected_revision":s.revision()}),
@@ -329,6 +329,161 @@ fn check_design_command_reports_without_editing() {
     assert_eq!(crate::persistence::encode_documents(s.snapshot().unwrap()).unwrap(), before);
     assert!(s.execute(CHECK_DESIGN, &json!({"clearance_nm":-1})).is_err());
     assert!(s.execute(CHECK_DESIGN, &json!({"board":uuid::Uuid::from_u128(9)})).is_err());
+}
+
+/// Verify a fabrication profile tightens only weaker hard minimums for one check without mutating
+/// saved board rules or undo history, and matches direct and resumable check outputs.
+#[test]
+fn fabrication_profile_raises_only_weaker_design_minimums_for_one_check() {
+    let mut s = routed_fixture();
+    outline(&mut s);
+    let board = view(&s).target.board;
+    let rules = Rules { clearance_nm: 100_000, ..Rules::default() };
+    s.apply(crate::SET_RULES, &json!({"board":board,"rules":rules,"expected_revision":s.revision()})).unwrap();
+    // A 0.16 mm track offset 0.025 mm in the 0.45 mm gap leaves 0.12 and 0.17 mm.
+    let (a, b) = two_net_pads(&s);
+    let x = (a.x_nm + b.x_nm) / 2 - 25_000;
+    let points = json!([{"x_nm":x,"y_nm":a.y_nm-2_000_000},{"x_nm":x,"y_nm":a.y_nm+2_000_000}]);
+    s.apply(ADD_TRACKS, &json!({"layer":copper_layers(&s)[0],"width_nm":160_000,"points":points,"expected_revision":s.revision()})).unwrap();
+    let before = crate::persistence::encode_documents(s.snapshot().unwrap()).unwrap();
+    let history = (s.revision(), s.undo.len(), s.redo.len());
+    let baseline = s.execute(CHECK_DESIGN, &json!({"board":board})).unwrap();
+    assert_eq!(baseline["design_check"], json!(view(&s).check_design(rules)));
+    assert!(baseline["design_check"]["counts"].get("clearance").is_none());
+
+    let id = Uuid::from_u128(7);
+    let profile = json!({"format":crate::board::fabrication_profile::CURRENT_FORMAT,"id":id,"revision":1,"name":"Standard",
+        "version_date":"2026-12-13","provenance":{"document":"Synthetic capability table"},"units":{"length":"nm","ratio":"1"},
+        "constraints":{"copper":{"min_copper_spacing_nm":150_000,"min_trace_width_nm":180_000,"copper_to_edge_clearance_nm":400_000},
+                       "holes":{"min_via_land_diameter_nm":600_000,"min_annular_ring_nm":120_000}}});
+    let mut params = json!({"board":board,"fabrication_profile":profile});
+    let report = &s.execute(CHECK_DESIGN, &params).unwrap()["design_check"];
+    super::finding_tests::validate_report(report);
+    assert_eq!(report["counts"]["clearance"], 1);
+    let gap = report["violations"].as_array().unwrap().iter().find(|v| v["kind"] == "clearance").unwrap();
+    assert!(gap["message"].as_str().unwrap().contains("0.120 mm"), "{gap}");
+    for (field, value, entry) in [
+        ("clearance_nm", 150_000, "copper.min_copper_spacing_nm"),
+        ("min_track_width_nm", 180_000, "copper.min_trace_width_nm"),
+        ("edge_clearance_nm", 400_000, "copper.copper_to_edge_clearance_nm"),
+        ("min_via_diameter_nm", 600_000, "holes.min_via_land_diameter_nm"),
+        ("min_annular_ring_nm", 120_000, "holes.min_annular_ring_nm"),
+    ] {
+        assert_eq!(report["rules"][field], value);
+        assert_eq!(report["sources"][field], json!({"kind":"fabrication_profile","profile":id,"revision":1,"entry":entry}));
+    }
+    let mut job = s.design_check_job(&params).unwrap();
+    while !job.step(7) {}
+    assert_eq!(json!(job.take_report().unwrap()), *report);
+    params["clearance_nm"] = json!(200_000);
+    assert_eq!(s.check_design(&params).unwrap()["sources"]["clearance_nm"]["kind"], "request");
+    params["fabrication_profile"]["revision"] = json!(0);
+    assert!(matches!(s.execute(CHECK_DESIGN, &params), Err(CommandError::InvalidParams(_))));
+    assert!(matches!(s.design_check_job(&params), Err(CommandError::InvalidParams(_))));
+    assert_eq!(s.execute(CHECK_DESIGN, &json!({"board":board})).unwrap(), baseline);
+    assert_eq!((s.revision(), s.undo.len(), s.redo.len()), history);
+    assert_eq!(crate::persistence::encode_documents(s.snapshot().unwrap()).unwrap(), before);
+
+    let stronger = Rules { clearance_nm: 200_000, ..rules };
+    s.apply(crate::SET_RULES, &json!({"board":board,"rules":stronger,"expected_revision":s.revision()})).unwrap();
+    let report = s.check_design(&json!({"board":board,"fabrication_profile":profile})).unwrap();
+    super::finding_tests::validate_report(&report);
+    assert_eq!(report["rules"]["clearance_nm"], 200_000);
+    assert_eq!(report["sources"]["clearance_nm"]["kind"], "board");
+    assert_eq!(report["counts"]["clearance"], 2);
+}
+
+/// Verify valid profile trace minimums (including >10 mm) behave consistently on default and
+/// authored boards for direct and resumable checks, while authored boards still reject
+/// contradictory via bounds and ignore unused routing preferences.
+#[test]
+fn fabrication_profile_revalidates_combined_hard_limits_for_authored_boards() {
+    let profile_id = Uuid::from_u128(8);
+    let profile_with = |copper: Value, holes: Value| {
+        json!({
+            "format": crate::board::fabrication_profile::CURRENT_FORMAT,
+            "id": profile_id,
+            "revision": 1,
+            "name": "Bounds check",
+            "version_date": "2026-12-21",
+            "provenance": {"document": "Synthetic capability table"},
+            "units": {"length": "nm", "ratio": "1"},
+            "constraints": {"copper": copper, "holes": holes},
+        })
+    };
+
+    let mut s = routed_fixture();
+    outline(&mut s);
+    track_mm(&mut s, (0.0, 20.0), (5.0, 20.0));
+    let board = view(&s).target.board;
+    let wide_trace = profile_with(json!({"min_trace_width_nm": 12_000_000}), json!({}));
+    let wide_trace_params = json!({"board": board, "fabrication_profile": wide_trace});
+    let default_wide = &s.execute(CHECK_DESIGN, &wide_trace_params).unwrap()["design_check"];
+    super::finding_tests::validate_report(default_wide);
+    assert_eq!(default_wide["rules"]["min_track_width_nm"], 12_000_000);
+    assert_eq!(
+        default_wide["sources"]["min_track_width_nm"],
+        json!({"kind": "fabrication_profile", "profile": profile_id, "revision": 1, "entry": "copper.min_trace_width_nm"})
+    );
+    assert_eq!(default_wide["counts"]["track_width"], 1);
+    let mut job = s.design_check_job(&wide_trace_params).unwrap();
+    while !job.step(7) {}
+    assert_eq!(json!(job.take_report().unwrap()), *default_wide);
+
+    // Unauthored board keeps the diagnostic exception even when profile minimums exceed a maximum.
+    let too_wide_land = profile_with(json!({}), json!({"min_via_land_diameter_nm": 700_000}));
+    let diagnostic = json!({"board": board, "max_via_diameter_nm": 600_000, "fabrication_profile": too_wide_land});
+    let report = &s.execute(CHECK_DESIGN, &diagnostic).unwrap()["design_check"];
+    super::finding_tests::validate_report(report);
+    assert_eq!(report["rules"]["min_via_diameter_nm"], 700_000);
+    assert_eq!(report["rules"]["max_via_diameter_nm"], 600_000);
+    assert!(s.design_check_job(&diagnostic).is_ok());
+
+    // Authored board matches the default board for a 12 mm profile trace minimum while rejecting
+    // contradictory via bounds on both direct and resumable paths.
+    let authored = Rules {
+        min_track_width_nm: 150_000,
+        preferred_track_width_nm: 200_000,
+        min_via_diameter_nm: 450_000,
+        max_via_diameter_nm: 600_000,
+        preferred_via_diameter_nm: 500_000,
+        min_via_drill_nm: 300_000,
+        max_via_drill_nm: 400_000,
+        preferred_via_drill_nm: 300_000,
+        min_annular_ring_nm: 100_000,
+        ..Rules::default()
+    };
+    s.apply(crate::SET_RULES, &json!({"board": board, "rules": authored, "expected_revision": s.revision()})).unwrap();
+
+    let authored_wide = &s.execute(CHECK_DESIGN, &wide_trace_params).unwrap()["design_check"];
+    super::finding_tests::validate_report(authored_wide);
+    assert_eq!(authored_wide["rules"]["min_track_width_nm"], 12_000_000);
+    assert_eq!(authored_wide["sources"]["min_track_width_nm"], default_wide["sources"]["min_track_width_nm"]);
+    assert_eq!(authored_wide["counts"]["track_width"], default_wide["counts"]["track_width"]);
+    let mut job = s.design_check_job(&wide_trace_params).unwrap();
+    while !job.step(7) {}
+    assert_eq!(json!(job.take_report().unwrap()), *authored_wide);
+
+    for profile in [
+        too_wide_land,
+        profile_with(json!({}), json!({"min_via_land_diameter_nm": 12_000_000})),
+        profile_with(json!({}), json!({"min_annular_ring_nm": 160_000})),
+    ] {
+        let params = json!({"board": board, "fabrication_profile": profile});
+        assert!(matches!(s.execute(CHECK_DESIGN, &params), Err(CommandError::InvalidParams(_))));
+        assert!(matches!(s.design_check_job(&params), Err(CommandError::InvalidParams(_))));
+    }
+
+    // Tightening past unused routing preferences stays valid when hard bounds remain feasible.
+    let past_preferences =
+        profile_with(json!({"min_trace_width_nm": 250_000}), json!({"min_via_land_diameter_nm": 550_000, "min_annular_ring_nm": 120_000}));
+    let ok_params = json!({"board": board, "fabrication_profile": past_preferences});
+    let report = &s.execute(CHECK_DESIGN, &ok_params).unwrap()["design_check"];
+    super::finding_tests::validate_report(report);
+    assert_eq!(report["rules"]["min_track_width_nm"], 250_000);
+    assert_eq!(report["rules"]["min_via_diameter_nm"], 550_000);
+    assert_eq!(report["rules"]["min_annular_ring_nm"], 120_000);
+    assert!(s.design_check_job(&ok_params).is_ok());
 }
 
 /// Add a closed square Board Outline drawing with its lower corner at (`x`, `y`) mm and return
@@ -1836,8 +1991,8 @@ fn sharp_rectangular_pad_distinguishes_arc_tangency_from_interior_crossing() {
 
 /// Circular copper arcs are checked analytically against curved Board Outline edges (both sync
 /// `check_design` and resumable `design_check_job`): a mid-sweep approach with endpoints far from
-/// a circular cut-out respects exact clearance equality, 1 nm violation, exact tangency at zero
-/// edge clearance, 1 nm penetration as crossing, and cut-out containment naming the cut-out.
+/// a circular cut-out respects exact clearance equality, a 1 nm deficit passing within the 3 nm
+/// rounding slack and a 4 nm deficit failing, exact tangency at zero edge clearance, 1 nm penetration as crossing, and cut-out containment naming the cut-out.
 #[test]
 fn circular_copper_arc_checked_against_curved_board_outline() {
     use crate::persistence::{decode_documents, encode_documents};
@@ -1899,8 +2054,13 @@ fn circular_copper_arc_checked_against_curved_board_outline() {
     let reopened = decode_documents(&saved).unwrap();
     assert_eq!(encode_documents(reopened).unwrap(), saved);
 
-    // 1 nm below required clearance (gap = 299_999 nm): fails EdgeClearance, not crossing.
+    // 1 nm below required clearance (gap = 299_999 nm) is within the whole-nanometre rounding
+    // slack and passes; 4 nm below (gap = 299_996 nm) fails EdgeClearance, not crossing.
     set_left_semicircle(&mut s, 28_399_999);
+    for report in [check(&s), job_report(&s)] {
+        assert_eq!(report.total, 0, "{report:#?}");
+    }
+    set_left_semicircle(&mut s, 28_399_996);
     for report in [check(&s), job_report(&s)] {
         assert_eq!(count(&report, Kind::OutsideBoard), 0, "{report:#?}");
         assert_eq!(count(&report, Kind::EdgeClearance), 1, "{report:#?}");

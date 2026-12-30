@@ -45,10 +45,11 @@ commands from the canvas.
     [Tuning to a matching group](#tuning-to-a-matching-group).
 - `amplitude_max_nm` (required) and `amplitude_min_nm` bound the bump height, from the
   segment's centerline to the bump top's centerline.
-- `at_most: true`, with `add_length_nm` only, makes the length a cap: where the segment (or the
-  `from_nm` to `to_nm` range) cannot hold it within `amplitude_max_nm`, the meander adds the most
-  it holds, as many bumps as fit, each `amplitude_max_nm` high, instead of being refused. The
-  report's `requested_added_nm` is then that capped length. With a target or a group it is
+- `at_most: true`, with `add_length_nm` only, makes the length a cap: the meander adds the most
+  it can up to that length instead of being refused. Where the segment (or the `from_nm` to
+  `to_nm` range) cannot hold it within `amplitude_max_nm`, that is as many bumps as fit, each
+  `amplitude_max_nm` high. Where the length falls between two bump counts, it is the lower
+  count at full height. The report's `requested_added_nm` is then that capped length. With a target or a group it is
   refused, since they set the length; the command's parameter schema says so too, and
   `at_most: false` is accepted with every form.
 - `layout` is `spread` (default) or `packed`; see [Geometry](#geometry).

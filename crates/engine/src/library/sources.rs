@@ -98,6 +98,9 @@ pub const COMPARE_PARTS: &str = "library.compare_parts";
 pub const PREPARE_PART_PUBLICATION: &str = "library.prepare_part_publication";
 /// Prepare drawing documents through the same durable host boundary.
 pub const PREPARE_PUBLICATION: &str = "library.prepare_publication";
+/// Validate a new category or a later category revision into immutable documents with a field
+/// review and the destination parts that pin the base revision; only a host writes them.
+pub const PREPARE_CATEGORY_PUBLICATION: &str = "library.prepare_category_publication";
 /// Validate inline STEP bytes and metadata into a model record and its asset; only a host writes them.
 pub const PREPARE_MODEL_IMPORT: &str = "library.prepare_model_import";
 /// Validate an explicit draft pin remap and inspect current placed nets without changing a project.
@@ -110,6 +113,10 @@ pub const GENERATE_SYMBOL_FROM_PIN_TABLE: &str = "library.generate_symbol_from_p
 pub const CHECK_LAND_PATTERN_DEVIATION: &str = "library.check_land_pattern_deviation";
 /// Generate a new footprint draft from IPC-7351 lands computed from package dimensions.
 pub const GENERATE_LAND_PATTERN_FOOTPRINT: &str = "library.generate_land_pattern_footprint";
+/// Read a BSDL file as a pin table and map named packages to exact footprints without writing anything.
+pub const PREVIEW_BSDL: &str = "library.preview_bsdl";
+/// List the built-in package presets a land pattern footprint can start from.
+pub const LAND_PATTERN_PRESETS: &str = "library.land_pattern_presets";
 
 /// Accept missing legacy attribution only when every definition field otherwise matches.
 /// Complete source definitions still compare their full content, including provenance.
@@ -508,7 +515,7 @@ const SOURCE: Param = Param {
     required: true,
     kind: ParamKind::LibrarySource,
 };
-pub(crate) const COMMANDS: [Command; 29] = [
+pub(crate) const COMMANDS: [Command; 32] = [
     Command {
         id: PREVIEW_PIN_REMAP,
         title: "Preview symbol pin remap",
@@ -794,9 +801,34 @@ pub(crate) const COMMANDS: [Command; 29] = [
         ],
     },
     Command {
+        id: PREPARE_CATEGORY_PUBLICATION,
+        title: "Prepare category publication",
+        summary: "Validate a new category or the next revision of one into an immutable native document, listing field changes and the destination parts that pin the base revision. No files are written and no part is rewritten.",
+        params: &[
+            Param {
+                name: "category",
+                summary: "Complete pcbcraft-category/1 record; its library is user or the destination and its revision is replaced",
+                required: true,
+                kind: ParamKind::CategoryDraft,
+            },
+            Param {
+                name: "documents",
+                summary: "Destination native documents including library.json and the base revision's dependent parts",
+                required: true,
+                kind: ParamKind::LibraryDocuments,
+            },
+            Param {
+                name: "base_revision",
+                summary: "Latest published revision this edit is based on; omit to create a new category",
+                required: false,
+                kind: ParamKind::DefinitionRevision,
+            },
+        ],
+    },
+    Command {
         id: PREPARE_MODEL_IMPORT,
         title: "Prepare 3D model import",
-        summary: "Read inline STEP bytes and return a validated model record and its asset identity for a native library. Headless only; the bytes are not echoed, and no files are written or paths accepted.",
+        summary: "Read inline STEP bytes and return a validated model record and its asset identity for a native library, with an inspection of what the reader saw: solid count, file length units and the bounding box in the model frame. Headless only; the bytes are not echoed, and no files are written or paths accepted.",
         params: &[
             Param {
                 name: "documents",
@@ -934,13 +966,19 @@ pub(crate) const COMMANDS: [Command; 29] = [
     Command {
         id: GENERATE_LAND_PATTERN_FOOTPRINT,
         title: "Generate footprint from land pattern",
-        summary: "Create a footprint draft from IPC-7351 lands. Builds pads, fabrication outline, courtyard and silkscreen from package dimensions. Returns an unsaved authoring item; changes no library, document or project.",
+        summary: "Create a footprint draft from IPC-7351 lands. Builds pads, fabrication outline, courtyard and silkscreen from package dimensions or a built-in package preset. Returns an unsaved authoring item; changes no library, document or project.",
         params: &[
             Param {
                 name: "input",
-                summary: "IPC-7351 package family, density level, dimension limits (nm) and fabrication/placement tolerances (nm); gull-wing needs body_width",
-                required: true,
+                summary: "IPC-7351 package family, density level, dimension limits (nm) and fabrication/placement tolerances (nm); gull-wing needs body_width. Provide either `input` or `preset`",
+                required: false,
                 kind: ParamKind::LandPatternInput,
+            },
+            Param {
+                name: "preset",
+                summary: "Built-in package preset id from library.land_pattern_presets with density level and fabrication/placement tolerances (nm); provide either `input` or `preset`",
+                required: false,
+                kind: ParamKind::LandPatternPreset,
             },
             Param {
                 name: "footprint",
@@ -949,6 +987,12 @@ pub(crate) const COMMANDS: [Command; 29] = [
                 kind: ParamKind::LandPatternFootprint,
             },
         ],
+    },
+    Command {
+        id: LAND_PATTERN_PRESETS,
+        title: "List land pattern package presets",
+        summary: "List built-in chip package presets for land pattern footprints. Returns each preset's id, revision, name, license, dimension limits (nm) and data sheet source. Read-only; needs no project.",
+        params: &[],
     },
     Command {
         id: WHERE_USED,
@@ -964,7 +1008,7 @@ pub(crate) const COMMANDS: [Command; 29] = [
     Command {
         id: super::check::CHECK,
         title: "Check library items",
-        summary: "Report typed pad-number, package-map, annular-ring, paste area-ratio, courtyard, silkscreen and pin-1 findings for transported documents and optional drafts. No files, project edit or history step.",
+        summary: "Report typed pad-number, package-map, annular-ring, paste coverage and area-ratio, courtyard, silkscreen and pin-1 findings for transported documents and optional drafts. No files, project edit or history step.",
         params: &[
             Param {
                 name: "documents",
@@ -980,6 +1024,12 @@ pub(crate) const COMMANDS: [Command; 29] = [
                 summary: "Severity per rule ID for this run; required rules go no lower than warning",
                 required: false,
                 kind: ParamKind::CheckSeverities,
+            },
+            Param {
+                name: "paste",
+                summary: "Paste coverage band (ppm), stencil thickness (nm), minimum area ratio (per_mille) and optional explicit exposed pads",
+                required: false,
+                kind: ParamKind::CheckPaste,
             },
         ],
     },
@@ -1031,6 +1081,20 @@ pub(crate) const COMMANDS: [Command; 29] = [
             LOCAL_SYMBOL_INSTANCES,
             Param { name: "item", summary: "Captured native symbol authoring envelope", required: true, kind: ParamKind::AuthoringItem },
             crate::EXPECTED_REVISION,
+        ],
+    },
+    Command {
+        id: PREVIEW_BSDL,
+        title: "Preview BSDL pin table",
+        summary: "Read a BSDL (IEEE 1149.1) file as a typed pin table. Produces one pin per port bit, typed from its port mode, previewed like library.preview_pin_table and returned as pin_table text that library.generate_symbol_from_pin_table accepts. Each PIN_MAP_STRING package named in footprints is mapped to that exact loaded footprint revision in one step; every other package is listed in not_mapped and no package is guessed. Creates no document and writes no file.",
+        params: &[
+            Param { name: "text", summary: "BSDL file text, at most 1,048,576 UTF-8 bytes (1 MiB)", required: true, kind: ParamKind::BsdlText },
+            Param {
+                name: "footprints",
+                summary: "Optional map from PIN_MAP_STRING package name (case-insensitive) to an exact loaded footprint {library, id, revision}; at most 64 packages",
+                required: false,
+                kind: ParamKind::BsdlFootprints,
+            },
         ],
     },
 ];
@@ -3056,12 +3120,14 @@ impl Session {
         match id {
             PREVIEW_PIN_TABLE => crate::authoring::pin_table::preview_from_params(params).map_err(CommandError::InvalidParams),
             GENERATE_SYMBOL_FROM_PIN_TABLE => crate::authoring::pin_table::generate_from_params(params).map_err(CommandError::InvalidParams),
+            PREVIEW_BSDL => crate::authoring::pin_table::bsdl::preview_from_params(params, &self.libraries).map_err(CommandError::InvalidParams),
             CHECK_LAND_PATTERN_DEVIATION => {
                 crate::board::land_pattern::deviation::check_from_params(params, &self.libraries).map_err(CommandError::InvalidParams)
             }
             GENERATE_LAND_PATTERN_FOOTPRINT => {
                 crate::board::land_pattern::generate::generate_from_params(params).map_err(CommandError::InvalidParams)
             }
+            LAND_PATTERN_PRESETS => crate::board::land_pattern::presets::list().map_err(CommandError::InvalidParams),
             PREVIEW_PIN_REMAP => {
                 let fail = CommandError::InvalidParams;
                 let item = crate::authoring::Item::decode(&serde_json::to_vec(&params["item"]).map_err(|e| fail(e.to_string()))?).map_err(fail)?;
@@ -3105,6 +3171,17 @@ impl Session {
                 )
                 .and_then(|prepared| prepared.in_library(&destination).map(|prepared| prepared.inspect()))
                 .map_err(fail)
+            }
+            PREPARE_CATEGORY_PUBLICATION => {
+                let fail = CommandError::InvalidParams;
+                let category: super::parts::Category = serde_json::from_value(params["category"].clone()).map_err(|e| fail(e.to_string()))?;
+                let documents: Documents = serde_json::from_value(params["documents"].clone()).map_err(|e| fail(e.to_string()))?;
+                let base = params
+                    .get("base_revision")
+                    .and_then(Value::as_u64)
+                    .map(|revision| u32::try_from(revision).map_err(|e| fail(e.to_string())))
+                    .transpose()?;
+                super::category_publication::prepare(&category, &documents, &self.libraries, base).map(|prepared| prepared.inspect()).map_err(fail)
             }
             PREPARE_MODEL_IMPORT => super::model_import::execute(params, &self.libraries).map_err(CommandError::InvalidParams),
             PREPARE_PUBLICATION => {

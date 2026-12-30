@@ -1278,6 +1278,24 @@ impl Item {
         }
     }
 
+    /// Count pad primitives in this footprint item.
+    pub(super) fn pad_count(&self) -> usize {
+        self.objects.values().filter(|p| matches!(p, Primitive::Pad { .. })).count()
+    }
+
+    /// Count distinct logical terminal numbers across the active unit and all inactive units.
+    pub(super) fn distinct_terminal_count(&self) -> usize {
+        self.objects
+            .values()
+            .chain(self.other_units.values().flat_map(BTreeMap::values))
+            .filter_map(|p| match p {
+                Primitive::Pin { number, .. } => Some(number.as_str()),
+                _ => None,
+            })
+            .collect::<std::collections::BTreeSet<_>>()
+            .len()
+    }
+
     /// The object limit of the widest format an edit can move this draft to: the exact-symbol
     /// limit for a symbol draft that [`Self::promote_symbol_format`] can widen, otherwise
     /// [`Self::max_objects`]. Batch preflights use it so final validation picks the format.
@@ -1389,8 +1407,6 @@ impl Item {
             || self.other_units.len() >= 32
             || unique.len() != all_objects.len()
             || all_objects.iter().any(|(id, _)| **id == 0 || **id > self.allocation.object)
-            || self.other_units.values().any(|objects| objects.len() > limit)
-            || self.objects.len() > limit
             || self.objects.contains_key(&0)
             || self.objects.keys().any(|id| *id > self.allocation.object)
             || self.revision > self.allocation.revision
@@ -1402,6 +1418,15 @@ impl Item {
             || self.default_value.len() > 256
             || self.unit.len() > 64
             || (self.kind == Kind::Symbol && (self.reference_offset.is_some() || self.courtyard_required))
+        {
+            return Err("Invalid or oversized native library item.".into());
+        }
+        match self.kind {
+            Kind::Footprint => crate::limits::check("pads", footprint::MAX_PADS, self.pad_count())?,
+            Kind::Symbol => crate::limits::check("terminals", library::MAX_TERMINALS, self.distinct_terminal_count())?,
+        }
+        if self.other_units.values().any(|objects| objects.len() > limit)
+            || self.objects.len() > limit
             || serde_json::to_vec_pretty(self).map_err(|e| e.to_string())?.len() >= MAX_BYTES
         {
             return Err("Invalid or oversized native library item.".into());
@@ -1831,12 +1856,28 @@ impl Session {
                         } else {
                             let originals = operations::selected(&next, &objects)?;
                             let limit = next.reachable_max_objects();
-                            let count = usize::from(columns) * usize::from(rows);
-                            if columns == 0
-                                || rows == 0
-                                || count > limit
-                                || next.objects.len().saturating_add(count.saturating_sub(1).saturating_mul(originals.len())) > limit
-                            {
+                            // A u16 grid fits in u32, but repeating a selection can exceed it on wasm32.
+                            let count = u64::from(columns) * u64::from(rows);
+                            if columns == 0 || rows == 0 {
+                                return Err(format!("Array exceeds the definition's {limit} primitive limit."));
+                            }
+                            match next.kind {
+                                Kind::Footprint => {
+                                    let pad_originals = originals.iter().filter(|p| matches!(p, Primitive::Pad { .. })).count();
+                                    if pad_originals > 0 {
+                                        let attempted_pads = next.pad_count() as u64 + (count - 1) * pad_originals as u64;
+                                        crate::limits::check_declared("pads", footprint::MAX_PADS, attempted_pads)?;
+                                    }
+                                }
+                                Kind::Symbol => {
+                                    let pin_originals = originals.iter().filter(|p| matches!(p, Primitive::Pin { .. })).count();
+                                    if pin_originals > 0 {
+                                        let attempted_terminals = next.distinct_terminal_count() as u64 + (count - 1) * pin_originals as u64;
+                                        crate::limits::check_declared("terminals", library::MAX_TERMINALS, attempted_terminals)?;
+                                    }
+                                }
+                            }
+                            if count > limit as u64 || next.objects.len() as u64 + (count - 1) * originals.len() as u64 > limit as u64 {
                                 return Err(format!("Array exceeds the definition's {limit} primitive limit."));
                             }
                             for row in 0..rows {

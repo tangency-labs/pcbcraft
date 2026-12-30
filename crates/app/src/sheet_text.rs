@@ -241,6 +241,7 @@ pub(super) fn input(
     pointer: Option<Point>,
     filters: crate::selection_filters::Filters,
     keymap: &crate::keymap::Keymap,
+    place: bool,
 ) -> Option<Option<Click>> {
     let routed = enabled.then(|| crate::editor_workspace::routed_secondary(ui, rect)).flatten();
     if let Some(Tool::Text { text, .. }) = tool {
@@ -254,7 +255,7 @@ pub(super) fn input(
         if keymap.consume(ui.ctx(), crate::keymap::SCHEMATIC_ROTATE) {
             return Some(Some(Click::TextRotate));
         }
-        if response.clicked()
+        if (response.clicked() || place)
             && let Some(at) = pointer
         {
             return Some(Some(Click::TextCommit(Text { at, ..text.clone() })));
@@ -320,7 +321,12 @@ pub(super) fn input(
                         keymap.display_or_empty(crate::keymap::SCHEMATIC_MIRROR_X),
                         Action::Mirror(MirrorAxis::Horizontal),
                     ),
-                    ("Mirror Y", ToolIcon::Mirror, keymap.display_or_empty(crate::keymap::SCHEMATIC_MIRROR_Y), Action::Mirror(MirrorAxis::Vertical)),
+                    (
+                        "Mirror Y",
+                        ToolIcon::MirrorVertical,
+                        keymap.display_or_empty(crate::keymap::SCHEMATIC_MIRROR_Y),
+                        Action::Mirror(MirrorAxis::Vertical),
+                    ),
                     ("Delete Text", ToolIcon::Delete, "Del".to_owned(), Action::Delete),
                 ] {
                     let row = MenuItem::new(name).tool_icon(icon).shortcut(&key);

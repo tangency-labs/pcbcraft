@@ -45,7 +45,8 @@ No electrical value, supplier property or manufacturing qualification is inferre
 [solder mask](#solder-mask-entries) entries for an outer-layer microstrip estimate.
 The [read-only `pcb.calculate_impedance` interface](../capabilities/pcb.md) shares
 the [report envelope](impedance.md#report), not every estimate field, and can
-resolve inputs from pinned reports for [single-ended stripline](#single-ended-stripline)
+resolve inputs from pinned reports for [single-ended stripline](#single-ended-stripline),
+[outer-layer microstrip](#outer-layer-microstrip)
 and [edge-coupled stripline](#edge-coupled-stripline).
 `edge_coupled_microstrip` remains unsupported until follow-up work builds on the
 single-ended microstrip model (#1235); other impedance calculations and
@@ -69,13 +70,41 @@ The lossless TEM model uses [Cohn's centred stripline](https://doi.org/10.1109/T
 and, for offset traces, the [two half-capacitance approximation](https://www.aavico.com/academy/toolkits/stripline-impedance):
 the harmonic mean of the two centred impedances. For each dielectric height `h` and
 positive finished copper thickness `t`, the reflected spacing is `B = 2h + t`.
-Both sides must satisfy `0.35 ≤ W/B ≤ 2` and `t/B ≤ 0.25`, with `1 ≤ Dk ≤ 128`
+Below `W/B = 0.35` the strip's two edges interact, so the model uses the narrower effective
+width `We/B = W/B − (0.35 − W/B)² / (1 + 12 t/B)` of I. J. Bahl and R. Garg, "A Designer's
+Guide to Stripline Circuits", Microwaves, January 1978, pp. 90–96, as restated in
+[Steer, section 3.7](https://eng.libretexts.org/Bookshelves/Electrical_Engineering/Electronics/Microwave_and_RF_Design_II_-_Transmission_Lines_(Steer)/03:_Planar_Transmission_Lines/3.07:_Stripline).
+The two forms meet at 0.35 without a step. For example, 50 Ω at Dk 4.2 between planes
+150,000 nm away needs a width of about 100,600 nm in 35,000 nm copper, where `W/B` is 0.30.
+
+Both sides must satisfy `0.05 ≤ W/B ≤ 2` and `t/B ≤ 0.25`, with `1 ≤ Dk ≤ 128`
 and far/near height at most 2. Outside this envelope or the reachable target range,
 `status` is `unsupported` and `method.validity.in_range` is false. A whole-nanometer
 width missing the target by more than 0.1% also returns no estimate, but is in range.
 This residual is not an accuracy guarantee. Cohn's centred accuracy statement does not
-bound offset error. Neither geometry has a guaranteed numeric error limit; the result
+bound offset error. Against an independent 2-D boundary-element solution at `t/B` from
+0.0005 to 0.25, the largest deviation was under 1.5% centred and 2.5% offset, both below
+`W/B = 0.35`; the offset one is at a far/near height of 2 with thin copper. At `W/B` 0.35
+and above it was 1.2% and 1.1%. These are samples, not a bound. Neither
+geometry has a guaranteed numeric error limit; the result
 is an unverified estimate, not a field solution or proof of plane continuity.
+
+## Outer-layer microstrip
+
+For `surface_microstrip`, `pcb.calculate_impedance` uses the model of
+[`pcb.estimate_impedance`](impedance.md#method), inside the same
+[validated scope](impedance.md#validated-scope). `forward` takes `width_nm`, and
+`inverse_width` returns the whole-nanometer width for a `target_z0_milliohm`. Both return
+`estimate.z0_ohms`, `estimate.effective_dk` and `estimate.delay_ps_per_mm`, the figures
+`pcb.estimate_impedance` gives for that width. The cover comes from the request, the side's
+solder mask or `uncoated`.
+
+A section outside the scope, a target no width in it reaches, and a stackup request whose
+reference layer has only hatched zones return `unsupported` with `method.validity.in_range`
+false. Hatched zones are refused before a missing input is asked for. As for stripline, a
+target missed by more than 0.1% at whole nanometers returns no estimate but is in range. A `cross_section` can't say whether its plane is hatched, so the
+refusal for a hatched plane returns none to try again, and one returned earlier isn't checked
+for it.
 
 ## Edge-coupled stripline
 
@@ -327,9 +356,9 @@ the Board setup copper-count control refuse to drop a copper layer carrying thes
 facts; the complete setup command instead accepts an explicit replacement, subject
 to ordinary topology and occupancy validation. The two-layer starting
 stackups replace copper thickness, so they clear its tolerance, basis and base copper
-and keep roles and the board thickness. The Board setup form edits copper roles
-and preserves base copper, copper thickness qualifiers and finished board thickness
-when applying other edits.
+and keep roles and the board thickness. **Physical stackup** edits copper roles,
+per-row thickness tolerances, finished board thickness and its tolerance. It keeps
+base copper, thickness basis and unedited dimensions when applying other edits.
 
 ## Solder mask entries
 
@@ -438,6 +467,16 @@ Earlier board and profile headers reject the field even when empty.
 Layer UUIDs and revision-checked candidates are the boundary for future external
 parametric/simulation adapters, not a live SolidCraft or FieldCraft connection.
 No rule-scope selector consumes these groups yet.
+
+## Stackup XML exchange
+
+[IPC-2581 stackup exchange](../stackup-ipc2581.md) exposes read-only revision C
+export and revision B/C import review through shared commands and live/headless
+MCP. Import adoption uses the same setup preview token and Apply command, not a
+second stack or mutation route. Existing exactly matching sourced reports can be
+retained; external Dk/Df/Tg without a stated basis are transient, with a warning.
+Such values are reported, not stored. Strict schema and external-file qualification
+remain not run; a synthetic round trip is not conformance proof.
 
 ## Silkscreen and portable setup profiles
 
