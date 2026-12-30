@@ -545,9 +545,7 @@ impl Selection {
         };
         let moved = self.moved(&base, delta)?.kept_anchor_routes(&base)?;
         if !disconnect {
-            let labels = base.net_labels().iter().filter(|label| label.style.contact() && self.net_labels.contains(&label.object_id()));
-            let labels = labels.map(|label| (WireEndpoint::NetLabel(label.id), label.name.as_str(), label.at));
-            self.check_selected_label_contacts(&base, &moved, labels.chain(self.selected_ports(&base)), "Grabbing")?;
+            self.check_selected_label_contacts(&base, &moved, "Grabbing")?;
         }
         let healing = healing.into();
         let next = moved.healed(&base, revision, healing)?;
@@ -699,21 +697,17 @@ impl Selection {
         Ok(())
     }
 
-    /// Refuse an edit that would pull one of the selected `labels` (endpoint, name and anchor in
-    /// `before`) off a wire it sat on partway along, when that wire is not selected. Only the
+    /// Refuse an edit that would pull a selected net label or hierarchical label off a wire it sat
+    /// on partway along in `before`, when that wire is not selected. Only the
     /// wire's end legs follow the edit, so the label would silently leave the net; selecting the
     /// wire too, or a disconnecting move, is the deliberate way to do that. A wire that ends on
     /// the label, or that other wires join to it, stays on its net. A wire that `after` split at a contact is followed into the
     /// parts `before` did not have. `verb` (such as "Grabbing") starts the refusal.
-    fn check_selected_label_contacts<'a>(
-        &self,
-        before: &Project,
-        after: &Project,
-        labels: impl Iterator<Item = (WireEndpoint, &'a str, Point)>,
-        verb: &str,
-    ) -> Result<(), CommandError> {
+    fn check_selected_label_contacts(&self, before: &Project, after: &Project, verb: &str) -> Result<(), CommandError> {
         let known: BTreeSet<_> = before.wires().iter().map(|wire| wire.ordinal()).collect();
-        for (end, name, from) in labels {
+        let labels = before.net_labels().iter().filter(|label| label.style.contact() && self.net_labels.contains(&label.object_id()));
+        let labels = labels.map(|label| (WireEndpoint::NetLabel(label.id), label.name.as_str(), label.at));
+        for (end, name, from) in labels.chain(self.selected_ports(before)) {
             let Some(at) = after.endpoint_position(end) else { continue };
             let mut joined = None;
             for old in before.wires().iter().filter(|wire| !self.wires.contains(&wire.id())) {
