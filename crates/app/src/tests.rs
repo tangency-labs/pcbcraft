@@ -3624,6 +3624,8 @@ fn finishing_project_open_dismisses_unapplied_preferences_and_stops_capture() ->
 // Compile the native integration predicate here so app tests exercise the shipped patch.
 #[path = "../../../vendor/egui-winit/src/canvas_shortcut.rs"]
 mod native_canvas_shortcut;
+#[cfg(not(target_arch = "wasm32"))]
+mod schematic_net_folds;
 mod schematic_pdf_export;
 #[cfg(not(target_arch = "wasm32"))]
 mod step_export_menu;

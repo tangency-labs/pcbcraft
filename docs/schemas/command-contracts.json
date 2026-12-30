@@ -47876,6 +47876,40 @@
       },
       "scope": "window"
     },
+    "window.set_net_inspector_row": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "net": {
+            "maxLength": 4096,
+            "minLength": 1,
+            "type": "string"
+          },
+          "open": {
+            "type": "boolean"
+          },
+          "section": {
+            "enum": [
+              "connected",
+              "across_sheets"
+            ],
+            "type": "string"
+          },
+          "window": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "window",
+          "section",
+          "net",
+          "open"
+        ],
+        "type": "object"
+      },
+      "scope": "window"
+    },
     "window.set_panel": {
       "params": {
         "additionalProperties": false,

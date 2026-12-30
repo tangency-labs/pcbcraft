@@ -18,6 +18,7 @@ mod browser_folds;
 mod input;
 mod net_inspector_query;
 mod pane_drag;
+mod schematic_net_folds;
 mod window_size;
 
 /// A nested Assistant viewport does not begin editor collection and must not publish its

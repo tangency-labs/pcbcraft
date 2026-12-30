@@ -836,6 +836,13 @@ impl PcbApp {
         std::mem::swap(&mut self.pointer_next, &mut panels.pointer_next);
     }
 
+    /// `host`'s own Net Inspector, whether or not the host is bound. A host that has not been
+    /// drawn yet has none.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn host_net_inspector(&self, host: HostId) -> Option<&crate::net_inspector::NetInspector> {
+        if host == self.views.host { Some(&self.net_inspector) } else { self.windows.panels.get(&host).map(|panels| &panels.nets) }
+    }
+
     /// Move the render slot and contextual controls together. The surviving native window keeps
     /// its ID, geometry and UI state when it takes over project-level dialogs and the assistant.
     pub(super) fn bind_editor_host(&mut self, host: HostId) {

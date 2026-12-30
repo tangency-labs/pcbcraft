@@ -8084,6 +8084,13 @@ export interface CommandSignatures {
     "window": number;
   }): unknown;
   /** Window command. */
+  "window.set_net_inspector_row"(options: {
+    "net": string;
+    "open": boolean;
+    "section": ("connected" | "across_sheets");
+    "window": number;
+  }): unknown;
+  /** Window command. */
   "window.set_panel"(options: {
     "collapsed"?: boolean;
     "open"?: boolean;
