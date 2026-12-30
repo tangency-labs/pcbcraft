@@ -41,6 +41,11 @@ value as the board. Use the source, not value equality, to distinguish those two
   `parallel_class_resolution` names that failure, not a measured length.
 - `tie` or `project`: the capacitor's own `max_distance_nm` or the project's
   decoupling default, respectively.
+- `net_classes`: the lowest [maximum via count](board-rules.md#maximum-via-count) among
+  the net's classes. `items` lists the vias that were counted. There is no `measure`
+  and no waiver.
+  `via_count` and `via_count_unavailable` appear only while a class sets that limit, so a
+  client with an earlier copy of the schema still reads every report of a project without one.
 - `matching_groups`: the [matching group](../formats/matching-groups.md#design-check-findings)
   named, with its UUID, in the message. `tolerance` is its length tolerance and
   `max_pair_skew_nm` its pair skew limit; `measure.value` is the member's absolute
@@ -78,6 +83,7 @@ Other implicit checks have no numeric pair:
 | `no_outline`, `ambiguous_outline`, `outside_board`, `courtyard_overlap` | `outline_presence`, `outline_nesting`, `board_containment`, `courtyard_separation` |
 | `silkscreen_unavailable`, `solder_mask_bridge`, `mask_sliver_unavailable` | `silkscreen_availability`, `mask_net_separation`, `sliver_availability` |
 | `decoupling_unavailable`, `rule_area`, `jumper_nets` | `decoupling_availability`, `rule_area_restriction`, `jumper_net_consistency` |
+| `via_count_unavailable` | `via_count_availability` |
 | `matching_group_unchecked` | `matching_group_measurement` |
 
 Pass an eligible finding back unchanged to [waive a finding](waivers.md). The

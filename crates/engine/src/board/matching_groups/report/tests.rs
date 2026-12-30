@@ -1879,13 +1879,13 @@ fn design_check_job_measures_matching_groups_across_steps() {
     assert_eq!(kinds, ["matching_group_length", "matching_group_pair_skew", "matching_group_unchecked"], "{expected:#}");
 
     let mut job = session.design_check_job(&json!({})).unwrap();
-    while job.phase() < 14 {
+    while job.phase() < 15 {
         assert!(!job.step(1));
     }
     let mut steps = 0;
     while !job.step(1) {
         steps += 1;
-        assert_eq!(job.phase(), 14, "the matching group phase yields without finishing");
+        assert_eq!(job.phase(), 15, "the matching group phase yields without finishing");
         assert!(steps < 100, "the phase ends");
     }
     assert!(steps >= 4, "one step prepares the copper and each member but the last yields: {steps}");

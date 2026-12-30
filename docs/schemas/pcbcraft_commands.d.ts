@@ -1191,6 +1191,7 @@ export interface CommandSignatures {
   "net_classes.create"(options: {
     "clearance_to"?: Record<string, number>;
     "expected_revision": number;
+    "max_via_count"?: (number | null);
     "name": string;
     "rules": {
       "clearance_nm"?: number;
@@ -1231,6 +1232,7 @@ export interface CommandSignatures {
     "class": string;
     "clearance_to"?: Record<string, number>;
     "expected_revision": number;
+    "max_via_count"?: (number | null);
     "name": string;
     "rules": {
       "clearance_nm"?: number;

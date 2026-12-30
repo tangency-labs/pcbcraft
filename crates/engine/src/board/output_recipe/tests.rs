@@ -753,6 +753,31 @@ fn recipe_edits_succeed_on_board_with_teardrops() {
     assert_recipe_edits_and_geometry_refusal(&mut session, &content, (MERGE_TRACKS, merge), crate::board::teardrop::UNSUPPORTED);
 }
 
+/// A class via limit saves beside a panel recipe: the via limit's envelope takes the panel as
+/// optional, an earlier header refuses the limit, and Undo returns the panel's own envelope.
+#[test]
+fn panel_recipe_keeps_a_class_via_limit() {
+    let (mut session, mut content) = fixture();
+    content["panel"] = json!({"rows":2,"columns":3,"spacing_nm":1_000_000,"rotations":[0,90]});
+    set(&mut session, ID, &content).unwrap();
+    let panel_only = encode_documents(session.snapshot().unwrap()).unwrap();
+    let header = |saved: &Documents| serde_json::from_slice::<Value>(&saved[ENTRY_POINT]).unwrap();
+    assert_eq!(header(&panel_only)["format"], "pcbcraft-project/87");
+    let class = json!({"name":"Clock","rules":{},"max_via_count":2,"expected_revision":session.revision()});
+    session.apply(crate::net_classes::CREATE, &class).unwrap();
+    let saved = encode_documents(session.snapshot().unwrap()).unwrap();
+    assert_eq!(header(&saved)["format"], "pcbcraft-project/89");
+    assert!(header(&saved)["output_recipes"][0]["content"]["panel"].is_object());
+    let opened = decode_documents(&saved).unwrap();
+    assert_eq!(opened.output_recipes(), session.project().unwrap().output_recipes());
+    assert!(opened.net_classes().has_max_via_count());
+    assert_eq!(encode_documents(opened).unwrap(), saved);
+    let downgraded = replace_entry(&saved, |entry| entry["format"] = json!("pcbcraft-project/87"));
+    assert!(decode_documents(&downgraded).unwrap_err().contains("Class maximum via count requires pcbcraft-project/89"));
+    session.apply("edit.undo", &Value::Null).unwrap();
+    assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), panel_only);
+}
+
 /// A panel selects its own envelope even beside a custom single-board recipe. Explicit
 /// standard headers reset the CSV before compatibility checks, but a custom title does not.
 #[test]

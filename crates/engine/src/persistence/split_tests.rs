@@ -832,6 +832,24 @@ fn project_with_sizing_panel_and_bom_only_parts_round_trips_format_88() {
     let bom = reopened_session.execute(crate::EXPORT_BOM, &json!({"format":"csv","grouped":false})).unwrap();
     assert!(bom["file"]["contents"].as_str().unwrap().contains("M3 screw"));
 
+    // A via limit takes precedence over BOM-only parts, the panel and sizing. Undo restores all bytes.
+    apply(&mut s, crate::net_classes::CREATE, json!({"name":"Clock","rules":{},"max_via_count":2}));
+    let limited = documents(&s);
+    assert_eq!(document_format(&limited[ENTRY_POINT]).as_deref(), Some("pcbcraft-project/89"));
+    let opened = decode_documents(&limited).unwrap();
+    assert!(has_current_write_formats(&limited, &opened));
+    assert_eq!(opened.net_classes(), s.project().unwrap().net_classes());
+    assert_eq!(opened.output_recipes(), s.project().unwrap().output_recipes());
+    assert_eq!(opened.components().next().unwrap().bom_parts, s.project().unwrap().components().next().unwrap().bom_parts);
+    assert_eq!(encode_documents(opened).unwrap(), limited);
+    let refused = refuse_newer_format(ENTRY_POINT, "pcbcraft-project/89", BOM_PARTS_PROJECT_FORMAT).unwrap_err();
+    assert_eq!(refused, newer(ENTRY_POINT, "pcbcraft-project/89", "pcbcraft-project/88"));
+    let mut downgraded = limited;
+    edit(&mut downgraded, ENTRY_POINT, |v| v["format"] = json!(BOM_PARTS_PROJECT_FORMAT));
+    assert!(decode_documents(&downgraded).unwrap_err().contains("Class maximum via count requires pcbcraft-project/89"));
+    s.apply("edit.undo", &Value::Null).unwrap();
+    assert_eq!(documents(&s), combined);
+
     // A reader up to project/87 refuses project/88 as newer.
     let refused_reader = refuse_newer_format(ENTRY_POINT, BOM_PARTS_PROJECT_FORMAT, PANEL_PROJECT_FORMAT).unwrap_err();
     assert_eq!(refused_reader, newer(ENTRY_POINT, "pcbcraft-project/88", "pcbcraft-project/87"));
@@ -976,7 +994,7 @@ fn newer_document_formats_are_refused_as_newer() {
     apply(&mut s, PLACE_FOOTPRINT, json!({"symbol":symbol,"definition":"resistor-0402","mapping":{"1":"1","2":"2"},"x_nm":0,"y_nm":0}));
     let saved = documents(&s);
     let newest = |path: &str| match path {
-        ENTRY_POINT => super::documents::BOM_PARTS_PROJECT_FORMAT,
+        ENTRY_POINT => super::documents::CLASS_VIA_COUNT_PROJECT_FORMAT,
         path if path.ends_with("/instances.json") => CURRENT_INSTANCES_FORMAT,
         path if path.ends_with("/board.json") => super::documents::TIED_PLANE_BOARD_FORMAT,
         path if path.starts_with("sheets/") => super::documents::DRAWING_LOCK_SHEET_FORMAT,

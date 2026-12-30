@@ -890,18 +890,19 @@ saved parts. Agents use `bom_parts` in
 [`part.set_fields`](automation/part-commands.md), which can also
 set custom fields on them.
 
-Saving a project with BOM-only parts uses `pcbcraft-project/88`; removing the last
+Saving a project with BOM-only parts uses `pcbcraft-project/88` unless a class via limit
+requires `pcbcraft-project/89`. Removing the last
 BOM-only part and saving again returns to the format required by the remaining
-features. When desktop **Recovery snapshots** is enabled, attaching a BOM-only part
-can record a `/88` recovery state before you save, without changing the saved
-project. After a crash and a return to a `/87` or earlier build, that older build
-may still open the last saved project, yet it cannot recover any unsaved work
-(including unrelated edits) from a recovery entry whose replayed state contains an
-attachment, because recovery decodes the resulting project as a whole. A failed
-recovery leaves the entry intact; choose **Keep for later** rather than **Discard**,
-and recover the entry in a `/88`-capable build or copy its recovery files to a
-separate location before continuing on the older build, because **Keep for later**
-does not protect an unlocked entry from automatic cleanup (more than 14 days old or
+features. Desktop **Recovery snapshots** can record these changes before you save,
+without changing the saved project. Recovery needs a build that supports `/88` for
+BOM-only parts or `/89` if the entry also contains a class via limit. A build that
+supports only `/88` may open the last saved project but cannot recover any edits
+from a `/89` entry, even unrelated edits. Recovery reads the whole project.
+
+A failed recovery leaves the entry intact. Choose **Keep for later** and recover
+the entry with a compatible build, or copy its recovery files to a separate location
+before continuing on the older build. **Keep for later** does not protect an unlocked
+entry from automatic cleanup (more than 14 days old or
 outside the newest 16 entries). See
 [native project storage](formats/native-project-storage.md#bom-only-part-records).
 

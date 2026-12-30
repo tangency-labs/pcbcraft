@@ -408,6 +408,32 @@ fn live_route_preview_rubber_bands_and_merges_islands() {
     assert!((total_length_nm(&reanchored) - expected).abs() <= 1_000.0, "expected {expected} nm, got {}", total_length_nm(&reanchored));
 }
 
+/// Refilling a board without zones records overlapping pad contacts. Both design checks
+/// must still use the same accepted connections as the board's ratsnest.
+#[test]
+fn design_checks_match_the_ratsnest_after_a_zero_zone_refill() {
+    use crate::board::track::tests::view;
+
+    for routed in [false, true] {
+        let (mut session, _) = resistor_net(vec![(0, -550_000), (0, 550_000)], Some((0, 0)));
+        if routed {
+            session.apply(crate::ADD_VIA, &json!({"at":{"x_nm":0,"y_nm":15_000_000},"expected_revision":session.revision()})).unwrap();
+        }
+        let board = view(&session);
+        assert!(board.fill_for_check().unwrap().zones.is_empty());
+        let expected = board.ratsnest().unwrap().lines.len();
+        assert_eq!(expected, usize::from(!routed));
+
+        let report = session.check_design(&json!({})).unwrap();
+        let mut job = session.design_check_job(&json!({})).unwrap();
+        while !job.step(1) {}
+        let resumed = json!(job.take_report().unwrap());
+        let count = |result: &serde_json::Value| result["counts"]["unconnected"].as_u64().unwrap_or(0) as usize;
+        assert_eq!((count(&report), count(&resumed)), (expected, expected), "routed: {routed}");
+        assert_eq!(resumed, report);
+    }
+}
+
 /// A zero-zone fill can join overlapping pads in presentation copper. A route must start
 /// from the accepted partition, then merge real contacts made by the draft itself.
 #[test]

@@ -900,12 +900,13 @@ fn incomplete_verification_guard_covers_all_incomplete_drc_kinds() {
             assert!(error.is_none(), "{kind:?} should not fail incomplete verification: {error:?}");
         }
     }
-    assert_eq!(incomplete_count, 11);
+    assert_eq!(incomplete_count, 12);
 }
 
 /// Every incomplete DRC kind previously omitted from the stitch guard (`UnconnectedUnavailable`,
 /// `ParallelRunUnavailable`, `DecouplingUnavailable`, `SilkscreenUnavailable`, and
 /// `MaskSliverUnavailable`) refuses stitching as `Unavailable` and leaves the revision unchanged.
+/// So does a via count that cannot be measured (`ViaCountUnavailable`).
 #[test]
 fn all_omitted_incomplete_drc_kinds_refuse_stitching_without_editing() {
     let incomplete_kinds = |s: &Session| {
@@ -989,6 +990,33 @@ fn all_omitted_incomplete_drc_kinds_refuse_stitching_without_editing() {
         let revision = s.revision();
         let error = stitch(&mut s, zones, json!({})).unwrap_err();
         assert!(matches!(error, CommandError::Unavailable(_)), "{error:?}");
+        assert_eq!(s.revision(), revision);
+    }
+
+    // 6. ViaCountUnavailable: a class via limit on nets that are not routed yet, so their vias
+    //    cannot be counted.
+    {
+        let (mut s, zones, _) = two_zone_fixture();
+        s.apply(crate::net_classes::CREATE, &json!({"name":"Limited","rules":{},"max_via_count":4,"expected_revision":s.revision()})).unwrap();
+        let class = s.project().unwrap().net_classes().definitions[0].id;
+        let mut pads: Vec<(usize, String)> = view(&s)
+            .ratsnest()
+            .unwrap()
+            .lines
+            .iter()
+            .map(|line| (line.net, format!("{}:{}", line.from.footprint, line.from.pad.number.as_str())))
+            .collect();
+        pads.sort();
+        pads.dedup_by_key(|(net, _)| *net);
+        assert!(!pads.is_empty(), "the fixture has an unrouted net");
+        for (_, pad) in pads {
+            let target = json!(view(&s).net_class_target_for_copper(&pad).unwrap().unwrap());
+            s.apply(crate::nets::SET_CLASSES, &json!({"target":target,"classes":[class],"expected_revision":s.revision()})).unwrap();
+        }
+        assert_eq!(incomplete_kinds(&s), vec![Kind::ViaCountUnavailable]);
+        let revision = s.revision();
+        let error = stitch(&mut s, zones, json!({})).unwrap_err();
+        assert!(matches!(&error, CommandError::Unavailable(msg) if msg.contains("via counts could not be measured")), "{error:?}");
         assert_eq!(s.revision(), revision);
     }
 }

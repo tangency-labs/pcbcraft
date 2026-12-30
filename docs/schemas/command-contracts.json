@@ -3449,6 +3449,14 @@
             "minimum": 0,
             "type": "integer"
           },
+          "max_via_count": {
+            "maximum": 1000,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "name": {
             "type": "string"
           },
@@ -3661,6 +3669,14 @@
           "expected_revision": {
             "minimum": 0,
             "type": "integer"
+          },
+          "max_via_count": {
+            "maximum": 1000,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
           },
           "name": {
             "type": "string"

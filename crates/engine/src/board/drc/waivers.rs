@@ -123,6 +123,7 @@ impl Kind {
     /// done, or that the board has no usable outline, hide other findings and cannot. Matching
     /// group findings cannot either: their objects change as the route is tuned, so they are
     /// settled by the routes or the group's own tolerance.
+    /// A via count finding names every via of its net, so it changes with each via and cannot.
     pub fn can_be_waived(self) -> bool {
         match self {
             Self::ZoneDisconnected
@@ -163,6 +164,8 @@ impl Kind {
             | Self::SilkscreenUnavailable
             | Self::MaskSliverUnavailable
             | Self::ParallelRunUnavailable
+            | Self::ViaCount
+            | Self::ViaCountUnavailable
             | Self::DecouplingUnavailable
             | Self::MatchingGroupLength
             | Self::MatchingGroupPairSkew
@@ -207,6 +210,7 @@ impl Kind {
                 | Self::SilkscreenUnavailable
                 | Self::MaskSliverUnavailable
                 | Self::ParallelRunUnavailable
+                | Self::ViaCountUnavailable
                 | Self::DecouplingUnavailable
                 | Self::MatchingGroupUnchecked
         )

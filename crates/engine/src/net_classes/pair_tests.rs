@@ -140,6 +140,7 @@ fn dense_overlapping_class_sets_keep_unique_ordered_clearance_provenance() {
             rules: Rules::new(),
             authored_intent: Default::default(),
             thermal: Default::default(),
+            max_via_count: None,
             clearance_to: ids
                 .iter()
                 .copied()

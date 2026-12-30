@@ -793,6 +793,7 @@ impl ClearanceQuery {
 }
 
 /// Prepared snapshot geometry shared by the public captured query and DRC's immutable BoardView.
+#[derive(Clone)]
 pub(super) struct BoardGeometry {
     pub(crate) items: Vec<Object>,
     pub(super) lands: Vec<Land>,

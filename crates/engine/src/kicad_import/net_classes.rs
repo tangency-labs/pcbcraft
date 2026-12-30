@@ -154,7 +154,16 @@ pub(super) fn import(
 
 /// A first revision of a class with only dimensional rules.
 fn definition(id: Uuid, name: String, rules: Rules) -> Definition {
-    Definition { id, revision: 1, name, rules, authored_intent: Default::default(), clearance_to: Default::default(), thermal: Default::default() }
+    Definition {
+        id,
+        revision: 1,
+        name,
+        rules,
+        authored_intent: Default::default(),
+        clearance_to: Default::default(),
+        thermal: Default::default(),
+        max_via_count: None,
+    }
 }
 
 /// The ID of the class made from the KiCad classes `names`, in the order that decides its values.

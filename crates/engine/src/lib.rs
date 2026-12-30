@@ -720,6 +720,8 @@ enum ParamKind {
     ClassClearances,
     /// Sparse class thermal settings: connection, thermal gap and spoke width.
     ClassThermal,
+    /// Optional per-net maximum via count on a net class, or null to clear it.
+    ClassMaxViaCount,
     ClassSet,
     ClassId,
     PairId,
@@ -1258,6 +1260,7 @@ impl ParamKind {
             Self::ClassRules => net_classes::rules_schema(),
             Self::ClassClearances => net_classes::clearances_schema(),
             Self::ClassThermal => net_classes::thermal_schema(),
+            Self::ClassMaxViaCount => net_classes::max_via_count_schema(),
             Self::ClassSet => net_classes::set_schema(),
             Self::ClassTarget => nets::class_target_schema(),
             Self::IntentVersion => json!({"type":"integer","const":nets::intent::CONTRACT_VERSION}),
@@ -2149,6 +2152,9 @@ impl ParamKind {
                 .map_err(|_| "must map unique non-nil class UUIDs to supported integer-nanometre clearances"),
             Self::ClassThermal => {
                 net_classes::parse_thermal(value).map(|_| ()).map_err(|_| "must contain a connection and thermal lengths a zone accepts")
+            }
+            Self::ClassMaxViaCount => {
+                net_classes::parse_max_via_count(value).map(|_| ()).map_err(|_| "must be null or an integer maximum via count from 0 to 1000")
             }
             Self::ClassSet => net_classes::parse_set(value).map(|_| ()).map_err(|_| "must contain a bounded set of unique non-nil class UUIDs"),
             Self::IntentVersion if value.as_u64() == Some(u64::from(nets::intent::CONTRACT_VERSION)) => Ok(()),
@@ -8892,6 +8898,12 @@ evaluates one width or gap trial; returns one status, the method block, the cove
                 required: false,
                 summary: "Sparse zone connection, thermal gap and spoke width for pads of the class's nets",
             },
+            Param {
+                name: "max_via_count",
+                kind: ParamKind::ClassMaxViaCount,
+                required: false,
+                summary: "Optional maximum number of vias allowed per net in this class (0 to 1000, or null for no limit)",
+            },
         ],
     },
     Command {
@@ -8919,6 +8931,12 @@ evaluates one width or gap trial; returns one status, the method block, the cove
                 kind: ParamKind::ClassThermal,
                 required: false,
                 summary: "Complete replacement sparse thermal settings; omit to keep them, {} clears them",
+            },
+            Param {
+                name: "max_via_count",
+                kind: ParamKind::ClassMaxViaCount,
+                required: false,
+                summary: "Maximum number of vias allowed per net in this class (0 to 1000); omit to keep it, null clears it",
             },
         ],
     },
