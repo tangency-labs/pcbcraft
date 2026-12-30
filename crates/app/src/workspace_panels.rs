@@ -199,12 +199,10 @@ pub(super) const WIDE_VERIFICATION: f32 = 1200.;
 
 /// Keep the verification header and a scrollable body reachable even when a
 /// floating inspector leaves only a thin strip of uncovered canvas.
-#[cfg(not(target_arch = "wasm32"))]
 pub(super) fn verification_space(canvas: Rect, covered: &[Rect]) -> Option<Rect> {
     pcbcraft_chrome::workspace::catalog::uncovered_where(canvas, covered, verification_fits)
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 fn verification_fits(rect: Rect) -> bool {
     rect.width() >= 320. && rect.height() >= 180.
 }
