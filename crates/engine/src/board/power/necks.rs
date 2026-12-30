@@ -245,8 +245,11 @@ fn contacts_pad(region: &Regions, pad: &Regions, pad_bounds: [f64; 4]) -> Result
     Ok(!region.boolean(pad, Operation::Intersection).map_err(|e| e.to_string())?.is_empty())
 }
 
+/// Planar copper region and cached bounding box for one pad on a zone's layer.
+type PadCopper = (Regions, [f64; 4]);
+
 /// Return the first pad in `pads` that `core` no longer contacts, if any.
-fn disconnected_pad(core: &Regions, pads: &[(Regions, [f64; 4])]) -> Result<Option<usize>, String> {
+fn disconnected_pad(core: &Regions, pads: &[PadCopper]) -> Result<Option<usize>, String> {
     for (index, (pad, bounds)) in pads.iter().enumerate() {
         if !contacts_pad(core, pad, *bounds)? {
             return Ok(Some(index));
@@ -269,7 +272,7 @@ fn pad_throat_location(part: &Regions, last_ok: &Regions, pad: &Regions) -> Opti
 /// Probe opposing-boundary contacts in order, then the largest radius strictly below the
 /// requirement. Only refine the first detected event (region split/collapse or loss of
 /// contact with a same-net pad), never bisect across later lobe loss.
-fn pour_neck(region: &Regions, required_nm: i64, same_net_pads: &[(Regions, [f64; 4])]) -> Result<Option<(i64, Point)>, String> {
+fn pour_neck(region: &Regions, required_nm: i64, same_net_pads: &[PadCopper]) -> Result<Option<(i64, Point)>, String> {
     let check_radius = (required_nm - 1) / 2;
     if region.is_empty() {
         return Err("No filled material to measure".into());
@@ -597,7 +600,7 @@ impl Session {
                         zone_pad_keys.insert((membership, zone.layer));
                     }
                 }
-                let mut zone_pads: BTreeMap<(usize, Uuid), Result<Vec<(Regions, [f64; 4])>, String>> = BTreeMap::new();
+                let mut zone_pads: BTreeMap<(usize, Uuid), Result<Vec<PadCopper>, String>> = BTreeMap::new();
                 if !zone_pad_keys.is_empty() {
                     for footprint in view.footprints() {
                         for pad in &footprint.pads {
