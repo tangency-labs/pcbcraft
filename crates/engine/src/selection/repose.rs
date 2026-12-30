@@ -7,7 +7,7 @@ use crate::{
     schematic::{GRID_NM, MirrorAxis, PinOrientation, Point, WireEndpoint},
 };
 use serde_json::Value;
-use std::{collections::BTreeSet, sync::Arc};
+use std::sync::Arc;
 
 /// How a group rotate or mirror maps the selection.
 #[derive(Clone, Copy, Debug)]
@@ -248,37 +248,7 @@ impl Selection {
     /// label, power pin or pin of another net, or along another net's wire.
     pub(super) fn reposed(&self, project: &Project, repose: Repose, revision: u64, landing: crate::wire::Landing) -> Result<Project, CommandError> {
         let map = |point: Point| repose.point(point);
-        let fixed_pins: BTreeSet<_> = if self.net_labels.is_empty() && self.hierarchical_labels.is_empty() {
-            BTreeSet::new()
-        } else {
-            project
-                .symbols()
-                .iter()
-                .filter(|symbol| !self.symbols.contains(&symbol.id()))
-                .flat_map(|symbol| symbol.pins())
-                .map(|pin| (pin.x_nm, pin.y_nm))
-                .collect()
-        };
-        // A bus label touches no pin, so moving it away from one disconnects nothing.
-        let labels = project.net_labels().iter().filter(|label| label.style.contact() && self.net_labels.contains(&label.object_id()));
-        let labels = labels.map(|label| (label.name.as_str(), label.at));
-        // A hierarchical label wired to the pin it sits on keeps that wire, which stretches.
-        let wired = |end: WireEndpoint, at: Point| {
-            project
-                .wires()
-                .iter()
-                .map(|wire| wire.endpoints())
-                .any(|ends| ends.contains(&end) && ends.iter().all(|other| project.endpoint_position(*other) == Some(at)))
-        };
-        let ports = self.selected_ports(project).filter(|&(end, _, at)| !wired(end, at)).map(|(_, name, at)| (name, at));
-        for (name, at) in labels.chain(ports) {
-            if fixed_pins.contains(&(at.x_nm, at.y_nm)) && map(at)? != at {
-                return Err(CommandError::InvalidParams(format!(
-                    "{} would disconnect label {name} from an unselected pin. Select the symbol too.",
-                    repose.verb()
-                )));
-            }
-        }
+        self.check_labels_on_pins(project, |at| Ok(map(at)? != at), repose.verb())?;
         let mut poses = Vec::new();
         for (index, symbol) in project.symbols().iter().enumerate() {
             if self.symbols.contains(&symbol.id()) {

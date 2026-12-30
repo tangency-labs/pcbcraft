@@ -545,6 +545,7 @@ impl Selection {
         };
         let moved = self.moved(&base, delta)?.kept_anchor_routes(&base)?;
         if !disconnect {
+            self.check_labels_on_pins(&base, |_| Ok(true), "Grabbing")?;
             let labels = base.net_labels().iter().filter(|label| label.style.contact() && self.net_labels.contains(&label.object_id()));
             let labels = labels.map(|label| (WireEndpoint::NetLabel(label.id), label.name.as_str(), label.at));
             self.check_selected_label_contacts(&base, &moved, labels.chain(self.selected_ports(&base)), "Grabbing")?;
@@ -657,11 +658,43 @@ impl Selection {
         next.validate_hierarchy().map_err(CommandError::InvalidParams)
     }
 
+    /// Refuse an edit that would take a selected net label or hierarchical label off a pin of an
+    /// unselected symbol that it sits on, when only that contact joins the two. `leaves` tells
+    /// whether the edit moves a label from its anchor. A pin that wires join to the label, directly
+    /// or through other endpoints, stays on its net, because those wires stretch. A bus label
+    /// touches no pin. `verb` (such as "Grabbing") starts the refusal.
+    fn check_labels_on_pins(&self, project: &Project, leaves: impl Fn(Point) -> Result<bool, CommandError>, verb: &str) -> Result<(), CommandError> {
+        let labels = project.net_labels().iter().filter(|label| label.style.contact() && self.net_labels.contains(&label.object_id()));
+        let labels = labels.map(|label| (WireEndpoint::NetLabel(label.id), label.name.as_str(), label.at));
+        let labels: Vec<_> = labels.chain(self.selected_ports(project)).collect();
+        if labels.is_empty() {
+            return Ok(());
+        }
+        let anchors: BTreeSet<_> = labels.iter().map(|(_, _, at)| (at.x_nm, at.y_nm)).collect();
+        let fixed = project.symbols().iter().filter(|symbol| !self.symbols.contains(&symbol.id()));
+        let pins: Vec<_> = fixed
+            .flat_map(|symbol| symbol.terminals().into_iter().map(WireEndpoint::Terminal).zip(symbol.pins()))
+            .filter(|(_, at)| anchors.contains(&(at.x_nm, at.y_nm)))
+            .collect();
+        for (end, name, at) in labels {
+            let touched: BTreeSet<_> = pins.iter().filter(|(_, pin)| *pin == at).map(|(terminal, _)| *terminal).collect();
+            if touched.is_empty() || !leaves(at)? {
+                continue;
+            }
+            if !touched.is_subset(&joined_by_wires(project, end)) {
+                return Err(CommandError::InvalidParams(format!(
+                    "{verb} would disconnect label {name} from an unselected pin. Select the symbol too."
+                )));
+            }
+        }
+        Ok(())
+    }
+
     /// Refuse an edit that would pull one of the selected `labels` (endpoint, name and anchor in
     /// `before`) off a wire it sat on partway along, when that wire is not selected. Only the
     /// wire's end legs follow the edit, so the label would silently leave the net; selecting the
-    /// wire too, or a disconnecting move, is the deliberate way to do that. A label that ends
-    /// the wire stretches with it. A wire that `after` split at a contact is followed into the
+    /// wire too, or a disconnecting move, is the deliberate way to do that. A wire that ends on
+    /// the label, or that other wires join to it, stays on its net. A wire that `after` split at a contact is followed into the
     /// parts `before` did not have. `verb` (such as "Grabbing") starts the refusal.
     fn check_selected_label_contacts<'a>(
         &self,
@@ -670,15 +703,20 @@ impl Selection {
         labels: impl Iterator<Item = (WireEndpoint, &'a str, Point)>,
         verb: &str,
     ) -> Result<(), CommandError> {
+        let known: BTreeSet<_> = before.wires().iter().map(|wire| wire.ordinal()).collect();
         for (end, name, from) in labels {
             let Some(at) = after.endpoint_position(end) else { continue };
-            for old in before.wires().iter().filter(|wire| !self.wires.contains(&wire.id()) && !wire.endpoints().contains(&end)) {
+            let mut joined = None;
+            for old in before.wires().iter().filter(|wire| !self.wires.contains(&wire.id())) {
                 if !crate::wire::path_contains_point(&before.wire_path(old), from) {
                     continue;
                 }
+                let joined = joined.get_or_insert_with(|| joined_by_wires(before, end));
+                if old.endpoints().iter().any(|end| joined.contains(end)) {
+                    continue;
+                }
                 let kept = after.wires().iter().any(|new| {
-                    (new.ordinal() == old.ordinal() || before.wires().iter().all(|wire| wire.ordinal() != new.ordinal()))
-                        && crate::wire::path_contains_point(&after.wire_path(new), at)
+                    (new.ordinal() == old.ordinal() || !known.contains(&new.ordinal())) && crate::wire::path_contains_point(&after.wire_path(new), at)
                 });
                 if !kept {
                     return Err(CommandError::InvalidParams(format!(
@@ -814,8 +852,9 @@ impl Selection {
 
     /// Reflect the group across one screen axis about its grid-snapped center
     /// ([`Self::doubled_pivot`]), so grid points stay on the grid and the same mirror twice
-    /// restores it, except for loose sheet pins that had to land elsewhere on their outline than
-    /// their reflected position. Symbols compose the reflection with their pose as Mirror Symbol does,
+    /// restores it. That does not hold for a group with a loose sheet pin that landed elsewhere
+    /// than its reflected position, off its outline or snapped to the grid: the pin does not
+    /// return, and the pivot of the second mirror can differ. Symbols compose the reflection with their pose as Mirror Symbol does,
     /// named-net anchors flip their text direction, hierarchical labels flip their facing
     /// across the axis, loose sheet pins land on the outline grid point nearest their reflected
     /// position, and buses and entries reflect rigidly; wires and refusals follow
@@ -860,6 +899,22 @@ impl Selection {
         }
         Ok(())
     }
+}
+
+/// Every endpoint that wires join to `end` by their explicit ends, directly or through other
+/// endpoints, with `end` itself. Contact at a shared point without a wire does not count, so
+/// these are the endpoints that stay connected when `end` moves and its wires stretch.
+fn joined_by_wires(project: &Project, end: WireEndpoint) -> BTreeSet<WireEndpoint> {
+    let mut beside = std::collections::BTreeMap::<WireEndpoint, Vec<WireEndpoint>>::new();
+    for [a, b] in project.wires().iter().map(|wire| wire.endpoints()) {
+        beside.entry(a).or_default().push(b);
+        beside.entry(b).or_default().push(a);
+    }
+    let (mut joined, mut next) = (BTreeSet::from([end]), vec![end]);
+    while let Some(end) = next.pop() {
+        next.extend(beside.get(&end).into_iter().flatten().copied().filter(|other| joined.insert(*other)));
+    }
+    joined
 }
 
 /// Translate with checked arithmetic and the same coordinate bounds as individual edits.
