@@ -1,12 +1,17 @@
 use super::*;
 use crate::board::{
-    drc::Kind,
-    fill::Island,
+    drc::{CheckJob, Kind, Report, Rules},
+    fill::{Island, worker},
     setup::LayerPurpose,
+    stitch::verify::incomplete_verification_error,
     track::tests::{copper_layers, routed_fixture, view},
     zones::{ADD_ZONE, Options},
 };
 use pcbcraft_geometry::planar::DisplayMesh;
+use std::{
+    sync::atomic::Ordering,
+    task::{Context, Poll, Waker},
+};
 
 /// A rectangle from (`x0`, `y0`) to (`x1`, `y1`) in millimeters.
 fn rectangle(x0: i64, y0: i64, x1: i64, y1: i64) -> Vec<Point> {

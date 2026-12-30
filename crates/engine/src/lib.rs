@@ -91,7 +91,7 @@ pub use board::orientation::CHECK_ASSEMBLY;
 pub use board::origin::{CHECK_OUTPUT_ORIGINS, SET_PLACEMENT_ORIGIN};
 pub use board::output_recipe::SET_OUTPUT_RECIPE;
 pub use board::rules::SET_RULES;
-pub use board::stitch::{REMOVE_STITCH_GROUP, SET_VIA_STITCH_GROUP, STITCH_ZONES};
+pub use board::stitch::{FENCE_ROUTE, REMOVE_STITCH_GROUP, SET_VIA_STITCH_GROUP, STITCH_ZONES};
 pub use board::test_point_report::{EXPORT_TEST_POINT_PLOT, EXPORT_TEST_POINTS};
 pub use board::test_points::{SET_TEST_POINT, choose::CHOOSE_TEST_POINTS};
 pub use board::track::{
@@ -796,6 +796,12 @@ enum ParamKind {
     /// A stitching grid pitch in nanometers.
     StitchPitch,
     StitchZones,
+    /// Ordered unique non-nil track or circular arc UUIDs forming a fence chain.
+    FenceTracks,
+    /// Perpendicular distance from a track centerline to a fence via center, in nanometers.
+    FenceOffset,
+    /// Which side(s) of the route receive fence vias: `both`, `left` or `right`.
+    FenceSides,
     BoardId,
     SheetId,
     CopperLayers,
@@ -1316,6 +1322,11 @@ impl ParamKind {
                 json!({"type":"array","minItems":2,"maxItems":board::zones::MAX_ZONES,"uniqueItems":true,"items":non_nil_uuid_schema()})
             }
             Self::StitchPitch => json!({"type":"integer","minimum":1,"maximum":board::stitch::MAX_STITCH_PITCH_NM}),
+            Self::FenceTracks => {
+                json!({"type":"array","minItems":1,"maxItems":board::stitch::MAX_FENCE_LEGS,"uniqueItems":true,"items":non_nil_uuid_schema()})
+            }
+            Self::FenceOffset => json!({"type":"integer","minimum":1,"maximum":board::stitch::MAX_FENCE_OFFSET_NM}),
+            Self::FenceSides => json!({"type":"string","enum":["both","left","right"]}),
             Self::PairId => json!({"type":"string", "format":"uuid", "not":{"const":uuid::Uuid::nil()}, "minLength":36,"maxLength":36,
                 "pattern":"^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$"}),
             Self::PairName => nets::pair_name_schema(),
@@ -1966,6 +1977,23 @@ impl ParamKind {
                 });
                 valid.then_some(()).ok_or("must contain at least two distinct zones, up to 256 non-nil UUIDs")
             }
+            Self::FenceTracks => {
+                let valid = value.as_array().is_some_and(|ids| {
+                    (1..=board::stitch::MAX_FENCE_LEGS).contains(&ids.len())
+                        && ids
+                            .iter()
+                            .filter_map(|v| uuid::Uuid::parse_str(v.as_str()?).ok())
+                            .filter(|id| !id.is_nil())
+                            .collect::<std::collections::BTreeSet<_>>()
+                            .len()
+                            == ids.len()
+                });
+                valid.then_some(()).ok_or("must contain 1 to 1024 unique non-nil track or arc UUIDs")
+            }
+            Self::FenceOffset if value.as_i64().is_some_and(|n| (1..=board::stitch::MAX_FENCE_OFFSET_NM).contains(&n)) => Ok(()),
+            Self::FenceOffset => Err("must be an offset from 1 to 100000000 nanometers"),
+            Self::FenceSides if matches!(value.as_str(), Some("both" | "left" | "right")) => Ok(()),
+            Self::FenceSides => Err("must be both, left or right"),
             Self::DragMode => {
                 if matches!(value.as_str(), Some("shove" | "shove_vias" | "walkaround" | "highlight")) {
                     Ok(())
@@ -3086,6 +3114,12 @@ impl Command {
             })));
             schema["if"] = json!({"required":["mode"]});
             schema["then"] = json!({"properties":{"tracks":{"maxItems":board::track::MAX_PATH_POINTS}}});
+        }
+        if self.id == FENCE_ROUTE {
+            schema["oneOf"] = json!([
+                {"required": ["tracks"], "not": {"anyOf": [{"required": ["pair"]}, {"required": ["positive_tracks"]}, {"required": ["negative_tracks"]}]}},
+                {"required": ["pair", "positive_tracks", "negative_tracks"], "not": {"required": ["tracks"]}},
+            ]);
         }
         if self.id == netlist::COMPARE_NETLIST {
             schema["oneOf"] = json!([{"required":["netlist"]}, {"required":["inputs"]}]);
@@ -8922,6 +8956,82 @@ evaluates one width or gap trial; returns one status, the method block, the cove
         ],
     },
     Command {
+        id: FENCE_ROUTE,
+        title: "Fence Route with Vias",
+        summary: "Fence a track or differential pair with shielding vias. Places one or two rows at exact offset and pitch in one stitch group and one undo step. Sites whose via would add a design-check finding are skipped and reported with the rule; dry_run reports without editing.",
+        params: &[
+            Param { required: true, ..BOARD },
+            EXPECTED_REVISION,
+            Param {
+                name: "target",
+                required: true,
+                summary: "Active shielding net (scoped persistent net or current derived anchor) assigned to the fence vias",
+                kind: ParamKind::ClassTarget,
+            },
+            Param {
+                name: "tracks",
+                required: false,
+                summary: "Ordered track/arc UUIDs forming a single routed chain; give this or pair with positive_tracks and negative_tracks",
+                kind: ParamKind::FenceTracks,
+            },
+            Param {
+                name: "pair",
+                required: false,
+                summary: "Active differential pair UUID; give with positive_tracks and negative_tracks instead of tracks",
+                kind: ParamKind::PairId,
+            },
+            Param {
+                name: "positive_tracks",
+                required: false,
+                summary: "Ordered track/arc UUIDs on the differential pair's positive net",
+                kind: ParamKind::FenceTracks,
+            },
+            Param {
+                name: "negative_tracks",
+                required: false,
+                summary: "Ordered track/arc UUIDs on the differential pair's negative net",
+                kind: ParamKind::FenceTracks,
+            },
+            Param {
+                name: "offset_nm",
+                required: true,
+                summary: "Perpendicular distance from the track centerline to each fence via center, in nanometers",
+                kind: ParamKind::FenceOffset,
+            },
+            Param {
+                name: "pitch_nm",
+                required: true,
+                summary: "Via spacing along each fence row, larger than the via diameter",
+                kind: ParamKind::StitchPitch,
+            },
+            Param {
+                name: "sides",
+                required: false,
+                summary: "Which side(s) receive fence rows: both (default), left or right relative to traversal direction",
+                kind: ParamKind::FenceSides,
+            },
+            Param {
+                name: "group",
+                required: true,
+                summary: "Stitch group UUID chosen by the caller for the placed fence vias",
+                kind: ParamKind::StitchGroupId,
+            },
+            Param {
+                name: "via_diameter_nm",
+                required: false,
+                summary: "Via diameter; defaults to the board's preferred via diameter",
+                kind: ParamKind::ViaDiameter,
+            },
+            Param {
+                name: "via_drill_nm",
+                required: false,
+                summary: "Via drill; defaults to the board's preferred via drill",
+                kind: ParamKind::ViaDrill,
+            },
+            Param { name: "dry_run", required: false, summary: "Report the sites without changing revision or history", kind: ParamKind::Flag },
+        ],
+    },
+    Command {
         id: DELETE_TRACKS,
         title: "Delete Tracks",
         summary: "Remove addressed track segments and vias, leaving footprints and other copper unchanged. One undo step.",
@@ -10923,6 +11033,7 @@ impl Session {
             | REMOVE_STITCH_GROUP
             | SET_VIA_PROTECTION
             | STITCH_ZONES
+            | FENCE_ROUTE
             | board::drc::waivers::WAIVE_FINDING
             | board::drc::waivers::REMOVE_WAIVER
             | DRAW_WIRE
@@ -11830,6 +11941,9 @@ impl Session {
         if id == UNROUTE_CONNECTION {
             return self.unroute_connection(params);
         }
+        if id == FENCE_ROUTE {
+            return self.fence_route(params);
+        }
         if id == STITCH_ZONES {
             return self.stitch_zones(params);
         }
@@ -12597,7 +12711,7 @@ impl Session {
         }
         if check_copper_geometry
             && !matches!(id, board::teardrop::EDIT_TEARDROPS | SET_RULES)
-            // Unroute and zone stitching cannot regenerate teardrops, and merge and straighten can absorb a track
+            // Unroute, zone stitching and fencing cannot regenerate teardrops, and merge and straighten can absorb a track
             // referenced by an intent without reporting its loss in preview. Refuse them before planning.
             // The plane-zone commands carry their own restriction: an exact-match confirmation
             // edits no copper and stays available, while creation refuses in its own branch.
@@ -12609,7 +12723,8 @@ impl Session {
                     | board::statistics::STATISTICS
                     | board::mass::BOARD_MASS
             )
-            && (matches!(id, MERGE_TRACKS | STRAIGHTEN_TRACKS | UNROUTE_CONNECTION | STITCH_ZONES) || !board::track::preparation::is_copper_edit(id))
+            && (matches!(id, MERGE_TRACKS | STRAIGHTEN_TRACKS | UNROUTE_CONNECTION | STITCH_ZONES | FENCE_ROUTE)
+                || !board::track::preparation::is_copper_edit(id))
             && let Some(project) = self.project().filter(|p| !p.board.teardrops.is_empty())
         {
             project.resolve_board(params.get("board").and_then(Value::as_str))?;
@@ -12752,6 +12867,7 @@ impl Session {
                 | REMOVE_STITCH_GROUP
                 | SET_VIA_PROTECTION
                 | STITCH_ZONES
+                | FENCE_ROUTE
                 | board::drc::waivers::WAIVE_FINDING
                 | board::drc::waivers::REMOVE_WAIVER
         ) {
@@ -13533,6 +13649,9 @@ impl Session {
             }
             SET_VIA_STITCH_GROUP => self.set_via_stitch_group(params)?,
             REMOVE_STITCH_GROUP => self.remove_stitch_group(params)?,
+            FENCE_ROUTE => {
+                self.fence_route(params)?;
+            }
             STITCH_ZONES => {
                 self.stitch_zones(params)?;
             }

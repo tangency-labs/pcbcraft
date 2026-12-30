@@ -70,8 +70,14 @@ impl Session {
     }
 }
 
+pub(crate) mod fence;
+mod fence_path;
 pub(crate) mod region;
-pub use region::{MAX_STITCH_PITCH_NM, STITCH_ZONES};
+pub(crate) mod verify;
+pub use fence::{FENCE_ROUTE, MAX_FENCE_OFFSET_NM};
+pub use fence_path::MAX_FENCE_LEGS;
+pub use region::STITCH_ZONES;
+pub use verify::MAX_STITCH_PITCH_NM;
 
 #[cfg(test)]
 mod tests;
