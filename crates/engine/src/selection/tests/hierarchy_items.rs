@@ -649,7 +649,7 @@ fn a_label_wired_to_one_stacked_pin_does_not_drop_the_other() {
         p.sheet_mut().connectivity = Arc::default();
         p
     };
-    let rotate = |p: &Project| items.rotated(p, f.s.revision(), Default::default());
+    let rotate = |p: &Project| items.rotated(p, crate::schematic::QuarterTurn::Counterclockwise, f.s.revision(), Default::default());
     let error = rotate(&linked(&[[WireEndpoint::Label(label), pins[0]]])).unwrap_err().to_string();
     assert!(error.contains("would disconnect label STACKED from an unselected pin"), "{error}");
     let turned = rotate(&linked(&[[WireEndpoint::Label(label), pins[0]], pins])).unwrap();
