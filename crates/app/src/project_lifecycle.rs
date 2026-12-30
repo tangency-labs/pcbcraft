@@ -1365,7 +1365,7 @@ mod tests {
             let project = h.state().session.project().unwrap();
             let symbol = project.symbols().first().unwrap();
             let sheet = project.sheet_target();
-            let terminal = pcbcraft_engine::schematic::wiring::Terminal::new(symbol.id(), "1").unwrap();
+            let terminal = symbol.terminals()[0];
             let source = pcbcraft_engine::board::correspondence::Source::Terminal(
                 pcbcraft_engine::board::correspondence::TerminalTarget { sheet, terminal },
             );
