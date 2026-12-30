@@ -6267,6 +6267,8 @@ export interface CommandSignatures {
     "rule": string;
   }): unknown;
   "schematic.add_hierarchical_label"(options: {
+    "bus"?: boolean;
+    "bus_caption"?: string;
     "direction": ("input" | "output" | "bidirectional" | "tri_state" | "passive");
     "expected_revision": number;
     "name": string;
@@ -6756,6 +6758,8 @@ export interface CommandSignatures {
     });
   }): unknown;
   "schematic.edit_hierarchical_label"(options: {
+    "bus"?: boolean;
+    "bus_caption"?: string;
     "direction": ("input" | "output" | "bidirectional" | "tri_state" | "passive");
     "expected_revision": number;
     "id": string;

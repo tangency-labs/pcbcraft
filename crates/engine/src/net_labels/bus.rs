@@ -1,6 +1,8 @@
-//! Vector bus labels: one label that names an ordered range of member nets.
+//! Vector and group bus labels name ordered lists of individual member nets.
 //!
-//! A bus name is written `PREFIX[FIRST..LAST]`, for example `D[0..7]`:
+//! A group such as `USB{DP DM}` qualifies names (`USB.DP`, `USB.DM`). A group
+//! without a prefix, such as `{CLK D[0..7]}`, preserves existing member names.
+//! An indexed range uses `PREFIX[FIRST..LAST]`, for example `D[0..7]`.
 //! - `PREFIX` has at least one character, contains no brackets, whitespace or control
 //!   characters, and does not end in a decimal digit (so `A1[0..3]` cannot be confused with
 //!   `A[10..13]`);
@@ -15,6 +17,9 @@
 //! label named `D[0..7]` still names one net with that literal name.
 use super::*;
 
+mod declaration;
+pub(crate) use declaration::Declaration;
+
 /// Read the members and their current nets for one bus label.
 pub const INSPECT: &str = "schematic.inspect_bus_members";
 
@@ -25,6 +30,11 @@ const MAX_INDEX: u32 = 9999;
 
 /// Expand a bus name into its member names in written order, or explain why it is not a bus.
 pub fn members(name: &str) -> Result<Vec<String>, String> {
+    Declaration::parse(name).map(|d| d.members)
+}
+
+/// Expand one indexed range, preserving the written order and previous grammar.
+fn vector(name: &str) -> Result<Vec<String>, String> {
     let (prefix, rest) = name.split_once('[').ok_or("a bus name has the form PREFIX[FIRST..LAST], for example D[0..7]")?;
     let range = rest.strip_suffix(']').ok_or("a bus name ends with its closing bracket, as in D[0..7]")?;
     if prefix.is_empty() {
@@ -74,15 +84,18 @@ impl Session {
         }
 
         let graph = sheet.borrowed_electrical_connectivity();
-        let resolved: Vec<_> = members(&label.name)
-            .map_err(CommandError::InvalidParams)?
-            .into_iter()
+        let declaration = Declaration::parse(&label.name).map_err(CommandError::InvalidParams)?;
+        let resolved: Vec<_> = declaration
+            .members
+            .iter()
             .map(|name| {
-                let net = sheet.member_contact(&name).and_then(|end| graph.overview_net_index(end)).map(|index| graph.net_name(index));
+                let net = sheet.member_contact(name).and_then(|end| graph.overview_net_index(end)).map(|index| graph.net_name(index));
                 json!({"name":name,"net":net})
             })
             .collect();
-        Ok(json!({"revision": self.revision(), "sheet": target.id(), "id": label.object_id(), "name": label.name, "members": resolved}))
+        let mut result = json!({"revision": self.revision(), "sheet": target.id(), "id": label.object_id(), "name": label.name, "members": resolved});
+        declaration.inspect_subgroups(&mut result);
+        Ok(result)
     }
 }
 
@@ -102,13 +115,13 @@ impl Project {
             .chain(
                 self.hierarchical_labels()
                     .iter()
-                    .filter(|label| self.resolved_net_name(&label.name) == name)
+                    .filter(|label| !label.bus && self.resolved_net_name(&label.name) == name)
                     .map(|label| WireEndpoint::Label(label.id)),
             )
             .chain(self.power_terminals().filter(|(_, value, _)| self.resolved_net_name(value) == name).map(|(end, _, _)| end))
             .chain(self.subsheets.iter().flat_map(|block| {
                 self.sheet_pins(block)
-                    .filter(move |pin| self.resolved_sheet_pin_name(block, &pin.label.name) == name)
+                    .filter(move |pin| !pin.label.bus && self.resolved_sheet_pin_name(block, &pin.label.name) == name)
                     .map(|pin| WireEndpoint::SheetPin(pin.label.id))
             }))
             .next()

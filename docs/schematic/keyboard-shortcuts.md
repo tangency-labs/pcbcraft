@@ -98,7 +98,7 @@ focus — still apply.
 | A | Add symbol | Focuses the parts search (`parts.focus_search`); the catalog offers symbols to place |
 | P | Place power/ground | Focuses the power-symbol collection of the parts panel (`parts.focus_power`) — a different target from A |
 | W | Draw wire | With no active tool: arms the Wire tool, and with the pointer where a click would start a wire (pin lead, open wire end or label anchor) starts the wire there. While drawing wires, W acts as a left click at the pointer: it starts a wire, places a corner, or ends the wire on a target (pin, wire, label), and after a wire ends it starts the next one. With another tool active, `begin_wire` replaces that tool and arms drawing |
-| B | Draw bus | Click to start a bus. End on a bus or bus label, or press Enter after placing the last point. |
+| B | Draw bus | Click to start a bus. End on a bus, bus pin or bus label, or press Enter after placing the last point. |
 | T | Place text | `begin_text` clears the selection and opens the Place text form; **Place** then follows the pointer and a click places the note. See [text notes](sheet-text.md) |
 | L | Place local label | `begin_net_label` clears the selection and tool, then opens the net-label form for a wire-local name |
 | Ctrl+L (desktop) | Place global label | In a browser use L and set Scope to Global; Ctrl/Cmd+L belongs to the address bar |

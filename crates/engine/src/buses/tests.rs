@@ -967,3 +967,138 @@ fn a_sheet_pin_outside_the_bus_is_not_a_member() {
     let names: Vec<_> = reply["entries"].as_array().unwrap().iter().map(|entry| (entry["status"].clone(), entry["names"].clone())).collect();
     assert_eq!(names, [(json!("not_member"), json!(["X0"])), (json!("not_member"), json!(["X1"]))], "{reply}");
 }
+
+/// Place one bus port on a new child with its pin on the left edge.
+fn port_fixture(s: &mut Session, owner: SheetTarget, x: i64, title: &str, name: &str) -> (SheetTarget, Point) {
+    apply(s, hierarchy::CREATE_CHILD, json!({"sheet":owner.id(),"name":title,"x_nm":x,"y_nm":0}));
+    let child = s.project().unwrap().sheets().find(|sh| sh.name == title).unwrap().target;
+    apply(s, hierarchy::ADD_LABEL, json!({"sheet":child.id(),"name":name,"bus":true,"direction":"input","x_nm":0,"y_nm":4*G}));
+    let view = s.project().unwrap().for_sheet(owner).unwrap();
+    let pin = view.sheet_pins(view.sheet_symbols().last().unwrap()).next().unwrap();
+    assert!(pin.label.bus && view.is_bus_port(pin.at));
+    assert!(view.endpoint_position(WireEndpoint::SheetPin(pin.label.id)).is_none());
+    (child, pin.at)
+}
+
+/// Local labels provide the electrical ends. A port alone has no scalar identity.
+fn local_member(s: &mut Session, sheet: SheetTarget, name: &str, y: i64) -> Terminal {
+    apply(s, PLACE_RESISTOR, json!({"sheet":sheet.id(),"x_nm":-20*G,"y_nm":y}));
+    let view = s.project().unwrap().for_sheet(sheet).unwrap();
+    let pin = view.symbols().last().unwrap().terminals()[0];
+    let at = view.terminal_position(pin).unwrap();
+    apply(s, net_labels::ADD, json!({"sheet":sheet.id(),"style":"local","name":name,"x_nm":at.x_nm,"y_nm":at.y_nm}));
+    pin
+}
+
+/// A trunk can cross a sheet with no component and no breakout. Adding one
+/// local member on the middle sheet must not change any other member.
+#[test]
+fn bus_pin_pass_through_optional_tap_undo_and_storage() {
+    let mut s = session();
+    let main = s.project().unwrap().sheet_target();
+    let (middle, a) = port_fixture(&mut s, main, 25 * G, "Middle", "D[0..1]");
+    let (sink, b) = port_fixture(&mut s, middle, 30 * G, "Sink", "D[1..0]");
+    let (source, c) = port_fixture(&mut s, main, -30 * G, "Source", "D[0..1]");
+    let left = [local_member(&mut s, source, "D0", 20 * G), local_member(&mut s, source, "D1", 40 * G)];
+    let right = [local_member(&mut s, sink, "D0", 20 * G), local_member(&mut s, sink, "D1", 40 * G)];
+    let check = |p: &Project, n| {
+        let graph = p.electrical_connectivity();
+        for i in 0..2 {
+            let group = graph.net_for(left[i]).unwrap();
+            assert_eq!(group.contains(&right[i]), n);
+            assert!(!group.contains(&right[1 - i]));
+        }
+    };
+    check(s.project().unwrap(), false);
+    apply(&mut s, DRAW, json!({"sheet":middle.id(),"points":[point(0,b.y_nm),b]}));
+    check(s.project().unwrap(), false);
+    apply(&mut s, DRAW, json!({"sheet":main.id(),"points":[c,a]}));
+    check(s.project().unwrap(), true);
+    assert!(s.project().unwrap().bus_dangling_points().is_empty());
+    s.apply("edit.undo", &Value::Null).unwrap();
+    check(s.project().unwrap(), false);
+    s.apply("edit.redo", &Value::Null).unwrap();
+    check(s.project().unwrap(), true);
+    let info = inspect_sheet(&mut s, middle);
+    assert_eq!(info["groups"][0]["ports"].as_array().unwrap().len(), 2);
+    assert_eq!(info["ports"][0]["members"][0]["net"], "D0");
+    let tap = local_member(&mut s, middle, "D1", 40 * G);
+    let graph = s.project().unwrap().electrical_connectivity();
+    assert_eq!(graph.net_for(left[0]).unwrap().len(), 2);
+    assert!(graph.net_for(left[1]).unwrap().contains(&tap));
+    let docs = persistence::encode_documents(s.snapshot().unwrap()).unwrap();
+    let reopened = persistence::decode_documents(&docs).unwrap();
+    check(&reopened, true);
+    assert_eq!(persistence::encode_documents(reopened).unwrap(), docs);
+}
+
+/// Differently sized or named groups cannot partially join. Plain bracketed
+/// hierarchical labels keep the historical scalar behavior unless opted in.
+#[test]
+fn bus_pin_group_conflicts_and_scalar_compatibility() {
+    assert_eq!(bus::members("USB{DP DM}").unwrap(), ["USB.DP", "USB.DM"]);
+    assert_eq!(bus::members("SYS{D[1..0] CLK}").unwrap(), ["SYS.D1", "SYS.D0", "SYS.CLK"]);
+    assert_eq!(bus::members("{VDDQ SYS1V8}").unwrap(), ["VDDQ", "SYS1V8"]);
+    for bad in ["USB{}", "USB{DP DP}", "G{A[0..2] A1}", "G{A[0..63] B}", "G{A{}}"] {
+        assert!(bus::members(bad).is_err(), "{bad}");
+    }
+    let mut s = session();
+    let main = s.project().unwrap().sheet_target();
+    let (a, pa) = port_fixture(&mut s, main, 0, "A", "USB{DP DM}");
+    let (b, pb) = port_fixture(&mut s, main, 40 * G, "B", "USB{DP}");
+    let x = local_member(&mut s, a, "USB.DP", 30 * G);
+    let y = local_member(&mut s, b, "USB.DP", 30 * G);
+    apply(&mut s, DRAW, json!({"sheet":main.id(),"points":[pa,pb]}));
+    assert!(!s.project().unwrap().electrical_connectivity().net_for(x).unwrap().contains(&y));
+    let report = s.execute("schematic.run_erc", &json!({})).unwrap();
+    let rule = report["erc_report"]["rules"].as_array().unwrap().iter().find(|r| r["rule"] == "bus").unwrap();
+    assert_eq!(rule["total_findings"], 1, "{rule}");
+    let id = inspect_sheet(&mut s, b)["ports"][0]["id"].clone();
+    for (name, connected) in [("USB{DP DN}", false), ("USB{DM DP}", true)] {
+        apply(&mut s, hierarchy::EDIT_LABEL, json!({"sheet":b.id(),"id":id,"name":name,"direction":"input","x_nm":0,"y_nm":4*G}));
+        assert_eq!(s.project().unwrap().electrical_connectivity().net_for(x).unwrap().contains(&y), connected);
+    }
+    apply(&mut s, hierarchy::ADD_LABEL, json!({"sheet":b.id(),"name":"D[0..3]","direction":"output","x_nm":0,"y_nm":8*G}));
+    let sheet = s.project().unwrap().for_sheet(b).unwrap();
+    assert!(!sheet.hierarchical_labels().last().unwrap().bus);
+}
+
+/// A subgroup can traverse a sheet boundary in either order without carrying
+/// a sibling pair, even when identical full bundles exist on both sides.
+#[test]
+fn nested_bus_port_only_passes_the_declared_pair() {
+    let mut s = session();
+    let main = s.project().unwrap().sheet_target();
+    let usb = "USB{TX{P N} RX{P N}}";
+    let (a, pa) = port_fixture(&mut s, main, 0, "Controller", usb);
+    let (bridge, pb) = port_fixture(&mut s, main, 50 * G, "Bridge", "USB.TX{N P}");
+    let (b, pc) = port_fixture(&mut s, bridge, 45 * G, "Connector", usb);
+    let names = ["USB.TX.P", "USB.TX.N", "USB.RX.P", "USB.RX.N"];
+    let left = names.iter().enumerate().map(|(i, n)| local_member(&mut s, a, n, (20 + i as i64 * 20) * G)).collect::<Vec<_>>();
+    let right = names.iter().enumerate().map(|(i, n)| local_member(&mut s, b, n, (20 + i as i64 * 20) * G)).collect::<Vec<_>>();
+    apply(&mut s, DRAW, json!({"sheet":main.id(),"points":[pa,pb]}));
+    apply(&mut s, DRAW, json!({"sheet":bridge.id(),"points":[point(0,pc.y_nm),pc]}));
+    let verify = |project: &Project, connected: bool| {
+        let graph = project.electrical_connectivity();
+        for (i, &from) in left.iter().enumerate() {
+            let net = graph.net_for(from).unwrap();
+            for (j, to) in right.iter().enumerate() {
+                assert_eq!(net.contains(to), connected && i == j && i < 2, "{} -> {}", names[i], names[j]);
+            }
+        }
+    };
+    verify(s.project().unwrap(), true);
+    let report = inspect_sheet(&mut s, main);
+    assert_eq!(report["groups"][0]["members"], json!(names));
+    assert!(report["ports"][0]["subgroups"].as_array().unwrap().contains(&json!({"name":"USB.TX{P N}","members":["USB.TX.P","USB.TX.N"]})));
+    let id = inspect_sheet(&mut s, bridge)["ports"][0]["id"].clone();
+    let docs = persistence::encode_documents(s.snapshot().unwrap()).unwrap();
+    verify(&persistence::decode_documents(&docs).unwrap(), true);
+    for name in ["USB.TX{P}", "USB{TX.P RX.N}", "USB{B{P N} RX{P N}}"] {
+        apply(&mut s, hierarchy::EDIT_LABEL, json!({"sheet":bridge.id(),"id":id,"name":name,"direction":"input","x_nm":0,"y_nm":4*G}));
+        verify(s.project().unwrap(), false);
+        assert_eq!(inspect_sheet(&mut s, main)["groups"][0]["status"], "label_conflict");
+        s.apply("edit.undo", &Value::Null).unwrap();
+        verify(s.project().unwrap(), true);
+    }
+}

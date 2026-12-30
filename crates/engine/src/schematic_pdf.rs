@@ -789,7 +789,7 @@ fn draw_labels(sheet: &Project, page: &mut Drawing, nav: Option<(&navigation::Na
         let (degrees, align) = upright(i32::from(rotation), TextAlign::Start);
         let wing = GRID_NM / 4;
         page.path([pose(2 * wing, -wing), label.at, pose(2 * wing, wing)], STROKE_NM, false, Fill::None);
-        let name = sheet.resolved_net_name(&label.name);
+        let name = sheet.resolved_net_name(label.display_name());
         page.text(pose(3 * wing, 0), LABEL_NM, degrees, align, &name)?;
         let end = 3 * wing + page.text_width(LABEL_NM, &name)?;
         if let Some(destination) = nav.and_then(|(nav, _)| nav.net(WireEndpoint::Label(label.id))) {
@@ -817,7 +817,7 @@ fn draw_labels(sheet: &Project, page: &mut Drawing, nav: Option<(&navigation::Na
                 PinEdge::Bottom => (0, -GRID_NM, along, -LABEL_NM),
             };
             page.path([pin.at, add(pin.at, dx, dy)], STROKE_NM, false, Fill::None);
-            page.text(add(pin.at, dx, dy + gap), LABEL_NM, 0, align, &sheet.resolved_sheet_pin_name(block, &pin.label.name))?;
+            page.text(add(pin.at, dx, dy + gap), LABEL_NM, 0, align, &sheet.resolved_sheet_pin_name(block, pin.label.display_name()))?;
             let (offset, degrees, align) = crate::page_references::beside_pin(pin.edge);
             refer(page, WireEndpoint::SheetPin(pin.label.id), add(pin.at, offset.x_nm, offset.y_nm), (degrees, align))?;
         }

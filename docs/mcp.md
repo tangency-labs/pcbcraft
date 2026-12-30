@@ -329,6 +329,17 @@ cannot clear. `dry_run: true` previews it. See [place symbol fields](schematic/p
 one symbol, named from the pins or a given list, and lists the pins it leaves alone and names
 that join nets. `dry_run: true` previews it. See [label pins](schematic/label-pins.md).
 
+For [sheet bus pins](schematic/hierarchical-sheets.md#carry-a-bus-between-sheets), set
+`bus: true` on `schematic.add_hierarchical_label` or `schematic.edit_hierarchical_label`.
+Set `bus_caption` for a compact name on both sides of the sheet boundary.
+Use `schematic.draw_bus` between the matching pin positions. A sheet can pass a bus
+through intact or expose individual signals with named wires and `schematic.place_bus_entry`.
+For a nested group such as `USB{TX{P N} RX{P N}}`, choose the full declaration or
+a complete subgroup such as `USB.TX{P N}` for the receiving pin. Read the
+`subgroups` names and expanded members on each port in `schematic.inspect_buses`.
+Check the resolved nets and run `schematic.run_erc` to find conflicting groups
+or incorrect breakouts.
+
 `schematic.swap_units` exchanges two units of one component that its symbol declares equivalent and
 lists every pin and pad that changes. `dry_run: true` previews it. See
 [swap units](schematic/swap-units.md).

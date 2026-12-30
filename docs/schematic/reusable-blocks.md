@@ -102,6 +102,9 @@ allocating IDs or modifying project state:
 - Local net labels are isolated per insertion with a unique `~N` suffix so two
   insertions never short internal local nets together, while preserving internal
   connections between same-named local labels on the same sheet.
+- When a brace group has local members, insertion preserves their names in
+  a child sheet. For example, `{TX{P N} D[0..3]}` retains the pair and all
+  four data names. A group with only global or power anchors can stay flat.
 - Vector bus labels whose members are purely local isolate their prefix with a
   unique `~N_` suffix alongside their same-sheet local member labels (for
   example `D[0..7]` -> `D~1_[0..7]` and `D0` -> `D~1_0`), keeping bus grammar

@@ -440,3 +440,22 @@ fn dragging_a_bus_label_previews_its_pose_without_carrying_wires() {
     assert_eq!(preview.wires(), before.wires(), "a bus label carries no wires");
     assert!(before.dragged_net_label(bus_id, to, 45, s.revision(), true).is_err());
 }
+
+/// Both vectors and brace groups can be nested. Reject malformed separators,
+/// duplicate leaves across paths and attempts to exceed the total member limit.
+#[test]
+fn nested_group_expansion_and_limits() {
+    assert_eq!(
+        bus::members("SOC{IO{D[2..0] USB{P N}} CLK}").unwrap(),
+        ["SOC.IO.D2", "SOC.IO.D1", "SOC.IO.D0", "SOC.IO.USB.P", "SOC.IO.USB.N", "SOC.CLK"]
+    );
+    assert_eq!(bus::members("{{TX_P TX_N} {RX_P RX_N} CLK}").unwrap(), ["TX_P", "TX_N", "RX_P", "RX_N", "CLK"]);
+    assert_eq!(bus::members("A{B{X}}").unwrap(), ["A.B.X"]);
+    assert_eq!(bus::members("A{B{D[0..31]} C{D[31..0]}}").unwrap().len(), 64);
+    for name in
+        ["X{B{}}", "X{B{P N}CLK}", "X{B{X}", "X{B{X}}}", "X{{A} A}", "X{B{P N} B.P}", "A{B{D[0..31]} C{D[32..0]}}", "Y{D[1..0]{X}}", "X{B{P N} Z{ }}"]
+    {
+        assert!(bus::members(name).is_err(), "{name}");
+    }
+    assert!(bus::members(&format!("{}A{}", "{".repeat(17), "}".repeat(17))).is_err());
+}

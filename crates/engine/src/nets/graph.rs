@@ -251,6 +251,10 @@ impl GraphBuilder {
                     }
                     2 => {
                         if let Some(port) = sheet.labels.get(self.item_index) {
+                            if port.bus {
+                                self.item_index += 1;
+                                return Ok(None);
+                            }
                             let anchor =
                                 Anchor { kind: AnchorKind::Port, project: project.id, scope, occurrence, object: port.id, terminal: String::new() };
                             self.add_anchor(graph, sheet_id, WireEndpoint::Label(port.id), anchor, Some(&port.name))?;
@@ -274,7 +278,7 @@ impl GraphBuilder {
                     return Ok(None);
                 };
                 if let Some(block) = sheet.subsheets.get(self.item_index) {
-                    for pin in project.sheet_pins(block) {
+                    for pin in project.sheet_pins(block).filter(|pin| !pin.label.bus) {
                         let anchor = self.endpoints.get(&(block.child, WireEndpoint::Label(pin.label.id))).cloned().ok_or("Missing port anchor.")?;
                         self.endpoints.insert((sheet.sheet_id, WireEndpoint::SheetPin(pin.label.id)), anchor);
                     }

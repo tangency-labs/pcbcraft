@@ -348,7 +348,7 @@ impl<'a> Scene<'a> {
             scene.add(
                 Kind::HierarchicalLabel,
                 &format!("label-{}", label.id).into(),
-                hierarchical_box(label, &sheet.resolved_net_name(&label.name)),
+                hierarchical_box(label, &sheet.resolved_net_name(label.display_name())),
                 None,
                 None,
             );

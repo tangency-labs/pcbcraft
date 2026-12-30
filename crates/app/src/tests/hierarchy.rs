@@ -933,3 +933,30 @@ fn a_hierarchical_label_drag_cancels_on_focus_loss_or_disabled_input() {
         assert_eq!(h.state().session.project().unwrap().hierarchical_labels()[0].at, Point { x_nm: 0, y_nm: 0 }, "{mode}");
     }
 }
+
+/// The desktop form accepts a nested group without changing the direction control.
+#[test]
+fn hierarchical_bus_pin_form() {
+    let mut h = hierarchy_harness(990.);
+    h.key_press(Key::S);
+    h.run();
+    click(&mut h, "Schematic canvas");
+    name(&mut h, "Inputs");
+    click(&mut h, "Inputs");
+    h.key_press(Key::H);
+    h.run();
+    click(&mut h, "Schematic canvas");
+    click(&mut h, "Bus pin");
+    h.get_by_label("Short name").click();
+    h.run();
+    h.get_by_label("Short name").type_text("USB3");
+    h.run();
+    name(&mut h, "USB{TX{P N} RX{P N}}");
+    h.key_press_modifiers(Modifiers::ALT, Key::Backspace);
+    h.run();
+    let project = h.state().views.active.snapshot(&h.state().session).unwrap();
+    let pin = project.sheet_pins(&project.sheet_symbols()[0]).next().unwrap();
+    assert_eq!(pin.label.name, "USB{TX{P N} RX{P N}}");
+    assert_eq!(pin.label.display_name(), "USB3");
+    assert!(pin.label.bus && project.is_bus_port(pin.at));
+}

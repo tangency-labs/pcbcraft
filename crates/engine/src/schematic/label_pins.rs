@@ -471,8 +471,18 @@ impl Session {
                 Kind::Hierarchical => {
                     let slot = hierarchy::available_pin_slot(project.labels.iter(), direction, false)
                         .ok_or_else(|| CommandError::CapExceeded("no free sheet pin slot".into()))?;
-                    let mut label =
-                        hierarchy::Label { id, name, direction, at, orientation: None, imported_aliases: Vec::new(), slot, parent_pin: None };
+                    let mut label = hierarchy::Label {
+                        id,
+                        name,
+                        direction,
+                        at,
+                        orientation: None,
+                        bus: false,
+                        bus_caption: None,
+                        imported_aliases: Vec::new(),
+                        slot,
+                        parent_pin: None,
+                    };
                     let wanted = orientation(rotation);
                     if label.orientation() != wanted {
                         label.orientation = Some(wanted);

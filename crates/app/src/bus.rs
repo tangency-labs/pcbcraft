@@ -280,6 +280,7 @@ pub(crate) fn paint(
 /// Use the same targets for the cursor ring and automatic completion of a bus.
 fn bus_target(project: &Project, at: Point) -> bool {
     project.buses().iter().any(|bus| bus.contains(at))
+        || project.is_bus_port(at)
         || project.net_labels().iter().any(|label| label.style == pcbcraft_engine::net_labels::Style::Bus && label.at == at)
 }
 

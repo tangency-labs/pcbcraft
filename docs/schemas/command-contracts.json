@@ -37274,6 +37274,12 @@
       "params": {
         "additionalProperties": false,
         "properties": {
+          "bus": {
+            "type": "boolean"
+          },
+          "bus_caption": {
+            "type": "string"
+          },
           "direction": {
             "enum": [
               "input",
@@ -39138,6 +39144,12 @@
       "params": {
         "additionalProperties": false,
         "properties": {
+          "bus": {
+            "type": "boolean"
+          },
+          "bus_caption": {
+            "type": "string"
+          },
           "direction": {
             "enum": [
               "input",

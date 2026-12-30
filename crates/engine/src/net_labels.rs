@@ -265,6 +265,7 @@ impl Project {
     pub(crate) fn wire_markers(&self) -> impl Iterator<Item = (WireEndpoint, &str, Point, bool)> {
         self.hierarchical_labels()
             .iter()
+            .filter(|label| !label.bus)
             .map(|label| (WireEndpoint::Label(label.id), label.name.as_str(), label.at, false))
             .chain(
                 self.net_labels()
@@ -332,13 +333,19 @@ impl Project {
                 continue;
             };
             for block in project.sheet_symbols() {
-                links.extend(project.sheet_pins(block).map(|pin| [WireEndpoint::SheetPin(pin.label.id), WireEndpoint::Label(pin.label.id)]));
+                links.extend(
+                    project
+                        .sheet_pins(block)
+                        .filter(|pin| !pin.label.bus)
+                        .map(|pin| [WireEndpoint::SheetPin(pin.label.id), WireEndpoint::Label(pin.label.id)]),
+                );
             }
             project.collect_sheet_named_links(source_page, &mut links, &mut filter, |end, name, global| {
                 names.insert(end, (u8::from(!global), name.to_owned()));
                 if global { globals.insert(name.to_owned(), end) } else { None }
             });
         }
+        self.link_bus_ports(&mut links);
         let mut graph = Connectivity::build_linked(&symbols, &wires, links);
         graph.assign_names(&names);
         graph

@@ -1,0 +1,196 @@
+//! A bus pin has one geometric anchor but no scalar electrical identity.
+//! Resolve port chains before constructing Connectivity, so a pass-through
+//! sheet needs neither a dummy pin nor a local label per member.
+use super::*;
+
+/// Each port has a separate path per scalar net. A narrower port between
+/// two wider buses must never carry its siblings through to the far side.
+#[derive(Default)]
+struct Paths {
+    slots: BTreeMap<u64, BTreeMap<String, usize>>,
+    parent: Vec<usize>,
+    contacts: Vec<(usize, WireEndpoint)>,
+}
+
+impl Paths {
+    /// A hierarchical label and its parent pin share an ID. On one valid
+    /// trunk, join only the full member names present on both ports.
+    fn attach(&mut self, label: &hierarchy::Label, local: &BTreeMap<String, WireEndpoint>, trunk: &mut BTreeMap<String, usize>) {
+        let slots = self.slots.entry(label.id).or_insert_with(|| {
+            bus::members(&label.name)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|name| {
+                    let slot = self.parent.len();
+                    self.parent.push(slot);
+                    (name, slot)
+                })
+                .collect()
+        });
+        for (name, &slot) in slots.iter() {
+            if let Some(&end) = local.get(name) {
+                self.contacts.push((slot, end));
+            }
+            if let Some(&other) = trunk.get(name) {
+                let (a, b) = (root(&mut self.parent, slot), root(&mut self.parent, other));
+                self.parent[a.max(b)] = a.min(b);
+            } else {
+                trunk.insert(name.clone(), slot);
+            }
+        }
+    }
+
+    /// Join contacts through their per-member paths. Only inspection needs
+    /// a reverse lookup of the real contact for each port on the viewed sheet.
+    fn resolve(&mut self, mut link: impl FnMut([WireEndpoint; 2])) -> BTreeMap<usize, WireEndpoint> {
+        let mut heads = BTreeMap::new();
+        for &(slot, end) in &self.contacts {
+            if let Some(previous) = heads.insert(root(&mut self.parent, slot), end)
+                && previous != end
+            {
+                link([previous, end]);
+            }
+        }
+        heads
+    }
+}
+
+/// A narrower declaration is legal only when its complete member set is
+/// explicitly grouped on the full bus. A common prefix or overlap is insufficient.
+fn trunk_members<'a>(names: impl Iterator<Item = &'a String>) -> (BusStatus, Vec<String>) {
+    let Ok(declarations) = names.map(|n| bus::Declaration::parse(n)).collect::<Result<Vec<_>, _>>() else {
+        return (BusStatus::LabelConflict, Vec::new());
+    };
+    // Preserve the first full declaration's written order for inspection.
+    let Some(primary) = declarations.iter().rev().max_by_key(|d| d.members.len()) else {
+        return (BusStatus::Unnamed, Vec::new());
+    };
+    if declarations.len() > 1 {
+        let mut allowed = BTreeSet::from([primary.members.iter().collect::<BTreeSet<_>>()]);
+        for declaration in declarations.iter().filter(|d| d.members.len() == primary.members.len()) {
+            for group in declaration.subgroups.iter().filter(|g| g.range.len() < primary.members.len()) {
+                allowed.insert(declaration.members[group.range.clone()].iter().collect());
+            }
+        }
+        if declarations.iter().any(|d| !allowed.contains(&d.members.iter().collect::<BTreeSet<_>>())) {
+            return (BusStatus::LabelConflict, Vec::new());
+        }
+    }
+    (BusStatus::Named, primary.members.clone())
+}
+
+impl Project {
+    /// Bus ports are available to the bus tool, never to the scalar wire tool.
+    pub fn is_bus_port(&self, at: Point) -> bool {
+        self.bus_ports().any(|(_, p)| p == at)
+    }
+
+    /// Child labels and projected parent pins on this sheet.
+    pub(super) fn bus_ports(&self) -> impl Iterator<Item = (&hierarchy::Label, Point)> {
+        self.hierarchical_labels()
+            .iter()
+            .filter(|label| label.bus)
+            .map(|label| (label, label.at))
+            .chain(self.sheet_symbols().iter().flat_map(|block| self.sheet_pins(block).filter(|pin| pin.label.bus).map(|pin| (pin.label, pin.at))))
+    }
+
+    /// Only a trunk end attaches to a bus pin. A passing line does not join it.
+    fn attached_ports<'a>(&'a self, group: &'a [usize]) -> impl Iterator<Item = &'a hierarchy::Label> {
+        self.bus_ports().filter(move |(_, p)| group.iter().any(|&i| self.buses[i].ends().any(|end| end == *p))).map(|(label, _)| label)
+    }
+
+    /// Evaluate group membership without consulting the electrical graph.
+    /// ERC and connectivity must use the same conflict decision.
+    pub(super) fn bus_declarations(&self, indices: &[Vec<usize>]) -> Vec<BusGroup> {
+        indices
+            .iter()
+            .map(|group| {
+                let labels: Vec<_> = self
+                    .net_labels()
+                    .iter()
+                    .filter(|label| label.style == Style::Bus && group.iter().any(|&i| self.buses[i].contains(label.at)))
+                    .collect();
+                let ports: Vec<_> = self.attached_ports(group).collect();
+                let names = labels.iter().map(|l| &l.name).chain(ports.iter().map(|l| &l.name));
+                let (status, members) = trunk_members(names);
+                BusGroup {
+                    buses: group.iter().map(|&i| self.buses[i].object_id()).collect(),
+                    labels: labels.iter().map(|l| l.object_id()).collect(),
+                    ports: ports.iter().map(|l| format!("label-{}", l.id)).collect(),
+                    members,
+                    status,
+                }
+            })
+            .collect()
+    }
+
+    /// Port labels expose local contacts. A connected trunk can cross another
+    /// sheet with no local breakout, or expose its members to local labels there.
+    fn bus_paths(&self) -> Paths {
+        let mut paths = Paths::default();
+        if !self.sheets.iter().any(|s| s.labels.iter().any(|l| l.bus)) {
+            return paths;
+        }
+        for sheet in self.sheets() {
+            let Some(view) = self.for_sheet(sheet.target) else { continue };
+            if view.bus_ports().next().is_none() {
+                continue;
+            }
+            let local: BTreeMap<_, _> = view.wire_markers().map(|(end, n, _, _)| (view.resolved_net_name(n).into_owned(), end)).collect();
+            for port in view.hierarchical_labels().iter().filter(|p| p.bus) {
+                paths.attach(port, &local, &mut BTreeMap::new());
+            }
+            let groups = view.bus_groups();
+            for (group, spec) in groups.iter().zip(view.bus_declarations(&groups)) {
+                if spec.status != BusStatus::Named || spec.ports.is_empty() {
+                    continue;
+                }
+                let mut trunk = BTreeMap::new();
+                for port in view.attached_ports(group) {
+                    paths.attach(port, &local, &mut trunk);
+                }
+            }
+        }
+        paths
+    }
+
+    /// Feed member edges into the ordinary project graph. No bus net is created.
+    pub(crate) fn link_bus_ports(&self, links: &mut Vec<[WireEndpoint; 2]>) {
+        self.bus_paths().resolve(|edge| links.push(edge));
+    }
+
+    /// Report actual scalar nets even on pass-through sheets with no local anchors.
+    pub(super) fn inspected_bus_ports(&self) -> Vec<Value> {
+        if self.bus_ports().next().is_none() {
+            return Vec::new();
+        }
+        let mut paths = self.bus_paths();
+        let contacts = paths.resolve(|_| {});
+        let graph = self.borrowed_electrical_connectivity();
+        self.bus_ports()
+            .map(|(label, at)| {
+                let declaration = bus::Declaration::parse(&label.name).unwrap_or_default();
+                let members: Vec<_> = declaration
+                    .members
+                    .iter()
+                    .map(|name| {
+                        let net = paths
+                            .slots
+                            .get(&label.id)
+                            .and_then(|m| m.get(name))
+                            .and_then(|&slot| contacts.get(&root(&mut paths.parent, slot)))
+                            .and_then(|&end| graph.overview_net_index(end))
+                            .map(|i| graph.net_name(i));
+                        json!({"name":name,"net":net})
+                    })
+                    .collect();
+                let mut result = json!({"id":format!("label-{}",label.id),"name":label.name,"at":at,"members":members});
+                if let Some(caption) = &label.bus_caption {
+                    result["bus_caption"] = json!(caption);
+                }
+                declaration.inspect_subgroups(&mut result);
+                result
+            })
+            .collect()
+    }
+}
