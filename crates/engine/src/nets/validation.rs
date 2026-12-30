@@ -181,7 +181,8 @@ impl RegistryValidation {
     fn step_with_graph(&mut self, registry: &Registry, project: &Project, graph: Option<&Graph>) -> Result<bool, String> {
         match self.phase {
             0 => {
-                if registry.records.len() > MAX_RECORDS || (!registry.records.is_empty() && !project.has_sheet_occurrences()) {
+                crate::limits::check("net_records", MAX_RECORDS, registry.records.len())?;
+                if !registry.records.is_empty() && !project.has_sheet_occurrences() {
                     return Err("Net registry requires adopted occurrences and a bounded record count.".into());
                 }
                 if registry.pairs.len() > MAX_PAIRS {
@@ -506,7 +507,8 @@ impl Registry {
     /// Every admitted snapshot gets its proof from decoding or normal edit publication.
     /// An unsupported source without proof is refused, not silently rubber-stamped.
     pub(crate) fn require_records_proof(&self, project: &Project) -> Result<(), String> {
-        if self.records.len() > MAX_RECORDS || (!self.records.is_empty() && !project.has_sheet_occurrences()) {
+        crate::limits::check("net_records", MAX_RECORDS, self.records.len())?;
+        if !self.records.is_empty() && !project.has_sheet_occurrences() {
             return Err("Net registry requires adopted occurrences and a bounded record count.".into());
         }
         if self.records.is_empty() || self.has_records_proof(project) {

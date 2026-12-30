@@ -471,7 +471,11 @@ impl Action {
                         // which has no turned form.
                         || (app.views.active.schematic.selection.len() > 1
                             && (self == Self::Move || app.views.active.schematic.selection.sheets.is_empty()))
-                        || (self != Self::Move && matches!(app.views.active.schematic.selected_bus(), Some(crate::bus::Item::Entry(_)))))
+                        || match app.views.active.schematic.selected_bus() {
+                            Some(crate::bus::Item::Bus(_)) => self == Self::Move,
+                            Some(crate::bus::Item::Entry(_)) => true,
+                            None => false,
+                        })
             }
             Self::MirrorHorizontal | Self::MirrorVertical => {
                 schematic
@@ -778,6 +782,10 @@ impl PcbApp {
                             self.hierarchy_action(source, kind, id, crate::hierarchy::Action::Move);
                         }
                     }
+                } else if action == Action::Move
+                    && let Some(item) = self.views.active.schematic.selected_bus()
+                {
+                    self.pick_up_bus_item(item);
                 } else {
                     self.edit_selected(if action == Action::Move { SymbolAction::DisconnectMove } else { SymbolAction::Rotate(turn) });
                 }

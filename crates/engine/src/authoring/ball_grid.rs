@@ -47,9 +47,7 @@ pub fn generate_identifiers(rows: u16, columns: u16, skip_jedec: bool) -> Result
         return Err("Ball-grid dimensions must both be at least 1.".into());
     }
     let total = usize::from(rows).checked_mul(usize::from(columns)).ok_or("Ball-grid pad count overflow.")?;
-    if total > MAX_PADS {
-        return Err(format!("Ball-grid array has {total} pads, exceeding the {MAX_PADS} pad limit."));
-    }
+    crate::limits::check("pads", MAX_PADS, total)?;
     let mut names = Vec::with_capacity(total);
     for row in 0..usize::from(rows) {
         let prefix = row_label(row, skip_jedec);
@@ -197,8 +195,8 @@ mod tests {
         assert_eq!(generate_identifiers(0, 4, true).unwrap_err(), "Ball-grid dimensions must both be at least 1.");
         assert_eq!(generate_identifiers(4, 0, true).unwrap_err(), "Ball-grid dimensions must both be at least 1.");
         assert_eq!(generate_identifiers(0, 0, false).unwrap_err(), "Ball-grid dimensions must both be at least 1.");
-        assert!(generate_identifiers(33, 32, true).unwrap_err().contains("pad limit"));
-        assert!(generate_identifiers(1, 1025, true).unwrap_err().contains("pad limit"));
+        assert_eq!(generate_identifiers(33, 32, true).unwrap_err(), format!("limit pads ({MAX_PADS}) exceeded: count 1056"));
+        assert_eq!(generate_identifiers(1, 1025, true).unwrap_err(), format!("limit pads ({MAX_PADS}) exceeded: count 1025"));
         assert_eq!(generate_identifiers(32, 32, true).map(|v| v.len()), Ok(1024));
     }
 

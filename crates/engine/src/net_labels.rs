@@ -205,9 +205,7 @@ impl Project {
     pub(crate) fn validate_net_labels(&self) -> Result<(), String> {
         let mut ids = BTreeSet::new();
         for sheet in self.sheets.iter() {
-            if sheet.net_labels.len() > MAX_LABELS {
-                return Err("sheet exceeds the named-label limit".into());
-            }
+            crate::limits::check("net_labels", MAX_LABELS, sheet.net_labels.len())?;
             for label in sheet.net_labels.iter() {
                 persistence::validate_id(&mut ids, label.id)?;
                 if label.name.is_empty()
@@ -491,8 +489,8 @@ impl Session {
                 project.prune_junctions();
             }
         } else {
-            if index.is_none() && project.net_labels.len() >= MAX_LABELS {
-                return Err(CommandError::CapExceeded("sheet already has 256 named labels".into()));
+            if index.is_none() {
+                crate::limits::check("net_labels", MAX_LABELS, project.net_labels.len() + 1).map_err(CommandError::CapExceeded)?;
             }
             let id = match index {
                 Some(index) => project.net_labels[index].id,

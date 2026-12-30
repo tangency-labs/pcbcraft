@@ -23,6 +23,7 @@ use crate::schematic::{
 
 #[cfg(test)]
 mod bundled_tests;
+pub mod category_publication;
 pub mod check;
 #[cfg(test)]
 mod compare_tests;
@@ -575,9 +576,9 @@ fn parse_symbol_mode(value: Value, draft: bool, project_origin: bool) -> Result<
         return Err("`reference_prefix` must be 1 to 4 capital letters".to_owned());
     }
     check_value(&file.default_value).map_err(|error| error.replace("`value`", "`default_value`"))?;
-    if file.terminals.len() > MAX_TERMINALS || (!draft && format_version < 6 && file.terminals.is_empty()) {
-        let minimum = if draft || format_version >= 6 { 0 } else { 1 };
-        return Err(format!("a symbol has {minimum} to {MAX_TERMINALS} terminals, not {}", file.terminals.len()));
+    crate::limits::check("terminals", MAX_TERMINALS, file.terminals.len())?;
+    if !draft && format_version < 6 && file.terminals.is_empty() {
+        return Err(format!("a symbol has 1 to {MAX_TERMINALS} terminals, not {}", file.terminals.len()));
     }
     if format_version < 5 && file.terminals.iter().any(|terminal| terminal.alternates.is_some()) {
         return Err("Alternate pin functions require pcbcraft-symbol/5 or later.".into());

@@ -464,6 +464,20 @@ impl PcbApp {
         self.run(engine::SET_ENTRY, &params);
     }
 
+    /// Pick up the selected bus or entry by its first point for the pointer to place, leaving
+    /// attached wires where they are as M does. Does nothing when the item is gone.
+    pub(super) fn pick_up_bus_item(&mut self, item: Item) {
+        let Some(source) = self.views.active.input(&self.session) else { return };
+        let origin = self.views.active.snapshot(&self.session).and_then(|project| match item {
+            Item::Bus(id) => project.buses().iter().find(|bus| bus.id == id).and_then(|bus| bus.points.first().copied()),
+            Item::Entry(id) => project.bus_entries().iter().find(|entry| entry.id == id).map(|entry| entry.at),
+        });
+        if let Some(origin) = origin {
+            let items = self.views.active.schematic.selection.clone();
+            self.view_click(source, crate::schematic_canvas::Click::MoveItems { items, origin, pickup: true, disconnect: true });
+        }
+    }
+
     /// Delete the selected bus or entry in one command and clear the selection.
     pub(super) fn delete_bus_item(&mut self, item: Item) {
         let Some(source) = self.views.active.input(&self.session) else { return };

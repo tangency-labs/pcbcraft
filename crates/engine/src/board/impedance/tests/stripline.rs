@@ -124,6 +124,41 @@ fn stripline_matches_independent_reference_vectors() -> TestResult {
     Ok(())
 }
 
+/// Below W/B = 0.35 the command gives the published effective-width formula, and stays within the
+/// documented deviation of an independent field solution, centred and offset.
+#[test]
+fn narrow_stripline_stays_near_an_independent_field_solution() -> TestResult {
+    let rows: Vec<_> = include_str!("fixtures/narrow_stripline_reference.csv").lines().skip(1).collect();
+    assert_eq!(rows.len(), 13);
+    for row in rows {
+        let cols: Vec<_> = row.split(',').collect();
+        let [front, back, t, dk, width, field, formula] = cols.as_slice() else { return Err("invalid narrow stripline vector".into()) };
+        let (front, back, field, formula): (i64, i64, f64, f64) = (front.parse()?, back.parse()?, field.parse()?, formula.parse()?);
+        let topology = if front == back { Topology::SymmetricStripline } else { Topology::AsymmetricStripline };
+        let (mut session, mut request) = stack(front, back, t.parse()?, dk.parse()?, topology)?;
+        request.width_nm = Some(width.parse()?);
+        let result = query(&mut session, &request)?;
+        assert_eq!((result.status, result.method.validity.in_range), (CalculationStatus::Estimated, Some(true)), "{row}: {result:?}");
+        let actual = result.estimate.and_then(|estimate| estimate.z0_ohms).ok_or("missing narrow stripline estimate")?;
+        assert!((actual - formula).abs() <= formula * 1e-9, "{row}: {actual}");
+        let documented = if front == back { 0.015 } else { 0.025 };
+        assert!((actual / field - 1.0).abs() <= documented, "{row}: {actual}");
+    }
+    Ok(())
+}
+
+/// The impedance falls all the way across the narrow and wide forms, without a step where they
+/// meet, so a target has one width.
+#[test]
+fn stripline_impedance_falls_smoothly_through_the_narrow_limit() {
+    for q in [0.001, 0.05, 0.25] {
+        let at = |thousandths: i32| centered_impedance(f64::from(thousandths) / 1e3, q, 4.2);
+        assert!((50..2_000).all(|w| at(w + 1) < at(w)), "t/B {q}");
+        let (before, after) = (at(349) - at(350), at(350) - at(351));
+        assert!((before - after).abs() < 0.01 * before, "t/B {q}: {before} {after}");
+    }
+}
+
 /// Offsetting changes Z, swapping physical gaps does not, and a centred offset request
 /// collapses to the symmetric model. Both reports retain physical-side provenance.
 #[test]
@@ -166,18 +201,29 @@ fn stripline_offset_is_reciprocal_with_side_specific_provenance() -> TestResult 
 /// Re-evaluate the returned whole-nanometer width and check convergence without edits.
 #[test]
 fn stripline_width_inverse_reaches_target_without_an_edit() -> TestResult {
-    for (back, topology) in [(150_000, Topology::SymmetricStripline), (275_000, Topology::AsymmetricStripline)] {
-        let (mut session, mut request) = stack(150_000, back, 17_500, 4_200_000, topology)?;
+    let (centred, offset) = (Topology::SymmetricStripline, Topology::AsymmetricStripline);
+    // 40 ohm takes a wide strip. 50 ohm on thicker copper and 70 ohm need W/B below 0.35.
+    for (back, copper, topology, target, narrow) in [
+        (150_000, 17_500, centred, 40_000, false),
+        (275_000, 17_500, offset, 40_000, false),
+        (150_000, 17_500, centred, 50_000, false),
+        (150_000, 35_000, centred, 50_000, true),
+        (150_000, 17_500, centred, 70_000, true),
+        (275_000, 17_500, offset, 70_000, true),
+    ] {
+        let (mut session, mut request) = stack(150_000, back, copper, 4_200_000, topology)?;
         let before = capture_with_redo(&mut session)?;
-        let target = 40_000;
         let inverse = ImpedanceRequest { mode: CalculationMode::InverseWidth, width_nm: None, target_z0_milliohm: Some(target), ..request.clone() };
         let answer = query(&mut session, &inverse)?;
         assert_eq!(answer.status, CalculationStatus::Estimated);
         assert_eq!(answer.method.validity.in_range, Some(true));
         assert_eq!(answer.trial.target_z0_milliohm, Some(target));
         let z0 = answer.estimate.as_ref().ok_or("missing estimate")?.z0_ohms.ok_or("target did not produce a numeric solution")?;
-        assert!((z0 - 40.0).abs() <= 0.04);
+        let wanted = target as f64 / 1e3;
+        assert!((z0 - wanted).abs() <= 0.001 * wanted, "{target}: {z0}");
         request.width_nm = answer.estimate.ok_or("missing estimate")?.width_nm;
+        let width = request.width_nm.ok_or("missing width")?;
+        assert_eq!(100 * width < 35 * (300_000 + copper), narrow, "{target}: {width}");
         let forward = query(&mut session, &request)?;
         assert_eq!(forward.estimate.ok_or("missing estimate")?.z0_ohms, Some(z0));
         assert_eq!(forward.trial.target_z0_milliohm, None);
@@ -191,7 +237,7 @@ fn stripline_width_inverse_reaches_target_without_an_edit() -> TestResult {
 fn stripline_refuses_model_range_boundaries_without_extrapolating() -> TestResult {
     let (mut session, mut request) = stack(150_000, 300_000, 100_000, 4_200_000, Topology::AsymmetricStripline)?;
     let before = capture_with_redo(&mut session)?;
-    for (width, supported) in [(244_999, false), (245_000, true), (800_000, true), (800_001, false)] {
+    for (width, supported) in [(34_999, false), (35_000, true), (800_000, true), (800_001, false)] {
         request.width_nm = Some(width);
         let reply = query(&mut session, &request)?;
         if supported {

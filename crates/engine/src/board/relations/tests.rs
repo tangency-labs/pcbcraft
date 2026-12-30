@@ -410,6 +410,19 @@ fn a_format_relations_select_board_96_and_reopen() {
     assert_eq!(listed[0]["id"], id);
     assert_eq!(bytes(&reopened), docs);
 
+    // A non-default removal limit takes precedence over reference-only relations.
+    let mut limited = (*s.snapshot().unwrap()).clone();
+    std::sync::Arc::make_mut(&mut limited.board).removal_limit = Some(4);
+    let limited = crate::persistence::encode_documents(std::sync::Arc::new(limited)).unwrap();
+    let mut record: Value = serde_json::from_slice(&limited[&path]).unwrap();
+    assert_eq!(record["format"], "pcbcraft-board/102");
+    assert_eq!(record["relations"], board["relations"]);
+    assert_eq!(crate::persistence::encode_documents(decode_documents(&limited).unwrap()).unwrap(), limited);
+    record["format"] = json!(crate::persistence::RELATIONS_BOARD_FORMAT);
+    let mut mislabeled = limited;
+    mislabeled.insert(path.clone(), serde_json::to_vec(&record).unwrap());
+    assert!(decode_documents(&mislabeled).unwrap_err().contains("removal_limit"));
+
     // A drill limit takes precedence without dropping the reference dimension.
     let target = reopened.project().unwrap().board_target().unwrap().board;
     let limits = crate::board::rules::Values { min_non_plated_drill_nm: 300_000, ..Default::default() };
@@ -583,7 +596,7 @@ fn a_format_early_relation_headers_follow_the_one_switch() {
         let bare = edited(&plain, &|board| board["format"] = json!(RELATIONS_BOARD_FORMAT));
         assert_eq!(decode(&bare).unwrap_err(), format!("{path}: board format 96 requires a relations record"));
         for newer in [&docs, &plain] {
-            let raised = edited(newer, &|board| board["format"] = json!("pcbcraft-board/102"));
+            let raised = edited(newer, &|board| board["format"] = json!("pcbcraft-board/103"));
             assert!(decode(&raised).unwrap_err().contains("newer"));
         }
         // The waiver format keeps reference dimensions, and is written ahead of format 96.
@@ -1205,6 +1218,9 @@ fn a_eco_compat_lazy_checked_and_target() {
                     "source":{"capture_id":capture_id,"content_digest":content_digest},
                     "changes":{"components":[{"kind":"removed","component":component}],"removed_nets":[],"added_nets":[],"blockers":[]},
                     "change_choices":[{"id":1}],
+                    "removal_safety":{"accepted_parts":3,"limit":10,"parts":[{
+                        "choice":1,"reference":"R3","part_id":format!("component-{component}")
+                    }]},
                     "can_apply":true,
                     "component_details":{(format!("component-{component}")):{
                         "accepted":{"library":"basic-components","definition":"resistor","revision":3,"reference":"R3","value":"R",
@@ -2044,8 +2060,8 @@ fn a_eco_compat_exact_base_command_contracts() {
     let changes = crate::command_api::compare_snapshots(&base, &current).unwrap();
     assert!(!changes.is_empty());
     // The zone layer selectors (#1062) raised the API version from the retained base's 2, and
-    // the check command's exclusive-selection oneOf raised it again to 4.
-    assert_eq!((base["command_api_version"].as_u64(), current["command_api_version"].as_u64()), (Some(2), Some(4)));
+    // the check command's exclusive-selection oneOf raised it again to 4. Removal confirmation raises it to 5.
+    assert_eq!((base["command_api_version"].as_u64(), current["command_api_version"].as_u64()), (Some(2), Some(5)));
     // Assembly is absent from the frozen base. Check both current output contracts directly.
     let assembly = &current["commands"][crate::EXPORT_ASSEMBLY]["params"]["properties"];
     let fabrication = &current["commands"][board::fabrication::EXPORT_FABRICATION]["params"]["properties"];
@@ -2108,15 +2124,18 @@ fn a_eco_compat_exact_base_command_contracts() {
                     "footprint.courtyard.enclosure",
                     "footprint.pin1.missing",
                     "pad.silkscreen.overlap",
+                    "paste.pad.coverage",
                 ] {
                     assert!(severity.remove(rule).is_some(), "missing optional rule {rule}");
                 }
+                assert!(props.remove("paste").is_some());
             }
             update::PREVIEW_UPDATE => {
                 assert!(props.remove("remap_choices").is_some());
                 assert!(props.remove("exclude_changes").is_some());
             }
             update::APPLY_UPDATE => {
+                assert!(props.remove("confirm_removals").is_some());
                 assert!(props.remove("accept_loss").is_some());
                 assert!(props.remove("confirm_remaps").is_some());
                 assert!(props.remove("exclude_changes").is_some());

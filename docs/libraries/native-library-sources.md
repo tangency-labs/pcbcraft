@@ -687,7 +687,8 @@ module records.
 the editors and publication refuse, and checks footprint lands, courtyards,
 silkscreen overlaps and pin-1 markers against the published standards
 (annular-ring, paste area-ratio, courtyard enclosure, silkscreen clearance and
-pin-1 identification limits). It also warns when terminals that do not
+pin-1 identification limits by default). It also checks exposed-pad paste coverage
+against a configurable project band and warns when terminals that do not
 belong together share a symbol pin position, which loads and publishes. It takes transported `documents` (the same
 relative-path map as `library.load_source`), an optional footprint authoring
 `item` and an optional generic part draft `record`. It needs no open project,
@@ -751,8 +752,8 @@ real terminals still produce findings. Invalid JSON, unknown fields and
 repeated keys in the files the check reads are `invalid_params` errors, never a
 clean report. Invalid assignments, an unsupported or mismatched format, an
 unresolved reference, more than 1024 pads in one footprint, more than 128
-non-plated holes, 64 technical rectangles, 256 artwork objects or 64 silkscreen
-paths in one footprint, or more than 64 packages in one part or 1024 terminals
+non-plated holes, 64 technical rectangles, 256 artwork objects, 512 separate
+layer artwork objects or 64 silkscreen paths in one footprint, or more than 64 packages in one part or 1024 terminals
 or pads in one package also return
 `invalid_params`, as does any document over the 1 MiB file limit.
 
@@ -801,27 +802,34 @@ findings are listed.
 
 The result has `capture_digest`, the SHA-256 of the canonical capture, the
 `stage` that ran, `findings`, `counts` of findings per severity (`error`,
-`warning`, `info`), `blocks_publish`, `truncated`, `omitted` and `totals`, the
-number of findings of each rule that ran. A report with no findings, listed or
-omitted, is clean. Findings are sorted by rule and exact identity, independent
-of the order in which documents are read. Hole identity includes its index in
-the authored footprint: reordering holes can change which measurement is listed
-first. Each finding has `rule`, its `severity` in this run, a
-`subject` (`kind` is `footprint`, `pad`, `terminal`, `package_pad`, `hole` or `contact`, with its exact
-footprint, part or symbol reference and a `source` whose `kind` is `document` with its
-`path`, `draft` or `catalog`; a `hole` has its authored index and the surrounding pad `number`; a `contact` also has the symbol `unit`, the shared
-position `at_nm` and the `terminals` there, each with its pin number `terminal`, its
-`name` (or null) and its `electrical_type`),
+`warning`, `info`), `blocks_publish`, `truncated`, `omitted`, `totals` (the
+number of findings of each rule that ran), and when paste rules run, any
+default `assumptions` and `exposed_pad_basis` (`"largest_pad_heuristic"` or
+`"explicit"`). A report with no findings, listed or omitted, is clean. Findings
+are sorted by rule and exact identity, independent of the order in which
+documents are read. Hole identity includes its index in the authored footprint:
+reordering holes can change which measurement is listed first. Each finding has
+`rule`, its `severity` in this run, a `subject` (`kind` is `footprint`, `pad`,
+`terminal`, `package_pad`, `hole` or `contact`, with its exact footprint, part
+or symbol reference and a `source` whose `kind` is `document` with its `path`,
+`draft` or `catalog`; a `hole` has its authored index and the surrounding pad
+`number`; a `contact` also has the symbol `unit`, the shared position `at_nm`
+and the `terminals` there, each with its pin number `terminal`, its `name` (or
+null) and its `electrical_type`),
 the authored pad `occurrences` it involves (`index` and 1-based `ordinal`), any
 protruding `fabrication` items (`kind` is `graphic` or `artwork`; `index` is the
 zero-based position in `graphics` or `artwork`, respectively, counting all purposes;
 for drafts, count outlines or artwork separately in primitive-ID order), the
 `measured` value, the `limit` (`value`, `unit` and `comparator`: `min` for an
 inclusive minimum, `max` for an inclusive maximum or `exclusive_min` for a
-strict minimum) and its `basis`. Units are `count`, `nm` or `per_mille` (thousandths). A
-`project_rule` basis names the document and section here; a `standard` basis
-names the standard's `doc`, `edition`, `clause`, `table` when there is one and
-the `condition` the limit applies to.
+strict minimum) and its `basis`. Units are `count`, `nm`, `per_mille`
+(thousandths) or `ppm` (parts per million). `measured.value` is an integer
+unless paste coverage exceeds the unsigned 64-bit range. In that case it is
+an object such as `{"status":"overflow","decimal":"25000000000000000000"}`
+with the exact ppm count, as in `pcb.inspect_pad_openings`. A `project_rule` basis names the
+document and section here; a `standard` basis names the standard's `doc`,
+`edition`, `clause`, `table` when there is one and the `condition` the limit
+applies to.
 
 | Rule | Reports |
 | --- | --- |
@@ -833,16 +841,17 @@ the `condition` the limit applies to.
 | `symbol.contact.mixed` | Terminals share one pin position in a unit of a transported symbol (`pcbcraft-symbol/7` and later) but do not belong together: they have different names or different electrical types, for example a `power_out` with a `power_in`. The measured count is the number of groups the contact joins. Terminals with the same name and electrical type form one group and stay silent whatever their pin numbers, such as GND pins 1, 2 and 3; unnamed terminals of one type form one group of their own. |
 | `pad.annular_ring.plated` | A plated through-hole land leaves less than 0.050 mm of copper around its circular drill or slot on an external face (IPC-2221A 2003, 9.1.2, Table 9-2, external supported hole). |
 | `hole.annular_ring.non_plated` | A land whose copper contains the centre of a non-plated hole leaves less than 0.150 mm around it (IPC-2221A 2003, 9.1.2, Table 9-2, external unsupported hole). |
-| `pad.paste.area_ratio` | A resolved paste aperture has an area ratio of 0.66 or less, including an explicit paste override or windowed paste opening on either side of a pad (IPC-7525 May 2000, 3.2.1.1). |
+| `pad.paste.area_ratio` | A resolved paste aperture on either side of a pad has an area ratio at or below the configured threshold (default 0.66, IPC-7525 May 2000, 3.2.1.1). One finding per pad reports the lowest failing ratio. |
 | `footprint.courtyard.missing` | A footprint with pads has no closed, positive-area courtyard outline, whether or not `courtyard_required` is set (IPC-7351 2005, 3.1.5.4). |
 | `footprint.courtyard.enclosure` | A nominal external copper land or fabrication outline protrudes beyond the courtyard. One finding lists the affected pads and fabrication items with their worst signed margin (IPC-7351 2005, 3.1.5.4). |
 | `pad.silkscreen.overlap` | Exposed mounting-side copper overlaps footprint silkscreen ink (IPC-2221A 2003, 4.6). |
 | `footprint.pin1.missing` | A footprint with at least three pads and a unique pin `1` or `A1` has neither a distinct land shape nor an unambiguous orientation mark (IPC-2221A 2003, 10.2.4). |
+| `paste.pad.coverage` | An exposed surface pad's mounting-side paste coverage, rounded to whole ppm, is outside the configured band (project default 50–80%, `500_000`–`800_000` ppm). Automatic selection ignores through-hole and `all_copper` pads; naming one in `paste.exposed_pads` returns `invalid_params`. |
 
 The checker compares before rounding down reported rings to whole nanometres
 and ratios to thousandths. An annular ring exactly at its minimum passes;
-the paste area ratio must exceed 0.66 (`exclusive_min` in the report). A plated
-ring is the shortest distance from the drill edge or the slot outline
+the paste area ratio must exceed its limit (`exclusive_min` in the report).
+A plated ring is the shortest distance from the drill edge or the slot outline
 (including its ends) to each external land outline (including format-8
 `opposite_copper` and format-9 external copper overrides). A non-plated ring is
 the copper from the hole edge to the nearest point of the land outline,
@@ -852,15 +861,26 @@ including its integer-projected corners. The minimum comparison uses squared
 distances for half-nanometre contour radii, without rounding near tangency; for
 analytic regions, arcs or a rotated rounded rectangle with a fractional contour
 radius it uses that native floating-point contour without a tolerance. Paste
-area ratio uses the pad's resolved paste apertures on a 0.125 mm foil (a
-thickness inside the IPC-7525 Table 1 ranges for 0.5 mm pitch QFP, 0402, 0201
-and fine-pitch BGA apertures): windowed paste openings (`pcbcraft-footprint/15`
-and `/21`), per-side paste overrides (`pcbcraft-footprint/9` and later),
-process paste margins and ratios (`pcbcraft-footprint/14` and later, inherited
-from footprint process defaults), or the mounting land on an ordinary surface
-pad. Explicitly omitted or closed paste apertures produce no paste finding.
-Lands without the positive size the format requires are not measured; strict
-loading reports them.
+area ratio uses the pad's resolved paste apertures on a 0.125 mm foil by
+default (a thickness inside the IPC-7525 Table 1 ranges for 0.5 mm pitch QFP,
+0402, 0201 and fine-pitch BGA apertures): windowed paste openings
+(`pcbcraft-footprint/15` and `/21` through `/26`), per-side paste overrides
+(`pcbcraft-footprint/9` and later), process paste margins and ratios
+(`pcbcraft-footprint/14` and later, inherited from footprint process defaults),
+or the mounting land on an ordinary surface pad. Explicitly omitted or closed
+paste apertures produce no area-ratio finding.
+
+[Exposed-pad coverage](footprint-schema.md#paste-coverage) uses the pad's own
+mounting-side openings (zero if omitted). The checker rounds the percentage
+in ppm to the nearest integer, ties up, before comparison, without capping it
+at 100%. If separate mounting-side paste artwork or a paste-only pad touches
+that copper, the checker skips coverage for that land. For selection and the
+coverage denominator it unites the mounting land with its pad-owned mounting-side
+copper artwork. Overlaps count once. If that union fails or is disconnected,
+the base land counts only for ranking. The checker does not substitute the
+runner-up if the largest pad cannot be measured. Default and process-derived
+paste still use the base land. Lands without the positive size the format
+requires are not measured; strict loading reports them.
 
 The courtyard check uses the union of positive-area technical rectangles,
 artwork rectangles, circles and closed polylines, and measures all native land
@@ -881,14 +901,22 @@ nearest to pin 1; this does not recognize a symbol, glyph or annotation as pin
 
 Every rule has a severity (`error`, `warning` or `info`), the stages it runs at
 (`edit`, `publish` and `place`) and whether it is required. The five map and
-repetition rules above are required errors and the seven geometry and marking
-rules are optional warnings, so they do not block publication at
+repetition rules above are required errors and the eight geometry, paste and
+marking rules are optional warnings, so they do not block publication at
 their default severity; every rule runs at every stage.
 `symbol.contact.mixed` is an optional warning, because such a symbol loads and
 publishes; symbols resolved only from the loaded catalog are not checked for it.
 The optional `stage` parameter
 (default `edit`) runs only the rules for that stage. `blocks_publish` is true
 when a finding is an error from a rule that also runs at `publish`.
+
+The optional `paste` parameter tunes `paste.pad.coverage` and
+`pad.paste.area_ratio` for one run without changing the capture digest:
+`coverage_min_ppm` (default `500_000`), `coverage_max_ppm` (default `800_000`),
+`stencil_thickness_nm` (default `125_000`, 10 µm–1 mm), `area_ratio_min_per_mille`
+(default `660`), and `exposed_pads` (optional map from footprint ID or
+`library/id` to pad numbers, overriding the largest-pad heuristic; unknown
+footprints or pads return `invalid_params`).
 
 The optional `severity` parameter maps rule IDs to a severity for this run, for
 example `{"package.pad.repeated": "warning"}`. Discovery lists each registered
@@ -968,6 +996,15 @@ confirmation is uncertain, Publish verifies or resumes that same captured
 revision before allowing another publication. Newer edits remain unsaved.
 Publication and source refresh never change placed definitions or project history.
 
+Categories use the same publication path. `library.prepare_category_publication`
+creates a category or prepares its next revision from a complete category record
+and the destination's documents, refusing a stale `base_revision`. It returns the
+new document, such as `categories/resistor-r2.json`, with a review of the changed
+fields and the parts that pin the base revision; those parts keep their pin and
+are not rewritten. It has no desktop control yet. See
+[creating and revising a category](part-schema.md#creating-and-revising-a-category)
+for its checks.
+
 **Save Library Copy** saves an unfinished `.pcitem.json` draft outside the catalog;
 it does not publish it. Published records have no companion editor file. Opening
 a published item reconstructs repeatable session primitive IDs in native record
@@ -988,6 +1025,7 @@ engine to read a path.
 | `library.search` | Optional `query` and `kind` (`symbol`, `footprint`, `category`, `part`, `manufacturer_part` or `model`). Returns current unambiguous items, their exact keys, formats, provenance and content digests. |
 | `library.remove_source` | `source`. Removes an external catalog source without changing pinned definitions; bundled sources are read-only. Use `app.library_source` in the live editor to also forget a personal registration. |
 | `library.read_symbol` | Either `library`, `definition` and `definition_revision`, or a placed `symbol` ID. Returns one symbol definition's pins, drawings and default fields; see [reading a symbol definition](#reading-a-symbol-definition). |
+| `library.prepare_category_publication` | `category` (a complete category record), destination `documents` and, to revise, `base_revision`. Returns the new category document, its `revision`, a `fields` review and the destination parts that pin the base revision, without writing. See [creating and revising a category](part-schema.md#creating-and-revising-a-category). |
 | `library.prepare_model_import` | Destination `documents`, model `metadata` and `step_base64`. Returns a validated model record, its asset identity and an inspection of what the reader saw (solid count, units, model-frame bounding box) without writing; headless only. See [importing a 3D model](#importing-a-3d-model). |
 
 Part search also matches authored description and keyword text, but not link
@@ -996,7 +1034,8 @@ for the normalization and bounds.
 
 With `inspect: false`, `library.load_source` and `library.remove_source` return
 only the unchanged project revision; the read commands (`library.list_sources`,
-`library.search`, `library.read_symbol`, `library.prepare_model_import` and the
+`library.search`, `library.read_symbol`, `library.prepare_category_publication`,
+`library.prepare_model_import` and the
 focused headless `library.preview_pin_remap` query with its candidate/current-evidence
 report) keep their results.
 The live `app.library_pin_remap` window command instead follows normal editor
@@ -1361,7 +1400,13 @@ an optional category and its primary quantity field. Fixed parameters use the ca
 an entered value, Reset value restores it, and applying an empty field removes
 that fixed requirement. Each package selects an exact footprint revision. When a symbol is present,
 explicitly assign every physical pad to a symbol terminal or to Unconnected.
-Several pads can belong to one terminal. Selecting a mapping row highlights its
+Several pads can belong to one terminal. When a pad's menu lists more than twelve
+choices, it opens with a filter field: type part of a terminal number or name to
+narrow the list. Matches at the start of a number or name come first, then
+matches inside one. Up and Down move the highlight, Enter assigns the
+highlighted terminal, and Escape clears the typed text before it closes the
+menu. Unassigned and Unconnected stay at the top and match their own names.
+Selecting a mapping row highlights its
 pad and corresponding terminal, including a terminal on another symbol unit.
 Units are read-only here and remain editable in the Symbol Editor. Package
 details bind the package to an exact 3D model revision, mark it as having no

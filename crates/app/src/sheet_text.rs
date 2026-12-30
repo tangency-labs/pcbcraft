@@ -241,6 +241,7 @@ pub(super) fn input(
     pointer: Option<Point>,
     filters: crate::selection_filters::Filters,
     keymap: &crate::keymap::Keymap,
+    place: bool,
 ) -> Option<Option<Click>> {
     let routed = enabled.then(|| crate::editor_workspace::routed_secondary(ui, rect)).flatten();
     if let Some(Tool::Text { text, .. }) = tool {
@@ -254,7 +255,7 @@ pub(super) fn input(
         if let Some(turn) = keymap.consume_schematic_turn(ui.ctx()) {
             return Some(Some(Click::TextRotate(turn)));
         }
-        if response.clicked()
+        if (response.clicked() || place)
             && let Some(at) = pointer
         {
             return Some(Some(Click::TextCommit(Text { at, ..text.clone() })));

@@ -298,6 +298,7 @@ pub(super) fn input(
     placement: Option<Placement>,
     filters: crate::selection_filters::Filters,
     keymap: &crate::keymap::Keymap,
+    place: bool,
 ) -> Option<Option<Click>> {
     if let Some(Tool::NetLabel { label, drag, .. }) = tool {
         if !enabled || ui.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::WindowFocused(false)))) {
@@ -317,7 +318,7 @@ pub(super) fn input(
             }));
         }
         if drag.is_none()
-            && response.clicked()
+            && (response.clicked() || place)
             && let Some(pose) = placement
         {
             return Some(Some(Click::NetLabelCommit(pose.apply(label))));

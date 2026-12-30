@@ -281,7 +281,7 @@ fn read_resolved<T>(
     if !metadata.is_file() {
         return Err("Project path is not a regular file or directory.".to_owned());
     }
-    let bytes = read_bytes(File::open(path).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+    let bytes = read_bytes(File::open(path).map_err(|e| e.to_string())?).map_err(|e| format!("{}: {e}", path.display()))?;
     if Encoding::detect(&bytes) == Encoding::Json {
         if name == ENTRY_POINT || name == "project.pc" {
             return split(parent);
@@ -289,6 +289,11 @@ fn read_resolved<T>(
         return Err(pcbcraft_engine::persistence::UNSUPPORTED_PROJECT_LAYOUT.to_owned());
     }
     decode_packed(&bytes).map(|packed| (packed.project, None))
+}
+
+/// Report the observed document prefix using the engine's byte-limit diagnostic form.
+fn document_size_error(maximum: usize, count: usize) -> String {
+    format!("limit document_bytes ({maximum}) exceeded: count {count}")
 }
 
 #[cfg(all(test, target_os = "linux"))]
@@ -957,10 +962,26 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("oversized");
         save(&root, None, &encode_documents(project()).unwrap(), &mut |_| Ok(())).unwrap();
-        fs::write(root.join("board.json"), vec![b' '; pcbcraft_engine::persistence::MAX_DOCUMENT_BYTES + 1]).unwrap();
+        let maximum = pcbcraft_engine::persistence::MAX_DOCUMENT_BYTES;
+        fs::write(root.join("board.json"), vec![b' '; maximum + 1]).unwrap();
         let error = open(&root).unwrap_err();
-        assert!(error.ends_with("board.json: exceeds size limit"), "{error}");
+        assert!(error.ends_with(&format!("board.json: limit document_bytes ({maximum}) exceeded: count {}", maximum + 1)), "{error}");
         assert!(!error.contains(r"\\?\"), "{error}");
+    }
+
+    #[test]
+    fn direct_oversized_split_entry_open_and_preview_name_the_document() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap();
+        let maximum = pcbcraft_engine::persistence::MAX_DOCUMENT_BYTES;
+        for name in [ENTRY_POINT, "project.pc"] {
+            let path = dir.path().join(name);
+            File::create(&path).unwrap().set_len((maximum + 4096) as u64).unwrap();
+            let chosen = plain_path_if_equivalent(root.join(name));
+            let expected = format!("{}: limit document_bytes ({maximum}) exceeded: count {}", chosen.display(), maximum + 1);
+            assert_eq!(open(&path).unwrap_err(), expected);
+            assert_eq!(preview(&path).unwrap_err(), expected);
+        }
     }
 
     /// A mapped network drive canonicalizes to `\\?\UNC\server\share\…`, which dunce keeps.
