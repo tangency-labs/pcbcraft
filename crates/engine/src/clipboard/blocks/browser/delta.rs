@@ -34,6 +34,7 @@ struct Part {
     part: Option<part_instances::Record>,
     no_connects: BTreeMap<String, schematic::ElectricalType>,
     alternates: Vec<part_instances::alternates::Alternate>,
+    bom_parts: Vec<part_instances::bom_parts::BomPart>,
     choices: Option<BTreeMap<String, String>>,
 }
 
@@ -121,6 +122,7 @@ impl Batches {
                 part: part.part.as_ref().map(part_instances::Selection::record),
                 no_connects: part.no_connects.clone(),
                 alternates: part.alternates.clone(),
+                bom_parts: part.bom_parts.clone(),
                 choices: next.pin_functions.owner(id).cloned(),
             });
         }
@@ -324,6 +326,7 @@ impl Reader {
                         part,
                         no_connects,
                         alternates,
+                        bom_parts,
                         choices,
                     } = *part;
                     let definition = self.symbols.get(&definition).ok_or("Missing block symbol.")?.clone();
@@ -345,6 +348,7 @@ impl Reader {
                             part,
                             no_connects,
                             alternates,
+                            bom_parts,
                         },
                     );
                 }
