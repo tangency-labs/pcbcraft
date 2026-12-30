@@ -3869,6 +3869,13 @@ export interface CommandSignatures {
       "x_nm": number;
       "y_nm": number;
     }>;
+    "replacements"?: Array<{
+      "points": Array<{
+        "x_nm": number;
+        "y_nm": number;
+      }>;
+      "track": string;
+    }>;
     "to": {
       "x_nm": number;
       "y_nm": number;
@@ -3876,6 +3883,13 @@ export interface CommandSignatures {
     "trace"?: Array<{
       "x_nm": number;
       "y_nm": number;
+    }>;
+    "via_moves"?: Array<{
+      "at": {
+        "x_nm": number;
+        "y_nm": number;
+      };
+      "via": string;
     }>;
     "width_nm"?: number;
   }): unknown;

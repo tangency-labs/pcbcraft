@@ -20434,6 +20434,49 @@
             "minItems": 0,
             "type": "array"
           },
+          "replacements": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "points": {
+                  "items": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "x_nm": {
+                        "maximum": 987300000,
+                        "minimum": -987300000,
+                        "type": "integer"
+                      },
+                      "y_nm": {
+                        "maximum": 987300000,
+                        "minimum": -987300000,
+                        "type": "integer"
+                      }
+                    },
+                    "required": [
+                      "x_nm",
+                      "y_nm"
+                    ],
+                    "type": "object"
+                  },
+                  "maxItems": 256,
+                  "minItems": 2,
+                  "type": "array"
+                },
+                "track": {
+                  "format": "uuid",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "track",
+                "points"
+              ],
+              "type": "object"
+            },
+            "maxItems": 65536,
+            "type": "array"
+          },
           "to": {
             "additionalProperties": false,
             "properties": {
@@ -20477,6 +20520,44 @@
             },
             "maxItems": 256,
             "minItems": 0,
+            "type": "array"
+          },
+          "via_moves": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "at": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "x_nm": {
+                      "maximum": 987300000,
+                      "minimum": -987300000,
+                      "type": "integer"
+                    },
+                    "y_nm": {
+                      "maximum": 987300000,
+                      "minimum": -987300000,
+                      "type": "integer"
+                    }
+                  },
+                  "required": [
+                    "x_nm",
+                    "y_nm"
+                  ],
+                  "type": "object"
+                },
+                "via": {
+                  "format": "uuid",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "via",
+                "at"
+              ],
+              "type": "object"
+            },
+            "maxItems": 16384,
             "type": "array"
           },
           "width_nm": {

@@ -2158,6 +2158,13 @@ fn a_eco_compat_exact_base_command_contracts() {
                 // The optional corner radius of a new route (#910).
                 assert_eq!(props.remove("corner_radius_nm"), Some(json!({"type": "integer", "minimum": 1, "maximum": 100_000_000})));
             }
+            board::route::PLAN_ROUTE => {
+                assert_eq!(props.remove("replacements"), Some(board::track::replacements::schema()));
+                assert_eq!(props.remove("via_moves"), Some(board::track::replacements::via_moves_schema()));
+                // Optional recorded pointer samples for trace-mode routing; shares the `previous`
+                // path schema, and omission keeps ordinary walkaround/shove planning.
+                assert_eq!(props.remove("trace"), props.get("previous").cloned(), "{name}");
+            }
             board::clipboard::COPY | board::clipboard::CUT | board::clipboard::DELETE | board::movement::MOVE_ITEMS => {
                 assert!(props["items"]["properties"].as_object_mut().unwrap().remove("arcs").is_some());
             }
@@ -2403,11 +2410,6 @@ fn a_eco_compat_exact_base_command_contracts() {
             // Optional copper layers of a blind or buried via (#254); omission keeps a through via.
             crate::ADD_VIA | crate::ADD_VIA_ARRAY => {
                 assert_eq!(props.remove("span"), Some(board::via_span::schema(false)), "{name}");
-            }
-            // Optional recorded pointer samples for trace-mode routing; shares the `previous`
-            // path schema, and omission keeps ordinary walkaround/shove planning.
-            board::route::PLAN_ROUTE => {
-                assert_eq!(props.remove("trace"), props.get("previous").cloned(), "{name}");
             }
             // Sheet pins that land on another net ask first, as part pins do (#1903).
             crate::hierarchy::MOVE_SHEET | crate::hierarchy::RESIZE_SHEET => {
