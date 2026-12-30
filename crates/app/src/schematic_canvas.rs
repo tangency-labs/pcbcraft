@@ -480,15 +480,16 @@ pub(crate) fn show(
         }
         _ => None,
     };
-    let moved = match &tool {
+    // Where a symbol move ends; only a point inside the sheet bounds gets a preview.
+    let move_target = match &tool {
         Some(Tool::Move { symbol, offset, .. }) => response
             .hover_pos()
             .or_else(|| response.interact_pointer_pos())
             .filter(|pointer| rect.contains(*pointer))
-            .map(|pointer| (symbol.clone(), camera.snap(pointer + *offset, rect)))
-            .filter(|(_, point)| valid_position(*point)),
+            .map(|pointer| (symbol.clone(), camera.snap(pointer + *offset, rect))),
         _ => None,
     };
+    let moved = move_target.clone().filter(|(_, point)| valid_position(*point));
     // Building a drag candidate runs the engine's drag validation and optional healing, so reuse it while the snapped inputs are unchanged.
     let group_preview = match (&tool, group_delta, reshape_target) {
         (Some(Tool::Move { symbol, turns, disconnect, .. }), _, _) => moved.as_ref().and_then(|(_, point)| {
@@ -1401,7 +1402,7 @@ pub(crate) fn show(
     {
         // Without a preview the engine refuses this move. It is sent all the same, so the
         // command reports the reason instead of the symbol jumping back in silence.
-        return Some(Click::FinishMove(moved.map(|(_, point)| point).filter(|_| input_enabled && response.contains_pointer())));
+        return Some(Click::FinishMove(move_target.map(|(_, point)| point).filter(|_| input_enabled && response.contains_pointer())));
     }
 
     if matches!(tool, Some(Tool::NoConnect { .. })) && lost_focus {

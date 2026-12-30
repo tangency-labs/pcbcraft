@@ -515,3 +515,35 @@ fn a_refused_symbol_move_shows_its_reason() {
         assert!(h.state().views.active.schematic.tool.is_none());
     }
 }
+
+/// A symbol placed past the sheet bounds, where no preview is drawn, is refused with a reason too.
+#[test]
+fn a_symbol_move_past_the_sheet_bounds_shows_its_reason() {
+    let mut h = editor();
+    let edge = pcbcraft_engine::schematic::MAX_CENTER_NM / GRID_NM * GRID_NM;
+    let origin = Point { x_nm: edge - 2 * GRID_NM, y_nm: 0 };
+    let revision = h.state().session.revision();
+    h.state_mut()
+        .run(pcbcraft_engine::PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":origin.x_nm,"y_nm":origin.y_nm,"expected_revision":revision}));
+    assert_eq!(h.state().message, None);
+    h.state_mut().views.active.camera.center_on(origin);
+    h.run();
+    let before = h.state().session.snapshot().unwrap();
+    h.state_mut().select(Selection::one_symbol(before.symbols()[0].id()));
+    h.hover_at(screen(&h, origin));
+    h.run();
+    h.key_press(Key::G);
+    h.run();
+    let to = screen(&h, Point { x_nm: edge + 6 * GRID_NM, y_nm: 0 });
+    h.hover_at(to);
+    h.run();
+    for pressed in [true, false] {
+        h.event(egui::Event::PointerButton { pos: to, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE });
+        h.step();
+    }
+    h.run();
+    assert!(Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
+    let message = format!("{:?}", h.state().message);
+    assert!(message.contains("within the schematic bounds"), "{message}");
+    assert!(h.state().views.active.schematic.tool.is_none());
+}
