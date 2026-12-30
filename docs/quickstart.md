@@ -650,8 +650,11 @@ first require **Use current state**, which adopts today's schematic, packages an
 connections as the starting point rather than reconstructing earlier history.
 Review **Changes to Be Applied** and uncheck anything that should wait. Related
 rows are checked together. Missing packages and pad-override conflicts skip only
-the related choices;
-uncheck the removal of a locked footprint, or Update PCB refuses and names it. Choose **Update PCB** to accept the remaining checked changes; reopen
+the related choices; uncheck the removal of a locked footprint, or Update PCB
+refuses and names it. If the checked changes remove more parts than the board's
+[removal limit](pcb/single-board-update.md#confirming-removals) (10 by default),
+review the references and IDs and confirm, or uncheck changes. You can change
+the limit in this dialog. Choose **Update PCB** to accept the remaining checked changes; reopen
 the review to see what is still pending. The PCB opens with accepted new footprints on the cursor;
 click to place the group, **R**/**Shift+R** to rotate or **Esc**/right-click to cancel.
 Cancellation retains accepted assignments; reopen Update PCB and choose
@@ -866,6 +869,21 @@ material references pin both ID and revision. Updating a retained material
 definition requires a new revision and explicit reference changes.
 The Board setup dialog uses these same commands; live and headless MCP share them.
 The [representation plan](design/pcb-representation.md) describes the remaining work.
+
+To exchange only the physical stack, describe `pcb.export_stackup_ipc2581` and
+`pcb.preview_stackup_ipc2581`. Export takes a UTC timestamp and returns XML; it
+does not save a file. Preview takes XML text and the current revision and returns
+a candidate, warnings, transient material properties and a setup review token.
+Review these before passing that exact candidate and token to `pcb.set_board_setup`;
+Cancel uses `pcb.cancel_board_setup_preview`. Unqualified external Dk/Df/Tg are
+reported, not stored. The Board setup **Profiles** page exposes the same
+preview-before-apply import and applied-setup export actions for `.xml`/`.cvg`
+files. Desktop export creates a new file atomically without overwriting an existing
+file. Web export starts a download; the browser handles saving and filename conflicts.
+Apply or discard layer, stackup and material edits first. An untouched
+preview can be replaced by another import but blocks export. Strict schema and
+external-file qualification are not yet established. Read the
+[stackup exchange guide](stackup-ipc2581.md) for required dimensions and limits.
 
 For the open desktop window instead, choose **Help → Connect AI assistants… →
 Enable local connection** and copy its configuration into your MCP client. If

@@ -1,9 +1,9 @@
 //! Runtime authority for command dispatch. Project snapshots do not carry permission to edit.
 
 use crate::{
-    CANCEL_BOARD_SETUP_PREVIEW, CANCEL_UPDATE, CHECK_ASSEMBLY, CHECK_DESIGN, CommandError, EXPORT_ASSEMBLY, EXPORT_FABRICATION, EXPORT_TEST_POINTS,
-    INSPECT_JUNCTION, INSPECT_LAYER_GROUPS, INSPECT_PAD_OPENINGS, PREVIEW_ASSEMBLY_PROFILE, PREVIEW_BOARD_SETUP, PREVIEW_UPDATE, Session, annotation,
-    board, clipboard, clipboard_text, command, design_rules, erc,
+    CANCEL_BOARD_SETUP_PREVIEW, CANCEL_UPDATE, CHECK_ASSEMBLY, CHECK_DESIGN, CommandError, EXPORT_ASSEMBLY, EXPORT_FABRICATION,
+    EXPORT_STACKUP_IPC2581, EXPORT_TEST_POINTS, INSPECT_JUNCTION, INSPECT_LAYER_GROUPS, INSPECT_PAD_OPENINGS, PREVIEW_ASSEMBLY_PROFILE,
+    PREVIEW_BOARD_SETUP, PREVIEW_STACKUP_IPC2581, PREVIEW_UPDATE, Session, annotation, board, clipboard, clipboard_text, command, design_rules, erc,
     library::{check, sources},
     net_classes, netlist, nets, no_connect, parameters, part_groups, part_instances, sheet_split, sheets,
 };
@@ -69,6 +69,7 @@ impl Session {
 /// overlap check only measures drawings in the open snapshot, and sheet inspection only reads
 /// one sheet of it. The fabrication connectivity check only reads the package it is given.
 /// Library checks only report findings. Lifecycle lookup and inspection, and symbol definition reads, only read exact pinned or loaded content.
+/// IPC-2581 stack review only replaces the session-local setup preview; adopting it through `pcb.set_board_setup` is an edit.
 /// Relation listing and the reference feature catalog only resolve the open board's relations and native
 /// features; relation previews, Apply and Cancel stay edit-only because they hold or spend a review token.
 /// Applying annotation, splitting a sheet, cleaning up wires, loading or removing library
@@ -108,6 +109,8 @@ pub fn is_read_command(id: &str) -> bool {
             | PREVIEW_BOARD_SETUP
             | CANCEL_BOARD_SETUP_PREVIEW
             | INSPECT_LAYER_GROUPS
+            | EXPORT_STACKUP_IPC2581
+            | PREVIEW_STACKUP_IPC2581
             | board::impedance::CALCULATE_IMPEDANCE
             | PREVIEW_ASSEMBLY_PROFILE
             | board::class_rules::ROUTE_RULES
@@ -165,6 +168,7 @@ pub fn is_read_command(id: &str) -> bool {
             | design_rules::INSPECT
             | design_rules::KINDS
             | crate::rule_set::EXPORT
+            | crate::rule_set::EXPORT_TEMPLATE
             | crate::rule_set::PREVIEW
             | crate::rule_set::DIFF
             | net_classes::RESOLVE
@@ -209,6 +213,7 @@ pub fn is_read_command(id: &str) -> bool {
             | sources::PREVIEW_LOCAL_SYMBOL
             | sources::PREPARE_PART_PUBLICATION
             | sources::PREPARE_PUBLICATION
+            | sources::PREPARE_CATEGORY_PUBLICATION
             | sources::PREPARE_MODEL_IMPORT
             | check::CHECK
             | sources::lifecycle::LOOKUP
