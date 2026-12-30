@@ -133,15 +133,19 @@ On Physical stackup, copper rows use
 `board_setup:stackup:copper:LAYER_ID` and dielectric rows use
 `board_setup:stackup:dielectric:STRATUM_ID`. Append `:select` to open row
 details or `:thickness` to edit the thickness. The selected row exposes
-its available detail fields. Layer memberships use
+`:tolerance` for copper or dielectric thickness tolerance. Finished board values use
+`board_setup:stackup:finished_thickness` and `board_setup:stackup:finished_tolerance`.
+Layer memberships use
 `board_setup:stackup:group:GROUP_ID:member:LAYER_ID`. Silkscreen fields use
 `board_setup:silkscreen:text_height`, `stroke_width`, and `pad_clearance`.
 
 The technical layer form uses `board_setup:new_layer:name`, `purpose`,
 `side`, and `add` under the same prefix. Open the choosers for keys such as
 `purpose:mechanical` and `side:back`. Profiles publishes
-`board_setup:profiles:name`, `import`, and `export`. These handles reach
-the profile controls in PCBcraft. The file picker belongs to the OS.
+`board_setup:profiles:name`, `import`, and `export`, plus
+`board_setup:profiles:ipc2581:name`, `import`, `export`, `discard` (while
+an IPC-2581 preview is staged) and `refresh` (when that review is stale). These handles reach the profile and IPC-2581
+controls in PCBcraft. The file picker belongs to the OS.
 
 On Materials, use `board_setup:materials:add` or choose a named starter
 family such as `board_setup:materials:starter:fr4`. Saved material actions

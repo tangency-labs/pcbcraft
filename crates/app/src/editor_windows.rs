@@ -904,7 +904,10 @@ impl PcbApp {
             draft.host = self.views.main;
         }
         if close_dialog || self.arrangement_dialog_host() == Some(host) {
-            self.dialog = Dialog::None;
+            let dismissed = std::mem::replace(&mut self.dialog, Dialog::None);
+            if let Dialog::BoardSetup(mut edit) = dismissed {
+                self.cancel_ipc_preview(&mut edit);
+            }
         }
         self.windows.panels.remove(&host);
         self.windows.bounds.remove(&host);

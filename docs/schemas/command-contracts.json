@@ -16919,6 +16919,29 @@
         "type": "object"
       }
     },
+    "pcb.export_stackup_ipc2581": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "board": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "expected_revision": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "timestamp": {
+            "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}Z$",
+            "type": "string"
+          }
+        },
+        "required": [
+          "timestamp"
+        ],
+        "type": "object"
+      }
+    },
     "pcb.export_test_point_plot": {
       "params": {
         "additionalProperties": false,
@@ -23841,6 +23864,38 @@
         "required": [
           "expected_revision",
           "intent"
+        ],
+        "type": "object"
+      }
+    },
+    "pcb.preview_stackup_ipc2581": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "board": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "expected_revision": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "resolve_existing_footprints": {
+            "type": "boolean"
+          },
+          "stackup": {
+            "maxLength": 80,
+            "minLength": 1,
+            "type": "string"
+          },
+          "xml": {
+            "maxLength": 16777216,
+            "type": "string"
+          }
+        },
+        "required": [
+          "xml",
+          "expected_revision"
         ],
         "type": "object"
       }

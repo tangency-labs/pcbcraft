@@ -102,6 +102,7 @@ pub mod silkscreen;
 pub mod slot;
 pub mod spacing_tables;
 pub mod specctra;
+pub mod stack_exchange;
 pub mod statistics;
 pub mod stitch;
 pub mod swap_proposal;

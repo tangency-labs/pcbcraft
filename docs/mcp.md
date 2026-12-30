@@ -18,6 +18,18 @@ Mixed copper belongs to plane and signal. Preview reports
 members of removed copper by proposed group UUID, even for newly added groups.
 See [layer groups](pcb/board-materials.md#layer-groups).
 
+`pcb.export_stackup_ipc2581` returns revision C stack-only XML and named unmapped
+fields. It requires a caller-supplied UTC `timestamp` and does not write a file.
+`pcb.preview_stackup_ipc2581` takes revision B/C `xml` and `expected_revision`, with
+optional `board`, `stackup` selector and populated-board consent. Its result
+includes the normalized `setup`, `warnings`, transient `reported_properties` and
+`board_setup_preview`, also with `inspect: false`. Apply that exact candidate with
+`pcb.set_board_setup` and its token; Cancel uses the ordinary setup-preview command.
+Unqualified external Dk/Df/Tg values are reported, not stored. Both commands are
+reads and also run in a `--read-only` session; that session still refuses the
+`pcb.set_board_setup` adoption. See the
+[exchange contract and qualification limits](stackup-ipc2581.md).
+
 The built-in Assistant instructions and the server instructions sent to external
 MCP clients ask agents working in a live editor to keep the area they are editing
 visible, unless the user requests otherwise. Agents are asked to inspect the
@@ -234,9 +246,9 @@ everything but reads with `stale_revision`, because the new session may hold a
 different project or revision. This refusal carries `details.session_changed`
 set to `true` and no `current_revision`: a revision of the earlier session means
 nothing in the new one. A preview that replaces a pending review
-(`pcb.preview_board_setup`, `pcb.preview_update`, `annotate.preview`, `library.preview_adoption`) waits for
-the inspection like an edit, so a request made for the earlier session cannot
-displace a proposal under review in the new one. A read of the
+(`pcb.preview_board_setup`, `pcb.preview_stackup_ipc2581`, `pcb.preview_update`,
+`annotate.preview`, `library.preview_adoption`) waits for the inspection like an edit, so a request
+made for the earlier session cannot displace a proposal under review in the new one. A read of the
 `pcbcraft://project` resource is a project inspection too. Send the inspection on its own and build the next edit from its
 answer; an edit placed after it in the same batch runs without that check. An
 edit or save cut off by the restart ends in

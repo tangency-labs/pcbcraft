@@ -297,6 +297,12 @@ enum ParamKind {
     /// An EasyEDA `.epro2` project archive as base64, bounded like the row database text.
     EasyedaArchive,
     AltiumSchematicText,
+    /// An IPC-2581 XML document, bounded before it is parsed.
+    Ipc2581Xml,
+    /// A caller-supplied UTC timestamp in `YYYY-MM-DDTHH:MM:SSZ` format.
+    UtcTimestamp,
+    /// A bounded IPC-2581 stackup selector name.
+    StackupName,
     ClipboardUnits,
     BoardSelection,
     SchematicPasteTargets,
@@ -913,6 +919,11 @@ impl ParamKind {
                     "type":"object","properties":{"reference":pin,"twin":pin},"required":["reference","twin"],"additionalProperties":false
                 }})
             }
+            Self::Ipc2581Xml => {
+                json!({"type":"string","maxLength":board::stack_exchange::MAX_XML_BYTES,"description":"IPC-2581 XML text, at most 16 MiB when encoded as UTF-8."})
+            }
+            Self::UtcTimestamp => json!({"type":"string","pattern":"^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}Z$"}),
+            Self::StackupName => json!({"type":"string","minLength":1,"maxLength":board::stack_exchange::MAX_STACKUP_NAME_CHARS}),
             Self::ClipboardUnits => json!({"type":"string","enum":["mm","mil"]}),
             Self::BoardSelection => json!({"type":"object","properties":{
                 "footprints":{"type":"array","maxItems":4096,"uniqueItems":true,"items":ParamKind::FootprintId.schema()},
@@ -1616,6 +1627,16 @@ impl ParamKind {
                 Ok(())
             }
             Self::NetlistPinMap => Err("must list 1 to 16384 {reference, twin} pin pairs with string part and terminal"),
+            Self::Ipc2581Xml if value.as_str().is_some_and(|s| s.len() <= board::stack_exchange::MAX_XML_BYTES) => Ok(()),
+            Self::Ipc2581Xml => Err("must be UTF-8 text of at most 16 MiB"),
+            Self::UtcTimestamp if value.as_str().is_some_and(board::stack_exchange::timestamp_pattern_valid) => Ok(()),
+            Self::UtcTimestamp => Err("must be a UTC timestamp in YYYY-MM-DDTHH:MM:SSZ format"),
+            Self::StackupName
+                if value.as_str().is_some_and(|s| !s.is_empty() && s.chars().count() <= board::stack_exchange::MAX_STACKUP_NAME_CHARS) =>
+            {
+                Ok(())
+            }
+            Self::StackupName => Err("must be a non-empty stackup name of at most 80 characters"),
             Self::ClipboardUnits => Err("must be mm or mil"),
             Self::BoardSelection if board::clipboard::BoardSelection::parse(value).is_some() => Ok(()),
             Self::SchematicPasteTargets
@@ -3205,6 +3226,7 @@ pub const INITIALIZE_BOARD_SETUP: &str = "pcb.initialize_board_setup";
 pub const SET_BOARD_SETUP: &str = "pcb.set_board_setup";
 pub use board::setup::groups::INSPECT_LAYER_GROUPS;
 pub use board::setup::preview::{CANCEL_BOARD_SETUP_PREVIEW, PREVIEW_BOARD_SETUP};
+pub use board::stack_exchange::{EXPORT_STACKUP_IPC2581, PREVIEW_STACKUP_IPC2581};
 /// Set board-local physical silkscreen text height, stroke width and pad clearance.
 pub const SET_SILKSCREEN: &str = "pcb.set_silkscreen";
 const BOARD: Param = Param {
@@ -5307,7 +5329,7 @@ const CATALOG: &[Command] = &[
     },
     Command {
         id: SET_BOARD_SETUP,
-        title: "Set Board Setup",
+        title: "Set Board Setup (Layer Stack)",
         summary: "Validate and replace layers and physical stackup in one undo step. Populated topology changes require explicit compatible-binding consent.",
         params: &[
             BOARD,
@@ -5340,6 +5362,8 @@ const CATALOG: &[Command] = &[
             REVIEW_REFERENCE_BINDINGS,
         ],
     },
+    board::stack_exchange::COMMANDS[0],
+    board::stack_exchange::COMMANDS[1],
     Command {
         id: INSPECT_LAYER_GROUPS,
         title: "Inspect Layer Groups",
@@ -10868,7 +10892,9 @@ impl Session {
             | rule_set::PREVIEW
             | rule_set::IMPORT => self.project.as_ref().is_some_and(|p| p.board_target().is_some()),
             INITIALIZE_BOARD_SETUP => self.project.as_ref().is_some_and(|p| p.board.setup.is_none()),
-            SET_BOARD_SETUP | PREVIEW_BOARD_SETUP | INSPECT_LAYER_GROUPS => self.project.as_ref().is_some_and(|p| p.board.setup.is_some()),
+            SET_BOARD_SETUP | PREVIEW_BOARD_SETUP | INSPECT_LAYER_GROUPS | EXPORT_STACKUP_IPC2581 | PREVIEW_STACKUP_IPC2581 => {
+                self.project.as_ref().is_some_and(|p| p.board.setup.is_some())
+            }
             CANCEL_BOARD_SETUP_PREVIEW => self.board_setup_preview().is_some(),
             "edit.undo" => !self.undo.is_empty(),
             "edit.redo" => !self.redo.is_empty(),
@@ -11323,6 +11349,9 @@ impl Session {
             self.validate_project_command(id, params)?;
             let setup = self.open_project()?.board_setup().ok_or_else(|| CommandError::Unavailable("initialize board setup first".into()))?;
             return Ok(json!({"revision":self.revision,"layer_groups":setup.layer_groups()}));
+        }
+        if matches!(id, EXPORT_STACKUP_IPC2581 | PREVIEW_STACKUP_IPC2581) {
+            return self.stackup_exchange(id, params);
         }
         if id == EXPORT_TEST_POINT_PLOT {
             self.validate_project_command(id, params)?;
@@ -12398,8 +12427,9 @@ impl Session {
     }
 
     /// Check catalog parameters, board identity and availability without generating query data
-    /// or changing the session. Layer-group inspection, output-recipe edits and reference-rename previews
-    /// read or store only metadata and identity, the assembly check does not interpret stored copper arcs or teardrops (it
+    /// or changing the session. Layer-group inspection, IPC-2581 stackup export, output-recipe edits
+    /// and reference-rename previews read or store only metadata, stackup and identity, the assembly
+    /// check does not interpret stored copper arcs or teardrops (it
     /// reads package definitions with their orientation statements, the board's silkscreen
     /// settings, and placements with their references and positions), block matching reads
     /// only accepted parts, pins, nets and baseline references, and the impedance query uses only
@@ -12424,6 +12454,7 @@ impl Session {
             && !matches!(
                 id,
                 INSPECT_LAYER_GROUPS
+                    | EXPORT_STACKUP_IPC2581
                     | SET_OUTPUT_RECIPE
                     | CHECK_ASSEMBLY
                     | CHECK_HEIGHTS
@@ -12526,6 +12557,8 @@ impl Session {
                 | PREVIEW_BOARD_SETUP
                 | CANCEL_BOARD_SETUP_PREVIEW
                 | INSPECT_LAYER_GROUPS
+                | EXPORT_STACKUP_IPC2581
+                | PREVIEW_STACKUP_IPC2581
                 | board::impedance::CALCULATE_IMPEDANCE
                 | SET_RULES
                 | SET_PLACEMENT_ORIGIN
@@ -13162,6 +13195,9 @@ impl Session {
             INITIALIZE_BOARD_SETUP => self.initialize_board_setup(params)?,
             INSPECT_LAYER_GROUPS => {
                 self.execute(id, params)?;
+            }
+            EXPORT_STACKUP_IPC2581 | PREVIEW_STACKUP_IPC2581 => {
+                self.stackup_exchange(id, params)?;
             }
             board::impedance::CALCULATE_IMPEDANCE => {
                 self.board_calculate_impedance(params)?;

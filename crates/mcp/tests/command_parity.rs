@@ -1640,6 +1640,10 @@ fn pin_function_case(coverage: &mut Coverage) {
 // unavailable. Keep the reasons attached to the IDs so gaps cannot go unreported.
 const EXCLUSIONS: &[(&str, &[&str])] = &[
     (
+        "stack export requires known finished and stratum thicknesses and tolerances; covered by the stack exchange fixture",
+        &["pcb.export_stackup_ipc2581"],
+    ),
+    (
         "desktop defers these commands through the copper edit, design check or reference check workers; this harness does not compare those paths",
         &[
             "pcb.add_tracks",
@@ -1694,6 +1698,7 @@ const EXCLUSIONS: &[(&str, &[&str])] = &[
             "pcb.cancel_update",
             "pcb.preview_assembly_profile",
             "pcb.preview_board_setup",
+            "pcb.preview_stackup_ipc2581",
             "pcb.preview_plane_zone",
             "pcb.preview_update",
             // The limit is visible in the review, not project.inspect; see removal_confirmation_matches_the_native_review.

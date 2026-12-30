@@ -551,6 +551,22 @@ fn catalog_reads_succeed_and_authoring_commands_are_refused() {
                 }
                 continue;
             }
+            EXPORT_STACKUP_IPC2581 | PREVIEW_STACKUP_IPC2581 => {
+                // Reads: this fixture's stack has unspecified thicknesses and the XML is not a
+                // stack, so both hosts must give the same refusal, never a scope refusal. The
+                // successful read-only paths are in board::stack_exchange::command_tests.
+                let params = if id == EXPORT_STACKUP_IPC2581 {
+                    json!({"timestamp":"2026-01-01T00:00:00Z"})
+                } else {
+                    json!({"xml":"<IPC-2581/>","expected_revision":revision})
+                };
+                let expected = control.execute(id, &params).unwrap_err();
+                assert_ne!(expected.code(), ErrorCode::OutOfScope, "{id}: {expected}");
+                for error in [reader.execute(id, &params).unwrap_err(), reader.apply(id, &params).unwrap_err()] {
+                    assert_eq!((error.code(), error.to_string()), (expected.code(), expected.to_string()), "{id}");
+                }
+                continue;
+            }
             sources::PREVIEW_LOCAL_FOOTPRINT | sources::PREVIEW_LOCAL_SYMBOL => {
                 // Read-only preview shares the same lookup/validation errors as edit sessions
                 // without ever mutating project state or returning OutOfScope.

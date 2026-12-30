@@ -1,5 +1,6 @@
 #[cfg(not(target_arch = "wasm32"))]
 mod arcs;
+mod stack_exchange;
 
 use std::io::Cursor;
 
@@ -4392,6 +4393,7 @@ fn a_restarted_session_keeps_its_pending_reviews_until_an_inspection() {
     let publish = |port: u16, token: &str| std::fs::write(&file, json!({"port": port, "token": token}).to_string()).unwrap();
     let previews = [
         pcbcraft_engine::PREVIEW_BOARD_SETUP,
+        pcbcraft_engine::PREVIEW_STACKUP_IPC2581,
         pcbcraft_engine::PREVIEW_UPDATE,
         pcbcraft_engine::annotation::PREVIEW,
         pcbcraft_engine::library::sources::PREVIEW_ADOPTION,

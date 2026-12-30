@@ -356,9 +356,9 @@ the Board setup copper-count control refuse to drop a copper layer carrying thes
 facts; the complete setup command instead accepts an explicit replacement, subject
 to ordinary topology and occupancy validation. The two-layer starting
 stackups replace copper thickness, so they clear its tolerance, basis and base copper
-and keep roles and the board thickness. The Board setup form edits copper roles
-and preserves base copper, copper thickness qualifiers and finished board thickness
-when applying other edits.
+and keep roles and the board thickness. **Physical stackup** edits copper roles,
+per-row thickness tolerances, finished board thickness and its tolerance. It keeps
+base copper, thickness basis and unedited dimensions when applying other edits.
 
 ## Solder mask entries
 
@@ -467,6 +467,16 @@ Earlier board and profile headers reject the field even when empty.
 Layer UUIDs and revision-checked candidates are the boundary for future external
 parametric/simulation adapters, not a live SolidCraft or FieldCraft connection.
 No rule-scope selector consumes these groups yet.
+
+## Stackup XML exchange
+
+[IPC-2581 stackup exchange](../stackup-ipc2581.md) exposes read-only revision C
+export and revision B/C import review through shared commands and live/headless
+MCP. Import adoption uses the same setup preview token and Apply command, not a
+second stack or mutation route. Existing exactly matching sourced reports can be
+retained; external Dk/Df/Tg without a stated basis are transient, with a warning.
+Such values are reported, not stored. Strict schema and external-file qualification
+remain not run; a synthetic round trip is not conformance proof.
 
 ## Silkscreen and portable setup profiles
 
