@@ -60,6 +60,7 @@ pub const VIEW_ZOOM_MODE: &str = "view.zoom_mode";
 pub const SCHEMATIC_ADD_SYMBOL: &str = "schematic.add_symbol";
 pub const SCHEMATIC_ADD_POWER: &str = "schematic.add_power";
 pub const SCHEMATIC_DRAW_WIRE: &str = "schematic.draw_wire";
+pub const SCHEMATIC_DRAW_BUS: &str = "schematic.draw_bus";
 pub const SCHEMATIC_ADD_TEXT: &str = "schematic.add_text";
 pub const SCHEMATIC_ADD_LOCAL_LABEL: &str = "schematic.add_local_label";
 pub const SCHEMATIC_ADD_GLOBAL_LABEL: &str = "schematic.add_global_label";
@@ -377,6 +378,7 @@ pub const SHORTCUTS: &[ShortcutSpec] = &[
     spec(SCHEMATIC_ADD_SYMBOL, "Schematic", "Add symbol", &["A"], Scope::Schematic),
     spec(SCHEMATIC_ADD_POWER, "Schematic", "Place power/ground", &["P"], Scope::Schematic),
     spec(SCHEMATIC_DRAW_WIRE, "Schematic", "Draw wire", &["W"], Scope::Schematic),
+    spec(SCHEMATIC_DRAW_BUS, "Schematic", "Draw bus", &["B"], Scope::Schematic),
     spec(SCHEMATIC_ADD_TEXT, "Schematic", "Place text", &["T"], Scope::Schematic),
     spec(SCHEMATIC_ADD_LOCAL_LABEL, "Schematic", "Place local label", &["L"], Scope::Schematic),
     spec(SCHEMATIC_ADD_GLOBAL_LABEL, "Schematic", "Place global label", &["Ctrl+L"], Scope::Schematic),
@@ -2450,6 +2452,7 @@ mod tests {
         assert!(!clash(SCHEMATIC_ADD_POWER, LIBRARY_PLACE_PIN_PAD));
         assert!(!clash(BOARD_MOVE, LIBRARY_MOVE));
         assert!(!clash(SCHEMATIC_MOVE, BOARD_MOVE));
+        assert!(!clash(SCHEMATIC_DRAW_BUS, BOARD_POUR_COPPER));
 
         // Same workspace or Everywhere clashes.
         assert!(clash(SCHEMATIC_MOVE, SCHEMATIC_ROTATE));
