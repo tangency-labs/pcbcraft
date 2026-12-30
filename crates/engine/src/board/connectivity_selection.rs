@@ -123,36 +123,35 @@ impl BoardView<'_> {
         self.require_no_teardrops().map_err(ResolveError::Unavailable)?;
         let invalid = |msg: &str| ResolveError::Invalid(msg.into());
         let mut result = Selection::default();
-        if let Target::Net { index } = target {
-            let intent = self.project().accepted_net_memberships();
-            if !intent.names.contains_key(&index) && self.net_membership_name(index).is_none() {
-                return Err(invalid("Unknown board net."));
-            }
-            let routed = self.copper_query_memberships(&intent).map_err(ResolveError::Unavailable)?;
-            result.membership = Some(index);
-            for footprint in self.footprints() {
-                for land in footprint.pads.iter().filter(|p| p.net_membership == Some(index)) {
-                    result.pads.push(Pad::parse(&footprint.id, &land.number).ok_or_else(|| invalid("Invalid pad."))?.on_board(self.target.board));
-                }
-            }
-            let belongs = |id: &Uuid| routed.get(id) == Some(&index);
-            result.items.tracks.extend(self.tracks().iter().map(|item| item.id).filter(belongs));
-            result.items.arcs.extend(self.arc_tracks().iter().map(|item| item.id).filter(belongs));
-            result.items.vias.extend(self.vias().iter().map(|item| item.id).filter(belongs));
-            result.items.zones.extend(self.zones().iter().filter(|zone| intent.ids.get(&zone.net) == Some(&index)).map(|zone| zone.id));
-            return Ok(result);
-        }
-        // Capture one ready fill snapshot so copper islands and zone-island components agree.
-        let fill = self.filled_zones().and_then(Result::ok);
-        if fill.is_none() {
-            super::track::lands(self).iter().try_for_each(super::track::Land::validate_material).map_err(ResolveError::Unavailable)?;
-        }
-        let presentation = self.copper_presentation_with_fill(true, fill.as_deref()).map_err(ResolveError::Unavailable)?;
         match target {
-            Target::Net { .. } => unreachable!(),
+            Target::Net { index } => {
+                let intent = self.project().accepted_net_memberships();
+                if !intent.names.contains_key(&index) && self.net_membership_name(index).is_none() {
+                    return Err(invalid("Unknown board net."));
+                }
+                let routed = self.copper_query_memberships(&intent).map_err(ResolveError::Unavailable)?;
+                result.membership = Some(index);
+                for footprint in self.footprints() {
+                    for land in footprint.pads.iter().filter(|p| p.net_membership == Some(index)) {
+                        result.pads.push(Pad::parse(&footprint.id, &land.number).ok_or_else(|| invalid("Invalid pad."))?.on_board(self.target.board));
+                    }
+                }
+                let belongs = |id: &Uuid| routed.get(id) == Some(&index);
+                result.items.tracks.extend(self.tracks().iter().map(|item| item.id).filter(belongs));
+                result.items.arcs.extend(self.arc_tracks().iter().map(|item| item.id).filter(belongs));
+                result.items.vias.extend(self.vias().iter().map(|item| item.id).filter(belongs));
+                result.items.zones.extend(self.zones().iter().filter(|zone| intent.ids.get(&zone.net) == Some(&index)).map(|zone| zone.id));
+                Ok(result)
+            }
             Target::Pad { footprint, pad } => {
                 let placement = self.footprint(&footprint).ok_or_else(|| invalid("Unknown footprint."))?;
                 let land = placement.pads.iter().find(|p| p.number == pad).ok_or_else(|| invalid("Unknown pad."))?;
+                // Capture one ready fill snapshot so copper islands and zone-island components agree.
+                let fill = self.filled_zones().and_then(Result::ok);
+                if fill.is_none() {
+                    super::track::lands(self).iter().try_for_each(super::track::Land::validate_material).map_err(ResolveError::Unavailable)?;
+                }
+                let presentation = self.copper_presentation_with_fill(true, fill.as_deref()).map_err(ResolveError::Unavailable)?;
                 let Some(&island) = presentation.copper.pads.get(&(footprint.clone(), pad.clone())) else {
                     result.membership = land.net_membership;
                     result.pads.push(Pad::parse(&footprint, &pad).ok_or_else(|| invalid("Invalid pad."))?.on_board(self.target.board));
@@ -163,6 +162,12 @@ impl BoardView<'_> {
             }
             Target::Copper { id } => {
                 let zone_net = self.copper_target_zone_net(id).map_err(invalid)?;
+                // Capture one ready fill snapshot so copper islands and zone-island components agree.
+                let fill = self.filled_zones().and_then(Result::ok);
+                if fill.is_none() {
+                    super::track::lands(self).iter().try_for_each(super::track::Land::validate_material).map_err(ResolveError::Unavailable)?;
+                }
+                let presentation = self.copper_presentation_with_fill(true, fill.as_deref()).map_err(ResolveError::Unavailable)?;
                 if let Some(net) = zone_net {
                     let mut components = BTreeSet::new();
                     if let Some(fill) = fill.as_deref() {
