@@ -345,7 +345,7 @@ fn filtered_large_short_cursor_replays_in_command_and_job() {
             let points: Vec<_> = (0..=200)
                 .map(|i| {
                     let step = chunk * 200 + i;
-                    Point { x_nm: start.x_nm + step * 500_000, y_nm: start.y_nm + (step % 2) * 500_000 }
+                    Point { x_nm: start.x_nm + (step % 2) * 500_000, y_nm: start.y_nm + step * 500_000 }
                 })
                 .collect();
             s.apply(ADD_TRACKS, &json!({"layer":layer,"width_nm":50_000,"points":points,"expected_revision":s.revision()})).unwrap();
