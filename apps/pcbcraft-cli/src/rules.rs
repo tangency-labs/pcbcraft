@@ -12,7 +12,7 @@ use std::{
 use pcbcraft_engine::{
     Session, SessionScope,
     persistence::prepare_opened,
-    rule_set::{DIFF, EXPORT, IMPORT, MAX_BYTES, PREVIEW, RuleSet},
+    rule_set::{DIFF, EXPORT, EXPORT_TEMPLATE, IMPORT, MAX_BYTES, PREVIEW, RuleSet, RuleTemplate},
 };
 use serde_json::{Value, json};
 
@@ -39,7 +39,14 @@ fn options(options: &[OsString]) -> Option<Value> {
 /// tells whether a preview or import was refused, after listing why.
 pub fn run(args: &[OsString]) -> Option<Result<bool, String>> {
     match args {
-        [action, project, output] if action == "export" => Some(export(Path::new(project), Path::new(output)).map(|()| true)),
+        [action, project, output, rest @ ..] if action == "export" => {
+            let template = match rest {
+                [] => false,
+                [flag] if flag == "--template" => true,
+                _ => return None,
+            };
+            Some(export(Path::new(project), Path::new(output), template).map(|()| true))
+        }
         [action, project, rules, rest @ ..] if action == "preview" => {
             let params = options(rest)?;
             Some(compare(Path::new(project), Path::new(rules), None, params))
@@ -61,15 +68,17 @@ pub fn run(args: &[OsString]) -> Option<Result<bool, String>> {
 }
 
 /// Write the rules of `project` to the new file `output`. The project is never changed.
-fn export(project: &Path, output: &Path) -> Result<(), String> {
+fn export(project: &Path, output: &Path, template: bool) -> Result<(), String> {
     let (snapshot, folder) =
         pcbcraft_storage::preview_with_folder_root(project).map_err(|error| format!("could not open {}: {error}", project.display()))?;
     let destination = NewOutput::bind(output, folder.as_ref(), "rules output")?;
     let mut session = Session::with_scope(SessionScope::ReadOnly);
     session.open_snapshot(snapshot);
-    let reply = session.execute(EXPORT, &json!({})).map_err(|error| error.to_string())?;
-    let bytes = serde_json::to_vec(&reply["rule_set"]).map_err(|error| error.to_string())?;
-    destination.write(&RuleSet::decode(&bytes)?.encode()?)?;
+    let (command, field) = if template { (EXPORT_TEMPLATE, "template") } else { (EXPORT, "rule_set") };
+    let reply = session.execute(command, &json!({})).map_err(|error| error.to_string())?;
+    let bytes = serde_json::to_vec(&reply[field]).map_err(|error| error.to_string())?;
+    let document = if template { RuleTemplate::decode(&bytes)?.encode()? } else { RuleSet::decode(&bytes)?.encode()? };
+    destination.write(&document)?;
     print(&format!("Rules written to {}\n", output.display()))
 }
 

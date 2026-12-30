@@ -263,6 +263,8 @@ pub struct MenuItem<'a> {
     handle: Option<&'a str>,
     /// Draw the label, shortcut and glyph in the toolkit's danger ink.
     danger: bool,
+    /// Paint the row as the keyboard's current row, as the toolkit does for its search rows.
+    highlighted: bool,
 }
 
 impl<'a> MenuItem<'a> {
@@ -284,7 +286,7 @@ impl<'a> MenuItem<'a> {
 
     /// Start with an enabled text row. Use the builders to add a glyph or shortcut.
     pub fn new(label: &'a str) -> Self {
-        Self { label, shortcut: "", enabled: true, icon: None, tool: None, checked: None, handle: None, danger: false }
+        Self { label, shortcut: "", enabled: true, icon: None, tool: None, checked: None, handle: None, danger: false, highlighted: false }
     }
 
     /// Mark an action that removes or discards work, such as Delete, with the shared menu's
@@ -292,6 +294,13 @@ impl<'a> MenuItem<'a> {
     /// enabled state and the live MCP target stay the same.
     pub fn danger(mut self) -> Self {
         self.danger = true;
+        self
+    }
+
+    /// Paint this row as the one Enter would pick, such as the first match of a typed filter.
+    /// It changes only the row's look; the caller handles the keys.
+    pub fn highlighted(mut self, highlighted: bool) -> Self {
+        self.highlighted = highlighted;
         self
     }
 
@@ -366,6 +375,7 @@ impl<'a> MenuItem<'a> {
         item.checked = self.checked.map(|(_, checked)| checked);
         item.submenu = submenu;
         item.danger = self.danger;
+        item.highlighted = self.highlighted;
         let response = item.show(ui);
         crate::automation::publish_enabled(ui, &response, format!("menu:{}", self.label), self.enabled);
         if let Some(handle) = self.handle {

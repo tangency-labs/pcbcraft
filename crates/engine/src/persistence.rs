@@ -18,7 +18,7 @@ use crate::{
 mod archive;
 pub(crate) mod assets;
 pub use archive::ArchiveEncoder;
-pub use assets::{MAX_MODEL_ASSET_BYTES, MAX_MODEL_ASSETS_BYTES, is_model_asset_path};
+pub use assets::{MAX_ASSET_BYTES, MAX_MODEL_ASSET_BYTES, MAX_MODEL_ASSETS_BYTES, is_asset_path, is_model_asset_path};
 mod documents;
 #[cfg(test)]
 pub(crate) use documents::{
@@ -868,9 +868,12 @@ fn write_record(bytes: &mut Vec<u8>, record: &impl Serialize, more: bool) -> Res
 pub fn read_bytes(mut input: impl Read) -> io::Result<Vec<u8>> {
     let mut bytes = Vec::new();
     (&mut input).take(4).read_to_end(&mut bytes)?;
-    let limit = Encoding::detect(&bytes).input_limit();
+    let encoding = Encoding::detect(&bytes);
+    let limit = encoding.input_limit();
     input.take((limit + 1 - bytes.len()) as u64).read_to_end(&mut bytes)?;
-    if bytes.len() > limit {
+    if encoding == Encoding::Json {
+        crate::limits::check("document_bytes", limit, bytes.len()).map_err(|message| io::Error::new(io::ErrorKind::InvalidData, message))?;
+    } else if bytes.len() > limit {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "project exceeds the native file size limit"));
     }
     Ok(bytes)
@@ -966,9 +969,9 @@ fn validate_with_hierarchy(
     if name.is_empty() || name.trim() != name || name.chars().count() > MAX_NAME || name.chars().any(char::is_control) {
         return Err("invalid project name".to_owned());
     }
-    if records.len() > MAX_SYMBOLS || sheet.symbols.len() > MAX_SYMBOLS || sheet.wires.len() > MAX_WIRES {
-        return Err("project exceeds the symbol or wire limit".to_owned());
-    }
+    crate::limits::check("part_instances", MAX_SYMBOLS, records.len())?;
+    crate::limits::check("symbols", MAX_SYMBOLS, sheet.symbols.len())?;
+    crate::limits::check("wires", MAX_WIRES, sheet.wires.len())?;
     if symbol_definitions.len() > records.len() {
         return Err("project saves more symbol definitions than it has components".to_owned());
     }

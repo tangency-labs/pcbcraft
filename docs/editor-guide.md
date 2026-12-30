@@ -76,7 +76,9 @@ together in one folder, for example in Git.
 **Capture → Ground** starts an ordinary GND symbol placement. **P** opens the
 **Parts Catalog** at the Power library, including GND, VCC, VCC (bar), +3V3 and
 +5V. The two VCC choices have different drawings and the same initial Value.
-Edit **Value** before placement to name the global rail. Power uses the same
+Edit **Value** before placement to name the global rail. You can also
+[make your own power symbol](libraries/properties-and-library-editors.md#make-a-power-symbol)
+in the Symbol Editor. Power uses the same
 component properties, independent fields and G/M/R tools as other symbols;
 **G** keeps connections while **M** leaves existing wiring in place.
 
@@ -466,6 +468,9 @@ A live MCP client reads each window's search text in `inspect_editor` as
 `catalog_query` and sets it with `window.set_catalog_query`, in either
 presentation. The command leaves the catalog as typing in **Search parts**
 does and places nothing; see [editing through live MCP](mcp.md#editing-through-live-mcp).
+It reads each window's library choice as `catalog_collection` and sets it with
+`window.set_catalog_collection`, which leaves the catalog as choosing the library
+there does.
 
 Drag the compact header to float the catalog or release it near an edge to dock.
 Its **…** menu also offers **Float**, **Dock left** and **Dock right**. The chevron
@@ -753,7 +758,9 @@ corner, and finishing keeps the shortened route in one undo step.
 user preference; the Modify menu offers the same toggle. Turn it off to keep detours and loops during editing, then use **Heal**
 on selected wires when you want cleanup. Commands that draw, place, move or attach
 support the optional `auto_heal` boolean with the same default; `schematic.heal_wires`
-always performs cleanup.
+always performs cleanup. A live MCP client reads the preference in `inspect_editor`
+under `preferences` and sets it with `app.set_preferences`, as `auto_heal_wires`; its
+own commands do not follow the preference and keep their `auto_heal` default.
 Crossings and nearby geometry remain disconnected. **Heal** applies the same cleanup
 to selected wires and connects old endpoints that exactly touch a pin; agents use
 `schematic.heal_wires` with `items` and `expected_revision`. Healing is part of the
@@ -1097,8 +1104,15 @@ in the view. See
 [hiding one net's airwires](pcb/board-ratsnest.md#hiding-one-nets-airwires). Each ribbon group's caption, such as
 **Place ⌄**, opens a menu of the same actions.
 
+The arrow beside a net in the schematic Net Inspector folds its pins, or its
+sheets under **Across sheets**. A live MCP client reads the folding rows a
+window's card shows in `inspect_editor` as `net_inspector_rows`, and expands or
+folds one with `window.set_net_inspector_row`; see
+[editing through live MCP](mcp.md#editing-through-live-mcp).
+
 A project supports up to 64 sheets, either at the project root or nested under a parent. Right-click **Sheets** or a sheet row
 to create a sheet, or use **Sheets → New sheet**; a sheet row also offers **Rename Sheet…** and **Delete Sheet…**.
+The name field opens with a free **Sheet N** suggestion or the current name selected, so typing replaces it.
 Deleting a sheet removes its symbols and wires in one undo step. Parts with
 symbols on other sheets keep their footprints. When a part loses its last
 placed symbol, its footprint is removed immediately if it is outside the

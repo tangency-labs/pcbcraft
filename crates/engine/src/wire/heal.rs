@@ -490,9 +490,7 @@ impl Edit {
     /// Store the zero-length wire of [`Self::link_pins`] between pins known to be on different nets.
     fn push_link(&mut self, a: WireEndpoint, b: WireEndpoint, at: Point) -> Result<(), CommandError> {
         self.attachments.check(at)?;
-        if self.project.wires.len() >= MAX_WIRES {
-            return Err(CommandError::CapExceeded("the schematic wire limit has been reached".into()));
-        }
+        crate::limits::check("wires", MAX_WIRES, self.project.wires.len() + 1).map_err(CommandError::CapExceeded)?;
         let ordinal = self.id()?;
         Arc::make_mut(&mut self.project.sheet_mut().wires).push(Wire { ordinal, endpoints: [a.min(b), a.max(b)], bends: None, locked: false });
         Ok(())
@@ -886,9 +884,7 @@ impl Edit {
     /// Allocate one authored drawing route within the wire limit and prefer that gesture
     /// over older branch-free alternatives during local normalization.
     fn push_wire(&mut self, endpoints: [WireEndpoint; 2], path: &[Point]) -> Result<(), CommandError> {
-        if self.project.wires.len() >= MAX_WIRES {
-            return Err(CommandError::CapExceeded("the schematic wire limit has been reached".into()));
-        }
+        crate::limits::check("wires", MAX_WIRES, self.project.wires.len() + 1).map_err(CommandError::CapExceeded)?;
         let ordinal = self.id()?;
         let bends = super::interior(path)?;
         Arc::make_mut(&mut self.project.sheet_mut().wires).push(Wire { ordinal, endpoints, bends: Some(bends), locked: false });
@@ -916,9 +912,7 @@ impl Edit {
             None if path.first() == Some(&at) => return Ok(wire.endpoints[0]),
             None => return Ok(wire.endpoints[1]),
         };
-        if self.project.wires.len() >= MAX_WIRES {
-            return Err(CommandError::CapExceeded("the schematic wire limit has been reached".into()));
-        }
+        crate::limits::check("wires", MAX_WIRES, self.project.wires.len() + 1).map_err(CommandError::CapExceeded)?;
         let node = self.free(at)?;
         let ordinal = self.id()?;
         let wires = Arc::make_mut(&mut self.project.sheet_mut().wires);

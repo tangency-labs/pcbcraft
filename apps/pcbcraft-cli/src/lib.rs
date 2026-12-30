@@ -141,9 +141,10 @@ const USAGE: &str = "Usage: pcbcraft-cli mcp [--read-only] [--project FILE_OR_FO
                         package OURS to replace it. When both copies changed the same thing, the
                         conflicts are listed, nothing is written and the exit status is 3; --ours or
                         --theirs takes that side's version instead.
-       pcbcraft-cli rules export PROJECT OUTPUT.json
+       pcbcraft-cli rules export PROJECT OUTPUT.json [--template]
                         Write the board rules, net classes and design rules of a project to a new
-                        file. The project is never changed.
+                        file. Use --template for local slots instead of object names and IDs.
+                        The project is never changed.
        pcbcraft-cli rules preview PROJECT RULES.json [--remove-missing] [--looser]
                         List what importing the rules would change. Exits with 3 when the import
                         would be refused, after listing why. The project is never changed.

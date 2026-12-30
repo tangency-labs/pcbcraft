@@ -231,7 +231,7 @@ pub(crate) fn validate_catalog(materials: &mut [Material]) -> Result<BTreeSet<Ma
         if material.id.is_nil() || material.revision == 0 || !keys.insert(material.reference()) {
             return Err("material IDs must be non-nil with positive, unique pinned revisions".to_owned());
         }
-        text("material name", &material.name, 80)?;
+        validate_name(&material.name)?;
         optional_text("material family", &material.family, 80)?;
         optional_text("manufacturer", &material.manufacturer, 80)?;
         optional_text("product", &material.product, 80)?;
@@ -284,9 +284,19 @@ fn optional_text(field: &str, value: &Option<String>, max: usize) -> Result<(), 
     Ok(())
 }
 
+/// Check a borrowed name before an importer retains an owned copy.
+pub(super) fn validate_name(value: &str) -> Result<(), String> {
+    text("material name", value, 80)
+}
+
 /// Keep single-line authored names and provenance bounded and unambiguous.
 fn text(field: &str, value: &str, max: usize) -> Result<(), String> {
-    if value.is_empty() || value.trim() != value || value.chars().count() > max || value.chars().any(char::is_control) {
+    if value.is_empty()
+        || value.len() > max.saturating_mul(4)
+        || value.trim() != value
+        || value.chars().count() > max
+        || value.chars().any(char::is_control)
+    {
         Err(format!("{field} requires 1 to {max} characters, without surrounding whitespace or control characters"))
     } else {
         Ok(())

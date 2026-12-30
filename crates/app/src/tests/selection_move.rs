@@ -449,3 +449,157 @@ fn group_grab_replaces_only_a_ready_wire_tool() {
         assert_same_content(&before, &h.state().session.snapshot().unwrap());
     }
 }
+
+/// Place one item of `kind` away from the header and select it alone.
+fn select_lone(h: &mut Harness<'_, PcbApp>, kind: &str) -> pcbcraft_engine::selection::Selection {
+    use pcbcraft_engine::{buses, sheet_graphics, sheet_text};
+    let (command, mut params) = match kind {
+        "text" => (sheet_text::ADD, json!({"text":"NOTE","x_nm":-20*GRID_NM,"y_nm":10*GRID_NM})),
+        "graphic" => (sheet_graphics::ADD, json!({"shape":{"kind":"line","points":[point(-20,10),point(-14,12)]}})),
+        "bus" => (buses::DRAW, json!({"points":[point(-20,10),point(-10,10)]})),
+        _ => (buses::PLACE_ENTRY, json!({"x_nm":-20*GRID_NM,"y_nm":10*GRID_NM,"direction":"down_right"})),
+    };
+    params["expected_revision"] = json!(h.state().session.revision());
+    h.state_mut().run(command, &params);
+    assert!(h.state().message.is_none(), "{kind}: {:?}", h.state().message);
+    let project = h.state().session.snapshot().unwrap();
+    let mut items = pcbcraft_engine::selection::Selection::default();
+    match kind {
+        "text" => items.texts.insert(project.texts()[0].object_id()),
+        "graphic" => items.graphics.insert(project.graphics()[0].object_id()),
+        "bus" => items.buses.insert(project.buses()[0].object_id()),
+        _ => items.bus_entries.insert(project.bus_entries()[0].object_id()),
+    };
+    h.state_mut().select(items.clone());
+    h.run();
+    items
+}
+
+/// The first point of the only item of `kind`.
+fn lone_at(h: &Harness<'_, PcbApp>, kind: &str) -> Point {
+    use pcbcraft_engine::sheet_graphics::Shape;
+    let project = h.state().session.snapshot().unwrap();
+    match kind {
+        "text" => project.texts()[0].at,
+        "graphic" => match &project.graphics()[0].shape {
+            Shape::Line { points } => points[0],
+            Shape::Rectangle { start, .. } => *start,
+        },
+        "bus" => project.buses()[0].points[0],
+        _ => project.bus_entries()[0].at,
+    }
+}
+
+/// M and G pick up a lone note, drawing, bus or bus entry with the pointer on empty canvas, and
+/// one click places it in one undoable step.
+#[test]
+fn move_and_grab_keys_pick_up_a_lone_selected_item_of_every_kind() {
+    for kind in ["text", "graphic", "bus", "entry"] {
+        for key in [Key::M, Key::G] {
+            let mut h = editor(1400., true, false);
+            let items = select_lone(&mut h, kind);
+            let before = h.state().session.snapshot().unwrap();
+            let from = lone_at(&h, kind);
+            let empty = screen(&h, point(0, 20));
+            h.hover_at(empty);
+            h.run();
+            h.key_press(key);
+            h.run();
+            assert!(h.state().views.active.schematic.tool.is_some(), "{kind} {key:?} picks nothing up");
+            if key == Key::G {
+                assert!(
+                    matches!(&h.state().views.active.schematic.tool, Some(Tool::MoveItems { items: held, pickup: true, disconnect: false, .. }) if *held == items),
+                    "{kind}"
+                );
+            }
+            // A note picked up by M sits on the pointer; every other pickup keeps its distance.
+            let to = point(3, 22);
+            let place = screen(&h, to);
+            h.hover_at(place);
+            h.run();
+            click_canvas_at(&mut h, place);
+            assert!(h.state().message.is_none(), "{kind} {key:?}: {:?}", h.state().message);
+            let expected = if kind == "text" && key == Key::M { to } else { Point { x_nm: from.x_nm + 3 * GRID_NM, y_nm: from.y_nm + 2 * GRID_NM } };
+            assert_eq!(lone_at(&h, kind), expected, "{kind} {key:?}");
+            h.state_mut().run("edit.undo", &json!({}));
+            h.run();
+            assert_same_content(&before, &h.state().session.snapshot().unwrap());
+        }
+    }
+}
+
+/// G moves the lone selected item, not the symbol under the pointer, as it does for a group.
+#[test]
+fn grab_key_prefers_a_lone_selected_item_over_a_hovered_symbol() {
+    for kind in ["text", "graphic", "bus", "entry"] {
+        let mut h = editor(1400., true, false);
+        let items = select_lone(&mut h, kind);
+        let symbol = screen(&h, point(0, 0));
+        h.hover_at(symbol);
+        h.run();
+        h.key_press(Key::G);
+        h.run();
+        assert!(
+            matches!(&h.state().views.active.schematic.tool, Some(Tool::MoveItems { items: held, disconnect: false, .. }) if *held == items),
+            "{kind}"
+        );
+    }
+}
+
+/// G leaves a lone item alone when the selection filters exclude its kind.
+#[test]
+fn grab_key_respects_the_selection_filters_for_a_lone_item() {
+    for kind in ["text", "graphic", "bus", "entry"] {
+        let mut h = editor(1400., true, false);
+        let items = select_lone(&mut h, kind);
+        let filters = &mut h.state_mut().views.active.filters;
+        (filters.text, filters.graphics, filters.wires) = (false, false, false);
+        h.state_mut().select(items);
+        let empty = screen(&h, point(0, 20));
+        h.hover_at(empty);
+        h.key_press(Key::G);
+        h.run();
+        assert!(h.state().views.active.schematic.tool.is_none(), "{kind}");
+    }
+}
+
+/// G on empty canvas brings the selected symbol to the pointer with its wires kept, as M does
+/// without them. A symbol under the pointer still wins.
+#[test]
+fn grab_key_picks_up_the_selected_symbol_from_empty_canvas() {
+    let mut h = editor(1400., true, false);
+    let revision = h.state().session.revision();
+    h.state_mut().run(PLACE_SYMBOL, &json!({"definition":"header-4","x_nm":-20*GRID_NM,"y_nm":20*GRID_NM,"expected_revision":revision}));
+    let project = h.state().session.snapshot().unwrap();
+    let (first, second) = (project.symbols()[0].id(), project.symbols()[1].id());
+    for (at, held) in [(point(10, 20), &first), (point(-20, 20), &second)] {
+        h.state_mut().select(pcbcraft_engine::selection::Selection::one_symbol(first.clone()));
+        let at = screen(&h, at);
+        h.hover_at(at);
+        h.run();
+        h.key_press(Key::G);
+        h.run();
+        assert!(
+            matches!(&h.state().views.active.schematic.tool, Some(Tool::Move { symbol, disconnect: false, pickup: true, .. }) if symbol.id() == *held),
+            "{held}"
+        );
+        h.key_press(Key::Escape);
+        h.run();
+        assert!(h.state().views.active.schematic.tool.is_none());
+    }
+}
+
+/// The ribbon's Move picks up a selected bus or bus entry by its first point.
+#[test]
+fn ribbon_move_picks_up_a_lone_bus_or_entry() {
+    for kind in ["bus", "entry"] {
+        let mut h = editor(1400., true, false);
+        let items = select_lone(&mut h, kind);
+        let at = lone_at(&h, kind);
+        click_ribbon(&mut h, "Move selected object (M)", "Modify", "Move");
+        assert!(
+            matches!(&h.state().views.active.schematic.tool, Some(Tool::MoveItems { items: held, origin, pickup: true, disconnect: true, .. }) if *held == items && *origin == at),
+            "{kind}"
+        );
+    }
+}
