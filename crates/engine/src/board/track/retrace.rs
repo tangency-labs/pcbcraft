@@ -1988,9 +1988,7 @@ async fn recover_growth(
         {
             let keep_prior = if let Some(recorded_widths) = rows[i].cap_widths.clone() {
                 let prior = prior.clone();
-                if let Some(verified) =
-                    design_stop_still_holds(rows, (i, first_trial), (&recorded_widths, &prior), policy, (guard, gate)).await?
-                {
+                if let Some(verified) = design_stop_still_holds(rows, (i, first_trial), (&recorded_widths, &prior), policy, (guard, gate)).await? {
                     rows[i].cap_widths = Some(verified);
                     true
                 } else {
