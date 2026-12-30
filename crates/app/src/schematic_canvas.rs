@@ -397,6 +397,8 @@ pub(crate) enum SymbolAction {
 /// matching held group dragging. Both preserve contacts within the selected group.
 /// Symbol move previews also include their pending quarter turns; painted wire contacts use
 /// that transformed snapshot, and cancellation discards both position and orientation.
+/// Placing a symbol on the canvas returns `FinishMove(Some(point))` even without a preview, so
+/// the command reports why the engine refuses it; cancelling returns `FinishMove(None)`.
 /// `display` sets paper appearance and how the grid is drawn: its strength and whether it continues outside
 /// the paper. It never changes where points snap. The camera's snap spacing sets both the drawn grid and every snapped point;
 /// pins and junctions are picked by distance, so they stay reachable at any spacing.
@@ -499,15 +501,16 @@ pub(crate) fn show(
         }
         _ => None,
     };
-    let moved = match &tool {
+    // Where a symbol move ends; only a point inside the sheet bounds gets a preview.
+    let move_target = match &tool {
         Some(Tool::Move { symbol, offset, .. }) => response
             .hover_pos()
             .or_else(|| response.interact_pointer_pos())
             .filter(|pointer| rect.contains(*pointer))
-            .map(|pointer| (symbol.clone(), camera.snap(pointer + *offset, rect)))
-            .filter(|(_, point)| valid_position(*point)),
+            .map(|pointer| (symbol.clone(), camera.snap(pointer + *offset, rect))),
         _ => None,
     };
+    let moved = move_target.clone().filter(|(_, point)| valid_position(*point));
     // Building a drag candidate runs the engine's drag validation and optional healing, so reuse it while the snapped inputs are unchanged.
     let group_preview = match (&tool, group_delta, reshape_target) {
         (Some(Tool::Move { symbol, turns, disconnect, .. }), _, _) => moved.as_ref().and_then(|(_, point)| {
@@ -1448,9 +1451,9 @@ pub(crate) fn show(
     if (pickup && (response.clicked_by(egui::PointerButton::Primary) || place))
         || (symbol_move && !pickup && response.drag_stopped_by(egui::PointerButton::Primary))
     {
-        return Some(Click::FinishMove(
-            moved.map(|(_, point)| point).filter(|_| input_enabled && response.contains_pointer() && group_preview.is_some()),
-        ));
+        // Without a preview the engine refuses this move. It is sent all the same, so the
+        // command reports the reason instead of the symbol jumping back in silence.
+        return Some(Click::FinishMove(move_target.map(|(_, point)| point).filter(|_| input_enabled && response.contains_pointer())));
     }
 
     if matches!(tool, Some(Tool::NoConnect { .. })) && lost_focus {
