@@ -4,9 +4,18 @@ use egui::{Align, Layout, RichText, Ui, vec2};
 
 /// Render a compact selected-object heading with a secondary value and no instructional copy.
 pub fn identity(ui: &mut Ui, reference: &str, value: &str) {
+    identity_with_state(ui, reference, value, None);
+}
+
+/// [`identity`] with an optional state line under the value, such as "Do not populate", in the
+/// body ink so it reads apart from the dimmed value. `None` draws exactly [`identity`].
+pub fn identity_with_state(ui: &mut Ui, reference: &str, value: &str, state: Option<&str>) {
     let t = Tokens::get();
     ui.label(RichText::new(reference).font(fonts::interface_heading(ui, t.font_intro)));
     ui.add(egui::Label::new(RichText::new(value).color(t.text_dim)).truncate());
+    if let Some(state) = state {
+        ui.add(egui::Label::new(RichText::new(state).color(t.text)).truncate());
+    }
     ui.add_space(t.space_8);
 }
 
