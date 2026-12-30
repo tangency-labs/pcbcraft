@@ -2016,8 +2016,10 @@ async fn recover_growth(
 }
 
 /// Parallel competition is provisional for this set of goals, not a lasting cap. Discard it
-/// whenever the design gate holds or releases a row. Within this pass each retry removes at
-/// least one growth from `goals`, so at most `rows.len() + 1` local plans are needed.
+/// whenever the design gate holds or releases a row. Within this pass each retry either removes
+/// at least one growth from `goals` or reinstates at least one provisionally removed goal once
+/// surviving shrinks free it (at most once per row), so at most `3 * rows.len() + 1` local plans
+/// are needed.
 async fn exact_with_parallel(
     overlay: &mut Overlay<'_>,
     around: &Surroundings<'_>,
@@ -2030,6 +2032,8 @@ async fn exact_with_parallel(
         goals[i] = None;
         rows[i].stop = Some(stop);
     }
+    let mut provisional: Vec<Option<(Target, Vec<i64>, Stop)>> = vec![None; rows.len()];
+    let mut reinstated = vec![false; rows.len()];
     loop {
         exact(overlay, around, rows, goals).await?;
         let shrink_blocked = rows.iter().zip(goals.iter()).any(|(row, goal)| {
@@ -2043,8 +2047,49 @@ async fn exact_with_parallel(
             limits = guard.exact_limits(rows, ExactTrial::Preferred).await?;
         }
         if limits.is_empty() {
+            let mut reinstated_any = false;
+            let current_widths: Vec<i64> = rows.iter().map(|row| row.width_nm).collect();
+            for i in ordered_rows(rows, |row| row.width_nm != row.preferred) {
+                let Some((target, recorded_widths, recorded_stop)) = provisional[i].take() else { continue };
+                if rows.iter().zip(&recorded_widths).all(|(row, &then)| row.width_nm >= then) {
+                    provisional[i] = Some((target, recorded_widths, recorded_stop));
+                    continue;
+                }
+                let checked: Vec<i64> = rows.iter().zip(&recorded_widths).map(|(row, &then)| row.width_nm.min(then)).collect();
+                if guard.has_trial_stop(rows, &checked, i, rows[i].preferred, &recorded_stop).await? {
+                    provisional[i] = Some((target, checked, recorded_stop));
+                    continue;
+                }
+                yield_unit().await;
+                let trial = rows[i].preferred;
+                if let Some(local) = rows[i].probe(overlay, around).clearance(trial, &rows[i].contacts)? {
+                    rows[i].stop = Some(local);
+                    continue;
+                }
+                if let Some(fresh) = guard.trial_stop(rows, i, trial).await? {
+                    rows[i].stop = Some(fresh.clone());
+                    provisional[i] = Some((target, current_widths.clone(), fresh));
+                    continue;
+                }
+                if !reinstated[i] {
+                    reinstated[i] = true;
+                    goals[i] = Some(target);
+                    rows[i].stop = None;
+                    reinstated_any = true;
+                }
+            }
+            if reinstated_any {
+                for (row, goal) in rows.iter_mut().zip(goals.iter()) {
+                    if goal.is_some() {
+                        yield_unit().await;
+                        row.reset(overlay)?;
+                    }
+                }
+                continue;
+            }
             return Ok(());
         }
+        let recorded_widths: Vec<i64> = rows.iter().map(|row| row.width_nm).collect();
         for (row, goal) in rows.iter_mut().zip(goals.iter()) {
             if goal.is_some() {
                 yield_unit().await;
@@ -2052,7 +2097,9 @@ async fn exact_with_parallel(
             }
         }
         for (i, _, stop) in limits {
-            goals[i] = None;
+            if let Some(target) = goals[i].take() {
+                provisional[i] = Some((target, recorded_widths.clone(), stop.clone()));
+            }
             rows[i].stop = Some(stop);
         }
     }
@@ -2240,7 +2287,15 @@ async fn reconsider_exact(
         let row = &rows[i];
         let trial = row.preferred;
         let probe = row.probe(overlay, around);
-        if probe.clearance(trial, &row.contacts)?.is_some() {
+        if let Some(local) = probe.clearance(trial, &row.contacts)? {
+            if holds[i] == Hold::Fixed
+                && let Some(recorded_widths) = row.cap_widths.clone()
+                && let Some(recorded_stop) = row.stop.clone()
+                && design_stop_still_holds(rows, (i, trial), (&recorded_widths, &recorded_stop), policy, (guard, gate)).await?.is_none()
+            {
+                rows[i].fixed = Some(local.clone());
+                rows[i].stop = Some(local);
+            }
             continue;
         }
         if trial < row.track.width_nm && probe.shrink_stop(trial, &row.contacts).is_some() {
