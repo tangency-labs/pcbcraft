@@ -269,19 +269,20 @@ fn appearance(shape: &egui::Shape) -> String {
     }
 }
 
-/// The picture of a definition has the shapes that a sheet paints for a new placement of it, in
+/// For every bundled symbol, the picture of its definition has the shapes that a sheet paints for a
+/// new placement of it, in
 /// the same order.
 #[test]
 fn a_symbol_picture_paints_what_a_new_placement_shows() {
-    for definition in ["resistor", "nmos", "op-amp", "capacitor-polarized", "connector"] {
+    for definition in pcbcraft_engine::library::basic_components().symbols().iter().map(|symbol| symbol.id.as_str()) {
         let mut s = Session::default();
         s.apply("project.new", &json!({"name": "Symbol"})).unwrap();
         run(&mut s, "schematic.place_symbol", json!({"definition": definition, "x_nm": 0, "y_nm": 0}));
         let project = s.snapshot().unwrap();
         let placed = &project.symbols()[0];
-        let rect = Rect::from_min_size(Pos2::ZERO, vec2(800., 600.));
+        let rect = Rect::from_min_size(Pos2::ZERO, vec2(1600., 1600.));
         let mut camera = Camera::default();
-        camera.frame_sheet(&project, Some([Point { x_nm: -15 * MM, y_nm: -10 * MM }, Point { x_nm: 15 * MM, y_nm: 10 * MM }]), rect, 4.0);
+        camera.frame_sheet(&project, Some([Point { x_nm: -80 * MM, y_nm: -80 * MM }, Point { x_nm: 80 * MM, y_nm: 80 * MM }]), rect, 4.0);
         let step = camera.unit_step();
         let draw = |paint: &dyn Fn(&Painter)| {
             let ctx = egui::Context::default();
