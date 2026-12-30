@@ -830,14 +830,9 @@ fn connectivity_selection_reports_island_membership_for_unassigned_pad_touching_
         let board = view(&session);
         let (ufp, up, uat) = board
             .footprints()
-            .find_map(|fp| {
-                fp.pads.iter().find(|pad| pad.net_membership.is_none()).map(|pad| (fp.id.clone(), pad.number.clone(), pad.center))
-            })
+            .find_map(|fp| fp.pads.iter().find(|pad| pad.net_membership.is_none()).map(|pad| (fp.id.clone(), pad.number.clone(), pad.center)))
             .unwrap();
-        let (aat, amem) = board
-            .footprints()
-            .find_map(|fp| fp.pads.iter().find_map(|pad| pad.net_membership.map(|m| (pad.center, m))))
-            .unwrap();
+        let (aat, amem) = board.footprints().find_map(|fp| fp.pads.iter().find_map(|pad| pad.net_membership.map(|m| (pad.center, m)))).unwrap();
         (ufp, up, uat, aat, amem)
     };
     let target = Target::Pad { footprint: unassigned_fp, pad: unassigned_pad };

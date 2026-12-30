@@ -595,8 +595,8 @@ ready fill (run `pcb.refill_zones` first in headless sessions when pours should 
 runs)—so disconnected runs on the same net stay excluded until physically joined. A
 zone UUID resolves its single connected component (or just the zone when it has no
 retained fill islands), and is refused when its fill spans multiple disconnected
-components; pick a pad or route, or use a `net` target instead. Net targets explicitly resolve the whole net across all pads,
-routed copper and zones (including unfilled zones). Isolated unassigned pads and islands
+components; pick a pad or route, or use a `net` target instead. Net targets explicitly
+resolve the whole net across all pads, routed copper and zones (including unfilled zones). Isolated unassigned pads and islands
 without a unique resolved membership return `membership: null`, whereas an unassigned pad
 touching a uniquely assigned island returns that island's `membership` (and assigned
 isolated pads keep their `membership`). Unknown or ambiguous copper UUIDs are refused.

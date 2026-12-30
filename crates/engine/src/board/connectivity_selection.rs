@@ -179,7 +179,9 @@ impl BoardView<'_> {
                         }
                     }
                     if components.len() > 1 {
-                        return Err(invalid("Zone spans multiple disconnected copper islands. Pick a pad or route, or select the whole net instead."));
+                        return Err(invalid(
+                            "Zone spans multiple disconnected copper islands. Pick a pad or route, or select the whole net instead.",
+                        ));
                     }
                     result.items.zones.insert(id);
                     let component = components.into_iter().next();
