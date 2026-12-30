@@ -322,7 +322,7 @@ impl PcbApp {
             Entry::ClearRecent => !self.files.recent.entries().is_empty(),
             Entry::ImportArtwork => self.can_import_artwork(),
             // A library editor does not publish while a text field has the keyboard.
-            Entry::Save if self.menu_in_definition() => !self.menu_typing,
+            Entry::Save if self.menu_in_definition() => !self.menu_typing && self.library_save_available(),
             Entry::Save => self.can_save_project(),
             Entry::SaveAs => self.can_save_project(),
             Entry::Versions => ready && self.can_show_versions(),
@@ -670,7 +670,10 @@ mod native {
 mod tests {
     use super::*;
     use crate::tests::{click, harness, new_project};
-    use egui_kittest::{Harness, kittest::Queryable as _};
+    use egui_kittest::{
+        Harness,
+        kittest::{NodeT as _, Queryable as _},
+    };
 
     fn focus(h: &mut Harness<'_, PcbApp>) {
         h.input_mut().viewports.entry(ViewportId::ROOT).or_default().focused = Some(true);
@@ -842,8 +845,9 @@ mod tests {
         for action in [keymap::FILE_SAVE, keymap::EDIT_UNDO, keymap::EDIT_REDO] {
             h.state_mut().keymap.clear(action).unwrap();
         }
+        let state = |h: &Harness<'_, PcbApp>| crate::window_commands::inspect_editor(h.state())["library_editors"]["documents"][0]["state"].clone();
         let history = |h: &Harness<'_, PcbApp>| {
-            let state = crate::window_commands::inspect_editor(h.state())["library_editors"]["documents"][0]["state"].clone();
+            let state = state(h);
             (state["can_undo"].as_bool().unwrap(), state["can_redo"].as_bool().unwrap())
         };
         let ctx = h.ctx.clone();
@@ -855,6 +859,42 @@ mod tests {
         assert_eq!(history(&h), (false, true));
         choose(&mut h, "edit.redo");
         assert_eq!(history(&h), (true, false));
+        // Undo and Redo chosen before the next frame both run, though only Undo could at its start.
+        let revision = state(&h)["revision"].as_u64().unwrap();
+        for entry in [Entry::Undo, Entry::Redo] {
+            h.state_mut().choose_menu_entry(&ctx, Choice::Entry(entry));
+        }
+        h.run();
+        assert_eq!((history(&h), state(&h)["revision"].as_u64().unwrap()), ((true, false), revision + 2));
+        choose(&mut h, "file.save");
+        assert!(matches!(h.state().dialog, Dialog::LibraryPublish(_)));
+    }
+
+    /// Save is off while a property field holds an edit that was not applied, as the Save button is,
+    /// also after the field lost the keyboard.
+    #[test]
+    fn save_waits_for_a_pending_library_field() {
+        let mut h = harness();
+        h.set_size(egui::vec2(1200., 800.));
+        h.state_mut().new_library_item(pcbcraft_engine::authoring::Kind::Footprint);
+        focus(&mut h);
+        h.state_mut().keymap.clear(keymap::FILE_SAVE).unwrap();
+        click(&mut h, "Pad 1 · 1");
+        assert!(enabled(&mut h, Entry::Save));
+        h.get_by_label("Width (mm)").click();
+        h.run();
+        h.get_by_label("Width (mm)").type_text("7");
+        h.run();
+        let focused = h.ctx.memory(|memory| memory.focused()).unwrap();
+        h.ctx.memory_mut(|memory| memory.surrender_focus(focused));
+        h.run();
+        assert!(!h.state().menu_typing);
+        assert!(!enabled(&mut h, Entry::Save));
+        assert!(h.get_by_label("Publish Library Item").accesskit_node().is_disabled());
+        h.get_by_label("Reset").scroll_to_me();
+        h.run();
+        click(&mut h, "Reset");
+        assert!(enabled(&mut h, Entry::Save));
         choose(&mut h, "file.save");
         assert!(matches!(h.state().dialog, Dialog::LibraryPublish(_)));
     }

@@ -500,6 +500,11 @@ impl Editors {
     fn preview(&mut self, id: u64, revision: u64, action: Action) -> Result<(), String> {
         self.documents.get_mut(&id).ok_or("Unknown library document ID.")?.preview(revision, action)
     }
+    /// Whether the active definition can be saved or published: no field waits to be applied and no
+    /// file operation runs.
+    fn can_save(&self) -> bool {
+        self.active.and_then(|id| self.documents.get(&id)).is_some_and(|doc| !doc.pending_any()) && !self.busy()
+    }
     /// GUI and MCP edits share this document/revision check and engine transaction path.
     fn edit(&mut self, id: u64, revision: u64, action: Action) -> Result<(), String> {
         self.documents.get_mut(&id).ok_or("Unknown library document ID.")?.execute(revision, action)
@@ -1352,6 +1357,20 @@ impl PcbApp {
         self.repaint_editors(ctx);
         Ok(())
     }
+    /// Whether the definition editor of the bound host takes commands now.
+    fn library_actions_enabled(&self) -> bool {
+        matches!(self.dialog, Dialog::None)
+            && !self.files.busy()
+            && !self.project_action_pending()
+            && !self.library_sources.mutating()
+            && !self.library_sources.installing()
+            && (self.views.host == self.views.main || !self.home)
+    }
+    /// Whether the Save button of the focused definition is on, for the menu bar's Save entry.
+    #[cfg(any(target_os = "macos", test))]
+    pub(crate) fn library_save_available(&self) -> bool {
+        self.library_actions_enabled() && self.library_editors.can_save()
+    }
     /// Draw authoring chrome for the focused definition and share the host's mixed pane layout.
     /// Show a modal here when this window owns it.
     pub(super) fn library_frame(&mut self, ui: &mut Ui, integrated: bool) -> egui::Rect {
@@ -1365,16 +1384,11 @@ impl PcbApp {
         let assistant_keys = main && self.assistant_shortcuts(&ctx, &inactive);
         #[cfg(target_arch = "wasm32")]
         let assistant_keys = false;
-        let enabled = matches!(self.dialog, Dialog::None)
-            && !self.files.busy()
-            && !self.project_action_pending()
-            && !self.library_sources.mutating()
-            && !self.library_sources.installing()
-            && (main || !self.home);
+        let enabled = self.library_actions_enabled();
         let active = self.library_editors.active;
         let available = active.and_then(|id| self.library_editors.documents.get(&id));
         let local = available.is_some_and(|doc| doc.local.is_some());
-        let can_save = available.is_some_and(|doc| !doc.pending_any()) && !self.library_editors.busy();
+        let can_save = self.library_editors.can_save();
         let can_apply_local = active.is_some_and(|id| self.can_apply_local(id));
         let can_undo = available.is_some_and(|doc| !doc.pending() && doc.session.can_undo());
         let can_redo = available.is_some_and(|doc| !doc.pending() && doc.session.can_redo());
@@ -1575,13 +1589,14 @@ impl PcbApp {
                 self.begin_project_close(&ctx);
             }
         }
-        // Menu entries whose shortcut the person cleared run like the buttons above.
+        // Menu entries whose shortcut the person cleared run like the shortcuts above. Each intent
+        // checks what it needs when it runs, since an Undo may make a Redo after it available.
         #[cfg(any(target_os = "macos", test))]
         for action in std::mem::take(&mut self.menu_unbound) {
             let intent = match action {
-                crate::keymap::FILE_SAVE if can_save => Intent::Publish,
-                crate::keymap::EDIT_UNDO if can_undo => Intent::Undo,
-                crate::keymap::EDIT_REDO if can_redo => Intent::Redo,
+                crate::keymap::FILE_SAVE => Intent::Publish,
+                crate::keymap::EDIT_UNDO => Intent::Undo,
+                crate::keymap::EDIT_REDO => Intent::Redo,
                 _ => continue,
             };
             if enabled {
