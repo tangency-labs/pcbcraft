@@ -100,7 +100,9 @@ connectivity and pour measurements, even if a new fill finishes during the scan:
   when one lobe disappears at a larger offset. Erosion estimates widths in 2 nm
   steps; changes between whole-nanometre probes can be missed. A split needs
   a disappearing bridge between survivors, a collapse uses the last surviving
-  core, and both locations are checked against the original copper. For a
+  core, a narrow same-net pad connection (such as a thermal spoke) that vanishes
+  before splitting the pour uses the last surviving contact with that pad, and
+  all locations are checked against the original copper. For a
   concentric circular ring the check rounds the difference of the radii to the
   nearest nm and verifies a point on the centerline instead of eroding it. A parallel
   path can keep a local constriction from separating the island. Unavailable
