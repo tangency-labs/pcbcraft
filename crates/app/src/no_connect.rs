@@ -384,6 +384,8 @@ fn rule_label(rule: &str) -> &'static str {
         label_names::LOCAL_GLOBAL => "Same name used by local and global labels",
         label_names::LONE_GLOBAL => "Global label used only once",
         erc::missing_pull::RULE_ID => "Open-collector/emitter net has no pull resistor",
+        "single_pin_net" => "Net has only one pin",
+        "passive_only_net" => "Net has only passive pins",
         "bus_unnamed" => "Bus has no label",
         "bus_label_conflict" => "Bus labels name different members",
         "bus_entry_unlabeled" => "Wire at the bus entry has no name",
@@ -515,6 +517,16 @@ impl<'a> Rows<'a> {
                 let positions = finding.open_pins.iter().flat_map(|pin| &pin.appearances).map(Navigation::from).collect();
                 row(label, summary, positions, finding.rule)
             }
+            Finding::NetPopulation(finding) => {
+                let label = finding.net_name.clone();
+                let summary = if finding.rule == erc::SINGLE_PIN_NET.id {
+                    format!("{label} · Only one pin (warning)")
+                } else {
+                    format!("{label} · {} passive pins only (warning)", finding.total_pins)
+                };
+                let positions = finding.pins.iter().flat_map(|pin| &pin.appearances).map(Navigation::from).collect();
+                row(label, summary, positions, finding.rule)
+            }
         }
     }
 
@@ -583,6 +595,9 @@ impl<'a> Rows<'a> {
         }
         if let Some(check) = report.missing_pull() {
             rows.extend(check.findings.iter().map(|found| self.open(&found.key, None, &Finding::MissingPull(found.clone()))));
+        }
+        for check in [report.single_pin_net(), report.passive_only_net()].into_iter().flatten() {
+            rows.extend(check.findings.iter().map(|found| self.open(&found.key, None, &Finding::NetPopulation(found.clone()))));
         }
         if let Some(check) = report.label_names() {
             rows.extend(check.findings.iter().map(|found| self.open(&found.key, None, &Finding::LabelNames(found.clone()))));
@@ -654,12 +669,12 @@ impl PcbApp {
     /// project data, history or revision; MCP's `schematic.erc_report` then returns the same report.
     pub(super) fn run_erc(&mut self) {
         let Some(source) = self.views.active.input(&self.session) else { return };
-        self.run_erc_from(source, erc::Severity::Ignore);
+        self.run_erc_with(source, false, erc::Severity::Ignore);
     }
 
-    /// Run ERC and show its report as [`Self::run_erc`] does, for a given sheet view.
-    pub(super) fn run_erc_from(&mut self, source: ViewInput, severity: erc::Severity) {
-        self.run(erc::RUN, &json!({"severities":{"lone_global_label":severity}}));
+    /// Run ERC with the requested strict-mode setting and lone-label severity, and show its report.
+    pub(super) fn run_erc_with(&mut self, source: ViewInput, strict: bool, severity: erc::Severity) {
+        self.run(erc::RUN, &json!({"strict": strict, "severities": {"lone_global_label": severity}}));
         if self.message.is_none() {
             self.dialog = Dialog::NoConnects(Box::new(Inspection::new(source)));
         }
@@ -722,6 +737,7 @@ impl PcbApp {
             }
         };
         let (mut navigate, mut remove, mut close, mut rerun, mut ratings_form) = (None::<Navigation>, None::<Attachment>, false, false, false);
+        let mut strict = ran.as_ref().is_some_and(|(report, _)| report.strict);
         let mut waive = None::<erc_waivers::Draft>;
         let mut unwaive = None::<FindingId>;
         let closing = shell::dialog_width(ctx, "erc_report", "Electrical rules check", 540., |ui| {
@@ -730,7 +746,11 @@ impl PcbApp {
                     let rule_titles = ran
                         .rules
                         .iter()
-                        .filter(|rule| ratings.is_some() || rule.result.voltage_rating().is_none())
+                        .filter(|rule| match &rule.result {
+                            erc::RuleResult::VoltageRating(_) => ratings.is_some(),
+                            erc::RuleResult::PassiveOnlyNetCheck(report) => report.enabled,
+                            _ => true,
+                        })
                         .map(|rule| rule.title)
                         .collect::<Vec<_>>()
                         .join(" · ");
@@ -743,11 +763,16 @@ impl PcbApp {
                             ui.label(format!("Showing {} of {} pin conflicts.", conflicts.findings.len(), conflicts.total_findings));
                         }
                     }
-                    if let Some(labels) = ran.label_names().filter(|report| report.total_findings > 0) {
+                    let labels = ran.label_names();
+                    if let Some(labels) = labels.filter(|report| report.total_findings > 0) {
                         ui.label(format!("{}: {}", erc::LABEL_NAMES.title, labels.total_findings));
-                        if labels.truncated {
-                            ui.label("Some label findings, names or placements are omitted.");
-                        }
+                    }
+                    let omitted = |finding: &label_names::Finding| {
+                        finding.names.len() < finding.total_names || finding.names.iter().any(|u| u.placements.len() < u.total_placements)
+                    };
+                    let waived_omitted = ran.waived.iter().any(|w| matches!(&w.finding, Finding::LabelNames(finding) if omitted(finding)));
+                    if labels.is_some_and(|report| report.truncated || report.findings.iter().any(omitted)) || waived_omitted {
+                        ui.label("Some label findings, names or placements are omitted.");
                     }
                     let not_checked = ratings.map_or(0, |report| report.total_not_checked);
                     if let Some(ratings) = ratings {
@@ -797,7 +822,9 @@ impl PcbApp {
                     + ran.multiple_net_names().map_or(0, |report| report.findings.len())
                     + ran.label_names().map_or(0, |report| report.findings.len())
                     + ratings.map_or(0, |report| report.findings.len())
-                    + ran.missing_pull().map_or(0, |report| report.findings.len());
+                    + ran.missing_pull().map_or(0, |report| report.findings.len())
+                    + ran.single_pin_net().map_or(0, |report| report.findings.len())
+                    + ran.passive_only_net().map_or(0, |report| report.findings.len());
                 ui.label(format!("Showing {shown_markers} marker records and {shown_findings} findings."));
                 // Unchecked parts are not findings, so their own list says when it is cut short.
                 if let Some(ratings) = ratings.filter(|report| report.not_checked.len() < report.total_not_checked) {
@@ -864,6 +891,7 @@ impl PcbApp {
             }
             ui.horizontal(|ui| {
                 rerun = controls::named_button(ui, input.is_some(), "Run again", "erc_report:run_again").clicked();
+                rerun |= ui.add_enabled_ui(input.is_some(), |ui| controls::checkbox(ui, &mut strict, "Strict (passive-only nets)").changed()).inner;
                 ratings_form =
                     controls::named_button(ui, input.is_some(), "Voltage ratings…", crate::dialog_target!("no_connect_check", "voltage_ratings"))
                         .clicked();
@@ -872,7 +900,7 @@ impl PcbApp {
         });
         inspection.next_lone_label = (next_lone_label != used_lone_label).then_some(next_lone_label);
         if rerun && input.is_some() {
-            self.run(erc::RUN, &json!({"severities":{"lone_global_label":next_lone_label}}));
+            self.run(erc::RUN, &json!({"strict": strict, "severities": {"lone_global_label": next_lone_label}}));
             inspection.next_lone_label = None;
             self.dialog = Dialog::NoConnects(inspection);
             return;
@@ -885,7 +913,7 @@ impl PcbApp {
         if let Some(finding) = unwaive {
             self.run(REMOVE, &json!({"finding":finding,"expected_revision":self.session.revision()}));
             if self.message.is_none() {
-                self.run(erc::RUN, &json!({"severities":{"lone_global_label":used_lone_label}}));
+                self.run(erc::RUN, &json!({"strict": strict, "severities": {"lone_global_label": used_lone_label}}));
             }
             self.dialog = Dialog::NoConnects(inspection);
             return;

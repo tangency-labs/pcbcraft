@@ -16,7 +16,8 @@
 //! the signed DC potentials of polarized capacitor terminals ([`capacitor_polarity`]).
 //! The ninth reports nets that carry more than one authored name ([`multiple_net_names::check`]).
 //! The tenth checks open-collector or open-emitter nets without a pull resistor ([`missing_pull::check`]).
-//! The eleventh checks case differences and local/global name reuse ([`Project::check_label_names`]),
+//! The eleventh and twelfth rules ([`net_population`]) check single-pin and optionally passive-only nets.
+//! The thirteenth checks case differences and local/global name reuse ([`Project::check_label_names`]),
 //! and, when its severity is raised from the default `ignore`, a global label used only once.
 //! Severities a run uses are part of its report.
 //! A run leaves out findings that a waiver of the project accepts and lists them apart ([`waivers`]);
@@ -37,6 +38,7 @@ pub mod missing_pull;
 pub mod multiple_net_names;
 pub mod multiply_driven;
 mod net_pins;
+pub mod net_population;
 pub mod pin_conflict;
 pub mod power_tree;
 pub mod undriven_input;
@@ -128,26 +130,26 @@ pub struct Rule {
     pub id: &'static str,
     /// Plain label for reports and the editor.
     pub title: &'static str,
-    evaluate: fn(&Project, u64, &Severities, &mut Screen) -> RuleResult,
+    evaluate: fn(&Project, u64, bool, &Severities, &mut Screen) -> RuleResult,
 }
 
 impl Rule {
-    /// Evaluate only this rule on `project`, stamped with `revision`, at default severities,
-    /// with every finding counted, waived or not. Read-only.
+    /// Evaluate only this rule on `project`, stamped with `revision`, at default severities and
+    /// non-strict mode, with every finding counted, waived or not. Read-only.
     pub fn evaluate(&self, project: &Project, revision: u64) -> RuleResult {
         self.evaluate_with(project, revision, &Severities::default())
     }
 
-    /// Evaluate only this rule with the given severities, with every finding counted, waived or
-    /// not. Read-only.
+    /// Evaluate only this rule with the given severities (in non-strict mode), with every finding
+    /// counted, waived or not. Read-only.
     pub fn evaluate_with(&self, project: &Project, revision: u64, severities: &Severities) -> RuleResult {
-        self.screened(project, revision, severities, &mut Screen::default())
+        self.screened(project, revision, false, severities, &mut Screen::default())
     }
 
-    /// Evaluate this rule with the given severities, leaving out the findings `screen` covers.
-    /// Read-only.
-    pub(crate) fn screened(&self, project: &Project, revision: u64, severities: &Severities, screen: &mut Screen) -> RuleResult {
-        (self.evaluate)(project, revision, severities, screen)
+    /// Evaluate this rule with the given mode and severities, leaving out the findings `screen`
+    /// covers. Read-only.
+    pub(crate) fn screened(&self, project: &Project, revision: u64, strict: bool, severities: &Severities, screen: &mut Screen) -> RuleResult {
+        (self.evaluate)(project, revision, strict, severities, screen)
     }
 }
 
@@ -182,6 +184,22 @@ pub const MULTIPLE_NET_NAMES: Rule = Rule { id: multiple_net_names::RULE_ID, tit
 /// Warn once per resolved net with open-collector or open-emitter pins and no pull resistor.
 pub const MISSING_PULL: Rule = Rule { id: missing_pull::RULE_ID, title: "Missing pull resistors", evaluate: missing_pull_rule };
 
+/// Warn about wired or named nets reaching only one physical pin.
+pub const SINGLE_PIN_NET: Rule = Rule {
+    id: "single_pin_net",
+    title: "Single-pin nets",
+    evaluate: |project, revision, _, _, screen| RuleResult::SinglePinNetCheck(net_population::Check::Single.run(project, revision, screen)),
+};
+
+/// Opt-in warning for nets of two or more passive pins.
+pub const PASSIVE_ONLY_NET: Rule = Rule {
+    id: "passive_only_net",
+    title: "Passive-only nets",
+    evaluate: |project, revision, strict, _, screen| {
+        RuleResult::PassiveOnlyNetCheck(net_population::Check::Passive { strict }.run(project, revision, screen))
+    },
+};
+
 /// Warn about look-alike spellings and local/global label reuse.
 pub const LABEL_NAMES: Rule = Rule { id: "label_names", title: "Label name conflicts", evaluate: label_names_rule };
 
@@ -197,6 +215,8 @@ static RULES: &[Rule] = &[
     CAPACITOR_POLARITY,
     MULTIPLE_NET_NAMES,
     MISSING_PULL,
+    SINGLE_PIN_NET,
+    PASSIVE_ONLY_NET,
     LABEL_NAMES,
 ];
 
@@ -206,57 +226,57 @@ pub fn rules() -> &'static [Rule] {
 }
 
 /// Reuse the existing focused evaluator; its report, keys and limits are unchanged.
-fn no_connect_rule(project: &Project, revision: u64, _severities: &Severities, screen: &mut Screen) -> RuleResult {
+fn no_connect_rule(project: &Project, revision: u64, _: bool, _: &Severities, screen: &mut Screen) -> RuleResult {
     RuleResult::NoConnectCheck(project.screen_no_connects(revision, screen))
 }
 
 /// Evaluate every sheet's buses and entries; the revision is stamped by the report.
-fn bus_rule(project: &Project, _revision: u64, _severities: &Severities, screen: &mut Screen) -> RuleResult {
+fn bus_rule(project: &Project, _revision: u64, _: bool, _: &Severities, screen: &mut Screen) -> RuleResult {
     RuleResult::BusCheck(project.check_buses(screen))
 }
 
 /// Report hierarchical labels on sheets without a parent placement across the project.
-fn hierarchy_pairing_rule(project: &Project, revision: u64, _severities: &Severities, screen: &mut Screen) -> RuleResult {
+fn hierarchy_pairing_rule(project: &Project, revision: u64, _: bool, _: &Severities, screen: &mut Screen) -> RuleResult {
     RuleResult::HierarchyPairing(hierarchy_pairing::screen(project, revision, screen))
 }
 
 /// Report nets with an input pin and no driver.
-fn undriven_input_rule(project: &Project, revision: u64, _severities: &Severities, screen: &mut Screen) -> RuleResult {
+fn undriven_input_rule(project: &Project, revision: u64, _: bool, _: &Severities, screen: &mut Screen) -> RuleResult {
     RuleResult::UndrivenInputCheck(undriven_input::screen(project, revision, screen))
 }
 
 /// Report nets whose drivers conflict.
-fn multiply_driven_rule(project: &Project, revision: u64, _severities: &Severities, screen: &mut Screen) -> RuleResult {
+fn multiply_driven_rule(project: &Project, revision: u64, _: bool, _: &Severities, screen: &mut Screen) -> RuleResult {
     RuleResult::MultiplyDrivenCheck(multiply_driven::screen(project, revision, screen))
 }
 
 /// Evaluate per-net pin-type and hierarchical-interface conflicts against the default table.
-fn pin_conflict_rule(project: &Project, revision: u64, _severities: &Severities, screen: &mut Screen) -> RuleResult {
+fn pin_conflict_rule(project: &Project, revision: u64, _: bool, _: &Severities, screen: &mut Screen) -> RuleResult {
     RuleResult::PinConflictCheck(project.screen_pin_conflicts(revision, &ConflictTable::defaults(), screen))
 }
 
 /// Compare the parts of every category with a rating rule.
-fn voltage_rating_rule(project: &Project, revision: u64, _severities: &Severities, screen: &mut Screen) -> RuleResult {
+fn voltage_rating_rule(project: &Project, revision: u64, _: bool, _: &Severities, screen: &mut Screen) -> RuleResult {
     RuleResult::VoltageRating(voltage_rating::screen(project, revision, screen))
 }
 
 /// Compare the signed DC potentials of polarized capacitor terminals.
-fn capacitor_polarity_rule(project: &Project, revision: u64, _severities: &Severities, screen: &mut Screen) -> RuleResult {
+fn capacitor_polarity_rule(project: &Project, revision: u64, _: bool, _: &Severities, screen: &mut Screen) -> RuleResult {
     capacitor_polarity::evaluate(project, revision, screen)
 }
 
 /// Report nets with more than one authored name.
-fn multiple_net_names_rule(project: &Project, revision: u64, _severities: &Severities, screen: &mut Screen) -> RuleResult {
+fn multiple_net_names_rule(project: &Project, revision: u64, _: bool, _: &Severities, screen: &mut Screen) -> RuleResult {
     RuleResult::MultipleNetNamesCheck(multiple_net_names::screen(project, revision, screen))
 }
 
 /// Report open outputs without a pull resistor.
-fn missing_pull_rule(project: &Project, revision: u64, _severities: &Severities, screen: &mut Screen) -> RuleResult {
+fn missing_pull_rule(project: &Project, revision: u64, _: bool, _: &Severities, screen: &mut Screen) -> RuleResult {
     RuleResult::MissingPullCheck(missing_pull::screen(project, revision, screen))
 }
 
 /// Compare resolved label spellings across sheets and optionally report lone global labels.
-fn label_names_rule(project: &Project, _revision: u64, severities: &Severities, screen: &mut Screen) -> RuleResult {
+fn label_names_rule(project: &Project, _revision: u64, _: bool, severities: &Severities, screen: &mut Screen) -> RuleResult {
     RuleResult::LabelNames(label_names::evaluate(project, severities, screen))
 }
 
@@ -284,6 +304,10 @@ pub enum RuleResult {
     MultipleNetNamesCheck(multiple_net_names::Report),
     /// Open-collector and open-emitter nets without a pull resistor.
     MissingPullCheck(missing_pull::Report),
+    /// Wired or named nets with one physical pin.
+    SinglePinNetCheck(net_population::Report),
+    /// Passive-only nets in strict mode.
+    PassiveOnlyNetCheck(net_population::Report),
     /// Label-name findings: case differences, local/global reuse and optional lone global labels.
     LabelNames(label_names::Report),
 }
@@ -302,6 +326,7 @@ impl RuleResult {
             Self::CapacitorPolarity(report) => report.total_findings,
             Self::MultipleNetNamesCheck(report) => report.total_findings,
             Self::MissingPullCheck(report) => report.total_findings,
+            Self::SinglePinNetCheck(report) | Self::PassiveOnlyNetCheck(report) => report.total_findings,
             Self::LabelNames(report) => report.total_findings,
         }
     }
@@ -319,7 +344,7 @@ impl RuleResult {
             Self::VoltageRating(report) => report.total_errors,
             Self::CapacitorPolarity(report) => report.total_findings,
             Self::MultipleNetNamesCheck(report) => report.total_errors,
-            Self::MissingPullCheck(_) => 0,
+            Self::MissingPullCheck(_) | Self::SinglePinNetCheck(_) | Self::PassiveOnlyNetCheck(_) => 0,
             Self::LabelNames(report) => report.total_errors,
         }
     }
@@ -337,6 +362,7 @@ impl RuleResult {
             Self::CapacitorPolarity(report) => report.truncated,
             Self::MultipleNetNamesCheck(report) => report.truncated,
             Self::MissingPullCheck(report) => report.truncated,
+            Self::SinglePinNetCheck(report) | Self::PassiveOnlyNetCheck(report) => report.truncated,
             Self::LabelNames(report) => report.truncated,
         }
     }
@@ -432,12 +458,14 @@ pub struct RuleRun {
     pub result: RuleResult,
 }
 
-/// One on-demand run over a single project snapshot. Runs on the same revision with equal
-/// severities serialize identically: rules follow registry order and each rule orders its own findings.
+/// One on-demand run over a single project snapshot. Two runs on the same revision in the same
+/// mode and with equal severities serialize to identical bytes: rules follow registry order and
+/// each rule orders its own findings.
 #[derive(Clone, Debug, Serialize)]
 pub struct Report {
     pub project: uuid::Uuid,
     pub revision: u64,
+    pub strict: bool,
     /// The severities this run used, defaults included.
     pub severities: Severities,
     pub rules: Vec<RuleRun>,
@@ -533,28 +561,59 @@ impl Report {
     pub fn multiple_net_names(&self) -> Option<&multiple_net_names::Report> {
         self.rules.iter().find_map(|run| run.result.multiple_net_names())
     }
+
+    /// The single-pin rule's report.
+    pub fn single_pin_net(&self) -> Option<&net_population::Report> {
+        self.rules.iter().find_map(|run| match &run.result {
+            RuleResult::SinglePinNetCheck(report) => Some(report),
+            _ => None,
+        })
+    }
+
+    /// The passive-only rule's report, disabled unless strict mode was requested.
+    pub fn passive_only_net(&self) -> Option<&net_population::Report> {
+        self.rules.iter().find_map(|run| match &run.result {
+            RuleResult::PassiveOnlyNetCheck(report) => Some(report),
+            _ => None,
+        })
+    }
 }
 
-/// Evaluate every registered rule on `project`, stamped with `revision`, at default severities,
-/// and apply its waivers. Read-only.
+/// Evaluate every registered rule on `project`, stamped with `revision`, in non-strict mode and
+/// at default severities, and apply its waivers. Read-only.
 pub fn run(project: &Project, revision: u64) -> Report {
-    run_with(project, revision, Severities::default())
+    run_with_strict(project, revision, false)
 }
 
-/// Evaluate every registered rule on `project` with the given severities, stamped with `revision`,
-/// and apply its waivers. Read-only.
-pub fn run_with(project: &Project, revision: u64, severities: Severities) -> Report {
-    let mut screen = Screen::new(project.erc_waivers());
+/// Run the registry at default severities, optionally checking passive-only nets as well.
+pub fn run_with_strict(project: &Project, revision: u64, strict: bool) -> Report {
+    run_with(project, revision, strict, Severities::default())
+}
+
+/// Evaluate every registered rule on `project` with the given strict mode and severities, stamped
+/// with `revision`, and apply its waivers. Waivers for disabled opt-in rules (`passive_only_net`
+/// when non-strict, `lone_global_label` when ignored) are left untouched instead of reported stale.
+/// Read-only.
+pub fn run_with(project: &Project, revision: u64, strict: bool, severities: Severities) -> Report {
+    let passive_only = |waiver: &waivers::Waiver| waiver.finding.key.strip_prefix(PASSIVE_ONLY_NET.id).is_some_and(|rest| rest.starts_with('/'));
+    let lone_global = |waiver: &waivers::Waiver| waiver.finding.key.strip_prefix(label_names::LONE_GLOBAL).is_some_and(|rest| rest.starts_with('/'));
+    let mut screen = Screen::new(
+        project
+            .erc_waivers()
+            .iter()
+            .filter(|waiver| (strict || !passive_only(waiver)) && (severities.lone_global_label != Severity::Ignore || !lone_global(waiver))),
+    );
     let rules = RULES
         .iter()
         .map(|rule| {
-            let result = rule.screened(project, revision, &severities, &mut screen);
+            let result = rule.screened(project, revision, strict, &severities, &mut screen);
             RuleRun { rule: rule.id, title: rule.title, total_findings: result.total_findings(), truncated: result.truncated(), result }
         })
         .collect::<Vec<_>>();
     let total_findings = rules.iter().map(|run| run.total_findings).sum();
     let (waived, stale_waivers) = screen.finish();
-    let mut report = Report { project: project.id(), revision, severities, rules, total_findings, waived, waived_truncated: false, stale_waivers };
+    let mut report =
+        Report { project: project.id(), revision, strict, severities, rules, total_findings, waived, waived_truncated: false, stale_waivers };
     budget::fit(&mut report, budget::MAX_FRAME_BYTES);
     report
 }
@@ -573,24 +632,37 @@ impl Session {
         Some((report, status))
     }
 
-    /// Run the registry on the current revision with the optional `severities` parameter and
-    /// keep the result. Changes no project state, history or revision; the caller has already
-    /// checked scope, and the catalog has validated the parameter's shape.
+    /// Run the registry on the current revision with the optional `strict` and `severities`
+    /// parameters and keep the result. Changes no project state, history or revision; the caller
+    /// has already checked scope, and the catalog has validated the parameters' shapes.
     pub(crate) fn run_erc(&mut self, params: &Value) -> Result<(), CommandError> {
+        let strict = match params.get("strict") {
+            Some(value) => value.as_bool().ok_or_else(|| CommandError::InvalidParams("`strict` must be a boolean".into()))?,
+            None => false,
+        };
         let severities = Severities::from_params(params)?;
-        let report = run_with(self.open_project()?, self.revision(), severities);
+        let report = run_with(self.open_project()?, self.revision(), strict, severities);
         self.erc = Some(Arc::new(report));
         Ok(())
     }
 
     /// Answer both ERC commands from the kept report. Only a current report carries findings;
-    /// a stale one names the revision it ran on and the rerun command, and nothing else.
+    /// a stale one names the revision it ran on, the strict mode and severities it used, and the
+    /// rerun command and parameters needed to repeat that run, and nothing else.
     pub(crate) fn erc_reply(&self) -> Result<Value, CommandError> {
         self.open_project()?;
         Ok(match self.erc_report() {
             None => json!({"revision": self.revision(), "status": "not_run", "rerun": RUN}),
             Some((report, Status::Stale)) => {
-                json!({"revision": self.revision(), "status": Status::Stale, "report_revision": report.revision, "rerun": RUN})
+                json!({
+                    "revision": self.revision(),
+                    "status": Status::Stale,
+                    "report_revision": report.revision,
+                    "strict": report.strict,
+                    "severities": report.severities,
+                    "rerun": RUN,
+                    "rerun_params": {"strict": report.strict, "severities": report.severities},
+                })
             }
             Some((report, Status::Current)) => json!(budget::current(&report)),
         })

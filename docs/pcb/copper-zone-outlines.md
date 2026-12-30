@@ -180,6 +180,15 @@ for fill and DRC; Gerber pour export refuses a curved board whose closed Board
 Outline drawings meet or cross because the Profile file keeps the individual
 loops.
 
+A [net class](../formats/net-classes.md) on the zone's net can ask for more room
+with `edge_clearance_nm`. Fill resolves the clearance for each net on its own:
+every zone keeps the larger of the board rule and the class rules of its own
+net from the Board Outline, its cut-outs and open paths. DRC holds each zone's
+copper to the same value and reports copper that lies nearer the board edge
+than the current value as a board-edge finding. An older pour that already
+keeps that distance is accepted. Refill the zones after changing the class rule
+or its assignment.
+
 Foreign and unknown copper is cleared by the larger applicable board, object
 class or zone minimum, with a 2 nm numerical reserve. Higher-priority zones are
 filled first; equal-priority foreign zones clear each other's authored outlines.
@@ -629,8 +638,12 @@ use the authored records. Fill and preview are derived in memory.
 
 A board allows 256 zones, 1,024 zone layers in total (each zone counts once per
 layer) and 8,192 total vertices, with 3–256 distinct bounded
-vertices per zone. Closure is implicit, area must be nonzero and edges must not
-self-intersect or touch. Priority is 0–1000. Clearance overrides, thermal gaps
+vertices per zone. Closure is implicit, the outline and each hole must enclose
+at least 1 µm², and edges must not self-intersect or touch. The 1 µm² minimum applies to
+outlines and holes an edit adds or changes: a board saved with smaller ones opens
+unchanged, so they can be corrected or deleted. KiCad import fills in a smaller hole,
+with a note in the report, and keeps the zone or keepout around it. Priority is 0–1000.
+Clearance overrides, thermal gaps
 and spoke widths are 10 µm–10 mm, and both island area limits are 0–1 m². Layer UUIDs
 must name copper on the owning board, up to 64 per zone, and net UUIDs must exist in its registry.
 Zone clipboard copying and duplication remain outside this slice; a selection

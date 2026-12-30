@@ -389,6 +389,8 @@ enum ParamKind {
     KeepConnected,
     /// Optional boolean: keep wires attached to deleted symbols, ending at the former pins.
     KeepWires,
+    /// Include passive-only nets in this ERC run.
+    StrictErc,
     Junctions,
     Name,
     /// Free text for a symbol's reference or value. Its length and characters are checked by the command.
@@ -467,6 +469,9 @@ enum ParamKind {
     /// Board Outline tie record (`{pullback_nm}`) or `null` to break the tie.
     OutlineTie,
     ZonePoints,
+    /// A shape to cut from a zone: the simple-polygon rules of [`Self::ZonePoints`] without the
+    /// zone minimum area, since the shape itself is never stored.
+    ZoneMask,
     ZoneHoles,
     ZoneIds,
     /// One to 64 unique copper layer UUIDs of one zone.
@@ -741,6 +746,8 @@ enum ParamKind {
     DropLimitVolt,
     /// Allowed temperature rise in exact kelvin for the track-capacity analysis.
     TemperatureKelvin,
+    /// Track capacity model and any user-supplied chart data.
+    CapacityMethod,
     /// Exact overrides of an impedance cross-section's stackup values.
     ImpedanceSection,
     /// An impedance estimate's cover: `none` or an explicit planar cover.
@@ -783,6 +790,8 @@ enum ParamKind {
     Direction,
     /// A global label's drawn signal direction, or null for the plain tag.
     LabelShape,
+    /// The way a hierarchical label's glyph extends from its wire anchor: `right`, `down`, `left` or `up`.
+    LabelOrientation,
     SheetExtent,
     /// An ISO paper size spelling, such as `a4`.
     Paper,
@@ -1019,7 +1028,7 @@ impl ParamKind {
             Self::ZoneOptions => board::zones::options_schema(),
             Self::OutlinePullback => board::zones::pullback_schema(),
             Self::OutlineTie => board::zones::outline_tie_schema(),
-            Self::ZonePoints => {
+            Self::ZonePoints | Self::ZoneMask => {
                 let mut schema = board::drawing::geometry_schema(board::drawing::MAX_POINTS);
                 schema["minItems"] = json!(3);
                 schema
@@ -1265,6 +1274,7 @@ impl ParamKind {
             Self::DropLoads => board::power::loads_schema(),
             Self::DropLimitVolt => board::power::drop_limit_schema(),
             Self::TemperatureKelvin => board::power::temperature_schema(),
+            Self::CapacityMethod => board::power::chart::schema(),
             Self::ImpedanceSection => board::impedance::section_schema(),
             Self::ImpedanceCover => board::impedance::cover_schema(),
             Self::ImpedanceTarget => board::impedance::target_schema(),
@@ -1323,6 +1333,7 @@ impl ParamKind {
             Self::HierarchyId => json!({"type":"string", "pattern":"^(sheet-symbol|label)-[1-9][0-9]*$"}),
             Self::SheetPinId => json!({"type":"string", "pattern":"^label-[1-9][0-9]*$"}),
             Self::Direction => json!({"type":"string", "enum":hierarchy::Direction::ALL.map(hierarchy::Direction::as_str)}),
+            Self::LabelOrientation => json!({"type":"string", "enum":["right", "down", "left", "up"]}),
             Self::LabelShape => {
                 let mut shapes: Vec<Value> = hierarchy::Direction::ALL.map(|d| json!(d.as_str())).into();
                 shapes.push(Value::Null);
@@ -1351,7 +1362,7 @@ impl ParamKind {
             }
             Self::CopperLayers => json!({"type":"integer", "minimum":2,"maximum":64,"multipleOf":2}),
             Self::AutoHeal | Self::ConnectPins => json!({"type":"boolean","default":true}),
-            Self::Disconnect | Self::KeepConnected | Self::KeepWires => json!({"type":"boolean","default":false}),
+            Self::Disconnect | Self::KeepConnected | Self::KeepWires | Self::StrictErc => json!({"type":"boolean","default":false}),
             Self::Junctions => json!({"type":"array","maxItems":2,"uniqueItems":true,"items":Self::JunctionId.schema()}),
             Self::Selection => json!({"type":"object", "properties": {
                 "symbols": {"type":"array", "maxItems":MAX_SYMBOLS, "uniqueItems":true, "items":Self::SymbolId.schema()},
@@ -1984,9 +1995,12 @@ impl ParamKind {
             }
             Self::ZonePoints => {
                 serde_json::from_value::<Vec<schematic::Point>>(value.clone()).map_err(|_| "must contain bounded zone vertices").and_then(|points| {
-                    board::zones::validate_outline(&points).map_err(|_| "must contain 3–256 distinct vertices forming a simple bounded polygon")
+                    board::zones::validate_outline(&points).map_err(|_| "must contain 3–256 distinct vertices forming a simple bounded polygon that encloses at least 1 µm²")
                 })
             }
+            Self::ZoneMask => serde_json::from_value::<Vec<schematic::Point>>(value.clone()).map_err(|_| "must contain bounded zone vertices").and_then(|points| {
+                board::zones::validate_simple_polygon(&points).map_err(|_| "must contain 3–256 distinct vertices forming a simple bounded polygon")
+            }),
             Self::ZoneHoles => value
                 .as_array()
                 .filter(|holes| holes.len() <= board::zones::MAX_POINTS / 3)
@@ -2161,6 +2175,7 @@ impl ParamKind {
             Self::PartGroupAssignments => {
                 part_groups::parse_assignments(value).map(|_| ()).map_err(|_| "must contain 1–4096 complete part_instance/groups entries")
             }
+            Self::CapacityMethod => board::power::chart::validate(value),
             Self::ImpedanceSection => board::impedance::validate_section(value),
             Self::ImpedanceCover => board::impedance::validate_cover(value),
             Self::ImpedanceTarget => board::impedance::validate_target(value),
@@ -2575,6 +2590,7 @@ impl ParamKind {
             }
             Self::SheetExtent if value.as_i64().is_some_and(|n| (1..=2 * MAX_CENTER_NM).contains(&n)) => Ok(()),
             Self::Direction if serde_json::from_value::<hierarchy::Direction>(value.clone()).is_ok() => Ok(()),
+            Self::LabelOrientation if serde_json::from_value::<schematic::PinOrientation>(value.clone()).is_ok() => Ok(()),
             Self::LabelShape if value.is_null() || value.as_str().and_then(net_labels::parse_shape).is_some() => Ok(()),
             Self::Paper if value.as_str().and_then(sheets::page::Paper::parse).is_some() => Ok(()),
             Self::Orientation if value.as_str().and_then(sheets::page::Orientation::parse).is_some() => Ok(()),
@@ -2605,7 +2621,9 @@ impl ParamKind {
             }
             Self::BoardSetup | Self::ReferenceIntent | Self::SilkscreenSettings if value.is_object() => Ok(()),
             Self::CopperLayers if value.as_u64().is_some_and(|n| (2..=64).contains(&n) && n.is_multiple_of(2)) => Ok(()),
-            Self::AutoHeal | Self::ConnectPins | Self::Disconnect | Self::KeepConnected | Self::KeepWires if value.is_boolean() => Ok(()),
+            Self::AutoHeal | Self::ConnectPins | Self::Disconnect | Self::KeepConnected | Self::KeepWires | Self::StrictErc if value.is_boolean() => {
+                Ok(())
+            }
             Self::Junctions
                 if value.as_array().is_some_and(|ends| {
                     ends.len() <= 2 && ends.iter().all(|end| Self::JunctionId.validate(end).is_ok()) && (ends.len() < 2 || ends[0] != ends[1])
@@ -2727,6 +2745,7 @@ impl ParamKind {
             Self::SheetPinId => Err("must identify a sheet pin by its label ID"),
             Self::SheetExtent => Err("must be a positive extent within schematic bounds"),
             Self::Direction => Err("must be input, output, bidirectional, tri_state or passive"),
+            Self::LabelOrientation => Err("must be right, down, left or up"),
             Self::LabelShape => Err("must be input, output, bidirectional, tri_state, passive or null"),
             Self::Paper => Err("must be a4, a3, a2, a1 or a0"),
             Self::SheetTemplate => Err("must be {library, name, revision} or null"),
@@ -2742,7 +2761,9 @@ impl ParamKind {
             Self::NetTarget => Err("must identify a terminal, net label or hierarchical port"),
             Self::BoardSetup | Self::ReferenceIntent | Self::SilkscreenSettings => Err("must contain a settings object"),
             Self::CopperLayers => Err("must select an even copper-layer count from 2 through 64"),
-            Self::AutoHeal | Self::ConnectPins | Self::Disconnect | Self::KeepConnected | Self::KeepWires => Err("must be a boolean"),
+            Self::AutoHeal | Self::ConnectPins | Self::Disconnect | Self::KeepConnected | Self::KeepWires | Self::StrictErc => {
+                Err("must be a boolean")
+            }
             Self::Junctions => Err("must contain at most two distinct junction IDs"),
             Self::FootprintDefinition => Err("must identify an available built-in footprint"),
             Self::FootprintMapping => Err("must map terminal IDs to pad IDs of 1 to 8 letters, digits, +, - or _"),
@@ -3421,6 +3442,12 @@ const BUS_ENTRY_NEW_DIRECTION: Param = Param {
     summary: "Way from the bus point to the wire end; omission keeps the current one.",
 };
 const DIRECTION: Param = Param { required: true, name: "direction", summary: "Hierarchical interface direction", kind: ParamKind::Direction };
+const LABEL_ORIENTATION: Param = Param {
+    required: false,
+    name: "orientation",
+    summary: "Way the label extends from its wire anchor: right, down, left or up. Omitted, add faces output and tri_state labels right and others left; edit keeps an explicitly set orientation, otherwise the facing follows the new direction",
+    kind: ParamKind::LabelOrientation,
+};
 const CLIPBOARD_OBJECTS: Param = Param {
     name: "objects",
     required: false,
@@ -3558,17 +3585,20 @@ const CATALOG: &[Command] = &[
         id: erc::RUN,
         title: "Run ERC",
         summary: "Run all electrical rules on the current revision. Keep the result as the session's ERC report. Read-only: no project edit or undo step. The first rule is the no-connect check, with its existing finding keys.",
-        params: &[Param {
-            name: "severities",
-            required: false,
-            kind: ParamKind::ErcSeverities,
-            summary: "Severity per configurable rule: lone_global_label is ignore (default), warning or error",
-        }],
+        params: &[
+            Param { name: "strict", kind: ParamKind::StrictErc, required: false, summary: "Also warn about passive-only nets. Defaults to false." },
+            Param {
+                name: "severities",
+                required: false,
+                kind: ParamKind::ErcSeverities,
+                summary: "Severity per configurable rule: lone_global_label is ignore (default), warning or error",
+            },
+        ],
     },
     Command {
         id: erc::REPORT,
         title: "ERC Report",
-        summary: "Read the latest ERC report. A report from an older revision is stale and returns no findings until schematic.run_erc runs again.",
+        summary: "Read the latest ERC report. A report from an older revision is stale and returns no findings, along with the previous strict mode, severities and rerun_params, until schematic.run_erc runs again.",
         params: &[],
     },
     Command {
@@ -4024,13 +4054,13 @@ const CATALOG: &[Command] = &[
         id: hierarchy::ADD_LABEL,
         title: "Add Hierarchical Label",
         summary: "Add a child interface label and synchronized parent pin. Undoable.",
-        params: &[INTERFACE_NAME, DIRECTION, ANCHOR_X, ANCHOR_Y, EXPECTED_REVISION],
+        params: &[INTERFACE_NAME, DIRECTION, ANCHOR_X, ANCHOR_Y, LABEL_ORIENTATION, EXPECTED_REVISION],
     },
     Command {
         id: hierarchy::EDIT_LABEL,
         title: "Edit Hierarchical Label",
-        summary: "Rename, change direction or move a hierarchical label and its parent pin. Undoable.",
-        params: &[HIERARCHY_OBJECT, INTERFACE_NAME, DIRECTION, ANCHOR_X, ANCHOR_Y, EXPECTED_REVISION],
+        summary: "Rename, change direction or orientation, or move a hierarchical label and its parent pin. Undoable.",
+        params: &[HIERARCHY_OBJECT, INTERFACE_NAME, DIRECTION, ANCHOR_X, ANCHOR_Y, LABEL_ORIENTATION, EXPECTED_REVISION],
     },
     Command {
         id: hierarchy::DELETE_LABEL,
@@ -5570,7 +5600,7 @@ evaluates one width or gap trial; returns one status, the method block, the cove
                 name: "points",
                 required: true,
                 summary: "3–256 vertices of the shape to remove; closure is implicit",
-                kind: ParamKind::ZonePoints,
+                kind: ParamKind::ZoneMask,
             },
         ],
     },
@@ -7403,7 +7433,7 @@ evaluates one width or gap trial; returns one status, the method block, the cove
     Command {
         id: board::power::TRACK_CAPACITY,
         title: "Analyze Track Capacity",
-        summary: "Check a net's routed tracks against a target current. Uses the published IPC-2221 relationship and the allowed temperature rise. Edits nothing. Vias, pads and zones are not checked and unknown copper thickness stays unknown.",
+        summary: "Check a net's routed tracks against a target current. Uses IPC-2221 by default or a user-supplied IPC-2152 chart at the allowed temperature rise. Edits nothing. Vias, pads and zones are not checked and unknown copper thickness stays unknown.",
         params: &[
             BOARD,
             Param {
@@ -7413,6 +7443,12 @@ evaluates one width or gap trial; returns one status, the method block, the cove
                 kind: ParamKind::ClassTarget,
             },
             Param { name: "current", required: true, summary: "Requested current the net's tracks must carry", kind: ParamKind::CurrentAmpere },
+            Param {
+                name: "method",
+                required: false,
+                summary: "Default ipc2221_v1 or ipc2152_v1 with parsed JSON chart_file contents (positive canonical decimal strings for A and K)",
+                kind: ParamKind::CapacityMethod,
+            },
             Param {
                 name: "temperature_rise",
                 required: true,
@@ -8154,7 +8190,7 @@ evaluates one width or gap trial; returns one status, the method block, the cove
     Command {
         id: EXPORT_ASSEMBLY,
         title: "Generate BOM and Placement Files",
-        summary: "Generate a board's BOM and placement files. They are the per-part BOM, grouped BOM and placement CSV files from one snapshot, for Base or one assembly variant. Every part that belongs on the board is listed once, placed or not; parts the build does not fit (Base do-not-populate, or the variant's choice) are marked DNP and left out of the grouped quantities and placement file. A saved output recipe or placement_columns sets the placement column order and custom titles. Refused while Update PCB has removals, package or pad-map changes to apply, for an unknown variant or one with choices for deleted parts, and when the selected output contains duplicate references. Returns each file's name, text and a placement preview without editing the project; dry_run returns the file names, findings and placement preview without full file text. With format zip, returns instead the ZIP the desktop export saves, with its suggested name, as base64; an archive over 8 MiB is refused.",
+        summary: "Generate a board's BOM and placement files. They are the per-part BOM, grouped BOM and placement CSV files from one snapshot, for Base or one assembly variant. Every part that belongs on the board and is not excluded from the BOM is listed once in the per-part BOM, placed or not. BOM-only parts attached to a component have their own BOM rows with their quantity, even when the component is excluded from the BOM or the board, and never enter the placement file. Parts the build does not fit (Base do-not-populate, or the variant's choice), with their attached BOM-only parts, are marked DNP and left out of the grouped quantities and placement file. A saved output recipe or placement_columns sets the placement column order and custom titles. Refused while Update PCB has removals, package or pad-map changes to apply, for an unknown variant or one with choices for deleted parts, and when the selected output contains duplicate references. Returns each file's name, text and a placement preview without editing the project; dry_run returns the file names, findings and placement preview without full file text. With format zip, returns instead the ZIP the desktop export saves, with its suggested name, as base64; an archive over 8 MiB is refused.",
         params: &[
             BOARD,
             VARIANT,
@@ -8335,7 +8371,7 @@ evaluates one width or gap trial; returns one status, the method block, the cove
     Command {
         id: EXPORT_VARIANT_MATRIX,
         title: "Export Assembly Variant Matrix",
-        summary: "Export the assembly variant matrix as CSV. Variants.csv has one row per part the BOM or placement file can list (no power symbols or parts excluded from the board), in natural reference order, and columns for Base and every named assembly variant. Refuses stale variants. Edits nothing.",
+        summary: "Export the assembly variant matrix as CSV. Variants.csv has one row per part the BOM or placement file can list, including owners of attached BOM-only parts (power symbols and other parts excluded from the board without attached BOM-only parts have no row), in natural reference order, and columns for Base and every named assembly variant. Refuses stale variants. Edits nothing.",
         params: &[],
     },
     board::assembly::bom::check::COMMAND,
@@ -8555,6 +8591,12 @@ evaluates one width or gap trial; returns one status, the method block, the cove
         id: board::easyeda_export::EXPORT_EASYEDA_PRO,
         title: "Export EasyEDA Pro board",
         summary: "Generate an EasyEDA Pro .epru row database of the board: outline, copper layers, top-side placed footprints with their pads and pad nets, tracks and vias. Content the file leaves out, such as artwork, zones and stackup thicknesses, is listed in findings; footprints or pads it cannot express exactly refuse the export. Edits nothing; execute returns the file's name and text.",
+        params: &[BOARD],
+    },
+    Command {
+        id: board::idf::EXPORT_IDF,
+        title: "Export IDF",
+        summary: "Generate IDF 3.0 board and library files for mechanical tools, in millimetres from the placement origin: outline with cutouts and thickness, drilled holes, keepouts from footprint rule areas, and each part's placement with side and rotation, outline from its courtyard and height from the courtyard's recorded height band. Parts without a recorded height are listed in findings and left out, never given an invented height. Edits nothing; execute returns both files' names and text.",
         params: &[BOARD],
     },
     Command {
@@ -9398,6 +9440,13 @@ pub enum CommandError {
         message: String,
         choices: Vec<board::via_nets::ZoneNetChoice>,
     },
+    /// A requested circular route centerline radius is below half the track width, where the
+    /// arc's copper would overlap itself. Reported as `invalid_params` with `reason =
+    /// "radius_too_small"` and the width, radius and minimum radius in [`Self::details`].
+    RadiusTooSmall {
+        message: String,
+        details: Value,
+    },
 }
 
 impl CommandError {
@@ -9411,7 +9460,8 @@ impl CommandError {
             | Self::InvalidValue { .. }
             | Self::InvalidObjects { .. }
             | Self::JoinsNets { .. }
-            | Self::ChooseViaNet { .. } => ErrorCode::InvalidParams,
+            | Self::ChooseViaNet { .. }
+            | Self::RadiusTooSmall { .. } => ErrorCode::InvalidParams,
             Self::Unavailable(_) | Self::RelationRefused { .. } => ErrorCode::Unavailable,
             Self::StaleRevision { .. } | Self::StaleAnnotation { .. } => ErrorCode::StaleRevision,
             Self::NotFound(_) => ErrorCode::NotFound,
@@ -9440,7 +9490,7 @@ impl CommandError {
                 details.insert("reason".into(), json!(reason));
                 Value::Object(details)
             }
-            Self::JoinsNets { details, .. } => details.clone(),
+            Self::JoinsNets { details, .. } | Self::RadiusTooSmall { details, .. } => details.clone(),
             Self::ChooseViaNet { choices, .. } => json!({"reason": "choose_via_net", "choices": choices}),
             _ => json!({}),
         }
@@ -9459,7 +9509,8 @@ impl std::fmt::Display for CommandError {
             | Self::InvalidValue { message: m, .. }
             | Self::InvalidObjects { message: m, .. }
             | Self::JoinsNets { message: m, .. }
-            | Self::ChooseViaNet { message: m, .. } => f.write_str(m),
+            | Self::ChooseViaNet { message: m, .. }
+            | Self::RadiusTooSmall { message: m, .. } => f.write_str(m),
             Self::CopperCollision { .. } => f.write_str("The compound route violates copper clearance or intended net membership."),
             Self::StaleRevision { current } => write!(f, "project changed, inspect the current revision ({current}) and retry"),
             Self::RelationRefused { message, .. } => f.write_str(message),
@@ -9865,9 +9916,10 @@ impl Project {
         })
     }
 
-    /// One `hierarchical_labels` record of [`Self::inspect_schematic`].
+    /// One `hierarchical_labels` record of [`Self::inspect_schematic`]. `orientation` is the way
+    /// the drawn label faces, including the direction-derived default.
     pub(crate) fn inspect_hierarchical_label(label: &hierarchy::Label) -> Value {
-        json!({"id":format!("label-{}",label.id),"name":label.name,"direction":label.direction,"at":label.at,"endpoint":WireEndpoint::Label(label.id).inspect()})
+        json!({"id":format!("label-{}",label.id),"name":label.name,"direction":label.direction,"orientation":label.orientation(),"at":label.at,"endpoint":WireEndpoint::Label(label.id).inspect()})
     }
 
     /// Add `effective_fields` to each symbol of this sheet's [`Self::inspect_schematic`] reply:
@@ -10669,6 +10721,7 @@ impl Session {
             | netlist::EXPORT_BOARD_NETLIST
             | board::specctra::EXPORT_SPECCTRA_DSN
             | board::easyeda_export::EXPORT_EASYEDA_PRO
+            | board::idf::EXPORT_IDF
             | board::fabrication::ipc2581::EXPORT_IPC2581
             | board::fabrication::review::connectivity::CHECK_CONNECTIVITY
             | CHECK_OUTPUT_ORIGINS
@@ -11242,6 +11295,10 @@ impl Session {
         if id == board::easyeda_export::EXPORT_EASYEDA_PRO {
             self.validate_project_command(id, params)?;
             return self.easyeda_pro_report(params);
+        }
+        if id == board::idf::EXPORT_IDF {
+            self.validate_project_command(id, params)?;
+            return self.idf_report(params);
         }
         if id == board::fabrication::ipc2581::EXPORT_IPC2581 {
             self.validate_project_command(id, params)?;
@@ -12309,6 +12366,7 @@ impl Session {
                     | board::fabrication::drawing::EXPORT_FABRICATION_DRAWING
                     | board::specctra::EXPORT_SPECCTRA_DSN
                     | board::easyeda_export::EXPORT_EASYEDA_PRO
+                    | board::idf::EXPORT_IDF
                     | board::fabrication::ipc2581::EXPORT_IPC2581
                     | PREVIEW_REFERENCE_RENAME
                     | PREVIEW_REFERENCE_RENUMBER
@@ -12460,6 +12518,7 @@ impl Session {
                 | netlist::EXPORT_BOARD_NETLIST
                 | board::specctra::EXPORT_SPECCTRA_DSN
                 | board::easyeda_export::EXPORT_EASYEDA_PRO
+                | board::idf::EXPORT_IDF
                 | board::fabrication::ipc2581::EXPORT_IPC2581
                 | board::fabrication::review::connectivity::CHECK_CONNECTIVITY
                 | CHECK_OUTPUT_ORIGINS
@@ -13234,6 +13293,9 @@ impl Session {
             board::easyeda_export::EXPORT_EASYEDA_PRO => {
                 self.easyeda_pro_report(params)?;
             }
+            board::idf::EXPORT_IDF => {
+                self.idf_report(params)?;
+            }
             board::fabrication::ipc2581::EXPORT_IPC2581 => {
                 self.ipc2581_report(params)?;
             }
@@ -13332,6 +13394,8 @@ impl Session {
         self.place_symbol_from(definition, params, false)
     }
 
+    /// Place a unit from a library or catalog. New components start without BOM-only parts;
+    /// another unit of an existing component retains that component's attachments.
     fn place_symbol_from(&mut self, definition: Arc<SymbolDefinition>, params: &Value, catalog: bool) -> Result<(), CommandError> {
         self.check_revision(params)?;
         let project = self.open_project()?;
@@ -13398,6 +13462,7 @@ impl Session {
                 part: None,
                 no_connects: BTreeMap::new(),
                 alternates: Vec::new(),
+                bom_parts: Vec::new(),
             }
         };
         let component_id = component.ordinal;
@@ -14055,6 +14120,7 @@ impl Session {
             board::track::protect_locked(previous, &project)?;
             if !Arc::ptr_eq(&previous.board, &project.board) {
                 board::footprint_rule_area::refuse_collapsed_placements(&previous.board, &project.board).map_err(CommandError::InvalidParams)?;
+                board::zones::refuse_small_rings(&previous.board, &project.board).map_err(CommandError::InvalidParams)?;
             }
             if !allow_regeneration
                 && !previous.board.teardrops.is_empty()

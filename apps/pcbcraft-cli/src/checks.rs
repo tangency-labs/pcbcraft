@@ -338,6 +338,17 @@ fn electrical(session: &mut Session) -> Result<Checked, String> {
         let at = finding.open_pins.iter().flat_map(|pin| &pin.appearances).next();
         add(finding.severity, finding.rule, &what, at.map(|shown| (shown.sheet, shown.at)));
     }
+    for finding in report.single_pin_net().into_iter().flat_map(|report| &report.findings) {
+        let what = format!("net {}, only one pin", finding.net_name);
+        let at = finding.pins.iter().flat_map(|pin| &pin.appearances).next();
+        add(finding.severity, finding.rule, &what, at.map(|shown| (shown.sheet, shown.at)));
+    }
+    for finding in report.passive_only_net().into_iter().flat_map(|report| &report.findings) {
+        let pins = counted(finding.total_pins, "passive pin");
+        let what = format!("net {}, {pins} only", finding.net_name);
+        let at = finding.pins.iter().flat_map(|pin| &pin.appearances).next();
+        add(finding.severity, finding.rule, &what, at.map(|shown| (shown.sheet, shown.at)));
+    }
     for finding in report.label_names().into_iter().flat_map(|report| &report.findings) {
         let what = finding.names.iter().map(|name| name.name.as_str()).collect::<Vec<_>>().join(", ");
         let at = finding.names.iter().flat_map(|name| &name.placements).next().map(|at| (at.sheet, at.at));

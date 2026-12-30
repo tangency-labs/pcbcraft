@@ -186,7 +186,8 @@ fn erc_reports_the_placement_limit_and_preserves_total() {
             label(&mut s, main, "EN", "local", 150 * G);
         }
         let ran = s.execute(RUN, &json!({})).unwrap();
-        let report = &ran["erc_report"]["rules"][10]["result"]["label_names"];
+        let rules = ran["erc_report"]["rules"].as_array().unwrap();
+        let report = &rules.iter().find(|rule| rule["rule"] == erc::LABEL_NAMES.id).unwrap()["result"]["label_names"];
         assert_eq!(report["truncated"], total > 16);
         assert_eq!(report["total_findings"], 1);
         let usage = &report["findings"][0]["names"][0];
@@ -485,4 +486,51 @@ fn unknown_severities_are_refused() {
         assert_eq!(s.revision(), revision);
         assert_eq!(s.inspect(), inspected, "Undo and Redo status remain unchanged");
     }
+}
+
+/// A waived lone global label is omitted from both `waived` and `stale_waivers` on default
+/// (`ignore`) runs, applies when `lone_global_label` is raised to warning or error, and stale
+/// ERC reports preserve both `strict` and `severities` in `rerun_params`.
+#[test]
+fn lone_global_label_waiver_and_stale_rerun_preserve_severity() {
+    let (mut s, main, second) = session();
+    label(&mut s, second, "SPARE", "global", 0);
+    let ran = s.execute(RUN, &json!({"strict": true, "severities": {"lone_global_label": "error"}})).unwrap();
+    assert_eq!(ran["erc_report"]["strict"], true);
+    assert_eq!(ran["erc_report"]["severities"], json!({"lone_global_label": "error"}));
+    let report_rev = s.revision();
+
+    apply(&mut s, waivers::WAIVE, json!({"finding": {"key": "lone_global_label/SPARE"}, "reason": "Reserved test point"}));
+    let stale = s.execute(erc::REPORT, &json!({})).unwrap();
+    assert_eq!(
+        stale,
+        json!({
+            "revision": s.revision(),
+            "status": "stale",
+            "report_revision": report_rev,
+            "strict": true,
+            "severities": {"lone_global_label": "error"},
+            "rerun": RUN,
+            "rerun_params": {"strict": true, "severities": {"lone_global_label": "error"}},
+        })
+    );
+
+    let default_report = erc::run(s.project().unwrap(), s.revision());
+    assert!(default_report.waived.is_empty());
+    assert!(default_report.stale_waivers.is_empty());
+
+    let rerun = s.execute(stale["rerun"].as_str().unwrap(), &stale["rerun_params"]).unwrap();
+    assert_eq!(rerun["status"], "current");
+    assert_eq!(rerun["erc_report"]["strict"], true);
+    assert_eq!(rerun["erc_report"]["severities"], json!({"lone_global_label": "error"}));
+    let (after, _) = s.erc_report().unwrap();
+    assert_eq!(after.label_names().unwrap().total_findings, 0);
+    assert_eq!(after.waived.len(), 1);
+    assert!(after.stale_waivers.is_empty());
+
+    label(&mut s, main, "SPARE", "global", 0);
+    let partner_report = erc::run_with(s.project().unwrap(), s.revision(), false, erc::Severities { lone_global_label: erc::Severity::Warning });
+    assert!(partner_report.waived.is_empty());
+    assert_eq!(partner_report.stale_waivers.len(), 1);
+    assert_eq!(partner_report.stale_waivers[0].status, waivers::Stale::NotFound);
 }

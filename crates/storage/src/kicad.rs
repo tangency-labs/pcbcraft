@@ -43,7 +43,7 @@ fn convert_schematic(
             return Err("sheet source is outside the project directory or is not a regular file".into());
         }
         let mut bytes = Vec::new();
-        std::fs::File::open(path).and_then(|source| source.take(remaining as u64 + 1).read_to_end(&mut bytes)).map_err(|error| error.to_string())?;
+        open_sheet(folder, &path).and_then(|source| source.take(remaining as u64 + 1).read_to_end(&mut bytes)).map_err(|error| error.to_string())?;
         files += 1;
         total += bytes.len();
         String::from_utf8(bytes).map_err(|_| "sheet source is not UTF-8 text".to_owned())
@@ -113,7 +113,7 @@ pub fn import_with_progress(
         let read = |error: std::io::Error| format!("{}: {error}", source.display());
         const MAX_PROJECT_BYTES: u64 = 4 << 20;
         let mut bytes = Vec::new();
-        File::open(source).map_err(read)?.take(MAX_PROJECT_BYTES + 1).read_to_end(&mut bytes).map_err(read)?;
+        open_regular(source).map_err(read)?.take(MAX_PROJECT_BYTES + 1).read_to_end(&mut bytes).map_err(read)?;
         if bytes.len() as u64 > MAX_PROJECT_BYTES {
             progress(ImportStage::Refused { code: ErrorCode::CapExceeded, reason: "source_size" });
             return Err("KiCad project settings exceed 4 MiB".into());
@@ -220,12 +220,65 @@ fn load_board(
     Ok(imported)
 }
 
+/// Opens a child sheet for reading by its resolved path, which the caller checked to lie in
+/// `folder`. On Unix the check and the read can't come apart: every entry from the folder down
+/// is opened as itself, never through a link, and the opened file must be regular, so a sheet
+/// or a folder replaced by a link after the check is refused instead of being read from
+/// outside the folder. The open doesn't wait for a pipe. On Linux the folders need search
+/// permission only; other Unix systems also need permission to list them. Elsewhere the
+/// resolved path is opened as it is.
+fn open_sheet(folder: &Path, resolved: &Path) -> std::io::Result<File> {
+    #[cfg(unix)]
+    {
+        use rustix::fs::{Mode, OFlags};
+        let outside =
+            || std::io::Error::new(std::io::ErrorKind::InvalidInput, "sheet source is outside the project directory or is not a regular file");
+        let inside = resolved.strip_prefix(folder).map_err(|_| outside())?;
+        // Where the platform has a search-only handle, a folder the process may enter but not
+        // list still leads to its sheets, as it does for an open by path.
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        let folder_entry = OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        let folder_entry = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        let sheet_entry = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+        let mut at = rustix::fs::open(folder, folder_entry, Mode::empty())?;
+        let mut names = inside.components().peekable();
+        while let Some(name) = names.next() {
+            let flags = if names.peek().is_some() { folder_entry } else { sheet_entry };
+            at = rustix::fs::openat(&at, name.as_os_str(), flags, Mode::empty())?;
+        }
+        let file = File::from(at);
+        if file.metadata()?.is_file() { Ok(file) } else { Err(outside()) }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = folder;
+        File::open(resolved)
+    }
+}
+
+/// Opens KiCad project settings or a board for reading. Only a regular file is read: a folder,
+/// pipe or device is refused with `not a regular file`, because reading one could wait without
+/// end and hold up the session that asked for the import. A symbolic link to a regular file is
+/// followed. On Unix the open doesn't wait for a pipe's writer and the check is made on the
+/// opened file, so a file replaced after a check is refused too.
+fn open_regular(path: &Path) -> std::io::Result<File> {
+    #[cfg(unix)]
+    let file = {
+        use rustix::fs::{Mode, OFlags};
+        File::from(rustix::fs::open(path, OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC, Mode::empty())?)
+    };
+    #[cfg(not(unix))]
+    let file = File::open(path)?;
+    if file.metadata()?.is_file() { Ok(file) } else { Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "not a regular file")) }
+}
+
 /// A diagnostic-only board check never looks up model files.
 fn read_board(board: &Path) -> Result<String, String> {
     use pcbcraft_engine::kicad_import::board::MAX_TEXT_BYTES;
     let read = |error: std::io::Error| format!("{}: {error}", board.display());
     let mut text = String::new();
-    File::open(board).map_err(read)?.take(MAX_TEXT_BYTES as u64 + 1).read_to_string(&mut text).map_err(read)?;
+    open_regular(board).map_err(read)?.take(MAX_TEXT_BYTES as u64 + 1).read_to_string(&mut text).map_err(read)?;
     Ok(text)
 }
 
@@ -713,6 +766,75 @@ mod tests {
         for (path, bytes) in &trees[0] {
             assert!(trees[1][path] == *bytes, "{path} differs between identical imports");
         }
+    }
+
+    /// A pipe chosen as the project settings or as a board is refused at once and never read:
+    /// reading it would wait for a writer and hold up the session that asked for the import.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_pipe_as_project_settings_or_board_is_refused_without_waiting() {
+        use rustix::fs::{CWD, Mode, mkfifoat};
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["Piped.kicad_pro", "Piped.kicad_pcb"] {
+            let pipe = dir.path().join(name);
+            mkfifoat(CWD, &pipe, Mode::RUSR | Mode::WUSR).unwrap();
+            let (send, receive) = std::sync::mpsc::channel();
+            let source = pipe.clone();
+            std::thread::spawn(move || send.send(import_project(&source, None).map(|_| ())));
+            let outcome = receive.recv_timeout(std::time::Duration::from_secs(10));
+            assert!(outcome.is_ok(), "{name}: the import waited on a pipe");
+            assert_eq!(outcome.unwrap().unwrap_err(), format!("{}: not a regular file", pipe.display()));
+        }
+    }
+
+    /// A child sheet, or a folder on the way to it, that is replaced by a link after its path was
+    /// checked is not read through the link: the read stays inside the schematic's folder.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_sheet_replaced_by_a_link_after_the_check_is_not_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path().canonicalize().unwrap();
+        let (folder, outside) = (dir.join("design"), dir.join("outside"));
+        std::fs::create_dir_all(folder.join("sub")).unwrap();
+        std::fs::create_dir(&outside).unwrap();
+        for sheet in [folder.join("top.kicad_sch"), folder.join("sub").join("child.kicad_sch")] {
+            std::fs::write(&sheet, "inside").unwrap();
+            let mut text = String::new();
+            open_sheet(&folder, &sheet).unwrap().read_to_string(&mut text).unwrap();
+            assert_eq!(text, "inside");
+        }
+        std::fs::write(outside.join("child.kicad_sch"), "outside").unwrap();
+
+        std::fs::rename(folder.join("sub"), folder.join("moved")).unwrap();
+        std::os::unix::fs::symlink(&outside, folder.join("sub")).unwrap();
+        assert!(open_sheet(&folder, &folder.join("sub").join("child.kicad_sch")).is_err(), "a linked folder was followed");
+
+        std::fs::remove_file(folder.join("top.kicad_sch")).unwrap();
+        std::os::unix::fs::symlink(outside.join("child.kicad_sch"), folder.join("top.kicad_sch")).unwrap();
+        assert!(open_sheet(&folder, &folder.join("top.kicad_sch")).is_err(), "a linked sheet was followed");
+        assert!(open_sheet(&folder, &outside.join("child.kicad_sch")).is_err(), "a path outside the folder was opened");
+    }
+
+    /// A sheet in folders the process may enter but not list still opens, as it did when sheets
+    /// were opened by path.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_sheet_in_search_only_folders_still_opens() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().canonicalize().unwrap().join("design");
+        let sheet = folder.join("sub").join("child.kicad_sch");
+        std::fs::create_dir_all(folder.join("sub")).unwrap();
+        std::fs::write(&sheet, "inside").unwrap();
+        let folders = [folder.join("sub"), folder.clone()];
+        for path in &folders {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o111)).unwrap();
+        }
+        let opened = open_sheet(&folder, &sheet).map(|_| ()).map_err(|error| error.kind());
+        for path in folders.iter().rev() {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        assert_eq!(opened, Ok(()));
     }
 
     /// A packed library that isn't a regular file is refused before it is opened.

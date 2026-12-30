@@ -98,9 +98,31 @@ pub(crate) fn available_pin_slot<'a>(labels: impl Iterator<Item = &'a Label> + C
 }
 
 impl Label {
+    /// The way the drawn label faces: its stored orientation, or the default for its direction.
     pub fn orientation(&self) -> schematic::PinOrientation {
-        use schematic::PinOrientation::{Left, Right};
-        self.orientation.unwrap_or(if self.direction.right() { Right } else { Left })
+        self.orientation.unwrap_or_else(|| default_orientation(self.direction))
+    }
+}
+
+/// The facing a label takes without a stored orientation: output and tri-state labels face
+/// right, all others face left.
+pub fn default_orientation(direction: Direction) -> schematic::PinOrientation {
+    if direction.right() { schematic::PinOrientation::Right } else { schematic::PinOrientation::Left }
+}
+
+/// Read the optional `orientation` parameter of the add and edit label commands. Absent or null
+/// gives `None`; any other value must be `right`, `down`, `left` or `up`.
+///
+/// # Errors
+/// Returns `InvalidParams` for an unknown string or any value that isn't a string.
+fn orientation_param(params: &Value) -> Result<Option<schematic::PinOrientation>, CommandError> {
+    match params.get("orientation") {
+        None | Some(Value::Null) => Ok(None),
+        // Only plain strings: serde would also accept the tagged form `{"left": null}`.
+        Some(value) if value.is_string() => serde_json::from_value(value.clone())
+            .map(Some)
+            .map_err(|_| CommandError::InvalidParams("`orientation` must be right, down, left or up".into())),
+        Some(_) => Err(CommandError::InvalidParams("`orientation` must be right, down, left or up".into())),
     }
 }
 
@@ -591,6 +613,7 @@ impl Session {
                 check_label_name(&name).map_err(CommandError::InvalidParams)?;
                 let direction: Direction = serde_json::from_value(params["direction"].clone())
                     .map_err(|_| CommandError::InvalidParams("unknown hierarchical label direction".into()))?;
+                let requested = orientation_param(params)?;
                 let existing = if id == EDIT_LABEL {
                     Some(
                         project
@@ -627,7 +650,13 @@ impl Session {
                     at: at()?,
                     slot,
                     parent_pin: explicit_pin,
-                    orientation: existing.and_then(|index| project.labels[index].orientation),
+                    // Only a facing that differs from the direction's default is stored, as
+                    // `label_pins` does, so choosing the default writes nothing to the file.
+                    // Omitted, edit keeps the stored value.
+                    orientation: match requested {
+                        Some(facing) => (facing != default_orientation(direction)).then_some(facing),
+                        None => existing.and_then(|index| project.labels[index].orientation),
+                    },
                     imported_aliases: existing.map_or_else(Vec::new, |index| project.labels[index].imported_aliases.clone()),
                 };
                 if let Some(index) = existing {
