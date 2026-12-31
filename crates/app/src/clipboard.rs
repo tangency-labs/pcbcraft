@@ -528,6 +528,7 @@ impl PcbApp {
             ui,
             &candidate,
             &sources,
+            &self.views.active.schematic.variant_preview,
             self.session.revision(),
             self.views.active.id(),
             &mut self.views.active.camera,
@@ -538,7 +539,6 @@ impl PcbApp {
             None,
             false,
             block.map(|id| (crate::hierarchy::Kind::Sheet, id)),
-            None,
             &Default::default(),
             None,
             &[],
@@ -546,6 +546,8 @@ impl PcbApp {
             self.views.active.filters,
             false,
             true,
+            &mut self.views.active.nav_toggle,
+            false,
             self.preferences.navigation,
             self.preferences.schematic_display(),
             false,
@@ -590,6 +592,8 @@ impl PcbApp {
                 net_labels: project.net_labels().iter().map(|l| l.object_id()).collect(),
                 texts: project.texts().iter().map(|t| t.object_id()).collect(),
                 graphics: project.graphics().iter().map(|g| g.object_id()).collect(),
+                buses: project.buses().iter().map(|b| b.object_id()).collect(),
+                bus_entries: project.bus_entries().iter().map(|e| e.object_id()).collect(),
                 ..Default::default()
             },
             blocks: project.sheet_symbols().iter().map(|s| s.id).collect(),
@@ -623,6 +627,8 @@ impl PcbApp {
             net_labels: project.net_labels().iter().map(|l| l.object_id()).filter(|id| !before.net_labels.contains(id)).collect(),
             texts: project.texts().iter().map(|t| t.object_id()).filter(|id| !before.texts.contains(id)).collect(),
             graphics: project.graphics().iter().map(|g| g.object_id()).filter(|id| !before.graphics.contains(id)).collect(),
+            buses: project.buses().iter().map(|b| b.object_id()).filter(|id| !before.buses.contains(id)).collect(),
+            bus_entries: project.bus_entries().iter().map(|e| e.object_id()).filter(|id| !before.bus_entries.contains(id)).collect(),
             ..Default::default()
         };
         let block = project.sheet_symbols().iter().find(|s| !blocks.contains(&s.id)).map(|s| s.id);

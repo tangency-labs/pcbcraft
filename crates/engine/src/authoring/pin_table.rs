@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
+pub mod bsdl;
 mod diff;
 mod generate;
 pub use diff::{ExistingPinRef, PinChange, PinChangeKind, PinFieldChange, PinState, SymbolDiff, UnitChange, diff_pins};
@@ -1166,12 +1167,15 @@ fn extract_pin_number(record: &ParsedRecord, mapping: &ColumnMapping) -> (String
 }
 
 /// Compute the minimum grid-aligned body rectangle (width, height) in nanometres for one unit.
-/// Each side reserves one pin pitch per pin plus one pitch margin at both ends, clamped to
-/// [`MIN_BODY_SPAN_NM`] so small units stay readable on the 1.27 mm schematic grid.
+/// Each side reserves one pin pitch per pin plus one pitch margin at both ends. Units with pins on
+/// several sides are clamped to [`MIN_BODY_SPAN_NM`] so they stay readable on the 1.27 mm schematic
+/// grid; symbol generation draws units with pins on one side smaller, so those are not clamped.
 pub fn estimate_unit_body_nm(left: usize, right: usize, top: usize, bottom: usize) -> (i64, i64) {
+    let occupied = [left, right, top, bottom].into_iter().filter(|count| *count > 0).count();
+    let floor = if occupied > 1 { MIN_BODY_SPAN_NM } else { PIN_PITCH_NM };
     let span = |max_pins: usize| -> i64 {
         let slots = i64::try_from(max_pins).unwrap_or(i64::MAX).saturating_add(1);
-        slots.saturating_mul(PIN_PITCH_NM).max(MIN_BODY_SPAN_NM)
+        slots.saturating_mul(PIN_PITCH_NM).max(floor)
     };
     (span(top.max(bottom)), span(left.max(right)))
 }

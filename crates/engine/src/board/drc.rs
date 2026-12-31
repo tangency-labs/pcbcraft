@@ -10,7 +10,8 @@
 //! give the same report. Analytic zone fill shares connectivity and spacing checks.
 //! Silkscreen clearance and solder-mask bridge checks use the plotted same-side solder-mask
 //! openings, and the optional minimum solder mask sliver measures the strips of mask left between
-//! those openings.
+//! those openings. Matching groups are checked as `pcb.matching_group_report` evaluates them,
+//! against the same zone fill as the other checks.
 use super::{
     clearance::{BoardGeometry, Object as Item},
     drawing::Drawing,
@@ -27,7 +28,7 @@ use crate::{CommandError, Session, schematic::Point};
 use pcbcraft_geometry::planar::Regions;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 
 /// Check the addressed board against explicit rules; returns a report and edits nothing.
@@ -80,9 +81,9 @@ impl Default for Page {
 }
 
 /// An opaque position in the canonical finding order: the key of the last finding a page
-/// listed. Serialized as unpadded URL-safe base64 of the key's JSON, so clients pass it back
-/// unchanged; a cursor stays meaningful as a position even when the findings changed, and
-/// [`Report::stale`] tells the caller whether they did.
+/// listed. Pass the versioned, unpadded URL-safe base64 string back unchanged. Engines
+/// using the earlier bare key cannot interpret per-kind ordinals or abbreviated item keys;
+/// incompatible cursors are rejected in both directions. Restart without `after` in that case.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Cursor(Key);
 
@@ -96,27 +97,59 @@ impl Cursor {
     }
 
     /// Whether `kind` stores a fixed-size digest tag in the cursor's `items` slot so large
-    /// component item lists never exceed [`MAX_CURSOR_LEN`].
+    /// component item lists, or a matching group member's measured route objects, never exceed
+    /// [`MAX_CURSOR_LEN`]. Each such kind's checker restores the full items before it streams
+    /// findings of that kind; until then the page is marked stale.
     fn is_compact_kind(kind: Kind) -> bool {
-        matches!(kind, Kind::SolderMaskBridge | Kind::JumperNets)
+        matches!(
+            kind,
+            Kind::SolderMaskBridge | Kind::JumperNets | Kind::MatchingGroupLength | Kind::MatchingGroupPairSkew | Kind::MatchingGroupUnchecked
+        )
+    }
+
+    /// Whether an oversized ordinary key needs a first pass to recover its full item list.
+    fn compact(&self) -> bool {
+        matches!(self.0.3.as_slice(), [tag] if tag.starts_with("@finding:"))
+    }
+
+    /// Measure the same versioned payload that goes on the wire, including its envelope.
+    fn payload(key: &Key) -> serde_json::Result<Vec<u8>> {
+        serde_json::to_vec(&(Self::VERSION, key))
+    }
+
+    /// Version 2 uses per-kind ordinals and supports replay of oversized ordinary keys.
+    const VERSION: u8 = 2;
+
+    /// Keep component tags for bridge/jumper findings and abbreviate other keys only when
+    /// the complete base64 cursor would exceed the wire limit.
+    fn boundary(key: &Key, violation: &Violation) -> Self {
+        let items = if Self::is_compact_kind(key.0) {
+            Self::compact_tag(violation)
+        } else if Self::payload(key).is_ok_and(|bytes| bytes.len() > MAX_CURSOR_LEN / 4 * 3) {
+            vec![format!("@finding:{}", Self::compact_tag(violation)[0])]
+        } else {
+            key.3.clone()
+        };
+        Self((key.0, key.1, key.2, items, key.4))
     }
 
     /// Read a cursor as [`Self`] serializes it; text longer than [`MAX_CURSOR_LEN`], invalid
-    /// base64, or a payload that is not a canonical key is `None`.
+    /// base64, a bare legacy key, unknown versions and malformed keys return `None`.
     pub fn parse(text: &str) -> Option<Self> {
         use base64::Engine as _;
         if text.is_empty() || text.len() > MAX_CURSOR_LEN {
             return None;
         }
         let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(text).ok()?;
-        serde_json::from_slice(&bytes).ok().map(Self)
+        let (version, key): (u8, Key) = serde_json::from_slice(&bytes).ok()?;
+        (version == Self::VERSION).then_some(Self(key))
     }
 }
 
 impl Serialize for Cursor {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         use base64::Engine as _;
-        let json = serde_json::to_vec(&self.0).map_err(serde::ser::Error::custom)?;
+        let json = Self::payload(&self.0).map_err(serde::ser::Error::custom)?;
         serializer.serialize_str(&base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(json))
     }
 }
@@ -132,7 +165,11 @@ impl Fingerprint {
     /// Add one finding's digest; the result does not depend on the order findings arrive in.
     fn add(&mut self, violation: &Violation) {
         use sha2::{Digest, Sha256};
-        let digest = Sha256::digest(serde_json::to_vec(violation).unwrap_or_default());
+        let mut bytes = Vec::new();
+        if violation.serialize_fields(&mut serde_json::Serializer::new(&mut bytes), false).is_err() {
+            bytes.clear();
+        }
+        let digest = Sha256::digest(bytes);
         for (lane, chunk) in self.0.iter_mut().zip(digest.as_chunks::<8>().0) {
             *lane = lane.wrapping_add(u64::from_be_bytes(*chunk));
         }
@@ -192,7 +229,7 @@ impl Page {
                 value
                     .as_str()
                     .and_then(Cursor::parse)
-                    .ok_or_else(|| CommandError::InvalidParams("after must be the next cursor of an earlier report".into()))
+                    .ok_or_else(|| CommandError::InvalidParams("invalid or incompatible after cursor; restart without after".into()))
             })
             .transpose()?;
         if after.is_some() && params.get("offset").is_some() {
@@ -220,12 +257,23 @@ impl Page {
 }
 
 pub use super::relations::advisory::RelationAdvisory;
+mod reporting;
+pub(crate) use reporting::Origin;
+#[cfg(test)]
+mod finding_tests;
 pub mod waivers;
 pub use waivers::Measure;
 
 #[cfg(test)]
 std::thread_local! {
     static JUMPER_PAD_INDEX_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static OUTLINE_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Return and reset this thread's count of [`BoardView::outline_edges`] builds.
+#[cfg(test)]
+pub(super) fn take_outline_builds() -> usize {
+    OUTLINE_BUILDS.with(|count| count.replace(0))
 }
 
 /// The shared effective board defaults; hard limits and preferences have distinct fields.
@@ -308,6 +356,15 @@ pub enum Kind {
     /// A decoupling tie names a part or pin that is gone, or no pads that share a net, or pads
     /// whose distance cannot be measured.
     DecouplingUnavailable,
+    /// A matching group member's routed length is further from the group's target than its
+    /// tolerance allows, as `pcb.matching_group_report` evaluates it.
+    MatchingGroupLength,
+    /// A differential pair member of a matching group has more skew between its sides than the
+    /// group's `max_pair_skew_nm`.
+    MatchingGroupPairSkew,
+    /// A matching group member could not be measured, or the group has no settled target, so
+    /// its lengths were not checked; the message gives the reason.
+    MatchingGroupUnchecked,
     RuleArea,
     /// One internal wire-jumper group (or connected set of overlapping jumper groups) of a placed
     /// footprint has pads on distinct intended nets, so the part itself joins those nets.
@@ -316,7 +373,7 @@ pub enum Kind {
 
 impl Kind {
     /// Every kind in report order.
-    pub const ALL: [Self; 39] = [
+    pub const ALL: [Self; 42] = [
         Self::ZoneNetUnavailable,
         Self::ZoneDisconnected,
         Self::ThermalSpokes,
@@ -354,9 +411,111 @@ impl Kind {
         Self::ParallelRunUnavailable,
         Self::DecouplingDistance,
         Self::DecouplingUnavailable,
+        Self::MatchingGroupLength,
+        Self::MatchingGroupPairSkew,
+        Self::MatchingGroupUnchecked,
         Self::RuleArea,
         Self::JumperNets,
     ];
+}
+
+/// All selectable kinds in canonical order, including kinds absent from the current page.
+pub const FINDING_KINDS: &[Kind] = &Kind::ALL;
+
+/// Review severity does not change the board verdict: an incomplete check is not a pass.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Severity {
+    Error,
+    Warning,
+}
+
+impl Kind {
+    /// Incomplete checks are warnings; other findings are errors. Both prevent a pass.
+    pub fn severity(self) -> Severity {
+        if self.is_incomplete() { Severity::Warning } else { Severity::Error }
+    }
+}
+
+/// Exact alternatives within each dimension; all active dimensions must match.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct Filter {
+    pub severities: BTreeSet<Severity>,
+    pub kinds: BTreeSet<Kind>,
+    pub nets: BTreeSet<String>,
+}
+
+impl Filter {
+    /// Empty lists leave that dimension unrestricted.
+    pub fn active(&self) -> bool {
+        !self.severities.is_empty() || !self.kinds.is_empty() || !self.nets.is_empty()
+    }
+
+    /// Omitted criteria select the legacy report. Supplying even one empty array opts into
+    /// the review fields without restricting that dimension. Reject malformed lists up front.
+    fn from_params(params: &Value) -> Result<Option<Self>, CommandError> {
+        if ["kinds", "nets", "severities"].iter().all(|name| params.get(*name).is_none()) {
+            return Ok(None);
+        }
+        let kinds = params.get("kinds").map(parse_kinds).transpose().map_err(|e| CommandError::InvalidParams(e.into()))?.unwrap_or_default();
+        let nets = params.get("nets").map(parse_nets).transpose().map_err(|e| CommandError::InvalidParams(e.into()))?.unwrap_or_default();
+        let severities =
+            params.get("severities").map(parse_severities).transpose().map_err(|e| CommandError::InvalidParams(e.into()))?.unwrap_or_default();
+        Ok(Some(Self { severities, kinds, nets }))
+    }
+}
+
+/// Deduplicate severity names; reject anything but an array of `error` or `warning`.
+pub(crate) fn parse_severities(value: &Value) -> Result<BTreeSet<Severity>, &'static str> {
+    let error = "severities must be an array of error or warning";
+    value
+        .as_array()
+        .ok_or(error)?
+        .iter()
+        .map(|v| match v.as_str() {
+            Some("error") => Ok(Severity::Error),
+            Some("warning") => Ok(Severity::Warning),
+            _ => Err(error),
+        })
+        .collect()
+}
+
+/// Accept only arrays of known finding kind strings, returning distinct kinds.
+pub(crate) fn parse_kinds(value: &Value) -> Result<BTreeSet<Kind>, &'static str> {
+    let error = "kinds must be an array of finding kinds";
+    value
+        .as_array()
+        .ok_or(error)?
+        .iter()
+        .map(|v| {
+            if !v.is_string() {
+                return Err(error);
+            }
+            serde_json::from_value(v.clone()).map_err(|_| error)
+        })
+        .collect()
+}
+
+/// Deduplicate exact names without trimming. Reject non-arrays, non-strings, blanks and controls.
+pub(crate) fn parse_nets(value: &Value) -> Result<BTreeSet<String>, &'static str> {
+    let error = "nets must be an array of nonblank names without controls";
+    value
+        .as_array()
+        .ok_or(error)?
+        .iter()
+        .map(|v| v.as_str().filter(|name| !name.trim().is_empty() && !name.chars().any(char::is_control)).map(str::to_owned).ok_or(error))
+        .collect()
+}
+
+/// Match Rust's Unicode White_Space and control sets explicitly: ECMA `\\s` differs from
+/// `str::trim` for some scalars. Do not impose the authored label length on a
+/// display name: qualification adds a hierarchy path and potentially a collision suffix.
+pub(crate) fn net_schema() -> Value {
+    json!({
+        "type":"string", "minLength":1,
+        "pattern":r"[^\u0009-\u000D\u0020\u0085\u00A0\u1680\u2000-\u200A\u2028\u2029\u202F\u205F\u3000]",
+        "not":{"pattern":r"[\u0000-\u001F\u007F-\u009F]"}
+    })
 }
 
 /// Intended membership named by a short, jumper-net or unconnected finding. `net` is snapshot-local
@@ -393,29 +552,59 @@ pub(crate) struct ClearanceMeasurement {
 /// definition), or track/via UUIDs.
 /// A copper item or non-plated hole inside a board cut-out also lists the cut-out's Board
 /// Outline drawing UUID.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Violation {
+    pub(crate) origin: Origin,
     pub kind: Kind,
     pub message: String,
     pub at: Point,
     pub items: Vec<String>,
-    #[serde(skip)]
     pub(crate) clearance: Option<ClearanceMeasurement>,
     /// Conflicting memberships for short, jumper-net and solder-mask bridge findings, the one membership of an
     /// unconnected finding when it resolves, or the two nets of a parallel run; absent from other
     /// kinds. Copper item references above and logical terminals here belong to the checked board
     /// snapshot.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub nets: Vec<ShortNet>,
     /// The measured value and the limit it missed, for findings that have one.
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub measure: Option<Measure>,
 }
 
+/// Whole-board outcome after waivers, before any review filters or paging.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Overall {
+    pub counts: BTreeMap<Kind, usize>,
+    pub total: usize,
+    pub errors: usize,
+    pub warnings: usize,
+    pub passed: bool,
+}
+
+/// Review information is always available to the card. On the wire the two fields travel
+/// together, and only when the caller used the filter API (including explicit empty lists).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Review {
+    /// Criteria applied before counting, fingerprinting and paging.
+    pub filter: Filter,
+    /// The unfiltered, post-waiver outcome, even on an empty page.
+    pub overall: Overall,
+    #[serde(skip)]
+    legacy: bool,
+}
+
+impl Review {
+    /// Preserve the strict v1 shape for requests that predate the filter API.
+    fn legacy(&self) -> bool {
+        self.legacy
+    }
+}
+
 /// The result of one check. `violations` lists one page of the canonical finding order;
-/// `counts` and `total` cover every finding.
+/// `counts` and `total` cover every matching finding.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Report {
+    /// Filter and board-wide summary, flattened into the v2 report.
+    #[serde(flatten, skip_serializing_if = "Review::legacy")]
+    pub review: Review,
     #[serde(serialize_with = "super::rules::serialize_resolved")]
     pub rules: Rules,
     /// Drill-spacing minimums used by this check; omitted when neither is set.
@@ -434,8 +623,11 @@ pub struct Report {
     pub class_rules: Option<super::class_rules::Context>,
     /// At most `limit` findings starting at canonical position `offset`.
     pub violations: Vec<Violation>,
+    /// Rows immediately before this page tied with its first canonical key, excluding ordinal.
+    #[serde(skip)]
+    leading_ties: usize,
     pub counts: BTreeMap<Kind, usize>,
-    /// Every finding, listed or not. Waived findings are not counted.
+    /// Every match, listed or not. Waived findings are not counted.
     pub total: usize,
     /// Findings the board's waivers cover, on every page.
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -468,33 +660,114 @@ pub struct Report {
     pub relations: Option<RelationAdvisory>,
 }
 
-/// Canonical finding order: kind, position, items, then discovery order, which makes every key
-/// unique and matches the synchronous stable sort.
+impl Report {
+    /// Position among findings with the same kind, marker and items, even across pages.
+    /// Use only to break otherwise indistinguishable ties, never as an object identifier.
+    pub fn tie_index(&self, local: usize) -> Option<usize> {
+        let row = self.violations.get(local)?;
+        let start = self.violations[..local].partition_point(|v| v.kind != row.kind || v.at != row.at || v.items != row.items);
+        Some(if start == 0 { self.leading_ties + local } else { local - start })
+    }
+
+    /// Resolve a finding from this report to its parallel limit, independent of the saved
+    /// rule order and the order of the two interchangeable class selectors.
+    pub fn parallel_rule(&self, finding: &Violation) -> Option<super::rules::ParallelRun> {
+        let Origin::Parallel(index) = finding.origin else { return None };
+        let mut rule = *self.parallel_runs.get(index)?;
+        rule.classes.sort_unstable();
+        Some(rule)
+    }
+}
+
+/// Canonical finding order: kind, position, items, then discovery order within that kind.
+/// Interleaving different checks must not change the cursor for an otherwise identical page.
 type Key = (Kind, i64, i64, Vec<String>, usize);
+
+/// Tied rows are contiguous in canonical order; only their discovery ordinals differ.
+fn tied(a: &Key, b: &Key) -> bool {
+    a.0 == b.0 && a.1 == b.1 && a.2 == b.2 && a.3 == b.3
+}
 
 /// Count every finding while retaining at most [`Page::retained`] of them: the smallest keys,
 /// or in cursor mode the smallest keys after the cursor. Memory for listed detail is therefore
 /// bounded by [`MAX_RETAINED`] whatever the board's finding count or the requested position.
 #[derive(Default)]
 struct Findings {
+    overall_counts: BTreeMap<Kind, usize>,
+    filter: Option<Filter>,
+    net_items: BTreeSet<String>,
+    row: usize,
+    membership: usize,
     listed: BTreeMap<Key, Violation>,
     counts: BTreeMap<Kind, usize>,
     ambiguous_outlines: std::collections::BTreeSet<Vec<String>>,
     total: usize,
     /// Findings at or before the page's `after` cursor; zero in offset mode.
     before: usize,
+    /// Of those skipped rows, how many tie with the cursor before comparing ordinals.
+    before_tied: usize,
     /// Fail closed until replay verifies a compact cursor's identity.
     stale_compact: bool,
+    // An oversized boundary needs one lookup pass before ordinary ordered retention.
+    // Never compare abbreviated IDs against the canonical item vectors.
+    resolved: Option<Cursor>,
     fingerprint: Fingerprint,
     page: Page,
     waivers: waivers::Applied,
 }
 
 impl Findings {
+    /// Index items from the captured copper membership and active zone UUIDs. Each budget unit
+    /// processes one row or one additional membership of a multi-net copper item; ordered inserts
+    /// avoid an all-items rehash in any batch. Dropping the owning job discards the partial index.
+    fn prepare(&mut self, view: BoardView<'_>, geometry: &BoardGeometry, budget: usize) -> bool {
+        let Some(filter) = &self.filter else { return true };
+        let names = &filter.nets;
+        if names.is_empty() {
+            return true;
+        }
+        let zones = view.zones();
+        let total = geometry.items.len() + zones.len();
+        for _ in 0..budget {
+            if self.row == total {
+                break;
+            }
+            if let Some(item) = geometry.items.get(self.row) {
+                let exact = self.membership == 0 && item.net.as_ref().is_some_and(|name| names.contains(name));
+                let member = item.intended_nets.get(self.membership).and_then(|id| geometry.intent.names.get(id));
+                if exact || member.is_some_and(|label| names.contains(label)) {
+                    self.net_items.insert(item.name.clone());
+                } else if self.membership + 1 < item.intended_nets.len() && !geometry.intent.names.is_empty() {
+                    self.membership += 1;
+                    continue;
+                }
+            } else {
+                let zone = &zones[self.row - geometry.items.len()];
+                if view.project().borrowed_electrical_connectivity().active_net_name(zone.net).is_some_and(|name| names.contains(name)) {
+                    self.net_items.insert(zone.id.to_string());
+                }
+            }
+            self.row += 1;
+            self.membership = 0;
+        }
+        self.row == total
+    }
+
     /// Collect findings for one page of the canonical order.
     fn new(page: Page) -> Self {
         let stale_compact = page.after.as_ref().is_some_and(|after| Cursor::is_compact_kind(after.0.0));
         Self { page, stale_compact, ..Self::default() }
+    }
+
+    /// During compact boundary lookup count matches but do not publish a partial page.
+    fn resolving(&self) -> bool {
+        self.page.after.as_ref().is_some_and(Cursor::compact)
+    }
+
+    /// Take the recovered full key for a second pass. A missing boundary stays stale.
+    fn replay(&mut self) -> Option<Page> {
+        let after = self.resolved.take()?;
+        Some(Page { after: Some(after), ..self.page.clone() })
     }
 
     /// Collect findings for one page, setting aside those the board's waivers cover.
@@ -505,26 +778,59 @@ impl Findings {
     /// Retain bounded detail without losing totals; board-level outline findings are reported
     /// once. A finding at or before the page's cursor is counted but never retained.
     fn push(&mut self, violation: Violation) {
-        if violation.kind == Kind::NoOutline && self.counts.contains_key(&Kind::NoOutline) {
+        if violation.kind == Kind::NoOutline && self.overall_counts.contains_key(&Kind::NoOutline) {
             return;
         }
         if violation.kind == Kind::AmbiguousOutline && !self.ambiguous_outlines.insert(violation.items.clone()) {
             return;
         }
-        self.push_ordered(violation, self.total);
+        self.collect(violation, None, None);
     }
 
     /// Compact-cursor kinds (`SolderMaskBridge`, `JumperNets`) use a snapshot-local component
     /// ordinal so a compact cursor can recover the item tie-breaker before streaming findings
     /// of that kind. Findings covered by board waivers are set aside here for all kinds.
     fn push_ordered(&mut self, violation: Violation, ordinal: usize) {
+        self.collect(violation, Some(ordinal), None);
+    }
+
+    /// Matching groups can supply net names independently of the finding's physical addresses.
+    fn collect(&mut self, violation: Violation, ordinal: Option<usize>, groups: Option<&super::matching_groups::findings::Evaluation<'_>>) {
         let Some(violation) = self.waivers.take(violation) else { return };
+        *self.overall_counts.entry(violation.kind).or_default() += 1;
+        if let Some(filter) = &self.filter {
+            if !filter.severities.is_empty() && !filter.severities.contains(&violation.kind.severity()) {
+                return;
+            }
+            if !filter.kinds.is_empty() && !filter.kinds.contains(&violation.kind) {
+                return;
+            }
+            if !filter.nets.is_empty()
+                && !violation.items.iter().any(|id| self.net_items.contains(id))
+                && !violation.nets.iter().any(|net| filter.nets.contains(&net.name))
+                && !groups.is_some_and(|groups| groups.member_matches_net(&violation, &filter.nets))
+            {
+                return;
+            }
+        }
+        // The synchronous and resumable checkers can emit different kinds in different
+        // phases. Only earlier matches of this kind can break a tie in the canonical key.
+        let ordinal = ordinal.unwrap_or_else(|| self.counts.get(&violation.kind).copied().unwrap_or_default());
         let key = (violation.kind, violation.at.x_nm, violation.at.y_nm, violation.items.clone(), ordinal);
         self.fingerprint.add(&violation);
         *self.counts.entry(violation.kind).or_default() += 1;
         self.total += 1;
-        if self.page.after.as_ref().is_some_and(|after| key <= after.0) {
+        if self.resolving() {
+            if self.page.after.as_ref().is_some_and(|after| after.0.4 == ordinal && *after == Cursor::boundary(&key, &violation)) {
+                self.resolved = Some(Cursor(key));
+            }
+            return;
+        }
+        if let Some(after) = &self.page.after
+            && key <= after.0
+        {
             self.before += 1;
+            self.before_tied += usize::from(tied(&key, &after.0));
             return;
         }
         let retained = self.page.retained();
@@ -544,24 +850,40 @@ impl Findings {
     /// at or past the end lists nothing and has no next page. A page that names a fingerprint
     /// is marked stale when this check's fingerprint differs.
     fn finish(self, view: BoardView<'_>, effective: super::rules::Effective, class_rules: Option<super::class_rules::Context>) -> Report {
+        let missing_boundary = self.resolving();
         let Page { offset, after, limit, fingerprint: requested } = self.page;
         let (offset, skip) = if after.is_some() { (self.before, 0) } else { (offset, offset) };
+        let leading_ties = match (self.listed.keys().nth(skip), &after) {
+            (Some(first), Some(cursor)) if tied(first, &cursor.0) => self.before_tied,
+            (Some(first), None) => self.listed.keys().take(skip).filter(|key| tied(key, first)).count(),
+            _ => 0,
+        };
         let listed: Vec<_> = self.listed.into_iter().skip(skip).take(limit).collect();
         let end = offset.saturating_add(listed.len());
-        let more = end < self.total;
-        let next = listed.last().filter(|_| more).map(|(key, violation)| {
-            if Cursor::is_compact_kind(key.0) { Cursor((key.0, key.1, key.2, Cursor::compact_tag(violation), key.4)) } else { Cursor(key.clone()) }
-        });
-        let complete = !self.counts.keys().any(|kind| kind.is_incomplete());
-        let (waived, stale_waivers) = self.waivers.finish(view, complete);
+        let more = !missing_boundary && end < self.total;
+        let next = listed.last().filter(|_| more).map(|(key, violation)| Cursor::boundary(key, violation));
+        let total: usize = self.overall_counts.values().sum();
+        let incomplete: Vec<Kind> = self.overall_counts.keys().copied().filter(|kind| kind.is_incomplete()).collect();
+        let warnings: usize = self.overall_counts.iter().filter(|(kind, _)| kind.is_incomplete()).map(|(_, n)| n).sum();
+        let (mut waived, stale_waivers) = self.waivers.finish(view, &incomplete);
+        let mut violations: Vec<_> = listed.into_iter().map(|(_, violation)| violation).collect();
+        for finding in violations.iter_mut().chain(waived.iter_mut().map(|entry| &mut entry.finding)) {
+            finding.identify(effective.values);
+        }
         Report {
+            review: Review {
+                legacy: self.filter.is_none(),
+                filter: self.filter.unwrap_or_default(),
+                overall: Overall { counts: self.overall_counts, total, errors: total - warnings, warnings, passed: total == 0 },
+            },
             rules: effective.values,
             hole_spacing: effective.hole_spacing,
             solder_mask: effective.solder_mask,
             parallel_runs: effective.parallel_runs,
             sources: effective.sources,
             class_rules,
-            violations: listed.into_iter().map(|(_, violation)| violation).collect(),
+            violations,
+            leading_ties,
             counts: self.counts,
             total: self.total,
             waived,
@@ -571,7 +893,7 @@ impl Findings {
             next_offset: more.then_some(end),
             next,
             fingerprint: self.fingerprint,
-            stale: if self.stale_compact { Some(true) } else { requested.map(|requested| requested != self.fingerprint) },
+            stale: if self.stale_compact || missing_boundary { Some(true) } else { requested.map(|requested| requested != self.fingerprint) },
             relations: RelationAdvisory::capture(view.project()),
         }
     }
@@ -598,6 +920,7 @@ fn push_unrouted(view: BoardView<'_>, ratsnest: Result<super::ratsnest::Ratsnest
         Err(reason) => {
             if view.footprints().next().is_some() {
                 found.push(Violation {
+                    origin: Origin::Standard,
                     kind: Kind::UnconnectedUnavailable,
                     message: format!("Unrouted connections were not checked: {reason}"),
                     at: Point { x_nm: 0, y_nm: 0 },
@@ -630,6 +953,7 @@ fn unrouted(name: Option<String>, line: &super::ratsnest::Airwire) -> Violation 
     terminals.sort();
     terminals.dedup();
     Violation {
+        origin: Origin::Standard,
         kind: Kind::Unconnected,
         message: name.as_ref().map_or_else(|| "Unrouted connection".into(), |name| format!("Unrouted connection on net {name}")),
         at: midpoint(line.from.position, line.to.position),
@@ -713,7 +1037,8 @@ fn clearance_message(a: &Item, b: &Item, distance: f64, clearance_nm: i64) -> St
         return if distance <= 0. {
             "Non-plated hole touches copper".into()
         } else {
-            format!("Non-plated hole to copper clearance {} is below the {} rule", mm(distance), mm(clearance_nm as f64))
+            let (gap, rule) = crate::board::gap_text::gap_and_rule_mm(distance, clearance_nm as f64);
+            format!("Non-plated hole to copper clearance {gap} is below the {rule} rule")
         };
     }
     let nets = match (&a.net, &b.net) {
@@ -723,21 +1048,25 @@ fn clearance_message(a: &Item, b: &Item, distance: f64, clearance_nm: i64) -> St
     if distance <= 0. {
         format!("Copper touches{nets}")
     } else {
-        format!("Clearance {} is below the {} rule{nets}", mm(distance), mm(clearance_nm as f64))
+        let (gap, rule) = crate::board::gap_text::gap_and_rule_mm(distance, clearance_nm as f64);
+        format!("Clearance {gap} is below the {rule} rule{nets}")
     }
 }
 
 /// Use the full check's item order for text and a canonical item key for the report.
-fn clearance_finding(items: &[Item], decision: super::clearance::Decision) -> Option<Violation> {
-    if !decision.clearance_violation {
+fn clearance_finding(geometry: &BoardGeometry, decision: super::clearance::Decision) -> Option<Violation> {
+    if !decision.reportable() {
         return None;
     }
-    let (a, b) = (&items[decision.first?], &items[decision.second]);
+    let first = decision.first?;
+    let (a, b) = (&geometry.items[first], &geometry.items[decision.second]);
     let message = clearance_message(a, b, decision.gap_nm, decision.clearance_nm);
     let mut names = vec![a.name.clone(), b.name.clone()];
     names.sort();
     let clearance = Some(ClearanceMeasurement { gap_nm_bits: decision.gap_nm.to_bits(), required_nm: decision.clearance_nm });
+    let pad_limit = !a.mechanical && !b.mechanical && decision.clearance_nm == a.local_clearance_nm.max(b.local_clearance_nm);
     Some(Violation {
+        origin: Origin::pair(geometry.lands.get(first), geometry.lands.get(decision.second), pad_limit),
         kind: Kind::Clearance,
         message,
         at: clearance_marker(a, b),
@@ -768,6 +1097,7 @@ fn capture_class_rules(
         Ok(_) => return None,
         Err(error) => {
             found.push(Violation {
+                origin: Origin::Standard,
                 kind: Kind::UnsupportedNetClasses,
                 message: error.to_string(),
                 at: Point { x_nm: 0, y_nm: 0 },
@@ -824,16 +1154,25 @@ fn capture_class_rules(
     }
     for ((_, message), items) in conflicts {
         let at = geometry.items.iter().find(|item| items.contains(&item.name)).map_or(Point { x_nm: 0, y_nm: 0 }, |item| item.at);
-        found.push(Violation { kind: Kind::NetClassConflict, message, at, items, clearance: None, nets: Vec::new(), measure: None });
+        found.push(Violation {
+            origin: Origin::Standard,
+            kind: Kind::NetClassConflict,
+            message,
+            at,
+            items,
+            clearance: None,
+            nets: Vec::new(),
+            measure: None,
+        });
     }
     Some(context)
 }
 
 impl BoardView<'_> {
-    /// Resolve strictly closed stock for a synchronous opt-in operation. Unlike ordinary fill
-    /// and design checks, this operation cannot infer intent from open or meeting boundaries.
-    /// Bound the resolver's pairwise work before admitting input, including footprint paths.
-    pub(super) fn closed_stock_bounds(self) -> Result<[i64; 4], String> {
+    /// Validate strictly closed stock for synchronous opt-in operations (whole-board and
+    /// outline-tied plane generation). Bounds the resolver's pairwise work before admitting input,
+    /// including footprint paths.
+    fn validated_closed_outline(self) -> Result<Outline, String> {
         const MAX_PATHS: usize = 128;
         const MAX_VERTICES: usize = 4096;
         const MAX_CONTOURS: usize = 64;
@@ -892,6 +1231,14 @@ impl BoardView<'_> {
         if stock.is_empty() {
             return Err("Draw a closed Board Outline before generating a full-board zone.".into());
         }
+        Ok(outline)
+    }
+
+    /// Resolve strictly closed stock for a synchronous opt-in operation. Unlike ordinary fill
+    /// and design checks, this operation cannot infer intent from open or meeting boundaries.
+    /// Bound the resolver's pairwise work before admitting input, including footprint paths.
+    pub(super) fn closed_stock_bounds(self) -> Result<[i64; 4], String> {
+        let outline = self.validated_closed_outline()?;
         // Voids are enclosed and cannot widen their aggregate envelope. Each contour carries
         // its exact integer extrema; keep those rather than rounding the kernel's millimetres
         // back to nanometres, which could expand a coordinate past the native limit.
@@ -901,6 +1248,39 @@ impl BoardView<'_> {
             .map(|polygon| polygon.bounds)
             .reduce(|a, b| [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])])
             .ok_or_else(|| "The Board Outline has no closed contours.".into())
+    }
+
+    /// Resolve the sole straight closed exterior contour of the board stock, ignoring enclosed
+    /// cutouts (which normal fill clips). Refuses open, curved, self-crossing or multi-exterior
+    /// outlines. Any circular-arc edge, on the exterior or on a cut-out, is refused up front:
+    /// the contour resolver below works on vertices only and would flatten an arc to its chord.
+    pub(super) fn closed_stock_exterior(self) -> Result<Vec<Point>, String> {
+        const CURVED: &str = "An outline-tied or pulled-back plane needs a Board Outline of straight edges; curved Board Outline edges, including circular cut-outs, are not supported. Replace the arcs with straight segments, break the outline tie, or draw an ordinary zone.";
+        // Footprint-owned outline paths carry no arcs, so the authored drawings decide this.
+        if self.authored_outline().iter().any(|drawing| !drawing.arcs.is_empty()) {
+            return Err(CURVED.into());
+        }
+        let outline = self.validated_closed_outline()?;
+        if outline.polygons.iter().any(|polygon| polygon.curved) {
+            return Err(CURVED.into());
+        }
+        let paths: Vec<_> = outline
+            .polygons
+            .iter()
+            .map(|polygon| pcbcraft_geometry::substrate::OutlinePath {
+                points: polygon.edges.iter().map(|edge| pcbcraft_geometry::substrate::BoardPoint([edge.start().x_nm, edge.start().y_nm])).collect(),
+                closed: true,
+            })
+            .collect();
+        let exteriors = pcbcraft_geometry::substrate::outline_exteriors(&paths).map_err(|error| format!("Invalid Board Outline: {error}"))?;
+        match exteriors.as_slice() {
+            [] => Err("Draw a closed Board Outline before generating a full-board zone.".into()),
+            [sole] => Ok(sole.iter().map(|&pcbcraft_geometry::substrate::BoardPoint([x_nm, y_nm])| Point { x_nm, y_nm }).collect()),
+            _ => Err(
+                "The Board Outline has multiple separate exteriors. An outline-tied or pulled-back plane requires a single closed exterior contour."
+                    .into(),
+            ),
+        }
     }
 
     /// Native and isolated browser zone diagnostics share the same stable finding mapping.
@@ -919,6 +1299,7 @@ impl BoardView<'_> {
             let mut items = vec![problem.zone.to_string()];
             items.extend(problem.items);
             found.push(Violation {
+                origin: Origin::Standard,
                 kind,
                 message: problem.message,
                 at: problem.at,
@@ -977,7 +1358,7 @@ impl BoardView<'_> {
                 if let Some(first) = decision.first.filter(|&first| geometry.items[first].name > geometry.items[decision.second].name) {
                     (decision.first, decision.second) = (Some(decision.second), first);
                 }
-                clearance_finding(&geometry.items, decision)
+                clearance_finding(&geometry, decision)
             });
         let (mut total, mut first) = (0, BTreeMap::new());
         for finding in findings {
@@ -995,9 +1376,10 @@ impl BoardView<'_> {
 
     /// Report an unavailable check without publishing partial findings; its single finding is
     /// listed only when `page` covers canonical position 0.
-    fn unsupported_geometry(self, effective: &super::rules::Effective, page: Page, message: String) -> Report {
-        let mut found = Findings::with_waivers(page, self);
+    fn unsupported_geometry(self, effective: &super::rules::Effective, page: Page, filter: Option<Filter>, message: String) -> Report {
+        let mut found = Findings { filter, ..Findings::with_waivers(page, self) };
         found.push(Violation {
+            origin: Origin::Standard,
             kind: Kind::UnsupportedGeometry,
             message,
             at: Point { x_nm: 0, y_nm: 0 },
@@ -1014,6 +1396,37 @@ impl BoardView<'_> {
         found.finish(self, effective.clone(), None)
     }
 
+    /// Stream the board's matching group findings into `found`, measured against the checker's
+    /// zone `fill` (`None`: no completed fill, so zones take part by their authored outlines).
+    /// See [`Self::push_matching_group_findings`].
+    fn check_matching_groups(self, fill: Option<std::sync::Arc<super::fill::Fill>>, found: &mut Findings) {
+        if let Some(evaluation) = self.matching_group_evaluation(fill) {
+            Self::push_matching_group_findings(&evaluation, found);
+        }
+    }
+
+    /// Stream the findings of an `evaluation` of this board's matching groups into `found`.
+    /// A page continuing after a matching group finding names it by a compact cursor; before
+    /// any finding is pushed, the full item tie-breaker is restored from the finding whose
+    /// kind, position and digest match, which also clears the page's stale mark. When no
+    /// finding matches, the findings changed and the page stays stale.
+    fn push_matching_group_findings(evaluation: &super::matching_groups::findings::Evaluation<'_>, found: &mut Findings) {
+        let matching = |kind: Kind| matches!(kind, Kind::MatchingGroupLength | Kind::MatchingGroupPairSkew | Kind::MatchingGroupUnchecked);
+        if found.stale_compact && found.page.after.as_ref().is_some_and(|after| matching(after.0.0)) {
+            evaluation.for_each_finding(&mut |violation: Violation| {
+                if found.stale_compact
+                    && let Some(after) = &mut found.page.after
+                    && (after.0.0, after.0.1, after.0.2) == (violation.kind, violation.at.x_nm, violation.at.y_nm)
+                    && after.0.3 == Cursor::compact_tag(&violation)
+                {
+                    after.0.3 = violation.items;
+                    found.stale_compact = false;
+                }
+            });
+        }
+        evaluation.for_each_finding(&mut |violation| found.collect(violation, None, Some(evaluation)));
+    }
+
     /// Sync and incremental checks retain identical request provenance and object policy.
     /// Every finding is computed and counted; only `page` of the canonical order is listed.
     pub(super) fn check_design_resolved(self, effective: super::rules::Effective, page: Page) -> Report {
@@ -1022,8 +1435,15 @@ impl BoardView<'_> {
 
     /// Return the actual edge and missing-terminal counts from the same ratsnest used by DRC.
     pub(super) fn check_design_with_connectivity(self, effective: super::rules::Effective, page: Page) -> (Report, Option<ConnectivityCounts>) {
+        self.check_filtered(effective, page, None)
+    }
+
+    /// Apply optional review criteria before paging without changing the board outcome or
+    /// ratsnest counts. Replay a recovered oversized boundary once; unsupported geometry
+    /// yields an incomplete report and no connectivity counts.
+    fn check_filtered(self, effective: super::rules::Effective, page: Page, filter: Option<Filter>) -> (Report, Option<ConnectivityCounts>) {
         let rules = effective.values;
-        let mut found = Findings::with_waivers(page.clone(), self);
+        let mut found = Findings { filter, ..Findings::with_waivers(page.clone(), self) };
         let geometry = match self
             .require_post_machining_support()
             .and_then(|()| self.require_pad_group_geometry_support())
@@ -1031,10 +1451,11 @@ impl BoardView<'_> {
             .and_then(|()| BoardGeometry::try_with_arcs(self))
         {
             Ok(geometry) => geometry,
-            Err(message) => return (self.unsupported_geometry(&effective, page, message), None),
+            Err(message) => return (self.unsupported_geometry(&effective, page, found.filter, message), None),
         };
+        found.prepare(self, &geometry, usize::MAX);
         let class_rules = capture_class_rules(self, &geometry, &effective, &mut found);
-        let holes = holes::board_holes(self, &effective.hole_spacing);
+        let holes = holes::board_holes(self);
         let items = &geometry.items;
         let (fill, problems) = super::fill::diagnostics_with_fill(self, &geometry, rules);
         Self::add_zone_problems(problems, &mut found);
@@ -1046,7 +1467,7 @@ impl BoardView<'_> {
 
         // Physical island short diagnostics remain independent of the strict clearance rule.
         for decision in geometry.clearance_pairs(rules.clearance_nm, class_rules.as_ref()) {
-            if let Some(finding) = clearance_finding(items, decision) {
+            if let Some(finding) = clearance_finding(&geometry, decision) {
                 found.push(finding);
             }
         }
@@ -1057,10 +1478,10 @@ impl BoardView<'_> {
 
         let keepouts = CopperKeepouts::new(self);
         match &keepouts {
-            Ok(keepouts) => Self::check_copper_keepouts(keepouts, items, &mut found),
+            Ok(keepouts) => Self::check_copper_keepouts(keepouts, &geometry, 0..items.len(), &mut found),
             Err(message) => Self::rule_area_error(message.clone(), &mut found),
         }
-        Self::check_outline(&self.outline_edges(), items, rules, class_rules.as_ref(), &mut found);
+        Self::check_outline(&self.outline_edges(), &geometry, 0..items.len(), rules, class_rules.as_ref(), &mut found);
         self.check_courtyards(keepouts.as_ref().ok(), &mut found);
         let mut silk = silkscreen::Capture::new(self);
         for footprint in self.footprints() {
@@ -1077,18 +1498,24 @@ impl BoardView<'_> {
         let mut parallel = parallel::ParallelCheck::new(self, &geometry, class_rules.as_ref(), &effective.parallel_runs);
         while !parallel.step(self, &geometry, 4096, &mut found) {}
         self.decoupling_violations().into_iter().for_each(|finding| found.push(finding));
+        self.check_matching_groups(fill, &mut found);
 
+        if let Some(page) = found.replay() {
+            return self.check_filtered(effective, page, found.filter);
+        }
         (found.finish(self, effective, class_rules), connectivity)
     }
 
     /// Report each copper item in a footprint rule area that forbids its kind, unless the item is
     /// on exactly one net and the area lets that net through.
-    fn check_copper_keepouts(keepouts: &CopperKeepouts, items: &[Item], found: &mut Findings) {
-        for item in items {
+    fn check_copper_keepouts(keepouts: &CopperKeepouts, geometry: &BoardGeometry, range: std::ops::Range<usize>, found: &mut Findings) {
+        for index in range {
+            let item = &geometry.items[index];
             let Some(restriction) = Restriction::for_copper(item.kind) else { continue };
             for hit in keepouts.matches(&item.contour, &item.layers, restriction, &item.intended_nets, None) {
                 match hit {
                     Ok(hit) => found.push(Violation {
+                        origin: Origin::land(geometry.lands.get(index)),
                         kind: Kind::RuleArea,
                         message: format!("Restricted copper overlaps {}.", hit.text()),
                         at: item.at,
@@ -1105,6 +1532,7 @@ impl BoardView<'_> {
 
     fn rule_area_error(message: String, found: &mut Findings) {
         found.push(Violation {
+            origin: Origin::Standard,
             kind: Kind::UnsupportedGeometry,
             message,
             at: Point { x_nm: 0, y_nm: 0 },
@@ -1125,6 +1553,7 @@ impl BoardView<'_> {
             let rules = context.map_or(rules, |context| context.limits_for(&id.to_string(), rules));
             if width < rules.min_track_width_nm {
                 found.push(Violation {
+                    origin: Origin::Standard,
                     kind: Kind::TrackWidth,
                     message: format!("Track is {} wide, below the {} minimum", mm(width as f64), mm(rules.min_track_width_nm as f64)),
                     at,
@@ -1138,6 +1567,7 @@ impl BoardView<'_> {
         for zone in self.zones() {
             let Some(hatch) = zone.options.hatch.filter(|hatch| hatch.line_width_nm < rules.min_track_width_nm) else { continue };
             found.push(Violation {
+                origin: Origin::Standard,
                 kind: Kind::TrackWidth,
                 message: format!(
                     "Hatch lines are {} wide, below the {} minimum",
@@ -1159,6 +1589,7 @@ impl BoardView<'_> {
             ] {
                 if !(min..=max).contains(&value) {
                     found.push(Violation {
+                        origin: Origin::Standard,
                         kind,
                         message: format!("{name} is {}, outside {} to {}", mm(value as f64), mm(min as f64), mm(max as f64)),
                         at: via.at,
@@ -1172,6 +1603,7 @@ impl BoardView<'_> {
             let ring = (via.diameter_nm - via.drill_nm) / 2;
             if ring < rules.min_annular_ring_nm {
                 found.push(Violation {
+                    origin: Origin::Standard,
                     kind: Kind::AnnularRing,
                     message: format!("Via annular ring is {}, below the {} minimum", mm(ring as f64), mm(rules.min_annular_ring_nm as f64)),
                     at: via.at,
@@ -1191,7 +1623,7 @@ impl BoardView<'_> {
                 return;
             };
             let measure = Some(Measure::new(value_nm as f64, if value_nm < bounds.0 { bounds.0 } else { bounds.1 }));
-            found.push(Violation { kind, message, at, items: vec![item], clearance: None, nets: Vec::new(), measure });
+            found.push(Violation { origin: Origin::Standard, kind, message, at, items: vec![item], clearance: None, nets: Vec::new(), measure });
         };
         for footprint in &self.project().board.footprints {
             let Some(definition) = self.project().board.definition_for(footprint) else { continue };
@@ -1254,6 +1686,7 @@ impl BoardView<'_> {
                 let minimum = context.map_or(rules, |context| context.limits_for(&key, rules)).min_annular_ring_nm;
                 if mouth.ring_nm < minimum as f64 {
                     found.push(Violation {
+                        origin: Origin::Standard,
                         kind: Kind::AnnularRing,
                         message: format!("Plated recess annular ring is {}, below the {} minimum", mm(mouth.ring_nm), mm(minimum as f64)),
                         at: mouth.center,
@@ -1277,6 +1710,7 @@ impl BoardView<'_> {
             let minimum = context.map_or(rules, |context| context.limits_for(&key, rules)).min_annular_ring_nm;
             if ring < minimum as f64 {
                 found.push(Violation {
+                    origin: Origin::land(Some(land)),
                     kind: Kind::AnnularRing,
                     message: format!("{kind} annular ring is {}, below the {} minimum", mm(ring), mm(minimum as f64)),
                     at: land.center,
@@ -1354,6 +1788,7 @@ impl BoardView<'_> {
         for via in self.vias() {
             if let Some(address) = via.net_assignment.filter(|a| project.via_net_state(*a) != "active") {
                 found.push(Violation {
+                    origin: Origin::Standard,
                     kind: Kind::ViaNetUnresolved,
                     message: format!(
                         "Via net assignment is {}; review or clear its target.",
@@ -1386,6 +1821,7 @@ impl BoardView<'_> {
                     None => "Assigned via island has no physical pad connection.".into(),
                 };
                 found.push(Violation {
+                    origin: Origin::Standard,
                     kind: Kind::Unconnected,
                     message,
                     at: via.at,
@@ -1404,7 +1840,9 @@ impl BoardView<'_> {
     }
 
     /// Shared island short detection used by both [`Self::copper_shorts`] and DRC. `intent` is
-    /// the snapshot's `board_intent_memberships`, captured once by the caller. When
+    /// the snapshot's `board_intent_memberships`, captured once by the caller. An island is a
+    /// short when it joins two of: distinct intended nets, and pads of distinct pins that have
+    /// no net (each such pin counts on its own; pads without a pin do not count). When
     /// `include_jumpers` is true (full DRC), also reports internal footprint jumper groups whose
     /// pads span distinct intended nets.
     fn collect_shorts<'a>(
@@ -1446,26 +1884,41 @@ impl BoardView<'_> {
             .collect();
         for island in members {
             let mut nets = BTreeMap::<usize, Vec<TerminalKey>>::new();
+            // Pads of pins without a net, by pin: each is apart from every other net and pin,
+            // so copper joining one to anything else connects what the schematic keeps apart.
+            let mut netless = BTreeMap::<TerminalKey, String>::new();
             for &node in island {
-                if let Some(net) = intrinsic[node] {
-                    let terminals = nets.entry(net).or_default();
-                    if let Some(Some(terminal)) = memberships.get(node) {
-                        terminals.push(terminal.clone());
+                match (intrinsic[node], memberships.get(node)) {
+                    (Some(net), terminal) => {
+                        let terminals = nets.entry(net).or_default();
+                        if let Some(Some(terminal)) = terminal {
+                            terminals.push(terminal.clone());
+                        }
                     }
+                    (None, Some(Some(terminal))) => {
+                        netless.entry(terminal.clone()).or_insert_with(|| item_info(node).0);
+                    }
+                    (None, _) => {}
                 }
             }
-            if nets.len() < 2 {
+            if nets.len() + netless.len() < 2 {
                 continue;
             }
             let nets = short_nets(nets);
-            let names: Vec<_> = nets.iter().map(|net| format!("{} (net {})", net.name, net.net + 1)).collect();
+            let mut names: Vec<_> = nets.iter().map(|net| format!("{} (net {})", net.name, net.net + 1)).collect();
+            names.extend(netless.values().map(|pad| format!("pad {pad} (no net)")));
             let at = island.first().map(|&node| item_info(node).1);
             let mut names_of_items: Vec<_> = island.iter().map(|&node| item_info(node).0).collect();
             names_of_items.sort();
             if let Some(at) = at {
                 found.push(Violation {
+                    origin: Origin::Standard,
                     kind: Kind::Short,
-                    message: format!("Copper island connects intended nets {}", names.join(", ")),
+                    message: if netless.is_empty() {
+                        format!("Copper island connects intended nets {}", names.join(", "))
+                    } else {
+                        format!("Copper island connects {}, which the schematic keeps apart", names.join(", "))
+                    },
                     at,
                     items: names_of_items,
                     clearance: None,
@@ -1603,7 +2056,7 @@ impl BoardView<'_> {
                 groups => format!("Internal jumper groups {} join intended nets {}", groups.join(", "), names.join(", ")),
             };
             let message = format!("{message} on {}", items.join(", "));
-            Some(Violation { kind: Kind::JumperNets, message, at, items, clearance: None, nets, measure: None })
+            Some(Violation { origin: Origin::Standard, kind: Kind::JumperNets, message, at, items, clearance: None, nets, measure: None })
         };
         let mut by_definition = BTreeMap::<(&str, &str, u32), DefinitionJumpers<'_>>::new();
         // Recover a compact jumper cursor's full item tie-breaker before streaming any jumper
@@ -1646,15 +2099,25 @@ impl BoardView<'_> {
     }
 
     /// Require a closed Board Outline, every copper item on the board, and copper at least the
-    /// edge clearance from every outline segment. Closed contours whose boundaries meet are
+    /// edge clearance from every outline segment. A gap short of the edge clearance by no more
+    /// than the whole-nanometre rounding slack
+    /// ([`ROUNDING_SLACK_NM`](super::clearance::ROUNDING_SLACK_NM)) passes. Closed contours whose boundaries meet are
     /// grouped into one union component and reported as `ambiguous_outline`, while disjoint
     /// contours continue to nest by even-odd parity so a cut-out away from an overlap stays a
     /// cut-out and names its drawing. Penetration remains a finding at zero required clearance.
     /// Open outline paths still count as edges.
-    fn check_outline(outline: &Outline, items: &[Item], rules: Rules, context: Option<&super::class_rules::Context>, found: &mut Findings) {
+    fn check_outline(
+        outline: &Outline,
+        geometry: &BoardGeometry,
+        range: std::ops::Range<usize>,
+        rules: Rules,
+        context: Option<&super::class_rules::Context>,
+        found: &mut Findings,
+    ) {
         let Outline { drawn, polygons, ambiguous, edges, .. } = outline;
         if let Some((at, ids, message)) = &outline.cutout_error {
             found.push(Violation {
+                origin: Origin::Standard,
                 kind: Kind::AmbiguousOutline,
                 message: message.clone(),
                 at: *at,
@@ -1665,8 +2128,9 @@ impl BoardView<'_> {
             });
         }
         if polygons.is_empty() {
-            if !items.is_empty() || *drawn {
+            if !range.is_empty() || *drawn {
                 found.push(Violation {
+                    origin: Origin::Standard,
                     kind: Kind::NoOutline,
                     message: "The board has no closed Board Outline".into(),
                     at: Point { x_nm: 0, y_nm: 0 },
@@ -1680,6 +2144,7 @@ impl BoardView<'_> {
         }
         for (at, drawings) in ambiguous {
             found.push(Violation {
+                origin: Origin::Standard,
                 kind: Kind::AmbiguousOutline,
                 message: "Closed Board Outline drawings meet; their nesting is ambiguous and they are treated as one union".into(),
                 at: *at,
@@ -1689,7 +2154,8 @@ impl BoardView<'_> {
                 measure: None,
             });
         }
-        for item in items {
+        for index in range {
+            let item = &geometry.items[index];
             let subject = if item.mechanical { "Non-plated hole" } else { "Copper" };
             let rules = context.map_or(rules, |context| context.limits_for(&item.name, rules));
             if let Some((at, around)) = outline.off_board(&item.contour) {
@@ -1700,23 +2166,30 @@ impl BoardView<'_> {
                     names.extend(outline.blocking_edge(&item.contour, true).map(|(drawing, _, _)| drawing.to_string()));
                     format!("{subject} lies inside a board cut-out")
                 };
-                found.push(Violation { kind: Kind::OutsideBoard, message, at, items: names, clearance: None, nets: Vec::new(), measure: None });
+                found.push(Violation {
+                    origin: Origin::land(geometry.lands.get(index)),
+                    kind: Kind::OutsideBoard,
+                    message,
+                    at,
+                    items: names,
+                    clearance: None,
+                    nets: Vec::new(),
+                    measure: None,
+                });
                 continue;
             }
             let (distance, crosses) = edge_gap(edges, &item.contour);
             let required = rules.edge_clearance_nm as f64;
-            let below = if item.contour.arc_geometry().is_some() {
-                distance < required - super::arc::geometry::CONTACT_TOLERANCE_NM
-            } else {
-                distance < required
-            };
+            let below = super::clearance::short_of_rule(distance, required);
             if crosses || below {
                 found.push(Violation {
+                    origin: Origin::land(geometry.lands.get(index)),
                     kind: Kind::EdgeClearance,
                     message: if crosses {
                         format!("{subject} crosses the Board Outline")
                     } else {
-                        format!("{subject} is {} from the board edge, below the {} rule", mm(distance.max(0.)), mm(rules.edge_clearance_nm as f64))
+                        let (gap, rule) = crate::board::gap_text::gap_and_rule_mm(distance.max(0.), rules.edge_clearance_nm as f64);
+                        format!("{subject} is {gap} from the board edge, below the {rule} rule")
                     },
                     at: edge_marker(edges, &item.contour).unwrap_or(item.at),
                     items: vec![item.name.clone()],
@@ -1890,25 +2363,38 @@ pub(super) struct OutlineContour {
 }
 
 impl OutlineContour {
-    /// The enclosed area along true arcs, or `None` when two edges meet anywhere but at the
-    /// corner neighbours share or an arc does not resolve. Coordinates are taken from the first corner, which
-    /// keeps the products small on boards drawn far from the origin.
-    fn area_nm2(&self) -> Option<f64> {
+    /// Whether this closed contour is simple: no two edges meet anywhere other than at a corner
+    /// shared by neighbours, and every arc resolves.
+    pub(super) fn is_simple(&self) -> bool {
         let count = self.edges.len();
+        if count == 0 {
+            return false;
+        }
         for (i, &edge) in self.edges.iter().enumerate() {
             let next = self.edges[(i + 1) % count];
             // Two edges close a contour between them and share both corners.
             let corners = if count == 2 { [edge.start(), next.start()] } else { [next.start(); 2] };
             if neighbours_cross(edge, next, &corners) {
-                return None;
+                return false;
             }
             for (j, &other) in self.edges.iter().enumerate().skip(i + 2) {
                 let neighbours = i == 0 && j + 1 == count;
                 if !neighbours && bounds_meet(edge.bounds(), other.bounds()) && contour_edges_meet(edge, other) {
-                    return None;
+                    return false;
                 }
             }
         }
+        true
+    }
+
+    /// The enclosed area along true arcs, or `None` when two edges meet anywhere but at the
+    /// corner neighbours share or an arc does not resolve. Coordinates are taken from the first corner, which
+    /// keeps the products small on boards drawn far from the origin.
+    fn area_nm2(&self) -> Option<f64> {
+        if !self.is_simple() {
+            return None;
+        }
+        let count = self.edges.len();
         let origin = self.edges.first()?.start();
         let mut doubled = 0.;
         for (i, &edge) in self.edges.iter().enumerate() {
@@ -1998,6 +2484,9 @@ pub(super) struct Outline {
     ambiguous: Vec<(Point, Vec<Uuid>)>,
     pub(super) edges: Vec<OutlineEdge>,
     cutout_error: Option<(Point, Vec<Uuid>, String)>,
+    /// Cached exact union per multi-contour component (`None` for single-contour components),
+    /// lazily built when curved-outline validation needs resolved component boundaries.
+    resolved_unions: std::sync::OnceLock<Result<Vec<Option<Regions>>, String>>,
 }
 
 pub(super) struct OutlineEdge {
@@ -2265,6 +2754,12 @@ impl Outline {
         self.ambiguous.iter().any(|(_, drawings)| drawings.contains(&drawing))
     }
 
+    /// The outline edges [`Self::allows_copper`] measures one contour against: none when it
+    /// answers without a scan, for a failed cut-out profile or no closed outline.
+    pub(super) fn copper_scan_edges(&self) -> usize {
+        if self.cutout_error.is_some() || self.polygons.is_empty() { 0 } else { self.edges.len() }
+    }
+
     /// Closed outlines constrain copper placement and enforce the effective edge clearance.
     pub(super) fn allows_copper(&self, contour: &Contour, clearance_nm: i64) -> bool {
         if self.cutout_error.is_some() {
@@ -2513,6 +3008,8 @@ impl BoardView<'_> {
     /// edges only; closed drawings contribute a contour and their closing edge, preserving
     /// true circular-arc edges without chord approximation.
     pub(super) fn outline_edges(self) -> Outline {
+        #[cfg(test)]
+        OUTLINE_BUILDS.with(|count| count.set(count.get() + 1));
         let mut outline = self.authored_outline();
         let owned: Vec<_> = self.footprint_outline().collect();
         let cutout_error = self
@@ -2565,16 +3062,30 @@ impl BoardView<'_> {
             component_count += 1;
         }
         ambiguous.sort_by(|a, b| a.1.cmp(&b.1));
-        Outline { drawn: !outline.is_empty(), polygons, drawings, component, component_count, ambiguous, edges, cutout_error }
+        Outline {
+            drawn: !outline.is_empty(),
+            polygons,
+            drawings,
+            component,
+            component_count,
+            ambiguous,
+            edges,
+            cutout_error,
+            resolved_unions: std::sync::OnceLock::new(),
+        }
     }
 }
 
 impl Session {
-    /// Validate the board address, rules and optional `offset`/`limit` page, then report every
-    /// finding's count and the requested page of the canonical order without editing anything.
+    /// Validate board, rules, page and optional `severities`, `kinds` and exact `nets` arrays
+    /// without editing the design. Alternatives within each nonempty list are ORed; active
+    /// lists must all match. `counts` and `total` cover matches before `offset`/`after` and
+    /// `limit`. Supplying any list returns `filter` and the board-wide outcome in `overall`:
+    /// `overall.total` may be nonzero even with zero matches. Omitting all lists preserves
+    /// the v1 report, where `counts` and `total` already cover the entire board.
     pub fn check_design(&self, params: &Value) -> Result<Value, CommandError> {
-        let (view, effective, page) = self.design_check_inputs(params)?;
-        Ok(json!(view.check_design_resolved(effective, page)))
+        let (view, effective, page, filter) = self.design_check_inputs(params)?;
+        Ok(json!(view.check_filtered(effective, page, filter).0))
     }
 
     /// Refuse a design check's bad board address or rules without running the check, so the
@@ -2585,7 +3096,7 @@ impl Session {
 
     /// The board view, rule overrides and listed page a design check reads, with the check's
     /// errors. The page fields are not rule overrides and are removed before rules resolve.
-    fn design_check_inputs(&self, params: &Value) -> Result<(BoardView<'_>, super::rules::Effective, Page), CommandError> {
+    fn design_check_inputs(&self, params: &Value) -> Result<(BoardView<'_>, super::rules::Effective, Page, Option<Filter>), CommandError> {
         let project = self.open_project()?;
         let target = project.resolve_board(params.get("board").and_then(Value::as_str))?;
         let view = project.board_view(target).ok_or_else(|| CommandError::Unavailable("board unavailable".into()))?;
@@ -2597,12 +3108,20 @@ impl Session {
             overrides = json!({});
         }
         if let Some(fields) = overrides.as_object_mut() {
-            for name in ["board", "offset", "after", "limit", "fingerprint"] {
+            for name in ["board", "offset", "after", "limit", "fingerprint", "fabrication_profile", "kinds", "nets", "severities"] {
                 fields.remove(name);
             }
         }
         let page = Page::from_params(params)?;
-        Ok((view, view.resolve_rules(&overrides)?, page))
+        let mut effective = view.resolve_rules(&overrides)?;
+        if let Some(document) = params.get("fabrication_profile") {
+            let profile = capability::profile(document).map_err(|error| CommandError::InvalidParams(format!("fabrication_profile: {error}")))?;
+            tighten_minimums(&mut effective, &profile);
+            if view.authored_rules().is_some() {
+                effective.values.validate_via_bounds().map_err(CommandError::InvalidParams)?;
+            }
+        }
+        Ok((view, effective, page, Filter::from_params(params)?))
     }
 }
 
@@ -2628,12 +3147,13 @@ mod mask_tests;
 #[cfg(test)]
 mod parallel_tests;
 
-mod courtyard;
+pub(super) mod courtyard;
+pub(super) mod curved_outline;
 mod holes;
 pub(in crate::board) use holes::{drilled_holes, same_net as same_drill_net, violates as violates_drill_spacing};
 mod mask;
 mod mask_bridge;
-mod parallel;
+pub(in crate::board) mod parallel;
 pub(crate) mod placement;
 pub(super) mod silkscreen;
 /// Crossings take precedence on the board; outside, attribute by distance, then drawing ID.
@@ -2655,6 +3175,28 @@ mod job;
 pub use job::{CheckJob, CheckProgress, CheckSource, CompletedCheck};
 
 pub mod capability;
+
+/// Apply only the profile entries that correspond to hard design-rule minimums.
+fn tighten_minimums(effective: &mut super::rules::Effective, profile: &super::fabrication_profile::FabricationProfile) {
+    use capability::{Limit, Wanted};
+    let rules = &mut effective.values;
+    for (field, minimum, entry) in [
+        ("clearance_nm", &mut rules.clearance_nm, Limit::CopperSpacing),
+        ("min_track_width_nm", &mut rules.min_track_width_nm, Limit::TraceWidth),
+        ("edge_clearance_nm", &mut rules.edge_clearance_nm, Limit::CopperToEdge),
+        ("min_via_diameter_nm", &mut rules.min_via_diameter_nm, Limit::ViaLand),
+        ("min_annular_ring_nm", &mut rules.min_annular_ring_nm, Limit::AnnularRing),
+    ] {
+        if let Some(Wanted::Length(limit)) = entry.of(profile)
+            && limit > *minimum
+        {
+            *minimum = limit;
+            effective
+                .sources
+                .insert(field.into(), super::rules::Source::FabricationProfile { profile: profile.id, revision: profile.revision, entry });
+        }
+    }
+}
 
 pub mod dirty;
 pub use dirty::{ChangeKind, DirtyRegion, EditDelta, ObjectChange, RegionFootprint};

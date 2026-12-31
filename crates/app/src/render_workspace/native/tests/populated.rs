@@ -975,6 +975,7 @@ fn check_embedded_colors(id: &str) {
 /// With components hidden, an SCL pad on Sensor Node resolves the same board net as Net Inspector.
 #[test]
 fn exposed_sensor_pad_probes_scl() {
+    use solidcraft_viewport::vec::Vec3Ops;
     let project = crate::example_projects::find("sensor-node").unwrap().decode().unwrap();
     let board = project.boards().next().unwrap();
     let pad = board
@@ -992,4 +993,33 @@ fn exposed_sensor_pad_probes_scl() {
         let hit = pick::nearest(origin, -Vec3::Z, None, &faces, Some(&stock), &Default::default());
         assert_eq!(hit.and_then(|(_, membership)| membership), Some(net));
     }
+
+    // Aim just inside the raster land at an oblique angle. At the lower traced
+    // surface the ray has already passed the edge, so a stale pass misses SCL.
+    let pixels = egui::vec2(900., 600.);
+    let mut camera = Camera { distance: 50., ..Camera::default() };
+    let pose = raytrace::Pose::for_viewport(camera, pixels);
+    let texture = Context::default().load_texture("trace", egui::ColorImage::filled([1, 1], egui::Color32::BLACK), Default::default());
+    let trace = LiveTrace { submitted: Some(pose), texture: Some(texture), ..Default::default() };
+    let (previous, _) = trace.presentation(pose, false);
+    camera.zoom_at(0.9, None);
+    let (current, texture) = trace.presentation(raytrace::Pose::for_viewport(camera, pixels), false);
+    assert!(texture.is_none());
+    let faces = |pass| pick::pad_faces(board, &stock, pass, u128::MAX, Visibility::ALL, &Default::default(), &ids);
+    let raster = faces(pick::CopperPass::Raster);
+    let corners = raster
+        .iter()
+        .find(|face| {
+            let center = (face.corners[0] + face.corners[2]) * 0.5;
+            (center.x - origin.x).abs() < 1e-5 && (center.y - origin.y).abs() < 1e-5
+        })
+        .unwrap()
+        .corners;
+    let edge = (corners[0] + corners[1]) * 0.5;
+    let outward = (corners[1] - corners[2]).normalized().unwrap();
+    let direction = (outward - Vec3::Z).normalized().unwrap();
+    let start = edge - outward * 0.015 - direction * 10.;
+    let probe = |pass| pick::nearest(start, direction, None, &faces(pass), Some(&stock), &Default::default()).and_then(|(_, net)| net);
+    assert_ne!(probe(previous), Some(net));
+    assert_eq!(probe(current), Some(net));
 }

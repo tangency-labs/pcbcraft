@@ -98,9 +98,59 @@ pub(crate) fn available_pin_slot<'a>(labels: impl Iterator<Item = &'a Label> + C
 }
 
 impl Label {
+    /// The way the drawn label faces: its stored orientation, or the default for its direction.
     pub fn orientation(&self) -> schematic::PinOrientation {
-        use schematic::PinOrientation::{Left, Right};
-        self.orientation.unwrap_or(if self.direction.right() { Right } else { Left })
+        self.orientation.unwrap_or_else(|| default_orientation(self.direction))
+    }
+}
+
+/// The facing a label takes without a stored orientation: output and tri-state labels face
+/// right, all others face left.
+pub fn default_orientation(direction: Direction) -> schematic::PinOrientation {
+    if direction.right() { schematic::PinOrientation::Right } else { schematic::PinOrientation::Left }
+}
+
+/// The facing after a quarter turn counterclockwise on screen, where positive y points down:
+/// right → up → left → down → right. This matches R on symbols and net labels.
+pub fn turned_orientation(facing: schematic::PinOrientation) -> schematic::PinOrientation {
+    use schematic::PinOrientation::{Down, Left, Right, Up};
+    match facing {
+        Right => Up,
+        Up => Left,
+        Left => Down,
+        Down => Right,
+    }
+}
+
+/// The facing after a mirror. `Horizontal` (X) swaps left and right and `Vertical` (Y) swaps
+/// up and down. A facing along the mirror line, such as up under X, is unchanged.
+pub fn mirrored_orientation(facing: schematic::PinOrientation, axis: schematic::MirrorAxis) -> schematic::PinOrientation {
+    use schematic::{
+        MirrorAxis::{Horizontal, Vertical},
+        PinOrientation::{Down, Left, Right, Up},
+    };
+    match (facing, axis) {
+        (Right, Horizontal) => Left,
+        (Left, Horizontal) => Right,
+        (Up, Vertical) => Down,
+        (Down, Vertical) => Up,
+        (unchanged, _) => unchanged,
+    }
+}
+
+/// Read the optional `orientation` parameter of the add and edit label commands. Absent or null
+/// gives `None`; any other value must be `right`, `down`, `left` or `up`.
+///
+/// # Errors
+/// Returns `InvalidParams` for an unknown string or any value that isn't a string.
+fn orientation_param(params: &Value) -> Result<Option<schematic::PinOrientation>, CommandError> {
+    match params.get("orientation") {
+        None | Some(Value::Null) => Ok(None),
+        // Only plain strings: serde would also accept the tagged form `{"left": null}`.
+        Some(value) if value.is_string() => serde_json::from_value(value.clone())
+            .map(Some)
+            .map_err(|_| CommandError::InvalidParams("`orientation` must be right, down, left or up".into())),
+        Some(_) => Err(CommandError::InvalidParams("`orientation` must be right, down, left or up".into())),
     }
 }
 
@@ -260,9 +310,11 @@ impl Project {
 
     /// Preview a sheet pin moved to `at` without publishing history. The point snaps to the
     /// nearest grid point on the outline ([`Self::sheet_pin_target`]) and must lie within half
-    /// a grid step of it. The pin becomes an explicit `parent_pin` of its child label; attached
-    /// wires keep the pin's endpoint identity and so follow it. If the moved pin was what grew
-    /// a box without a large enough authored size, that size is kept so no other pin moves.
+    /// a grid step of it. The exact point opposite the pin ([`Self::mirrored_sheet_pin`]) is
+    /// taken unsnapped, so mirroring twice restores a pin on a sheet that is off the grid.
+    /// The pin becomes an explicit `parent_pin` of its child label; attached wires keep the
+    /// pin's endpoint identity and so follow it. If the moved pin was what grew a box without a
+    /// large enough authored size, that size is kept so no other pin moves.
     /// A target at the pin's current position, other than a corner, returns this project with its
     /// `sheets` shared.
     ///
@@ -293,8 +345,11 @@ impl Project {
             return Ok(self.clone());
         }
         let half = (schematic::GRID_NM / 2).unsigned_abs();
-        let target = self
-            .sheet_pin_target(block, at)
+        let opposite = [schematic::MirrorAxis::Horizontal, schematic::MirrorAxis::Vertical]
+            .into_iter()
+            .any(|axis| self.mirrored_sheet_pin(block, label, axis) == Some(at));
+        let snapped = if opposite { Some(at) } else { self.sheet_pin_target(block, at) };
+        let target = snapped
             .filter(|t| t.x_nm.abs_diff(at.x_nm) <= half && t.y_nm.abs_diff(at.y_nm) <= half)
             .ok_or_else(|| CommandError::InvalidParams("a sheet pin must sit on the sheet symbol outline, away from its corners".into()))?;
         if target == current {
@@ -319,6 +374,28 @@ impl Project {
         }
         next.validate_hierarchy().map_err(CommandError::InvalidParams)?;
         Ok(next)
+    }
+
+    /// Where the pin with child label ID `label` of `block` lands when mirrored across the
+    /// sheet symbol: `Horizontal` (X) takes a left-edge pin to the right edge and back,
+    /// `Vertical` (Y) a top-edge pin to the bottom edge and back, each at the same offset along
+    /// the edge. Pass the result to `schematic.move_sheet_pin`, which refuses an occupied point.
+    ///
+    /// `None` when `block` has no such pin, or when the pin's edge runs across the mirror
+    /// (a top or bottom pin under X, a left or right pin under Y), which leaves it in place.
+    pub fn mirrored_sheet_pin(&self, block: &SheetSymbol, label: u64, axis: schematic::MirrorAxis) -> Option<Point> {
+        use schematic::MirrorAxis::{Horizontal, Vertical};
+        let pin = self.sheet_pins(block).find(|pin| pin.label.id == label)?;
+        let size = self.sheet_symbol_size(block);
+        let (left, top) = (block.at.x_nm, block.at.y_nm);
+        let (right, bottom) = (left.saturating_add(size.x_nm), top.saturating_add(size.y_nm));
+        match (pin.edge, axis) {
+            (PinEdge::Left, Horizontal) => Some(Point { x_nm: right, y_nm: pin.at.y_nm }),
+            (PinEdge::Right, Horizontal) => Some(Point { x_nm: left, y_nm: pin.at.y_nm }),
+            (PinEdge::Top, Vertical) => Some(Point { x_nm: pin.at.x_nm, y_nm: bottom }),
+            (PinEdge::Bottom, Vertical) => Some(Point { x_nm: pin.at.x_nm, y_nm: top }),
+            _ => None,
+        }
     }
 
     /// Placed child sheet symbols on this projection.
@@ -504,8 +581,13 @@ pub(crate) fn check_label_name(name: &str) -> Result<(), String> {
 impl Session {
     /// Apply one hierarchy edit to an isolated sheet transaction. Cross-sheet pin cleanup is
     /// part of the same undo step, and validation failure never publishes partial state.
+    /// Moving or resizing a sheet symbol, or moving one of its pins, is refused when a pin would
+    /// join two established nets, unless `join_nets` is true; see [`Project::review_sheet_pins`].
     /// Creating a child allocates its occurrence; reparenting retains the existing occurrence ID.
-    pub(super) fn edit_hierarchy(&mut self, id: &str, params: &Value) -> Result<(), CommandError> {
+    /// Returns the new sheet and its sheet symbol for `schematic.create_sheet` and the new label
+    /// for `schematic.add_hierarchical_label`, once the edit has committed; every other edit,
+    /// including one that changes nothing, returns `None`.
+    pub(super) fn edit_hierarchy(&mut self, id: &str, params: &Value) -> Result<Option<Created>, CommandError> {
         self.check_revision(params)?;
         let mut project = self.open_project()?.clone();
         let object = params.get("id").and_then(Value::as_str).and_then(|s| {
@@ -517,6 +599,7 @@ impl Session {
                 y_nm: params["y_nm"].as_i64().ok_or_else(|| CommandError::InvalidParams("missing y_nm".into()))?,
             })
         };
+        let mut created = None;
         match id {
             PLACE_SHEET | CREATE_CHILD => {
                 let child = if id == CREATE_CHILD {
@@ -535,6 +618,9 @@ impl Session {
                     project.resolve_sheet(params["child"].as_str())?
                 };
                 let block = SheetSymbol { id: self.next_object_id()?, child: child.sheet, at: at()?, size: None };
+                if id == CREATE_CHILD {
+                    created = Some(Created::Sheet { sheet: child.sheet, sheet_symbol: block.id });
+                }
                 Arc::make_mut(&mut project.sheet_mut().subsheets).push(block);
             }
             RESIZE_SHEET => {
@@ -550,16 +636,18 @@ impl Session {
                     .find(|b| Some(b.id) == object)
                     .ok_or_else(|| CommandError::NotFound("unknown sheet symbol on this sheet".into()))?;
                 if block.at == point && project.sheet_symbol_size(block) == size {
-                    return Ok(());
+                    return Ok(None);
                 }
                 project = project.resized_sheet_symbol(address, point, size)?;
+                project.review_sheet_pins(self.open_project()?, crate::wire::Landing::from_params(params))?;
             }
             MOVE_SHEET_PIN => {
                 let next = project.moved_sheet_pin(params["id"].as_str().unwrap_or_default(), params["pin"].as_str().unwrap_or_default(), at()?)?;
                 // An unchanged position shares the sheet records: no revision, no history step.
                 if Arc::ptr_eq(&next.sheets, &project.sheets) {
-                    return Ok(());
+                    return Ok(None);
                 }
+                next.review_sheet_pins(&project, crate::wire::Landing::from_params(params))?;
                 project = next;
             }
             MOVE_SHEET | REMOVE_SHEET => {
@@ -571,9 +659,10 @@ impl Session {
                 if id == MOVE_SHEET {
                     let point = at()?;
                     if project.subsheets[index].at == point {
-                        return Ok(());
+                        return Ok(None);
                     }
                     project = project.moved_hierarchy(params["id"].as_str().unwrap_or_default(), point)?;
+                    project.review_sheet_pins(self.open_project()?, crate::wire::Landing::from_params(params))?;
                 } else {
                     let pins: BTreeSet<_> = project.sheet_pins(&project.subsheets[index]).map(|p| WireEndpoint::SheetPin(p.label.id)).collect();
                     Arc::make_mut(&mut project.sheet_mut().wires).retain(|w| !w.endpoints.iter().any(|end| pins.contains(end)));
@@ -586,6 +675,7 @@ impl Session {
                 check_label_name(&name).map_err(CommandError::InvalidParams)?;
                 let direction: Direction = serde_json::from_value(params["direction"].clone())
                     .map_err(|_| CommandError::InvalidParams("unknown hierarchical label direction".into()))?;
+                let requested = orientation_param(params)?;
                 let existing = if id == EDIT_LABEL {
                     Some(
                         project
@@ -622,13 +712,19 @@ impl Session {
                     at: at()?,
                     slot,
                     parent_pin: explicit_pin,
-                    orientation: existing.and_then(|index| project.labels[index].orientation),
+                    // Only a facing that differs from the direction's default is stored, as
+                    // `label_pins` does, so choosing the default writes nothing to the file.
+                    // Omitted, edit keeps the stored value.
+                    orientation: match requested {
+                        Some(facing) => (facing != default_orientation(direction)).then_some(facing),
+                        None => existing.and_then(|index| project.labels[index].orientation),
+                    },
                     imported_aliases: existing.map_or_else(Vec::new, |index| project.labels[index].imported_aliases.clone()),
                 };
                 if let Some(index) = existing {
                     let old = &project.labels[index];
                     if *old == label {
-                        return Ok(());
+                        return Ok(None);
                     }
                     if old.name != label.name && !label.imported_aliases.is_empty() {
                         let old_name = old.name.clone();
@@ -643,6 +739,7 @@ impl Session {
                     }
                     Arc::make_mut(&mut project.sheet_mut().labels)[index] = label;
                 } else {
+                    created = Some(Created::Label(label.id));
                     Arc::make_mut(&mut project.sheet_mut().labels).push(label);
                 }
             }
@@ -670,7 +767,7 @@ impl Session {
             sheet.connectivity = Arc::default();
         }
         self.change(project)?;
-        Ok(())
+        Ok(created)
     }
 }
 

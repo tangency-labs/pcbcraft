@@ -1137,6 +1137,37 @@ fn if_then_for_newly_added_enum_variant_is_compatible() {
     assert!(changes.iter().any(|c| c.breaking), "{changes:?}");
 }
 
+/// An `anyOf` added to a schema that always required `view`, whose first alternative is only
+/// `required: ["view"]`, accepts every old call, so loosening `view` to "required except for a
+/// refresh with source" is compatible. An alternative with other keywords, one naming a name the
+/// old schema did not require, or an existing `anyOf` stays breaking (review of #1819).
+#[test]
+fn an_added_any_of_covering_old_required_names_is_compatible() {
+    let old = json!({"params": {
+        "type": "object", "additionalProperties": false, "required": ["view", "action"],
+        "properties": {"view": {"type": "integer"}, "action": {"enum": ["refresh", "remove"]}, "source": {"type": "string"}},
+    }});
+    let rule = json!([{"required": ["view"]}, {"properties": {"action": {"const": "refresh"}}, "required": ["action", "source"]}]);
+    let mut new = old.clone();
+    new["params"]["required"] = json!(["action"]);
+    new["params"]["anyOf"] = rule.clone();
+    let changes = compare("app.library_source", &old, &new);
+    assert!(!changes.is_empty() && changes.iter().all(|change| !change.breaking), "{changes:?}");
+
+    let mut typed = new.clone();
+    typed["params"]["anyOf"][0] = json!({"properties": {"view": {"type": "integer"}}, "required": ["view"]});
+    let mut uncovered = new.clone();
+    uncovered["params"]["anyOf"][0] = json!({"required": ["source"]});
+    let mut empty = new.clone();
+    empty["params"]["anyOf"][0] = json!({"required": []});
+    let mut existing = old.clone();
+    existing["params"]["anyOf"] = json!([{"required": ["action"]}]);
+    for (old, new) in [(&old, typed), (&old, uncovered), (&old, empty), (&existing, new)] {
+        let changes = compare("app.library_source", old, &new);
+        assert!(changes.iter().any(|change| change.breaking && change.what.contains("params.anyOf")), "{changes:?}");
+    }
+}
+
 /// Adding `oneOf: [{"required":["netlist"]}, {"required":["inputs"]}]` to `project.compare_netlist`
 /// is compatible with the older closed single-`netlist` contract, whereas open schemas, extra
 /// branch keywords, branches matching existing optional keys, or pre-existing `oneOf` stay breaking.
@@ -1443,4 +1474,94 @@ fn disjoint_type_one_of_widening_is_compatible_only_when_old_arm_is_preserved_an
     let with_default = json!({"type": "integer", "minimum": 0, "maximum": 63, "default": 0});
     let default_changes = differences(wrap(with_default.clone()), wrap(json!({"oneOf": [with_default, array_arm]})));
     assert!(default_changes.iter().any(|change| change.starts_with("breaking:")), "default moved: {default_changes:?}");
+}
+
+/// Adding or extending `dependentRequired` on a closed object is compatible when every existing
+/// entry stays unchanged and every newly added trigger name was absent from the old `properties`.
+/// Open objects, `patternProperties`, non-objects, old trigger keys, edited/dropped entries,
+/// malformed values, and negated/exclusive wrappers stay breaking.
+#[test]
+fn disjoint_dependent_required_addition_is_compatible_on_closed_objects() {
+    let current = contract_of(&crate::command(crate::library::sources::PREVIEW_ADOPTION).unwrap().to_json());
+    let mut prior = current.clone();
+    let params = prior["params"].as_object_mut().unwrap();
+    assert_eq!(params.remove("dependentRequired"), Some(json!({"note_offset": ["preview"], "preview": ["note_offset"]})));
+    let props = params["properties"].as_object_mut().unwrap();
+    assert!(props.remove("note_offset").is_some());
+    assert!(props.remove("preview").is_some());
+    let changes = compare(crate::library::sources::PREVIEW_ADOPTION, &prior, &current);
+    assert!(changes.iter().any(|change| !change.breaking && change.what.contains("params.dependentRequired")), "{changes:?}");
+    assert!(changes.iter().all(|change| !change.breaking), "{changes:?}");
+
+    let existing = json!({
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {"a": {"type": "string"}, "b": {"type": "string"}},
+        "dependentRequired": {"a": ["b"]},
+    });
+    let mut extended = existing.clone();
+    extended["properties"]["c"] = json!({"type": "string"});
+    extended["properties"]["d"] = json!({"type": "string"});
+    extended["dependentRequired"] = json!({"a": ["b"], "c": ["d"], "d": ["c"]});
+    let ok = differences(existing.clone(), extended);
+    assert!(ok.iter().any(|change| change.starts_with("compatible:") && change.contains("params.dependentRequired")), "{ok:?}");
+    assert!(ok.iter().all(|change| change.starts_with("compatible:")), "{ok:?}");
+
+    let closed_base = json!({"type": "object", "additionalProperties": false, "properties": {"a": {"type": "string"}}});
+    let with_b = |deps: Value| {
+        json!({
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {"a": {"type": "string"}, "b": {"type": "string"}},
+            "dependentRequired": deps,
+        })
+    };
+    let with_abc = |deps: Value| {
+        json!({
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {"a": {"type": "string"}, "b": {"type": "string"}, "c": {"type": "string"}},
+            "dependentRequired": deps,
+        })
+    };
+    for (case, old, new) in [
+        (
+            "open object",
+            json!({"type": "object", "properties": {"a": {"type": "string"}}}),
+            json!({
+                "type": "object",
+                "properties": {"a": {"type": "string"}, "b": {"type": "string"}},
+                "dependentRequired": {"b": ["a"]},
+            }),
+        ),
+        (
+            "patternProperties present",
+            json!({"type": "object", "additionalProperties": false, "patternProperties": {"^x": {}}, "properties": {"a": {"type": "string"}}}),
+            json!({
+                "type": "object",
+                "additionalProperties": false,
+                "patternProperties": {"^x": {}},
+                "properties": {"a": {"type": "string"}, "b": {"type": "string"}},
+                "dependentRequired": {"b": ["a"]},
+            }),
+        ),
+        (
+            "missing object type",
+            json!({"additionalProperties": false, "properties": {"a": {"type": "string"}}}),
+            json!({
+                "additionalProperties": false,
+                "properties": {"a": {"type": "string"}, "b": {"type": "string"}},
+                "dependentRequired": {"b": ["a"]},
+            }),
+        ),
+        ("trigger existed in old properties", closed_base.clone(), with_b(json!({"a": ["b"]}))),
+        ("existing entry modified", existing.clone(), with_abc(json!({"a": ["b", "c"], "c": ["a"]}))),
+        ("existing entry dropped", existing.clone(), with_abc(json!({"c": ["a"]}))),
+        ("non-string target list", closed_base.clone(), with_b(json!({"b": [1]}))),
+        ("under not", json!({"not": closed_base}), json!({"not": with_b(json!({"b": ["a"]}))})),
+        ("under oneOf", json!({"oneOf": [closed_base]}), json!({"oneOf": [with_b(json!({"b": ["a"]}))]})),
+    ] {
+        let changes = differences(old, new);
+        assert!(changes.iter().any(|change| change.starts_with("breaking:")), "{case}: {changes:?}");
+    }
 }

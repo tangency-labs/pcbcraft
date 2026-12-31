@@ -86,17 +86,24 @@ pub struct GeometryError {
     code: ErrorCode,
     message: String,
     size_limit: bool,
+    openings: Vec<substrate::BoardPoint>,
 }
 
 impl GeometryError {
     /// An error with its code and a message that names the reason.
     pub fn new(code: ErrorCode, message: impl Into<String>) -> Self {
-        Self { code, message: message.into(), size_limit: false }
+        Self { code, message: message.into(), size_limit: false, openings: Vec::new() }
     }
 
     /// An error caused by exceeding an internal planar segment or comparison limit.
     pub(crate) fn size_limit(code: ErrorCode, message: impl Into<String>) -> Self {
-        Self { code, message: message.into(), size_limit: true }
+        Self { code, message: message.into(), size_limit: true, openings: Vec::new() }
+    }
+
+    /// The same error, naming the overlapping openings that caused it.
+    #[cfg(any(not(target_arch = "wasm32"), feature = "wasm-kernel"))]
+    pub(crate) fn with_openings(self, openings: Vec<substrate::BoardPoint>) -> Self {
+        Self { openings, ..self }
     }
 
     /// The stable code clients branch on.
@@ -112,6 +119,12 @@ impl GeometryError {
     /// Whether the operation stopped because an internal size or work limit was reached.
     pub fn is_size_limit(&self) -> bool {
         self.size_limit
+    }
+
+    /// The centres of overlapping drills and slots that the kernel cannot cut from a board, in
+    /// the frame of the substrate's inputs. Empty when the refusal has another cause.
+    pub fn openings(&self) -> &[substrate::BoardPoint] {
+        &self.openings
     }
 }
 
@@ -249,6 +262,30 @@ impl Body {
         Ok(Body { name, solid, block: Some(BoundingBox { min_nm: origin_nm, max_nm: far }) })
     }
 
+    /// Planar material in the XY plane extruded straight up from `bottom_nm` to `top_nm`, with
+    /// its line and arc boundaries kept exact. Overlapping regions are united first.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorCode::InvalidParams`] when the name has an ASCII control character, there is no
+    /// material, the heights are not increasing or one lies more than [`MAX_LENGTH_NM`] from
+    /// zero; [`ErrorCode::KernelUnavailable`] without a kernel; otherwise the kernel's failure,
+    /// for example for material pieces that touch at a single point.
+    pub fn extruded(name: impl Into<String>, regions: &planar::Regions, bottom_nm: i64, top_nm: i64) -> Result<Body> {
+        let name = name.into();
+        check_name("body name", &name)?;
+        if regions.is_empty() {
+            return Err(GeometryError::new(ErrorCode::InvalidParams, "there is no material to extrude"));
+        }
+        if bottom_nm >= top_nm {
+            return Err(GeometryError::new(ErrorCode::InvalidParams, "the extrusion top must lie above its bottom"));
+        }
+        let [_, _, bottom] = point_mm([0, 0, bottom_nm])?;
+        let [_, _, top] = point_mm([0, 0, top_nm])?;
+        let solid = kernel::extrude(regions, bottom, top)?;
+        Ok(Body { name, solid, block: None })
+    }
+
     /// The body's name: the STEP solid's own name, else its product's; empty when it has none.
     pub fn name(&self) -> &str {
         &self.name
@@ -310,6 +347,12 @@ pub struct Placement {
 pub struct StepRead {
     /// The bodies read, in ascending entity-number order, each in its own representation's frame.
     pub bodies: Vec<Body>,
+    /// Millimetres per length unit of the file, as the reader applied it to each body: one entry
+    /// for each of [`StepRead::bodies`], in the same order (1.0 for millimetres, 25.4 for inches).
+    /// The unit is the one the body's representation context states. A body with no context, or
+    /// a context with no usable length unit, is read as millimetres and gives 1.0, so 1.0 does
+    /// not prove the file named a unit. Bodies, placements and boxes are already converted.
+    pub length_units_mm: Vec<f64>,
     /// Every use of a body: those its product structure places, in the order the assembly tree
     /// lists them, then each body no product places, once and where it is.
     pub placements: Vec<Placement>,
@@ -403,7 +446,7 @@ fn read_step_impl(bytes: &[u8], preview: bool) -> Result<StepRead> {
             Ok(Placement { body: *body, transform })
         })
         .collect::<Result<_>>()?;
-    Ok(StepRead { bodies, placements, refused: read.refused })
+    Ok(StepRead { bodies, length_units_mm: read.length_units, placements, refused: read.refused })
 }
 
 /// Writes `bodies` as one part named `part_name` in an AP242 STEP file, exactly as the kernel

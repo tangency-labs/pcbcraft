@@ -119,11 +119,11 @@ impl RoutePreview {
 }
 
 /// Exact 129-bit squared Euclidean distance `(carry, low)` for arbitrary `i64` coordinates.
-type DistSq = (u8, u128);
+pub(super) type DistSq = (u8, u128);
 
 /// Overflow-free squared Euclidean distance between two board points in nanometres squared.
 #[inline]
-fn dist_sq(a: Point, b: Point) -> DistSq {
+pub(super) fn dist_sq(a: Point, b: Point) -> DistSq {
     let dx = a.x_nm.abs_diff(b.x_nm) as u128;
     let dy = a.y_nm.abs_diff(b.y_nm) as u128;
     let (lo, carry) = (dx * dx).overflowing_add(dy * dy);
@@ -445,7 +445,7 @@ impl BoardView<'_> {
                 }
             }
             for arc in self.arc_tracks() {
-                if ArcGeometry::from_track(arc).ok().map(|geom| PadContour::from_arc(geom).bounds()).is_some_and(&near_moved)
+                if ArcGeometry::from_track(arc).ok().map(|geom| PadContour::from_arc(geom).bounds()).is_some_and(near_moved)
                     && let Some(raw) = copper.island_for(&arc.id)
                 {
                     touched_raw.insert(raw);
@@ -617,7 +617,7 @@ impl BoardView<'_> {
             let arc_bounds: Vec<Option<[f64; 4]>> =
                 self.arc_tracks().iter().map(|a| ArcGeometry::from_track(a).ok().map(|g| PadContour::from_arc(g).bounds())).collect();
             for (a, bounds) in self.arc_tracks().iter().zip(&arc_bounds) {
-                if bounds.is_some_and(&near_moved)
+                if bounds.is_some_and(near_moved)
                     && let Some(raw) = copper.island_for(&a.id)
                 {
                     relevant_raw.insert(raw);
@@ -672,7 +672,7 @@ impl BoardView<'_> {
                 .arc_tracks()
                 .iter()
                 .zip(&arc_bounds)
-                .filter(|(a, bounds)| copper.island_for(&a.id).is_some_and(|raw| relevant_raw.contains(&raw)) || bounds.is_some_and(&near_moved))
+                .filter(|(a, bounds)| copper.island_for(&a.id).is_some_and(|raw| relevant_raw.contains(&raw)) || bounds.is_some_and(near_moved))
                 .map(|(a, _)| a.clone())
                 .collect();
             let items = super::track::CopperItems { lands: &net_lands, tracks: &net_tracks, vias: &net_vias, arcs: &net_arcs };

@@ -120,6 +120,80 @@ fn open(h: &mut Harness<'_, PcbApp>) {
     named(h, "board_setup:page:reference_planes");
 }
 
+/// The IPC preview must review the same explicit replacement as Apply, not refuse the saved
+/// plane default for a layer that the incoming stack removes. Undo restores the default too.
+#[test]
+fn ipc2581_preview_reviews_removed_plane_default() {
+    let (mut h, f) = fixture(1200.);
+    let session = &h.state().session;
+    let setup = session.project().unwrap().board_setup().unwrap();
+    let inner = setup.layers().iter().find(|l| l.id == f.layers[1]).unwrap().name.clone();
+    let params = json!({"board": f.board, "expected_revision": session.revision(), "setup": setup,
+        "reference_intent": {"plane_defaults": [{"layer": f.layers[1], "net": f.ground}]}});
+    rpc(&mut h, SET_BOARD_SETUP, params).unwrap();
+    let before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+    import_two_layers(&mut h);
+    let Dialog::BoardSetup(edit) = &h.state().dialog else { panic!("setup") };
+    let preview = edit.ipc_preview.as_ref().unwrap();
+    assert!(preview.can_apply, "{:?}", preview.refusal);
+    assert!(preview.warnings.iter().any(|w| w.contains("plane default") && w.contains(&inner)));
+    assert!(preview.replacement_params.get("reference_intent").is_some());
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+    click(&mut h, "Apply board setup");
+    assert!(matches!(h.state().dialog, Dialog::None));
+    let board = h.state().session.project().unwrap().boards().next().unwrap();
+    assert_eq!(board.setup().unwrap().copper_stack().count(), 2);
+    assert!(board.reference_intent().plane_defaults().is_empty());
+    click(&mut h, "Undo");
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+}
+
+/// Stage a two-layer stack that retires both inner layers of the reference fixture.
+fn import_two_layers(h: &mut Harness<'_, PcbApp>) {
+    let xml = r#"<IPC-2581 revision="C"><Ecad><CadHeader units="MM"/><CadData>
+        <Layer name="Top" layerFunction="SIGNAL"/><Layer name="core" layerFunction="DIELCORE"/>
+        <Layer name="Bottom" layerFunction="SIGNAL"/><Stackup name="two"><StackupGroup name="g">
+        <StackupLayer layerOrGroupRef="Top" thickness="0.035"/><StackupLayer layerOrGroupRef="core" thickness="1.53"/>
+        <StackupLayer layerOrGroupRef="Bottom" thickness="0.035"/></StackupGroup></Stackup></CadData></Ecad></IPC-2581>"#;
+    click(h, "Board setup");
+    page(h, "Profiles");
+    h.state_mut().deliver_ipc2581_import_for_test(xml.into());
+    h.run();
+}
+
+/// A valid reference edit after import must not silently drop the token and use ordinary Apply.
+#[test]
+fn ipc2581_changed_reference_requires_matching_review() {
+    let (mut h, f) = fixture(1200.);
+    let profile = Uuid::from_u128(0x26337);
+    let session = &h.state().session;
+    let params = json!({"board": f.board, "expected_revision": session.revision(), "setup": session.project().unwrap().board_setup().unwrap(),
+        "reference_intent": {"profiles": [{"id": profile, "name": "Return", "signals": [{"signal_layer": f.layers[0],
+            "below": {"layer": f.layers[3], "net": f.ground}}]}]}});
+    rpc(&mut h, SET_BOARD_SETUP, params).unwrap();
+    let before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+    import_two_layers(&mut h);
+    let original = h.state().session.board_setup_preview().unwrap();
+    assert!(original.can_apply);
+    let token = original.plan_token;
+    page(&mut h, "Reference planes");
+    click(&mut h, "Remove reference profile");
+    assert!(h.get_by_role_and_label(egui::Role::Button, "Apply board setup").accesskit_node().is_disabled());
+    page(&mut h, "Profiles");
+    assert!(h.query_by_label("IPC-2581 stackup staged for review. Click Apply board setup to adopt.").is_none());
+    click(&mut h, "Refresh IPC-2581 preview");
+    let refreshed = h.state().session.board_setup_preview().unwrap();
+    assert_ne!(refreshed.plan_token, token);
+    assert!(refreshed.changes.reference_intent.as_ref().unwrap().is_empty());
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+    click(&mut h, "Apply board setup");
+    let board = h.state().session.project().unwrap().boards().next().unwrap();
+    assert_eq!(board.setup().unwrap().copper_stack().count(), 2);
+    assert!(board.reference_intent().is_empty());
+    click(&mut h, "Undo");
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+}
+
 /// Reference profiles stage with physical setup; browsing, Cancel and no-op apply preserve
 /// exact board bytes, and clearing the final records is explicit and undoable.
 #[test]
@@ -332,7 +406,7 @@ fn named_plane_review_is_read_only_and_creation_matches_the_command() {
         (&zone.points, &zone.options, zone.layers.as_slice(), zone.net),
         (&peer_zone.points, &peer_zone.options, peer_zone.layers.as_slice(), peer_zone.net)
     );
-    assert_eq!(zone.points.as_slice(), &expected.plan.points);
+    assert_eq!(zone.points.as_slice(), expected.plan.points.as_slice());
     let zone = zone.id;
     named(&mut h, &preview);
     named(&mut h, &create);
@@ -935,4 +1009,86 @@ fn named_split_reaffirmation_is_explicit_per_binding() {
     rpc(&mut h, "edit.undo", json!({})).unwrap();
     assert_eq!(binding_states(&h), split);
     assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), split_bytes);
+}
+
+/// Creating a Board-Outline-tied plane with 0.5 mm pullback through the Board Setup UI tracks
+/// outline edits in the same undo step, and Zone Properties' Break outline tie detaches it.
+#[test]
+fn named_tied_plane_generation_and_properties_break_tie() {
+    use pcbcraft_engine::{SET_DRAWING, board::zones::OutlineTie, schematic::Point};
+
+    let (mut h, f) = fixture(1600.);
+    h.set_size(egui::vec2(1600., 1500.));
+    h.run();
+    open(&mut h);
+    named(&mut h, &format!("{REF}:tab:generate"));
+    select(&mut h, &format!("{REF}:generate:layer"), f.layers[1]);
+    select(&mut h, &format!("{REF}:generate:net"), f.ground);
+    let scope = format!("{REF}:generate:options");
+    named(&mut h, &scope);
+    h.get_by_label("Tie to Board Outline").scroll_to_me();
+    h.run();
+    named(&mut h, &format!("{REF}:generate:tie_to_outline"));
+    h.get_by_role_and_label(egui::Role::TextInput, "Outline pullback").scroll_to_me();
+    h.run();
+    named(&mut h, &format!("{REF}:generate:pullback"));
+    input(&mut h, "ui.key", json!({"window":0,"key":"A","modifiers":{"command":true}}));
+    input(&mut h, "ui.text", json!({"window":0,"text":"0.5 mm"}));
+    input(&mut h, "ui.key", json!({"window":0,"key":"Tab"}));
+    h.get_by_label("Preview whole-board zone").scroll_to_me();
+    h.run();
+    named(&mut h, &format!("{REF}:generate:preview"));
+    let pullback_text = units::edit_label(500_000, h.state().preferences.units);
+    h.get_by_label(&format!("Outline pullback: {pullback_text} · Tied to Board Outline")).scroll_to_me();
+    h.run();
+    h.get_by_label("Create plane zone").scroll_to_me();
+    h.run();
+    named(&mut h, &format!("{REF}:generate:create"));
+    named(&mut h, "button:Cancel");
+
+    let board = h.state().session.project().unwrap().boards().next().unwrap();
+    let [zone] = board.zones() else { panic!("one tied plane expected") };
+    let zone_id = zone.id;
+    assert_eq!(zone.outline_tie, Some(OutlineTie { pullback_nm: 500_000 }));
+    assert_eq!(
+        zone.points,
+        [
+            Point { x_nm: 500_000, y_nm: 500_000 },
+            Point { x_nm: 20_500_000, y_nm: 500_000 },
+            Point { x_nm: 20_500_000, y_nm: 11_500_000 },
+            Point { x_nm: 500_000, y_nm: 11_500_000 },
+        ]
+    );
+
+    // Moving the right outline edge by +2 mm moves the tied plane edge by +2 mm in one undo step.
+    let outline_id = board.drawings()[0].id;
+    let expanded = [(0, 0), (23_000_000, 0), (23_000_000, 12_000_000), (0, 12_000_000)].map(|(x_nm, y_nm)| json!({"x_nm":x_nm,"y_nm":y_nm}));
+    let rev = h.state().session.revision();
+    rpc(&mut h, SET_DRAWING, json!({"board":f.board,"expected_revision":rev,"drawing":outline_id,"points":expanded,"closed":true})).unwrap();
+    h.run();
+    assert_eq!(h.state().session.revision(), rev + 1);
+    let moved_plane = [
+        Point { x_nm: 500_000, y_nm: 500_000 },
+        Point { x_nm: 22_500_000, y_nm: 500_000 },
+        Point { x_nm: 22_500_000, y_nm: 11_500_000 },
+        Point { x_nm: 500_000, y_nm: 11_500_000 },
+    ];
+    assert_eq!(h.state().session.project().unwrap().boards().next().unwrap().zones()[0].points, moved_plane);
+
+    // Select the tied zone and break its tie in Properties.
+    let view_id = h.state().views.active.id().0;
+    h.state_mut().views.active.board.properties_collapsed = false;
+    h.state_mut().views.active.board.zones.selected = Some(zone_id.to_string());
+    h.run();
+    h.get_by_label("Break outline tie").scroll_to_me();
+    h.run();
+    named(&mut h, &format!("zone_properties:{view_id}:{zone_id}:break_outline_tie"));
+    assert_eq!(h.state().session.project().unwrap().boards().next().unwrap().zones()[0].outline_tie, None);
+
+    // Subsequent outline edit leaves the untied plane unchanged.
+    let wider = [(0, 0), (25_000_000, 0), (25_000_000, 12_000_000), (0, 12_000_000)].map(|(x_nm, y_nm)| json!({"x_nm":x_nm,"y_nm":y_nm}));
+    let rev = h.state().session.revision();
+    rpc(&mut h, SET_DRAWING, json!({"board":f.board,"expected_revision":rev,"drawing":outline_id,"points":wider,"closed":true})).unwrap();
+    h.run();
+    assert_eq!(h.state().session.project().unwrap().boards().next().unwrap().zones()[0].points, moved_plane);
 }

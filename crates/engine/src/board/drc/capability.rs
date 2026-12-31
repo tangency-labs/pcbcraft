@@ -398,7 +398,7 @@ impl BoardView<'_> {
         }
         if rules.clearance_nm > 0 {
             for decision in geometry.clearance_pairs(rules.clearance_nm, None) {
-                if let Some(finding) = clearance_finding(&geometry.items, decision) {
+                if let Some(finding) = clearance_finding(&geometry, decision) {
                     found.push(finding);
                 }
             }
@@ -408,7 +408,7 @@ impl BoardView<'_> {
             Self::add_zone_problems(super::super::fill::diagnostics_with_fill(self, &geometry, rules).1, &mut found);
         }
         if edge {
-            Self::check_outline(&self.outline_edges(), &geometry.items, rules, None, &mut found);
+            Self::check_outline(&self.outline_edges(), &geometry, 0..geometry.items.len(), rules, None, &mut found);
         }
         if let Some(clearance) = get(Limit::SilkscreenClearance) {
             let mut silk = silkscreen::Capture::new(self);
@@ -420,7 +420,7 @@ impl BoardView<'_> {
         }
         let spacing = HoleSpacing { hole_to_hole_nm: get(Limit::HoleToHole), hole_to_copper_nm: None };
         if !spacing.is_empty() {
-            let mut drills = holes::HoleCheck::new(self, &geometry, holes::board_holes(self, &spacing), &spacing);
+            let mut drills = holes::HoleCheck::new(self, &geometry, holes::board_holes(self), &spacing);
             while !drills.step(&geometry, 4096, &mut found) {}
         }
         let wanted = |kind: Kind| Limit::found_by(kind).filter(|limit| get(*limit).is_some());

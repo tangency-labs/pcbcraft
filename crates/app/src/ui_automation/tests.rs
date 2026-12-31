@@ -2,6 +2,7 @@
 use super::*;
 use egui_kittest::{Harness, kittest::Queryable};
 
+mod auto_heal_preference;
 #[cfg(target_os = "linux")]
 mod native;
 #[cfg(target_os = "linux")]
@@ -130,7 +131,7 @@ fn named_bus_tools_draw_buses_and_place_entries() {
     assert!(h.state().views.active.schematic.tool.is_none());
 
     // The Modify ribbon turns and reflects a selected entry through the same command.
-    h.state_mut().views.active.schematic.selected_bus = Some(crate::bus::Item::Entry(entries[0].id));
+    h.state_mut().views.active.schematic.selection = crate::bus::Item::Entry(entries[0].id).selection();
     // Repaint so the ribbon publishes Rotate and Mirror as enabled for the selection.
     h.run();
     for (handle, direction) in [
@@ -634,6 +635,7 @@ const DISMISS_OPENERS: &[(&str, Opener)] = &[
     ("text", |h| h.state_mut().begin_text()),
     ("net_label", |h| h.state_mut().begin_net_label(pcbcraft_engine::net_labels::Style::Local)),
     ("kicad_import", |h| h.state_mut().dialog = crate::Dialog::KiCadImport(crate::kicad_import_ui::Status::Failed("Unreadable file".into()))),
+    ("easyeda_import", |h| h.state_mut().dialog = crate::Dialog::EasyEDAImport(crate::easyeda_import_ui::Status::Failed("Unreadable file".into()))),
     ("rules", |h| h.state_mut().begin_rules()),
     ("board_rules", |h| h.state_mut().begin_board_rules()),
     ("differential_pairs", |h| {
@@ -1601,7 +1603,10 @@ fn named_input_moves_a_sheet_pin_by_its_menu_and_by_a_drag() {
     let handles = command(&mut h, "ui.handles", json!({"window":0,"prefix":scope})).unwrap();
     let handles = handles["handles"].as_array().unwrap();
     assert!(handles.iter().any(|target| target["name"] == format!("{scope}Move") && target["enabled"] == true), "{handles:?}");
-    assert!(handles.iter().all(|target| target["name"] == format!("{scope}Move")), "a sheet pin offers Move only: {handles:?}");
+    // A pin on the right edge offers Move and the mirror that moves it, X (#2124).
+    let names = [format!("{scope}Move"), format!("{scope}Mirror X")];
+    assert!(handles.iter().any(|target| target["name"] == names[1] && target["enabled"] == true), "{handles:?}");
+    assert!(handles.iter().all(|target| names.iter().any(|name| target["name"] == *name)), "a right-edge pin offers Move and Mirror X: {handles:?}");
     let revision = h.state().session.revision();
     click_handle(&mut h, &format!("{scope}Move"));
     let to = at(&mut h, 16 * G, 8 * G);
@@ -1619,6 +1624,19 @@ fn named_input_moves_a_sheet_pin_by_its_menu_and_by_a_drag() {
     assert_eq!(project.endpoint_position(end), Some(Point { x_nm: 6 * G, y_nm: 0 }));
     assert_eq!(project.sheet_symbols()[0].at, Point { x_nm: 0, y_nm: 0 }, "the sheet stays");
     assert_eq!(h.state().session.revision(), revision + 2);
+
+    // On the top edge the menu offers Mirror Y, which moves the pin to the bottom edge.
+    let stub = at(&mut h, 6 * G, G / 2);
+    command(&mut h, "ui.click", json!({"window":0,"button":"right","target":stub})).unwrap();
+    assert_eq!(finish(&mut h)["state"], "completed");
+    h.run();
+    let handles = command(&mut h, "ui.handles", json!({"window":0,"prefix":scope})).unwrap();
+    let handles = handles["handles"].as_array().unwrap();
+    assert!(handles.iter().any(|target| target["name"] == format!("{scope}Mirror Y") && target["enabled"] == true), "{handles:?}");
+    assert!(!handles.iter().any(|target| target["name"] == format!("{scope}Mirror X")), "{handles:?}");
+    click_handle(&mut h, &format!("{scope}Mirror Y"));
+    assert_eq!(h.state().session.project().unwrap().endpoint_position(end), Some(Point { x_nm: 6 * G, y_nm: 10 * G }));
+    assert_eq!(h.state().session.revision(), revision + 3);
 }
 
 /// Wait for a named click's accepted UI pass before inspecting or sending more input.
@@ -1713,7 +1731,8 @@ fn finish_card_check(h: &mut Harness<'_, PcbApp>) {
 /// with that offset, with the engine's total. Row targets use the global finding position, so
 /// `finding:1000` on the second page focuses that finding. Enter on a focused page button pages
 /// like a click. An edit removes every paging and row target and a direct page request is
-/// refused, and nothing ever edits the project.
+/// refused, and nothing ever edits the project. Collapse preserves the scrolled selection;
+/// after filtering out warnings, Shift+F3 and F3 wrap across the remaining pages.
 #[test]
 fn named_drc_pages_list_every_finding_with_global_row_targets() {
     use pcbcraft_engine::{board::drc::MAX_LISTED, schematic::Point};
@@ -1792,6 +1811,23 @@ fn named_drc_pages_list_every_finding_with_global_row_targets() {
     assert_eq!(h.state().message, None);
     assert_eq!(h.state().views.active.board.tracks.selected, tracks);
 
+    h.key_press_modifiers(egui::Modifiers::SHIFT, egui::Key::F3);
+    h.run();
+    finish_card_check(&mut h);
+    assert_eq!(listed(&h).0, 0);
+    assert!(h.query_by_label(&format!("{MAX_LISTED} of {total}")).is_some());
+    let last_row = format!("{prefix}finding:{}", MAX_LISTED - 1);
+    assert_eq!(enabled(&mut h, &last_row), Some(true));
+    click_handle(&mut h, "board_drc:collapse");
+    click_handle(&mut h, "board_drc:collapse");
+    assert_eq!(enabled(&mut h, &last_row), Some(true), "reopening preserves the scrolled page");
+    assert_eq!(h.state().views.active.board.drc.focused(), Some(MAX_LISTED - 1));
+    h.key_press(egui::Key::F3);
+    h.run();
+    finish_card_check(&mut h);
+    assert_eq!(listed(&h).0, MAX_LISTED);
+    assert_eq!(h.state().views.active.board.tracks.selected, tracks);
+
     click_handle(&mut h, &previous);
     finish_card_check(&mut h);
     assert_eq!(listed(&h), (0, total, Some(MAX_LISTED), first["violations"].clone()));
@@ -1804,6 +1840,30 @@ fn named_drc_pages_list_every_finding_with_global_row_targets() {
     finish_card_check(&mut h);
     assert_eq!(listed(&h).0, MAX_LISTED, "Enter on the focused Next page button pages");
     assert_eq!(state(&h), before, "paging and focusing edit nothing");
+
+    // Exclude the missing-outline warning. Start over at the first match, then wrap
+    // backwards and forwards across the filtered pages without using a page button.
+    h.get_by_label("Finding filters").click();
+    h.run();
+    h.get_by_label("Error").click();
+    h.run();
+    h.get_by_label("Apply filters").click();
+    h.run();
+    finish_card_check(&mut h);
+    let filtered = h.state().session.check_design(&json!({"board":board,"severities":["error"]})).unwrap();
+    let matches = filtered["total"].as_u64().unwrap() as usize;
+    assert!(matches > MAX_LISTED && matches < total);
+    assert_eq!(listed(&h), (0, matches, Some(MAX_LISTED), filtered["violations"].clone()));
+    h.key_press_modifiers(egui::Modifiers::SHIFT, egui::Key::F3);
+    h.run();
+    finish_card_check(&mut h);
+    assert_eq!(listed(&h).0, MAX_LISTED);
+    assert!(h.query_by_label(&format!("{matches} of {matches}")).is_some());
+    h.key_press(egui::Key::F3);
+    h.run();
+    finish_card_check(&mut h);
+    assert_eq!(listed(&h).0, 0);
+    assert!(h.query_by_label(&format!("1 of {matches}")).is_some());
 
     let revision = h.state().session.revision();
     let ends = [Point { x_nm: 0, y_nm: 60_000_000 }, Point { x_nm: 5_000_000, y_nm: 60_000_000 }];
@@ -2256,7 +2316,7 @@ fn named_board_actions_refill_zones() {
             click_handle(&mut h, "tab:Layout");
             if from_menu {
                 click_handle(&mut h, "toolbar:Route:menu");
-                assert!(command(&mut h, "ui.at", json!({"window":0,"handle":"toolbar:Route:menu:Tune"})).unwrap_err().contains("disabled"));
+                assert!(command(&mut h, "ui.at", json!({"window":0,"handle":"toolbar:Route:menu:Tune length"})).is_ok());
                 command(&mut h, "ui.key", json!({"window":0,"key":"Escape"})).unwrap();
                 assert_eq!(finish(&mut h)["state"], "completed");
                 h.run();
@@ -2414,6 +2474,94 @@ fn named_board_setup_stages_layers_and_materials_until_apply() {
         assert_eq!(h.state().session.revision(), revision + 1);
         h.state_mut().session.apply("edit.undo", &json!({})).unwrap();
         assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+    }
+}
+
+/// IPC-2581 stackup controls on Profiles publish stable live targets and obey disabled/discard state.
+#[test]
+fn named_board_setup_ipc2581_controls_publish_live_targets() {
+    use pcbcraft_engine::{
+        EXPORT_STACKUP_IPC2581, INITIALIZE_BOARD_SETUP, SET_BOARD_SETUP, board::materials::Material, persistence::encode_documents,
+    };
+
+    for (width, compact, theme) in [(1600., false, crate::ThemeChoice::Dark), (700., true, crate::ThemeChoice::Light)] {
+        let mut h = ready_board();
+        h.set_size(egui::vec2(width, 1050.));
+        h.state_mut().preferences.theme = theme;
+        {
+            let session = &mut h.state_mut().session;
+            session
+                .apply(INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"resolve_existing_footprints":true,"expected_revision":session.revision()}))
+                .unwrap();
+            let mut setup = json!(session.project().unwrap().board_setup().unwrap());
+            let material = Material::new("Synthetic laminate".into()).unwrap();
+            let reference = material.reference();
+            setup["materials"] = json!([material]);
+            for (index, stratum) in setup["stackup"]["strata"].as_array_mut().unwrap().iter_mut().enumerate() {
+                if index.is_multiple_of(2) {
+                    stratum["thickness_nm"] = json!(35_001);
+                    stratum["thickness_tolerance_nm"] = json!(100);
+                    stratum["role"] = json!("signal");
+                    stratum["base_copper"] = json!({"weight_milli_oz":1001});
+                } else {
+                    stratum["thickness_nm"] = json!(200_003);
+                    stratum["thickness_tolerance_nm"] = json!(1001);
+                    stratum["construction"] = json!({"kind":"core","material":reference});
+                }
+            }
+            setup["stackup"]["finished_thickness_nm"] = json!(270_005);
+            setup["stackup"]["finished_thickness_tolerance_nm"] = json!(100_001);
+            let rev = session.revision();
+            session.apply(SET_BOARD_SETUP, &json!({"setup":setup,"expected_revision":rev})).unwrap();
+        }
+        let xml = {
+            let session = &mut h.state_mut().session;
+            let exported =
+                session.execute(EXPORT_STACKUP_IPC2581, &json!({"timestamp":"2026-01-01T00:00:00Z","expected_revision":session.revision()})).unwrap();
+            exported["ipc2581"]["xml"].as_str().unwrap().to_owned()
+        };
+        let revision = h.state().session.revision();
+        let before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+        let view = h.state().views.active.id().0;
+        h.run();
+
+        click_handle(&mut h, &format!("board_layers:{view}:setup"));
+        if compact {
+            click_handle(&mut h, "board_setup:page");
+        }
+        click_handle(&mut h, "board_setup:page:profiles");
+
+        let handles = command(&mut h, "ui.handles", json!({"window":0,"prefix":"board_setup:profiles:ipc2581:"})).unwrap();
+        let names: Vec<_> = handles["handles"].as_array().unwrap().iter().filter_map(|row| row["name"].as_str()).collect();
+        for expected in ["name", "import", "export"] {
+            let handle = format!("board_setup:profiles:ipc2581:{expected}");
+            assert!(names.contains(&handle.as_str()), "{handles}");
+            assert!(command(&mut h, "ui.at", json!({"window":0,"handle":handle})).is_ok());
+        }
+        assert!(!names.contains(&"board_setup:profiles:ipc2581:discard"), "{handles}");
+
+        replace_named_text(&mut h, "board_setup:profiles:ipc2581:name", "stackup");
+        assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+
+        h.state_mut().deliver_ipc2581_import_for_test(xml);
+        h.run();
+        assert!(h.state().session.board_setup_preview().is_some());
+        assert!(command(&mut h, "ui.at", json!({"window":0,"handle":"board_setup:profiles:ipc2581:export"})).unwrap_err().contains("disabled"));
+
+        let discard = "board_setup:profiles:ipc2581:discard";
+        if command(&mut h, "ui.at", json!({"window":0,"handle":discard})).is_err() {
+            command(&mut h, "ui.scroll", json!({"window":0,"target":{"handle":"board_setup:profiles:ipc2581:name"},"delta_x":0,"delta_y":-640}))
+                .unwrap();
+            assert_eq!(finish(&mut h)["state"], "completed");
+            h.run();
+        }
+        click_handle(&mut h, discard);
+        assert!(h.state().session.board_setup_preview().is_none());
+        assert!(command(&mut h, "ui.at", json!({"window":0,"handle":discard})).is_err());
+        assert!(command(&mut h, "ui.at", json!({"window":0,"handle":"board_setup:profiles:ipc2581:export"})).is_ok());
+        assert_eq!(h.state().session.revision(), revision);
+        assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+        click_handle(&mut h, "button:Cancel");
     }
 }
 
@@ -4775,6 +4923,51 @@ fn named_pin_map_terminal_rows_and_released_pad_controls_work_through_ui_handles
     assert!(!h.state().library_editors.parts[&id].has_pending_pin_map());
 }
 
+/// Each pad's terminal menu in the part editor is a live target, and so is each of its choices,
+/// keyed by terminal ID or `unassigned` and `unconnected`; a named pick edits the mapping.
+#[test]
+fn named_pad_terminal_menu_and_choices_work_through_ui_handles() {
+    use pcbcraft_engine::library::parts::{Package, Reference};
+    let mut h = ready();
+    h.set_size(egui::vec2(1600.0, 1400.0));
+    let ctx = h.ctx.clone();
+    let symbol = h.state().session.libraries().latest_symbol("basic-components", "connector").unwrap();
+    let symbol = Reference { library: symbol.library.clone(), id: symbol.id.clone(), revision: symbol.revision() };
+    let id = h.state_mut().new_part_document(&ctx, Some(symbol)).unwrap();
+    let mut record = h.state().library_editors.parts[&id].session.record().clone();
+    let pcbcraft_engine::part_authoring::Record::Part(part) = &mut record else { panic!() };
+    part.packages.insert(
+        "header".into(),
+        Package {
+            model: None,
+            name: "Header".into(),
+            footprint: Reference { library: "basic-components".into(), id: "header-1x02-254".into(), revision: 3 },
+            mapping: std::collections::BTreeMap::from([("1".into(), vec!["1".into()]), ("2".into(), vec!["2".into()])]),
+            unconnected_pads: Vec::new(),
+        },
+    );
+    let revision = h.state().library_editors.parts[&id].session.revision();
+    h.state_mut().replace_part_document(id, revision, record).unwrap();
+    h.run();
+    let names = |h: &mut Harness<'_, PcbApp>, prefix: &str| -> Vec<String> {
+        let handles = command(h, "ui.handles", json!({"window":0,"prefix":prefix})).unwrap();
+        handles["handles"].as_array().unwrap().iter().filter_map(|row| row["name"].as_str().map(str::to_owned)).collect()
+    };
+
+    let pad = format!("part_document:{id}:package:header:pad:1");
+    assert!(names(&mut h, &pad).contains(&pad), "missing {pad}");
+    click_handle(&mut h, &pad);
+    let options = names(&mut h, &format!("{pad}:option:"));
+    for key in ["unassigned", "unconnected", "1", "2"] {
+        let handle = format!("{pad}:option:{key}");
+        assert!(options.contains(&handle), "missing {handle} in {options:?}");
+    }
+    click_handle(&mut h, &format!("{pad}:option:unconnected"));
+    let pcbcraft_engine::part_authoring::Record::Part(part) = h.state().library_editors.parts[&id].session.record() else { panic!() };
+    assert_eq!(part.packages["header"].unconnected_pads, ["1"]);
+    assert!(!part.packages["header"].mapping.contains_key("1"));
+}
+
 /// Route › Pair is a live target: the Route menu row arms the tool, its width and gap are named
 /// ribbon fields that take typed values, the pair canvas menu names its Finish and Switch layer
 /// rows, and its Cancel disarms the tool without editing the project.
@@ -4815,6 +5008,50 @@ fn named_route_pair_tool_and_its_size_fields() {
     assert!(command(&mut h, "ui.at", json!({"window":0,"handle":switch_layer})).unwrap_err().contains("disabled"));
     click_handle(&mut h, &format!("canvas_menu:{view}:route_pair:Cancel"));
     assert!(!h.state().views.active.board.tracks.pair.tool);
+    assert_eq!(h.state().session.revision(), revision);
+}
+
+/// Route › Tune length is a live menu target. Its spacing field and bump-side choice take the
+/// place of the track and via sizes and are live targets, as are its canvas menu rows; the
+/// options change the tool without editing the project, and Cancel leaves the tool.
+#[test]
+fn named_tune_tool_and_its_options() {
+    let mut h = crate::tests::fill_harness();
+    h.set_size(egui::vec2(1600., 850.));
+    let ctx = h.ctx.clone();
+    h.state_mut().live_control = Some(crate::live_control::LiveControl::start(&ctx).unwrap());
+    h.state_mut().automation.observing = true;
+    h.run();
+    click_handle(&mut h, "tab:Layout");
+    let view = h.state().views.active.id().0;
+    let revision = h.state().session.revision();
+    click_handle(&mut h, "toolbar:Route:menu");
+    click_handle(&mut h, "toolbar:Route:menu:Tune length");
+    assert!(h.state().views.active.board.tracks.tune.tool);
+
+    let prefix = format!("routing_size:{view}:tune_");
+    let handles = command(&mut h, "ui.handles", json!({"window":0,"prefix":prefix})).unwrap();
+    let names: Vec<_> = handles["handles"].as_array().unwrap().iter().filter_map(|target| target["name"].as_str()).collect();
+    for field in ["spacing", "sides"] {
+        assert!(names.contains(&format!("{prefix}{field}").as_str()), "{handles}");
+    }
+    replace_named_text(&mut h, &format!("{prefix}spacing"), "0.3 mm");
+    command(&mut h, "ui.key", json!({"window":0,"key":"Enter"})).unwrap();
+    assert_eq!(finish(&mut h)["state"], "completed");
+    h.run();
+    assert_eq!(h.state().views.active.board.tracks.tune.spacing_nm, Some(300_000));
+    click_handle(&mut h, &format!("{prefix}sides"));
+    click_handle(&mut h, &format!("{prefix}sides:both"));
+    assert!(h.state().views.active.board.tracks.tune.both_sides);
+
+    command(&mut h, "ui.click", json!({"window":0,"button":"right","target":{"handle":format!("canvas:{view}")}})).unwrap();
+    assert_eq!(finish(&mut h)["state"], "completed");
+    h.run();
+    // Without a track in several matching groups there is no other group to switch to.
+    let next = format!("canvas_menu:{view}:route_tune:Next matching group");
+    assert!(command(&mut h, "ui.at", json!({"window":0,"handle":next})).unwrap_err().contains("disabled"));
+    click_handle(&mut h, &format!("canvas_menu:{view}:route_tune:Cancel"));
+    assert!(!h.state().views.active.board.tracks.tune.tool);
     assert_eq!(h.state().session.revision(), revision);
 }
 
@@ -5024,4 +5261,155 @@ fn named_pour_inspector_discovery_collapse_expand_select_and_close() {
     assert_eq!(h.state().session.available("edit.undo"), undo_before);
     assert_eq!(h.state().files.dirty(&h.state().session), dirty_before);
     assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), docs_before);
+}
+
+/// The 3D workspace's Models panel starts hidden. **Check models** in the ribbon opens it and
+/// checks the board on the background queue; the panel lists each footprint without a usable
+/// body, marks the result stale after an edit, and collapses through the window command. Close
+/// gives the space back to the canvas, and the ribbon reopens it with the last result without
+/// checking again.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn models_panel_opens_from_the_ribbon_checks_and_closes() {
+    let mut h = crate::tests::harness();
+    h.set_size(egui::vec2(1600.0, 1000.0));
+    crate::tests::resistor_with_board_at_origin(&mut h);
+    let ctx = h.ctx.clone();
+    {
+        let app = h.state_mut();
+        let symbol = app.session.project().unwrap().symbols()[0].id();
+        let params = json!({"symbol":symbol,"definition":"header-1x02-254","mapping":{"1":"1","2":"2"},"x_nm":0,"y_nm":0,"expected_revision":app.session.revision()});
+        app.session.apply(pcbcraft_engine::PLACE_FOOTPRINT, &params).unwrap();
+        app.place_render(&ctx, pcbcraft_chrome::workspace::Placement::Beside).unwrap();
+        app.live_control = Some(crate::live_control::LiveControl::start(&ctx).unwrap());
+        app.automation.observing = true;
+    }
+    h.run();
+    let check = pcbcraft_chrome::render_workspace::CHECK_MODELS_HANDLE;
+    let ribbon = "toolbar:Models:Check models";
+    let open =
+        |h: &Harness<'_, PcbApp>| h.state().inspect_render_state(h.state().views.active.render.as_ref().unwrap())["models_open"] == json!(true);
+    let listed = |h: &mut Harness<'_, PcbApp>, handle: &str| command(h, "ui.at", json!({"window":0,"handle":handle})).is_ok();
+    assert!(!open(&h), "the panel should start hidden");
+    assert!(!listed(&mut h, check));
+    assert!(listed(&mut h, ribbon), "the ribbon does not offer Check models");
+
+    click_handle(&mut h, ribbon);
+    assert!(open(&h));
+    for _ in 0..200 {
+        if h.query_by_label("R1  unbound").is_some() {
+            break;
+        }
+        tick(&mut h);
+    }
+    assert!(h.query_by_label("R1  unbound").is_some(), "the check did not list the footprint");
+    assert!(h.query_by_label_contains("Check again").is_some());
+    assert!(listed(&mut h, check));
+    assert!(h.query_by_label_contains("changed since").is_none());
+
+    let app = h.state_mut();
+    app.session
+        .apply(pcbcraft_engine::PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":10_000_000,"y_nm":0,"expected_revision":app.session.revision()}))
+        .unwrap();
+    h.run();
+    assert!(h.query_by_label_contains("changed since").is_some(), "an edit did not mark the result stale");
+
+    let view = h.state().views.active.id().0;
+    h.state_mut().run_window_command(&ctx, "view.set_render_card", &json!({"view":view,"card":"models","collapsed":true})).unwrap();
+    h.run();
+    assert!(h.query_by_label_contains("Check again").is_none(), "the collapsed panel still shows its body");
+
+    click_handle(&mut h, "panel:Models:close");
+    assert!(!open(&h), "Close did not hide the panel");
+    assert!(!listed(&mut h, check));
+    assert!(!listed(&mut h, "panel:Models:close"));
+
+    click_handle(&mut h, ribbon);
+    assert!(open(&h), "the ribbon did not reopen the panel");
+    // Reopening shows the kept result at once, still marked stale, without starting a check.
+    assert!(h.query_by_label("R1  unbound").is_some(), "the reopened panel lost its result");
+    assert!(h.query_by_label_contains("changed since").is_some());
+    assert!(h.query_by_label_contains("models read").is_none(), "reopening started another check");
+    assert!(h.query_by_label_contains("Check again").is_some());
+}
+
+/// The routing modifier pickers in Preferences → PCB Editor and the post-placement shortcut key
+/// picker + Reset button in Preferences → Shortcuts publish live MCP targets for the selectors
+/// and their options, keeping colliding modifier options disabled.
+#[test]
+fn routing_modifier_and_post_placement_shortcut_pickers_are_named_live_targets() {
+    use crate::preferences::{CustomShortcut, PreferencesWindow, RouteClickModifier, ShortcutKey};
+
+    let mut h = ready_board();
+    h.set_size(egui::vec2(1400.0, 1000.0));
+
+    // 1. Preferences → PCB Editor: select both routing click modifiers by live named handles.
+    h.state_mut().dialog = crate::Dialog::Preferences(PreferencesWindow::at_pcb_editor(h.state().preferences.clone()));
+    h.run();
+    let routing_handles = command(&mut h, "ui.handles", json!({"window":0,"prefix":"preferences:routing:"})).unwrap();
+    let routing_names: Vec<_> =
+        routing_handles["handles"].as_array().unwrap().iter().filter_map(|e| e["name"].as_str().map(str::to_string)).collect();
+    assert!(routing_names.contains(&"preferences:routing:continue_past_contact_modifier".to_string()), "{routing_names:?}");
+    assert!(routing_names.contains(&"preferences:routing:remove_loops_modifier".to_string()), "{routing_names:?}");
+
+    click_handle(&mut h, "preferences:routing:continue_past_contact_modifier");
+    let continue_opts = command(&mut h, "ui.handles", json!({"window":0,"prefix":"preferences:routing:continue_past_contact_modifier:"})).unwrap();
+    let continue_list: Vec<_> = continue_opts["handles"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|e| Some((e["name"].as_str()?.to_string(), e["enabled"].as_bool()?)))
+        .collect();
+    assert!(continue_list.contains(&("preferences:routing:continue_past_contact_modifier:ctrl_alt".into(), true)), "{continue_list:?}");
+    assert!(
+        continue_list.contains(&("preferences:routing:continue_past_contact_modifier:alt_shift".into(), false)),
+        "colliding loop-removal modifier must be published as disabled: {continue_list:?}"
+    );
+    click_handle(&mut h, "preferences:routing:continue_past_contact_modifier:ctrl_alt");
+
+    click_handle(&mut h, "preferences:routing:remove_loops_modifier");
+    let loop_opts = command(&mut h, "ui.handles", json!({"window":0,"prefix":"preferences:routing:remove_loops_modifier:"})).unwrap();
+    let loop_list: Vec<_> =
+        loop_opts["handles"].as_array().unwrap().iter().filter_map(|e| Some((e["name"].as_str()?.to_string(), e["enabled"].as_bool()?))).collect();
+    assert!(loop_list.contains(&("preferences:routing:remove_loops_modifier:alt".into(), true)), "{loop_list:?}");
+    assert!(
+        loop_list.contains(&("preferences:routing:remove_loops_modifier:ctrl_alt".into(), false)),
+        "newly chosen continue-past-contact modifier must now be disabled here: {loop_list:?}"
+    );
+    click_handle(&mut h, "preferences:routing:remove_loops_modifier:alt");
+    click_handle(&mut h, "preferences:ok");
+    assert_eq!(h.state().preferences.routing.continue_past_contact_modifier, RouteClickModifier::CtrlAlt);
+    assert_eq!(h.state().preferences.routing.remove_loops_modifier, RouteClickModifier::Alt);
+
+    // 2. Preferences → Shortcuts: change the post-placement shortcut key via live targets, then Reset.
+    h.state_mut().dialog = crate::Dialog::Preferences(PreferencesWindow::at_shortcuts(h.state().preferences.clone(), &h.state().keymap));
+    h.run();
+    let reveal_shortcuts = |h: &mut Harness<'_, PcbApp>, handle: &str| {
+        if command(h, "ui.at", json!({"window":0,"handle":handle})).is_ok() {
+            return;
+        }
+        for _ in 0..30 {
+            if command(h, "ui.at", json!({"window":0,"handle":handle})).is_ok() {
+                return;
+            }
+            command(h, "ui.scroll", json!({"window":0,"target":{"x":780.0,"y":500.0},"delta_x":0,"delta_y":-180})).unwrap();
+            assert_eq!(finish(h)["state"], "completed");
+            h.run();
+        }
+        panic!("{handle} never came into view");
+    };
+    reveal_shortcuts(&mut h, "preferences:shortcuts:remove_loops_key");
+    assert!(command(&mut h, "ui.at", json!({"window":0,"handle":"preferences:shortcuts:remove_loops_reset"})).is_ok());
+    click_handle(&mut h, "preferences:shortcuts:remove_loops_key");
+    click_handle(&mut h, "preferences:shortcuts:remove_loops_key:g");
+    click_handle(&mut h, "preferences:ok");
+    assert_eq!(h.state().preferences.routing.post_placement_shortcut.key, ShortcutKey::G);
+
+    // Reopen Shortcuts and click Reset by named target.
+    h.state_mut().dialog = crate::Dialog::Preferences(PreferencesWindow::at_shortcuts(h.state().preferences.clone(), &h.state().keymap));
+    h.run();
+    reveal_shortcuts(&mut h, "preferences:shortcuts:remove_loops_reset");
+    click_handle(&mut h, "preferences:shortcuts:remove_loops_reset");
+    click_handle(&mut h, "preferences:ok");
+    assert_eq!(h.state().preferences.routing.post_placement_shortcut, CustomShortcut::default());
 }

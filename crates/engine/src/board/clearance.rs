@@ -29,10 +29,24 @@ pub use overlay::{ObstacleId, Overlay, OverlayDecision, OverlayResults};
 
 /// At most one prepared geometry per session, shared across its views without retaining history
 /// snapshots. A contended/poisoned cache is a miss; no geometry is built while holding its lock.
+#[derive(Clone)]
 pub(crate) struct Cached {
     snapshot: Weak<Project>,
     target: BoardTarget,
     geometry: Arc<BoardGeometry>,
+}
+
+impl Cached {
+    /// Pair prepared geometry with its snapshot if the board meets every clearance-query
+    /// precondition, or return `None`. This scans footprints and may project the whole board's
+    /// holes, so background jobs call it on their worker.
+    pub(super) fn verify(snapshot: &Arc<Project>, target: BoardTarget, geometry: &Arc<BoardGeometry>) -> Option<Self> {
+        let view = snapshot.board_view(target)?;
+        view.require_no_teardrops().ok()?;
+        view.require_pad_group_drc_support().ok()?;
+        view.require_post_machining_support().ok()?;
+        Some(Self { snapshot: Arc::downgrade(snapshot), target, geometry: Arc::clone(geometry) })
+    }
 }
 
 impl std::fmt::Debug for Cached {
@@ -280,6 +294,21 @@ impl Session {
         self.clearance_query_impl(target, &serde_json::json!({}), true)
     }
 
+    /// Reuse the session's cached [`BoardGeometry`] for `snapshot` and `target` without blocking.
+    pub(super) fn cached_board_geometry(&self, snapshot: &Arc<Project>, target: BoardTarget) -> Option<Arc<BoardGeometry>> {
+        self.clearance_cache.try_lock().ok().and_then(|cache| {
+            cache.as_ref().filter(|c| c.target == target && Weak::ptr_eq(&c.snapshot, &Arc::downgrade(snapshot))).map(|c| c.geometry.clone())
+        })
+    }
+
+    /// Store geometry already checked by [`Cached::verify`], so subsequent reads on the same
+    /// snapshot avoid rebuilding. This never reads the board or waits for the cache.
+    pub(super) fn cache_board_geometry(&self, verified: Cached) {
+        if let Ok(mut cache) = self.clearance_cache.try_lock() {
+            *cache = Some(verified);
+        }
+    }
+
     /// Share immutable geometry and policy; only the teardrop command supplies its own polygons.
     fn clearance_query_impl(
         &self,
@@ -376,6 +405,18 @@ impl ClearanceQuery {
     /// The source authority stays unchanged; this grants no transaction or connectivity proof.
     /// Routing overlays and final compound validation share ordinary exact query predicates.
     pub(super) fn with_objects(&self, items: Vec<Object>) -> Result<Self, CommandError> {
+        self.with_objects_inner(items, None)
+    }
+
+    /// Build a disposable contour projection that preserves net-tie bridge-contact proof only
+    /// for items marked `true` in `unchanged`, withholding proof from displaced copper.
+    pub(super) fn with_projected_objects(&self, items: Vec<Object>, unchanged: Vec<bool>) -> Result<Self, CommandError> {
+        let flags = (self.geometry.tie_probe_source && unchanged.len() == items.len()).then_some(unchanged);
+        self.with_objects_inner(items, flags)
+    }
+
+    /// Construct a disposable projection with optional per-item net-tie source proof flags.
+    fn with_objects_inner(&self, items: Vec<Object>, tie_probe_unchanged: Option<Vec<bool>>) -> Result<Self, CommandError> {
         let source = super::work::Source {
             snapshot: self.authority.snapshot.clone(),
             fill_authority: self.authority.fill_authority.clone(),
@@ -392,10 +433,12 @@ impl ClearanceQuery {
                 items,
                 lands: Vec::new(),
                 members: Vec::new(),
+                intent: Default::default(),
                 fill_unknown_nodes: Vec::new(),
                 shorted_pads: BTreeSet::new(),
                 tie_clearance: self.geometry.tie_clearance.clone(),
                 tie_probe_source: false,
+                tie_probe_unchanged,
                 index: OnceLock::new(),
             }),
             Coverage::Projection,
@@ -460,6 +503,10 @@ impl ClearanceQuery {
     /// Whether this captured obstacle is an intentional footprint copper bridge.
     pub(super) fn is_tie_bridge(&self, index: usize) -> bool {
         self.geometry.is_tie_bridge(index)
+    }
+    /// Logical contact-graph component of source object `index` when net-tie bridges exist.
+    pub(super) fn tie_logical_island(&self, index: usize) -> Option<usize> {
+        self.geometry.tie_clearance.logical_island(index)
     }
 
     /// The closest pair of copper objects on a shared layer that clearance applies to, as its
@@ -727,17 +774,18 @@ impl ClearanceQuery {
             .collect();
         let policy = &self.geometry.tie_clearance;
         let replaced_island = replaced.and_then(|index| policy.logical_island(index));
-        let incoming_pad = replaced.and_then(|index| self.objects().get(index)).filter(|item| item.kind == ObjectKind::Pad);
+        let incoming_pad =
+            replaced.and_then(|index| self.objects().get(index).map(|item| (index, item))).filter(|(_, item)| item.kind == ObjectKind::Pad);
         let bridge_net = self.bridge_probe_net(
             &connected,
-            incoming_pad.map(|item| (item, true)),
+            incoming_pad.map(|(index, item)| (item, self.geometry.tie_probe_unchanged(index))),
             gaps.iter().filter(|(_, _, gap)| *gap <= 0.).map(|(i, item, _)| {
-                let unchanged = self.objects().get(*i).is_some_and(|source| std::ptr::eq(source, *item));
+                let unchanged = self.geometry.tie_probe_unchanged(*i) && self.objects().get(*i).is_some_and(|source| std::ptr::eq(source, *item));
                 let independent = item.kind == ObjectKind::Pad || replaced_island.is_none() || policy.logical_island(*i) != replaced_island;
                 (*item, unchanged && independent)
             }),
         );
-        let probe = ProbeContext { contour, connected: &connected, bridge_net, incoming_pad };
+        let probe = ProbeContext { contour, connected: &connected, bridge_net, incoming_pad: incoming_pad.map(|(_, item)| item) };
         let decisions = gaps
             .into_iter()
             .map(|(index, item, gap)| {
@@ -756,7 +804,7 @@ impl ClearanceQuery {
         incoming: Option<(&Object, bool)>,
         contacts: impl Iterator<Item = (&'a Object, bool)>,
     ) -> Option<usize> {
-        if !self.geometry.tie_probe_source || self.geometry.tie_clearance.bridges.is_empty() {
+        if !self.geometry.has_tie_probe_source() || self.geometry.tie_clearance.bridges.is_empty() {
             return None;
         }
         self.geometry.tie_clearance.probe_net(connected, incoming, contacts)
@@ -768,12 +816,31 @@ pub(super) struct BoardGeometry {
     pub(crate) items: Vec<Object>,
     pub(super) lands: Vec<Land>,
     pub(crate) members: Vec<Vec<usize>>,
+    /// The already-resolved membership names used to project this copper geometry.
+    pub(super) intent: super::via_nets::Memberships,
     fill_unknown_nodes: Vec<bool>,
     /// Source pads on multi-net contact groups, before each pad retains only its own intent.
     pub(super) shorted_pads: BTreeSet<usize>,
     tie_clearance: Arc<TieClearance>,
     tie_probe_source: bool,
+    /// Per-item proof flags for projected queries; `None` falls back to `tie_probe_source`.
+    tie_probe_unchanged: Option<Vec<bool>>,
     index: OnceLock<Arc<index::Index>>,
+}
+
+impl BoardGeometry {
+    /// Whether this geometry can authenticate net-tie bridge contacts for any item.
+    pub(super) fn has_tie_probe_source(&self) -> bool {
+        self.tie_probe_source || self.tie_probe_unchanged.is_some()
+    }
+
+    /// Whether item `index` retains unmodified source proof for net-tie bridge contacts.
+    pub(super) fn tie_probe_unchanged(&self, index: usize) -> bool {
+        match &self.tie_probe_unchanged {
+            Some(flags) => flags.get(index).copied().unwrap_or(false),
+            None => self.tie_probe_source,
+        }
+    }
 }
 
 /// Intentional pair exemptions stay separate from island and intended-net identities.
@@ -923,6 +990,7 @@ mod tie_clearance_tests {
             items,
             lands: Vec::new(),
             members: Vec::new(),
+            intent: Default::default(),
             fill_unknown_nodes: Vec::new(),
             shorted_pads: BTreeSet::new(),
             tie_clearance: Arc::new(TieClearance {
@@ -933,6 +1001,7 @@ mod tie_clearance_tests {
                 logical_islands: vec![0, 0, 2],
             }),
             tie_probe_source: true,
+            tie_probe_unchanged: None,
             index: OnceLock::new(),
         });
 
@@ -954,6 +1023,16 @@ mod tie_clearance_tests {
         assert!(!bridge_is_blocked(&overlay));
         overlay.add(Uuid::from_u128(2), circle(4_000_000, 50_000.), vec![layer], None).unwrap();
         assert!(bridge_is_blocked(&overlay));
+
+        // Per-item projected proof: unchanged copper authenticates bridge contact while
+        // displaced copper (`false`) cannot authenticate or satisfy an unchanged bridge.
+        let unchanged_proj = query.with_projected_objects(query.objects().to_vec(), vec![true, true, true, true]).unwrap();
+        let hit = unchanged_proj.probe(&moved, &[layer], None).unwrap().decisions.into_iter().find(|d| d.second == 3).unwrap();
+        assert!(hit.touches && !hit.clearance_violation);
+
+        let displaced_route = query.with_projected_objects(query.objects().to_vec(), vec![false, true, true, true]).unwrap();
+        let hit = displaced_route.probe(&moved, &[layer], None).unwrap().decisions.into_iter().find(|d| d.second == 3).unwrap();
+        assert!(hit.touches && hit.clearance_violation);
     }
 
     /// Every bridge exemption is local or independently resolved, including at zero clearance.
@@ -1206,7 +1285,7 @@ impl BoardGeometry {
         arcs: Vec<ArcGeometry>,
     ) -> Self {
         let project = view.project();
-        let intent = project.board_intent_memberships();
+        let mut intent = project.board_intent_memberships();
         let tracks = view.tracks();
         let vias = view.vias();
         let via_start = lands.len() + tracks.len();
@@ -1384,6 +1463,13 @@ impl BoardGeometry {
                 }
             }
         }
+        // Keep accepted/logical membership names from the same pad projection even on
+        // via-free boards. A conflicting track deliberately has no single island name.
+        for (land, member) in lands.iter().zip(intrinsic) {
+            if let (Some(member), Some(name)) = (member, &land.net) {
+                intent.names.entry(member).or_insert_with(|| name.clone());
+            }
+        }
         for (object, net) in items[lands.len()..].iter().zip(resolved_routes) {
             if let Some(net) = net {
                 tie_clearance.resolved_routes.insert(object.name.clone(), net);
@@ -1408,10 +1494,12 @@ impl BoardGeometry {
             items,
             lands,
             members,
+            intent,
             fill_unknown_nodes,
             shorted_pads,
             tie_clearance: Arc::new(tie_clearance),
             tie_probe_source: true,
+            tie_probe_unchanged: None,
             index: OnceLock::new(),
         }
     }
@@ -1444,12 +1532,15 @@ impl BoardGeometry {
             None
         })
     }
-    /// Free at most `budget` objects, lands, islands or net-tie entries, returning the unused
+    /// Free at most `budget` objects, lands, islands, intent or net-tie entries, returning the unused
     /// budget, for a job that owns the geometry after its last query. What stays for the final
     /// drop is one allocation per emptied list and the lazily built query index, which holds one
     /// group per copper layer plus the spanning group.
     pub(in crate::board) fn release(&mut self, mut budget: usize) -> usize {
         while budget > 0 && (self.items.pop().is_some() || self.lands.pop().is_some() || self.members.pop().is_some()) {
+            budget -= 1;
+        }
+        while budget > 0 && (self.intent.ids.pop_first().is_some() || self.intent.names.pop_first().is_some()) {
             budget -= 1;
         }
         if let Some(ties) = Arc::get_mut(&mut self.tie_clearance) {
@@ -1551,6 +1642,15 @@ fn has_unresolved_via(project: &Project, nodes: &[usize], vias: &[Via], via_star
 }
 
 impl Decision {
+    /// Whether a design check reports this decision as a clearance finding. Contact that the
+    /// decision already rejects (an unapproved tie bridge, a non-plated hole, a short at a zero
+    /// rule) is always reported. A gap short of the rule is reported only when it misses by
+    /// more than [`ROUNDING_SLACK_NM`]; interactive tools keep the strict `clearance_violation`,
+    /// so nothing they accept is ever reported.
+    pub(crate) fn reportable(&self) -> bool {
+        self.clearance_violation && (self.touches || short_of_rule(self.gap_nm, self.clearance_nm as f64))
+    }
+
     /// A mechanical opening remains blocked on contact even at zero configured copper clearance.
     /// Contact with an opening cannot be reported as electrical conflict.
     fn mechanical_clearance(mut self) -> Self {
@@ -1573,10 +1673,27 @@ impl ClearanceQuery {
     fn probe_decision(&self, probe: &ProbeContext<'_>, index: usize, item: &Object, gap: f64, required: i64) -> Decision {
         let gap = probe.contour.clearance_gap(&item.contour, gap, required as f64);
         let mut result = decision(None, index, gap, probe.connected, self.probe_contact_nets(item), false, required);
-        let unchanged = self.geometry.tie_probe_source && self.objects().get(index).is_some_and(|source| std::ptr::eq(source, item));
+        let unchanged = self.geometry.tie_probe_unchanged(index) && self.objects().get(index).is_some_and(|source| std::ptr::eq(source, item));
         self.geometry.tie_clearance.apply_probe(&mut result, item, probe.bridge_net, probe.incoming_pad, unchanged);
         if item.mechanical { result.mechanical_clearance() } else { result }
     }
+}
+
+/// How far a measured gap may fall short of a spacing rule and still meet it, in nanometres.
+/// Board coordinates are whole nanometres, so a rotated pad's corners, an arc's centre or a
+/// track's end each round by up to about 0.7 nm; two such contours set exactly at the rule can
+/// measure up to about 1.4 nm closer. A rounded-rectangle pad's core is derived from its rounded
+/// corners and rounded again, so two of them can measure up to about 2.83 nm closer; the slack is
+/// 3 nm. Design checks treat a gap within this slack of the rule as meeting it.
+pub(crate) const ROUNDING_SLACK_NM: f64 = 3.0;
+
+/// Whether `gap_nm` breaks a minimum spacing of `required_nm` for a design-check finding.
+/// Equality passes, and so does a gap within [`ROUNDING_SLACK_NM`] of the rule. Contact or
+/// overlap (`gap_nm <= 0`) always breaks a positive rule. Callers decide contact and crossing
+/// at a zero rule on their own (copper contact, outline crossing, touching holes), so the slack
+/// never hides copper that touches or crosses.
+pub(crate) fn short_of_rule(gap_nm: f64, required_nm: f64) -> bool {
+    gap_nm < required_nm - ROUNDING_SLACK_NM || (required_nm > 0. && gap_nm <= 0.)
 }
 
 /// Unknown membership never proves same-net clearance exemption. Conflicted islands retain all

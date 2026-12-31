@@ -9,6 +9,7 @@ use std::io::Read as _;
 mod circular;
 mod hole_tolerance;
 mod outline_arcs;
+mod panels;
 
 /// Two identical lands exercise aperture reuse as their placement rotates and flips.
 fn aperture_fixture(shape: PadShape, width: i64, height: i64, pad_rotation: u16, rotation: u16, bottom: bool) -> Session {
@@ -2825,7 +2826,7 @@ fn aperture_exports_preserve_revision_storage_and_history() {
             "drill_chart": direct.drill_chart,
             "drill_census": direct.drill_census,
             "outline": direct.outline,
-            "manifest": {"generator_version": env!("CARGO_PKG_VERSION"), "files": records},
+            "manifest": {"generator_version": env!("CARGO_PKG_VERSION"), "origin_record": direct.origin.record().unwrap(), "files": records},
         })
     );
     assert_eq!(s.revision(), revision);
@@ -3514,6 +3515,7 @@ fn drill_chart_counts_equal_the_drill_file_census() {
             .iter()
             .map(|&(plating, tool, diameter_nm, size, count)| DrillChartRow {
                 plating,
+                layers: None,
                 tool,
                 diameter_nm,
                 size_mm: size.into(),
@@ -3555,6 +3557,7 @@ fn diameters_that_round_to_one_tool_size_share_one_tool() {
         [
             DrillChartRow {
                 plating: DrillPlating::NonPlated,
+                layers: None,
                 tool: 1,
                 diameter_nm: 3_200_000,
                 size_mm: "3.200".into(),
@@ -3563,6 +3566,7 @@ fn diameters_that_round_to_one_tool_size_share_one_tool() {
             },
             DrillChartRow {
                 plating: DrillPlating::NonPlated,
+                layers: None,
                 tool: 2,
                 diameter_nm: 3_201_000,
                 size_mm: "3.201".into(),
@@ -3649,7 +3653,10 @@ fn embedded_manifest_matches_every_generated_member() {
     assert!(!read_gerber(&outputs, TOP_COPPER).rounded_flashes.is_empty(), "the archive fixture exercises macros");
     assert_eq!(outputs, session.export_fabrication(&json!({})).unwrap());
     let capture = session.export_fabrication_archive(&json!({})).unwrap();
-    assert_eq!(capture.bytes(), zip(&outputs).unwrap());
+    let expected_origin = view(&session).placement_origin().unwrap().record().unwrap();
+    let mut expected_manifest = Manifest::from_outputs(&outputs, false);
+    expected_manifest.origin_record = Some(expected_origin);
+    assert_eq!(capture.bytes(), Archive::with_manifest(&outputs, &expected_manifest).unwrap().bytes());
     assert_eq!(capture, session.export_fabrication_archive(&json!({})).unwrap());
     let mut archive = zip::ZipArchive::new(std::io::Cursor::new(capture.bytes())).unwrap();
     let names: Vec<_> = archive.file_names().map(|name| name.unwrap().into_owned()).collect();
@@ -3671,7 +3678,10 @@ fn embedded_manifest_matches_every_generated_member() {
         } else {
             assert_eq!(entry.name().unwrap(), "manifest.json");
             assert_eq!(bytes.last(), Some(&b'\n'));
-            assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap(), json!({"generator_version": env!("CARGO_PKG_VERSION"), "files": records}));
+            assert_eq!(
+                serde_json::from_slice::<Value>(&bytes).unwrap(),
+                json!({"generator_version": env!("CARGO_PKG_VERSION"), "origin_record": expected_origin, "files": records})
+            );
         }
     }
 }
@@ -3841,7 +3851,9 @@ fn fabrication_apply_and_execute_share_validation() {
     assert_eq!(s.inspect(), before);
 }
 
+mod archive_reply;
 mod connectivity;
+mod span_drills;
 mod test_netlist;
 pub(super) mod zone_pours;
 
@@ -4224,10 +4236,16 @@ fn configured_archive_is_built_once_and_reviewed_as_saved() {
     let files = s.export_fabrication(&json!({"configuration": configuration})).unwrap();
     let plain = s.export_fabrication_archive(&json!({"configuration": configuration})).unwrap();
     assert_eq!(archive_builds() - before, 4);
-    assert_eq!(plain.bytes(), &zip_selection(&files, true).unwrap()[..]);
+    let expected_origin = view(&s).placement_origin().unwrap().record().unwrap();
+    let mut expected_plain = Manifest::from_outputs(&files, true);
+    expected_plain.origin_record = Some(expected_origin);
+    assert_eq!(plain.bytes(), Archive::with_manifest(&files, &expected_plain).unwrap().bytes());
     assert!(!review::Package::read(plain.bytes()).unwrap().layers.iter().any(|layer| layer.name.contains("Assembly")));
-    // The default export is the legacy archive, byte for byte.
-    assert_eq!(s.export_fabrication_archive(&json!({})).unwrap().bytes(), &zip(&s.export_fabrication(&json!({})).unwrap()).unwrap()[..]);
+    // The default export carries the same manifest and deterministic bytes.
+    let default_files = s.export_fabrication(&json!({})).unwrap();
+    let mut expected_default = Manifest::from_outputs(&default_files, false);
+    expected_default.origin_record = Some(expected_origin);
+    assert_eq!(s.export_fabrication_archive(&json!({})).unwrap().bytes(), Archive::with_manifest(&default_files, &expected_default).unwrap().bytes());
 }
 
 /// A saved output recipe with assembly layers stamps `.CreationDate` and `.ProjectId` onto its
@@ -4410,7 +4428,8 @@ fn recipe_drill_setting_covers_the_non_plated_drill_file() {
     assert_eq!(zip.len(), files.len() + 1);
     let member =
         |name: &str, contents: &str| json!({"name":name,"size_bytes":contents.len(),"sha256":format!("{:x}", Sha256::digest(contents.as_bytes()))});
-    let manifest = |files: Vec<Value>| json!({"generator_version":env!("CARGO_PKG_VERSION"),"selected_outputs":true,"files":files});
+    let expected_origin = view(&session).placement_origin().unwrap().record().unwrap();
+    let manifest = |files: Vec<Value>| json!({"generator_version":env!("CARGO_PKG_VERSION"),"selected_outputs":true,"origin_record":expected_origin,"files":files});
     let (mut reported_members, mut archived_members) = (Vec::new(), Vec::new());
     for (index, file) in files.iter().enumerate() {
         let name = file["name"].as_str().unwrap();
@@ -4732,6 +4751,7 @@ fn drill_census_matches_board_counts_for_plated_and_non_plated_holes() {
     let expected_entries = vec![
         DrillCensusEntry {
             plating: DrillPlating::Plated,
+            layers: None,
             tool: 1,
             diameter_nm: 300_000,
             diameter_mm: "0.300".into(),
@@ -4740,6 +4760,7 @@ fn drill_census_matches_board_counts_for_plated_and_non_plated_holes() {
         },
         DrillCensusEntry {
             plating: DrillPlating::Plated,
+            layers: None,
             tool: 2,
             diameter_nm: 1_000_000,
             diameter_mm: "1.000".into(),
@@ -4748,6 +4769,7 @@ fn drill_census_matches_board_counts_for_plated_and_non_plated_holes() {
         },
         DrillCensusEntry {
             plating: DrillPlating::NonPlated,
+            layers: None,
             tool: 1,
             diameter_nm: 2_000_000,
             diameter_mm: "2.000".into(),
@@ -4756,6 +4778,7 @@ fn drill_census_matches_board_counts_for_plated_and_non_plated_holes() {
         },
         DrillCensusEntry {
             plating: DrillPlating::NonPlated,
+            layers: None,
             tool: 2,
             diameter_nm: 3_200_000,
             diameter_mm: "3.200".into(),
@@ -4833,6 +4856,7 @@ fn drill_census_flags_mismatch_when_hook_drops_one_hole() {
         dropped_pth.mismatches,
         vec![DrillCensusEntry {
             plating: DrillPlating::Plated,
+            layers: None,
             tool: 2,
             diameter_nm: 1_000_000,
             diameter_mm: "1.000".into(),
@@ -4860,6 +4884,7 @@ fn drill_census_flags_mismatch_when_hook_drops_one_hole() {
         dropped_npth.mismatches,
         vec![DrillCensusEntry {
             plating: DrillPlating::NonPlated,
+            layers: None,
             tool: 1,
             diameter_nm: 3_200_000,
             diameter_mm: "3.200".into(),
@@ -4877,6 +4902,7 @@ fn drill_census_flags_mismatch_when_hook_drops_one_hole() {
         missing_npth.mismatches,
         vec![DrillCensusEntry {
             plating: DrillPlating::NonPlated,
+            layers: None,
             tool: 1,
             diameter_nm: 3_200_000,
             diameter_mm: "3.200".into(),
@@ -4900,6 +4926,7 @@ fn drill_census_flags_mismatch_when_hook_drops_one_hole() {
         extra_npth.mismatches,
         vec![DrillCensusEntry {
             plating: DrillPlating::NonPlated,
+            layers: None,
             tool: 1,
             diameter_nm: 3_200_000,
             diameter_mm: "3.200".into(),
@@ -5215,6 +5242,7 @@ fn drill_census_counts_plated_and_non_plated_routed_slots() {
         vec![
             DrillCensusEntry {
                 plating: DrillPlating::Plated,
+                layers: None,
                 tool: 1,
                 diameter_nm: 600_000,
                 diameter_mm: "0.600".into(),
@@ -5223,6 +5251,7 @@ fn drill_census_counts_plated_and_non_plated_routed_slots() {
             },
             DrillCensusEntry {
                 plating: DrillPlating::Plated,
+                layers: None,
                 tool: 2,
                 diameter_nm: 1_000_000,
                 diameter_mm: "1.000".into(),
@@ -5231,6 +5260,7 @@ fn drill_census_counts_plated_and_non_plated_routed_slots() {
             },
             DrillCensusEntry {
                 plating: DrillPlating::NonPlated,
+                layers: None,
                 tool: 1,
                 diameter_nm: 1_200_000,
                 diameter_mm: "1.200".into(),
@@ -5259,6 +5289,7 @@ fn drill_census_counts_plated_and_non_plated_routed_slots() {
         dropped_slot.mismatches,
         vec![DrillCensusEntry {
             plating: DrillPlating::NonPlated,
+            layers: None,
             tool: 1,
             diameter_nm: 1_200_000,
             diameter_mm: "1.200".into(),
@@ -5279,4 +5310,89 @@ fn drill_census_counts_plated_and_non_plated_routed_slots() {
         .unwrap();
     assert!(!unclosed_slot.matched);
     assert!(unclosed_slot.parse_errors.iter().any(|error| error.contains("expected M16 and G05")));
+}
+
+/// `skip_unfitted_paste` leaves an unfitted part's pads and paste artwork out of the paste layers,
+/// exactly as if its footprint were not placed, for a variant and for Base. Every other file stays
+/// byte-identical, the manifest records the choice, and an export without it is unchanged.
+#[test]
+fn paste_can_leave_out_unfitted_parts() {
+    use crate::{
+        board::user_artwork::{Artwork, LayerRef, LocalSide, TechnicalPurpose},
+        library_graphics::{Fill, Geometry, Graphic},
+        schematic::fields::{Attributes, Metadata},
+    };
+    let p = |x_nm, y_nm| Point { x_nm, y_nm };
+    let mut s = aperture_fixture_at(
+        &std::array::from_fn::<_, 2, _>(|_| (PadShape::Circle, 800_000, 800_000, 0)),
+        30,
+        true,
+        p(0, 0),
+        p(31_000_001, -21_000_003),
+        None,
+        None,
+    );
+    add_assembly_resistor(&mut s, 10_000_000, p(7_000_000, 9_000_000), 270);
+    let optional = add_assembly_resistor(&mut s, 20_000_000, p(12_000_000, 16_000_000), 90);
+    let component = s.project().unwrap().components().last().unwrap().id();
+    // Both resistors share one package; give it a paste rectangle of its own beside the pads.
+    let mut project = s.snapshot().unwrap();
+    let board = std::sync::Arc::make_mut(&mut std::sync::Arc::make_mut(&mut project).board);
+    let key = board.footprints().last().unwrap().key().unwrap();
+    let definition = std::sync::Arc::make_mut(board.definitions.get_mut(&key).unwrap());
+    definition.format = crate::board::definition::USER_ARTWORK_FORMAT.to_owned();
+    definition.layer_artwork.push(Artwork::Shape {
+        layer: LayerRef::Technical { purpose: TechnicalPurpose::Paste, side: LocalSide::Mounting },
+        shape: Graphic { geometry: Geometry::Rectangle { min: p(-100_000, 600_000), max: p(100_000, 800_000) }, stroke_nm: 0, fill: Fill::Solid },
+    });
+    s.open_snapshot(project);
+    let variant = Uuid::from_u128(0x5a);
+    s.apply(crate::CREATE_VARIANT, &json!({"variant":variant,"name":"Lite","expected_revision":s.revision()})).unwrap();
+    s.apply(crate::SET_VARIANT_POPULATION, &json!({"variant":variant,"population":{&component:false},"expected_revision":s.revision()})).unwrap();
+
+    let paste = |files: &[Output]| files.iter().filter(|file| file.name.contains("-Paste_")).cloned().collect::<Vec<_>>();
+    let others = |files: &[Output]| files.iter().filter(|file| !file.name.contains("-Paste_")).cloned().collect::<Vec<_>>();
+    let export = |s: &Session, params: Value| s.export_fabrication(&params).unwrap();
+    let full = export(&s, json!({}));
+    for params in [json!({"variant":variant}), json!({"variant":variant,"skip_unfitted_paste":false}), json!({"skip_unfitted_paste":true})] {
+        assert_eq!(export(&s, params.clone()), full, "{params} fits every part or keeps all paste");
+    }
+    // The same board without the part's footprint is the reference for its paste.
+    let mut without = Session::default();
+    without.open_snapshot(s.snapshot().unwrap());
+    let footprint = view(&without).footprint_ids().last().unwrap();
+    without.apply(crate::DELETE_FOOTPRINTS, &json!({"footprints":[footprint],"expected_revision":without.revision()})).unwrap();
+    let expected = paste(&export(&without, json!({})));
+    let skipped = export(&s, json!({"variant":variant,"skip_unfitted_paste":true}));
+    assert_ne!(paste(&skipped), paste(&full));
+    assert_eq!(paste(&skipped), expected);
+    assert_eq!(others(&skipped), others(&full));
+
+    let request = json!({"variant":variant,"skip_unfitted_paste":true});
+    let manifest = embedded_manifest(&s.export_fabrication_archive(&request).unwrap());
+    assert_eq!((&manifest["variant"], &manifest["skip_unfitted_paste"]), (&json!(variant), &json!(true)));
+    assert!(embedded_manifest(&s.export_fabrication_archive(&json!({"variant":variant})).unwrap()).get("skip_unfitted_paste").is_none());
+    let recipe = Uuid::from_u128(123);
+    let content = full_recipe(&s, "kit");
+    s.apply(crate::board::output_recipe::SET_OUTPUT_RECIPE, &json!({"recipe":recipe,"content":content,"expected_revision":s.revision()})).unwrap();
+    let saved = json!({"recipe":recipe,"variant":variant,"skip_unfitted_paste":true});
+    assert_eq!(s.fabrication_report(&saved).unwrap()["run"]["skip_unfitted_paste"], true);
+    // A ZIP reply names the option only for a saved recipe; a direct one leaves it to the archive.
+    let zip = |mut params: Value| {
+        params["format"] = json!("zip");
+        s.fabrication_report(&params).unwrap()
+    };
+    assert_eq!(zip(request.clone()).as_object().unwrap().keys().collect::<Vec<_>>(), ["file"]);
+    let recipe_zip = zip(saved.clone());
+    assert_eq!((&recipe_zip["run"]["skip_unfitted_paste"], recipe_zip.get("manifest")), (&json!(true), None));
+    let body = |file: &Output| file.contents.split_once("%FSLAX46Y46*%").unwrap().1.to_owned();
+    let paste_bodies = |files: &[Output]| paste(files).iter().map(body).collect::<Vec<_>>();
+    assert_eq!(paste_bodies(&export(&s, saved)), paste_bodies(&skipped));
+
+    // Base follows the part's own Do not populate attribute.
+    let metadata = Metadata { attributes: Attributes { do_not_populate: true, ..Attributes::default() }, ..Metadata::default() };
+    let fields = json!({"symbol":optional,"reference":"R3","value":"R","metadata":metadata,"expected_revision":s.revision()});
+    s.apply(crate::SET_SYMBOL_FIELDS, &fields).unwrap();
+    assert_eq!(paste(&export(&s, json!({}))), paste(&full));
+    assert_eq!(paste(&export(&s, json!({"skip_unfitted_paste":true}))), expected);
 }

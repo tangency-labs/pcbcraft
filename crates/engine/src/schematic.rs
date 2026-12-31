@@ -18,10 +18,13 @@ pub mod replace_text;
 pub mod sheet_inspect;
 pub mod source;
 mod swap_groups;
+pub mod swap_units;
 pub use pins::{PinAppearance, PinOrientation, PinStyle};
 pub use swap_groups::{GateMember, SwapGroups};
 #[cfg(test)]
 mod swap_groups_tests;
+#[cfg(test)]
+mod swap_units_tests;
 
 pub use wiring::{Connectivity, PinNumber, Terminal, Wire, WireEndpoint, orthogonal_path};
 
@@ -276,6 +279,7 @@ impl SymbolDefinition {
     /// Native schema retained when pinning or exporting an unchanged definition.
     pub fn format(&self) -> &'static str {
         match self.format_version {
+            13 => crate::library::SYMBOL_FORMAT_V13,
             crate::library::SWAP_GROUP_FORMAT_VERSION => crate::library::SWAP_GROUP_FORMAT,
             11 => crate::library::SYMBOL_FORMAT_V11,
             10 => crate::library::SYMBOL_FORMAT_V10,
@@ -324,6 +328,11 @@ impl SymbolDefinition {
     /// This qualifies only the symbol definition, not any particular placement or package mapping.
     pub fn gate_swap_pair(&self, from: &str, to: &str) -> Result<(&GateMember, &GateMember), String> {
         self.swap_groups.gate_pair(from, to)
+    }
+
+    /// Only this exact bundled symbol revision has a built-in capacitor terminal contract.
+    pub fn bundled_polarized_capacitor(&self) -> bool {
+        self.library == "basic-components" && self.id == "capacitor-polarized" && self.revision == 1
     }
 
     /// Return the definition revision pinned by a component.
@@ -440,6 +449,10 @@ pub struct PartInstance {
     /// Ranked alternate manufacturer parts after the first choice in the Manufacturer and MPN
     /// fields. They add BOM columns only; the symbol, footprint and other outputs never read them.
     pub alternates: Vec<crate::part_instances::alternates::Alternate>,
+    /// BOM-only parts (screws, standoffs, mechanical hardware) attached to this component. They
+    /// appear in BOM views and exports with their quantities, disappear when this component is
+    /// deleted, and never enter the schematic netlist, board or placement file.
+    pub bom_parts: Vec<crate::part_instances::bom_parts::BomPart>,
 }
 
 impl PartInstance {
@@ -494,6 +507,9 @@ impl PartInstance {
         }
         if !self.alternates.is_empty() {
             value["alternates"] = json!(self.alternates);
+        }
+        if !self.bom_parts.is_empty() {
+            value["bom_parts"] = json!(self.bom_parts);
         }
         value
     }
