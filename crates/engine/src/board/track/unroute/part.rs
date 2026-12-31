@@ -875,10 +875,8 @@ fn copper_capsule(lands: &[Land], tracks: &[Track], vias: &[Via], node: usize) -
     let pads = lands.len();
     if let Some(track) = node.checked_sub(pads).and_then(|index| tracks.get(index)) {
         Some(([track.start, track.end], track.width_nm as f64 / 2.0))
-    } else if let Some(via) = node.checked_sub(pads + tracks.len()).and_then(|index| vias.get(index)) {
-        Some(([via.at, via.at], via.diameter_nm as f64 / 2.0))
     } else {
-        None
+        node.checked_sub(pads + tracks.len()).and_then(|index| vias.get(index)).map(|via| ([via.at, via.at], via.diameter_nm as f64 / 2.0))
     }
 }
 
