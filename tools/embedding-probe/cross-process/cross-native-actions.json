@@ -1,0 +1,18 @@
+{
+  "host_profile": "ci",
+  "guest_profile": "ci",
+  "actions": [
+    "start",
+    "guest Solve click",
+    "hide/show via View ribbon",
+    "resize narrow",
+    "stop",
+    "restart",
+    "guest Solve at inspected surface-relative coordinates",
+    "verified guest crash",
+    "restart after crash",
+    "light host theme"
+  ],
+  "project_inspection_unchanged": true,
+  "earlier_absolute_click_did_not_solve": true
+}

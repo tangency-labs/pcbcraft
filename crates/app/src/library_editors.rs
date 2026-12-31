@@ -912,7 +912,9 @@ impl PcbApp {
         self.message = self.create_library_definition(&Context::default(), kind).err();
     }
 
+    /// Reject unavailable editors before allocating an unsaved document.
     fn create_library_definition(&mut self, ctx: &Context, kind: Kind) -> Result<(), String> {
+        self.require_workspace("symbol_editor")?;
         let preferred = self.preferred_library_source();
         let local = self.new_import_draft();
         let document = self.library_editors.open(Item::new(kind)?, false)?;
@@ -943,6 +945,7 @@ impl PcbApp {
     /// every selected part instance, which must share one symbol, the exact source symbol and the
     /// return pane. Board-only footprint copies have no local target and cannot be applied.
     pub(super) fn fork_library_selection(&mut self, kind: Kind) -> Result<(), String> {
+        self.require_workspace("symbol_editor")?;
         if self.views.active.definition.is_some()
             || !matches!(
                 (kind, self.views.active.workspace),

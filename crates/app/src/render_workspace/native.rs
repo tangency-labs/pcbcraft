@@ -952,7 +952,9 @@ impl PcbApp {
     }
 
     /// Open on the focused PCB if available, otherwise on the project's sole registered board.
+    /// Embedded editors refuse this workspace before resolving a board or placing a view.
     pub(crate) fn place_render(&mut self, ctx: &Context, placement: Placement) -> Result<(), String> {
+        self.require_workspace("render")?;
         let project = self.session.project().ok_or("Open or create a project to inspect a board.")?;
         let target = self
             .views

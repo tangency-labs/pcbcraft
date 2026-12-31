@@ -1433,6 +1433,7 @@ impl PcbApp {
     /// Open the selected catalog revision with its identity intact, or explicitly create a fork.
     /// Both paths use the normal document and pane host, leaving pinned project records untouched.
     pub(crate) fn edit_catalog_selection(&mut self, ctx: &Context, copy: bool) -> Result<(), String> {
+        self.require_workspace("symbol_editor")?;
         let preferred = self.preferred_library_source();
         let state = self.views.active.library.as_ref().ok_or("Choose a Parts Library pane first.")?;
         let key = state.selected_key().ok_or("Select a library item first.")?;
@@ -1546,6 +1547,7 @@ impl PcbApp {
 
     /// Explicit editor forks retain unfinished geometry but receive a fresh native item identity.
     pub(super) fn copy_library_document(&mut self, ctx: &Context, document: u64) -> Result<(), String> {
+        self.require_workspace("symbol_editor")?;
         let preferred = self.preferred_library_source();
         let doc = self.library_editors.documents.get(&document).ok_or("Unknown library document ID.")?;
         if doc.pending_any() {

@@ -158,7 +158,9 @@ impl State {
 
 impl PcbApp {
     /// Place a service view through the same workspace choices as Parts Library.
+    /// Embedded editors reject this workspace before changing the layout.
     pub(super) fn place_manufacturing(&mut self, ctx: &egui::Context, placement: Placement) -> Result<(), String> {
+        self.require_workspace("manufacturing")?;
         let source = self.views.active.id();
         let (id, host) = match placement {
             Placement::Here => (source, self.views.host),

@@ -335,6 +335,20 @@ fn completed<T>(job: &mut Option<Receiver<T>>) -> Option<Option<T>> {
 mod tests {
     use super::*;
 
+    /// A guest can finish a manual check without opting into automatic checks.
+    #[cfg(feature = "experimental-host-pane")]
+    #[test]
+    fn embedded_tick_collects_manual_completion() {
+        let mut app = crate::PcbApp::default();
+        app.embedded_example = true;
+        let (sender, receiver) = std::sync::mpsc::channel();
+        app.updater.checking = Some(receiver);
+        sender.send(Ok(Check::NoStable)).unwrap();
+        app.update_tick(&Context::default());
+        assert!(app.updater.checking.is_none());
+        assert!(matches!(app.updater.check, Some(Ok(Check::NoStable))));
+    }
+
     /// A transient automatic check failure keeps a known offer and retries sooner.
     #[test]
     fn background_failure_preserves_the_offer_until_a_successful_check() {

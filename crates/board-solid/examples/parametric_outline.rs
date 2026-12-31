@@ -31,8 +31,9 @@ fn main() -> ExitCode {
     let result = match args.as_slice() {
         [command, path] if command == "init" => init(Path::new(path)),
         [command, source, width, height] if command == "resize" => resize(Path::new(source), width, height),
-        [command, source, step] if command == "snapshot" => snapshot(Path::new(source), Path::new(step)),
-        _ => Err("usage: parametric_outline init BOARD.pc | resize BOARD.pc WIDTH HEIGHT | snapshot BOARD.pc BODY.step".into()),
+        [command, source, step] if command == "snapshot" => snapshot(Path::new(source), Path::new(step), false),
+        [command, source, step, option] if command == "snapshot" && option == "--allow-nominal" => snapshot(Path::new(source), Path::new(step), true),
+        _ => Err("usage: parametric_outline init BOARD.pc | resize BOARD.pc WIDTH HEIGHT | snapshot BOARD.pc BODY.step [--allow-nominal]".into()),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -98,13 +99,14 @@ fn resize(path: &Path, width: &str, height: &str) -> Result<()> {
 }
 
 /// Export a solved board in the shared frame and emit the prototype's metadata as JSON.
-fn snapshot(source: &Path, step: &Path) -> Result<()> {
+fn snapshot(source: &Path, step: &Path, allow_nominal: bool) -> Result<()> {
     let project = decode_packed(&read_bytes(File::open(source)?)?)?.project;
     let board = view(&project)?;
     let solid = BoardSolid::build(board)?;
-    let Thickness::SpecifiedFinishedNm(thickness) = solid.thickness else {
+    let nominal = solid.thickness == Thickness::NominalFallback;
+    if nominal && !allow_nominal {
         return Err("Declare the finished board thickness in Board Setup before publishing.".into());
-    };
+    }
     let bounds = solid.body.bounding_box()?;
     let outline_paths = outlines(board)
         .into_iter()
@@ -113,11 +115,22 @@ fn snapshot(source: &Path, step: &Path) -> Result<()> {
             json!({"id":drawing.id,"points":points,"closed":drawing.closed})
         })
         .collect::<Vec<_>>();
+    let placements: Vec<_> = board
+        .footprints()
+        .map(|footprint| {
+            json!({
+                "id": footprint.id, "reference": footprint.reference, "origin_mm": board1_xy(footprint.position).map(mm),
+                "rotation_deg": footprint.rotation, "side": if footprint.bottom { "bottom" } else { "top" },
+            })
+        })
+        .collect();
     let data = json!({
         "format":"board/1",
         "project":board.target.project,
         "board":board.target.board,
-        "thickness_mm":mm(thickness),
+        "thickness_mm":mm(solid.thickness.nm()),
+        "nominal_thickness":nominal,
+        "placements": placements,
         "outline_paths":outline_paths,
         "bounds_mm":{"min":bounds.min_nm.map(mm),"max":bounds.max_nm.map(mm)},
         "width_mm":mm(bounds.max_nm[0] - bounds.min_nm[0]),
@@ -251,7 +264,7 @@ fn preview_and_step_follow_the_same_outline_resize() -> Result<()> {
             }));
         }
         let step_path = dir.path().join(format!("{width}.step"));
-        snapshot(&path, &step_path)?;
+        snapshot(&path, &step_path, false)?;
         assert!(fs::read(&step_path)?.starts_with(b"ISO-10303-21;"));
     }
     Ok(())

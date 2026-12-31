@@ -235,6 +235,7 @@ impl PcbApp {
 
     /// Resolve `placed` in the project snapshot shown by `view`, or explain why it is not editable.
     pub(crate) fn placed_library_item(&self, view: ViewId, placed: &Placed) -> Result<(Key, String), String> {
+        self.require_workspace("symbol_editor")?;
         let target = self.views.view(view).ok_or("Unknown view ID")?;
         let project = target.snapshot(&self.session).ok_or("Open a project first.")?;
         match placed {

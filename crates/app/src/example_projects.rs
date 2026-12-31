@@ -23,6 +23,16 @@ pub(crate) struct Example {
     preview: &'static [u8],
 }
 
+/// Fixed header and rail geometry for the desktop docking experiment. Independent of Home's examples.
+#[cfg(all(feature = "experimental-host-pane", not(target_arch = "wasm32")))]
+pub(crate) static DOCK_SAMPLE: Example = Example {
+    id: "dock-sensor-node",
+    title: "Sensor node",
+    description: "Header placement and routing preview",
+    bytes: include_bytes!("../../../tools/embedding-probe/dock-preview/sensor-node.pc"),
+    preview: &[],
+};
+
 /// The stable IDs of [`EXAMPLES`], in Home order, for the window command's parameter schema.
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub(crate) const IDS: &[&str] = &["sensor-node", "dual-led", "stm32-led-controller"];

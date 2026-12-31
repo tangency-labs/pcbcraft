@@ -425,10 +425,11 @@ impl Action {
             Self::Updates => project,
             Self::Rules => project && app.views.active.input(&app.session).is_some(),
             Self::Sync => project && app.views.active.input(&app.session).is_some(),
-            Self::OpenLibraryItem => !app.library_editors.busy(),
+            Self::OpenLibraryItem => app.workspace_available("symbol_editor") && !app.library_editors.busy(),
             Self::ResumeLibraryEditors => app.library_editors.has_documents(),
             Self::EditDefinitionCopy => {
                 project
+                    && app.workspace_available("symbol_editor")
                     && !app.views.active.unavailable()
                     && match app.views.active.workspace {
                         Workspace::Schematic => app.views.active.schematic.selection.single_symbol().is_some(),
@@ -805,6 +806,20 @@ impl PcbApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Embedded editors cannot present imported definitions. Neither the ribbon
+    /// nor a direct request may start a picker that would consume a document slot.
+    #[cfg(all(feature = "experimental-host-pane", not(target_arch = "wasm32")))]
+    #[test]
+    fn embedded_library_open_refuses_before_starting_picker() {
+        let mut app = PcbApp::default();
+        assert!(Action::OpenLibraryItem.enabled(&app));
+        app.embedded_example = true;
+        assert!(!Action::OpenLibraryItem.enabled(&app));
+        assert!(app.open_library_picker(&egui::Context::default()).unwrap_err().contains("embedded"));
+        assert!(!app.library_editors.busy());
+        assert!(!app.library_editors.has_documents());
+    }
 
     /// The browser help names the ribbon path that replaces Ctrl+Alt+F there.
     #[test]

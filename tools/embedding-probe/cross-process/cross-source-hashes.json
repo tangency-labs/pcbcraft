@@ -1,0 +1,5 @@
+{
+  "crates/app/src/hosted_panes.rs": "6ae7f6c21c1daece0fad534ced91b3b824c51dbd05ff258fec8901dc94552ad0",
+  "crates/app/src/lib.rs": "ad592f873fb344000583bdfc96f22dc322b1cb7c6d517d2bbda580c092dfa296",
+  "crates/app/src/editor_workspace.rs": "95bc0a7994a29923f04c7241c8b18cc746e61f12e170a610995e363a21a68034"
+}
