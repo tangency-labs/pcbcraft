@@ -692,7 +692,11 @@ fn schematic_cases(coverage: &mut Coverage) {
             ("schematic.replace_text", Payload("text_replacement"), json!({"find":"N","replace":"M","dry_run":true,"expected_revision":null})),
             ("schematic.place_graphic", Edit, json!({"shape":rectangle,"style":"dashed","expected_revision":null})),
             ("schematic.place_resistor", Edit, json!({"x_nm":-25_400_000,"y_nm":0,"expected_revision":null})),
-            ("schematic.place_symbol", Edit, json!({"definition":"resistor","x_nm":-25_400_000,"y_nm":0,"expected_revision":null})),
+            (
+                "schematic.place_symbol",
+                EditWith(&["symbol_id"]),
+                json!({"definition":"resistor","x_nm":-25_400_000,"y_nm":0,"expected_revision":null}),
+            ),
             ("schematic.power_tree", Read, json!({})),
             (
                 "schematic.prepare_text_paste",
@@ -1199,6 +1203,8 @@ fn board_cases(coverage: &mut Coverage) {
     seed(&mut s, "schematic.connect_pins", json!({"from":terminal(0, "1"),"to":terminal(1, "1")}));
     seed(&mut s, "schematic.connect_pins", json!({"from":terminal(1, "2"),"to":terminal(2, "1")}));
     let pad = |index: usize| json!({"footprint":parts[index].1,"pad":"1"});
+    coverage
+        .run(&s, &[("pcb.resolve_connectivity", Payload("pads"), json!({"board":board,"target":{"kind":"pad","footprint":parts[0].1,"pad":"1"}}))]);
     coverage.run(&s, &[("pcb.inspect_pad_openings", Payload("openings"), json!({"target":pad(0),"side":"front"}))]);
     let series = parts[1].1.clone();
     coverage.run(&s, &[("pcb.measure_signal_path", Payload("signal_path"), json!({"from":pad(0),"to":pad(2),"through":[series]}))]);

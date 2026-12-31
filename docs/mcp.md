@@ -586,7 +586,7 @@ A pane lists every document it keeps, such as each schematic sheet it has shown;
 | `pcb.place_near_pad` | Move a footprint next to a pad of another footprint: its courtyard sits `gap_nm` beyond the anchor footprint's courtyard `left`, `right`, `above` or `below`, or the nearest free side with `auto`, with its pad in the anchor pad's net membership (or its origin when no pad shares it) level with the anchor pad. Refused with each direction's reason when the spot overlaps another same-side courtyard, a footprint rule area or the board edge. One undo step; the result adds `placement` and, like other moves, `dragged_tracks` and `courtyard_overlaps`. See [placing next to a pad](automation/board-commands.md#placing-a-footprint-next-to-a-pad) |
 | `pcb.set_footprint_transform` | Set a footprint center, whole-degree orientation and optional `side` (`front` or `back`) through the same atomic command used by the PCB canvas; inspection reports each footprint's `side`. Track ends follow the pads that move on their layer, and the result lists those tracks in `dragged_tracks` and courtyard overlaps with neighbours in `courtyard_overlaps`, also with `inspect: false` ([footprint moves](automation/board-commands.md#footprint-moves-and-dragged-tracks)). `dry_run: true` returns those reports without changing anything. A live reply over the 16 MiB limit is refused with `cap_exceeded` before the move; retry with `inspect: false`. Edits that join two nets are refused |
 | `pcb.set_footprint_reference_offset` | Move the reference of a placed footprint. `offset` is a local `{x_nm, y_nm}` displacement from the library default. A zero offset restores that default |
-| `pcb.tidy_footprint_references` | Move each addressed footprint's default reference that covers a pad, another reference or the board edge to the first clear side of the footprint (above, below, left, right as seen on the board), in one undo step. Clear, hidden and, unless `include_moved` is true, already-offset references stay put. See [Tidy reference text](pcb/tidy-reference-text.md) |
+| `pcb.tidy_footprint_references` | Move each addressed footprint's default reference that covers a pad, an open via, another reference or the board edge to the first clear side of the footprint (above, below, left, right as seen on the board), in one undo step. Clear, hidden and, unless `include_moved` is true, already-offset references stay put. See [Tidy reference text](pcb/tidy-reference-text.md) |
 | `pcb.set_footprint_reference_text` | Set sparse placement-local `appearance` fields for printed text, font, paired size/stroke, local rotation, alignment and visibility, with an optional `offset`. Null appearance resets inheritance. The component's reference and schematic use the separate shared reference edit |
 | `pcb.set_footprint_reference_settings` | Change or reset shared reference text settings on several footprints in one undo step: `set` takes `visible`, `font`, `height_nm`, `stroke_width_nm`, `rotation` and `align`; `reset` lists `visible`, `font`, `size`, `rotation` or `align`. Only the named settings change, and positions and custom printed text stay. If any footprint cannot take the result, nothing changes and the refusal names each one. See [Edit the reference text of several footprints](pcb/bulk-reference-text.md) |
 | `pcb.delete_footprints` | Delete the addressed board placements atomically; retain schematic components and pinned physical assignments for re-placement |
@@ -619,11 +619,36 @@ current `expected_revision`, and a `target` from the addressed document.
 A schematic target is `{"kind":"wire","wire":"wire-5"}` or
 `{"kind":"net","index":0}` using the sheet's inspected net order. A PCB or 3D Render
 target is `{"kind":"pad","footprint":"footprint-4","pad":"1"}` or
-`{"kind":"copper","id":"<track or via UUID>"}`. Use `{"kind":"clear"}`
+`{"kind":"copper","id":"<track, arc, via or zone UUID>"}`. Use `{"kind":"clear"}`
 to clear the probe. `inspect_editor.views[].highlighted_net` reports the
 source view, display name, and counterpart state for panes showing the net.
 The command uses the same probe handler and **Follow selection** preference as
 the canvas. It preserves zoom, focus, edit selection, revision and history.
+
+Use `pcb.resolve_connectivity` in the CLI, headless MCP or live editor with
+`board`, `expected_revision` and a PCB `target` as above, or `{"kind":"net","index":0}`
+using the board membership index, not schematic net order. It returns `board`,
+`revision`, `membership`, qualified `pads` and UUID arrays `tracks`, `arcs`, `vias`
+and `zones`. Pad and routed copper targets follow one physical connected copper
+island—matching the editor's **U** action and including zones joined through the current
+ready fill (run `pcb.refill_zones` first in headless sessions when pours should bridge
+runs)—so disconnected runs on the same net stay excluded until physically joined. A
+zone UUID resolves its single connected component (or just the zone when it has no
+retained fill islands), and is refused when its fill spans multiple disconnected
+components; pick a pad or route, or use a `net` target instead. Net targets explicitly
+resolve the whole net across all pads, routed copper and zones (including unfilled zones). Isolated unassigned pads and islands
+without a unique resolved membership return `membership: null`, whereas an unassigned pad
+touching a uniquely assigned island returns that island's `membership` (and assigned
+isolated pads keep their `membership`). Unknown or ambiguous copper UUIDs are refused.
+Export these results without editing.
+To replace a live PCB pane's selection instead, use `view.select_connectivity`
+with `view`, `target`, `expected_revision` and `history_root_revision`. Pads are
+inspection targets, not whole-footprint edit selections. `inspect_editor` reports
+`inspection_selection` and `board.edit_selection` per view. Show the required
+copper layers and enable the corresponding selection filters, including **Pads**
+for pad inspection and locked items when needed. Hidden or filtered targets and
+selections over the 256-pad inspection limit leave the selection unchanged. The read
+command `pcb.resolve_connectivity` has no such inspection limit.
 
 After `view.select_inspection` or a canvas pick of a pin or pad,
 `inspect_editor.views[].inspection_counterparts` reports what each other
