@@ -19,6 +19,16 @@ probe = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(probe)
 
 
+def guest_script(marker):
+    """Publish a complete PID only after the guest has installed its signal handler."""
+    return (
+        "import os,pathlib,signal,time; signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+        f"marker=pathlib.Path({str(marker)!r}); "
+        "pending=marker.with_suffix('.tmp'); pending.write_text(str(os.getpid())); "
+        "pending.replace(marker); time.sleep(30)"
+    )
+
+
 class ProbeTests(unittest.TestCase):
     def test_failed_and_timed_out_gpu_tests_print_retained_diagnostics(self):
         failures = [
@@ -61,10 +71,7 @@ class ProbeTests(unittest.TestCase):
     def test_normal_host_exit_does_not_leave_its_guest_running(self):
         with tempfile.TemporaryDirectory() as directory:
             marker = Path(directory) / "normal-guest.pid"
-            descendant = (
-                "import os,pathlib,signal,time; signal.signal(signal.SIGTERM, signal.SIG_IGN); "
-                f"pathlib.Path({str(marker)!r}).write_text(str(os.getpid())); time.sleep(30)"
-            )
+            descendant = guest_script(marker)
             parent = (
                 "import pathlib,subprocess,sys,time; "
                 f"subprocess.Popen([sys.executable,'-c',{descendant!r}]); "
@@ -90,10 +97,7 @@ class ProbeTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             marker = Path(directory) / "guest.pid"
             parent_ready = Path(directory) / "parent.ready"
-            descendant = (
-                "import os,pathlib,signal,time; signal.signal(signal.SIGTERM, signal.SIG_IGN); "
-                f"pathlib.Path({str(marker)!r}).write_text(str(os.getpid())); time.sleep(30)"
-            )
+            descendant = guest_script(marker)
             parent = (
                 "import pathlib,subprocess,sys,time; "
                 f"p=subprocess.Popen([sys.executable,'-c',{descendant!r}]); "

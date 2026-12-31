@@ -292,8 +292,10 @@ impl PcbApp {
             }
         }
     }
-    /// Capture the source of a picker without moving filesystem work onto the editor loop.
+    /// Refuse unavailable authoring before a picker can start an import or reserve
+    /// a document slot. Otherwise remember the source pane for asynchronous adoption.
     pub(crate) fn open_library_picker(&mut self, ctx: &Context) -> Result<(), String> {
+        self.require_workspace("symbol_editor")?;
         self.library_editors.open_picker(ctx)?;
         self.library_editors.open_target = Some(self.views.active.id());
         Ok(())

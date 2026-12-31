@@ -158,8 +158,9 @@ pub(super) fn group(title: &str, tools: &[RibbonTool<'_>], menu: &[(&str, Ribbon
 }
 
 /// Record an inline control in the collecting pass, or draw it in the dispatching pass: in its
-/// slot on the row, or in its drop-down while its group is collapsed or in the » menu. Returns
-/// false when no fitted row is being drawn, so the caller draws it inline as before.
+/// slot on the row, or in its drop-down while its group is collapsed or in the » menu.
+/// Both placements inherit the host control's disabled state. Return false outside a
+/// fitted row so the caller can draw the control inline.
 pub(super) fn control(ui: &mut Ui, title: &str, width: f32, add: impl FnOnce(&mut Ui)) -> bool {
     enum Step {
         Unmanaged,
@@ -191,7 +192,13 @@ pub(super) fn control(ui: &mut Ui, title: &str, width: f32, add: impl FnOnce(&mu
             true
         }
         Step::Slot(None, Some(menu)) => {
+            // The popup has a separate layer. A single control can be disabled
+            // by its host while the rest of the ribbon remains interactive.
+            let enabled = ui.is_enabled();
             control_menu(ui.ctx(), menu, |ui| {
+                if !enabled {
+                    ui.disable();
+                }
                 ui.set_min_width(width);
                 add(ui)
             });
@@ -827,6 +834,42 @@ mod tests {
                 });
             });
             output.textures_delta.clear();
+        }
+    }
+
+    /// The hosted pane toggle can be disabled during a save while the row
+    /// remains enabled. Folding must preserve the host's per-control guard.
+    #[test]
+    fn folded_control_inherits_its_own_disabled_state() {
+        let ctx = egui::Context::default();
+        crate::install(&ctx);
+        let title = "Hosted pane";
+        let entries = [Entry { title: title.to_owned(), tools: Vec::new(), buttons: 0, control: Some(400.0) }];
+        for dark in [false, true] {
+            crate::theme::apply_theme(&ctx, dark, None);
+            let frame = |enabled| {
+                let mut observed = None;
+                egui::Popup::open_id(&ctx, menu_id(title));
+                let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        let rect = Rect::from_min_size(ui.max_rect().min, vec2(160.0, shared::GROUP_HEIGHT));
+                        let placed = show(ui, &entries, rect);
+                        assert!(placed[0].control.is_none() && placed[0].menu.is_some());
+                        dispatch(ui, placed, |ui| {
+                            ui.add_enabled_ui(enabled, |ui| {
+                                control(ui, title, 400.0, |popup| observed = Some(popup.is_enabled()));
+                            });
+                        });
+                    });
+                });
+                output.textures_delta.clear();
+                observed
+            };
+            // A new popup first measures its contents in a non-interactive pass.
+            frame(true);
+            for enabled in [true, false, true] {
+                assert_eq!(frame(enabled), Some(enabled));
+            }
         }
     }
 
