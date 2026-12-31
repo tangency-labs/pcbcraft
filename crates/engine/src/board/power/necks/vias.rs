@@ -17,6 +17,9 @@ use std::{collections::BTreeMap, sync::Arc};
 
 const MAX_ITEMS: usize = 64;
 
+/// The contact graph assumes intact copper, so an overlap leaves the net's layer changes unknown.
+const CUT_COPPER: &str = "The net's copper touches a non-plated opening (drill, slot or recess) or crosses the board edge, or a cut-out could not be resolved. The via count assumes intact copper.";
+
 #[derive(Default)]
 pub(super) struct Summary {
     pub checked: usize,
@@ -100,9 +103,21 @@ pub(super) fn scan(
             return listed;
         }
     };
+    // Straight-copper preparation does not check machining. A recess can cut a barrel or
+    // disconnect its land, so no layer change is sized until every recess is supported.
+    let machining = view.require_post_machining_support();
+    let cut = if machining.is_ok() { copper.nets_with_cut_copper(&via_nets) } else { Default::default() };
     for member in via_nets {
         let Some(&index) = by_membership.get(&member) else { continue };
         let row = &mut rows[index];
+        if let Err(reason) = &machining {
+            row.vias.unchecked = Some(reason.clone());
+            continue;
+        }
+        if cut.contains(&member) {
+            row.vias.unchecked = Some(CUT_COPPER.into());
+            continue;
+        }
         let topology = match topology_in(&copper, member, Some(row.net), ZoneCopper::JoinFilled) {
             Ok(topology) => topology,
             Err(error) => {

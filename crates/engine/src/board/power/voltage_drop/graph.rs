@@ -1051,6 +1051,15 @@ impl<'a> BoardCopper<'a> {
             .collect())
     }
 
+    /// The given memberships whose copper touches a non-plated opening or crosses the board edge. An
+    /// overlap can remove copper without severing it, but the contact graph assumes intact
+    /// copper either way. Call [`Self::index_via_nets`] first to include copper joined by fill.
+    pub(crate) fn nets_with_cut_copper(&self, nets: &BTreeSet<usize>) -> BTreeSet<usize> {
+        let outline = self.view.outline_edges();
+        let cut = |index: usize| self.geometry.mechanical_violation(index, 0) || !outline.allows_copper(&self.geometry.items[index].contour, 0);
+        nets.iter().copied().filter(|net| self.by_membership.get(net).is_some_and(|items| items.iter().any(|&index| cut(index)))).collect()
+    }
+
     /// Every authored zone with its outline material, built on the first call. A refused
     /// outline is kept as its error so only a net that owns that zone reports it.
     fn outlines(&self) -> &[ZoneOutline<'a>] {

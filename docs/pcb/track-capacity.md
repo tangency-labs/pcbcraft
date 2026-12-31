@@ -160,7 +160,11 @@ This estimates count, not placement feasibility or actual branch currents.
 
 A graph refusal (including over 4096 copper objects on a net), missing fill,
 unsupported inputs or unrepresentable counts leave `vias_unchecked_reason`
-on the row. `via_transitions_checked` and `via_shortfalls` count only sized
+on the row. The graph assumes intact copper, so a net with vias is also left
+unchecked when any of its copper meets a non-plated drill, slot or recess on
+that layer, crosses a closed board outline or cut-out, or lies off the board. This
+includes edge-plated pads. An unsupported post-machined recess anywhere on the
+board leaves every net with vias unchecked. `via_transitions_checked` and `via_shortfalls` count only sized
 changes, including when another status takes priority.
 
 Each listed net row has a `status`:
