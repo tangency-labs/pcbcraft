@@ -3783,7 +3783,12 @@ fn drc_groups_split_pages_bulk_folds_and_bidirectional_navigation() {
                 let text = format!("{} · {}", crate::board_drc::label(row.kind), row.message);
                 assert!(h.query_all_by_label(&text).next().is_some(), "missing {index}");
                 if index == 2 {
-                    assert!(h.query_by_label_contains("Unconnected · Unrouted connection").is_none());
+                    assert!(
+                        h.query_by_label_contains("Unconnected · Unrouted connection").is_none(),
+                        "keys={keys}, back={back}, offset={}, collapse_rect={:?}",
+                        report.offset,
+                        h.query_by_label("Collapse all").map(|n| n.rect()),
+                    );
                 }
             }
         }
