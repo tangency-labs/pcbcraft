@@ -255,9 +255,10 @@ fn check_tunable(member: &matching_groups::Member) -> Result<(), CommandError> {
     }
 }
 
-/// Read the optional `at_most` flag, which makes `add_length_nm` a cap: where the segment (or a
-/// pair's side-by-side stretch) cannot hold that length within `amplitude_max_nm`, the meander
-/// adds the most it holds, every bump at full height ([`meander::capacity`]). `adding` tells
+/// Read the optional `at_most` flag, which makes `add_length_nm` a cap: the meander adds the
+/// most some bump count reaches up to that length within the amplitude limits, so where the
+/// segment (or a pair's side-by-side stretch) cannot hold it, every bump is at full height
+/// ([`meander::at_most`]). `adding` tells
 /// whether `add_length_nm` was given; the flag is refused with the other modes, whose length is
 /// fixed by a target.
 pub(super) fn at_most(params: &Value, adding: bool) -> Result<bool, CommandError> {
@@ -517,6 +518,25 @@ pub(super) fn joins_through(object: &clearance::Object) -> bool {
     matches!(object.kind, clearance::ObjectKind::Pad | clearance::ObjectKind::Via)
 }
 
+/// The first copper the segment touches now, other than what `skip` names, that the tuned path
+/// `points` of width `width_nm` no longer touches: copper that joins the segment partway
+/// along, where a bump lifts the track off it. Mechanical openings are not copper contacts and
+/// may be left. `None` when the path still meets all of it.
+pub(super) fn left_behind(
+    query: &clearance::ClearanceQuery,
+    touching: &BTreeSet<usize>,
+    skip: impl Fn(usize) -> bool,
+    points: &[Point],
+    width_nm: i64,
+) -> Option<usize> {
+    let pieces: Vec<PadContour> = points.windows(2).map(|pair| PadContour::capsule(pair[0], pair[1], width_nm as f64 / 2.)).collect();
+    touching
+        .iter()
+        .copied()
+        .filter(|&index| !skip(index) && !query.objects()[index].mechanical)
+        .find(|&index| pieces.iter().all(|piece| piece.gap(&query.objects()[index].contour) > 0.))
+}
+
 /// Whether a bump touching copper the segment already joins meets it away from that joint,
 /// which would add a second route between the two junctions and make the member's route
 /// ambiguous. The joint is where the segment's copper meets the object now; a contact within
@@ -628,7 +648,7 @@ pub(crate) fn plan(source: &crate::board::work::Source, params: &Value) -> Resul
         max_points: MAX_PATH_POINTS,
     };
     if at_most {
-        spec.add_nm = add.min(meander::capacity(&spec).map_err(CommandError::InvalidParams)?);
+        spec.add_nm = meander::at_most(&spec, add).map_err(CommandError::InvalidParams)?;
     }
     let add = spec.add_nm;
     let plan = meander::plan(&spec).map_err(CommandError::InvalidParams)?;
@@ -639,6 +659,12 @@ pub(crate) fn plan(source: &crate::board::work::Source, params: &Value) -> Resul
         query.probe(&source.contour, &source.layers, Some(index))?.decisions.iter().filter(|d| d.touches).map(|d| d.second).collect();
     let outline = view.outline_edges();
     let baseline = query.authority().rules().values;
+    if let Some(joined) = left_behind(&query, &touching, |_| false, &plan.points, track.width_nm) {
+        return Err(CommandError::InvalidParams(format!(
+            "{} joins the segment partway along, and the meander would lift the track off it; set from_nm and to_nm to keep the bumps clear of it",
+            describe(view, &query.objects()[joined])
+        )));
+    }
     for pair in plan.points.windows(2).filter(|pair| !on_line(track.start, track.end, pair)) {
         let contour = PadContour::capsule(pair[0], pair[1], track.width_nm as f64 / 2.);
         let probe = query.probe(&contour, &[track.layer], Some(index))?;

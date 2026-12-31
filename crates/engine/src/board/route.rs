@@ -25,7 +25,7 @@ mod posture;
 pub(in crate::board) mod pours;
 mod preparation;
 mod search;
-pub(in crate::board) use search::Search;
+pub(in crate::board) use search::{Search, project_objects};
 mod shove;
 pub use super::track::replacements::ViaMove;
 pub use shove::{FixedCopper, Mode, ShoveStats};
@@ -65,6 +65,10 @@ pub struct Request {
     pub merge_same_net: bool,
     /// Already fixed gesture copper, checked together with Highlight and shove continuations.
     pub fixed: Vec<FixedCopper>,
+    /// Prior track displacements kept from earlier legs of the same gesture.
+    pub replacements: Vec<super::track::replacements::Replacement>,
+    /// Prior through-via moves kept from earlier legs of the same gesture.
+    pub via_moves: Vec<ViaMove>,
     pub head: Point,
     pub target: Point,
     pub layer: Uuid,
@@ -208,12 +212,98 @@ fn validate(query: &ClearanceQuery, request: &Request, budget: usize) -> Result<
         return Err(CommandError::InvalidParams("Previous routes must contain at most 256 bounded board points.".into()));
     }
     shove::validate_fixed(query, request)?;
+    validate_displaced(query, &request.replacements, &request.via_moves)?;
     super::geometry::Contour::segment(request.head, request.target, request.width_nm)?;
     if request.width_nm < query.authority().rules().values.min_track_width_nm {
         return Err(CommandError::InvalidParams("Track width cannot weaken the board minimum.".into()));
     }
     if !(1..=MAX_BUDGET).contains(&budget) {
         return Err(CommandError::InvalidParams(format!("A route budget must be from 1 to {MAX_BUDGET} probes.")));
+    }
+    Ok(())
+}
+
+/// Validate prior displacements carried across mode switches before projecting copper.
+fn validate_displaced(
+    query: &ClearanceQuery,
+    replacements: &[super::track::replacements::Replacement],
+    via_moves: &[ViaMove],
+) -> Result<(), CommandError> {
+    if replacements.is_empty() && via_moves.is_empty() {
+        return Ok(());
+    }
+    let view = query.authority().view().ok_or_else(|| CommandError::Unavailable("The captured board is no longer available.".into()))?;
+    validate_displaced_view(view, replacements, via_moves)
+}
+
+/// Validate prior displacements against a board view before projecting copper.
+fn validate_displaced_view(
+    view: super::view::BoardView<'_>,
+    replacements: &[super::track::replacements::Replacement],
+    via_moves: &[ViaMove],
+) -> Result<(), CommandError> {
+    if replacements.is_empty() && via_moves.is_empty() {
+        return Ok(());
+    }
+    let mut by_track = std::collections::BTreeMap::new();
+    if replacements.len() > super::track::MAX_TRACKS {
+        return Err(CommandError::InvalidParams("Name each replacement track once, within board limits.".into()));
+    }
+    for replacement in replacements {
+        if replacement.track.is_nil() || by_track.insert(replacement.track, replacement).is_some() {
+            return Err(CommandError::InvalidParams("Name each replacement track once, within board limits.".into()));
+        }
+        if !(2..=super::track::MAX_PATH_POINTS).contains(&replacement.points.len())
+            || replacement.points.iter().any(|p| !crate::wire::valid_point(p))
+            || replacement.points.windows(2).any(|p| p[0] == p[1])
+        {
+            return Err(CommandError::InvalidParams("A replacement needs 2–256 bounded points with distinct neighbors.".into()));
+        }
+    }
+    let tracks: std::collections::BTreeMap<_, _> = view.tracks().iter().map(|t| (t.id, t)).collect();
+    let count = view.tracks().len() + replacements.iter().map(|r| r.points.len() - 2).sum::<usize>();
+    if count > super::track::MAX_TRACKS {
+        return Err(CommandError::InvalidParams("The replacement paths exceed the board track limit.".into()));
+    }
+    for replacement in replacements {
+        let Some(track) = tracks.get(&replacement.track) else {
+            return Err(CommandError::InvalidParams("Unknown replacement track.".into()));
+        };
+        if track.locked {
+            return Err(CommandError::InvalidParams("Locked tracks cannot be replaced.".into()));
+        }
+    }
+    let mut moved_centers = std::collections::BTreeMap::new();
+    let mut seen_vias = std::collections::BTreeSet::new();
+    let vias: std::collections::BTreeMap<_, _> = view.vias().iter().map(|v| (v.id, v)).collect();
+    for step in via_moves {
+        if step.via.is_nil() || !seen_vias.insert(step.via) || !crate::wire::valid_point(&step.at) {
+            return Err(CommandError::InvalidParams("Name each moved via once with bounded board coordinates.".into()));
+        }
+        let Some(via) = vias.get(&step.via) else {
+            return Err(CommandError::InvalidParams("Unknown moved via.".into()));
+        };
+        if via.locked {
+            return Err(CommandError::InvalidParams("Locked vias cannot be moved.".into()));
+        }
+        moved_centers.insert((via.at.x_nm, via.at.y_nm), step.at);
+    }
+    if !moved_centers.is_empty() {
+        for track in view.tracks() {
+            let start = moved_centers.get(&(track.start.x_nm, track.start.y_nm)).copied();
+            let end = moved_centers.get(&(track.end.x_nm, track.end.y_nm)).copied();
+            if start.is_none() && end.is_none() {
+                continue;
+            }
+            let Some(replacement) = by_track.get(&track.id) else {
+                return Err(CommandError::InvalidParams("Every track ending on a moved via must include its replacement.".into()));
+            };
+            let expected_start = start.unwrap_or(track.start);
+            let expected_end = end.unwrap_or(track.end);
+            if replacement.points.len() != 2 || replacement.points[0] != expected_start || replacement.points[1] != expected_end {
+                return Err(CommandError::InvalidParams("Each track ending on a moved via must move that endpoint to the via's new center.".into()));
+            }
+        }
     }
     Ok(())
 }
@@ -244,9 +334,10 @@ impl Session {
     }
 
     /// Answer `pcb.plan_route` without changing revision, history or saved bytes. An omitted
-    /// width uses the head contact's net-class preference or the board's preferred width; an
-    /// explicit width must satisfy board and applicable class minimums. A given `expected_revision` that
-    /// is not current gives a stale outcome instead of a plan. The default mode is walkaround;
+    /// width uses the net-class preference of the head contact, else that of the pickup recorded by
+    /// the first fixed segment, else the board's preferred width; an explicit width must satisfy
+    /// board and applicable class minimums. A given `expected_revision` that is not current gives a
+    /// stale outcome instead of a plan, before the class rules are applied to the width. The default mode is walkaround;
     /// the default budget is 4,096 for walkaround or 65,536 for shove. Same-net merging is off
     /// by default. The first fixed segment in gesture order supplies the original pickup. A
     /// `trace` of pointer samples between `from` and `to` plans in trace mode instead.
@@ -256,10 +347,6 @@ impl Session {
         let view = project.board_view(target).ok_or_else(|| CommandError::Unavailable("Board unavailable.".into()))?;
         let (head, goal, layer): (Point, Point, Uuid) = (field(params, "from")?, field(params, "to")?, field(params, "layer")?);
         let explicit_width: Option<i64> = params.get("width_nm").map(|_| field(params, "width_nm")).transpose()?;
-        let width_nm = match view.route_rules_at(head, Some(layer))?.filter(|policy| policy.has_dimensions()) {
-            Some(policy) => policy.track_width(explicit_width)?,
-            None => explicit_width.unwrap_or(view.effective_rules().values.preferred_track_width_nm),
-        };
         let posture: Posture = params.get("posture").map(|_| field(params, "posture")).transpose()?.unwrap_or_default();
         let flipped = params.get("flipped").and_then(Value::as_bool).unwrap_or(false);
         let previous: Vec<Point> = params.get("previous").map(|_| field(params, "previous")).transpose()?.unwrap_or_default();
@@ -267,31 +354,59 @@ impl Session {
         let budget = params.get("budget").map(|_| field(params, "budget")).transpose()?.unwrap_or_else(|| mode.default_probe_budget());
         let merge_same_net = params.get("merge_same_net").and_then(Value::as_bool).unwrap_or(false);
         let fixed: Vec<FixedCopper> = params.get("fixed").map(|_| field(params, "fixed")).transpose()?.unwrap_or_default();
+        let replacements = params.get("replacements").map(super::track::replacements::parse).transpose()?.unwrap_or_default();
+        let via_moves = params.get("via_moves").map(super::track::replacements::via_moves).transpose()?.unwrap_or_default();
         let origin = fixed.iter().find_map(FixedCopper::origin);
         let trace: Option<Vec<Point>> = params.get("trace").map(|_| field(params, "trace")).transpose()?;
-        let request = Request { mode, merge_same_net, fixed, head, target: goal, layer, origin, width_nm, posture, flipped, previous };
+        // An old revision answers stale before any displaced validation or current class rule can
+        // refuse its inputs, so the caller learns to restart. The reply then echoes the given
+        // width or the board default.
         let stale = params.get("expected_revision").is_some_and(|revision| revision.as_u64() != Some(self.revision()));
-        let plan = if stale {
-            Plan {
-                adjusted_target: None,
-                start_blocked: false,
-                via_moves: Vec::new(),
-                replacements: Vec::new(),
-                shove: None,
-                points: Vec::new(),
-                narrowed: None,
-                outcome: Outcome::Stale,
-                blocker: None,
-                start_blocker: None,
-                collisions: Default::default(),
-                probes: 0,
-            }
+        let (width_nm, plan) = if stale {
+            (
+                explicit_width.unwrap_or(view.effective_rules().values.preferred_track_width_nm),
+                Plan {
+                    adjusted_target: None,
+                    start_blocked: false,
+                    via_moves: Vec::new(),
+                    replacements: Vec::new(),
+                    shove: None,
+                    points: Vec::new(),
+                    narrowed: None,
+                    outcome: Outcome::Stale,
+                    blocker: None,
+                    start_blocker: None,
+                    collisions: Default::default(),
+                    probes: 0,
+                },
+            )
         } else {
+            validate_displaced_view(view, &replacements, &via_moves)?;
+            let width_nm = match route_width_policy(view, head, layer, origin, &replacements, &via_moves)? {
+                Some(policy) => policy.track_width(explicit_width)?,
+                None => explicit_width.unwrap_or(view.effective_rules().values.preferred_track_width_nm),
+            };
+            let request = Request {
+                mode,
+                merge_same_net,
+                fixed,
+                replacements,
+                via_moves,
+                head,
+                target: goal,
+                layer,
+                origin,
+                width_nm,
+                posture,
+                flipped,
+                previous,
+            };
             let query = self.clearance_query_with_rules(target, &json!({}))?;
-            match &trace {
+            let plan = match &trace {
                 Some(samples) => self.plan_trace(&query, &request, samples, budget, &|| false)?,
                 None => self.plan_route(&query, &request, budget, &|| false)?,
-            }
+            };
+            (width_nm, plan)
         };
         let mut result = json!({"revision":self.revision(),"route_plan":{
             "board":target.board,"layer":layer,"mode":mode,"merge_same_net":merge_same_net,"width_nm":width_nm,"posture":posture,"flipped":flipped,"budget":budget,
@@ -308,6 +423,30 @@ impl Session {
             result["route_plan"]["start_blocker"] = json!(blocker);
         }
         Ok(result)
+    }
+}
+
+/// The class rules a planned route takes its width from: those of the copper under the route
+/// head, or, when the head is in free space without dimensioned rules, those under the
+/// gesture's pickup that its first fixed segment records, after applying any validated prior
+/// displacements. A route continued after a fixed segment or via therefore keeps its net class
+/// width (#1958). `None` means board defaults.
+fn route_width_policy(
+    view: super::view::BoardView<'_>,
+    head: Point,
+    layer: Uuid,
+    origin: Option<(Point, Uuid)>,
+    replacements: &[super::track::replacements::Replacement],
+    via_moves: &[ViaMove],
+) -> Result<Option<super::class_rules::Applied>, CommandError> {
+    if let Some(policy) = view.route_rules_at_displaced(head, Some(layer), replacements, via_moves)?.filter(|policy| policy.has_dimensions()) {
+        return Ok(Some(policy));
+    }
+    match origin {
+        Some((pickup, pickup_layer)) => {
+            Ok(view.route_rules_at_displaced(pickup, Some(pickup_layer), replacements, via_moves)?.filter(|policy| policy.has_dimensions()))
+        }
+        None => Ok(None),
     }
 }
 

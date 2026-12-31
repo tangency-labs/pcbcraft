@@ -2,7 +2,14 @@
 use super::*;
 use crate::{
     ADD_TRACKS, ASSIGN_FOOTPRINT, CONNECT_PINS, INITIALIZE_BOARD_SETUP, PLACE_ASSIGNED_FOOTPRINT, PLACE_RESISTOR, SET_FOOTPRINT_TRANSFORM,
-    board::{drc::tests::outline, geometry::Contour, padstack::LandGeometry, track::tests::view, update::INITIALIZE_BASELINE},
+    board::{
+        drc::tests::outline,
+        geometry::Contour,
+        padstack::LandGeometry,
+        teardrop::{EDIT_TEARDROPS, Length, Parameters, Record},
+        track::{SET_COPPER_LOCKED, tests::view},
+        update::INITIALIZE_BASELINE,
+    },
     nets::{Anchor, AnchorKind, ClassTarget},
 };
 use serde_json::json;
@@ -73,7 +80,7 @@ fn references(session: &Session) -> Vec<String> {
 
 /// The two-footprint board gives every key section: header, layers in stack order, the outline
 /// as a Y-up boundary, the default via and rules, one shared image placed twice, its rounded
-/// pads as polygon padstacks, the LINK net, and an empty wiring section. An existing track is
+/// pads as polygon padstacks, the LINK net, and an empty wiring section. An unlocked track is
 /// reported rather than silently left out, and the command edits nothing.
 #[test]
 fn a_two_footprint_board_writes_every_key_section() {
@@ -452,4 +459,89 @@ fn names_are_quoted_and_unique() {
     assert_eq!(names.allocate("a\tb", "Class"), "a_b");
     assert_eq!(names.allocate("", "Class"), "Class");
     assert_eq!(names.allocate("Class", "Class"), "Class_2");
+}
+
+/// The `(wiring ...)` section's entries.
+fn wiring(dsn: &str) -> Vec<&str> {
+    dsn.split("  (wiring\n").nth(1).map_or_else(Vec::new, |section| section.lines().take_while(|line| *line != "  )").collect())
+}
+
+/// Route LINK from the first resistor's pad 1 to a via and back up to the second one's pad 1, and
+/// add a loose track. Returns the board, the two LINK tracks, the via and the loose track.
+fn routed_link(s: &mut Session) -> (Uuid, [Uuid; 2], Uuid, Uuid) {
+    let board = view(s).target.board;
+    let front = view(s).setup().unwrap().layers().iter().find(|layer| layer.name == "Top").unwrap().id;
+    let pads: Vec<_> = view(s).footprints().map(|footprint| footprint.pads.iter().find(|pad| pad.number == "1").unwrap().center).collect();
+    let (a, b) = (pads[0], pads[1]);
+    let corner = Point { x_nm: a.x_nm, y_nm: a.y_nm + 6_000_000 };
+    let mut route = |points: Vec<Point>| {
+        let before: BTreeSet<_> = view(s).tracks().iter().map(|track| track.id).collect();
+        apply(s, ADD_TRACKS, json!({"board":board,"layer":front,"width_nm":200_000,"points":points}));
+        let added: Vec<_> = view(s).tracks().iter().map(|track| track.id).filter(|id| !before.contains(id)).collect();
+        let [added] = added[..] else { panic!("one track") };
+        added
+    };
+    let link = [route(vec![a, corner]), route(vec![corner, b])];
+    let loose = route(vec![Point { x_nm: 0, y_nm: 20_000_000 }, Point { x_nm: 10_000_000, y_nm: 20_000_000 }]);
+    apply(s, crate::ADD_VIA, json!({"board":board,"at":corner,"via_diameter_nm":700_000,"via_drill_nm":350_000}));
+    (board, link, view(s).vias()[0].id, loose)
+}
+
+/// Locked tracks and vias on an exported net are fixed wiring with that net; the via gets a
+/// padstack of its own size that the router is not offered for new vias. Unlocked copper stays
+/// out, and a locked track on no net is reported.
+#[test]
+fn locked_copper_is_written_as_fixed_wiring() {
+    let mut s = two_resistors();
+    let (board, link, via, loose) = routed_link(&mut s);
+    let unlocked = export(&mut s);
+    assert!(text(&unlocked).ends_with("  (wiring)\n)\n"));
+    assert_eq!((&findings(&unlocked, "track")[0]["count"], &findings(&unlocked, "via")[0]["count"]), (&json!(3), &json!(1)));
+    assert!(findings(&unlocked, "locked_copper").is_empty());
+
+    apply(&mut s, SET_COPPER_LOCKED, json!({"board":board,"tracks":[link[0], loose],"vias":[via],"locked":true}));
+    let report = export(&mut s);
+    let dsn = text(&report);
+    let track = view(&s).tracks().iter().find(|track| track.id == link[0]).unwrap().clone();
+    let origin = Point { x_nm: 0, y_nm: 0 };
+    let at = xy(view(&s).vias()[0].at, origin);
+    assert_eq!(
+        wiring(&dsn),
+        [
+            format!("    (wire (path Top 200 {} {}) (net LINK) (type fix))", xy(track.start, origin), xy(track.end, origin)),
+            format!("    (via Via_700_350 {at} (net LINK) (type fix))"),
+        ],
+        "{dsn}"
+    );
+    assert!(dsn.ends_with("(type fix))\n  )\n)\n"), "{dsn}");
+    assert_eq!(dsn.matches("    (padstack Via_700_350\n      (shape (circle Top 700))\n      (shape (circle Bottom 700))\n").count(), 1, "{dsn}");
+    let offered = dsn.lines().find(|line| line.starts_with("    (via Via_") && !line.contains("(net ")).unwrap();
+    assert!(!offered.contains("Via_700_350"), "{offered}");
+    assert_eq!((&report["counts"]["fixed_tracks"], &report["counts"]["fixed_vias"]), (&json!(1), &json!(1)));
+    assert_eq!(findings(&report, "track")[0]["count"], 1, "the unlocked half of the route");
+    assert!(findings(&report, "via").is_empty());
+    assert_eq!(findings(&report, "locked_copper")[0]["count"], 1, "the loose track");
+
+    let mut reopened = Session::default();
+    reopened.open_snapshot(s.snapshot().unwrap());
+    assert_eq!(export(&mut reopened), report);
+}
+
+/// A board with teardrops still exports. The nets of its locked copper cannot be resolved, so that
+/// copper is reported.
+#[test]
+fn locked_copper_beside_teardrops_is_reported() {
+    let mut s = two_resistors();
+    let (board, link, via, _) = routed_link(&mut s);
+    apply(&mut s, SET_COPPER_LOCKED, json!({"board":board,"tracks":[link[1]],"locked":true}));
+    assert_eq!(export(&mut s)["counts"]["fixed_tracks"], 1);
+    let parameters = Parameters { length: Length::Percent(20), max_length_nm: None, width_pct: 100, max_width_nm: None };
+    let record = Record { id: Uuid::from_u128(201), via, track: link[0], parameters };
+    s.execute(EDIT_TEARDROPS, &json!({"board":board,"expected_revision":s.revision(),"edits":{"add":[record],"remove":[]}})).unwrap();
+    assert_eq!(view(&s).teardrops().len(), 1);
+    let report = export(&mut s);
+    assert!(text(&report).ends_with("  (wiring)\n)\n"));
+    let locked = findings(&report, "locked_copper");
+    assert_eq!((locked.len(), &locked[0]["count"]), (1, &json!(1)));
+    assert!(locked[0]["message"].as_str().unwrap().contains("teardrop"), "{}", locked[0]);
 }

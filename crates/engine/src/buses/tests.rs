@@ -248,6 +248,9 @@ fn unnamed_bus_is_one_warning() {
             "capacitor_polarity",
             "multiple_net_names",
             "missing_pull",
+            "single_pin_net",
+            "passive_only_net",
+            "label_names",
         ]
     );
 }

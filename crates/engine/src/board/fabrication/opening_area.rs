@@ -1,21 +1,33 @@
-//! Analytic areas for pad copper lands and resolved mask/paste openings.
-use crate::board::{definition::PadShape, view::PadLand};
+//! Analytic areas and perimeters for pad copper lands and resolved mask/paste openings.
+use crate::board::{
+    definition::{PadShape, RectPad},
+    geometry::Contour,
+    pad_process::Process,
+    padstack::{LandGeometry, LayerFeature},
+    view::PadLand,
+};
+use crate::schematic::Point;
+use pcbcraft_geometry::planar::{Boundary, Edge, Regions};
 
 // Fixed-point pi (3.14159265358979). A factor of four keeps half-nanometer
 // radii exact. At the supported dimensions even the scaled area times 1,000,000 fits i128.
 const PI: i128 = 314_159_265_358_979;
 const SCALE: i128 = 400_000_000_000_000;
 const PPM: i128 = 1_000_000;
+const MILLI: i128 = 1_000;
+const NM2_PER_MM2: i128 = 1_000_000_000_000;
 // The largest authored land can grow by one maximum expansion on each edge.
 const MAX_DIMENSION: i64 = 3 * crate::board::definition::MAX_OFFSET_NM;
 
 /// Keep full fixed-point precision through summation and coverage division so even a
 /// one-nanometer circle has 100% coverage when its opening is identical to the land.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct Area(i128);
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct Area(i128);
 
 impl Area {
-    pub(super) const ZERO: Self = Self(0);
+    pub(crate) const ZERO: Self = Self(0);
+    /// Exact 1 mm² threshold in fixed-point units, used by the exposed-pad heuristic.
+    pub(crate) const ONE_MM2: Self = Self(NM2_PER_MM2 * SCALE);
 
     fn basic_dims(land: &PadLand) -> Result<(i128, i128, i128), String> {
         let (width, height) = land.size_nm;
@@ -28,10 +40,9 @@ impl Area {
 
     /// Resolved material takes precedence: pad-owned copper can extend even a basic shape
     /// without changing its nominal dimensions. Otherwise use fixed-point basic formulas.
-    pub(super) fn of(land: &PadLand) -> Result<Self, String> {
+    pub(crate) fn of(land: &PadLand) -> Result<Self, String> {
         if let Some(regions) = land.analytic_material() {
-            let area = regions.area().map_err(|error| format!("Pad opening analytic area could not be resolved: {error}"))?;
-            return Self::from_nm2_f64(area.value_nm2);
+            return Self::of_regions(regions);
         }
         match &land.shape {
             PadShape::Rectangle => {
@@ -65,6 +76,11 @@ impl Area {
         }
     }
 
+    fn of_regions(regions: &Regions) -> Result<Self, String> {
+        let area = regions.area().map_err(|error| format!("Pad opening analytic area could not be resolved: {error}"))?;
+        Self::from_nm2_f64(area.value_nm2)
+    }
+
     /// Convert a planar kernel area in square nanometers into fixed-point representation.
     fn from_nm2_f64(value_nm2: f64) -> Result<Self, String> {
         if !value_nm2.is_finite() || value_nm2 < 0. {
@@ -75,21 +91,23 @@ impl Area {
         if !scaled.is_finite() || scaled > max {
             return Err("Pad opening area is outside the supported numeric range.".into());
         }
-        Ok(Self(scaled as i128))
+        // Scale whole nm² as integers so a rectangular union exactly at a selection
+        // threshold compares equal to the same area from the basic land formulas.
+        Ok(Self(value_nm2.trunc() as i128 * SCALE + (value_nm2.fract() * SCALE as f64).round() as i128))
     }
 
     /// Sum disjoint opening areas before rounding once to nm² or ppm.
-    pub(super) fn checked_add(self, other: Self) -> Result<Self, String> {
+    pub(crate) fn checked_add(self, other: Self) -> Result<Self, String> {
         self.0.checked_add(other.0).map(Self).ok_or_else(|| "Pad opening area is out of range.".into())
     }
 
     /// Report nearest square nanometer, rounding a tie up.
-    pub(super) fn nm2(self) -> Result<u64, String> {
+    pub(crate) fn nm2(self) -> Result<u64, String> {
         u64::try_from((self.0 + SCALE / 2) / SCALE).map_err(|_| "Pad opening area is out of range.".into())
     }
 
     /// Report the covered fraction in parts per million, rounded once, ties up.
-    pub(super) fn coverage_ppm(self, copper: Self) -> Result<i128, String> {
+    pub(crate) fn coverage_ppm(self, copper: Self) -> Result<i128, String> {
         if copper.0 <= 0 {
             return Err("Paste coverage needs a copper land on the requested side.".into());
         }
@@ -100,16 +118,219 @@ impl Area {
             .ok_or_else(|| "Paste coverage exceeds the report's numeric range.".to_owned())?;
         Ok(scaled / copper.0)
     }
+
+    /// Exact integer check whether `self >= factor * other` without overflowing.
+    pub(crate) fn is_at_least_multiple_of(self, other: Self, factor: i128) -> bool {
+        other.0.checked_mul(factor).is_some_and(|threshold| self.0 >= threshold)
+    }
+}
+
+/// Exact opening perimeter scaled by `SCALE` (so `4 * PI` is `pi * SCALE`), matching [`Area`].
+/// Because both share `SCALE`, the factor cancels exactly in the area-ratio division.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct Perimeter(i128);
+
+impl Perimeter {
+    /// Measure the exact contour perimeter of a resolved land or stencil aperture.
+    pub(crate) fn of(land: &PadLand) -> Result<Self, String> {
+        if let Some(regions) = land.analytic_material() {
+            let boundaries = regions.boundaries().map_err(|error| format!("Pad opening analytic perimeter could not be resolved: {error}"))?;
+            return Self::from_nm_f64(boundaries_perimeter_nm(&boundaries)?);
+        }
+        match &land.shape {
+            PadShape::Rectangle => {
+                let (w, h, _) = Area::basic_dims(land)?;
+                Ok(Self(2 * (w + h) * SCALE))
+            }
+            PadShape::Circle => {
+                let (_, _, short) = Area::basic_dims(land)?;
+                Ok(Self(short * 4 * PI))
+            }
+            PadShape::Oval => {
+                let (w, h, short) = Area::basic_dims(land)?;
+                Ok(Self(2 * (w.max(h) - short) * SCALE + short * 4 * PI))
+            }
+            PadShape::RoundedRectangle => {
+                let (w, h, short) = Area::basic_dims(land)?;
+                let radius = i128::from(land.corner_radius_nm).clamp(0, short / 2);
+                Ok(Self(2 * (w + h) * SCALE - 8 * radius * (SCALE - PI)))
+            }
+            PadShape::Compound { .. } | PadShape::ChamferedRectangle { .. } | PadShape::Trapezoid { .. } => {
+                Err("Pad opening analytic material could not be resolved.".to_owned())
+            }
+            PadShape::Polygon { .. } => {
+                let boundaries = land
+                    .contour()
+                    .planar_region(|point| [point.x_nm, point.y_nm], 0)
+                    .and_then(|regions| regions.boundaries())
+                    .map_err(|error| format!("Pad polygon perimeter could not be resolved: {error}"))?;
+                Self::from_nm_f64(boundaries_perimeter_nm(&boundaries)?)
+            }
+        }
+    }
+
+    fn from_nm_f64(value_nm: f64) -> Result<Self, String> {
+        if !value_nm.is_finite() || value_nm <= 0. {
+            return Err("Pad opening perimeter is outside the supported numeric range.".into());
+        }
+        let scaled = (value_nm * SCALE as f64).round();
+        let max = (i128::MAX / (1_000_000 * 2)) as f64;
+        if !scaled.is_finite() || scaled <= 0. || scaled > max {
+            return Err("Pad opening perimeter is outside the supported numeric range.".into());
+        }
+        Ok(Self(scaled as i128))
+    }
+
+    /// Report nearest nanometer, rounding a tie up.
+    #[cfg(test)]
+    pub(crate) fn nm(self) -> Result<u64, String> {
+        u64::try_from((self.0 + SCALE / 2) / SCALE).map_err(|_| "Pad opening perimeter is out of range.".into())
+    }
+}
+
+/// Sum exact line and circular-arc segment lengths across every outer and hole boundary loop.
+fn boundaries_perimeter_nm(boundaries: &[Boundary]) -> Result<f64, String> {
+    let mut total = 0.0f64;
+    for boundary in boundaries {
+        for edges in std::iter::once(&boundary.outer).chain(&boundary.holes) {
+            if edges.is_empty() {
+                continue;
+            }
+            for (index, edge) in edges.iter().enumerate() {
+                let next = match edges[(index + 1) % edges.len()] {
+                    Edge::Line { start_nm } | Edge::Arc { start_nm, .. } => start_nm,
+                };
+                let length = match *edge {
+                    Edge::Line { start_nm } => (next[0] - start_nm[0]).hypot(next[1] - start_nm[1]),
+                    Edge::Arc { radius_nm, sweep_rad, .. } => radius_nm.abs() * sweep_rad.abs(),
+                };
+                if !length.is_finite() || length < 0.0 {
+                    return Err("Pad opening boundary length is not finite.".into());
+                }
+                total += length;
+            }
+        }
+    }
+    if total <= 0.0 || !total.is_finite() {
+        return Err("Pad opening perimeter must be positive.".into());
+    }
+    Ok(total)
+}
+
+/// Exact stencil aperture area-ratio check against `min_per_mille / 1000` (strictly greater).
+/// Returns `Ok(Some(floored_per_mille))` if and only if the exact real ratio is less than or equal
+/// to `min_per_mille / 1000`, using exact `i128` cross-multiplication before flooring so exact
+/// equality (such as `0.660`) fails while any ratio strictly above it (such as `0.6605`) passes.
+pub(crate) fn undersized_area_ratio_per_mille(
+    area: Area,
+    perimeter: Perimeter,
+    stencil_thickness_nm: u32,
+    min_per_mille: u32,
+) -> Result<Option<i64>, String> {
+    if perimeter.0 <= 0 || stencil_thickness_nm == 0 {
+        return Err("Area ratio requires a positive opening perimeter and stencil thickness.".into());
+    }
+    let wall = perimeter.0.checked_mul(i128::from(stencil_thickness_nm)).ok_or("Aperture wall area exceeds numeric range.")?;
+    let scaled_area = area.0.checked_mul(MILLI).ok_or("Opening area exceeds numeric range.")?;
+    let threshold = wall.checked_mul(i128::from(min_per_mille)).ok_or("Area ratio limit exceeds numeric range.")?;
+    if scaled_area > threshold {
+        return Ok(None);
+    }
+    let ratio = scaled_area / wall;
+    Ok(Some(i64::try_from(ratio).unwrap_or(i64::MAX)))
+}
+
+/// Exact fixed-point stencil area-ratio check for a basic aperture shape (`Rectangle`,
+/// `RoundedRectangle`, `Oval`, or `Circle`) placed at the origin.
+pub(crate) fn undersized_basic_area_ratio_per_mille(geometry: &LandGeometry, stencil_thickness_nm: u32, min_per_mille: u32) -> Option<i64> {
+    let placed = geometry.place(Point { x_nm: 0, y_nm: 0 }, &|point| point);
+    let area = Area::of(&placed).ok()?;
+    let perimeter = Perimeter::of(&placed).ok()?;
+    undersized_area_ratio_per_mille(area, perimeter, stencil_thickness_nm, min_per_mille).ok()?
+}
+
+/// Rank copper independently of paste. A failed or disconnected union leaves the base
+/// land in the ranking, but no trustworthy contour for a coverage measurement.
+pub(crate) struct DefinitionCopper {
+    pub(crate) area: Area,
+    pub(crate) base: Area,
+    pub(crate) contour: Option<Contour>,
+}
+
+pub(crate) fn definition_copper(pad: &RectPad, land: &crate::board::padstack::OffsetLand, outlines: &[Vec<Point>]) -> Option<DefinitionCopper> {
+    if !land.valid(pad.center, None) {
+        return None;
+    }
+    let placed = land.place(pad.center, &|point| point)?;
+    let base = Area::of(&placed).ok().filter(|area| *area > Area::ZERO)?;
+    if outlines.is_empty() {
+        return Some(DefinitionCopper { area: base, base, contour: Some(placed.contour()) });
+    }
+    if let Ok(united) = placed.copper_union(outlines.iter().map(Vec::as_slice))
+        && united.region_count() == 1
+        && let Ok(area) = Area::of_regions(&united)
+        && area > Area::ZERO
+    {
+        let contour = Contour::from_regions(united.into(), placed.center);
+        return Some(DefinitionCopper { area, base, contour: Some(contour) });
+    }
+    Some(DefinitionCopper { area: base, base, contour: None })
+}
+
+/// Resolve mounting paste only for selected surface lands. Explicit windows or a single
+/// explicit feature win; an invalid footprint process skips only inherited paste. Default
+/// paste follows the base land, without pad-owned copper artwork. Unmeasurable draft
+/// geometry skips this measurement without aborting structural checks.
+pub(crate) fn definition_paste(pad: &RectPad, footprint_process: Option<Process>, base: Area) -> Result<Option<Area>, String> {
+    if !pad.valid() {
+        return Ok(None);
+    }
+    let identity = |point| point;
+
+    if let Some(stack) = &pad.pad_stack {
+        let authored_windows = stack.paste_openings(true);
+        if !authored_windows.is_empty() {
+            let mut total_paste = Area::ZERO;
+            for window in authored_windows {
+                let Some(placed) = window.place(pad.center, &identity) else {
+                    return Ok(None);
+                };
+                let Ok(area) = Area::of(&placed) else {
+                    return Ok(None);
+                };
+                total_paste = total_paste.checked_add(area)?;
+            }
+            return Ok(Some(total_paste));
+        }
+        if let Some(feature) = &stack.mounting_paste {
+            return match feature {
+                LayerFeature::Omitted => Ok(Some(Area::ZERO)),
+                LayerFeature::Shape { land } => Ok(land.place(pad.center, &identity).and_then(|placed| Area::of(&placed).ok())),
+            };
+        }
+    }
+
+    if footprint_process.is_some_and(|process| !process.valid()) {
+        return Ok(None);
+    }
+    let effective_process = pad.process.unwrap_or_default().inherit(footprint_process.unwrap_or_default());
+    let Ok(derived) = effective_process.derived_aperture(pad, true, true) else {
+        return Ok(None);
+    };
+    if let Some(derived) = derived {
+        return match derived {
+            None => Ok(Some(Area::ZERO)),
+            Some(land) => Ok(land.place(pad.center, &identity).and_then(|placed| Area::of(&placed).ok())),
+        };
+    }
+
+    Ok(Some(base))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::board::{
-        compound_pad::{Anchor, CompoundPad, Primitive},
-        padstack::LandGeometry,
-    };
-    use crate::schematic::Point;
+    use crate::board::compound_pad::{Anchor, CompoundPad, Primitive};
     use std::sync::Arc;
 
     fn land(shape: PadShape, size_nm: (i64, i64), corner_radius_nm: i64) -> PadLand {
@@ -238,6 +459,47 @@ mod tests {
             Area::of(&land(PadShape::Rectangle, (MAX_DIMENSION + 1, 1), 0)).err().as_deref(),
             Some("Pad opening dimensions are outside the supported range.")
         );
+        Ok(())
+    }
+
+    /// Exact contour perimeters and floored area ratios for rectangles, rounded rectangles,
+    /// circles, ovals and polygons.
+    #[test]
+    fn perimeters_and_area_ratios_match_exact_geometry() -> Result<(), String> {
+        let rect = land(PadShape::Rectangle, (200_000, 200_000), 0);
+        assert_eq!(Perimeter::of(&rect)?.nm()?, 800_000);
+        // 0.2 x 0.2 mm at 0.12 mm stencil thickness: 0.04 / (0.8 * 0.12) = 0.4166... -> floored 416.
+        assert_eq!(undersized_area_ratio_per_mille(Area::of(&rect)?, Perimeter::of(&rect)?, 120_000, 660)?, Some(416));
+        // Same window at 0.08 mm stencil thickness: 0.04 / (0.8 * 0.08) = 0.625 -> exact 625.
+        assert_eq!(undersized_area_ratio_per_mille(Area::of(&rect)?, Perimeter::of(&rect)?, 80_000, 660)?, Some(625));
+        // Strict > 0.660 boundary: exact 0.660 fails (660), 1 nm wider passes (None).
+        let exact_125 = land(PadShape::Rectangle, (330_000, 330_000), 0);
+        assert_eq!(undersized_area_ratio_per_mille(Area::of(&exact_125)?, Perimeter::of(&exact_125)?, 125_000, 660)?, Some(660));
+        let above_125 = land(PadShape::Rectangle, (330_001, 330_001), 0);
+        assert_eq!(undersized_area_ratio_per_mille(Area::of(&above_125)?, Perimeter::of(&above_125)?, 125_000, 660)?, None);
+        let exact_120 = land(PadShape::Rectangle, (316_800, 316_800), 0);
+        assert_eq!(undersized_area_ratio_per_mille(Area::of(&exact_120)?, Perimeter::of(&exact_120)?, 120_000, 660)?, Some(660));
+        let above_120 = land(PadShape::Rectangle, (316_801, 316_801), 0);
+        assert_eq!(undersized_area_ratio_per_mille(Area::of(&above_120)?, Perimeter::of(&above_120)?, 120_000, 660)?, None);
+        let exact_circle = land(PadShape::Circle, (330_000, 330_000), 0);
+        assert_eq!(undersized_area_ratio_per_mille(Area::of(&exact_circle)?, Perimeter::of(&exact_circle)?, 125_000, 660)?, Some(660));
+        let above_circle = land(PadShape::Circle, (330_001, 330_001), 0);
+        assert_eq!(undersized_area_ratio_per_mille(Area::of(&above_circle)?, Perimeter::of(&above_circle)?, 125_000, 660)?, None);
+
+        let circle = land(PadShape::Circle, (1_000_000, 1_000_000), 0);
+        assert_within_per_mille(Perimeter::of(&circle)?.nm()?, std::f64::consts::PI * 1_000_000., "circle perimeter");
+
+        let oval = land(PadShape::Oval, (1_000_000, 2_000_000), 0);
+        assert_within_per_mille(Perimeter::of(&oval)?.nm()?, 2_000_000. + std::f64::consts::PI * 1_000_000., "oval perimeter");
+
+        let rounded = land(PadShape::RoundedRectangle, (1_000_000, 2_000_000), 100_000);
+        assert_within_per_mille(Perimeter::of(&rounded)?.nm()?, 6_000_000. - (8. - 2. * std::f64::consts::PI) * 100_000., "rounded rect perimeter");
+
+        let triangle = PadShape::Polygon {
+            points: Arc::from([Point { x_nm: 0, y_nm: 0 }, Point { x_nm: 3_000_000, y_nm: 0 }, Point { x_nm: 0, y_nm: 4_000_000 }]),
+            stroke_nm: 0,
+        };
+        assert_within_per_mille(Perimeter::of(&analytic_land(triangle, 6_000_000, 8_000_000))?.nm()?, 12_000_000., "3-4-5 triangle perimeter");
         Ok(())
     }
 }

@@ -518,3 +518,37 @@ fn accepting_a_landing_does_not_accept_a_wire_swept_over_the_marker() {
     let error = refused(&mut s, |s| move_to(s, 1, p(8, 0), json!({"auto_heal":false,"join_nets":true})));
     assert!(error.to_string().contains("would run through GND"), "{error}");
 }
+
+/// Linking touching pins when the sheet is already at MAX_WIRES fails atomically with the named
+/// wires limit diagnostic.
+#[test]
+fn touching_pin_link_at_wire_limit_reports_named_limit() {
+    let mut s = session();
+    resistor(&mut s, p(0, 0), json!({})).unwrap();
+    let mut project = s.project().unwrap().clone();
+    let mut high = project.allocation_high_water();
+    let mut wires = Vec::with_capacity(MAX_WIRES);
+    let mut junctions = BTreeMap::new();
+    for idx in 0..MAX_WIRES {
+        let col = (idx as i64) % 64;
+        let row = (idx as i64) / 64 + 10;
+        high += 1;
+        let a = high;
+        junctions.insert(a, p(col * 6, row * 4));
+        high += 1;
+        let b = high;
+        junctions.insert(b, p(col * 6 + 2, row * 4));
+        high += 1;
+        wires.push(Wire { ordinal: high, endpoints: [WireEndpoint::Junction(a), WireEndpoint::Junction(b)], bends: Some(Vec::new()), locked: false });
+    }
+    let sheet = project.sheet_mut();
+    sheet.wires = Arc::new(wires);
+    sheet.junctions = Arc::new(junctions);
+    sheet.connectivity = Arc::default();
+    project.named_graph = Arc::default();
+    project.numeric_id_high_water = Some(high);
+    s.open_snapshot(Arc::new(project));
+
+    let error = refused(&mut s, |s| resistor(s, p(8, 0), json!({})));
+    assert_eq!(error, CommandError::CapExceeded(format!("limit wires ({MAX_WIRES}) exceeded: count {}", MAX_WIRES + 1)));
+}
