@@ -34951,7 +34951,8 @@
           "layout": {
             "enum": [
               "spread",
-              "packed"
+              "packed",
+              "fit"
             ],
             "type": "string"
           },
@@ -34975,6 +34976,11 @@
                 "type": "object"
               }
             ]
+          },
+          "near_nm": {
+            "maximum": 987300000,
+            "minimum": 0,
+            "type": "integer"
           },
           "negative_track": {
             "format": "uuid",
@@ -35233,7 +35239,8 @@
           "layout": {
             "enum": [
               "spread",
-              "packed"
+              "packed",
+              "fit"
             ],
             "type": "string"
           },
@@ -35307,6 +35314,11 @@
                 "type": "object"
               }
             ]
+          },
+          "near_nm": {
+            "maximum": 987300000,
+            "minimum": 0,
+            "type": "integer"
           },
           "side": {
             "enum": [

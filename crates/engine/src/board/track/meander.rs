@@ -52,6 +52,9 @@ impl Side {
 /// The lowest round bump. Lower ones would vanish in the rounding to whole nanometres.
 const MIN_ROUND_HEIGHT_NM: i64 = 10_000;
 
+/// Most steps the [`Layout::Fit`] bumps are moved along the segment in, at one height.
+const SLIDES: i64 = 40;
+
 /// The shape of the bumps.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -130,11 +133,15 @@ pub enum Layout {
     /// The fewest bumps that reach the length within `amplitude_max_nm`, packed together at
     /// the minimum gap in the middle of the segment.
     Packed,
+    /// Packed at the first height and place along the segment [`fitting`] finds that reaches the
+    /// length and is accepted by the caller's checks against other copper. `amplitude_max_nm` is
+    /// only a cap.
+    Fit,
 }
 
 impl Layout {
     /// The accepted wire spellings, in schema order.
-    pub const ALL: [&'static str; 2] = ["spread", "packed"];
+    pub const ALL: [&'static str; 3] = ["spread", "packed", "fit"];
 }
 
 /// What one meander must achieve and the room it may use. All lengths are integer nanometres.
@@ -335,7 +342,7 @@ pub fn plan(spec: &Spec) -> Result<Meander, String> {
         }
     };
     let bumps = match spec.layout {
-        Layout::Packed => {
+        Layout::Packed | Layout::Fit => {
             // A nanometre of slack keeps float rounding from asking for one more bump than needed.
             let bumps = ((add - 1.) / most).ceil().max(1.) as usize;
             if bumps > fit {
@@ -346,7 +353,7 @@ pub fn plan(spec: &Spec) -> Result<Meander, String> {
         Layout::Spread => (1..=fit).rev().find(|&n| total(n) / n as i64 >= min).unwrap_or(1),
     };
     let mut total = total(bumps);
-    if spec.layout == Layout::Packed {
+    if spec.layout != Layout::Spread {
         total = total.min(bumps as i64 * spec.amplitude_max_nm);
     }
     let (base, extra) = (total / bumps as i64, (total % bumps as i64) as usize);
@@ -558,6 +565,83 @@ fn room(spec: &Spec) -> Result<Room, String> {
         });
     }
     Ok(Room { pitch, chamfer, min, least, length, ranged, low, high, window, fit, point_limited })
+}
+
+/// The packed specs that add `spec`'s length exactly with each bump count its segment holds, each
+/// capped at the height that count needs: first the counts whose bumps are at least two corner cuts
+/// high (half circles, for round bumps) from the lowest height up, then those with lower bumps,
+/// from the highest down. `leads` gives the straight track each height keeps at the segment's ends.
+/// Empty when no count reaches the length within the amplitude limits.
+fn fit_candidates(spec: &Spec, leads: impl Fn(&Spec) -> Option<(i64, i64)>) -> Vec<(Spec, usize)> {
+    let most = spec.max_points.saturating_sub(2) / spec.corners.points();
+    let candidates = (1..=most).rev().filter_map(|bumps| {
+        let packed = Spec { layout: Layout::Packed, ..*spec };
+        let cut = room(&packed).ok()?.chamfer as f64;
+        // A nanometre more, so that rounding the height does not ask for one more bump.
+        let height = spec.corners.amplitude_for(spec.add_nm as f64 / bumps as f64, cut).ceil() as i64 + 1;
+        if height > spec.amplitude_max_nm.saturating_add(1) {
+            return None;
+        }
+        let packed = Spec { amplitude_max_nm: height.min(spec.amplitude_max_nm), ..packed };
+        let packed = Spec { leads_nm: leads(&packed), ..packed };
+        let holds = room(&packed).is_ok_and(|room| room.fit >= bumps);
+        holds.then_some(((packed, bumps), height as f64 >= 2. * cut))
+    });
+    let (full, low): (Vec<_>, Vec<_>) = candidates.partition(|(_, full)| *full);
+    full.into_iter().chain(low.into_iter().rev()).map(|(spec, _)| spec).collect()
+}
+
+/// `spec`, whose `bumps` bumps are packed, with them centred as close to `near_nm` as the segment or
+/// range allows (`None`: in its middle), and after it the same bumps moved along it both ways, a
+/// pitch at a time or in [`SLIDES`] steps, the nearest first.
+fn slides(spec: Spec, near_nm: Option<i64>, bumps: usize) -> Vec<Spec> {
+    let Ok(Room { pitch, chamfer, low, high, window, .. }) = room(&spec) else { return vec![spec] };
+    let reach = spec.corners.reach(spec.amplitude_max_nm, chamfer);
+    let (leg_pitch, stride) = strides(&spec, pitch, reach);
+    // Two nanometres more than the bumps take, so that rounding does not cost one.
+    let span = (bumps as i64 - 1) * stride + leg_pitch + 2 * reach + 2;
+    let free = window.floor() as i64 - span;
+    if free <= 0 {
+        return vec![spec];
+    }
+    let last = low + free;
+    let first = near_nm.map_or(low + free / 2, |near| near.saturating_sub(span / 2).clamp(low, last));
+    let step = pitch.max(free / SLIDES).max(1);
+    let away = (1..).map(|n| n * step).take_while(|away| *away <= free).flat_map(|away| [first - away, first + away]);
+    std::iter::once(first)
+        .chain(away.filter(|from| (low..=last).contains(from)))
+        .filter(|from| (from + span) as f64 <= high)
+        .map(|from| Spec { from_nm: Some(from), to_nm: Some(from + span), ..spec })
+        .collect()
+}
+
+/// Run `attempt`, which plans one packed spec and checks it against other copper, on the heights
+/// of [`fit_candidates`] in order, each at the places [`slides`] gives, and return the first result
+/// it accepts. When it refuses them all, the refusal of the lowest one nearest `near_nm` is returned,
+/// the one with the most room around it. When the
+/// segment does not hold the length at any height, `attempt` runs once at the largest height, for
+/// its refusal.
+pub(super) fn fitting<T, E>(
+    spec: &Spec,
+    near_nm: Option<i64>,
+    leads: impl Fn(&Spec) -> Option<(i64, i64)>,
+    mut attempt: impl FnMut(&Spec) -> Result<T, E>,
+) -> Result<T, E> {
+    let mut refused: Option<(i64, E)> = None;
+    let candidates = fit_candidates(spec, leads);
+    for candidate in candidates.into_iter().flat_map(|(candidate, bumps)| slides(candidate, near_nm, bumps)) {
+        match attempt(&candidate) {
+            Ok(found) => return Ok(found),
+            Err(error) if refused.as_ref().is_none_or(|(height, _)| candidate.amplitude_max_nm < *height) => {
+                refused = Some((candidate.amplitude_max_nm, error));
+            }
+            Err(_) => {}
+        }
+    }
+    match refused {
+        Some((_, error)) => Err(error),
+        None => attempt(&Spec { layout: Layout::Packed, ..*spec }),
+    }
 }
 
 /// The most centerline length, rounded down to the nanometre, that the segment of `spec` holds

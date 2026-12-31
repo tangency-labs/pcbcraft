@@ -646,6 +646,112 @@ fn leads(spec: &Spec, query: &clearance::ClearanceQuery, touching: &BTreeSet<usi
     (lead(spec.start, 1.), lead(spec.end, -1.))
 }
 
+/// The segment being tuned and the copper around it, for [`check_clear`].
+struct Placed<'a> {
+    view: BoardView<'a>,
+    query: &'a clearance::ClearanceQuery,
+    /// The segment's object in `query`.
+    index: usize,
+    track: &'a Track,
+    spacing_nm: i64,
+    /// The objects in `query` the segment already touches.
+    touching: &'a BTreeSet<usize>,
+}
+
+/// Check a planned meander's bumps against other copper and the board edge. Refuses, naming the
+/// object, a meander that lifts the track off copper joined partway along, comes within the
+/// clearance of another net or within the spacing of same-net copper, meets copper the segment
+/// already joins in a second place, or comes within the edge clearance.
+fn check_clear(placed: &Placed<'_>, plan: &meander::Meander) -> Result<(), CommandError> {
+    let Placed { view, query, index, track, spacing_nm: spacing, touching } = *placed;
+    let source = &query.objects()[index];
+    let nets = &source.intended_nets;
+    let pieces = outlines(&plan.points, &plan.arcs, track.layer, track.width_nm)?;
+    let outline = view.outline_edges();
+    let baseline = query.authority().rules().values;
+    if let Some(joined) = left_behind(query, touching, |_| false, &pieces) {
+        return Err(CommandError::InvalidParams(format!(
+            "{} joins the segment partway along, and the meander would lift the track off it; set from_nm and to_nm to keep the bumps clear of it",
+            describe(view, &query.objects()[joined])
+        )));
+    }
+    // An arc is never the segment's own copper, even where both its ends are on the line.
+    let bumps =
+        pieces.iter().zip(plan.points.windows(2)).filter(|(piece, pair)| piece.arc_geometry().is_some() || !on_line(track.start, track.end, pair));
+    for (contour, _) in bumps {
+        let probe = query.probe(contour, &[track.layer], Some(index))?;
+        // The edge clearance is the net class's when it has one, as in DRC.
+        let edge_clearance = probe.probe_rules.as_ref().map_or(baseline, |applied| applied.hard_values(baseline)).edge_clearance_nm;
+        let decisions = probe.decisions;
+        if let Some(decision) = blocking(query, &decisions, &source.intended_nets) {
+            return Err(CommandError::InvalidParams(format!(
+                "the meander would {}, inside the {} nm clearance; lower amplitude_max_nm, change side, set from_nm and to_nm or tune another segment",
+                approach(decision.gap_nm, &describe(view, &query.objects()[decision.second])),
+                decision.clearance_nm
+            )));
+        }
+        for decision in decisions {
+            let object = &query.objects()[decision.second];
+            // A pad or via the segment already joins would join a bump that reaches into it
+            // too, and the route would then cut through its copper to that bump, so the
+            // measured length would not grow by the planned amount.
+            if decision.touches && touching.contains(&decision.second) && joins_through(object) {
+                return Err(CommandError::InvalidParams(format!(
+                    "the meander would reach into {}, which the segment already joins, so the route would bypass part of the meander; set from_nm and to_nm to keep the bumps clear of it",
+                    describe(view, object)
+                )));
+            }
+            // A track the segment already joins may meet a bump only where it joins now.
+            if decision.touches
+                && touching.contains(&decision.second)
+                && !joins_through(object)
+                && meets_elsewhere(&source.contour, contour, object, track.width_nm)
+            {
+                return Err(CommandError::InvalidParams(format!(
+                    "the meander would touch {} away from where the segment joins it, making a second route; set from_nm and to_nm to keep the bumps clear of it",
+                    describe(view, object)
+                )));
+            }
+        }
+        // Same-net copper is searched out to the spacing, which can exceed the clearance
+        // the probe above reaches. Only copper sharing the track's one net counts: two
+        // pieces of unassigned copper are not the same net.
+        for other in query.candidates_within(contour, &[track.layer], spacing as f64)? {
+            let object = &query.objects()[other];
+            if other == index || touching.contains(&other) || nets.len() != 1 || object.intended_nets != *nets {
+                continue;
+            }
+            let gap = contour.gap(&object.contour);
+            if gap < spacing as f64 {
+                return Err(CommandError::InvalidParams(format!(
+                    "the meander would {}, inside the {spacing} nm spacing",
+                    approach(gap, &format!("same-net {}", describe(view, object)))
+                )));
+            }
+        }
+        if !outline.allows_copper(contour, edge_clearance) {
+            return Err(CommandError::InvalidParams(format!(
+                "the meander would leave the board or come within the {edge_clearance} nm edge clearance"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// The `near_nm` that the `fit` layout puts its bumps closest to. Refuses it with another layout, and
+/// `at_most` with `fit`, which looks for the height that reaches a given length.
+pub(super) fn fit_near(params: &Value, at_most: bool) -> Result<Option<i64>, CommandError> {
+    let fit = params["layout"] == "fit";
+    if at_most && fit {
+        return Err(CommandError::InvalidParams("layout fit needs the exact length; use at_most with spread or packed".into()));
+    }
+    let near = params.get("near_nm").filter(|near| !near.is_null()).map(|_| param(params, "near_nm")).transpose()?;
+    if near.is_some() && !fit {
+        return Err(CommandError::InvalidParams("near_nm goes with layout fit; use from_nm and to_nm with the others".into()));
+    }
+    Ok(near)
+}
+
 /// Plan one tune against the snapshot a copper job captured, on the job's worker: resolve the
 /// length to add, plan the meander and check its bumps against other copper and the board
 /// edge. Returns the replacement that applies it and the report; see
@@ -664,6 +770,7 @@ pub(crate) fn plan(source: &crate::board::work::Source, params: &Value) -> Resul
         return Err(CommandError::InvalidParams("target, from and to describe a target_length_nm measurement".into()));
     }
     let at_most = at_most(params, modes[0])?;
+    let near = fit_near(params, at_most)?;
     let required =
         || requested.ok_or_else(|| CommandError::InvalidParams("track is required unless group and member name a signal path member".into()));
     let (add, target) = match modes {
@@ -743,84 +850,19 @@ pub(crate) fn plan(source: &crate::board::work::Source, params: &Value) -> Resul
     let touching: BTreeSet<usize> =
         query.probe(&source.contour, &source.layers, Some(index))?.decisions.iter().filter(|d| d.touches).map(|d| d.second).collect();
     // Without a net the tracks joined there need their clearance from the bumps.
-    if corners == Corners::Round && nets.len() == 1 {
-        spec.leads_nm = Some(leads(&spec, &query, &touching));
-    }
+    let leads_for = |spec: &Spec| (corners == Corners::Round && nets.len() == 1).then(|| leads(spec, &query, &touching));
+    spec.leads_nm = leads_for(&spec);
     if at_most {
         spec.add_nm = meander::at_most(&spec, add).map_err(CommandError::InvalidParams)?;
     }
     let add = spec.add_nm;
-    let plan = meander::plan(&spec).map_err(CommandError::InvalidParams)?;
-    let pieces = outlines(&plan.points, &plan.arcs, track.layer, track.width_nm)?;
-
-    let outline = view.outline_edges();
-    let baseline = query.authority().rules().values;
-    if let Some(joined) = left_behind(&query, &touching, |_| false, &pieces) {
-        return Err(CommandError::InvalidParams(format!(
-            "{} joins the segment partway along, and the meander would lift the track off it; set from_nm and to_nm to keep the bumps clear of it",
-            describe(view, &query.objects()[joined])
-        )));
-    }
-    // An arc is never the segment's own copper, even where both its ends are on the line.
-    let bumps =
-        pieces.iter().zip(plan.points.windows(2)).filter(|(piece, pair)| piece.arc_geometry().is_some() || !on_line(track.start, track.end, pair));
-    for (contour, _) in bumps {
-        let probe = query.probe(contour, &[track.layer], Some(index))?;
-        // The edge clearance is the net class's when it has one, as in DRC.
-        let edge_clearance = probe.probe_rules.as_ref().map_or(baseline, |applied| applied.hard_values(baseline)).edge_clearance_nm;
-        let decisions = probe.decisions;
-        if let Some(decision) = blocking(&query, &decisions, &source.intended_nets) {
-            return Err(CommandError::InvalidParams(format!(
-                "the meander would {}, inside the {} nm clearance; lower amplitude_max_nm, change side, set from_nm and to_nm or tune another segment",
-                approach(decision.gap_nm, &describe(view, &query.objects()[decision.second])),
-                decision.clearance_nm
-            )));
-        }
-        for decision in decisions {
-            let object = &query.objects()[decision.second];
-            // A pad or via the segment already joins would join a bump that reaches into it
-            // too, and the route would then cut through its copper to that bump, so the
-            // measured length would not grow by the planned amount.
-            if decision.touches && touching.contains(&decision.second) && joins_through(object) {
-                return Err(CommandError::InvalidParams(format!(
-                    "the meander would reach into {}, which the segment already joins, so the route would bypass part of the meander; set from_nm and to_nm to keep the bumps clear of it",
-                    describe(view, object)
-                )));
-            }
-            // A track the segment already joins may meet a bump only where it joins now.
-            if decision.touches
-                && touching.contains(&decision.second)
-                && !joins_through(object)
-                && meets_elsewhere(&source.contour, contour, object, track.width_nm)
-            {
-                return Err(CommandError::InvalidParams(format!(
-                    "the meander would touch {} away from where the segment joins it, making a second route; set from_nm and to_nm to keep the bumps clear of it",
-                    describe(view, object)
-                )));
-            }
-        }
-        // Same-net copper is searched out to the spacing, which can exceed the clearance
-        // the probe above reaches. Only copper sharing the track's one net counts: two
-        // pieces of unassigned copper are not the same net.
-        for other in query.candidates_within(contour, &[track.layer], spacing as f64)? {
-            let object = &query.objects()[other];
-            if other == index || touching.contains(&other) || nets.len() != 1 || object.intended_nets != nets {
-                continue;
-            }
-            let gap = contour.gap(&object.contour);
-            if gap < spacing as f64 {
-                return Err(CommandError::InvalidParams(format!(
-                    "the meander would {}, inside the {spacing} nm spacing",
-                    approach(gap, &format!("same-net {}", describe(view, object)))
-                )));
-            }
-        }
-        if !outline.allows_copper(contour, edge_clearance) {
-            return Err(CommandError::InvalidParams(format!(
-                "the meander would leave the board or come within the {edge_clearance} nm edge clearance"
-            )));
-        }
-    }
+    let placed = Placed { view, query: &query, index, track: &track, spacing_nm: spacing, touching: &touching };
+    let attempt = |spec: &Spec| {
+        let plan = meander::plan(spec).map_err(CommandError::InvalidParams)?;
+        check_clear(&placed, &plan)?;
+        Ok(plan)
+    };
+    let plan = if layout == Layout::Fit { meander::fitting(&spec, near, leads_for, attempt) } else { attempt(&spec) }?;
     drop(query);
 
     let dry_run = params["dry_run"].as_bool() == Some(true);

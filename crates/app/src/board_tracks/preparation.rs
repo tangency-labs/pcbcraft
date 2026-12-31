@@ -317,6 +317,10 @@ impl Preparation {
     pub(super) fn ready_generation(&self) -> Option<u64> {
         self.ready().then_some(self.generation)
     }
+    /// Whether the latest request is still being planned: neither ready, refused nor canceled.
+    pub(super) fn planning(&self) -> bool {
+        self.wanted.is_some() && self.ready.is_none() && !self.failed
+    }
     /// The current proposed geometry failed validation and cannot be placed.
     pub(super) fn refusal(&self) -> Option<&str> {
         self.notice.as_deref().filter(|_| self.failed)

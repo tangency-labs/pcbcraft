@@ -595,3 +595,77 @@ fn round_bumps_start_close_to_a_harmless_end() {
     let via = shortest((-2 * MM, 0), true);
     assert!((1_500_000..=1_800_000).contains(&via), "a via at the end: {via}");
 }
+
+/// The `fit` layout finds a height that a neighbouring track leaves room for, without being told
+/// it: the packed layout at the largest height hits the neighbour, and a neighbour closer than any
+/// bump that reaches the length is named. The length is exact, and `at_most` does not go with it.
+#[test]
+fn the_fit_layout_finds_a_height_beside_a_neighbour() {
+    let (mut s, _, _, _, middle, away) = tunable();
+    let segment = view(&s).tracks().iter().find(|t| t.id == middle).cloned().unwrap();
+    let beside = |distance: i64| {
+        let offset = if away == "right" { distance } else { -distance };
+        [segment.start, segment.end].map(|p| Point { x_nm: p.x_nm, y_nm: p.y_nm + offset })
+    };
+    let request = |layout: &str, corners: &str| {
+        json!({"track":middle,"add_length_nm":1_500_000,"amplitude_max_nm":10_000_000,"spacing_nm":200_000,"side":away,
+            "layout":layout,"corners":corners,"dry_run":true})
+    };
+    let free = tune(&mut s, request("fit", "round")).unwrap()["tune_track_length"].clone();
+    let height = free["amplitude_nm"]["max"].as_i64().unwrap();
+    assert!(height >= 400_000, "half circles come first where there is room: {free}");
+    // Room for the height that was found, with the 0.2 mm clearance and both half widths, and little more.
+    let room = beside(height + 400_000 + 20_000);
+    route(&mut s, segment.layer, &room).unwrap();
+    assert!(tune(&mut s, request("packed", "round")).unwrap_err().contains("inside the 200000 nm clearance"));
+    let fitted = tune(&mut s, request("fit", "round")).unwrap()["tune_track_length"].clone();
+    assert_eq!(fitted["points"], free["points"]);
+    assert!((fitted["added_nm"].as_i64().unwrap() - 1_500_000).abs() <= 1_000, "{fitted}");
+    let error =
+        tune(&mut s, json!({"track":middle,"add_length_nm":1_500_000,"at_most":true,"amplitude_max_nm":1_000_000,"layout":"fit"})).unwrap_err();
+    assert!(error.contains("layout fit needs the exact length"), "{error}");
+
+    let close = beside(450_000);
+    route(&mut s, segment.layer, &close).unwrap();
+    let error = tune(&mut s, request("fit", "round")).unwrap_err();
+    assert!(error.contains("clearance"), "{error}");
+}
+
+/// Where something stands beside the middle of the segment, the `fit` layout moves the bumps along
+/// it to a free stretch, where the packed layout is refused.
+#[test]
+fn the_fit_layout_moves_the_bumps_past_an_obstacle() {
+    let (mut s, _, _, _, middle, away) = tunable();
+    let segment = view(&s).tracks().iter().find(|t| t.id == middle).cloned().unwrap();
+    let sign = if away == "right" { 1 } else { -1 };
+    let at = (segment.start.x_nm + segment.end.x_nm) / 2;
+    let post = [450_000, 6_000_000].map(|y| Point { x_nm: at, y_nm: segment.start.y_nm + sign * y });
+    route(&mut s, segment.layer, &post).unwrap();
+    let request = |layout: &str| {
+        json!({"track":middle,"add_length_nm":300_000,"amplitude_max_nm":10_000_000,"spacing_nm":200_000,"side":away,
+            "layout":layout,"corners":"round","dry_run":true})
+    };
+    assert!(tune(&mut s, request("packed")).unwrap_err().contains("clearance"));
+    let fitted = tune(&mut s, request("fit")).unwrap()["tune_track_length"].clone();
+    assert!((fitted["added_nm"].as_i64().unwrap() - 300_000).abs() <= 1_000, "{fitted}");
+    let points: Vec<Point> = serde_json::from_value(fitted["points"].clone()).unwrap();
+    let off: Vec<i64> = points.iter().filter(|p| p.y_nm != segment.start.y_nm).map(|p| p.x_nm).collect();
+    assert!(!off.is_empty() && (off.iter().all(|x| *x < at) || off.iter().all(|x| *x > at)), "{off:?}");
+
+    // Pointed at either end, the bumps sit at that end; pointed at the obstacle, beside it.
+    let length = (segment.end.x_nm - segment.start.x_nm).abs();
+    let centre = |s: &mut Session, near: i64| -> i64 {
+        let mut request = request("fit");
+        request["near_nm"] = json!(near);
+        let report = tune(s, request).unwrap()["tune_track_length"].clone();
+        let points: Vec<Point> = serde_json::from_value(report["points"].clone()).unwrap();
+        let off: Vec<i64> = points.iter().filter(|p| p.y_nm != segment.start.y_nm).map(|p| (p.x_nm - segment.start.x_nm).abs()).collect();
+        (off.iter().min().unwrap() + off.iter().max().unwrap()) / 2
+    };
+    let (start, beside, end) = (centre(&mut s, 0), centre(&mut s, length / 2 + 1_000), centre(&mut s, length));
+    assert!(start < length / 4 && end > length * 3 / 4, "{start} {end} of {length}");
+    assert!((beside - length / 2).abs() < (start - length / 2).abs(), "{beside} is nearer the middle than {start}");
+    let mut packed = request("packed");
+    packed["near_nm"] = json!(0);
+    assert!(tune(&mut s, packed).unwrap_err().contains("near_nm goes with layout fit"));
+}

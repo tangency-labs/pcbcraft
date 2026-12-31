@@ -53,7 +53,7 @@ commands from the canvas.
   count at full height. The report's `requested_added_nm` is then that capped length. With a target or a group it is
   refused, since they set the length; the command's parameter schema says so too, and
   `at_most: false` is accepted with every form.
-- `layout` is `spread` (default) or `packed`; see [Geometry](#geometry).
+- `layout` is `spread` (default), `packed` or `fit`, which `near_nm` goes with; see [Geometry](#geometry).
 - `spacing_nm` is the edge-to-edge gap between parallel parts of the meander. Omitted, it is
   the larger of the clearance the rules require between the track's net and itself and three
   track widths. Legs only one clearance apart couple to each other, so a signal partly
@@ -184,6 +184,16 @@ equal gap would be less than one pitch, the bumps are placed as in the packed la
 one pitch apart, centred in the segment or range, so the gaps at the ends differ from the gap
 between bumps. Bumps are never closer together than in the packed layout. With `layout: "packed"` it uses the fewest bumps that reach the length
 within `amplitude_max_nm` and packs them at the minimum gap in the middle of the segment or range.
+
+With `layout: "fit"` the command finds the height and the place itself. It packs the bumps as above
+at each height that adds exactly the length, from half circles (for a pair or `corners: "chamfer"`,
+bumps two corner cuts high) upwards to `amplitude_max_nm`, then at lower ones. At each height it
+centres the bumps on `near_nm`, a distance along the segment from its start (for a pair, along the
+positive track; by default the middle), or as close to it as they fit, and moves them along the
+segment both ways, in steps of a pitch or a fortieth of the free length. It takes the first that
+clears other copper and the board edge. If none does, the refusal is that of the lowest bumps at the
+first place. `near_nm` goes with `fit` only. `fit` needs an exact length, so it does not go with `at_most`.
+
 Heights are whole nanometres and differ by at most 1 nm, so on a horizontal or vertical
 segment the added length is within 1 nm of the request. At other angles each vertex is
 rounded to the nanometre grid; the result stays well within 1 µm. A path holds at most 256
@@ -283,7 +293,7 @@ tracks are replaced in one undo step and keep the pair's gap through every bump.
   - `group` with `member`: the pair's own `{"kind": "pair", "pair": <uuid>}` member of that
     group, tuned to the group's target with the same checks and refusals as
     [a net or path member](#tuning-to-a-matching-group).
-- `amplitude_max_nm`, `amplitude_min_nm`, `at_most`, `chamfer_nm` and `layout` work as for one
+- `amplitude_max_nm`, `amplitude_min_nm`, `at_most`, `chamfer_nm`, `layout` and `near_nm` work as for one
   track, on the pair's centerline and its side-by-side stretch. The pair counts as one track as wide as its copper, two widths plus the
   gap, so the minimum amplitude is that width plus the spacing plus one corner cut.
 - `spacing_nm` is the edge-to-edge gap between neighbouring legs of the meander, from the outer
@@ -345,9 +355,11 @@ gets, in one undo step.
    is tuned by itself, as for skew matching within the pair. The target stays, whatever the
    pointer passes over, until the meander is placed, **Esc** lets it go or another layer becomes
    active.
-2. Move along the track and to one side of it. The meander is previewed on that side. Its
-   height is the pointer's distance from the track (for a pair, from its centerline), in steps
-   of 10 µm, up to what the target needs.
+2. Point to one side of the track. The meander is previewed on that side; within a track width of
+   the track it stays on the side it was on. Tuned to a matching group, it sits where
+   you point along the track, or slides to the nearest place that is free, and takes the height that
+   reaches the target there, however far from the track the pointer is. Without a group its height is the pointer's distance from the track (for a pair, from
+   its centerline), in steps of 10 µm.
    The preview takes the place of the straight track it replaces.
 3. Click to add it, as one undo step. The meander placed is the one for the pointer's position
    at the click, once its check has passed; while that check runs, a meander previewed for an
@@ -358,14 +370,13 @@ A label at the pointer shows the net or pair, its length before and after, and w
 the target, for example `RXD2 41.20 → 46.20 mm` and `group RX 0.00 mm left` (or `over`, past
 the target). If the meander does not fit, the label gives the reason in red, lengths in the
 display unit, such as the track that is too close, and no meander is previewed; a click does
-nothing. Common reasons say what to do: move further out for taller bumps, lower the spacing,
+nothing. The last meander or reason stays while a newer position is planned. Common reasons say what to do: move further out for taller bumps, lower the spacing,
 or tune a longer stretch. The status bar shows the same text in place of the tool's prompt. Long reasons wrap beside the
 pointer inside the canvas.
 
 - **Target.** When the net or pair is a member of a
   [matching group](../formats/matching-groups.md), the group's target sets the length: the tool
-  sends `group` and `member` with `layout: "packed"`, so the bumps are as high as the pointer
-  allows. When it is in several groups, **G** (or **Next matching group** in the canvas menu)
+  sends `group` and `member` with `layout: "fit"` and the pointer's place along the track as `near_nm`. When it is in several groups, **G** (or **Next matching group** in the canvas menu)
   switches between them. Signal-path members are not offered; tune them with the command.
   Otherwise the meander fills the segment with bumps of the pointer's height (`add_length_nm`
   with `at_most`), and the label shows the length added, such as `CLK +5.00 mm`.
@@ -374,7 +385,8 @@ pointer inside the canvas.
   **Spacing**, the meander's
   `spacing_nm` (**Auto** follows the rules as the command's default does); **Min height**, the least a bump may
   have, also with the pointer closer to the track (`amplitude_min_nm`); **Max height**, which
-  no bump exceeds however far out the pointer is (**Auto** has no limit); **Pitch**, the distance
+  no bump exceeds however far out the pointer is (**Auto** is 20 mm for a group's target and has no
+  limit otherwise); **Pitch**, the distance
   from one bump to the next (`bump_pitch_nm`); and **Bumps**, on
   **One side** (the pointer's) or alternating on **Both sides**.
 

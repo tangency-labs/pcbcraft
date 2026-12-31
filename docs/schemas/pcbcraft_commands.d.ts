@@ -6087,11 +6087,12 @@ export interface CommandSignatures {
     "dry_run"?: boolean;
     "expected_revision": number;
     "group"?: string;
-    "layout"?: ("spread" | "packed");
+    "layout"?: ("spread" | "packed" | "fit");
     "member"?: {
       "kind": "pair";
       "pair": string;
     };
+    "near_nm"?: number;
     "negative_track": string;
     "pair": string;
     "positive_track": string;
@@ -6134,7 +6135,7 @@ export interface CommandSignatures {
     };
     "from_nm"?: number;
     "group"?: string;
-    "layout"?: ("spread" | "packed");
+    "layout"?: ("spread" | "packed" | "fit");
     "member"?: ({
       "from"?: never;
       "kind": "net";
@@ -6152,6 +6153,7 @@ export interface CommandSignatures {
         "pad": string;
       };
     });
+    "near_nm"?: number;
     "side"?: ("left" | "right" | "both");
     "spacing_nm"?: number;
     "target"?: ({
