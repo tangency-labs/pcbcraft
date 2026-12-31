@@ -60,6 +60,7 @@ pub const VIEW_ZOOM_MODE: &str = "view.zoom_mode";
 pub const SCHEMATIC_ADD_SYMBOL: &str = "schematic.add_symbol";
 pub const SCHEMATIC_ADD_POWER: &str = "schematic.add_power";
 pub const SCHEMATIC_DRAW_WIRE: &str = "schematic.draw_wire";
+/// Shortcut action that starts the Bus tool in the schematic editor.
 pub const SCHEMATIC_DRAW_BUS: &str = "schematic.draw_bus";
 pub const SCHEMATIC_ADD_TEXT: &str = "schematic.add_text";
 pub const SCHEMATIC_ADD_LOCAL_LABEL: &str = "schematic.add_local_label";
