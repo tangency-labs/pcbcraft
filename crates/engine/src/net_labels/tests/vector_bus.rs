@@ -459,3 +459,14 @@ fn nested_group_expansion_and_limits() {
     }
     assert!(bus::members(&format!("{}A{}", "{".repeat(17), "}".repeat(17))).is_err());
 }
+
+/// Text formatting belongs to the scalar member name, including nested markup.
+#[test]
+fn group_braces_preserve_text_expressions() {
+    for scalar in ["~{RESET}", "V_{out}", "V^{2}", "${SIGNAL}", "~{V_{out}}", "~{X[0]}"] {
+        assert!(bus::members(scalar).is_err(), "{scalar}");
+        assert_eq!(bus::members(&format!("{{{scalar} CLK}}")).unwrap(), [scalar, "CLK"]);
+    }
+    assert_eq!(bus::members("USB{~{RESET} D[0..1]}").unwrap(), ["USB.~{RESET}", "USB.D0", "USB.D1"]);
+    assert!(bus::members("USB{~{RESET CLK}").is_err());
+}

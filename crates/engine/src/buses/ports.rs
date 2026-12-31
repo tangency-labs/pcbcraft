@@ -86,7 +86,7 @@ impl Project {
     }
 
     /// Child labels and projected parent pins on this sheet.
-    pub(super) fn bus_ports(&self) -> impl Iterator<Item = (&hierarchy::Label, Point)> {
+    pub(crate) fn bus_ports(&self) -> impl Iterator<Item = (&hierarchy::Label, Point)> {
         self.hierarchical_labels()
             .iter()
             .filter(|label| label.bus)
@@ -126,17 +126,22 @@ impl Project {
 
     /// Port labels expose local contacts. A connected trunk can cross another
     /// sheet with no local breakout, or expose its members to local labels there.
-    fn bus_paths(&self) -> Paths {
+    /// During a block trial, skip the original sheets so only the appended
+    /// subtrees supply copied paths. In normal use all sheets participate.
+    fn bus_paths(&self, first_sheet: usize) -> Paths {
         let mut paths = Paths::default();
         if !self.sheets.iter().any(|s| s.labels.iter().any(|l| l.bus)) {
             return paths;
         }
-        for sheet in self.sheets() {
+        for sheet in self.sheets().skip(first_sheet) {
             let Some(view) = self.for_sheet(sheet.target) else { continue };
             if view.bus_ports().next().is_none() {
                 continue;
             }
-            let local: BTreeMap<_, _> = view.wire_markers().map(|(end, n, _, _)| (view.resolved_net_name(n).into_owned(), end)).collect();
+            let mut local = BTreeMap::new();
+            for (name, end) in view.member_contacts() {
+                local.entry(name.into_owned()).or_insert(end);
+            }
             for port in view.hierarchical_labels().iter().filter(|p| p.bus) {
                 paths.attach(port, &local, &mut BTreeMap::new());
             }
@@ -155,8 +160,15 @@ impl Project {
     }
 
     /// Feed member edges into the ordinary project graph. No bus net is created.
-    pub(crate) fn link_bus_ports(&self, links: &mut Vec<[WireEndpoint; 2]>) {
-        self.bus_paths().resolve(|edge| links.push(edge));
+    /// A block's flat root cannot own bus drawings. Its copied trunks all live
+    /// on appended sheets. Resolve these separately from the original host so a
+    /// host trunk cannot bridge two copied ports in the isolated comparison.
+    pub(crate) fn link_bus_ports(&self, links: &mut Vec<[WireEndpoint; 2]>, isolated_host: Option<&Project>) {
+        if let Some(host) = isolated_host {
+            host.bus_paths(0).resolve(|edge| links.push(edge));
+        }
+        let first_sheet = isolated_host.map_or(0, |host| host.sheets.len());
+        self.bus_paths(first_sheet).resolve(|edge| links.push(edge));
     }
 
     /// Report actual scalar nets even on pass-through sheets with no local anchors.
@@ -164,7 +176,7 @@ impl Project {
         if self.bus_ports().next().is_none() {
             return Vec::new();
         }
-        let mut paths = self.bus_paths();
+        let mut paths = self.bus_paths(0);
         let contacts = paths.resolve(|_| {});
         let graph = self.borrowed_electrical_connectivity();
         self.bus_ports()

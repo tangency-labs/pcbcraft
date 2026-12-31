@@ -108,22 +108,27 @@ impl Project {
     /// consulted only when no label or power anchor has the name, and the first matching pin
     /// in sheet-symbol order is used. Returns `None` when nothing on the sheet has the name.
     pub(crate) fn member_contact(&self, name: &str) -> Option<WireEndpoint> {
+        self.member_contacts().find_map(|(candidate, end)| (candidate == name).then_some(end))
+    }
+
+    /// Enumerate scalar anchors in lookup order so the graph can index the first
+    /// match for each member once per sheet, using the same priority as inspection.
+    pub(crate) fn member_contacts(&self) -> impl Iterator<Item = (std::borrow::Cow<'_, str>, WireEndpoint)> {
         self.net_labels()
             .iter()
-            .filter(|label| label.style.contact() && self.resolved_net_name(&label.name) == name)
-            .map(|label| WireEndpoint::NetLabel(label.id))
+            .filter(|label| label.style.contact())
+            .map(|label| (self.resolved_net_name(&label.name), WireEndpoint::NetLabel(label.id)))
             .chain(
                 self.hierarchical_labels()
                     .iter()
-                    .filter(|label| !label.bus && self.resolved_net_name(&label.name) == name)
-                    .map(|label| WireEndpoint::Label(label.id)),
+                    .filter(|label| !label.bus)
+                    .map(|label| (self.resolved_net_name(&label.name), WireEndpoint::Label(label.id))),
             )
-            .chain(self.power_terminals().filter(|(_, value, _)| self.resolved_net_name(value) == name).map(|(end, _, _)| end))
-            .chain(self.subsheets.iter().flat_map(|block| {
+            .chain(self.power_terminals().map(|(end, value, _)| (self.resolved_net_name(value), end)))
+            .chain(self.sheet_symbols().iter().flat_map(move |block| {
                 self.sheet_pins(block)
-                    .filter(move |pin| !pin.label.bus && self.resolved_sheet_pin_name(block, &pin.label.name) == name)
-                    .map(|pin| WireEndpoint::SheetPin(pin.label.id))
+                    .filter(|pin| !pin.label.bus)
+                    .map(move |pin| (self.resolved_sheet_pin_name(block, &pin.label.name), WireEndpoint::SheetPin(pin.label.id)))
             }))
-            .next()
     }
 }

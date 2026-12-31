@@ -347,3 +347,18 @@ fn stub_wire_overflow_reports_named_wire_limit() {
     assert_eq!(names(&s, "5"), ["P5"]);
     assert_eq!(names(&s, "6"), ["P6"]);
 }
+
+/// Matching a declaration is not a connection to an existing scalar interface.
+#[test]
+fn bus_name_is_not_a_scalar_interface() {
+    let (mut s, id) = controller();
+    let sheet = s.project().unwrap().sheet_target();
+    run(&mut s, hierarchy::ADD_LABEL, json!({"sheet":sheet.id(),"name":"D[0..1]","direction":"input","bus":true,"x_nm":40*GRID_NM,"y_nm":0}));
+    let rev = s.revision();
+    let mut request = json!({"symbol":id,"pins":[{"pin":"5","name":"D[0..1]"}],"style":"hierarchical","expected_revision":rev});
+    assert!(s.execute(LABEL_PINS, &request).unwrap_err().to_string().contains("bus"));
+    assert_eq!(s.revision(), rev);
+    request["style"] = json!("local");
+    let report = run(&mut s, LABEL_PINS, request);
+    assert_eq!(report["pin_labels"]["existing"], json!([]));
+}

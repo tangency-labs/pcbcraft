@@ -10254,6 +10254,8 @@ impl Project {
     }
 
     /// One `sheet_symbols` record of [`Self::inspect_schematic`], with its pins.
+    /// Scalar pins omit both bus fields. Bus pins report `bus: true` and include
+    /// `bus_caption` only when a caption is set.
     pub(crate) fn inspect_sheet_symbol(&self, block: &hierarchy::SheetSymbol) -> Value {
         let pins = self.sheet_pins(block).map(|pin| {
             let mut item =
@@ -10278,6 +10280,8 @@ impl Project {
 
     /// One `hierarchical_labels` record of [`Self::inspect_schematic`]. `orientation` is the way
     /// the drawn label faces, including the direction-derived default.
+    /// Scalar labels omit both bus fields. Bus labels report `bus: true` and include
+    /// `bus_caption` only when a caption is set.
     pub(crate) fn inspect_hierarchical_label(label: &hierarchy::Label) -> Value {
         let mut item = json!({"id":format!("label-{}",label.id),"name":label.name,"direction":label.direction,"orientation":label.orientation(),"at":label.at,"endpoint":WireEndpoint::Label(label.id).inspect()});
         if label.bus {

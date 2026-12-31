@@ -284,6 +284,15 @@ impl Project {
             .chain(self.hierarchy_endpoints())
     }
 
+    /// Removing a scalar marker must preserve contacts made by position alone.
+    /// A port can touch a terminal or an ordinary label, but two ports do not
+    /// connect just because they occupy the same point.
+    pub(crate) fn touches_scalar_contact(&self, endpoint: WireEndpoint, at: Point) -> bool {
+        self.named_contact_endpoints()
+            .any(|(other, point)| point == at && other != endpoint && (port_contact(endpoint, other) || matches!(other, WireEndpoint::NetLabel(_))))
+            || self.wires().iter().any(|wire| wire::path_contains_point(&self.wire_path(wire), at))
+    }
+
     /// Build the full graph once per immutable snapshot. Cache pin positions and routes once
     /// per sheet rather than resolving each wire's geometry again for every label. A flat
     /// clipboard may supply its source page instead of using the fragment's page order.
@@ -300,22 +309,29 @@ impl Project {
     /// names and hierarchy joined across sheets. The net registry is not an input, so the result
     /// stays valid when only the registry changes.
     pub(crate) fn build_net_topology(&self, source_page: Option<(usize, usize)>) -> Connectivity {
-        self.build_topology(source_page, None)
+        self.build_topology(source_page, None, None)
     }
 
-    /// Placement trials must filter individual contacts, even at coincident markers.
+    /// Filter individual marker contacts in placement trials. For a block, supply
+    /// the original host so its bus paths cannot join the copy during the trial.
     pub(crate) fn topology_with_contacts(
         &self,
-        source_page: Option<(usize, usize)>,
+        isolated_host: Option<&Project>,
         mut include: impl FnMut(WireEndpoint, WireEndpoint) -> bool,
     ) -> Connectivity {
-        self.build_topology(source_page, Some(&mut include))
+        self.build_topology(None, Some(&mut include), isolated_host)
     }
 
+    /// Join wires, local and global scalar names, parent and child scalar pins, and
+    /// resolved bus members. Placement trials can filter a marker's geometric contacts
+    /// with coincident endpoints and passing wires. This leaves scalar name and pin
+    /// links intact. An isolated host additionally separates host and copied bus paths
+    /// before resolution, since a host trunk can join two copied endpoints.
     fn build_topology(
         &self,
         source_page: Option<(usize, usize)>,
         mut filter: Option<&mut dyn FnMut(WireEndpoint, WireEndpoint) -> bool>,
+        isolated_host: Option<&Project>,
     ) -> Connectivity {
         let (symbols, wires) = crate::phase_timing::timed("inputs", || {
             let symbols: Vec<_> = self.all_symbols().cloned().collect();
@@ -345,7 +361,7 @@ impl Project {
                 if global { globals.insert(name.to_owned(), end) } else { None }
             });
         }
-        self.link_bus_ports(&mut links);
+        self.link_bus_ports(&mut links, isolated_host);
         let mut graph = Connectivity::build_linked(&symbols, &wires, links);
         graph.assign_names(&names);
         graph
@@ -530,9 +546,7 @@ impl Session {
                         }
                         // The named graph links the old anchor to other coincident endpoints
                         // and to every wire route through it, even without a wire endpoint there.
-                        if project.named_contact_endpoints().any(|(other, at)| other != endpoint && at == old.at)
-                            || project.wires().iter().any(|wire| wire::path_contains_point(&project.wire_path(wire), old.at))
-                        {
+                        if project.touches_scalar_contact(endpoint, old.at) {
                             return Err(CommandError::InvalidParams(
                                 "a label touching a pin, wire, or another contact cannot become a bus label".into(),
                             ));
