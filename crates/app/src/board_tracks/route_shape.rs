@@ -109,7 +109,7 @@ impl State {
         self.radius.active = false;
         self.auto_follow_released = false;
         self.preview_target = None;
-        self.last_preview = None;
+        self.planning.last_preview = None;
         self.tool = true;
     }
 
@@ -156,10 +156,12 @@ impl State {
         Ok(Draft {
             source,
             mode: self.mode,
-            shove_prefix_dirty: false,
+            shove_prefix_dirty: None,
             merge_same_net: self.merge_same_net,
             via_moves: Vec::new(),
             replacements: Vec::new(),
+            displacement_history: vec![DisplacementSnapshot::origin(at)],
+            locked_prefix: 0,
             contact,
             route_net,
             start: layer.to_owned(),
@@ -188,7 +190,7 @@ impl State {
         self.planning.cancel();
         self.preparation.cancel();
         self.preview_target = None;
-        self.last_preview = None;
+        self.planning.last_preview = None;
         self.radius.reset();
         self.auto_follow_released = false;
         self.via_tool = false;
@@ -244,7 +246,7 @@ impl State {
         self.radius.reset();
         self.radius.active = false;
         self.preview_target = None;
-        self.last_preview = None;
+        self.planning.last_preview = None;
         self.draft = draft;
         self.tool = true;
         Ok(true)

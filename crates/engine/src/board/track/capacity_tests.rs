@@ -929,7 +929,7 @@ pub(crate) fn add_unrouted_board_padding(project: &mut Project, footprints: usiz
 }
 
 /// Leave exactly `slack` bytes available in a valid board with a routed fixture baseline.
-fn fill_board_to_slack(project: &mut Project, slack: usize) {
+pub(crate) fn fill_board_to_slack(project: &mut Project, slack: usize) {
     add_unrouted_board_padding(project, 36);
     let path = project.board_document_path().unwrap();
     let bytes = encode_documents(Arc::new(project.clone())).unwrap()[&path].len();

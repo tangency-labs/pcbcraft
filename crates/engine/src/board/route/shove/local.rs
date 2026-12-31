@@ -59,7 +59,8 @@ pub(super) async fn path(
 
     for (hit, offsets) in std::iter::once((push.hit, offsets.as_slice())).chain(push.lateral.iter().map(|(hit, offsets)| (*hit, offsets.as_slice())))
     {
-        let Some(member) = chain.members.iter().position(|&(index, _)| index == hit) else { continue };
+        let hit_source = search.source_of(hit);
+        let Some(member) = chain.members.iter().position(|&(index, _)| index == hit_source) else { continue };
         let Some(center) = chain.anchors.iter().position(|anchor| anchor.order == member as f64) else { continue };
         if chain.anchors.get(center + 1).is_none_or(|anchor| anchor.order != member as f64 + 1.) {
             continue;

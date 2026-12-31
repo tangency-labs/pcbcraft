@@ -47,7 +47,9 @@ const MAX_LINE: usize = 16 << 20;
 
 /// What every MCP client is told at `initialize`.
 const INSTRUCTIONS: &str = "PCBCraft is an electronics design app, and these tools drive it through the same commands its menus run. \
-`list_commands` shows what exists. Set `detail` to false when browsing the whole catalog, use `describe_commands` in small batches to fetch full summaries and parameters for several commands in one call, or `describe_command` for a single command. For a schematic-to-PCB design, read the `pcbcraft://guides/schematic-to-pcb` resource first: it names the usual commands of each step and gives the `describe_commands` calls that fetch them. `execute` runs a command and `inspect_project` shows the result. Changes are undoable with `edit.undo`. \
+Before drawing or reviewing circuits, call skill_reference with {\"skill\":\"pcbcraft-schematic\"}. \
+`list_commands` shows what exists. Set `detail` to false when browsing the whole catalog, use `describe_commands` in small batches to fetch full summaries and parameters for several commands in one call, or `describe_command` for a single command. \
+For a schematic-to-PCB design, also read the `pcbcraft://guides/schematic-to-pcb` resource: it names the usual commands of each step and gives the `describe_commands` calls that fetch them. `execute` runs a command and `inspect_project` shows the result. Changes are undoable with `edit.undo`. \
 Project files are never edited directly. Inspect the project to read its current revision before making an edit. \
 With a live editor, view., window., arrangement., app. and file. commands change its views, windows, arrangements and settings without editing the project; \
 `inspect_editor` gives the view and window IDs they take. With a live editor, unless the user requests otherwise, keep the area you are editing visible \
@@ -495,8 +497,8 @@ impl Server {
             "prompts/list" => Ok(json!({"prompts": []})),
             "resources/read" => {
                 let uri = params.get("uri").and_then(Value::as_str).unwrap_or("");
-                if uri == WORKFLOW_GUIDE_URI {
-                    return Ok(workflow_guide_contents());
+                if let Some(contents) = document_contents(uri) {
+                    return Ok(contents);
                 }
                 let v = match uri {
                     "pcbcraft://project" => self.backend.call("project.inspect", json!({})),
@@ -970,11 +972,8 @@ impl Server {
             "resources/read" => {
                 let dispatch_start = Instant::now();
                 let uri = params.get("uri").and_then(Value::as_str).unwrap_or("");
-                if uri == WORKFLOW_GUIDE_URI {
-                    details.check_args_ns = details.check_args_ns.saturating_add(elapsed_ns(dispatch_start));
-                    let format_start = Instant::now();
-                    let value = workflow_guide_contents();
-                    details.serialize_ns = details.serialize_ns.saturating_add(elapsed_ns(format_start));
+                if let Some(value) = document_contents(uri) {
+                    details.serialize_ns = details.serialize_ns.saturating_add(elapsed_ns(dispatch_start));
                     return Ok((value, true));
                 }
                 let backend_method = match uri {
@@ -1015,19 +1014,21 @@ impl Server {
     }
 }
 
-/// The resources `resources/list` offers: the project, the command catalog and the
-/// schematic-to-PCB guide.
+/// List the live resources and the Markdown built into this server.
 fn resource_list() -> Value {
-    json!({"resources": [
-        {"uri": "pcbcraft://project", "name": "Open project", "description": "The project's state", "mimeType": "application/json"},
-        {"uri": "pcbcraft://commands", "name": "Command catalog", "description": "Every command with its parameters", "mimeType": "application/json"},
-        {"uri": WORKFLOW_GUIDE_URI, "name": "Schematic to PCB guide", "description": "The usual commands for each step of a small design, and the describe_commands calls that fetch them", "mimeType": "text/markdown"},
-    ]})
+    let mut resources = vec![
+        json!({"uri": "pcbcraft://project", "name": "Open project", "description": "The project's state", "mimeType": "application/json"}),
+        json!({"uri": "pcbcraft://commands", "name": "Command catalog", "description": "Every command with its parameters", "mimeType": "application/json"}),
+        json!({"uri": WORKFLOW_GUIDE_URI, "name": "Schematic to PCB guide", "description": "The usual commands for each step of a small design, and the describe_commands calls that fetch them", "mimeType": "text/markdown"}),
+    ];
+    resources.extend(crate::skills::listing());
+    json!({"resources":resources})
 }
 
-/// The `resources/read` reply for the schematic-to-PCB guide, which needs no backend call.
-fn workflow_guide_contents() -> Value {
-    json!({"contents": [{"uri": WORKFLOW_GUIDE_URI, "mimeType": "text/markdown", "text": workflow_guide()}]})
+/// Serve local Markdown without consulting a headless session or live editor.
+fn document_contents(uri: &str) -> Option<Value> {
+    let text = if uri == WORKFLOW_GUIDE_URI { workflow_guide() } else { crate::skills::resource(uri)?.to_owned() };
+    Some(json!({"contents": [{"uri": uri, "mimeType": "text/markdown", "text": text}]}))
 }
 
 /// Inspect raw wire JSON for duplicate remap or electrical intent keys.

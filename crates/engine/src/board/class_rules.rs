@@ -338,6 +338,23 @@ impl BoardView<'_> {
         self.contact_rules(&[at], layers.as_deref()).map(|mut results| results.pop().flatten())
     }
 
+    /// Resolve classes of copper touching `at` on `layer` after applying validated prior track
+    /// replacements and through-via moves, preserving layer filtering and unchanged behavior
+    /// when no displacements are present.
+    pub(crate) fn route_rules_at_displaced(
+        self,
+        at: crate::schematic::Point,
+        layer: Option<Uuid>,
+        replacements: &[super::track::replacements::Replacement],
+        via_moves: &[super::route::ViaMove],
+    ) -> Result<Option<Applied>, CommandError> {
+        if replacements.is_empty() && via_moves.is_empty() {
+            return self.route_rules_at(at, layer);
+        }
+        self.contact_rules_displaced(&[at], layer.as_ref().map(std::slice::from_ref), replacements, via_moves)
+            .map(|mut results| results.pop().flatten())
+    }
+
     /// Resolve a group of contacts in input order using one geometry snapshot and rule resolver.
     /// Invalid points and query errors reject the batch. A successful batch can include
     /// unresolved preferences in an Applied result. Check each requested dimension separately.
@@ -347,6 +364,18 @@ impl BoardView<'_> {
 
     /// Resolve the classes of the copper at each point, on `layers` or on every copper layer.
     fn contact_rules(self, points: &[crate::schematic::Point], layers: Option<&[Uuid]>) -> Result<Vec<Option<Applied>>, CommandError> {
+        self.contact_rules_displaced(points, layers, &[], &[])
+    }
+
+    /// Resolve the classes of the copper at each point, optionally after projecting validated
+    /// prior track replacements and through-via moves.
+    fn contact_rules_displaced(
+        self,
+        points: &[crate::schematic::Point],
+        layers: Option<&[Uuid]>,
+        replacements: &[super::track::replacements::Replacement],
+        via_moves: &[super::route::ViaMove],
+    ) -> Result<Vec<Option<Applied>>, CommandError> {
         if points.iter().any(|at| !crate::wire::valid_point(at)) {
             return Err(CommandError::InvalidParams("Route contact is out of range.".into()));
         }
@@ -364,12 +393,18 @@ impl BoardView<'_> {
         } else {
             BoardGeometry::try_with_arcs(self).map_err(CommandError::Unavailable)?
         };
+        let projected;
+        let items = if replacements.is_empty() && via_moves.is_empty() {
+            geometry.items.as_slice()
+        } else {
+            projected = super::route::project_objects(&geometry.items, replacements, via_moves);
+            projected.as_slice()
+        };
         points
             .iter()
             .map(|&at| {
                 let contact = super::geometry::Contour::capsule(at, at, 0.);
-                let members: Vec<_> = geometry
-                    .items
+                let members: Vec<_> = items
                     .iter()
                     .filter(|item| {
                         layers.is_none_or(|layers| item.layers.iter().any(|layer| layers.contains(layer))) && item.contour.gap(&contact) <= 0.

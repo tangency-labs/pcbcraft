@@ -37,8 +37,8 @@ class CommandTypes(unittest.TestCase):
         self.assertNotIn("view", params["required"])
         output = generator.SchemaTypes(contracts).render(params, params)
         self.assertIn('"view"?: number;', output)
-        self.assertIn('"view": unknown;', output)
-        self.assertIn('{\n  "view": unknown;\n} | {\n  "action": "refresh";\n  "source": unknown;\n}', output)
+        self.assertIn('"view": number;', output)
+        self.assertIn('{\n  "view": number;\n} | {\n  "action": "refresh";\n  "source": string;\n}', output)
 
     def test_check_rejects_missing_and_crlf_without_rewriting(self):
         with tempfile.TemporaryDirectory() as directory, contextlib.redirect_stderr(io.StringIO()):
@@ -125,5 +125,34 @@ class CommandTypes(unittest.TestCase):
         output = generator.generate(snapshot(params))
         self.assertIn('"a"?: string;', output)
         self.assertIn('"b"?: number;', output)
-        self.assertIn('"a": unknown;\n    "b"?: never;', output)
-        self.assertIn('"a"?: never;\n    "b": unknown;', output)
+        self.assertIn('"a": string;\n    "b"?: never;', output)
+        self.assertIn('"a"?: never;\n    "b": number;', output)
+
+    def test_fence_route_and_constraint_only_branches_preserve_concrete_types(self):
+        source = generator.SCHEMAS / "command-contracts.json"
+        contracts = json.loads(source.read_text(encoding="utf-8"))
+        params = contracts["commands"]["pcb.fence_route"]["params"]
+        output = generator.SchemaTypes(contracts).render(params, params)
+        self.assertIn(
+            '{\n  "negative_tracks"?: never;\n  "pair"?: never;\n  "positive_tracks"?: never;\n  "tracks": Array<string>;\n}',
+            output,
+        )
+        self.assertIn(
+            '{\n  "negative_tracks": Array<string>;\n  "pair": string;\n  "positive_tracks": Array<string>;\n  "tracks"?: never;\n}',
+            output,
+        )
+        self.assertNotIn(": unknown;", output)
+
+        refined = {
+            "type": "object",
+            "properties": {"count": {"type": "integer"}, "items": {"type": "array", "items": {"type": "string"}}},
+            "anyOf": [
+                {"properties": {"count": {"minimum": 1}}, "required": ["count"]},
+                {"properties": {"items": {"minItems": 1}}, "required": ["items"]},
+            ],
+        }
+        refined_output = generator.generate(snapshot(refined))
+        self.assertIn('"count": number;', refined_output)
+        self.assertIn('"items": Array<string>;', refined_output)
+        self.assertNotIn('"count": unknown;', refined_output)
+        self.assertNotIn('"items": unknown;', refined_output)

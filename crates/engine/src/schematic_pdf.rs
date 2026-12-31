@@ -15,7 +15,7 @@ use crate::{
     hierarchy::PinEdge,
     library_graphics::{Fill, Geometry, Graphic},
     net_labels::Style,
-    schematic::{GRID_NM, Point, Shape, SymbolPlacement, TextAlign, WireEndpoint, fields::Layout, place},
+    schematic::{GRID_NM, PinOrientation, Point, Shape, SymbolPlacement, TextAlign, WireEndpoint, fields::Layout, place},
     sheets::{page::Page, template::Align},
 };
 
@@ -775,17 +775,27 @@ fn draw_labels(sheet: &Project, page: &mut Drawing, nav: Option<(&navigation::Na
         }
     }
     for label in sheet.hierarchical_labels() {
-        let (dx, align) = if label.direction.right() { (GRID_NM / 2, TextAlign::Start) } else { (-GRID_NM / 2, TextAlign::End) };
+        // A port can be turned independently of its electrical direction.
+        let rotation = (360 - label.orientation().degrees()) % 360;
+        let pose = |x: i64, y: i64| {
+            let (dx, dy) = match label.orientation() {
+                PinOrientation::Right => (x, y),
+                PinOrientation::Left => (-x, y),
+                PinOrientation::Up => (y, -x),
+                PinOrientation::Down => (y, x),
+            };
+            add(label.at, dx, dy)
+        };
+        let (degrees, align) = upright(i32::from(rotation), TextAlign::Start);
         let wing = GRID_NM / 4;
-        page.path([add(label.at, dx, -wing), label.at, add(label.at, dx, wing)], STROKE_NM, false, Fill::None);
-        page.text(add(label.at, dx + dx / 2, 0), LABEL_NM, 0, align, &sheet.resolved_net_name(&label.name))?;
-        // Cover the marker and the name on whichever side the direction puts it.
-        let width = page.text_width(LABEL_NM, &sheet.resolved_net_name(&label.name))?;
-        let end = dx + dx / 2 + dx.signum() * width;
+        page.path([pose(2 * wing, -wing), label.at, pose(2 * wing, wing)], STROKE_NM, false, Fill::None);
+        let name = sheet.resolved_net_name(&label.name);
+        page.text(pose(3 * wing, 0), LABEL_NM, degrees, align, &name)?;
+        let end = 3 * wing + page.text_width(LABEL_NM, &name)?;
         if let Some(destination) = nav.and_then(|(nav, _)| nav.net(WireEndpoint::Label(label.id))) {
-            page.link(add(label.at, 0, -LABEL_NM), add(label.at, end, LABEL_NM), destination);
+            page.link(pose(0, -LABEL_NM), pose(end, LABEL_NM), destination);
         }
-        refer(page, WireEndpoint::Label(label.id), add(label.at, end + dx.signum() * LABEL_NM / 2, 0), (0, align))?;
+        refer(page, WireEndpoint::Label(label.id), pose(end + LABEL_NM / 2, 0), (degrees, align))?;
     }
     for block in sheet.sheet_symbols() {
         let size = sheet.sheet_symbol_size(block);
