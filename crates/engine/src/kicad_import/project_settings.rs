@@ -83,9 +83,10 @@ fn apply_silkscreen_clearance(
         return Err(CommandError::NotFound("the imported board is missing".into()));
     };
     let current = view.silkscreen();
-    let clearance = setting.as_f64().map(|mm| (mm * 1_000_000.).round()).filter(|nm| (0. ..=crate::schematic::MAX_CENTER_NM as f64).contains(nm));
+    // Checked before rounding, so a tiny negative value or one just past the limit isn't taken as 0 or 10 mm.
+    let clearance = setting.as_f64().filter(|mm| (0. ..=10.).contains(mm)).map(|mm| (mm * 1_000_000.).round());
     let Some(clearance) = clearance.map(|nm| nm as i64) else {
-        report.note(&format!("KiCad silkscreen clearance {setting} left out: expected a distance in millimetres of 0 or more"));
+        report.note(&format!("KiCad silkscreen clearance {setting} left out: expected a distance from 0 to 10 mm"));
         return Ok(());
     };
     if clearance == current.pad_clearance_nm {

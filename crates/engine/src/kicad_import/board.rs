@@ -2683,7 +2683,8 @@ mod tests {
         assert_eq!(run(json!({"min_silk_clearance":0.0})), (with(0), false, false));
         assert_eq!(run(json!({"min_silk_clearance":0.05})), (with(50_000), false, false));
         assert_eq!(run(json!({"min_silk_clearance":0.15})), (with(150_000), true, false));
-        for unusable in [json!(-0.1), json!(10.5), json!("0.1")] {
+        assert_eq!(run(json!({"min_silk_clearance":10})), (with(10_000_000), true, false));
+        for unusable in [json!(-0.1), json!(-0.0000001), json!(10.5), json!(10.0000001), json!("0.1")] {
             assert_eq!(run(json!({"min_silk_clearance":unusable})), (native, true, true));
         }
     }
