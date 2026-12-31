@@ -50,7 +50,19 @@ wire coming from the left. Without it, add uses the direction's facing; edit kee
 a facing that was set explicitly, while a label without one follows its direction, so
 changing the direction can turn it; another value is refused with `invalid_params`.
 Each entry of `hierarchical_labels` in `inspect_project` reports its
-`orientation`. **Analyze → ERC**
+`orientation`.
+
+In the editor, hover or select a hierarchical label and press **R** to turn it a
+quarter turn counterclockwise about its wire anchor (right, up, left, down), **X**
+to mirror it left to right, or **Y** to mirror it top to bottom; its context menu
+and the ribbon's **Rotate** and **Mirror** buttons do the same. A label facing up
+or down is unchanged by **X**, and one facing left or right by **Y**. The anchor,
+its wire, the name, the direction and the parent pin stay put. Each change is one
+`schematic.edit_hierarchical_label` with the new `orientation`, so it undoes in one
+step and agents make it the same way. Hierarchical labels and sheet pins are not
+part of a multi-item selection, so a group rotate or mirror leaves them alone.
+
+**Analyze → ERC**
 (`schematic.run_erc`) reports hierarchical labels on sheets that have no parent sheet-symbol
 placement (`unmatched_hierarchical_label`). Because parent sheet pins are derived directly from
 the placed child sheet's labels, deleting a child label removes its derived parent pin and
@@ -79,6 +91,16 @@ layout above and skip a slot a moved pin holds. Agents use
 point on the outline within half a grid step of a grid point away from its corners
 (corners and points beyond that tolerance are refused); `inspect_editor` reports a selected pin as the view's
 `selected_hierarchy` `{"kind":"sheet_pin","id":"label-N"}`.
+
+A sheet pin faces the edge it sits on, so it turns by moving to another edge. With a
+pin hovered or selected, **X** moves a pin on the left or right edge to the opposite
+edge at the same height, and **Y** moves a pin on the top or bottom edge to the
+opposite edge at the same position along it, each as one
+`schematic.move_sheet_pin` that wires follow, as in a drag; the pin's context menu
+offers the mirror that applies, and the ribbon's **Mirror** buttons act on a selected
+pin. The other mirror leaves the pin in place and names the one to use, **R** leaves
+it in place and says to move it to another edge, and a point held by another pin is
+refused as for any move.
 
 The sheet name sits above its outline. Drag either the body or name to move the
 sheet, preserving the initial grab offset. Click to select it, then drag any of
