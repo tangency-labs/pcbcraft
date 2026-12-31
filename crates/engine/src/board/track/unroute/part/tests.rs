@@ -2510,6 +2510,13 @@ fn unroute_part_keeps_foreign_stub_at_trunk_tee() {
     let a = header(&mut session, 0, -20_000_000, 0);
     let b = header(&mut session, 1, 20_000_000, 0);
     let c1 = header(&mut session, 2, 0, -20_000_000);
+    let board = view(&session).target.board;
+    session
+        .apply(
+            SET_FOOTPRINT_TRANSFORM,
+            &json!({"board":board,"footprint":c1.1,"x_nm":0,"y_nm":-20_000_000,"rotation":180,"expected_revision":session.revision()}),
+        )
+        .unwrap();
     for other in [&b.0, &c1.0] {
         session
             .apply(
@@ -2519,7 +2526,6 @@ fn unroute_part_keeps_foreign_stub_at_trunk_tee() {
             .unwrap();
     }
     session.apply(INITIALIZE_UPDATE_BASELINE, &json!({"expected_revision":session.revision()})).unwrap();
-    let board = view(&session).target.board;
     let front = copper_layers(&session)[0];
     let pin = |fp: &str| view(&session).footprint(fp).unwrap().pads.into_iter().find(|p| p.number == "1").unwrap().center;
     let (p_a, p_b, p_c1) = (pin(&a.1), pin(&b.1), pin(&c1.1));
