@@ -1349,7 +1349,7 @@ pub(crate) fn topology_in(
     Ok(Topology { builder, edges, tracks: member_tracks, vias: member_vias, capped: false, zone_touched, stackup })
 }
 
-/// Join the straight track pairs that touch only through their width, for the route
+/// Join the pairs of tracks and arcs that touch only through their width, for the route
 /// measurements, but only those not yet connected some other way. Two pieces of one route
 /// whose copper overlaps across a short leg, corner cut or jog are already connected along
 /// the route's centreline: joining them as well would turn the copper between the two
@@ -1388,11 +1388,15 @@ fn join_width_contacts(
             reach[b] = a;
         }
     }
-    // A straight track's start node: every member track's ends were allocated up front.
+    // The start node of a straight track or arc: every member's ends were allocated up front.
     let start_node = |builder: &Builder, index: usize| -> Option<usize> {
         let id = geometry.items[index].name.parse::<Uuid>().ok()?;
-        let track = tracks.get(&id)?;
-        builder.nodes.get(&NodeKey::Point { layer: track.layer, x: track.start.x_nm, y: track.start.y_nm }).copied()
+        let (layer, start) = match (tracks.get(&id), arcs.get(&id)) {
+            (Some(track), _) => (track.layer, track.start),
+            (_, Some(arc)) => (arc.layer, arc.start),
+            _ => return None,
+        };
+        builder.nodes.get(&NodeKey::Point { layer, x: start.x_nm, y: start.y_nm }).copied()
     };
     // Each track or arc's own copper joins its ends and every split on it.
     let mut own: Vec<(usize, usize)> = Vec::new();
@@ -1616,11 +1620,49 @@ fn junction(
             best = Some(Witness { gap, projected, point: (wx, wy) });
         }
     }
+    // Ends that meet decide first: near a smooth joint the circles cross at a poorly
+    // defined point. Otherwise two arcs may still meet away from the other arc's ends.
+    if best.as_ref().is_some_and(|best| best.gap > CENTERLINE_MEET_NM)
+        && let Some((px, py)) = other.contour.arc_geometry().and_then(|other_arc| arcs_meet(arc, other_arc))
+    {
+        let meet = Point { x_nm: px.round() as i64, y_nm: py.round() as i64 };
+        return ((meet, meet), 0., false);
+    }
     let Witness { gap, projected, point } = best.unwrap_or(Witness { gap: 0., projected: (cx, cy), point: (cx, cy) });
     let ((px, py), (wx, wy)) = (projected, point);
     let arc_point = Point { x_nm: px.round() as i64, y_nm: py.round() as i64 };
     let witness = Point { x_nm: wx.round() as i64, y_nm: wy.round() as i64 };
     if left_arc.is_some() { ((arc_point, witness), gap, false) } else { ((witness, arc_point), gap, false) }
+}
+
+/// Where the centrelines of two arcs meet: an end of `first` on `second`'s side, a crossing, or
+/// a point where they touch without crossing. `None` when they only come near each other. Two
+/// separate crossings are refused by [`junction`] before this is asked.
+fn arcs_meet(first: &ArcGeometry, second: &ArcGeometry) -> Option<(f64, f64)> {
+    let on = |arc: &ArcGeometry, (px, py): (f64, f64)| {
+        let (cx, cy) = arc.center();
+        ((px - cx).hypot(py - cy) - arc.radius()).abs() <= CENTERLINE_MEET_NM && arc.contains_angle((py - cy).atan2(px - cx))
+    };
+    let ends = [first.start_point(), first.end_point()].map(|end| (end.x_nm as f64, end.y_nm as f64));
+    if let Some(end) = ends.into_iter().find(|&end| on(second, end)) {
+        return Some(end);
+    }
+    let ((ax, ay), (bx, by)) = (first.center(), second.center());
+    let (dx, dy) = (bx - ax, by - ay);
+    let distance = dx.hypot(dy);
+    if distance == 0. {
+        return None;
+    }
+    let (r1, r2) = (first.radius(), second.radius());
+    let along = (distance * distance - r2 * r2 + r1 * r1) / (2. * distance);
+    // Circles that just fail to touch give a slightly negative square; `on` keeps only a
+    // point that lies on both within tolerance.
+    let height = (r1 * r1 - along * along).max(0.).sqrt();
+    let (ux, uy) = (dx / distance, dy / distance);
+    [height, -height]
+        .into_iter()
+        .map(|height| (ax + along * ux - height * uy, ay + along * uy + height * ux))
+        .find(|&point| on(first, point) && on(second, point))
 }
 
 /// Clamp an angle into the arc's swept range, keeping the nearer end.
@@ -1763,12 +1805,9 @@ fn join_pair(
             return Ok(());
         }
     }
-    // Two straight tracks touching only through their width wait until every centreline
+    // Two tracks or arcs touching only through their width wait until every centreline
     // contact is known; see [`join_width_contacts`].
-    if builder.defer_width
-        && witness_gap > CENTERLINE_MEET_NM
-        && [left, right].iter().all(|item| item.kind == ObjectKind::Track && item.contour.arc_geometry().is_none())
-    {
+    if builder.defer_width && witness_gap > CENTERLINE_MEET_NM && [left, right].iter().all(|item| item.kind == ObjectKind::Track) {
         builder.width_contacts.push((a, b));
         return Ok(());
     }
