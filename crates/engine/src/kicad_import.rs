@@ -571,7 +571,6 @@ fn import_sheet(
     } else {
         let mut held: BTreeSet<Point> = entry_ends.iter().chain(&interface_pins).copied().collect();
         held.extend(interface_labels.iter().map(|(_, at)| *at));
-        held.extend(schematic.no_connects.iter().map(|mark| mark.at));
         held.extend(moved.iter().flat_map(|pin| [pin.from, pin.to]));
         for symbol in &schematic.symbols {
             held.extend(pins_of(symbol, &pins)?.into_iter().map(|(_, at)| at));
@@ -582,6 +581,8 @@ fn import_sheet(
         }
         flag_stubs::prune(&schematic, &segments, &ends, &held, &interface_labels)
     };
+    // The nets are checked against the sheet as read, so leaving out a stub can never change them.
+    let (source, source_segments) = (&schematic, &segments);
     let (schematic, segments) = match &pruned {
         Some(pruned) => {
             report.add("wire stubs that only led to a power flag left out", pruned.stubs);
@@ -609,17 +610,17 @@ fn import_sheet(
         // The expected nets come from the authored wiring, without the stubs of moved pins.
         let without_stubs;
         let authored = if moved.is_empty() {
-            segments
+            source_segments
         } else {
-            let wires = &schematic.wires[..schematic.wires.len().saturating_sub(moved.len())];
+            let wires = &source.wires[..source.wires.len().saturating_sub(moved.len())];
             without_stubs = wiring::segments(&wires.iter().map(|w| w.points.clone()).collect::<Vec<_>>())
                 .map_err(|_| CommandError::InvalidParams("a source wire is diagonal".into()))?;
             &without_stubs
         };
-        hierarchy::source_nets(schematic, authored, &placed, &converted, &sheet, &interface_labels, moved)?
+        hierarchy::source_nets(source, authored, &placed, &converted, &sheet, &interface_labels, moved)?
     } else {
-        check_nets(schematic, segments, &placed, &converted, &project)?;
-        hierarchy::source_nets(schematic, segments, &placed, &converted, &project, &[], &[])?
+        check_nets(source, source_segments, &placed, &converted, &project)?;
+        hierarchy::source_nets(source, source_segments, &placed, &converted, &project, &[], &[])?
     };
     Ok((Imported { project, report }, groups))
 }

@@ -16,11 +16,12 @@ pub(super) struct Pruned {
 }
 
 /// Follow the wire from each point in `flags` until it meets something else, and leave that
-/// stretch out. The walk stops at every point in `held` (pins, sheet pins, hierarchical labels,
-/// no-connect marks and bus entry ends), at a label, and where more than one other wire piece
+/// stretch out. The walk stops at every point in `held` (pins, sheet pins, hierarchical labels
+/// and bus entry ends), at a label, and where more than one other wire piece
 /// meets, so no pin loses a connection. A label left with no wire and nothing else under it goes
-/// too, unless its name still joins nets on the sheet ([`only_link`]), and so does a junction dot
-/// that no longer has three wires. A hierarchical label's name counts through `interfaces`.
+/// too, unless its name still joins nets on the sheet ([`only_link`]) or a label with another name
+/// shares its point, which joins the two nets. So does a junction dot that no longer has three wires.
+/// No-connect marks neither stop the walk nor cut a wire: a cut there would make the mark refuse. A hierarchical label's name counts through `interfaces`.
 ///
 /// Returns `None` when no flag led to a stub or a lone label, so the sheet stays as read.
 pub(super) fn prune(
@@ -69,7 +70,8 @@ pub(super) fn prune(
     // One at a time, so the last label that joins two kinds of the same name stays.
     let mut index = 0;
     while let Some(label) = pruned.labels.get(index) {
-        if lone.contains(&label.at) && !only_link(&pruned, index, interfaces) {
+        let renames = || schematic.labels.iter().any(|other| other.at == label.at && other.name != label.name);
+        if lone.contains(&label.at) && !only_link(&pruned, index, interfaces) && !renames() {
             pruned.labels.remove(index);
             dropped += 1;
         } else {

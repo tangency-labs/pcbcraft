@@ -1040,6 +1040,40 @@ fn a_power_flag_stub_ends_where_the_wire_carries_on() {
     assert_eq!(with(&[flag(0.0, 10.16)]).4, (0, 0));
 }
 
+/// Two labels with different names at one point join their nets, so they stay when the flag's stub
+/// that held them goes, whether they are local or global (#2129).
+#[test]
+fn labels_that_join_two_names_stay_without_their_flag() {
+    let part = |reference: &str, x: f64, label: &str| [place("T:R", reference, x, 0.0, 0, ""), wire(&[(x, 3.81), (x, 7.62)]), label.to_owned()];
+    for kind in ["label", "global_label"] {
+        let label = |name: &str, x: f64, y: f64| format!(r#"({kind} "{name}" (at {x} {y} 0))"#);
+        let parts = [part("R1", 0.0, &label("A", 0.0, 7.62)), part("R2", 40.64, &label("B", 40.64, 7.62))].concat();
+        let both = [label("A", 20.32, 0.0), label("B", 20.32, 0.0)];
+        let stub = [wire(&[(20.32, 0.0), (20.32, 2.54)]), place("power:PWR_FLAG", "#FLG01", 20.32, 2.54, 0, "")];
+        let bare = [place("power:PWR_FLAG", "#FLG01", 20.32, 0.0, 0, "")];
+        for flag in [&stub[..], &bare[..]] {
+            let found = flag_leftovers(&[&parts[..], &both[..], flag].concat());
+            assert_eq!((found.2.len(), found.4), (4, (flag.len() - 1, 0)), "{kind}");
+            assert!(nets(&found.0.project).contains(&net(&["R1.2", "R2.2"])), "{kind}");
+        }
+    }
+}
+
+/// A no-connect mark inside a wire is left out as before, also when a flag's stub elsewhere goes,
+/// and so is one on the stub itself (#2129).
+#[test]
+fn a_stray_no_connect_mark_does_not_cut_a_wire_when_a_stub_goes() {
+    let pair = [place("T:R", "R1", 0.0, 0.0, 0, ""), place("T:R", "R2", 0.0, 20.32, 180, ""), wire(&[(0.0, 3.81), (0.0, 16.51)])];
+    let stub = [wire(&[(20.32, 0.0), (20.32, 5.08)]), place("power:PWR_FLAG", "#FLG01", 20.32, 0.0, 0, "")];
+    for (x, y) in [(0.0, 10.16), (20.32, 2.54), (20.32, 5.08)] {
+        let mark = format!("(no_connect (at {x} {y}))");
+        let found = flag_leftovers(&[&pair[..], &stub[..], &[mark][..]].concat());
+        assert_eq!((found.1, found.3, found.4), (1, 0, (1, 0)));
+        assert!(nets(&found.0.project).contains(&net(&["R1.2", "R2.2"])));
+        assert!(found.0.report.notes().any(|(what, _)| what.starts_with("no-connect marks not on a pin or wire end")));
+    }
+}
+
 #[test]
 fn an_alternate_body_style_that_moves_pins_refuses_its_symbol() {
     let text = |alternate_x: f64| {
