@@ -594,6 +594,7 @@ impl PcbApp {
                 graphics: project.graphics().iter().map(|g| g.object_id()).collect(),
                 buses: project.buses().iter().map(|b| b.object_id()).collect(),
                 bus_entries: project.bus_entries().iter().map(|e| e.object_id()).collect(),
+                hierarchical_labels: project.hierarchical_labels().iter().map(|l| format!("label-{}", l.id)).collect(),
                 ..Default::default()
             },
             blocks: project.sheet_symbols().iter().map(|s| s.id).collect(),
@@ -629,6 +630,12 @@ impl PcbApp {
             graphics: project.graphics().iter().map(|g| g.object_id()).filter(|id| !before.graphics.contains(id)).collect(),
             buses: project.buses().iter().map(|b| b.object_id()).filter(|id| !before.buses.contains(id)).collect(),
             bus_entries: project.bus_entries().iter().map(|e| e.object_id()).filter(|id| !before.bus_entries.contains(id)).collect(),
+            hierarchical_labels: project
+                .hierarchical_labels()
+                .iter()
+                .map(|l| format!("label-{}", l.id))
+                .filter(|id| !before.hierarchical_labels.contains(id))
+                .collect(),
             ..Default::default()
         };
         let pasted: Vec<u64> = project.sheet_symbols().iter().map(|s| s.id).filter(|id| !blocks.contains(id)).collect();

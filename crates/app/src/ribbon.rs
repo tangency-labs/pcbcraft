@@ -457,8 +457,16 @@ impl Action {
                         || (self == Self::Move && app.views.active.schematic.selection.single_graphic().is_some())
                         || (self == Self::Move && app.views.active.schematic.selected_hierarchy.is_some())
                         || (self == Self::Move && app.views.active.schematic.selection.single_sheet().is_some())
+                        || (self == Self::Move && app.views.active.schematic.selection.single_hierarchical_label().is_some())
+                        || (self == Self::Move && app.views.active.schematic.selection.single_sheet_pin().is_some())
+                        // A lone hierarchical label turns, whether picked by a plain click or
+                        // selected alone by a box or a modified click.
                         || (self == Self::Rotate
-                            && matches!(app.views.active.schematic.selected_hierarchy, Some((crate::hierarchy::Kind::Label, _))))
+                            && matches!(app.views.active.schematic.hierarchy_target(), Some((crate::hierarchy::Kind::Label, _))))
+                        // A group moves as M moves it; it turns unless it holds a sheet symbol,
+                        // which has no turned form.
+                        || (app.views.active.schematic.selection.len() > 1
+                            && (self == Self::Move || app.views.active.schematic.selection.sheets.is_empty()))
                         || match app.views.active.schematic.selected_bus() {
                             Some(crate::bus::Item::Bus(_)) => self == Self::Move,
                             Some(crate::bus::Item::Entry(_)) => true,
@@ -471,14 +479,16 @@ impl Action {
                     && (app.views.active.schematic.selection.single_symbol().is_some()
                         || app.views.active.schematic.selection.single_text().is_some()
                         || app.views.active.schematic.selection.single_graphic().is_some()
-                        // Sheet symbols have no mirrored form.
+                        // Sheet symbols have no mirrored form; hierarchical labels and sheet pins
+                        // mirror with the group.
                         || (app.views.active.schematic.selection.len() > 1 && app.views.active.schematic.selection.sheets.is_empty())
                         || matches!(app.views.active.schematic.selected_bus(), Some(crate::bus::Item::Entry(_)))
+                        // A lone hierarchical label or sheet pin mirrors on its own.
                         || app
                             .views
                             .active
                             .schematic
-                            .selected_hierarchy
+                            .hierarchy_target()
                             .is_some_and(|(kind, _)| matches!(kind, crate::hierarchy::Kind::Label | crate::hierarchy::Kind::SheetPin)))
             }
             Self::Delete => {
@@ -688,11 +698,24 @@ impl PcbApp {
             Action::Bom => self.open_bom(),
             Action::Variants => self.open_variants(),
             Action::Move | Action::Rotate => {
-                if action == Action::Rotate
+                // A multi-item selection moves or turns as one group, as M and R do on the canvas.
+                if self.views.active.schematic.selection.len() > 1 {
+                    if action == Action::Move {
+                        self.begin_group_move();
+                    } else {
+                        self.rotate_selected();
+                    }
+                } else if action == Action::Rotate
                     && let Some(crate::bus::Item::Entry(id)) = self.views.active.schematic.selected_bus()
                 {
                     self.turn_bus_entry(id, pcbcraft_engine::buses::Direction::rotated);
-                } else if let Some((kind, id)) = self.views.active.schematic.selected_hierarchy
+                } else if let Some((kind, id)) = self
+                    .views
+                    .active
+                    .schematic
+                    .selected_hierarchy
+                    // Rotate also takes a label selected alone by a box or a modified click.
+                    .or_else(|| self.views.active.schematic.lone_hierarchy_selection().filter(|_| action == Action::Rotate))
                     && (action == Action::Move || kind == crate::hierarchy::Kind::Label)
                 {
                     if let Some(source) = self.views.active.input(&self.session) {
@@ -736,17 +759,22 @@ impl PcbApp {
                         self.graphic_action(source, graphic, crate::sheet_graphics::Action::Move);
                     }
                 } else if action == Action::Move
-                    && let Some(id) = self.views.active.schematic.selection.single_sheet()
+                    && let Some((kind, id)) = self.views.active.schematic.lone_hierarchy_selection()
                 {
-                    // As M does: a selection move that leaves attached wires in place.
-                    let origin = self
-                        .views
-                        .active
-                        .snapshot(&self.session)
-                        .and_then(|p| p.sheet_symbols().iter().find(|block| block.id == id).map(|block| block.at));
-                    if let (Some(source), Some(origin)) = (self.views.active.input(&self.session), origin) {
-                        let items = self.views.active.schematic.selection.clone();
-                        self.view_click(source, crate::schematic_canvas::Click::MoveItems { items, origin, pickup: true, disconnect: true });
+                    if let Some(source) = self.views.active.input(&self.session) {
+                        // As M does: a sheet or label moves as a selection that leaves attached
+                        // wires in place; a sheet pin keeps its wires.
+                        let origin = self.views.active.snapshot(&self.session).and_then(|p| match kind {
+                            crate::hierarchy::Kind::Sheet => p.sheet_symbols().iter().find(|block| block.id == id).map(|block| block.at),
+                            crate::hierarchy::Kind::Label => p.hierarchical_labels().iter().find(|label| label.id == id).map(|label| label.at),
+                            crate::hierarchy::Kind::SheetPin => None,
+                        });
+                        if let Some(origin) = origin {
+                            let items = self.views.active.schematic.selection.clone();
+                            self.view_click(source, crate::schematic_canvas::Click::MoveItems { items, origin, pickup: true, disconnect: true });
+                        } else {
+                            self.hierarchy_action(source, kind, id, crate::hierarchy::Action::Move);
+                        }
                     }
                 } else if action == Action::Move
                     && let Some(item) = self.views.active.schematic.selected_bus()
@@ -762,9 +790,12 @@ impl PcbApp {
                 } else {
                     pcbcraft_engine::schematic::MirrorAxis::Vertical
                 };
-                if let Some(crate::bus::Item::Entry(id)) = self.views.active.schematic.selected_bus() {
+                // A multi-item selection mirrors as one group, as X and Y do on the canvas.
+                if self.views.active.schematic.selection.len() > 1 {
+                    self.mirror_selected(axis);
+                } else if let Some(crate::bus::Item::Entry(id)) = self.views.active.schematic.selected_bus() {
                     self.turn_bus_entry(id, move |direction| direction.mirrored(axis));
-                } else if let Some((kind, id)) = self.views.active.schematic.selected_hierarchy
+                } else if let Some((kind, id)) = self.views.active.schematic.hierarchy_target()
                     && kind != crate::hierarchy::Kind::Sheet
                 {
                     if let Some(source) = self.views.active.input(&self.session) {

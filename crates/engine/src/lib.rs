@@ -1417,7 +1417,9 @@ impl ParamKind {
                 "no_connects": {"type":"array", "maxItems":no_connect::MAX_MARKERS, "uniqueItems":true, "items":Self::PartTerminal.schema()},
                 "buses": {"type":"array", "maxItems":buses::MAX_BUSES, "uniqueItems":true, "items":Self::BusId.schema()},
                 "bus_entries": {"type":"array", "maxItems":buses::MAX_ENTRIES, "uniqueItems":true, "items":Self::BusEntryId.schema()},
-                "sheets": {"type":"array", "maxItems":sheets::MAX_SHEETS, "uniqueItems":true, "items":{"type":"string","pattern":"^sheet-symbol-[1-9][0-9]*$"}}
+                "sheets": {"type":"array", "maxItems":sheets::MAX_SHEETS, "uniqueItems":true, "items":{"type":"string","pattern":"^sheet-symbol-[1-9][0-9]*$"}},
+                "hierarchical_labels": {"type":"array", "maxItems":hierarchy::MAX_LABELS, "uniqueItems":true, "items":Self::SheetPinId.schema()},
+                "sheet_pins": {"type":"array", "maxItems":selection::MAX_SHEET_PINS, "uniqueItems":true, "items":Self::SheetPinId.schema()}
             }, "required":["symbols","wires"], "additionalProperties":false}),
             Self::TransformSelection => {
                 let mut schema = Self::Selection.schema();
@@ -2840,7 +2842,9 @@ impl ParamKind {
             Self::MirrorAxis if value.as_str().and_then(schematic::MirrorAxis::parse).is_some() => Ok(()),
             Self::Terminal if Terminal::parse(value).is_some() => Ok(()),
             Self::Selection => Err("must contain bounded unique symbol and wire ID lists"),
-            Self::TransformSelection => Err("must contain bounded unique symbol, wire, net label, text, drawing, bus, bus entry, sheet symbol and no-connect ID lists"),
+            Self::TransformSelection => Err(
+                "must contain bounded unique symbol, wire, net label, text, drawing, bus, bus entry, sheet symbol, hierarchical label, sheet pin and no-connect ID lists",
+            ),
             Self::HierarchyId => Err("must identify a sheet symbol or hierarchical label"),
             Self::SheetPinId if value.as_str().and_then(|s| schematic::wiring::parse_id(s, "label-")).is_some() => Ok(()),
             Self::SheetPinId => Err("must identify a sheet pin by its label ID"),
@@ -3463,6 +3467,9 @@ const JOIN_NETS: Param = Param {
 pub const MOVE_ITEMS: &str = "schematic.move_items";
 /// Reflect a group about its grid-snapped center as one revision and undo step.
 pub const MIRROR_ITEMS: &str = "schematic.mirror_items";
+/// Turn a group a quarter turn counterclockwise about its grid-snapped center as one revision
+/// and undo step.
+pub const ROTATE_ITEMS: &str = "schematic.rotate_items";
 /// Delete a group and its incident connections as one revision and undo step.
 pub const DELETE_ITEMS: &str = "schematic.delete_items";
 /// Delete-time choice shared by Delete Symbol and Delete Selected Items. The editor passes the
@@ -3476,13 +3483,13 @@ const KEEP_WIRES: Param = Param {
 const ITEMS: Param = Param {
     required: true,
     name: "items",
-    summary: "Symbol and wire IDs from project inspection, with optional named-anchor, no-connect, text, drawing, bus, bus entry and sheet symbol lists",
+    summary: "Symbol and wire IDs from project inspection, with optional named-anchor, no-connect, text, drawing, bus, bus entry, sheet symbol, hierarchical label and sheet pin lists",
     kind: ParamKind::Selection,
 };
 const TRANSFORMED_ITEMS: Param = Param {
     required: true,
     name: "items",
-    summary: "Symbol, wire, net label, text, drawing, bus, bus entry, sheet symbol and no-connect IDs from project inspection; omitted lists are empty",
+    summary: "Symbol, wire, net label, text, drawing, bus, bus entry, sheet symbol, hierarchical label, sheet pin and no-connect IDs from project inspection; omitted lists are empty",
     kind: ParamKind::TransformSelection,
 };
 /// `dry_run` of the schematic moves and transforms that report `net_changes`.
@@ -4180,7 +4187,7 @@ const CATALOG: &[Command] = &[
         id: hierarchy::EDIT_LABEL,
         title: "Edit Hierarchical Label",
         summary: "Rename, change direction or orientation, or move a hierarchical label and its parent pin. Undoable.",
-        params: &[HIERARCHY_OBJECT, INTERFACE_NAME, DIRECTION, ANCHOR_X, ANCHOR_Y, LABEL_ORIENTATION, EXPECTED_REVISION],
+        params: &[HIERARCHY_OBJECT, INTERFACE_NAME, DIRECTION, ANCHOR_X, ANCHOR_Y, LABEL_ORIENTATION, AUTO_HEAL, EXPECTED_REVISION],
     },
     Command {
         id: hierarchy::DELETE_LABEL,
@@ -5206,7 +5213,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: MOVE_ITEMS,
         title: "Move Selected Items",
-        summary: "Translate symbols, named-net anchors, wire routes, buses, bus entries and sheet symbols with their pins together. Retain connections by default; disconnect cuts contacts outside the selection and leaves unselected routes fixed. Nets the move splits, joins or renames are reported. One undoable edit.",
+        summary: "Translate symbols, named-net anchors, wire routes, buses, bus entries, hierarchical labels and sheet symbols with their pins together; selected sheet pins slide to the nearest grid point on their sheet outline. Retain connections by default; disconnect cuts contacts outside the selection and leaves unselected routes fixed. Nets the move splits, joins or renames are reported. One undoable edit.",
         params: &[
             TRANSFORMED_ITEMS,
             Param { required: true, name: "dx_nm", summary: "Horizontal displacement in nanometers", kind: ParamKind::Displacement },
@@ -5227,8 +5234,14 @@ const CATALOG: &[Command] = &[
     Command {
         id: MIRROR_ITEMS,
         title: "Mirror Selected Items",
-        summary: "Mirror the selection across a horizontal or vertical axis. Reflects symbols, named-net anchors, wire routes, buses and bus entries about the selection center and snaps the axis so grid points stay on the grid. Symbols compose the reflection with their rotation; attached wires follow their pins. Nets the mirror splits, joins or renames are reported. One undoable edit.",
+        summary: "Mirror the selection across a horizontal or vertical axis. Reflects symbols, named-net anchors, wire routes, buses, bus entries and hierarchical labels with their facing about the selection center and snaps the axis so grid points stay on the grid; selected sheet pins land on the nearest grid point of their sheet outline. Sheet symbols are refused. Symbols compose the reflection with their rotation; attached wires follow their pins. Nets the mirror splits, joins or renames are reported. One undoable edit.",
         params: &[TRANSFORMED_ITEMS, MIRROR_AXIS, EXPECTED_REVISION, CONNECT_TOUCHING_PINS, JOIN_NETS, SCHEMATIC_MOVE_DRY_RUN],
+    },
+    Command {
+        id: ROTATE_ITEMS,
+        title: "Rotate Selected Items",
+        summary: "Turn the selection a quarter turn counterclockwise about its center, snapped so grid points stay on the grid, as R turns one symbol. Turns symbols, named-net anchors, notes, drawings, wire routes, buses, bus entries and hierarchical labels with their facing; selected sheet pins land on the nearest grid point of their sheet outline. Sheet symbols are refused. Attached wires follow their pins. Nets the rotation splits, joins or renames are reported. One undoable edit.",
+        params: &[TRANSFORMED_ITEMS, EXPECTED_REVISION, CONNECT_TOUCHING_PINS, JOIN_NETS, SCHEMATIC_MOVE_DRY_RUN],
     },
     Command {
         id: schematic::replace_text::REPLACE_TEXT,
@@ -5383,7 +5396,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: DELETE_ITEMS,
         title: "Delete Selected Items",
-        summary: "Remove selected no-connect markers (keeping their owners), or symbols, named-net anchors, buses, bus entries, sheet symbols (their child sheets stay as root sheets), selected and incident wires and unused components. With keep_wires, wires attached to deleted symbols stay as free-ended routes unless selected. With an accepted baseline, retain their footprints pending review; otherwise remove them. One undoable edit.",
+        summary: "Remove selected no-connect markers (keeping their owners), or symbols, named-net anchors, buses, bus entries, sheet symbols (their child sheets stay as root sheets), hierarchical labels (with their parent sheet pins), selected and incident wires and unused components. With keep_wires, wires attached to deleted symbols stay as free-ended routes unless selected. With an accepted baseline, retain their footprints pending review; otherwise remove them. One undoable edit.",
         params: &[ITEMS, EXPECTED_REVISION, KEEP_WIRES],
     },
     Command {
@@ -11134,6 +11147,7 @@ impl Session {
             | HEAL_WIRES
             | MOVE_ITEMS
             | MIRROR_ITEMS
+            | ROTATE_ITEMS
             | clipboard::blocks::CAPTURE
             | clipboard::blocks::INSERT
             | schematic::align::ALIGN_SYMBOLS
@@ -13164,6 +13178,7 @@ impl Session {
                 | HEAL_WIRES
                 | MOVE_ITEMS
                 | MIRROR_ITEMS
+                | ROTATE_ITEMS
                 | schematic::align::ALIGN_SYMBOLS
                 | schematic::align::DISTRIBUTE_SYMBOLS
                 | DELETE_ITEMS
@@ -13447,6 +13462,7 @@ impl Session {
             }
             MOVE_ITEMS => self.move_items(params)?,
             MIRROR_ITEMS => self.mirror_items(params)?,
+            ROTATE_ITEMS => self.rotate_items(params)?,
             schematic::align::ALIGN_SYMBOLS | schematic::align::DISTRIBUTE_SYMBOLS => self.arrange_symbols(id, params)?,
             DELETE_ITEMS => self.delete_items(params)?,
             ROTATE_SYMBOL => self.rotate_symbol(params)?,

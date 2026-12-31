@@ -108,7 +108,8 @@ impl Filters {
     }
 
     /// Restrict components, wires, drawings, named anchors and sheet symbols without changing
-    /// geometry or connectivity. Buses and bus entries follow the Wires row.
+    /// geometry or connectivity. Buses and bus entries follow the Wires row, sheet pins follow
+    /// Sheets and hierarchical labels follow Labels.
     /// Named-anchor styles are resolved on the addressed sheet; absent anchors are dropped.
     pub(super) fn retain(self, selection: &mut Selection, project: Option<&pcbcraft_engine::Project>) {
         selection
@@ -133,6 +134,10 @@ impl Filters {
         }
         if !self.sheets {
             selection.sheets.clear();
+            selection.sheet_pins.clear();
+        }
+        if !self.labels {
+            selection.hierarchical_labels.clear();
         }
     }
 

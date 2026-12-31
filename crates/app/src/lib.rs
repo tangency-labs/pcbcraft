@@ -1809,6 +1809,34 @@ impl PcbApp {
         }
     }
 
+    /// Turn a multi-item selection a quarter turn counterclockwise about its center as one
+    /// revision-checked `schematic.rotate_items`, as R turns one symbol. A selection of one item
+    /// or none changes nothing here; a refusal shows in status and keeps the selection.
+    fn rotate_selected(&mut self) {
+        if self.views.active.workspace != Workspace::Schematic || self.views.active.schematic.selection.len() < 2 {
+            return;
+        }
+        self.run(pcbcraft_engine::ROTATE_ITEMS, &json!({"items":self.views.active.schematic.selection,"expected_revision":self.session.revision()}));
+    }
+
+    /// Pick up a multi-item selection for a group move from outside the canvas, as the ribbon's
+    /// Move does: the group's grid-snapped center follows the pointer once it is over the canvas
+    /// and a click places it, cutting contacts outside the selection as M does. Nothing starts
+    /// without an editable schematic view, or when the category filters exclude part of the
+    /// selection, as M declines then too.
+    fn begin_group_move(&mut self) {
+        let (Some(source), Some(project)) = (self.views.active.input(&self.session), self.views.active.snapshot(&self.session)) else {
+            return;
+        };
+        let mut items = self.views.active.schematic.selection.clone();
+        self.views.active.filters.retain(&mut items, Some(&*project));
+        if items.len() < 2 || items != self.views.active.schematic.selection {
+            return;
+        }
+        let Some(origin) = items.grid_center(&project) else { return };
+        self.view_click(source, Click::MoveItems { items, origin, pickup: true, disconnect: true });
+    }
+
     /// Delete the selected segment, or the complete item selection when there is no segment.
     /// Both paths use revision-checked shared commands; failures retain the valid selection.
     fn delete_selection(&mut self) {
@@ -3118,9 +3146,12 @@ impl PcbApp {
                         self.views.active.schematic.wire_draft.finish_requested = true;
                     }
                     let editing = std::mem::take(&mut self.views.active.schematic.edit_requested);
-                    if editing && input_enabled && self.views.active.schematic.tool.is_none() && self.views.active.filters.symbols {
+                    if editing && input_enabled && self.views.active.schematic.tool.is_none() {
+                        // The field or symbol under the pointer goes first, then the one selected
+                        // symbol, hierarchical label or sheet.
+                        let filters = self.views.active.filters;
                         let rect = ui.available_rect_before_wrap();
-                        let pointer = ui.input(|i| i.pointer.hover_pos()).filter(|p| rect.contains(*p));
+                        let pointer = ui.input(|i| i.pointer.hover_pos()).filter(|p| filters.symbols && rect.contains(*p));
                         let field = pointer.and_then(|p| {
                             snapshot
                                 .as_deref()
@@ -3134,9 +3165,13 @@ impl PcbApp {
                                     snapshot.as_deref().and_then(|project| schematic_canvas::symbol_at(project, &self.views.active.camera, rect, p))
                                 })
                                 .map(|(symbol, _)| symbol.id());
-                            if let Some(symbol) = hovered.or_else(|| self.views.active.schematic.selection.single_symbol().map(str::to_owned)) {
+                            let selection = &self.views.active.schematic.selection;
+                            let lone = hierarchy::lone_item(selection).filter(|(kind, _)| kind.allowed(filters));
+                            if let Some(symbol) = hovered.or_else(|| selection.single_symbol().filter(|_| filters.symbols).map(str::to_owned)) {
                                 self.select(Selection::one_symbol(symbol));
                                 self.edit_selected(SymbolAction::EditFields);
+                            } else if let (Some((kind, id)), Some(source)) = (lone, source) {
+                                self.hierarchy_action(source, kind, id, hierarchy::Action::Edit);
                             }
                         }
                     }
@@ -3160,6 +3195,8 @@ impl PcbApp {
                             || self.views.active.schematic.selection.single_wire().is_some()
                             || self.views.active.schematic.selection.single_graphic().is_some()
                             || !self.views.active.schematic.selection.sheets.is_empty()
+                            || !self.views.active.schematic.selection.hierarchical_labels.is_empty()
+                            || !self.views.active.schematic.selection.sheet_pins.is_empty()
                             || self.views.active.schematic.selected_bus().is_some())
                     {
                         moving = false;
@@ -3170,10 +3207,39 @@ impl PcbApp {
                             && let Some(source) = source
                             && let Some(pointer) = ui.input(|input| input.pointer.hover_pos()).filter(|point| rect.contains(*point))
                         {
-                            let origin = self.views.active.camera.snap(pointer, rect);
-                            self.view_click(source, Click::MoveItems { items, origin, pickup: true, disconnect: true });
+                            // A sheet pin alone keeps its wires, as M over the pin and the ribbon's Move do.
+                            if let Some(pin) = items.single_sheet_pin() {
+                                self.hierarchy_action(source, hierarchy::Kind::SheetPin, pin, hierarchy::Action::Move);
+                            } else {
+                                let origin = self.views.active.camera.snap(pointer, rect);
+                                self.view_click(source, Click::MoveItems { items, origin, pickup: true, disconnect: true });
+                            }
                         }
                     }
+                    // A label or sheet pin selected alone by a box or a modified click takes R, X
+                    // and Y as one picked by a plain click does.
+                    let (rotating, mirroring) = if input_enabled
+                        && self.views.active.schematic.tool.is_none()
+                        && (rotating || mirroring.is_some())
+                        && let Some((kind, id)) =
+                            self.views.active.schematic.lone_hierarchy_selection().filter(|(kind, _)| *kind != hierarchy::Kind::Sheet)
+                    {
+                        if let Some(source) = source {
+                            self.hierarchy_action(source, kind, id, mirroring.map_or(hierarchy::Action::Rotate, hierarchy::Action::Mirror));
+                        }
+                        (false, None)
+                    } else {
+                        (rotating, mirroring)
+                    };
+                    // R on a group turns it about its center; a lone item keeps its own path.
+                    let rotating =
+                        if rotating && input_enabled && self.views.active.schematic.tool.is_none() && self.views.active.schematic.selection.len() > 1
+                        {
+                            self.rotate_selected();
+                            false
+                        } else {
+                            rotating
+                        };
                     // X/Y on a group or a lone drawing mirror it about its center; a lone symbol
                     // keeps the hover path.
                     let mirroring = match mirroring {
@@ -3661,7 +3727,8 @@ impl PcbApp {
         }
     }
 
-    /// Select supported items on the focused sheet, buses, bus entries and sheet symbols included, respecting
+    /// Select supported items on the focused sheet, buses, bus entries, sheet symbols and
+    /// hierarchical labels included, respecting
     /// its category filters. No model data or revision changes; cross-probe highlights never
     /// supply editing targets.
     fn select_all_schematic(&mut self) {
@@ -3676,6 +3743,9 @@ impl PcbApp {
             buses: project.buses().iter().map(|bus| bus.object_id()).collect(),
             bus_entries: project.bus_entries().iter().map(|entry| entry.object_id()).collect(),
             sheets: project.sheet_symbols().iter().map(|block| format!("sheet-symbol-{}", block.id)).collect(),
+            hierarchical_labels: project.hierarchical_labels().iter().map(|label| format!("label-{}", label.id)).collect(),
+            // Sheet pins come with their sheet symbols.
+            sheet_pins: std::collections::BTreeSet::new(),
         };
         self.views.active.filters.retain(&mut selected, Some(&project));
         self.select(selected);

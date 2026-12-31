@@ -376,6 +376,27 @@ impl Project {
         Ok(next)
     }
 
+    /// Remove this sheet's hierarchical labels `ids`, and with them their pins on the parent
+    /// sheet symbol: every wire on any sheet that ends on one of the labels or on one of those
+    /// pins goes too, and junctions that leaves orphaned are pruned. The active sheet stays
+    /// active and every sheet's cached connectivity is dropped.
+    pub(crate) fn remove_hierarchical_labels(&mut self, ids: &BTreeSet<u64>) {
+        Arc::make_mut(&mut self.sheet_mut().labels).retain(|label| !ids.contains(&label.id));
+        let active = self.sheet_index;
+        for index in 0..self.sheets.len() {
+            self.sheet_index = index;
+            Arc::make_mut(&mut self.sheet_mut().wires).retain(|wire| {
+                !wire.endpoints.iter().any(|end| matches!(end, WireEndpoint::Label(id) | WireEndpoint::SheetPin(id) if ids.contains(id)))
+            });
+            self.prune_junctions();
+        }
+        self.sheet_index = active;
+        self.named_graph = Arc::default();
+        for sheet in Arc::make_mut(&mut self.sheets) {
+            sheet.connectivity = Arc::default();
+        }
+    }
+
     /// Where the pin with child label ID `label` of `block` lands when mirrored across the
     /// sheet symbol: `Horizontal` (X) takes a left-edge pin to the right edge and back,
     /// `Vertical` (Y) a top-edge pin to the bottom edge and back, each at the same offset along
@@ -583,6 +604,8 @@ impl Session {
     /// part of the same undo step, and validation failure never publishes partial state.
     /// Moving or resizing a sheet symbol, or moving one of its pins, is refused when a pin would
     /// join two established nets, unless `join_nets` is true; see [`Project::review_sheet_pins`].
+    /// Editing a hierarchical label to a new anchor heals as a group move does: its wires follow
+    /// it, and it joins a wire end or wire it lands on, cleaning up the routes it touches.
     /// Creating a child allocates its occurrence; reparenting retains the existing occurrence ID.
     /// Returns the new sheet and its sheet symbol for `schematic.create_sheet` and the new label
     /// for `schematic.add_hierarchical_label`, once the edit has committed; every other edit,
@@ -726,6 +749,7 @@ impl Session {
                     if *old == label {
                         return Ok(None);
                     }
+                    let moved = old.at != label.at;
                     if old.name != label.name && !label.imported_aliases.is_empty() {
                         let old_name = old.name.clone();
                         for alias in Arc::make_mut(&mut project.sheet_mut().net_labels) {
@@ -738,6 +762,11 @@ impl Session {
                         }
                     }
                     Arc::make_mut(&mut project.sheet_mut().labels)[index] = label;
+                    // The label's wires follow its anchor; where it lands on another wire it
+                    // joins that wire as a group move does.
+                    if moved {
+                        project = project.healed(self.open_project()?, self.revision(), crate::wire::Healing::from_params(params))?;
+                    }
                 } else {
                     created = Some(Created::Label(label.id));
                     Arc::make_mut(&mut project.sheet_mut().labels).push(label);
@@ -750,15 +779,7 @@ impl Session {
                     .find(|l| Some(l.id) == object)
                     .ok_or_else(|| CommandError::NotFound("unknown hierarchical label on this sheet".into()))?
                     .id;
-                Arc::make_mut(&mut project.sheet_mut().labels).retain(|l| l.id != label);
-                let active = project.sheet_index;
-                for index in 0..project.sheets.len() {
-                    project.sheet_index = index;
-                    Arc::make_mut(&mut project.sheet_mut().wires)
-                        .retain(|w| !w.endpoints.contains(&WireEndpoint::Label(label)) && !w.endpoints.contains(&WireEndpoint::SheetPin(label)));
-                    project.prune_junctions();
-                }
-                project.sheet_index = active;
+                project.remove_hierarchical_labels(&BTreeSet::from([label]));
             }
             _ => return Err(CommandError::Unknown(id.into())),
         }

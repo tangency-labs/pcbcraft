@@ -1067,3 +1067,74 @@ fn x_and_y_move_a_sheet_pin_to_the_opposite_edge_and_r_explains() {
     h.run();
     assert_eq!(pin_pose(&h, pin), (Point { x_nm: 6 * grid, y_nm: 10 * grid }, PinEdge::Bottom));
 }
+
+/// Click at `at` while `modifiers` are held, then release them.
+fn click_with(h: &mut Harness<'_, PcbApp>, at: egui::Pos2, modifiers: Modifiers) {
+    h.event(egui::Event::ModifiersChanged(modifiers));
+    h.event(egui::Event::PointerMoved(at));
+    for pressed in [true, false] {
+        h.event(egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers });
+        h.run();
+    }
+    h.event(egui::Event::ModifiersChanged(Modifiers::NONE));
+    h.run();
+}
+
+/// A hierarchical label selected alone by Ctrl+click, so it is the item selection rather than
+/// the plain-click pick, takes R, X and Y with the pointer away as a plain-clicked one does, and
+/// the ribbon's Rotate and Mirror act on it. With a second label in the selection, R and X turn
+/// and mirror both labels as one group, each in one undo step.
+#[test]
+fn r_x_and_y_turn_a_hierarchical_label_selected_alone_by_ctrl_click() {
+    use pcbcraft_engine::schematic::PinOrientation::{Down, Left, Right, Up};
+    let grid = pcbcraft_engine::schematic::GRID_NM;
+    let mut h = hierarchy_harness(1400.);
+    for (name, y) in [("DATA", 0), ("CLK", 6 * grid)] {
+        let revision = h.state().session.revision();
+        h.state_mut().run(engine::ADD_LABEL, &json!({"name":name,"direction":"input","x_nm":0,"y_nm":y,"expected_revision":revision}));
+        h.run();
+    }
+    let ids: Vec<u64> = h.state().session.project().unwrap().hierarchical_labels().iter().map(|label| label.id).collect();
+    let (data, clk) = (ids[0], ids[1]);
+    let data_text = screen(&h, Point { x_nm: -2 * grid, y_nm: 0 });
+    click_with(&mut h, data_text, Modifiers::CTRL);
+    assert_eq!(h.state().views.active.schematic.selection.single_hierarchical_label(), Some(data));
+    assert_eq!(h.state().views.active.schematic.selected_hierarchy, None);
+    let away = screen(&h, Point { x_nm: 0, y_nm: 16 * grid });
+    h.hover_at(away);
+    h.run();
+    for (key, facing) in [(Key::R, Down), (Key::Y, Up), (Key::R, Left), (Key::X, Right)] {
+        h.key_press(key);
+        h.run();
+        assert_eq!(label_pose(&h, data), (facing, "DATA".into(), engine::Direction::Input, Point { x_nm: 0, y_nm: 0 }), "{key:?}");
+    }
+    assert_eq!(h.state().views.active.schematic.selection.single_hierarchical_label(), Some(data));
+    click(&mut h, "Rotate selected object");
+    assert_eq!(label_pose(&h, data).0, Up);
+    click(&mut h, "Mirror selected symbol top to bottom (Y)");
+    assert_eq!(label_pose(&h, data).0, Down);
+
+    // Facing down, the label's name runs below its anchor; Ctrl+click the other label to join it.
+    let at = screen(&h, Point { x_nm: -2 * grid, y_nm: 6 * grid });
+    click_with(&mut h, at, Modifiers::CTRL);
+    assert_eq!(h.state().views.active.schematic.selection.hierarchical_labels.len(), 2, "{:?}", h.state().views.active.schematic.selection);
+    h.hover_at(away);
+    h.run();
+    let before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+    // R turns both facings a quarter turn counterclockwise as one group.
+    h.key_press(Key::R);
+    h.run();
+    assert_eq!((label_pose(&h, data).0, label_pose(&h, clk).0), (Right, Down), "{:?}", h.state().message);
+    h.state_mut().run("edit.undo", &Value::Null);
+    h.run();
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before, "R on the group undoes in one step");
+    // X keeps the facing along the mirror line and swaps left for right.
+    h.hover_at(away);
+    h.run();
+    h.key_press(Key::X);
+    h.run();
+    assert_eq!((label_pose(&h, data).0, label_pose(&h, clk).0), (Down, Right), "{:?}", h.state().message);
+    h.state_mut().run("edit.undo", &Value::Null);
+    h.run();
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before, "X on the group undoes in one step");
+}

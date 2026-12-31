@@ -892,6 +892,16 @@ pub(crate) fn show(
         return (input_enabled && valid_position(point)).then(|| Click::Drop(PartDrag::clone(&drag), point));
     }
 
+    // A sheet, hierarchical label or sheet pin picked alone joins a Shift or Ctrl click or box
+    // as an ordinary selected item.
+    let joined = match selected_hierarchy {
+        Some((kind, id)) if kind.allowed(filters) && selected.is_empty() => std::borrow::Cow::Owned(match kind {
+            crate::hierarchy::Kind::Sheet => Selection::one_sheet(id),
+            crate::hierarchy::Kind::Label => Selection::one_hierarchical_label(id),
+            crate::hierarchy::Kind::SheetPin => Selection::one_sheet_pin(id),
+        }),
+        _ => std::borrow::Cow::Borrowed(selected),
+    };
     // Enter places the item that follows the pointer, as a click there does. Off the canvas it
     // does nothing: finishing without a position would cancel the move.
     let place = draft.finish_requested && response.contains_pointer() && tool.as_ref().is_some_and(Tool::places_on_click);
@@ -904,7 +914,7 @@ pub(crate) fn show(
         project,
         tool.as_ref(),
         input_enabled,
-        selected,
+        &joined,
         label_placement,
         filters,
         keymap,
@@ -921,7 +931,7 @@ pub(crate) fn show(
         project,
         tool.as_ref(),
         input_enabled,
-        selected,
+        &joined,
         text_pointer,
         filters,
         keymap,
@@ -972,7 +982,7 @@ pub(crate) fn show(
         project,
         tool.as_ref(),
         input_enabled,
-        selected,
+        &joined,
         graphic_pointer,
         picked_graphic,
         handle_obstructed,
@@ -980,11 +990,6 @@ pub(crate) fn show(
     ) {
         return click;
     }
-    // A sheet picked alone joins a Shift or Ctrl click or box as an ordinary selected item.
-    let joined = match selected_hierarchy {
-        Some((crate::hierarchy::Kind::Sheet, id)) if filters.sheets && selected.is_empty() => std::borrow::Cow::Owned(Selection::one_sheet(id)),
-        _ => std::borrow::Cow::Borrowed(selected),
-    };
     // Wires, pins, labels, notes, symbols and symbol fields under the pointer keep their own
     // clicks and drags.
     let occupied = |p: Pos2| {
@@ -993,7 +998,7 @@ pub(crate) fn show(
             || (filters.symbols && fields::at(ui, project, camera, rect, p, sources).is_some())
     };
     if let Some(click) =
-        crate::bus::input(ui, &response, rect, camera, project, tool.as_ref(), input_enabled, filters.wires, bus_pointer, selected, occupied)
+        crate::bus::input(ui, &response, rect, camera, project, tool.as_ref(), input_enabled, filters.wires, bus_pointer, &joined, occupied)
     {
         return click;
     }
@@ -1142,7 +1147,12 @@ pub(crate) fn show(
             return Some(Click::GrabReshape(drag));
         }
         let hit = selection::at(ui, project, camera, rect, origin, filters, &appearances);
-        if right || hit.is_empty() || modifiers.shift || modifiers.ctrl || modifiers.command {
+        // Hierarchy input already took a drag it moves; one it left on a lone label or pin
+        // outside the group, such as at a label's wire anchor, still starts a box, also when it is
+        // the whole selection.
+        let loose_hierarchy =
+            (hit.single_hierarchical_label().is_some() || hit.single_sheet_pin().is_some()) && (selected.len() <= 1 || !hit.is_subset(selected));
+        if right || hit.is_empty() || loose_hierarchy || modifiers.shift || modifiers.ctrl || modifiers.command {
             return Some(Click::StartBox(BoxDrag {
                 start: origin,
                 base: joined.clone().into_owned(),
@@ -1519,8 +1529,14 @@ pub(crate) fn show(
         && keymap.consume(ui.ctx(), crate::keymap::SCHEMATIC_GRAB)
         && let Some(pointer) = response.hover_pos()
     {
-        // A lone sheet from the selection moves through the same group command.
-        if selected.len() > 1 || !selected.sheets.is_empty() || grabs_alone(selected, filters) {
+        // A lone sheet, hierarchical label or sheet pin from the selection moves through the
+        // same group command.
+        if selected.len() > 1
+            || !selected.sheets.is_empty()
+            || !selected.hierarchical_labels.is_empty()
+            || !selected.sheet_pins.is_empty()
+            || grabs_alone(selected, filters)
+        {
             return Some(Click::MoveItems { items: selected.clone(), origin: camera.snap(pointer, rect), pickup: true, disconnect: false });
         }
         if filters.symbols && fields::at(ui, project, camera, rect, pointer, sources).is_some() {

@@ -703,6 +703,7 @@ fn schematic_cases(coverage: &mut Coverage) {
                 PreparedClipboard { board: false },
                 json!({"style":"local","text":"A\nB","spacing_nm":2_540_000,"expected_revision":null}),
             ),
+            ("schematic.rotate_items", EditWith(&["net_changes"]), json!({"items":symbols,"expected_revision":null})),
             ("schematic.rotate_symbol", EditWith(&["net_changes"]), json!({"symbol":a,"expected_revision":null})),
             (
                 "schematic.set_bus",
