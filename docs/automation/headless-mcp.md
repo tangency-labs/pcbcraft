@@ -383,7 +383,8 @@ If a changed design report exceeds the 10,000 retained findings, retrace and glo
 `cap_exceeded` rather than relying on totals alone. The request is refused when the board's
 zones cannot be filled to begin with, or when a reviewed subset is unsafe on its own. Every selected
 track is planned against the same state. Exact retrace retries dependent changes together:
-a narrower track can free space for growth that keeps another junction connected. When two
+a narrower track can free space for growth that keeps another junction connected. Tracks that
+still wait are planned again beside the accepted widths until nothing more changes. When two
 selected tracks would both grow into the same gap, `largest_fit` shares the available growth
 and reports the limiting clearance.
 A discrete widening step that would cause a clash is skipped for both tracks. Locked tracks

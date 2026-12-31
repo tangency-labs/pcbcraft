@@ -40,6 +40,8 @@ const MAX_LAND_DIRECTIONS: usize = 64;
 /// Planning passes that may lower a width in steps for a whole-board rule. A later one holds the
 /// track at its original width, so planning always ends.
 const MAX_LIMIT_PASSES: usize = 16;
+/// Planning rounds of a partial fit, each starting from the widths the last one accepted.
+const MAX_PARTIAL_ROUNDS: usize = 16;
 
 /// Why a track stopped short of its next width, with the obstacle or land that blocked it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -1807,6 +1809,7 @@ fn reaches(zone: &Zone, track: &Track) -> bool {
 /// How the selected rows may change, from the request.
 struct Policy<'a> {
     partial: bool,
+    allow_shrink: bool,
     widen: Option<&'a Widen>,
     whole: bool,
     /// The board the request started from.
@@ -2321,32 +2324,79 @@ async fn reconsider_exact(
     Ok(true)
 }
 
+/// Every row can still be planned, except protected ones and those without a legal width.
+fn initial_holds(rows: &[Row]) -> Vec<Hold> {
+    rows.iter().map(|row| if row.protected || row.fixed.is_some() { Hold::Permanent } else { Hold::Initial }).collect()
+}
+
+/// What limits a row at the end of a planning round.
+struct Outcome {
+    stop: Option<Stop>,
+    fixed: Option<Stop>,
+    cap: Option<(i64, Stop)>,
+    narrowed: Option<(i64, Stop)>,
+}
+
+impl Outcome {
+    fn of(row: &Row) -> Self {
+        Self { stop: row.stop.clone(), fixed: row.fixed.clone(), cap: row.cap.clone(), narrowed: row.narrowed.clone() }
+    }
+
+    fn restore(self, row: &mut Row) {
+        row.stop = self.stop;
+        row.fixed = self.fixed;
+        row.cap = self.cap;
+        row.narrowed = self.narrowed;
+    }
+}
+
 /// Plan all rows until nothing objects. A row without a legal width keeps its original one, a row
 /// that breaks a whole-board rule gets a cap or keeps its original width too, and the others are
 /// planned again from the start around it. Provisional shared-growth attachment holds are
 /// rechecked against the settled neighbours and released with supporting contact floors when they
 /// now fit. Every non-returning pass advances at least one row's monotone [`Hold`] state (at most
 /// 5 steps per row) or consumes one of [`MAX_LIMIT_PASSES`], so there are at most
-/// `5 * MAX_SELECTION + MAX_LIMIT_PASSES + 1` passes.
+/// `5 * MAX_SELECTION + MAX_LIMIT_PASSES + 1` passes in a round.
+///
+/// A width accepted late in a round can lift a stop that held a whole set of dependent tracks, which
+/// no single-track recheck finds. So a round that changed something is followed by another one from
+/// its result, as if the command were run again, until nothing more changes. Accepted widths are then
+/// the starting point: they never compete with the tracks still waiting. Every exact round that
+/// continues brings another row to its preferred width, so there are at most `MAX_SELECTION + 1`
+/// rounds; a partial fit can gain ever smaller amounts and stops after [`MAX_PARTIAL_ROUNDS`].
 async fn plan(
     overlay: &mut Overlay<'_>,
     around: &Surroundings<'_>,
     rows: &mut [Row],
     targets: &[Option<Target>],
-    policy: &Policy<'_>,
+    request: &Policy<'_>,
     guard: &mut Option<ParallelGuard<'_>>,
     gate: &mut DesignGate<'_>,
 ) -> Result<Option<Arc<Project>>, CommandError> {
-    let mut holds: Vec<Hold> = rows.iter().map(|row| if row.protected || row.fixed.is_some() { Hold::Permanent } else { Hold::Initial }).collect();
+    let mut wanted = targets.to_vec();
+    let starting: Vec<_> = rows.iter().map(|row| (row.track.width_nm, row.fixed.clone())).collect();
+    let mut starting_runs = None;
+    let mut base: Option<Arc<Project>> = None;
+    let mut outcome: Option<Vec<Outcome>> = None;
+    let mut rounds = 0;
+    let mut holds = initial_holds(rows);
     let mut floors = vec![0_i64; rows.len()];
     let mut rivals = RivalState { last: None, design_stops: vec![None; rows.len()] };
     let mut limit_passes = 0;
     loop {
+        let policy = &Policy {
+            partial: request.partial,
+            allow_shrink: request.allow_shrink,
+            widen: request.widen,
+            whole: request.whole,
+            snapshot: base.as_deref().unwrap_or(request.snapshot),
+            target: request.target,
+        };
         for row in rows.iter_mut() {
             yield_unit().await;
             row.reset(overlay)?;
         }
-        let mut goals: Vec<_> = rows.iter().zip(targets).map(|(row, target)| row.goal(target.as_ref())).collect();
+        let mut goals: Vec<_> = rows.iter().zip(&wanted).map(|(row, target)| row.goal(target.as_ref())).collect();
         if policy.partial {
             match retrace(overlay, around, rows, &goals, &floors).await? {
                 Unfit::None => {}
@@ -2392,7 +2442,7 @@ async fn plan(
             for row in rows.iter_mut() {
                 row.retraced_nm = row.width_nm;
             }
-            if release_conditional(overlay, around, rows, targets, (&mut holds, &mut floors), false).await? {
+            if release_conditional(overlay, around, rows, &wanted, (&mut holds, &mut floors), false).await? {
                 continue;
             }
         } else {
@@ -2407,7 +2457,7 @@ async fn plan(
             if !limits.is_empty() {
                 let widths: Vec<i64> = rows.iter().map(|row| row.width_nm).collect();
                 for (i, width_nm, stop) in limits {
-                    rows[i].limit(width_nm, stop, targets[i].as_ref(), last, widths.clone());
+                    rows[i].limit(width_nm, stop, wanted[i].as_ref(), last, widths.clone());
                     if rows[i].fixed.is_some() {
                         holds[i] = match holds[i] {
                             Hold::Initial | Hold::Released => Hold::Fixed,
@@ -2421,40 +2471,82 @@ async fn plan(
         }
         let next = candidate(policy.snapshot, rows, |i| rows[i].width_nm)?;
         let limits = match &next {
-            Some(next) => gate_limits(gate, next, rows, targets, policy, false).await?,
+            Some(next) => gate_limits(gate, next, rows, &wanted, policy, false).await?,
             None => Vec::new(),
         };
         if limits.is_empty() {
             let best = if policy.partial {
                 let mut best = next;
                 if limit_passes > 1 {
-                    best = recover_growth(overlay, around, (rows, &mut holds), targets, policy, (guard, gate), best).await?;
+                    best = recover_growth(overlay, around, (rows, &mut holds), &wanted, policy, (guard, gate), best).await?;
                 }
-                if release_conditional(overlay, around, rows, targets, (&mut holds, &mut floors), true).await? {
+                if release_conditional(overlay, around, rows, &wanted, (&mut holds, &mut floors), true).await? {
                     continue;
                 }
-                if reconsider_minima(overlay, around, (rows, &mut holds, &mut rivals), targets, policy, (guard, gate)).await? {
+                if reconsider_minima(overlay, around, (rows, &mut holds, &mut rivals), &wanted, policy, (guard, gate)).await? {
                     continue;
                 }
                 best
             } else {
-                if reconsider_exact(overlay, around, (rows, &mut holds), targets, policy, (guard, gate)).await? {
+                if reconsider_exact(overlay, around, (rows, &mut holds), &wanted, policy, (guard, gate)).await? {
                     continue;
                 }
                 next
             };
-            for row in rows.iter_mut() {
+            if let Some(best) = best {
+                rounds += 1;
+                base = Some(best);
+                outcome = Some(rows.iter().map(Outcome::of).collect());
+                let waiting = rows
+                    .iter()
+                    .zip(&wanted)
+                    .any(|(row, target)| target.as_ref().is_some_and(|t| t.capped != row.width_nm && (request.partial || t.pad_stop.is_none())));
+                if waiting && (!request.partial || rounds < MAX_PARTIAL_ROUNDS) {
+                    if let Some(guard) = guard {
+                        let widths: Vec<_> = rows.iter().map(|row| (row.track.id, row.width_nm)).collect();
+                        let settled = guard.runs(&widths).await?;
+                        let before = std::mem::replace(&mut guard.before, settled);
+                        starting_runs.get_or_insert(before);
+                    }
+                    for ((row, target), (_, fixed)) in rows.iter_mut().zip(&mut wanted).zip(&starting) {
+                        row.track.width_nm = row.width_nm;
+                        row.fixed = fixed.clone();
+                        row.cap = None;
+                        row.cap_widths = None;
+                        if !request.allow_shrink
+                            && let Some(target) = target
+                        {
+                            target.minimum = target.minimum.max(row.width_nm);
+                        }
+                    }
+                    holds = initial_holds(rows);
+                    floors.fill(0);
+                    rivals = RivalState { last: None, design_stops: vec![None; rows.len()] };
+                    limit_passes = 0;
+                    continue;
+                }
+            }
+            // Report against the board the request started from, with the stops of the last round
+            // that changed something: a round without changes only confirms them.
+            for (row, (width_nm, _)) in rows.iter_mut().zip(&starting) {
+                row.track.width_nm = *width_nm;
                 row.retraced_nm = row.width_nm;
             }
-            let Some(spec) = policy.widen else {
-                return Ok(best);
+            for (row, outcome) in rows.iter_mut().zip(outcome.into_iter().flatten()) {
+                outcome.restore(row);
+            }
+            if let (Some(guard), Some(before)) = (guard.as_mut(), starting_runs) {
+                guard.before = before;
+            }
+            let Some(spec) = request.widen else {
+                return Ok(base);
             };
-            return plan_steps(overlay, around, rows, targets, policy, spec, guard, gate, best).await;
+            return plan_steps(overlay, around, rows, targets, request, spec, guard, gate, base).await;
         }
         let widths: Vec<i64> = rows.iter().map(|row| row.width_nm).collect();
         for (i, width_nm, stop) in limits {
             let hold = last || width_nm == rows[i].track.width_nm;
-            rows[i].limit(width_nm, stop, targets[i].as_ref(), hold, widths.clone());
+            rows[i].limit(width_nm, stop, wanted[i].as_ref(), hold, widths.clone());
             if rows[i].fixed.is_some() {
                 holds[i] = match holds[i] {
                     Hold::Initial | Hold::Released => Hold::Fixed,
@@ -2739,7 +2831,7 @@ async fn prepare(
         rows.push(row);
         targets.push(target_rule);
     }
-    let policy = Policy { partial, widen: spec.as_ref(), whole: params["widen_scope"] == "whole_track", snapshot, target };
+    let policy = Policy { partial, allow_shrink, widen: spec.as_ref(), whole: params["widen_scope"] == "whole_track", snapshot, target };
     let mut guard = ParallelGuard::new(source, query).await?;
     let mut gate = DesignGate::new(source, canceled, host, "Retracing was canceled.");
     let planned = plan(&mut overlay, &around, &mut rows, &targets, &policy, &mut guard, &mut gate).await?;
