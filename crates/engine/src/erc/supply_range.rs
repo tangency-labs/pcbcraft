@@ -60,7 +60,7 @@ pub struct RailInfo {
 }
 
 /// One consumer terminal whose connected rail voltage violates `supply_min`, `supply_max`, or `pcbcraft:uvlo`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct Finding {
     pub key: String,
     /// `supply_above_max`, `supply_below_min`, or `supply_below_uvlo`.
@@ -96,7 +96,7 @@ pub enum Reason {
 }
 
 /// One consumer terminal that could not be compared with its rail voltage.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct NotChecked {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub component: Option<String>,
@@ -114,7 +114,7 @@ pub struct NotChecked {
 }
 
 /// Snapshot-qualified supply input-range report.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct Report {
     pub project: Uuid,
     pub revision: u64,
@@ -278,7 +278,7 @@ fn valid_rail_voltage<'a>(rail: &'a Rail, returns: &HashMap<Uuid, ReturnState>) 
 
 fn pin_appearances(project: &Project, component_ordinal: u64, terminal: &str) -> Vec<Appearance> {
     let mut out = Vec::new();
-    for sheet in &project.sheets {
+    for sheet in project.sheets.iter() {
         let target = SheetTarget { project: project.id(), sheet: sheet.sheet_id };
         let Some(view) = project.for_sheet(target) else { continue };
         for symbol in view.symbols().iter().filter(|s| s.component == component_ordinal) {

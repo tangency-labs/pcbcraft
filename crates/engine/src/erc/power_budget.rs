@@ -49,7 +49,7 @@ pub struct Contributor {
 }
 
 /// One rail whose total load current exceeds the configured margin or 100% of its source's rating.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct Finding {
     pub key: String,
     pub rule: &'static str,
@@ -88,7 +88,7 @@ pub enum Reason {
 }
 
 /// One rail whose current budget could not be verified.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct NotChecked {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rail: Option<String>,
@@ -104,7 +104,7 @@ pub struct NotChecked {
 }
 
 /// Snapshot-qualified rail current budget report.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct Report {
     pub project: Uuid,
     pub revision: u64,
