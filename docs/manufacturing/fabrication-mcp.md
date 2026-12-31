@@ -117,6 +117,22 @@ assembly layers are requested. Base omits this field. Only Gerber X3 assembly
 layers omit unfitted parts. Silkscreen (including reference designators), paste
 openings, copper, solder mask, outline and drill files stay unchanged.
 
+For a stencil that matches the build, add `skip_unfitted_paste: true`. The paste layers then
+leave out the pads and paste artwork of parts the variant does not fit. Without a variant, Base
+applies, so parts marked **Do not populate** are left out. Paste drawn on the board itself stays,
+and so does every other file. The option is off by default, and an export
+without it is unchanged. **Output Setup** has no control for it yet.
+
+To see whether a finished package left that paste out, read its manifest. It has
+`skip_unfitted_paste: true` when the option was on; a manifest without the field means `false`.
+Where you find the manifest depends on the reply:
+
+| Export | Where to look |
+| --- | --- |
+| File list (no `format`) | `fabrication.manifest` |
+| `format: "zip"` | `manifest.json` inside the archive. The reply itself has only `file` and does not say whether the option was on. |
+| Saved recipe, with or without `format: "zip"` | Also `fabrication.run`, which repeats the manifest's fields |
+
 For a panel, add this `panel` object to `configuration` or to the `content` of
 `pcb.set_output_recipe`, then export with the saved recipe ID:
 

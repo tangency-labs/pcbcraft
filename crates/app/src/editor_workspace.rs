@@ -119,7 +119,7 @@ pub(super) struct EditorViews {
 #[derive(Debug)]
 struct ReportProbe {
     source: ViewInput,
-    drc_finding: Option<usize>,
+    drc_finding: Option<(u64, usize)>,
     board: BoardTarget,
     schematic: HashMap<SheetTarget, (Point, Arc<Selection>)>,
     first_sheet: Option<SheetTarget>,
@@ -751,9 +751,16 @@ impl EditorViews {
         if self.net_probe.is_some() && !self.net_probe_current(session) {
             self.net_probe = None;
         }
+        self.drop_stale_report_probe(session);
+    }
+
+    /// Clear a captured report probe whose source or DRC report is no longer current.
+    pub(super) fn drop_stale_report_probe(&mut self, session: &Session) -> bool {
         if self.report_probe.as_ref().is_some_and(|probe| !self.probe_is_current(probe, session)) {
             self.report_probe = None;
+            return true;
         }
+        false
     }
 
     /// Explicit component navigation addresses all open documents, including parked board tabs.
@@ -955,9 +962,15 @@ impl EditorViews {
     /// views still reveal the linked parts.
     pub(super) fn probe_drc_finding(&mut self, source: ViewId, board: BoardTarget, index: usize, session: &Session) {
         let Some(view) = session.project().and_then(|project| project.board_view(board)) else { return };
-        let Some(items) = self.view(source).and_then(|view| view.board.drc.finding_items(session, board, index)) else { return };
+        let Some((generation, items)) = self.view(source).and_then(|view| {
+            let generation = view.board.drc.finding_generation(session, board, index)?;
+            let items = view.board.drc.finding_items(session, board, index)?;
+            Some((generation, items))
+        }) else {
+            return;
+        };
         let (parts, footprints) = Self::resolve_drc_items(items, view);
-        self.show_report_probe(source, board, &parts, footprints, view, session, Some(index));
+        self.show_report_probe(source, board, &parts, footprints, view, session, Some((generation, index)));
     }
 
     /// Recognize DRC footprint and pad addresses, not track/via IDs, text or coordinates.
@@ -986,7 +999,7 @@ impl EditorViews {
         footprints: BTreeSet<String>,
         project: BoardView<'_>,
         session: &Session,
-        drc_finding: Option<usize>,
+        drc_finding: Option<(u64, usize)>,
     ) {
         let Some(input) = self.view(source).and_then(|view| view.input(session)) else { return };
         if self.owner(source).is_none() {
@@ -1032,14 +1045,16 @@ impl EditorViews {
         }
     }
 
-    /// Do not paint a captured report after an edit, reopen or change of source document.
+    /// Do not paint a captured report after an edit, reopen, report replacement or change of source document.
     fn probe_is_current(&self, probe: &ReportProbe, session: &Session) -> bool {
         let source = probe.source.view();
         self.owner(source).is_some()
             && self.view(source).is_some_and(|view| {
                 // Fill authority can change without advancing the view's revision.
                 view.accepts(probe.source, session)
-                    && probe.drc_finding.is_none_or(|index| view.board.drc.finding_items(session, probe.board, index).is_some())
+                    && probe
+                        .drc_finding
+                        .is_none_or(|(generation, index)| view.board.drc.finding_generation(session, probe.board, index) == Some(generation))
             })
     }
 
@@ -2178,7 +2193,11 @@ impl PcbApp {
         let focused_pane = self.preferences.panel_placement == crate::preferences::PanelPlacement::FocusedPane;
         let panel_rects: Vec<_> = panes.iter().filter(|(id, _)| !focused_pane || *id == self.views.active.id()).map(|(_, rect)| *rect).collect();
         let panel_bounds = if focused_pane { panel_rects.first().copied().unwrap_or(area) } else { area };
-        let area = editor::panel_area(panel_bounds, &panel_rects, headers, ui.spacing().item_spacing.y);
+        let panel_canvas = editor::panel_area(panel_bounds, &panel_rects, headers, ui.spacing().item_spacing.y);
+        let mut area = panel_canvas;
+        if board && let Some(height) = self.views.active.board.drc.lower_strip(panel_canvas) {
+            area.max.y -= height;
+        }
         self.refresh_comments();
         use crate::workspace_panels::BROWSER;
         for panel in &mut self.views.active.panels {
@@ -2198,7 +2217,7 @@ impl PcbApp {
                     &slot_panels,
                     [false, self.properties_open, self.views.active.filters_open, false, self.net_inspector.open, self.comments.open, false],
                     true,
-                    0.,
+                    [0.; 2],
                     catalog,
                 )
             },
@@ -2326,16 +2345,22 @@ impl PcbApp {
         let mut compare_focus = None;
         if board && board_panel.is_some() {
             use pcbcraft_chrome::workspace::panels::Position;
-            let mut drc_area = area;
-            let bottom = slot_panels
-                .iter()
-                .zip(cards)
-                .filter(|(panel, rect)| panel.position() == Position::Right && rect.is_positive())
-                .map(|(_, rect)| rect.bottom())
-                .reduce(f32::max);
-            if let Some(bottom) = bottom {
-                drc_area.min.y = bottom + if compact { 0. } else { 8. };
-            }
+            // Respect the same window-edge vs focused-pane preference as the other cards.
+            let drc = &mut self.views.active.board.drc;
+            drc.canvas = panel_canvas;
+            let below_cards = |mut canvas: Rect, side: Position| {
+                let bottom = slot_panels
+                    .iter()
+                    .zip(cards)
+                    .filter(|(panel, rect)| panel.position() == side && side != Position::Floating && rect.is_positive())
+                    .map(|(_, rect)| rect.bottom())
+                    .reduce(f32::max);
+                if let Some(bottom) = bottom {
+                    canvas.min.y = bottom + if compact { 0. } else { 8. };
+                }
+                canvas
+            };
+            let drc_area = below_cards(panel_canvas, drc.panel.position());
             let target = self.views.active.board.target;
             let view = self.views.active.id();
             if self.views.active.board.drc.refresh_hidden_layers_hint(
@@ -2371,9 +2396,10 @@ impl PcbApp {
             covered.push(self.views.active.board.drc.rect);
             #[cfg(not(target_arch = "wasm32"))]
             let verification_area = if self.views.active.board.reference_check.open || self.views.active.board.compare.open {
-                crate::workspace_panels::verification_area(area, drc_area, &covered)
+                // Reference Copper and Compare dock on the right regardless of DRC's saved position.
+                crate::workspace_panels::verification_area(area, below_cards(area, Position::Right), &covered)
             } else {
-                drc_area
+                area
             };
             #[cfg(not(target_arch = "wasm32"))]
             if self.views.active.board.reference_check.open
@@ -2438,6 +2464,12 @@ impl PcbApp {
         docked.extend(docked_tree);
         if let Some((_, rect)) = catalog {
             docked.push(rect);
+        }
+        if board
+            && self.views.active.board.drc.panel.position() != pcbcraft_chrome::workspace::panels::Position::Floating
+            && self.views.active.board.drc.rect.is_positive()
+        {
+            docked.push(self.views.active.board.drc.rect);
         }
         let mut previous_render_cards = None;
         if let Some(host) = self.views.hosts.get_mut(&self.views.host) {
@@ -2579,7 +2611,30 @@ impl PcbApp {
                         if invalidated {
                             view.cancel_board_pending_frame();
                         }
+                        let drc = &mut view.board.drc;
+                        // Match Camera::set_uncovered: a stationary floating card can leave the same
+                        // clear strip on screen while a resize moves the canvas projection origin.
+                        let relative = uncovered.translate(-canvas.center().to_vec2());
+                        let changed = drc.uncovered.replace(relative).is_some_and(|old| old != relative);
+                        // A queued Fit or center takes precedence over automatic DRC framing.
+                        let pending = view.camera.navigation_pending();
                         let settled = view.camera.set_uncovered(canvas, uncovered);
+                        // Reframe only when layout changes; ordinary pan and zoom stay under user control.
+                        if changed
+                            && !pending
+                            && uncovered.is_positive()
+                            && let Some(index) = drc.focused()
+                            && let Some(target) = view.board.target
+                            && let Some(items) = drc.finding_items(&self.session, target, index)
+                            && let Some(board) = self.session.project().and_then(|p| p.board_view(target))
+                        {
+                            let bounds = view.camera.board_finding_bounds(board, items);
+                            if bounds.is_finite() {
+                                view.camera.frame_bounds(bounds);
+                            } else if let Some((at, _)) = drc.markers(Some(target), &self.session).into_iter().find(|(_, focus)| *focus) {
+                                view.camera.center_on(at);
+                            }
+                        }
                         let cleared = !view.camera.has_pending_frame() && view.board.drc.clear_deferred_frame_hint();
                         if invalidated || settled || cleared {
                             ui.ctx().request_repaint();
@@ -3013,5 +3068,106 @@ mod tests {
             let PaintHighlight::Shared(highlight) = views.board_paint_highlight(pcb, &session) else { panic!("must reuse report placements") };
             assert!(Arc::ptr_eq(&highlight, &report.footprints));
         }
+    }
+
+    /// Filtering out the focused DRC finding so another finding moves into row 0 without editing
+    /// the board must clear the linked pane's stale highlight until the new finding is probed.
+    #[test]
+    fn drc_report_replacement_clears_stale_linked_pane_highlight_at_same_index() {
+        let mut session = Session::default();
+        session.apply("project.new", &json!({"create_board":true})).unwrap();
+        // Place R1 outside the board outline (OutsideBoard) and R2/R3 overlapping inside
+        // (CourtyardOverlap) so filtering between the two kinds moves a different finding into row 0.
+        let mut symbols = Vec::new();
+        for (sym_x, fp_x, fp_y) in [(0, -50_000_000, 20_000_000), (15_000_000, 15_000_000, 20_000_000), (30_000_000, 16_950_000, 20_000_000)] {
+            let revision = session.revision();
+            session.apply(pcbcraft_engine::PLACE_RESISTOR, &json!({"x_nm":sym_x,"y_nm":0,"expected_revision":revision})).unwrap();
+            let symbol = session.project().unwrap().symbols().last().unwrap().id();
+            let revision = session.revision();
+            let params = json!({
+                "symbol": symbol,
+                "definition": "resistor-0402",
+                "mapping": {"1": "2", "2": "1"},
+                "x_nm": fp_x,
+                "y_nm": fp_y,
+                "expected_revision": revision,
+            });
+            session.apply(pcbcraft_engine::PLACE_FOOTPRINT, &params).unwrap();
+            symbols.push(symbol);
+        }
+        let revision = session.revision();
+        session
+            .apply(
+                pcbcraft_engine::INITIALIZE_BOARD_SETUP,
+                &json!({"copper_layers":2,"resolve_existing_footprints":true,"expected_revision":revision}),
+            )
+            .unwrap();
+        let revision = session.revision();
+        session.apply(pcbcraft_engine::board::update::INITIALIZE_BASELINE, &json!({"expected_revision":revision})).unwrap();
+        let outline = session
+            .project()
+            .unwrap()
+            .boards()
+            .next()
+            .unwrap()
+            .layers()
+            .into_iter()
+            .find(|layer| layer.purpose == pcbcraft_engine::board::setup::LayerPurpose::Outline)
+            .unwrap()
+            .id;
+        let points =
+            [(0, 0), (40, 0), (40, 40), (0, 40)].map(|(x, y)| pcbcraft_engine::schematic::Point { x_nm: x * 1_000_000, y_nm: y * 1_000_000 });
+        let revision = session.revision();
+        session.apply(pcbcraft_engine::ADD_DRAWING, &json!({"layer":outline,"points":points,"closed":true,"expected_revision":revision})).unwrap();
+
+        let board = session.project().unwrap().board_target().unwrap();
+        let footprints: Vec<_> = session.project().unwrap().board_view(board).unwrap().footprint_ids().collect();
+        assert_eq!(footprints.len(), 3);
+
+        let mut views = EditorViews::default();
+        views.bind_opened_project(&session);
+        let schematic = views.active.id();
+        let pcb = views.open_beside(schematic).unwrap();
+        views.switch_workspace(pcb, Workspace::Board, &session);
+
+        // Run unfiltered DRC on the board pane and wait for completion.
+        let run_and_poll = |views: &mut EditorViews, session: &Session| {
+            let started = std::time::Instant::now();
+            while views.view_mut(pcb).unwrap().board.drc.poll(session, Some(board)) {
+                assert!(started.elapsed() < std::time::Duration::from_secs(10), "DRC did not finish");
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        };
+        views.view_mut(pcb).unwrap().board.drc.run(&session, board).unwrap();
+        run_and_poll(&mut views, &session);
+
+        // Unfiltered row 0 is R1's OutsideBoard finding; probe it and check linked highlights.
+        let first_report = views.view(pcb).unwrap().board.drc.report().unwrap();
+        assert_eq!(first_report.violations[0].kind, pcbcraft_engine::board::drc::Kind::OutsideBoard);
+        views.probe_drc_finding(pcb, board, 0, &session);
+        assert_eq!(views.schematic_paint_highlight(schematic, &session).symbols, BTreeSet::from([symbols[0].clone()]));
+        assert_eq!(views.board_paint_highlight(pcb, &session).clone(), BTreeSet::from([footprints[0].clone()]));
+
+        // Filter to CourtyardOverlap so R2/R3 becomes row 0 without editing the board.
+        let mut filter = pcbcraft_engine::board::drc::Filter::default();
+        filter.kinds.insert(pcbcraft_engine::board::drc::Kind::CourtyardOverlap);
+        let rev_before = session.revision();
+        views.view_mut(pcb).unwrap().board.drc.run_filtered(&session, board, filter).unwrap();
+        run_and_poll(&mut views, &session);
+        assert_eq!(session.revision(), rev_before, "filtering must not edit the board");
+
+        let second_report = views.view(pcb).unwrap().board.drc.report().unwrap();
+        assert_eq!(second_report.violations[0].kind, pcbcraft_engine::board::drc::Kind::CourtyardOverlap);
+
+        // Before probing the new row 0, the linked pane must no longer keep R1's stale highlight.
+        assert!(views.schematic_paint_highlight(schematic, &session).symbols.is_empty());
+        assert!(views.board_paint_highlight(pcb, &session).is_empty());
+        assert!(views.drop_stale_report_probe(&session));
+        assert!(views.report_probe.is_none());
+
+        // Probing the new row 0 binds the linked pane to R2/R3.
+        views.probe_drc_finding(pcb, board, 0, &session);
+        assert_eq!(views.schematic_paint_highlight(schematic, &session).symbols, BTreeSet::from([symbols[1].clone(), symbols[2].clone()]));
+        assert_eq!(views.board_paint_highlight(pcb, &session).clone(), BTreeSet::from([footprints[1].clone(), footprints[2].clone()]));
     }
 }

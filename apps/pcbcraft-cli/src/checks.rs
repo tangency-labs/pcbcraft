@@ -349,6 +349,11 @@ fn electrical(session: &mut Session) -> Result<Checked, String> {
         let at = finding.pins.iter().flat_map(|pin| &pin.appearances).next();
         add(finding.severity, finding.rule, &what, at.map(|shown| (shown.sheet, shown.at)));
     }
+    for finding in report.label_names().into_iter().flat_map(|report| &report.findings) {
+        let what = finding.names.iter().map(|name| name.name.as_str()).collect::<Vec<_>>().join(", ");
+        let at = finding.names.iter().flat_map(|name| &name.placements).next().map(|at| (at.sheet, at.at));
+        add(finding.severity, finding.rule, &what, at);
+    }
     let unlisted = report.total_findings.saturating_sub(found.len());
     found.sort_by_key(|(severity, _)| *severity != "error");
     let unchecked = ratings.map_or(0, |report| report.total_not_checked);

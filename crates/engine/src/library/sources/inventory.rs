@@ -275,6 +275,12 @@ impl Inventory {
             .footprint()
     }
 
+    /// True when this library is a project-scoped KiCad import whose updates come only from the
+    /// project's own saved revisions, never from registered external sources.
+    pub(super) fn is_imported_library(&self, library: &str) -> bool {
+        self.imported_collections.contains_key(library)
+    }
+
     /// Project overlays are built in key order from the inventory. Look up their
     /// own highest revision even if another registration shadows that address.
     pub(super) fn latest_key<'a>(&self, pinned: &Key, catalog: &'a Catalog) -> Option<&'a Key> {

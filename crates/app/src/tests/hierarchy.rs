@@ -933,3 +933,137 @@ fn a_hierarchical_label_drag_cancels_on_focus_loss_or_disabled_input() {
         assert_eq!(h.state().session.project().unwrap().hierarchical_labels()[0].at, Point { x_nm: 0, y_nm: 0 }, "{mode}");
     }
 }
+
+/// The hierarchical label `id` of the open sheet: its facing, name, direction and anchor.
+fn label_pose(h: &Harness<'_, PcbApp>, id: u64) -> (pcbcraft_engine::schematic::PinOrientation, String, engine::Direction, Point) {
+    let project = h.state().session.project().unwrap();
+    let label = project.hierarchical_labels().iter().find(|label| label.id == id).unwrap();
+    (label.orientation(), label.name.clone(), label.direction, label.at)
+}
+
+/// R turns a hovered or selected hierarchical label a quarter turn counterclockwise about its
+/// anchor, X and Y mirror it, and each change is one undo step that keeps its name, direction
+/// and anchor. A mirror along the facing changes nothing; the ribbon's Rotate and Mirror act on
+/// the selected label (#2124).
+#[test]
+fn r_x_and_y_turn_a_hovered_or_selected_hierarchical_label() {
+    use pcbcraft_engine::schematic::PinOrientation::{Down, Left, Right, Up};
+    let grid = pcbcraft_engine::schematic::GRID_NM;
+    let mut h = hierarchy_harness(1400.);
+    let revision = h.state().session.revision();
+    h.state_mut().run(engine::ADD_LABEL, &json!({"name":"DATA","direction":"input","x_nm":0,"y_nm":0,"expected_revision":revision}));
+    h.run();
+    let id = h.state().session.project().unwrap().hierarchical_labels()[0].id;
+    let origin = Point { x_nm: 0, y_nm: 0 };
+    assert_eq!(label_pose(&h, id), (Left, "DATA".into(), engine::Direction::Input, origin));
+
+    // Hovered: R turns left to down; Undo restores the unstored default in one step.
+    let text = screen(&h, Point { x_nm: -2 * grid, y_nm: 0 });
+    h.hover_at(text);
+    h.run();
+    h.key_press(Key::R);
+    h.run();
+    assert_eq!(label_pose(&h, id), (Down, "DATA".into(), engine::Direction::Input, origin));
+    h.state_mut().run("edit.undo", &Value::Null);
+    h.run();
+    assert_eq!(label_pose(&h, id).0, Left);
+    assert_eq!(h.state().session.project().unwrap().hierarchical_labels()[0].orientation, None);
+    h.hover_at(text);
+    h.run();
+    h.key_press(Key::X);
+    h.run();
+    assert_eq!(label_pose(&h, id), (Right, "DATA".into(), engine::Direction::Input, origin));
+
+    // Selected, with the pointer away from it.
+    let at = screen(&h, Point { x_nm: 3 * grid, y_nm: 0 });
+    point_click(&mut h, at);
+    assert_eq!(h.state().views.active.schematic.selected_hierarchy, Some((crate::hierarchy::Kind::Label, id)));
+    h.hover_at(screen(&h, Point { x_nm: 0, y_nm: 8 * grid }));
+    h.run();
+    let revision = h.state().session.revision();
+    h.key_press(Key::Y);
+    h.run();
+    assert_eq!(h.state().session.revision(), revision, "Y leaves a label facing right");
+    for (key, facing) in [(Key::R, Up), (Key::Y, Down), (Key::X, Down), (Key::R, Right)] {
+        h.key_press(key);
+        h.run();
+        assert_eq!(label_pose(&h, id), (facing, "DATA".into(), engine::Direction::Input, origin), "{key:?}");
+    }
+    assert_eq!(h.state().views.active.schematic.selected_hierarchy, Some((crate::hierarchy::Kind::Label, id)));
+
+    click(&mut h, "Rotate selected object");
+    assert_eq!(label_pose(&h, id).0, Up);
+    click(&mut h, "Mirror selected symbol top to bottom (Y)");
+    assert_eq!(label_pose(&h, id).0, Down);
+    click(&mut h, "Mirror selected symbol left to right (X)");
+    assert_eq!(label_pose(&h, id), (Down, "DATA".into(), engine::Direction::Input, origin));
+}
+
+/// The sheet pin's label ID, position and edge on the open parent sheet.
+fn pin_pose(h: &Harness<'_, PcbApp>, pin: u64) -> (Point, pcbcraft_engine::hierarchy::PinEdge) {
+    let project = h.state().session.project().unwrap();
+    let block = &project.sheet_symbols()[0];
+    project.sheet_pins(block).find(|candidate| candidate.label.id == pin).map(|candidate| (candidate.at, candidate.edge)).unwrap()
+}
+
+/// X moves a hovered or selected sheet pin on a left or right edge to the opposite edge at the
+/// same height, and Y does the same between top and bottom. The other mirror and R leave the
+/// pin where it is with a short message, and each move is one undo step (#2124).
+#[test]
+fn x_and_y_move_a_sheet_pin_to_the_opposite_edge_and_r_explains() {
+    use pcbcraft_engine::hierarchy::PinEdge;
+    let grid = pcbcraft_engine::schematic::GRID_NM;
+    let mut h = movable_sheet(1400.);
+    let pin = wired_sheet_pin(&mut h);
+    // Without the wire, so the pin crosses the box freely.
+    h.state_mut().run("edit.undo", &Value::Null);
+    h.run();
+    let right = Point { x_nm: 16 * grid, y_nm: 4 * grid };
+    let left = Point { x_nm: 0, y_nm: 4 * grid };
+    assert_eq!(pin_pose(&h, pin), (right, PinEdge::Right));
+
+    // Hovered: X takes the pin to the left edge.
+    h.hover_at(sheet_pin_name(&h));
+    h.run();
+    h.key_press(Key::X);
+    h.run();
+    assert_eq!(pin_pose(&h, pin), (left, PinEdge::Left));
+
+    // Selected, with the pointer away: Y and R change nothing and say why; X takes it back.
+    let at = screen(&h, Point { x_nm: 3 * grid / 2, y_nm: 4 * grid });
+    point_click(&mut h, at);
+    assert_eq!(h.state().views.active.schematic.selected_hierarchy, Some((crate::hierarchy::Kind::SheetPin, pin)));
+    h.hover_at(screen(&h, Point { x_nm: 30 * grid, y_nm: 20 * grid }));
+    h.run();
+    let before = h.state().session.snapshot().unwrap();
+    h.key_press(Key::Y);
+    h.run();
+    assert!(Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()), "Y on a left-edge pin");
+    assert!(h.state().message.as_deref().is_some_and(|message| message.contains("Mirror X")), "{:?}", h.state().message);
+    h.state_mut().message = None;
+    h.key_press(Key::R);
+    h.run();
+    assert!(Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()), "R on a sheet pin");
+    assert!(h.state().message.as_deref().is_some_and(|message| message.contains("another edge")), "{:?}", h.state().message);
+    h.state_mut().message = None;
+    click(&mut h, "Mirror selected symbol left to right (X)");
+    assert_eq!(pin_pose(&h, pin), (right, PinEdge::Right));
+    h.state_mut().run("edit.undo", &Value::Null);
+    h.run();
+    assert_eq!(pin_pose(&h, pin), (left, PinEdge::Left));
+
+    // On the top edge, Y moves it to the bottom at the same position along the edge.
+    let revision = h.state().session.revision();
+    let block = h.state().session.project().unwrap().sheet_symbols()[0].id;
+    h.state_mut().run(
+        engine::MOVE_SHEET_PIN,
+        &json!({"id":format!("sheet-symbol-{block}"),"pin":format!("label-{pin}"),"x_nm":6*grid,"y_nm":0,"expected_revision":revision}),
+    );
+    h.run();
+    assert_eq!(pin_pose(&h, pin), (Point { x_nm: 6 * grid, y_nm: 0 }, PinEdge::Top));
+    h.hover_at(screen(&h, Point { x_nm: 30 * grid, y_nm: 20 * grid }));
+    h.run();
+    h.key_press(Key::Y);
+    h.run();
+    assert_eq!(pin_pose(&h, pin), (Point { x_nm: 6 * grid, y_nm: 10 * grid }, PinEdge::Bottom));
+}
