@@ -518,6 +518,57 @@ fn metal_base_configured_fabrication_omits_bottom_and_drill_and_refuses_drilled_
     assert!(Arc::ptr_eq(&s.snapshot().unwrap(), &before));
 }
 
+/// A complete default metal-base package passes the Manufacturing preflight: its manifest records
+/// the construction, so the omitted bottom copper and drill files are not reported missing. Its
+/// top copper and outline stay required, a selected export does not record the construction, and a
+/// rigid package still needs both omitted files.
+#[test]
+fn metal_base_default_package_passes_preflight_without_weakening_rigid_checks() {
+    use crate::board::fabrication::{
+        Archive, Manifest,
+        review::{Finding, Package},
+    };
+
+    let mut s = session(2);
+    let export = |s: &Session| {
+        let archive = s.export_fabrication_archive(&json!({})).unwrap();
+        (s.export_fabrication(&json!({})).unwrap(), Package::read(archive.bytes()).unwrap())
+    };
+    outline(&mut s);
+    let (rigid_files, rigid) = export(&s);
+    assert!(rigid.findings.is_empty(), "{:#?}", rigid.findings);
+    let report = s.execute(crate::EXPORT_FABRICATION, &json!({})).unwrap();
+    assert!(report["fabrication"]["manifest"].get("metal_base").is_none());
+    let front_only: Vec<_> =
+        rigid_files.into_iter().filter(|file| !file.contents.contains("Copper,L2,Bot") && !file.name.ends_with(".drl")).collect();
+    let package = Package::read(Archive::new(&front_only).unwrap().bytes()).unwrap();
+    assert_eq!(package.findings, [Finding::MissingBottomCopper, Finding::MissingPlatedDrill]);
+
+    let candidate = aluminium(&s);
+    apply(&mut s, SET_BOARD_SETUP, json!({"setup":candidate}));
+    let (files, package) = export(&s);
+    assert!(!package.selected_outputs);
+    assert!(package.findings.is_empty(), "{:#?}", package.findings);
+    let report = s.execute(crate::EXPORT_FABRICATION, &json!({})).unwrap();
+    assert_eq!(report["fabrication"]["manifest"]["metal_base"], true);
+
+    for (member, finding) in [("Copper,L1,Top", Finding::MissingTopCopper), ("Profile,NP", Finding::MissingOutline)] {
+        let partial: Vec<_> = files.iter().filter(|file| !file.contents.contains(member)).cloned().collect();
+        assert_eq!(partial.len() + 1, files.len());
+        let mut manifest = Manifest::from_outputs(&partial, false);
+        manifest.metal_base = true;
+        let package = Package::read(Archive::with_manifest(&partial, &manifest).unwrap().bytes()).unwrap();
+        assert_eq!(package.findings, [finding]);
+    }
+
+    let board = s.project().unwrap().board_target().unwrap().board;
+    let top = s.project().unwrap().board_setup().unwrap().copper_stack().next().unwrap().layer;
+    let configuration = json!({"board":board,"name":"Front","file_stem":"front","units":"mm","gerber_layers":[top],"drill":false});
+    let report = s.execute(crate::EXPORT_FABRICATION, &json!({"configuration":configuration})).unwrap();
+    assert_eq!(report["fabrication"]["manifest"]["selected_outputs"], true);
+    assert!(report["fabrication"]["manifest"].get("metal_base").is_none());
+}
+
 /// Panel tooling holes are non-plated drill features and must be refused on a metal-base board
 /// whether or not the fabrication recipe enables drill output.
 #[test]

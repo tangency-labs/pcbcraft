@@ -343,7 +343,7 @@ impl Package {
         }
         let unverified = netlist.map_or_else(|| Ok(Vec::new()), |records| test_netlist::require_drill_hits(&records, &layers))?;
         let bounds = layers.iter().flat_map(|layer| layer.marks.iter().map(Mark::bounds)).reduce(merge_bounds);
-        let mut findings = preflight(&layers, manifest.selected_outputs);
+        let mut findings = preflight(&layers, &manifest);
         findings.extend(unverified);
         Ok(Self {
             generator_version: manifest.generator_version,
@@ -428,15 +428,17 @@ fn read_via_protection(text: &str, budget: &mut usize) -> Result<BTreeSet<(i64, 
 /// Check the presence of essential layers and closure of exported outline centerlines.
 /// The plated drill layer must be the through file: a blind or buried via file does not stand
 /// in for it, since a default package always holds one.
+/// A package of explicitly selected outputs requires no layer. A default metal-base package has
+/// neither bottom copper nor drill files, so only its top copper and outline are required.
 /// Coincident strokes contribute only one edge, independent of plot direction.
-fn preflight(layers: &[Layer], selected_outputs: bool) -> Vec<Finding> {
+fn preflight(layers: &[Layer], manifest: &Manifest) -> Vec<Finding> {
     let mut findings = Vec::new();
-    for (role, finding) in [
-        (LayerRole::TopCopper, Finding::MissingTopCopper),
-        (LayerRole::BottomCopper, Finding::MissingBottomCopper),
-        (LayerRole::PlatedDrill, Finding::MissingPlatedDrill),
+    for (role, finding, required) in [
+        (LayerRole::TopCopper, Finding::MissingTopCopper, true),
+        (LayerRole::BottomCopper, Finding::MissingBottomCopper, !manifest.metal_base),
+        (LayerRole::PlatedDrill, Finding::MissingPlatedDrill, !manifest.metal_base),
     ] {
-        if !selected_outputs && !layers.iter().any(|layer| layer.role == role && layer.drilled.is_none()) {
+        if required && !manifest.selected_outputs && !layers.iter().any(|layer| layer.role == role && layer.drilled.is_none()) {
             findings.push(finding);
         }
     }
@@ -454,7 +456,7 @@ fn preflight(layers: &[Layer], selected_outputs: bool) -> Vec<Finding> {
         }
     }
     if profiles.is_empty() {
-        if !selected_outputs {
+        if !manifest.selected_outputs {
             findings.push(Finding::MissingOutline);
         }
     } else if degrees.is_empty() {

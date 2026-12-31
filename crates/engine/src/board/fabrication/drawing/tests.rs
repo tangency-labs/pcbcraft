@@ -112,6 +112,8 @@ fn the_stackup_states_board_setup_and_marks_the_unknown() {
     assert_eq!(line(&stated.bytes, &names[1])[1], "Copper");
 }
 
+/// For an aluminium and a copper base, the stackup table lists a `Thermal dielectric` row 0.1 mm
+/// thick, then an `Aluminium base` or `Copper base` row 1.5 mm thick that names its material.
 #[test]
 fn metal_base_drawing_names_the_substrate_and_thermal_dielectric() {
     let s = fixture();

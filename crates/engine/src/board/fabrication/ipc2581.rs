@@ -481,9 +481,10 @@ impl BoardView<'_> {
     ///
     /// # Errors
     ///
-    /// Refuses what the Gerber export refuses, a board in more than one piece, a board whose
-    /// parts no longer match the schematic, whose bill of materials would be wrong, and duplicate
-    /// references in the exported bill of materials or placements.
+    /// Returns [`CommandError::Unavailable`] for a metal-base stackup, which this export cannot
+    /// describe yet. Also refuses what the Gerber export refuses, a board in more than one piece,
+    /// a board whose parts no longer match the schematic, whose bill of materials would be wrong,
+    /// and duplicate references in the exported bill of materials or placements.
     fn ipc2581(self, variant: Option<&assembly::variants::Variant>) -> Result<Export, CommandError> {
         let project = self.project();
         if self.setup().is_some_and(|setup| setup.has_metal_base()) {

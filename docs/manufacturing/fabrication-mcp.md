@@ -198,7 +198,10 @@ same capture: `generator_version` and ordered `files` records with `name`,
 `size_bytes` and lowercase hexadecimal `sha256` of the uncompressed UTF-8 bytes.
 It lists the generated files. An explicit `configuration` or saved `recipe` also
 sets `selected_outputs: true`, so Manufacturing checks the included files without
-requiring all files in the default set. Clients that used
+requiring all files in the default set. A default export of a
+[single-copper metal-base board](../pcb/board-materials.md#single-copper-metal-base)
+sets `metal_base: true` instead, so Manufacturing does not report its omitted bottom
+copper and plated drill files as missing. Clients that used
 `fabrication.manifest.archive` must adapt: the outer ZIP name, size and digest are
 no longer reported. Member records are independent of the ZIP filename. They
 support byte checks. Source identity and design-check freshness are reported in

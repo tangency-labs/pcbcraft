@@ -152,6 +152,10 @@ pub struct Manifest {
     /// The member list was explicitly configured and may describe a partial package.
     #[serde(default, skip_serializing_if = "is_false")]
     pub selected_outputs: bool,
+    /// A default export of a single-copper metal-base board, whose complete file set has no
+    /// bottom copper and no drill files. Rigid and explicitly selected packages omit it.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub metal_base: bool,
     /// Named build selected for this export. Base retains the legacy manifest.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub variant: Option<Uuid>,
@@ -163,7 +167,7 @@ pub struct Manifest {
     pub test_netlist_origin: Option<OriginRecord>,
 }
 
-/// Omit the selection marker from legacy default manifests.
+/// Omit an unset marker, so a default rigid manifest keeps its legacy form.
 fn is_false(value: &bool) -> bool {
     !value
 }
@@ -190,6 +194,7 @@ impl Manifest {
         Self {
             generator_version: env!("CARGO_PKG_VERSION").into(),
             selected_outputs,
+            metal_base: false,
             variant: None,
             origin_record: None,
             test_netlist_origin: None,
@@ -2240,6 +2245,7 @@ impl Session {
         }
         let fabrication = view.fabrication_selection(selection, variant).map_err(CommandError::Unavailable)?;
         let mut manifest = Manifest::from_outputs(&fabrication.files, has_selection(params));
+        manifest.metal_base = !manifest.selected_outputs && view.setup().is_some_and(super::setup::BoardSetup::has_metal_base);
         manifest.variant = variant.map(|build| build.id);
         manifest.set_fabrication_origin(fabrication.origin.record().map_err(CommandError::Unavailable)?);
         let archive = match content.as_ref().filter(|content| content.assembly_layers) {

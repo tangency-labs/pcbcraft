@@ -292,7 +292,7 @@ fn dimensions(key: &'static str, value: i64, tolerance: i64) -> Vec<(&'static st
     vec![(key, decimal(value, 6)), ("tolPlus", decimal(tolerance, 6)), ("tolMinus", decimal(tolerance, 6))]
 }
 
-/// Read the tolerance shared by the two physical stratum variants.
+/// Read the symmetric thickness tolerance a stratum records, `None` when it is not specified.
 fn stratum_tolerance(stratum: &Stratum) -> Option<i64> {
     match stratum {
         Stratum::Copper { thickness_tolerance_nm, .. }
