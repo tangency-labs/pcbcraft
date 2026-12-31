@@ -1099,6 +1099,41 @@ fn legs_touching_through_their_width_keep_the_copper_between_them() {
     assert_eq!(path["object_total"], 7, "every drawn track is on the path");
 }
 
+/// Two rounded corners with a straight shorter than the track width between them are measured
+/// along the drawn copper. The arcs overlap through their width across that straight, which is no
+/// shortcut, since it already joins them.
+#[test]
+fn arcs_touching_through_their_width_keep_the_straight_between_them() {
+    const RADIUS: i64 = 300_000;
+    for straight in [20_000, 120_000, 180_000, 220_000] {
+        let mut session = routed_fixture();
+        let layer = copper_layers(&session)[0];
+        let (_, pads, target) = net_pads(&session);
+        let (from, to) = (pads[0].1.clone(), pads[2].1.clone());
+        let (a, b) = (center(&session, &from), center(&session, &to));
+        let low = a.y_nm - 3_000_000;
+        let (left, right) = (a.x_nm + (b.x_nm - a.x_nm) / 3, a.x_nm + 2 * (b.x_nm - a.x_nm) / 3);
+        let top = low - 2 * RADIUS - straight;
+        let points = [
+            a,
+            Point { x_nm: a.x_nm, y_nm: low },
+            Point { x_nm: left, y_nm: low },
+            Point { x_nm: left, y_nm: top },
+            Point { x_nm: right, y_nm: top },
+            Point { x_nm: right, y_nm: low },
+            Point { x_nm: b.x_nm, y_nm: low },
+            b,
+        ];
+        let params = json!({"layer":layer,"points":points,"width_nm":200_000,"corner_radius_nm":RADIUS,"expected_revision":session.revision()});
+        session.apply(ADD_TRACKS, &params).unwrap();
+        assert_eq!(view(&session).arc_tracks().len(), 6);
+        let reply = measure(&mut session, &target, Some((&from, &to))).unwrap();
+        let (path, totals) = (&reply["route_length"]["path"], &reply["route_length"]["totals"]);
+        assert_eq!(path["status"], "measured", "{straight}: {}", path["reasons"]);
+        assert!((nm(&path["length_nm"]) - nm(&totals["length_nm"])).abs() <= 1, "{straight}: {path} against {totals}");
+    }
+}
+
 /// A route whose two tips both reach another route's side through their width gives two
 /// competing connections. Both join, so the path is `ambiguous` whatever the item order,
 /// rather than measured through whichever contact came first.

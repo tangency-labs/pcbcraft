@@ -1349,7 +1349,7 @@ pub(crate) fn topology_in(
     Ok(Topology { builder, edges, tracks: member_tracks, vias: member_vias, capped: false, zone_touched, stackup })
 }
 
-/// Join the straight track pairs that touch only through their width, for the route
+/// Join the pairs of tracks and arcs that touch only through their width, for the route
 /// measurements, but only those not yet connected some other way. Two pieces of one route
 /// whose copper overlaps across a short leg, corner cut or jog are already connected along
 /// the route's centreline: joining them as well would turn the copper between the two
@@ -1388,11 +1388,15 @@ fn join_width_contacts(
             reach[b] = a;
         }
     }
-    // A straight track's start node: every member track's ends were allocated up front.
+    // The start node of a straight track or arc: every member's ends were allocated up front.
     let start_node = |builder: &Builder, index: usize| -> Option<usize> {
         let id = geometry.items[index].name.parse::<Uuid>().ok()?;
-        let track = tracks.get(&id)?;
-        builder.nodes.get(&NodeKey::Point { layer: track.layer, x: track.start.x_nm, y: track.start.y_nm }).copied()
+        let (layer, start) = match (tracks.get(&id), arcs.get(&id)) {
+            (Some(track), _) => (track.layer, track.start),
+            (_, Some(arc)) => (arc.layer, arc.start),
+            _ => return None,
+        };
+        builder.nodes.get(&NodeKey::Point { layer, x: start.x_nm, y: start.y_nm }).copied()
     };
     // Each track or arc's own copper joins its ends and every split on it.
     let mut own: Vec<(usize, usize)> = Vec::new();
@@ -1763,12 +1767,9 @@ fn join_pair(
             return Ok(());
         }
     }
-    // Two straight tracks touching only through their width wait until every centreline
+    // Two tracks or arcs touching only through their width wait until every centreline
     // contact is known; see [`join_width_contacts`].
-    if builder.defer_width
-        && witness_gap > CENTERLINE_MEET_NM
-        && [left, right].iter().all(|item| item.kind == ObjectKind::Track && item.contour.arc_geometry().is_none())
-    {
+    if builder.defer_width && witness_gap > CENTERLINE_MEET_NM && [left, right].iter().all(|item| item.kind == ObjectKind::Track) {
         builder.width_contacts.push((a, b));
         return Ok(());
     }
