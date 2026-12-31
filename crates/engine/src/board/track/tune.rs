@@ -850,8 +850,8 @@ pub(crate) fn plan(source: &crate::board::work::Source, params: &Value) -> Resul
     let touching: BTreeSet<usize> =
         query.probe(&source.contour, &source.layers, Some(index))?.decisions.iter().filter(|d| d.touches).map(|d| d.second).collect();
     // Without a net the tracks joined there need their clearance from the bumps.
-    let leads_for = |spec: &Spec| (corners == Corners::Round && nets.len() == 1).then(|| leads(spec, &query, &touching));
-    spec.leads_nm = leads_for(&spec);
+    let short_leads = corners == Corners::Round && nets.len() == 1;
+    spec.leads_nm = short_leads.then(|| leads(&spec, &query, &touching));
     if at_most {
         spec.add_nm = meander::at_most(&spec, add).map_err(CommandError::InvalidParams)?;
     }
@@ -862,7 +862,11 @@ pub(crate) fn plan(source: &crate::board::work::Source, params: &Value) -> Resul
         check_clear(&placed, &plan)?;
         Ok(plan)
     };
-    let plan = if layout == Layout::Fit { meander::fitting(&spec, near, leads_for, attempt) } else { attempt(&spec) }?;
+    let plan = if layout == Layout::Fit {
+        meander::fitting(&spec, near, |spec| short_leads.then(|| leads(spec, &query, &touching)), attempt)
+    } else {
+        attempt(&spec)
+    }?;
     drop(query);
 
     let dry_run = params["dry_run"].as_bool() == Some(true);
