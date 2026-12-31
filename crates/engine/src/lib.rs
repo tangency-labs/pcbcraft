@@ -18,6 +18,8 @@ pub mod clipboard_text;
 pub mod command_api;
 pub mod command_rank;
 pub mod command_search;
+mod created;
+use created::Created;
 pub mod decoupling;
 pub mod design_rules;
 pub mod directives;
@@ -10484,6 +10486,10 @@ pub struct Session {
     /// Nets the latest [`Self::apply`] left without any authored name. Each `apply` replaces
     /// it; `execute` replies take it and the editor reads it after its own commands.
     net_names_lost: Vec<net_labels::name_loss::NetNameLoss>,
+    /// The [`Created`] object of the latest [`Self::apply`], if it made one, including one made in
+    /// a sheet transaction. Each `apply` and `execute` clears it first and `execute` replies take
+    /// it; never part of a document or history snapshot.
+    created: Option<Created>,
     /// Why the latest prepared edit could not embed each model it newly pins in Embed, taken
     /// when an edit publishes; never part of a document or history snapshot.
     model_refusals: std::sync::Mutex<Vec<(library::parts::Reference, String)>>,
@@ -10534,6 +10540,7 @@ impl Session {
             observer: None,
             wire_lineage: None,
             net_names_lost: Vec::new(),
+            created: None,
             model_refusals: std::sync::Mutex::new(Vec::new()),
             model_notices: (0, Vec::new()),
             model_reads: Default::default(),
@@ -11324,6 +11331,10 @@ impl Session {
     /// still through or along a symbol body or over a pin after the cleanup, and
     /// `wire_cleanup.skipped_locked_wires`, the selected locked wires it left as drawn.
     /// `schematic.place_part` adds `placed_part`, naming the new part and each placed unit's symbol ID.
+    /// The schematic commands that create an object name it:
+    /// `schematic.create_sheet` adds `sheet_id` and `sheet_symbol_id`,
+    /// `schematic.add_hierarchical_label` adds `label_id`, `schematic.place_text` adds `text_id`
+    /// and `schematic.place_symbol` adds `symbol_id`.
     /// `pcb.apply_update` adds `board_update_result`: `complete` when no preview change is left
     /// pending, and `remaining_changes`, the preview rows left blocked or excluded.
     /// An edit that leaves a named net connected but without any label or power symbol adds
@@ -11343,11 +11354,14 @@ impl Session {
     /// `inspect` so native callers can time inspection separately without introducing a clock in
     /// the engine crate.
     /// A reply to an edit that left a named net connected but unnamed carries `net_names_lost`
-    /// (see [`Self::take_net_names_lost`]).
+    /// (see [`Self::take_net_names_lost`]), and a reply to a creating schematic command names the
+    /// new object, as in `execute`.
     pub fn execute_with_inspector(&mut self, id: &str, params: &Value, inspect: impl FnMut(&Self) -> Value) -> Result<Value, CommandError> {
         self.net_names_lost.clear();
+        self.created = None;
         let mut reply = self.route_execute(id, params, inspect)?;
         self.attach_net_names_lost(&mut reply);
+        self.attach_created(&mut reply);
         self.attach_off_sheet(id, params, &mut reply);
         Ok(reply)
     }
@@ -12129,13 +12143,16 @@ impl Session {
     /// Every other command returns the revision from [`Self::apply`].
     /// Scope and stale-revision refusals come first, as in `execute`.
     /// A reply to an edit that left a named net connected but unnamed carries `net_names_lost`.
+    /// The schematic commands that create an object add its ID fields as `execute` does.
     /// As in `execute`, `schematic.place_symbol`, `schematic.place_part`, `schematic.place_unit` and `schematic.place_resistor`
     /// add `off_sheet`, with the paper's corners, when the symbol's center is outside the paper of the
     /// sheet they addressed; the placement is kept.
     pub fn execute_without_inspection(&mut self, id: &str, params: &Value) -> Result<Value, CommandError> {
         self.net_names_lost.clear();
+        self.created = None;
         let mut reply = self.route_without_inspection(id, params)?;
         self.attach_net_names_lost(&mut reply);
+        self.attach_created(&mut reply);
         self.attach_off_sheet(id, params, &mut reply);
         Ok(reply)
     }
@@ -12351,6 +12368,7 @@ impl Session {
     /// records it for [`Self::take_net_names_lost`]; every call first clears the earlier record.
     pub fn apply(&mut self, id: &str, params: &Value) -> Result<u64, CommandError> {
         self.net_names_lost.clear();
+        self.created = None;
         if id == SET_BOARD_SETUP {
             return self.apply_board_setup_with_commit(params, || Ok(()));
         }
@@ -12451,6 +12469,14 @@ impl Session {
     /// editor shows these as a status warning; `execute` replies carry them as `net_names_lost`.
     pub fn take_net_names_lost(&mut self) -> Vec<net_labels::name_loss::NetNameLoss> {
         std::mem::take(&mut self.net_names_lost)
+    }
+
+    /// Add the reply fields naming the object the command created, if it created one (see
+    /// [`Created::attach`]), taking the record so a later reply cannot repeat it.
+    fn attach_created(&mut self, reply: &mut Value) {
+        if let Some(created) = self.created.take() {
+            created.attach(reply);
+        }
     }
 
     /// Add `net_names_lost` to an object reply when the command left named nets unnamed,
@@ -13283,7 +13309,7 @@ impl Session {
                 self.export_netlist()?;
             }
             net_labels::ADD | net_labels::SET | net_labels::DELETE => self.edit_net_label(id, params)?,
-            sheet_text::ADD | sheet_text::SET | sheet_text::DELETE => self.edit_text(id, params)?,
+            sheet_text::ADD | sheet_text::SET | sheet_text::DELETE => self.created = self.edit_text(id, params)?,
             sheet_graphics::ADD | sheet_graphics::SET | sheet_graphics::DELETE => self.edit_graphic(id, params)?,
             buses::DRAW | buses::SET | buses::DELETE | buses::PLACE_ENTRY | buses::SET_ENTRY | buses::DELETE_ENTRY => self.edit_bus(id, params)?,
             buses::INSPECT => {
@@ -13300,7 +13326,7 @@ impl Session {
             | hierarchy::REMOVE_SHEET
             | hierarchy::ADD_LABEL
             | hierarchy::EDIT_LABEL
-            | hierarchy::DELETE_LABEL => self.edit_hierarchy(id, params)?,
+            | hierarchy::DELETE_LABEL => self.created = self.edit_hierarchy(id, params)?,
             PLACE_RESISTOR => {
                 let resistor = self
                     .libraries
@@ -13341,7 +13367,7 @@ impl Session {
                 {
                     return Err(CommandError::InvalidParams("symbol content changed; search the library again".into()));
                 }
-                self.place_symbol_from(definition, params, true)?;
+                self.created = Some(Created::Symbol(self.place_symbol_from(definition, params, true)?));
             }
             CONNECT_PINS => self.connect_pins(params)?,
             DRAW_WIRE => self.draw_wire(params)?,
@@ -13777,13 +13803,16 @@ impl Session {
     /// Explicit native selections reject conflicting pinned content. Calls omitting all
     /// selection qualifiers retain the compatibility behavior of reusing saved definitions.
     /// Placing a version-5 or later symbol adopts current project storage in the same undoable edit.
-    fn place_symbol(&mut self, definition: Arc<SymbolDefinition>, params: &Value) -> Result<(), CommandError> {
+    /// Returns the ordinal of the placed symbol once the edit has committed.
+    fn place_symbol(&mut self, definition: Arc<SymbolDefinition>, params: &Value) -> Result<u64, CommandError> {
         self.place_symbol_from(definition, params, false)
     }
 
-    /// Place a unit from a library or catalog. New components start without BOM-only parts;
-    /// another unit of an existing component retains that component's attachments.
-    fn place_symbol_from(&mut self, definition: Arc<SymbolDefinition>, params: &Value, catalog: bool) -> Result<(), CommandError> {
+    /// Place a unit from a library or catalog and return its ordinal. New components start without
+    /// BOM-only parts; another unit of an existing component retains that component's attachments.
+    /// Pass `catalog` when `definition` was resolved from the loaded libraries: the edit then
+    /// commits through [`Self::change_from_catalog`] and not [`Self::change`].
+    fn place_symbol_from(&mut self, definition: Arc<SymbolDefinition>, params: &Value, catalog: bool) -> Result<u64, CommandError> {
         self.check_revision(params)?;
         let project = self.open_project()?;
         limits::check("symbols", MAX_SYMBOLS, project.all_symbols().count() + 1).map_err(CommandError::CapExceeded)?;
@@ -13875,7 +13904,12 @@ impl Session {
         });
         project.sheet_mut().connectivity = Arc::default();
         let project = project.healed(self.open_project()?, self.revision(), wire::Healing::from_params(params))?;
-        if catalog { self.change_from_catalog(project) } else { self.change(project) }
+        if catalog {
+            self.change_from_catalog(project)?
+        } else {
+            self.change(project)?
+        }
+        Ok(ordinal)
     }
 
     /// Move a placement as one undo step, retaining connections by default. With `disconnect`,

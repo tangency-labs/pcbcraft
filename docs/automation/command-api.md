@@ -221,7 +221,9 @@ fields they do not know, and existing fields keep their meaning. For example,
 legs split from shoved tracks by `replacements`), and with `corner_radius_nm` also
 `reduced_corners` and, once published, `arc_ids`; `pcb.add_via` returns `via_id`, `pcb.add_zone` returns
 `zone_id` and `pcb.add_drawing` returns `drawing_id`, beside the
-`revision` it already returned; see [headless MCP](headless-mcp.md). This needs
+`revision` it already returned. The schematic commands that create a sheet, a
+hierarchical label, a text note or a symbol return its ID in the same way; see
+[headless MCP](headless-mcp.md). This needs
 no change to the snapshot or to `COMMAND_API_VERSION`.
 
 ### Stating a version
