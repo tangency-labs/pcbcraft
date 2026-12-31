@@ -1945,7 +1945,7 @@ fn erc_dialog_lists_boundary_direction_findings_and_navigates_to_pin() {
     let mut h = Harness::builder().with_size(egui::vec2(1400., 900.)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
     h.run();
     open_erc(&mut h);
-    h.get_by_label("No-connect markers: 0 · Findings: 5");
+    h.get_by_label("No-connect markers: 0 · Findings: 6");
     h.get_by_label("Pin conflicts · Errors: 1 · Warnings: 0");
     h.get_by_label("U1 pin 1 · SIG (Main/Power, child side) · Pin conflicts with sheet boundary direction");
     assert!(h.query_by_label("Remove marker").is_none());
