@@ -95,6 +95,15 @@ pub(super) struct Geometry {
     pub size: Point,
 }
 
+/// A new hierarchical label as its dialog named it. It follows the pointer until a click adds
+/// it through `schematic.add_hierarchical_label`; R, X and Y change its facing on the way.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct NewLabel {
+    pub name: String,
+    pub direction: Direction,
+    pub orientation: PinOrientation,
+}
+
 /// View-local pickup state retains the original grab point and immutable document geometry.
 /// A gesture moves the body, resizes from a corner, or moves one pin along the outline.
 #[derive(Clone, Debug)]
@@ -163,6 +172,10 @@ pub(super) struct Edit {
     name: String,
     direction: Direction,
     child: Option<SheetTarget>,
+    /// The facing a new label's preview starts with, carried from the previous label of a
+    /// repeated placement. `None` starts from the direction's default; an existing label's
+    /// edit leaves its stored facing alone.
+    orientation: Option<PinOrientation>,
     error: Option<String>,
     focused: bool,
 }
@@ -333,6 +346,9 @@ pub(super) fn paint(
             } else {
                 painter.rect_stroke(preview_rect, 0, Stroke::new(theme::SCHEMATIC_SYMBOL_STROKE, tokens.accent), egui::StrokeKind::Middle);
             }
+        } else if let Some(Tool::Hierarchy { new_label: Some(label), .. }) = tool {
+            let name = project.resolved_net_name(&label.name);
+            paint_label_with_state(painter, pos, &name, label.direction, label.orientation, step, tokens.accent, hatch_unconfirmed_previews);
         } else {
             paint_label_with_state(painter, pos, "Label", Direction::Input, PinOrientation::Left, step, tokens.accent, hatch_unconfirmed_previews);
         }
@@ -647,8 +663,25 @@ pub(super) fn hovered(project: &Project, camera: &Camera, ctx: &egui::Context, p
     camera.schematic_rect().is_some_and(|rect| rect.contains(pointer) && hit(project, camera, ctx, rect, pointer, filters).is_some())
 }
 
+/// The facing R (a quarter turn counterclockwise), X or Y (a mirror) gives a new label preview
+/// that faces `facing`, consuming that key. `None` when none of them was pressed, or when the
+/// mirror runs along the facing and would change nothing.
+fn preview_facing(ctx: &egui::Context, keymap: &crate::keymap::Keymap, facing: PinOrientation) -> Option<PinOrientation> {
+    let next = if keymap.consume(ctx, crate::keymap::SCHEMATIC_ROTATE) {
+        engine::turned_orientation(facing)
+    } else if keymap.consume(ctx, crate::keymap::SCHEMATIC_MIRROR_X) {
+        engine::mirrored_orientation(facing, MirrorAxis::Horizontal)
+    } else if keymap.consume(ctx, crate::keymap::SCHEMATIC_MIRROR_Y) {
+        engine::mirrored_orientation(facing, MirrorAxis::Vertical)
+    } else {
+        return None;
+    };
+    (next != facing).then_some(next)
+}
+
 /// Consume hierarchy placement, body/corner drags, shortcuts and menus before component selection.
 /// A nested result distinguishes an owned menu with no action from unrelated canvas input.
+/// A new label's preview takes R, X and Y for its facing ([`preview_facing`]).
 /// A sheet symbol, hierarchical label or sheet pin that belongs to the multi-object selection
 /// `group` leaves drags, menus and shortcuts to that selection, so the whole group moves, turns,
 /// mirrors or is deleted. Shift, Ctrl or Command with a click or drag on any of them is left
@@ -688,13 +721,18 @@ pub(super) fn input(
         }
         return Some(None);
     }
-    if let Some(Tool::Hierarchy { offset, held, .. }) = tool {
+    if let Some(Tool::Hierarchy { offset, held, new_label, .. }) = tool {
         // A held drag ends with the gesture, so a later release cannot drop it.
         if *held && (!enabled || ui.input(|i| i.events.iter().any(|event| matches!(event, egui::Event::WindowFocused(false))))) {
             return Some(Some(Click::HierarchyCancel));
         }
         if !enabled {
             return Some(None);
+        }
+        if let Some(label) = new_label
+            && let Some(facing) = preview_facing(ui.ctx(), keymap, label.orientation)
+        {
+            return Some(Some(Click::HierarchyFacing(facing)));
         }
         if *held {
             if ui.input(|i| i.pointer.button_released(egui::PointerButton::Primary)) {
@@ -992,13 +1030,24 @@ pub(super) fn lone_item(selection: &pcbcraft_engine::selection::Selection) -> Op
 }
 
 impl PcbApp {
-    /// Begin a revision-bound placement only for an available schematic document.
+    /// Begin a revision-bound placement only for an available schematic document. A sheet
+    /// follows the pointer at once and its dialog opens after the click. A hierarchical label
+    /// opens its dialog first, as a net label does: OK there starts the named preview.
     pub(super) fn begin_hierarchy(&mut self, kind: Kind) {
         if self.views.active.snapshot(&self.session).is_none() {
             return;
         }
+        if kind == Kind::Label {
+            let Some(source) = self.views.active.input(&self.session) else {
+                return;
+            };
+            self.select(Default::default());
+            self.views.active.schematic.tool = None;
+            self.begin_hierarchy_edit(source, kind, None, Point { x_nm: 0, y_nm: 0 });
+            return;
+        }
         self.views.active.schematic.tool =
-            Some(Tool::Hierarchy { kind, id: None, offset: Vec2::ZERO, revision: self.session.revision(), held: false });
+            Some(Tool::Hierarchy { kind, id: None, offset: Vec2::ZERO, revision: self.session.revision(), held: false, new_label: None });
     }
 
     /// Navigate the originating pane; each view keeps its own sheet and camera.
@@ -1045,7 +1094,7 @@ impl PcbApp {
             }
             Action::Move => {
                 self.views.active.schematic.tool =
-                    Some(Tool::Hierarchy { kind, id: Some(id), offset: Vec2::ZERO, revision: source.revision, held: false });
+                    Some(Tool::Hierarchy { kind, id: Some(id), offset: Vec2::ZERO, revision: source.revision, held: false, new_label: None });
             }
             Action::Delete => {
                 self.run(
@@ -1141,11 +1190,17 @@ impl PcbApp {
         }
     }
 
-    /// Move uses explicit object identity; creation opens a form before any project mutation.
-    pub(super) fn hierarchy_place(&mut self, source: ViewInput, kind: Kind, id: Option<u64>, at: Point) {
+    /// Move uses explicit object identity. A new label named in its dialog is added at `at`
+    /// with its name, direction and facing as one undoable edit; with repeated placement on,
+    /// the dialog then opens again for the next label, keeping the direction and facing. A new
+    /// sheet opens its form before any project mutation.
+    pub(super) fn hierarchy_place(&mut self, source: ViewInput, kind: Kind, id: Option<u64>, new_label: Option<NewLabel>, at: Point) {
         self.views.active.schematic.tool = None;
         let Some(id) = id else {
-            self.begin_hierarchy_edit(source, kind, None, at);
+            match new_label {
+                Some(label) if kind == Kind::Label => self.place_new_label(source, label, at),
+                _ => self.begin_hierarchy_edit(source, kind, None, at),
+            }
             return;
         };
         let Some(project) = self.views.active.snapshot(&self.session) else {
@@ -1160,6 +1215,72 @@ impl PcbApp {
             params["direction"] = json!(label.direction);
         }
         self.run(if kind == Kind::Sheet { engine::MOVE_SHEET } else { engine::EDIT_LABEL }, &params);
+    }
+
+    /// Add the named label at `at` on the source view's sheet. After a refusal the reason stays
+    /// in the status bar and nothing repeats; after a success with repeated placement on, the
+    /// dialog opens for the next label with an empty name.
+    fn place_new_label(&mut self, source: ViewInput, label: NewLabel, at: Point) {
+        let Some(project) = self.views.active.snapshot(&self.session) else {
+            return;
+        };
+        self.run(
+            engine::ADD_LABEL,
+            &json!({
+                "sheet":project.sheet_target().id(),
+                "name":label.name,
+                "direction":label.direction,
+                "orientation":label.orientation,
+                "x_nm":at.x_nm,
+                "y_nm":at.y_nm,
+                "expected_revision":source.revision
+            }),
+        );
+        if !self.parts.repeats() || self.message.is_some() || self.session.revision() <= source.revision {
+            return;
+        }
+        let Some(next) = self.views.active.input(&self.session) else {
+            return;
+        };
+        self.begin_hierarchy_edit(next, Kind::Label, None, Point { x_nm: 0, y_nm: 0 });
+        if let Dialog::Hierarchy(edit) = &mut self.dialog {
+            edit.direction = label.direction;
+            edit.orientation = Some(label.orientation);
+        }
+    }
+
+    /// Turn a submitted new-label form into the preview that follows the pointer in the form's
+    /// view. An invalid or duplicate name reopens the form with the reason instead.
+    fn start_new_label(&mut self, mut edit: Edit) {
+        let duplicate = self
+            .views
+            .view(edit.source.view())
+            .and_then(|view| view.snapshot(&self.session))
+            .is_some_and(|project| project.hierarchical_labels().iter().any(|label| label.name == edit.name));
+        let refusal = engine::check_label_name(&edit.name)
+            .err()
+            .map(|_| "Enter a label name of 1–200 characters without surrounding spaces or control characters.".to_owned())
+            .or_else(|| duplicate.then(|| format!("This sheet already has a hierarchical label named {}.", edit.name)));
+        if let Some(refusal) = refusal {
+            edit.error = Some(refusal);
+            self.dialog = Dialog::Hierarchy(edit);
+            return;
+        }
+        let label = NewLabel {
+            orientation: edit.orientation.unwrap_or_else(|| engine::default_orientation(edit.direction)),
+            direction: edit.direction,
+            name: edit.name,
+        };
+        if let Some(view) = self.views.view_mut(edit.source.view()) {
+            view.schematic.tool = Some(Tool::Hierarchy {
+                kind: Kind::Label,
+                id: None,
+                offset: Vec2::ZERO,
+                revision: edit.source.revision,
+                held: false,
+                new_label: Some(label),
+            });
+        }
     }
 
     /// Capture label properties or a new/existing child choice without mutating authored data.
@@ -1194,6 +1315,7 @@ impl PcbApp {
             name,
             direction: label.map_or(Direction::Input, |l| l.direction),
             child: None,
+            orientation: None,
             error: None,
             focused: false,
         });
@@ -1201,6 +1323,9 @@ impl PcbApp {
 
     /// Stale forms close without edits; validation errors remain editable. New child creation
     /// and placement commit through one engine command and therefore one project undo step.
+    /// OK on a new label changes nothing yet: it starts that label's preview, which a click
+    /// then places ([`Self::hierarchy_place`]). A name the engine would refuse, or one another
+    /// label on the sheet already has, keeps the form open with the reason.
     /// The name field opens focused with its text selected. While a typed name is needed and
     /// the field is empty, OK is disabled and Enter submits nothing.
     pub(super) fn hierarchy_dialog(&mut self, ctx: &egui::Context, mut edit: Edit) {
@@ -1266,6 +1391,10 @@ impl PcbApp {
         if submit {
             if !self.views.view(edit.source.view()).is_some_and(|v| v.control_input(&self.session) == Some(edit.source)) {
                 self.message = Some("View or project changed; reopen the hierarchy action to continue.".into());
+                return;
+            }
+            if edit.kind == Kind::Label && edit.id.is_none() {
+                self.start_new_label(edit);
                 return;
             }
             let command = if edit.kind == Kind::Sheet {
@@ -1339,7 +1468,7 @@ mod tests {
         let accent = Tokens::drawing().accent;
         assert_ne!(accent, Tokens::dark().accent, "the drawing takes the theme's accent");
         let project = crate::example_projects::find("sensor-node").unwrap().decode().unwrap();
-        let tool = Tool::Hierarchy { kind: Kind::Label, id: None, offset: Vec2::ZERO, revision: 0, held: false };
+        let tool = Tool::Hierarchy { kind: Kind::Label, id: None, offset: Vec2::ZERO, revision: 0, held: false, new_label: None };
         let mut output = ctx.run_ui(Default::default(), |ui| {
             let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(400., 300.));
             paint(

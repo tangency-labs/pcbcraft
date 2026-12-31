@@ -2981,6 +2981,9 @@ impl PcbApp {
                         } else {
                             "Rectangle · Click the opposite corner · Esc to restart"
                         }),
+                        Tool::Hierarchy { new_label: Some(label), .. } => {
+                            dim(format!("Place hierarchical label {} · R rotate · X/Y mirror · Esc to cancel", label.name))
+                        }
                         Tool::Hierarchy { .. } => dim("Hierarchical sheet or label · Esc to cancel"),
                         Tool::PlaceSymbol { definition, .. } => dim(format!("Place {} · R rotate · Esc to cancel", definition.name)),
                         Tool::Move { disconnect: true, .. } => dim("Disconnect and move symbol · R rotate · Esc cancel"),
@@ -3524,13 +3527,23 @@ impl PcbApp {
                     self.run(command, &params);
                 }
             }
-            (Some(Tool::Hierarchy { kind, id, .. }), Click::HierarchyPlace(at)) => self.hierarchy_place(source, kind, id, at),
+            (Some(Tool::Hierarchy { kind, id, new_label, .. }), Click::HierarchyPlace(at)) => self.hierarchy_place(source, kind, id, new_label, at),
+            (Some(Tool::Hierarchy { kind, id, offset, revision, held, new_label: Some(mut label) }), Click::HierarchyFacing(facing)) => {
+                label.orientation = facing;
+                self.views.active.schematic.tool = Some(Tool::Hierarchy { kind, id, offset, revision, held, new_label: Some(label) });
+            }
             (Some(Tool::Hierarchy { .. }), Click::HierarchyCancel) => self.views.active.schematic.tool = None,
             (None, Click::HierarchyLabelDrag(id, offset)) => {
                 self.select(Selection::default());
                 self.views.active.schematic.selected_hierarchy = Some((hierarchy::Kind::Label, id));
-                self.views.active.schematic.tool =
-                    Some(Tool::Hierarchy { kind: hierarchy::Kind::Label, id: Some(id), offset, revision: source.revision, held: true });
+                self.views.active.schematic.tool = Some(Tool::Hierarchy {
+                    kind: hierarchy::Kind::Label,
+                    id: Some(id),
+                    offset,
+                    revision: source.revision,
+                    held: true,
+                    new_label: None,
+                });
             }
             (None, Click::HierarchyAction(kind, id, action)) => self.hierarchy_action(source, kind, id, action),
             (None, Click::HierarchyClipboard(kind, id, action, ctx)) => self.hierarchy_clipboard_action(&ctx, kind, id, action),
@@ -4151,6 +4164,7 @@ impl PcbApp {
             }
             if self.keymap.consume(ctx, keymap::SCHEMATIC_ADD_HIERARCHICAL_LABEL) {
                 self.begin_hierarchy(hierarchy::Kind::Label);
+                return;
             }
             if self.keymap.consume(ctx, keymap::SCHEMATIC_ADD_TEXT) {
                 self.begin_text();
@@ -4251,9 +4265,12 @@ impl PcbApp {
             if self.views.active.schematic.tool.is_none() && self.keymap.consume(ctx, keymap::SCHEMATIC_DATASHEET) {
                 self.views.active.schematic.datasheet_requested = true;
             }
-            if !matches!(self.views.active.schematic.tool, Some(Tool::NetLabel { .. } | Tool::Text { .. }))
-                && (!hierarchy_hovered
-                    || matches!(self.views.active.schematic.tool, Some(Tool::PlaceSymbol { .. } | Tool::Move { .. } | Tool::Field { .. })))
+            // A label preview turns itself on the canvas.
+            if !matches!(
+                self.views.active.schematic.tool,
+                Some(Tool::NetLabel { .. } | Tool::Text { .. } | Tool::Hierarchy { new_label: Some(_), .. })
+            ) && (!hierarchy_hovered
+                || matches!(self.views.active.schematic.tool, Some(Tool::PlaceSymbol { .. } | Tool::Move { .. } | Tool::Field { .. })))
                 && self.keymap.consume(ctx, keymap::SCHEMATIC_ROTATE)
             {
                 if let Some(Tool::PlaceSymbol { turns, .. }) = &mut self.views.active.schematic.tool {

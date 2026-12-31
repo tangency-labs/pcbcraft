@@ -101,8 +101,8 @@ focus — still apply.
 | T | Place text | `begin_text` clears the selection and opens the Place text form; **Place** then follows the pointer and a click places the note. See [text notes](sheet-text.md) |
 | L | Place local label | `begin_net_label` clears the selection and tool, then opens the net-label form for a wire-local name |
 | Ctrl+L (desktop) | Place global label | In a browser use L and set Scope to Global; Ctrl/Cmd+L belongs to the address bar |
-| H | Place hierarchical label | `begin_hierarchy` replaces the tool with label placement; names a net exported to the parent sheet |
-| S | Place hierarchical sheet | Same path; draws a subsheet symbol on the canvas |
+| H | Place hierarchical label | `begin_hierarchy` clears the selection and tool, then opens the Hierarchical Label form, as L does; **OK** then follows the pointer (R turns, X/Y mirror) and a click places it. Names a net exported to the parent sheet |
+| S | Place hierarchical sheet | `begin_hierarchy` replaces the tool with sheet placement; draws a subsheet symbol on the canvas, then opens its form |
 
 ## Schematic editing keys
 
