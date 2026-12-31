@@ -344,7 +344,11 @@ file listed under [Dependencies](../../ATTRIBUTION.md#dependencies) must include
   but is not asked to yet. `read_step_preview`, used by model import and the 3D
   views, fits them with straight segments within the accuracy the file states. It
   stops at 1,024 segments per edge, so a curved edge is still refused when that
-  accuracy is very fine: a 2 mm pin cut at 30° is read at 10 nm and refused at 1 nm. Names of assembly occurrences and colours are not
+  accuracy is very fine: a 2 mm pin cut at 30° is read at 10 nm and refused at 1 nm.
+  `read_step_bounded`, used by the temporary STEP reference, fits them the same
+  way and also refuses body and surface geometry it recognizes but can't decode,
+  such as tessellated and extruded solids; the other two readers leave those out
+  without listing them. Names of assembly occurrences and colours are not
   read yet, and the writer writes no colours.
 - **Assembly size.** A STEP file whose assembly places more than 100,000 bodies,
   exceeds its work budget, or nests deeper than 32 combined occurrence/mapping

@@ -12,7 +12,11 @@ fn preview_fits_the_seam_but_preserves_exact_reader_refusals() {
     let preview = pcbcraft_geometry::read_step_preview(cylinder.as_bytes()).unwrap();
     assert!(preview.refused.is_empty(), "{:?}", preview.refused);
     assert_eq!(preview.bodies.len(), 1);
+    let bounded = |text: &str| pcbcraft_geometry::read_step_bounded(text.as_bytes(), Default::default(), &|| false).unwrap().unwrap();
+    let read = bounded(&cylinder);
+    assert_eq!((read.bodies.len(), read.refused.len()), (1, 0), "{:?}", read.refused);
     let detached = cylinder.replace("(14.,-3.,6.9)", "(16.,-3.,6.9)");
     let preview = pcbcraft_geometry::read_step_preview(detached.as_bytes()).unwrap();
     assert_eq!(preview.refused.len(), 1);
+    assert_eq!(bounded(&detached).refused.len(), 1);
 }

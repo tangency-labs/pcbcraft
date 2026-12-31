@@ -639,6 +639,130 @@ fn composition_nested_map_rotates_target_translation() {
     assert!(read.bounding_box().unwrap().unwrap().max_deviation_nm(&expected) <= 1000);
 }
 
+/// Unplaced bodies count toward `max_placements` before B-rep decoding, while one body placed
+/// exactly 128 times stays valid.
+#[test]
+fn unplaced_bodies_count_in_pre_decode_placement_budget() {
+    use pcbcraft_geometry::{ErrorCode, StepReadLimits, read_step_bounded};
+
+    let exact_128 = mapped_tree(&[2; 7], false, (0, 0));
+    let limits_128 = StepReadLimits { max_bodies: Some(128), max_placements: Some(128) };
+    let read = read_step_bounded(&exact_128, limits_128, &|| false).unwrap().unwrap();
+    assert_eq!((read.bodies.len(), read.placements.len()), (1, 128));
+
+    // A second valid solid in an unreached representation pushes total placements to 129.
+    let base = String::from_utf8(exact_128).unwrap();
+    let with_unplaced = append_entities(
+        &base,
+        &["#600001=MANIFOLD_SOLID_BREP('unplaced',#158);".into(), "#600002=ADVANCED_BREP_SHAPE_REPRESENTATION('orphan',(#600001,#167),#9);".into()],
+    );
+    let error = read_step_bounded(with_unplaced.as_bytes(), limits_128, &|| false).unwrap_err();
+    assert_eq!(error.code(), ErrorCode::ModelUnreadable, "{error}");
+    assert!(error.to_string().contains("the assembly has more than 128 candidate body placements"), "{error}");
+
+    // With an unreadable unreached solid, decoding first would drop it into `refused` and leave
+    // 128 placements; refusing at limit 128 proves the check runs before the B-rep decode loop.
+    let with_broken_unplaced = append_entities(
+        &base,
+        &["#600001=MANIFOLD_SOLID_BREP('broken',#999999);".into(), "#600002=ADVANCED_BREP_SHAPE_REPRESENTATION('orphan',(#600001,#167),#9);".into()],
+    );
+    let error = read_step_bounded(with_broken_unplaced.as_bytes(), limits_128, &|| false).unwrap_err();
+    assert_eq!(error.code(), ErrorCode::ModelUnreadable, "{error}");
+    assert!(error.to_string().contains("the assembly has more than 128 candidate body placements"), "{error}");
+
+    let limits_129 = StepReadLimits { max_bodies: Some(128), max_placements: Some(129) };
+    let read = read_step_bounded(with_broken_unplaced.as_bytes(), limits_129, &|| false).unwrap().unwrap();
+    assert_eq!((read.bodies.len(), read.placements.len(), read.refused.len()), (1, 128, 1));
+}
+
+/// Mixed surface models sharing a closed shell, with millimetre and inch contexts.
+fn shared_shell_assembly() -> String {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/step");
+    let text = std::fs::read_to_string(dir.join("assembly.step")).unwrap();
+    // #198 stays in mm (#9) with shared closed shell #197 and open shell #901; #360 moves to
+    // inches (#914) with shared closed shell #197, its own closed shell #359, and open shell
+    // #902 so both surface models are mixed (splitting out their closed shells) and no loose
+    // shell remains for the bounded reader's unsupported-geometry scan.
+    let models = text
+        .replacen("#198=MANIFOLD_SOLID_BREP('board',#197);", "#198=SHELL_BASED_SURFACE_MODEL('board',(#197,#901));", 1)
+        .replacen("#360=MANIFOLD_SOLID_BREP('part',#359);", "#360=SHELL_BASED_SURFACE_MODEL('part',(#197,#359,#902));", 1)
+        .replacen(
+            "#369=ADVANCED_BREP_SHAPE_REPRESENTATION('part',(#360,#368),#9);",
+            "#369=ADVANCED_BREP_SHAPE_REPRESENTATION('part',(#360,#368),#914);",
+            1,
+        )
+        .replacen("#370=SHAPE_REPRESENTATION('part',(#368),#9);", "#370=SHAPE_REPRESENTATION('part',(#368),#914);", 1);
+    let inch_context = [
+        "#914=(GEOMETRIC_REPRESENTATION_CONTEXT(3)GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT((#913))",
+        "GLOBAL_UNIT_ASSIGNED_CONTEXT((#912,#6,#7))REPRESENTATION_CONTEXT('',''));",
+    ]
+    .concat();
+    let shared = append_entities(
+        &models,
+        &[
+            "#901=OPEN_SHELL('',(#196));".into(),
+            "#902=OPEN_SHELL('',(#358));".into(),
+            "#910=LENGTH_MEASURE_WITH_UNIT(LENGTH_MEASURE(25.4),#5);".into(),
+            "#911=DIMENSIONAL_EXPONENTS(1.,0.,0.,0.,0.,0.,0.);".into(),
+            "#912=(CONVERSION_BASED_UNIT('INCH',#910)LENGTH_UNIT()NAMED_UNIT(#911));".into(),
+            "#913=UNCERTAINTY_MEASURE_WITH_UNIT(LENGTH_MEASURE(3.937007874015748E-08),#912,'distance_accuracy_value','confusion accuracy');".into(),
+            inch_context,
+        ],
+    );
+    assert_eq!(shared.matches("SHELL_BASED_SURFACE_MODEL").count(), 2);
+    shared
+}
+
+fn check_shared_shell(shared: &str, expected_units: [f64; 4], expected_x_nm: i64) {
+    use pcbcraft_geometry::{StepReadLimits, read_step_bounded, read_step_preview};
+
+    let preview = read_step_preview(shared.as_bytes()).unwrap();
+    let bounded = read_step_bounded(shared.as_bytes(), StepReadLimits::default(), &|| false).unwrap().unwrap();
+    assert!(preview.refused.is_empty(), "{:?}", preview.refused);
+    assert!(bounded.refused.is_empty(), "{:?}", bounded.refused);
+    assert_eq!((preview.bodies.len(), bounded.bodies.len()), (4, 4));
+    assert_eq!((bounded.length_units_mm.len(), preview.length_units_mm.len()), (4, 4));
+    for (unit, expected) in bounded.length_units_mm.iter().zip(expected_units) {
+        assert!((unit - expected).abs() < 1e-9, "bounded units {:?} vs preview {:?}", bounded.length_units_mm, preview.length_units_mm);
+    }
+    for (b, p) in bounded.length_units_mm.iter().zip(&preview.length_units_mm) {
+        assert!((b - p).abs() < 1e-9, "bounded units {:?} vs preview {:?}", bounded.length_units_mm, preview.length_units_mm);
+    }
+    for (idx, (b, p)) in bounded.bodies.iter().zip(&preview.bodies).enumerate() {
+        let bb = b.bounding_box().unwrap();
+        let pb = p.bounding_box().unwrap();
+        assert!(bb.max_deviation_nm(&pb) <= 1_000, "body {idx}: bounded {bb:?} vs preview {pb:?}");
+    }
+    // Body 0 is #197 (60 x 40 x 1.6 raw units), so its X span is 1,524 mm in inches or 60 mm in mm.
+    let shared_box = bounded.bodies[0].bounding_box().unwrap();
+    assert!(shared_box.max_nm[0].abs_diff(expected_x_nm) <= 1_000, "shared shell box {shared_box:?}");
+    let preview_box = preview.bounding_box().unwrap().unwrap();
+    let bounded_box = bounded.bounding_box().unwrap().unwrap();
+    assert!(bounded_box.max_deviation_nm(&preview_box) <= 1_000, "bounded {bounded_box:?} vs preview {preview_box:?}");
+}
+
+#[test]
+fn a_shared_closed_shell_takes_the_last_available_parent_context_in_bounded_read() {
+    let shared = shared_shell_assembly();
+    let direct_mm = "#915=SHAPE_REPRESENTATION('shell',(#197),#9);".to_string();
+    // The second parent's inch context overrides both the first parent's mm and direct mm.
+    check_shared_shell(&shared, [25.4, 1.0, 25.4, 25.4], 1_524_000_000);
+    check_shared_shell(&append_entities(&shared, std::slice::from_ref(&direct_mm)), [25.4, 1.0, 25.4, 25.4], 1_524_000_000);
+
+    // Leave both models in the file, but remove them from the representation item lists.
+    let neither = shared.replacen("(#198,#206)", "(#206)", 1).replacen("(#360,#368)", "(#368)", 1);
+    assert!(!neither.contains("(#198,") && !neither.contains("(#360,"));
+    // Only the first parent has a context. The last parent cannot erase it, even with direct mm.
+    let first = append_entities(&neither, &["#916=SHAPE_REPRESENTATION('first',(#198),#914);".into()]);
+    check_shared_shell(&first, [25.4, 25.4, 1.0, 1.0], 1_524_000_000);
+    check_shared_shell(&append_entities(&first, &[direct_mm]), [25.4, 25.4, 1.0, 1.0], 1_524_000_000);
+
+    // Without a parent context, use the shell's own context, or default to mm if absent.
+    let direct = append_entities(&neither, &["#915=SHAPE_REPRESENTATION('shell',(#197),#914);".into()]);
+    check_shared_shell(&direct, [25.4, 1.0, 1.0, 1.0], 1_524_000_000);
+    check_shared_shell(&neither, [1.0; 4], 60_000_000);
+}
+
 /// A file whose context states no length unit is read as millimetres, and the read says 1.0 for
 /// it: the reported unit is what the reader applied, not proof that the file named one.
 #[test]

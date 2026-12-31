@@ -1256,6 +1256,33 @@ mod live {
             params: &[VIEW, Param { name: "board", summary: "Physical board UUID from project inspection", required: true, kind: Kind::Name }],
         },
         WindowCommand {
+            id: "app.preview_step",
+            title: "Preview STEP Enclosure",
+            summary: "Start showing a .step or .stp file as a temporary, read-only reference in the addressed 3D render pane, in board coordinates and the file's units. Replies with top-level `step_reference` (`view`, `request_id`, `pending: true`) even with `inspect: false` or when an oversized editor inspection is omitted (`inspection_omitted: true`). Poll `app.inspect_step` (with `inspect: false` for a compact reply, or `inspect_editor`) while `step_reference.request_id` matches and `pending` is true. A changed or missing ID means cancellation or supersession. For a matching completed request, check `error` first: a refused file keeps the reference already shown. No project edits.",
+            params: &[
+                VIEW,
+                Param { name: "path", summary: "Absolute path of a .step or .stp file of at most 8 MiB", required: true, kind: Kind::Path },
+                Param {
+                    name: "y_up",
+                    summary: "Turn the file's +Y to board +Z (default false: the file is already Z-up)",
+                    required: false,
+                    kind: Kind::Bool,
+                },
+            ],
+        },
+        WindowCommand {
+            id: "app.inspect_step",
+            title: "Inspect STEP Enclosure",
+            summary: "Read the temporary STEP reference state for the addressed 3D render pane (`view`, `source`, `occurrences`, `bounds`, `request_id`, `pending`, `progress`, `error`) as top-level `step_reference`. Stays compact with `inspect: false` or when an oversized editor inspection is omitted (`inspection_omitted: true`). Read-only; no project edits.",
+            params: &[VIEW],
+        },
+        WindowCommand {
+            id: "app.clear_step",
+            title: "Clear STEP Enclosure",
+            summary: "Remove the temporary STEP reference from the addressed 3D render pane and cancel its pending import. No project edits.",
+            params: &[VIEW],
+        },
+        WindowCommand {
             id: "app.library_source",
             title: "Manage Library Source",
             summary: "Run Library workspace source management. New/add/relocate open native pickers unless path names the folder; export uses a native picker; Delete requires the same folder/count confirmation as the GUI. Refresh with an explicit source needs no Library pane: omit view to reload that source's local folder from disk (a Git connection needs its pane). Refresh reloads in the background and replies when it starts; with wait: true it replies when the source has reloaded (up to 10 minutes), with library_source {source,name,state,symbols,footprints,models,parts,problems}, or fails with the load error. No project edits.",
@@ -3423,6 +3450,41 @@ mod live {
             self.bind_editor_host(self.views.main);
         }
 
+        /// Start a STEP preview from `app.preview_step` and return its compact start acknowledgment
+        /// so live clients receive `request_id` even when inspection is omitted or disabled.
+        fn run_preview_step_command(&mut self, ctx: &Context, params: &Value) -> Result<Value, String> {
+            let view = ViewId(params["view"].as_u64().ok_or("Choose a 3D render pane.")?);
+            self.view_window(view)?;
+            let path = std::path::PathBuf::from(params["path"].as_str().ok_or("Choose a STEP path.")?);
+            let request_id = self.preview_step(ctx, view, Some(path), params["y_up"].as_bool() == Some(true))?;
+            Ok(json!({"step_reference": {"view": view.0, "request_id": request_id, "pending": true}}))
+        }
+
+        /// Read the current STEP reference state for `app.inspect_step` and return it as top-level
+        /// `step_reference` so live clients can poll completion even when full `inspect_editor`
+        /// exceeds the live wire limit.
+        fn run_inspect_step_command(&mut self, ctx: &Context, params: &Value) -> Result<Value, String> {
+            let view = ViewId(params["view"].as_u64().ok_or("Choose a 3D render pane.")?);
+            self.view_window(view)?;
+            let status = self.inspect_step(ctx, view)?;
+            Ok(json!({"step_reference": status}))
+        }
+
+        /// Validate and run one window command, returning any compact command-specific
+        /// acknowledgment fields to merge into both inspected and `inspect: false` live replies.
+        pub fn run_window_command_result(&mut self, ctx: &Context, id: &str, params: &Value) -> Result<Option<Value>, String> {
+            if matches!(id, "app.preview_step" | "app.inspect_step") {
+                let command = CATALOG.iter().find(|command| command.id == id).ok_or_else(|| format!("unknown command `{id}`"))?;
+                command.check(params)?;
+                return if id == "app.preview_step" {
+                    self.run_preview_step_command(ctx, params).map(Some)
+                } else {
+                    self.run_inspect_step_command(ctx, params).map(Some)
+                };
+            }
+            self.run_window_command(ctx, id, params).map(|()| None)
+        }
+
         /// Validate and run one window command through the handler its control uses. Call it on
         /// the editor thread with the main window bound. The live refusal normally requires no
         /// dialog/file operation; addressed remap and item-deletion phases are modal exceptions.
@@ -3455,6 +3517,17 @@ mod live {
                 let view = ViewId(params["view"].as_u64().ok_or("Choose a 3D render pane.")?);
                 self.view_window(view)?;
                 return self.board_image_action(ctx, view, params["action"].as_str().ok_or("Choose a board render action.")?);
+            }
+            if id == "app.preview_step" {
+                return self.run_preview_step_command(ctx, params).map(|_| ());
+            }
+            if id == "app.inspect_step" {
+                return self.run_inspect_step_command(ctx, params).map(|_| ());
+            }
+            if id == "app.clear_step" {
+                let view = ViewId(params["view"].as_u64().ok_or("Choose a 3D render pane.")?);
+                self.view_window(view)?;
+                return self.clear_step(ctx, view);
             }
             if id == "app.set_render_board" {
                 let view = ViewId(params["view"].as_u64().ok_or("Choose a 3D render pane.")?);

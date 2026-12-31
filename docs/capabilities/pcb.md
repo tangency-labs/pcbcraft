@@ -60,6 +60,7 @@
 - The desktop [3D render workspace](../pcb-layout-workflow.md#preview-the-board-in-3d)
   shows the board substrate, cutouts, round through holes, copper, solder mask, silkscreen and
   placed parts from their pinned STEP models with a navigable camera and GPU ray tracing.
+  It can also show a temporary STEP enclosure reference without saving or linking it.
 
 - [Single-layer zone outlines](../pcb/copper-zone-outlines.md) with net selection/promotion,
   polygon/rectangle creation, edge resizing, vertex insertion/removal, axis alignment, boundary

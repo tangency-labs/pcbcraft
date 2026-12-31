@@ -23,6 +23,8 @@ pub(super) enum Tag {
     Plating([i64; 2]),
     Art,
     Component,
+    /// The temporary STEP reference, which has no net, layer or opacity setting.
+    Enclosure,
 }
 
 impl Tag {
@@ -91,7 +93,7 @@ impl Inspection {
             Tag::Pad(false, _) => o.smd,
             Tag::Plating(_) => o.plating,
             Tag::Component => o.components,
-            Tag::Art => 100,
+            Tag::Art | Tag::Enclosure => 100,
         };
         let layer = layer.and_then(|id| self.layers.get(&id).copied()).unwrap_or(100);
         // Preserve the layer and category settings when clearing the temporary isolation.
@@ -105,7 +107,7 @@ impl Inspection {
                 255
             } else {
                 match tag {
-                    Tag::Substrate | Tag::Art | Tag::Component | Tag::Pour(_) => 18,
+                    Tag::Substrate | Tag::Art | Tag::Component | Tag::Enclosure | Tag::Pour(_) => 18,
                     _ => 48,
                 }
             }

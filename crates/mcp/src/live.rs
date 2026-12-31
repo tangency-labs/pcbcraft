@@ -521,17 +521,22 @@ fn timing_member_bytes(value: &Value, has_other_members: bool) -> usize {
     b"\"_timing\":".len().saturating_add(value_bytes).saturating_add(usize::from(has_other_members))
 }
 
-/// Encode a successful inspected edit or an array apply with its own potentially large report. The socket
-/// worker uses the resulting bytes directly, so a normal reply is serialized once.
-/// Takes the response when returning Some, leaving other replies untouched.
+/// Encode a successful inspected edit, an array apply with its own potentially large report, or an
+/// inspected STEP window command carrying a compact `step_reference` payload (`app.preview_step`
+/// or `app.inspect_step`). The socket worker uses the resulting bytes directly, so a normal reply
+/// is serialized once. Takes the response when returning Some, leaving other replies untouched.
 /// Command-specific pre-publication refusals and standalone reads stay on their own paths.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn inspected_edit_frame(method: &str, command: Option<&str>, response: &mut Value) -> Option<io::Result<Vec<u8>>> {
     let id = command?;
     let result = response.get("result")?;
-    if method != "engine.execute"
-        || !result["revision"].is_u64()
-        || (id != pcbcraft_engine::PLACE_FOOTPRINT_ARRAY && (result.get("project").is_none() || result.get("footprint_catalog").is_none()))
+    if method != "engine.execute" || !result["revision"].is_u64() {
+        return None;
+    }
+    if matches!(id, "app.preview_step" | "app.inspect_step") && result["step_reference"].is_object() {
+        return Some(encode_window_ack_frame(response.take(), MAX_REPLY_BYTES));
+    }
+    if (id != pcbcraft_engine::PLACE_FOOTPRINT_ARRAY && (result.get("project").is_none() || result.get("footprint_catalog").is_none()))
         || result["dry_run"] == true
         || pcbcraft_engine::is_read_command(id)
         || is_window_command(id)
@@ -539,6 +544,41 @@ pub fn inspected_edit_frame(method: &str, command: Option<&str>, response: &mut 
         return None;
     }
     Some(encode_edit_frame(response.take(), MAX_REPLY_BYTES))
+}
+
+/// Keep a STEP window command's compact `step_reference` payload inside the live wire budget if
+/// full editor inspection exceeds `limit`, so `app.preview_step` and `app.inspect_step` are never
+/// answered with `no_reply`.
+#[cfg(not(target_arch = "wasm32"))]
+fn encode_window_ack_frame(mut response: Value, limit: usize) -> io::Result<Vec<u8>> {
+    let mut bytes = serde_json::to_vec(&response)?;
+    if bytes.len() <= limit {
+        return Ok(bytes);
+    }
+    let extra = response.get(WIRE_TIMING_KEY).map_or(0, |timing| timing_member_bytes(timing, true)).min(TIMING_ENVELOPE_OVERHEAD);
+    let budget = limit.saturating_add(extra);
+    if bytes.len() <= budget {
+        return Ok(bytes);
+    }
+    let had_inspection = response["result"].as_object().is_some_and(|fields| fields.keys().any(|key| key != "revision" && key != "step_reference"));
+    let revision = response["result"]["revision"].take();
+    let step_reference = response["result"]["step_reference"].take();
+    let mut compact = json!({"revision": revision, "step_reference": step_reference});
+    if had_inspection {
+        compact["inspection_omitted"] = true.into();
+    }
+    response["result"] = compact;
+    bytes.clear();
+    serde_json::to_writer(&mut bytes, &response)?;
+    if bytes.len() > budget
+        && let Some(envelope) = response.as_object_mut()
+        && envelope.remove("warnings").is_some()
+    {
+        response["result"]["warnings_omitted"] = true.into();
+        bytes.clear();
+        serde_json::to_writer(&mut bytes, &response)?;
+    }
+    Ok(bytes)
 }
 
 /// Budget the final envelope, including escaped strings and all warnings. As in
@@ -780,6 +820,23 @@ pub trait Editor {
     /// Run one window command through the handlers the editor's own controls use. A failure
     /// leaves the windows as they were. Editable local preferences may enter runtime history.
     fn run_window_command(&mut self, id: &str, params: &Value) -> Result<(), Failure>;
+    /// Run one window command and optionally return compact command-specific acknowledgment fields
+    /// (a JSON object merged into both inspected and `inspect: false` replies). Defaults to
+    /// [`Editor::run_window_command`] with no extra fields.
+    fn run_window_command_result(&mut self, id: &str, params: &Value) -> Result<Option<Value>, Failure> {
+        self.run_window_command(id, params).map(|()| None)
+    }
+}
+
+/// Merge compact command-specific acknowledgment fields onto a window-command reply without
+/// disturbing existing inspection or revision fields.
+fn merge_window_ack(mut reply: Value, extra: Option<Value>) -> Value {
+    if let (Some(target), Some(Value::Object(fields))) = (reply.as_object_mut(), extra) {
+        for (key, value) in fields {
+            target.insert(key, value);
+        }
+    }
+    reply
 }
 
 /// Normalize the fail-closed wire method before the app applies its ordinary execute policies.
@@ -1122,8 +1179,9 @@ pub(crate) fn call_editor_with_commit_limit(
                 };
             }
             check_window_version(editor, id, &params["version"])?;
-            editor.run_window_command(id, &params["params"])?;
-            if params["inspect"].as_bool() == Some(false) { Ok(json!({"revision": editor.session().revision()})) } else { Ok(editor.inspect()) }
+            let ack = editor.run_window_command_result(id, &params["params"])?;
+            let reply = if params["inspect"].as_bool() == Some(false) { json!({"revision": editor.session().revision()}) } else { editor.inspect() };
+            Ok(merge_window_ack(reply, ack))
         }
         _ => Err(Failure::new(ErrorCode::InvalidRequest, format!("Unknown live control method `{method}`"))),
     }
@@ -1504,14 +1562,14 @@ pub(crate) fn call_editor_with_commit_limit_timed(
             timing.editor_dispatch_ns = timing.editor_dispatch_ns.saturating_add(elapsed_ns(win_dispatch_start));
 
             let exec_start = Instant::now();
-            editor.run_window_command(id, &params["params"])?;
+            let ack = editor.run_window_command_result(id, &params["params"])?;
             timing.execute_ns = timing.execute_ns.saturating_add(elapsed_ns(exec_start));
 
             if params["inspect"].as_bool() == Some(false) {
-                Ok(json!({"revision": editor.session().revision()}))
+                Ok(merge_window_ack(json!({"revision": editor.session().revision()}), ack))
             } else {
                 let inspect_start = Instant::now();
-                let value = editor.inspect();
+                let value = merge_window_ack(editor.inspect(), ack);
                 timing.post_edit_inspect_ns = timing.post_edit_inspect_ns.saturating_add(elapsed_ns(inspect_start));
                 Ok(value)
             }
@@ -2501,5 +2559,151 @@ mod reply_size_tests {
         assert!(Arc::ptr_eq(&before, &editor.0.snapshot().unwrap()));
         editor.0.apply("edit.undo", &Value::Null).unwrap();
         assert!(Arc::ptr_eq(&before_rename, &editor.0.snapshot().unwrap()));
+    }
+
+    /// `app.preview_step` returns its top-level `step_reference` start acknowledgment with both
+    /// `inspect: false` and `inspect: true`, and compacts an oversized editor inspection inside
+    /// `MAX_REPLY_BYTES` instead of failing with `no_reply`.
+    #[test]
+    fn preview_step_window_ack_survives_inspect_false_and_oversized_inspection() {
+        struct PreviewAckEditor {
+            session: Session,
+            next_id: u64,
+        }
+        impl Editor for PreviewAckEditor {
+            fn session(&mut self) -> &mut Session {
+                &mut self.session
+            }
+            fn refusal(&self, _command: &str) -> Option<String> {
+                None
+            }
+            fn window_commands(&self) -> Vec<Value> {
+                Vec::new()
+            }
+            fn inspect(&self) -> Value {
+                json!({
+                    "revision": self.session.revision(),
+                    "views": [{"id": 3, "workspace": "render"}],
+                    "windows": [{"id": 1}],
+                })
+            }
+            fn run_window_command(&mut self, _id: &str, _params: &Value) -> Result<(), Failure> {
+                Ok(())
+            }
+            /// Return a synthetic `step_reference` start ack for `app.preview_step` (advancing
+            /// `next_id`), a settled status payload for `app.inspect_step`, and `None` for other
+            /// window commands.
+            fn run_window_command_result(&mut self, id: &str, params: &Value) -> Result<Option<Value>, Failure> {
+                if id == "app.preview_step" {
+                    let request_id = self.next_id;
+                    self.next_id += 1;
+                    return Ok(Some(json!({
+                        "step_reference": {"view": params["view"], "request_id": request_id, "pending": true}
+                    })));
+                }
+                if id == "app.inspect_step" {
+                    return Ok(Some(json!({
+                        "step_reference": {
+                            "view": params["view"],
+                            "source": null,
+                            "occurrences": null,
+                            "bounds": null,
+                            "request_id": self.next_id.saturating_sub(1),
+                            "pending": false,
+                            "progress": null,
+                            "error": null,
+                        }
+                    })));
+                }
+                Ok(None)
+            }
+        }
+
+        let mut editor = PreviewAckEditor { session: Session::default(), next_id: 41 };
+        editor.session.apply("project.new", &json!({})).unwrap();
+        let rev = editor.session.revision();
+
+        // Untimed inspect: false returns revision + step_reference.
+        let req_compact = json!({
+            "method": "engine.execute",
+            "params": {"command": "app.preview_step", "inspect": false, "params": {"view": 3, "path": "/tmp/a.step"}},
+        });
+        let compact = call_editor(&mut editor, &req_compact).unwrap();
+        assert_eq!(compact, json!({"revision": rev, "step_reference": {"view": 3, "request_id": 41, "pending": true}}));
+
+        // Timed inspect: true merges step_reference alongside editor inspection.
+        let req_full = json!({"method":"engine.execute","params":{"command":"app.preview_step","params":{"view":3,"path":"/tmp/a.step"}}});
+        let mut timing = EditorTiming::default();
+        let full = call_editor_with_commit_limit_timed(&mut editor, &req_full, MAX_REPLY_BYTES, &mut timing, || Ok(())).unwrap();
+        assert_eq!(full["revision"], rev);
+        assert_eq!(full["step_reference"], json!({"view": 3, "request_id": 42, "pending": true}));
+        assert!(full["views"].is_array());
+
+        // Compact polling with app.inspect_step returns revision + step_reference without views.
+        let inspect_compact = call_editor(
+            &mut editor,
+            &json!({"method": "engine.execute", "params": {"command": "app.inspect_step", "inspect": false, "params": {"view": 3}}}),
+        )
+        .unwrap();
+        assert_eq!(inspect_compact["revision"], rev);
+        assert_eq!(inspect_compact["step_reference"]["view"], 3);
+        assert_eq!(inspect_compact["step_reference"]["request_id"], 42);
+        assert_eq!(inspect_compact["step_reference"]["pending"], false);
+        assert!(inspect_compact.get("views").is_none());
+
+        // Frame encoding keeps normal replies intact and compacts oversized inspections for both
+        // app.preview_step and app.inspect_step.
+        #[cfg(not(target_arch = "wasm32"))]
+        for command in ["app.preview_step", "app.inspect_step"] {
+            let mut small = json!({"result": full.clone()});
+            let small_bytes = inspected_edit_frame("engine.execute", Some(command), &mut small).unwrap().unwrap();
+            let decoded: Value = serde_json::from_slice(&small_bytes).unwrap();
+            assert_eq!(decoded["result"]["step_reference"], json!({"view": 3, "request_id": 42, "pending": true}));
+            assert!(decoded["result"].get("inspection_omitted").is_none());
+
+            let mut oversized = json!({
+                "result": {
+                    "revision": rev,
+                    "step_reference": {"view": 3, "request_id": 42, "pending": true},
+                    "views": [{"padding": "x".repeat(MAX_REPLY_BYTES)}],
+                },
+                "warnings": [{"message": "notice"}],
+            });
+            let bytes = inspected_edit_frame("engine.execute", Some(command), &mut oversized).unwrap().unwrap();
+            assert!(bytes.len() <= MAX_REPLY_BYTES);
+            let decoded: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(
+                decoded["result"],
+                json!({
+                    "revision": rev,
+                    "step_reference": {"view": 3, "request_id": 42, "pending": true},
+                    "inspection_omitted": true,
+                })
+            );
+            assert_eq!(decoded["warnings"], json!([{"message": "notice"}]));
+
+            // If warnings alone also exceed the limit, drop warnings and flag warnings_omitted.
+            let mut oversized_warnings = json!({
+                "result": {
+                    "revision": rev,
+                    "step_reference": {"view": 3, "request_id": 42, "pending": true},
+                    "views": [],
+                },
+                "warnings": [{"message": "w".repeat(MAX_REPLY_BYTES)}],
+            });
+            let bytes = inspected_edit_frame("engine.execute", Some(command), &mut oversized_warnings).unwrap().unwrap();
+            assert!(bytes.len() <= MAX_REPLY_BYTES);
+            let decoded: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(
+                decoded["result"],
+                json!({
+                    "revision": rev,
+                    "step_reference": {"view": 3, "request_id": 42, "pending": true},
+                    "inspection_omitted": true,
+                    "warnings_omitted": true,
+                })
+            );
+            assert!(decoded.get("warnings").is_none());
+        }
     }
 }

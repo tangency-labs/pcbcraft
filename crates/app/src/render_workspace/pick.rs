@@ -6,7 +6,8 @@
 //! copper pad lands on the displayed frame (respecting pad visibility filters, visible copper
 //! layers, per-layer padstack overrides and drill/slot openings). The board hides what is behind
 //! it: a hit beyond the point where the ray enters the substrate's box is discarded. The box
-//! ignores outline cut-outs, so a part seen through a cut-out is not picked.
+//! ignores outline cut-outs, so a part seen through a cut-out is not picked. An opaque STEP
+//! reference hides what is behind its triangles in the same way.
 use super::components::Bodies;
 use pcbcraft_chrome::render_workspace::Visibility;
 use pcbcraft_engine::{
@@ -286,13 +287,15 @@ pub(super) fn pad_faces(
 
 /// The footprint a ray from `origin` along the unit `direction` picks: the nearest body, or land
 /// of a part without a body, that the board does not hide. `substrate` is the board's box in
-/// the scene frame, or `None` while the substrate is hidden and hides nothing.
+/// the scene frame, or `None` while the substrate is hidden and hides nothing; `reference` is the
+/// distance to an opaque STEP reference the ray meets.
 pub(super) fn pick(
     origin: Vec3,
     direction: Vec3,
     bodies: Option<&Bodies>,
     pads: &[PadFace],
     substrate: Option<&Bounds>,
+    reference: Option<f64>,
     openings: &Openings,
 ) -> Option<u64> {
     let mut best = bodies.and_then(|bodies| bodies.pick(origin, direction));
@@ -304,7 +307,8 @@ pub(super) fn pick(
         }
     }
     let entry = substrate.and_then(|bounds| ray_box(origin, direction, bounds)).map(|(near, _)| near);
-    best.filter(|&(_, distance)| entry.is_none_or(|entry| distance <= entry + FACE_TOLERANCE)).map(|(footprint, _)| footprint)
+    let visible = |distance: f64, blocker: Option<f64>| blocker.is_none_or(|blocker| distance <= blocker + FACE_TOLERANCE);
+    best.filter(|&(_, distance)| visible(distance, entry) && visible(distance, reference)).map(|(footprint, _)| footprint)
 }
 
 /// The box around each footprint of `footprints` as the view shows it: around its bodies, or
@@ -428,7 +432,7 @@ mod tests {
         let from_above = (Vec3::new(0.5, -0.5, 50.), -Vec3::Z);
         let from_below = (Vec3::new(0.5, -0.5, -50.), Vec3::Z);
         let pick = |origin, direction, bodies: Option<&Bodies>, pads: &[PadFace], substrate: Option<&Bounds>| {
-            pick(origin, direction, bodies, pads, substrate, &Openings::default())
+            pick(origin, direction, bodies, pads, substrate, None, &Openings::default())
         };
         assert_eq!(pick(from_above.0, from_above.1, None, &[top.clone(), bottom.clone()], Some(&board)), Some(1));
         assert_eq!(pick(from_below.0, from_below.1, None, &[top.clone(), bottom.clone()], Some(&board)), Some(2));

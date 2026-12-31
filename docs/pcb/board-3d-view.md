@@ -170,9 +170,10 @@ no model, its model could not be read or **Components** is hidden, is picked by
 its visible copper pad lands on the displayed frame (respecting pad visibility
 filters, visible copper layers, per-layer padstack overrides and drill or slot
 openings). The substrate hides parts and pads behind it unless **Substrate** is
-hidden; cut-outs in the outline don't let a click through. Selection is view
-state only: it doesn't change the project or add an undo step. To select from
-3D, open a PCB Layout pane for the same board.
+hidden; cut-outs in the outline don't let a click through. A temporary STEP
+reference also hides parts behind it, except while a highlighted net fades it.
+Selection is view state only: it doesn't change the project or add an undo step.
+To select from 3D, open a PCB Layout pane for the same board.
 
 ## Model coverage
 

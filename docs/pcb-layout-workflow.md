@@ -239,7 +239,7 @@ Select **Flip board view** at the upper right of the compass to see the
 opposite side while keeping the same zoom and center. Use the compass or the
 number keys (`1` Top, `2` Bottom, `3` Front, `4` Back, `5` Left, `6` Right, `0`
 Isometric) to look along a board axis or return to the isometric view. **Fit**
-(`F`) frames the board in the current orientation, above the navigation bar at
+(`F`) frames the board and any STEP reference in the current orientation, above the navigation bar at
 the bottom of the view, whose **Zoom out**, **Zoom in** and **Fit** buttons act
 on this view only. See [3D board views and headless snapshots](pcb/board-3d-view.md)
 for CLI and headless MCP snapshot usage.
@@ -314,6 +314,51 @@ accepts component models and footprint bindings from its caller. The
 model transforms and persistent bindings. The remaining desktop model
 workflow is tracked in [#86](https://github.com/tangency-labs/pcbcraft/issues/86),
 and blind and buried via spans are tracked in [#254](https://github.com/tangency-labs/pcbcraft/issues/254).
+
+On desktop, compare the board with an enclosure using **Preview STEP…** for a file already
+in the board/1 frame, or **Preview Y-up STEP…** to turn the file's +Y to board
++Z about +X. Both keep the origin at board zero and use the units declared in
+the STEP file. The reference is rendered in both 3D modes. It is temporary:
+document edits, undo/redo and layer toggles keep the reference and any pending
+import. Restoring a version of the same project counts as an edit while the
+pane still targets the same board and that board exists. **Clear STEP**, switching
+or removing the target board, leaving and reopening 3D, or opening another
+project removes the reference and cancels any pending import. Only one STEP preview decode runs at a time; wait for an open file picker
+to close or a cancelling decode worker to exit before starting another preview. If a cancelled worker is still in filesystem I/O (not yet decoding), it is atomically prevented from entering decoding and moved to a bounded stalled-read pool (at most 4 threads) so another pane can preview an unrelated file; once 4 abandoned reads remain stalled in the OS, new previews are refused until one ends. Cancelled background
+threads stop between 64 KiB file read chunks, between bodies or occurrences,
+and in 1,024-triangle validation batches (an active STEP parse,
+per-body B-rep decode, or per-body tessellation call finishes before the thread
+exits). The reference is not saved, linked, or included in electrical data,
+fabrication or export. This is a visual reference, not a clearance check or
+face mating tool. It fades with the rest of the assembly while a net is
+highlighted. Live MCP clients use `app.preview_step` with an absolute `.step` or
+`.stp` path, `app.inspect_step` to poll the pane's compact status, and
+`app.clear_step`. `app.preview_step` returns a top-level `step_reference`
+acknowledgment (`view`, `request_id`, `pending: true`), even with `inspect: false`
+or when an oversized editor inspection is omitted (`inspection_omitted: true`);
+match that `request_id` against `app.inspect_step` (with `inspect: false` for a
+compact reply, or `render.step_reference.request_id` in `inspect_editor`) before
+using the result. A changed or missing ID means that request no longer owns the
+pane's result. See [live commands](mcp.md).
+
+The preview reads boundary solids and surface models from AP203, AP214 or AP242
+files. An edge with no exact curve on its face is fitted within the accuracy the
+file states, as in the component views. The whole file is refused, with examples
+of the refused items, if a solid can't be read or the reader finds unsupported
+geometry such as a tessellated or extruded solid, or a shell or face outside any
+body. It checks bare trimmed surfaces and triangle sets only when listed in a
+non-construction representation in the product structure, directly or through a
+geometric set. This avoids counting loose annotation geometry. A tessellation
+linked to exact geometry in the same file is skipped. Curves, points and
+unbounded surfaces are ignored. The preview can't report a geometry type it
+doesn't recognize, or a product with no geometry in this file, such as a part
+kept in another file. On narrow panes
+the notice truncates to fit and hovering it shows the full detail. Files are limited
+to 8 MiB and 128 bodies or assembly occurrences, enforced before full B-rep
+decoding and placement expansion. Display meshes are limited to 150,000 triangles
+across all occurrences, enforced during tessellation after placement transforms,
+with checks before and after mesh welding. The preview uses one reference color,
+not the file's materials.
 
 To refresh a linked SolidCraft assembly after
 saving an outline edit, see the [parametric outline exchange prototype](RFC/parametric-outline-prototype.md)

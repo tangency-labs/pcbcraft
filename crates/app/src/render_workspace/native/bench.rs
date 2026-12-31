@@ -146,11 +146,12 @@ impl Workload {
             net_inspected: false,
             fill_generation: None,
             library_generation: 0,
+            scene: 0,
             color_generation: 0,
             visible_layers: u128::MAX,
             visibility: Visibility::ALL,
         };
-        let input = SceneInput { project, catalog: Arc::new(Catalog::default()), bodies: None, fill: None, colors: Arc::default() };
+        let input = SceneInput { project, catalog: Arc::new(Catalog::default()), bodies: None, enclosure: None, fill: None, colors: Arc::default() };
         let meshes = tempfile::tempdir().map_err(|error| format!("mesh cache directory: {error}"))?;
         Ok(Self { input, request, meshes, cold_builds: 0 })
     }

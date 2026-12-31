@@ -1,14 +1,16 @@
 #[cfg(target_arch = "wasm32")]
 #[path = "browser.rs"]
 mod browser;
+#[cfg(not(target_arch = "wasm32"))]
+use super::{components::Bodies, enclosure, gpu, pick, raytrace};
 #[cfg(target_arch = "wasm32")]
 use super::{components::Bodies, gpu};
-#[cfg(not(target_arch = "wasm32"))]
-use super::{components::Bodies, gpu, pick, raytrace};
 use crate::{Dialog, PcbApp, ViewId, editor_layout::HostId, editor_windows};
 use eframe::egui_wgpu::RenderState;
 use egui::{Context, Rect, Ui};
 use pcbcraft_board_solid::Thickness;
+#[cfg(not(target_arch = "wasm32"))]
+use pcbcraft_board_solid::enclosure::{Placement as StepPlacement, Preview};
 use pcbcraft_chrome::{
     Tokens, canvas_navigation,
     render_workspace::{self as chrome, Drag, ViewAction, Visibility},
@@ -20,6 +22,8 @@ use pcbcraft_engine::{
 };
 use solidcraft_viewport::{Camera, StandardView, vec::Bounds};
 use solidcraft_viewport_gpu::view::{GpuScene, SceneSlot};
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::{
     collections::BTreeSet,
     sync::{Arc, Mutex, mpsc},
@@ -32,6 +36,24 @@ use {egui::emath::GuiRounding, pcbcraft_engine::board::view::BoardView, std::tim
 #[cfg(all(feature = "performance-harness", not(target_arch = "wasm32")))]
 pub(crate) mod bench;
 
+#[cfg(not(target_arch = "wasm32"))]
+fn next_scene() -> u64 {
+    static NEXT_SCENE: AtomicU64 = AtomicU64::new(1);
+    NEXT_SCENE.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Identity of a temporary STEP enclosure import: bound to the pane, board target, project
+/// opening, and enclosure scene slot, independent of document edits, layer visibility, pours,
+/// or swatch changes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) struct EnclosureRequest {
+    pub(super) view: ViewId,
+    pub(super) target: BoardTarget,
+    pub(super) root_revision: u64,
+    pub(super) scene: u64,
+}
+
 /// A job may publish only to the original view, board and immutable project revision.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[cfg_attr(target_arch = "wasm32", derive(serde::Serialize, serde::Deserialize))]
@@ -43,6 +65,8 @@ pub(super) struct Request {
     pub(super) net_inspected: bool,
     pub(super) fill_generation: Option<u64>,
     pub(super) library_generation: u64,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) scene: u64,
     pub(super) color_generation: u64,
     pub(super) visible_layers: u128,
     pub(super) visibility: Visibility,
@@ -67,6 +91,8 @@ pub(super) struct SceneInput {
     catalog: Arc<pcbcraft_engine::library::sources::Catalog>,
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) bodies: Option<Arc<Bodies>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) enclosure: Option<Arc<Preview>>,
     pub(super) fill: Option<Arc<Fill>>,
     pub(super) colors: Arc<super::scene::Colors>,
 }
@@ -108,6 +134,8 @@ struct FrameSource {
     project: Arc<Project>,
     request: Request,
     openings: Arc<pick::Openings>,
+    /// The STEP reference drawn opaque in this frame, which hides the parts behind it.
+    reference: Option<Arc<Preview>>,
 }
 
 struct Mesh {
@@ -179,6 +207,17 @@ pub(crate) struct State {
     compass_drag: Drag,
     #[cfg(not(target_arch = "wasm32"))]
     trace: LiveTrace,
+    #[cfg(not(target_arch = "wasm32"))]
+    opening: Option<(u64, Option<Uuid>)>,
+    #[cfg(not(target_arch = "wasm32"))]
+    scene: u64,
+    #[cfg(not(target_arch = "wasm32"))]
+    enclosure: Option<Arc<Preview>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    enclosure_error: Option<String>,
+    /// The last settled import, not necessarily the source on screen (a refusal keeps it).
+    #[cfg(not(target_arch = "wasm32"))]
+    enclosure_result_id: Option<u64>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -304,6 +343,10 @@ impl State {
             models_open: self.models_open,
             camera: self.camera,
             fit: self.fit,
+            #[cfg(not(target_arch = "wasm32"))]
+            opening: self.opening,
+            #[cfg(not(target_arch = "wasm32"))]
+            scene: next_scene(),
             ..Self::default()
         }
     }
@@ -329,6 +372,8 @@ impl State {
             self.frame = None;
             self.partial_fit = None;
             self.error = None;
+            #[cfg(not(target_arch = "wasm32"))]
+            self.replace_enclosure(None);
             if previous.is_some() {
                 self.inspection = Default::default();
                 self.visibility = Visibility::default();
@@ -337,6 +382,49 @@ impl State {
             self.fit();
         } else if self.error.take().is_some() {
             self.request = None;
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn enclosure_request(&self, view: ViewId) -> Option<EnclosureRequest> {
+        Some(EnclosureRequest { view, target: self.target?, root_revision: self.opening?.0, scene: self.scene })
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn replace_enclosure(&mut self, preview: Option<Arc<Preview>>) {
+        self.enclosure = preview;
+        self.enclosure_error = None;
+        self.enclosure_result_id = None;
+        // A pane id can survive closing and reopening the workspace. Never reuse its old cache entry.
+        self.scene = next_scene();
+        self.frame = None;
+        self.frame_source = None;
+        self.bodies = None;
+        self.stock = Bounds::EMPTY;
+        self.mesh = None;
+        self.displayed = None;
+        self.partial_fit = None;
+        self.request = None;
+        self.trace.clear_frames();
+        self.fit();
+    }
+
+    /// Clear a transient reference when the editor opens or creates a different project.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn sync_opening(&mut self, session: &Session) -> bool {
+        // Undoable replacements can change the project without changing the history root.
+        let opening = (session.history_root_revision(), session.project().map(Project::id));
+        let has_reference = self.enclosure.is_some() || self.enclosure_error.is_some();
+        let board_missing = has_reference && self.target.and_then(|target| session.project()?.board_view(target)).is_none();
+        if self.opening != Some(opening) || board_missing {
+            if self.opening.replace(opening).is_some() || has_reference {
+                self.replace_enclosure(None);
+            } else {
+                self.scene = next_scene();
+            }
+            true
+        } else {
+            false
         }
     }
 
@@ -477,7 +565,8 @@ impl State {
     /// The footprint whose displayed part is under `pointer` on `canvas`, seen through this
     /// pane's camera. Uses the displayed frame's snapshot, layer visibility and visibility
     /// filters so picking matches what is on screen, including during partial frames and
-    /// replacement rebuilds. The substrate hides what is behind it unless it is hidden itself.
+    /// replacement rebuilds. The substrate hides what is behind it unless it is hidden itself, and
+    /// so does an opaque STEP reference; one faded by net inspection is picked through.
     #[cfg(not(target_arch = "wasm32"))]
     fn pick_at(&self, canvas: Rect, pointer: egui::Pos2) -> Option<u64> {
         let substrate = self.substrate()?;
@@ -493,6 +582,8 @@ impl State {
         let unbodied: BTreeSet<String> =
             board.footprint_ids().filter(|id| pick::footprint_number(id).is_some_and(|footprint| !bodied.contains(&footprint))).collect();
         let pads = pick::pad_faces(board, &self.stock, self.copper_pass, frame.visible_layers, frame.visibility, &source.inspection, &unbodied);
+        let reference =
+            source.reference.as_ref().and_then(|reference| super::scene::enclosure_distance(reference, self.stock.center(), origin, direction));
         pick::pick(
             origin,
             direction,
@@ -500,6 +591,7 @@ impl State {
             &pads,
             (frame.visibility.substrate && source.inspection.color(super::inspection::Tag::Substrate, None, [255; 4], None)[3] != 0)
                 .then_some(&substrate),
+            reference,
             &source.openings,
         )
     }
@@ -557,9 +649,26 @@ impl State {
         Err("Cannot zoom: selection no longer visible")
     }
 
+    /// Describe the temporary STEP reference to live clients: the shown source and its placed
+    /// box in board/1 nanometres, any import still running for this pane, and the last refusal.
+    /// A refused import leaves an earlier reference shown, so `error` and `source` can both be set.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn inspect_enclosure(&self, pending: Option<&enclosure::Job>) -> serde_json::Value {
+        let shown = self.enclosure.as_deref();
+        serde_json::json!({
+            "source": shown.map(|preview| &preview.source),
+            "occurrences": shown.map(|preview| preview.occurrences.len()),
+            "bounds": shown.map(|preview| serde_json::json!({"min_nm":preview.bounds.min_nm,"max_nm":preview.bounds.max_nm})),
+            "request_id": pending.map(|job| job.id).or(self.enclosure_result_id),
+            "pending": pending.is_some(),
+            "progress": pending.and_then(|job| job.progress.message()),
+            "error": self.enclosure_error,
+        })
+    }
+
     /// Describe this read-only presentation to live clients.
     #[cfg(not(target_arch = "wasm32"))]
-    fn inspect(&self, progress: Option<&str>) -> serde_json::Value {
+    fn inspect(&self, progress: Option<&str>, pending_step: Option<&enclosure::Job>) -> serde_json::Value {
         serde_json::json!({
             "board": self.target,
             "isolated_layer": self.layers.as_ref().filter(|layers| !self.visibility.substrate && layers.len() == 1).and_then(BTreeSet::first).filter(|id| !self.surface_layers.contains(id)),
@@ -577,6 +686,7 @@ impl State {
             "ray_tracing": if !self.trace.enabled {"off"} else if self.inspection.active() {"paused"} else if self.trace.error.is_some() {"error"} else if self.trace.pending {"rendering"} else if self.trace.texture.is_none() {"settling"} else {"ready"},
             "ray_tracing_error": self.trace.error,
             "ray_tracing_progress": progress,
+            "step_reference": self.inspect_enclosure(pending_step),
         })
     }
 }
@@ -598,6 +708,12 @@ struct PreviewJob {
     progress: Progress,
 }
 
+/// Maximum number of cancelled STEP file-read threads allowed to remain blocked in OS I/O
+/// while another pane previews an unrelated file. Matches `project_files::abandon::MAX_STALLED`.
+/// Abandoned readers never enter STEP decoding or tessellation if OS I/O later returns.
+#[cfg(not(target_arch = "wasm32"))]
+const MAX_STALLED_STEP_READS: usize = 4;
+
 /// Serialize mesh generation and initial shader compilation across panes. Closing a pane
 /// discards its result and does not queue more workers behind the abandoned computation.
 #[derive(Default)]
@@ -607,6 +723,22 @@ pub(crate) struct Worker {
     cache: Option<gpu::PreviewCache>,
     #[cfg(not(target_arch = "wasm32"))]
     raytrace: raytrace::Worker,
+    #[cfg(not(target_arch = "wasm32"))]
+    enclosure: Option<enclosure::Job>,
+    #[cfg(not(target_arch = "wasm32"))]
+    stalled_enclosure_reads: Vec<std::thread::JoinHandle<()>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    picker_open: Arc<AtomicBool>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for Worker {
+    /// Signal cancellation to any active STEP preview worker without waiting for it to exit.
+    fn drop(&mut self) {
+        if let Some(job) = &self.enclosure {
+            job.cancel();
+        }
+    }
 }
 
 impl std::fmt::Debug for Worker {
@@ -618,13 +750,76 @@ impl std::fmt::Debug for Worker {
 impl Worker {
     /// Retain the renderer device supplied by eframe without initializing any viewport shaders.
     pub(crate) fn new(render: Option<RenderState>) -> Self {
-        #[cfg(not(target_arch = "wasm32"))]
-        let raytrace = raytrace::Worker::new(render.as_ref());
         Self {
-            render,
             #[cfg(not(target_arch = "wasm32"))]
-            raytrace,
-            ..Self::default()
+            raytrace: raytrace::Worker::new(render.as_ref()),
+            render,
+            pending: None,
+            cache: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            enclosure: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            stalled_enclosure_reads: Vec::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            picker_open: Arc::default(),
+        }
+    }
+
+    /// Reap any abandoned STEP file-read threads that have now exited.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn reap_stalled_enclosure_reads(&mut self) -> bool {
+        let before = self.stalled_enclosure_reads.len();
+        self.stalled_enclosure_reads.retain(|worker| !worker.is_finished());
+        self.stalled_enclosure_reads.len() != before
+    }
+
+    /// True once the bounded pool of abandoned STEP file-read threads is full.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn enclosure_stalled_full(&self) -> bool {
+        self.stalled_enclosure_reads.len() >= MAX_STALLED_STEP_READS
+    }
+
+    /// True while the STEP slot is occupied (including a result awaiting collection), the picker
+    /// is open, or the bounded stalled-read pool is full.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn enclosure_busy(&self) -> bool {
+        self.enclosure.is_some() || self.picker_open.load(Ordering::Acquire) || self.enclosure_stalled_full()
+    }
+
+    /// The in-flight STEP preview whose result is still wanted. Cancelled decode workers remain in
+    /// `self.enclosure` until exit so `enclosure_busy` bounds concurrent STEP decode/tessellation
+    /// resources; cancelled file-read workers move to `stalled_enclosure_reads` (up to
+    /// `MAX_STALLED_STEP_READS`) after atomically blocking them from entering decoding.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn active_enclosure(&self) -> Option<&enclosure::Job> {
+        self.enclosure.as_ref().filter(|job| !job.is_cancelled())
+    }
+
+    /// Cancel the tracked STEP worker. If it is still in filesystem I/O and the stalled-read pool
+    /// has headroom, atomically block it from ever entering STEP decoding and release the active
+    /// slot immediately so another pane can preview an unrelated file. Decode/tessellation workers
+    /// stay in `self.enclosure` until exit.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn cancel_enclosure(&mut self) {
+        self.reap_stalled_enclosure_reads();
+        let Some(job) = &self.enclosure else { return };
+        job.cancel();
+        let abandon = self.stalled_enclosure_reads.len() < MAX_STALLED_STEP_READS && job.try_abandon_read();
+        if abandon
+            && let Some(job) = self.enclosure.take()
+            && !job.worker.is_finished()
+        {
+            self.stalled_enclosure_reads.push(job.worker);
+        }
+    }
+
+    /// Cancel the active STEP preview job if it belongs to `view`, immediately releasing a
+    /// stalled filesystem reader into `stalled_enclosure_reads` while holding decode workers until
+    /// exit.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn cancel_enclosure_for_view(&mut self, view: ViewId) {
+        if self.enclosure.as_ref().is_some_and(|job| job.request.view == view) {
+            self.cancel_enclosure();
         }
     }
 
@@ -733,10 +928,35 @@ fn build_progressive(
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
+        let (mut bounds, mut scene) = (bounds, scene);
+        // The palette already carries net inspection, so the reference fades with the assembly.
+        let slot = solidcraft_viewport_gpu::view::PaletteIndex(super::scene::Material::Enclosure as u32);
+        let alpha = scene.palette.get(slot).map_or(255, |rgba| rgba[3]);
+        if let Some(reference) = input.enclosure.as_ref().filter(|_| alpha != 0) {
+            bounds = super::scene::visit_enclosure(
+                &cache.stock,
+                reference,
+                || false,
+                |points, normals| {
+                    for (point, normal) in points.into_iter().zip(normals) {
+                        match alpha {
+                            255 => scene.tri(gpu::vector(point), gpu::vector(normal), slot),
+                            _ => scene.trans_tri(gpu::vector(point), gpu::vector(normal), slot),
+                        }
+                    }
+                },
+            )
+            .ok_or("STEP preview cancelled.")?;
+        }
         let mut publish = publish;
         let stock = cache.stock_bounds();
-        let source =
-            FrameSource { inspection: cache.inspection.clone(), project: Arc::clone(project), request, openings: Arc::clone(&cache.openings) };
+        let source = FrameSource {
+            inspection: cache.inspection.clone(),
+            project: Arc::clone(project),
+            request,
+            openings: Arc::clone(&cache.openings),
+            reference: input.enclosure.clone().filter(|_| alpha == 255),
+        };
         let mut last: Option<Instant> = None;
         let bodies = request.visibility.components.then(|| {
             cache.components(project, &input.catalog, input.bodies.as_deref(), |partial| {
@@ -803,7 +1023,9 @@ impl PcbApp {
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn inspect_render_state(&self, state: &State) -> serde_json::Value {
         let progress = state.request.filter(|_| state.trace.pending).and_then(|request| self.render_worker.raytrace.progress(request));
-        state.inspect(progress)
+        // The scene slot is unique to one pane's state, so another pane's import never matches.
+        let pending = self.render_worker.active_enclosure().filter(|job| state.enclosure_request(job.request.view).as_ref() == Some(&job.request));
+        state.inspect(progress, pending)
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -978,6 +1200,10 @@ impl PcbApp {
         view.library = None;
         view.manufacturing = None;
         let state = view.render.get_or_insert_with(State::default);
+        #[cfg(not(target_arch = "wasm32"))]
+        if state.sync_opening(&self.session) {
+            self.render_worker.cancel_enclosure_for_view(id);
+        }
         if let Some(target) = target {
             state.set_target(target);
         }
@@ -998,6 +1224,10 @@ impl PcbApp {
         }
         self.session.project().and_then(|project| project.board_view(target)).ok_or("This board is no longer available.")?;
         let render = self.views.view_mut(view).and_then(|view| view.render.as_mut()).ok_or("Choose a 3D render pane.")?;
+        #[cfg(not(target_arch = "wasm32"))]
+        if render.target != Some(target) {
+            self.render_worker.cancel_enclosure_for_view(view);
+        }
         render.set_target(target);
         self.repaint_editors(ctx);
         Ok(())
@@ -1005,6 +1235,8 @@ impl PcbApp {
 
     /// Adopt only geometry that still matches the viewer and session. Retain camera on edits and undo.
     pub(crate) fn poll_render(&mut self, ctx: &Context) {
+        #[cfg(not(target_arch = "wasm32"))]
+        self.poll_enclosure(ctx);
         #[cfg(not(target_arch = "wasm32"))]
         self.poll_board_image(ctx);
         #[cfg(not(target_arch = "wasm32"))]
@@ -1058,6 +1290,178 @@ impl PcbApp {
             }
         }
         self.repaint_editors(ctx);
+    }
+
+    /// True while a STEP preview request still belongs to the unchanged pane, board, opening,
+    /// and enclosure scene slot. Unrelated document edits, layer toggles, and pours do not
+    /// invalidate an in-flight STEP import.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn enclosure_job_current(&self, request: &EnclosureRequest) -> bool {
+        let root_revision = self.session.history_root_revision();
+        request.root_revision == root_revision
+            && self.session.project().is_some_and(|project| project.board_view(request.target).is_some())
+            && self
+                .views
+                .view(request.view)
+                .and_then(|view| view.render.as_ref())
+                .is_some_and(|state| state.enclosure_request(request.view).as_ref() == Some(request))
+    }
+
+    /// Cancel any invalidated STEP preview, reap finished stalled file readers, and release the
+    /// worker slot once its thread exits (or immediately when a cancelled reader moves into the
+    /// bounded stalled-read pool). Cancelled results are discarded; rejection and cancellation
+    /// leave any existing reference intact.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn poll_enclosure(&mut self, ctx: &Context) {
+        // A hidden pane may survive a project replacement without drawing a frame.
+        for state in self.views.all_mut().filter_map(|view| view.render.as_mut()) {
+            if state.enclosure.is_some() || state.enclosure_error.is_some() {
+                state.sync_opening(&self.session);
+            }
+        }
+        let reaped = self.render_worker.reap_stalled_enclosure_reads();
+        let Some(job) = &self.render_worker.enclosure else {
+            if reaped {
+                self.repaint_editors(ctx);
+            }
+            if self.render_worker.enclosure_stalled_full() {
+                ctx.request_repaint_after(Duration::from_millis(200));
+            }
+            return;
+        };
+        let current = !job.is_cancelled() && self.enclosure_job_current(&job.request);
+        let newly_cancelled = !current && !job.is_cancelled();
+        if newly_cancelled || job.is_cancelled() {
+            // Releases the active slot immediately if the worker is still in filesystem I/O and
+            // the stalled-read pool has room (including after a stalled read was just reaped).
+            self.render_worker.cancel_enclosure();
+        }
+        let Some(job) = &self.render_worker.enclosure else {
+            self.repaint_editors(ctx);
+            return;
+        };
+        if !job.worker.is_finished() {
+            // The completion repaint can arrive before the worker returns. Never join on the UI thread.
+            if !self.render_worker.picker_open.load(Ordering::Acquire) {
+                ctx.request_repaint_after(Duration::from_millis(40));
+            }
+            if newly_cancelled || reaped {
+                self.repaint_editors(ctx);
+            }
+            return;
+        }
+        let Some(job) = self.render_worker.enclosure.take() else { return };
+        if current && let Some(state) = self.views.view_mut(job.request.view).and_then(|view| view.render.as_mut()) {
+            let result = job.receiver.try_recv().unwrap_or_else(|_| Err("The STEP preview stopped before it completed.".into()));
+            match result {
+                Ok(Some(preview)) => {
+                    state.replace_enclosure(Some(preview));
+                    state.enclosure_result_id = Some(job.id);
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    state.enclosure_error = Some(error);
+                    state.enclosure_result_id = Some(job.id);
+                }
+            }
+        }
+        self.repaint_editors(ctx);
+    }
+
+    /// Start a temporary STEP reference in 3D pane `view` for the ribbon and `app.preview_step`,
+    /// returning the process-local request ID of the started import job. `path` replaces only the
+    /// OS file picker; reading, checks and adoption are the same. A refusal keeps the shown
+    /// reference unless the project or board it belongs to is gone. A failed import is reported in
+    /// the pane and keeps any reference already shown.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn preview_step(&mut self, ctx: &Context, view: ViewId, path: Option<std::path::PathBuf>, y_up: bool) -> Result<u64, String> {
+        if !matches!(self.dialog, Dialog::None) || self.files.busy() || self.project_action_pending() {
+            return Err("Finish the current project operation before previewing a STEP file.".into());
+        }
+        if let Some(path) = path.as_deref()
+            && !enclosure::is_step_path(path)
+        {
+            return Err("Choose a .step or .stp file.".into());
+        }
+        let host = self.views.owner(view).ok_or("Choose a 3D render pane.")?;
+        let opening_changed = {
+            let state = self.views.view_mut(view).and_then(|view| view.render.as_mut()).ok_or("Choose a 3D render pane.")?;
+            // A pane that has not painted since the project changed still names the old opening.
+            state.sync_opening(&self.session)
+        };
+        if opening_changed {
+            self.render_worker.cancel_enclosure_for_view(view);
+        }
+        self.poll_enclosure(ctx);
+        if self.render_worker.picker_open.load(Ordering::Acquire) {
+            return Err("Close the open STEP file picker first.".into());
+        }
+        if let Some(job) = &self.render_worker.enclosure {
+            if job.is_cancelled() {
+                if self.render_worker.enclosure_stalled_full() && job.is_reading() {
+                    return Err("Too many earlier STEP file reads are still stalled. Wait for one to finish before starting another.".into());
+                }
+                return Err("The previous STEP preview is still stopping. Wait for it to finish before starting another.".into());
+            }
+            return Err("Another STEP preview is still loading. Wait for it, or clear it in its pane.".into());
+        }
+        if self.render_worker.enclosure_stalled_full() {
+            return Err("Too many earlier STEP file reads are still stalled. Wait for one to finish before starting another.".into());
+        }
+        let state = self.views.view_mut(view).and_then(|view| view.render.as_mut()).ok_or("Choose a 3D render pane.")?;
+        let request = state
+            .enclosure_request(view)
+            .filter(|_| state.mesh.is_some())
+            .ok_or("The 3D preview is not ready. Wait for the board to appear in this pane.")?;
+        let placement = StepPlacement { y_up, ..StepPlacement::default() };
+        let job = enclosure::Job::start(ctx, host, request, placement, path, Arc::clone(&self.render_worker.picker_open))?;
+        let request_id = job.id;
+        state.enclosure_error = None;
+        state.enclosure_result_id = None;
+        self.render_worker.enclosure = Some(job);
+        self.repaint_editors(ctx);
+        Ok(request_id)
+    }
+
+    /// Return the compact temporary STEP reference state for 3D pane `view` (`app.inspect_step`),
+    /// polling finished workers first so live clients can track completion without full
+    /// `inspect_editor` replies.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn inspect_step(&mut self, ctx: &Context, view: ViewId) -> Result<serde_json::Value, String> {
+        let opening_changed = {
+            let state = self.views.view_mut(view).and_then(|view| view.render.as_mut()).ok_or("Choose a 3D render pane.")?;
+            state.sync_opening(&self.session)
+        };
+        if opening_changed {
+            self.render_worker.cancel_enclosure_for_view(view);
+        }
+        self.poll_enclosure(ctx);
+        let state = self.views.view(view).and_then(|view| view.render.as_ref()).ok_or("Choose a 3D render pane.")?;
+        let pending = self.render_worker.active_enclosure().filter(|job| state.enclosure_request(view).as_ref() == Some(&job.request));
+        let mut status = state.inspect_enclosure(pending);
+        if let Some(fields) = status.as_object_mut() {
+            fields.insert("view".into(), serde_json::json!(view.0));
+        }
+        Ok(status)
+    }
+
+    /// Remove the temporary STEP reference and its last error from 3D pane `view` and cancel its
+    /// pending import, for the ribbon and `app.clear_step`. A pane with none is left unchanged.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn clear_step(&mut self, ctx: &Context, view: ViewId) -> Result<(), String> {
+        if !matches!(self.dialog, Dialog::None) || self.files.busy() || self.project_action_pending() {
+            return Err("Finish the current project operation before clearing the STEP preview.".into());
+        }
+        let state = self.views.view_mut(view).and_then(|view| view.render.as_mut()).ok_or("Choose a 3D render pane.")?;
+        self.render_worker.cancel_enclosure_for_view(view);
+        if state.enclosure.is_some() {
+            state.replace_enclosure(None);
+        } else {
+            state.enclosure_error = None;
+            state.enclosure_result_id = None;
+        }
+        self.repaint_editors(ctx);
+        Ok(())
     }
 
     /// Enable or disable GPU tracing in the addressed pane. Navigation and history stay shared
@@ -1212,6 +1616,14 @@ impl PcbApp {
                 enabled || available && state.mesh.is_some(),
             )
         };
+        #[cfg(not(target_arch = "wasm32"))]
+        let current_enclosure = state.enclosure_request(id);
+        #[cfg(not(target_arch = "wasm32"))]
+        let pending_enclosure = self.render_worker.active_enclosure().is_some_and(|job| Some(&job.request) == current_enclosure.as_ref());
+        #[cfg(not(target_arch = "wasm32"))]
+        let can_open = state.mesh.is_some() && !self.render_worker.enclosure_busy();
+        #[cfg(not(target_arch = "wasm32"))]
+        let can_clear = state.enclosure.is_some() || state.enclosure_error.is_some() || pending_enclosure;
         let tools = [
             tool(ToolIcon::Shared("folder"), "Browse…", "Choose a board in this project", self.session.project().is_some()),
             RibbonTool { shortcut: "F", ..tool(ToolIcon::Fit, "Fit", "Fit the board", state.mesh.is_some()) },
@@ -1221,10 +1633,23 @@ impl PcbApp {
         #[cfg(not(target_arch = "wasm32"))]
         let models =
             [tool(ToolIcon::Shared("box"), "Check models", "Check each placed footprint's 3D model and show the results", selected.is_some())];
+        #[cfg(not(target_arch = "wasm32"))]
+        let enclosure_tools = [
+            tool(ToolIcon::Shared("folder"), "Preview STEP…", "Temporarily show a STEP file in board coordinates", can_open),
+            tool(ToolIcon::Shared("folder"), "Preview Y-up STEP…", "Turn STEP +Y to board +Z before previewing", can_open),
+            tool(
+                ToolIcon::Shared("close"),
+                "Clear STEP",
+                if pending_enclosure && state.enclosure.is_none() { "Cancel the pending STEP preview" } else { "Clear the reference from this pane" },
+                can_clear,
+            ),
+        ];
         let search = self.command_search_shortcut();
         let mut action = None;
         #[cfg(not(target_arch = "wasm32"))]
         let mut check_models = false;
+        #[cfg(not(target_arch = "wasm32"))]
+        let mut enclosure_action = None;
         let response = workspace::ribbon(
             ui,
             "3D render",
@@ -1238,6 +1663,8 @@ impl PcbApp {
                 {
                     workspace::ribbon_separator(ui);
                     check_models = workspace::ribbon_group(ui, "Models", &models).is_some();
+                    workspace::ribbon_separator(ui);
+                    enclosure_action = workspace::ribbon_group(ui, "Enclosure", &enclosure_tools);
                 }
             },
         );
@@ -1271,6 +1698,16 @@ impl PcbApp {
             }
             _ => {}
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(action) = enclosure_action {
+            let result = if action == 2 { self.clear_step(ui.ctx(), id) } else { self.preview_step(ui.ctx(), id, None, action == 1).map(|_| ()) };
+            if let Err(error) = result
+                && let Some(state) = self.views.view_mut(id).and_then(|view| view.render.as_mut())
+            {
+                state.enclosure_error = Some(error);
+                state.enclosure_result_id = None;
+            }
+        }
     }
 
     /// Present the read-only snapshot in either pane. Floating cards follow pane focus.
@@ -1278,6 +1715,12 @@ impl PcbApp {
     pub(crate) fn render_pane(&mut self, ui: &mut Ui, id: ViewId, window_area: Option<Rect>, covered: &[Rect]) {
         let host = self.views.host;
         let focused = self.views.active.id() == id;
+        #[cfg(not(target_arch = "wasm32"))]
+        let opening_changed = self.views.view_mut(id).and_then(|view| view.render.as_mut()).is_some_and(|state| state.sync_opening(&self.session));
+        #[cfg(not(target_arch = "wasm32"))]
+        if opening_changed {
+            self.render_worker.cancel_enclosure_for_view(id);
+        }
         let navigation = self.preferences.navigation;
         let (name, blocked) = (self.canvas_name(id, "3D canvas"), self.navigation_blocked());
         let mut bar_rect = Rect::NOTHING;
@@ -1458,11 +1901,17 @@ impl PcbApp {
             net_inspected: state.inspection.net.is_some(),
             fill_generation: completed_fill.as_ref().map(|(generation, _)| *generation),
             library_generation: self.session.libraries().generation(),
+            #[cfg(not(target_arch = "wasm32"))]
+            scene: state.scene,
             color_generation: state.color_generation,
             visible_layers,
             visibility: state.visibility,
         });
+        #[cfg(not(target_arch = "wasm32"))]
+        let current_enclosure = state.enclosure_request(id);
         let input = snapshot.as_ref().map(|project| SceneInput {
+            #[cfg(not(target_arch = "wasm32"))]
+            enclosure: state.enclosure.clone(),
             #[cfg(not(target_arch = "wasm32"))]
             catalog: self.session.model_catalog(),
             // Partial snapshots are for interaction only, not for reuse or ray tracing.
@@ -1671,10 +2120,23 @@ impl PcbApp {
                 }
                 update_trace(ui.ctx(), &mut self.render_worker.raytrace, trace, host, request, input, now);
             }
+            #[cfg(target_arch = "wasm32")]
+            let enclosure_notice: Option<(&str, bool)> = None;
+            #[cfg(not(target_arch = "wasm32"))]
+            let enclosure_notice = state.enclosure_error.as_deref().map(|error| (error, false)).or_else(|| {
+                self.render_worker
+                    .active_enclosure()
+                    .filter(|job| Some(&job.request) == current_enclosure.as_ref())?
+                    .progress
+                    .message()
+                    .map(|message| (message, true))
+            });
             if let Some(message) = zoom_notice {
                 paint_zoom_notice(ui, canvas, &cards, message);
             } else if let Some(error) = &state.error {
                 chrome::render_notice(ui, notices, error, false);
+            } else if let Some((message, busy)) = enclosure_notice {
+                chrome::render_notice(ui, notices, message, busy);
             } else if updating {
                 let progress = self.render_worker.preview_progress(current).unwrap_or("Updating 3D preview…");
                 chrome::render_notice(ui, notices, progress, true);
@@ -2125,6 +2587,662 @@ mod tests {
     use solidcore_record::Vec3;
 
     #[test]
+    fn forked_preview_keeps_custom_camera_on_first_render() {
+        let mut h = harness();
+        h.state_mut().run("project.new", &json!({"create_board": true}));
+        let session = &mut h.state_mut().session;
+        session.apply("pcb.initialize_board_setup", &json!({"copper_layers": 2, "expected_revision": session.revision()})).unwrap();
+        outline(session, [[0, 0], [50_000_000, 0], [50_000_000, 30_000_000], [0, 30_000_000]]);
+        let ctx = h.ctx.clone();
+        h.state_mut().place_render(&ctx, Placement::Here).unwrap();
+        wait_for_preview(&mut h);
+        let state = h.state_mut().views.active.render.as_mut().unwrap();
+        state.camera.orbit(40., -15.);
+        state.camera.pan(100., 0., 600.);
+        state.fit = false;
+        let camera = state.camera;
+        let fork = state.fork();
+        assert_ne!(fork.scene, state.scene);
+        *state = fork;
+        wait_for_preview(&mut h);
+        let state = h.state().views.active.render.as_ref().unwrap();
+        assert!(!state.fit);
+        assert_eq!(state.camera, camera);
+    }
+
+    fn wait_for_enclosure(app: &mut PcbApp, ctx: &Context) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while app.render_worker.enclosure_busy() {
+            app.poll_enclosure(ctx);
+            assert!(Instant::now() < deadline, "STEP preview slot was not released");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// Import a real STEP reference into an offset board's preview and simulate a late result
+    /// after clearing. Fit changes; the board coordinate frame, document and revision do not.
+    #[test]
+    fn step_enclosure_updates_fit_without_editing_the_board_or_adopting_stale_results() {
+        let mut h = harness();
+        h.state_mut().run("project.new", &json!({"create_board":true}));
+        let session = &mut h.state_mut().session;
+        session.apply("pcb.initialize_board_setup", &json!({"copper_layers":2,"expected_revision":session.revision()})).unwrap();
+        outline(session, [[5_000_000, -3_000_000], [55_000_000, -3_000_000], [55_000_000, 27_000_000], [5_000_000, 27_000_000]]);
+        let before = session.inspect();
+        let revision = session.revision();
+        let ctx = h.ctx.clone();
+        h.state_mut().place_render(&ctx, Placement::Here).unwrap();
+        wait_for_preview(&mut h);
+        let id = h.state().views.active.id();
+        let state = h.state().views.active.render.as_ref().unwrap();
+        let request = state.enclosure_request(id).unwrap();
+        let (bare, _, _) = state.mesh.as_ref().unwrap();
+        let bare = (bare.min.x, bare.max.x);
+        assert!((bare.0 + 25.0).abs() < 0.001 && (bare.1 - 25.0).abs() < 0.001);
+
+        let body = pcbcraft_geometry::Body::cuboid("Reference", [70_000_000, -10_000_000, 0], [10_000_000; 3]).unwrap();
+        let bytes = pcbcraft_geometry::write_step("Reference", &[body]).unwrap();
+        let preview = Arc::new(pcbcraft_board_solid::enclosure::preview(&bytes, StepPlacement::default()).unwrap());
+        // Bypass only the OS picker; use the real asynchronous completion and scene rebuild.
+        let finish = |app: &mut PcbApp, request, result| {
+            app.render_worker.enclosure = Some(enclosure::Job::start_with(&ctx, app.views.host, request, move |_| result));
+            wait_for_enclosure(app, &ctx);
+        };
+        finish(h.state_mut(), request, Ok(Some(Arc::clone(&preview))));
+        wait_for_preview(&mut h);
+        let state = h.state().views.active.render.as_ref().unwrap();
+        let (combined, _, _) = state.mesh.as_ref().unwrap();
+        assert!((combined.min.x - bare.0).abs() < 0.001 && (combined.max.x - 50.0).abs() < 0.001);
+        let imported_request = state.enclosure_request(id).unwrap();
+        finish(h.state_mut(), imported_request.clone(), Err("unreadable file".into()));
+        assert!(h.state().views.active.render.as_ref().unwrap().enclosure.is_some());
+        h.state_mut().views.active.render.as_mut().unwrap().replace_enclosure(None);
+        finish(h.state_mut(), imported_request, Ok(Some(preview)));
+        wait_for_preview(&mut h);
+        let state = h.state().views.active.render.as_ref().unwrap();
+        assert!(state.enclosure.is_none());
+        let (restored, _, _) = state.mesh.as_ref().unwrap();
+        assert!((restored.min.x - bare.0).abs() < 0.001 && (restored.max.x - bare.1).abs() < 0.001);
+        assert_eq!(h.state().session.revision(), revision);
+        assert_eq!(h.state().session.inspect(), before);
+    }
+
+    #[test]
+    fn step_enclosure_rejects_a_missing_board_even_when_the_pane_still_targets_it() {
+        let mut h = harness();
+        h.state_mut().run("project.new", &json!({"create_board": true}));
+        let ctx = h.ctx.clone();
+        let app = h.state_mut();
+        app.place_render(&ctx, Placement::Here).unwrap();
+        let id = app.views.active.id();
+        let state = app.views.active.render.as_mut().unwrap();
+        // Model the pane and job left behind after the target disappears from the project.
+        let target = state.target.as_mut().unwrap();
+        target.board = Uuid::from_u128(target.board.as_u128() ^ 1);
+        state.enclosure_error = Some("Previous import failed".into());
+        let request = state.enclosure_request(id).unwrap();
+        assert!(!app.enclosure_job_current(&request));
+        app.poll_enclosure(&ctx);
+        assert!(app.views.active.render.as_ref().unwrap().enclosure_error.is_none());
+    }
+
+    #[test]
+    fn step_enclosure_drops_loaded_and_pending_references_on_undoable_project_replacement() {
+        let mut h = harness();
+        h.state_mut().run("project.new", &json!({"create_board": true}));
+        let ctx = h.ctx.clone();
+        let app = h.state_mut();
+        app.place_render(&ctx, Placement::Here).unwrap();
+        let id = app.views.active.id();
+        let root = app.session.history_root_revision();
+        let body = pcbcraft_geometry::Body::cuboid("Reference", [0; 3], [8_000_000; 3]).unwrap();
+        let bytes = pcbcraft_geometry::write_step("Reference", &[body]).unwrap();
+        let preview = Arc::new(pcbcraft_board_solid::enclosure::preview(&bytes, StepPlacement::default()).unwrap());
+        let state = app.views.active.render.as_mut().unwrap();
+        state.replace_enclosure(Some(preview));
+        state.enclosure_error = Some("Previous import failed".into());
+        let request = state.enclosure_request(id).unwrap();
+        assert!(app.enclosure_job_current(&request));
+        let (sender, receiver) = mpsc::channel::<()>();
+        let job = enclosure::Job::start_with(&ctx, app.views.host, request.clone(), move |_| {
+            let _ = receiver.recv_timeout(Duration::from_secs(10));
+            Ok(None)
+        });
+        let cancel = Arc::clone(&job.cancel);
+        app.render_worker.enclosure = Some(job);
+        assert!(app.render_worker.enclosure_busy());
+
+        app.session.apply("project.new", &json!({"create_board": true})).unwrap();
+        assert_eq!(app.session.history_root_revision(), root);
+        assert_ne!(app.session.project().unwrap().id(), request.target.project);
+        assert!(!app.enclosure_job_current(&request));
+        app.poll_enclosure(&ctx);
+        assert!(cancel.load(Ordering::Acquire));
+        // The slot stays held until the cancelled worker actually exits.
+        assert!(app.render_worker.enclosure_busy());
+        drop(sender);
+        wait_for_enclosure(app, &ctx);
+        let state = app.views.active.render.as_ref().unwrap();
+        assert!(state.enclosure.is_none());
+        assert!(state.enclosure_error.is_none());
+    }
+
+    /// Leaving and re-entering 3D on the same pane must discard a pending STEP import,
+    /// even when the project, board and revision stayed the same.
+    #[test]
+    fn step_enclosure_drops_pending_import_when_render_workspace_reopens() {
+        let mut h = harness();
+        h.state_mut().run("project.new", &json!({"create_board": true}));
+        let session = &mut h.state_mut().session;
+        session.apply("pcb.initialize_board_setup", &json!({"copper_layers":2,"expected_revision":session.revision()})).unwrap();
+        outline(session, [[0, 0], [50_000_000, 0], [50_000_000, 30_000_000], [0, 30_000_000]]);
+        let body = pcbcraft_geometry::Body::cuboid("Reference", [0; 3], [8_000_000; 3]).unwrap();
+        let bytes = pcbcraft_geometry::write_step("Reference", &[body]).unwrap();
+        let preview = Arc::new(pcbcraft_board_solid::enclosure::preview(&bytes, StepPlacement::default()).unwrap());
+        let ctx = h.ctx.clone();
+        h.state_mut().enter_workspace(&ctx, "render", Placement::Here).unwrap();
+        wait_for_preview(&mut h);
+        let id = h.state().views.active.id();
+        let original = h.state().views.active.render.as_ref().unwrap().enclosure_request(id).unwrap();
+        let (sender, receiver) = mpsc::channel();
+        let job = enclosure::Job::start_with(&ctx, h.state().views.host, original.clone(), move |_| {
+            receiver.recv_timeout(Duration::from_secs(30)).unwrap()
+        });
+        let cancel = Arc::clone(&job.cancel);
+        h.state_mut().render_worker.enclosure = Some(job);
+
+        h.state_mut().enter_workspace(&ctx, "board", Placement::Here).unwrap();
+        // Workspace changes are queued until the current frame finishes on all hosts.
+        h.step();
+        assert!(h.state().views.active.render.is_none());
+        h.state_mut().enter_workspace(&ctx, "render", Placement::Here).unwrap();
+        wait_for_preview(&mut h);
+        let state = h.state().views.active.render.as_ref().unwrap();
+        let reopened = state.enclosure_request(id).unwrap();
+        assert_eq!((reopened.view, reopened.target, reopened.root_revision), (original.view, original.target, original.root_revision));
+        // Leaving and reopening 3D cancels the stale job while keeping the slot until exit.
+        assert!(cancel.load(Ordering::Acquire));
+        assert!(h.state().render_worker.enclosure_busy());
+
+        // Even if the cancelled worker finishes with a preview, the result is discarded and the slot is freed.
+        sender.send(Ok(Some(preview))).unwrap();
+        wait_for_enclosure(h.state_mut(), &ctx);
+        let state = h.state().views.active.render.as_ref().unwrap();
+        assert!(state.enclosure.is_none());
+        assert!(state.enclosure_error.is_none());
+        assert_ne!(state.enclosure_request(id).as_ref(), Some(&original));
+    }
+
+    /// Clearing a reference cancels the background decode worker, holds the worker slot until
+    /// that obsolete thread exits so concurrent STEP imports cannot overlap, and then releases
+    /// the slot for another pane.
+    #[test]
+    fn step_enclosure_cancels_stalled_import_and_releases_slot_for_other_pane() {
+        let mut h = harness();
+        h.state_mut().run("project.new", &json!({"create_board": true}));
+        let session = &mut h.state_mut().session;
+        session.apply("pcb.initialize_board_setup", &json!({"copper_layers": 2, "expected_revision": session.revision()})).unwrap();
+        outline(session, [[0, 0], [50_000_000, 0], [50_000_000, 30_000_000], [0, 30_000_000]]);
+        let ctx = h.ctx.clone();
+        h.state_mut().place_render(&ctx, Placement::Here).unwrap();
+        let pane_a = h.state().views.active.id();
+        wait_for_preview(&mut h);
+
+        let body_a = pcbcraft_geometry::Body::cuboid("RefA", [0; 3], [8_000_000; 3]).unwrap();
+        let preview_a = Arc::new(
+            pcbcraft_board_solid::enclosure::preview(&pcbcraft_geometry::write_step("RefA", &[body_a]).unwrap(), StepPlacement::default()).unwrap(),
+        );
+        h.state_mut().views.view_mut(pane_a).unwrap().render.as_mut().unwrap().replace_enclosure(Some(Arc::clone(&preview_a)));
+        wait_for_preview(&mut h);
+
+        // Open a second 3D render pane beside pane A.
+        h.state_mut().place_render(&ctx, Placement::Beside).unwrap();
+        let pane_b = h.state().views.active.id();
+        assert_ne!(pane_a, pane_b);
+        wait_for_preview(&mut h);
+        let host = h.state().views.host;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path_b = dir.path().join("ref_b.step");
+        let body_b = pcbcraft_geometry::Body::cuboid("RefB", [10_000_000, 0, 0], [8_000_000; 3]).unwrap();
+        std::fs::write(&path_b, pcbcraft_geometry::write_step("RefB", &[body_b]).unwrap()).unwrap();
+
+        // Hold the worker in its notification callback, after it has sent a successful result.
+        let req_a = h.state().views.view(pane_a).unwrap().render.as_ref().unwrap().enclosure_request(pane_a).unwrap();
+        let (sent, received) = mpsc::channel();
+        let (release, hold) = mpsc::channel();
+        let job = enclosure::Job::spawn(
+            req_a,
+            Progress::new(&ctx, host, "test"),
+            move |_, _| Ok(Some(preview_a)),
+            move |_| {
+                sent.send(()).unwrap();
+                hold.recv_timeout(Duration::from_secs(10)).unwrap();
+            },
+        )
+        .unwrap();
+        h.state_mut().render_worker.enclosure = Some(job);
+        received.recv_timeout(Duration::from_secs(5)).unwrap();
+        h.state_mut().poll_enclosure(&ctx);
+        assert!(h.state().render_worker.active_enclosure().is_some());
+        let refused = h.state_mut().preview_step(&ctx, pane_b, Some(path_b.clone()), false).unwrap_err();
+        assert!(refused.contains("still loading"), "{refused}");
+
+        // Neither Clear nor a subsequent poll can release the slot based on receipt alone.
+        h.state_mut().clear_step(&ctx, pane_a).unwrap();
+        h.state_mut().poll_enclosure(&ctx);
+        assert!(h.state().render_worker.enclosure_busy());
+        assert!(h.state().render_worker.active_enclosure().is_none());
+        let refused = h.state_mut().preview_step(&ctx, pane_b, Some(path_b.clone()), false).unwrap_err();
+        assert!(refused.contains("still stopping"), "{refused}");
+
+        release.send(()).unwrap();
+        wait_for_enclosure(h.state_mut(), &ctx);
+        h.state_mut().preview_step(&ctx, pane_b, Some(path_b), false).unwrap();
+        wait_for_enclosure(h.state_mut(), &ctx);
+        assert!(h.state().views.view(pane_a).unwrap().render.as_ref().unwrap().enclosure.is_none());
+        assert!(h.state().views.view(pane_b).unwrap().render.as_ref().unwrap().enclosure.is_some());
+    }
+
+    /// Clearing a STEP import stalled in filesystem I/O abandons that read into the bounded
+    /// stalled-read pool so another pane can preview an unrelated file immediately, while
+    /// blocking the abandoned thread from entering STEP decoding if OS I/O later returns.
+    /// Once `MAX_STALLED_STEP_READS` reads remain stalled, further imports are refused until one
+    /// finishes and is reaped.
+    #[test]
+    fn step_enclosure_abandons_stalled_read_for_other_pane_and_bounds_pool() {
+        let mut h = harness();
+        h.state_mut().run("project.new", &json!({"create_board": true}));
+        let session = &mut h.state_mut().session;
+        session.apply("pcb.initialize_board_setup", &json!({"copper_layers": 2, "expected_revision": session.revision()})).unwrap();
+        outline(session, [[0, 0], [50_000_000, 0], [50_000_000, 30_000_000], [0, 30_000_000]]);
+        let ctx = h.ctx.clone();
+        h.state_mut().place_render(&ctx, Placement::Here).unwrap();
+        let pane_a = h.state().views.active.id();
+        wait_for_preview(&mut h);
+        h.state_mut().place_render(&ctx, Placement::Beside).unwrap();
+        let pane_b = h.state().views.active.id();
+        assert_ne!(pane_a, pane_b);
+        wait_for_preview(&mut h);
+        let host = h.state().views.host;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path_b = dir.path().join("ref_b.step");
+        let body_b = pcbcraft_geometry::Body::cuboid("RefB", [10_000_000, 0, 0], [8_000_000; 3]).unwrap();
+        let bytes_b = pcbcraft_geometry::write_step("RefB", &[body_b]).unwrap();
+        std::fs::write(&path_b, &bytes_b).unwrap();
+
+        let req_a = h.state().views.view(pane_a).unwrap().render.as_ref().unwrap().enclosure_request(pane_a).unwrap();
+        let (started_tx, started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let entered_decode = Arc::new(AtomicBool::new(false));
+        let entered_decode_w = Arc::clone(&entered_decode);
+        let stalled_bytes = bytes_b.clone();
+        h.state_mut().render_worker.enclosure = Some(enclosure::Job::start_with_reader(
+            &ctx,
+            host,
+            req_a.clone(),
+            move |_| {
+                started_tx.send(()).unwrap();
+                release_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+                Ok(Some(stalled_bytes))
+            },
+            move |_, _| {
+                entered_decode_w.store(true, Ordering::SeqCst);
+                Ok(None)
+            },
+        ));
+        started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        // While active, another pane cannot start a concurrent STEP preview.
+        let refused = h.state_mut().preview_step(&ctx, pane_b, Some(path_b.clone()), false).unwrap_err();
+        assert!(refused.contains("still loading"), "{refused}");
+
+        // Clearing pane A abandons the stalled read immediately and frees pane B to import.
+        h.state_mut().clear_step(&ctx, pane_a).unwrap();
+        assert!(!h.state().render_worker.enclosure_busy());
+        assert_eq!(h.state().render_worker.stalled_enclosure_reads.len(), 1);
+        h.state_mut().preview_step(&ctx, pane_b, Some(path_b.clone()), false).unwrap();
+        wait_for_enclosure(h.state_mut(), &ctx);
+        assert!(h.state().views.view(pane_a).unwrap().render.as_ref().unwrap().enclosure.is_none());
+        assert!(h.state().views.view(pane_b).unwrap().render.as_ref().unwrap().enclosure.is_some());
+        wait_for_preview(&mut h);
+
+        // When the stalled OS read eventually returns bytes, it exits without entering decode and is reaped.
+        release_tx.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !h.state().render_worker.stalled_enclosure_reads.is_empty() {
+            h.state_mut().poll_enclosure(&ctx);
+            assert!(Instant::now() < deadline, "finished stalled read was not reaped");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!entered_decode.load(Ordering::SeqCst), "abandoned read must never enter STEP decoding");
+
+        // Abandoning MAX_STALLED_STEP_READS reads fills the bounded pool and refuses further previews.
+        let mut releasers = Vec::with_capacity(MAX_STALLED_STEP_READS);
+        for _ in 0..MAX_STALLED_STEP_READS {
+            let (tx, rx) = mpsc::channel();
+            let (rel_tx, rel_rx) = mpsc::channel();
+            let entered = Arc::clone(&entered_decode);
+            h.state_mut().render_worker.enclosure = Some(enclosure::Job::start_with_reader(
+                &ctx,
+                host,
+                req_a.clone(),
+                move |_| {
+                    tx.send(()).unwrap();
+                    let _ = rel_rx.recv_timeout(Duration::from_secs(10));
+                    Ok(Some(Vec::new()))
+                },
+                move |_, _| {
+                    entered.store(true, Ordering::SeqCst);
+                    Ok(None)
+                },
+            ));
+            rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            h.state_mut().clear_step(&ctx, pane_a).unwrap();
+            releasers.push(rel_tx);
+        }
+        assert_eq!(h.state().render_worker.stalled_enclosure_reads.len(), MAX_STALLED_STEP_READS);
+        assert!(h.state().render_worker.enclosure_busy());
+        let full = h.state_mut().preview_step(&ctx, pane_b, Some(path_b.clone()), false).unwrap_err();
+        assert!(full.contains("Too many earlier STEP file reads are still stalled"), "{full}");
+
+        // Releasing one stalled read frees room for pane B to preview again.
+        releasers.remove(0).send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while h.state().render_worker.enclosure_stalled_full() {
+            h.state_mut().poll_enclosure(&ctx);
+            assert!(Instant::now() < deadline, "released stalled read was not reaped");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        h.state_mut().preview_step(&ctx, pane_b, Some(path_b), false).unwrap();
+        wait_for_enclosure(h.state_mut(), &ctx);
+
+        for rel in releasers {
+            let _ = rel.send(());
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !h.state().render_worker.stalled_enclosure_reads.is_empty() {
+            h.state_mut().poll_enclosure(&ctx);
+            assert!(Instant::now() < deadline, "remaining stalled reads were not reaped");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!entered_decode.load(Ordering::SeqCst));
+    }
+
+    /// Clear STEP is enabled during a pending initial import and cancels it immediately.
+    #[test]
+    fn clear_step_button_cancels_pending_initial_import() {
+        let mut h = harness();
+        h.state_mut().run("project.new", &json!({"create_board": true}));
+        let session = &mut h.state_mut().session;
+        session.apply("pcb.initialize_board_setup", &json!({"copper_layers": 2, "expected_revision": session.revision()})).unwrap();
+        outline(session, [[0, 0], [50_000_000, 0], [50_000_000, 30_000_000], [0, 30_000_000]]);
+        let ctx = h.ctx.clone();
+        h.state_mut().enter_workspace(&ctx, "render", Placement::Here).unwrap();
+        wait_for_preview(&mut h);
+        let id = h.state().views.active.id();
+        let host = h.state().views.host;
+        let request = h.state().views.active.render.as_ref().unwrap().enclosure_request(id).unwrap();
+        let exited = Arc::new(AtomicBool::new(false));
+        let exited_w = Arc::clone(&exited);
+        h.state_mut().render_worker.enclosure = Some(enclosure::Job::start_with(&ctx, host, request, move |cancel| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !cancel.load(Ordering::Acquire) && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            exited_w.store(true, Ordering::Release);
+            Ok(None)
+        }));
+        h.step();
+        // Ribbon tools are labelled for AccessKit by their tooltip; this one names the pending cancel.
+        queue_click(&mut h, "Cancel the pending STEP preview");
+        h.step();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !exited.load(Ordering::Acquire) || h.state().render_worker.enclosure_busy() {
+            h.state_mut().poll_enclosure(&ctx);
+            assert!(Instant::now() < deadline, "Clear STEP did not cancel pending initial import and release its slot");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// Live clients load, inspect and clear a STEP reference without the OS picker. A refused
+    /// file keeps the shown reference, one import runs at a time, and the project is unchanged.
+    #[test]
+    fn window_commands_preview_inspect_and_clear_a_step_reference() {
+        let mut h = harness();
+        h.state_mut().run("project.new", &json!({"create_board": true}));
+        let session = &mut h.state_mut().session;
+        session.apply("pcb.initialize_board_setup", &json!({"copper_layers": 2, "expected_revision": session.revision()})).unwrap();
+        outline(session, [[0, 0], [50_000_000, 0], [50_000_000, 30_000_000], [0, 30_000_000]]);
+        let before = session.inspect();
+        let ctx = h.ctx.clone();
+        let other = h.state().views.active.id().0;
+        h.state_mut().place_render(&ctx, Placement::Beside).unwrap();
+        let id = h.state().views.active.id();
+        let view = id.0;
+        let reference = |h: &egui_kittest::Harness<'_, PcbApp>| {
+            let inspection = crate::window_commands::inspect_editor(h.state());
+            let entry = inspection["views"].as_array().unwrap().iter().find(|entry| entry["id"] == view).unwrap();
+            entry["render"]["step_reference"].clone()
+        };
+        let settle = |h: &mut egui_kittest::Harness<'_, PcbApp>| {
+            let until = Instant::now() + Duration::from_secs(30);
+            while reference(h)["pending"] == true {
+                assert!(Instant::now() < until, "STEP import did not settle");
+                h.step();
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            reference(h)
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("enclosure.step");
+        // Y-up in the file: +Y becomes board +Z and +Z becomes board -Y.
+        let body = pcbcraft_geometry::Body::cuboid("Enclosure", [8_000_000, 2_000_000, -64_000_000], [100_000_000, 20_000_000, 60_000_000]).unwrap();
+        let bytes = pcbcraft_geometry::write_step("Enclosure", &[body]).unwrap();
+        std::fs::write(&path, &bytes).unwrap();
+        let load = json!({"view": view, "path": path, "y_up": true});
+
+        assert!(h.state_mut().run_window_command(&ctx, "app.preview_step", &load).unwrap_err().contains("not ready"));
+        wait_for_preview(&mut h);
+        let empty =
+            json!({"source": null, "occurrences": null, "bounds": null, "request_id": null, "pending": false, "progress": null, "error": null});
+        assert_eq!(reference(&h), empty);
+        for (command, params) in [
+            ("app.preview_step", json!({"view": view, "path": "enclosure.step"})),
+            ("app.preview_step", json!({"view": view})),
+            ("app.preview_step", json!({"view": other, "path": path})),
+            ("app.inspect_step", json!({"view": other})),
+            ("app.clear_step", json!({"view": other})),
+        ] {
+            assert!(h.state_mut().run_window_command(&ctx, command, &params).is_err(), "{command} {params}");
+        }
+        // Non-STEP suffixes fail immediately before spawning a worker or touching the filesystem.
+        for bad_name in ["notes.txt", "no_extension", "enclosure.step.bak"] {
+            let bad = dir.path().join(bad_name);
+            let error = h.state_mut().run_window_command_result(&ctx, "app.preview_step", &json!({"view": view, "path": bad})).unwrap_err();
+            assert_eq!(error, "Choose a .step or .stp file.", "{bad_name}");
+            assert_eq!(reference(&h), empty);
+            assert!(h.state().render_worker.enclosure.is_none());
+        }
+        let initial_inspect = h.state_mut().run_window_command_result(&ctx, "app.inspect_step", &json!({"view": view})).unwrap().unwrap();
+        let mut expected_initial = empty.clone();
+        expected_initial["view"] = json!(view);
+        assert_eq!(initial_inspect, json!({"step_reference": expected_initial}));
+
+        let ack = h.state_mut().run_window_command_result(&ctx, "app.preview_step", &load).unwrap().unwrap();
+        assert_eq!(reference(&h)["pending"], true);
+        let first = reference(&h)["request_id"].as_u64().unwrap();
+        assert_eq!(ack, json!({"step_reference": {"view": view, "request_id": first, "pending": true}}));
+        // Poll completion through `app.inspect_step` without relying on full `inspect_editor`.
+        let loaded = {
+            let until = Instant::now() + Duration::from_secs(30);
+            loop {
+                let status = h.state_mut().run_window_command_result(&ctx, "app.inspect_step", &json!({"view": view})).unwrap().unwrap();
+                let step = status["step_reference"].clone();
+                assert_eq!(step["view"], view);
+                if step["pending"] == false {
+                    break step;
+                }
+                assert!(Instant::now() < until, "STEP import did not settle via app.inspect_step");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        assert_eq!(loaded["request_id"], first);
+        assert_eq!(reference(&h)["request_id"], first);
+        assert!(loaded["error"].is_null(), "{loaded}");
+        assert_eq!(loaded["source"]["size_bytes"], bytes.len());
+        assert_eq!(loaded["source"]["sha256"].as_str().unwrap().len(), 64);
+        assert_eq!(loaded["occurrences"], 1);
+        for (corner, expected) in [("min_nm", [8_000_000, 4_000_000, 2_000_000]), ("max_nm", [108_000_000, 64_000_000, 22_000_000])] {
+            for (axis, expected) in expected.into_iter().enumerate() {
+                let actual = loaded["bounds"][corner][axis].as_i64().unwrap();
+                assert!((actual - expected).abs() <= 1_000, "{corner} axis {axis}: {actual}");
+            }
+        }
+
+        // A slower client must not mistake the same bytes in a different orientation for its result.
+        wait_for_preview(&mut h);
+        h.state_mut().run_window_command(&ctx, "app.preview_step", &json!({"view": view, "path": path})).unwrap();
+        let mut previous = reference(&h)["request_id"].as_u64().unwrap();
+        assert_ne!(previous, first);
+        let rotated = settle(&mut h);
+        assert_eq!(rotated["request_id"], previous);
+        assert_eq!(rotated["source"], loaded["source"]);
+        assert_ne!(rotated["bounds"], loaded["bounds"]);
+        wait_for_preview(&mut h);
+        std::fs::write(&path, b"not a STEP file").unwrap();
+        for refused in [path.clone(), dir.path().join("missing.step")] {
+            h.state_mut().run_window_command(&ctx, "app.preview_step", &json!({"view": view, "path": refused})).unwrap();
+            let current = reference(&h)["request_id"].as_u64().unwrap();
+            assert_ne!(current, previous);
+            previous = current;
+            let state = settle(&mut h);
+            assert_eq!(state["request_id"], current);
+            assert!(state["error"].is_string(), "{state}");
+            assert_eq!(state["source"], loaded["source"], "a refused file keeps the shown reference");
+        }
+
+        // One import runs at a time, and clearing cancels it along with the shown reference.
+        let host = h.state().views.host;
+        let request = h.state().views.view(id).unwrap().render.as_ref().unwrap().enclosure_request(id).unwrap();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let observed = Arc::clone(&cancelled);
+        h.state_mut().render_worker.enclosure = Some(enclosure::Job::start_with(&ctx, host, request, move |cancel| {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !cancel.load(Ordering::Acquire) && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            observed.store(cancel.load(Ordering::Acquire), Ordering::Release);
+            Ok(None)
+        }));
+        let pending = reference(&h)["request_id"].as_u64().unwrap();
+        assert_ne!(pending, previous);
+        assert!(h.state_mut().run_window_command(&ctx, "app.preview_step", &load).unwrap_err().contains("still loading"));
+        assert_eq!(reference(&h)["request_id"], pending);
+        h.state_mut().run_window_command(&ctx, "app.clear_step", &json!({"view": view})).unwrap();
+        assert_eq!(reference(&h), empty);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !cancelled.load(Ordering::Acquire) {
+            assert!(Instant::now() < deadline, "app.clear_step did not cancel the pending import");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        h.state_mut().run_window_command(&ctx, "app.clear_step", &json!({"view": view})).unwrap();
+        assert_eq!(h.state().session.inspect(), before);
+    }
+
+    /// Unrelated project edits (including undo and layer toggles) do not cancel a pending
+    /// STEP import, whereas switching boards still cancels it immediately.
+    #[test]
+    fn step_enclosure_survives_document_edits_and_cancels_on_board_switch() {
+        let mut h = harness();
+        h.state_mut().run("project.new", &json!({"create_board": true}));
+        let session = &mut h.state_mut().session;
+        session.apply("pcb.initialize_board_setup", &json!({"copper_layers": 2, "expected_revision": session.revision()})).unwrap();
+        outline(session, [[0, 0], [50_000_000, 0], [50_000_000, 30_000_000], [0, 30_000_000]]);
+        let ctx = h.ctx.clone();
+        h.state_mut().enter_workspace(&ctx, "render", Placement::Here).unwrap();
+        wait_for_preview(&mut h);
+        let id = h.state().views.active.id();
+        let host = h.state().views.host;
+        let initial_revision = h.state().session.revision();
+
+        let body = pcbcraft_geometry::Body::cuboid("Reference", [60_000_000, 0, 0], [10_000_000; 3]).unwrap();
+        let bytes = pcbcraft_geometry::write_step("Reference", &[body]).unwrap();
+        let release = Arc::new(AtomicBool::new(false));
+        let release_w = Arc::clone(&release);
+        let request = h.state().views.active.render.as_ref().unwrap().enclosure_request(id).unwrap();
+        h.state_mut().render_worker.enclosure = Some(enclosure::Job::start_with(&ctx, host, request, move |cancel| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !release_w.load(Ordering::Acquire) && !cancel.load(Ordering::Acquire) && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            pcbcraft_board_solid::enclosure::preview_cancellable(&bytes, StepPlacement::default(), &|| cancel.load(Ordering::Acquire))
+                .map(|value| value.map(Arc::new))
+        }));
+
+        // Apply board edits and undo while the STEP import is in flight, plus toggle substrate.
+        {
+            let session = &mut h.state_mut().session;
+            session
+                .apply(
+                    "pcb.add_via",
+                    &json!({"at":{"x_nm":10_000_000,"y_nm":10_000_000},"via_diameter_nm":2_000_000,"via_drill_nm":1_000_000,"expected_revision":session.revision()}),
+                )
+                .unwrap();
+            session.execute("edit.undo", &serde_json::Value::Null).unwrap();
+            assert_ne!(session.revision(), initial_revision);
+            // A same-project version restore is an edit, not a new opening.
+            let version = session.snapshot().unwrap();
+            session.apply("project.rename", &json!({"name": "Later"})).unwrap();
+            let restore = pcbcraft_engine::version_restore::PreparedRestore::new(session.snapshot().unwrap(), &version).unwrap();
+            assert!(restore.is_effectful());
+            session.restore_version(restore, "v1").unwrap();
+        }
+        h.state_mut().views.active.render.as_mut().unwrap().toggle_layer(None);
+        h.step();
+        h.state_mut().poll_enclosure(&ctx);
+        assert!(h.state().render_worker.enclosure.is_some(), "document edit must not cancel pending STEP import");
+        assert!(!h.state().render_worker.enclosure.as_ref().unwrap().cancel.load(Ordering::Acquire));
+
+        // Release the worker and verify the STEP reference is adopted on the edited session.
+        release.store(true, Ordering::Release);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while h.state().views.active.render.as_ref().unwrap().enclosure.is_none() {
+            h.state_mut().poll_enclosure(&ctx);
+            assert!(Instant::now() < deadline, "STEP preview was not adopted after document edits");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        wait_for_preview(&mut h);
+        let state = h.state().views.active.render.as_ref().unwrap();
+        assert!(state.enclosure.is_some());
+        let (combined, _, _) = state.mesh.as_ref().unwrap();
+        assert!((combined.max.x - 45.0).abs() < 0.001, "expected enclosure bounds after edit, got {:?}", combined);
+
+        // Switching to another board still cancels a pending STEP import immediately.
+        let req2 = state.enclosure_request(id).unwrap();
+        let exited = Arc::new(AtomicBool::new(false));
+        let exited_w = Arc::clone(&exited);
+        h.state_mut().render_worker.enclosure = Some(enclosure::Job::start_with(&ctx, host, req2.clone(), move |cancel| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !cancel.load(Ordering::Acquire) && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            exited_w.store(true, Ordering::Release);
+            Ok(None)
+        }));
+        let other_board = BoardTarget { project: req2.target.project, board: Uuid::from_u128(req2.target.board.as_u128() ^ 1) };
+        h.state_mut().views.active.render.as_mut().unwrap().set_target(other_board);
+        h.state_mut().poll_enclosure(&ctx);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !exited.load(Ordering::Acquire) || h.state().render_worker.enclosure_busy() {
+            h.state_mut().poll_enclosure(&ctx);
+            assert!(Instant::now() < deadline, "board switch did not cancel pending STEP import and release its slot");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
     fn flip_view_reverses_the_camera_and_preserves_screen_up() {
         use solidcraft_viewport::vec::Vec3Ops;
         for view in [StandardView::Top, StandardView::Iso, StandardView::Bottom] {
@@ -2318,6 +3436,7 @@ mod tests {
             net_inspected: false,
             fill_generation: None,
             library_generation: 0,
+            scene: 0,
             color_generation: 0,
             visible_layers: 0,
             visibility: Visibility::default(),
@@ -3013,7 +4132,13 @@ mod tests {
         let frame = || {
             (
                 Mesh {
-                    source: FrameSource { inspection: Default::default(), project: Arc::clone(&project), request, openings: Arc::default() },
+                    source: FrameSource {
+                        inspection: Default::default(),
+                        project: Arc::clone(&project),
+                        request,
+                        openings: Arc::default(),
+                        reference: None,
+                    },
                     bodies: None,
                     bounds: Bounds::EMPTY,
                     stock: Bounds::EMPTY,
@@ -3026,7 +4151,7 @@ mod tests {
         frames.send(frame()).unwrap();
         app.poll_render(&ctx);
         let state = app.views.active.render.as_ref().unwrap();
-        assert_eq!(state.inspect(None)["status"], "building");
+        assert_eq!(state.inspect(None, None)["status"], "building");
         assert!(app.render_worker.pending.is_some());
         let key = state.key;
         let state = app.views.active.render.as_mut().unwrap();
@@ -3036,7 +4161,7 @@ mod tests {
         sender.send((Ok(frame()), None)).unwrap();
         app.poll_render(&ctx);
         let state = app.views.active.render.as_ref().unwrap();
-        assert_eq!(state.inspect(None)["status"], "ready");
+        assert_eq!(state.inspect(None, None)["status"], "ready");
         assert_eq!(state.key, key + 1);
         assert!(state.fit);
         assert!(state.partial_fit.is_none());

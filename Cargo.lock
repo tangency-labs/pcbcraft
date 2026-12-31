@@ -4035,6 +4035,7 @@ dependencies = [
  "pcbcraft-storage",
  "pcbcraft-units",
  "serde_json",
+ "sha2",
  "tempfile",
  "uuid",
 ]

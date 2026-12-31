@@ -5,6 +5,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 
 use pcbcraft_board_solid::board1_xy;
+#[cfg(not(target_arch = "wasm32"))]
+use pcbcraft_board_solid::enclosure::Preview;
 use pcbcraft_chrome::render_workspace::Visibility;
 use pcbcraft_engine::board::{
     fill::Fill,
@@ -23,6 +25,7 @@ pub(super) enum Material {
     MaskOverCopper,
     Silkscreen,
     Component,
+    Enclosure,
 }
 
 /// Copper is listed in stack order, followed by the board's authored exterior artwork layers.
@@ -40,7 +43,8 @@ pub(super) fn layer_bit(index: usize) -> u128 {
 }
 
 impl Material {
-    pub(super) const ALL: [Self; 6] = [Self::Substrate, Self::Copper, Self::Mask, Self::MaskOverCopper, Self::Silkscreen, Self::Component];
+    pub(super) const ALL: [Self; 7] =
+        [Self::Substrate, Self::Copper, Self::Mask, Self::MaskOverCopper, Self::Silkscreen, Self::Component, Self::Enclosure];
     /// Preview colors in sRGB, shared with the material's base color in the ray tracer.
     pub(super) fn rgba(self) -> [u8; 4] {
         match self {
@@ -48,6 +52,7 @@ impl Material {
             Self::Mask => pcbcraft_chrome::board::SOLDER_MASK_GREEN.to_array(),
             Self::MaskOverCopper => mask_copper_tint(Self::Mask.rgba()),
             Self::Component => [93, 101, 115, 255],
+            Self::Enclosure => [110, 146, 187, 255],
             Self::Silkscreen => [234, 235, 224, 255],
             Self::Copper => [226, 159, 78, 255],
         }
@@ -221,6 +226,66 @@ pub(super) fn visit_tagged(
     })
     .map_err(|err| err.to_string())?;
     Ok(Bounds { min: bounds.min - center, max: bounds.max - center })
+}
+
+/// Emit temporary STEP reference triangles relative to the board mesh's center and return the
+/// combined board + enclosure bounds in that same board-centered frame.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn visit_enclosure(
+    board_mesh: &BoardMesh,
+    enclosure: &Preview,
+    cancelled: impl Fn() -> bool,
+    mut emit: impl FnMut([Vec3; 3], [Vec3; 3]),
+) -> Option<Bounds> {
+    let mut bounds = Bounds::EMPTY;
+    for &point in &board_mesh.positions_nm {
+        bounds.add(mm(point));
+    }
+    let center = bounds.center();
+    if !visit_enclosure_centered(enclosure, center, &cancelled, &mut emit) {
+        return None;
+    }
+    bounds.add(mm(enclosure.bounds.min_nm));
+    bounds.add(mm(enclosure.bounds.max_nm));
+    Some(Bounds { min: bounds.min - center, max: bounds.max - center })
+}
+
+/// Emit enclosure triangles shifted by `center`, polling `cancelled` every 1,024 triangles.
+#[cfg(not(target_arch = "wasm32"))]
+fn visit_enclosure_centered(enclosure: &Preview, center: Vec3, cancelled: &impl Fn() -> bool, mut emit: impl FnMut([Vec3; 3], [Vec3; 3])) -> bool {
+    const CANCEL_BATCH: usize = 1024;
+    let mut emitted = 0usize;
+    for mesh in &enclosure.meshes {
+        for indices in &mesh.triangles {
+            if emitted.is_multiple_of(CANCEL_BATCH) && cancelled() {
+                return false;
+            }
+            emitted += 1;
+            let [a, b, c] = indices.map(|i| mm(mesh.positions_nm[i as usize]) - center);
+            if let Some(normal) = (b - a).cross(c - a).normalized() {
+                emit([a, b, c], [normal; 3]);
+            }
+        }
+    }
+    !cancelled()
+}
+
+/// How far a ray in the scene frame travels to the nearest displayed triangle of the reference,
+/// from either side. `center` is the substrate's centre, as for the drawn triangles.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn enclosure_distance(enclosure: &Preview, center: Vec3, origin: Vec3, direction: Vec3) -> Option<f64> {
+    let mut nearest: Option<f64> = None;
+    visit_enclosure_centered(enclosure, center, &|| false, |points, _| {
+        if let Some(distance) = super::pick::ray_triangle(origin, direction, points) {
+            nearest = Some(nearest.map_or(distance, |nearest| nearest.min(distance)));
+        }
+    });
+    nearest
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn mm([x, y, z]: [i64; 3]) -> Vec3 {
+    Vec3::new(x as f64, y as f64, z as f64) * 1e-6
 }
 
 struct PlatedDrills {

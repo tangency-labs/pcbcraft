@@ -287,6 +287,7 @@ impl PreviewCache {
         }
         let mut entries = Material::ALL.map(Material::rgba).to_vec();
         entries[Material::Component as usize] = self.inspection.color(Tag::Component, None, Material::Component.rgba(), members);
+        entries[Material::Enclosure as usize] = self.inspection.color(Tag::Enclosure, None, Material::Enclosure.rgba(), members);
         entries.resize(entries.len() + self.slots.len(), [0; 4]);
         for (&(material, layer, tag), slot) in &self.slots {
             entries[slot.0 as usize] = self.inspection.color(tag, layer, colors.rgba(material, layer), members);

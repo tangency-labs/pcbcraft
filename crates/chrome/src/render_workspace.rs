@@ -322,15 +322,20 @@ pub fn compass_rect(canvas: Rect) -> Rect {
 }
 
 /// Show the active render step over the canvas using the app's panel surface and spinner.
+/// Long notices truncate to fit narrow panes while exposing the complete text on hover.
 pub fn render_notice(ui: &mut Ui, canvas: Rect, message: &str, busy: bool) {
     let t = crate::Tokens::get();
     let font = egui::FontId::proportional(t.font_body);
     let text_width = ui.painter().layout_no_wrap(message.to_owned(), font.clone(), t.text).size().x;
-    let width = (text_width + if busy { 44.0 } else { 20.0 }).min(canvas.width());
+    let max_width = (canvas.width() - 16.0).max(0.0);
+    let width = (text_width + if busy { 44.0 } else { 20.0 }).min(max_width);
+    if width <= 0.0 {
+        return;
+    }
     let rect = Rect::from_center_size(egui::pos2(canvas.center().x, (canvas.bottom() - 28.0).max(canvas.center().y)), egui::vec2(width, 30.0));
     let mut notice = ui.new_child(egui::UiBuilder::new().id_salt("render_notice").max_rect(rect).layout(egui::Layout::top_down(egui::Align::Center)));
     notice.set_clip_rect(ui.clip_rect().intersect(canvas));
-    egui::Frame::new()
+    let response = egui::Frame::new()
         .fill(t.panel)
         .stroke(egui::Stroke::new(1.0, t.border))
         .corner_radius(t.radius_lg)
@@ -340,9 +345,16 @@ pub fn render_notice(ui: &mut Ui, canvas: Rect, message: &str, busy: bool) {
                 if busy {
                     ui.add(egui::Spinner::new().size(14.0).color(t.text_dim));
                 }
-                ui.label(egui::RichText::new(message).font(font).color(t.text));
+                ui.add(
+                    egui::Label::new(egui::RichText::new(message).font(font).color(t.text))
+                        .selectable(false)
+                        .truncate()
+                        .show_tooltip_when_elided(false),
+                );
             });
-        });
+        })
+        .response;
+    notice.interact(response.rect, notice.scope_id().with("hover"), egui::Sense::hover()).on_hover_text(message);
 }
 
 /// What the 3D workspace's Models card knows about the board's model states.
@@ -435,4 +447,98 @@ pub fn models_panel(ui: &Ui, id: Id, area: Rect, collapsed: bool, coverage: &Mod
         }
     });
     ModelsPanelResponse { rect, toggle, close, check }
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    /// A narrow render pane truncates a multi-entity STEP refusal pill to stay inside its width
+    /// while hovering the pill paints the complete diagnostic text in an unclipped tooltip.
+    #[test]
+    fn narrow_render_notice_truncates_pill_and_exposes_full_diagnostic_on_hover() {
+        let message =
+            "STEP preview refused 4 item(s): #10: unsupported surface; #20: open shell gap; #30: invalid face loop; #40: UNKNOWN_SURFACE entity";
+        let ctx = egui::Context::default();
+        crate::install(&ctx);
+        ctx.global_style_mut(|style| {
+            style.interaction.tooltip_delay = 0.0;
+            style.interaction.show_tooltips_only_when_still = false;
+        });
+        let canvas = Rect::from_min_size(Pos2::new(20.0, 20.0), egui::vec2(220.0, 260.0));
+        let render = |frame: u32, pointer: Option<Pos2>| {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(640.0, 360.0))),
+                time: Some(f64::from(frame) * 0.1),
+                events: pointer.map(egui::Event::PointerMoved).into_iter().collect(),
+                focused: true,
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    render_notice(ui, canvas, message, false);
+                });
+            });
+            output.textures_delta.clear();
+            output
+        };
+
+        let initial = render(0, None);
+        fn collect_texts<'a>(shape: &'a egui::Shape, out: &mut Vec<(&'a str, bool, f32)>) {
+            match shape {
+                egui::Shape::Text(glyphs) => out.push((glyphs.galley.text(), glyphs.galley.elided, glyphs.galley.rect.width())),
+                egui::Shape::Vec(shapes) => {
+                    for child in shapes {
+                        collect_texts(child, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        fn collect_rects(shape: &egui::Shape, out: &mut Vec<Rect>) {
+            match shape {
+                egui::Shape::Rect(rect) => out.push(rect.rect),
+                egui::Shape::Vec(shapes) => {
+                    for child in shapes {
+                        collect_rects(child, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut rects = Vec::new();
+        for clipped in &initial.shapes {
+            collect_rects(&clipped.shape, &mut rects);
+        }
+        let pill_rect = rects
+            .into_iter()
+            .find(|rect| rect.height() >= 20.0 && rect.width() <= canvas.width() && canvas.contains_rect(*rect))
+            .expect("render notice pill should stay within narrow canvas");
+        assert!(pill_rect.width() <= canvas.width(), "pill width {} exceeded canvas {}", pill_rect.width(), canvas.width());
+        let mut initial_texts = Vec::new();
+        for clipped in &initial.shapes {
+            collect_texts(&clipped.shape, &mut initial_texts);
+        }
+        assert!(
+            initial_texts.iter().any(|(text, elided, width)| *text == message && *elided && *width <= canvas.width()),
+            "narrow pill should elide long diagnostic within canvas width: {initial_texts:?}"
+        );
+        assert!(
+            initial_texts.iter().all(|(text, elided, _)| *text != message || *elided),
+            "unhovered narrow pill should not paint an unelided full tooltip: {initial_texts:?}"
+        );
+
+        let pointer = Some(pill_rect.center());
+        render(1, pointer);
+        let hovered = render(2, pointer);
+        let mut hovered_texts = Vec::new();
+        for clipped in &hovered.shapes {
+            collect_texts(&clipped.shape, &mut hovered_texts);
+        }
+        assert!(
+            hovered_texts.iter().any(|(text, elided, _)| *text == message && !*elided),
+            "hovering narrow notice should expose full unelided diagnostic: {hovered_texts:?}"
+        );
+    }
 }

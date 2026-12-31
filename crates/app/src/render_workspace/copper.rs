@@ -447,7 +447,7 @@ mod tests {
         let openings = pick::Openings::new(board);
         let pads = pick::pad_faces(board, &stock, pick::CopperPass::Raster, u128::MAX, Visibility::ALL, &Default::default(), &ids);
         let tp = pick::footprint_number(&board.footprints().find(|fp| fp.reference == "TP1").unwrap().id).unwrap();
-        let hit = |x: f64, y: f64| pick::pick(Vec3::new(x - 15., 10. - y, 100.), Vec3::new(0., 0., -1.), None, &pads, None, &openings);
+        let hit = |x: f64, y: f64| pick::pick(Vec3::new(x - 15., 10. - y, 100.), Vec3::new(0., 0., -1.), None, &pads, None, None, &openings);
         assert_eq!(hit(15., 10.), None, "H1 cuts through TP1");
         assert_eq!(hit(15., 10.65), Some(tp));
         assert!(!covers(front, 15.5, 10.65));

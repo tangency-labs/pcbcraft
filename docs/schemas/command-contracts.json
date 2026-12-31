@@ -44509,6 +44509,22 @@
       },
       "scope": "window"
     },
+    "app.clear_step": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "view": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "view"
+        ],
+        "type": "object"
+      },
+      "scope": "window"
+    },
     "app.compare_board": {
       "params": {
         "additionalProperties": false,
@@ -44525,6 +44541,22 @@
         },
         "required": [
           "path",
+          "view"
+        ],
+        "type": "object"
+      },
+      "scope": "window"
+    },
+    "app.inspect_step": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "view": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
           "view"
         ],
         "type": "object"
@@ -46067,6 +46099,31 @@
           "document",
           "expected_revision",
           "field"
+        ],
+        "type": "object"
+      },
+      "scope": "window"
+    },
+    "app.preview_step": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "path": {
+            "maxLength": 4096,
+            "minLength": 1,
+            "type": "string"
+          },
+          "view": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "y_up": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "path",
+          "view"
         ],
         "type": "object"
       },

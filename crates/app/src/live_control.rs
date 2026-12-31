@@ -2537,19 +2537,7 @@ impl PcbApp {
         let verdict = crate::assistant::gate(mode, method, command.as_deref(), params, |scope| self.assistant.always_allowed(scope));
         match (verdict, command, scope) {
             (crate::assistant::Verdict::Ask, Some(command), Some(scope)) if !request.expired() => {
-                let detail = if request.authority.has_setup_upload() {
-                    let params = &request.body()["params"]["params"];
-                    let board = params["board"]
-                        .as_str()
-                        .and_then(|id| uuid::Uuid::parse_str(id).ok())
-                        .map_or_else(|| "the active board".into(), |id| id.to_string());
-                    let revision = params["expected_revision"].as_u64().map_or_else(|| "invalid revision".into(), |n| n.to_string());
-                    let action = if command == pcbcraft_engine::SET_BOARD_SETUP { "Apply as one edit" } else { "Preview without editing" };
-                    format!("{action}: complete Board Setup for {board}, revision {revision}.")
-                } else {
-                    let params = request.body()["params"]["params"].to_string();
-                    if params == "null" { String::new() } else { params.chars().take(300).collect() }
-                };
+                let detail = approval_detail(&command, &request.body()["params"]["params"], request.authority.has_setup_upload());
                 self.assistant.hold(request, command, scope, detail);
                 self.repaint_editors(ctx);
             }
@@ -2606,6 +2594,42 @@ impl PcbApp {
         self.answer_or_hold(request, result, true);
         self.repaint_editors(ctx);
     }
+}
+
+/// Format the approval card detail for a held Assistant tool request.
+/// Complete `app.preview_step` paths up to `Kind::Path`'s 4,096-character limit are preserved
+/// without truncation as quoted debug strings (escaping backslashes, quotes, and non-printable
+/// characters) so the person sees the exact file PCBCraft will read.
+fn approval_detail(command: &str, params: &Value, has_setup_upload: bool) -> String {
+    const MAX_STEP_PATH_CHARS: usize = 4096;
+    if has_setup_upload {
+        let board =
+            params["board"].as_str().and_then(|id| uuid::Uuid::parse_str(id).ok()).map_or_else(|| "the active board".into(), |id| id.to_string());
+        let revision = params["expected_revision"].as_u64().map_or_else(|| "invalid revision".into(), |n| n.to_string());
+        let action = if command == pcbcraft_engine::SET_BOARD_SETUP { "Apply as one edit" } else { "Preview without editing" };
+        return format!("{action}: complete Board Setup for {board}, revision {revision}.");
+    }
+    if command == "app.preview_step"
+        && let Some(path) = params["path"].as_str()
+    {
+        let char_count = path.chars().count();
+        let mut detail = if char_count > MAX_STEP_PATH_CHARS {
+            format!("Invalid STEP path ({char_count} characters; exceeds the {MAX_STEP_PATH_CHARS}-character limit)")
+        } else {
+            format!("STEP file: {path:?}")
+        };
+        if let Some(view) = params["view"].as_u64() {
+            detail.push_str(&format!("\nView {view}"));
+            if params["y_up"].as_bool() == Some(true) {
+                detail.push_str(", Y-up");
+            }
+        } else if params["y_up"].as_bool() == Some(true) {
+            detail.push_str("\nY-up");
+        }
+        return detail;
+    }
+    let params = params.to_string();
+    if params == "null" { String::new() } else { params.chars().take(300).collect() }
 }
 
 impl Drop for LiveControl {
@@ -3554,6 +3578,228 @@ mod copper_tests {
             app.session.apply("edit.undo", &Value::Null).unwrap();
             assert!(app.session.project().unwrap().boards().next().unwrap().tracks().is_empty());
         }
+    }
+
+    /// `app.preview_step` returns its top-level `step_reference` acknowledgment over the live
+    /// loopback socket with `inspect: false` and when a full editor inspection exceeds
+    /// `MAX_REPLY_BYTES`, with and without wire timing.
+    #[test]
+    fn preview_step_keeps_start_ack_on_live_socket_for_compact_and_oversized_replies() {
+        use craft_control::loopback::Connection;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("enclosure.step");
+        let body = pcbcraft_geometry::Body::cuboid("Enclosure", [0, 0, 0], [10_000_000, 10_000_000, 5_000_000]).unwrap();
+        std::fs::write(&path, pcbcraft_geometry::write_step("Enclosure", &[body]).unwrap()).unwrap();
+
+        let make_ready_render_app = || {
+            let mut h = crate::tests::harness();
+            let ctx = h.ctx.clone();
+            {
+                let session = &mut h.state_mut().session;
+                session.apply("project.new", &json!({"create_board": true})).unwrap();
+                session
+                    .apply(pcbcraft_engine::INITIALIZE_BOARD_SETUP, &json!({"copper_layers": 2, "expected_revision": session.revision()}))
+                    .unwrap();
+                let project = session.project().unwrap();
+                let board = project.board_view(project.board_target().unwrap()).unwrap();
+                let outline_layer = board.layers().into_iter().find(|layer| layer.purpose == LayerPurpose::Outline).unwrap().id;
+                let points = [[0, 0], [50_000_000, 0], [50_000_000, 30_000_000], [0, 30_000_000]]
+                    .into_iter()
+                    .map(|[x_nm, y_nm]| json!({"x_nm": x_nm, "y_nm": y_nm}))
+                    .collect::<Vec<_>>();
+                session
+                    .apply(
+                        pcbcraft_engine::ADD_DRAWING,
+                        &json!({
+                            "layer": outline_layer,
+                            "points": points,
+                            "closed": true,
+                            "stroke_nm": 250_000,
+                            "expected_revision": session.revision(),
+                        }),
+                    )
+                    .unwrap();
+            }
+            h.state_mut().place_render(&ctx, pcbcraft_chrome::workspace::Placement::Here).unwrap();
+            let view = h.state().views.active.id();
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                let inspection = crate::window_commands::inspect_editor(h.state());
+                let ready = inspection["views"]
+                    .as_array()
+                    .and_then(|views| views.iter().find(|entry| entry["id"] == view.0))
+                    .is_some_and(|entry| entry["render"]["status"] == "ready");
+                if ready {
+                    break;
+                }
+                assert!(Instant::now() < deadline, "3D render preview did not become ready");
+                h.step();
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            h.state_mut().live_control = Some(LiveControl::start(&ctx).unwrap());
+            (h, ctx, view.0)
+        };
+
+        // 1. inspect: false returns top-level step_reference matching inspect_editor.
+        {
+            let (mut h, ctx, view) = make_ready_render_app();
+            let timeout = Duration::from_secs(10);
+            let body = json!({
+                "method": "engine.execute",
+                "params": {"command": "app.preview_step", "inspect": false, "params": {"view": view, "path": path}},
+            });
+            let (port, token) = {
+                let live = h.state().live_control.as_ref().unwrap();
+                (live.port, live.token.clone())
+            };
+            let mut peer = Connection::connect(port, &token, body, timeout).unwrap();
+            let request = h.state().live_control.as_ref().unwrap().requests.recv_timeout(timeout).unwrap();
+            let before = h.state().session.revision();
+            let result = request.dispatch(h.state_mut(), &ctx).unwrap();
+            request.answer(Ok(result));
+            let reply = peer.receive(pcbcraft_mcp::live::MAX_REPLY_BYTES).unwrap().unwrap();
+            assert_eq!(reply["result"]["revision"], before);
+            assert_eq!(reply["result"]["step_reference"]["view"], view);
+            assert_eq!(reply["result"]["step_reference"]["pending"], true);
+            let request_id = reply["result"]["step_reference"]["request_id"].as_u64().unwrap();
+            assert!(reply["result"].get("views").is_none());
+
+            let inspection = crate::window_commands::inspect_editor(h.state());
+            let entry = inspection["views"].as_array().unwrap().iter().find(|entry| entry["id"] == view).unwrap();
+            assert_eq!(entry["render"]["step_reference"]["request_id"], request_id);
+
+            // Poll completion via app.inspect_step (inspect: false) over the live socket.
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                let poll = json!({
+                    "method": "engine.execute",
+                    "params": {"command": "app.inspect_step", "inspect": false, "params": {"view": view}},
+                });
+                let mut poll_peer = Connection::connect(port, &token, poll, timeout).unwrap();
+                let poll_req = h.state().live_control.as_ref().unwrap().requests.recv_timeout(timeout).unwrap();
+                let poll_res = poll_req.dispatch(h.state_mut(), &ctx).unwrap();
+                poll_req.answer(Ok(poll_res));
+                let poll_reply = poll_peer.receive(pcbcraft_mcp::live::MAX_REPLY_BYTES).unwrap().unwrap();
+                assert_eq!(poll_reply["result"]["revision"], before);
+                assert!(poll_reply["result"].get("views").is_none());
+                let status = &poll_reply["result"]["step_reference"];
+                assert_eq!(status["view"], view);
+                assert_eq!(status["request_id"], request_id);
+                if status["pending"] == false {
+                    assert!(status["error"].is_null(), "{status}");
+                    assert_eq!(status["occurrences"], 1);
+                    assert!(status["source"]["sha256"].is_string());
+                    break;
+                }
+                assert!(Instant::now() < deadline, "STEP preview did not settle via app.inspect_step");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+
+        // 2. inspect: true with an oversized editor inspection compacts to revision + step_reference + inspection_omitted
+        // for both app.preview_step and app.inspect_step.
+        for timed in [false, true] {
+            let (mut h, ctx, view) = make_ready_render_app();
+            let timeout = Duration::from_secs(10);
+            let mut body = json!({
+                "method": "engine.execute",
+                "params": {"command": "app.preview_step", "params": {"view": view, "path": path}},
+            });
+            if timed {
+                body[WIRE_TIMING_KEY] = true.into();
+            }
+            let (port, token) = {
+                let live = h.state().live_control.as_ref().unwrap();
+                (live.port, live.token.clone())
+            };
+            let mut peer = Connection::connect(port, &token, body, timeout).unwrap();
+            let request = h.state().live_control.as_ref().unwrap().requests.recv_timeout(timeout).unwrap();
+            let before = h.state().session.revision();
+            let mut result = request.dispatch(h.state_mut(), &ctx).unwrap();
+            let ack = result["step_reference"].clone();
+            assert_eq!(ack["view"], view);
+            assert_eq!(ack["pending"], true);
+            assert!(ack["request_id"].is_u64());
+            assert!(result["views"].is_array());
+            result["padding"] = Value::String("x".repeat(pcbcraft_mcp::live::MAX_REPLY_BYTES));
+            request.answer(Ok(result));
+            let reply = peer.receive(pcbcraft_mcp::live::MAX_REPLY_BYTES).unwrap().unwrap();
+            assert_eq!(reply["result"]["revision"], before);
+            assert_eq!(reply["result"]["step_reference"], ack);
+            assert_eq!(reply["result"]["inspection_omitted"], true);
+            assert!(reply["result"].get("views").is_none());
+            assert!(reply["result"].get("padding").is_none());
+            assert_eq!(reply.get(WIRE_TIMING_KEY).is_some(), timed);
+
+            // Poll completion with app.inspect_step even when full inspection is oversized.
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                let mut poll = json!({
+                    "method": "engine.execute",
+                    "params": {"command": "app.inspect_step", "params": {"view": view}},
+                });
+                if timed {
+                    poll[WIRE_TIMING_KEY] = true.into();
+                }
+                let mut poll_peer = Connection::connect(port, &token, poll, timeout).unwrap();
+                let poll_req = h.state().live_control.as_ref().unwrap().requests.recv_timeout(timeout).unwrap();
+                let mut poll_res = poll_req.dispatch(h.state_mut(), &ctx).unwrap();
+                poll_res["padding"] = Value::String("x".repeat(pcbcraft_mcp::live::MAX_REPLY_BYTES));
+                poll_req.answer(Ok(poll_res));
+                let poll_reply = poll_peer.receive(pcbcraft_mcp::live::MAX_REPLY_BYTES).unwrap().unwrap();
+                assert_eq!(poll_reply["result"]["revision"], before);
+                assert_eq!(poll_reply["result"]["inspection_omitted"], true);
+                assert!(poll_reply["result"].get("views").is_none());
+                assert!(poll_reply["result"].get("padding").is_none());
+                assert_eq!(poll_reply.get(WIRE_TIMING_KEY).is_some(), timed);
+                let status = &poll_reply["result"]["step_reference"];
+                assert_eq!(status["view"], view);
+                assert_eq!(status["request_id"], ack["request_id"]);
+                if status["pending"] == false {
+                    assert!(status["error"].is_null(), "{status}");
+                    assert_eq!(status["occurrences"], 1);
+                    break;
+                }
+                assert!(Instant::now() < deadline, "STEP preview did not settle via oversized app.inspect_step");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+    }
+
+    #[test]
+    fn preview_step_approval_detail_preserves_full_paths_up_to_4096_chars() {
+        let prefix = format!("/{}", "segment/".repeat(510));
+        let suffix_a = "case_a.step";
+        let suffix_b = "case_b.step";
+        let pad = 4096 - prefix.chars().count() - suffix_a.chars().count();
+        let path_a = format!("{prefix}{}{suffix_a}", "x".repeat(pad));
+        let path_b = format!("{prefix}{}{suffix_b}", "x".repeat(pad));
+        assert_eq!(path_a.chars().count(), 4096);
+        assert_eq!(path_b.chars().count(), 4096);
+
+        let detail_a = approval_detail("app.preview_step", &json!({"view": 3, "path": path_a, "y_up": true}), false);
+        let detail_b = approval_detail("app.preview_step", &json!({"view": 3, "path": path_b, "y_up": true}), false);
+        assert_eq!(detail_a, format!("STEP file: {path_a:?}\nView 3, Y-up"));
+        assert_eq!(detail_b, format!("STEP file: {path_b:?}\nView 3, Y-up"));
+        assert_ne!(detail_a, detail_b);
+
+        let too_long = format!("{path_a}z");
+        let over_limit = approval_detail("app.preview_step", &json!({"view": 3, "path": too_long}), false);
+        assert!(over_limit.contains("4097 characters"), "{over_limit}");
+        assert!(over_limit.contains("4096-character limit"), "{over_limit}");
+
+        let with_newline = approval_detail("app.preview_step", &json!({"view": 3, "path": "/tmp/a\nb.step", "y_up": true}), false);
+        let with_backslash_n = approval_detail("app.preview_step", &json!({"view": 3, "path": r"/tmp/a\nb.step", "y_up": true}), false);
+        assert_eq!(with_newline, "STEP file: \"/tmp/a\\nb.step\"\nView 3, Y-up");
+        assert_eq!(with_backslash_n, "STEP file: \"/tmp/a\\\\nb.step\"\nView 3, Y-up");
+        assert_ne!(with_newline, with_backslash_n);
+
+        let with_quote = approval_detail("app.preview_step", &json!({"view": 3, "path": "/tmp/a\"b.step"}), false);
+        assert_eq!(with_quote, "STEP file: \"/tmp/a\\\"b.step\"\nView 3");
+
+        let with_c1_and_bidi = approval_detail("app.preview_step", &json!({"view": 3, "path": "/tmp/\u{0085}\u{202e}b.step"}), false);
+        assert_eq!(with_c1_and_bidi, "STEP file: \"/tmp/\\u{85}\\u{202e}b.step\"\nView 3");
     }
 
     /// Existing commands provide a board and front copper for top-side pads. The layer

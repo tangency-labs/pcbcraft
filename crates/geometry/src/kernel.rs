@@ -8,7 +8,7 @@ use solidcore_step::write::product::{ExportBody, ExportError, ExportProduct, Hea
 
 use crate::guard::guard;
 use crate::substrate::{BoardMesh, BoardPoint, DepthDrill, Recess, RecessProfile, Region, RoundDrill, SlotDrill};
-use crate::{ErrorCode, GeometryError, NM_PER_MM, RefusedItem, Result, point_nm};
+use crate::{ErrorCode, GeometryError, NM_PER_MM, RefusedItem, Result, StepReadLimits, point_nm};
 
 /// Written into the STEP header as the originating system.
 const ORIGINATING_SYSTEM: &str = "PCBcraft";
@@ -195,6 +195,81 @@ pub(crate) fn colored_mesh(body: &KernelBody, chord_nm: i64) -> Result<crate::su
     })
 }
 
+/// Tessellate with an explicit triangle cap checked before welding, polling `cancelled` between
+/// stages and in 1,024-vertex conversion batches. The single `solidcore_tess::plan` and
+/// `plan.welded` calls for this body run to completion before cancellation is observed.
+pub(crate) fn body_mesh_bounded(body: &KernelBody, chord_nm: i64, max_triangles: usize, cancelled: &dyn Fn() -> bool) -> Result<Option<BoardMesh>> {
+    const VERTEX_BATCH: usize = 1024;
+    guard("tessellate body", || {
+        if cancelled() {
+            return Ok(None);
+        }
+        let (lo, hi) = body.0.bounds().map_err(|e| ops_error("body mesh bounds", e))?;
+        let size = lo.into_iter().zip(hi).map(|(lo, hi)| hi - lo).fold(0.0, f64::max);
+        // The mesher never plans finer than a millionth of `size`; refuse rather than coarsen.
+        let chord = chord_nm as f64 / NM_PER_MM as f64;
+        if chord < size * 1e-6 {
+            let floor_nm = (size * 1e-6 * NM_PER_MM as f64).ceil();
+            return Err(GeometryError::new(
+                ErrorCode::InvalidParams,
+                format!("mesh chord tolerance {chord_nm} nm is below the {floor_nm} nm the kernel supports for this body"),
+            ));
+        }
+        if cancelled() {
+            return Ok(None);
+        }
+        let (record, _) = body.0.to_record().map_err(|e| ops_error("body mesh record", e))?;
+        // Every valid B-rep face produces at least one triangle; refuse over-budget bodies early.
+        if record.faces.len() > max_triangles {
+            return Err(GeometryError::new(ErrorCode::OperationFailed, format!("mesh exceeds the {max_triangles} triangle limit")));
+        }
+        if cancelled() {
+            return Ok(None);
+        }
+        let tolerance = solidcore_tess::MeshTolerance::chord(chord);
+        let (plan, stats) = solidcore_tess::plan(&record, &tolerance, size)
+            .map_err(|e| GeometryError::new(ErrorCode::OperationFailed, format!("plan body mesh: {e}")))?;
+        if cancelled() {
+            return Ok(None);
+        }
+        if !stats.unmeshed.is_empty() || !stats.lenient.is_empty() {
+            return Err(GeometryError::new(ErrorCode::OperationFailed, "kernel could not tessellate every body face"));
+        }
+        // Check the planned triangle budget before allocating and hashing welded vertices.
+        let mut planned_triangles: usize = 0;
+        for face in &plan.faces {
+            if cancelled() {
+                return Ok(None);
+            }
+            planned_triangles = planned_triangles.saturating_add(face.triangles.len());
+            if planned_triangles > max_triangles {
+                return Err(GeometryError::new(ErrorCode::OperationFailed, format!("mesh exceeds the {max_triangles} triangle limit")));
+            }
+        }
+        if planned_triangles == 0 {
+            return Err(GeometryError::new(ErrorCode::OperationFailed, "kernel could not tessellate every body face"));
+        }
+        let (mesh, refused) = plan.welded().map_err(|e| GeometryError::new(ErrorCode::OperationFailed, format!("weld body mesh: {e}")))?;
+        if cancelled() {
+            return Ok(None);
+        }
+        if !refused.is_empty() || mesh.triangles.is_empty() {
+            return Err(GeometryError::new(ErrorCode::OperationFailed, "kernel could not tessellate every body face"));
+        }
+        if mesh.triangles.len() > max_triangles {
+            return Err(GeometryError::new(ErrorCode::OperationFailed, format!("mesh exceeds the {max_triangles} triangle limit")));
+        }
+        let mut positions_nm = Vec::with_capacity(mesh.positions.len());
+        for (index, p) in mesh.positions.into_iter().enumerate() {
+            if index.is_multiple_of(VERTEX_BATCH) && cancelled() {
+                return Ok(None);
+            }
+            positions_nm.push(point_nm([p.x, p.y, p.z])?);
+        }
+        Ok(Some(BoardMesh { positions_nm, triangles: mesh.triangles }))
+    })
+}
+
 /// The body's exact box in millimetres, least corner first.
 pub(crate) fn bounds(body: &KernelBody) -> Result<([f64; 3], [f64; 3])> {
     guard("bounding box", || body.0.bounds().map_err(|e| ops_error("bounding box", e)))
@@ -270,6 +345,8 @@ pub(crate) fn write_with<B, R>(
     })
 }
 
+type BodyPlacements = Vec<(usize, [[f64; 4]; 4])>;
+
 /// What a file holds: its named bodies, their placements and the solid items refused.
 pub(crate) struct Read {
     pub(crate) bodies: Vec<(String, KernelBody)>,
@@ -277,7 +354,7 @@ pub(crate) struct Read {
     pub(crate) length_units: Vec<f64>,
     /// Each use of a body (index into `bodies`) with its matrix into the world frame, in
     /// millimetres.
-    pub(crate) placements: Vec<(usize, [[f64; 4]; 4])>,
+    pub(crate) placements: BodyPlacements,
     pub(crate) refused: Vec<RefusedItem>,
 }
 
@@ -293,6 +370,7 @@ const WORK_PER_ENTITY: u64 = 1_000;
 
 mod through;
 mod trims;
+mod unsupported;
 
 /// The named bodies of a STEP text, where its product structure places them, and the solid items
 /// refused. An unwinding panic while one solid is handed to the kernel refuses that solid only.
@@ -350,6 +428,325 @@ pub(crate) fn read(text: &str, preview: bool) -> Result<Read> {
         let placements = placements(&exchange, structure, &body_of_item, bodies.len())?;
         Ok(Read { bodies, length_units, placements, refused })
     })
+}
+
+/// Bounded and cancellable display read, with the same fitted edge trims as a preview [`read`].
+/// Checks body and placement limits before decoding B-reps or expanding placements, and polls
+/// `cancelled` between stages, entity/item batches, and individual bodies
+/// (`solidcore_step::p21::parse` and each body's `read_solid_with`/`from_record` run to completion
+/// before cancellation is observed). Geometry the reader cannot decode is refused by name.
+pub(crate) fn read_bounded(text: &str, limits: StepReadLimits, cancelled: &dyn Fn() -> bool) -> Result<Option<Read>> {
+    const ENTITY_BATCH: usize = 1024;
+    const ITEM_BATCH: usize = 256;
+    guard("STEP read", || {
+        if cancelled() {
+            return Ok(None);
+        }
+        let exchange = solidcore_step::p21::parse(text).map_err(|e| GeometryError::new(ErrorCode::ModelUnreadable, String::from(e)))?;
+        if cancelled() {
+            return Ok(None);
+        }
+        let mut solid_entities: Vec<u64> =
+            exchange.entities.iter().filter(|(_, e)| solidcore_step::topology::is_solid_item(e.name())).map(|(id, _)| *id).collect();
+        solid_entities.sort_unstable();
+        let mut item_parent: BTreeMap<u64, u64> = BTreeMap::new();
+        for (index, solid) in solid_entities.into_iter().enumerate() {
+            if index.is_multiple_of(ITEM_BATCH) && cancelled() {
+                return Ok(None);
+            }
+            for piece in solidcore_step::topology::items(&exchange, solid) {
+                // Product names use the last parent, even if it supplies no unit context.
+                item_parent.insert(piece, solid);
+                if let Some(max_bodies) = limits.max_bodies
+                    && item_parent.len() > max_bodies
+                {
+                    return Err(GeometryError::new(ErrorCode::ModelUnreadable, format!("the file has more than {max_bodies} candidate bodies")));
+                }
+            }
+        }
+        if cancelled() {
+            return Ok(None);
+        }
+        let unreadable = |e: String| GeometryError::new(ErrorCode::ModelUnreadable, format!("assembly structure: {e}"));
+        let structure = solidcore_record::step::product::read(&exchange).map_err(unreadable)?;
+        if cancelled() {
+            return Ok(None);
+        }
+        let placement_limit = limits.max_placements.map_or(MAX_PLACEMENTS, |limit| MAX_PLACEMENTS.min(limit as u64));
+        let work_limit = BASE_EXPANSION_WORK.saturating_add((exchange.entities.len() as u64).saturating_mul(WORK_PER_ENTITY));
+        // Enforce placement and work budgets before decoding any B-rep or calling `placed_bodies`.
+        let mut candidate_items: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
+        for representation in &structure.representations {
+            for item in representation.items.iter().filter(|i| matches!(i.kind, ItemKind::Body(_))) {
+                candidate_items.entry(item.entity).or_insert_with(|| {
+                    solidcore_step::topology::items(&exchange, item.entity).into_iter().filter(|id| item_parent.contains_key(id)).collect()
+                });
+            }
+        }
+        let candidate_of = |entity: u64| candidate_items.get(&entity).map_or(0, |ids| ids.len() as u64);
+        let mut pre_expansion = Expansion::new(&structure, &candidate_of, work_limit);
+        let pre_cost = pre_expansion.total().map_err(unreadable)?;
+        if pre_cost.placements > placement_limit {
+            return Err(unreadable(format!("the assembly has more than {placement_limit} candidate body placements")));
+        }
+        if pre_cost.work > work_limit {
+            return Err(unreadable(format!("the assembly takes more than {work_limit} steps to expand")));
+        }
+        let unplaced = unplaced_bodies(&structure, &pre_expansion, &candidate_items, item_parent.len());
+        if pre_cost.placements.saturating_add(unplaced) > placement_limit {
+            return Err(unreadable(format!("the assembly has more than {placement_limit} candidate body placements")));
+        }
+        if cancelled() {
+            return Ok(None);
+        }
+        let Some(index) = step_index(&exchange, ENTITY_BATCH, cancelled) else {
+            return Ok(None);
+        };
+        let Some(mut refused) = unsupported::find(&exchange, &structure, ENTITY_BATCH, cancelled) else {
+            return Ok(None);
+        };
+        let mut contexts: BTreeMap<u64, solidcore_step::units::Context> = BTreeMap::new();
+        let mut bodies = Vec::with_capacity(item_parent.len());
+        let mut length_units = Vec::with_capacity(item_parent.len());
+        let mut body_of_item = BTreeMap::new();
+        // One instance for the file, so its projection limit covers all the solids together.
+        let trims = trims::Preview::default();
+        let mut total_faces: usize = 0;
+        for (n, (item, parent)) in item_parent.into_iter().enumerate() {
+            if cancelled() {
+                return Ok(None);
+            }
+            if n >= solidcore_step::topology::MAX_SOLIDS {
+                refused.push(RefusedItem {
+                    entity: item,
+                    code: ErrorCode::ModelUnreadable,
+                    message: format!("more than {} solids in one file", solidcore_step::topology::MAX_SOLIDS),
+                });
+                continue;
+            }
+            let context = match index.context.get(&item).copied() {
+                Some(id) => *contexts.entry(id).or_insert_with(|| solidcore_step::units::context(&exchange, id)),
+                None => solidcore_step::units::Context::default(),
+            };
+            match solidcore_step::topology::read_solid_with(&exchange, item, context, &trims) {
+                Ok(mut solid) => {
+                    total_faces = total_faces.saturating_add(solid.brep.faces.len());
+                    if total_faces > solidcore_step::topology::MAX_FILE_FACES {
+                        refused.push(RefusedItem {
+                            entity: item,
+                            code: ErrorCode::ModelUnreadable,
+                            message: format!("more than {} faces in one file", solidcore_step::topology::MAX_FILE_FACES),
+                        });
+                        continue;
+                    }
+                    if cancelled() {
+                        return Ok(None);
+                    }
+                    if solid.name.is_empty()
+                        && let Some(product) = index.product.get(&item).or_else(|| index.product.get(&parent))
+                    {
+                        solid.name = product.clone();
+                    }
+                    let made = guard("STEP solid", || {
+                        solidcore_ops::Body::from_record(&solid.brep, false).map(|(body, _)| body).map_err(|e| ops_error("STEP solid", e))
+                    });
+                    match made {
+                        Ok(body) => {
+                            body_of_item.insert(item, bodies.len());
+                            bodies.push((solid.name, KernelBody(body, Default::default())));
+                            length_units.push(context.units.len);
+                        }
+                        Err(e) => {
+                            let code = match e.code() {
+                                ErrorCode::KernelInternal => ErrorCode::KernelInternal,
+                                _ => ErrorCode::ModelUnsupportedEntity,
+                            };
+                            refused.push(RefusedItem { entity: item, code, message: e.message().to_string() });
+                        }
+                    }
+                }
+                Err(message) => {
+                    refused.push(RefusedItem { entity: item, code: reader_refusal(&message), message });
+                }
+            }
+        }
+        refused.sort_by_key(|r| r.entity);
+        refused.dedup_by_key(|r| r.entity);
+        if cancelled() {
+            return Ok(None);
+        }
+        let Some(placements) = placements_bounded(&exchange, &structure, &body_of_item, bodies.len(), placement_limit, work_limit, cancelled)? else {
+            return Ok(None);
+        };
+        Ok(Some(Read { bodies, length_units, placements, refused }))
+    })
+}
+
+/// Representation context and product name lookup matching `solidcore_step::topology`'s index.
+struct StepIndex {
+    context: BTreeMap<u64, u64>,
+    product: BTreeMap<u64, String>,
+}
+
+/// Build the unit-context and product-name index in bounded entity batches.
+fn step_index(ex: &solidcore_step::p21::Exchange, batch: usize, cancelled: &dyn Fn() -> bool) -> Option<StepIndex> {
+    use solidcore_step::p21::Param;
+    let mut ids: Vec<u64> = ex.entities.keys().copied().collect();
+    ids.sort_unstable();
+    let mut context = BTreeMap::new();
+    let mut rep_of: BTreeMap<u64, u64> = BTreeMap::new();
+    let mut shape_of: BTreeMap<u64, u64> = BTreeMap::new();
+    let mut links: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
+    for (index, &id) in ids.iter().enumerate() {
+        if index.is_multiple_of(batch) && cancelled() {
+            return None;
+        }
+        let Some(e) = ex.get(id) else { continue };
+        if let Some((items, ctx)) = representation(e) {
+            for item in items {
+                if let Some(c) = ctx {
+                    context.entry(item).or_insert(c);
+                }
+                rep_of.entry(item).or_insert(id);
+            }
+        }
+        let p = e.params();
+        let rf = |i: usize| p.get(i).and_then(Param::as_ref_id);
+        match e.name() {
+            "SHAPE_DEFINITION_REPRESENTATION" => {
+                if let (Some(d), Some(r)) = (rf(0), rf(1)) {
+                    shape_of.entry(r).or_insert(d);
+                }
+            }
+            "SHAPE_REPRESENTATION_RELATIONSHIP" | "REPRESENTATION_RELATIONSHIP" if !e.is_complex() => {
+                if let (Some(a), Some(b)) = (rf(2), rf(3)) {
+                    links.entry(a).or_default().push(b);
+                    links.entry(b).or_default().push(a);
+                }
+            }
+            _ => {}
+        }
+    }
+    let name_of = |pds: u64| -> Option<String> {
+        let pd = ex.get(pds)?.params().get(2)?.as_ref_id()?;
+        let pdf = ex.get(pd)?.params().get(2)?.as_ref_id()?;
+        let product = ex.get(pdf)?.params().get(2)?.as_ref_id()?;
+        let p = ex.get(product)?;
+        (p.name() == "PRODUCT").then(|| p.params().get(1).or(p.params().first())).flatten()?.as_str().map(str::to_string)
+    };
+    let mut product = BTreeMap::new();
+    let mut inherited = BTreeMap::new();
+    for (index, (&item, &rep)) in rep_of.iter().enumerate() {
+        if index.is_multiple_of(batch) && cancelled() {
+            return None;
+        }
+        if !ex.get(item).is_some_and(|e| solidcore_step::topology::is_solid_item(e.name())) {
+            continue;
+        }
+        // As in `read_solids_in`, the last parent in entity order that supplies a context
+        // overrides a shell's direct context. A later context-free parent changes only its name lookup.
+        if let Some(&id) = context.get(&item) {
+            for piece in solidcore_step::topology::items(ex, item) {
+                if piece != item {
+                    inherited.insert(piece, id);
+                }
+            }
+        }
+        let direct = shape_of.get(&rep).copied();
+        let linked = || links.get(&rep).into_iter().flatten().find_map(|r| shape_of.get(r).copied());
+        if let Some(name) = direct.or_else(linked).and_then(name_of) {
+            product.insert(item, name);
+        }
+    }
+    context.extend(inherited);
+    Some(StepIndex { context, product })
+}
+
+/// Count candidate or decoded bodies (out of `total`) that no reached representation's body item emits.
+fn unplaced_bodies<T: Copy + Ord>(structure: &ProductStructure, expansion: &Expansion<'_>, items: &BTreeMap<u64, Vec<T>>, total: usize) -> u64 {
+    let mut visited = BTreeSet::new();
+    let mut reached = BTreeSet::new();
+    for (rep, representation) in structure.representations.iter().enumerate() {
+        if !expansion.reached_representation(rep) {
+            continue;
+        }
+        for item in representation.items.iter().filter(|i| matches!(i.kind, ItemKind::Body(_))) {
+            if visited.insert(item.entity)
+                && let Some(bodies) = items.get(&item.entity)
+            {
+                reached.extend(bodies.iter().copied());
+            }
+        }
+        if reached.len() == total {
+            break;
+        }
+    }
+    total.saturating_sub(reached.len()) as u64
+}
+
+/// Expand placements from a pre-parsed product structure with explicit limits and cancellation.
+fn placements_bounded(
+    exchange: &solidcore_step::p21::Exchange,
+    structure: &ProductStructure,
+    body_of_item: &BTreeMap<u64, usize>,
+    count: usize,
+    placement_limit: u64,
+    work_limit: u64,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<Option<BodyPlacements>> {
+    const PLACEMENT_BATCH: usize = 256;
+    let unreadable = |e: String| GeometryError::new(ErrorCode::ModelUnreadable, format!("assembly structure: {e}"));
+    let mut bodies: BTreeMap<u64, Vec<usize>> = BTreeMap::new();
+    for representation in &structure.representations {
+        for item in representation.items.iter().filter(|i| matches!(i.kind, ItemKind::Body(_))) {
+            bodies.entry(item.entity).or_insert_with(|| {
+                solidcore_step::topology::items(exchange, item.entity).iter().filter_map(|i| body_of_item.get(i).copied()).collect()
+            });
+        }
+    }
+    let bodies_of = |entity: u64| bodies.get(&entity).map_or(0, |list| list.len() as u64);
+    let mut expansion = Expansion::new(structure, &bodies_of, work_limit);
+    let cost = expansion.total().map_err(unreadable)?;
+    if cost.placements > placement_limit {
+        return Err(unreadable(format!("the assembly places more than {placement_limit} bodies")));
+    }
+    if cost.work > work_limit {
+        return Err(unreadable(format!("the assembly takes more than {work_limit} steps to expand")));
+    }
+    let unplaced = unplaced_bodies(structure, &expansion, &bodies, count);
+    if cost.placements.saturating_add(unplaced) > placement_limit {
+        return Err(unreadable(format!("the assembly places more than {placement_limit} bodies")));
+    }
+    if cancelled() {
+        return Ok(None);
+    }
+    let placed = solidcore_ops::placed_bodies(structure).map_err(unreadable)?;
+    let mut out = Vec::with_capacity(placed.len().max(count));
+    let mut seen = vec![false; count];
+    for (index, p) in placed.into_iter().enumerate() {
+        if index.is_multiple_of(PLACEMENT_BATCH) && cancelled() {
+            return Ok(None);
+        }
+        for &body in bodies.get(&p.entity).into_iter().flatten() {
+            out.push((body, p.transform));
+            if let Some(s) = seen.get_mut(body) {
+                *s = true;
+            }
+            if out.len() as u64 > placement_limit {
+                return Err(unreadable(format!("the assembly places more than {placement_limit} bodies")));
+            }
+        }
+    }
+    let identity = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
+    for (body, placed) in seen.iter().enumerate() {
+        if !placed {
+            out.push((body, identity));
+            if out.len() as u64 > placement_limit {
+                return Err(unreadable(format!("the assembly places more than {placement_limit} bodies")));
+            }
+        }
+    }
+    Ok(Some(out))
 }
 
 /// The items and the context of a representation entity, by the rule the STEP reader uses to
@@ -414,7 +811,7 @@ fn placements(
     structure: ProductStructure,
     body_of_item: &BTreeMap<u64, usize>,
     count: usize,
-) -> Result<Vec<(usize, [[f64; 4]; 4])>> {
+) -> Result<BodyPlacements> {
     let unreadable = |e: String| GeometryError::new(ErrorCode::ModelUnreadable, format!("assembly structure: {e}"));
 
     let mut bodies: BTreeMap<u64, Vec<usize>> = BTreeMap::new();
@@ -580,6 +977,11 @@ impl<'a> Expansion<'a> {
             cost = cost.plus(self.definition(root, 0)?);
         }
         Ok(cost)
+    }
+
+    /// True when the walk reached `representation` from at least one root.
+    fn reached_representation(&self, representation: usize) -> bool {
+        matches!(self.representations.get(representation), Some(Node::Done(_)))
     }
 
     /// The cost of expanding `definition` once: one step, one for each representation its

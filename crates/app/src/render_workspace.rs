@@ -2,6 +2,8 @@
 
 mod components;
 mod copper;
+#[cfg(not(target_arch = "wasm32"))]
+mod enclosure;
 mod gpu;
 mod inspection;
 #[cfg(not(target_arch = "wasm32"))]

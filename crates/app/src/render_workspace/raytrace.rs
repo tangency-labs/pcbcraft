@@ -150,8 +150,15 @@ impl Worker {
                         let mut cached = backend.scene.lock().map_err(|_| "The ray-traced scene cache is unavailable.")?;
                         if cached.as_ref().is_none_or(|entry| !entry.matches(request, project)) {
                             background.report("Building ray-tracing geometry…");
-                            let scene =
-                                build_scene(project, request, input.fill.as_deref(), &input.colors, input.bodies.as_deref(), &background_cancel)?;
+                            let scene = build_scene_with_reference(
+                                project,
+                                request,
+                                input.fill.as_deref(),
+                                &input.colors,
+                                input.bodies.as_deref(),
+                                input.enclosure.as_deref(),
+                                &background_cancel,
+                            )?;
                             *cached = Some(CachedScene { request, project: Arc::downgrade(project), scene });
                         }
                         cached.as_ref().ok_or("The ray-traced scene is unavailable.")?.scene.clone()
@@ -235,13 +242,27 @@ fn fit_image(pixels: egui::Vec2, max_edge: f64, max_pixels: u32) -> [u32; 2] {
     [width, height].map(|edge| (edge * scale).floor().max(1.0) as u32)
 }
 
-/// Convert the board once per snapshot. Camera-only changes can share its immutable meshes.
+/// Build a scene without a STEP reference, for tests and the performance workload.
+#[cfg(any(test, feature = "performance-harness"))]
 pub(super) fn build_scene(
     project: &Project,
     request: Request,
     fill: Option<&pcbcraft_engine::board::fill::Fill>,
     colors: &Colors,
     bodies: Option<&super::components::Bodies>,
+    cancel: &CancelToken,
+) -> Result<ProductScene, String> {
+    build_scene_with_reference(project, request, fill, colors, bodies, None, cancel)
+}
+
+/// Convert the board once per snapshot. Camera-only changes can share its immutable meshes.
+fn build_scene_with_reference(
+    project: &Project,
+    request: Request,
+    fill: Option<&pcbcraft_engine::board::fill::Fill>,
+    colors: &Colors,
+    bodies: Option<&super::components::Bodies>,
+    reference: Option<&pcbcraft_board_solid::enclosure::Preview>,
     cancel: &CancelToken,
 ) -> Result<ProductScene, String> {
     cancel.check().map_err(|err| err.to_string())?;
@@ -268,6 +289,17 @@ pub(super) fn build_scene(
         scene::Selection { layers: request.visible_layers, visibility: request.visibility, fill, artwork_only: false },
         |material, layer, points, normals| append(material, colors.rgba(material, layer), points, normals),
     )?;
+    if let Some(reference) = reference {
+        scene::visit_enclosure(
+            &mesh,
+            reference,
+            || cancel.check().is_err(),
+            |points, normals| {
+                append(Material::Enclosure, Material::Enclosure.rgba(), points, normals);
+            },
+        )
+        .ok_or("STEP preview cancelled.")?;
+    }
     if request.visibility.components
         && let Some(bodies) = bodies
     {
@@ -405,6 +437,7 @@ fn material_mesh(material: Material, rgba: [u8; 4], mesh: Mesh) -> Result<Produc
         Material::Mask => ("Solder mask", 0.0, 0.57),
         Material::MaskOverCopper => ("Solder mask over copper", 0.0, 0.57),
         Material::Component => ("Components", 0.0, 0.48),
+        Material::Enclosure => ("STEP reference", 0.0, 0.56),
         Material::Silkscreen => ("Silkscreen", 0.0, 0.85),
     };
     let [r, g, b, _] = rgba;
@@ -454,6 +487,7 @@ mod tests {
         let request = Request {
             view: ViewId(0),
             target: project.board_target().unwrap(),
+            scene: 0,
             revision: session.revision(),
             net_inspected: false,
             fill_generation: None,
@@ -465,7 +499,47 @@ mod tests {
         let entry = CachedScene { request, project: Arc::downgrade(&project), scene: ProductScene { bounds: Aabb3::EMPTY, meshes: Vec::new() } };
         assert!(entry.matches(request, &Arc::clone(&project)));
         assert!(!entry.matches(request, &copy));
+        assert!(!entry.matches(Request { scene: 1, ..request }, &project));
         assert!(!entry.matches(Request { revision: request.revision + 1, ..request }, &project));
+    }
+
+    #[test]
+    fn step_enclosure_is_independent_of_component_visibility_and_cancellable() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/dual-led.pc");
+        let project = pcbcraft_storage::preview(&path).unwrap();
+        let board = project.boards().next().unwrap();
+        let request = Request {
+            view: ViewId(0),
+            target: board.target,
+            scene: 1,
+            net_inspected: false,
+            revision: 0,
+            fill_generation: None,
+            library_generation: 0,
+            color_generation: 0,
+            visible_layers: u128::MAX,
+            visibility: pcbcraft_chrome::render_workspace::Visibility { components: false, ..pcbcraft_chrome::render_workspace::Visibility::ALL },
+        };
+        let body = pcbcraft_geometry::Body::cuboid("Reference", [0; 3], [100_000_000, 60_000_000, 20_000_000]).unwrap();
+        let bytes = pcbcraft_geometry::write_step("Reference", &[body]).unwrap();
+        let reference = pcbcraft_board_solid::enclosure::preview(&bytes, Default::default()).unwrap();
+        let cancel = CancelToken::default();
+        let traced = build_scene_with_reference(&project, request, None, &Colors::default(), None, Some(&reference), &cancel).unwrap();
+        let rendered = traced.meshes.iter().find(|mesh| mesh.name == "STEP reference").unwrap();
+        assert_eq!(rendered.mesh.triangles.len(), reference.meshes[0].triangles.len());
+        let (stock, _) = pcbcraft_board_solid::display_board(board, super::super::copper::CHORD_NM).unwrap();
+        let mut emitted = 0;
+        let result = scene::visit_enclosure(
+            &stock,
+            &reference,
+            || cancel.check().is_err(),
+            |_, _| {
+                emitted += 1;
+                cancel.cancel();
+            },
+        );
+        assert!(result.is_none());
+        assert!((1..=1024).contains(&emitted));
     }
 
     #[test]
@@ -500,6 +574,7 @@ mod tests {
             color_generation: 0,
             visible_layers: u128::MAX,
             visibility: pcbcraft_chrome::render_workspace::Visibility::ALL,
+            scene: 0,
         };
         let copper = Colors::from_layout(&catalog, &swatches, false);
         let layout = Colors::from_layout(&catalog, &swatches, true);
@@ -542,6 +617,7 @@ mod tests {
             revision: 0,
             net_inspected: false,
             fill_generation: Some(generation),
+            scene: 0,
             library_generation: 0,
             color_generation: 0,
             visible_layers: u128::MAX,
@@ -593,6 +669,7 @@ mod tests {
             revision: 0,
             net_inspected: false,
             fill_generation: Some(1),
+            scene: 0,
             library_generation: 0,
             color_generation: 0,
             visible_layers: u128::MAX,
@@ -633,6 +710,7 @@ mod tests {
             library_generation: 0,
             color_generation: 0,
             visible_layers: copper_layers,
+            scene: 0,
             visibility: pcbcraft_chrome::render_workspace::Visibility::ALL,
         };
         let started = std::time::Instant::now();

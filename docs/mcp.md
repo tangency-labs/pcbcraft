@@ -150,7 +150,8 @@ agent's session, command line or environment, and the file goes when the chat di
 
 The permission mode decides what the agent may do without asking. **Auto-allow project edits**
 (the default, as in SolidCraft) runs project and view commands at once, while saving, starting
-a new project, closing windows and deleting arrangements wait for **Allow**, **Always allow** or **Deny** in the chat.
+a new project, closing windows, deleting arrangements and previewing host STEP files (`app.preview_step`)
+wait for **Allow**, **Always allow** or **Deny** in the chat.
 A call nobody answers within four minutes is declined, and the agent is told it didn't run.
 **Ask every time** asks before any command; **Allow everything** asks before none. Reading the
 project always runs. Questions the agent asks about its own tools appear in the chat too.
@@ -181,7 +182,10 @@ Open a project in the desktop app and choose **Help (?) → Connect AI assistant
 → Enable local connection**. In a narrow window, use the same row on **Home**. Copy the configuration into your MCP client. If `pcbcraft-cli`
 isn't on your PATH, set its command to the full path of the binary in
 `target/debug`. Close the setup dialog before editing. The copied configuration
-grants access to this window until you disable the connection or close the app.
+grants access to this window—including project edits, editor window control, and
+local file commands run under the desktop app's identity (such as opening
+projects, importing files, comparing boards, opening fabrication packages, and
+previewing host STEP files)—until you disable the connection or close the app.
 
 The editor answers most requests within two seconds. Work it runs on a background
 worker while the window keeps responding gets up to ten minutes: `pcb.check_design`,
@@ -251,7 +255,8 @@ If opening the project or creating the private file fails, the connection stays
 off. PCBcraft never replaces an existing connection file.
 
 The file contains the ephemeral loopback port and a credential that allows local
-clients to inspect and edit the project and control editor windows. The flag
+clients to inspect and edit the project, open local files through editor
+commands under the desktop app's identity, and control editor windows. The flag
 applies only to the current launch. **Help (?) → Connect AI assistants… →
 Disable connection** revokes the credential and removes the file. Closing the
 editor normally does the same. If a crash leaves a stale file, remove it before
@@ -568,6 +573,7 @@ A pane lists every document it keeps, such as each schematic sheet it has shown;
 | `view.open_sheet` | A sheet row in the Browser; takes the view ID and sheet UUID |
 | `app.set_workspace` | Choose a workspace in an addressed pane, here, beside it or in a native window. Use `render` for the desktop board preview. |
 | `app.set_render_board` | **Browse…** in 3D Render. Takes the view ID and a board UUID from the open project. |
+| `app.preview_step`, `app.inspect_step`, `app.clear_step` | **Preview STEP…**, **Preview Y-up STEP…** and **Clear STEP** in 3D Render. `app.preview_step` takes the `view`, an absolute `path` to a `.step` or `.stp` file of at most 8 MiB and an optional `y_up`; it returns when the import starts with a top-level `step_reference` acknowledgment (`view`, `request_id`, `pending: true`), even with `inspect: false` or when an oversized editor inspection is omitted (`inspection_omitted: true`). Keep `step_reference.request_id` from that reply. Poll `app.inspect_step` with `view` (use `inspect: false` for a compact reply, or inspect `render.step_reference` in `inspect_editor`) and wait only while `request_id` matches and `pending` is true; an oversized inspection on `app.inspect_step` also compacts with `inspection_omitted: true` so polling stays within the 16 MiB live wire limit. A missing view, null ID or different ID means the request was cancelled or superseded; earlier outcomes are not retained. With a matching ID and `pending` false, check `error` first: a refusal keeps the previous reference. On success read `source` (`sha256` and `size_bytes`), `occurrences` and `bounds` in board nanometres. `app.clear_step` removes the reference and cancels a pending import in that pane. See [the STEP reference](pcb-layout-workflow.md#preview-the-board-in-3d) |
 | `view.set_render_orientation` | Set the compass to `isometric`, `top`, `bottom`, `front`, `back`, `left` or `right`. Call `view.fit` afterwards to reframe the board. |
 | `view.set_render_card` | Collapse or expand the `browser`, `layers`, `visibility_filters` or `models` card in the addressed render pane. |
 | `view.set_render_opacity` | Set `percent` from 0 to 100 in a 3D `view` for one `layer` UUID or one geometry `filter`. Layer and filter percentages multiply. Inspect `render.inspection` for the requested net, category percentages and layer overrides. `render.net_emphasis` reports `off`, `pending`, `applied` or `unavailable` independently of preview readiness. |

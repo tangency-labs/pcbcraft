@@ -104,7 +104,7 @@ fn bodies_pick_from_their_own_side_of_the_board() {
     assert!(near(b, Vec3::new(20., -10., -5.8)), "{b:?}");
     let pick = |x: f64, y: f64, z: f64, substrate: Option<&Bounds>| {
         let direction = if z > 0. { -Vec3::Z } else { Vec3::Z };
-        pick::pick(Vec3::new(x, y, z), direction, bodies, &[], substrate, &mesh.source.openings)
+        pick::pick(Vec3::new(x, y, z), direction, bodies, &[], substrate, None, &mesh.source.openings)
     };
     assert_eq!(pick(f.x, f.y, 100., Some(&board)), Some(front), "top part from above");
     assert_eq!(pick(b.x, b.y, -100., Some(&board)), Some(back), "bottom part from below");
@@ -171,17 +171,148 @@ fn teardrop_probe_keeps_the_preview() {
         target,
         revision: s.revision(),
         net_inspected: true,
+        scene: 0,
         fill_generation: None,
         library_generation: s.libraries().generation(),
         color_generation: 1,
         visible_layers: u128::MAX,
         visibility: Visibility { pours: false, ..Visibility::ALL },
     };
-    let input = SceneInput { project: s.snapshot().unwrap(), catalog: s.model_catalog(), bodies: None, fill: None, colors: Arc::new(colors) };
+    let input = SceneInput {
+        enclosure: None,
+        project: s.snapshot().unwrap(),
+        catalog: s.model_catalog(),
+        bodies: None,
+        fill: None,
+        colors: Arc::new(colors),
+    };
     let mesh = build(&input, request, &mut None).unwrap();
     assert_eq!(mesh.source.inspection.net, None);
     assert_eq!(mesh.source.inspection.opacity.substrate, 40);
     assert!(!mesh.scene.trans.is_empty());
+}
+
+/// A reference in front of the board must not hide the highlighted net: with a probe it moves
+/// from the opaque pass to the translucent one, as the rest of the assembly does.
+#[test]
+fn step_reference_fades_while_a_net_is_inspected() {
+    let mut s = Session::default();
+    s.apply("project.new", &json!({"create_board":true})).unwrap();
+    let mut symbols = Vec::new();
+    for x in [0, 10_000_000] {
+        edit(&mut s, pcbcraft_engine::PLACE_SYMBOL, json!({"definition":"resistor","x_nm":x,"y_nm":0}));
+        let symbol = s.project().unwrap().symbols().last().unwrap().id();
+        edit(
+            &mut s,
+            pcbcraft_engine::PLACE_FOOTPRINT,
+            json!({"symbol":symbol,"definition":"resistor-0402","mapping":{"1":"2","2":"1"},"x_nm":x,"y_nm":0}),
+        );
+        symbols.push(symbol);
+    }
+    edit(&mut s, pcbcraft_engine::CONNECT_PINS, json!({"from":{"symbol":symbols[0],"terminal":"1"},"to":{"symbol":symbols[1],"terminal":"1"}}));
+    edit(&mut s, "pcb.initialize_board_setup", json!({"copper_layers":2,"resolve_existing_footprints":true}));
+    edit(&mut s, pcbcraft_engine::INITIALIZE_UPDATE_BASELINE, json!({}));
+    outline(&mut s, [[-5_000_000, -5_000_000], [25_000_000, -5_000_000], [25_000_000, 25_000_000], [-5_000_000, 25_000_000]]);
+    let target = s.project().unwrap().board_target().unwrap();
+    let board = s.project().unwrap().board_view(target).unwrap();
+    let net = board.footprints().flat_map(|footprint| footprint.pads).find_map(|pad| pad.net_membership).unwrap();
+
+    let body = pcbcraft_geometry::Body::cuboid("Lid", [-10_000_000, -10_000_000, 5_000_000], [40_000_000, 40_000_000, 2_000_000]).unwrap();
+    let bytes = pcbcraft_geometry::write_step("Lid", &[body]).unwrap();
+    let lid = Arc::new(pcbcraft_board_solid::enclosure::preview(&bytes, StepPlacement::default()).unwrap());
+    let faces = lid.meshes[0].triangles.len();
+    let frame = |net: Option<usize>| {
+        let mut colors = crate::render_workspace::scene::Colors::default();
+        colors.1.net = net;
+        let request = Request {
+            view: ViewId(0),
+            target,
+            revision: s.revision(),
+            net_inspected: net.is_some(),
+            fill_generation: None,
+            library_generation: s.libraries().generation(),
+            scene: 1,
+            color_generation: 0,
+            visible_layers: u128::MAX,
+            visibility: Visibility::ALL,
+        };
+        let input = SceneInput {
+            enclosure: Some(Arc::clone(&lid)),
+            project: s.snapshot().unwrap(),
+            catalog: s.model_catalog(),
+            bodies: None,
+            fill: None,
+            colors: Arc::new(colors),
+        };
+        build(&input, request, &mut None).unwrap()
+    };
+    // Each face is three vertices that carry the same palette slot after position and normal.
+    let slots = |pass: &[u8]| -> Vec<u32> {
+        pass.as_chunks::<{ 3 * solidcraft_viewport_gpu::view::TRI_SIZE }>()
+            .0
+            .iter()
+            .map(|face| u32::from_le_bytes([face[24], face[25], face[26], face[27]]))
+            .collect()
+    };
+    let lid_faces = |pass: &[u8]| {
+        let slot = crate::render_workspace::scene::Material::Enclosure as u32;
+        slots(pass).into_iter().filter(|&index| index == slot).count()
+    };
+
+    let normal = frame(None);
+    assert_eq!((lid_faces(&normal.scene.tris), lid_faces(&normal.scene.trans)), (faces, 0));
+    let probed = frame(Some(net));
+    assert_eq!(probed.source.inspection.net, Some(net));
+    assert_eq!((lid_faces(&probed.scene.tris), lid_faces(&probed.scene.trans)), (0, faces));
+    let opaque = slots(&probed.scene.tris);
+    assert!(!opaque.is_empty(), "the highlighted net stays opaque");
+    assert!(opaque.into_iter().all(|slot| {
+        let index = solidcraft_viewport_gpu::view::PaletteIndex(slot);
+        probed.scene.palette.get(index).is_some_and(|rgba| rgba[..] == [255, 225, 117, 255])
+    }));
+    assert!((probed.bounds.max.z - normal.bounds.max.z).abs() < 1e-9, "fading keeps the reference in the fitted bounds");
+    assert!(normal.source.reference.is_some() && probed.source.reference.is_none(), "only an opaque reference blocks clicks");
+}
+
+/// A lid over the front part takes the click on screen, so the part behind it stays unselected
+/// until a net probe fades the lid. The reference in the displayed frame decides, and it does
+/// not hide a part in front of it.
+#[test]
+fn an_opaque_step_reference_hides_the_parts_behind_it_from_clicks() {
+    let mut h = harness();
+    h.state_mut().start_new_project_in(crate::editor_view::Workspace::Board);
+    populate(&mut h.state_mut().session);
+    let ctx = h.ctx.clone();
+    h.state_mut().place_render(&ctx, Placement::Beside).unwrap();
+    wait_for_preview(&mut h);
+    let app = h.state_mut();
+    let [front, back] = placements(&app.session);
+    let lid = |z_nm| {
+        let body = pcbcraft_geometry::Body::cuboid("Lid", [-30_000_000, -40_000_000, z_nm], [100_000_000, 60_000_000, 2_000_000]).unwrap();
+        let bytes = pcbcraft_geometry::write_step("Lid", &[body]).unwrap();
+        Arc::new(pcbcraft_board_solid::enclosure::preview(&bytes, StepPlacement::default()).unwrap())
+    };
+    let state = app.views.active.render.as_mut().unwrap();
+    let canvas = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800., 600.));
+    let pick_from = |state: &mut State, footprint: u64, view: StandardView| {
+        let bounds = state.mesh.as_ref().unwrap().0;
+        state.camera.set_view(view);
+        fit_clear(&mut state.camera, &bounds, canvas, canvas);
+        let point = state.bodies.as_ref().unwrap().footprint_bounds(footprint).center();
+        let (x, y, _) = state.camera.to_screen(point, 800., 600., bounds.diagonal()).unwrap();
+        state.pick_at(canvas, egui::pos2(x as f32, y as f32))
+    };
+    assert_eq!(pick_from(state, front, StandardView::Top), Some(front));
+
+    // A reference still waiting for its frame hides nothing.
+    state.enclosure = Some(lid(30_000_000));
+    assert_eq!(pick_from(state, front, StandardView::Top), Some(front));
+    state.frame_source.as_mut().unwrap().reference = state.enclosure.clone();
+    assert_eq!(pick_from(state, front, StandardView::Top), None, "the lid is in front of the part");
+    assert_eq!(pick_from(state, back, StandardView::Bottom), Some(back), "the lid is behind this part");
+    // The frame of a net probe carries no opaque reference.
+    state.frame_source.as_mut().unwrap().reference = None;
+    assert_eq!(pick_from(state, front, StandardView::Top), Some(front));
 }
 
 /// A zero-opacity request immediately retires readiness and drops body hit targets on completion.
@@ -243,7 +374,7 @@ fn progressive_preview_picks_and_frames_visible_bodies() {
     let all_ids: BTreeSet<String> = board.footprint_ids().collect();
     let pads = pick::pad_faces(board, &state.stock, state.copper_pass, request.visible_layers, request.visibility, &Default::default(), &all_ids);
     let (origin, direction) = state.camera.ray(400., 300., 800., 600.);
-    assert_eq!(pick::pick(origin, direction, None, &pads, None, &state.frame_source.as_ref().unwrap().openings), None, "between the pads");
+    assert_eq!(pick::pick(origin, direction, None, &pads, None, None, &state.frame_source.as_ref().unwrap().openings), None, "between the pads");
     pick::PAD_FACE_FOOTPRINTS_RESOLVED.with(|count| count.set(0));
     assert_eq!(state.pick_at(canvas, canvas.center()), Some(front));
     assert_eq!(state.selection_boxes(&BTreeSet::from([front])), vec![part]);
@@ -273,7 +404,7 @@ fn lands_stand_in_for_hidden_bodies_on_their_own_face() {
     };
     let pick = |(x, y): (f64, f64), z: f64| {
         let direction = if z > 0. { -Vec3::Z } else { Vec3::Z };
-        pick::pick(Vec3::new(x, y, z), direction, None, &pads, Some(&board), &mesh.source.openings)
+        pick::pick(Vec3::new(x, y, z), direction, None, &pads, Some(&board), None, &mesh.source.openings)
     };
     assert_eq!(pick(land(front), 100.), Some(front));
     assert_eq!(pick(land(front), -100.), None, "a surface land is on one face only");
@@ -394,7 +525,7 @@ fn hidden_lands_do_not_pick_or_outline() {
     };
     let pick_pt = |pads: &[pick::PadFace], (x, y): (f64, f64), z: f64| {
         let dir = if z > 0. { -Vec3::Z } else { Vec3::Z };
-        pick::pick(Vec3::new(x, y, z), dir, None, pads, Some(&board_box), &mesh.source.openings)
+        pick::pick(Vec3::new(x, y, z), dir, None, pads, Some(&board_box), None, &mesh.source.openings)
     };
 
     let mut style = mesh.source.inspection.clone();
@@ -573,7 +704,7 @@ fn pad_fallback_uses_resolved_overrides_and_exact_land_shapes() {
         (pad.center.x_nm as f64 * 1e-6 - center.x, -(pad.center.y_nm as f64) * 1e-6 - center.y)
     };
     let pick_at = |(x, y): (f64, f64), dx: f64, dy: f64| {
-        pick::pick(Vec3::new(x + dx, y + dy, 100.), -Vec3::Z, None, &pads, Some(&board_box), &mesh.source.openings)
+        pick::pick(Vec3::new(x + dx, y + dy, 100.), -Vec3::Z, None, &pads, Some(&board_box), None, &mesh.source.openings)
     };
 
     // 2 mm mounting-side override on SMD pad 1: hits at 0.75 mm, misses in square corner (0.85, 0.85).
@@ -608,7 +739,7 @@ fn pad_fallback_uses_resolved_overrides_and_exact_land_shapes() {
             let oblique = |sign: f64| {
                 let at = Vec3::new(t2.0 + 0.5 + sign * 2. * offset, t2.1, z);
                 let direction = Vec3::new(-4. * sign, 0., -side) * (1. / 17_f64.sqrt());
-                pick::pick(at - direction, direction, None, &faces, None, &mesh.source.openings)
+                pick::pick(at - direction, direction, None, &faces, None, None, &mesh.source.openings)
             };
             assert_eq!(oblique(1.), Some(th), "{pass:?} ring, side {side}");
             assert_eq!(oblique(-1.), None, "{pass:?} opening, side {side}");
@@ -713,6 +844,7 @@ fn unbodied_fallback_stays_aligned_with_displayed_frame_during_rebuild() {
             project: Arc::clone(&mid_snapshot),
             request: partial_req,
             openings: Arc::new(pick::Openings::new(mid_snapshot.board_view(target).unwrap())),
+            reference: None,
         };
         let partial_mesh = pack_scene(source, *bounds, state.stock, *thickness, GpuScene::default(), state.bodies.clone());
         let (_sender, receiver) = mpsc::channel();
@@ -776,6 +908,7 @@ fn unbodied_fallback_stays_aligned_with_displayed_frame_during_rebuild() {
         project: Arc::clone(&new_snapshot),
         request,
         openings: Arc::new(pick::Openings::new(new_snapshot.board_view(target).unwrap())),
+        reference: None,
     };
     let mesh = pack_scene(source, *bounds, state.stock, *thickness, GpuScene::default(), state.bodies.clone());
     let (sender, receiver) = mpsc::channel();
@@ -816,13 +949,16 @@ fn picked_parts_follow_a_move_and_its_undo() {
     assert!(near(after.min, before.min + step) && near(after.max, before.max + step), "{before:?} {after:?}");
     let board = substrate(&moved);
     let (c, old) = (after.center(), before.center());
-    assert_eq!(pick::pick(Vec3::new(c.x, c.y, 100.), -Vec3::Z, moved.bodies.as_deref(), &[], Some(&board), &moved.source.openings), Some(front));
+    assert_eq!(
+        pick::pick(Vec3::new(c.x, c.y, 100.), -Vec3::Z, moved.bodies.as_deref(), &[], Some(&board), None, &moved.source.openings),
+        Some(front)
+    );
     s.execute("edit.undo", &Value::Null).unwrap();
     let undone = preview(&s, &mut cache, true);
     let restored = undone.bodies.as_deref().unwrap().footprint_bounds(front);
     assert!(near(restored.min, before.min) && near(restored.max, before.max), "{restored:?}");
     assert_eq!(
-        pick::pick(Vec3::new(old.x, old.y, 100.), -Vec3::Z, undone.bodies.as_deref(), &[], Some(&board), &undone.source.openings),
+        pick::pick(Vec3::new(old.x, old.y, 100.), -Vec3::Z, undone.bodies.as_deref(), &[], Some(&board), None, &undone.source.openings),
         Some(front)
     );
 }
@@ -842,11 +978,12 @@ fn preview(s: &Session, cache: &mut Option<gpu::PreviewCache>, components: bool)
         net_inspected: false,
         fill_generation: None,
         library_generation: s.libraries().generation(),
+        scene: 0,
         color_generation: 0,
         visible_layers: u128::MAX,
         visibility: Visibility { components, ..Visibility::ALL },
     };
-    let input = SceneInput { project, catalog: s.model_catalog(), bodies: None, fill: None, colors: Arc::default() };
+    let input = SceneInput { project, enclosure: None, catalog: s.model_catalog(), bodies: None, fill: None, colors: Arc::default() };
     let mesh = build(&input, request, cache).unwrap();
     let trace =
         raytrace::build_scene(&input.project, request, None, &input.colors, mesh.bodies.as_deref(), &solidcraft_render::job::CancelToken::default())
@@ -927,11 +1064,13 @@ fn check_embedded_colors(id: &str) {
         net_inspected: false,
         fill_generation: None,
         library_generation: 0,
+        scene: 0,
         color_generation: 0,
         visible_layers: u128::MAX,
         visibility: Visibility::ALL,
     };
-    let input = SceneInput { project, catalog: Session::default().model_catalog(), bodies: None, fill: None, colors: Arc::default() };
+    let input =
+        SceneInput { project, enclosure: None, catalog: Session::default().model_catalog(), bodies: None, fill: None, colors: Arc::default() };
     // Use a new in-memory scene cache for each pass, sharing only the on-disk triangles.
     let dir = tempfile::tempdir().unwrap();
     let fresh = || {

@@ -303,6 +303,26 @@ impl Body {
         Ok(BoundingBox { min_nm: point_nm(lo)?, max_nm: point_nm(hi)? })
     }
 
+    /// Tessellate the body like [`substrate::tessellate`], refusing meshes above `max_triangles`
+    /// before welding and polling `cancelled` between stages and vertex conversion batches
+    /// (the single kernel `plan` and `welded` calls for this body complete before cancellation
+    /// is observed). Returns `Ok(None)` when `cancelled` reports `true`.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorCode::InvalidParams`] for an unsupported chord error in nanometres;
+    /// [`ErrorCode::OperationFailed`] when the mesh exceeds `max_triangles` or cannot be
+    /// tessellated completely; otherwise the kernel's failure.
+    pub fn tessellate_bounded(&self, chord_nm: i64, max_triangles: usize, cancelled: &dyn Fn() -> bool) -> Result<Option<substrate::BoardMesh>> {
+        if !(1..=MAX_LENGTH_NM).contains(&chord_nm) {
+            return Err(GeometryError::new(ErrorCode::InvalidParams, "mesh chord tolerance must be positive and within the geometry range"));
+        }
+        if cancelled() {
+            return Ok(None);
+        }
+        kernel::body_mesh_bounded(&self.solid, chord_nm, max_triangles, cancelled)
+    }
+
     /// A copy of the body, with the same name, moved by `transform`. The body itself is
     /// unchanged.
     ///
@@ -403,6 +423,16 @@ impl StepRead {
     }
 }
 
+/// Optional per-read bounds enforced before B-rep decoding and placement expansion.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StepReadLimits {
+    /// Maximum number of solid items decoded from the file (`None` keeps the reader default).
+    pub max_bodies: Option<usize>,
+    /// Maximum number of placements expanded from the product structure (`None` keeps the reader
+    /// default).
+    pub max_placements: Option<usize>,
+}
+
 /// Reads the solids and surface models of a STEP file (AP203, AP214 or AP242) in the units its
 /// representation context states. Each body stays in its own representation's frame;
 /// [`StepRead::placements`] lists where the file's product structure (parts, assemblies and
@@ -436,6 +466,41 @@ pub fn read_step_preview(bytes: &[u8]) -> Result<StepRead> {
 fn read_step_impl(bytes: &[u8], preview: bool) -> Result<StepRead> {
     let text = std::str::from_utf8(bytes).map_err(|e| GeometryError::new(ErrorCode::ModelUnreadable, format!("STEP text is not UTF-8: {e}")))?;
     let read = kernel::read(text, preview)?;
+    step_read_from_kernel(read)
+}
+
+/// Reads display geometry like [`read_step_preview`], enforcing `limits` before decoding B-reps
+/// or expanding placements and polling `cancelled` between stages, entity batches, and bodies
+/// (the single Part 21 parse and each body's B-rep decode complete before cancellation is
+/// observed).
+/// Returns `Ok(None)` when `cancelled` reports `true`.
+///
+/// Unlike the other readers, [`StepRead::refused`] also lists body and surface geometry of types
+/// the reader recognises but cannot decode, such as a tessellated or extruded solid. Bare
+/// surfaces and triangle sets are checked only as direct items or geometric set members in
+/// non-construction representations in the product structure. Unknown types and products with
+/// no local geometry are not listed. An empty refusal list does not certify completeness.
+///
+/// # Errors
+///
+/// Same as [`read_step`], plus [`ErrorCode::ModelUnreadable`] when the file exceeds
+/// [`StepReadLimits::max_bodies`] or [`StepReadLimits::max_placements`].
+pub fn read_step_bounded(bytes: &[u8], limits: StepReadLimits, cancelled: &dyn Fn() -> bool) -> Result<Option<StepRead>> {
+    if cancelled() {
+        return Ok(None);
+    }
+    let text = std::str::from_utf8(bytes).map_err(|e| GeometryError::new(ErrorCode::ModelUnreadable, format!("STEP text is not UTF-8: {e}")))?;
+    let Some(read) = kernel::read_bounded(text, limits, cancelled)? else {
+        return Ok(None);
+    };
+    if cancelled() {
+        return Ok(None);
+    }
+    step_read_from_kernel(read).map(Some)
+}
+
+/// Convert the kernel's millimetre read output into nanometre [`StepRead`] values.
+fn step_read_from_kernel(read: kernel::Read) -> Result<StepRead> {
     let bodies = read.bodies.into_iter().map(|(name, solid)| Body { name, solid, block: None }).collect();
     let placements = read
         .placements
