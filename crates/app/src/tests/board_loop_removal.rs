@@ -1815,6 +1815,9 @@ fn routing_preview_shows_segments_and_vias_to_remove_and_cancel_leaves_board_unc
     assert_eq!(h.state().session.revision(), rev0);
     assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
     assert!(!hidden_span_ink(&h));
+    // X starts on the copper under the pointer, so it goes where the route begins.
+    h.hover_at(at(&h, pt_a));
+    h.run();
     h.key_press(Key::X);
     h.run();
     for point in [pt_a, p(pt_a.x_nm, -8_890_000), p(pt_b.x_nm, -8_890_000), pt_b] {

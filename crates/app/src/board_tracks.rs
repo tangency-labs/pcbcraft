@@ -3052,7 +3052,7 @@ pub(super) fn interact(
             }
             // A click on the point where the route just started adds nothing, such as one made out of
             // habit after the key already started it.
-            Some(draft) if draft.points == [at] && !response.double_clicked() => state.draft = Some(draft),
+            Some(draft) if draft.points == [at] && !shift_place && !response.double_clicked() => state.draft = Some(draft),
             Some(mut draft) => {
                 let net = contact.as_ref().map(|c| RouteNet::from_contact(Some(c), connectivity));
                 draft.stage_contact(at, net.clone(), view.target, appearance, routing);

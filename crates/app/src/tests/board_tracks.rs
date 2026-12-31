@@ -896,12 +896,14 @@ fn x_over_a_pad_starts_the_route_there() {
     };
     let fixed = |h: &Harness<'_, PcbApp>| h.state().views.active.board.tracks.fixed_route_points().map(<[Point]>::to_vec);
     hover(&mut h, from);
-    h.key_press(Key::X);
+    h.key_down(Key::X);
     h.run();
     assert_eq!(fixed(&h), Some(vec![from]), "{:?}", h.state().message);
     // A repeat of the held key over another pad leaves the route alone.
     hover(&mut h, to);
-    h.event(egui::Event::Key { key: Key::X, physical_key: None, pressed: true, repeat: true, modifiers: Modifiers::NONE });
+    h.key_down(Key::X);
+    h.run();
+    h.key_up(Key::X);
     h.run();
     assert_eq!(fixed(&h), Some(vec![from]));
     click_route(&mut h, from);
