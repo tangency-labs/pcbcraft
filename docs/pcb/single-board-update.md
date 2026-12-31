@@ -336,9 +336,10 @@ The same action highlights the affected symbols and existing
 footprints in open editors without selecting them for editing. Clicking a
 selectable change row's text toggles its checkbox instead. Connection
 messages reveal the parts at their ends, not the net itself. A proposed
-addition has no board geometry before it is placed. Another schematic pane
-can reveal the owning sheet; the pane that opened the review stays on its
-original document. The frozen plan remains open and **Assign footprint**
+addition has no board geometry before it is placed. A proposed relink shows the
+footprint it would recover; if Apply skips that relink, the applied report still
+shows it. Another schematic pane can reveal the owning sheet; the pane that
+opened the review stays on its original document. The frozen plan remains open and **Assign footprint**
 is still a separate action. If the design changes while the applied report
 is open, its rows can still be read, collapsed and copied. Choose **Review
 again** before navigating from a report on the changed design.

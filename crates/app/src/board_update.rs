@@ -43,7 +43,16 @@ pub(super) struct Edit {
     confirm_removals: bool,
     selection_needs_review: bool,
     report: Vec<ReportRow>,
+    relinks: Vec<Relink>,
     revealed: Option<(usize, Vec<String>)>,
+}
+
+/// A proposed relink kept with the frozen report, because Apply consumes the preview.
+#[derive(Clone, Copy, Debug)]
+struct Relink {
+    component: u64,
+    previous: u64,
+    choice: ChangeChoice,
 }
 
 /// Frozen report text and the part instances it describes, independently of approval.
@@ -109,6 +118,16 @@ impl Edit {
         limit.is_some_and(|limit| self.limit_is_saved(limit) && (self.confirm_removals || self.selected_removals <= limit))
     }
 
+    /// Map live parts to the prior IDs that still own their footprints. Before Apply that is
+    /// every proposed relink; afterwards only those the update skipped.
+    fn prior_owners(&self) -> BTreeMap<u64, u64> {
+        self.relinks
+            .iter()
+            .filter(|relink| self.phase != Phase::Applied || relink.choice.blocked_by.is_some() || self.excluded.contains(&relink.choice.id))
+            .map(|relink| (relink.component, relink.previous))
+            .collect()
+    }
+
     /// Changed chooser or project inputs invalidate a successful update result. Preserve the
     /// explicit creation/adoption steps, which capture their inputs when the user accepts them.
     pub(super) fn invalidate_review(&mut self) {
@@ -153,6 +172,7 @@ impl PcbApp {
             confirm_removals: false,
             selection_needs_review: false,
             report: Vec::new(),
+            relinks: Vec::new(),
             revealed: None,
         };
         if edit.phase == Phase::Review {
@@ -192,6 +212,7 @@ impl PcbApp {
         edit.selection_needs_review = false;
         edit.revealed = None;
         edit.report = report_entries(&preview);
+        edit.relinks = relinks(&preview);
         edit.phase = Phase::Review;
         Ok(())
     }
@@ -411,7 +432,7 @@ impl PcbApp {
             if (current_plan || (edit.phase == Phase::Applied && source_current))
                 && let (Some(board), Some(row)) = (edit.board, edit.report.get(index))
             {
-                let relinks = preview.as_ref().filter(|_| edit.phase == Phase::Review).map(relinked_owners).unwrap_or_default();
+                let relinks = edit.prior_owners();
                 let board_parts = board_parts_for(&row.parts, &relinks);
                 edit.revealed = project.as_deref().map(|p| (index, affected_parts(p, board, &row.parts, &relinks, preview.as_ref())));
                 self.views.probe_update_parts(edit.source.view(), board, &row.parts, &board_parts, &self.session);
@@ -720,14 +741,15 @@ fn report_entries(preview: &BoardUpdatePreview<'_>) -> Vec<ReportRow> {
     rows
 }
 
-/// Map each relinked live component ID to its current physical owner before Apply.
-fn relinked_owners(preview: &BoardUpdatePreview<'_>) -> BTreeMap<u64, u64> {
+/// Capture proposed relinks with their choices, which lead the engine's component-ordered list.
+fn relinks(preview: &BoardUpdatePreview<'_>) -> Vec<Relink> {
     preview
         .changes
         .components
         .iter()
-        .filter_map(|change| match *change {
-            ComponentChange::Relinked { previous_part_instance, component } => Some((component, previous_part_instance)),
+        .zip(preview.change_choices)
+        .filter_map(|(change, &choice)| match *change {
+            ComponentChange::Relinked { previous_part_instance, component } => Some(Relink { component, previous: previous_part_instance, choice }),
             _ => None,
         })
         .collect()
