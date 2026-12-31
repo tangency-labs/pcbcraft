@@ -1723,8 +1723,9 @@ fn relink_reveal_after_partial_apply_locates_skipped_footprints() {
         let r2_row = "Relink footprint for R2: basic-components / resistor-0603 · r4.";
         let net_row = {
             let preview = h.state().session.cached_board_update().unwrap();
+            let parts = preview.differences();
             let choice = |reference: &str| {
-                let row = preview.changes.components.iter().position(|change| preview.component(change.component()).unwrap().reference == reference);
+                let row = preview.changes.components.iter().position(|change| parts.component(change.component()).unwrap().reference == reference);
                 preview.change_choices[row.unwrap()]
             };
             assert_eq!(choice("R1").blocked_by.is_some(), blocked);
