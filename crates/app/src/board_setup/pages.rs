@@ -641,12 +641,12 @@ impl Edit {
                             *metal_switch = Some(chosen);
                         }
                     }
-                    if matches!(stratum, Stratum::ThermalDielectric { .. } | Stratum::MetalBase { .. }) {
-                        if let Some(Some(reference)) = candidate.pinned_materials.get_mut(i) {
-                            form::field(ui, "Pinned material", |ui| {
-                                pinned_material_choice(ui, "pinned_material", reference, &candidate.materials, &format!("{handle}:material"));
-                            });
-                        }
+                    if matches!(stratum, Stratum::ThermalDielectric { .. } | Stratum::MetalBase { .. })
+                        && let Some(Some(reference)) = candidate.pinned_materials.get_mut(i)
+                    {
+                        form::field(ui, "Pinned material", |ui| {
+                            pinned_material_choice(ui, "pinned_material", reference, &candidate.materials, &format!("{handle}:material"));
+                        });
                     }
                     if matches!(stratum, Stratum::Copper { .. }) {
                         form::field(ui, "Copper role", |ui| {

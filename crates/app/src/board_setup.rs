@@ -231,10 +231,10 @@ impl Candidate {
                 } else {
                     entry.insert("material".into(), json!(material));
                 }
-            } else if matches!(self.setup.stackup().strata.get(i), Some(Stratum::ThermalDielectric { .. } | Stratum::MetalBase { .. })) {
-                if let Some(reference) = self.pinned_materials.get(i).copied().flatten() {
-                    entry.insert("material".into(), json!(reference));
-                }
+            } else if matches!(self.setup.stackup().strata.get(i), Some(Stratum::ThermalDielectric { .. } | Stratum::MetalBase { .. }))
+                && let Some(reference) = self.pinned_materials.get(i).copied().flatten()
+            {
+                entry.insert("material".into(), json!(reference));
             }
         }
         serde_json::from_value(value).map_err(|e| e.to_string())
