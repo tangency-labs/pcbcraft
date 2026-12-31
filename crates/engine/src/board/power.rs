@@ -13,11 +13,13 @@ pub(crate) mod chart;
 
 use super::{
     setup::{BoardSetup, ThicknessBasis},
+    track::CopperPresentation,
     view::{BoardView, NetCounterpart},
 };
 use crate::{
     CommandError, Project, Session,
     nets::{Anchor, ClassTarget, State},
+    schematic::Point,
 };
 use pcbcraft_units::quantity::{Quantity, decimal};
 use serde_json::{Value, json};
@@ -341,7 +343,41 @@ pub(crate) fn resolve_net_membership_using(
     }
 }
 
-impl BoardView<'_> {
+/// A routed segment's geometry kind and arc center when curved.
+#[derive(Clone, Copy)]
+enum SegmentShape {
+    Track,
+    Arc { center: Point },
+}
+
+/// One routed straight or arc track segment with its resolved copper island and net membership.
+#[derive(Clone, Copy)]
+struct RoutedSegment {
+    id: Uuid,
+    layer: Uuid,
+    width_nm: i64,
+    start: Point,
+    end: Point,
+    shape: SegmentShape,
+    island: usize,
+    membership: usize,
+}
+
+impl<'a> BoardView<'a> {
+    /// Walk the board's routed straight and arc track segments in stored order, yielding each
+    /// segment that resolves to a copper island and board net membership. Shared by both the
+    /// single-net track-capacity report and the multi-net current-neck scan.
+    fn routed_segments<'p>(self, presentation: &'p CopperPresentation) -> impl Iterator<Item = RoutedSegment> + use<'a, 'p> {
+        let straight = self.tracks().iter().map(|track| (track.id, track.layer, track.width_nm, track.start, track.end, SegmentShape::Track));
+        let curved =
+            self.arc_tracks().iter().map(|arc| (arc.id, arc.layer, arc.width_nm, arc.start, arc.end, SegmentShape::Arc { center: arc.center }));
+        straight.chain(curved).filter_map(move |(id, layer, width_nm, start, end, shape)| {
+            let island = presentation.copper.island_for(&id)?;
+            let membership = *presentation.net_memberships.get(island)?.as_ref()?;
+            Some(RoutedSegment { id, layer, width_nm, start, end, shape, island, membership })
+        })
+    }
+
     /// Evaluate every routed track segment of one board net membership against a
     /// requested current.
     ///
@@ -360,13 +396,8 @@ impl BoardView<'_> {
         let presentation = self.copper_presentation(false).map_err(CommandError::Unavailable)?;
         let facts = StackFacts::collect(self.project().board_setup());
         let mut rows = CapacityRows { segments: Vec::new(), findings: Vec::new() };
-        let straight = self.tracks().iter().map(|track| (track.id, track.layer, track.width_nm));
-        let curved = self.arc_tracks().iter().map(|arc| (arc.id, arc.layer, arc.width_nm));
-        for (id, layer, width_nm) in straight.chain(curved) {
-            let Some(island) = presentation.copper.island_for(&id) else { continue };
-            if presentation.net_memberships.get(island) != Some(&Some(membership)) {
-                continue;
-            }
+        for segment in self.routed_segments(&presentation).filter(|segment| segment.membership == membership) {
+            let (id, layer, width_nm) = (segment.id, segment.layer, segment.width_nm);
             let (thickness, basis) = facts.thickness.get(&layer).copied().unzip();
             let class = facts.class(layer);
             // The default IPC-2221 branch keeps its original output exactly: the
@@ -1126,7 +1157,10 @@ pub(crate) fn pad_name(params: &Value, name: &str) -> Result<String, CommandErro
 }
 
 mod context;
+mod necks;
 pub(crate) mod voltage_drop;
+
+pub use necks::CURRENT_NECKS;
 
 #[cfg(test)]
 pub(crate) mod tests;

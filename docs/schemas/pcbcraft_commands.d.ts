@@ -2128,6 +2128,9 @@ export interface CommandSignatures {
     "pitch_nm"?: number;
     "reference_footprint"?: string;
   }): unknown;
+  "pcb.analyze_current_necks"(options: {
+    "board"?: string;
+  }): unknown;
   "pcb.analyze_track_capacity"(options: {
     "board"?: string;
     "current": {

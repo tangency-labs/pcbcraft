@@ -10861,6 +10861,19 @@
         "type": "object"
       }
     },
+    "pcb.analyze_current_necks": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "board": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [],
+        "type": "object"
+      }
+    },
     "pcb.analyze_track_capacity": {
       "params": {
         "additionalProperties": false,

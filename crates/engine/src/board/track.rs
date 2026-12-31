@@ -439,6 +439,9 @@ pub struct CopperPresentation {
     /// Why a routed track, via or arc has no entry in `names` when its island reaches intent
     /// that cannot name one net. Objects in islands that reach no net at all are absent.
     pub net_gaps: BTreeMap<Uuid, NetGap>,
+    /// One entry per known membership of each ambiguous group containing tracks or arcs.
+    /// Retain the affected nets without assigning the group's copper to any one of them.
+    pub(super) routed_gaps: Vec<(usize, NetGap)>,
     /// Intent membership index behind each routed object's entry in `names`, so a caller can
     /// look up the persistent net of the same island without re-resolving it.
     pub routed_members: BTreeMap<Uuid, usize>,
@@ -472,6 +475,7 @@ pub(super) struct NetPresentation {
     pub(super) net_memberships: Vec<Option<usize>>,
     pub(super) net_ids: Vec<Option<Uuid>>,
     pub(super) net_gaps: BTreeMap<Uuid, NetGap>,
+    pub(super) routed_gaps: Vec<(usize, NetGap)>,
     pub(super) routed_members: BTreeMap<Uuid, usize>,
     pub(super) accepted_intent: Option<super::via_nets::Memberships>,
 }
@@ -643,10 +647,10 @@ impl<'a> BoardView<'a> {
         let join_pads = vias.iter().any(|v| v.net_assignment.is_some());
         let physical_representatives = join_pads.then(|| members.iter().map(|nodes| nodes.first().copied()).collect::<Vec<_>>());
         let members = if join_pads { with_logical_pad_contacts(&lands, &copper, members, &DirectPadTies::capture(self)) } else { members };
-        let NetPresentation { names, net_memberships, net_ids, net_gaps, routed_members, accepted_intent } =
+        let NetPresentation { names, net_memberships, net_ids, net_gaps, routed_gaps, routed_members, accepted_intent } =
             self.net_presentation_from_contacts(&lands, &members, include_ids, physical_representatives);
         let pad_nets = accepted_pad_nets(accepted_intent.as_ref().filter(|_| include_ids), pad_memberships);
-        Ok(CopperPresentation { copper, names, net_memberships, net_ids, pad_nets, net_gaps, routed_members, accepted_intent })
+        Ok(CopperPresentation { copper, names, net_memberships, net_ids, pad_nets, net_gaps, routed_gaps, routed_members, accepted_intent })
     }
 
     /// Resolve display names, physical island net memberships and optional persistent IDs from
@@ -666,9 +670,14 @@ impl<'a> BoardView<'a> {
         let mut nets = BTreeMap::new();
         let mut net_gaps = BTreeMap::new();
         let mut routed_members = BTreeMap::new();
-        for ((nodes, &member), gap) in members.iter().zip(&island_net).zip(&gaps) {
-            if let Some(gap) = *gap {
-                net_gaps.extend(routed_ids(nodes, items).map(|id| (id, gap)));
+        let mut routed_gaps = Vec::new();
+        for ((nodes, &member), gap) in members.iter().zip(&island_net).zip(gaps) {
+            if let Some(IslandGap { reason, memberships }) = gap {
+                net_gaps.extend(routed_ids(nodes, items).map(|id| (id, reason)));
+                let first_via = lands.len() + tracks.len();
+                if nodes.iter().any(|&n| (lands.len()..first_via).contains(&n) || n >= first_via + vias.len()) {
+                    routed_gaps.extend(memberships.into_iter().map(|id| (id, reason)));
+                }
                 continue;
             }
             let Some(member) = member else { continue };
@@ -699,7 +708,7 @@ impl<'a> BoardView<'a> {
             Vec::new()
         };
         let accepted_intent = intent_is_accepted.then_some(intent);
-        NetPresentation { names: nets, net_memberships, net_ids, net_gaps, routed_members, accepted_intent }
+        NetPresentation { names: nets, net_memberships, net_ids, net_gaps, routed_gaps, routed_members, accepted_intent }
     }
 
     /// Resolve query memberships from authored copper, including circular arcs and direct pad
@@ -721,6 +730,12 @@ impl<'a> BoardView<'a> {
     }
 }
 
+/// Keep the intrinsic identities available when a group cannot have a unique owner.
+struct IslandGap {
+    reason: NetGap,
+    memberships: BTreeSet<usize>,
+}
+
 /// Resolve one intended membership and optional gap reason for each supplied group of contact
 /// nodes. Missing, conflicting, or unresolved intent yields no membership; names are not identity.
 fn island_memberships(
@@ -728,7 +743,7 @@ fn island_memberships(
     items: CopperItems<'_>,
     members: &[Vec<usize>],
     intent: &super::via_nets::Memberships,
-) -> (Vec<Option<usize>>, Vec<Option<NetGap>>) {
+) -> (Vec<Option<usize>>, Vec<Option<IslandGap>>) {
     let intrinsic = super::via_nets::node_membership_with_arcs(project, items, intent);
     members
         .iter()
@@ -747,7 +762,7 @@ fn island_memberships(
                 None
             };
             let member = if unresolved || ids.len() != 1 { None } else { ids.first().copied() };
-            (member, gap)
+            (member, gap.map(|reason| IslandGap { reason, memberships: ids }))
         })
         .unzip()
 }

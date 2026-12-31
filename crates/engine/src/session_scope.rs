@@ -124,6 +124,7 @@ pub fn is_read_command(id: &str) -> bool {
             | board::bus_selection::RESOLVE_BUS
             | board::via_nets::INSPECT_VIA_CONTACTS
             | board::power::TRACK_CAPACITY
+            | board::power::CURRENT_NECKS
             | board::power::VOLTAGE_DROP
             | board::power::VOLTAGE_DROP_CONTEXT
             | board::placement_forces::PLACEMENT_FORCES

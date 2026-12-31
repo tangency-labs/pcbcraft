@@ -341,6 +341,11 @@
   unknown, and the read-only report is identical headless and live for requests within live MCP's
   64 KiB first-frame limit (larger charts run headless on a saved copy rather than splitting the
   chart); see [Track current capacity](../pcb/track-capacity.md).
+- `pcb.analyze_current_necks` scans every net with authored current intent and reports routed
+  tracks, arcs, entered pads and filled zones narrower than the IPC-2221A width that intent
+  requires, with actual and required widths. Conflicts, split nets, unavailable fill and unknown
+  thickness are statuses, never passes; vias are named as not checked; see
+  [Current necks](../pcb/track-capacity.md#current-necks).
 - `pcb.inspect_region` lists the footprints, pads, tracks, arcs, vias and zones of one board that
   meet a rectangle, optionally on one copper layer, in pages bounded by records and bytes whose
   continuations are tied to one revision; see

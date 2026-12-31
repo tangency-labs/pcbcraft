@@ -817,6 +817,21 @@ changes the lookup. See
 [Track current capacity](pcb/track-capacity.md) for the method, sources and
 net resolution.
 
+`pcb.analyze_current_necks` scans every net with authored maximum continuous
+current and allowed temperature rise, net intent over class intent, and
+reports routed straight and arc tracks, entered pads and filled zone pours
+narrower than the IPC-2221A width that intent requires on their layer.
+Findings carry `actual_width_nm` and `required_width_nm` with the item and its
+location. Conflicting class targets, incomplete intent, split nets, missing
+board copper, unavailable zone fill and unknown copper thickness are per-net
+statuses, never passes. Ambiguous routes, unsupported pad shapes and projected
+pad artwork count as unchecked; failed pad artwork projection refuses the check.
+A zone can be checked by net ID without a routed pad or
+via. Vias are named as not checked. The command takes only
+an optional `board`, is read-only, and keeps its report with `inspect: false`.
+See
+[Current necks](pcb/track-capacity.md#current-necks).
+
 `pcb.analyze_voltage_drop` accumulates the DC drop from a source pad to load
 pads over one addressed net's routed tree, with request-local currents and
 temperature rise, via barrels bounded by the published plating range, zones as
