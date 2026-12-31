@@ -105,6 +105,9 @@ impl PcbApp {
             if self.library_sources.busy() || self.library_mutation_busy() {
                 return Err("A library operation is already running".into());
             }
+            if !self.session.libraries().has_available_source(source) || self.library_sources.kept_last_loaded(self.session.libraries(), source) {
+                return Err("Refresh the library successfully before deleting it.".into());
+            }
             let data = self.session.libraries().inspect();
             let data = data.as_array().into_iter().flatten().find(|s| s["source"] == source).ok_or("Library is unavailable")?;
             if data["builtin"] == true {
@@ -173,6 +176,7 @@ impl PcbApp {
             || self.library_mutation_busy()
             || self.session.libraries().generation() != draft.generation
             || !self.library_sources.registered.iter().any(|r| r.source == draft.source && r.path == draft.path)
+            || self.library_sources.kept_last_loaded(self.session.libraries(), &draft.source)
             || self.library_editors.unpublished_in(&draft.library)
         {
             return Err("Library or editor changed; review deletion again".into());
@@ -244,6 +248,10 @@ impl PcbApp {
                             match result {
                                 Ok(loaded) => {
                                     self.message = self.session.install_library_source(&source, loaded).err().map(|e| e.to_string());
+                                    // The folder was just reread, so an earlier failed read no longer applies.
+                                    if self.message.is_none() {
+                                        self.library_sources.set_available(&source);
+                                    }
                                 }
                                 Err(refresh) => {
                                     self.session.mark_library_unavailable(&source);
@@ -307,6 +315,26 @@ mod tests {
             writable: true,
         });
         (root, app)
+    }
+    /// A failed read leaves the catalog generation unchanged, even for a pending confirmation.
+    #[cfg(any(unix, windows))]
+    #[test]
+    #[allow(clippy::panic)]
+    fn failed_refresh_blocks_library_deletion_until_reloaded() {
+        let (_root, mut app) = fixture();
+        let ctx = egui::Context::default();
+        let prepare = |app: &mut PcbApp| app.begin_library_delete(&ctx, Some("deletable"));
+        prepare(&mut app).unwrap();
+        super::super::items::tests::finish(&mut app, &ctx);
+        let Dialog::DeleteLibrary(draft) = std::mem::take(&mut app.dialog) else { panic!() };
+        app.refresh_test_folder(&ctx, true);
+        assert!(prepare(&mut app).is_err());
+        assert!(app.confirm_library_delete(&ctx, draft).is_err());
+        assert!(!app.library_sources.mutating());
+        app.refresh_test_folder(&ctx, false);
+        prepare(&mut app).unwrap();
+        super::super::items::tests::finish(&mut app, &ctx);
+        assert!(matches!(app.dialog, Dialog::DeleteLibrary(_)));
     }
     /// Dirty editor protection and stale confirmation both refuse before starting a trash worker.
     #[test]

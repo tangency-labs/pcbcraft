@@ -282,6 +282,10 @@ after selecting the nets. Definition editors use
 `definition_properties:VIEW_ID:UNIT:OBJECT` for fields. The root
 metadata uses `definition` as the object key.
 
+In **Analyze → ERC**, `erc_report:report:REVISION:label:INDEX:show` navigates to the
+first placement of a visible, unwaived label-name warning. `INDEX` is zero-based
+within `result.label_names.findings` for that report.
+
 Review footers have `board_update:primary`, `board_update:close`,
 `annotation_review:primary`, and `annotation_review:close` targets.
 Update PCB report actions include the current report identity. Report group

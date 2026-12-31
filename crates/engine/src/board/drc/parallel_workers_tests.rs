@@ -351,15 +351,56 @@ fn parallel_drc_matching_groups_respect_worker_ceiling() {
     assert_eq!(serde_json::to_string(&report_4).unwrap(), serde_json::to_string(&report_1).unwrap());
 }
 
+/// Review filters must select the same findings, page and board-wide outcome for every worker
+/// count, including net membership shared with worker buffers, and agree with the resumable job.
+#[test]
+fn parallel_drc_applies_review_filters_like_serial() {
+    let session = parallel_fixture();
+    let board = session.project().unwrap().board_target().unwrap();
+    // Wide enough to reach the connected pads nearest the outline, 5 mm away.
+    let base = json!({"board": board.board, "edge_clearance_nm": 10 * MM});
+    let with = |fields: Value| {
+        let mut params = base.clone();
+        params.as_object_mut().unwrap().extend(fields.as_object().unwrap().clone());
+        params
+    };
+    let whole = session.check_design_with_workers(&base, 1).unwrap();
+    let unrouted = session.check_design_with_workers(&with(json!({"kinds": ["unconnected"]})), 1).unwrap();
+    let nets: BTreeSet<_> = unrouted["violations"].as_array().unwrap().iter().map(|v| v["nets"][0]["name"].as_str().unwrap().to_owned()).collect();
+    assert!(nets.len() > 1);
+
+    let by_net = with(json!({"kinds": ["edge_clearance"], "nets": nets}));
+    let matched = session.check_design_with_workers(&by_net, 1).unwrap()["total"].as_u64().unwrap();
+    assert!(matched > 0 && matched < whole["counts"]["edge_clearance"].as_u64().unwrap(), "{matched} edge findings on the connected nets");
+
+    for params in [
+        by_net.clone(),
+        with(json!({"kinds": ["edge_clearance"], "nets": nets, "limit": 3})),
+        with(json!({"kinds": ["clearance", "courtyard_overlap", "outside_board"]})),
+        with(json!({"kinds": ["clearance"], "limit": 5})),
+        with(json!({"severities": ["warning"]})),
+        with(json!({"nets": []})),
+    ] {
+        let serial = session.check_design_with_workers(&params, 1).unwrap();
+        assert_eq!(serial["overall"]["counts"], whole["counts"]);
+        for workers in [2, 8] {
+            let parallel = session.check_design_with_workers(&params, workers).unwrap();
+            assert_eq!(serde_json::to_string(&parallel).unwrap(), serde_json::to_string(&serial).unwrap(), "workers={workers} {params}");
+        }
+        let mut job = session.design_check_job(&params).unwrap();
+        while !job.step(1024) {}
+        assert_eq!(json!(job.take_report().unwrap()), serial, "{params}");
+    }
+}
+
 /// Merging worker-local `Findings` buffers must preserve exact counts, totals, canonical retained
 /// pages and pre-metadata fingerprints identically to serial `Findings::push`, including under
-/// page eviction.
+/// page eviction, after findings of another kind and with a review filter.
 #[test]
 fn findings_merge_matches_serial_push_and_fingerprint_under_eviction() {
-    let page = Page { offset: 0, after: None, limit: 2, fingerprint: None };
-    let make = |origin: Origin, x_nm: i64, item: &str| Violation {
+    let make = |kind: Kind, origin: Origin, x_nm: i64, item: &str| Violation {
         origin,
-        kind: Kind::Clearance,
+        kind,
         message: format!("gap at {x_nm}"),
         at: Point { x_nm, y_nm: 0 },
         items: vec![item.into()],
@@ -367,32 +408,50 @@ fn findings_merge_matches_serial_push_and_fingerprint_under_eviction() {
         nets: Vec::new(),
         measure: Some(Measure { value: 100_000, limit: 200_000, gap_limit: None, layer: None, crosses: false }),
     };
-    let batch_a = [make(Origin::Standard, 400, "a0"), make(Origin::Class, 200, "a1"), make(Origin::Pad, 300, "a2")];
-    let batch_b = [make(Origin::Pad, 100, "b0"), make(Origin::Standard, 250, "b1"), make(Origin::Class, 50, "b2")];
+    // Ordinals count one kind only, so the earlier track width findings must not shift the
+    // worker's clearance ordinals. "tie" has equal keys apart from the ordinal in both batches.
+    let batch_a = [
+        make(Kind::TrackWidth, Origin::Standard, 10, "t0"),
+        make(Kind::TrackWidth, Origin::Standard, 20, "t1"),
+        make(Kind::Clearance, Origin::Standard, 400, "a0"),
+        make(Kind::Clearance, Origin::Class, 50, "tie"),
+        make(Kind::Clearance, Origin::Pad(None), 300, "a2"),
+    ];
+    let batch_b = [
+        make(Kind::Clearance, Origin::Pad(None), 100, "b0"),
+        make(Kind::Clearance, Origin::Standard, 250, "b1"),
+        make(Kind::Clearance, Origin::Class, 50, "tie"),
+    ];
+    let by_net = Filter { kinds: [Kind::Clearance].into(), nets: ["N1".to_owned()].into(), ..Filter::default() };
+    for (filter, total) in [(None, 8), (Some(by_net), 4)] {
+        for limit in [2, 5] {
+            let page = Page { offset: 0, after: None, limit, fingerprint: None };
+            let start = || Findings {
+                filter: filter.clone(),
+                net_items: Arc::new(["a0", "tie", "b0"].map(str::to_owned).into()),
+                ..Findings::new(page.clone())
+            };
+            let mut serial = start();
+            batch_a.iter().chain(&batch_b).cloned().for_each(|violation| serial.push(violation));
 
-    let mut serial = Findings::new(page.clone());
-    for violation in batch_a.iter().chain(&batch_b).cloned() {
-        serial.push(violation);
-    }
+            let mut merged = start();
+            batch_a.iter().cloned().for_each(|violation| merged.push(violation));
+            let mut worker = merged.worker();
+            batch_b.iter().cloned().for_each(|violation| worker.push(violation));
+            merged.merge(worker);
 
-    let mut merged = Findings::new(page.clone());
-    for violation in batch_a {
-        merged.push(violation);
+            assert_eq!(serial.total, total);
+            assert_eq!(merged.total, serial.total);
+            assert_eq!(merged.counts, serial.counts);
+            assert_eq!(merged.overall_counts, serial.overall_counts);
+            assert_eq!(merged.fingerprint, serial.fingerprint);
+            assert_eq!(merged.listed, serial.listed);
+        }
     }
-    let mut worker = Findings::new(page);
-    for violation in batch_b {
-        worker.push(violation);
-    }
-    merged.merge(worker);
-
-    assert_eq!(merged.total, serial.total);
-    assert_eq!(merged.counts, serial.counts);
-    assert_eq!(merged.fingerprint, serial.fingerprint);
-    assert_eq!(merged.listed, serial.listed);
 
     let mut standard = Fingerprint::default();
-    standard.add(&make(Origin::Standard, 400, "a0"));
+    standard.add(&make(Kind::Clearance, Origin::Standard, 400, "a0"));
     let mut class_origin = Fingerprint::default();
-    class_origin.add(&make(Origin::Class, 400, "a0"));
+    class_origin.add(&make(Kind::Clearance, Origin::Class, 400, "a0"));
     assert_eq!(standard, class_origin);
 }

@@ -291,6 +291,14 @@ board's own minimums are raised to them. A clearance or size outside PCBcraft's 
 out, so the class doesn't set it, and the report names it. `Default` becomes the board's default
 rules.
 
+Only a chosen `.kicad_pro` brings these classes and the board limits. A `.kicad_pcb` alone, or a
+`.kicad_sch` with a board, gets PCBcraft's default rules, so the design check can miss spacing
+that the KiCad project refuses, or report spacing that it allows. The import report says so and
+names a `.kicad_pro` of the same name next to the board. Importing that file instead brings its
+rules, together with the schematic and board of the same name, so the report advises it only
+when those are the files you chose. The project's board is the one with a lowercase `.kicad_pcb`
+extension: on Linux, `Main.KICAD_PCB` is a different file, so choosing it brings no such advice.
+
 Nets are matched by their KiCad names on the board, from the exact assignments and the
 patterns in the project file. A pattern works as a `*`/`?` wildcard, as a regular expression
 and as a bus name such as `D[0..7]`. The report names a pattern that uses an expression the
