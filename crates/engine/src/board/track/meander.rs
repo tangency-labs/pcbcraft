@@ -350,7 +350,15 @@ pub fn plan(spec: &Spec) -> Result<Meander, String> {
             }
             bumps
         }
-        Layout::Spread => (1..=fit).rev().find(|&n| total(n) / n as i64 >= min).unwrap_or(1),
+        Layout::Spread => {
+            let most_bumps = (1..=fit).rev().find(|&n| total(n) / n as i64 >= min);
+            let within = |n: usize| total(n) <= n as i64 * spec.amplitude_max_nm;
+            match most_bumps {
+                Some(n) if within(n) => n,
+                // Round bumps may be lower than `min`: the fewest that stay below the largest height.
+                _ => (1..=fit).find(|&n| within(n) && total(n) / n as i64 >= least).or(most_bumps).unwrap_or(1),
+            }
+        }
     };
     let mut total = total(bumps);
     if spec.layout != Layout::Spread {
