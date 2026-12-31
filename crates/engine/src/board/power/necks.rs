@@ -330,6 +330,23 @@ fn disconnected_pad(core: &Regions, pads: &[ExternalPad], radius: i64) -> Result
     Ok(None)
 }
 
+/// Whether pour copper at least about `2 * radius` wide reaches a pad that lies wholly inside
+/// the pour. `core` is the pour eroded by `radius`, so every point within `radius` of it lies
+/// under a disk of that radius that fits in the pour. The center of the pad's envelope must be
+/// such a point: an edge or corner that only touches wide copper at the mouth of a narrow
+/// finger is not enough. A pad that is not convex can surround its center without copper
+/// there, so its own copper must also come within `radius` of the core.
+fn wide_copper_reaches(core: &Regions, pad: &Regions, [x0, y0, x1, y1]: [f64; 4], radius: i64) -> Result<bool, String> {
+    /// Allowance for the rounding of the eroded boundary and of the pad envelope.
+    const ROUNDING_NM: f64 = 2.0;
+    let reach = radius as f64 + ROUNDING_NM;
+    let margin = core.signed_point_margin_nm([x0.midpoint(x1), y0.midpoint(y1)]).map_err(|e| e.to_string())?;
+    if margin.is_none_or(|margin| margin > reach) {
+        return Ok(false);
+    }
+    Ok(pad.is_convex() || core.material_gap_nm(pad).map_err(|e| e.to_string())?.is_some_and(|gap| gap <= reach))
+}
+
 /// Detect whether a filled pour island has a connecting throat, whole-island width, or
 /// same-net pad connection (such as a thermal spoke or partial corner overlap) narrower
 /// than `required_nm`.
@@ -340,8 +357,13 @@ fn disconnected_pad(core: &Regions, pads: &[ExternalPad], radius: i64) -> Result
 /// narrow necks). If the outside part of a contacting pad, or the pour itself outside the
 /// external pads, vanishes under erosion while other copper survives unsplit, the island
 /// returns an error so callers count it as `zones_unchecked` rather than reporting `ok` or
-/// fabricating a neck width. Pads proved wholly inside the island do not alter its boundary,
-/// so the concentric-ring shortcut still applies when no external pad contacts the island.
+/// fabricating a neck width.
+///
+/// Pads wholly inside the island do not alter its boundary, so the concentric-ring shortcut
+/// still applies when no external pad contacts the island. A narrow finger that ends on such a
+/// covered pad erodes away without a split, so when no neck is found, copper as wide as the
+/// largest probe must still reach each covered pad ([`wide_copper_reaches`]); otherwise the
+/// island returns an error and counts as unchecked.
 ///
 /// Uses `check_radius = ((required_nm - 2) / 2).max(0)` so an exact odd-width pour retains
 /// at least a 3 nm core and is never falsely flagged due to 1 nm kernel rounding (at the
@@ -361,10 +383,15 @@ fn pour_neck(region: &Regions, required_nm: i64, same_net_pads: &[PadCopper]) ->
     let mut narrowest: Option<(i64, Point)> = None;
     for part in region.islands() {
         let mut external_pads = Vec::new();
+        let mut covered_pads = Vec::new();
         for (pad, bounds) in same_net_pads {
-            if !part.covers_box(*bounds).map_err(|e| e.to_string())? && contacts_pad(&part, pad, *bounds)? {
+            if part.covers_box(*bounds).map_err(|e| e.to_string())? {
+                covered_pads.push((pad, *bounds));
+            } else if contacts_pad(&part, pad, *bounds)? {
                 let outside = pad.boolean(&part, Operation::Difference).map_err(|e| e.to_string())?;
-                if !outside.is_empty() {
+                if outside.is_empty() {
+                    covered_pads.push((pad, *bounds));
+                } else {
                     let outside_bounds = outside.bounds_nm().ok_or("Cannot compute bounds for external pad copper")?;
                     external_pads.push(ExternalPad { pad: pad.clone(), pad_bounds: *bounds, outside, outside_bounds });
                 }
@@ -430,7 +457,15 @@ fn pour_neck(region: &Regions, required_nm: i64, same_net_pads: &[PadCopper]) ->
             lo = radius;
             last_ok = core;
         }
-        let Some((mut hi, mut first_split)) = event else { continue };
+        let Some((mut hi, mut first_split)) = event else {
+            // Every probe passed, so `last_ok` is the core at `check_radius`, the largest probe.
+            for (pad, bounds) in covered_pads {
+                if !wide_copper_reaches(&last_ok, pad, bounds, check_radius)? {
+                    return Err("Narrow pour copper around a covered same-net pad vanished without splitting".into());
+                }
+            }
+            continue;
+        };
         for _ in 0..POUR_WIDTH_SEARCH_STEPS {
             if hi - lo <= 1 {
                 break;

@@ -110,13 +110,20 @@ connectivity and pour measurements, even if a new fill finishes during the scan:
   the outside part of a contacting pad, or the pour itself outside external
   pads, vanishes under erosion while other copper survives unsplit, the island
   counts toward `zones_unchecked` rather than
-  returning `ok` or reporting a fabricated width. For a concentric circular
+  returning `ok` or reporting a fabricated width. A wide pad with only a tiny
+  overhang outside a wide pour still passes. A narrow finger that ends on a
+  same-net pad it fully covers also erodes away without a split. When no neck
+  is found, the center of each covered pad's envelope must therefore lie in
+  pour copper about as wide as the requirement, and a covered pad that is not
+  convex must itself touch such copper; otherwise the island counts toward
+  `zones_unchecked`. A small pad tight in a corner of a wide pour can also
+  count this way. For a concentric circular
   ring with no contacting external same-net pads, the check rounds the
   difference of the radii to the nearest nm and verifies a point on the
   centerline instead of eroding it. A parallel path can keep a local
   constriction from separating the island, and a narrow pour branch ending on
-  a via or track without splitting can also be missed. Unavailable fill, unsupported
-  geometry, exceeded measurement budgets (including more than 64 distinct
+  a via or track, rather than a pad, without splitting can also be missed.
+  Unavailable fill, unsupported geometry, exceeded measurement budgets (including more than 64 distinct
   contact radii per part), or a missing location witness count toward
   `zones_unchecked` rather than passing cleanly.
 
@@ -124,7 +131,7 @@ Each listed net row has a `status`:
 
 | Status | Meaning |
 |---|---|
-| `ok` | Every routed segment, entered pad land and authored zone was compared, and none is narrower. |
+| `ok` | Every routed segment, applicable pad land and filled zone island was compared, and no neck was found within the limits above. |
 | `necks` | At least one `current_neck`, `pad_entry` or `pour_neck` finding. |
 | `unknown_thickness`, `out_of_range` | A routed segment or filled zone island sits on a layer without a usable requirement. |
 | `zones_unchecked` | The net owns authored zones whose current fill is unavailable or could not be checked. |
@@ -139,7 +146,9 @@ as `needs_review` with a reason. This differs from a short between distinct
 memberships, where only the ambiguous routes are skipped. Findings take
 precedence over unchecked statuses; coverage counts remain visible in the row.
 Nets without any current intent are counted in
-`totals.nets_without_intent` and not listed.
+`totals.nets_without_intent` and not listed. A net whose split left its identity
+ambiguous or retired is not scanned, listed or counted; use
+`electrical_intent.inspect` to review its intent.
 
 The method block names the formula, constants and sources. It lists tracks,
 arc tracks, pad entry and filled zones as checked, and vias as not checked. It
