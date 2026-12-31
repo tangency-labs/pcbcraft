@@ -6558,6 +6558,12 @@ evaluates one width or gap trial; returns one status, the method block, the cove
                 kind: ParamKind::RuleLength,
             },
             Param {
+                name: "bump_pitch_nm",
+                required: false,
+                summary: "Distance from one bump to the next along the segment, in either layout; refused below the least the width and spacing allow. Omitted, bumps are as close as the spacing allows (packed) or spread evenly",
+                kind: ParamKind::RuleLength,
+            },
+            Param {
                 name: "side",
                 required: false,
                 summary: "Side bumps rise on, looking along the segment from its start point to its end point on screen (y down): left (default), right or both alternating, starting left. A segment drawn left to right has left above it",
@@ -6649,6 +6655,12 @@ evaluates one width or gap trial; returns one status, the method block, the cove
                 name: "chamfer_nm",
                 required: false,
                 summary: "Length of each 45-degree corner cut along the centerline's legs, 1 nm to half of the pair's copper width plus spacing; omitted uses half",
+                kind: ParamKind::RuleLength,
+            },
+            Param {
+                name: "bump_pitch_nm",
+                required: false,
+                summary: "Distance from one bump to the next along the segment, in either layout; refused below the least the width and spacing allow. Omitted, bumps are as close as the spacing allows (packed) or spread evenly",
                 kind: ParamKind::RuleLength,
             },
             Param {

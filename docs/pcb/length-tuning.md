@@ -64,6 +64,10 @@ commands from the canvas.
   single track.
 - `chamfer_nm`, with `corners: "chamfer"` only, is the length of each 45° corner cut along the two legs it joins, from 1 nm to
   half of width plus spacing. Omitted, it is half.
+- `bump_pitch_nm` is the distance from one bump to the next along the segment. With it the bumps
+  are placed that far apart in the middle of the segment or range, in either layout. Less than the
+  width and spacing allow, twice the reply's `pitch_nm`, is refused with the least that works.
+  Omitted, packed bumps are that close and spread ones are spaced evenly.
 - `side` is `left` (default), `right`, or `both` (alternating, starting left). Left and
   right are as seen looking along the segment from its start point to its end point on
   screen, board from the top, with y growing down. For example, a segment from (0, 0) to
@@ -222,6 +226,7 @@ The reply carries `revision` and `tune_track_length`:
 - `track`, `track_source` (`request`, or `longest_path_segment` for a path member's default
   segment), `side`, `dry_run`, and `segment` with the tuned segment's `start` and `end`;
 - `layout`, `bumps`, `amplitude_nm` (`min`, `max`), `pitch_nm` (leg to leg within a bump),
+  `bump_pitch_nm` (bump to bump, `null` for one bump),
   `spacing_nm` and `spacing_from` (`clearance_rule`, `three_widths` or
   `spacing_nm`);
 - `segment_length_nm`, `from_nm` and `to_nm` (the range used; defaults filled in),
@@ -301,7 +306,7 @@ the overlap is wrong; a side-by-side stretch too short for one bump is named as 
 and prefixed by the track it would reach from.
 
 The reply carries `revision` and `tune_pair_length`: `pair`, `name`, `layer`, `width_nm`,
-`gap_nm`, `side`, `layout`, `bumps`, `amplitude_nm`, `pitch_nm`, `chamfer_nm`, `spacing_nm`,
+`gap_nm`, `side`, `layout`, `bumps`, `amplitude_nm`, `pitch_nm`, `bump_pitch_nm`, `chamfer_nm`, `spacing_nm`,
 `spacing_from`, the meandered `run` on the centerline (`start`, `end`, `length_nm`),
 `requested_added_nm`, `added_nm` (the mean of both tracks) and `error_nm`, `positive` and
 `negative` with each `track`, its `added_nm` and its new path as `points`, `skew_added_nm` (positive minus negative), and
@@ -358,15 +363,19 @@ pointer inside the canvas.
   switches between them. Signal-path members are not offered; tune them with the command.
   Otherwise the meander fills the segment with bumps of the pointer's height (`add_length_nm`
   with `at_most`), and the label shows the length added, such as `CLK +5.00 mm`.
+  A last line gives the bumps' height and, with several, their pitch.
 - **Options**, in the ribbon in place of the track and via sizes, under **Layer & tuning**:
   **Spacing**, the meander's
-  `spacing_nm` (**Auto** follows the rules as the command's default does), and **Bumps**, on
+  `spacing_nm` (**Auto** follows the rules as the command's default does); **Max height**, which
+  no bump exceeds however far out the pointer is (**Auto** has no limit); **Pitch**, the distance
+  from one bump to the next (`bump_pitch_nm`); and **Bumps**, on
   **One side** (the pointer's) or alternating on **Both sides**.
 
 Each preview is a `dry_run` on the view's copper worker, and the click submits the same request
 with `expected_revision`, as the pair tool does; an edit made since the preview refuses it. The
 tool and its options are live MCP targets: `toolbar:Route:menu:Tune length`,
-`routing_size:{view}:tune_spacing`, `routing_size:{view}:tune_sides` with its rows
+`routing_size:{view}:tune_spacing`, `…:tune_max_height`, `…:tune_pitch`,
+`routing_size:{view}:tune_sides` with its rows
 `…:tune_sides:one` and `…:tune_sides:both`, and the `canvas_menu:{view}:route_tune:…` rows.
 `inspect_editor` reports the armed tool as `board.route_tool: "tune"`.
 

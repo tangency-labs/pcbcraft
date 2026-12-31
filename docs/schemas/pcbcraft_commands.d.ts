@@ -6082,6 +6082,7 @@ export interface CommandSignatures {
     "amplitude_min_nm"?: number;
     "at_most"?: boolean;
     "board"?: string;
+    "bump_pitch_nm"?: number;
     "chamfer_nm"?: number;
     "dry_run"?: boolean;
     "expected_revision": number;
@@ -6122,6 +6123,7 @@ export interface CommandSignatures {
     "amplitude_min_nm"?: number;
     "at_most"?: boolean;
     "board"?: string;
+    "bump_pitch_nm"?: number;
     "chamfer_nm"?: number;
     "corners"?: ("chamfer" | "round");
     "dry_run"?: boolean;

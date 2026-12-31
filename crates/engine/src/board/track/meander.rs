@@ -123,6 +123,10 @@ pub struct Spec {
     pub amplitude_min_nm: Option<i64>,
     /// Largest bump height.
     pub amplitude_max_nm: i64,
+    /// Distance from one bump to the next along the segment. With it the bumps are placed that far
+    /// apart in the middle of the segment, in either layout. `None` is the least the spacing allows
+    /// when packed, and more when spread.
+    pub bump_pitch_nm: Option<i64>,
     /// Distance along the segment from its start before which no bump may begin; `None` is 0.
     pub from_nm: Option<i64>,
     /// Distance along the segment from its start after which no bump may end; `None` is the
@@ -158,6 +162,8 @@ pub struct Meander {
     pub amplitude_nm: (i64, i64),
     /// Centerline distance between neighbouring legs.
     pub pitch_nm: i64,
+    /// Distance from one bump to the next; `None` for a single bump.
+    pub bump_pitch_nm: Option<i64>,
     /// The corner cut, or the arcs' radius for round bumps.
     pub chamfer_nm: i64,
     /// Centerline length the path adds over the straight segment, measured on the rounded
@@ -255,9 +261,9 @@ pub fn plan(spec: &Spec) -> Result<Meander, String> {
     if spec.add_nm <= 0 {
         return Err(format!("the length to add must be positive; it is {} nm", spec.add_nm));
     }
-    let Room { pitch, chamfer, leg_pitch, min, length, ranged, low, high, window, fit, point_limited } = room(spec)?;
+    let Room { pitch, chamfer, leg_pitch, stride, min, length, ranged, low, high, window, fit, point_limited } = room(spec)?;
     let (dx, dy) = ((spec.end.x_nm - spec.start.x_nm) as f64, (spec.end.y_nm - spec.start.y_nm) as f64);
-    let span = |n: usize| (2 * n as i64 - 1) * leg_pitch + 2 * chamfer;
+    let span = |n: usize| (n as i64 - 1) * stride + leg_pitch + 2 * chamfer;
     let (add, loss) = (spec.add_nm as f64, spec.corners.loss(chamfer as f64));
     let most = spec.corners.gain(spec.amplitude_max_nm as f64, chamfer as f64);
     let too_much = || {
@@ -325,11 +331,11 @@ pub fn plan(spec: &Spec) -> Result<Meander, String> {
     // Where each bump's base starts along the segment: packed in the middle, or spread with
     // equal whole-nanometre gaps, never tighter than the packed gap of one pitch.
     let base_width = leg_pitch + 2 * chamfer;
-    let packed = |bump: usize| low + ((window - span(bumps) as f64) / 2.).floor() as i64 + 2 * leg_pitch * bump as i64;
+    let packed = |bump: usize| low + ((window - span(bumps) as f64) / 2.).floor() as i64 + stride * bump as i64;
     let gap = (high.floor() as i64 - low - bumps as i64 * base_width) / bumps as i64;
     let starts: Vec<i64> = (0..bumps)
         .map(|bump| match spec.layout {
-            Layout::Spread if gap >= pitch => low + gap / 2 + (base_width + gap) * bump as i64,
+            Layout::Spread if gap >= pitch && spec.bump_pitch_nm.is_none() => low + gap / 2 + (base_width + gap) * bump as i64,
             _ => packed(bump),
         })
         .collect();
@@ -380,7 +386,16 @@ pub fn plan(spec: &Spec) -> Result<Meander, String> {
     path.line(spec.end);
     let Drawn { points, arcs, .. } = path;
     let added_nm = path_length(&points, &arcs) - length;
-    Ok(Meander { points, arcs, bumps, amplitude_nm: (base, base + i64::from(extra > 0)), pitch_nm: leg_pitch, chamfer_nm: chamfer, added_nm })
+    Ok(Meander {
+        points,
+        arcs,
+        bumps,
+        amplitude_nm: (base, base + i64::from(extra > 0)),
+        pitch_nm: leg_pitch,
+        bump_pitch_nm: starts.get(1).map(|next| next - starts[0]),
+        chamfer_nm: chamfer,
+        added_nm,
+    })
 }
 
 /// The room one meander has on its segment, after the spacing and range checks.
@@ -392,6 +407,9 @@ struct Room {
     /// Centerline distance between neighbouring legs: one pitch plus two corner cuts, or the
     /// diameter of a round bump's half circle.
     leg_pitch: i64,
+    /// Distance from one bump to the next where they are packed: two leg pitches, or the
+    /// requested bump pitch.
+    stride: i64,
     /// The smallest bump height allowed.
     min: i64,
     /// The segment's length.
@@ -421,6 +439,10 @@ fn room(spec: &Spec) -> Result<Room, String> {
         return Err(format!("chamfer_nm must be from 1 to half the pitch (width plus spacing), {} nm", pitch / 2));
     }
     let (leg_pitch, floor) = if round { (2 * chamfer, 2 * chamfer) } else { (pitch + 2 * chamfer, pitch + chamfer) };
+    let stride = spec.bump_pitch_nm.unwrap_or(2 * leg_pitch);
+    if stride < 2 * leg_pitch {
+        return Err(format!("bump_pitch_nm must be at least {} nm at this width and spacing; lower the spacing for a smaller one", 2 * leg_pitch));
+    }
     let min = spec.amplitude_min_nm.unwrap_or(floor);
     if min < floor {
         let made_of = if round { "width plus spacing" } else { "width plus spacing plus one corner cut" };
@@ -442,27 +464,27 @@ fn room(spec: &Spec) -> Result<Room, String> {
     let low = from.max(pitch);
     let high = to.min(length - pitch as f64);
     let window = high - low as f64;
-    let by_length = ((window - 2. * chamfer as f64) / leg_pitch as f64 + 1.) / 2.;
+    let by_length = (window - (leg_pitch + 2 * chamfer) as f64) / stride as f64 + 1.;
     let by_points = spec.max_points.saturating_sub(2) / spec.corners.points();
     let fit = if by_length >= 1. { (by_length.floor() as usize).min(by_points) } else { 0 };
     let point_limited = by_length >= 1. && by_points <= by_length.floor() as usize;
     if fit == 0 {
-        let span = |n: usize| (2 * n as i64 - 1) * leg_pitch + 2 * chamfer;
+        let one = leg_pitch + 2 * chamfer;
         return Err(if ranged {
             format!(
                 "from_nm {from} to {to:.0} nm leaves {:.0} nm for bumps on the {length:.0} nm segment, after one pitch of straight track at each segment end; one bump needs at least {} nm",
                 window.max(0.),
-                span(1)
+                one
             )
         } else {
             format!(
                 "the segment is {:.0} nm long; one bump needs at least {} nm with one pitch of straight track at each end",
                 length,
-                span(1) + 2 * pitch
+                one + 2 * pitch
             )
         });
     }
-    Ok(Room { pitch, chamfer, leg_pitch, min, length, ranged, low, high, window, fit, point_limited })
+    Ok(Room { pitch, chamfer, leg_pitch, stride, min, length, ranged, low, high, window, fit, point_limited })
 }
 
 /// The most centerline length, rounded down to the nanometre, that the segment of `spec` holds

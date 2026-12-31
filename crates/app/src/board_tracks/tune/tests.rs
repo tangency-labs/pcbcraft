@@ -196,19 +196,28 @@ fn the_request_follows_the_group_and_the_options() {
     let (board, group, track) = (fresh_id(), fresh_id(), fresh_id());
     let member = json!({"kind": "net", "net": fresh_id()});
     let copper = json!({"track": track});
-    let grouped = request(&copper, Some(&member), -1_234_567., (Some(300_000), false), Some(group), (board, 7), true).unwrap();
+    let grouped = request(
+        &copper,
+        Some(&member),
+        -1_234_567.,
+        Options { spacing_nm: Some(300_000), max_height_nm: Some(800_000), pitch_nm: Some(2_000_000), both_sides: false },
+        Some(group),
+        (board, 7),
+        true,
+    )
+    .unwrap();
     assert_eq!(
         grouped,
-        json!({"track": track, "board": board, "expected_revision": 7, "amplitude_max_nm": 1_230_000, "side": "right",
-            "spacing_nm": 300_000, "group": group, "member": member, "layout": "packed", "dry_run": true})
+        json!({"track": track, "board": board, "expected_revision": 7, "amplitude_max_nm": 800_000, "side": "right",
+            "spacing_nm": 300_000, "bump_pitch_nm": 2_000_000, "group": group, "member": member, "layout": "packed", "dry_run": true})
     );
-    let free = request(&copper, Some(&member), 2_000_000., (None, true), None, (board, 7), false).unwrap();
+    let free = request(&copper, Some(&member), 2_000_000., Options { both_sides: true, ..Options::default() }, None, (board, 7), false).unwrap();
     assert_eq!(
         free,
         json!({"track": track, "board": board, "expected_revision": 7, "amplitude_max_nm": 2_000_000, "side": "both",
             "add_length_nm": MOST_ADDED_NM, "at_most": true})
     );
-    assert!(request(&copper, None, 5_000., (None, false), None, (board, 7), true).is_none(), "too close to raise a bump");
+    assert!(request(&copper, None, 5_000., Options::default(), None, (board, 7), true).is_none(), "too close to raise a bump");
 }
 
 /// The label gives the net, its length before and after and what is left to the group's target,
@@ -223,6 +232,10 @@ fn the_label_reads_lengths_and_refusals() {
     assert!(label("RXD2", &over, Some("RX"), Unit::Mm).ends_with("0.30 mm over"));
     assert_eq!(label("RXD2", &json!({"added_nm": 5_000_000, "length": null}), None, Unit::Mm), "RXD2 +5.00 mm");
     assert_eq!(label("CLK", &json!({"added_nm": 2_540_000}), None, Unit::Mil), "CLK +100.0 mil");
+    let one = json!({"added_nm": 5_000_000, "amplitude_nm": {"min": 799_999, "max": 800_000}, "bump_pitch_nm": null});
+    assert_eq!(label("CLK", &one, None, Unit::Mm), "CLK +5.00 mm\nheight 0.80 mm");
+    let several = json!({"added_nm": 5_000_000, "amplitude_nm": {"min": 799_999, "max": 800_000}, "bump_pitch_nm": 2_400_000});
+    assert_eq!(label("CLK", &several, None, Unit::Mm), "CLK +5.00 mm\nheight 0.80, pitch 2.40 mm");
 
     let reason = "the meander would come 50000 nm from track abc (net GND), inside the 200000 nm clearance; lower amplitude_max_nm, change side";
     assert_eq!(readable(reason, Unit::Mm), "The meander would come 0.05 mm from track abc (net GND), inside the 0.20 mm clearance");
@@ -305,19 +318,20 @@ fn a_refusal_leaves_no_earlier_meander_behind() {
     assert_eq!(tool.refusal(None).as_deref(), Some("This track is locked. Unlock it to tune it."), "the tool's own advice stays");
 }
 
-/// The spacing field reads Auto or empty as the rules' spacing and refuses zero.
+/// A length option reads Auto or empty as no value and refuses zero.
 #[test]
-fn the_spacing_field_takes_auto_or_a_length() {
-    assert_eq!(parse_spacing("Auto", Unit::Mm), Ok(None));
-    assert_eq!(parse_spacing("  ", Unit::Mm), Ok(None));
-    assert_eq!(parse_spacing("0.3", Unit::Mm), Ok(Some(300_000)));
-    assert_eq!(parse_spacing("0.3 mm", Unit::Mil), Ok(Some(300_000)));
-    assert!(parse_spacing("0", Unit::Mm).is_err());
-    assert!(parse_spacing("wide", Unit::Mm).is_err());
-    let mut tool = TuneTool::default();
-    assert_eq!(tool.spacing_label(Unit::Mm), "Auto");
-    tool.select_spacing("0.25", Unit::Mm).unwrap();
-    assert_eq!(tool.spacing_nm, Some(250_000));
+fn a_length_option_takes_auto_or_a_length() {
+    assert_eq!(parse_option("Auto", Unit::Mm), Ok(None));
+    assert_eq!(parse_option("  ", Unit::Mm), Ok(None));
+    assert_eq!(parse_option("0.3", Unit::Mm), Ok(Some(300_000)));
+    assert_eq!(parse_option("0.3 mm", Unit::Mil), Ok(Some(300_000)));
+    assert!(parse_option("0", Unit::Mm).is_err());
+    assert!(parse_option("wide", Unit::Mm).is_err());
+    let mut field = Field::default();
+    assert_eq!(field.label(Unit::Mm), "Auto");
+    field.select("0.25", Unit::Mm).unwrap();
+    assert!(field.select("0", Unit::Mm).is_err());
+    assert_eq!(field.value_nm, Some(250_000), "refused text keeps the value");
 }
 
 /// A target stays only for the view input and active layer it was picked on: switching the active

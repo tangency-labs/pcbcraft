@@ -12,6 +12,7 @@ fn spec(add_nm: i64) -> Spec {
         chamfer_nm: None,
         amplitude_min_nm: None,
         amplitude_max_nm: 1_500_000,
+        bump_pitch_nm: None,
         from_nm: None,
         to_nm: None,
         side: Side::Left,
@@ -421,4 +422,22 @@ fn the_lowest_round_bump_is_one_pitch_high() {
     assert_eq!((lowest.bumps, lowest.amplitude_nm.1), (1, 600_000));
     assert!(capacity(&Spec { end: end(2_399_000), ..tight }).unwrap_err().contains("one bump needs at least 2400000 nm"));
     assert!(plan(&Spec { amplitude_max_nm: 599_999, ..tight }).unwrap_err().contains("below the minimum amplitude 600000 nm"));
+}
+
+/// A bump pitch sets the distance between bumps in both layouts, and one the spacing does not
+/// allow is refused with the least that works.
+#[test]
+fn a_bump_pitch_spaces_the_bumps() {
+    for (corners, least) in [(Corners::Round, 800_000), (Corners::Chamfer, 1_600_000)] {
+        for layout in [Layout::Spread, Layout::Packed] {
+            let wanted = Spec { corners, layout, bump_pitch_nm: Some(2_500_000), ..spec(7_000_000) };
+            let plan = plan(&wanted).unwrap();
+            assert!(plan.bumps >= 2, "{plan:?}");
+            assert_eq!(plan.bump_pitch_nm, Some(2_500_000));
+            assert!((plan.added_nm - 7_000_000.).abs() < 100.);
+            let tight = Spec { bump_pitch_nm: Some(least - 1), ..wanted };
+            assert!(super::plan(&tight).unwrap_err().contains(&format!("at least {least} nm")));
+            assert!(super::plan(&Spec { bump_pitch_nm: Some(least), ..wanted }).is_ok());
+        }
+    }
 }

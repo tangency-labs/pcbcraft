@@ -135,27 +135,29 @@ pub(crate) struct TuneTool {
     /// A dry run was requested that the preview has not adopted yet, so the host repaints once it
     /// answers even while the pointer is still.
     awaiting: bool,
-    /// The meander's edge-to-edge spacing; `None` leaves it to the rules.
-    pub(crate) spacing_nm: Option<i64>,
+    /// The meander's edge-to-edge spacing; `Auto` leaves it to the rules.
+    pub(crate) spacing: Field,
+    /// The highest a bump may be; `Auto` follows the pointer without a cap.
+    pub(crate) max_height: Field,
+    /// The distance from one bump to the next; `Auto` is as close as the spacing allows, or spread.
+    pub(crate) pitch: Field,
     /// Bumps alternate on both sides instead of following the pointer's side.
     pub(crate) both_sides: bool,
-    /// The spacing field's text and whether it is being edited, and changed since it took focus.
-    pub(crate) text: String,
-    pub(crate) editing: bool,
-    pub(crate) edited: bool,
     /// The display unit for the label, from the preferences.
     pub(crate) unit: Unit,
 }
 
 impl TuneTool {
     /// Arm the tool on the `selected` tracks, in `unit` for the label; without any it waits for a
-    /// pick. Spacing and side choices stay.
+    /// pick. The ribbon's choices stay.
     pub(super) fn start(&mut self, unit: Unit, selected: Vec<Uuid>) {
         self.cancel();
         self.tool = true;
         self.selected = selected;
         self.unit = unit;
-        (self.editing, self.edited) = (false, false);
+        for field in [&mut self.spacing, &mut self.max_height, &mut self.pitch] {
+            (field.editing, field.edited) = (false, false);
+        }
     }
 
     /// Drop the tool, its target and preview.
@@ -268,9 +270,9 @@ impl TuneTool {
         self.target.as_ref().and_then(|target| chosen(&target.groups, self.choice))
     }
 
-    /// A changed spacing field needs its focus-loss pass.
+    /// A changed option field needs its focus-loss pass.
     pub(super) fn has_pending_edit(&self) -> bool {
-        self.tool && self.editing && self.edited
+        self.tool && [&self.spacing, &self.max_height, &self.pitch].iter().any(|field| field.editing && field.edited)
     }
 
     /// What the status bar says while the tool is armed.
@@ -282,18 +284,6 @@ impl TuneTool {
         format!("Tune length · Move to one side of {} to raise the meander · Click to add it{next} · Esc another track", target.name)
     }
 
-    /// Accept a spacing typed in the ribbon: empty text or `auto` (any case) leaves it to the
-    /// rules; otherwise a positive length in `unit`.
-    pub(crate) fn select_spacing(&mut self, text: &str, unit: Unit) -> Result<(), String> {
-        self.spacing_nm = parse_spacing(text, unit)?;
-        Ok(())
-    }
-
-    /// The spacing field's text while it is not edited.
-    pub(crate) fn spacing_label(&self, unit: Unit) -> String {
-        self.spacing_nm.map_or_else(|| "Auto".to_owned(), |spacing| units::edit_label(spacing, unit))
-    }
-
     /// Why a click at the pointer adds nothing, in the words the pointer label and the status bar
     /// both use ([`readable`]): why the track under the pointer cannot be tuned, or else the copper
     /// worker's `refusal` while it answers a request for the target. `None` when neither applies.
@@ -301,7 +291,13 @@ impl TuneTool {
         if let Some(reason) = &self.off {
             return Some(readable(reason, self.unit));
         }
-        refusal.filter(|_| self.requested.is_some() && self.target.is_some()).map(|reason| readable(reason, self.unit))
+        let text = refusal.filter(|_| self.requested.is_some() && self.target.is_some()).map(|reason| readable(reason, self.unit))?;
+        // Moving out does not raise bumps that are already at the chosen height.
+        Some(if self.max_height.value_nm.is_some() {
+            text.replace("move further out", "raise Max height").replace("Move further out", "Raise Max height")
+        } else {
+            text
+        })
     }
 
     /// The meander to draw and whether at full strength, as [`shown_ink`] decides from whether a
@@ -336,18 +332,51 @@ pub(crate) fn shown_ink(shown: &Value, requested: Option<&Value>, committing: bo
     requested.map(|requested| requested == shown)
 }
 
-/// Parse the spacing field: empty or `auto` is the rules' spacing (`None`), anything else a
-/// positive length in `unit`.
-pub(crate) fn parse_spacing(text: &str, unit: Unit) -> Result<Option<i64>, String> {
+/// One of the tool's length options in the ribbon.
+#[derive(Debug, Default)]
+pub(crate) struct Field {
+    /// The chosen length; `None` reads `Auto`.
+    pub(crate) value_nm: Option<i64>,
+    /// The field's text, and whether it is being edited, and changed since it took focus.
+    pub(crate) text: String,
+    pub(crate) editing: bool,
+    pub(crate) edited: bool,
+}
+
+impl Field {
+    /// Take the typed `text`: empty or `auto` (any case) is `Auto`, otherwise a positive length in
+    /// `unit`. Refused text leaves the value as it was.
+    pub(crate) fn select(&mut self, text: &str, unit: Unit) -> Result<(), String> {
+        self.value_nm = parse_option(text, unit)?;
+        Ok(())
+    }
+
+    /// The field's text while it is not edited.
+    pub(crate) fn label(&self, unit: Unit) -> String {
+        self.value_nm.map_or_else(|| "Auto".to_owned(), |value| units::edit_label(value, unit))
+    }
+}
+
+/// The ribbon's choices a request carries.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Options {
+    pub(crate) spacing_nm: Option<i64>,
+    pub(crate) max_height_nm: Option<i64>,
+    pub(crate) pitch_nm: Option<i64>,
+    pub(crate) both_sides: bool,
+}
+
+/// Parse a length option: empty or `auto` is `None`, anything else a positive length in `unit`.
+pub(crate) fn parse_option(text: &str, unit: Unit) -> Result<Option<i64>, String> {
     let text = text.trim();
     if text.is_empty() || text.eq_ignore_ascii_case("auto") {
         return Ok(None);
     }
-    let spacing = units::parse_length(text, unit).map_err(|error| error.to_string())?;
-    if spacing <= 0 {
-        return Err("The spacing must be above zero, or Auto to follow the rules.".into());
+    let length = units::parse_length(text, unit).map_err(|error| error.to_string())?;
+    if length <= 0 {
+        return Err("Enter a length above zero, or Auto.".into());
     }
-    Ok(Some(spacing))
+    Ok(Some(length))
 }
 
 /// The group at `choice`, wrapping around; `None` without groups.
@@ -483,26 +512,29 @@ fn pair_target(
 }
 
 /// The dry-run (or, with `dry_run` false, committing) request for `target` with the pointer
-/// `offset_nm` from it: the meander's height and side from the pointer, the spacing chosen in the
+/// `offset_nm` from it: the meander's height and side from the pointer, the `options` chosen in the
 /// ribbon, and the length from `group` (packed, to the group's target) or, without one, as much
 /// as the segment holds at that height. `None` while the pointer is closer than one height step.
 pub(crate) fn request(
     target_copper: &Value,
     member: Option<&Value>,
     offset_nm: f64,
-    (spacing_nm, both): (Option<i64>, bool),
+    options: Options,
     group: Option<Uuid>,
     (board, revision): (Uuid, u64),
     dry_run: bool,
 ) -> Option<Value> {
-    let height = height_nm(offset_nm)?;
+    let height = height_nm(offset_nm)?.min(options.max_height_nm.unwrap_or(i64::MAX));
     let mut params = target_copper.clone();
     params["board"] = json!(board);
     params["expected_revision"] = json!(revision);
     params["amplitude_max_nm"] = json!(height);
-    params["side"] = json!(side(offset_nm, both));
-    if let Some(spacing) = spacing_nm {
+    params["side"] = json!(side(offset_nm, options.both_sides));
+    if let Some(spacing) = options.spacing_nm {
         params["spacing_nm"] = json!(spacing);
+    }
+    if let Some(pitch) = options.pitch_nm {
+        params["bump_pitch_nm"] = json!(pitch);
     }
     match (group, member) {
         (Some(group), Some(member)) => {
@@ -558,18 +590,23 @@ fn fixed(nm: i64, unit: Unit) -> String {
 }
 
 /// The pointer label for a tune `report` of `name`: with a group target, the length before and
-/// after and what is left to the target (`over` once past it); otherwise the length added.
+/// after and what is left to the target (`over` once past it); otherwise the length added. A last
+/// line gives the bumps' height and, with several, the pitch.
 pub(crate) fn label(name: &str, report: &Value, group: Option<&str>, unit: Unit) -> String {
     let symbol = unit.symbol();
     let length = &report["length"];
-    match (length["before_nm"].as_i64(), length["after_nm"].as_i64(), length["target_nm"].as_i64(), group) {
+    let height = report["amplitude_nm"]["max"].as_i64().map(|height| format!("\nheight {}", fixed(height, unit)));
+    let pitch = report["bump_pitch_nm"].as_i64().map(|pitch| format!(", pitch {}", fixed(pitch, unit)));
+    let shape = height.map(|height| format!("{height}{} {symbol}", pitch.unwrap_or_default())).unwrap_or_default();
+    let lengths = match (length["before_nm"].as_i64(), length["after_nm"].as_i64(), length["target_nm"].as_i64(), group) {
         (Some(before), Some(after), Some(target), Some(group)) => {
             let left = target - after;
             let (amount, word) = if left >= 0 { (left, "left") } else { (-left, "over") };
             format!("{name} {} → {} {symbol}\ngroup {group} {} {symbol} {word}", fixed(before, unit), fixed(after, unit), fixed(amount, unit))
         }
         _ => format!("{name} +{} {symbol}", fixed(report["added_nm"].as_i64().unwrap_or_default(), unit)),
-    }
+    };
+    lengths + &shape
 }
 
 /// `nm` in `unit` with the label's fixed decimals ([`fixed`]) and the unit's symbol.
@@ -578,9 +615,10 @@ fn length(nm: i64, unit: Unit) -> String {
 }
 
 /// Engine parameter names a refusal can mention, in the words the pointer label uses.
-const PARAMETER_WORDS: [(&str, &str); 6] = [
+const PARAMETER_WORDS: [(&str, &str); 7] = [
     ("amplitude_max_nm", "the meander height"),
     ("amplitude_min_nm", "the smallest bump height"),
+    ("bump_pitch_nm", "the pitch"),
     ("spacing_nm", "the spacing"),
     ("add_length_nm", "the length to add"),
     ("target_length_nm", "the target length"),
@@ -927,9 +965,13 @@ pub(super) fn prepare_preview(
     let (command, copper) = command_for(&target.copper, view.teardrops().is_empty());
     let member = target.member.map(|member| json!(member));
     let group = tune.group().map(|group| group.id);
-    let Some(params) =
-        request(&copper, member.as_ref(), offset, (tune.spacing_nm, tune.both_sides), group, (view.target.board, target.source.revision), true)
-    else {
+    let options = Options {
+        spacing_nm: tune.spacing.value_nm,
+        max_height_nm: tune.max_height.value_nm,
+        pitch_nm: tune.pitch.value_nm,
+        both_sides: tune.both_sides,
+    };
+    let Some(params) = request(&copper, member.as_ref(), offset, options, group, (view.target.board, target.source.revision), true) else {
         tune.awaiting = false;
         if tune.requested.take().is_some() {
             state.preparation.cancel();
