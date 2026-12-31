@@ -78,7 +78,7 @@ shared focus gates still apply.
 | Shift+X | Route track group | Same conditions as X. Over a pad with a net, that pad is picked at once. Arms **Route › Track group**, which routes several nets side by side; see [Interactive group routing](route-planning.md#interactive-group-routing) |
 | 7 | Tune length | Same conditions as X. Arms **Route › Tune length** on the selected straight track or, without one, on the track under the pointer; elsewhere the tool waits for a click on a track. See [Tune length tool](length-tuning.md#tune-length-tool) |
 | Ctrl+Shift+X | Place via | Board must have two copper layers and no footprint transform in progress; places vias at clicks until Esc |
-| G | Next matching group | Only while **Route › Tune length** is armed, for a track or pair in several matching groups; see [Tune length tool](length-tuning.md#tune-length-tool). Esc leaves the tool |
+| G | Next matching group | Only while **Route › Tune length** is armed, for a track or pair in several matching groups; see [Tune length tool](length-tuning.md#tune-length-tool). Esc lets the track go; a second Esc leaves the tool |
 | Ctrl+Shift+M (desktop) | Measure | Same transform gate; starts the distance ruler and drops other gestures. In a browser use Analyze → Measure |
 | PageUp / PageDown | Front / back layer | Switches the active layer. Mid-route, with the pointer on the canvas, they instead drop a via and continue on that side. Physical Ctrl still counts while routing — Ctrl+PageUp/PageDown work then |
 | + / − | Next / previous layer | Shift+= also counts as +. These two use unmodified keys only — Ctrl+= does nothing even while routing |
