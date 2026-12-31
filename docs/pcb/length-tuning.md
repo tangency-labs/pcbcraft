@@ -1,7 +1,7 @@
 # Length tuning
 
 `pcb.tune_track_length` lengthens one net by replacing one straight track segment with a
-meander: rectangular bumps with 45° corners. It is the first single-ended tuning slice of
+meander: bumps that end in half circles, or rectangular ones with 45° corners. It is the first single-ended tuning slice of
 [#85](https://github.com/tangency-labs/pcbcraft/issues/85). To lengthen a differential pair,
 meander both of its tracks together with [`pcb.tune_pair_length`](#differential-pairs). The
 edit goes through
@@ -59,7 +59,10 @@ commands from the canvas.
   crosses between them and the meander adds less delay than its length suggests. Three widths
   is a common rule of thumb against that, not a guarantee; check critical nets with a field
   solver or simulation. An explicit `spacing_nm` always wins.
-- `chamfer_nm` is the length of each 45° corner cut along the two legs it joins, from 1 nm to
+- `corners` is `chamfer` (default) for rectangular bumps with 45° corners, or `round` for bumps
+  that end in half circles; see [Geometry](#geometry). The canvas tool uses `round` for a
+  single track.
+- `chamfer_nm`, with `corners: "chamfer"` only, is the length of each 45° corner cut along the two legs it joins, from 1 nm to
   half of width plus spacing. Omitted, it is half.
 - `side` is `left` (default), `right`, or `both` (alternating, starting left). Left and
   right are as seen looking along the segment from its start point to its end point on
@@ -145,7 +148,15 @@ before the meander is planned, so the first refusal names the most basic problem
 
 ## Geometry
 
-Each bump rises perpendicular to the segment, runs across its top and returns to the line.
+With `corners: "round"`, each bump rises perpendicular to the segment and turns back in a half
+circle whose diameter is the pitch: the width plus the spacing, centerline to centerline. So
+`spacing_nm` alone sets the curves, and no corner radius is involved. A quarter circle of the
+same radius `r` leads in and out, and neighbouring bumps one pitch apart on the same side join
+in the same half circle. One bump adds `2A − 4r(2 − π/2)`, takes two pitches of track and is at
+least one pitch high. The arcs become circular tracks in the same undo step. An odd pitch is rounded up a nanometre, so the spacing
+is never undercut. A board with teardrops refuses `round`, as every arc edit does.
+
+With `corners: "chamfer"`, each bump rises perpendicular to the segment, runs across its top and returns to the line.
 With amplitude `A` and corner cut `c`, one bump adds `2A − 4c(2 − √2)`: two legs of `A`, less
 what four 45° cuts save over square corners. Neighbouring legs are one pitch plus two corner
 cuts apart, centerline to centerline, where the pitch is the width plus the spacing. The
@@ -211,12 +222,15 @@ The reply carries `revision` and `tune_track_length`:
 - `track`, `track_source` (`request`, or `longest_path_segment` for a path member's default
   segment), `side`, `dry_run`, and `segment` with the tuned segment's `start` and `end`;
 - `layout`, `bumps`, `amplitude_nm` (`min`, `max`), `pitch_nm` (leg to leg within a bump),
-  `chamfer_nm`, `spacing_nm` and `spacing_from` (`clearance_rule`, `three_widths` or
+  `spacing_nm` and `spacing_from` (`clearance_rule`, `three_widths` or
   `spacing_nm`);
 - `segment_length_nm`, `from_nm` and `to_nm` (the range used; defaults filled in),
   `requested_added_nm`, `added_nm` and `error_nm` (added minus
   requested);
-- `points`, the new path from the segment's start to its end, as the replacement places it;
+- `corners`, with `chamfer_nm` for `chamfer` and `radius_nm` for `round`, the other being `null`;
+- `points`, the new path from the segment's start to its end, as the replacement places it, and
+  `arcs`, its curved pieces: `{"segment", "center", "direction"}` makes the piece from the point
+  at `segment` (counting from 0) to the next one a circular arc. The other pieces are straight;
 - `length`, for a `target_length_nm` or `group` request: `scope` (`net`, `path` or
   `group_member`), `before_nm`, `target_nm`, `after_nm` and `error_nm` (after minus target);
   for a group also `matching_group` with `group`, `member`, `basis` (`longest_member` or
@@ -358,7 +372,7 @@ tool and its options are live MCP targets: `toolbar:Route:menu:Tune length`,
 
 ## Not yet
 
-Rounded (arc) corners in the meander wait for curved copper in replacements. Tuning several
+Half circles in a differential pair's meander. Tuning several
 segments at once, skew tuning within a pair, editing or removing a meander afterwards, and
 crosstalk rules between a meander and other signals are later slices. Matching a signal path by
 delay, including package pin delays, rather than by length is also later work.

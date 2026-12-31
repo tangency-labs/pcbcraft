@@ -22,7 +22,7 @@
 //! projection onto the track's own line, or by the track's own end when that lies within
 //! [`SNAP_NM`], so a path joins its unchanged ends without a short kink. This is plain plane
 //! geometry; no other tool's code is used.
-use super::meander::{self, Layout, Side, Spec};
+use super::meander::{self, Corners, Layout, Side, Spec};
 use super::pair_route::geometry;
 use super::tune::{self as single, TunePlan};
 use super::*;
@@ -363,7 +363,9 @@ fn check_lane(
         query.probe(&source.contour, &source.layers, Some(lane.index))?.decisions.iter().filter(|d| d.touches).map(|d| d.second).collect();
     let outline = view.outline_edges();
     let baseline = query.authority().rules().values;
-    if let Some(joined) = single::left_behind(query, &touching, |index| pair_indexes.contains(&index), points, track.width_nm) {
+    if let Some(joined) =
+        single::left_behind(query, &touching, |index| pair_indexes.contains(&index), &single::outlines(points, &[], track.layer, track.width_nm)?)
+    {
         return Err(CommandError::InvalidParams(format!(
             "{} joins the {} track partway along, and its meander would lift the track off it; change side or tune another run",
             single::describe(view, &query.objects()[joined]),
@@ -507,6 +509,7 @@ pub(crate) fn plan(source: &Source, params: &Value) -> Result<TunePlan, CommandE
         end: Point { x_nm: run_nm, y_nm: 0 },
         width_nm: width_nm + pitch_nm.round() as i64,
         spacing_nm: spacing,
+        corners: Corners::Chamfer,
         chamfer_nm: params.get("chamfer_nm").map(|_| param(params, "chamfer_nm")).transpose()?,
         amplitude_min_nm: params.get("amplitude_min_nm").map(|_| param(params, "amplitude_min_nm")).transpose()?,
         amplitude_max_nm: param(params, "amplitude_max_nm")?,

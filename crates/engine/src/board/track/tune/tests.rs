@@ -508,3 +508,44 @@ fn a_meander_keeps_its_net_class_edge_clearance() {
     assert!(error.contains("within the 5000000 nm edge clearance"), "{error}");
     assert_eq!(s.revision(), revision);
 }
+
+/// Round bumps replace the segment by straight tracks and circular arcs in one undo step. The net
+/// measures longer by the request, a save keeps the arcs and one Undo restores the segment.
+#[test]
+fn round_bumps_become_arcs_in_one_undo_step() {
+    let (mut s, target, from, to, middle, away) = tunable();
+    let before = encode_documents(s.snapshot().unwrap()).unwrap();
+    let length = measured(&mut s, &target, Some((&from, &to)));
+    let revision = s.revision();
+    let params = json!({"track":middle,"corners":"round","target_length_nm":length + 3_000_000,"target":target,"from":from,"to":to,
+        "amplitude_max_nm":3_000_000,"side":away});
+    let mut dry = params.clone();
+    dry["dry_run"] = json!(true);
+    let previewed = tune(&mut s, dry).unwrap();
+    assert_eq!((s.revision(), view(&s).arc_tracks().len()), (revision, 0), "a dry run adds nothing");
+    let reply = tune(&mut s, params).unwrap();
+    let report = &reply["tune_track_length"];
+    assert_eq!(s.revision(), revision + 1);
+    assert_eq!((&report["points"], &report["arcs"]), (&previewed["tune_track_length"]["points"], &previewed["tune_track_length"]["arcs"]));
+    let arcs = report["arcs"].as_array().unwrap().len();
+    assert!(arcs >= 3);
+    assert_eq!(view(&s).arc_tracks().len(), arcs);
+    assert_eq!(report["radius_nm"], json!((view(&s).arc_tracks()[0].width_nm * 4 + 1) / 2), "three widths of spacing and one of track");
+    assert_eq!(report["chamfer_nm"], Value::Null);
+    let pieces = report["points"].as_array().unwrap().len() - 1;
+    assert_eq!(report["replace_track_path"]["added"].as_array().unwrap().len(), pieces);
+    assert!((measured(&mut s, &target, Some((&from, &to))) - length - 3_000_000).abs() <= 1_000);
+    let saved = encode_documents(s.snapshot().unwrap()).unwrap();
+    let reopened = crate::persistence::decode_documents(&saved).unwrap();
+    assert_eq!(reopened.board.arcs, s.project().unwrap().board.arcs);
+    s.apply("edit.undo", &json!({})).unwrap();
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), before);
+}
+
+/// Round bumps take their radius from the spacing, so a corner cut beside them is refused.
+#[test]
+fn a_corner_cut_does_not_go_with_round_bumps() {
+    let (mut s, _, _, _, middle, away) = tunable();
+    let params = json!({"track":middle,"corners":"round","chamfer_nm":50_000,"add_length_nm":3_000_000,"amplitude_max_nm":3_000_000,"side":away});
+    assert!(tune(&mut s, params).unwrap_err().contains("chamfer_nm goes with corners chamfer"));
+}

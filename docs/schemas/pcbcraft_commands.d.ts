@@ -6123,6 +6123,7 @@ export interface CommandSignatures {
     "at_most"?: boolean;
     "board"?: string;
     "chamfer_nm"?: number;
+    "corners"?: ("chamfer" | "round");
     "dry_run"?: boolean;
     "expected_revision": number;
     "from"?: {

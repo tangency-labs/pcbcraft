@@ -6,7 +6,7 @@
 //! matching-group member's target as `pcb.matching_group_report` computes it),
 //! takes the default spacing from the clearance rule, refuses a meander whose bumps would come
 //! within clearance of other copper or the board edge, and reports the result.
-use super::meander::{self, Layout, Side, Spec};
+use super::meander::{self, Corners, Layout, PathArc, Side, Spec};
 use super::*;
 use crate::{
     board::{
@@ -518,18 +518,33 @@ pub(super) fn joins_through(object: &clearance::Object) -> bool {
     matches!(object.kind, clearance::ObjectKind::Pad | clearance::ObjectKind::Via)
 }
 
+/// The outline of each piece of a path of width `width_nm` on `layer`: straight between its points,
+/// except for the `arcs`. Fails for an arc that does not resolve.
+pub(super) fn outlines(points: &[Point], arcs: &[PathArc], layer: Uuid, width_nm: i64) -> Result<Vec<PadContour>, CommandError> {
+    let curved: BTreeMap<usize, &PathArc> = arcs.iter().map(|arc| (arc.segment, arc)).collect();
+    points
+        .windows(2)
+        .enumerate()
+        .map(|(segment, pair)| match curved.get(&segment) {
+            Some(&&PathArc { center, direction, .. }) => {
+                let id = crate::fresh_id()?;
+                PadContour::circular(&crate::board::arc::ArcTrack { id, layer, width_nm, center, start: pair[0], end: pair[1], direction })
+            }
+            None => Ok(PadContour::capsule(pair[0], pair[1], width_nm as f64 / 2.)),
+        })
+        .collect()
+}
+
 /// The first copper the segment touches now, other than what `skip` names, that the tuned path
-/// `points` of width `width_nm` no longer touches: copper that joins the segment partway
+/// with the outline `pieces` no longer touches: copper that joins the segment partway
 /// along, where a bump lifts the track off it. Mechanical openings are not copper contacts and
 /// may be left. `None` when the path still meets all of it.
 pub(super) fn left_behind(
     query: &clearance::ClearanceQuery,
     touching: &BTreeSet<usize>,
     skip: impl Fn(usize) -> bool,
-    points: &[Point],
-    width_nm: i64,
+    pieces: &[PadContour],
 ) -> Option<usize> {
-    let pieces: Vec<PadContour> = points.windows(2).map(|pair| PadContour::capsule(pair[0], pair[1], width_nm as f64 / 2.)).collect();
     touching
         .iter()
         .copied()
@@ -543,8 +558,26 @@ pub(super) fn left_behind(
 /// one track width of it is the same junction, as a spur at a bump's base is.
 pub(super) fn meets_elsewhere(segment: &PadContour, bump: &PadContour, object: &clearance::Object, width_nm: i64) -> bool {
     let joint = contact(segment, &object.contour);
-    let contact = contact(bump, &object.contour);
+    let contact = bump_contact(bump, &object.contour, width_nm);
     ((contact.x_nm - joint.x_nm) as f64).hypot((contact.y_nm - joint.y_nm) as f64) > width_nm as f64
+}
+
+/// Where a bump's piece meets or comes nearest to `other`, as [`contact`]. A half circle is
+/// measured on short chords along it, so the point moves with the contact.
+fn bump_contact(bump: &PadContour, other: &PadContour, width_nm: i64) -> Point {
+    const CHORDS: usize = 16;
+    let Some(arc) = bump.arc_geometry() else { return contact(bump, other) };
+    let step = arc.sweep() / CHORDS as f64 * if arc.direction() == crate::board::arc::Direction::Clockwise { 1. } else { -1. };
+    let ((cx, cy), start) = (arc.center(), arc.start_point());
+    let from = (start.y_nm as f64 - cy).atan2(start.x_nm as f64 - cx);
+    let at = |index: usize| {
+        let angle = from + step * index as f64;
+        Point { x_nm: (cx + arc.radius() * angle.cos()).round() as i64, y_nm: (cy + arc.radius() * angle.sin()).round() as i64 }
+    };
+    (0..CHORDS)
+        .map(|index| PadContour::capsule(at(index), at(index + 1), width_nm as f64 / 2.))
+        .min_by(|a, b| a.gap(other).total_cmp(&b.gap(other)))
+        .map_or(start, |chord| contact(&chord, other))
 }
 
 /// Where a straight track contour meets or comes nearest to `other`. A circular track is measured
@@ -632,11 +665,16 @@ pub(crate) fn plan(source: &crate::board::work::Source, params: &Value) -> Resul
     };
     let side: Side = params.get("side").map(|_| param(params, "side")).transpose()?.unwrap_or_default();
     let layout: Layout = params.get("layout").map(|_| param(params, "layout")).transpose()?.unwrap_or_default();
+    let corners: Corners = params.get("corners").map(|_| param(params, "corners")).transpose()?.unwrap_or_default();
+    if corners == Corners::Round && present("chamfer_nm") {
+        return Err(CommandError::InvalidParams("chamfer_nm goes with corners chamfer; round bumps take their radius from the spacing".into()));
+    }
     let mut spec = Spec {
         start: track.start,
         end: track.end,
         width_nm: track.width_nm,
         spacing_nm: spacing,
+        corners,
         chamfer_nm: params.get("chamfer_nm").map(|_| param(params, "chamfer_nm")).transpose()?,
         amplitude_min_nm: params.get("amplitude_min_nm").map(|_| param(params, "amplitude_min_nm")).transpose()?,
         amplitude_max_nm: param(params, "amplitude_max_nm")?,
@@ -652,6 +690,7 @@ pub(crate) fn plan(source: &crate::board::work::Source, params: &Value) -> Resul
     }
     let add = spec.add_nm;
     let plan = meander::plan(&spec).map_err(CommandError::InvalidParams)?;
+    let pieces = outlines(&plan.points, &plan.arcs, track.layer, track.width_nm)?;
 
     // Copper the segment already touches (its end pads, a via) may stay touching it.
     let source = &query.objects()[index];
@@ -659,15 +698,17 @@ pub(crate) fn plan(source: &crate::board::work::Source, params: &Value) -> Resul
         query.probe(&source.contour, &source.layers, Some(index))?.decisions.iter().filter(|d| d.touches).map(|d| d.second).collect();
     let outline = view.outline_edges();
     let baseline = query.authority().rules().values;
-    if let Some(joined) = left_behind(&query, &touching, |_| false, &plan.points, track.width_nm) {
+    if let Some(joined) = left_behind(&query, &touching, |_| false, &pieces) {
         return Err(CommandError::InvalidParams(format!(
             "{} joins the segment partway along, and the meander would lift the track off it; set from_nm and to_nm to keep the bumps clear of it",
             describe(view, &query.objects()[joined])
         )));
     }
-    for pair in plan.points.windows(2).filter(|pair| !on_line(track.start, track.end, pair)) {
-        let contour = PadContour::capsule(pair[0], pair[1], track.width_nm as f64 / 2.);
-        let probe = query.probe(&contour, &[track.layer], Some(index))?;
+    // An arc is never the segment's own copper, even where both its ends are on the line.
+    let bumps =
+        pieces.iter().zip(plan.points.windows(2)).filter(|(piece, pair)| piece.arc_geometry().is_some() || !on_line(track.start, track.end, pair));
+    for (contour, _) in bumps {
+        let probe = query.probe(contour, &[track.layer], Some(index))?;
         // The edge clearance is the net class's when it has one, as in DRC.
         let edge_clearance = probe.probe_rules.as_ref().map_or(baseline, |applied| applied.hard_values(baseline)).edge_clearance_nm;
         let decisions = probe.decisions;
@@ -693,7 +734,7 @@ pub(crate) fn plan(source: &crate::board::work::Source, params: &Value) -> Resul
             if decision.touches
                 && touching.contains(&decision.second)
                 && !joins_through(object)
-                && meets_elsewhere(&source.contour, &contour, object, track.width_nm)
+                && meets_elsewhere(&source.contour, contour, object, track.width_nm)
             {
                 return Err(CommandError::InvalidParams(format!(
                     "the meander would touch {} away from where the segment joins it, making a second route; set from_nm and to_nm to keep the bumps clear of it",
@@ -704,7 +745,7 @@ pub(crate) fn plan(source: &crate::board::work::Source, params: &Value) -> Resul
         // Same-net copper is searched out to the spacing, which can exceed the clearance
         // the probe above reaches. Only copper sharing the track's one net counts: two
         // pieces of unassigned copper are not the same net.
-        for other in query.candidates_within(&contour, &[track.layer], spacing as f64)? {
+        for other in query.candidates_within(contour, &[track.layer], spacing as f64)? {
             let object = &query.objects()[other];
             if other == index || touching.contains(&other) || nets.len() != 1 || object.intended_nets != nets {
                 continue;
@@ -717,7 +758,7 @@ pub(crate) fn plan(source: &crate::board::work::Source, params: &Value) -> Resul
                 )));
             }
         }
-        if !outline.allows_copper(&contour, edge_clearance) {
+        if !outline.allows_copper(contour, edge_clearance) {
             return Err(CommandError::InvalidParams(format!(
                 "the meander would leave the board or come within the {edge_clearance} nm edge clearance"
             )));
@@ -727,6 +768,9 @@ pub(crate) fn plan(source: &crate::board::work::Source, params: &Value) -> Resul
 
     let dry_run = params["dry_run"].as_bool() == Some(true);
     let mut replace = json!({"tracks": [id], "points": plan.points, "dry_run": dry_run});
+    if !plan.arcs.is_empty() {
+        replace["arcs"] = json!(plan.arcs);
+    }
     for key in ["board", "expected_revision"] {
         if let Some(value) = params.get(key) {
             replace[key] = value.clone();
@@ -751,13 +795,17 @@ pub(crate) fn plan(source: &crate::board::work::Source, params: &Value) -> Resul
         "bumps": plan.bumps,
         "amplitude_nm": {"min": plan.amplitude_nm.0, "max": plan.amplitude_nm.1},
         "pitch_nm": plan.pitch_nm,
-        "chamfer_nm": plan.chamfer_nm,
+        "corners": corners,
+        "chamfer_nm": (corners == Corners::Chamfer).then_some(plan.chamfer_nm),
+        "radius_nm": (corners == Corners::Round).then_some(plan.chamfer_nm),
         "spacing_nm": spacing,
         "spacing_from": spacing_from,
         "segment": {"start": track.start, "end": track.end},
         "segment_length_nm": track.length_nm(),
         // The new path, so a live preview can draw exactly what the replacement places.
         "points": plan.points,
+        // Its curved pieces: the piece from the point at `segment` to the next is an arc.
+        "arcs": plan.arcs,
         "from_nm": params.get("from_nm").cloned().unwrap_or(json!(0)),
         "to_nm": params.get("to_nm").cloned().unwrap_or(json!(track.length_nm())),
         "requested_added_nm": add,

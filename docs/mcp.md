@@ -886,7 +886,7 @@ and an explicit `error_bound_millionths`, `band.decision` is `keep`, `change` or
 kept with `inspect: false`; see [Impedance estimate](pcb/impedance.md).
 
 `pcb.tune_track_length` replaces one straight track segment with a meander of
-45° corners that adds `add_length_nm`, or brings the net or a pad-to-pad path
+half circles or 45° corners that adds `add_length_nm`, or brings the net or a pad-to-pad path
 to `target_length_nm`, or a matching-group `member` to its `group`'s target as
 `pcb.matching_group_report` computes it, in one undo step through `pcb.replace_track_path`.
 `track` names the segment; for a signal path member it may be left out to tune

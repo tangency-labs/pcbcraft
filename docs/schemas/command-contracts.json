@@ -35179,6 +35179,13 @@
             "minimum": 0,
             "type": "integer"
           },
+          "corners": {
+            "enum": [
+              "chamfer",
+              "round"
+            ],
+            "type": "string"
+          },
           "dry_run": {
             "type": "boolean"
           },
