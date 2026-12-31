@@ -132,7 +132,7 @@ can tell a trackpad from a wheel:
 | --- | --- |
 | macOS | Exact; a Magic Mouse counts as a trackpad. |
 | Windows | By its precise scroll units. |
-| Linux, Wayland | By its precise scroll units. |
+| Linux, Wayland | By its precise scroll units inside a finger gesture, so a high-resolution mouse wheel still zooms. |
 | Linux, X11, and the browser build | Not detected; a trackpad behaves like a wheel there. Set **Scrolling** to **Pans** instead. |
 
 The **Horizontal pan** and **Vertical pan** rows' **Reversed** checkboxes each

@@ -177,6 +177,7 @@ mod requirement_input;
 mod ribbon;
 mod rule_diagram;
 mod schematic_canvas;
+mod scroll_source;
 #[cfg(not(target_arch = "wasm32"))]
 pub use board_canvas::snapshot as layout_snapshot;
 #[cfg(not(target_arch = "wasm32"))]
@@ -225,6 +226,7 @@ pub use editor_windows::{APP_ID, APP_TITLE, MAIN_WINDOW_MIN_SIZE, desktop_window
 pub use pcbcraft_chrome::i18n::LanguageChoice;
 pub use preferences::{Navigation, Preferences, ScrollAction, ThemeChoice, ZoomAround};
 use project_files::SaveFormat;
+pub use scroll_source::TrackpadDetection;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const BUILD_SHA: Option<&str> = option_env!("PCBCRAFT_BUILD_SHA");
@@ -628,20 +630,6 @@ impl Dialog {
 /// The frame-start snapshot [`PcbApp::frame_changed`] compares against.
 type FrameState = (u64, Preferences, std::mem::Discriminant<Dialog>, bool, Vec<(u64, u64, bool)>);
 
-/// Whether this running app can tell a two-finger trackpad scroll from a mouse-wheel scroll right
-/// now. This gates Preferences → Navigation's trackpad row and Preferences → Shortcuts' trackpad
-/// wording, so neither promises a gesture this launch cannot recognize. It defaults to
-/// [`preferences::scroll_guess_precise`], true on every native platform and false in the browser;
-/// [`PcbApp::set_trackpad_detection`] narrows it further for a particular display backend.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct TrackpadDetection(bool);
-
-impl Default for TrackpadDetection {
-    fn default() -> Self {
-        Self(preferences::scroll_guess_precise())
-    }
-}
-
 /// The host owns the project session and independent library authoring documents, each with
 /// its own file/history lifecycle. Its schematic view holds
 /// navigation and unfinished input separately; split panes share the project authority.
@@ -670,7 +658,10 @@ pub struct PcbApp {
     integrated_titlebar: bool,
     /// The OS draws the window buttons over integrated title bars (macOS).
     system_window_buttons: bool,
+    /// How this launch recognizes a trackpad scroll; see [`PcbApp::set_trackpad_detection`].
     trackpad_detection: TrackpadDetection,
+    /// The finger scroll gesture that [`TrackpadDetection::ByGesture`] follows across frames.
+    finger_scroll: scroll_source::FingerScroll,
     #[cfg(not(target_arch = "wasm32"))]
     assistant: assistant::Assistant,
     session: Session,
@@ -1031,13 +1022,13 @@ impl PcbApp {
         self.system_window_buttons = enabled && cfg!(target_os = "macos");
     }
 
-    /// Tell the app whether this platform's display backend can distinguish a trackpad scroll
-    /// from a wheel scroll, changing what Preferences → Navigation and → Shortcuts promise about
-    /// a two-finger gesture. The desktop launcher calls this once at startup with `false` only
-    /// for a backend that can never report that distinction even on native hardware, such as
-    /// X11; every other platform keeps its default.
-    pub fn set_trackpad_detection(&mut self, available: bool) {
-        self.trackpad_detection = TrackpadDetection(available);
+    /// Tell the app how this launch's display backend lets a trackpad scroll be told from a
+    /// wheel scroll. The desktop launcher calls this once at startup for a backend that differs
+    /// from the build's default: [`TrackpadDetection::Unavailable`] hides the trackpad wording in
+    /// Preferences → Navigation and → Shortcuts, and [`TrackpadDetection::ByGesture`] makes a
+    /// precise scroll count as a trackpad only inside a started gesture.
+    pub fn set_trackpad_detection(&mut self, detection: TrackpadDetection) {
+        self.trackpad_detection = detection;
     }
 
     /// Open `path` through the ordinary project-file worker when this window first draws,
@@ -4518,7 +4509,7 @@ impl PcbApp {
             Dialog::CommandSearch(search) => self.command_search_dialog(ctx, search),
             Dialog::Preferences(mut window) => {
                 window.per_net_loop_removal = self.board_appearance.has_any_remove_loops_override();
-                window.trackpad_detection_available = self.trackpad_detection.0;
+                window.trackpad_detection_available = self.trackpad_detection.available();
                 #[cfg(not(target_arch = "wasm32"))]
                 let outcome = window.show(
                     ctx,
@@ -5540,9 +5531,12 @@ fn pointer_on_canvas(ui: &Ui, camera: &schematic_canvas::Camera) -> Option<pcbcr
 }
 
 impl eframe::App for PcbApp {
-    /// Deliver authenticated synthetic input before egui builds its pointer/keyboard state.
-    #[cfg(not(target_arch = "wasm32"))]
+    /// Tag wheel scrolls the platform left untagged, then deliver authenticated synthetic input,
+    /// before egui builds its pointer/keyboard state. Synthetic scrolls arrive already tagged.
+    #[cfg_attr(target_arch = "wasm32", allow(unused_variables))]
     fn raw_input_hook(&mut self, ctx: &egui::Context, input: &mut egui::RawInput) {
+        self.finger_scroll.tag_wheel_scrolls(self.trackpad_detection, &mut input.events);
+        #[cfg(not(target_arch = "wasm32"))]
         self.automation_input(ctx, input);
     }
     /// Service project files and timers here only if this integration pass has no UI callback.

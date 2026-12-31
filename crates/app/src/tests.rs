@@ -2045,7 +2045,7 @@ fn pan_reversal_rows_publish_live_targets() {
 #[test]
 fn two_finger_scroll_row_and_live_target_hide_without_trackpad_detection() {
     let mut h = harness();
-    h.state_mut().set_trackpad_detection(false);
+    h.state_mut().set_trackpad_detection(crate::TrackpadDetection::Unavailable);
     let ctx = h.ctx.clone();
     h.state_mut().live_control = Some(crate::live_control::LiveControl::start(&ctx).unwrap());
     h.state_mut().automation.observing = true;

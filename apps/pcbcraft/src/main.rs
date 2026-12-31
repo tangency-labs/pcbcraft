@@ -3,7 +3,7 @@
 
 use std::{ffi::OsString, path::PathBuf};
 
-use pcbcraft_app::{PcbApp, desktop_window_chrome, diagnostics::Level};
+use pcbcraft_app::{PcbApp, TrackpadDetection, desktop_window_chrome, diagnostics::Level};
 
 const USAGE: &str = "Usage: pcbcraft [--log-level LEVEL] [--log-file LEVEL] [--live-mcp-connection-file FILE] [PROJECT]";
 
@@ -137,9 +137,12 @@ fn desktop() -> eframe::Result {
             app.set_git_cache_lease(app_lease);
             app.set_integrated_titlebar(true);
             // winit reports every X11 scroll in line units with an unknown source, so a trackpad
-            // can never be told apart from a wheel there, unlike every other backend above.
-            if backend == "x11" {
-                app.set_trackpad_detection(false);
+            // can never be told apart from a wheel there. On Wayland a high-resolution wheel sends
+            // precise units between two notches, so only a started gesture marks a trackpad.
+            match backend {
+                "x11" => app.set_trackpad_detection(TrackpadDetection::Unavailable),
+                "wayland" => app.set_trackpad_detection(TrackpadDetection::ByGesture),
+                _ => {}
             }
             // A launch driven by an MCP client starts straight at the window it will control.
             app.set_launch_splash(startup.connection_file.is_none());
