@@ -307,7 +307,8 @@ outline, or snapped to the grid), and a selected wire with an end that is not se
 route changes as only its other end moves. An
 empty selection, an unknown ID or an item on another sheet is refused unchanged.
 `schematic.rotate_items` turns the same kind of selection a quarter turn
-counterclockwise, as R turns one symbol, about that center snapped to a grid point
+counterclockwise, or clockwise with `clockwise: true` (which `schematic.rotate_symbol` takes
+too), as R and Shift+R turn one symbol, about that center snapped to a grid point
 (or to a point half a step off the grid on both axes), so grid points stay on the
 grid. Both take hierarchical labels, which turn or flip their facing, and sheet pins,
 which land back on their sheet outline; both refuse sheet symbols. See

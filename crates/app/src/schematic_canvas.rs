@@ -37,7 +37,7 @@ use pcbcraft_chrome::{MenuItem, Tokens, grid as canvas_grid, menu, theme, worksp
 use pcbcraft_engine::wire::Anchor;
 use pcbcraft_engine::{
     Project,
-    schematic::{GRID_NM, MAX_CENTER_NM, Point, Shape, SymbolDefinition, SymbolPlacement, TextAlign, WireEndpoint},
+    schematic::{GRID_NM, MAX_CENTER_NM, Point, QuarterTurn, Shape, SymbolDefinition, SymbolPlacement, TextAlign, WireEndpoint},
     selection::Selection,
 };
 
@@ -197,7 +197,7 @@ pub(crate) enum Click {
     /// Copy the symbol shared by these placed symbols into a Project-only draft for their part instances.
     EditSymbolInProject(Vec<String>),
     GrabField(fields::Drag),
-    RotateField(fields::Drag),
+    RotateField(fields::Drag, QuarterTurn),
     EditField(fields::Drag),
     FinishField(Option<pcbcraft_engine::schematic::fields::Layouts>),
     NetLabelCommit(pcbcraft_engine::net_labels::Label),
@@ -205,11 +205,11 @@ pub(crate) enum Click {
     NetLabelAction(pcbcraft_engine::net_labels::Label, crate::net_labels::Action),
     NetLabelDrag(pcbcraft_engine::net_labels::Label, Vec2),
     NetLabelCancel,
-    NetLabelRotate(u16),
+    NetLabelRotate(u16, QuarterTurn),
     TextCommit(pcbcraft_engine::sheet_text::Text),
     TextAction(pcbcraft_engine::sheet_text::Text, crate::sheet_text::Action),
     TextCancel,
-    TextRotate,
+    TextRotate(QuarterTurn),
     /// A clicked point for the active drawing tool; `true` when it was a double click.
     GraphicPoint(Point, bool),
     /// Commit the line drawn so far, or drop a lone first point.
@@ -352,7 +352,7 @@ pub(crate) enum WireAction {
 pub(crate) enum SymbolAction {
     Grab,
     DisconnectMove,
-    Rotate,
+    Rotate(QuarterTurn),
     Mirror(pcbcraft_engine::schematic::MirrorAxis),
     EditFields,
     AssignFootprint,
@@ -806,11 +806,11 @@ pub(crate) fn show(
         })
     {
         let (anchor, action) = popup.inner;
-        if matches!(action, Some(ToolAction::Rotate))
+        if let Some(ToolAction::Rotate(turn)) = action
             && let Some(Tool::NetLabel { label, .. }) = &tool
         {
             let rotation = anchor.and_then(label_placement_at).map_or(label.rotation, |pose| pose.rotation);
-            return Some(Click::NetLabelRotate(rotation));
+            return Some(Click::NetLabelRotate(rotation, turn));
         }
         if let (Some(Tool::PlaceSymbol { definition, unit, value, turns, .. }), Some(at)) = (&tool, anchor)
             && let Some(drawing) = definition.unit(unit)
@@ -1400,13 +1400,15 @@ pub(crate) fn show(
             let grab_key = keymap.display_or_empty(crate::keymap::SCHEMATIC_GRAB);
             let move_key = keymap.display_or_empty(crate::keymap::SCHEMATIC_MOVE);
             let rotate_key = keymap.display_or_empty(crate::keymap::SCHEMATIC_ROTATE);
+            let rotate_cw_key = keymap.display_or_empty(crate::keymap::SCHEMATIC_ROTATE_CW);
             let mirror_x_key = keymap.display_or_empty(crate::keymap::SCHEMATIC_MIRROR_X);
             let mirror_y_key = keymap.display_or_empty(crate::keymap::SCHEMATIC_MIRROR_Y);
             let edit_key = keymap.display_or_empty(crate::keymap::SCHEMATIC_EDIT);
             let rows = [
                 ("Grab (keep connected)", ToolIcon::Move, grab_key.as_str(), SymbolAction::Grab),
                 ("Disconnect and Move", ToolIcon::Move, move_key.as_str(), SymbolAction::DisconnectMove),
-                ("Rotate", ToolIcon::Rotate, rotate_key.as_str(), SymbolAction::Rotate),
+                ("Rotate", ToolIcon::Rotate, rotate_key.as_str(), SymbolAction::Rotate(QuarterTurn::Counterclockwise)),
+                ("Rotate Clockwise", ToolIcon::Rotate, rotate_cw_key.as_str(), SymbolAction::Rotate(QuarterTurn::Clockwise)),
                 (
                     "Mirror Horizontally",
                     ToolIcon::Mirror,

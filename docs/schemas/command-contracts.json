@@ -42764,6 +42764,9 @@
       "params": {
         "additionalProperties": false,
         "properties": {
+          "clockwise": {
+            "type": "boolean"
+          },
           "connect_pins": {
             "default": true,
             "type": "boolean"
@@ -42798,6 +42801,9 @@
       "params": {
         "additionalProperties": false,
         "properties": {
+          "clockwise": {
+            "type": "boolean"
+          },
           "connect_pins": {
             "default": true,
             "type": "boolean"

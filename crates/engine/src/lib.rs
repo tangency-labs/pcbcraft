@@ -3492,6 +3492,9 @@ const TRANSFORMED_ITEMS: Param = Param {
     summary: "Symbol, wire, net label, text, drawing, bus, bus entry, sheet symbol, hierarchical label, sheet pin and no-connect IDs from project inspection; omitted lists are empty",
     kind: ParamKind::TransformSelection,
 };
+/// Turns the other way than the default counterclockwise.
+const TURN_CLOCKWISE: Param =
+    Param { required: false, name: "clockwise", summary: "Turn clockwise instead of counterclockwise", kind: ParamKind::Flag };
 /// `dry_run` of the schematic moves and transforms that report `net_changes`.
 const SCHEMATIC_MOVE_DRY_RUN: Param = Param {
     required: false,
@@ -4715,8 +4718,8 @@ const CATALOG: &[Command] = &[
     Command {
         id: ROTATE_SYMBOL,
         title: "Rotate Symbol",
-        summary: "Turn a symbol 90 degrees counterclockwise. Its wires follow its pins. Nets the turn splits, joins or renames are reported. Undoable.",
-        params: &[SYMBOL, EXPECTED_REVISION, CONNECT_TOUCHING_PINS, JOIN_NETS, SCHEMATIC_MOVE_DRY_RUN],
+        summary: "Turn a symbol 90 degrees counterclockwise, or clockwise with clockwise. Its wires follow its pins. Nets the turn splits, joins or renames are reported. Undoable.",
+        params: &[SYMBOL, EXPECTED_REVISION, TURN_CLOCKWISE, CONNECT_TOUCHING_PINS, JOIN_NETS, SCHEMATIC_MOVE_DRY_RUN],
     },
     Command {
         id: MIRROR_SYMBOL,
@@ -5240,8 +5243,8 @@ const CATALOG: &[Command] = &[
     Command {
         id: ROTATE_ITEMS,
         title: "Rotate Selected Items",
-        summary: "Turn the selection a quarter turn counterclockwise about its center, snapped so grid points stay on the grid, as R turns one symbol. Turns symbols, named-net anchors, notes, drawings, wire routes, buses, bus entries and hierarchical labels with their facing; selected sheet pins land on the nearest grid point of their sheet outline. Sheet symbols are refused. Attached wires follow their pins. Nets the rotation splits, joins or renames are reported. One undoable edit.",
-        params: &[TRANSFORMED_ITEMS, EXPECTED_REVISION, CONNECT_TOUCHING_PINS, JOIN_NETS, SCHEMATIC_MOVE_DRY_RUN],
+        summary: "Turn the selection a quarter turn counterclockwise, or clockwise with clockwise, about its center, snapped so grid points stay on the grid, as R and Shift+R turn one symbol. Turns symbols, named-net anchors, notes, drawings, wire routes, buses, bus entries and hierarchical labels with their facing; selected sheet pins land on the nearest grid point of their sheet outline. Sheet symbols are refused. Attached wires follow their pins. Nets the rotation splits, joins or renames are reported. One undoable edit.",
+        params: &[TRANSFORMED_ITEMS, EXPECTED_REVISION, TURN_CLOCKWISE, CONNECT_TOUCHING_PINS, JOIN_NETS, SCHEMATIC_MOVE_DRY_RUN],
     },
     Command {
         id: schematic::replace_text::REPLACE_TEXT,
@@ -13999,7 +14002,7 @@ impl Session {
             .ok_or_else(|| CommandError::NotFound("symbol does not exist".to_owned()))
     }
 
-    /// Turn a symbol a quarter turn counterclockwise, retaining exact naming contacts.
+    /// Turn a symbol a quarter turn counterclockwise, or clockwise when `clockwise` is set, retaining exact naming contacts.
     /// Explicit wire endpoints follow their pins without rewriting authored route bends, except
     /// that a wire passing a fixed label or power pin keeps its old route to it.
     fn rotate_symbol(&mut self, params: &Value) -> Result<(), CommandError> {
@@ -14010,7 +14013,7 @@ impl Session {
         let next = project.retained_symbol_pose(
             index,
             symbol.position,
-            (symbol.rotation + 1) % 4,
+            schematic::QuarterTurn::from_params(params).turns(symbol.rotation),
             symbol.mirrored,
             self.revision(),
             wire::Landing::from_params(params),

@@ -4,7 +4,7 @@
 use super::{Selection, group_changed, reflected};
 use crate::{
     CommandError, Project, Session,
-    schematic::{GRID_NM, MirrorAxis, PinOrientation, Point, WireEndpoint},
+    schematic::{GRID_NM, MirrorAxis, PinOrientation, Point, QuarterTurn, WireEndpoint},
 };
 use serde_json::Value;
 use std::sync::Arc;
@@ -14,10 +14,10 @@ use std::sync::Arc;
 pub(super) enum Repose {
     /// Reflect across one screen axis through `doubled`, twice the pivot coordinate.
     Mirror { axis: MirrorAxis, doubled: i64 },
-    /// Turn a quarter turn counterclockwise on screen (positive y points down) about the
+    /// Make one quarter turn on screen (positive y points down) in direction `turn` about the
     /// point whose doubled coordinates are `doubled`. Both are whole grid steps of the same
     /// parity, so grid points turn onto grid points even when the pivot is a half step.
-    Turn { doubled: (i64, i64) },
+    Turn { doubled: (i64, i64), turn: QuarterTurn },
 }
 
 impl Repose {
@@ -25,36 +25,36 @@ impl Repose {
     fn point(self, point: Point) -> Result<Point, CommandError> {
         match self {
             Self::Mirror { axis, doubled } => reflected(point, axis, doubled),
-            Self::Turn { doubled } => turned(point, doubled),
+            Self::Turn { doubled, turn } => turned(point, doubled, turn),
         }
     }
 
     /// A placed symbol's pose after the transform: a mirror composes with the pose as Mirror
-    /// Symbol does; a turn adds one counterclockwise quarter turn, as Rotate Symbol does,
+    /// Symbol does; a turn adds one quarter turn, as Rotate Symbol does,
     /// keeping the mirror flag.
     fn pose(self, turns: u8, mirrored: bool) -> (u8, bool) {
         match self {
             Self::Mirror { axis, .. } => crate::schematic::mirror_pose(turns, mirrored, axis),
-            Self::Turn { .. } => ((turns + 1) % 4, mirrored),
+            Self::Turn { turn, .. } => (turn.turns(turns), mirrored),
         }
     }
 
     /// A net label's counterclockwise text angle in degrees after the transform: a horizontal
-    /// mirror gives 180 − angle, a vertical one 360 − angle, and a turn adds 90.
+    /// mirror gives 180 − angle, a vertical one 360 − angle, and a turn adds or subtracts 90.
     fn label_degrees(self, degrees: u16) -> u16 {
         match self {
             Self::Mirror { axis: MirrorAxis::Horizontal, .. } => (540 - degrees % 360) % 360,
             Self::Mirror { axis: MirrorAxis::Vertical, .. } => (360 - degrees % 360) % 360,
-            Self::Turn { .. } => (degrees % 360 + 90) % 360,
+            Self::Turn { turn, .. } => turn.degrees(degrees),
         }
     }
 
     /// A note at its new anchor `at`: a mirror swaps its alignment along the mirrored axis as
-    /// Mirror on a note does; a turn adds a counterclockwise quarter turn, as Rotate does.
+    /// Mirror on a note does; a turn adds a quarter turn, as Rotate does.
     fn text(self, text: &crate::sheet_text::Text, at: Point) -> crate::sheet_text::Text {
         match self {
             Self::Mirror { axis, .. } => text.mirrored(at, axis),
-            Self::Turn { .. } => crate::sheet_text::Text { at, rotation: (text.rotation % 360 + 90) % 360, ..text.clone() },
+            Self::Turn { turn, .. } => crate::sheet_text::Text { at, rotation: turn.degrees(text.rotation), ..text.clone() },
         }
     }
 
@@ -62,17 +62,17 @@ impl Repose {
     fn bus(self, direction: crate::buses::Direction) -> crate::buses::Direction {
         match self {
             Self::Mirror { axis, .. } => direction.mirrored(axis),
-            Self::Turn { .. } => direction.rotated(),
+            Self::Turn { turn, .. } => turn.bus(direction),
         }
     }
 
     /// Which way a hierarchical label's glyph extends from its anchor after the transform: the
     /// same facing R, X and Y give a single label (`hierarchy::mirrored_orientation` for a
-    /// mirror, `hierarchy::turned_orientation`, right → up → left → down, for a turn).
+    /// mirror, [`QuarterTurn::facing`] for a turn).
     fn facing(self, facing: PinOrientation) -> PinOrientation {
         match self {
             Self::Mirror { axis, .. } => crate::hierarchy::mirrored_orientation(facing, axis),
-            Self::Turn { .. } => crate::hierarchy::turned_orientation(facing),
+            Self::Turn { turn, .. } => turn.facing(facing),
         }
     }
 
@@ -85,16 +85,17 @@ impl Repose {
     }
 }
 
-/// Turn `point` a quarter turn counterclockwise on screen about the pivot whose doubled
-/// coordinates are `doubled`: x′ = y + (Px − Py) / 2 and y′ = (Px + Py) / 2 − x. Both halves
-/// are exact when the doubled coordinates are grid steps of the same parity. Checked
-/// arithmetic and the individual-edit bounds refuse an overflowing result.
-fn turned(point: Point, doubled: (i64, i64)) -> Result<Point, CommandError> {
+/// Turn `point` a quarter turn on screen about the pivot whose doubled coordinates are
+/// `doubled`: counterclockwise x′ = y + (Px − Py) / 2 and y′ = (Px + Py) / 2 − x, clockwise
+/// x′ = (Px + Py) / 2 − y and y′ = x − (Px − Py) / 2. Both halves are exact when the doubled
+/// coordinates are grid steps of the same parity. Checked arithmetic and the individual-edit bounds refuse an overflowing result.
+fn turned(point: Point, doubled: (i64, i64), turn: QuarterTurn) -> Result<Point, CommandError> {
     let (px, py) = doubled;
     let next = px.checked_sub(py).zip(px.checked_add(py)).and_then(|(difference, sum)| {
-        let x_nm = point.y_nm.checked_add(difference / 2)?;
-        let y_nm = (sum / 2).checked_sub(point.x_nm)?;
-        Some(Point { x_nm, y_nm })
+        Some(match turn {
+            QuarterTurn::Counterclockwise => Point { x_nm: point.y_nm.checked_add(difference / 2)?, y_nm: (sum / 2).checked_sub(point.x_nm)? },
+            QuarterTurn::Clockwise => Point { x_nm: (sum / 2).checked_sub(point.y_nm)?, y_nm: point.x_nm.checked_sub(difference / 2)? },
+        })
     });
     next.filter(crate::wire::valid_point).ok_or_else(|| CommandError::InvalidParams("rotation exceeds schematic coordinate bounds".to_owned()))
 }
@@ -178,16 +179,20 @@ impl Selection {
     /// onto grid points. Each axis first rounds as a mirror's pivot does
     /// ([`round_doubled`]), so one symbol keeps its origin as Rotate Symbol does; when that
     /// leaves one axis on a whole step and the other on a half step, the candidate a step away
-    /// on either axis nearest the exact center wins, the first in left, right, up, down order
-    /// on a tie. When all four tie, because the rounded point is the exact center, the pivot steps
-    /// left from a half step and right from a whole one: a turn flips which it is, so the next
-    /// turn undoes the shift and four turns restore the group. A group whose center is already such a point keeps it as its pivot, so four
-    /// turns restore it exactly. A selected wire with an end that stays put is the exception: its
-    /// route changes with each turn, which can move the next pivot.
+    /// on either axis nearest the exact center wins. On a tie a counterclockwise turn prefers
+    /// left, right, up, down in that order and a clockwise turn up, down, left, right, so that
+    /// one undoes the other. When all four tie, because the rounded point is the exact center, a
+    /// counterclockwise turn steps left when the center's x is on a half step and right when it
+    /// is on a whole one, and a clockwise turn steps up and down. A turn flips which it is, so
+    /// the next turn the same way undoes the shift, four turns restore the group, and a turn the
+    /// other way uses the same pivot and restores it at once. A group whose center is already
+    /// such a point keeps it as its pivot, with the same results. A selected wire with
+    /// an end that stays put is the exception: its route changes with each turn, which can move
+    /// the next pivot.
     ///
     /// # Errors
     /// `InvalidParams` for a selection with no placed points or an overflowing pivot.
-    fn doubled_turn_pivot(&self, project: &Project) -> Result<(i64, i64), CommandError> {
+    fn doubled_turn_pivot(&self, project: &Project, turn: QuarterTurn) -> Result<(i64, i64), CommandError> {
         let points = self.pivot_points(project);
         let (sx, sy) = (Self::doubled_span(&points, |point| point.x_nm)?, Self::doubled_span(&points, |point| point.y_nm)?);
         let (px, py) = (round_doubled(sx)?, round_doubled(sy)?);
@@ -197,36 +202,41 @@ impl Selection {
         let error_bounds = || CommandError::InvalidParams("rotation exceeds schematic coordinate bounds".to_owned());
         if (px, py) == (sx, sy) {
             let step = if px.div_euclid(GRID_NM).rem_euclid(2) == 0 { GRID_NM } else { -GRID_NM };
-            return Ok((px.checked_add(step).ok_or_else(error_bounds)?, py));
+            return match turn {
+                QuarterTurn::Counterclockwise => px.checked_add(step).map(|x| (x, py)),
+                QuarterTurn::Clockwise => py.checked_add(step).map(|y| (px, y)),
+            }
+            .ok_or_else(error_bounds);
         }
         let error = |(x, y): (i64, i64)| (i128::from(x) - i128::from(sx)).abs() + (i128::from(y) - i128::from(sy)).abs();
-        [
+        let mut candidates = [
             px.checked_sub(GRID_NM).map(|x| (x, py)),
             px.checked_add(GRID_NM).map(|x| (x, py)),
             py.checked_sub(GRID_NM).map(|y| (px, y)),
             py.checked_add(GRID_NM).map(|y| (px, y)),
-        ]
-        .into_iter()
-        .flatten()
-        .min_by_key(|&candidate| error(candidate))
-        .ok_or_else(error_bounds)
+        ];
+        // `min_by_key` keeps the first of equal candidates.
+        if turn == QuarterTurn::Clockwise {
+            candidates.rotate_left(2);
+        }
+        candidates.into_iter().flatten().min_by_key(|&candidate| error(candidate)).ok_or_else(error_bounds)
     }
 
-    /// Turn the group a quarter turn counterclockwise on screen about its grid-snapped center
-    /// ([`Self::doubled_turn_pivot`]), as R turns one symbol. Every item follows the shared
+    /// Turn the group a quarter turn on screen in direction `turn` about its grid-snapped center
+    /// ([`Self::doubled_turn_pivot`]), as R and Shift+R turn one symbol. Every item follows the shared
     /// pipeline described in [`Self::reposed`]: symbols add a quarter turn to their pose,
     /// named-net anchors and notes turn their text, hierarchical labels turn their anchor and
     /// facing, loose sheet pins land on the outline grid point nearest their turned position,
     /// and buses and entries turn rigidly. Sheet symbols have no turned form, so a selection
     /// holding one is refused.
-    pub fn rotated(&self, project: &Project, revision: u64, landing: crate::wire::Landing) -> Result<Project, CommandError> {
+    pub fn rotated(&self, project: &Project, turn: QuarterTurn, revision: u64, landing: crate::wire::Landing) -> Result<Project, CommandError> {
         self.validate(project)?;
         if !self.sheets.is_empty() {
             return Err(CommandError::InvalidParams("Sheet symbols cannot be rotated. Deselect them and rotate the rest.".into()));
         }
         self.validate_marker_owners(project)?;
-        let doubled = self.doubled_turn_pivot(project)?;
-        self.reposed(project, Repose::Turn { doubled }, revision, landing)
+        let doubled = self.doubled_turn_pivot(project, turn)?;
+        self.reposed(project, Repose::Turn { doubled, turn }, revision, landing)
     }
 
     /// Apply a group rotate or mirror `repose` to a validated selection without sheet symbols.
@@ -355,12 +365,12 @@ impl Selection {
 }
 
 impl Session {
-    /// Validate and publish one group rotation. A group that maps onto itself publishes nothing.
+    /// Validate and publish one group rotation, clockwise when `clockwise` is set. A group that maps onto itself publishes nothing.
     pub(crate) fn rotate_items(&mut self, params: &Value) -> Result<(), CommandError> {
         self.check_revision(params)?;
         let items = Selection::parse_partial(&params["items"]).ok_or_else(|| CommandError::InvalidParams("invalid selection".to_owned()))?;
         let project = self.open_project()?;
-        let next = items.rotated(project, self.revision(), crate::wire::Landing::from_params(params))?;
+        let next = items.rotated(project, QuarterTurn::from_params(params), self.revision(), crate::wire::Landing::from_params(params))?;
         if group_changed(project, &next) {
             self.change(next)?;
         }

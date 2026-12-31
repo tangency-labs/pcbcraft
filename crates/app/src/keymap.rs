@@ -10,6 +10,7 @@ use std::fmt;
 
 use pcbcraft_chrome::shortcuts::{self, BackingTooltipExt as _};
 use pcbcraft_chrome::{Tokens, automation, settings};
+use pcbcraft_engine::schematic::QuarterTurn;
 use serde_json::{Value, json};
 
 /// Separate eframe storage key for sparse shortcut overrides, leaving `pcbcraft.preferences`
@@ -68,6 +69,7 @@ pub const SCHEMATIC_ADD_SHEET: &str = "schematic.add_sheet";
 pub const SCHEMATIC_MOVE: &str = "schematic.move";
 pub const SCHEMATIC_GRAB: &str = "schematic.grab";
 pub const SCHEMATIC_ROTATE: &str = "schematic.rotate";
+pub const SCHEMATIC_ROTATE_CW: &str = "schematic.rotate_cw";
 pub const SCHEMATIC_MIRROR_X: &str = "schematic.mirror_x";
 pub const SCHEMATIC_MIRROR_Y: &str = "schematic.mirror_y";
 pub const SCHEMATIC_EDIT: &str = "schematic.edit";
@@ -337,7 +339,7 @@ const fn read_only(id: &'static str, section: &'static str, label: &'static str,
 /// Actions whose default shortcut came after users could save their own, with the scope it applies
 /// in. On load, a saved shortcut of another action that uses such a default keeps it, and the newer
 /// action starts unbound until the chord is free again.
-const NEWER_DEFAULTS: [(&str, Scope); 12] = [
+const NEWER_DEFAULTS: [(&str, Scope); 13] = [
     (BOARD_NEXT_FINDING, Scope::Board),
     (BOARD_PREVIOUS_FINDING, Scope::Board),
     (BOARD_TOGGLE_LOOP_REMOVAL, Scope::Board),
@@ -350,6 +352,7 @@ const NEWER_DEFAULTS: [(&str, Scope); 12] = [
     (BOARD_GAP_DOWN, Scope::Board),
     (BOARD_ROUTE_CORNERS, Scope::Board),
     (SCHEMATIC_FIND_REPLACE, Scope::Schematic),
+    (SCHEMATIC_ROTATE_CW, Scope::Schematic),
 ];
 
 pub const SHORTCUTS: &[ShortcutSpec] = &[
@@ -391,6 +394,7 @@ pub const SHORTCUTS: &[ShortcutSpec] = &[
     spec(SCHEMATIC_MOVE, "Schematic", "Move", &["M"], Scope::Schematic),
     spec(SCHEMATIC_GRAB, "Schematic", "Grab", &["G"], Scope::Schematic),
     spec(SCHEMATIC_ROTATE, "Schematic", "Rotate", &["R"], Scope::Schematic),
+    spec(SCHEMATIC_ROTATE_CW, "Schematic", "Rotate clockwise", &["Shift+R"], Scope::Schematic),
     spec(SCHEMATIC_MIRROR_X, "Schematic", "Mirror X", &["X"], Scope::Schematic),
     spec(SCHEMATIC_MIRROR_Y, "Schematic", "Mirror Y", &["Y"], Scope::Schematic),
     spec(SCHEMATIC_EDIT, "Schematic", "Edit fields", &["E"], Scope::Schematic),
@@ -1115,6 +1119,16 @@ impl Keymap {
     /// Consume the first pressed key event matching `id` in `ctx`.
     pub fn consume(&self, ctx: &egui::Context, id: &str) -> bool {
         ctx.input_mut(|input| self.consume_in_input(input, id))
+    }
+
+    /// Consume a pressed schematic rotate key: R turns counterclockwise and Shift+R clockwise by
+    /// default. `None` when neither was pressed.
+    pub fn consume_schematic_turn(&self, ctx: &egui::Context) -> Option<QuarterTurn> {
+        if self.consume(ctx, SCHEMATIC_ROTATE_CW) {
+            Some(QuarterTurn::Clockwise)
+        } else {
+            self.consume(ctx, SCHEMATIC_ROTATE).then_some(QuarterTurn::Counterclockwise)
+        }
     }
 
     /// Like [`Self::consume`], but while `typing` (a text editor owns the keyboard) only command
@@ -2690,8 +2704,10 @@ mod tests {
         assert!(!km.matches_key_event(VIEW_GRID_FINER, egui::Key::N, shift));
         assert!(!km.matches_key_event(FILE_SAVE, egui::Key::S, ctrl_shift));
         assert!(!km.matches_key_event(EDIT_SELECT_ALL, egui::Key::A, ctrl_shift));
-        // Non-clashing workspace bindings (Board Shift+R) do not block Schematic R.
-        assert!(km.matches_key_event(SCHEMATIC_ROTATE, egui::Key::R, shift));
+        assert!(!km.matches_key_event(SCHEMATIC_ROTATE, egui::Key::R, shift));
+        assert!(km.matches_key_event(SCHEMATIC_ROTATE_CW, egui::Key::R, shift));
+        // Non-clashing workspace bindings (Board Shift+X) do not block Schematic X.
+        assert!(km.matches_key_event(SCHEMATIC_MIRROR_X, egui::Key::X, shift));
 
         // Ignoring inactive FILE_SAVE_AS preserves the Symbol/Footprint Ctrl+Shift+S Publish alias,
         // while still blocking if another active clashing action is bound to Ctrl+Shift+S.

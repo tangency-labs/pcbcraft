@@ -7635,6 +7635,7 @@ export interface CommandSignatures {
     "y_nm": number;
   }): unknown;
   "schematic.rotate_items"(options: {
+    "clockwise"?: boolean;
     "connect_pins"?: boolean;
     "dry_run"?: boolean;
     "expected_revision": number;
@@ -7663,6 +7664,7 @@ export interface CommandSignatures {
     "sheet"?: string;
   }): unknown;
   "schematic.rotate_symbol"(options: {
+    "clockwise"?: boolean;
     "connect_pins"?: boolean;
     "dry_run"?: boolean;
     "expected_revision": number;

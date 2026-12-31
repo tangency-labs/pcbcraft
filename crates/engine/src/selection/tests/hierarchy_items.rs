@@ -336,6 +336,31 @@ fn group_rotate_turns_hierarchical_labels_and_their_facing() {
     assert_eq!(f.child().symbols()[0].position, at(20, 0));
 }
 
+/// `clockwise` turns the group the other way about the same center, as one undo step, and a
+/// counterclockwise turn afterwards restores every position, facing and pose.
+#[test]
+fn clockwise_group_rotate_is_the_inverse_of_the_default() {
+    let mut f = fixture();
+    let before = f.s.snapshot().unwrap();
+    let revision = f.s.revision();
+    let (child, items) = (f.child, f.child_group());
+    let params = json!({"sheet":child.id(),"items":items,"clockwise":true,"expected_revision":revision});
+    f.s.apply(ROTATE_ITEMS, &params).unwrap();
+    assert_eq!(f.s.revision(), revision + 1);
+    assert_eq!(f.labels(), [(at(15, -5), PinOrientation::Down), (at(5, -5), PinOrientation::Up)]);
+    let c = f.child();
+    assert_eq!((c.symbols()[0].position, c.symbols()[0].turns()), (at(15, 15), 3));
+    let wire = c.wires().iter().find(|wire| wire.endpoints().contains(&WireEndpoint::Label(f.out))).unwrap();
+    assert_eq!(c.wire_path(wire).first(), Some(&at(15, -5)));
+    f.transform(child, ROTATE_ITEMS, &items, None).unwrap();
+    assert_eq!(f.labels(), [(at(0, 0), PinOrientation::Right), (at(0, 10), PinOrientation::Left)]);
+    let c = f.child();
+    assert_eq!((c.symbols()[0].position, c.symbols()[0].turns()), (at(20, 0), 0));
+    f.s.apply("edit.undo", &Value::Null).unwrap();
+    f.s.apply("edit.undo", &Value::Null).unwrap();
+    assert!(Arc::ptr_eq(&before, &f.s.snapshot().unwrap()));
+}
+
 /// X reflects the child labels about the group's center line and swaps left and right facings;
 /// Y swaps their places top to bottom and keeps a left or right facing, storing none that did
 /// not change. Each is one undo step.
@@ -691,7 +716,7 @@ fn a_label_wired_to_one_stacked_pin_does_not_drop_the_other() {
         p.sheet_mut().connectivity = Arc::default();
         p
     };
-    let rotate = |p: &Project| items.rotated(p, f.s.revision(), Default::default());
+    let rotate = |p: &Project| items.rotated(p, crate::schematic::QuarterTurn::Counterclockwise, f.s.revision(), Default::default());
     let error = rotate(&linked(&[[WireEndpoint::Label(label), pins[0]]])).unwrap_err().to_string();
     assert!(error.contains("would disconnect label STACKED from an unselected pin"), "{error}");
     let turned = rotate(&linked(&[[WireEndpoint::Label(label), pins[0]], pins])).unwrap();
@@ -738,6 +763,46 @@ fn a_sheet_pin_that_stays_put_keeps_its_wire() {
     };
     assert_eq!(away(5 * G, 0), (old_pin, true));
     assert_eq!(away(5 * G, 2 * G), (Point { x_nm: old_pin.x_nm, y_nm: old_pin.y_nm + 2 * G }, false));
+}
+
+/// On a group whose exact center lies on a whole step on one axis and a half step on the other,
+/// a turn each way restores it in either order, and so do four clockwise turns.
+#[test]
+fn clockwise_and_counterclockwise_undo_each_other_on_an_odd_span() {
+    for (name, second) in [("half step in x", at(33, 30)), ("half step in y", at(30, 33)), ("odd whole step", at(32, 33))] {
+        let mut f = fixture();
+        let ids = [f.add_label("A", at(30, 30)), f.add_label("B", second)];
+        let items = Selection { hierarchical_labels: ids.iter().map(|id| format!("label-{id}")).collect(), ..Selection::default() };
+        for turns in [vec![true, false], vec![false, true], vec![true; 4]] {
+            for (index, clockwise) in turns.iter().enumerate() {
+                let params = json!({"sheet":f.child.id(),"items":items,"clockwise":clockwise,"expected_revision":f.s.revision()});
+                f.s.apply(ROTATE_ITEMS, &params).unwrap();
+                let restored = ids.map(|id| f.anchor(id)) == [at(30, 30), second];
+                assert_eq!(restored, index + 1 == turns.len(), "{name}, {turns:?}, turn {}", index + 1);
+            }
+        }
+    }
+}
+
+/// On a 10 mil grid, where two pivots can lie equally near a group's center, a turn each way
+/// restores the group in either order, and so do four turns the same way.
+#[test]
+fn turns_undo_each_other_when_two_pivots_tie() {
+    const FINE: i64 = G / 5;
+    let first = at(30, 30);
+    for (dx, dy) in [(1, 4), (4, 1), (-1, 4), (2, 3), (3, 2), (-9, 4)] {
+        let second = Point { x_nm: first.x_nm + dx * FINE, y_nm: first.y_nm + dy * FINE };
+        let mut f = fixture();
+        let ids = [f.add_label("A", first), f.add_label("B", second)];
+        let items = Selection { hierarchical_labels: ids.iter().map(|id| format!("label-{id}")).collect(), ..Selection::default() };
+        for turns in [vec![true, false], vec![false, true], vec![true; 4], vec![false; 4]] {
+            for clockwise in &turns {
+                let params = json!({"sheet":f.child.id(),"items":items,"clockwise":clockwise,"expected_revision":f.s.revision()});
+                f.s.apply(ROTATE_ITEMS, &params).unwrap();
+            }
+            assert_eq!(ids.map(|id| f.anchor(id)), [first, second], "({dx}, {dy}), {turns:?}");
+        }
+    }
 }
 
 /// Healing does not reuse the earlier nets when a label leaves its pin, even though every wire,

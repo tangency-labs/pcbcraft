@@ -209,6 +209,12 @@ fn h_names_a_hierarchical_label_before_it_follows_the_pointer() {
     h.run();
     let turned = engine::turned_orientation(label.orientation);
     assert_eq!(preview(&h).map(|label| label.orientation), Some(turned));
+    h.key_press_modifiers(Modifiers::SHIFT, Key::R);
+    h.run();
+    assert_eq!(preview(&h).map(|new| new.orientation), Some(label.orientation), "Shift+R turns the preview back");
+    h.key_press(Key::R);
+    h.run();
+    assert_eq!(preview(&h).map(|label| label.orientation), Some(turned));
     assert_eq!(h.state().session.revision(), revision);
 
     let at = h.state().views.active.camera.snap(pos, rect);
@@ -1104,6 +1110,32 @@ fn r_x_and_y_turn_a_hovered_or_selected_hierarchical_label() {
     assert_eq!(label_pose(&h, id).0, Down);
     click(&mut h, "Mirror selected symbol left to right (X)");
     assert_eq!(label_pose(&h, id), (Down, "DATA".into(), engine::Direction::Input, origin));
+}
+
+/// Shift+R turns a hovered hierarchical label clockwise in one undo step, and the context menu's
+/// Rotate Clockwise does the same.
+#[test]
+fn shift_r_turns_a_hierarchical_label_clockwise() {
+    use pcbcraft_engine::schematic::PinOrientation::{Left, Right, Up};
+    let grid = pcbcraft_engine::schematic::GRID_NM;
+    let mut h = hierarchy_harness(1400.);
+    let revision = h.state().session.revision();
+    h.state_mut().run(engine::ADD_LABEL, &json!({"name":"DATA","direction":"input","x_nm":0,"y_nm":0,"expected_revision":revision}));
+    h.run();
+    let id = h.state().session.project().unwrap().hierarchical_labels()[0].id;
+    assert_eq!(label_pose(&h, id).0, Left);
+    let text = screen(&h, Point { x_nm: -2 * grid, y_nm: 0 });
+    h.hover_at(text);
+    h.run();
+    let revision = h.state().session.revision();
+    h.key_press_modifiers(Modifiers::SHIFT, Key::R);
+    h.run();
+    assert_eq!((label_pose(&h, id).0, h.state().session.revision()), (Up, revision + 1));
+    // Facing up, the label's name runs above its anchor.
+    let text = screen(&h, Point { x_nm: 0, y_nm: -2 * grid });
+    crate::tests::tool_modes::right_click(&mut h, text);
+    click(&mut h, "Rotate Clockwise");
+    assert_eq!(label_pose(&h, id).0, Right);
 }
 
 /// The sheet pin's label ID, position and edge on the open parent sheet.

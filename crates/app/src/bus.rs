@@ -490,7 +490,7 @@ impl PcbApp {
 
     /// Keys for the bus tools and a selected bus item. While drawing, Enter finishes the chain,
     /// Backspace removes its last point and Escape drops the chain, then leaves the tool. While
-    /// placing entries, the schematic Rotate key (R by default) turns and the Mirror X/Y keys
+    /// placing entries, the schematic Rotate keys (R and Shift+R by default) turn and the Mirror X/Y keys
     /// (X/Y) reflect the next entry, as bound in the keymap. With an item selected, Delete
     /// removes it, the same keys turn or reflect an entry and Escape clears the selection.
     /// Returns whether a key was used, so later shortcuts skip it.
@@ -514,8 +514,8 @@ impl PcbApp {
                 true
             }
             Some(Tool::BusEntry { revision, direction }) => {
-                let turned = if self.keymap.consume(ctx, crate::keymap::SCHEMATIC_ROTATE) {
-                    direction.rotated()
+                let turned = if let Some(turn) = self.keymap.consume_schematic_turn(ctx) {
+                    turn.bus(direction)
                 } else if self.keymap.consume(ctx, crate::keymap::SCHEMATIC_MIRROR_X) {
                     direction.mirrored(MirrorAxis::Horizontal)
                 } else if self.keymap.consume(ctx, crate::keymap::SCHEMATIC_MIRROR_Y) {
@@ -545,8 +545,8 @@ impl PcbApp {
                 } else if key(Key::Escape) {
                     self.select(Selection::default());
                 } else if let Item::Entry(id) = item {
-                    if self.keymap.consume(ctx, crate::keymap::SCHEMATIC_ROTATE) {
-                        self.turn_bus_entry(id, Direction::rotated);
+                    if let Some(turn) = self.keymap.consume_schematic_turn(ctx) {
+                        self.turn_bus_entry(id, |direction| turn.bus(direction));
                     } else if self.keymap.consume(ctx, crate::keymap::SCHEMATIC_MIRROR_X) {
                         self.turn_bus_entry(id, |d| d.mirrored(MirrorAxis::Horizontal));
                     } else if self.keymap.consume(ctx, crate::keymap::SCHEMATIC_MIRROR_Y) {
