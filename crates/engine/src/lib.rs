@@ -6524,7 +6524,7 @@ evaluates one width or gap trial; returns one status, the method block, the cove
             Param {
                 name: "amplitude_min_nm",
                 required: false,
-                summary: "Smallest bump height; omitted, and never less than, width plus spacing plus one corner cut",
+                summary: "Smallest bump height; with chamfered corners it is, omitted or at least, width plus spacing plus one corner cut. Round bumps go down to 10000; omitted, they are width plus spacing high where that fits and lower where it does not",
                 kind: ParamKind::RuleLength,
             },
             Param {

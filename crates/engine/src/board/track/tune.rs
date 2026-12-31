@@ -603,6 +603,10 @@ fn leads(spec: &Spec, query: &clearance::ClearanceQuery, touching: &BTreeSet<usi
     const STEPS: i64 = 20;
     let pitch = spec.width_nm + spec.spacing_nm;
     let radius = pitch as f64 / 2.;
+    // What the bump's side runs from and to, along and across the segment from where the bump begins.
+    let height = spec.amplitude_max_nm as f64;
+    let reach = Corners::Round.reach(spec.amplitude_max_nm, (pitch + 1) / 2) as f64;
+    let (foot, shoulder) = if height < pitch as f64 { ((reach, height / 2.), (2. * reach, height)) } else { ((radius, radius), (radius, height)) };
     let half = spec.width_nm as f64 / 2.;
     let signs: &[f64] = match spec.side {
         Side::Left => &[1.],
@@ -621,9 +625,9 @@ fn leads(spec: &Spec, query: &clearance::ClearanceQuery, touching: &BTreeSet<usi
         let tip = PadContour::capsule(end, end, half);
         let near: Vec<_> = touching.iter().filter_map(|&other| query.objects().get(other)).filter(|object| object.contour.gap(&tip) <= 0.).collect();
         let clear = |lead: i64| {
-            let along = lead as f64 + radius;
+            let along = lead as f64;
             signs.iter().all(|sign| {
-                let leg = PadContour::capsule(place(along, sign * radius), place(along, sign * spec.amplitude_max_nm.max(pitch) as f64), half);
+                let leg = PadContour::capsule(place(along + foot.0, sign * foot.1), place(along + shoulder.0, sign * shoulder.1), half);
                 // The bump's side of this end, starting where a track straight on has its edge.
                 let reach = 4. * pitch as f64;
                 let beside = PadContour::capsule(

@@ -137,6 +137,9 @@ pub(crate) struct TuneTool {
     awaiting: bool,
     /// The meander's edge-to-edge spacing; `Auto` leaves it to the rules.
     pub(crate) spacing: Field,
+    /// The lowest a bump may be, also with the pointer closer to the track; `Auto` leaves it to the
+    /// planner.
+    pub(crate) min_height: Field,
     /// The highest a bump may be; `Auto` follows the pointer without a cap.
     pub(crate) max_height: Field,
     /// The distance from one bump to the next; `Auto` is as close as the spacing allows, or spread.
@@ -155,7 +158,7 @@ impl TuneTool {
         self.tool = true;
         self.selected = selected;
         self.unit = unit;
-        for field in [&mut self.spacing, &mut self.max_height, &mut self.pitch] {
+        for field in [&mut self.spacing, &mut self.min_height, &mut self.max_height, &mut self.pitch] {
             (field.editing, field.edited) = (false, false);
         }
     }
@@ -272,7 +275,7 @@ impl TuneTool {
 
     /// A changed option field needs its focus-loss pass.
     pub(super) fn has_pending_edit(&self) -> bool {
-        self.tool && [&self.spacing, &self.max_height, &self.pitch].iter().any(|field| field.editing && field.edited)
+        self.tool && [&self.spacing, &self.min_height, &self.max_height, &self.pitch].iter().any(|field| field.editing && field.edited)
     }
 
     /// What the status bar says while the tool is armed.
@@ -361,6 +364,7 @@ impl Field {
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct Options {
     pub(crate) spacing_nm: Option<i64>,
+    pub(crate) min_height_nm: Option<i64>,
     pub(crate) max_height_nm: Option<i64>,
     pub(crate) pitch_nm: Option<i64>,
     pub(crate) both_sides: bool,
@@ -513,7 +517,7 @@ fn pair_target(
 
 /// The dry-run (or, with `dry_run` false, committing) request for `target` with the pointer
 /// `offset_nm` from it: the meander's height and side from the pointer, the `options` chosen in the
-/// ribbon, and the length from `group` (packed, to the group's target) or, without one, as much
+/// ribbon, whose height limits bound the pointer's, and the length from `group` (packed, to the group's target) or, without one, as much
 /// as the segment holds at that height. `None` while the pointer is closer than one height step.
 pub(crate) fn request(
     target_copper: &Value,
@@ -524,7 +528,7 @@ pub(crate) fn request(
     (board, revision): (Uuid, u64),
     dry_run: bool,
 ) -> Option<Value> {
-    let height = height_nm(offset_nm)?.min(options.max_height_nm.unwrap_or(i64::MAX));
+    let height = height_nm(offset_nm)?.max(options.min_height_nm.unwrap_or(0)).min(options.max_height_nm.unwrap_or(i64::MAX));
     let mut params = target_copper.clone();
     params["board"] = json!(board);
     params["expected_revision"] = json!(revision);
@@ -532,6 +536,9 @@ pub(crate) fn request(
     params["side"] = json!(side(offset_nm, options.both_sides));
     if let Some(spacing) = options.spacing_nm {
         params["spacing_nm"] = json!(spacing);
+    }
+    if let Some(least) = options.min_height_nm {
+        params["amplitude_min_nm"] = json!(least);
     }
     if let Some(pitch) = options.pitch_nm {
         params["bump_pitch_nm"] = json!(pitch);
@@ -977,6 +984,7 @@ pub(super) fn prepare_preview(
     let group = tune.group().map(|group| group.id);
     let options = Options {
         spacing_nm: tune.spacing.value_nm,
+        min_height_nm: tune.min_height.value_nm,
         max_height_nm: tune.max_height.value_nm,
         pitch_nm: tune.pitch.value_nm,
         both_sides: tune.both_sides,

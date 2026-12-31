@@ -415,9 +415,9 @@ fn round_bumps_reach_the_length_and_keep_the_spacing() {
     }
 }
 
-/// The lowest round bump is one pitch high and takes two pitches of track.
+/// The lowest round bump with a full half circle is one pitch high and takes two pitches of track.
 #[test]
-fn the_lowest_round_bump_is_one_pitch_high() {
+fn a_half_circle_bump_is_one_pitch_high() {
     let tight = Spec { width_nm: 150_000, spacing_nm: 450_000, amplitude_max_nm: 600_000, ..round(1) };
     let end = |x_nm| Point { x_nm, y_nm: 0 };
     let most = capacity(&Spec { end: end(2_400_000), ..tight }).unwrap();
@@ -432,7 +432,42 @@ fn the_lowest_round_bump_is_one_pitch_high() {
     // Without anything at the ends to keep clear of, two pitches of track are enough.
     assert!(capacity(&Spec { end: end(1_200_000), leads_nm: Some((0, 0)), ..tight }).is_ok());
     assert!(capacity(&Spec { end: end(1_199_000), leads_nm: Some((0, 0)), ..tight }).unwrap_err().contains("at least 1200000 nm"));
-    assert!(plan(&Spec { amplitude_max_nm: 599_999, ..tight }).unwrap_err().contains("below the minimum amplitude 600000 nm"));
+}
+
+/// Round bumps lower than their half circle become waves of the same radius, down to 10 um. They add
+/// what is asked, are as high as reported, take less track and stay smooth.
+#[test]
+fn low_round_bumps_are_waves_of_the_same_radius() {
+    for (x_nm, y_nm) in [(20_000_000, 0), (14_142_135, 14_142_137), (-17_320_509, 9_999_998)] {
+        for spacing_nm in [1_000, 200_000, 450_000] {
+            for height in [10_000, 50_000, 150_000, 200_999] {
+                let base = Spec { end: Point { x_nm, y_nm }, width_nm: 150_000, spacing_nm, amplitude_max_nm: height, ..round(1) };
+                let most = capacity(&base).unwrap();
+                for layout in [Layout::Spread, Layout::Packed] {
+                    let plan = plan(&Spec { add_nm: most, layout, ..base }).unwrap();
+                    let case = format!("{x_nm} {spacing_nm} {height} {layout:?}");
+                    assert_eq!(plan.amplitude_nm.1, height, "{case}");
+                    assert!((plan.added_nm - most as f64).abs() <= 2. * plan.bumps as f64, "{case}: {} for {most}", plan.added_nm);
+                    let (first, second) = (plan.arcs[0], plan.arcs[1]);
+                    let radius = |arc: &PathArc| {
+                        let at = plan.points[arc.segment];
+                        ((at.x_nm - arc.center.x_nm) as f64).hypot((at.y_nm - arc.center.y_nm) as f64)
+                    };
+                    let expected = plan.chamfer_nm as f64;
+                    assert!((radius(&first) - expected).abs() < 4. && (radius(&second) - expected).abs() < 4., "{case}");
+                }
+            }
+        }
+    }
+    let tight = Spec { width_nm: 150_000, spacing_nm: 450_000, amplitude_max_nm: 100_000, ..round(1) };
+    let one = Spec { end: Point { x_nm: 900_000, y_nm: 0 }, leads_nm: Some((0, 0)), ..tight };
+    assert!(capacity(&one).is_ok(), "a low bump takes less than two pitches, 1200000 nm");
+    // Without a requested minimum a small addition gets one low bump; with one it is refused.
+    let little = Spec { amplitude_max_nm: 1_000_000, add_nm: 50_000, ..tight };
+    let low = plan(&little).unwrap();
+    assert!(low.bumps == 1 && low.amplitude_nm.1 < 600_000, "{low:?}");
+    assert!(plan(&Spec { amplitude_min_nm: Some(600_000), ..little }).unwrap_err().contains("less than one bump of amplitude 600000 nm"));
+    assert!(plan(&Spec { amplitude_min_nm: Some(9_999), ..little }).unwrap_err().contains("at least 10000 nm"));
 }
 
 /// A bump pitch sets the distance between bumps in both layouts, and one the spacing does not

@@ -448,7 +448,7 @@ impl PcbApp {
     /// on the pointer's side or alternate on both. A typed length confirmed with Enter or by leaving the
     /// changed field applies to the next preview; a refused one is reported in the status bar
     /// with the field restored. The live targets are `routing_size:{view}:tune_spacing`,
-    /// `…:tune_max_height`, `…:tune_pitch` and `routing_size:{view}:tune_sides` with its rows `…:tune_sides:one` and `…:tune_sides:both`.
+    /// `…:tune_min_height`, `…:tune_max_height`, `…:tune_pitch` and `routing_size:{view}:tune_sides` with its rows `…:tune_sides:one` and `…:tune_sides:both`.
     pub(super) fn tune_controls(&mut self, ui: &mut egui::Ui, compact: bool) {
         let unit = self.preferences.units;
         let view = self.views.active.id();
@@ -457,6 +457,7 @@ impl PcbApp {
         tune.unit = unit;
         let fields = [
             (&mut tune.spacing, "Spacing", "tune_spacing", "Meander spacing"),
+            (&mut tune.min_height, "Min height", "tune_min_height", "Lowest meander bump"),
             (&mut tune.max_height, "Max height", "tune_max_height", "Highest meander bump"),
             (&mut tune.pitch, "Pitch", "tune_pitch", "Distance between meander bumps"),
         ];

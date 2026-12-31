@@ -5,8 +5,9 @@
 //! [`Corners::Round`] bumps end in a half circle whose diameter is one pitch (`width + spacing`,
 //! centerline to centerline), so their two legs are exactly the spacing apart. A quarter circle of
 //! the same radius `r` leads in and out, and two neighbouring bumps on one side with no gap between
-//! them join in the same half circle. A bump of amplitude `A` adds `2A - 4r(2 - pi/2)` and is at
-//! least one pitch high.
+//! them join in the same half circle. A bump of amplitude `A` adds `2A - 4r(2 - pi/2)`. A bump lower
+//! than one pitch is a wave of the same radius: its arcs turn by less than a quarter circle, the angle
+//! `t` with `cos t = 1 - A/2r`, take `4r sin t` of track and add `4r(t - sin t)`.
 //!
 //! [`Corners::Chamfer`] bumps are rectangular with corners cut at 45 degrees. Each bump rises perpendicular to the segment, runs across its top and returns
 //! to the segment's line, so a bump of amplitude `A` with corner cut `c` adds
@@ -48,6 +49,9 @@ impl Side {
     pub const ALL: [&'static str; 3] = ["left", "right", "both"];
 }
 
+/// The lowest round bump. Lower ones would vanish in the rounding to whole nanometres.
+const MIN_ROUND_HEIGHT_NM: i64 = 10_000;
+
 /// The shape of the bumps.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -74,7 +78,36 @@ impl Corners {
 
     /// Length one bump of amplitude `amplitude` adds with corner cut or radius `cut`.
     fn gain(self, amplitude: f64, cut: f64) -> f64 {
-        2. * amplitude - self.loss(cut)
+        match self.turn(amplitude, cut) {
+            Some(turn) => 4. * cut * (turn - turn.sin()),
+            None => 2. * amplitude - self.loss(cut),
+        }
+    }
+
+    /// How far each arc of a round bump lower than its half circle turns, in radians. `None` for
+    /// bumps with straight legs and quarter circles, and for corner cuts.
+    fn turn(self, amplitude: f64, cut: f64) -> Option<f64> {
+        (self == Self::Round && amplitude < 2. * cut).then(|| (1. - amplitude.max(0.) / (2. * cut)).acos())
+    }
+
+    /// The amplitude at which one bump adds `gain`, the inverse of [`Self::gain`].
+    fn amplitude_for(self, gain: f64, cut: f64) -> f64 {
+        let straight = (gain + self.loss(cut)) / 2.;
+        if self.turn(straight, cut).is_none() {
+            return straight;
+        }
+        let (mut low, mut high) = (0., 2. * cut);
+        for _ in 0..64 {
+            let middle = (low + high) / 2.;
+            if self.gain(middle, cut) < gain { low = middle } else { high = middle }
+        }
+        high
+    }
+
+    /// The track one corner of a bump takes along the segment: the whole cut or radius, or less for
+    /// a round bump lower than its half circle.
+    pub(super) fn reach(self, amplitude: i64, cut: i64) -> i64 {
+        self.turn(amplitude as f64, cut as f64).map_or(cut, |turn| ((cut as f64 * turn.sin()).ceil() as i64).clamp(1, cut))
     }
 
     /// Most path points one bump takes.
@@ -119,7 +152,8 @@ pub struct Spec {
     /// Not used by [`Corners::Round`].
     pub chamfer_nm: Option<i64>,
     /// Smallest bump height (centerline offset of a bump's top from the segment's line);
-    /// `None` uses the floor: one pitch plus one corner cut, or one pitch for round bumps.
+    /// `None` is one pitch plus one corner cut, the least a chamfered bump can have. For round bumps
+    /// `None` prefers bumps of at least one pitch and goes lower where that is what fits.
     pub amplitude_min_nm: Option<i64>,
     /// Largest bump height.
     pub amplitude_max_nm: i64,
@@ -264,9 +298,8 @@ pub fn plan(spec: &Spec) -> Result<Meander, String> {
     if spec.add_nm <= 0 {
         return Err(format!("the length to add must be positive; it is {} nm", spec.add_nm));
     }
-    let Room { pitch, chamfer, leg_pitch, stride, min, length, ranged, low, high, window, fit, point_limited } = room(spec)?;
+    let Room { pitch, chamfer, min, least, length, ranged, low, high, window, fit, point_limited, .. } = room(spec)?;
     let (dx, dy) = ((spec.end.x_nm - spec.start.x_nm) as f64, (spec.end.y_nm - spec.start.y_nm) as f64);
-    let span = |n: usize| (n as i64 - 1) * stride + leg_pitch + 2 * chamfer;
     let (add, loss) = (spec.add_nm as f64, spec.corners.loss(chamfer as f64));
     let most = spec.corners.gain(spec.amplitude_max_nm as f64, chamfer as f64);
     let too_much = || {
@@ -288,7 +321,14 @@ pub fn plan(spec: &Spec) -> Result<Meander, String> {
         )
     };
     // The summed bump heights that add exactly `add` with `n` bumps.
-    let total = |n: usize| ((add + n as f64 * loss) / 2.).round() as i64;
+    let total = |n: usize| {
+        let each = spec.corners.amplitude_for(add / n as f64, chamfer as f64);
+        if spec.corners.turn(each, chamfer as f64).is_some() {
+            (n as f64 * each).round() as i64
+        } else {
+            ((add + n as f64 * loss) / 2.).round() as i64
+        }
+    };
     let bumps = match spec.layout {
         Layout::Packed => {
             // A nanometre of slack keeps float rounding from asking for one more bump than needed.
@@ -306,7 +346,8 @@ pub fn plan(spec: &Spec) -> Result<Meander, String> {
     }
     let (base, extra) = (total / bumps as i64, (total % bumps as i64) as usize);
     let top = base + i64::from(extra > 0);
-    if base < min {
+    if base < least {
+        let min = least;
         let least = spec.corners.gain(min as f64, chamfer as f64);
         return Err(if bumps == 1 {
             format!("{} nm is less than one bump of amplitude {min} nm adds ({least:.0} nm); lower amplitude_min_nm or spacing", spec.add_nm)
@@ -333,7 +374,10 @@ pub fn plan(spec: &Spec) -> Result<Meander, String> {
     }
     // Where each bump's base starts along the segment: packed in the middle, or spread with
     // equal whole-nanometre gaps, never tighter than the packed gap of one pitch.
-    let base_width = leg_pitch + 2 * chamfer;
+    let reach = spec.corners.reach(top, chamfer);
+    let (leg_pitch, stride) = strides(spec, pitch, reach);
+    let base_width = leg_pitch + 2 * reach;
+    let span = |n: usize| (n as i64 - 1) * stride + base_width;
     let packed = |bump: usize| low + ((window - span(bumps) as f64) / 2.).floor() as i64 + stride * bump as i64;
     let gap = (high.floor() as i64 - low - bumps as i64 * base_width) / bumps as i64;
     let starts: Vec<i64> = (0..bumps)
@@ -358,19 +402,21 @@ pub fn plan(spec: &Spec) -> Result<Meander, String> {
             Side::Both if bump % 2 == 0 => 1,
             Side::Both => -1,
         };
-        let up = start + chamfer;
+        let up = start + reach;
         let down = up + leg_pitch;
         if spec.corners == Corners::Round {
             // Rising on the left turns left into the bump, right around its top and left out of it.
             let (turn, over) =
                 if sign > 0 { (Direction::Counterclockwise, Direction::Clockwise) } else { (Direction::Clockwise, Direction::Counterclockwise) };
             let at = |along: i64, across: i64| place(along, sign * across);
-            path.line(at(up - chamfer, 0));
-            path.arc(at(up, chamfer), (up - chamfer, sign * chamfer), at(up - chamfer, chamfer), turn)?;
-            path.line(at(up, amplitude - chamfer));
-            path.arc(at(down, amplitude - chamfer), (up + chamfer, sign * (amplitude - chamfer)), at(up + chamfer, amplitude - chamfer), over)?;
-            path.line(at(down, chamfer));
-            path.arc(at(down + chamfer, 0), (down + chamfer, sign * chamfer), at(down + chamfer, chamfer), turn)?;
+            // A bump below two radii has no straight legs: its arcs meet halfway up.
+            let (foot, shoulder) = if amplitude < 2 * chamfer { (amplitude / 2, amplitude / 2) } else { (chamfer, amplitude - chamfer) };
+            path.line(at(up - reach, 0));
+            path.arc(at(up, foot), (up - reach, sign * chamfer), at(up - reach, chamfer), turn)?;
+            path.line(at(up, shoulder));
+            path.arc(at(down, shoulder), (up + reach, sign * (amplitude - chamfer)), at(up + reach, amplitude - chamfer), over)?;
+            path.line(at(down, foot));
+            path.arc(at(down + reach, 0), (down + reach, sign * chamfer), at(down + reach, chamfer), turn)?;
             continue;
         }
         for (along, across) in [
@@ -407,14 +453,10 @@ struct Room {
     pitch: i64,
     /// The corner cut, or the radius of round corners.
     chamfer: i64,
-    /// Centerline distance between neighbouring legs: one pitch plus two corner cuts, or the
-    /// diameter of a round bump's half circle.
-    leg_pitch: i64,
-    /// Distance from one bump to the next where they are packed: two leg pitches, or the
-    /// requested bump pitch.
-    stride: i64,
-    /// The smallest bump height allowed.
+    /// The smallest bump height that several bumps are chosen for.
     min: i64,
+    /// The smallest bump height allowed, `min` unless round bumps have no requested one.
+    least: i64,
     /// The segment's length.
     length: f64,
     /// Whether `from_nm` or `to_nm` limits where bumps go.
@@ -430,6 +472,14 @@ struct Room {
     point_limited: bool,
 }
 
+/// Centerline distance between neighbouring legs, one pitch plus two corner cuts or a round bump's
+/// two arcs, and the distance from one bump to the next where they are packed: two of these, or the
+/// requested bump pitch. `reach` is [`Corners::reach`].
+fn strides(spec: &Spec, pitch: i64, reach: i64) -> (i64, i64) {
+    let legs = if spec.corners == Corners::Round { 2 * reach } else { pitch + 2 * reach };
+    (legs, spec.bump_pitch_nm.unwrap_or(2 * legs))
+}
+
 /// Check the spacing, corner cut, amplitude limits and range of `spec` and find how many bumps
 /// its segment holds. Refuses, with a reason that names the limit, as [`plan`] documents; the
 /// length to add is not looked at.
@@ -441,15 +491,21 @@ fn room(spec: &Spec) -> Result<Room, String> {
     if !round && spec.chamfer_nm.is_some_and(|c| c < 1 || c > pitch / 2) {
         return Err(format!("chamfer_nm must be from 1 to half the pitch (width plus spacing), {} nm", pitch / 2));
     }
-    let (leg_pitch, floor) = if round { (2 * chamfer, 2 * chamfer) } else { (pitch + 2 * chamfer, pitch + chamfer) };
-    let stride = spec.bump_pitch_nm.unwrap_or(2 * leg_pitch);
+    // The highest bump allowed takes the most track.
+    let reach = spec.corners.reach(spec.amplitude_max_nm, chamfer);
+    let (leg_pitch, stride) = strides(spec, pitch, reach);
+    let floor = if round { MIN_ROUND_HEIGHT_NM } else { pitch + chamfer };
     if stride < 2 * leg_pitch {
         return Err(format!("bump_pitch_nm must be at least {} nm at this width and spacing; lower the spacing for a smaller one", 2 * leg_pitch));
     }
-    let min = spec.amplitude_min_nm.unwrap_or(floor);
+    let least = spec.amplitude_min_nm.unwrap_or(floor);
+    let min = if round && spec.amplitude_min_nm.is_none() { (2 * chamfer).min(spec.amplitude_max_nm).max(floor) } else { least };
     if min < floor {
-        let made_of = if round { "width plus spacing" } else { "width plus spacing plus one corner cut" };
-        return Err(format!("amplitude_min_nm must be at least {floor} nm ({made_of}) so the bump's corners keep the spacing"));
+        return Err(if round {
+            format!("amplitude_min_nm must be at least {floor} nm")
+        } else {
+            format!("amplitude_min_nm must be at least {floor} nm (width plus spacing plus one corner cut) so the bump's corners keep the spacing")
+        });
     }
     if spec.amplitude_max_nm < min {
         return Err(format!("amplitude_max_nm {} nm is below the minimum amplitude {min} nm", spec.amplitude_max_nm));
@@ -468,12 +524,12 @@ fn room(spec: &Spec) -> Result<Room, String> {
     let low = from.max(lead_in);
     let high = to.min(length - lead_out as f64);
     let window = high - low as f64;
-    let by_length = (window - (leg_pitch + 2 * chamfer) as f64) / stride as f64 + 1.;
+    let one = leg_pitch + 2 * reach;
+    let by_length = (window - one as f64) / stride as f64 + 1.;
     let by_points = spec.max_points.saturating_sub(2) / spec.corners.points();
     let fit = if by_length >= 1. { (by_length.floor() as usize).min(by_points) } else { 0 };
     let point_limited = by_length >= 1. && by_points <= by_length.floor() as usize;
     if fit == 0 {
-        let one = leg_pitch + 2 * chamfer;
         return Err(if ranged {
             format!(
                 "from_nm {from} to {to:.0} nm leaves {:.0} nm for bumps on the {length:.0} nm segment, after the straight track kept at the segment's ends; one bump needs at least {} nm",
@@ -481,8 +537,10 @@ fn room(spec: &Spec) -> Result<Room, String> {
                 one
             )
         } else {
-            // Everything scales with the pitch, and no lead-in is longer than one.
-            let fitting = (length * pitch as f64 / (one + 2 * pitch) as f64).floor() as i64 - spec.width_nm;
+            // Everything scales with the pitch, and no lead-in is longer than one. A low round bump is
+            // counted at its full width, since its width shrinks less than the pitch.
+            let full = if round { 4 * chamfer } else { one };
+            let fitting = (length * pitch as f64 / (full + 2 * pitch) as f64).floor() as i64 - spec.width_nm;
             let hint = if spec.chamfer_nm.is_none() && fitting >= spec.width_nm {
                 format!("; spacing_nm {fitting} nm or less fits one")
             } else {
@@ -494,7 +552,7 @@ fn room(spec: &Spec) -> Result<Room, String> {
             )
         });
     }
-    Ok(Room { pitch, chamfer, leg_pitch, stride, min, length, ranged, low, high, window, fit, point_limited })
+    Ok(Room { pitch, chamfer, min, least, length, ranged, low, high, window, fit, point_limited })
 }
 
 /// The most centerline length, rounded down to the nanometre, that the segment of `spec` holds

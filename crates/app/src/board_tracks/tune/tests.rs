@@ -200,7 +200,13 @@ fn the_request_follows_the_group_and_the_options() {
         &copper,
         Some(&member),
         -1_234_567.,
-        Options { spacing_nm: Some(300_000), max_height_nm: Some(800_000), pitch_nm: Some(2_000_000), both_sides: false },
+        Options {
+            spacing_nm: Some(300_000),
+            min_height_nm: Some(100_000),
+            max_height_nm: Some(800_000),
+            pitch_nm: Some(2_000_000),
+            both_sides: false,
+        },
         Some(group),
         (board, 7),
         true,
@@ -209,7 +215,7 @@ fn the_request_follows_the_group_and_the_options() {
     assert_eq!(
         grouped,
         json!({"track": track, "board": board, "expected_revision": 7, "amplitude_max_nm": 800_000, "side": "right",
-            "spacing_nm": 300_000, "bump_pitch_nm": 2_000_000, "group": group, "member": member, "layout": "packed", "dry_run": true})
+            "spacing_nm": 300_000, "amplitude_min_nm": 100_000, "bump_pitch_nm": 2_000_000, "group": group, "member": member, "layout": "packed", "dry_run": true})
     );
     let free = request(&copper, Some(&member), 2_000_000., Options { both_sides: true, ..Options::default() }, None, (board, 7), false).unwrap();
     assert_eq!(

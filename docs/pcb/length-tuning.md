@@ -44,7 +44,8 @@ commands from the canvas.
     [length-matching group](../formats/matching-groups.md) to the group's target. See
     [Tuning to a matching group](#tuning-to-a-matching-group).
 - `amplitude_max_nm` (required) and `amplitude_min_nm` bound the bump height, from the
-  segment's centerline to the bump top's centerline.
+  segment's centerline to the bump top's centerline. Chamfered bumps have a least height, see
+  [Geometry](#geometry). Round bumps can be as low as 10 µm.
 - `at_most: true`, with `add_length_nm` only, makes the length a cap: the meander adds the most
   it can up to that length instead of being refused. Where the segment (or the `from_nm` to
   `to_nm` range) cannot hold it within `amplitude_max_nm`, that is as many bumps as fit, each
@@ -155,8 +156,11 @@ With `corners: "round"`, each bump rises perpendicular to the segment and turns 
 circle whose diameter is the pitch: the width plus the spacing, centerline to centerline. So
 `spacing_nm` alone sets the curves, and no corner radius is involved. A quarter circle of the
 same radius `r` leads in and out, and neighbouring bumps one pitch apart on the same side join
-in the same half circle. One bump adds `2A − 4r(2 − π/2)`, takes two pitches of track and is at
-least one pitch high. The arcs become circular tracks in the same undo step. An odd pitch is rounded up a nanometre, so the spacing
+in the same half circle. One bump adds `2A − 4r(2 − π/2)` and takes two pitches of track.
+A bump lower than one pitch has no room for the half circle and becomes a wave: arcs of the same
+radius that turn by less than a quarter circle, `t` with `cos t = 1 − A/2r`. It adds `4r(t − sin t)` and
+takes `4r sin t` of track. Without `amplitude_min_nm` the command prefers bumps of at least one pitch
+and uses lower ones where the length or `amplitude_max_nm` calls for them. The arcs become circular tracks in the same undo step. An odd pitch is rounded up a nanometre, so the spacing
 is never undercut. A board with teardrops refuses `round`, as every arc edit does.
 
 With `corners: "chamfer"`, each bump rises perpendicular to the segment, runs across its top and returns to the line.
@@ -368,7 +372,8 @@ pointer inside the canvas.
   A last line gives the bumps' height and, with several, their pitch.
 - **Options**, in the ribbon in place of the track and via sizes, under **Layer & tuning**:
   **Spacing**, the meander's
-  `spacing_nm` (**Auto** follows the rules as the command's default does); **Max height**, which
+  `spacing_nm` (**Auto** follows the rules as the command's default does); **Min height**, the least a bump may
+  have, also with the pointer closer to the track (`amplitude_min_nm`); **Max height**, which
   no bump exceeds however far out the pointer is (**Auto** has no limit); **Pitch**, the distance
   from one bump to the next (`bump_pitch_nm`); and **Bumps**, on
   **One side** (the pointer's) or alternating on **Both sides**.
@@ -376,7 +381,7 @@ pointer inside the canvas.
 Each preview is a `dry_run` on the view's copper worker, and the click submits the same request
 with `expected_revision`, as the pair tool does; an edit made since the preview refuses it. The
 tool and its options are live MCP targets: `toolbar:Route:menu:Tune length`,
-`routing_size:{view}:tune_spacing`, `…:tune_max_height`, `…:tune_pitch`,
+`routing_size:{view}:tune_spacing`, `…:tune_min_height`, `…:tune_max_height`, `…:tune_pitch`,
 `routing_size:{view}:tune_sides` with its rows
 `…:tune_sides:one` and `…:tune_sides:both`, and the `canvas_menu:{view}:route_tune:…` rows.
 `inspect_editor` reports the armed tool as `board.route_tool: "tune"`.
