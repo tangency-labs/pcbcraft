@@ -1443,6 +1443,12 @@ impl State {
         self.loop_removal_preview()
     }
 
+    /// The rounded joints of the current route, for interactive routing tests.
+    #[cfg(test)]
+    pub(crate) fn joint_preview_for_test(&self) -> Option<pcbcraft_engine::board::track::preparation::JointPreview> {
+        self.preparation.joint_preview()
+    }
+
     /// Current hover preview target and contact flag, for mid-segment snapping tests.
     #[cfg(test)]
     pub(crate) fn preview_target_for_test(&self) -> Option<(Point, bool)> {

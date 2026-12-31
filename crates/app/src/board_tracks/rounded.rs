@@ -122,4 +122,21 @@ mod tests {
         let sharp = RoundedPath::new(&points, &["top"; 3], |_| 250_000, 2 * MM, &[(1, 0), (2, 0)], 100.);
         assert_eq!(sharp.lines(0..3)[0].1.iter().filter(|at| **at == p(10, 0)).count(), 2);
     }
+
+    /// An arc at a joint takes the place of the route's first or last point, in route direction.
+    #[test]
+    fn joints_replace_the_ends_of_the_path() {
+        // The route runs from (0, 0) to (10, 0). It continues a track from above and ends on one
+        // that goes down.
+        let ends = [p(0, -10), p(0, 0), p(10, 0), p(10, 10)];
+        let joined = RoundedPath::new(&ends, &["top"; 3], |_| 250_000, 2 * MM, &[], 100.);
+        let layer = Uuid::from_u128(1);
+        let track = |start, end| Track { id: Uuid::nil(), locked: false, layer, width_nm: 250_000, start, end };
+        let segments: Vec<Track> = ends.windows(2).map(|pair| track(pair[0], pair[1])).collect();
+        let arcs: Vec<_> = preview(&segments, 2 * MM, &[]).arcs.into_iter().map(|(vertex, arc)| (vertex - 1, arc)).collect();
+        let path = RoundedPath::new(&ends[1..3], &["top"], |_| 250_000, 2 * MM, &[], 100.).with_joints(&arcs, 100.);
+        let line = path.lines(0..1).remove(0).1;
+        assert_eq!((line.first(), line.last()), (Some(&p(0, -2)), Some(&p(10, 2))));
+        assert_eq!(line, [joined.vertices[1].clone(), joined.vertices[2].clone()].concat());
+    }
 }
