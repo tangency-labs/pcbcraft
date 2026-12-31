@@ -51,8 +51,9 @@ pub(super) struct Edit {
     residual_summary: Option<String>,
     /// Differences left after Apply; `None` before Apply or when the comparison failed.
     remaining: Option<usize>,
-    /// Deferred relinks still waiting in the post-Apply report: live schematic ID to prior PCB owner.
-    residual_relinks: BTreeMap<u64, u64>,
+    /// Relinks in the current report, before or after Apply: live part ID to the prior ID that
+    /// still owns its footprint.
+    prior_owners: BTreeMap<u64, u64>,
 }
 
 /// Frozen report text and the part instances it describes, independently of approval.
@@ -129,12 +130,12 @@ impl Edit {
                 let differences = residual.differences();
                 let count = differences.change_count();
                 self.residual_summary = Some(if count == 1 { "1 remaining difference.".into() } else { format!("{count} remaining differences.") });
-                self.residual_relinks = relinked_owners(&differences);
+                self.prior_owners = relinked_owners(&differences);
                 self.report = report_entries(&differences, &[]);
             }
             Err(error) => {
                 self.residual_summary = Some(format!("Could not compare the updated PCB: {error}. Choose Review again to retry."));
-                self.residual_relinks.clear();
+                self.prior_owners.clear();
                 self.report.clear();
             }
         }
@@ -154,7 +155,7 @@ impl Edit {
         }
         self.plan = None;
         self.confirm_removals = false;
-        self.residual_relinks.clear();
+        self.prior_owners.clear();
     }
 }
 
@@ -194,7 +195,7 @@ impl PcbApp {
             revealed: None,
             residual_summary: None,
             remaining: None,
-            residual_relinks: BTreeMap::new(),
+            prior_owners: BTreeMap::new(),
         };
         if edit.phase == Phase::Review {
             edit.error = self.review_board_update(&mut edit).err();
@@ -234,7 +235,7 @@ impl PcbApp {
         edit.revealed = None;
         edit.residual_summary = None;
         edit.remaining = None;
-        edit.residual_relinks.clear();
+        edit.prior_owners = relinked_owners(&preview.differences());
         edit.report = report_entries(&preview.differences(), preview.change_choices);
         if edit.report.is_empty() {
             edit.report.push(ReportRow::new(form::Kind::Info, "PCB is up to date.".into(), [], None));
@@ -474,8 +475,7 @@ impl PcbApp {
                 && let (Some(board), Some(row)) = (edit.board, edit.report.get(index))
             {
                 let differences = preview.as_ref().map(|preview| preview.differences());
-                let review_relinks = differences.as_ref().filter(|_| edit.phase == Phase::Review).map(relinked_owners).unwrap_or_default();
-                let relinks = if edit.phase == Phase::Applied { &edit.residual_relinks } else { &review_relinks };
+                let relinks = &edit.prior_owners;
                 let board_parts = board_parts_for(&row.parts, relinks);
                 edit.revealed = project.as_deref().map(|p| (index, affected_parts(p, board, &row.parts, relinks, differences)));
                 self.views.probe_update_parts(edit.source.view(), board, &row.parts, &board_parts, &self.session);
@@ -790,7 +790,7 @@ fn report_entries(preview: &BoardUpdateDifferences<'_>, choices: &[ChangeChoice]
     rows
 }
 
-/// Map each relinked live component ID to its current physical owner before Apply.
+/// Map each part with an unapplied relink to the prior part ID that still owns its footprint.
 fn relinked_owners(preview: &BoardUpdateDifferences<'_>) -> BTreeMap<u64, u64> {
     preview
         .changes

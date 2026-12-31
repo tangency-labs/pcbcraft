@@ -654,6 +654,8 @@ pub struct PcbApp {
     views: EditorViews,
     windows: EditorWindows,
     integrated_titlebar: bool,
+    /// The OS draws the window buttons over integrated title bars (macOS).
+    system_window_buttons: bool,
     #[cfg(not(target_arch = "wasm32"))]
     assistant: assistant::Assistant,
     session: Session,
@@ -1008,8 +1010,10 @@ impl PcbApp {
     }
 
     /// Configure window controls in place, avoiding a whole-app move during desktop startup.
+    /// On macOS the system's own window buttons take the place of the bar's.
     pub fn set_integrated_titlebar(&mut self, enabled: bool) {
         self.integrated_titlebar = enabled;
+        self.system_window_buttons = enabled && cfg!(target_os = "macos");
     }
 
     /// Open `path` through the ordinary project-file worker when this window first draws,
@@ -3873,6 +3877,7 @@ impl PcbApp {
             }
         } else if !assistant_keys && !egui::Popup::is_any_open(ctx) && self.views.active.workspace == Workspace::Board {
             self.consume_inspection_edit_keys(ctx);
+            self.views.active.board.drc.shortcuts(ctx, &self.keymap);
             if self.views.active.board.drc.pending() && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
                 if self.views.active.board.drc.cancel() {
                     self.views.active.cancel_board_pending_frame();
@@ -5087,6 +5092,7 @@ impl PcbApp {
         let before = self.frame_state();
         self.end_library_pin_highlight();
         self.sync_style(&ctx);
+        shell::set_system_window_buttons(&ctx, self.system_window_buttons);
         // The window showing open command search draws it in place of its ribbon control.
         pcbcraft_chrome::controls::set_command_search_window(
             &ctx,
@@ -5165,6 +5171,9 @@ impl PcbApp {
             if had_deferred && !view.board.drc.has_deferred_frame_hint() {
                 view.cancel_board_pending_frame();
             }
+        }
+        if self.views.drop_stale_report_probe(&self.session) {
+            self.repaint_editors(&ctx);
         }
         self.finish_arrangement_action(&ctx);
         self.checkpoint_arrangements();

@@ -1,4 +1,4 @@
-//! MCP tool definitions and dispatch. Every tool wraps an engine or window command, or an inspection.
+//! MCP tool definitions and dispatch. Commands and inspections use the backend while bundled skills are local.
 
 use std::sync::Arc;
 
@@ -60,8 +60,16 @@ pub fn tool_definitions() -> Vec<Value> {
         tool(
             "list_commands",
             "List commands",
-            "Every available command, with its summary and parameters. Set `detail` to false for a compact list. Without a filter it stays within 40,000 characters: the most used commands with IDs and opening summary sentences, then less common ones with IDs and titles, then lines such as `{\"namespace\": \"pcb\", \"more\": 12, \"summary\": \"12 more pcb commands: use search\"}` that count the rest, which `filter` finds and `describe_commands` describes. Pass `structuredContent.next_cursor` as `cursor` without a filter to continue through opening summaries, including title-only previews. Stop when absent; on `catalog_changed`, omit both `cursor` and `if_none_match` to restart from the first page. With a filter, every hit carries its ID and opening summary sentence. `describe_command` gives the full descriptor for one command, and `describe_commands` describes several in one call. `filter` runs ranked keyword and EDA-synonym search across command IDs, titles and summaries and returns hits in ranked order; unless `detail` is false, the top 5 hits carry full summaries and parameter schemas (compact summaries for further hits) so a discovered command can be invoked in one round trip. A command this session refuses with `out_of_scope` carries `\"allowed\": false`; set `allowed_only` to true to leave those out. A second part gives the command API version, the catalog revision, the session scope and the optional features this build offers. Set `if_none_match` to a catalog revision you already hold: while it is still current and no `filter` is set, the reply is only `{\"unchanged\": true, \"catalog_revision\": ...}` (with `scope` in a scoped session), so reuse the list you have; a filtered search always returns its hits.",
+            "Start with skill_reference for pcbcraft-schematic before schematic work. Browse available commands, summaries and parameters. Set `detail` to false for a compact list. Without a filter it stays within 40,000 characters: the most used commands with IDs and opening summary sentences, then less common ones with IDs and titles, then lines such as `{\"namespace\": \"pcb\", \"more\": 12, \"summary\": \"12 more pcb commands: use search\"}` that count the rest, which `filter` finds and `describe_commands` describes. Pass `structuredContent.next_cursor` as `cursor` without a filter to continue through opening summaries, including title-only previews. Stop when absent; on `catalog_changed`, omit both `cursor` and `if_none_match` to restart from the first page. With a filter, every hit carries its ID and opening summary sentence. `describe_command` gives the full descriptor for one command, and `describe_commands` describes several in one call. `filter` runs ranked keyword and EDA-synonym search across command IDs, titles and summaries and returns hits in ranked order; unless `detail` is false, the top 5 hits carry full summaries and parameter schemas (compact summaries for further hits) so a discovered command can be invoked in one round trip. A command this session refuses with `out_of_scope` carries `\"allowed\": false`; set `allowed_only` to true to leave those out. A second part gives the command API version, the catalog revision, the session scope and the optional features this build offers. Set `if_none_match` to a catalog revision you already hold: while it is still current and no `filter` is set, the reply is only `{\"unchanged\": true, \"catalog_revision\": ...}` (with `scope` in a scoped session), so reuse the list you have; a filtered search always returns its hits.",
             json!({"filter": {"type": "string"}, "detail": {"type": "boolean", "default": true}, "allowed_only": {"type": "boolean", "default": false}, "if_none_match": {"type": "string"}, "cursor": {"type": "string"}}),
+            &[],
+            Effect::ReadOnly,
+        ),
+        tool(
+            "skill_reference",
+            "Read a PCBcraft skill",
+            "Read pcbcraft-schematic before designing or reviewing circuits. Omit skill to list the bundled guides.",
+            json!({"skill":{"type":"string","examples":crate::skills::names().collect::<Vec<_>>()}}),
             &[],
             Effect::ReadOnly,
         ),
@@ -116,7 +124,7 @@ pub fn tool_definitions() -> Vec<Value> {
         tool(
             "inspect_project",
             "Inspect the project",
-            "The open project and whether undo and redo can run. `board_view` places board footprints: `compatibility` (default) under `project.board`, `boards` under each `project.boards[]` entry without that copy, or `both`. `effective_fields: true` adds each schematic symbol's drawn fields with their sheet position, rotation and justification, including fields at the library default.",
+            "Inspect the project and undo history. Start with skill_reference for pcbcraft-schematic before schematic work. `board_view` places board footprints: `compatibility` (default) under `project.board`, `boards` under each `project.boards[]` entry without that copy, or `both`. `effective_fields: true` adds each schematic symbol's drawn fields with their sheet position, rotation and justification, including fields at the library default.",
             json!({
                 "board_view": {"type": "string", "enum": pcbcraft_engine::board::projection::BoardProjection::NAMES, "default": "compatibility"},
                 "effective_fields": {"type": "boolean", "default": false}
@@ -248,6 +256,7 @@ pub(crate) fn listing(commands: Value, catalog: &Catalog, scope: Option<SessionS
 /// of the whole unfiltered catalog and the session scope when the backend has one.
 pub(crate) fn about(catalog: &Catalog, scope: Option<SessionScope>) -> Value {
     let mut about = catalog.metadata().clone();
+    about["skill_reference"] = Value::Array(crate::skills::calls().collect());
     about["catalog_revision"] = Value::String(catalog.revision().to_owned());
     if let Some(scope) = scope {
         about["scope"] = json!(scope.as_str());
@@ -985,6 +994,7 @@ pub(crate) fn call_tool_with_cancel(
 ) -> Value {
     let recorder = &mut recorder;
     match name {
+        "skill_reference" => measure(recorder, serialize_slot, || crate::skills::reference(args)),
         "list_commands" => list_commands(backend, args, recorder),
         "describe_command" => describe_command(backend, args["command"].as_str().unwrap_or_default(), recorder),
         "describe_commands" => describe_commands(backend, args, recorder),

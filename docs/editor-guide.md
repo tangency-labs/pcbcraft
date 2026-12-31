@@ -575,6 +575,11 @@ symbol with a resistor simulation model connecting the net to a power symbol or 
 Resistor arrays and other custom symbols without a resistor simulation model still warn, and rail
 polarity and do-not-populate are not checked; use **Show** to navigate to an open pin and
 **Waive…** to accept the finding.
+ERC warns when local, global or power-symbol names differ only in case (for example `CLK`
+and `clk`) or when local and global labels use the same exact spelling (excluding power
+symbols). Both warnings compare names across sheets after resolving variables, even on
+separate nets, and exclude bus labels and hierarchical labels. **Show** selects the first
+listed label or power symbol. The check does not join or rename nets.
 **Waive…** [accepts a finding with a reason](schematic/erc-waivers.md), which takes it out of the count.
 Choose **Show** to navigate to a no-connect, unmatched label or pin-conflict finding.
 **Show pin conflict** opens the sheet and centers on the first participating pin, sheet pin
@@ -1622,7 +1627,26 @@ project reopening discards obsolete completions. Desktop checks run on bounded w
 same engine checker in cooperative batches. Live MCP `pcb.check_design` waits for
 its report without blocking editor input, and fails if its source changes or its
 request expires. A headless command still returns its report directly. The card
-lists 1,000 findings at a time; `counts` and `total` always cover every finding.
+lists 1,000 findings at a time; `counts` and `total` cover every matching finding.
+
+Type an exact **Net** name (including case and any sheet qualifier). Expand **Finding
+filters** to choose **Severity** and one or more entries under **Kind**. Use **Add net** for
+additional names. **Apply filters** starts on page one. **Clear filters** restores
+all findings. Warnings indicate incomplete checks, such as a missing board outline;
+other violations are errors. The overall counts and board status include both,
+even when no findings match. **Details** shows the checked revision, rule values and
+overall breakdown. Collapse **Finding filters** to give the list more room.
+
+By default DRC opens on the right, or below the board in a narrow workspace.
+Drag the divider to resize it. Use **DRC position** to dock on either side or float
+the card instead. Collapse and expand the card to reclaim space without resetting
+the filters, selected row or list scroll position.
+
+**Next** (**F3**) and **Previous** (**Shift+F3**) select and frame matches just like
+a click. In a browser use **F8** and **Shift+F8**. Change **Next finding** and
+**Previous finding** under Board in the shortcut settings. The position counts
+across pages, wrapping from the last match to the first and vice versa.
+
 When there are more, a row above the list shows the listed range and the total, such
 as "1001–2000 of 2500 findings", with **Previous page** and **Next page** (live
 targets `board_drc:{view}:page:previous` and `:next`). The buttons are disabled at
@@ -1630,8 +1654,9 @@ the first and last page respectively and while a check runs. A
 page runs the same read-only check again for the current board and lists the requested
 part of the same finding order, continuing after the last finding of the page before it,
 so the totals stay the same and late pages need no more memory than early ones; an
-out-of-date result does not page, and **Run again** checks the edited board from its
-first page. The rows and page buttons take keyboard focus with **Tab** and activate with
+out-of-date result does not page. **Run again** keeps the filters and looks for the
+selected finding by type, objects and location, starting on the first page. If it
+has gone, review continues at a remaining match when there is one. The rows and page buttons take keyboard focus with **Tab** and activate with
 **Enter** or **Space**, and the paging row wraps in a narrow pane. `pcb.check_design`
 reads the same pages with `limit` and either `offset` or the `after` cursor (see
 [Headless MCP](automation/headless-mcp.md)).

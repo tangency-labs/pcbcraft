@@ -134,9 +134,12 @@ Stable IDs always win. In recovery mode an accepted part whose ID is missing
 from the live project can pair with a board-eligible live part not already in
 accepted state. The designator must match exactly (including case), be unique
 on both sides and have no `?` placeholder. The pinned symbol revision must
-match and any explicitly chosen package and mapping must equal the accepted
-ones. A native Part with no selected package remains an ordinary addition
-with a missing-package blocker; recovery does not override that choice.
+match, and the accepted terminal set must equal the live symbol's pin numbers.
+If the terminals differ, even at the same symbol revision, the preview lists an
+addition and a removal instead of a relink. Any explicitly chosen package and
+mapping must equal the accepted ones. A native Part with no selected package
+remains an ordinary addition with a missing-package blocker; recovery does not
+override that choice.
 Recovery requires pinned packages and captured net display names and does not
 guess between duplicate matches. A `relinked` change gives
 `previous_part_instance` and the live `component`; its accepted metadata is
@@ -356,9 +359,10 @@ The same action highlights the affected symbols and existing
 footprints in open editors without selecting them for editing. Clicking a
 selectable change row's text toggles its checkbox instead. Connection
 messages reveal the parts at their ends, not the net itself. A proposed
-addition has no board geometry before it is placed. Another schematic pane
-can reveal the owning sheet; the pane that opened the review stays on its
-original document. The frozen plan remains open and **Assign footprint**
+addition has no board geometry before it is placed. A proposed relink shows the
+footprint it would recover; if Apply skips that relink, the applied report still
+shows it. Another schematic pane can reveal the owning sheet; the pane that
+opened the review stays on its original document. The frozen plan remains open and **Assign footprint**
 is still a separate action. If the design changes while the applied report
 is open, its rows can still be read, collapsed and copied. Choose **Review
 again** before navigating from a report on the changed design.

@@ -765,7 +765,8 @@ impl PcbApp {
             return Some(format!("{name}: Git connections are read-only; use Refresh or Disconnect"));
         }
         // Checked after the busy test: an idle source missing from the catalog failed to load.
-        let failed = !data.is_some_and(|s| s["available"] == true);
+        // A folder whose last read failed counts too, even while its last loaded library is shown.
+        let failed = !data.is_some_and(|s| s["available"] == true) || self.library_sources.kept_last_loaded(self.session.libraries(), id);
         #[cfg(not(target_arch = "wasm32"))]
         if matches!(action, Action::Check) {
             let reason = if data.is_some_and(|s| s["builtin"] == true) {
@@ -1431,7 +1432,12 @@ impl PcbApp {
                 rows.sort_by_cached_key(|(id, _, name)| (name.to_lowercase(), (*id).clone()));
                 for (id, data, name) in rows {
                     let registration = self.library_sources.registered.iter().find(|r| r.source == *id);
-                    let status = self.library_sources.statuses.get(id).filter(|s| s.as_str() != "Available").map(String::as_str);
+                    let kept = self.library_sources.kept_last_loaded(self.session.libraries(), id);
+                    let status = match self.library_sources.status(self.session.libraries(), id) {
+                        Some("Available") => None,
+                        Some("Loading…") if kept => Some("Loading… · Showing the library as last loaded."),
+                        text => text,
+                    };
                     let problems: Vec<_> = data.into_iter().flat_map(|s| s["problems"].as_array()).flatten().filter_map(Value::as_str).collect();
                     let problem = status.or_else(|| problems.first().copied());
                     // Counts follow Items and the item rows: the latest revision of each identity.
@@ -1447,7 +1453,7 @@ impl PcbApp {
                             fold: (count != "0").then_some(open),
                             selected: state.source.as_ref() == Some(id) && (state.kind == 0 || !open),
                             count: &count,
-                            readonly: builtin || registration.is_some_and(|r| !r.writable && !crate::IN_BROWSER),
+                            readonly: builtin || kept || registration.is_some_and(|r| !r.writable && !crate::IN_BROWSER),
                             problem,
                             icon: ToolIcon::Shared("folder"),
                             accessible: name,
@@ -1620,7 +1626,11 @@ impl PcbApp {
         } else {
             "Local files"
         };
-        let access = if registration.is_some_and(|r| r.writable) { "Writable" } else { "Read-only" };
+        let access = if registration.is_some_and(|r| r.writable) && !self.library_sources.kept_last_loaded(self.session.libraries(), source) {
+            "Writable"
+        } else {
+            "Read-only"
+        };
         let license = data.and_then(|s| s["license"].as_str()).unwrap_or("");
         ui.label(
             egui::RichText::new(format!("{kind} · {access}{}", if license.is_empty() { String::new() } else { format!(" · {license}") }))

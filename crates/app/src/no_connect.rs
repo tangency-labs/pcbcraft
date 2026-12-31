@@ -1,11 +1,11 @@
 //! Pin- and wire-attached original schematic marks and the read-only ERC report dialog.
 use crate::{Dialog, PcbApp, Selection, Tool, ViewInput, Workspace, editor_view::DocumentTarget, erc_waivers, schematic_canvas::Camera};
 use egui::{Painter, Pos2, Rect, Stroke, StrokeKind, Ui, vec2};
-use pcbcraft_chrome::{Tokens, controls, shell};
+use pcbcraft_chrome::{Tokens, automation, controls, shell};
 use pcbcraft_engine::{
     Project,
     erc::{
-        self,
+        self, label_names,
         pin_conflict::Endpoint,
         waivers::{Finding, FindingId, REMOVE, Stale, StaleWaiver, Waived},
     },
@@ -76,19 +76,27 @@ impl From<&WireAppearance> for Navigation {
     }
 }
 
-impl From<&erc::multiple_net_names::Anchor> for Navigation {
-    /// Select the power symbol or the label that brings the name; an object ID that does not parse
-    /// still centres on the anchor.
-    fn from(anchor: &erc::multiple_net_names::Anchor) -> Self {
-        let selection = match anchor.kind {
-            erc::multiple_net_names::AnchorKind::Power => Selection::one_symbol(anchor.object.clone()),
-            erc::multiple_net_names::AnchorKind::GlobalLabel | erc::multiple_net_names::AnchorKind::LocalLabel => anchor
-                .object
-                .strip_prefix("net-label-")
-                .and_then(|id| id.parse::<u64>().ok())
-                .map_or_else(Selection::default, Selection::one_net_label),
+impl Navigation {
+    /// An unrecognized label ID still centres on the anchor.
+    fn named(sheet: pcbcraft_engine::SheetTarget, at: Point, object: &str, power: bool) -> Self {
+        let selection = if power {
+            Selection::one_symbol(object.to_owned())
+        } else {
+            object.strip_prefix("net-label-").and_then(|id| id.parse::<u64>().ok()).map_or_else(Selection::default, Selection::one_net_label)
         };
-        Self { sheet: anchor.sheet, selection, at: anchor.at }
+        Self { sheet, selection, at }
+    }
+}
+
+impl From<&erc::multiple_net_names::Anchor> for Navigation {
+    fn from(anchor: &erc::multiple_net_names::Anchor) -> Self {
+        Self::named(anchor.sheet, anchor.at, &anchor.object, anchor.kind == erc::multiple_net_names::AnchorKind::Power)
+    }
+}
+
+impl From<&label_names::Placement> for Navigation {
+    fn from(at: &label_names::Placement) -> Self {
+        Self::named(at.sheet, at.at, &at.object, at.source == label_names::Source::Power)
     }
 }
 
@@ -348,6 +356,8 @@ fn rule_label(rule: &str) -> &'static str {
         erc::voltage_rating::VOLTAGE_RATING_EXCEEDED => "Voltage rating exceeded",
         erc::capacitor_polarity::RULE_ID => "Reversed capacitor",
         erc::multiple_net_names::RULE_ID => "Net has more than one name",
+        label_names::CASE_ONLY => "Names differ only in case",
+        label_names::LOCAL_GLOBAL => "Same name used by local and global labels",
         erc::missing_pull::RULE_ID => "Open-collector/emitter net has no pull resistor",
         "single_pin_net" => "Net has only one pin",
         "passive_only_net" => "Net has only passive pins",
@@ -469,6 +479,13 @@ impl<'a> Rows<'a> {
                 );
                 row(label, summary, finding.anchors.iter().map(Navigation::from).collect(), finding.rule)
             }
+            Finding::LabelNames(finding) => {
+                let names = finding.names.iter().map(|usage| usage.name.as_str()).collect::<Vec<_>>().join(", ");
+                let summary = format!("{names} · {} (warning)", rule_label(finding.rule));
+                let label = finding.names.first().map(|usage| usage.name.clone()).unwrap_or_default();
+                let first = finding.names.iter().find_map(|usage| usage.placements.first());
+                row(label, summary, first.map(Navigation::from).into_iter().collect(), finding.rule)
+            }
             Finding::MissingPull(finding) => {
                 let label = finding.net_name.clone();
                 let summary = format!("{label} · {} open-collector/emitter pin(s) without a pull resistor (warning)", finding.total_open_pins);
@@ -556,6 +573,9 @@ impl<'a> Rows<'a> {
         }
         for check in [report.single_pin_net(), report.passive_only_net()].into_iter().flatten() {
             rows.extend(check.findings.iter().map(|found| self.open(&found.key, None, &Finding::NetPopulation(found.clone()))));
+        }
+        if let Some(check) = report.label_names() {
+            rows.extend(check.findings.iter().map(|found| self.open(&found.key, None, &Finding::LabelNames(found.clone()))));
         }
         if let Some(ratings) = report.voltage_rating() {
             rows.extend(ratings.findings.iter().map(|found| self.open(&found.key, None, &Finding::VoltageRating(found.clone()))));
@@ -716,6 +736,17 @@ impl PcbApp {
                             ui.label(format!("Showing {} of {} pin conflicts.", conflicts.findings.len(), conflicts.total_findings));
                         }
                     }
+                    let labels = ran.label_names();
+                    if let Some(labels) = labels.filter(|report| report.total_findings > 0) {
+                        ui.label(format!("{}: {}", erc::LABEL_NAMES.title, labels.total_findings));
+                    }
+                    let omitted = |finding: &label_names::Finding| {
+                        finding.names.len() < finding.total_names || finding.names.iter().any(|u| u.placements.len() < u.total_placements)
+                    };
+                    let waived_omitted = ran.waived.iter().any(|w| matches!(&w.finding, Finding::LabelNames(finding) if omitted(finding)));
+                    if labels.is_some_and(|report| report.truncated || report.findings.iter().any(omitted)) || waived_omitted {
+                        ui.label("Some label findings, names or placements are omitted.");
+                    }
                     let not_checked = ratings.map_or(0, |report| report.total_not_checked);
                     if let Some(ratings) = ratings {
                         let (within, over) = (ratings.total_within_limit, ratings.total_findings);
@@ -762,6 +793,7 @@ impl PcbApp {
                     + ran.undriven_input().map_or(0, |report| report.findings.len())
                     + polarity.map_or(0, |report| report.findings.len())
                     + ran.multiple_net_names().map_or(0, |report| report.findings.len())
+                    + ran.label_names().map_or(0, |report| report.findings.len())
                     + ratings.map_or(0, |report| report.findings.len())
                     + ran.missing_pull().map_or(0, |report| report.findings.len())
                     + ran.single_pin_net().map_or(0, |report| report.findings.len())
@@ -781,7 +813,22 @@ impl PcbApp {
                     ui.horizontal(|ui| {
                         // A stale waiver has no finding to show.
                         let show = input.is_some() && !positions.is_empty();
-                        if !label.is_empty() && ui.add_enabled_ui(show, |ui| controls::button(ui, format!("Show {label}"))).inner.clicked() {
+                        let clicked = if matches!(issue, Some(label_names::CASE_ONLY | label_names::LOCAL_GLOBAL)) {
+                            let text = format!("Show {label}");
+                            let response = controls::bounded_button(ui, ("show_label", index), &text, 260., show)
+                                .on_hover_text(&text)
+                                .on_disabled_hover_text(&text);
+                            if let (Some(report), Some(Waiver::Add(id))) = (current_report, waiver)
+                                && let Some(labels) = report.label_names()
+                                && let Ok(i) = labels.findings.binary_search_by(|finding| finding.key.cmp(&id.key))
+                            {
+                                automation::publish(ui, &response, format!("erc_report:report:{}:label:{i}:show", report.revision));
+                            }
+                            response.clicked()
+                        } else {
+                            !label.is_empty() && ui.add_enabled_ui(show, |ui| controls::button(ui, format!("Show {label}"))).inner.clicked()
+                        };
+                        if clicked {
                             navigate = positions.first().cloned();
                         }
                         if let Some(target) = target

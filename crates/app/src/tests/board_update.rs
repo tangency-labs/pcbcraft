@@ -1673,3 +1673,101 @@ fn relink_reveal_resolves_placed_unplaced_detail_and_net_rows() {
     assert_eq!(h.state().views.board_highlight_for(pcb, &h.state().session), [footprint].into());
     assert_eq!(h.state().views.highlight_for(schematic, &h.state().session).symbols, [r1, r2].into());
 }
+
+/// After a partial Apply, a skipped relink still reveals the footprint held by its prior part ID,
+/// while an accepted one leaves the report and its footprint belongs to the new ID.
+#[test]
+fn relink_reveal_after_partial_apply_locates_skipped_footprints() {
+    for blocked in [false, true] {
+        let mut h = fixture(true);
+        add_assigned_resistor(&mut h);
+        place_first(&mut h, 3_000_000, 4_000_000);
+        let second = h.state().session.project().unwrap().components().last().unwrap().id();
+        edit(&mut h, PLACE_ASSIGNED_FOOTPRINT, json!({"component":second,"x_nm":20_000_000,"y_nm":4_000_000}));
+        edit(&mut h, pcbcraft_engine::INITIALIZE_UPDATE_BASELINE, json!({}));
+        let board = h.state().session.project().unwrap().board_target().unwrap();
+        let footprint_at = |h: &Harness<'_, PcbApp>, x_nm: i64| {
+            let view = h.state().session.project().unwrap().board_view(board).unwrap();
+            view.footprint_ids().find(|id| view.footprint_anchor(id).is_some_and(|at| at.x_nm == x_nm)).unwrap()
+        };
+        let [first_footprint, second_footprint] = [3_000_000, 20_000_000].map(|x| footprint_at(&h, x));
+        let old: Vec<_> = h.state().session.project().unwrap().symbols().iter().map(|s| s.id()).collect();
+        for id in old {
+            edit(&mut h, pcbcraft_engine::DELETE_SYMBOL, json!({"symbol":id}));
+        }
+        let place = |h: &mut Harness<'_, PcbApp>, reference: &str, x_nm: i64, y_nm: i64| {
+            edit(h, pcbcraft_engine::PLACE_RESISTOR, json!({"x_nm":x_nm,"y_nm":y_nm}));
+            let symbol = h.state().session.project().unwrap().symbols().last().unwrap().id();
+            edit(h, pcbcraft_engine::SET_SYMBOL_FIELDS, json!({"symbol":symbol,"reference":reference,"value":"1k"}));
+            symbol
+        };
+        let r1 = place(&mut h, "R1", 0, 0);
+        place(&mut h, "R2", 0, 40_000_000);
+        // A connection to a part without a footprint blocks R1's relink with it.
+        let r3 = blocked.then(|| {
+            let r3 = place(&mut h, "R3", 20_000_000, 0);
+            edit(&mut h, pcbcraft_engine::CONNECT_PINS, json!({"from":{"symbol":r1,"terminal":"1"},"to":{"symbol":r3,"terminal":"1"}}));
+            r3
+        });
+        let (schematic, pcb) = {
+            let app = h.state_mut();
+            let schematic = app.views.active.id();
+            let pcb = app.views.open_beside(schematic).unwrap();
+            app.views.switch_workspace(pcb, Workspace::Board, &app.session);
+            (schematic, pcb)
+        };
+        h.run();
+        open(&mut h);
+        click(&mut h, "Relink by designator");
+        let r1_row = "Relink footprint for R1: basic-components / resistor-0402 · r4.";
+        let r2_row = "Relink footprint for R2: basic-components / resistor-0603 · r4.";
+        let net_row = {
+            let preview = h.state().session.cached_board_update().unwrap();
+            let choice = |reference: &str| {
+                let row = preview.changes.components.iter().position(|change| preview.component(change.component()).unwrap().reference == reference);
+                preview.change_choices[row.unwrap()]
+            };
+            assert_eq!(choice("R1").blocked_by.is_some(), blocked);
+            assert!(choice("R2").blocked_by.is_none());
+            assert_ne!(choice("R1").id, choice("R2").id);
+            blocked.then(|| {
+                let net = preview.changes.added_nets.iter().find(|net| net.terminals.len() == 2).unwrap();
+                format!("Update connections — {}: R1.1, R3.1.", net.display_name.as_deref().unwrap())
+            })
+        };
+        if !blocked {
+            click(&mut h, r1_row);
+        }
+        click(&mut h, "Place new footprints after updating");
+        let before = h.state().session.revision();
+        click(&mut h, "Update PCB");
+        assert_eq!(h.state().session.revision(), before + 1);
+        h.get_by_label("PCB updated.");
+        assert_eq!([3_000_000, 20_000_000].map(|x| footprint_at(&h, x)), [first_footprint.clone(), second_footprint.clone()]);
+
+        // The skipped action and detail rows pair the live symbol with its retained footprint.
+        for label in [r1_row, "Previous footprint for R1: basic-components / resistor-0402 · r4. Previous mapping: Pin 1 → pad 1, Pin 2 → pad 2."]
+        {
+            click(&mut h, label);
+            h.get_by_label_contains("PCB  X 3.00  Y 4.00 mm");
+            assert!(h.query_by_label_contains("Not placed on PCB").is_none());
+            let app = h.state();
+            assert_eq!(app.views.board_highlight_for(pcb, &app.session), [first_footprint.clone()].into());
+            assert_eq!(app.views.highlight_for(schematic, &app.session).single_symbol(), Some(r1.as_str()));
+        }
+        // A skipped connection resolves each end separately.
+        if let (Some(net_row), Some(r3)) = (net_row, r3) {
+            click(&mut h, &net_row);
+            h.get_by_label_contains("PCB  X 3.00  Y 4.00 mm");
+            h.get_by_label_contains("Not placed on PCB");
+            let app = h.state();
+            assert_eq!(app.views.board_highlight_for(pcb, &app.session), [first_footprint].into());
+            assert_eq!(app.views.highlight_for(schematic, &app.session).symbols, [r1, r3].into());
+        }
+        assert!(h.query_by_label(r2_row).is_none());
+        let project = h.state().session.project().unwrap();
+        let live = project.components().find(|component| component.reference() == "R2").unwrap().id();
+        let owner = project.board_view(board).unwrap().footprint_part(&second_footprint).unwrap();
+        assert_eq!(format!("component-{owner}"), live);
+    }
+}

@@ -210,7 +210,7 @@ fn open_pin_with_resistor(electrical_type: ElectricalType) -> (Session, String, 
 
 /// Done test: wired open-collector and open-emitter pins with only an input on the net give one
 /// warning listing just the open pins with sheet positions. Running is read-only and
-/// deterministic, the run is the registry's last rule, and a reopened project gives the same report.
+/// deterministic, and a reopened project gives the same report.
 #[test]
 fn open_outputs_without_a_pull_warn_once_and_list_only_open_pins() {
     let mut session = pin_session();
