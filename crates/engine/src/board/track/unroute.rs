@@ -370,6 +370,8 @@ async fn build_accepted_cooperative(project: &Project) -> Option<BTreeMap<(u64, 
 
 /// Resolve intrinsic pad, track, and via net memberships cooperatively, including internal
 /// jumper-group pads (even on omitted-land plated barrels) and active explicit via intent.
+/// Without an accepted baseline, pads read the snapshot's electrical connectivity; if that
+/// cache is cold, building it for the whole project runs inside one unit.
 async fn build_membership_cooperative<'a>(
     view: BoardView<'a>,
     lands: &[Land],
@@ -454,6 +456,9 @@ async fn build_membership_cooperative<'a>(
     (membership, intent)
 }
 
+/// Return true when at least one placed footprint's definition declares a net tie, and false
+/// when no definition declares one or every declaring definition is unplaced. Yields before each
+/// definition, then before each footprint, and stops at the first match in either scan.
 async fn has_placed_net_ties_cooperative(project: &Project) -> bool {
     let board = &project.board;
     let mut any_def = false;

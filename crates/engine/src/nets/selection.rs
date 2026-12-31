@@ -251,6 +251,8 @@ impl Project {
 
     /// Resolve active persistent net identities cooperatively, reusing a caller-built
     /// accepted terminal index when present and yielding between registry and anchor steps.
+    /// The electrical connectivity build is not divided: with a nonempty registry and a cold
+    /// snapshot cache, the first `GraphBuilder` step builds it for the whole project in one poll.
     pub(crate) async fn board_intent_memberships_cooperative(
         &self,
         accepted: Option<&BTreeMap<(u64, &str), usize>>,

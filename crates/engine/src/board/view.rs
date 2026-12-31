@@ -1171,6 +1171,11 @@ fn attach_pad_copper(placed: &mut FootprintView<'_>) -> Result<(), String> {
     attach_pad_copper_to_pads(&placed.reference, &mut placed.pads, &placed.user_graphics)
 }
 
+/// Unite pad-owned copper artwork with its owner's land on each layer and keep the original land
+/// for apertures. Artwork without a pad owner is ignored. Every owner must be in `pads` and have
+/// a land on the artwork's layer, and the union must be valid and form one connected region;
+/// otherwise the error names `reference` and the pad. All unions are resolved before the first
+/// write, so an error leaves `pads` unchanged.
 fn attach_pad_copper_to_pads(reference: &str, pads: &mut [PadView], user_graphics: &[UserGraphicView]) -> Result<(), String> {
     use super::user_artwork::CopperOwner;
 

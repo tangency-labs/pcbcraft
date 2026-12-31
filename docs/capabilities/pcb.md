@@ -433,7 +433,7 @@
   Properties can set board-local text appearance or rename the shared designator. The changes
   appear in silkscreen output. Footprints without silkscreen reference lettering show an
   editor-only label that grows with zoom up to a fixed size. Modify › Tidy Reference Text and
-  `pcb.tidy_footprint_references` move default references clear of pads, other references and
+  `pcb.tidy_footprint_references` move default references clear of pads, open vias, other references and
   the board edge ([Tidy reference text](../pcb/tidy-reference-text.md)). With several footprints
   selected, Properties and `pcb.set_footprint_reference_settings` change or reset visibility,
   font, height, stroke width, rotation and alignment on all of them in one undo step, keeping
