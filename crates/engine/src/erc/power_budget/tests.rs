@@ -200,10 +200,16 @@ impl Harness {
         self.session.apply(PLACE_PART, &params).unwrap();
         let sym = self.session.project().unwrap().symbols().last().unwrap().clone();
         let sym_id = sym.id();
+        self.set_reference(&sym_id, reference, value);
+        sym_id
+    }
+
+    fn set_reference(&mut self, sym_id: &str, reference: &str, value: &str) {
+        let sheet = self.session.project().unwrap().sheet_target();
         let rev = self.session.revision();
         self.session
             .apply(
-                "schematic.set_symbol_fields",
+                crate::SET_SYMBOL_FIELDS,
                 &json!({
                     "sheet": sheet.id(),
                     "symbol": sym_id,
@@ -213,7 +219,6 @@ impl Harness {
                 }),
             )
             .unwrap();
-        sym_id
     }
 
     fn connect(&mut self, from_sym: &str, from_pin: &str, to_sym: &str, to_pin: &str) {
@@ -553,6 +558,49 @@ fn waivers_work_at_every_configured_margin() {
     run_at(&mut h, 80);
     let params = json!({"finding": {"key": key}, "reason": "Reviewed", "expected_revision": h.session.revision()});
     assert!(h.session.apply(erc::waivers::WAIVE, &params).is_err());
+}
+
+/// Consumers are listed by reference, but a waiver knows them by component: renumbering them into
+/// another order keeps the waiver, used or set aside. Removing one of them still makes it stale.
+#[test]
+fn renumbering_consumers_keeps_a_budget_waiver() {
+    // 120% is an error at every margin; 78% is a warning at 75 and set aside at 80.
+    for (first, second, percent, waived_at_80) in [("0.3", "0.3", "120", 1), ("0.2", "0.19", "78", 0)] {
+        let mut h = Harness::new();
+        h.register_part("ldo-500ma", "LDO 0.5A", &source_pin(), Some("0.5"), None);
+        h.register_part("load-a", "Load A", &load_pin(), None, Some(first));
+        h.register_part("load-b", "Load B", &load_pin(), None, Some(second));
+        let u1 = h.place_part("ldo-500ma", None, "U1", "LDO");
+        let u2 = h.place_part("load-a", None, "U2", "LOAD_A");
+        let u3 = h.place_part("load-b", None, "U3", "LOAD_B");
+        h.connect(&u1, "1", &u2, "1");
+        h.connect(&u1, "1", &u3, "1");
+        h.label_pin(&u1, "1", "V3V3");
+        // The finding without waivers, as listed.
+        let listed = |h: &Harness| {
+            let report = screen(h.session.project().unwrap(), h.session.revision(), 75, &mut Screen::default());
+            let found = report.findings[0].clone();
+            (found.key, found.percent, found.contributors.into_iter().map(|c| (c.reference, c.component)).collect::<Vec<_>>())
+        };
+
+        let (budget, ..) = run_at(&mut h, 75);
+        waive(&mut h, &budget.findings[0].key);
+        let (key, share, before) = listed(&h);
+        assert_eq!((share.as_str(), before[0].0.as_str(), before[1].0.as_str()), (percent, "U2", "U3"));
+
+        h.set_reference(&u2, "U9", "LOAD_A");
+        let (renumbered_key, _, after) = listed(&h);
+        assert_eq!((after[0].0.as_str(), after[1].0.as_str()), ("U3", "U9"));
+        assert_eq!((&renumbered_key, &after[0].1, &after[1].1), (&key, &before[1].1, &before[0].1), "the listed order is reversed");
+        for (margin, expected) in [(75, 1), (80, waived_at_80)] {
+            let (budget, waived, stale) = run_at(&mut h, margin);
+            assert_eq!((budget.total_findings, waived, stale), (0, expected, 0), "{percent}% at margin {margin}");
+        }
+
+        h.mark_dnp(&u3);
+        let (budget, waived, stale) = run_at(&mut h, 75);
+        assert_eq!((budget.total_findings, waived, stale), (0, 0, 1), "another set of consumers is another circuit");
+    }
 }
 
 /// Ground pins on a declared 0 V return are not a second supply, whether the rail is declared

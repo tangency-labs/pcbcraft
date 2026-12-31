@@ -215,18 +215,15 @@ pub(crate) fn screen(project: &Project, revision: u64, margin_percent: u8, scree
     let tree = match project.power_tree(revision) {
         Ok(tree) => tree,
         Err(err) => {
-            push_not_checked(
-                &mut report,
-                NotChecked {
-                    rail: None,
-                    rail_name: None,
-                    component: None,
-                    reference: None,
-                    reason: Reason::PowerTreeUnavailable,
-                    message: format!("Power budget not checked: {err}"),
-                    appearances: Vec::new(),
-                },
-            );
+            push_not_checked(&mut report, || NotChecked {
+                rail: None,
+                rail_name: None,
+                component: None,
+                reference: None,
+                reason: Reason::PowerTreeUnavailable,
+                message: format!("Power budget not checked: {err}"),
+                appearances: Vec::new(),
+            });
             return report;
         }
     };
@@ -236,10 +233,11 @@ pub(crate) fn screen(project: &Project, revision: u64, margin_percent: u8, scree
     report
 }
 
-fn push_not_checked(report: &mut Report, item: NotChecked) {
+/// Count one unchecked item, and describe it only while the list has room: finding a part's places walks every sheet.
+fn push_not_checked(report: &mut Report, item: impl FnOnce() -> NotChecked) {
     report.total_not_checked += 1;
     if report.not_checked.len() < MAX_LISTED {
-        report.not_checked.push(item);
+        report.not_checked.push(item());
     }
 }
 
@@ -298,35 +296,28 @@ fn evaluate_tree(project: &Project, tree: &PowerTree, margin_percent: u8, screen
             continue;
         }
         if drivers.is_empty() {
-            push_not_checked(
-                report,
-                NotChecked {
-                    rail: Some(rail.rail.clone()),
-                    rail_name: Some(rail.name.clone()),
-                    component: None,
-                    reference: None,
-                    reason: Reason::MissingSource,
-                    message: format!("Rail {} budget not checked: no populated power source or converter drives this rail", rail.name),
-                    appearances: Vec::new(),
-                },
-            );
+            push_not_checked(report, || NotChecked {
+                rail: Some(rail.rail.clone()),
+                rail_name: Some(rail.name.clone()),
+                component: None,
+                reference: None,
+                reason: Reason::MissingSource,
+                message: format!("Rail {} budget not checked: no populated power source or converter drives this rail", rail.name),
+                appearances: Vec::new(),
+            });
             continue;
         }
         if drivers.len() > 1 {
             let names: Vec<_> = drivers.iter().map(|(_, r, _)| *r).collect();
-            let first_app = parts_by_id.get(drivers[0].0).map_or_else(Vec::new, |p| appearances(project, p.ordinal));
-            push_not_checked(
-                report,
-                NotChecked {
-                    rail: Some(rail.rail.clone()),
-                    rail_name: Some(rail.name.clone()),
-                    component: Some(drivers[0].0.to_owned()),
-                    reference: Some(drivers[0].1.to_owned()),
-                    reason: Reason::MultipleSources,
-                    message: format!("Rail {} budget not checked: multiple populated sources ({}) drive this rail", rail.name, names.join(", ")),
-                    appearances: first_app,
-                },
-            );
+            push_not_checked(report, || NotChecked {
+                rail: Some(rail.rail.clone()),
+                rail_name: Some(rail.name.clone()),
+                component: Some(drivers[0].0.to_owned()),
+                reference: Some(drivers[0].1.to_owned()),
+                reason: Reason::MultipleSources,
+                message: format!("Rail {} budget not checked: multiple populated sources ({}) drive this rail", rail.name, names.join(", ")),
+                appearances: parts_by_id.get(drivers[0].0).map_or_else(Vec::new, |p| appearances(project, p.ordinal)),
+            });
             continue;
         }
 
@@ -337,54 +328,45 @@ fn evaluate_tree(project: &Project, tree: &PowerTree, margin_percent: u8, screen
         let driver_appearances = || appearances(project, driver_part.ordinal);
 
         if driver_out_rails > 1 {
-            push_not_checked(
-                report,
-                NotChecked {
-                    rail: Some(rail.rail.clone()),
-                    rail_name: Some(rail.name.clone()),
-                    component: Some(driver_id.to_owned()),
-                    reference: Some(driver_ref.to_owned()),
-                    reason: Reason::MultiRailSource,
-                    message: format!(
-                        "Rail {} budget not checked: source {driver_ref} drives {driver_out_rails} rails, so {RATED_OUTPUT_CURRENT_FIELD} cannot be allocated per rail",
-                        rail.name
-                    ),
-                    appearances: driver_appearances(),
-                },
-            );
+            push_not_checked(report, || NotChecked {
+                rail: Some(rail.rail.clone()),
+                rail_name: Some(rail.name.clone()),
+                component: Some(driver_id.to_owned()),
+                reference: Some(driver_ref.to_owned()),
+                reason: Reason::MultiRailSource,
+                message: format!(
+                    "Rail {} budget not checked: source {driver_ref} drives {driver_out_rails} rails, so {RATED_OUTPUT_CURRENT_FIELD} cannot be allocated per rail",
+                    rail.name
+                ),
+                appearances: driver_appearances(),
+            });
             continue;
         }
 
         let (rated_quanta, rated_str) = match lookup_current(driver_part, RATED_OUTPUT_CURRENT_FIELD, true) {
             FieldLookup::Value(q, s) => (q, s),
             FieldLookup::Missing => {
-                push_not_checked(
-                    report,
-                    NotChecked {
-                        rail: Some(rail.rail.clone()),
-                        rail_name: Some(rail.name.clone()),
-                        component: Some(driver_id.to_owned()),
-                        reference: Some(driver_ref.to_owned()),
-                        reason: Reason::MissingRatedOutputCurrent,
-                        message: format!("Rail {} budget not checked: {driver_ref} has no {RATED_OUTPUT_CURRENT_FIELD}", rail.name),
-                        appearances: driver_appearances(),
-                    },
-                );
+                push_not_checked(report, || NotChecked {
+                    rail: Some(rail.rail.clone()),
+                    rail_name: Some(rail.name.clone()),
+                    component: Some(driver_id.to_owned()),
+                    reference: Some(driver_ref.to_owned()),
+                    reason: Reason::MissingRatedOutputCurrent,
+                    message: format!("Rail {} budget not checked: {driver_ref} has no {RATED_OUTPUT_CURRENT_FIELD}", rail.name),
+                    appearances: driver_appearances(),
+                });
                 continue;
             }
             FieldLookup::Invalid(detail) => {
-                push_not_checked(
-                    report,
-                    NotChecked {
-                        rail: Some(rail.rail.clone()),
-                        rail_name: Some(rail.name.clone()),
-                        component: Some(driver_id.to_owned()),
-                        reference: Some(driver_ref.to_owned()),
-                        reason: Reason::InvalidRatedOutputCurrent,
-                        message: format!("Rail {} budget not checked: {driver_ref} {RATED_OUTPUT_CURRENT_FIELD} is invalid ({detail})", rail.name),
-                        appearances: driver_appearances(),
-                    },
-                );
+                push_not_checked(report, || NotChecked {
+                    rail: Some(rail.rail.clone()),
+                    rail_name: Some(rail.name.clone()),
+                    component: Some(driver_id.to_owned()),
+                    reference: Some(driver_ref.to_owned()),
+                    reason: Reason::InvalidRatedOutputCurrent,
+                    message: format!("Rail {} budget not checked: {driver_ref} {RATED_OUTPUT_CURRENT_FIELD} is invalid ({detail})", rail.name),
+                    appearances: driver_appearances(),
+                });
                 continue;
             }
         };
@@ -398,39 +380,33 @@ fn evaluate_tree(project: &Project, tree: &PowerTree, margin_percent: u8, screen
                 continue;
             };
             if input_rail_count > 1 {
-                push_not_checked(
-                    report,
-                    NotChecked {
-                        rail: Some(rail.rail.clone()),
-                        rail_name: Some(rail.name.clone()),
-                        component: Some(comp_id.to_owned()),
-                        reference: Some(comp_ref.to_owned()),
-                        reason: Reason::UnallocatableMultiRailConsumer,
-                        message: format!(
-                            "Rail {} budget not checked: consumer {comp_ref} draws from {input_rail_count} rails, so {LOAD_CURRENT_FIELD} cannot be allocated per rail",
-                            rail.name
-                        ),
-                        appearances: appearances(project, part.ordinal),
-                    },
-                );
+                push_not_checked(report, || NotChecked {
+                    rail: Some(rail.rail.clone()),
+                    rail_name: Some(rail.name.clone()),
+                    component: Some(comp_id.to_owned()),
+                    reference: Some(comp_ref.to_owned()),
+                    reason: Reason::UnallocatableMultiRailConsumer,
+                    message: format!(
+                        "Rail {} budget not checked: consumer {comp_ref} draws from {input_rail_count} rails, so {LOAD_CURRENT_FIELD} cannot be allocated per rail",
+                        rail.name
+                    ),
+                    appearances: appearances(project, part.ordinal),
+                });
                 rail_blocked = true;
                 continue;
             }
             match lookup_current(part, LOAD_CURRENT_FIELD, false) {
                 FieldLookup::Value(q, s) => {
                     let Some(next) = sum_quanta.checked_add(q) else {
-                        push_not_checked(
-                            report,
-                            NotChecked {
-                                rail: Some(rail.rail.clone()),
-                                rail_name: Some(rail.name.clone()),
-                                component: Some(comp_id.to_owned()),
-                                reference: Some(comp_ref.to_owned()),
-                                reason: Reason::OutOfRange,
-                                message: format!("Rail {} budget not checked: total load current exceeds exact comparison range", rail.name),
-                                appearances: appearances(project, part.ordinal),
-                            },
-                        );
+                        push_not_checked(report, || NotChecked {
+                            rail: Some(rail.rail.clone()),
+                            rail_name: Some(rail.name.clone()),
+                            component: Some(comp_id.to_owned()),
+                            reference: Some(comp_ref.to_owned()),
+                            reason: Reason::OutOfRange,
+                            message: format!("Rail {} budget not checked: total load current exceeds exact comparison range", rail.name),
+                            appearances: appearances(project, part.ordinal),
+                        });
                         rail_blocked = true;
                         continue;
                     };
@@ -438,33 +414,27 @@ fn evaluate_tree(project: &Project, tree: &PowerTree, margin_percent: u8, screen
                     contributors.push(Contributor { component: comp_id.to_owned(), reference: comp_ref.to_owned(), role, load_current_amps: s });
                 }
                 FieldLookup::Missing => {
-                    push_not_checked(
-                        report,
-                        NotChecked {
-                            rail: Some(rail.rail.clone()),
-                            rail_name: Some(rail.name.clone()),
-                            component: Some(comp_id.to_owned()),
-                            reference: Some(comp_ref.to_owned()),
-                            reason: Reason::MissingLoadCurrent,
-                            message: format!("Rail {} budget not checked: consumer {comp_ref} has no {LOAD_CURRENT_FIELD}", rail.name),
-                            appearances: appearances(project, part.ordinal),
-                        },
-                    );
+                    push_not_checked(report, || NotChecked {
+                        rail: Some(rail.rail.clone()),
+                        rail_name: Some(rail.name.clone()),
+                        component: Some(comp_id.to_owned()),
+                        reference: Some(comp_ref.to_owned()),
+                        reason: Reason::MissingLoadCurrent,
+                        message: format!("Rail {} budget not checked: consumer {comp_ref} has no {LOAD_CURRENT_FIELD}", rail.name),
+                        appearances: appearances(project, part.ordinal),
+                    });
                     rail_blocked = true;
                 }
                 FieldLookup::Invalid(detail) => {
-                    push_not_checked(
-                        report,
-                        NotChecked {
-                            rail: Some(rail.rail.clone()),
-                            rail_name: Some(rail.name.clone()),
-                            component: Some(comp_id.to_owned()),
-                            reference: Some(comp_ref.to_owned()),
-                            reason: Reason::InvalidLoadCurrent,
-                            message: format!("Rail {} budget not checked: consumer {comp_ref} {LOAD_CURRENT_FIELD} is invalid ({detail})", rail.name),
-                            appearances: appearances(project, part.ordinal),
-                        },
-                    );
+                    push_not_checked(report, || NotChecked {
+                        rail: Some(rail.rail.clone()),
+                        rail_name: Some(rail.name.clone()),
+                        component: Some(comp_id.to_owned()),
+                        reference: Some(comp_ref.to_owned()),
+                        reason: Reason::InvalidLoadCurrent,
+                        message: format!("Rail {} budget not checked: consumer {comp_ref} {LOAD_CURRENT_FIELD} is invalid ({detail})", rail.name),
+                        appearances: appearances(project, part.ordinal),
+                    });
                     rail_blocked = true;
                 }
             }
@@ -474,18 +444,15 @@ fn evaluate_tree(project: &Project, tree: &PowerTree, margin_percent: u8, screen
         }
 
         let Some((scaled_sum, margin_limit)) = sum_quanta.checked_mul(100).zip(rated_quanta.checked_mul(i128::from(margin_percent))) else {
-            push_not_checked(
-                report,
-                NotChecked {
-                    rail: Some(rail.rail.clone()),
-                    rail_name: Some(rail.name.clone()),
-                    component: Some(driver_id.to_owned()),
-                    reference: Some(driver_ref.to_owned()),
-                    reason: Reason::OutOfRange,
-                    message: format!("Rail {} budget not checked: current values exceed exact comparison range", rail.name),
-                    appearances: driver_appearances(),
-                },
-            );
+            push_not_checked(report, || NotChecked {
+                rail: Some(rail.rail.clone()),
+                rail_name: Some(rail.name.clone()),
+                component: Some(driver_id.to_owned()),
+                reference: Some(driver_ref.to_owned()),
+                reason: Reason::OutOfRange,
+                message: format!("Rail {} budget not checked: current values exceed exact comparison range", rail.name),
+                appearances: driver_appearances(),
+            });
             continue;
         };
 
@@ -494,12 +461,12 @@ fn evaluate_tree(project: &Project, tree: &PowerTree, margin_percent: u8, screen
         let sum_str = decimal(sum_quanta);
         let key = format!("{RULE_ID}/{}/{}", rail.rail, driver_id);
         // The margin is an option of the run, not part of the circuit, so one waiver holds at every margin.
+        // Contributors are listed by reference; the circuit orders them by component, so renumbering parts keeps it.
         let circuit = || {
+            let mut loads: Vec<_> = contributors.iter().map(|c| (&c.component, &c.load_current_amps)).collect();
+            loads.sort();
             let mut parts = vec![rail.rail.clone(), driver_id.to_owned(), rated_str.clone(), sum_str.clone()];
-            for c in &contributors {
-                parts.push(c.component.clone());
-                parts.push(c.load_current_amps.clone());
-            }
+            parts.extend(loads.into_iter().flat_map(|(component, amps)| [component.clone(), amps.clone()]));
             parts
         };
         if !over_error && !over_margin {
