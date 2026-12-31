@@ -35638,6 +35638,34 @@
         "type": "object"
       }
     },
+    "pcb.unroute_part": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "board": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "dry_run": {
+            "type": "boolean"
+          },
+          "expected_revision": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "footprint": {
+            "pattern": "^footprint-[1-9][0-9]*$",
+            "type": "string"
+          }
+        },
+        "required": [
+          "board",
+          "expected_revision",
+          "footprint"
+        ],
+        "type": "object"
+      }
+    },
     "pcb.voltage_drop_context": {
       "params": {
         "additionalProperties": false,

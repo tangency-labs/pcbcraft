@@ -1236,6 +1236,33 @@ fn board_cases(coverage: &mut Coverage) {
     setup["stackup"]["finished_thickness_nm"] = json!(1_600_000);
     seed(&mut s, "pcb.set_board_setup", json!({"setup":setup}));
     coverage.run(&s, &[("pcb.export_idf", Payload("idf"), json!({}))]);
+    let (p0, p1) = {
+        let project = s.project().unwrap();
+        let view = project.board_view(project.board_target().unwrap()).unwrap();
+        let pad_center = |id: &Value| {
+            let id = id.as_str().unwrap();
+            view.footprint(id).unwrap().pads.into_iter().find(|pad| pad.number == "1").unwrap().center
+        };
+        (pad_center(&parts[0].1), pad_center(&parts[1].1))
+    };
+    seed(
+        &mut s,
+        "pcb.add_tracks",
+        json!({
+            "board": board,
+            "layer": copper,
+            "points": [
+                {"x_nm": p0.x_nm, "y_nm": p0.y_nm},
+                {"x_nm": p0.x_nm, "y_nm": 11_000_000},
+                {"x_nm": p1.x_nm, "y_nm": 11_000_000},
+                {"x_nm": p1.x_nm, "y_nm": p1.y_nm},
+            ],
+        }),
+    );
+    coverage.run(
+        &s,
+        &[("pcb.unroute_part", Payload("removed_by_net"), json!({"board":board,"footprint":parts[0].1,"dry_run":true,"expected_revision":null}))],
+    );
 }
 
 /// Resolve a named schematic bus to its board connections and pads through both dispatchers.

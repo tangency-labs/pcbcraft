@@ -46,7 +46,7 @@ pub const SET_VIA_SPAN: &str = "pcb.set_via_span";
 /// Remove addressed track segments and vias without changing footprints or other copper.
 pub const DELETE_TRACKS: &str = "pcb.delete_tracks";
 mod unroute;
-pub use unroute::UNROUTE_CONNECTION;
+pub use unroute::{UNROUTE_CONNECTION, part::UNROUTE_PART};
 pub(crate) use unroute::{pad_address, pad_address_schema};
 mod land;
 pub(crate) use land::{land_address, land_address_schema, land_on};

@@ -35,7 +35,7 @@ pub const UNSUPPORTED: &str = "this operation does not support boards with circu
 /// - a board cannot hold teardrops and circular tracks together.
 pub(crate) fn lacks_support(command: &str) -> bool {
     use super::{power, teardrop, track};
-    matches!(command, track::MERGE_TRACKS | track::UNROUTE_CONNECTION | power::VOLTAGE_DROP_CONTEXT | teardrop::EDIT_TEARDROPS)
+    matches!(command, track::MERGE_TRACKS | track::UNROUTE_CONNECTION | track::UNROUTE_PART | power::VOLTAGE_DROP_CONTEXT | teardrop::EDIT_TEARDROPS)
 }
 
 /// Direction from start to end in board coordinates (X right, Y down).

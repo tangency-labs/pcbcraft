@@ -7163,6 +7163,42 @@ fn copper_lock_commands_and_protected_edits_share_mcp_inspection() {
     assert_eq!(undone["project"]["boards"][0]["tracks"][0]["locked"], false);
 }
 
+/// The headless MCP adapter preserves the part report with inspection disabled,
+/// including an empty preview and stale/unknown-target refusals without an edit.
+#[test]
+fn unroute_part_retains_its_report_with_inspection_disabled() {
+    let mut setup = Session::default();
+    setup.apply("project.new", &json!({"create_board":true})).unwrap();
+    setup.apply(pcbcraft_engine::PLACE_RESISTOR, &json!({"x_nm":0,"y_nm":0,"expected_revision":setup.revision()})).unwrap();
+    let symbol = setup.project().unwrap().symbols()[0].id();
+    setup
+        .apply(
+            pcbcraft_engine::PLACE_FOOTPRINT,
+            &json!({"symbol":symbol,"definition":"resistor-0402","mapping":{"1":"1","2":"2"},
+        "x_nm":0,"y_nm":0,"expected_revision":setup.revision()}),
+        )
+        .unwrap();
+    let project = setup.snapshot().unwrap();
+    let board = project.board_target().unwrap();
+    let footprint = project.board_view(board).unwrap().footprint_ids().next().unwrap();
+    let mut server = Server::new(Box::new(Headless::with_project(project)));
+    let before = body(&call(&mut server, "inspect_project", json!({})));
+    let mut request = json!({"command":pcbcraft_engine::UNROUTE_PART,"inspect":false,"params":{
+        "board":board.board,"footprint":footprint,"expected_revision":before["revision"],"dry_run":true}});
+    let report = body(&call(&mut server, "execute", request.clone()));
+    assert_eq!(
+        report,
+        json!({"revision":before["revision"],"footprint":footprint,"dry_run":true,"removed_by_net":[],"kept_by_net":[],"lock_blocked":[]})
+    );
+    request["params"]["footprint"] = json!("footprint-999");
+    let missing = call(&mut server, "execute", request.clone());
+    assert_eq!(missing["structuredContent"]["error"]["code"], "not_found");
+    request["params"]["expected_revision"] = json!(before["revision"].as_u64().unwrap() + 1);
+    let stale = call(&mut server, "execute", request);
+    assert_eq!(stale["structuredContent"]["error"]["code"], "stale_revision");
+    assert_eq!(body(&call(&mut server, "inspect_project", json!({}))), before);
+}
+
 /// Suppressing project inspection must not discard the command's own dry-run report.
 #[test]
 fn unroute_preview_returns_its_diff_with_inspection_disabled() {

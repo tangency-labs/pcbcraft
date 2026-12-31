@@ -524,11 +524,14 @@
 
 - [Pad-to-pad unroute](../pcb/unroute.md#unroute-one-connection) via shared headless/live MCP
   commands: preview or remove one routed arm without dropping connections between the other pads.
+- [Part unroute](../pcb/unroute.md#unroute-a-part) via shared headless/live MCP: preview or
+  remove the eligible routed arms of one placed footprint without breaking retained paths,
+  reporting removed and kept copper by net and any lock-blocked pads.
 - Lock protection and one-step Undo.
 
 ### Remaining scope
 
-- No canvas tool, net-wide or part-wide removal.
+- No canvas tool or net-wide removal.
 
 ## Pin/pad correspondence
 
