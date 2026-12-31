@@ -208,8 +208,23 @@ impl<'a> RouteObstacles<'a> {
         excluded: Option<usize>,
         batch: &mut RouteBatch,
     ) -> Result<Results, CommandError> {
+        self.probe_membership_batched_without(contour, layers, nets, &|index| Some(index) == excluded, batch).await
+    }
+
+    /// As [`Self::probe_membership_batched`], leaving out every candidate for which `excluded`
+    /// holds before contact memberships are combined, so excluded copper adds no nets, rules
+    /// or decisions.
+    pub(in crate::board) async fn probe_membership_batched_without(
+        &self,
+        contour: &Contour,
+        layers: &[Uuid],
+        nets: &[usize],
+        excluded: &(dyn Fn(usize) -> bool + Sync),
+        batch: &mut RouteBatch,
+    ) -> Result<Results, CommandError> {
         if self.fragments.is_some() {
-            return self.probe_membership(contour, layers, nets, excluded);
+            let objects = self.candidates(contour, layers)?.into_iter().filter(|i| !excluded(*i)).map(|i| (i, &self[i]));
+            return self.base.evaluate_probe(contour, nets, objects);
         }
         let ids = self.candidates_batched(contour, layers, batch).await?;
         let mut gaps = Vec::new();
@@ -218,7 +233,7 @@ impl<'a> RouteObstacles<'a> {
             batch.visit().await;
             connected.insert(net);
         }
-        for index in ids.into_iter().filter(|i| Some(*i) != excluded) {
+        for index in ids.into_iter().filter(|i| !excluded(*i)) {
             batch.visit().await;
             let item = &self[index];
             let gap = contour.gap(&item.contour);
@@ -239,7 +254,7 @@ impl<'a> RouteObstacles<'a> {
         }
         let tie = &self.base.geometry.tie_clearance;
         let mut bridge_net = None;
-        if self.base.geometry.tie_probe_source
+        if self.base.geometry.has_tie_probe_source()
             && !tie.bridges.is_empty()
             && let [net] = members.as_slice()
         {
@@ -254,7 +269,7 @@ impl<'a> RouteObstacles<'a> {
                 if item.mechanical || tie.bridge_members(item).is_some() {
                     continue;
                 }
-                if !tie.proves_net(item, *net) {
+                if !self.base.geometry.tie_probe_unchanged(index) || !tie.proves_net(item, *net) {
                     valid = false;
                     break;
                 }
@@ -286,7 +301,9 @@ impl<'a> RouteObstacles<'a> {
         Ok(Results { authority: self.authority().clone(), decisions, probe_rules: self.base.probe_policy(&members)? })
     }
 
-    /// Use the same membership union and exact predicates as captured board queries.
+    /// Use the same membership union and exact predicates as captured board queries; tests
+    /// compare overlay and full-board results with it.
+    #[cfg(test)]
     fn probe_membership(&self, contour: &Contour, layers: &[Uuid], nets: &[usize], excluded: Option<usize>) -> Result<Results, CommandError> {
         let objects = self.candidates(contour, layers)?.into_iter().filter(|i| Some(*i) != excluded).map(|i| (i, &self[i]));
         self.base.evaluate_probe(contour, nets, objects)

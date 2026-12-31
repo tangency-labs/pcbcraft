@@ -127,6 +127,15 @@ pub(crate) enum Declared {
 }
 
 impl Project {
+    /// Only a current DC declaration on the net itself can supply a trial, not a class requirement.
+    pub(crate) fn net_dc_volts(&self, net: Uuid) -> Option<f64> {
+        let voltage = self.net_registry.record(net)?.authored_intent.voltage.as_ref()?;
+        if voltage.basis != VoltageBasis::Dc || !voltage.review_reasons(self, Some(net)).is_empty() {
+            return None;
+        }
+        voltage.magnitude_volts.0.parse().ok()
+    }
+
     /// The voltage declared on an active net itself, else the one its classes agree on. A class
     /// that measures against this very net says nothing about it.
     pub(crate) fn declared_voltage(&self, net: Uuid) -> Declared {
@@ -708,7 +717,8 @@ fn check_new_reference(project: &Project, target: Target, net: Uuid) -> Result<(
 impl Session {
     /// Replace the addressed authored values as one engine transaction. No-ops and dry runs
     /// preserve the revision, history, observer and project Arc. Dry run validates the same
-    /// metadata candidate. The edit cannot change topology or adopt generated net numbers.
+    /// metadata candidate, including the native document-size preflight when schematic directives
+    /// are present. The edit cannot change topology or adopt generated net numbers.
     pub(crate) fn set_electrical_intent(&mut self, params: &Value) -> Result<(), CommandError> {
         let request: SetInput = serde_json::from_value(params.clone()).map_err(|error| CommandError::InvalidParams(error.to_string()))?;
         check_version(request.version)?;
@@ -735,9 +745,13 @@ impl Session {
             check_new_reference(project, request.target, net)?;
         }
         let candidate = request.target.replace(project, intent)?;
+        candidate.carry_net_proof_after_intent_edit(project);
+        let candidate = Arc::new(candidate);
+        if !candidate.schematic_directives.is_empty() {
+            crate::persistence::check_documents_size(candidate.clone()).map_err(CommandError::InvalidParams)?;
+        }
         if !request.dry_run {
-            candidate.carry_net_proof_after_intent_edit(project);
-            self.publish_prepared_change(candidate, 0);
+            self.adopt_change(candidate, 0);
         }
         Ok(())
     }

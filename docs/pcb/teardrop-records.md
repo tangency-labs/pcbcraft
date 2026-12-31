@@ -46,6 +46,27 @@ Deleting either source or breaking the centered attachment removes the intent;
 an attachment whose requested taper no longer fits also loses its intent.
 Undo restores the copper edit and any removed intents in one step.
 
+`pcb.edit_teardrops` refuses a whole batch, changing nothing, when it lists a
+teardrop ID or a via and track site twice, adds an ID the board already has,
+adds a site the board has and the batch does not remove, removes a teardrop the
+board does not have, uses a nil ID or would leave more than 8192 teardrops on
+the board. The refusal is `invalid_params` with `details.reason` set to
+`duplicate_teardrop_id`, `duplicate_teardrop_site`, `unknown_teardrop`,
+`invalid_teardrop_id` or `too_many_teardrops`. `details` also names the IDs
+involved: `teardrop` for an ID, or `via` and `track` for a site. Removals free
+their sites first, so a batch can replace a teardrop by removing it and adding
+one with a new ID at the same via and track; re-adding the removed ID is
+`duplicate_teardrop_id`.
+
+Requests are checked in this order. A stale `expected_revision` is
+`stale_revision` before anything else. An `edits` value that does not match the
+command schema, has invalid teardrop dimensions or lists more edits than one
+request may carry is then `invalid_params`. A project without a board is
+`unavailable`, and a `board` that names no board of the project is
+`not_found`. An added ID that a track or via already uses is `invalid_params`.
+Only then does the planner refuse a removal ID the selected board does not have
+as `unknown_teardrop`, or give any other batch refusal above.
+
 Copper preparation checks surviving polygons against the new copper and
 outline using the same rules as an addition. The native worker builds a
 private per-layer and spanning spatial index in batches. Each taper queries

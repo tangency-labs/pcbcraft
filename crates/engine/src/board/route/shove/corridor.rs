@@ -72,7 +72,7 @@ impl Corridor {
         let width = search
             .movable
             .iter()
-            .map(|i| &search.chains.tracks[i])
+            .map(|i| &search.chains.tracks[&search.source_of(*i)])
             .filter(|track| track.layer == request.layer)
             .map(|track| track.width_nm)
             .fold(request.width_nm, i64::max);
@@ -103,7 +103,8 @@ impl Corridor {
         let rank = *self.ranks.entry(source).or_insert(next);
         let slot = self.along + rank * self.pitch;
         let exit = self.after + self.spacing + rank * self.pitch;
-        let Some((hit, &(segment, reverse))) = chain.members.iter().enumerate().find(|(_, member)| member.0 == push.hit) else { return Ok(None) };
+        let hit_source = search.source_of(push.hit);
+        let Some((hit, &(segment, reverse))) = chain.members.iter().enumerate().find(|(_, member)| member.0 == hit_source) else { return Ok(None) };
         let hit = hit as f64 + crossing_station(&search.chains.tracks[&segment], reverse, push);
         let (left, right) = windows(chain, hit);
         if left.is_empty() || right.is_empty() {

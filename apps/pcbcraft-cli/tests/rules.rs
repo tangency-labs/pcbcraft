@@ -85,6 +85,34 @@ fn rules_move_to_another_project() {
     assert_eq!(fs::read(path("target.pc")).unwrap(), target, "the input is never changed");
 }
 
+/// A template is a separate, read-only export. It cannot be treated as a bound rule set.
+#[test]
+fn rules_export_template_uses_slots_and_preserves_inputs() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = |name: &str| dir.path().join(name);
+    let mut source = project(Some(250_000));
+    class(&mut source, "Private power");
+    let original = save(&source, &path("source.pc"));
+    let args = ["rules", "export", "source.pc", "template.json", "--template"];
+    let result = run(dir.path(), &args);
+    assert!(result.status.success(), "{}", text(&result.stderr));
+    let bytes = fs::read(path("template.json")).unwrap();
+    assert!(!text(&bytes).contains("Private power"));
+    let template: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(template, source.execute("rules.export_template", &json!({})).unwrap()["template"]);
+    assert_eq!(template["net_classes"], json!([{"rules":{"clearance_nm":300_000}}]));
+    assert_eq!(template["board"]["values"]["clearance_nm"], 250_000);
+    assert!(!run(dir.path(), &args).status.success());
+    assert_eq!(fs::read(path("template.json")).unwrap(), bytes);
+    let import = run(dir.path(), &["rules", "import", "source.pc", "template.json", "out.pc"]);
+    assert_eq!(import.status.code(), Some(1));
+    assert!(!path("out.pc").exists());
+    let duplicate = run(dir.path(), &["rules", "export", "source.pc", "bad.json", "--template", "--template"]);
+    assert_eq!(duplicate.status.code(), Some(2));
+    assert!(!path("bad.json").exists());
+    assert_eq!(fs::read(path("source.pc")).unwrap(), original);
+}
+
 /// A looser limit is kept and listed, unless `--looser` is given.
 #[test]
 fn a_looser_limit_needs_the_option() {
@@ -293,4 +321,61 @@ fn net_scoped_rule_set_refuses_unknown_or_inactive_net_until_corrected() {
     assert_eq!(after["scoped_rules"][0]["scope"]["nets"], json!([target_net]));
     assert_eq!(after["scoped_rules"][0]["name"], "Clock gap");
     assert_eq!(after["scoped_rules"][0]["value_nm"], 300_000);
+}
+
+/// `pcbcraft-cli rules diff` compares two rule set files, lists each changed rule once in text or
+/// JSON, leaves both files untouched, and refuses invalid files.
+#[test]
+fn rules_diff_lists_each_changed_rule_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = |name: &str| dir.path().join(name);
+
+    let mut first = project(Some(200_000));
+    class(&mut first, "Power");
+    let def = json!({"name":"Wide","kind":"min_track_width_nm","scope":{},"value_nm":300_000,"priority":1,"enabled":{"live":true,"full":true}});
+    first.apply("rules.create", &json!({"definition":def,"expected_revision":first.revision()})).unwrap();
+    save(&first, &path("first.pc"));
+
+    assert!(run(dir.path(), &["rules", "export", "first.pc", "before.json"]).status.success());
+    let before_bytes = fs::read(path("before.json")).unwrap();
+
+    // Diff against itself reports no differences.
+    let same = run(dir.path(), &["rules", "diff", "before.json", "before.json"]);
+    assert!(same.status.success(), "{}", text(&same.stderr));
+    assert_eq!(text(&same.stdout), "No differences.\n");
+
+    // Mutate multiple fields on board, class, and scoped rule in `after.json`.
+    let mut after: Value = serde_json::from_slice(&before_bytes).unwrap();
+    after["board"]["values"]["clearance_nm"] = json!(250_000);
+    after["board"]["values"]["min_track_width_nm"] = json!(150_000);
+    after["net_classes"][0]["rules"]["clearance_nm"] = json!(400_000);
+    after["scoped_rules"][0]["value_nm"] = json!(350_000);
+    after["scoped_rules"][0]["priority"] = json!(3);
+    let after_bytes = serde_json::to_vec_pretty(&after).unwrap();
+    fs::write(path("after.json"), &after_bytes).unwrap();
+
+    let text_diff = run(dir.path(), &["rules", "diff", "before.json", "after.json"]);
+    assert!(text_diff.status.success(), "{}", text(&text_diff.stderr));
+    let out = text(&text_diff.stdout);
+    assert_eq!(out.matches("changed: board").count(), 1, "{out}");
+    assert_eq!(out.matches("changed: net class \"Power\"").count(), 1, "{out}");
+    assert_eq!(out.matches("changed: design rule \"Wide\"").count(), 1, "{out}");
+    assert!(out.contains("  clearance_nm: 200000 -> 250000\n"), "{out}");
+    assert!(out.contains("  value_nm: 300000 -> 350000\n"), "{out}");
+
+    let json_diff = run(dir.path(), &["rules", "diff", "before.json", "after.json", "--json"]);
+    assert!(json_diff.status.success(), "{}", text(&json_diff.stderr));
+    let parsed: Value = serde_json::from_slice(&json_diff.stdout).unwrap();
+    assert_eq!(parsed["entries"].as_array().unwrap().len(), 3, "{parsed}");
+    assert_eq!(parsed["summary"], json!({"added":0,"changed":3,"removed":0}));
+
+    // Neither input file was modified.
+    assert_eq!(fs::read(path("before.json")).unwrap(), before_bytes);
+    assert_eq!(fs::read(path("after.json")).unwrap(), after_bytes);
+
+    // Invalid file fails with non-zero status.
+    fs::write(path("bad.json"), "{\"format\":\"unknown\"}").unwrap();
+    let bad = run(dir.path(), &["rules", "diff", "before.json", "bad.json"]);
+    assert!(!bad.status.success());
+    assert!(text(&bad.stderr).contains("bad.json"), "{}", text(&bad.stderr));
 }

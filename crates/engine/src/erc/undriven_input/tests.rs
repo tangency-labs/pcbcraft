@@ -2,7 +2,8 @@
 
 use super::*;
 use crate::{
-    CONNECT_PINS, DRAW_WIRE, PLACE_SYMBOL, Session, erc,
+    CONNECT_PINS, DRAW_WIRE, PLACE_SYMBOL, Session,
+    erc::{self, missing_pull::tests::two_pin_symbol},
     hierarchy::{ADD_LABEL, CREATE_CHILD},
     library,
     persistence::encode_documents,
@@ -76,6 +77,8 @@ fn session_with_pin_library() -> Session {
     session_with_input(one_pin_symbol_json("pin-input", ElectricalType::Input))
 }
 
+/// Create a project and load a library with `input` as the input pin's symbol, a one-pin symbol for
+/// every other pin type and three two-pin parts that differ only in their simulation model.
 fn session_with_input(input: String) -> Session {
     let mut docs = BTreeMap::new();
     docs.insert(
@@ -96,6 +99,10 @@ fn session_with_input(input: String) -> Session {
         docs.insert(format!("symbols/{id}.json"), one_pin_symbol_json(&id, electrical_type));
     }
     docs.insert("symbols/pin-input.json".into(), input);
+    // Two passive pins and the prefix `R` on each: only the declared model tells them apart.
+    for (id, model) in [("custom-resistor", Some("resistor")), ("custom-cap", Some("capacitor")), ("no-model", None)] {
+        docs.insert(format!("symbols/{id}.json"), two_pin_symbol(id, "Pull resistor", ElectricalType::Passive, model));
+    }
     let mut session = Session::default();
     session.apply("project.new", &json!({})).unwrap();
     session.execute(library::sources::LOAD, &json!({"source": "custom", "documents": docs})).unwrap();
@@ -282,6 +289,115 @@ fn non_driving_pin_types_do_not_satisfy_an_input_net() {
     }
 }
 
+/// Place a library's symbol and return its symbol ID.
+fn place_symbol(session: &mut Session, library: &str, id: &str, x_nm: i64, y_nm: i64) -> String {
+    let definition = session.libraries().latest_symbol(library, id).unwrap();
+    let digest = library::sources::symbol_digest(&definition).unwrap();
+    apply(
+        session,
+        PLACE_SYMBOL,
+        json!({
+            "library": library,
+            "definition": id,
+            "definition_revision": definition.revision(),
+            "definition_digest": digest,
+            "x_nm": x_nm,
+            "y_nm": y_nm,
+        }),
+    );
+    session.project().unwrap().symbols().last().unwrap().id()
+}
+
+/// How many nets the rule reports now.
+fn undriven(session: &Session) -> usize {
+    session.project().unwrap().check_undriven_inputs(session.revision()).total_findings
+}
+
+/// An input wired to a power symbol is supplied by the net the symbol names (#1911).
+#[test]
+fn a_power_symbol_supplies_the_input_wired_to_it() {
+    for power in ["gnd", "3v3"] {
+        let mut session = session_with_pin_library();
+        let first = place_pin(&mut session, ElectricalType::Input, 0, 0);
+        let second = place_pin(&mut session, ElectricalType::Input, 25_400_000, 0);
+        connect(&mut session, &first, "1", &second, "1");
+        assert_eq!(undriven(&session), 1);
+        let symbol = place_symbol(&mut session, "power", power, 50_800_000, 0);
+        connect(&mut session, &symbol, "1", &second, "1");
+        assert_eq!(undriven(&session), 0, "{power}");
+    }
+}
+
+/// A resistor holds an input at the level of its other end: a power symbol's net (pull-up or
+/// pull-down) or an output's (#1911). One that leads nowhere, or is not fitted, holds nothing.
+#[test]
+fn a_resistor_to_a_held_net_drives_its_input() {
+    for source in ["3v3", "gnd", "output"] {
+        let mut session = session_with_pin_library();
+        let input = place_pin(&mut session, ElectricalType::Input, 0, 0);
+        let resistor = place_symbol(&mut session, "basic-components", "resistor", 25_400_000, 0);
+        connect(&mut session, &input, "1", &resistor, "1");
+        assert_eq!(undriven(&session), 1, "{source}: the resistor's other end is open");
+        let source_symbol = match source {
+            "output" => place_pin(&mut session, ElectricalType::Output, 50_800_000, 0),
+            power => place_symbol(&mut session, "power", power, 50_800_000, 0),
+        };
+        connect(&mut session, &resistor, "2", &source_symbol, "1");
+        assert_eq!(undriven(&session), 0, "{source}");
+
+        let attributes = json!({"do_not_populate": true, "exclude_from_bom": false, "exclude_from_board": false,
+            "exclude_from_simulation": false, "exclude_from_position_files": false});
+        apply(&mut session, crate::SET_SYMBOL_FIELDS, json!({"symbol": resistor, "metadata": {"fields": {}, "attributes": attributes}}));
+        assert_eq!(undriven(&session), 1, "{source}: the resistor is not fitted");
+    }
+}
+
+/// An input that only a capacitor joins to a supply floats, and so does one joined by a resistor
+/// to another floating input. A supply is followed through one resistor, not a chain.
+#[test]
+fn a_capacitor_or_a_floating_far_end_drives_no_input() {
+    let mut session = session_with_pin_library();
+    let input = place_pin(&mut session, ElectricalType::Input, 0, 0);
+    let capacitor = place_symbol(&mut session, "basic-components", "capacitor", 25_400_000, 0);
+    let ground = place_symbol(&mut session, "power", "gnd", 50_800_000, 0);
+    connect(&mut session, &input, "1", &capacitor, "1");
+    connect(&mut session, &capacitor, "2", &ground, "1");
+    assert_eq!(undriven(&session), 1);
+
+    let mut session = session_with_pin_library();
+    let near = place_pin(&mut session, ElectricalType::Input, 0, 0);
+    let resistor = place_symbol(&mut session, "basic-components", "resistor", 25_400_000, 0);
+    let far = place_pin(&mut session, ElectricalType::Input, 50_800_000, 0);
+    connect(&mut session, &near, "1", &resistor, "1");
+    connect(&mut session, &resistor, "2", &far, "1");
+    assert_eq!(undriven(&session), 2);
+
+    let second = place_symbol(&mut session, "basic-components", "resistor", 76_200_000, 0);
+    let supply = place_symbol(&mut session, "power", "3v3", 101_600_000, 0);
+    connect(&mut session, &far, "1", &second, "1");
+    connect(&mut session, &second, "2", &supply, "1");
+    // Only the input next to the supplied resistor is held, so the first one placed is left.
+    let project = session.project().unwrap();
+    let findings = project.check_undriven_inputs(session.revision()).findings;
+    let reported: Vec<_> = findings.iter().flat_map(|finding| &finding.receivers).map(|pin| pin.target.part.clone()).collect();
+    assert_eq!(reported, [project.symbols()[0].component_id()]);
+}
+
+/// A custom part holds an input only when it declares a resistor model. The reference prefix `R` is
+/// no proof: a capacitor can have it too, and an input behind one floats.
+#[test]
+fn a_custom_part_holds_an_input_only_as_a_declared_resistor() {
+    for (part, expected) in [("custom-resistor", 0), ("custom-cap", 1), ("no-model", 1)] {
+        let mut session = session_with_pin_library();
+        let input = place_pin(&mut session, ElectricalType::Input, 0, 0);
+        let part_symbol = place_symbol(&mut session, TEST_LIBRARY, part, 25_400_000, 0);
+        let ground = place_symbol(&mut session, "power", "gnd", 50_800_000, 0);
+        connect(&mut session, &input, "1", &part_symbol, "1");
+        connect(&mut session, &part_symbol, "2", &ground, "1");
+        assert_eq!(undriven(&session), expected, "{part}");
+    }
+}
+
 /// Passive-only nets, connector+power_in nets and bidirectional-only nets stay quiet by default.
 #[test]
 fn passive_only_and_power_in_passive_nets_stay_quiet_by_default() {
@@ -302,6 +418,24 @@ fn passive_only_and_power_in_passive_nets_stay_quiet_by_default() {
     let report = session.project().unwrap().check_undriven_inputs(session.revision());
     assert_eq!(report.total_findings, 0);
     assert!(report.findings.is_empty());
+
+    let before = session.snapshot().unwrap();
+    let revision = session.revision();
+    let default = session.execute(erc::RUN, &json!({})).unwrap();
+    assert_eq!(default, session.execute(erc::RUN, &json!({"strict":false})).unwrap());
+    let strict = session.execute(erc::RUN, &json!({"strict":true})).unwrap();
+    assert_eq!(strict, session.execute(erc::REPORT, &json!({})).unwrap());
+    assert_eq!(strict["erc_report"]["strict"], true);
+    assert_eq!(session.revision(), revision);
+    assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
+    let (run, _) = session.erc_report().unwrap();
+    let passive = run.passive_only_net().unwrap();
+    assert!(passive.enabled);
+    assert_eq!(passive.total_findings, 1);
+    assert_eq!(passive.findings[0].total_pins, 2);
+    assert_eq!(passive.findings[0].pins[0].reference, "R1");
+    assert_eq!(passive.findings[0].pins[1].reference, "R2");
+    assert_eq!(run.single_pin_net().unwrap().total_findings, 0);
 
     // Bidirectional-only net also stays quiet.
     let mut bidir_session = session_with_pin_library();
@@ -353,6 +487,8 @@ fn named_input_without_a_wire_is_undriven() {
     let report = session.project().unwrap().check_undriven_inputs(session.revision());
     assert_eq!(report.total_findings, 1);
     assert_eq!(report.findings[0].net_names, ["SIG"]);
+    let run = erc::run(session.project().unwrap(), session.revision());
+    assert_eq!(run.single_pin_net().unwrap().findings[0].net_names, ["SIG"]);
 }
 
 /// Multiple distinct undriven nets are each reported once, in deterministic order with stable keys.
@@ -403,6 +539,9 @@ fn driver_on_child_sheet_satisfies_input_on_parent_sheet() {
         json!({"sheet": parent.id(), "from": parent_input.inspect(), "to": sheet_pin.inspect(), "bends": bends, "auto_heal": false}),
     );
 
+    // The sheet interface alone is not a second physical pin.
+    let run = erc::run(session.project().unwrap(), session.revision());
+    assert_eq!(run.single_pin_net().unwrap().total_findings, 1);
     // Before adding the driver on the child sheet, the parent input net is undriven.
     let before = session.project().unwrap().check_undriven_inputs(session.revision());
     assert_eq!(before.total_findings, 1);
@@ -424,6 +563,8 @@ fn driver_on_child_sheet_satisfies_input_on_parent_sheet() {
     );
 
     // The child-sheet output now drives the parent-sheet input.
+    let run = erc::run(session.project().unwrap(), session.revision());
+    assert_eq!(run.single_pin_net().unwrap().total_findings, 0);
     let after = session.project().unwrap().check_undriven_inputs(session.revision());
     assert_eq!(after.total_findings, 0);
     let check = erc::multiply_driven::check(session.project().unwrap(), session.revision());

@@ -86,7 +86,8 @@ impl Walker<'_> {
                     for part in parts.into_iter().rev() {
                         path.extend(part.into_iter().skip(1));
                     }
-                    let confirmed = self.confirm(simplify(&path)).await?;
+                    let path = self.unfold(&path).await?;
+                    let confirmed = self.confirm(path).await?;
                     if confirmed.reached && confirmed.points.last() == Some(&request.target) {
                         return Ok(Some(self.plan(confirmed.points, Outcome::Reached, None)));
                     }

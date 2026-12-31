@@ -187,9 +187,14 @@ fn catalog_reads_succeed_and_authoring_commands_are_refused() {
                     "constraints":{"holes":{"min_finished_plated_hole_nm":200_000}}}})
             }
             crate::rule_set::EXPORT => json!({"board":board,"name":"Review rules"}),
+            crate::rule_set::EXPORT_TEMPLATE => json!({"board":board}),
             crate::rule_set::PREVIEW => {
                 let document = control.execute(crate::rule_set::EXPORT, &json!({})).unwrap()["rule_set"].clone();
                 json!({"board":board,"document":document})
+            }
+            crate::rule_set::DIFF => {
+                let document = control.execute(crate::rule_set::EXPORT, &json!({})).unwrap()["rule_set"].clone();
+                json!({"before":document,"after":document})
             }
             board::fabrication::review::connectivity::CHECK_CONNECTIVITY => {
                 // A read: both hosts check the same generated files and give the same report.
@@ -362,9 +367,10 @@ fn catalog_reads_succeed_and_authoring_commands_are_refused() {
                 json!({"bounds":{"min":{"x_nm":-100_000_000,"y_nm":-100_000_000},"max":{"x_nm":100_000_000,"y_nm":100_000_000}},"layer":layer})
             }
             board::fabrication::drawing::EXPORT_FABRICATION_DRAWING => json!({"board":board}),
-            board::assembly::drawing::EXPORT_ASSEMBLY_DRAWING | crate::EXPORT_TEST_POINT_PLOT => {
-                // Both reads refuse this fixture identically on both hosts: it has no placed
-                // part, outline or test marks. The exporters' own tests cover successful reads.
+            board::assembly::drawing::EXPORT_ASSEMBLY_DRAWING | crate::EXPORT_TEST_POINT_PLOT | board::idf::EXPORT_IDF => {
+                // These reads refuse this fixture identically on both hosts: it has no placed
+                // part, outline, recorded thickness or test marks. The exporters' own tests cover
+                // successful reads.
                 let params = if id == crate::EXPORT_TEST_POINT_PLOT { json!({"board":board,"purpose":"assembly"}) } else { json!({"board":board}) };
                 let expected = control.execute(id, &params).unwrap_err();
                 assert_ne!(expected.code(), ErrorCode::OutOfScope, "{id}: {expected}");
@@ -445,9 +451,10 @@ fn catalog_reads_succeed_and_authoring_commands_are_refused() {
             board::statistics::STATISTICS => json!({"board":board}),
             // The same, checked in board::mass::tests.
             board::mass::BOARD_MASS => json!({"board":board}),
-            board::placement_report::PLACEMENT_REPORT | board::placement_forces::PLACEMENT_FORCES => {
+            board::placement_report::PLACEMENT_REPORT | board::placement_forces::PLACEMENT_FORCES | board::swap_proposal::PROPOSE_SWAPS => {
                 // A read: both hosts give the same report or the same refusal, never a scope
-                // refusal. The reported figures are checked in board::placement_report::tests.
+                // refusal. The reported figures are checked in board::placement_report::tests
+                // and board::swap_proposal::tests.
                 let params = json!({"board":board,"limit":5});
                 let outcome = |result: Result<Value, CommandError>| result.map_err(|error| (error.code(), error.to_string()));
                 let expected = outcome(control.execute(id, &params));
@@ -545,6 +552,22 @@ fn catalog_reads_succeed_and_authoring_commands_are_refused() {
                 }
                 continue;
             }
+            EXPORT_STACKUP_IPC2581 | PREVIEW_STACKUP_IPC2581 => {
+                // Reads: this fixture's stack has unspecified thicknesses and the XML is not a
+                // stack, so both hosts must give the same refusal, never a scope refusal. The
+                // successful read-only paths are in board::stack_exchange::command_tests.
+                let params = if id == EXPORT_STACKUP_IPC2581 {
+                    json!({"timestamp":"2026-01-01T00:00:00Z"})
+                } else {
+                    json!({"xml":"<IPC-2581/>","expected_revision":revision})
+                };
+                let expected = control.execute(id, &params).unwrap_err();
+                assert_ne!(expected.code(), ErrorCode::OutOfScope, "{id}: {expected}");
+                for error in [reader.execute(id, &params).unwrap_err(), reader.apply(id, &params).unwrap_err()] {
+                    assert_eq!((error.code(), error.to_string()), (expected.code(), expected.to_string()), "{id}");
+                }
+                continue;
+            }
             sources::PREVIEW_LOCAL_FOOTPRINT | sources::PREVIEW_LOCAL_SYMBOL => {
                 // Read-only preview shares the same lookup/validation errors as edit sessions
                 // without ever mutating project state or returning OutOfScope.
@@ -587,6 +610,11 @@ fn catalog_reads_succeed_and_authoring_commands_are_refused() {
             }
             sources::PREPARE_PART_PUBLICATION => part_publication.clone(),
             sources::PREPARE_PUBLICATION => item_publication.clone(),
+            sources::PREPARE_CATEGORY_PUBLICATION => {
+                let mut category: Value = serde_json::from_str(include_str!("../../../../examples/native-parts/categories/resistor.json")).unwrap();
+                category["library"] = json!("user");
+                json!({"category":category,"documents":{"library.json":item_publication["documents"]["library.json"]}})
+            }
             sources::PREPARE_MODEL_IMPORT => {
                 use base64::{Engine as _, engine::general_purpose::STANDARD};
                 let step = include_bytes!("../../../geometry/tests/fixtures/step/box.step");
@@ -594,6 +622,15 @@ fn catalog_reads_succeed_and_authoring_commands_are_refused() {
                     "metadata":{"name":"Box","license":"CC0-1.0","redistribution":"unknown","source":{"kind":"original","reference":"pcbcraft","locator":"tests"}}})
             }
             check::CHECK => json!({"documents":part_publication["documents"],"record":part_publication["record"]}),
+            board::connectivity_selection::RESOLVE => {
+                let params = json!({"board":board,"target":{"kind":"copper","id":Uuid::from_u128(0x949)},"expected_revision":revision});
+                let expected = control.execute(id, &params).unwrap_err();
+                assert_ne!(expected.code(), ErrorCode::OutOfScope);
+                for error in [reader.execute(id, &params).unwrap_err(), reader.apply(id, &params).unwrap_err()] {
+                    assert_eq!((error.code(), error.to_string()), (expected.code(), expected.to_string()), "{id}");
+                }
+                continue;
+            }
             board::via_nets::INSPECT_VIA_CONTACTS => {
                 // A read: this fixture has no vias, so both hosts give the same selection
                 // refusal, never a scope refusal. The successful clipped-contact inspection

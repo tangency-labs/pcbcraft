@@ -223,6 +223,22 @@ pub(super) fn zone_clearance_rules(view: BoardView<'_>, net: Uuid) -> Result<(i6
     Ok((minimum, classes))
 }
 
+/// Board-edge clearance for the copper of one zone net: the larger of `board_rule_nm` and the
+/// largest `edge_clearance_nm` of the classes bound to that net. Like [`zone_clearance_rules`]
+/// it reads the net registry directly, so a zone net with no projected PCB membership keeps its
+/// class rule. A net without a class edge rule, or with no registry record, gets `board_rule_nm`.
+pub(super) fn zone_edge_clearance_nm(view: BoardView<'_>, net: Uuid, board_rule_nm: i64) -> i64 {
+    let project = view.project();
+    let catalog = project.net_classes();
+    project
+        .net_registry
+        .record(net)
+        .into_iter()
+        .flat_map(|record| record.class_bindings.iter())
+        .filter_map(|binding| catalog.get(binding.class)?.rules.get(&Property::EdgeClearanceNm).copied())
+        .fold(board_rule_nm, i64::max)
+}
+
 /// Deduplicated object policies explain each finding/query without copying complete rule
 /// contributions into every geometric pair. Indices are local to this captured result.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
@@ -322,6 +338,23 @@ impl BoardView<'_> {
         self.contact_rules(&[at], layers.as_deref()).map(|mut results| results.pop().flatten())
     }
 
+    /// Resolve classes of copper touching `at` on `layer` after applying validated prior track
+    /// replacements and through-via moves, preserving layer filtering and unchanged behavior
+    /// when no displacements are present.
+    pub(crate) fn route_rules_at_displaced(
+        self,
+        at: crate::schematic::Point,
+        layer: Option<Uuid>,
+        replacements: &[super::track::replacements::Replacement],
+        via_moves: &[super::route::ViaMove],
+    ) -> Result<Option<Applied>, CommandError> {
+        if replacements.is_empty() && via_moves.is_empty() {
+            return self.route_rules_at(at, layer);
+        }
+        self.contact_rules_displaced(&[at], layer.as_ref().map(std::slice::from_ref), replacements, via_moves)
+            .map(|mut results| results.pop().flatten())
+    }
+
     /// Resolve a group of contacts in input order using one geometry snapshot and rule resolver.
     /// Invalid points and query errors reject the batch. A successful batch can include
     /// unresolved preferences in an Applied result. Check each requested dimension separately.
@@ -331,6 +364,18 @@ impl BoardView<'_> {
 
     /// Resolve the classes of the copper at each point, on `layers` or on every copper layer.
     fn contact_rules(self, points: &[crate::schematic::Point], layers: Option<&[Uuid]>) -> Result<Vec<Option<Applied>>, CommandError> {
+        self.contact_rules_displaced(points, layers, &[], &[])
+    }
+
+    /// Resolve the classes of the copper at each point, optionally after projecting validated
+    /// prior track replacements and through-via moves.
+    fn contact_rules_displaced(
+        self,
+        points: &[crate::schematic::Point],
+        layers: Option<&[Uuid]>,
+        replacements: &[super::track::replacements::Replacement],
+        via_moves: &[super::route::ViaMove],
+    ) -> Result<Vec<Option<Applied>>, CommandError> {
         if points.iter().any(|at| !crate::wire::valid_point(at)) {
             return Err(CommandError::InvalidParams("Route contact is out of range.".into()));
         }
@@ -348,12 +393,18 @@ impl BoardView<'_> {
         } else {
             BoardGeometry::try_with_arcs(self).map_err(CommandError::Unavailable)?
         };
+        let projected;
+        let items = if replacements.is_empty() && via_moves.is_empty() {
+            geometry.items.as_slice()
+        } else {
+            projected = super::route::project_objects(&geometry.items, replacements, via_moves);
+            projected.as_slice()
+        };
         points
             .iter()
             .map(|&at| {
                 let contact = super::geometry::Contour::capsule(at, at, 0.);
-                let members: Vec<_> = geometry
-                    .items
+                let members: Vec<_> = items
                     .iter()
                     .filter(|item| {
                         layers.is_none_or(|layers| item.layers.iter().any(|layer| layers.contains(layer))) && item.contour.gap(&contact) <= 0.

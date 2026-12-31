@@ -27,7 +27,7 @@ const STEPS: &[(&str, &[&str], &str)] = &[
         &[library::sources::SEARCH, PLACE_SYMBOL],
         "Search the libraries for a symbol, then place it with the library, revision and digest the search returns. Power symbols are symbols too.",
     ),
-    ("Wire", &[CONNECT_PINS, net_labels::ADD], "Join two pins with a wire, or name a net with a label on a pin."),
+    ("Wire", &[CONNECT_PINS, net_labels::ADD], "Connect nearby pins with wires. Use labels where they clarify the signal path."),
     ("Check the schematic", &[erc::RUN], "Run the electrical rules check and fix what it finds."),
     ("Assign footprints", &[ASSIGN_FOOTPRINT], "Pin each part's footprint and its pin-to-pad mapping. No board is needed yet."),
     (
@@ -38,7 +38,7 @@ const STEPS: &[(&str, &[&str], &str)] = &[
     (
         "Update the board from the schematic",
         &[PREVIEW_UPDATE, APPLY_UPDATE],
-        "Preview the update, then apply it with the preview's plan token. A preview with blockers is applied only in part, and only when Preview or Apply names `exclude_changes` (an empty list is enough); Apply's `board_update_result` says how many changes remain.",
+        "Preview the update, then apply it with the preview's plan token. A preview with blockers is applied only in part, and only when Preview or Apply names `exclude_changes` (an empty list is enough); Apply's `board_update_result` says how many changes remain. When selected removals in `removal_safety` exceed its `limit` (after any `exclude_changes` passed to Preview or Apply), Apply refuses without changing the board and keeps the preview plan available; show the user the remaining removals and obtain their confirmation before retrying with `confirm_removals` set to `true`, or exclude removals with `exclude_changes`.",
     ),
     (
         "Place footprints",
@@ -54,7 +54,7 @@ const STEPS: &[(&str, &[&str], &str)] = &[
 pub(crate) fn workflow_guide() -> String {
     let mut text = String::from(
         "# Schematic to PCB\n\nThe usual commands for a small design, from an empty project to a checked board. \
-         Inspect the project for IDs and the current revision before each edit.\n\n",
+         Read pcbcraft-schematic with skill_reference before drawing. Inspect the project for IDs and the current revision before each edit.\n\n",
     );
     for (number, (name, commands, how)) in STEPS.iter().enumerate() {
         let names: Vec<String> = commands.iter().map(|id| reference(id)).collect();

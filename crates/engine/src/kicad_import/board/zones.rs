@@ -74,7 +74,8 @@ pub(super) fn import(
             continue;
         }
         let mut points = record.points.iter().map(|&point| local(point, false)).collect::<Vec<_>>();
-        let holes: Vec<_> = record.holes.iter().map(|ring| ring.iter().map(|&point| local(point, false)).collect::<Vec<_>>()).collect::<Vec<_>>();
+        let mut holes: Vec<_> = record.holes.iter().map(|ring| ring.iter().map(|&point| local(point, false)).collect::<Vec<_>>()).collect::<Vec<_>>();
+        note_negligible_holes(&record.label, &mut holes, report);
         let defaults = Options::default();
         let options = Options {
             priority: record.priority,
@@ -180,6 +181,16 @@ pub(super) fn import(
     Ok(())
 }
 
+/// Drop holes too small to matter from an imported area, with a note naming it, so the area
+/// itself is kept.
+pub(super) fn note_negligible_holes(label: &str, holes: &mut Vec<Vec<Point>>, report: &mut Report) {
+    match zones::drop_negligible_holes(holes) {
+        0 => {}
+        1 => report.note(&format!("{label}: a hole smaller than 1 µm² was filled in")),
+        count => report.note(&format!("{label}: {count} holes smaller than 1 µm² were filled in")),
+    }
+}
+
 /// Replace the board's pour keepouts with the supported areas from a nonempty source.
 /// Return the number of fully represented source records for the cached-fill comparison.
 /// An area stored with omitted restrictions contributes zero. A missing board setup or
@@ -219,13 +230,14 @@ pub(super) fn import_pour_keepouts(
             continue;
         }
         let points = area.points.iter().map(|&point| local(point, false)).collect::<Vec<_>>();
-        let holes = area.holes.iter().map(|ring| ring.iter().map(|&point| local(point, false)).collect::<Vec<_>>()).collect::<Vec<_>>();
+        let mut holes = area.holes.iter().map(|ring| ring.iter().map(|&point| local(point, false)).collect::<Vec<_>>()).collect::<Vec<_>>();
+        note_negligible_holes(&area.label, &mut holes, report);
         let count = points.len() + holes.iter().map(Vec::len).sum::<usize>();
         if imported.len() >= MAX_POUR_KEEPOUTS || total + count > zones::MAX_TOTAL_POINTS || area.label.len() > 512 {
             reject(report, "native keepout capacity reached");
             continue;
         }
-        if let Err(reason) = zones::material(&points, &holes) {
+        if let Err(reason) = zones::projected_material(&points, &holes) {
             reject(report, &reason);
             continue;
         }

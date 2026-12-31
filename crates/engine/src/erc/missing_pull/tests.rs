@@ -85,7 +85,7 @@ fn open_bank() -> String {
 
 /// A two-pin custom symbol with optional declared simulation model, for testing pull-resistor
 /// recognition independently of bundled definitions.
-fn two_pin_symbol(id: &str, name: &str, second_type: ElectricalType, simulation_model: Option<&str>) -> String {
+pub(in crate::erc) fn two_pin_symbol(id: &str, name: &str, second_type: ElectricalType, simulation_model: Option<&str>) -> String {
     let mut symbol = json!({
         "format": if simulation_model.is_some() { "pcbcraft-symbol/10" } else { "pcbcraft-symbol/1" },
         "id": id,
@@ -210,7 +210,7 @@ fn open_pin_with_resistor(electrical_type: ElectricalType) -> (Session, String, 
 
 /// Done test: wired open-collector and open-emitter pins with only an input on the net give one
 /// warning listing just the open pins with sheet positions. Running is read-only and
-/// deterministic, the run is the registry's last rule, and a reopened project gives the same report.
+/// deterministic, and a reopened project gives the same report.
 #[test]
 fn open_outputs_without_a_pull_warn_once_and_list_only_open_pins() {
     let mut session = pin_session();
@@ -235,6 +235,7 @@ fn open_outputs_without_a_pull_warn_once_and_list_only_open_pins() {
 
     let rules = first["erc_report"]["rules"].as_array().unwrap();
     let rule = rules.iter().find(|entry| entry["rule"] == RULE_ID).unwrap();
+    assert_eq!(rule["rule"], RULE_ID);
     assert_eq!(rule["title"], "Missing pull resistors");
     assert_eq!(rule["total_findings"], 1);
     assert_eq!(rule["result"]["missing_pull_check"]["findings"][0]["severity"], "warning");
@@ -479,7 +480,7 @@ fn many_open_nets_keep_exact_totals_and_the_first_rows() {
     let report = erc::run(&project, 1);
     assert_eq!(serde_json::to_vec(&report).unwrap(), serde_json::to_vec(&erc::run(&project, 1)).unwrap());
     let run = report.rules.iter().find(|run| run.rule == RULE_ID).unwrap();
-    assert_eq!((run.total_findings, run.truncated), (BANK as u64, true));
+    assert_eq!((run.rule, run.total_findings, run.truncated), (RULE_ID, BANK as u64, true));
     assert_eq!(report.total_errors(), 0);
     let check = report.missing_pull().unwrap();
     assert_eq!((check.total_findings, check.findings.len(), check.truncated), (BANK, MAX_FINDINGS, true));

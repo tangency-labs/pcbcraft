@@ -7,7 +7,7 @@ the project has a board and reflects schematic edits immediately without reopeni
 | Control | Does |
 | --- | --- |
 | **Build** | Base, or one [assembly variant](#assembly-variants) |
-| **Rows** | **Per part** (one row per physical part) or **Grouped** (equal fitted parts share a row with their quantity) |
+| **Rows** | **Per part** (one row per physical part and one per attached [BOM-only part](#bom-only-parts)) or **Grouped** (equal fitted parts share a row with their quantity) |
 | **Categories** | **By prefix** (rows grouped under designator-prefix headings such as `R`, `C`, `U` and a catch-all `Other` category, with counts and numeric sub-totals) or **Flat** |
 | Column headers | Sort the rows (within each category in **By prefix** mode), as in the component fields table; sorting never changes the files |
 | **Format** and **Export file** | Save the table as CSV, TSV, Excel (XLSX) or HTML |
@@ -62,8 +62,8 @@ project, its revision or its undo history.
 
 | File | Rows |
 | --- | --- |
-| `<project>-BOM.csv` | One per physical part, placed or not |
-| `<project>-BOM_Grouped.csv` | One per set of populated parts with equal cells |
+| `<project>-BOM.csv` | One per physical part, placed or not, and one per attached [BOM-only part](#bom-only-parts) |
+| `<project>-BOM_Grouped.csv` | One per set of populated parts, including attached BOM-only parts, with equal cells |
 | `<project>-Placement.csv` | One per placed, populated part |
 
 A variant export names its files `<project>-<variant>-BOM.csv` and so on.
@@ -81,7 +81,29 @@ the board. The component attributes decide the rest:
 | Exclude from pick-and-place files | Listed | Listed | Left out |
 | Exclude from board | Left out | Left out | Left out |
 
+The table is about the component itself. Its attached [BOM-only parts](#bom-only-parts)
+stay in both BOMs when it is excluded from the bill of materials or the board.
 Board-only placements, which have no schematic part, are not listed.
+
+### BOM-only parts
+
+Screws, standoffs and other hardware without a footprint can be attached to a component
+in the [**BOM-only parts** tab](../editor-guide.md#bom-only-parts) of its Symbol
+Properties, or with `bom_parts` in
+[`part.set_fields`](../automation/part-commands.md). Four M3
+screws on J1 add one row with quantity 4. They never enter the netlist or the placement
+file, and deleting J1 removes them.
+
+In the per-part BOM each attached part has its own row, after its component's row if that
+is listed, with the component's reference and component ID. Attached parts follow the
+component's fitted state in the chosen build: when it is not fitted, their rows are marked
+`DNP` and the grouped BOM leaves them out.
+
+Projects with attached BOM-only parts save as `pcbcraft-project/88`, and desktop
+**Recovery snapshots** can record a `/88` state before Save; a `/87` or earlier build
+cannot replay that whole recovery entry (including unrelated unsaved edits). See
+[BOM-only part records](../formats/native-project-storage.md#bom-only-part-records)
+for format compatibility and recovery guidance.
 
 ## Columns
 
@@ -91,7 +113,8 @@ for each further rank when any listed part has [alternate parts](../automation/p
 `Datasheet`, `Description`, `Tolerance` when any listed part states one,
 `Required Tolerance` when a part with a selected orderable has a tolerance
 requirement, one column per custom field name, then `DNP`, `Component ID` and
-`Quantity` (always 1). `Tolerance` shows the
+`Quantity` (1 for a component, the stored quantity for an attached
+[BOM-only part](#bom-only-parts)). `Tolerance` shows the
 [`pcbcraft:tolerance`](../libraries/part-schema.md#standard-tolerance-field) of
 the part to order as a percentage: the selected orderable's specification (empty
 when it states none), or for a part without a selected orderable its requirement
@@ -113,11 +136,19 @@ custom field named like a fixed column, such as `Manufacturer` (or `Tolerance`,
 `Required Tolerance` or an alternate column when that column is present), is headed `Manufacturer (custom field)`. An empty cell means the part has no such value. A BOM that would need more than
 4,194,304 custom field cells (BOM parts times distinct custom field names) is refused.
 
+`BOM Only (attachment)` appears just before `Datasheet` when a component carries attached
+BOM-only parts, or when a custom field is named `BOM Only`. It says `Yes` on the rows of
+attached parts and is empty on component rows. Attached parts have no `Footprint`,
+alternate, tolerance or substitution cells.
+
 The grouped BOM has `References`, the same columns from `Value` through the custom
 fields, and `Quantity`. Parts share a row only when all those cells are equal, so
 parts with the same value get separate rows if their MPNs or alternates differ.
 `References` lists the parts of the row separated by commas. A part whose own reference
-has a comma gets a row of its own.
+has a comma gets a row of its own. `Quantity` is the number of components, or for attached
+BOM-only parts the sum of their quantities, with the components that carry them under
+`References`. An attached part whose component's reference has a comma or starts with a
+backslash also gets a row of its own, with one backslash added before the reference.
 
 The placement file defaults to `Reference`, `Value`, `Footprint`, `X (mm)`, `Y (mm)`,
 `Rotation (deg)`, `Side` (`top` or `bottom`) and `Component ID`. A saved output recipe
@@ -187,24 +218,47 @@ names are unique without regard to case; `Base` is reserved.
 
 **Analyze → Reports → Variants**, in both design workspaces, opens a table with one
 row per part: its reference, value, Base population and a column for each variant.
-The rows are the parts the BOM or the placement file can list, so power symbols and
-other parts excluded from the board, or from both the BOM and position files, have no
-row. A part a build does not fit keeps its row and reads **Not fitted**.
+The rows are the parts the BOM or the placement file can list, including parts that
+carry attached BOM-only parts (whose attachments follow the owner's fitted state in
+the BOM). Power symbols and other parts excluded from the board, or from both the BOM
+and position files, have no row unless they carry attached BOM-only parts. A part a
+build does not fit keeps its row and reads **Not fitted**.
 Each build shows effective population (including when inherited from Base), field
 overrides and any substitute with its mapping check and electrical suitability.
+A value override reads as in that build's BOM, such as `Value=4.7 kΩ`.
 Hover over a shortened cell to see its full text. Click a row to locate its units
 and footprints in open views. **Export matrix CSV** writes all columns and rows in
 the BOM's natural reference order (R2 before R10), regardless of table sorting, using
 the BOM's CSV quoting rules.
 
-In the schematic, choose **Schematic preview** to mark not-fitted parts and
-substitutes on that canvas. The build name stays on the canvas until you choose
-**Base**. Preview is not saved and does not set the BOM or placement build.
+Drag the left, right or bottom edge of the dialog, or a bottom corner, to resize it;
+the title bar moves it. The table takes the room the dialog gains, and the size is kept
+for the session. When the matrix still has more rows or builds than fit, the
+headings stay above the scrolling rows and **Reference** stays at the left edge while
+the other columns scroll sideways.
 
-Choose **Variant** to target population edits. Type a name and choose **Create
-variant** or **Rename variant**, or **Delete variant**. Select rows (Shift and
-Ctrl/Command select several) and choose **Mark fitted**, **Mark not fitted** or
-**Follow Base**. Each of these that changes the project is one undo step.
+The dialog has two separate build choices, and the table puts a badge beside the
+heading of the column each one names. The badge is apart from the build's name, so a
+build called `Lite (editing)` still reads as its own name:
+
+- **Edit variant** is the variant your edits go to. Its column has the **editing** badge
+  and scrolls into view when you choose it. Type a name and choose **Create variant** or
+  **Rename variant**, or **Delete variant**. Select rows (Shift and Ctrl/Command select
+  several) and choose **Mark fitted**, **Mark not fitted** or **Follow Base**. Each of
+  these that changes the project is one undo step.
+- **Preview on schematic**, in the schematic, marks not-fitted parts and substitutes of
+  one build on that canvas. Its column has the **preview** badge (**editing, preview**
+  when it is also the variant you edit). The build name stays on the
+  canvas until you choose **Base**. Preview is not saved.
+
+Neither choice sets the other, and neither changes the BOM table's **Build**, its
+placement columns or any export.
+
+For live UI automation the dialog publishes `dialog:variants:variant` (and
+`dialog:variants:variant:<UUID>`), `dialog:variants:preview` (and
+`dialog:variants:preview:<UUID>`), the resize grips
+`dialog:variants:resize:left|right|bottom|bottom_left|bottom_right` (drag them with
+`ui.drag`) and `dialog:variants:close`.
 
 In the BOM table, choose the variant as the **Build**. Base is chosen the first time the
 table opens; reopened in the same session, the table keeps the build chosen last. In a variant's table and files, a part the variant does not fit is handled as a
@@ -300,8 +354,9 @@ then compare it with:
   semicolons or a byte order mark, is read too. Choosing a file needs the desktop app.
 
 Both sides are read as the grouped BOM lists them: only fitted parts, with equal parts on
-one line. If a fitted BOM part in either project build shares its reference with another
-part in the project, Compare names the reference and refuses the comparison. Duplicates
+one line, including attached [BOM-only parts](#bom-only-parts). If a fitted BOM part, or a
+fitted component with attached BOM-only parts, in either project build shares its reference
+with another part in the project, Compare names the reference and refuses the comparison. Duplicates
 left out of both builds do not block it. Each row is one difference:
 
 | Change | Meaning |
@@ -327,7 +382,9 @@ number. **Export file** saves the shown list in the chosen format as
 The BOM table says next to its row count when the BOM has problems. Set **Rows** to **Problems**
 to list them, most serious first, and click one to select its parts in the schematic. Only
 fitted parts of the chosen build count: do-not-populate parts and parts excluded from the BOM
-or the board are left out.
+or the board are left out. Attached [BOM-only parts](#bom-only-parts) are checked too, except
+for **Wrong footprint**, and are reported under their component's reference. They are left out
+when the component is not fitted, but not when it is only excluded from the BOM or the board.
 
 | Check | Level | Finds |
 | --- | --- | --- |
@@ -363,7 +420,7 @@ is saved. Other pending changes, such as net changes, are not checked. Apply
 ## MCP
 
 `project.bom` returns the BOM table: `columns` (the headers), `rows` (each a list
-of cell text, as described above), `categories` (designator-prefix groups and any
+of cell text, as described above, including attached BOM-only parts), `categories` (designator-prefix groups and any
 catch-all `Other` group, each with `category`, `catch_all`, `row_count`, `quantity`,
 `rows` indices and numeric custom-field `subtotals`), and `totals` (`row_count`,
 `quantity` and numeric custom-field `fields`), with `grouped` and `variant`
@@ -435,6 +492,37 @@ header and first 5 placed parts produced by the placement file serializer, `show
 byte-for-byte prefix of the written placement CSV. It is a read command: read-only
 sessions may run it, and `inspect: false` keeps the result.
 
+Pass `format: "zip"` to receive the three files as one archive instead: the ZIP the BOM
+table's **Export assembly ZIP** saves for the same board revision, `variant`, `recipe` and
+columns, with the same member names and contents and the same `manifest.json`. No dialog
+opens and nothing is written on the machine that runs PCBcraft. `execute` then returns
+`revision` and `assembly.file`: the suggested `name` (`<stem>-assembly.zip`, with the
+stem of the member files), `encoding` (always `base64`, standard with padding),
+`contents`, and the `size_bytes` and lowercase hexadecimal `sha256` of the decoded
+archive. `zip` is the only format, and it is refused together with `dry_run: true`. An
+archive over 8 MiB (8,388,608 bytes) before encoding is refused as `cap_exceeded`; the
+limit and the encoding are those of the
+[fabrication ZIP](fabrication-mcp.md#get-the-fabrication-zip), in the open editor and in
+a headless session.
+
+This call asks for the archive of the example project, in a session started with
+`pcbcraft-cli mcp --read-only --project examples/dual-led.pc`:
+
+```json
+{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"execute","arguments":{
+  "command":"pcb.export_assembly","params":{"format":"zip"},"inspect":false}}}
+```
+
+The text of the reply, with `contents` shortened:
+
+```json
+{"assembly":{"file":{"contents":"UEsDBBQAAAAIAAAAIQAy2AB8...","encoding":"base64","name":"Dual_LED___transistor_flasher-assembly.zip","sha256":"806281013d5b245855e3cec6db0fdaef4386bcbf635e141b2d4b9daa6cd22729","size_bytes":1934}},"revision":144}
+```
+
+Decode `contents` and write the bytes to `name`. The archive holds `<stem>-BOM.csv`,
+`<stem>-BOM_Grouped.csv`, `<stem>-Placement.csv` and `manifest.json`, which records each
+file's size and SHA-256.
+
 | Command | Does |
 | --- | --- |
 | `project.create_variant` | Adds an empty variant with the given `variant` ID and `name` to the project |
@@ -443,7 +531,7 @@ sessions may run it, and `inspect: false` keeps the result.
 | `project.set_variant_overrides` | Sets `overrides`, an object of component ID to `null` (clear the part's overrides) or an object of field ID (`value`, `manufacturer`, `manufacturer_part_number`, `datasheet`, `description` or a custom field ID) to text or `null` (clear that override); `reference` and `footprint` are refused |
 | `project.set_variant_substitution` | Sets the substitute of `component` to `substitute`: `library`, `definition`, `definition_revision` and `definition_digest` with an optional `package` and `manufacturer`, as for placing the part; a `manufacturer` record needs its `manufacturer_digest`; `null` clears it |
 | `project.delete_variant` | Deletes `variant` |
-| `project.export_variant_matrix` | Read command with no parameters. Returns `revision` and `file` (`name`: `Variants.csv`, `encoding`: `utf-8`, `contents`: CSV text). One row per part the BOM or placement file can list, in natural reference order; power symbols and parts excluded from the board have no row. Includes Base and all named builds, regardless of preview. A stale build refuses the export. |
+| `project.export_variant_matrix` | Read command with no parameters. Returns `revision` and `file` (`name`: `Variants.csv`, `encoding`: `utf-8`, `contents`: CSV text). One row per part the BOM or placement file can list, including owners of attached BOM-only parts, in natural reference order; power symbols and other parts excluded from the board without attached BOM-only parts have no row. Includes Base and all named builds, regardless of preview. A stale build refuses the export. |
 | `project.inspect_variants` | Lists the project's variants with their explicit choices only, each with the part's reference (null for a deleted part, whose choice is also listed in `stale`); parts that follow Base are not listed, so a new variant has an empty `population`. Each variant also lists its `overrides` (`component`, `reference`, `fields`, `missing_fields`) and `substitutions` (`component`, `reference`, `part`, `package`, `manufacturer`, `mapping`: `mapping-compatible`, `not mapping-compatible` or `stale`, the first `mismatch`, and `electrical_suitability`: always `not verified`) |
 
 The six edits take `expected_revision`; none needs a board.
