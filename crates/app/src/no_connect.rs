@@ -36,6 +36,8 @@ impl std::fmt::Debug for CachedRows {
 pub(super) struct Inspection {
     pub(super) source: ViewInput,
     cached: Option<CachedRows>,
+    /// A warning margin still being dragged; the check runs again when it settles.
+    margin_draft: Option<u8>,
     #[cfg(test)]
     pub(super) row_builds: usize,
 }
@@ -45,6 +47,7 @@ impl Inspection {
         Self {
             source,
             cached: None,
+            margin_draft: None,
             #[cfg(test)]
             row_builds: 0,
         }
@@ -53,6 +56,33 @@ impl Inspection {
     #[cfg(test)]
     pub(super) fn has_cached_rows(&self) -> bool {
         self.cached.is_some()
+    }
+}
+
+/// The options of one ERC run. Reruns from the ERC dialog and its forms repeat the shown report's.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct RunOptions {
+    pub(super) strict: bool,
+    /// Power budgets warn above this percentage of the rated output current.
+    pub(super) margin_percent: u8,
+}
+
+impl Default for RunOptions {
+    fn default() -> Self {
+        Self { strict: false, margin_percent: erc::power_budget::DEFAULT_MARGIN_PERCENT }
+    }
+}
+
+impl From<&erc::Report> for RunOptions {
+    fn from(report: &erc::Report) -> Self {
+        Self { strict: report.strict, margin_percent: report.power_budget_margin_percent() }
+    }
+}
+
+impl RunOptions {
+    /// The parameters of `schematic.run_erc`.
+    fn params(self) -> serde_json::Value {
+        json!({"strict": self.strict, "power_budget_margin_percent": self.margin_percent})
     }
 }
 
@@ -678,12 +708,12 @@ impl PcbApp {
     /// project data, history or revision; MCP's `schematic.erc_report` then returns the same report.
     pub(super) fn run_erc(&mut self) {
         let Some(source) = self.views.active.input(&self.session) else { return };
-        self.run_erc_strict(source, false);
+        self.run_erc_with(source, RunOptions::default());
     }
 
-    /// Run ERC with the requested strict-mode setting and show its report.
-    pub(super) fn run_erc_strict(&mut self, source: ViewInput, strict: bool) {
-        self.run(erc::RUN, &json!({"strict": strict}));
+    /// Run ERC with the requested options and show its report.
+    pub(super) fn run_erc_with(&mut self, source: ViewInput, options: RunOptions) {
+        self.run(erc::RUN, &options.params());
         if self.message.is_none() {
             self.dialog = Dialog::NoConnects(Box::new(Inspection::new(source)));
         }
@@ -750,7 +780,10 @@ impl PcbApp {
             }
         };
         let (mut navigate, mut remove, mut close, mut rerun, mut ratings_form) = (None::<Navigation>, None::<Attachment>, false, false, false);
-        let mut strict = ran.as_ref().is_some_and(|(report, _)| report.strict);
+        let mut options = ran.as_ref().map(|(report, _)| RunOptions::from(&**report)).unwrap_or_default();
+        let ran_margin = options.margin_percent;
+        options.margin_percent = inspection.margin_draft.unwrap_or(ran_margin);
+        let mut dragging = false;
         let mut waive = None::<erc_waivers::Draft>;
         let mut unwaive = None::<FindingId>;
         let closing = shell::dialog_width(ctx, "erc_report", "Electrical rules check", 540., |ui| {
@@ -920,8 +953,20 @@ impl PcbApp {
             });
             ui.horizontal(|ui| {
                 ui.add_enabled_ui(input.is_some(), |ui| {
+                    let label = ui.label("Power budget warning margin");
+                    let field = egui::DragValue::new(&mut options.margin_percent).range(1..=100).suffix("%").update_while_editing(false);
+                    let response = ui
+                        .add(field)
+                        .labelled_by(label.id)
+                        .on_hover_text("Warn when the loads on a rail draw more than this share of its source's rated output current.");
+                    automation::publish(ui, &response, crate::dialog_target!("no_connect_check", "margin"));
+                    dragging = response.dragged();
+                });
+            });
+            ui.horizontal(|ui| {
+                ui.add_enabled_ui(input.is_some(), |ui| {
                     rerun = controls::button(ui, "Run again").clicked();
-                    rerun |= controls::checkbox(ui, &mut strict, "Strict (passive-only nets)").changed();
+                    rerun |= controls::checkbox(ui, &mut options.strict, "Strict (passive-only nets)").changed();
                 });
                 ratings_form =
                     controls::named_button(ui, input.is_some(), "Voltage ratings…", crate::dialog_target!("no_connect_check", "voltage_ratings"))
@@ -929,8 +974,11 @@ impl PcbApp {
                 close = controls::named_button(ui, true, "Close", crate::dialog_target!("no_connect_check", "close")).clicked();
             });
         });
+        inspection.margin_draft = (dragging && options.margin_percent != ran_margin).then_some(options.margin_percent);
+        rerun |= !dragging && options.margin_percent != ran_margin;
         if rerun && input.is_some() {
-            self.run(erc::RUN, &json!({"strict": strict}));
+            inspection.margin_draft = None;
+            self.run(erc::RUN, &options.params());
             self.dialog = Dialog::NoConnects(inspection);
             return;
         }
@@ -942,7 +990,7 @@ impl PcbApp {
         if let Some(finding) = unwaive {
             self.run(REMOVE, &json!({"finding":finding,"expected_revision":self.session.revision()}));
             if self.message.is_none() {
-                self.run(erc::RUN, &json!({"strict": strict}));
+                self.run(erc::RUN, &options.params());
             }
             self.dialog = Dialog::NoConnects(inspection);
             return;

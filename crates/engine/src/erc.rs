@@ -71,6 +71,16 @@ impl Rule {
     pub(crate) fn screened(&self, project: &Project, revision: u64, strict: bool, screen: &mut Screen) -> RuleResult {
         (self.evaluate)(project, revision, strict, screen)
     }
+
+    /// [`Self::screened`] with the run's power-budget warning margin (`1..=100`), which only
+    /// [`POWER_BUDGET`] uses. Read-only.
+    fn screened_with_margin(&self, project: &Project, revision: u64, strict: bool, margin_percent: u8, screen: &mut Screen) -> RuleResult {
+        if self.id == POWER_BUDGET.id {
+            RuleResult::PowerBudget(power_budget::screen(project, revision, margin_percent, screen))
+        } else {
+            self.screened(project, revision, strict, screen)
+        }
+    }
 }
 
 /// The no-connect rule. `schematic.check_no_connects` evaluates it alone through the registry.
@@ -463,6 +473,11 @@ impl Report {
         self.rules.iter().map(|run| run.result.total_errors()).sum()
     }
 
+    /// The power-budget warning margin this run used, as a percentage of the rated output current.
+    pub fn power_budget_margin_percent(&self) -> u8 {
+        self.power_budget().map_or(power_budget::DEFAULT_MARGIN_PERCENT, |report| report.margin_percent)
+    }
+
     /// The no-connect rule's report, which the schematic findings list navigates.
     pub fn no_connect(&self) -> Option<&no_connect::Report> {
         self.rules.iter().find_map(|run| run.result.no_connect())
@@ -561,17 +576,12 @@ pub fn run_with_strict(project: &Project, revision: u64, strict: bool) -> Report
 
 /// Run the registry with explicit strict mode and power-budget warning margin percentage (`1..=100`).
 pub fn run_with_options(project: &Project, revision: u64, strict: bool, power_budget_margin_percent: u8) -> Report {
-    let margin_percent = power_budget_margin_percent.clamp(1, 100);
     let passive_only = |waiver: &waivers::Waiver| waiver.finding.key.strip_prefix(PASSIVE_ONLY_NET.id).is_some_and(|rest| rest.starts_with('/'));
     let mut screen = Screen::new(project.erc_waivers().iter().filter(|waiver| strict || !passive_only(waiver)));
     let rules = RULES
         .iter()
         .map(|rule| {
-            let result = if rule.id == POWER_BUDGET.id {
-                RuleResult::PowerBudget(power_budget::screen(project, revision, margin_percent, &mut screen))
-            } else {
-                rule.screened(project, revision, strict, &mut screen)
-            };
+            let result = rule.screened_with_margin(project, revision, strict, power_budget_margin_percent, &mut screen);
             RuleRun { rule: rule.id, title: rule.title, total_findings: result.total_findings(), truncated: result.truncated(), result }
         })
         .collect::<Vec<_>>();
@@ -611,13 +621,13 @@ impl Session {
 
     /// Answer both ERC commands from the kept report. Only a current report carries findings;
     /// a stale one names the revision it ran on, whether it ran in strict mode, and the rerun
-    /// command and parameters needed to repeat that mode, and nothing else.
+    /// command and parameters needed to repeat that mode and margin, and nothing else.
     pub(crate) fn erc_reply(&self) -> Result<Value, CommandError> {
         self.open_project()?;
         Ok(match self.erc_report() {
             None => json!({"revision": self.revision(), "status": "not_run", "rerun": RUN}),
             Some((report, Status::Stale)) => {
-                let margin = report.power_budget().map_or(power_budget::DEFAULT_MARGIN_PERCENT, |r| r.margin_percent);
+                let margin = report.power_budget_margin_percent();
                 let mut rerun_params = serde_json::Map::new();
                 rerun_params.insert("strict".into(), json!(report.strict));
                 if margin != power_budget::DEFAULT_MARGIN_PERCENT {

@@ -319,6 +319,42 @@ fn power_tree_card_displays_required_fixture_and_matches_engine_json() {
     assert_eq!(h.state().session.available("edit.redo"), before_redo);
 }
 
+/// The ERC dialog counts both supply rules, lists their unchecked rails and wrong inputs, and Show
+/// selects the part.
+#[test]
+fn erc_dialog_lists_power_budget_and_supply_range_rows() {
+    let mut h = fixture_editor();
+    click(&mut h, "Analyze");
+    click(&mut h, "Run electrical rules check");
+    h.get_by_label("Power budgets (80% margin): 0 within budget · 0 over · 3 not checked");
+    h.get_by_label("Supply ranges: 5 within range · 0 out of range · 0 not checked");
+    h.get_by_label_contains("Rail +3V3 budget not checked: U2 has no pcbcraft:rated-output-current");
+
+    // Raise +3V3 to 5 V: both of its 3.6 V loads are over their limit.
+    let u4 = {
+        let s = &mut h.state_mut().session;
+        let project = s.project().unwrap();
+        let tree = project.power_tree(s.revision()).unwrap();
+        let net = tree.rails.iter().find(|rail| rail.name == "+3V3").unwrap().net_id.unwrap();
+        let u4 = tree.loads.iter().find(|load| load.reference == "U4").unwrap().component.clone();
+        let params = json!({
+            "version": 1,
+            "target": {"kind": "net", "address": {"project": project.id(), "scope": project.net_scope(), "net": net}},
+            "intent": {"working_voltage": {"magnitude": {"value": "5", "unit": "V"}, "basis": "dc", "reference": {"kind": "earth"}}},
+            "expected_revision": s.revision()
+        });
+        let u4 = project.symbols().iter().find(|symbol| project.component(symbol).unwrap().id() == u4).unwrap().id();
+        s.apply(nets::intent::SET, &params).unwrap();
+        u4
+    };
+    h.run();
+    click(&mut h, "Run again");
+    h.get_by_label("Supply ranges: 3 within range · 2 out of range · 0 not checked");
+    h.get_by_label("U4 pin 1 (VDD): supply_max 3.6 V is below rail +3V3 stated 5 V");
+    click(&mut h, "Show U4");
+    assert_eq!(h.state().views.active.schematic.selection.single_symbol(), Some(u4.as_str()));
+}
+
 #[test]
 fn power_tree_card_shows_empty_state_without_guessing() {
     let mut h = open_editor();

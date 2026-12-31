@@ -191,19 +191,16 @@ pub(crate) fn screen(project: &Project, revision: u64, screen: &mut Screen) -> R
     let tree = match project.power_tree(revision) {
         Ok(tree) => tree,
         Err(err) => {
-            push_not_checked(
-                &mut report,
-                NotChecked {
-                    component: None,
-                    reference: None,
-                    terminal: None,
-                    rail: None,
-                    rail_name: None,
-                    reason: Reason::PowerTreeUnavailable,
-                    message: format!("Supply input ranges not checked: {err}"),
-                    appearances: Vec::new(),
-                },
-            );
+            push_not_checked(&mut report, || NotChecked {
+                component: None,
+                reference: None,
+                terminal: None,
+                rail: None,
+                rail_name: None,
+                reason: Reason::PowerTreeUnavailable,
+                message: format!("Supply input ranges not checked: {err}"),
+                appearances: Vec::new(),
+            });
             return report;
         }
     };
@@ -213,10 +210,11 @@ pub(crate) fn screen(project: &Project, revision: u64, screen: &mut Screen) -> R
     report
 }
 
-fn push_not_checked(report: &mut Report, item: NotChecked) {
+/// Count one unchecked input, and describe it only while the list has room: finding a pin's places walks every sheet.
+fn push_not_checked(report: &mut Report, item: impl FnOnce() -> NotChecked) {
     report.total_not_checked += 1;
     if report.not_checked.len() < MAX_LISTED {
-        report.not_checked.push(item);
+        report.not_checked.push(item());
     }
 }
 
@@ -224,9 +222,7 @@ fn return_states(tree: &PowerTree) -> HashMap<Uuid, ReturnState> {
     let mut states = HashMap::new();
     let classify = |voltage: Option<&VoltageInfo>| match voltage {
         None => ReturnState::Unstated,
-        Some(v) if v.review == "current" && v.basis == "dc" && v.magnitude.value == "0" && matches!(v.reference, VoltageRefInfo::Earth) => {
-            ReturnState::Zero
-        }
+        Some(v) if v.is_current_zero_dc_earth() => ReturnState::Zero,
         Some(_) => ReturnState::NonZero,
     };
     for r in &tree.reference_nets {
@@ -308,6 +304,9 @@ fn evaluate_tree(project: &Project, tree: &PowerTree, screen: &mut Screen, repor
     let parts_by_id: HashMap<String, &PartInstance> = project.components().map(|part| (part.id(), part)).collect();
     let rails_by_key: BTreeMap<&str, &Rail> = tree.rails.iter().map(|r| (r.rail.as_str(), r)).collect();
     let returns = return_states(tree);
+    // A declared ground return is neither a supply input to compare nor a second supply for UVLO.
+    let return_rails = tree.return_rails();
+    let supplies = |rails: &[String]| rails.iter().filter(|rail| !return_rails.contains(rail.as_str())).count();
 
     let mut entries: Vec<ConsumerEntry<'_>> = Vec::new();
     for load in &tree.loads {
@@ -317,7 +316,7 @@ fn evaluate_tree(project: &Project, tree: &PowerTree, screen: &mut Screen, repor
             value: load.value.as_str(),
             dnp: load.do_not_populate,
             role: "load",
-            input_rail_count: load.rails.len(),
+            input_rail_count: supplies(&load.rails),
             terminals: load.terminals.as_slice(),
         });
     }
@@ -328,7 +327,7 @@ fn evaluate_tree(project: &Project, tree: &PowerTree, screen: &mut Screen, repor
             value: conv.value.as_str(),
             dnp: conv.do_not_populate,
             role: "converter_input",
-            input_rail_count: conv.input_rails.len(),
+            input_rail_count: supplies(&conv.input_rails),
             terminals: conv.input_terminals.as_slice(),
         });
     }
@@ -337,7 +336,7 @@ fn evaluate_tree(project: &Project, tree: &PowerTree, screen: &mut Screen, repor
         let part = parts_by_id.get(comp_id).copied();
         let ordinal = part.map(|p| p.ordinal);
 
-        for pin in terminals {
+        for pin in terminals.iter().filter(|pin| !return_rails.contains(pin.rail.as_str())) {
             let Some(rail) = rails_by_key.get(pin.rail.as_str()).copied() else {
                 continue;
             };
@@ -345,19 +344,16 @@ fn evaluate_tree(project: &Project, tree: &PowerTree, screen: &mut Screen, repor
             let label = terminal_label(reference, &pin.terminal, pin.name.as_deref());
 
             if dnp {
-                push_not_checked(
-                    report,
-                    NotChecked {
-                        component: Some(comp_id.to_owned()),
-                        reference: Some(reference.to_owned()),
-                        terminal: Some(pin.terminal.clone()),
-                        rail: Some(rail.rail.clone()),
-                        rail_name: Some(rail.name.clone()),
-                        reason: Reason::DoNotPopulate,
-                        message: format!("{label} not checked: part is marked do not populate"),
-                        appearances: pin_apps(),
-                    },
-                );
+                push_not_checked(report, || NotChecked {
+                    component: Some(comp_id.to_owned()),
+                    reference: Some(reference.to_owned()),
+                    terminal: Some(pin.terminal.clone()),
+                    rail: Some(rail.rail.clone()),
+                    rail_name: Some(rail.name.clone()),
+                    reason: Reason::DoNotPopulate,
+                    message: format!("{label} not checked: part is marked do not populate"),
+                    appearances: pin_apps(),
+                });
                 continue;
             }
 
@@ -365,39 +361,33 @@ fn evaluate_tree(project: &Project, tree: &PowerTree, screen: &mut Screen, repor
             let uvlo_volts = match &uvlo_state {
                 UvloLookup::Missing => None,
                 UvloLookup::Invalid(detail) => {
-                    push_not_checked(
-                        report,
-                        NotChecked {
+                    push_not_checked(report, || NotChecked {
+                        component: Some(comp_id.to_owned()),
+                        reference: Some(reference.to_owned()),
+                        terminal: Some(pin.terminal.clone()),
+                        rail: Some(rail.rail.clone()),
+                        rail_name: Some(rail.name.clone()),
+                        reason: Reason::InvalidUvlo,
+                        message: format!("{label} not checked: {UVLO_FIELD} is invalid ({detail})"),
+                        appearances: pin_apps(),
+                    });
+                    None
+                }
+                UvloLookup::Value(v) => {
+                    if input_rail_count > 1 {
+                        push_not_checked(report, || NotChecked {
                             component: Some(comp_id.to_owned()),
                             reference: Some(reference.to_owned()),
                             terminal: Some(pin.terminal.clone()),
                             rail: Some(rail.rail.clone()),
                             rail_name: Some(rail.name.clone()),
-                            reason: Reason::InvalidUvlo,
-                            message: format!("{label} not checked: {UVLO_FIELD} is invalid ({detail})"),
+                            reason: Reason::AmbiguousMultiRailUvlo,
+                            message: format!(
+                                "{label} not checked for UVLO: {reference} draws from {input_rail_count} rails, so {UVLO_FIELD} cannot be assigned to rail {}",
+                                rail.name
+                            ),
                             appearances: pin_apps(),
-                        },
-                    );
-                    None
-                }
-                UvloLookup::Value(v) => {
-                    if input_rail_count > 1 {
-                        push_not_checked(
-                            report,
-                            NotChecked {
-                                component: Some(comp_id.to_owned()),
-                                reference: Some(reference.to_owned()),
-                                terminal: Some(pin.terminal.clone()),
-                                rail: Some(rail.rail.clone()),
-                                rail_name: Some(rail.name.clone()),
-                                reason: Reason::AmbiguousMultiRailUvlo,
-                                message: format!(
-                                    "{label} not checked for UVLO: {reference} draws from {input_rail_count} rails, so {UVLO_FIELD} cannot be assigned to rail {}",
-                                    rail.name
-                                ),
-                                appearances: pin_apps(),
-                            },
-                        );
+                        });
                         None
                     } else {
                         Some(v.as_str())
@@ -408,19 +398,16 @@ fn evaluate_tree(project: &Project, tree: &PowerTree, screen: &mut Screen, repor
             let supply_range = pin.supply_range.as_ref();
             if supply_range.is_none() && uvlo_volts.is_none() {
                 if !matches!(uvlo_state, UvloLookup::Invalid(_) | UvloLookup::Value(_)) {
-                    push_not_checked(
-                        report,
-                        NotChecked {
-                            component: Some(comp_id.to_owned()),
-                            reference: Some(reference.to_owned()),
-                            terminal: Some(pin.terminal.clone()),
-                            rail: Some(rail.rail.clone()),
-                            rail_name: Some(rail.name.clone()),
-                            reason: Reason::MissingSupplyRange,
-                            message: format!("{label} on rail {} not checked: no supply_min, supply_max, or {UVLO_FIELD}", rail.name),
-                            appearances: pin_apps(),
-                        },
-                    );
+                    push_not_checked(report, || NotChecked {
+                        component: Some(comp_id.to_owned()),
+                        reference: Some(reference.to_owned()),
+                        terminal: Some(pin.terminal.clone()),
+                        rail: Some(rail.rail.clone()),
+                        rail_name: Some(rail.name.clone()),
+                        reason: Reason::MissingSupplyRange,
+                        message: format!("{label} on rail {} not checked: no supply_min, supply_max, or {UVLO_FIELD}", rail.name),
+                        appearances: pin_apps(),
+                    });
                 }
                 continue;
             }
@@ -429,19 +416,16 @@ fn evaluate_tree(project: &Project, tree: &PowerTree, screen: &mut Screen, repor
                 let min_bad = range.supply_min.as_ref().is_some_and(|v| v.unit != "V" || !is_canonical_decimal(&v.value));
                 let max_bad = range.supply_max.as_ref().is_some_and(|v| v.unit != "V" || !is_canonical_decimal(&v.value));
                 if min_bad || max_bad || (range.supply_min.is_none() && range.supply_max.is_none()) {
-                    push_not_checked(
-                        report,
-                        NotChecked {
-                            component: Some(comp_id.to_owned()),
-                            reference: Some(reference.to_owned()),
-                            terminal: Some(pin.terminal.clone()),
-                            rail: Some(rail.rail.clone()),
-                            rail_name: Some(rail.name.clone()),
-                            reason: Reason::InvalidSupplyRange,
-                            message: format!("{label} on rail {} not checked: invalid supply_range bounds", rail.name),
-                            appearances: pin_apps(),
-                        },
-                    );
+                    push_not_checked(report, || NotChecked {
+                        component: Some(comp_id.to_owned()),
+                        reference: Some(reference.to_owned()),
+                        terminal: Some(pin.terminal.clone()),
+                        rail: Some(rail.rail.clone()),
+                        rail_name: Some(rail.name.clone()),
+                        reason: Reason::InvalidSupplyRange,
+                        message: format!("{label} on rail {} not checked: invalid supply_range bounds", rail.name),
+                        appearances: pin_apps(),
+                    });
                     continue;
                 }
             }
@@ -457,19 +441,16 @@ fn evaluate_tree(project: &Project, tree: &PowerTree, screen: &mut Screen, repor
                         Reason::RailVoltageNotToReturn => "rail working voltage is not referenced to earth or a 0 V return",
                         _ => "rail voltage unavailable",
                     };
-                    push_not_checked(
-                        report,
-                        NotChecked {
-                            component: Some(comp_id.to_owned()),
-                            reference: Some(reference.to_owned()),
-                            terminal: Some(pin.terminal.clone()),
-                            rail: Some(rail.rail.clone()),
-                            rail_name: Some(rail.name.clone()),
-                            reason,
-                            message: format!("{label} on rail {} not checked: {why}", rail.name),
-                            appearances: pin_apps(),
-                        },
-                    );
+                    push_not_checked(report, || NotChecked {
+                        component: Some(comp_id.to_owned()),
+                        reference: Some(reference.to_owned()),
+                        terminal: Some(pin.terminal.clone()),
+                        rail: Some(rail.rail.clone()),
+                        rail_name: Some(rail.name.clone()),
+                        reason,
+                        message: format!("{label} on rail {} not checked: {why}", rail.name),
+                        appearances: pin_apps(),
+                    });
                     continue;
                 }
             };

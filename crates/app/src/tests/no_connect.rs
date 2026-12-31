@@ -1372,6 +1372,7 @@ fn erc_dialog_keyboard_focus_moves_through_rows_then_actions() {
         waive,
         "Show J1 pin 1",
         "Remove marker",
+        "Power budget warning margin",
         "Run again",
         "Strict (passive-only nets)",
         "Voltage ratings…",
@@ -1439,6 +1440,56 @@ fn an_erc_finding_is_waived_with_a_reason_and_restored() {
     h.get_by_label("Waived: 0 · Stale waivers: 1");
     h.get_by_label("Waived finding no longer found · J1 pin 2 · Unconnected pin");
     h.get_by_label("Spare pin");
+}
+
+/// The power budget margin is set beside Strict and stays with the report through Run again, Strict,
+/// Waive and Remove waiver, also when the shown report came from another client.
+#[test]
+fn erc_dialog_sets_and_keeps_the_power_budget_margin() {
+    use pcbcraft_engine::erc;
+
+    let mut h = marked_editor();
+    let ctx = h.ctx.clone();
+    h.state_mut().live_control = Some(crate::live_control::LiveControl::start(&ctx).unwrap());
+    h.state_mut().automation.observing = true;
+    let margin = |h: &Harness<'_, PcbApp>| {
+        let (report, status) = h.state().session.erc_report().unwrap();
+        assert_eq!(status, erc::Status::Current);
+        report.power_budget().unwrap().margin_percent
+    };
+    open_erc(&mut h);
+    assert_eq!(margin(&h), 80);
+    h.state_mut().run(erc::RUN, &json!({"power_budget_margin_percent":75}));
+    h.run();
+    click(&mut h, "Run again");
+    assert_eq!(margin(&h), 75, "Run again");
+    click(&mut h, "Strict (passive-only nets)");
+    assert_eq!(margin(&h), 75, "Strict");
+    assert!(h.state().session.erc_report().unwrap().0.strict);
+
+    let key = h.state().session.erc_report().unwrap().0.no_connect().unwrap().findings[0].key.clone();
+    live_click(&mut h, &format!("dialog:no_connect_check:waive:{key}"));
+    h.event(egui::Event::Text("Spare pin".into()));
+    h.run();
+    live_click(&mut h, "dialog:waive_erc_finding:waive");
+    assert_eq!((margin(&h), h.state().session.erc_report().unwrap().0.waived.len()), (75, 1), "Waive");
+    live_click(&mut h, &format!("dialog:no_connect_check:remove_waiver:{key}"));
+    assert_eq!((margin(&h), h.state().session.erc_report().unwrap().0.waived.len()), (75, 0), "Remove waiver");
+
+    let (field, label) = (egui::accesskit::Role::SpinButton, "Power budget warning margin");
+    let revision = h.state().session.revision();
+    h.get_by_role_and_label(field, label).click();
+    h.run();
+    h.key_press_modifiers(Modifiers::COMMAND, Key::A);
+    h.run();
+    h.get_by_role_and_label(field, label).type_text("60");
+    h.run();
+    assert_eq!(margin(&h), 75, "typing alone does not run the check");
+    h.key_press(Key::Enter);
+    h.run();
+    assert_eq!(margin(&h), 60);
+    assert!(h.state().session.erc_report().unwrap().0.strict, "changing the margin keeps Strict");
+    assert_eq!(h.state().session.revision(), revision, "the margin is no project edit");
 }
 
 /// A save that renames the project changes the net name of a `${PROJECTNAME}` label and drops the

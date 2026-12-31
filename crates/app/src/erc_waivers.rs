@@ -1,7 +1,11 @@
 //! "Waive…" asks why one finding of the electrical rules check is accepted. It opens from the ERC
 //! dialog and returns there. The engine finds the circuit behind the finding and keeps the waiver.
 
-use crate::{Dialog, PcbApp, dialog_target, editor_view::ViewInput, no_connect::Inspection};
+use crate::{
+    Dialog, PcbApp, dialog_target,
+    editor_view::ViewInput,
+    no_connect::{Inspection, RunOptions},
+};
 use pcbcraft_chrome::{controls, properties, shell};
 use pcbcraft_engine::erc::{
     Report, Status,
@@ -75,7 +79,7 @@ impl PcbApp {
             let params = json!({"finding":draft.finding,"reason":draft.reason,"expected_revision":draft.revision});
             match self.run_project_command(WAIVE, &params, None) {
                 None => {
-                    self.run_erc_strict(draft.source, draft.report.strict);
+                    self.run_erc_with(draft.source, RunOptions::from(&*draft.report));
                     return;
                 }
                 Some(error) => {

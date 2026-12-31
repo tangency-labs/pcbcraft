@@ -44,6 +44,30 @@ pub struct PowerTree {
     pub voltage_warnings: Vec<VoltageWarning>,
 }
 
+impl PowerTree {
+    /// Keys of the rails that only return current: declared as a current 0 V DC working voltage to
+    /// Earth, without a populated driver or a rated supply input. A consumer's pin on one of them
+    /// is its ground, not a second supply. A net without that declaration is never a return,
+    /// whatever its name.
+    pub(super) fn return_rails(&self) -> BTreeSet<&str> {
+        let populated: BTreeSet<&str> = (self.sources.iter().filter(|part| !part.do_not_populate).map(|part| part.component.as_str()))
+            .chain(self.converters.iter().filter(|part| !part.do_not_populate).map(|part| part.component.as_str()))
+            .collect();
+        let rated: BTreeSet<&str> = (self.loads.iter().flat_map(|part| &part.terminals))
+            .chain(self.converters.iter().flat_map(|part| &part.input_terminals))
+            .filter(|pin| pin.supply_range.is_some())
+            .map(|pin| pin.rail.as_str())
+            .collect();
+        self.rails
+            .iter()
+            .filter(|rail| rail.voltage_status == VoltageStatus::Declared && rail.voltage.as_ref().is_some_and(VoltageInfo::is_current_zero_dc_earth))
+            .filter(|rail| !rail.sources.iter().chain(&rail.converters_in).any(|part| populated.contains(part.as_str())))
+            .map(|rail| rail.rail.as_str())
+            .filter(|rail| !rated.contains(rail))
+            .collect()
+    }
+}
+
 /// Top-level counts matching the flat canonical lists.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct Summary {
@@ -139,6 +163,13 @@ pub struct VoltageInfo {
     pub source: VoltageSource,
     pub review: &'static str,
     pub reasons: Vec<String>,
+}
+
+impl VoltageInfo {
+    /// A reviewed declaration of 0 V DC to Earth.
+    pub(super) fn is_current_zero_dc_earth(&self) -> bool {
+        self.review == "current" && self.basis == "dc" && self.magnitude.value == "0" && self.reference == VoltageRefInfo::Earth
+    }
 }
 
 /// Whether a rail's rule voltage was resolved cleanly.

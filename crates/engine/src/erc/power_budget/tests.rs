@@ -7,7 +7,7 @@ use crate::{
         parts::{CATEGORY_FORMAT, Category, CategoryBinding, Field, FieldType, Package, Quantity, Reference},
         sources,
     },
-    net_labels,
+    net_labels, nets,
     part_authoring::Record as Draft,
     part_instances::PLACE_PART,
     persistence::{decode_documents, encode_documents},
@@ -272,6 +272,48 @@ impl Harness {
             )
             .unwrap();
     }
+
+    fn promote_pin(&mut self, sym_id: &str, pin_number: &str) -> Uuid {
+        let sheet = self.session.project().unwrap().sheet_target();
+        let rev = self.session.revision();
+        self.session
+            .apply(
+                nets::PROMOTE,
+                &json!({
+                    "sheet": sheet.id(),
+                    "anchor": {"symbol": sym_id, "terminal": pin_number},
+                    "expected_revision": rev
+                }),
+            )
+            .unwrap();
+        let project = self.session.project().unwrap();
+        let electrical = project.borrowed_electrical_connectivity();
+        let ids = project.persistent_net_ids().unwrap();
+        let sym_ord = project.symbols().iter().find(|s| s.id() == sym_id).unwrap().ordinal;
+        for (idx, group) in electrical.nets.iter().enumerate() {
+            if group.iter().any(|t| t.symbol == sym_ord && t.number() == pin_number) {
+                return ids[idx].unwrap();
+            }
+        }
+        panic!("promoted net id not found");
+    }
+
+    /// Name the net at a pin and declare its DC working voltage against `reference`, or Earth.
+    fn declare(&mut self, sym_id: &str, pin_number: &str, value: &str, reference: Option<Uuid>) -> Uuid {
+        let net = self.promote_pin(sym_id, pin_number);
+        let project = self.session.project().unwrap();
+        let address = |net: Uuid| json!({"project": project.id(), "scope": project.net_scope(), "net": net});
+        let reference = reference.map_or_else(|| json!({"kind": "earth"}), |net| json!({"kind": "net", "address": address(net)}));
+        let voltage = json!({"magnitude": {"value": value, "unit": "V"}, "basis": "dc", "reference": reference});
+        let params = json!({
+            "version": 1,
+            "target": {"kind": "net", "address": address(net)},
+            "intent": {"working_voltage": voltage},
+            "expected_revision": self.session.revision()
+        });
+        self.session.apply(nets::intent::SET, &params).unwrap();
+        net
+    }
 }
 
 fn source_pin() -> Vec<PinSpec<'static>> {
@@ -455,4 +497,166 @@ fn undo_stale_report_waiver_and_reopen_round_trip() {
     let r = check(&reopened, 0);
     assert_eq!((r.total_findings, r.total_errors), (1, 1));
     assert_eq!(r.findings[0].percent, "120");
+}
+
+/// The budget report and the waiver counts (used, stale) of a run at `margin` through the shared command.
+fn run_at(h: &mut Harness, margin: u8) -> (Report, usize, usize) {
+    h.session.execute(erc::RUN, &json!({"power_budget_margin_percent": margin})).unwrap();
+    let (report, _) = h.session.erc_report().unwrap();
+    (report.power_budget().unwrap().clone(), report.waived.len(), report.stale_waivers.len())
+}
+
+fn waive(h: &mut Harness, key: &str) {
+    let params = json!({"finding": {"key": key}, "reason": "Reviewed", "expected_revision": h.session.revision()});
+    h.session.apply(erc::waivers::WAIVE, &params).unwrap();
+}
+
+/// A finding is waived at the margin its run used. The margin is not part of the circuit, so the
+/// waiver holds at every margin that reports the finding and is not stale at one that does not.
+#[test]
+fn waivers_work_at_every_configured_margin() {
+    // 120% is an error at any margin.
+    let mut h = Harness::new();
+    h.register_part("ldo-500ma", "LDO 0.5A", &source_pin(), Some("0.5"), None);
+    h.register_part("load-600ma", "Load 0.6A", &load_pin(), None, Some("0.6"));
+    let u1 = h.place_part("ldo-500ma", None, "U1", "LDO");
+    let u2 = h.place_part("load-600ma", None, "U2", "LOAD");
+    h.connect(&u1, "1", &u2, "1");
+    h.label_pin(&u1, "1", "V3V3");
+    let (budget, ..) = run_at(&mut h, 90);
+    assert_eq!((budget.margin_percent, budget.total_errors), (90, 1));
+    waive(&mut h, &budget.findings[0].key);
+    for margin in [90, 80, 100] {
+        let (budget, waived, stale) = run_at(&mut h, margin);
+        assert_eq!((budget.total_findings, waived, stale), (0, 1, 0), "margin {margin}");
+    }
+
+    // 78% is a warning only below that margin.
+    let mut h = Harness::new();
+    h.register_part("ldo-500ma", "LDO 0.5A", &source_pin(), Some("0.5"), None);
+    h.register_part("load-390ma", "Load 0.39A", &load_pin(), None, Some("0.39"));
+    let u1 = h.place_part("ldo-500ma", None, "U1", "LDO");
+    let u2 = h.place_part("load-390ma", None, "U2", "LOAD");
+    h.connect(&u1, "1", &u2, "1");
+    h.label_pin(&u1, "1", "V3V3");
+    let (budget, ..) = run_at(&mut h, 75);
+    assert_eq!((budget.total_findings, budget.total_errors, budget.findings[0].percent.as_str()), (1, 0, "78"));
+    let key = budget.findings[0].key.clone();
+    waive(&mut h, &key);
+    let (budget, waived, stale) = run_at(&mut h, 75);
+    assert_eq!((budget.total_findings, waived, stale), (0, 1, 0));
+    let (budget, waived, stale) = run_at(&mut h, 80);
+    assert_eq!((budget.total_within_budget, budget.total_findings, waived, stale), (1, 0, 0, 0), "set aside, not stale");
+
+    // The latest run did not report the finding, so there is nothing to waive.
+    h.session.apply("edit.undo", &json!({})).unwrap();
+    run_at(&mut h, 80);
+    let params = json!({"finding": {"key": key}, "reason": "Reviewed", "expected_revision": h.session.revision()});
+    assert!(h.session.apply(erc::waivers::WAIVE, &params).is_err());
+}
+
+/// Ground pins on a declared 0 V return are not a second supply, whether the rail is declared
+/// against Earth or against that return. An undeclared ground stays unchecked, whatever its name.
+#[test]
+fn a_declared_ground_return_is_not_a_supply_rail() {
+    let mut h = Harness::new();
+    let pins = |supply, kind| {
+        [PinSpec { number: "1", name: supply, electrical_type: kind }, PinSpec { number: "2", name: "GND", electrical_type: ElectricalType::PowerIn }]
+    };
+    h.register_part("ldo-500ma", "LDO 0.5A", &pins("VOUT", ElectricalType::PowerOut), Some("0.5"), None);
+    h.register_part("load-300ma", "Load 0.3A", &pins("VDD", ElectricalType::PowerIn), None, Some("0.3"));
+    let u1 = h.place_part("ldo-500ma", None, "U1", "LDO");
+    let u2 = h.place_part("load-300ma", None, "U2", "LOAD_A");
+    let u3 = h.place_part("load-300ma", None, "U3", "LOAD_B");
+    for symbol in [&u1, &u2, &u3] {
+        h.label_pin(symbol, "1", "+3V3");
+        h.label_pin(symbol, "2", "GND");
+    }
+
+    h.declare(&u1, "1", "3.3", None);
+    let r = check(h.session.project().unwrap(), h.session.revision());
+    assert_eq!((r.total_findings, r.total_within_budget), (0, 0), "an undeclared ground is not guessed from its name");
+    let unallocated = r.not_checked.iter().filter(|n| n.reason == Reason::UnallocatableMultiRailConsumer);
+    assert_eq!(unallocated.filter_map(|n| n.reference.as_deref()).collect::<Vec<_>>(), ["U2", "U3"]);
+
+    let ground = h.declare(&u1, "2", "0", None);
+    for reference in [None, Some(ground)] {
+        h.declare(&u1, "1", "3.3", reference);
+        let r = check(h.session.project().unwrap(), h.session.revision());
+        assert_eq!((r.total_findings, r.total_errors, r.total_not_checked), (1, 1, 0), "{reference:?}: {:?}", r.not_checked);
+        assert_eq!((r.findings[0].percent.as_str(), r.findings[0].contributors.len()), ("120", 2));
+    }
+}
+
+/// Two sources on a rail, one source on two rails and one consumer on two rails are never summed.
+#[test]
+fn ambiguous_sources_and_consumers_are_not_checked() {
+    let two = |kind| [PinSpec { number: "1", name: "A", electrical_type: kind }, PinSpec { number: "2", name: "B", electrical_type: kind }];
+    let mut h = Harness::new();
+    h.register_part("source", "Source", &source_pin(), Some("0.5"), None);
+    h.register_part("dual-source", "Dual source", &two(ElectricalType::PowerOut), Some("0.5"), None);
+    h.register_part("load", "Load", &load_pin(), None, Some("0.1"));
+    h.register_part("dual-load", "Dual load", &two(ElectricalType::PowerIn), None, Some("0.1"));
+    for (part, reference, nets) in [
+        ("source", "U1", &["SHARED"][..]),
+        ("source", "U2", &["SHARED"]),
+        ("load", "U3", &["SHARED"]),
+        ("dual-source", "U4", &["OUT_A", "OUT_B"]),
+        ("load", "U5", &["OUT_A"]),
+        ("load", "U6", &["OUT_B"]),
+        ("source", "U7", &["IN_A"]),
+        ("source", "U8", &["IN_B"]),
+        ("dual-load", "U9", &["IN_A", "IN_B"]),
+    ] {
+        let symbol = h.place_part(part, None, reference, part);
+        for (pin, net) in ["1", "2"].into_iter().zip(nets) {
+            h.label_pin(&symbol, pin, net);
+        }
+    }
+    let r = check(h.session.project().unwrap(), h.session.revision());
+    assert_eq!((r.total_findings, r.total_within_budget), (0, 0));
+    let mut rows: Vec<_> = r.not_checked.iter().map(|n| (n.rail_name.as_deref().unwrap(), n.reason)).collect();
+    rows.sort_by_key(|(rail, _)| *rail);
+    assert_eq!(
+        rows,
+        [
+            ("IN_A", Reason::UnallocatableMultiRailConsumer),
+            ("IN_B", Reason::UnallocatableMultiRailConsumer),
+            ("OUT_A", Reason::MultiRailSource),
+            ("OUT_B", Reason::MultiRailSource),
+            ("SHARED", Reason::MultipleSources),
+        ]
+    );
+}
+
+/// A converter's stated input current counts on its input rail, and its rating covers its output rail.
+#[test]
+fn a_converter_draws_from_its_input_rail() {
+    let mut h = Harness::new();
+    let converter = [
+        PinSpec { number: "1", name: "VIN", electrical_type: ElectricalType::PowerIn },
+        PinSpec { number: "2", name: "VOUT", electrical_type: ElectricalType::PowerOut },
+    ];
+    h.register_part("source", "Source", &source_pin(), Some("0.5"), None);
+    h.register_part("buck", "Buck", &converter, Some("1"), Some("0.45"));
+    h.register_part("load", "Load", &load_pin(), None, Some("0.3"));
+    let u1 = h.place_part("source", None, "U1", "SRC");
+    let u2 = h.place_part("buck", None, "U2", "BUCK");
+    let u3 = h.place_part("load", None, "U3", "LOAD");
+    for (symbol, pin, net) in [(&u1, "1", "+12V"), (&u2, "1", "+12V"), (&u2, "2", "+5V"), (&u3, "1", "+5V")] {
+        h.label_pin(symbol, pin, net);
+    }
+    let r = check(h.session.project().unwrap(), h.session.revision());
+    assert_eq!((r.total_findings, r.total_errors, r.total_within_budget, r.total_not_checked), (1, 0, 1, 0), "{:?}", r.not_checked);
+    let found = &r.findings[0];
+    assert_eq!((found.rail_name.as_str(), found.percent.as_str()), ("+12V", "90"));
+    assert_eq!((found.contributors[0].reference.as_str(), found.contributors[0].role), ("U2", "converter_input"));
+}
+
+/// The text never shows a whole percent for a share that only rounds to it.
+#[test]
+fn percentages_near_a_whole_percent_are_not_shown_as_it() {
+    for (sum, expected) in [(100_000, "100"), (100_010, ">100"), (99_990, "<100"), (80_500, "80.5"), (120_000, "120")] {
+        assert_eq!(format_percent(sum, 100_000).as_deref(), Some(expected));
+    }
 }

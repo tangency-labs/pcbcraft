@@ -62,7 +62,7 @@ pub struct Finding {
     pub rated_output_amps: String,
     pub load_sum_amps: String,
     pub margin_percent: u8,
-    /// Exact percentage text (e.g. `"120"`, `"85"`, `"80.5"`).
+    /// Percentage text to one decimal (e.g. `"120"`, `"85"`, `"80.5"`, or `">100"` just above a whole percent).
     pub percent: String,
     pub contributors: Vec<Contributor>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -171,6 +171,7 @@ fn quanta(decimal_str: &str) -> Option<i128> {
 }
 
 /// Format `sum / rated * 100` as a readable exact-or-1-decimal percentage string (e.g. `"120"`, `"80.5"`).
+/// A share too close to a whole percent for one decimal reads `>100` or `<100`, never the whole percent itself.
 fn format_percent(sum: i128, rated: i128) -> Option<String> {
     let num = sum.checked_mul(100)?;
     let whole = num / rated;
@@ -182,9 +183,9 @@ fn format_percent(sum: i128, rated: i128) -> Option<String> {
     let tenths_num = rem.checked_mul(10)?.checked_add(rated / 2)?;
     let tenths = tenths_num / rated;
     if tenths >= 10 {
-        Some((whole + 1).to_string())
+        Some(format!("<{}", whole + 1))
     } else if tenths == 0 {
-        Some(whole.to_string())
+        Some(format!(">{whole}"))
     } else {
         Some(format!("{whole}.{tenths}"))
     }
@@ -247,8 +248,11 @@ fn evaluate_tree(project: &Project, tree: &PowerTree, margin_percent: u8, screen
     let sources_by_id: BTreeMap<&str, _> = tree.sources.iter().map(|s| (s.component.as_str(), s)).collect();
     let converters_by_id: BTreeMap<&str, _> = tree.converters.iter().map(|c| (c.component.as_str(), c)).collect();
     let loads_by_id: BTreeMap<&str, _> = tree.loads.iter().map(|l| (l.component.as_str(), l)).collect();
+    // A declared ground return has no budget and is not a second supply of its consumers.
+    let returns = tree.return_rails();
+    let supplies = |rails: &[String]| rails.iter().filter(|rail| !returns.contains(rail.as_str())).count();
 
-    for rail in &tree.rails {
+    for rail in tree.rails.iter().filter(|rail| !returns.contains(rail.rail.as_str())) {
         // Gather populated drivers (sources and upstream converters outputting to this rail).
         let mut drivers: Vec<(&str, &str, usize)> = Vec::new(); // (component_id, reference, output_rail_count)
         for src_id in &rail.sources {
@@ -275,7 +279,7 @@ fn evaluate_tree(project: &Project, tree: &PowerTree, margin_percent: u8, screen
                 if load.do_not_populate {
                     dnp_excluded.push(load.reference.clone());
                 } else {
-                    consumers.push((load.component.as_str(), load.reference.as_str(), "load", load.rails.len()));
+                    consumers.push((load.component.as_str(), load.reference.as_str(), "load", supplies(&load.rails)));
                 }
             }
         }
@@ -284,7 +288,7 @@ fn evaluate_tree(project: &Project, tree: &PowerTree, margin_percent: u8, screen
                 if conv.do_not_populate {
                     dnp_excluded.push(conv.reference.clone());
                 } else {
-                    consumers.push((conv.component.as_str(), conv.reference.as_str(), "converter_input", conv.input_rails.len()));
+                    consumers.push((conv.component.as_str(), conv.reference.as_str(), "converter_input", supplies(&conv.input_rails)));
                 }
             }
         }
@@ -487,15 +491,25 @@ fn evaluate_tree(project: &Project, tree: &PowerTree, margin_percent: u8, screen
 
         let over_error = sum_quanta > rated_quanta;
         let over_margin = scaled_sum > margin_limit;
+        let sum_str = decimal(sum_quanta);
+        let key = format!("{RULE_ID}/{}/{}", rail.rail, driver_id);
+        // The margin is an option of the run, not part of the circuit, so one waiver holds at every margin.
+        let circuit = || {
+            let mut parts = vec![rail.rail.clone(), driver_id.to_owned(), rated_str.clone(), sum_str.clone()];
+            for c in &contributors {
+                parts.push(c.component.clone());
+                parts.push(c.load_current_amps.clone());
+            }
+            parts
+        };
         if !over_error && !over_margin {
+            screen.set_aside(&key, circuit);
             report.total_within_budget += 1;
             continue;
         }
 
-        let sum_str = decimal(sum_quanta);
         let percent = format_percent(sum_quanta, rated_quanta).unwrap_or_else(|| ">100".into());
         let severity = if over_error { "error" } else { "warning" };
-        let key = format!("{RULE_ID}/{}/{}", rail.rail, driver_id);
         let contrib_summary: Vec<String> =
             contributors.iter().map(|c| format!("{}: {}", c.reference, display_quantity(&c.load_current_amps, "A"))).collect();
         let sum_disp = display_quantity(&sum_str, "A");
@@ -510,14 +524,6 @@ fn evaluate_tree(project: &Project, tree: &PowerTree, margin_percent: u8, screen
             )
         };
 
-        let circuit = || {
-            let mut parts = vec![rail.rail.clone(), driver_id.to_owned(), rated_str.clone(), sum_str.clone(), margin_percent.to_string()];
-            for c in &contributors {
-                parts.push(c.component.clone());
-                parts.push(c.load_current_amps.clone());
-            }
-            parts
-        };
         let build_finding = || Finding {
             key: key.clone(),
             rule: RULE_ID,

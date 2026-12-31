@@ -326,6 +326,79 @@ fn erc_lists_label_name_conflicts_in_summary_and_json() {
     assert_eq!(text(&json_run.stderr), summary);
 }
 
+/// An overloaded rail and inputs above their range are printed with their numbers, and what the two
+/// supply rules could not check is noted.
+#[test]
+fn power_budget_and_supply_range_are_listed_in_the_erc_summary() {
+    use pcbcraft_engine::{library::sources, net_labels, part_instances::PLACE_PART};
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut session = Session::default();
+    session.apply("project.new", &json!({"create_board": false})).unwrap();
+    let (rated, load) = ("pcbcraft:rated-output-current", "pcbcraft:load-current");
+    let current = |name: &str| json!({"name":name,"value_type":{"type":"quantity","quantity":"current","unit":"A"}});
+    let category = json!({"format":"pcbcraft-category/1","library":"supply","id":"supply","revision":1,"name":"Supply","license":"MIT",
+        "fields":{(rated):current("Rated output current"),(load):current("Load current")}});
+    let mut documents = json!({
+        "library.json":json!({"format":"pcbcraft-library/1","id":"supply","name":"Supply","license":"MIT"}).to_string(),
+        "categories/supply.json":category.to_string()
+    });
+    for (id, kind, field, amps) in [("source", "power_out", rated, "0.5"), ("load", "power_in", load, "0.3")] {
+        let symbol = json!({"format":"pcbcraft-symbol/1","id":id,"revision":1,"name":id,"reference_prefix":"U","default_value":id,
+            "terminals":[{"id":"1","electrical_type":kind}],
+            "units":[{"id":"main","drawing":[{"type":"circle","center_nm":[0,-1_905_000],"radius_nm":635_000}],"pins":[{"terminal":"1","at_nm":[0,0]}]}]});
+        let mut part = json!({"format":"pcbcraft-part/2","library":"supply","id":id,"revision":1,"name":id,"license":"MIT",
+            "source":{"kind":"fixture","reference":"Supply test fixture","locator":"none"},
+            "symbol":{"library":"supply","id":id,"revision":1},
+            "category":{"definition":{"library":"supply","id":"supply","revision":1}},
+            "fixed_parameters":{(field):{"type":"quantity","value":amps,"unit":"A"}},
+            "packages":{"test":{"name":"Test","footprint":{"library":"basic-components","id":"capacitor-0603","revision":4},
+                "mapping":{"1":["1"]},"unconnected_pads":["2"]}}});
+        if id == "load" {
+            part["format"] = json!("pcbcraft-part/4");
+            part["terminal_ratings"] = json!({"1":{"supply_max":{"type":"quantity","value":"3.6","unit":"V"}}});
+        }
+        documents[format!("symbols/{id}.json")] = json!(symbol.to_string());
+        documents[format!("parts/{id}.json")] = json!(part.to_string());
+    }
+    let loaded = session.execute(sources::LOAD, &json!({"source":"supply","documents":documents})).unwrap();
+    let source = loaded.as_array().unwrap().iter().find(|source| source["source"] == "supply").unwrap();
+    assert_eq!(source["problems"], json!([]));
+    // The last load is alone on a rail without a source or a stated voltage.
+    for (index, (id, net)) in [("source", "VDD"), ("load", "VDD"), ("load", "VDD"), ("load", "OTHER")].into_iter().enumerate() {
+        let mut place = json!({"library":"supply","definition":id,"definition_revision":1});
+        place["definition_digest"] = session.execute(sources::RESOLVE_PART, &place).unwrap()["digest"].take();
+        (place["x_nm"], place["y_nm"]) = (json!(i64::try_from(index).unwrap() * 20 * 1_270_000), json!(0));
+        place["expected_revision"] = json!(session.revision());
+        session.apply(PLACE_PART, &place).unwrap();
+        let at = session.project().unwrap().symbols().last().unwrap().pins()[0];
+        let label = json!({"name":net,"style":"local","x_nm":at.x_nm,"y_nm":at.y_nm,"expected_revision":session.revision()});
+        session.apply(net_labels::ADD, &label).unwrap();
+    }
+    let project = session.project().unwrap();
+    let registry = project.inspect_net_registry().unwrap();
+    let net = registry["nets"].as_array().unwrap().iter().find(|row| row["name"] == "VDD").unwrap();
+    let address = json!({"project":project.id(),"scope":registry["scope"],"net":net["id"]});
+    let voltage = json!({"magnitude":{"value":"5","unit":"V"},"reference":{"kind":"earth"},"basis":"dc"});
+    let params =
+        json!({"expected_revision":session.revision(),"version":1,"target":{"kind":"net","address":address},"intent":{"working_voltage":voltage}});
+    session.apply("electrical_intent.set", &params).unwrap();
+    save(&session, dir.path());
+
+    let output = run(dir.path(), &["check", "board.pc", "--erc"]);
+    assert_eq!(output.status.code(), Some(3), "{}", text(&output.stderr));
+    let summary = text(&output.stdout);
+    assert!(summary.starts_with("ERC: 3 errors, "), "{summary}");
+    let line = |start: &str| summary.lines().filter(|line| line.starts_with(start)).collect::<Vec<_>>();
+    let budget = line("  error: power budget · ");
+    assert!(budget.len() == 1 && budget[0].contains("(120%)") && budget[0].contains(", sheet "), "{summary}");
+    let above = line("  error: supply above max · ");
+    assert!(above.len() == 2 && above.iter().all(|line| line.contains("3.6 V") && line.contains("5 V")), "{summary}");
+    assert!(summary.contains("\n  note: 1 item not checked for power budget\n"), "{summary}");
+    assert!(summary.contains("\n  note: 1 item not checked for supply range\n"), "{summary}");
+    assert!(!summary.contains("not listed in detail"), "{summary}");
+}
+
 /// A project without a board has nothing for DRC to check. Asking for DRC by name fails the run,
 /// with or without `--erc` and in either order, and no report is written; only the default
 /// passes on ERC alone.

@@ -264,6 +264,23 @@ impl Harness {
             )
             .unwrap();
     }
+
+    /// Name the net at a pin and declare its DC working voltage against `reference`, or Earth.
+    fn declare(&mut self, sym_id: &str, pin_number: &str, value: &str, reference: Option<Uuid>) -> Uuid {
+        let net = self.promote_pin(sym_id, pin_number);
+        let project = self.session.project().unwrap();
+        let address = |net: Uuid| json!({"project": project.id(), "scope": project.net_scope(), "net": net});
+        let reference = reference.map_or_else(|| json!({"kind": "earth"}), |net| json!({"kind": "net", "address": address(net)}));
+        let voltage = json!({"magnitude": {"value": value, "unit": "V"}, "basis": "dc", "reference": reference});
+        let params = json!({
+            "version": 1,
+            "target": {"kind": "net", "address": address(net)},
+            "intent": {"working_voltage": voltage},
+            "expected_revision": self.session.revision()
+        });
+        self.session.apply(nets::intent::SET, &params).unwrap();
+        net
+    }
 }
 
 #[test]
@@ -360,4 +377,35 @@ fn missing_voltage_and_missing_bounds_reported_as_not_checked_and_reopen_round_t
     let r = check(&reopened, 0);
     assert_eq!((r.total_findings, r.total_errors), (1, 1));
     assert_eq!(r.findings[0].rule, SUPPLY_ABOVE_MAX);
+}
+
+/// A ground pin on a declared 0 V return leaves UVLO tied to the one supply input, whether the rail
+/// is declared against Earth or against that return. An undeclared ground keeps it unchecked.
+#[test]
+fn a_declared_ground_return_does_not_hide_uvlo() {
+    let mut h = Harness::new();
+    let ground = || PinSpec { number: "2", name: "GND", electrical_type: ElectricalType::PowerIn, supply_range: None };
+    let source = [PinSpec { number: "1", name: "VOUT", electrical_type: ElectricalType::PowerOut, supply_range: None }, ground()];
+    let load = [PinSpec { number: "1", name: "VDD", electrical_type: ElectricalType::PowerIn, supply_range: Some(("1.8 V", "3.6 V")) }, ground()];
+    h.register_part("source", "Supply", &source, None);
+    h.register_part("mcu", "MCU", &load, Some("2"));
+    let u1 = h.place_part("source", "U1", "SRC");
+    let u2 = h.place_part("mcu", "U2", "MCU");
+    for symbol in [&u1, &u2] {
+        h.label_pin(symbol, "1", "VDD");
+        h.label_pin(symbol, "2", "GND");
+    }
+
+    h.declare(&u1, "1", "1.9", None);
+    let r = check(h.session.project().unwrap(), h.session.revision());
+    assert_eq!(r.total_findings, 0);
+    assert!(r.not_checked.iter().any(|n| n.reason == Reason::AmbiguousMultiRailUvlo && n.terminal.as_deref() == Some("1")));
+
+    let ground = h.declare(&u1, "2", "0", None);
+    for reference in [None, Some(ground)] {
+        h.declare(&u1, "1", "1.9", reference);
+        let r = check(h.session.project().unwrap(), h.session.revision());
+        assert_eq!((r.total_findings, r.total_not_checked), (1, 0), "{reference:?}: {:?}", r.not_checked);
+        assert_eq!(r.findings[0].rule, SUPPLY_BELOW_UVLO);
+    }
 }
