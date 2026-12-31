@@ -1797,6 +1797,8 @@ mod tests {
         }
     }
 
+    /// A point-unit scroll of unknown source with its own delta on each axis, holding the
+    /// command modifier when `command` is set.
     fn scroll_xy(x: f32, y: f32, command: bool) -> Event {
         let modifiers = if command { egui::Modifiers::COMMAND } else { egui::Modifiers::NONE };
         Event::MouseWheel {
