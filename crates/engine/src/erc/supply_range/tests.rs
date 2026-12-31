@@ -362,11 +362,11 @@ fn missing_voltage_and_missing_bounds_reported_as_not_checked_and_reopen_round_t
     h.set_net_voltage_vs_earth(net_id, "5");
     h.session.execute(erc::RUN, &json!({})).unwrap();
     let key = h.session.erc_report().unwrap().0.supply_range().unwrap().findings[0].key.clone();
-    h.session.apply(erc::waivers::ADD, &json!({"finding": key, "reason": "Verified tolerant", "expected_revision": h.session.revision()})).unwrap();
+    h.session.apply(erc::waivers::WAIVE, &json!({"finding": key, "reason": "Verified tolerant", "expected_revision": h.session.revision()})).unwrap();
     assert_eq!(h.session.execute(erc::REPORT, &json!({})).unwrap()["status"], "stale");
 
-    h.session.undo().unwrap();
-    let encoded = encode_documents(h.session.project().unwrap()).unwrap();
+    h.session.apply("edit.undo", &json!({})).unwrap();
+    let encoded = encode_documents(h.session.snapshot().unwrap()).unwrap();
     let reopened = decode_documents(&encoded).unwrap();
     let r = check(&reopened, 0);
     assert_eq!((r.total_findings, r.total_errors), (1, 1));

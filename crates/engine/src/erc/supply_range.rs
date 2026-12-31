@@ -303,36 +303,46 @@ fn terminal_label(reference: &str, terminal: &str, name: Option<&str>) -> String
     }
 }
 
+struct ConsumerEntry<'a> {
+    comp_id: &'a str,
+    reference: &'a str,
+    value: &'a str,
+    dnp: bool,
+    role: &'static str,
+    input_rail_count: usize,
+    terminals: &'a [RailTerminalPin],
+}
+
 fn evaluate_tree(project: &Project, tree: &PowerTree, screen: &mut Screen, report: &mut Report) {
     let parts_by_id: HashMap<String, &PartInstance> = project.components().map(|part| (part.id(), part)).collect();
     let rails_by_key: BTreeMap<&str, &Rail> = tree.rails.iter().map(|r| (r.rail.as_str(), r)).collect();
     let returns = return_states(tree);
 
-    let mut entries: Vec<(&str, &str, &str, bool, &'static str, usize, &[RailTerminalPin])> = Vec::new();
+    let mut entries: Vec<ConsumerEntry<'_>> = Vec::new();
     for load in &tree.loads {
-        entries.push((
-            load.component.as_str(),
-            load.reference.as_str(),
-            load.value.as_str(),
-            load.do_not_populate,
-            "load",
-            load.rails.len(),
-            load.terminals.as_slice(),
-        ));
+        entries.push(ConsumerEntry {
+            comp_id: load.component.as_str(),
+            reference: load.reference.as_str(),
+            value: load.value.as_str(),
+            dnp: load.do_not_populate,
+            role: "load",
+            input_rail_count: load.rails.len(),
+            terminals: load.terminals.as_slice(),
+        });
     }
     for conv in &tree.converters {
-        entries.push((
-            conv.component.as_str(),
-            conv.reference.as_str(),
-            conv.value.as_str(),
-            conv.do_not_populate,
-            "converter_input",
-            conv.input_rails.len(),
-            conv.input_terminals.as_slice(),
-        ));
+        entries.push(ConsumerEntry {
+            comp_id: conv.component.as_str(),
+            reference: conv.reference.as_str(),
+            value: conv.value.as_str(),
+            dnp: conv.do_not_populate,
+            role: "converter_input",
+            input_rail_count: conv.input_rails.len(),
+            terminals: conv.input_terminals.as_slice(),
+        });
     }
 
-    for (comp_id, reference, value, dnp, role, input_rail_count, terminals) in entries {
+    for ConsumerEntry { comp_id, reference, value, dnp, role, input_rail_count, terminals } in entries {
         let part = parts_by_id.get(comp_id).copied();
         let ordinal = part.map(|p| p.ordinal);
 

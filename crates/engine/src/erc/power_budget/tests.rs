@@ -9,7 +9,7 @@ use crate::{
     },
     net_labels,
     part_authoring::Record as Draft,
-    part_instances::{PLACE_PART, SET_DO_NOT_POPULATE},
+    part_instances::PLACE_PART,
     persistence::{decode_documents, encode_documents},
     schematic::{ElectricalType, Point},
 };
@@ -258,10 +258,21 @@ impl Harness {
             .unwrap();
     }
 
-    fn component_id_for(&self, sym_id: &str) -> String {
-        let project = self.session.project().unwrap();
-        let sym = project.symbols().iter().find(|s| s.id() == sym_id).unwrap();
-        format!("component-{}", sym.component)
+    fn mark_dnp(&mut self, sym_id: &str) {
+        let rev = self.session.revision();
+        let attributes = json!({
+            "do_not_populate": true,
+            "exclude_from_bom": false,
+            "exclude_from_board": false,
+            "exclude_from_simulation": false,
+            "exclude_from_position_files": false
+        });
+        self.session
+            .apply(
+                crate::SET_SYMBOL_FIELDS,
+                &json!({"symbol": sym_id, "metadata": {"fields": {}, "attributes": attributes}, "expected_revision": rev}),
+            )
+            .unwrap();
     }
 }
 
@@ -358,9 +369,7 @@ fn multi_pin_consumer_counted_once_and_dnp_excluded() {
     h.label_pin(&u1, "1", "V3V3");
 
     // Mark U3 as DNP: U2 (0.35 A, 2 pins) must be counted once -> 70% within budget.
-    let u3_comp = h.component_id_for(&u3);
-    let rev = h.session.revision();
-    h.session.apply(SET_DO_NOT_POPULATE, &json!({"component": u3_comp, "do_not_populate": true, "expected_revision": rev})).unwrap();
+    h.mark_dnp(&u3);
 
     let r = check(h.session.project().unwrap(), h.session.revision());
     assert_eq!((r.total_within_budget, r.total_findings, r.total_not_checked), (1, 0, 0));
@@ -423,7 +432,7 @@ fn undo_stale_report_waiver_and_reopen_round_trip() {
     let key = h.session.erc_report().unwrap().0.power_budget().unwrap().findings[0].key.clone();
 
     // Waive the finding, verify it moves to waived, then undo -> finding returns.
-    h.session.apply(erc::waivers::ADD, &json!({"finding": key, "reason": "Pulsed loads never overlap", "expected_revision": h.session.revision()})).unwrap();
+    h.session.apply(erc::waivers::WAIVE, &json!({"finding": key, "reason": "Pulsed loads never overlap", "expected_revision": h.session.revision()})).unwrap();
     assert_eq!(h.session.execute(erc::REPORT, &json!({})).unwrap()["status"], "stale");
 
     h.session.execute(erc::RUN, &json!({})).unwrap();
@@ -431,13 +440,13 @@ fn undo_stale_report_waiver_and_reopen_round_trip() {
     assert_eq!(after_waive.power_budget().unwrap().total_findings, 0);
     assert_eq!(after_waive.waived.len(), 1);
 
-    h.session.undo().unwrap();
+    h.session.apply("edit.undo", &json!({})).unwrap();
     assert_eq!(h.session.execute(erc::REPORT, &json!({})).unwrap()["status"], "stale");
     h.session.execute(erc::RUN, &json!({})).unwrap();
     assert_eq!(h.session.erc_report().unwrap().0.power_budget().unwrap().total_findings, 1);
 
     // Save and reopen preserves the exact finding without any format version bump.
-    let encoded = encode_documents(h.session.project().unwrap()).unwrap();
+    let encoded = encode_documents(h.session.snapshot().unwrap()).unwrap();
     let reopened = decode_documents(&encoded).unwrap();
     let r = check(&reopened, 0);
     assert_eq!((r.total_findings, r.total_errors), (1, 1));
