@@ -235,6 +235,11 @@ pub(super) struct Drc {
     pub(super) show_pour_island_warnings: bool,
     /// Height the supplemental section wanted when last shown, reserved below the finding list.
     pour_section_height: f32,
+    /// Whether the supplemental section was on when last shown, and the island it had selected.
+    /// A change scrolls its rows into view, since a short card has them below the fold.
+    pour_rows_seen: (bool, Option<crate::board_panels::pour_inspector::IslandTarget>),
+    /// Layout passes left in which to keep those rows in view while the cards settle.
+    reveal_pour_rows: u8,
     /// A pour island jump took over the camera, so layout changes must not reframe the finding
     /// focused earlier. Focusing a finding again clears this.
     island_framed: bool,
@@ -273,6 +278,8 @@ impl Default for Drc {
             requested: Vec::new(),
             show_pour_island_warnings: false,
             pour_section_height: 44.,
+            pour_rows_seen: (false, None),
+            reveal_pour_rows: 0,
             island_framed: false,
         }
     }
@@ -1261,6 +1268,13 @@ impl Drc {
                 ui.separator();
                 let toggle = pcbcraft_chrome::controls::checkbox(ui, &mut self.show_pour_island_warnings, "Pour island warnings (supplemental)");
                 automation::publish(ui, &toggle, format!("board_drc:{}:pour_islands:toggle", view.0));
+                let opted_in = self.show_pour_island_warnings && !self.pour_rows_seen.0;
+                if opted_in || (pour_islands.focused.is_some() && pour_islands.focused != self.pour_rows_seen.1.as_ref()) {
+                    self.reveal_pour_rows = 4;
+                }
+                if self.pour_rows_seen.0 != self.show_pour_island_warnings || pour_islands.focused != self.pour_rows_seen.1.as_ref() {
+                    self.pour_rows_seen = (self.show_pour_island_warnings, pour_islands.focused.cloned());
+                }
                 if self.show_pour_island_warnings {
                     ui.label(shell::dim("Supplemental review from current fill — not a DRC violation."));
                     let authority_matches = pour_islands.authority.is_some_and(|auth| {
@@ -1365,6 +1379,11 @@ impl Drc {
                                             }
                                         });
                                     rows_short = (wanted - shown.inner_rect.height()).max(0.);
+                                    if self.reveal_pour_rows > 0 {
+                                        self.reveal_pour_rows -= 1;
+                                        ui.scroll_to_rect_animation(shown.inner_rect, None, egui::style::ScrollAnimation::none());
+                                        ui.ctx().request_repaint();
+                                    }
                                 }
                             }
                         }
