@@ -18,6 +18,7 @@ mod library_updates;
 mod pin_contacts;
 #[cfg(not(target_arch = "wasm32"))]
 mod preroute;
+mod skills;
 
 use pcbcraft_engine::{CONNECT_PINS, PLACE_RESISTOR, PLACE_SYMBOL, Session};
 use serde_json::{Value, json};
@@ -901,6 +902,44 @@ fn mcp_project_replacement_discards_previous_erc_report() {
 
     exec(&mut s, kicad_import::IMPORT, json!({"name":"Imported","text":MINIMAL_KICAD_SCH}));
     assert_eq!(exec(&mut s, erc::REPORT, json!({})), json!({"revision":s.revision(),"status":"not_run","rerun":erc::RUN}));
+}
+
+/// MCP keeps case-folded names distinct from exact local/global matches on different sheets.
+#[test]
+fn erc_label_name_findings_are_visible_without_mcp_inspection() {
+    use pcbcraft_engine::{erc, net_labels, schematic::GRID_NM, sheets::CREATE_SHEET};
+    let mut s = Session::default();
+    s.apply("project.new", &json!({})).unwrap();
+    s.apply(CREATE_SHEET, &json!({"name":"Second","expected_revision":s.revision()})).unwrap();
+    let sheets = s.project().unwrap().sheets().map(|sheet| sheet.target.id()).collect::<Vec<_>>();
+    for (sheet, name, style, x) in [(sheets[0], "É/N", "local", 0), (sheets[1], "é/n", "global", 0), (sheets[1], "É/N", "global", 10 * GRID_NM)] {
+        s.apply(net_labels::ADD, &json!({"sheet":sheet,"name":name,"style":style,"x_nm":x,"y_nm":0,"expected_revision":s.revision()})).unwrap();
+    }
+    let before = s.snapshot().unwrap();
+    let revision = s.revision();
+    let inspected = s.inspect();
+    let call = |s: &mut Session, command: &str| {
+        crate::backend::call_session(s, "engine.execute", &json!({"command":command,"params":{},"inspect":false})).unwrap()
+    };
+    let ran = call(&mut s, erc::RUN);
+    let rule = ran["erc_report"]["rules"].as_array().unwrap().iter().find(|entry| entry["rule"] == "label_names").unwrap();
+    let report = &rule["result"]["label_names"];
+    assert_eq!(report["total_findings"], 2);
+    let findings = report["findings"].as_array().unwrap();
+    assert_eq!(findings.len(), 2);
+    assert_eq!(findings[0]["key"], "case_only_names/%C3%A9%2Fn");
+    assert_eq!(findings[0]["total_names"], 2);
+    assert_eq!(findings[1]["key"], "local_global_same_name/%C3%89%2FN");
+    assert_eq!(findings[1]["total_names"], 1);
+    let placements = &findings[1]["names"][0]["placements"];
+    assert_eq!(placements[0]["source"], "local");
+    assert_eq!(placements[1]["source"], "global");
+    assert_ne!(placements[0]["sheet"], placements[1]["sheet"]);
+    assert_eq!(call(&mut s, erc::REPORT), ran);
+    assert_eq!(call(&mut s, erc::RUN), ran);
+    assert!(std::sync::Arc::ptr_eq(&before, &s.snapshot().unwrap()));
+    assert_eq!(s.revision(), revision);
+    assert_eq!(s.inspect(), inspected, "no undo step or other session-visible change");
 }
 
 /// The same public command accepts wire-end identity and returns termination findings even
@@ -2485,7 +2524,8 @@ fn discovery_reports_the_api_version_and_catalog_revision() {
     let revision = catalog_revision(commands.as_array().unwrap());
     assert_eq!(
         about,
-        json!({"command_api_version": COMMAND_API_VERSION, "catalog_revision": revision, "capabilities": CAPABILITIES, "scope":"edit"})
+        json!({"command_api_version": COMMAND_API_VERSION, "catalog_revision": revision, "capabilities": CAPABILITIES, "scope":"edit",
+               "skill_reference": [{"skill":"pcbcraft-schematic"}]})
     );
     assert!(about["capabilities"].as_array().unwrap().contains(&json!("command_api")));
     let filtered = call(&mut s, "list_commands", json!({"filter": "undo"}));
@@ -4778,6 +4818,53 @@ fn design_check_report_survives_suppressed_project_inspection() {
     assert_eq!(result["revision"], created["revision"]);
     assert_eq!(result["design_check"]["rules"]["clearance_nm"], 250_000);
     assert_eq!(body(&call(&mut server, "inspect_project", json!({}))), before);
+}
+
+/// Filters survive lean MCP responses, and malformed arrays fail before checking.
+/// Native jobs return the same v1 or v2 report as a blocking check.
+#[test]
+fn design_check_filters_are_available_through_mcp() {
+    let mut server = server();
+    let created = body(&call(&mut server, "execute", json!({"command":"project.new","params":{"create_board":true}})));
+    let run = |server: &mut _, params| call(server, "execute", json!({"command":pcbcraft_engine::CHECK_DESIGN,"params":params,"inspect":false}));
+    let filter = json!({"severities":["error"],"kinds":["clearance"],"nets":["N1"]});
+    let response = body(&run(&mut server, filter.clone()));
+    assert_eq!(response["revision"], created["revision"]);
+    assert_eq!(response["design_check"]["filter"], filter);
+    assert_eq!(response["design_check"]["total"], 0);
+    // An empty board has neither copper nor a drawn outline to check.
+    let unfiltered = body(&run(&mut server, json!({})));
+    assert_eq!(unfiltered["design_check"]["total"], 0);
+    assert!(unfiltered["design_check"].get("filter").is_none());
+    assert!(unfiltered["design_check"].get("overall").is_none());
+    let unrestricted = body(&run(&mut server, json!({"nets":[]})));
+    assert_eq!(response["design_check"]["overall"], unrestricted["design_check"]["overall"]);
+    #[cfg(not(target_arch = "wasm32"))]
+    for (params, expected) in [(json!({}), &unfiltered), (json!({"nets":[]}), &unrestricted), (filter, &response)] {
+        let tool = crate::design_check::METHOD;
+        let start = body(&call(&mut server, tool, json!({"action":"start","params":params})));
+        let mut done = Value::Null;
+        for _ in 0..32 {
+            done = body(&call(&mut server, tool, json!({"action":"poll","job":start["job"]})));
+            if done["state"] == "completed" {
+                break;
+            }
+        }
+        assert_eq!(done["state"], "completed");
+        assert_eq!(done["design_check"], expected["design_check"]);
+    }
+    assert_eq!(response["design_check"]["overall"]["passed"], true);
+    for params in [
+        json!({"severities":["unknown"]}),
+        json!({"severities":"warning"}),
+        json!({"kinds":["unknown"]}),
+        json!({"kinds":"short"}),
+        json!({"nets":[" "]}),
+        json!({"nets":[null]}),
+        json!({"nets":["N\n1"]}),
+    ] {
+        assert_eq!(run(&mut server, params)["isError"], true);
+    }
 }
 
 /// The read-only assembly orientation report also survives suppressed project inspection.

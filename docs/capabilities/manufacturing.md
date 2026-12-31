@@ -89,8 +89,9 @@
   commands: up to 128 named builds per project, no board needed, each choosing fitted or not
   fitted per part over Base, picked as the build in the BOM table and supported in
   `pcb.export_assembly` and `pcb.export_fabrication`. Fabrication records the variant UUID
-  in the manifest and omits unfitted parts only from X3 assembly layers. Silkscreen,
-  paste and other bare-board files are unchanged. See
+  in the manifest and omits unfitted parts only from X3 assembly layers. Silkscreen
+  and other bare-board files are unchanged, and so is paste unless `skip_unfitted_paste`
+  asks for a stencil without the unfitted parts. See
   [assembly variants](../manufacturing/bom-and-placement.md#assembly-variants) and
   [fabrication through MCP](../manufacturing/fabrication-mcp.md#generate-fabrication-files).
 - A named placement origin can be board zero, the outline's lower-left corner or a fixed point.

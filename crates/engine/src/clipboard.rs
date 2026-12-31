@@ -260,6 +260,7 @@ impl Fragment {
         fragment.linked_steps = Arc::default();
         fragment.net_registry = Arc::default();
         fragment.design_rules = Arc::default();
+        fragment.schematic_directives = Arc::default();
         fragment.part_groups = Arc::default();
         fragment.part_group_memberships = Arc::default();
         fragment.pin_functions = Arc::default();
@@ -898,6 +899,8 @@ impl Session {
             .collect();
         next.retire_components(removed)?;
         next.prune_junctions();
+        next.sheet_mut().connectivity = Arc::default();
+        next.named_graph = Arc::default();
         next.prune_part_group_memberships();
         next.numeric_id_high_water = Some(next.allocation_high_water().max(cursor.saturating_sub(1)));
         let next = validate_candidate(next)?;
@@ -933,14 +936,15 @@ impl Session {
 /// The previous net registry can still name removed anchors; publication reconciles its successor.
 /// Validate zone geometry/references before omitting them with the temporary registry; the real
 /// candidate retains both, and publication rechecks zones against the reconciled identities.
-/// Matching groups, reference intent, and design rules can also name registry nets, so omit them
-/// from the temporary empty-registry geometry check. The exact saved bytes of `design_rules` and
-/// schematic `matching_groups` (in `project.json`), of the retained `net_registry` (in the
-/// instances document for board projects or in `project.json` for schematic-only projects), and
-/// of `zones`, `pour_keepouts`, `matching_groups`, `reference_intent`, and `relations` plus any
-/// dependent format-header or `pad_override_format` compatibility-marker delta (in `board.json`)
-/// still count against their destination document limits and the folder total without validating
-/// them against the temporary empty registry.
+/// Matching groups, reference intent, schematic directives, and design rules can also name
+/// registry nets, so omit them from the temporary empty-registry geometry check. The exact saved
+/// bytes of `design_rules`, `schematic_directives`, and schematic `matching_groups` (in
+/// `project.json`), of the retained `net_registry` (in the instances document for board projects
+/// or in `project.json` for schematic-only projects), and of `zones`, `pour_keepouts`,
+/// `matching_groups`, `reference_intent`, and `relations` plus any dependent format-header or
+/// `pad_override_format` compatibility-marker delta (in `board.json`) still count against their
+/// destination document limits and the folder total without validating them against the temporary
+/// empty registry.
 /// Like the writer, an expanded membership encoding that exceeds a limit with those bytes restarts
 /// with compact memberships, at most once in total.
 pub(crate) fn validate_candidate(mut project: Project) -> Result<Project, CommandError> {
@@ -948,6 +952,7 @@ pub(crate) fn validate_candidate(mut project: Project) -> Result<Project, Comman
     crate::board::zones::validate(&project).map_err(invalid)?;
     let mut geometry = project.clone();
     geometry.net_registry = Arc::default();
+    geometry.schematic_directives = Arc::default();
     geometry.design_rules = Arc::default();
     let board = Arc::make_mut(&mut geometry.board);
     board.zones.clear();

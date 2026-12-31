@@ -28,7 +28,7 @@ use crate::{CommandError, Session, schematic::Point};
 use pcbcraft_geometry::planar::Regions;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 
 /// Check the addressed board against explicit rules; returns a report and edits nothing.
@@ -81,9 +81,9 @@ impl Default for Page {
 }
 
 /// An opaque position in the canonical finding order: the key of the last finding a page
-/// listed. Serialized as unpadded URL-safe base64 of the key's JSON, so clients pass it back
-/// unchanged; a cursor stays meaningful as a position even when the findings changed, and
-/// [`Report::stale`] tells the caller whether they did.
+/// listed. Pass the versioned, unpadded URL-safe base64 string back unchanged. Engines
+/// using the earlier bare key cannot interpret per-kind ordinals or abbreviated item keys;
+/// incompatible cursors are rejected in both directions. Restart without `after` in that case.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Cursor(Key);
 
@@ -107,22 +107,49 @@ impl Cursor {
         )
     }
 
+    /// Whether an oversized ordinary key needs a first pass to recover its full item list.
+    fn compact(&self) -> bool {
+        matches!(self.0.3.as_slice(), [tag] if tag.starts_with("@finding:"))
+    }
+
+    /// Measure the same versioned payload that goes on the wire, including its envelope.
+    fn payload(key: &Key) -> serde_json::Result<Vec<u8>> {
+        serde_json::to_vec(&(Self::VERSION, key))
+    }
+
+    /// Version 2 uses per-kind ordinals and supports replay of oversized ordinary keys.
+    const VERSION: u8 = 2;
+
+    /// Keep component tags for bridge/jumper findings and abbreviate other keys only when
+    /// the complete base64 cursor would exceed the wire limit.
+    fn boundary(key: &Key, violation: &Violation) -> Self {
+        let items = if Self::is_compact_kind(key.0) {
+            Self::compact_tag(violation)
+        } else if Self::payload(key).is_ok_and(|bytes| bytes.len() > MAX_CURSOR_LEN / 4 * 3) {
+            vec![format!("@finding:{}", Self::compact_tag(violation)[0])]
+        } else {
+            key.3.clone()
+        };
+        Self((key.0, key.1, key.2, items, key.4))
+    }
+
     /// Read a cursor as [`Self`] serializes it; text longer than [`MAX_CURSOR_LEN`], invalid
-    /// base64, or a payload that is not a canonical key is `None`.
+    /// base64, a bare legacy key, unknown versions and malformed keys return `None`.
     pub fn parse(text: &str) -> Option<Self> {
         use base64::Engine as _;
         if text.is_empty() || text.len() > MAX_CURSOR_LEN {
             return None;
         }
         let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(text).ok()?;
-        serde_json::from_slice(&bytes).ok().map(Self)
+        let (version, key): (u8, Key) = serde_json::from_slice(&bytes).ok()?;
+        (version == Self::VERSION).then_some(Self(key))
     }
 }
 
 impl Serialize for Cursor {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         use base64::Engine as _;
-        let json = serde_json::to_vec(&self.0).map_err(serde::ser::Error::custom)?;
+        let json = Self::payload(&self.0).map_err(serde::ser::Error::custom)?;
         serializer.serialize_str(&base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(json))
     }
 }
@@ -202,7 +229,7 @@ impl Page {
                 value
                     .as_str()
                     .and_then(Cursor::parse)
-                    .ok_or_else(|| CommandError::InvalidParams("after must be the next cursor of an earlier report".into()))
+                    .ok_or_else(|| CommandError::InvalidParams("invalid or incompatible after cursor; restart without after".into()))
             })
             .transpose()?;
         if after.is_some() && params.get("offset").is_some() {
@@ -392,6 +419,105 @@ impl Kind {
     ];
 }
 
+/// All selectable kinds in canonical order, including kinds absent from the current page.
+pub const FINDING_KINDS: &[Kind] = &Kind::ALL;
+
+/// Review severity does not change the board verdict: an incomplete check is not a pass.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Severity {
+    Error,
+    Warning,
+}
+
+impl Kind {
+    /// Incomplete checks are warnings; other findings are errors. Both prevent a pass.
+    pub fn severity(self) -> Severity {
+        if self.is_incomplete() { Severity::Warning } else { Severity::Error }
+    }
+}
+
+/// Exact alternatives within each dimension; all active dimensions must match.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct Filter {
+    pub severities: BTreeSet<Severity>,
+    pub kinds: BTreeSet<Kind>,
+    pub nets: BTreeSet<String>,
+}
+
+impl Filter {
+    /// Empty lists leave that dimension unrestricted.
+    pub fn active(&self) -> bool {
+        !self.severities.is_empty() || !self.kinds.is_empty() || !self.nets.is_empty()
+    }
+
+    /// Omitted criteria select the legacy report. Supplying even one empty array opts into
+    /// the review fields without restricting that dimension. Reject malformed lists up front.
+    fn from_params(params: &Value) -> Result<Option<Self>, CommandError> {
+        if ["kinds", "nets", "severities"].iter().all(|name| params.get(*name).is_none()) {
+            return Ok(None);
+        }
+        let kinds = params.get("kinds").map(parse_kinds).transpose().map_err(|e| CommandError::InvalidParams(e.into()))?.unwrap_or_default();
+        let nets = params.get("nets").map(parse_nets).transpose().map_err(|e| CommandError::InvalidParams(e.into()))?.unwrap_or_default();
+        let severities =
+            params.get("severities").map(parse_severities).transpose().map_err(|e| CommandError::InvalidParams(e.into()))?.unwrap_or_default();
+        Ok(Some(Self { severities, kinds, nets }))
+    }
+}
+
+/// Deduplicate severity names; reject anything but an array of `error` or `warning`.
+pub(crate) fn parse_severities(value: &Value) -> Result<BTreeSet<Severity>, &'static str> {
+    let error = "severities must be an array of error or warning";
+    value
+        .as_array()
+        .ok_or(error)?
+        .iter()
+        .map(|v| match v.as_str() {
+            Some("error") => Ok(Severity::Error),
+            Some("warning") => Ok(Severity::Warning),
+            _ => Err(error),
+        })
+        .collect()
+}
+
+/// Accept only arrays of known finding kind strings, returning distinct kinds.
+pub(crate) fn parse_kinds(value: &Value) -> Result<BTreeSet<Kind>, &'static str> {
+    let error = "kinds must be an array of finding kinds";
+    value
+        .as_array()
+        .ok_or(error)?
+        .iter()
+        .map(|v| {
+            if !v.is_string() {
+                return Err(error);
+            }
+            serde_json::from_value(v.clone()).map_err(|_| error)
+        })
+        .collect()
+}
+
+/// Deduplicate exact names without trimming. Reject non-arrays, non-strings, blanks and controls.
+pub(crate) fn parse_nets(value: &Value) -> Result<BTreeSet<String>, &'static str> {
+    let error = "nets must be an array of nonblank names without controls";
+    value
+        .as_array()
+        .ok_or(error)?
+        .iter()
+        .map(|v| v.as_str().filter(|name| !name.trim().is_empty() && !name.chars().any(char::is_control)).map(str::to_owned).ok_or(error))
+        .collect()
+}
+
+/// Match Rust's Unicode White_Space and control sets explicitly: ECMA `\\s` differs from
+/// `str::trim` for some scalars. Do not impose the authored label length on a
+/// display name: qualification adds a hierarchy path and potentially a collision suffix.
+pub(crate) fn net_schema() -> Value {
+    json!({
+        "type":"string", "minLength":1,
+        "pattern":r"[^\u0009-\u000D\u0020\u0085\u00A0\u1680\u2000-\u200A\u2028\u2029\u202F\u205F\u3000]",
+        "not":{"pattern":r"[\u0000-\u001F\u007F-\u009F]"}
+    })
+}
+
 /// Intended membership named by a short, jumper-net or unconnected finding. `net` is snapshot-local
 /// accepted or logical membership, extended by explicit via-only intent, never a persisted ID.
 /// Names are display text only; component-terminal keys identify the involved logical objects
@@ -443,10 +569,42 @@ pub struct Violation {
     pub measure: Option<Measure>,
 }
 
+/// Whole-board outcome after waivers, before any review filters or paging.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Overall {
+    pub counts: BTreeMap<Kind, usize>,
+    pub total: usize,
+    pub errors: usize,
+    pub warnings: usize,
+    pub passed: bool,
+}
+
+/// Review information is always available to the card. On the wire the two fields travel
+/// together, and only when the caller used the filter API (including explicit empty lists).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Review {
+    /// Criteria applied before counting, fingerprinting and paging.
+    pub filter: Filter,
+    /// The unfiltered, post-waiver outcome, even on an empty page.
+    pub overall: Overall,
+    #[serde(skip)]
+    legacy: bool,
+}
+
+impl Review {
+    /// Preserve the strict v1 shape for requests that predate the filter API.
+    fn legacy(&self) -> bool {
+        self.legacy
+    }
+}
+
 /// The result of one check. `violations` lists one page of the canonical finding order;
-/// `counts` and `total` cover every finding.
+/// `counts` and `total` cover every matching finding.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Report {
+    /// Filter and board-wide summary, flattened into the v2 report.
+    #[serde(flatten, skip_serializing_if = "Review::legacy")]
+    pub review: Review,
     #[serde(serialize_with = "super::rules::serialize_resolved")]
     pub rules: Rules,
     /// Drill-spacing minimums used by this check; omitted when neither is set.
@@ -465,8 +623,11 @@ pub struct Report {
     pub class_rules: Option<super::class_rules::Context>,
     /// At most `limit` findings starting at canonical position `offset`.
     pub violations: Vec<Violation>,
+    /// Rows immediately before this page tied with its first canonical key, excluding ordinal.
+    #[serde(skip)]
+    leading_ties: usize,
     pub counts: BTreeMap<Kind, usize>,
-    /// Every finding, listed or not. Waived findings are not counted.
+    /// Every match, listed or not. Waived findings are not counted.
     pub total: usize,
     /// Findings the board's waivers cover, on every page.
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -499,33 +660,114 @@ pub struct Report {
     pub relations: Option<RelationAdvisory>,
 }
 
-/// Canonical finding order: kind, position, items, then discovery order, which makes every key
-/// unique and matches the synchronous stable sort.
+impl Report {
+    /// Position among findings with the same kind, marker and items, even across pages.
+    /// Use only to break otherwise indistinguishable ties, never as an object identifier.
+    pub fn tie_index(&self, local: usize) -> Option<usize> {
+        let row = self.violations.get(local)?;
+        let start = self.violations[..local].partition_point(|v| v.kind != row.kind || v.at != row.at || v.items != row.items);
+        Some(if start == 0 { self.leading_ties + local } else { local - start })
+    }
+
+    /// Resolve a finding from this report to its parallel limit, independent of the saved
+    /// rule order and the order of the two interchangeable class selectors.
+    pub fn parallel_rule(&self, finding: &Violation) -> Option<super::rules::ParallelRun> {
+        let Origin::Parallel(index) = finding.origin else { return None };
+        let mut rule = *self.parallel_runs.get(index)?;
+        rule.classes.sort_unstable();
+        Some(rule)
+    }
+}
+
+/// Canonical finding order: kind, position, items, then discovery order within that kind.
+/// Interleaving different checks must not change the cursor for an otherwise identical page.
 type Key = (Kind, i64, i64, Vec<String>, usize);
+
+/// Tied rows are contiguous in canonical order; only their discovery ordinals differ.
+fn tied(a: &Key, b: &Key) -> bool {
+    a.0 == b.0 && a.1 == b.1 && a.2 == b.2 && a.3 == b.3
+}
 
 /// Count every finding while retaining at most [`Page::retained`] of them: the smallest keys,
 /// or in cursor mode the smallest keys after the cursor. Memory for listed detail is therefore
 /// bounded by [`MAX_RETAINED`] whatever the board's finding count or the requested position.
 #[derive(Default)]
 struct Findings {
+    overall_counts: BTreeMap<Kind, usize>,
+    filter: Option<Filter>,
+    net_items: BTreeSet<String>,
+    row: usize,
+    membership: usize,
     listed: BTreeMap<Key, Violation>,
     counts: BTreeMap<Kind, usize>,
     ambiguous_outlines: std::collections::BTreeSet<Vec<String>>,
     total: usize,
     /// Findings at or before the page's `after` cursor; zero in offset mode.
     before: usize,
+    /// Of those skipped rows, how many tie with the cursor before comparing ordinals.
+    before_tied: usize,
     /// Fail closed until replay verifies a compact cursor's identity.
     stale_compact: bool,
+    // An oversized boundary needs one lookup pass before ordinary ordered retention.
+    // Never compare abbreviated IDs against the canonical item vectors.
+    resolved: Option<Cursor>,
     fingerprint: Fingerprint,
     page: Page,
     waivers: waivers::Applied,
 }
 
 impl Findings {
+    /// Index items from the captured copper membership and active zone UUIDs. Each budget unit
+    /// processes one row or one additional membership of a multi-net copper item; ordered inserts
+    /// avoid an all-items rehash in any batch. Dropping the owning job discards the partial index.
+    fn prepare(&mut self, view: BoardView<'_>, geometry: &BoardGeometry, budget: usize) -> bool {
+        let Some(filter) = &self.filter else { return true };
+        let names = &filter.nets;
+        if names.is_empty() {
+            return true;
+        }
+        let zones = view.zones();
+        let total = geometry.items.len() + zones.len();
+        for _ in 0..budget {
+            if self.row == total {
+                break;
+            }
+            if let Some(item) = geometry.items.get(self.row) {
+                let exact = self.membership == 0 && item.net.as_ref().is_some_and(|name| names.contains(name));
+                let member = item.intended_nets.get(self.membership).and_then(|id| geometry.intent.names.get(id));
+                if exact || member.is_some_and(|label| names.contains(label)) {
+                    self.net_items.insert(item.name.clone());
+                } else if self.membership + 1 < item.intended_nets.len() && !geometry.intent.names.is_empty() {
+                    self.membership += 1;
+                    continue;
+                }
+            } else {
+                let zone = &zones[self.row - geometry.items.len()];
+                if view.project().borrowed_electrical_connectivity().active_net_name(zone.net).is_some_and(|name| names.contains(name)) {
+                    self.net_items.insert(zone.id.to_string());
+                }
+            }
+            self.row += 1;
+            self.membership = 0;
+        }
+        self.row == total
+    }
+
     /// Collect findings for one page of the canonical order.
     fn new(page: Page) -> Self {
         let stale_compact = page.after.as_ref().is_some_and(|after| Cursor::is_compact_kind(after.0.0));
         Self { page, stale_compact, ..Self::default() }
+    }
+
+    /// During compact boundary lookup count matches but do not publish a partial page.
+    fn resolving(&self) -> bool {
+        self.page.after.as_ref().is_some_and(Cursor::compact)
+    }
+
+    /// Take the recovered full key for a second pass. A missing boundary stays stale.
+    fn replay(&mut self) -> Option<Page> {
+        let after = self.resolved.take()?;
+        Some(Page { after: Some(after), ..self.page.clone() })
     }
 
     /// Collect findings for one page, setting aside those the board's waivers cover.
@@ -536,26 +778,59 @@ impl Findings {
     /// Retain bounded detail without losing totals; board-level outline findings are reported
     /// once. A finding at or before the page's cursor is counted but never retained.
     fn push(&mut self, violation: Violation) {
-        if violation.kind == Kind::NoOutline && self.counts.contains_key(&Kind::NoOutline) {
+        if violation.kind == Kind::NoOutline && self.overall_counts.contains_key(&Kind::NoOutline) {
             return;
         }
         if violation.kind == Kind::AmbiguousOutline && !self.ambiguous_outlines.insert(violation.items.clone()) {
             return;
         }
-        self.push_ordered(violation, self.total);
+        self.collect(violation, None, None);
     }
 
     /// Compact-cursor kinds (`SolderMaskBridge`, `JumperNets`) use a snapshot-local component
     /// ordinal so a compact cursor can recover the item tie-breaker before streaming findings
     /// of that kind. Findings covered by board waivers are set aside here for all kinds.
     fn push_ordered(&mut self, violation: Violation, ordinal: usize) {
+        self.collect(violation, Some(ordinal), None);
+    }
+
+    /// Matching groups can supply net names independently of the finding's physical addresses.
+    fn collect(&mut self, violation: Violation, ordinal: Option<usize>, groups: Option<&super::matching_groups::findings::Evaluation<'_>>) {
         let Some(violation) = self.waivers.take(violation) else { return };
+        *self.overall_counts.entry(violation.kind).or_default() += 1;
+        if let Some(filter) = &self.filter {
+            if !filter.severities.is_empty() && !filter.severities.contains(&violation.kind.severity()) {
+                return;
+            }
+            if !filter.kinds.is_empty() && !filter.kinds.contains(&violation.kind) {
+                return;
+            }
+            if !filter.nets.is_empty()
+                && !violation.items.iter().any(|id| self.net_items.contains(id))
+                && !violation.nets.iter().any(|net| filter.nets.contains(&net.name))
+                && !groups.is_some_and(|groups| groups.member_matches_net(&violation, &filter.nets))
+            {
+                return;
+            }
+        }
+        // The synchronous and resumable checkers can emit different kinds in different
+        // phases. Only earlier matches of this kind can break a tie in the canonical key.
+        let ordinal = ordinal.unwrap_or_else(|| self.counts.get(&violation.kind).copied().unwrap_or_default());
         let key = (violation.kind, violation.at.x_nm, violation.at.y_nm, violation.items.clone(), ordinal);
         self.fingerprint.add(&violation);
         *self.counts.entry(violation.kind).or_default() += 1;
         self.total += 1;
-        if self.page.after.as_ref().is_some_and(|after| key <= after.0) {
+        if self.resolving() {
+            if self.page.after.as_ref().is_some_and(|after| after.0.4 == ordinal && *after == Cursor::boundary(&key, &violation)) {
+                self.resolved = Some(Cursor(key));
+            }
+            return;
+        }
+        if let Some(after) = &self.page.after
+            && key <= after.0
+        {
             self.before += 1;
+            self.before_tied += usize::from(tied(&key, &after.0));
             return;
         }
         let retained = self.page.retained();
@@ -575,21 +850,32 @@ impl Findings {
     /// at or past the end lists nothing and has no next page. A page that names a fingerprint
     /// is marked stale when this check's fingerprint differs.
     fn finish(self, view: BoardView<'_>, effective: super::rules::Effective, class_rules: Option<super::class_rules::Context>) -> Report {
+        let missing_boundary = self.resolving();
         let Page { offset, after, limit, fingerprint: requested } = self.page;
         let (offset, skip) = if after.is_some() { (self.before, 0) } else { (offset, offset) };
+        let leading_ties = match (self.listed.keys().nth(skip), &after) {
+            (Some(first), Some(cursor)) if tied(first, &cursor.0) => self.before_tied,
+            (Some(first), None) => self.listed.keys().take(skip).filter(|key| tied(key, first)).count(),
+            _ => 0,
+        };
         let listed: Vec<_> = self.listed.into_iter().skip(skip).take(limit).collect();
         let end = offset.saturating_add(listed.len());
-        let more = end < self.total;
-        let next = listed.last().filter(|_| more).map(|(key, violation)| {
-            if Cursor::is_compact_kind(key.0) { Cursor((key.0, key.1, key.2, Cursor::compact_tag(violation), key.4)) } else { Cursor(key.clone()) }
-        });
-        let incomplete: Vec<Kind> = self.counts.keys().copied().filter(|kind| kind.is_incomplete()).collect();
+        let more = !missing_boundary && end < self.total;
+        let next = listed.last().filter(|_| more).map(|(key, violation)| Cursor::boundary(key, violation));
+        let total: usize = self.overall_counts.values().sum();
+        let incomplete: Vec<Kind> = self.overall_counts.keys().copied().filter(|kind| kind.is_incomplete()).collect();
+        let warnings: usize = self.overall_counts.iter().filter(|(kind, _)| kind.is_incomplete()).map(|(_, n)| n).sum();
         let (mut waived, stale_waivers) = self.waivers.finish(view, &incomplete);
         let mut violations: Vec<_> = listed.into_iter().map(|(_, violation)| violation).collect();
         for finding in violations.iter_mut().chain(waived.iter_mut().map(|entry| &mut entry.finding)) {
             finding.identify(effective.values);
         }
         Report {
+            review: Review {
+                legacy: self.filter.is_none(),
+                filter: self.filter.unwrap_or_default(),
+                overall: Overall { counts: self.overall_counts, total, errors: total - warnings, warnings, passed: total == 0 },
+            },
             rules: effective.values,
             hole_spacing: effective.hole_spacing,
             solder_mask: effective.solder_mask,
@@ -597,6 +883,7 @@ impl Findings {
             sources: effective.sources,
             class_rules,
             violations,
+            leading_ties,
             counts: self.counts,
             total: self.total,
             waived,
@@ -606,7 +893,7 @@ impl Findings {
             next_offset: more.then_some(end),
             next,
             fingerprint: self.fingerprint,
-            stale: if self.stale_compact { Some(true) } else { requested.map(|requested| requested != self.fingerprint) },
+            stale: if self.stale_compact || missing_boundary { Some(true) } else { requested.map(|requested| requested != self.fingerprint) },
             relations: RelationAdvisory::capture(view.project()),
         }
     }
@@ -767,18 +1054,19 @@ fn clearance_message(a: &Item, b: &Item, distance: f64, clearance_nm: i64) -> St
 }
 
 /// Use the full check's item order for text and a canonical item key for the report.
-fn clearance_finding(items: &[Item], decision: super::clearance::Decision) -> Option<Violation> {
+fn clearance_finding(geometry: &BoardGeometry, decision: super::clearance::Decision) -> Option<Violation> {
     if !decision.reportable() {
         return None;
     }
-    let (a, b) = (&items[decision.first?], &items[decision.second]);
+    let first = decision.first?;
+    let (a, b) = (&geometry.items[first], &geometry.items[decision.second]);
     let message = clearance_message(a, b, decision.gap_nm, decision.clearance_nm);
     let mut names = vec![a.name.clone(), b.name.clone()];
     names.sort();
     let clearance = Some(ClearanceMeasurement { gap_nm_bits: decision.gap_nm.to_bits(), required_nm: decision.clearance_nm });
     let pad_limit = !a.mechanical && !b.mechanical && decision.clearance_nm == a.local_clearance_nm.max(b.local_clearance_nm);
     Some(Violation {
-        origin: if pad_limit { Origin::Pad } else { Origin::Standard },
+        origin: Origin::pair(geometry.lands.get(first), geometry.lands.get(decision.second), pad_limit),
         kind: Kind::Clearance,
         message,
         at: clearance_marker(a, b),
@@ -1070,7 +1358,7 @@ impl BoardView<'_> {
                 if let Some(first) = decision.first.filter(|&first| geometry.items[first].name > geometry.items[decision.second].name) {
                     (decision.first, decision.second) = (Some(decision.second), first);
                 }
-                clearance_finding(&geometry.items, decision)
+                clearance_finding(&geometry, decision)
             });
         let (mut total, mut first) = (0, BTreeMap::new());
         for finding in findings {
@@ -1088,8 +1376,8 @@ impl BoardView<'_> {
 
     /// Report an unavailable check without publishing partial findings; its single finding is
     /// listed only when `page` covers canonical position 0.
-    fn unsupported_geometry(self, effective: &super::rules::Effective, page: Page, message: String) -> Report {
-        let mut found = Findings::with_waivers(page, self);
+    fn unsupported_geometry(self, effective: &super::rules::Effective, page: Page, filter: Option<Filter>, message: String) -> Report {
+        let mut found = Findings { filter, ..Findings::with_waivers(page, self) };
         found.push(Violation {
             origin: Origin::Standard,
             kind: Kind::UnsupportedGeometry,
@@ -1136,7 +1424,7 @@ impl BoardView<'_> {
                 }
             });
         }
-        evaluation.for_each_finding(&mut |violation: Violation| found.push(violation));
+        evaluation.for_each_finding(&mut |violation| found.collect(violation, None, Some(evaluation)));
     }
 
     /// Sync and incremental checks retain identical request provenance and object policy.
@@ -1147,8 +1435,15 @@ impl BoardView<'_> {
 
     /// Return the actual edge and missing-terminal counts from the same ratsnest used by DRC.
     pub(super) fn check_design_with_connectivity(self, effective: super::rules::Effective, page: Page) -> (Report, Option<ConnectivityCounts>) {
+        self.check_filtered(effective, page, None)
+    }
+
+    /// Apply optional review criteria before paging without changing the board outcome or
+    /// ratsnest counts. Replay a recovered oversized boundary once; unsupported geometry
+    /// yields an incomplete report and no connectivity counts.
+    fn check_filtered(self, effective: super::rules::Effective, page: Page, filter: Option<Filter>) -> (Report, Option<ConnectivityCounts>) {
         let rules = effective.values;
-        let mut found = Findings::with_waivers(page.clone(), self);
+        let mut found = Findings { filter, ..Findings::with_waivers(page.clone(), self) };
         let geometry = match self
             .require_post_machining_support()
             .and_then(|()| self.require_pad_group_geometry_support())
@@ -1156,8 +1451,9 @@ impl BoardView<'_> {
             .and_then(|()| BoardGeometry::try_with_arcs(self))
         {
             Ok(geometry) => geometry,
-            Err(message) => return (self.unsupported_geometry(&effective, page, message), None),
+            Err(message) => return (self.unsupported_geometry(&effective, page, found.filter, message), None),
         };
+        found.prepare(self, &geometry, usize::MAX);
         let class_rules = capture_class_rules(self, &geometry, &effective, &mut found);
         let holes = holes::board_holes(self);
         let items = &geometry.items;
@@ -1171,7 +1467,7 @@ impl BoardView<'_> {
 
         // Physical island short diagnostics remain independent of the strict clearance rule.
         for decision in geometry.clearance_pairs(rules.clearance_nm, class_rules.as_ref()) {
-            if let Some(finding) = clearance_finding(items, decision) {
+            if let Some(finding) = clearance_finding(&geometry, decision) {
                 found.push(finding);
             }
         }
@@ -1182,10 +1478,10 @@ impl BoardView<'_> {
 
         let keepouts = CopperKeepouts::new(self);
         match &keepouts {
-            Ok(keepouts) => Self::check_copper_keepouts(keepouts, items, &mut found),
+            Ok(keepouts) => Self::check_copper_keepouts(keepouts, &geometry, 0..items.len(), &mut found),
             Err(message) => Self::rule_area_error(message.clone(), &mut found),
         }
-        Self::check_outline(&self.outline_edges(), items, rules, class_rules.as_ref(), &mut found);
+        Self::check_outline(&self.outline_edges(), &geometry, 0..items.len(), rules, class_rules.as_ref(), &mut found);
         self.check_courtyards(keepouts.as_ref().ok(), &mut found);
         let mut silk = silkscreen::Capture::new(self);
         for footprint in self.footprints() {
@@ -1204,18 +1500,22 @@ impl BoardView<'_> {
         self.decoupling_violations().into_iter().for_each(|finding| found.push(finding));
         self.check_matching_groups(fill, &mut found);
 
+        if let Some(page) = found.replay() {
+            return self.check_filtered(effective, page, found.filter);
+        }
         (found.finish(self, effective, class_rules), connectivity)
     }
 
     /// Report each copper item in a footprint rule area that forbids its kind, unless the item is
     /// on exactly one net and the area lets that net through.
-    fn check_copper_keepouts(keepouts: &CopperKeepouts, items: &[Item], found: &mut Findings) {
-        for item in items {
+    fn check_copper_keepouts(keepouts: &CopperKeepouts, geometry: &BoardGeometry, range: std::ops::Range<usize>, found: &mut Findings) {
+        for index in range {
+            let item = &geometry.items[index];
             let Some(restriction) = Restriction::for_copper(item.kind) else { continue };
             for hit in keepouts.matches(&item.contour, &item.layers, restriction, &item.intended_nets, None) {
                 match hit {
                     Ok(hit) => found.push(Violation {
-                        origin: Origin::Standard,
+                        origin: Origin::land(geometry.lands.get(index)),
                         kind: Kind::RuleArea,
                         message: format!("Restricted copper overlaps {}.", hit.text()),
                         at: item.at,
@@ -1410,7 +1710,7 @@ impl BoardView<'_> {
             let minimum = context.map_or(rules, |context| context.limits_for(&key, rules)).min_annular_ring_nm;
             if ring < minimum as f64 {
                 found.push(Violation {
-                    origin: Origin::Standard,
+                    origin: Origin::land(Some(land)),
                     kind: Kind::AnnularRing,
                     message: format!("{kind} annular ring is {}, below the {} minimum", mm(ring), mm(minimum as f64)),
                     at: land.center,
@@ -1806,7 +2106,14 @@ impl BoardView<'_> {
     /// contours continue to nest by even-odd parity so a cut-out away from an overlap stays a
     /// cut-out and names its drawing. Penetration remains a finding at zero required clearance.
     /// Open outline paths still count as edges.
-    fn check_outline(outline: &Outline, items: &[Item], rules: Rules, context: Option<&super::class_rules::Context>, found: &mut Findings) {
+    fn check_outline(
+        outline: &Outline,
+        geometry: &BoardGeometry,
+        range: std::ops::Range<usize>,
+        rules: Rules,
+        context: Option<&super::class_rules::Context>,
+        found: &mut Findings,
+    ) {
         let Outline { drawn, polygons, ambiguous, edges, .. } = outline;
         if let Some((at, ids, message)) = &outline.cutout_error {
             found.push(Violation {
@@ -1821,7 +2128,7 @@ impl BoardView<'_> {
             });
         }
         if polygons.is_empty() {
-            if !items.is_empty() || *drawn {
+            if !range.is_empty() || *drawn {
                 found.push(Violation {
                     origin: Origin::Standard,
                     kind: Kind::NoOutline,
@@ -1847,7 +2154,8 @@ impl BoardView<'_> {
                 measure: None,
             });
         }
-        for item in items {
+        for index in range {
+            let item = &geometry.items[index];
             let subject = if item.mechanical { "Non-plated hole" } else { "Copper" };
             let rules = context.map_or(rules, |context| context.limits_for(&item.name, rules));
             if let Some((at, around)) = outline.off_board(&item.contour) {
@@ -1859,7 +2167,7 @@ impl BoardView<'_> {
                     format!("{subject} lies inside a board cut-out")
                 };
                 found.push(Violation {
-                    origin: Origin::Standard,
+                    origin: Origin::land(geometry.lands.get(index)),
                     kind: Kind::OutsideBoard,
                     message,
                     at,
@@ -1875,7 +2183,7 @@ impl BoardView<'_> {
             let below = super::clearance::short_of_rule(distance, required);
             if crosses || below {
                 found.push(Violation {
-                    origin: Origin::Standard,
+                    origin: Origin::land(geometry.lands.get(index)),
                     kind: Kind::EdgeClearance,
                     message: if crosses {
                         format!("{subject} crosses the Board Outline")
@@ -2769,11 +3077,15 @@ impl BoardView<'_> {
 }
 
 impl Session {
-    /// Validate the board address, rules and optional `offset`/`limit` page, then report every
-    /// finding's count and the requested page of the canonical order without editing anything.
+    /// Validate board, rules, page and optional `severities`, `kinds` and exact `nets` arrays
+    /// without editing the design. Alternatives within each nonempty list are ORed; active
+    /// lists must all match. `counts` and `total` cover matches before `offset`/`after` and
+    /// `limit`. Supplying any list returns `filter` and the board-wide outcome in `overall`:
+    /// `overall.total` may be nonzero even with zero matches. Omitting all lists preserves
+    /// the v1 report, where `counts` and `total` already cover the entire board.
     pub fn check_design(&self, params: &Value) -> Result<Value, CommandError> {
-        let (view, effective, page) = self.design_check_inputs(params)?;
-        Ok(json!(view.check_design_resolved(effective, page)))
+        let (view, effective, page, filter) = self.design_check_inputs(params)?;
+        Ok(json!(view.check_filtered(effective, page, filter).0))
     }
 
     /// Refuse a design check's bad board address or rules without running the check, so the
@@ -2784,7 +3096,7 @@ impl Session {
 
     /// The board view, rule overrides and listed page a design check reads, with the check's
     /// errors. The page fields are not rule overrides and are removed before rules resolve.
-    fn design_check_inputs(&self, params: &Value) -> Result<(BoardView<'_>, super::rules::Effective, Page), CommandError> {
+    fn design_check_inputs(&self, params: &Value) -> Result<(BoardView<'_>, super::rules::Effective, Page, Option<Filter>), CommandError> {
         let project = self.open_project()?;
         let target = project.resolve_board(params.get("board").and_then(Value::as_str))?;
         let view = project.board_view(target).ok_or_else(|| CommandError::Unavailable("board unavailable".into()))?;
@@ -2796,7 +3108,7 @@ impl Session {
             overrides = json!({});
         }
         if let Some(fields) = overrides.as_object_mut() {
-            for name in ["board", "offset", "after", "limit", "fingerprint", "fabrication_profile"] {
+            for name in ["board", "offset", "after", "limit", "fingerprint", "fabrication_profile", "kinds", "nets", "severities"] {
                 fields.remove(name);
             }
         }
@@ -2809,7 +3121,7 @@ impl Session {
                 effective.values.validate_via_bounds().map_err(CommandError::InvalidParams)?;
             }
         }
-        Ok((view, effective, page))
+        Ok((view, effective, page, Filter::from_params(params)?))
     }
 }
 

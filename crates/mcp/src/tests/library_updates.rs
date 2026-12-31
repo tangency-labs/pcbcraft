@@ -398,7 +398,11 @@ fn adoption_returns_the_same_preview_and_transaction_through_live_and_headless()
     next.name = "Renamed symbol".into();
     let second = prepare(Arc::new(next), &manifest, 1, Some(1), false).unwrap();
     let mut documents = first.documents().clone();
-    documents.extend(second.documents().clone());
+    use pcbcraft_engine::library::revision_change::{Change, Reason};
+    let (path, native) = second.documents().iter().next().unwrap();
+    let note = "Correct the shared symbol title";
+    let change = Change { reason: Reason::ErrorFix, note: note.into() };
+    documents.insert(format!("{}.pcrelease.json", path.strip_suffix(".json").unwrap()), change.encode_record(native).unwrap());
     documents.insert("library.json".into(), manifest);
     let mut setup = Session::default();
     setup.apply("project.new", &json!({})).unwrap();
@@ -442,6 +446,9 @@ fn adoption_returns_the_same_preview_and_transaction_through_live_and_headless()
     assert_ne!(token, live_token);
     assert_eq!(preview, live_preview);
     assert_eq!(preview["applied"], false);
+    assert!(preview["changes"][0].get("change").is_none());
+    assert_eq!(preview["changes"][0]["history"], 0);
+    assert_eq!(preview["publisher_notes"], json!([[{"revision":2,"reason":"error_fix","note":note}]]));
     let mut params = params;
     params["preview"] = token;
     let request = json!({"command":APPLY_ADOPTION,"params":params,"inspect":false});
@@ -473,6 +480,187 @@ fn adoption_returns_the_same_preview_and_transaction_through_live_and_headless()
         live_inspect.as_object_mut().unwrap().remove("can_undo");
         assert_eq!(headless_inspect, live_inspect);
     }
+}
+
+/// A single compatible interval can exceed the live frame even before JSON overhead. Read every
+/// page under one confirmation, then apply it without sending the whole history again.
+#[test]
+fn live_adoption_pages_one_history_larger_than_the_reply_limit() {
+    use crate::live::MAX_REPLY_BYTES;
+    use pcbcraft_engine::library::{
+        revision_change::{Change, Reason},
+        sources::NativeSource,
+    };
+    let manifest = new_library("paged-demo", "Paged demo", "MIT OR Apache-2.0").unwrap();
+    let first = prepare(Arc::new(Item::new(Kind::Symbol).unwrap()), &manifest, 0, None, false).unwrap();
+    let mut native: Value = serde_json::from_str(first.documents().values().next().unwrap()).unwrap();
+    let change = Change { reason: Reason::ErrorFix, note: "📐".repeat(1024) };
+    let count = 4097;
+    assert!(count * change.note.len() > MAX_REPLY_BYTES);
+    let mut session = Session::default();
+    session.apply("project.new", &json!({})).unwrap();
+    // Load the catalog locally like the desktop, not through a size-limited MCP request.
+    for (source, revisions) in [("earlier", 2..=2049), ("later", 2050..=count + 1)] {
+        let mut documents = if source == "earlier" { first.documents().clone() } else { Documents::new() };
+        documents.insert("library.json".into(), manifest.clone());
+        for revision in revisions {
+            native["revision"] = json!(revision);
+            documents.insert(format!("symbols/r{revision}.pcrelease.json"), change.encode_record(&native.to_string()).unwrap());
+        }
+        session.install_library_source(source, Arc::new(NativeSource::load(&documents).unwrap())).unwrap();
+    }
+    let draft = first.item();
+    let symbol = session.libraries().symbol(&draft.library, &draft.id, draft.revision).unwrap();
+    session
+        .apply(
+            PLACE_SYMBOL,
+            &json!({"library":symbol.library,"definition":symbol.id,"definition_revision":symbol.revision(),
+                "definition_digest":symbol_digest(&symbol).unwrap(),"x_nm":0,"y_nm":0,"expected_revision":session.revision()}),
+        )
+        .unwrap();
+    let before = session.snapshot().unwrap();
+    let instance = before.components().next().unwrap().id();
+    let params = json!({"instances":[instance],"expected_revision":session.revision()});
+    let mut editor = OpenEditor { session, blocked: false };
+    let mut request = json!({"method":"engine.execute","params":{"command":PREVIEW_ADOPTION,"params":params,"inspect":false}});
+    let mut page = call_editor(&mut editor, &request).unwrap();
+    let token = page["preview"].clone();
+    request["params"]["params"]["preview"] = token.clone();
+    let mut read = 0;
+    loop {
+        assert_eq!(page["preview"], token);
+        assert_eq!(page["note_count"], count);
+        assert_eq!(page["note_offset"], read);
+        assert!(page["changes"][0].get("change").is_none());
+        let entries = page["publisher_notes"][0].as_array().unwrap();
+        assert!((1..=1024).contains(&entries.len()));
+        for entry in entries {
+            assert_eq!(entry["revision"], read + 2);
+            assert_eq!(entry["note"], change.note);
+            read += 1;
+        }
+        if page["next_note_offset"].is_null() {
+            break;
+        }
+        assert_eq!(page["next_note_offset"], read);
+        request["params"]["params"]["note_offset"] = json!(read);
+        page = call_editor(&mut editor, &request).unwrap();
+    }
+    assert_eq!(read, count);
+    assert!(Arc::ptr_eq(&before, &editor.session.snapshot().unwrap()));
+    let mut apply = json!({"method":"engine.execute","params":{"command":APPLY_ADOPTION,"params":params,"inspect":false}});
+    apply["params"]["params"]["preview"] = token;
+    let result = call_editor(&mut editor, &apply).unwrap();
+    assert_eq!(result["applied"], true);
+    assert_eq!(result["note_count"], count);
+    assert_eq!(result["target_note_count"], 1);
+    assert!(result.get("note_offset").is_none());
+    assert_eq!(result["publisher_notes"], json!([[{"revision":count + 1,"reason":"error_fix","note":change.note}]]));
+    assert_eq!(result["changes"][0]["to"]["revision"], count + 1);
+    assert!(result["changes"][0].get("change").is_none());
+    assert!(result.get("next_note_offset").is_none());
+}
+
+/// Selecting all 4,096 supported instances for a shared target with a maximum-size 4-byte UTF-8
+/// publisher note must still fit within the live 16 MiB reply cap for both Preview and Apply:
+/// per-instance rows reference the shared `publisher_notes` slot instead of repeating the note.
+#[test]
+fn live_adoption_shares_max_size_target_note_across_max_selection() {
+    use crate::live::MAX_REPLY_BYTES;
+    use pcbcraft_engine::{
+        clipboard,
+        library::{
+            revision_change::{Change, Reason},
+            sources::NativeSource,
+        },
+        selection::Selection,
+        sheets::CREATE_SHEET,
+    };
+
+    let manifest = new_library("bulk-demo", "Bulk demo", "MIT OR Apache-2.0").unwrap();
+    let first = prepare(Arc::new(Item::new(Kind::Symbol).unwrap()), &manifest, 0, None, false).unwrap();
+    let mut next = first.item().as_ref().clone();
+    next.name = "Renamed shared symbol".into();
+    let second = prepare(Arc::new(next), &manifest, 1, Some(1), false).unwrap();
+    let change = Change { reason: Reason::ErrorFix, note: "📐".repeat(1024) };
+    assert_eq!(4096 * change.note.len(), MAX_REPLY_BYTES);
+    let mut documents = first.documents().clone();
+    documents.insert("library.json".into(), manifest);
+    let (path, native) = second.documents().iter().next().unwrap();
+    documents.insert(format!("{}.pcrelease.json", path.strip_suffix(".json").unwrap()), change.encode_record(native).unwrap());
+
+    let mut session = Session::default();
+    session.apply("project.new", &json!({})).unwrap();
+    session.install_library_source("bulk-demo", Arc::new(NativeSource::load(&documents).unwrap())).unwrap();
+    let draft = first.item();
+    let symbol = session.libraries().symbol(&draft.library, &draft.id, draft.revision).unwrap();
+    let digest = symbol_digest(&symbol).unwrap();
+    let root = session.project().unwrap().sheet_target();
+    for i in 0..64i64 {
+        session
+            .apply(
+                PLACE_SYMBOL,
+                &json!({
+                    "sheet": root.id(),
+                    "library": symbol.library,
+                    "definition": symbol.id,
+                    "definition_revision": symbol.revision(),
+                    "definition_digest": digest,
+                    "x_nm": (i % 16) * 12_700_000,
+                    "y_nm": (i / 16) * 12_700_000,
+                    "expected_revision": session.revision(),
+                }),
+            )
+            .unwrap();
+    }
+    let copied = {
+        let project = session.project().unwrap();
+        let items = Selection { symbols: project.symbols().iter().map(|s| s.id()).collect(), ..Selection::default() };
+        session.execute(clipboard::COPY, &json!({"items": items, "expected_revision": session.revision()})).unwrap()["clipboard"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    for sheet_num in 2..=64 {
+        session.apply(CREATE_SHEET, &json!({"name": format!("Sheet {sheet_num}"), "expected_revision": session.revision()})).unwrap();
+    }
+    let sheets: Vec<_> = session.project().unwrap().sheets().map(|sheet| sheet.target).collect();
+    for &sheet in &sheets[1..] {
+        session
+            .apply(clipboard::PASTE, &json!({"text": copied, "sheet": sheet.id(), "x_nm": 0, "y_nm": 0, "expected_revision": session.revision()}))
+            .unwrap();
+    }
+    let snapshot = session.snapshot().unwrap();
+    let instances: Vec<_> = snapshot.components().map(|c| c.id()).collect();
+    assert_eq!(instances.len(), 4096);
+
+    let revision = session.revision();
+    let mut editor = OpenEditor { session, blocked: false };
+    let params = json!({"instances": instances, "expected_revision": revision});
+    let preview_req = json!({"method": "engine.execute", "params": {"command": PREVIEW_ADOPTION, "params": params, "inspect": false}});
+    let preview = call_editor(&mut editor, &preview_req).unwrap();
+    assert_eq!(preview["applied"], false);
+    assert!(preview.get("next_note_offset").is_none());
+    let expected_notes = json!([[{"revision": 2, "reason": "error_fix", "note": change.note}]]);
+    assert_eq!(preview["publisher_notes"], expected_notes);
+    let rows = preview["changes"].as_array().unwrap();
+    assert_eq!(rows.len(), 4096);
+    assert!(rows.iter().all(|row| row["history"] == 0 && row.get("change").is_none()));
+
+    let mut apply_params = params;
+    apply_params["preview"] = preview["preview"].clone();
+    let apply_req = json!({"method": "engine.execute", "params": {"command": APPLY_ADOPTION, "params": apply_params, "inspect": false}});
+    let applied = call_editor(&mut editor, &apply_req).unwrap();
+    assert_eq!(applied["applied"], true);
+    assert_eq!(applied["publisher_notes"], expected_notes);
+    assert_eq!(applied["changes"].as_array().unwrap().len(), 4096);
+    assert!(applied["changes"].as_array().unwrap().iter().all(|row| row["history"] == 0 && row.get("change").is_none()));
+    assert!(editor.session.snapshot().unwrap().components().all(|c| c.definition.revision() == 2));
+
+    call_editor(&mut editor, &json!({"method": "engine.execute", "params": {"command": "edit.undo", "params": {}, "inspect": false}})).unwrap();
+    assert!(editor.session.snapshot().unwrap().components().all(|c| c.definition.revision() == 1));
+    call_editor(&mut editor, &json!({"method": "engine.execute", "params": {"command": "edit.redo", "params": {}, "inspect": false}})).unwrap();
+    assert!(editor.session.snapshot().unwrap().components().all(|c| c.definition.revision() == 2));
 }
 
 fn check_adoption_dispatch(editor: &mut OpenEditor, request: &Value, before: &Arc<pcbcraft_engine::Project>, revision: u64) {
