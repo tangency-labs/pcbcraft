@@ -139,7 +139,7 @@ fn classes_are_deleted_and_their_nets_moved() {
     assert!(h.query_by_role_and_label(egui::Role::Button, "Move and delete").is_none());
     click(&mut h, "Keep class");
     assert!(h.query_by_label_contains("1 net uses this class").is_none());
-    click(&mut h, "Close");
+    click_footer_close(&mut h);
 
     h.state_mut().run("edit.undo", &json!({}));
     assert_eq!(class_ids(&h).len(), 2);
