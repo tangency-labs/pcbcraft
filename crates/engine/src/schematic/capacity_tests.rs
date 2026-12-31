@@ -143,26 +143,35 @@ fn schematic_at_the_symbol_and_wire_limits_saves_and_reloads() {
     oversized.numeric_id_high_water = Some(first_id + 2);
     let oversized_documents = encode_documents(Arc::new(oversized)).unwrap();
     let error = decode_documents(&oversized_documents).unwrap_err();
-    assert!(error.contains("symbol or wire limit"), "{error}");
+    assert_eq!(error, format!("project.json, sheets, board.json: limit wires ({MAX_WIRES}) exceeded: count {}", MAX_WIRES + 1));
 
     let before = session.snapshot().unwrap();
     let revision_before = session.revision();
-    let history_before = (session.undo.len(), session.redo.len());
+    let history = (session.undo.len(), session.redo.len());
     let sheet = sheets[0].sheet.to_string();
     let symbol =
         session.apply(PLACE_SYMBOL, &json!({"definition":"resistor","sheet":sheet,"x_nm":0,"y_nm":row_y(ROWS),"expected_revision":revision_before}));
-    assert!(matches!(symbol, Err(crate::CommandError::CapExceeded(ref reason)) if reason.contains(&format!("{MAX_SYMBOLS} symbols"))));
+    assert!(
+        matches!(symbol, Err(crate::CommandError::CapExceeded(ref reason)) if reason == &format!("limit symbols ({MAX_SYMBOLS}) exceeded: count {}", MAX_SYMBOLS + 1)),
+        "{symbol:?}"
+    );
     let wire = session.apply(
         DRAW_WIRE,
         &json!({"sheet":sheet,"from":{"x_nm":0,"y_nm":row_y(ROWS)},"to":{"x_nm":GRID_NM,"y_nm":row_y(ROWS)},"bends":[],"expected_revision":revision_before}),
     );
-    assert!(matches!(wire, Err(crate::CommandError::CapExceeded(ref reason)) if reason.contains("wire limit")));
     assert!(
-        matches!(paste(&mut session, &text, sheets[0], ROWS), Err(crate::CommandError::CapExceeded(ref reason)) if reason.starts_with(&format!("paste exceeds the limit of {MAX_SYMBOLS} symbols per project: the project has {MAX_SYMBOLS} and the paste adds ")))
+        matches!(wire, Err(crate::CommandError::CapExceeded(ref reason)) if reason == &format!("limit wires ({MAX_WIRES}) exceeded: count {}", MAX_WIRES + 1)),
+        "{wire:?}"
+    );
+    let pasted = paste(&mut session, &text, sheets[0], ROWS);
+    assert!(
+        matches!(pasted, Err(crate::CommandError::CapExceeded(ref reason)) if reason.starts_with(&format!("limit symbols ({MAX_SYMBOLS}) exceeded: count {};", MAX_SYMBOLS + ROW))),
+        "{pasted:?}"
     );
     assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
     assert_eq!(session.revision(), revision_before);
-    assert_eq!((session.undo.len(), session.redo.len()), history_before);
+    assert_eq!((session.undo.len(), session.redo.len()), history);
+    assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), documents);
 }
 
 /// A sheet holds exactly the net-label limit, built from pasted columns, and saves and reloads.
@@ -198,25 +207,28 @@ fn sheet_at_the_net_label_limit_saves_and_reloads() {
     assert_eq!(encode_documents(reopened.clone()).unwrap(), documents);
     assert_eq!(reopened.net_labels().len(), MAX_LABELS);
     assert_eq!(decode_packed(&encode_packed(project.clone()).unwrap()).unwrap().documents, documents);
+    let reason = |count| format!("limit net_labels ({MAX_LABELS}) exceeded: count {count}");
     let mut over = (*project).clone();
     let mut label = over.net_labels()[0].clone();
     label.id = over.allocation_high_water() + 1;
     label.at = Point { x_nm: -20 * GRID_NM, y_nm: 0 };
     Arc::make_mut(&mut over.sheet_mut().net_labels).push(label);
-    assert_eq!(over.validate_net_labels().unwrap_err(), "sheet exceeds the named-label limit");
+    over.numeric_id_high_water = Some(over.allocation_high_water());
+    let oversized = encode_documents(Arc::new(over)).unwrap();
+    assert_eq!(decode_documents(&oversized).unwrap_err(), reason(MAX_LABELS + 1));
 
     let before = session.snapshot().unwrap();
-    let revision_before = session.revision();
-    let history_before = (session.undo.len(), session.redo.len());
-    let extra = json!({"name":"EXTRA","style":"local","x_nm":-20 * GRID_NM,"y_nm":0,"expected_revision":revision_before});
+    let revision = session.revision();
+    let history = (session.undo.len(), session.redo.len());
+    let extra = json!({"name":"EXTRA","style":"local","x_nm":-20 * GRID_NM,"y_nm":0,"expected_revision":revision});
     let refused = session.apply(net_labels::ADD, &extra).unwrap_err();
-    assert!(matches!(refused, crate::CommandError::CapExceeded(ref reason) if reason.contains(&format!("{MAX_LABELS} named labels"))), "{refused}");
-    assert!(
-        matches!(paste_column(&mut session, MAX_LABELS / COLUMN, "_extra"), Err(crate::CommandError::CapExceeded(ref reason)) if reason.starts_with(&format!("paste exceeds the limit of {MAX_LABELS} named labels per sheet: the sheet has {MAX_LABELS} and the paste adds ")))
-    );
+    assert!(matches!(refused, crate::CommandError::CapExceeded(ref message) if message == &reason(MAX_LABELS + 1)), "{refused}");
+    let pasted = paste_column(&mut session, MAX_LABELS / COLUMN, "_extra").unwrap_err();
+    assert!(matches!(pasted, crate::CommandError::CapExceeded(ref message) if message.starts_with(&reason(MAX_LABELS + COLUMN))), "{pasted}");
     assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
-    assert_eq!(session.revision(), revision_before);
-    assert_eq!((session.undo.len(), session.redo.len()), history_before);
+    assert_eq!(session.revision(), revision);
+    assert_eq!((session.undo.len(), session.redo.len()), history);
+    assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), documents);
 
     session.apply(CREATE_SHEET, &json!({"name":"Second","expected_revision":session.revision()})).unwrap();
     let second = session.project().unwrap().sheets().nth(1).unwrap().target;
@@ -229,6 +241,97 @@ fn sheet_at_the_net_label_limit_saves_and_reloads() {
     assert_eq!(project.for_sheet(second).unwrap().net_labels().len(), 1);
     let documents = encode_documents(project).unwrap();
     assert_eq!(encode_documents(decode_documents(&documents).unwrap()).unwrap(), documents);
+}
+
+/// Pasting onto a second sheet enforces the per-sheet net-label limit even when another sheet is full.
+#[test]
+fn net_label_paste_enforces_per_sheet_limit_across_sheets() {
+    const COLUMN: usize = 64;
+    let mut session = Session::default();
+    session.apply("project.new", &json!({"name":"Multi-sheet label paste"})).unwrap();
+    for index in 0..COLUMN {
+        let params =
+            json!({"name":format!("N{index}"),"style":"local","x_nm":0,"y_nm":index as i64 * 2 * GRID_NM,"expected_revision":session.revision()});
+        session.apply(net_labels::ADD, &params).unwrap();
+    }
+    let label_items =
+        Selection { net_labels: session.project().unwrap().net_labels().iter().map(|label| label.object_id()).collect(), ..Selection::default() };
+    let label_clip = session.execute(clipboard::COPY, &json!({"items":label_items,"expected_revision":session.revision()})).unwrap()["clipboard"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    for column in 1..MAX_LABELS / COLUMN {
+        let params = json!({"text":label_clip,"x_nm":column as i64 * 5 * GRID_NM,"y_nm":0,"net_name_suffix":format!("_{column}"),"expected_revision":session.revision()});
+        session.apply(clipboard::PASTE, &params).unwrap();
+    }
+    assert_eq!(session.project().unwrap().net_labels().len(), MAX_LABELS);
+
+    session.apply(CREATE_SHEET, &json!({"name":"Second","expected_revision":session.revision()})).unwrap();
+    let second = session.project().unwrap().sheets().nth(1).unwrap().target;
+    session
+        .apply(
+            net_labels::ADD,
+            &json!({"sheet":second.sheet.to_string(),"name":"S2_0","style":"local","x_nm":0,"y_nm":0,"expected_revision":session.revision()}),
+        )
+        .unwrap();
+    session
+        .apply(
+            PLACE_SYMBOL,
+            &json!({"sheet":second.sheet.to_string(),"definition":"resistor","x_nm":-10 * GRID_NM,"y_nm":0,"expected_revision":session.revision()}),
+        )
+        .unwrap();
+    let symbol_id = session.project().unwrap().for_sheet(second).unwrap().symbols()[0].id();
+    let symbol_clip = session
+        .execute(
+            clipboard::COPY,
+            &json!({"sheet":second.sheet.to_string(),"items":Selection::one_symbol(symbol_id),"expected_revision":session.revision()}),
+        )
+        .unwrap()["clipboard"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    // Pasting a 0-label symbol fragment onto Sheet 2 succeeds while Sheet 1 holds MAX_LABELS.
+    session
+        .apply(
+            clipboard::PASTE,
+            &json!({"sheet":second.sheet.to_string(),"text":symbol_clip,"x_nm":-20 * GRID_NM,"y_nm":0,"expected_revision":session.revision()}),
+        )
+        .unwrap();
+    assert_eq!(session.project().unwrap().for_sheet(second).unwrap().symbols().len(), 2);
+
+    // Pasting 3 * 64 labels onto Sheet 2 (total 193 <= 256) succeeds while Sheet 1 is full.
+    for column in 1..MAX_LABELS / COLUMN {
+        session
+            .apply(
+                clipboard::PASTE,
+                &json!({"sheet":second.sheet.to_string(),"text":label_clip,"x_nm":column as i64 * 5 * GRID_NM,"y_nm":0,"net_name_suffix":format!("_s2_{column}"),"expected_revision":session.revision()}),
+            )
+            .unwrap();
+    }
+    let project = session.snapshot().unwrap();
+    assert_eq!(project.net_labels().len(), MAX_LABELS);
+    assert_eq!(project.for_sheet(second).unwrap().net_labels().len(), 1 + 3 * COLUMN);
+
+    // A 4th 64-label column on Sheet 2 attempts 257 > 256 and fails atomically.
+    let before = session.snapshot().unwrap();
+    let revision = session.revision();
+    let history = (session.undo.len(), session.redo.len());
+    let documents = encode_documents(before.clone()).unwrap();
+    let refused = session
+        .apply(
+            clipboard::PASTE,
+            &json!({"sheet":second.sheet.to_string(),"text":label_clip,"x_nm":4 * 5 * GRID_NM,"y_nm":0,"net_name_suffix":"_s2_over","expected_revision":revision}),
+        )
+        .unwrap_err();
+    let expected = format!("limit net_labels ({MAX_LABELS}) exceeded: count {}", 1 + 4 * COLUMN);
+    assert!(matches!(refused, crate::CommandError::CapExceeded(ref message) if message.starts_with(&expected)), "{refused}");
+    assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
+    assert_eq!(session.revision(), revision);
+    assert_eq!((session.undo.len(), session.redo.len()), history);
+    assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), documents);
+    let reopened = decode_documents(&documents).unwrap();
+    assert_eq!(reopened.net_labels().len(), MAX_LABELS);
+    assert_eq!(reopened.for_sheet(second).unwrap().net_labels().len(), 1 + 3 * COLUMN);
 }
 
 /// Pasting net labels onto another sheet checks the per-sheet label cap on the addressed sheet,
@@ -355,7 +458,7 @@ fn multi_sheet_paste_enforces_net_label_limit_per_sheet() {
             .preview(&before.for_sheet(target).unwrap(), session.next_object_id().unwrap(), &clipboard::PasteOptions::default())
             .expect_err("preview over per-sheet limit should fail");
         assert!(
-            matches!(preview_err, crate::CommandError::CapExceeded(ref reason) if reason == &format!("paste exceeds the limit of {MAX_LABELS} named labels per sheet: the sheet has {MAX_LABELS} and the paste adds 1")),
+            matches!(preview_err, crate::CommandError::CapExceeded(ref reason) if reason == &format!("limit net_labels ({MAX_LABELS}) exceeded: count 257; paste exceeds the limit of {MAX_LABELS} named labels per sheet: the sheet has {MAX_LABELS} and the paste adds 1")),
             "{preview_err}"
         );
         let paste_err = session
@@ -365,7 +468,7 @@ fn multi_sheet_paste_enforces_net_label_limit_per_sheet() {
             )
             .unwrap_err();
         assert!(
-            matches!(paste_err, crate::CommandError::CapExceeded(ref reason) if reason == &format!("paste exceeds the limit of {MAX_LABELS} named labels per sheet: the sheet has {MAX_LABELS} and the paste adds 1")),
+            matches!(paste_err, crate::CommandError::CapExceeded(ref reason) if reason == &format!("limit net_labels ({MAX_LABELS}) exceeded: count 257; paste exceeds the limit of {MAX_LABELS} named labels per sheet: the sheet has {MAX_LABELS} and the paste adds 1")),
             "{paste_err}"
         );
     }

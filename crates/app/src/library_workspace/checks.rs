@@ -176,6 +176,24 @@ fn format_mm(nm: i64) -> String {
     }
 }
 
+/// Format parts per million as a percentage without rounding failing values onto a limit.
+fn format_ppm_percent(value: &Value) -> String {
+    let ppm = if value["status"] == "overflow" {
+        value["decimal"].as_str().and_then(|digits| digits.parse::<u128>().ok())
+    } else {
+        value.as_u64().map(u128::from)
+    };
+    let Some(ppm) = ppm else { return format!("{value} ppm") };
+    let whole = ppm / 10_000;
+    let frac = ppm % 10_000;
+    if frac.is_multiple_of(1_000) {
+        format!("{whole}.{}%", frac / 1_000)
+    } else {
+        let decimals = format!("{frac:04}");
+        format!("{whole}.{}%", decimals.trim_end_matches('0'))
+    }
+}
+
 /// Format the rule, revision-qualified subject and measured/allowed value outside the render loop.
 fn finding_text(finding: &Value) -> String {
     let subject = &finding["subject"];
@@ -223,6 +241,7 @@ fn finding_text(finding: &Value) -> String {
     let format_quantity = |value: &Value, unit: &str| match (value.as_i64(), unit) {
         (Some(nm), "nm") => format_mm(nm),
         (Some(per_mille), "per_mille") => format!("{:.3}", per_mille as f64 / 1_000.0),
+        (_, "ppm") => format_ppm_percent(value),
         (_, "count") => format!("count {value}"),
         (_, "") => value.to_string(),
         (_, unit) => format!("{value} {unit}"),
@@ -496,6 +515,28 @@ mod tests {
             "basis": {"kind":"standard","doc":"IPC-7525","edition":"May 2000","clause":"3.2.1.1","condition":"resolved paste aperture on a 0.125 mm foil (Table 1 thickness range)"}
         });
         assert_eq!(finding_text(&paste), "warning · pad.paste.area_ratio: acme/fp r1 · pad 5 (0.500, > 0.660 · IPC-7525 3.2.1.1)");
+        let coverage_high = json!({
+            "rule": "paste.pad.coverage",
+            "severity": "warning",
+            "subject": {"kind":"pad","footprint":fp,"number":"EP","source":src},
+            "measured": {"value":800_040,"unit":"ppm"},
+            "limit": {"value":800_000,"unit":"ppm","comparator":"max"},
+            "basis": {"kind":"project_rule","doc":"docs/libraries/footprint-schema.md","section":"Paste coverage"}
+        });
+        assert_eq!(finding_text(&coverage_high), "warning · paste.pad.coverage: acme/fp r1 · pad EP (80.004%, max 80.0%)");
+        let mut huge = coverage_high.clone();
+        huge["measured"]["value"] = json!({"status":"overflow","decimal":"25000000000000000000"});
+        assert_eq!(finding_text(&huge), "warning · paste.pad.coverage: acme/fp r1 · pad EP (2500000000000000.0%, max 80.0%)");
+        assert_eq!(format_ppm_percent(&json!(u64::MAX)), "1844674407370955.1615%");
+        let coverage_low = json!({
+            "rule": "paste.pad.coverage",
+            "severity": "warning",
+            "subject": {"kind":"pad","footprint":fp,"number":"EP","source":src},
+            "measured": {"value":499_960,"unit":"ppm"},
+            "limit": {"value":500_000,"unit":"ppm","comparator":"min"},
+            "basis": {"kind":"project_rule","doc":"docs/libraries/footprint-schema.md","section":"Paste coverage"}
+        });
+        assert_eq!(finding_text(&coverage_low), "warning · paste.pad.coverage: acme/fp r1 · pad EP (49.996%, min 50.0%)");
         let repeated = json!({
             "rule": "pad.number.repeated",
             "severity": "error",
@@ -526,5 +567,59 @@ mod tests {
             "limit": {"value": 1, "unit": "count", "comparator": "min"}
         });
         assert_eq!(finding_text(&finding), "warning · footprint.courtyard.missing: acme/r0603 r1 (count 0, min 1)");
+    }
+
+    /// Checking a library folder containing a noted `.pcrelease.json` release record unwraps the
+    /// enclosed native document, reports its findings, and passes cleanly once the defect is fixed.
+    #[test]
+    fn check_folder_unwraps_noted_release_record() {
+        use pcbcraft_engine::{
+            Session,
+            authoring::publishing,
+            library::revision_change::{Change, Reason},
+        };
+        use serde_json::json;
+        use std::fs;
+
+        let make_footprint = |repeat: bool| {
+            let second = if repeat { "1" } else { "2" };
+            serde_json::to_string_pretty(&json!({
+                "format": "pcbcraft-footprint/7",
+                "library": "noted-folder",
+                "id": "r0603",
+                "revision": 1,
+                "name": "R0603",
+                "license": "MIT OR Apache-2.0",
+                "source": {"kind": "original", "reference": "r0603", "locator": "r0603"},
+                "pads": [
+                    {"number": "1", "center": {"x_nm": -800_000, "y_nm": 0}, "width_nm": 800_000, "height_nm": 800_000, "rotation": 0, "shape": "rectangle", "copper": "component_side"},
+                    {"number": second, "center": {"x_nm": 800_000, "y_nm": 0}, "width_nm": 800_000, "height_nm": 800_000, "rotation": 0, "shape": "rectangle", "copper": "component_side"}
+                ],
+                "graphics": [
+                    {"purpose": "courtyard", "center": {"x_nm": 0, "y_nm": 0}, "width_nm": 3_000_000, "height_nm": 1_200_000, "rotation": 0}
+                ]
+            }))
+            .unwrap()
+                + "\n"
+        };
+
+        let root = tempfile::tempdir().unwrap();
+        let manifest = publishing::new_library("noted-folder", "Noted folder", "MIT OR Apache-2.0").unwrap();
+        fs::write(root.path().join("library.json"), manifest).unwrap();
+        fs::create_dir(root.path().join("footprints")).unwrap();
+
+        let change = Change { reason: Reason::ErrorFix, note: "Fix pad numbering".into() };
+        let wrapped_bad = change.encode_record(&make_footprint(true)).unwrap();
+        fs::write(root.path().join("footprints/r0603.pcrelease.json"), wrapped_bad).unwrap();
+
+        let session = Session::default();
+        let Rows { rows, omitted } = check_folder(root.path(), session.library_check_job(), Arc::new(AtomicBool::new(false))).unwrap();
+        assert_eq!((rows.len(), omitted), (1, 0));
+        assert!(rows[0].contains("pad.number.repeated") && rows[0].contains("r0603") && rows[0].contains("pad 1"), "{rows:?}");
+
+        let wrapped_clean = change.encode_record(&make_footprint(false)).unwrap();
+        fs::write(root.path().join("footprints/r0603.pcrelease.json"), wrapped_clean).unwrap();
+        let clean = check_folder(root.path(), session.library_check_job(), Arc::new(AtomicBool::new(false))).unwrap();
+        assert_eq!(clean, Rows::default());
     }
 }

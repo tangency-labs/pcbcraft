@@ -34,7 +34,7 @@ calculations in this vocabulary. Empty rule sets are valid classifications.
 | --- | --- | --- |
 | `clearance_nm` | Copper belonging to different intended nets; pairwise minimum spacing | Largest applicable minimum |
 | `min_track_width_nm` | Routed tracks; zero disables this minimum | Largest applicable minimum |
-| `edge_clearance_nm` | Copper versus the addressed board outline | Largest applicable minimum |
+| `edge_clearance_nm` | Copper versus the addressed board outline, including the fill of zones on the net | Largest applicable minimum |
 | `min_annular_ring_nm` | Radial copper around a routed via drill | Largest applicable minimum |
 | `min_via_diameter_nm` | Routed via outer diameter lower bound | Largest applicable minimum |
 | `max_via_diameter_nm` | Routed via outer diameter upper bound | Smallest applicable maximum |
@@ -243,7 +243,9 @@ discard classes.
 
 A plated drill or slot width override on any class selects `pcbcraft-project/84` (`/85` while a
 project without a board has [matching groups](matching-groups.md#groups-before-there-is-a-board), `/86` while a net or class has a
-[current or temperature-rise target](native-project-storage.md#authored-electrical-intent), or `/87` while an output recipe contains a panel)
+[current or temperature-rise target](native-project-storage.md#authored-electrical-intent), `/87` while an output recipe contains a panel, `/88` while a component carries BOM-only parts,
+`/89` while the project has [schematic routing directives](native-project-storage.md#schematic-routing-directives),
+or `/90` while only [variant substitutions](native-project-storage.md#3d-model-storage) retain embedded STEP bytes)
 and `pcbcraft-net-classes/7`, even in a schematic-only project. Project format 84 and catalog format 7 require
 at least one such override, and earlier versions reject these properties. Under
 `pcbcraft-project/84`, projects that own review comments carry `"comments": true`.

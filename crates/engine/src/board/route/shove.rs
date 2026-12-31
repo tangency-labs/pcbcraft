@@ -2,12 +2,12 @@
 //! The shared compound transaction checks every proposed change before publication.
 use super::*;
 use crate::board::{
-    clearance::Object,
+    clearance::{Object, ObjectKind},
     geometry::Contour,
     track::{
         MAX_TRACKS,
         chains::{self, Anchor, Chains},
-        replacements::Replacement,
+        replacements::{Replacement, keeps_local_contact},
     },
 };
 use serde::{Deserialize, Serialize};
@@ -215,6 +215,7 @@ struct Push {
 /// Source queue with the originating route-piece direction retained through a cascade.
 struct Propagation<'a> {
     chains: &'a Chains,
+    owner: &'a [usize],
     movable: &'a BTreeSet<usize>,
     replaced: &'a BTreeSet<usize>,
     queue: &'a mut BTreeSet<usize>,
@@ -242,7 +243,7 @@ impl Propagation<'_> {
             if !charge(self.progress, self.budget).await {
                 return Ok(false);
             }
-            let result = query.probe_membership_excluding(contour, layers, nets, |i| self.replaced.contains(&self.chains.owner[i]))?;
+            let result = query.probe_membership_excluding(contour, layers, nets, |i| self.replaced.contains(&self.owner[i]))?;
             self.stats.candidate_hits += result.decisions.len();
             for hit in result.decisions {
                 if query.is_tie_bridge(hit.second) {
@@ -252,7 +253,7 @@ impl Propagation<'_> {
                     }
                     continue;
                 }
-                let owner = self.chains.owner[hit.second];
+                let owner = self.owner[hit.second];
                 let object = &query.objects()[hit.second];
                 if object.mechanical && hit.clearance_violation {
                     *self.blocker = Some(object.name.clone());
@@ -364,6 +365,31 @@ fn compare_pushes(query: &ClearanceQuery, pushes: &BTreeMap<usize, Push>, a: &us
         .then(a.cmp(b))
 }
 
+/// One final leg of a displaced run: its source member, its bounds and its contour.
+type PlacedLeg = (usize, [f64; 4], Contour);
+
+/// Earlier displaced legs compared between two yields of the planning job.
+const PLACED_BATCH: usize = 64;
+
+/// Whether two contour bounds are separated along one axis by at least `clearance`. The
+/// contours are then at least that far apart, so the exact gap need not be computed.
+fn apart(a: &[f64; 4], b: &[f64; 4], clearance: f64) -> bool {
+    b[0] - a[2] >= clearance || a[0] - b[2] >= clearance || b[1] - a[3] >= clearance || a[1] - b[3] >= clearance
+}
+
+/// Every leg of one displaced run as it will be placed, with its source member: a replaced
+/// track's new legs and an unchanged member's own segment.
+fn final_legs(chains: &Chains, chain: &chains::Chain, parts: &[Replacement]) -> Vec<PlacedLeg> {
+    let mut legs = Vec::new();
+    for &(member, _) in &chain.members {
+        let track = &chains.tracks[&member];
+        let ends = [track.start, track.end];
+        let points = parts.iter().find(|part| part.track == track.id).map_or(ends.as_slice(), |part| part.points.as_slice());
+        legs.extend(points.windows(2).map(|leg| Contour::capsule(leg[0], leg[1], track.width_nm as f64 / 2.)).map(|leg| (member, leg.bounds(), leg)));
+    }
+    legs
+}
+
 /// Partition a certified chain into source-owned paths. Subdividing existing
 /// lattice legs retains every original UUID without changing copper or posture.
 /// Insufficient whole-nanometre length refuses the candidate rather than losing IDs.
@@ -409,11 +435,48 @@ fn split_chain(chains: &Chains, source: usize, path: &[Point]) -> Option<Vec<Rep
     Some(result)
 }
 
-/// Validate the original pickup before making any speculative copper movable. All
-/// candidates share the same captured source and probe budget; cancellation drops the search.
-pub(super) async fn run(query: &ClearanceQuery, request: &Request, budget: usize, progress: Arc<AtomicUsize>) -> Result<Plan, CommandError> {
-    // A free pickup inside existing clearance is invalid even when that copper
-    // could later move. Validate the original contact before removing any bodies.
+/// Borrowed projection metadata mapping projected object indices back to base `chains`.
+#[derive(Clone, Copy)]
+pub(super) struct PriorView<'a> {
+    pub(super) base_objects: Option<&'a [crate::board::clearance::Object]>,
+    pub(super) owner: &'a [usize],
+    pub(super) source: Option<&'a [usize]>,
+    pub(super) frozen: &'a BTreeSet<usize>,
+    pub(super) replaced_owners: &'a BTreeSet<usize>,
+    pub(super) replacements: Option<&'a BTreeMap<usize, Vec<Replacement>>>,
+}
+
+impl<'a> PriorView<'a> {
+    pub(super) fn plain(chains: &'a Chains, frozen: &'a BTreeSet<usize>, empty: &'a BTreeSet<usize>) -> Self {
+        Self { base_objects: None, owner: &chains.owner, source: None, frozen, replaced_owners: empty, replacements: None }
+    }
+}
+
+/// Projected board state incorporating already-adopted track replacements and via moves.
+struct ProjectedPrior {
+    query: ClearanceQuery,
+    owner: Vec<usize>,
+    source: Vec<usize>,
+    frozen: BTreeSet<usize>,
+    replaced_owners: BTreeSet<usize>,
+    by_owner: BTreeMap<usize, Vec<Replacement>>,
+}
+
+impl ProjectedPrior {
+    fn as_view<'a>(&'a self, base_objects: &'a [crate::board::clearance::Object]) -> PriorView<'a> {
+        PriorView {
+            base_objects: Some(base_objects),
+            owner: &self.owner,
+            source: Some(&self.source),
+            frozen: &self.frozen,
+            replaced_owners: &self.replaced_owners,
+            replacements: Some(&self.by_owner),
+        }
+    }
+}
+
+/// Validate the original pickup contact before removing movable bodies.
+async fn check_pickup(query: &ClearanceQuery, request: &Request, budget: usize, progress: Arc<AtomicUsize>) -> Result<Option<Plan>, CommandError> {
     let (point, layer, width) = pickup_geometry(request);
     let start = Request {
         head: point,
@@ -423,6 +486,8 @@ pub(super) async fn run(query: &ClearanceQuery, request: &Request, budget: usize
         origin: None,
         previous: Vec::new(),
         fixed: Vec::new(),
+        replacements: Vec::new(),
+        via_moves: Vec::new(),
         mode: Mode::Walkaround,
         ..request.clone()
     };
@@ -433,49 +498,221 @@ pub(super) async fn run(query: &ClearanceQuery, request: &Request, budget: usize
         Err(super::walkaround::Stop::Exhausted) => Some((Outcome::Incomplete, false, None)),
         Err(super::walkaround::Stop::Failed(error)) => return Err(error),
     };
-    if let Some((outcome, start_blocked, start_blocker)) = rejected {
-        return Ok(Plan {
-            adjusted_target: None,
-            start_blocked,
-            start_blocker,
-            via_moves: Vec::new(),
-            replacements: Vec::new(),
-            shove: Some(ShoveStats::default()),
-            points: vec![request.head],
-            narrowed: None,
-            outcome,
-            blocker: None,
-            collisions: Default::default(),
-            probes: progress.load(Ordering::Relaxed),
-        });
+    Ok(rejected.map(|(outcome, start_blocked, start_blocker)| Plan {
+        adjusted_target: None,
+        start_blocked,
+        start_blocker,
+        via_moves: Vec::new(),
+        replacements: Vec::new(),
+        shove: Some(ShoveStats::default()),
+        points: vec![request.head],
+        narrowed: None,
+        outcome,
+        blocker: None,
+        collisions: Default::default(),
+        probes: progress.load(Ordering::Relaxed),
+    }))
+}
+
+fn incomplete_shove(head: Point, progress: &AtomicUsize) -> Plan {
+    Plan {
+        adjusted_target: None,
+        start_blocked: false,
+        start_blocker: None,
+        via_moves: Vec::new(),
+        replacements: Vec::new(),
+        shove: Some(ShoveStats::default()),
+        points: vec![head],
+        narrowed: None,
+        outcome: Outcome::Incomplete,
+        blocker: None,
+        collisions: Default::default(),
+        probes: progress.load(Ordering::Relaxed),
+    }
+}
+
+/// Validate the original pickup before making any speculative copper movable. All
+/// candidates share the same captured source and probe budget; cancellation drops the search.
+pub(super) async fn run(query: &ClearanceQuery, request: &Request, budget: usize, progress: Arc<AtomicUsize>) -> Result<Plan, CommandError> {
+    if request.replacements.is_empty() && request.via_moves.is_empty() {
+        // A free pickup inside existing clearance is invalid even when that copper
+        // could later move. Validate the original contact before removing any bodies.
+        if let Some(plan) = check_pickup(query, request, budget, progress.clone()).await? {
+            return Ok(plan);
+        }
+        let chains = match chains::capture(query).await {
+            Ok(chains) => chains,
+            Err(CommandError::CapExceeded(_)) => return Ok(incomplete_shove(request.head, &progress)),
+            Err(error) => return Err(error),
+        };
+        // Refuse a gesture via against copper this mode cannot move: unlocked tracks, and in
+        // Shove through vias unlocked vias, stay for the solver to displace.
+        let view = query.authority().view().ok_or_else(|| CommandError::Unavailable("Missing board.".into()))?;
+        let may_move = |index: usize| {
+            chains.tracks.get(&index).is_some_and(|track| !track.locked)
+                || (request.mode == Mode::ShoveVias
+                    && query.objects().get(index).is_some_and(|object| {
+                        object.kind == ObjectKind::Via
+                            && Uuid::parse_str(&object.name)
+                                .ok()
+                                .and_then(|id| view.vias().binary_search_by_key(&id, |via| via.id).ok())
+                                .is_some_and(|via| !view.vias()[via].locked)
+                    }))
+        };
+        if let Some(plan) = super::search::fixed_via_gate(query.into(), request, budget, progress.clone(), &may_move).await? {
+            return Ok(plan);
+        }
+        let pickup = pickup(query, request)?;
+        let empty = BTreeSet::new();
+        let prior = PriorView::plain(&chains, &empty, &empty);
+        if request.mode == Mode::ShoveVias
+            && let Some(plan) = joints::Motion::route(query, &chains, request, &pickup, budget, progress.clone(), prior).await?
+        {
+            return Ok(plan);
+        }
+        return Search::prepare(query, &chains, request, budget, progress, pickup, prior).await?.solve(request).await;
     }
     let chains = match chains::capture(query).await {
         Ok(chains) => chains,
-        Err(CommandError::CapExceeded(_)) => {
-            return Ok(Plan {
-                adjusted_target: None,
-                start_blocked: false,
-                start_blocker: None,
-                via_moves: Vec::new(),
-                replacements: Vec::new(),
-                shove: Some(ShoveStats::default()),
-                points: vec![request.head],
-                narrowed: None,
-                outcome: Outcome::Incomplete,
-                blocker: None,
-                collisions: Default::default(),
-                probes: progress.load(Ordering::Relaxed),
-            });
-        }
+        Err(CommandError::CapExceeded(_)) => return Ok(incomplete_shove(request.head, &progress)),
         Err(error) => return Err(error),
     };
-    let pickup = pickup(query, request)?;
-    if request.mode == Mode::ShoveVias
-        && let Some(plan) = joints::Motion::route(query, &chains, request, &pickup, budget, progress.clone()).await?
-    {
+    let prior = project_prior(query, &chains, &request.replacements, &request.via_moves)?;
+    if let Some(plan) = check_pickup(&prior.query, request, budget, progress.clone()).await? {
         return Ok(plan);
     }
-    Search::prepare(query, &chains, request, budget, progress, pickup, &BTreeSet::new()).await?.solve(request).await
+    let board_view = query.authority().view().ok_or_else(|| CommandError::Unavailable("Missing board.".into()))?;
+    let may_move = |index: usize| {
+        let source = prior.source.get(index).copied().unwrap_or(index);
+        let owner = prior.owner.get(index).copied().unwrap_or(source);
+        !prior.frozen.contains(&owner)
+            && (chains.tracks.get(&source).is_some_and(|track| !track.locked)
+                || (request.mode == Mode::ShoveVias
+                    && prior.query.objects().get(index).is_some_and(|object| {
+                        object.kind == ObjectKind::Via
+                            && Uuid::parse_str(&object.name)
+                                .ok()
+                                .and_then(|id| board_view.vias().binary_search_by_key(&id, |via| via.id).ok())
+                                .is_some_and(|via| !board_view.vias()[via].locked)
+                    })))
+    };
+    if let Some(plan) = super::search::fixed_via_gate((&prior.query).into(), request, budget, progress.clone(), &may_move).await? {
+        return Ok(plan);
+    }
+    let pickup = pickup(&prior.query, request)?;
+    let view = prior.as_view(query.objects());
+    let mut plan = if request.mode == Mode::ShoveVias
+        && let Some(plan) = joints::Motion::route(&prior.query, &chains, request, &pickup, budget, progress.clone(), view).await?
+    {
+        plan
+    } else {
+        Search::prepare(&prior.query, &chains, request, budget, progress, pickup, view).await?.solve(request).await?
+    };
+    if !request.via_moves.is_empty() && (plan.outcome == Outcome::Reached || plan.adjusted_target.is_some()) {
+        merge_prior_vias(&mut plan, &request.via_moves);
+    }
+    Ok(plan)
+}
+
+/// Project all already-adopted track replacements and through-via moves into one obstacle query
+/// while retaining chain-owner and base-object mappings. Prior moved vias and their attached track
+/// chains stay frozen; ordinary prior displaced rails stay movable so a later leg can avoid or
+/// reshove them at their actual displaced positions.
+fn project_prior(
+    query: &ClearanceQuery,
+    chains: &Chains,
+    replacements: &[Replacement],
+    via_moves: &[ViaMove],
+) -> Result<ProjectedPrior, CommandError> {
+    let view = query.authority().view().ok_or_else(|| CommandError::Unavailable("Missing board.".into()))?;
+    let via_map: BTreeMap<Uuid, Point> = via_moves.iter().map(|m| (m.via, m.at)).collect();
+    let moved_centers: BTreeSet<(i64, i64)> = view.vias().iter().filter(|v| via_map.contains_key(&v.id)).map(|v| (v.at.x_nm, v.at.y_nm)).collect();
+    let tracks_by_id: BTreeMap<Uuid, _> = view.tracks().iter().map(|t| (t.id, t)).collect();
+    let repl_by_id: BTreeMap<Uuid, &Replacement> = replacements.iter().map(|r| (r.track, r)).collect();
+
+    let base_len = query.objects().len();
+    let mut items = query.objects().to_vec();
+    let mut unchanged = vec![true; base_len];
+    let mut displaced_islands = BTreeSet::new();
+    let mut displaced_logical = BTreeSet::new();
+    let mut owner = chains.owner.clone();
+    let mut source: Vec<usize> = (0..base_len).collect();
+    let mut frozen = BTreeSet::new();
+    let mut replaced_owners = BTreeSet::new();
+    let mut by_owner: BTreeMap<usize, Vec<Replacement>> = BTreeMap::new();
+
+    for i in 0..base_len {
+        match items[i].kind {
+            ObjectKind::Via => {
+                if let Ok(id) = Uuid::parse_str(&items[i].name)
+                    && let Some(&at) = via_map.get(&id)
+                {
+                    items[i].at = at;
+                    items[i].contour = Contour::capsule(at, at, items[i].contour.radius);
+                    unchanged[i] = false;
+                    displaced_islands.insert(items[i].island);
+                    displaced_logical.extend(query.tie_logical_island(i));
+                    frozen.insert(chains.owner[i]);
+                }
+            }
+            ObjectKind::Track => {
+                if let Ok(id) = Uuid::parse_str(&items[i].name)
+                    && let Some(&replacement) = repl_by_id.get(&id)
+                {
+                    let chain_owner = chains.owner[i];
+                    replaced_owners.insert(chain_owner);
+                    by_owner.entry(chain_owner).or_default().push(replacement.clone());
+                    if let Some(track) = tracks_by_id.get(&id)
+                        && (moved_centers.contains(&(track.start.x_nm, track.start.y_nm))
+                            || moved_centers.contains(&(track.end.x_nm, track.end.y_nm)))
+                    {
+                        frozen.insert(chain_owner);
+                    }
+                    let radius = items[i].contour.radius;
+                    let first = &replacement.points[..2];
+                    items[i].at = Point { x_nm: first[0].x_nm.midpoint(first[1].x_nm), y_nm: first[0].y_nm.midpoint(first[1].y_nm) };
+                    items[i].contour = Contour::capsule(first[0], first[1], radius);
+                    unchanged[i] = false;
+                    displaced_islands.insert(items[i].island);
+                    displaced_logical.extend(query.tie_logical_island(i));
+                    for leg in replacement.points.windows(2).skip(1) {
+                        let mut extra = items[i].clone();
+                        extra.at = Point { x_nm: leg[0].x_nm.midpoint(leg[1].x_nm), y_nm: leg[0].y_nm.midpoint(leg[1].y_nm) };
+                        extra.contour = Contour::capsule(leg[0], leg[1], radius);
+                        items.push(extra);
+                        unchanged.push(false);
+                        owner.push(chain_owner);
+                        source.push(i);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if !displaced_islands.is_empty() || !displaced_logical.is_empty() {
+        for i in 0..base_len {
+            if matches!(items[i].kind, ObjectKind::Track | ObjectKind::Via)
+                && (displaced_islands.contains(&items[i].island)
+                    || query.tie_logical_island(i).is_some_and(|logical| displaced_logical.contains(&logical)))
+            {
+                unchanged[i] = false;
+            }
+        }
+    }
+    Ok(ProjectedPrior { query: query.with_projected_objects(items, unchanged)?, owner, source, frozen, replaced_owners, by_owner })
+}
+
+/// Keep earlier moved vias ahead of any newly displaced vias.
+fn merge_prior_vias(plan: &mut Plan, prior_vias: &[ViaMove]) {
+    let mut vias = prior_vias.to_vec();
+    for step in std::mem::take(&mut plan.via_moves) {
+        if let Some(existing) = vias.iter_mut().find(|v| v.via == step.via) {
+            *existing = step;
+        } else {
+            vias.push(step);
+        }
+    }
+    plan.via_moves = vias;
 }
 
 /// A previously certified guide is one candidate for the new cursor. The whole
@@ -515,7 +752,11 @@ fn continuations(request: &Request) -> Vec<Approach> {
 /// candidate. A failed cascade drops its own overlay before the next candidate is tried.
 struct Search<'a> {
     query: &'a ClearanceQuery,
+    base_objects: &'a [crate::board::clearance::Object],
     chains: &'a Chains,
+    owner: &'a [usize],
+    source: Option<&'a [usize]>,
+    prior_replacements: Option<&'a BTreeMap<usize, Vec<Replacement>>>,
     geometry: ClearanceQuery,
     incoming: RouteFragments,
     pickup: Pickup,
@@ -528,6 +769,11 @@ struct Search<'a> {
 }
 
 impl<'a> Search<'a> {
+    /// Resolve any projected object index back to its original index in the base query.
+    fn source_of(&self, index: usize) -> usize {
+        self.source.map_or(index, |source| source[index])
+    }
+
     /// Capture immovable geometry once for the route search and all its cascades.
     async fn prepare(
         query: &'a ClearanceQuery,
@@ -536,35 +782,42 @@ impl<'a> Search<'a> {
         budget: usize,
         progress: Arc<AtomicUsize>,
         pickup: Pickup,
-        frozen: &BTreeSet<usize>,
+        prior: PriorView<'a>,
     ) -> Result<Self, CommandError> {
         let fixed: Vec<_> = request.fixed.iter().map(|p| p.geometry(query, &pickup.nets)).collect::<Result<_, _>>()?;
         let relevant_layers: BTreeSet<_> =
             std::iter::once(request.layer).chain(fixed.iter().flat_map(|(_, layers)| layers.iter().copied())).collect();
-        let movable: BTreeSet<_> = chains
+        let movable_tracks: BTreeSet<_> = chains
             .tracks
             .iter()
             .filter(|(i, t)| {
                 !t.locked
-                    && !frozen.contains(&chains.owner[**i])
+                    && !prior.frozen.contains(&chains.owner[**i])
                     && relevant_layers.contains(&t.layer)
                     && !pickup.islands.contains(&query.objects()[**i].island)
                     && chains.units.contains_key(&chains.owner[**i])
             })
             .map(|(i, _)| *i)
             .collect();
-        let units: BTreeSet<_> = movable.iter().map(|i| chains.owner[*i]).collect();
+        let movable: BTreeSet<_> = if let Some(source) = prior.source {
+            (0..query.objects().len()).filter(|&i| movable_tracks.contains(&source[i])).collect()
+        } else {
+            movable_tracks
+        };
+        let units: BTreeSet<_> = movable.iter().map(|i| prior.owner[*i]).collect();
         let mut stats = ShoveStats::default();
         // Free ends and protected contacts are fixed graph anchors. Ordinary degree-two
         // bends remain soft hints, so an earlier displacement may move them later.
         let mut items = query.objects().to_vec();
+        let mut first_anchor = BTreeMap::new();
         for root in &units {
             super::search::yield_unit().await;
             let chain = &chains.units[root];
             let protected: Vec<_> = chain.anchors.iter().filter(|a| a.protected).collect();
             let Some(first) = protected.first() else { continue };
-            for (source, _) in &chain.members {
-                items[*source].contour = Contour::capsule(first.point, first.point, query.objects()[*source].contour.radius);
+            first_anchor.insert(*root, first.point);
+            for (member, _) in &chain.members {
+                items[*member].contour = Contour::capsule(first.point, first.point, query.objects()[*member].contour.radius);
             }
             for point in protected.iter().skip(1) {
                 let mut anchor = query.objects()[*root].clone();
@@ -575,11 +828,32 @@ impl<'a> Search<'a> {
             stats.fixed_anchor_objects += caps;
             stats.overlay_geometry_bytes += caps * (std::mem::size_of::<Contour>() + std::mem::size_of::<Uuid>());
         }
+        for i in chains.owner.len()..query.objects().len() {
+            if let Some(&point) = first_anchor.get(&prior.owner[i]) {
+                items[i].contour = Contour::capsule(point, point, query.objects()[i].contour.radius);
+            }
+        }
         let geometry = query.with_objects(items)?;
         let mut incoming = RouteFragments::default();
         add_path(&mut incoming, &geometry, &fixed, pickup.source, &mut ShoveStats::default()).await?;
         incoming.finish_gesture();
-        Ok(Self { query, chains, geometry, incoming, pickup, drag_directions: None, fixed, movable, stats, budget, progress })
+        Ok(Self {
+            query,
+            base_objects: prior.base_objects.unwrap_or_else(|| query.objects()),
+            chains,
+            owner: prior.owner,
+            source: prior.source,
+            prior_replacements: prior.replacements,
+            geometry,
+            incoming,
+            pickup,
+            drag_directions: None,
+            fixed,
+            movable,
+            stats,
+            budget,
+            progress,
+        })
     }
 
     /// Try both elbow directions before carrying turns forward from an earlier cursor target.
@@ -866,6 +1140,71 @@ impl<'a> Search<'a> {
         }
     }
 
+    /// Hold each displaced leg of one run to placement's local-contact rule before the run
+    /// joins the plan. With same-net merging off, a run's contact list exempts copper by name
+    /// along its whole new path, while placement accepts that copper within clearance only
+    /// near the contact its own source track already had. A leg is checked against stationary
+    /// copper and against `placed`, the final legs of runs displaced earlier in this plan.
+    /// Each leg probe charges the gesture budget. Earlier legs whose bounds lie a full clearance
+    /// away are skipped without an exact gap, and the job yields after every `PLACED_BATCH` of
+    /// them, so a wide cascade stays responsive. Returns `false` with `blocker` naming the
+    /// copper a leg would newly meet, or with `blocker` unchanged when the budget ran out.
+    async fn keeps_local_contacts(
+        &self,
+        chain: &chains::Chain,
+        parts: &[Replacement],
+        replaced: &BTreeSet<usize>,
+        placed: &[PlacedLeg],
+        blocker: &mut Option<String>,
+    ) -> Result<bool, CommandError> {
+        let (query, chains) = (self.query, self.chains);
+        for &(member, _) in &chain.members {
+            let track = &chains.tracks[&member];
+            let Some(part) = parts.iter().find(|part| part.track == track.id) else { continue };
+            let nets = &query.objects()[member].intended_nets;
+            for leg in part.points.windows(2) {
+                if !charge(&self.progress, self.budget).await {
+                    return Ok(false);
+                }
+                let contour = Contour::capsule(leg[0], leg[1], track.width_nm as f64 / 2.);
+                let result = query.probe_membership_excluding(&contour, &[track.layer], nets, |i| replaced.contains(&self.owner[i]))?;
+                for hit in result.decisions {
+                    let other = &query.objects()[hit.second];
+                    let other_source = self.source.map_or(hit.second, |source| source[hit.second]);
+                    // Bridges, mechanical copper and copper off the contact list keep their own checks.
+                    if hit.gap_nm < hit.clearance_nm as f64
+                        && !other.mechanical
+                        && !query.is_tie_bridge(hit.second)
+                        && chain.contacts.contains(&other.name)
+                        && !keeps_local_contact(chains, self.base_objects, member, other_source, &contour, &other.contour, hit.clearance_nm as f64)
+                    {
+                        *blocker = Some(other.name.clone());
+                        return Ok(false);
+                    }
+                }
+                let reach = contour.bounds();
+                for (earlier, (moved, bounds, shape)) in placed.iter().enumerate() {
+                    if earlier % PLACED_BATCH == PLACED_BATCH - 1 {
+                        super::search::yield_unit().await;
+                    }
+                    let other = &self.base_objects[*moved];
+                    if !other.layers.contains(&track.layer) {
+                        continue;
+                    }
+                    let clearance = query.membership_clearance(nets, &other.intended_nets) as f64;
+                    if !apart(&reach, bounds, clearance)
+                        && contour.gap(shape) < clearance
+                        && !keeps_local_contact(chains, self.base_objects, member, *moved, &contour, shape, clearance)
+                    {
+                        *blocker = Some(other.name.clone());
+                        return Ok(false);
+                    }
+                }
+            }
+        }
+        Ok(true)
+    }
+
     /// Displace a finite queue around one certified incoming path. Each strategy
     /// starts with a fresh overlay, and failure discards every speculative displacement.
     async fn propagate(&self, request: &Request, mut plan: Plan, strategy: Cascade) -> Result<Plan, CommandError> {
@@ -891,12 +1230,17 @@ impl<'a> Search<'a> {
         let mut pushes = BTreeMap::new();
         let mut replaced = BTreeSet::new();
         let fixed_segments = request.fixed.iter().filter(|piece| matches!(piece, FixedCopper::Segment { .. })).count();
-        let mut segment_count = self.chains.tracks.len() + fixed_segments + plan.points.len().saturating_sub(1);
+        let prior_extra: usize =
+            self.prior_replacements.into_iter().flat_map(|map| map.values()).flatten().map(|r| r.points.len().saturating_sub(2)).sum();
+        let mut segment_count = self.chains.tracks.len() + prior_extra + fixed_segments + plan.points.len().saturating_sub(1);
         let mut refinement_remaining = self.budget / REFINEMENT_BUDGET_DIVISOR;
         let mut replacements = Vec::new();
+        // Final legs of every run displaced so far, by source member.
+        let mut placed: Vec<PlacedLeg> = Vec::new();
         let mut legal = segment_count <= MAX_TRACKS
             && Propagation {
                 chains,
+                owner: self.owner,
                 movable,
                 replaced: &replaced,
                 queue: &mut queue,
@@ -987,6 +1331,8 @@ impl<'a> Search<'a> {
                         previous: Vec::new(),
                         origin: None,
                         fixed: Vec::new(),
+                        replacements: Vec::new(),
+                        via_moves: Vec::new(),
                         mode: Mode::Walkaround,
                         merge_same_net: request.merge_same_net,
                         posture: displacement_posture,
@@ -1028,6 +1374,8 @@ impl<'a> Search<'a> {
                         mode: Mode::Walkaround,
                         merge_same_net: request.merge_same_net,
                         fixed: Vec::new(),
+                        replacements: Vec::new(),
+                        via_moves: Vec::new(),
                     };
                     if reverse_displacements {
                         std::mem::swap(&mut displaced.head, &mut displaced.target);
@@ -1062,6 +1410,10 @@ impl<'a> Search<'a> {
                 legal = false;
                 break;
             };
+            if let Some(prior) = self.prior_replacements.and_then(|map| map.get(&source)) {
+                let old_extra: usize = prior.iter().map(|r| r.points.len().saturating_sub(2)).sum();
+                segment_count = segment_count.saturating_sub(old_extra);
+            }
             segment_count += parts.iter().map(|part| part.points.len().saturating_sub(2)).sum::<usize>();
             if segment_count > MAX_TRACKS {
                 incomplete = true;
@@ -1073,10 +1425,19 @@ impl<'a> Search<'a> {
                 plan.blocker = Some(object.name.clone());
                 break;
             }
+            // A drag commits under its own joint rules; a new route commits under this one.
+            if !request.merge_same_net && self.drag_directions.is_none() {
+                if !self.keeps_local_contacts(chain, &parts, &replaced, &placed, &mut plan.blocker).await? {
+                    legal = false;
+                    break;
+                }
+                placed.extend(final_legs(chains, chain, &parts));
+            }
             let pieces: Vec<_> = path.windows(2).map(|p| (Contour::capsule(p[0], p[1], track.width_nm as f64 / 2.), vec![track.layer])).collect();
             add_path(&mut overlay, &self.geometry, &pieces, Some(source), &mut stats).await?;
             legal = Propagation {
                 chains,
+                owner: self.owner,
                 movable,
                 replaced: &replaced,
                 queue: &mut queue,
@@ -1106,7 +1467,7 @@ impl<'a> Search<'a> {
                         legal = false;
                         break;
                     }
-                    let result = query.probe_membership_excluding(contour, layers, nets, |i| replaced.contains(&chains.owner[i]))?;
+                    let result = query.probe_membership_excluding(contour, layers, nets, |i| replaced.contains(&self.owner[i]))?;
                     let rules = result.probe_rules.as_ref().map_or(baseline, |p| p.hard_values(baseline));
                     if !outline.allows_copper(contour, rules.edge_clearance_nm) {
                         legal = false;
@@ -1116,7 +1477,15 @@ impl<'a> Search<'a> {
             }
         }
         if legal {
+            if let Some(prior_replacements) = self.prior_replacements {
+                for (owner, prior) in prior_replacements {
+                    if !replaced.contains(owner) {
+                        replacements.extend(prior.iter().cloned());
+                    }
+                }
+            }
             replacements.sort_by_key(|r| r.track);
+            stats.displaced_tracks = replacements.len();
             plan.replacements = replacements;
             plan.probes = progress.load(Ordering::Relaxed);
             plan.shove = Some(stats);

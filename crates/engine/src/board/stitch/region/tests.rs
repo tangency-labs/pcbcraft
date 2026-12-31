@@ -1,12 +1,17 @@
 use super::*;
 use crate::board::{
-    drc::Kind,
-    fill::Island,
+    drc::{CheckJob, Kind, Report, Rules},
+    fill::{Island, worker},
     setup::LayerPurpose,
+    stitch::verify::incomplete_verification_error,
     track::tests::{copper_layers, routed_fixture, view},
     zones::{ADD_ZONE, Options},
 };
 use pcbcraft_geometry::planar::DisplayMesh;
+use std::{
+    sync::atomic::Ordering,
+    task::{Context, Poll, Waker},
+};
 
 /// A rectangle from (`x0`, `y0`) to (`x1`, `y1`) in millimeters.
 fn rectangle(x0: i64, y0: i64, x1: i64, y1: i64) -> Vec<Point> {
@@ -434,11 +439,9 @@ fn dry_run_and_apply_share_document_size_limit() {
     let before = s.snapshot().unwrap();
     let revision = s.revision();
     let can_undo = s.inspect()["can_undo"].clone();
-    let limit_mib = format!("{} MiB", crate::persistence::MAX_DOCUMENT_BYTES >> 20);
-
     for dry_run in [true, false] {
         let err = stitch(&mut s, zones, json!({"pitch_nm": 4_000_000, "dry_run": dry_run})).unwrap_err();
-        assert!(matches!(err, CommandError::InvalidParams(ref msg) if msg.contains(&limit_mib)), "dry_run={dry_run}: {err:?}");
+        assert!(matches!(&err, CommandError::InvalidParams(msg) if crate::limits::reports_document_overflow(msg)), "dry_run={dry_run}: {err:?}");
         assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()), "dry_run={dry_run} mutated board");
         assert_eq!(s.revision(), revision, "dry_run={dry_run} changed revision");
         assert_eq!(s.inspect()["can_undo"], can_undo, "dry_run={dry_run} changed undo state");
@@ -569,6 +572,53 @@ fn a_truncated_design_report_refuses_stitching() {
     let error = stitch(&mut s, zones, json!({})).unwrap_err();
     assert!(matches!(&error, CommandError::Unavailable(message) if message.contains("too many design findings")), "{error:?}");
     assert_eq!(s.revision(), revision);
+}
+
+/// Stitching that would exceed the board via cap reports the named `vias` limit before DRC or mutation.
+#[test]
+fn exceeding_via_limit_reports_named_limit() {
+    let (mut s, zones, _) = two_zone_fixture();
+    let preview = stitch(&mut s, zones, json!({"pitch_nm": 4_000_000, "dry_run": true})).unwrap();
+    let sites = preview["stitching"]["sites"].as_u64().unwrap() as usize;
+    let occupied = preview["stitching"]["occupied"].as_u64().unwrap() as usize;
+    let free = sites - occupied;
+    assert!(free > 0);
+
+    let max_vias = crate::board::track::MAX_VIAS;
+    let mut project = (*s.snapshot().unwrap()).clone();
+    let board = Arc::make_mut(&mut project.board);
+    let existing = board.vias.len();
+    for index in 0..(max_vias - existing) as u128 {
+        let at = Point { x_nm: 100_000_000 + (index % 200) as i64 * 2_000_000, y_nm: 100_000_000 + (index / 200) as i64 * 2_000_000 };
+        let id = Uuid::from_u128((1 << 101) + index);
+        board.vias.push(Via {
+            id,
+            net_assignment: None,
+            locked: false,
+            stitch_group: None,
+            protection: None,
+            at,
+            diameter_nm: 600_000,
+            drill_nm: 300_000,
+            span: None,
+            test_points: Default::default(),
+        });
+    }
+    board.vias.sort_by_key(|via| via.id);
+    assert_eq!(board.vias.len(), max_vias);
+    s.open_snapshot(Arc::new(project));
+
+    let before = s.snapshot().unwrap();
+    let revision = s.revision();
+    let can_undo = s.inspect()["can_undo"].clone();
+    let expected = format!("limit vias ({max_vias}) exceeded: count {}", max_vias + free);
+    for dry_run in [true, false] {
+        let err = stitch(&mut s, zones, json!({"pitch_nm": 4_000_000, "dry_run": dry_run})).unwrap_err();
+        assert!(matches!(&err, CommandError::CapExceeded(msg) if msg == &expected), "dry_run={dry_run}: {err:?}");
+        assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()), "dry_run={dry_run} mutated board");
+        assert_eq!(s.revision(), revision, "dry_run={dry_run} changed revision");
+        assert_eq!(s.inspect()["can_undo"], can_undo, "dry_run={dry_run} changed undo state");
+    }
 }
 
 /// Disjoint zones have no overlap, so nothing is placed and history is untouched.
@@ -753,6 +803,7 @@ fn overlap_sites_keep_the_disk_inside_every_filled_zone() {
             dropped: 0,
             removed: Vec::new(),
             clearance_nm: 200_000,
+            edge_clearance_nm: 0,
         }
     };
     let collect = |zones: &[&ZoneFill]| {

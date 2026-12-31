@@ -829,57 +829,31 @@ impl Assistant {
         let mut model = None;
         let mut mode = None;
         ui.horizontal_wrapped(|ui| {
-            ui.add_enabled_ui(idle, |ui| {
-                if self.chat.config.is_empty() {
-                    if let Some((current, models)) = &self.chat.models {
-                        let shown = models.iter().find(|m| &m.id == current).map_or(current.as_str(), |m| m.name.as_str());
-                        pcbcraft_chrome::controls::Choice::from_id_salt("assistant_model")
-                            .selected_text(format!("Model: {shown}"))
-                            .show_ui(ui, |ui| {
-                                for m in models {
-                                    if ui.selectable_label(&m.id == current, &m.name).on_hover_text(&m.description).clicked() {
-                                        model = Some(m.id.clone());
-                                    }
-                                }
-                            })
-                            .response
-                            .accessible_name("Assistant model");
-                    }
-                    if let Some((current, modes)) = &self.chat.modes {
-                        let shown = modes.iter().find(|(id, _)| id == current).map_or(current.as_str(), |(_, name)| name.as_str());
-                        pcbcraft_chrome::controls::Choice::from_id_salt("assistant_mode")
-                            .selected_text(format!("Mode: {shown}"))
-                            .show_ui(ui, |ui| {
-                                for (id, name) in modes {
-                                    if ui.selectable_label(id == current, name).clicked() {
-                                        mode = Some(id.clone());
-                                    }
-                                }
-                            })
-                            .response
-                            .accessible_name("Assistant permission mode");
-                    }
+            // Disabling the row itself keeps each control in it, so a full row wraps.
+            if !idle {
+                ui.disable();
+            }
+            if self.chat.config.is_empty() {
+                if let Some((current, models)) = &self.chat.models {
+                    let shown = models.iter().find(|m| &m.id == current).map_or(current.as_str(), |m| m.name.as_str());
+                    let rows: Vec<_> = models.iter().map(|m| (m.id.as_str(), m.name.as_str(), m.description.as_str())).collect();
+                    model = option_picker(ui, "assistant_model", "Model", "Assistant model", (current, shown), &rows);
                 }
-                for option in &self.chat.config {
-                    let shown = option
-                        .options
-                        .iter()
-                        .find(|choice| choice.value == option.current_value)
-                        .map_or(option.current_value.as_str(), |choice| choice.name.as_str());
-                    pcbcraft_chrome::controls::Choice::from_id_salt(("assistant_option", &option.id))
-                        .selected_text(format!("{}: {shown}", option.name))
-                        .show_ui(ui, |ui| {
-                            for choice in &option.options {
-                                let row = ui.selectable_label(choice.value == option.current_value, &choice.name);
-                                if row.on_hover_text(&choice.description).clicked() {
-                                    chosen = Some((option.id.clone(), choice.value.clone(), option.category == "model"));
-                                }
-                            }
-                        })
-                        .response
-                        .accessible_name(option.name.clone());
+                if let Some((current, modes)) = &self.chat.modes {
+                    let shown = modes.iter().find(|(id, _)| id == current).map_or(current.as_str(), |(_, name)| name.as_str());
+                    let rows: Vec<_> = modes.iter().map(|(id, name)| (id.as_str(), name.as_str(), "")).collect();
+                    mode = option_picker(ui, "assistant_mode", "Mode", "Assistant permission mode", (current, shown), &rows);
                 }
-            });
+            }
+            for option in &self.chat.config {
+                let current = option.current_value.as_str();
+                let shown = option.options.iter().find(|choice| choice.value == current).map_or(current, |choice| choice.name.as_str());
+                let rows: Vec<_> =
+                    option.options.iter().map(|choice| (choice.value.as_str(), choice.name.as_str(), choice.description.as_str())).collect();
+                if let Some(value) = option_picker(ui, ("assistant_option", &option.id), &option.name, &option.name, (current, shown), &rows) {
+                    chosen = Some((option.id.clone(), value, option.category == "model"));
+                }
+            }
         });
         if !pcbcraft_chrome::automation::human_input(ui.ctx()) {
             return;
@@ -961,6 +935,40 @@ fn test_endpoint(entry: &Entry, protocol: craft_agents::agents::Protocol) -> Res
         Protocol::OpenAi => api_client::test_endpoint(&http, &entry.base_url, key.as_deref(), &entry.model),
         Protocol::Anthropic => api_client::test_anthropic_endpoint(&http, &entry.base_url, key.as_deref(), &entry.model),
     }
+}
+
+/// One dropdown of the agent's options, as wide as its label and longest value where the panel has
+/// room. `rows` are (value, name, description) and `current` is the (value, name) in use. Hover text
+/// carries the full setting and row names, which a narrow panel cuts off. Returns a clicked row's
+/// value.
+fn option_picker(
+    ui: &mut Ui,
+    id: impl egui::AsIdSalt,
+    label: &str,
+    accessible_name: &str,
+    current: (&str, &str),
+    rows: &[(&str, &str, &str)],
+) -> Option<String> {
+    let (value, shown) = current;
+    let text = format!("{label}: {shown}");
+    let settings: Vec<_> = rows.iter().map(|(_, name, _)| format!("{label}: {name}")).collect();
+    let mut picked = None;
+    pcbcraft_chrome::controls::Choice::from_id_salt(id)
+        .selected_text(text.as_str())
+        .fit(ui, settings.iter().map(String::as_str))
+        .show_ui(ui, |ui| {
+            for (row, name, description) in rows {
+                let hover = if description.is_empty() { (*name).to_owned() } else { format!("{name}\n{description}") };
+                if ui.selectable_label(*row == value, *name).on_hover_text(hover).clicked() {
+                    picked = Some((*row).to_owned());
+                }
+            }
+        })
+        .response
+        .on_hover_text(text.as_str())
+        .on_disabled_hover_text(text.as_str())
+        .accessible_name(accessible_name);
+    picked
 }
 
 /// One conversation item: the person's message, the agent's reply or thought, a tool call card,
@@ -1235,6 +1243,7 @@ mod chat_tests {
         answers: Vec<(u64, Option<String>)>,
         shut_down: bool,
         models: Vec<String>,
+        options: Vec<(String, String)>,
     }
 
     /// A backend that reports scripted events and records what the chat sends it.
@@ -1263,6 +1272,12 @@ mod chat_tests {
         fn set_model(&mut self, model: &str) {
             if let Ok(mut script) = self.0.lock() {
                 script.models.push(model.to_owned());
+            }
+        }
+        /// Record an option the chat set.
+        fn set_config_option(&mut self, id: &str, value: &str) {
+            if let Ok(mut script) = self.0.lock() {
+                script.options.push((id.to_owned(), value.to_owned()));
             }
         }
         /// Record that the chat ended the agent.
@@ -1356,6 +1371,68 @@ mod chat_tests {
         script.lock().map_err(|_| "poisoned")?.events.push_back(Event::Ready { agent: "Fake 1.0".to_owned(), images: false });
         harness.run();
         Ok((harness, script, endpoint))
+    }
+
+    /// The option controls are as wide as their text and wrap onto more rows inside the panel at
+    /// every dock width. A name longer than the panel stays inside it, and choosing a row still
+    /// sends that option's value.
+    #[test]
+    fn option_controls_fit_their_text_and_wrap() -> Result<(), Box<dyn std::error::Error>> {
+        use craft_agents::acp::{ConfigChoice, ConfigOption};
+        use egui::accesskit::Role;
+        let (mut harness, script, _endpoint) = harness_with_agent()?;
+        let choice =
+            |value: &str, name: &str| ConfigChoice { value: value.into(), name: name.into(), description: String::new(), group: Default::default() };
+        let option = |id: &str, name: &str, options: Vec<ConfigChoice>| ConfigOption {
+            id: id.into(),
+            name: name.into(),
+            description: String::new(),
+            category: id.into(),
+            current_value: options[0].value.clone(),
+            options,
+        };
+        let long = "Extended reasoning model with a very long name that no docked panel can show on a single row of text at all";
+        push(
+            &script,
+            Event::ConfigOptions(vec![
+                option("model", "Model", vec![choice("large", "Large model"), choice("small", "Small model")]),
+                option("speed", "Fast mode", vec![choice("off", "Off"), choice("on", "On")]),
+                option("agent", "Agent", vec![choice("default", "Default agent"), choice("review", "Review")]),
+                option("variant", "Variant", vec![choice("long", long)]),
+            ]),
+        );
+        harness.run_steps(3);
+        for width in [280.0, 360.0, 572.0] {
+            harness.state_mut().assistant.dock.width = Some(width);
+            harness.run_steps(4);
+            let panel = harness.state().assistant.panel_rect.ok_or("Assistant panel is missing")?;
+            let rects = ["Model", "Fast mode", "Agent", "Variant"].map(|name| harness.get_by_role_and_label(Role::ComboBox, name).rect());
+            for rect in rects {
+                assert!(rect.left() >= panel.left() && rect.right() <= panel.right(), "{width}: {rect:?} in {panel:?}");
+            }
+            for (rect, text) in rects.iter().zip(["Model: Large model", "Fast mode: Off", "Agent: Default agent"]) {
+                let font = egui::TextStyle::Button.resolve(&harness.ctx.global_style());
+                let needed = harness.ctx.fonts_mut(|fonts| fonts.layout_no_wrap(text.to_owned(), font, egui::Color32::WHITE).size().x);
+                assert!(rect.width() > needed, "{width}: {text} needs {needed}, has {}", rect.width());
+            }
+            assert!(rects[3].top() >= rects[0].bottom(), "{width}: the long setting has its own row, {rects:?}");
+            assert_eq!(harness.get_by_role_and_label(Role::ComboBox, "Variant").value().as_deref(), Some(format!("Variant: {long}").as_str()));
+        }
+        // While a reply runs the controls are disabled, and hover still gives the full setting.
+        open_turn(&mut harness);
+        let variant = harness.get_by_role_and_label(Role::ComboBox, "Variant");
+        assert!(egui_kittest::kittest::NodeT::accesskit_node(&variant).is_disabled());
+        let center = variant.rect().center();
+        harness.hover_at(center);
+        harness.run_steps(60);
+        assert!(harness.query_by_label(&format!("Variant: {long}")).is_some(), "the disabled setting has no hover text");
+        push(&script, Event::TurnEnded { reason: "end_turn".into() });
+        harness.run_steps(3);
+        harness.get_by_role_and_label(Role::ComboBox, "Fast mode").click();
+        harness.run_steps(3);
+        click(&mut harness, "On");
+        assert_eq!(script.lock().map_err(|_| "poisoned")?.options, [("speed".to_owned(), "on".to_owned())]);
+        Ok(())
     }
 
     /// Send the scripted agent a message, so its tool calls may run as in a real reply.

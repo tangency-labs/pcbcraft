@@ -326,7 +326,7 @@ fn variant_step_reopens_a_substitute_only_body_offline() {
     apply(&mut session, "project.set_variant_substitution", json!({"variant":variant,"component":"component-8","substitute":substitute}));
     let mut saved = encode_documents(session.snapshot().unwrap()).unwrap();
     assert!(saved.contains_key(&path));
-    assert_eq!(document_format(&saved[ENTRY_POINT]).as_deref(), Some("pcbcraft-project/88"));
+    assert_eq!(document_format(&saved[ENTRY_POINT]).as_deref(), Some("pcbcraft-project/90"));
     let mut offline = Session::default();
     offline.open_snapshot(decode_documents(&saved).unwrap());
     assert_eq!(encode_documents(offline.snapshot().unwrap()).unwrap(), saved);

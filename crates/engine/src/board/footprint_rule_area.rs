@@ -52,6 +52,14 @@ pub enum Restriction {
     Footprints,
 }
 
+/// Check a footprint's local rule areas: the count and point totals, distinct valid IDs, names,
+/// restrictions, layers, offsets within the footprint range, and simple rings. Rings follow
+/// the simple-polygon rules of [`zones::projected_material`] but not the 1 µm² minimum of
+/// stored board zones, so a saved footprint revision that met the earlier rules still opens.
+///
+/// # Errors
+///
+/// Names the geometry limit, the invalid area, or the ring rule a boundary or hole breaks.
 pub(crate) fn validate(areas: &[RuleArea]) -> Result<(), String> {
     let mut ids = BTreeSet::new();
     if areas.len() > MAX_AREAS || areas.iter().map(point_count).sum::<usize>() > zones::MAX_TOTAL_POINTS {
@@ -78,7 +86,9 @@ pub(crate) fn validate(areas: &[RuleArea]) -> Result<(), String> {
         {
             return Err(format!("Invalid footprint rule area {:?}.", area.id));
         }
-        zones::material(&area.boundary, &area.holes)?;
+        // Footprint-local rings keep the simple-polygon rules without the zone minimum area, so a
+        // saved footprint revision that met them still opens.
+        zones::projected_material(&area.boundary, &area.holes)?;
     }
     Ok(())
 }
@@ -149,6 +159,53 @@ pub(crate) fn validate_placement(board: &super::Board, footprint: &super::Footpr
     Ok(())
 }
 
+/// The name a placed area carries in keepout geometry and in messages.
+fn placed_name(footprint: &super::Footprint, area: &RuleArea) -> String {
+    format!("Footprint {} rule area {}", footprint.id, area.name.as_deref().unwrap_or(&area.id))
+}
+
+/// Refuse a placement whose turned rule areas are no longer valid rings once each vertex is
+/// rounded to a whole nanometre.
+///
+/// A quarter turn is exact and a move shifts every vertex alike, so only a footprint that is
+/// new, turned, flipped or given other rule areas since `before` is checked. A placement that
+/// `before` already holds is left alone: a board saved without this check still opens, takes
+/// other edits and can be repaired by turning the footprint.
+///
+/// # Errors
+///
+/// Names the footprint, the area, the angle and the side, with the ring rule that failed.
+pub(crate) fn refuse_collapsed_placements(before: &super::Board, after: &super::Board) -> Result<(), String> {
+    // Most edits keep the placement order, so the index by ID is built only when it is needed.
+    let mut by_id: Option<BTreeMap<u64, &super::Footprint>> = None;
+    for (index, footprint) in after.footprints().iter().enumerate().filter(|(_, footprint)| !footprint.rotation.is_multiple_of(90)) {
+        let Some(definition) = after.definition_for(footprint).filter(|definition| !definition.rule_areas.is_empty()) else { continue };
+        let earlier = before.footprints().get(index).filter(|earlier| earlier.id == footprint.id).or_else(|| {
+            by_id.get_or_insert_with(|| before.footprints().iter().map(|earlier| (earlier.id, earlier)).collect()).get(&footprint.id).copied()
+        });
+        if earlier.is_some_and(|earlier| {
+            earlier.rotation == footprint.rotation
+                && earlier.bottom == footprint.bottom
+                && before.definition_for(earlier).is_some_and(|earlier| earlier.rule_areas == definition.rule_areas)
+        }) {
+            continue;
+        }
+        let project = |ring: &[Point]| ring.iter().map(|point| footprint.point(*point)).collect::<Vec<_>>();
+        for area in &definition.rule_areas {
+            let holes: Vec<_> = area.holes.iter().map(|ring| project(ring)).collect();
+            zones::projected_material(&project(&area.boundary), &holes).map_err(|why| {
+                let side = if footprint.bottom { "back" } else { "front" };
+                let name = placed_name(footprint, area);
+                format!(
+                    "{name} cannot be placed at {} degrees on the {side}: its turned outline is not valid after rounding to whole nanometres ({why})",
+                    footprint.rotation
+                )
+            })?;
+        }
+    }
+    Ok(())
+}
+
 /// Keep authored selectors bound to the same physical layers through a stackup edit.
 pub(super) fn validate_topology_change(
     board: &super::Board,
@@ -197,7 +254,7 @@ pub(super) fn placed(view: BoardView<'_>, includes: impl Fn(&RuleArea) -> bool) 
             if vertices > zones::MAX_TOTAL_POINTS {
                 return Err("Placed footprint rule areas exceed the board keepout geometry limit.".into());
             }
-            let name = format!("Footprint {} rule area {}", footprint.id, area.name.as_deref().unwrap_or(&area.id));
+            let name = placed_name(footprint, area);
             let layers = area
                 .layers
                 .iter()
@@ -229,7 +286,7 @@ pub(super) fn placed(view: BoardView<'_>, includes: impl Fn(&RuleArea) -> bool) 
 pub(super) struct PlacedArea {
     pub area: PourKeepout,
     pub owner: String,
-    disallow: Vec<Restriction>,
+    pub(super) disallow: Vec<Restriction>,
     pub exception: Exception,
 }
 
@@ -327,7 +384,7 @@ impl CopperKeepouts {
         let mut parsed = Vec::with_capacity(areas.len());
         for placed in areas {
             let area = placed.area;
-            let region = zones::material(&area.points, &area.holes).map_err(|e| format!("{}: {e}", area.name))?;
+            let region = zones::projected_material(&area.points, &area.holes).map_err(|e| format!("{}: {e}", area.name))?;
             let bounds = region.bounds_nm().ok_or_else(|| format!("{} has no material", area.name))?;
             parsed.push(CopperKeepout {
                 owner: placed.owner,

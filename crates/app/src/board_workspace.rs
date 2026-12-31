@@ -681,7 +681,8 @@ impl PcbApp {
         if !panel.is_dragging() && panel.position() == Position::Floating && panel.saved_state().at.is_none() {
             panel.set_position(Position::Floating, Some([(area.width() - width) / 2.0, 20.0]));
         }
-        let available = enabled && !state.editing_footprint() && state.tracks.can_change_policy();
+        let can_change_mode = enabled && !state.editing_footprint() && state.tracks.can_change_mode();
+        let can_change_policy = enabled && !state.editing_footprint() && state.tracks.can_change_policy();
         let loop_controls_enabled = enabled && !state.editing_footprint();
         let (original, original_merge) = state.tracks.policy();
         let (mut mode, mut merge) = (original, original_merge);
@@ -720,8 +721,8 @@ impl PcbApp {
                         "router:corners",
                     );
                 });
-                ui.add_enabled_ui(available, |ui| {
-                    let mut policy = if mode == Mode::ShoveVias { Mode::Shove } else { mode };
+                let mut policy = if mode == Mode::ShoveVias { Mode::Shove } else { mode };
+                ui.add_enabled_ui(can_change_mode, |ui| {
                     let routing_label = "Routing new tracks";
                     ui.label(routing_label);
                     if menu::named_choice(
@@ -744,6 +745,12 @@ impl PcbApp {
                         if via_toggle.changed() {
                             mode = if vias { Mode::ShoveVias } else { Mode::Shove };
                         }
+                    }
+                })
+                .response
+                .on_disabled_hover_text("Finish or cancel the current edit to change routing mode.");
+                ui.add_enabled_ui(can_change_policy, |ui| {
+                    if policy == Mode::Shove {
                         let merge_toggle = settings::checkbox(ui, "Merge same-net copper", "Merge same-net copper", &mut merge);
                         pcbcraft_chrome::automation::publish(ui, &merge_toggle, "router:new_tracks:merge_same_net");
                     }
@@ -786,10 +793,10 @@ impl PcbApp {
                 pcbcraft_chrome::automation::publish(ui, &dismiss, "router:close");
                 close = dismiss.clicked();
             });
-        if available {
-            if mode != original {
-                state.tracks.select_mode(mode);
-            }
+        if can_change_mode && mode != original {
+            state.tracks.select_mode(mode);
+        }
+        if can_change_policy {
             if merge != original_merge {
                 state.tracks.select_same_net_merge(merge);
             }
@@ -821,7 +828,7 @@ impl PcbApp {
             .session
             .project()
             .and_then(|p| self.views.active.board.target.and_then(|t| p.board_view(t)))
-            .is_some_and(|b| crate::board_drawing::outline_active(b, self.views.active.board.active_layer.as_deref()));
+            .is_some_and(|b| crate::board_drawing::curve_active(b, self.views.active.board.active_layer.as_deref()));
         let outline = [
             RibbonTool {
                 icon: ToolIcon::Line,
@@ -844,7 +851,7 @@ impl PcbApp {
             RibbonTool {
                 icon: ToolIcon::Circle,
                 label: "Circle",
-                description: "Draw circle on Board Outline",
+                description: "Draw circle on active layer",
                 shortcut: "",
                 enabled: enabled && can_draw && can_curve && !editing,
                 active: self.views.active.board.drawing.tool == Some(crate::board_drawing::Tool::Circle),
@@ -1071,12 +1078,7 @@ impl PcbApp {
             menu_check: None,
         }];
         if workspace::ribbon_group(ui, "Cross-probe", &reveal).is_some() {
-            let id = self.views.active.id();
-            // A received pin without exact lands reveals nothing; say why instead of moving.
-            if let Some(status) = crate::inspection_selection::counterpart_status(&self.session, self.views.probe_inspection(id, &self.session)) {
-                self.message = Some(status);
-            }
-            self.views.reveal_highlight(id, &self.session, self.preferences.selection_follow);
+            self.reveal_counterpart(self.views.active.id());
         }
         workspace::ribbon_separator(ui);
         let reports = [
@@ -1852,14 +1854,16 @@ impl PcbApp {
                 && let Some(target) = self.views.active.board.target
             {
                 edit.params["board"] = serde_json::json!(target.board);
-                // Select the new primitive so its dimension is immediately available.
+                // Select a new outline line, or a circle or arc on any layer, so its dimension
+                // is immediately available.
                 let primitive = edit.id == pcbcraft_engine::ADD_DRAWING
                     && edit.params["points"].as_array().is_some_and(|p| p.len() == 2)
-                    && self
-                        .session
-                        .project()
-                        .and_then(|p| p.board_view(target))
-                        .is_some_and(|b| crate::board_drawing::outline_active(b, edit.params["layer"].as_str()));
+                    && (edit.params["arcs"].is_array()
+                        || self
+                            .session
+                            .project()
+                            .and_then(|p| p.board_view(target))
+                            .is_some_and(|b| crate::board_drawing::outline_active(b, edit.params["layer"].as_str())));
                 let existing = primitive.then(|| {
                     self.session
                         .project()

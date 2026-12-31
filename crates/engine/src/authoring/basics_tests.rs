@@ -621,6 +621,85 @@ fn ball_grid_array_wraps_past_z_when_jedec_skip_is_disabled() {
     assert!(numbers.contains(&"AB2"));
 }
 
+fn largest_pair_array() -> Action {
+    Action::Array { objects: vec![1, 2], columns: u16::MAX, rows: u16::MAX, column_step: p(800_000, 0), row_step: p(0, 800_000), numbering: None }
+}
+
+fn assert_array_refused(session: &mut Session, action: Action, expected: &str) {
+    let before = session.snapshot();
+    assert_eq!(session.preview(0, action.clone()).unwrap_err(), expected);
+    assert_eq!(session.execute(0, action).unwrap_err(), expected);
+    assert!(Arc::ptr_eq(&session.snapshot(), &before));
+    assert_eq!(session.revision(), 0);
+    assert!(!session.can_undo() && !session.can_redo());
+}
+
+/// Ball-grid and plain pad arrays enforce the pad limit before the primitive limit and report exact totals.
+#[test]
+fn ball_grid_append_reports_total_pads_atomically() {
+    let footprint_with_pads = |count: usize| {
+        let mut definition = Item::new(Kind::Footprint).unwrap().footprint().unwrap();
+        let seed = definition.pads[0].clone();
+        definition.pads = (0..count)
+            .map(|i| footprint::RectPad {
+                number: (i + 1).to_string(),
+                center: p((i % 32) as i64 * 2_000_000, (i / 32) as i64 * 2_000_000),
+                ..seed.clone()
+            })
+            .collect();
+        definition.artwork.clear();
+        definition.graphics.clear();
+        Session::new(Item::from_footprint(&definition).unwrap(), false).unwrap()
+    };
+
+    let mut pair = footprint_with_pads(2);
+    assert_array_refused(&mut pair, largest_pair_array(), "limit pads (1024) exceeded: count 8589672450");
+
+    let mut almost_full = footprint_with_pads(1023);
+    let circle = circular_array::Circle {
+        center: p(0, 0),
+        radius_nm: 5_000_000,
+        count: 4,
+        start_degrees: 0,
+        direction: circular_array::Turn::Clockwise,
+        rotate: true,
+    };
+    let action = Action::CircularArray { objects: vec![1], circle };
+    assert_array_refused(&mut almost_full, action, "limit pads (1024) exceeded: count 1026");
+    let action = Action::CircularArray { objects: vec![1, 2], circle };
+    assert_array_refused(&mut almost_full, action, "limit pads (1024) exceeded: count 1029");
+
+    // 1,024 existing pads + 2x1 (1,025) and 2x257 (1,537 > 1,536 primitives): both must name pads.
+    let mut full = footprint_with_pads(footprint::MAX_PADS);
+    let before_full = full.snapshot();
+    for (columns, rows, row_step, expected) in
+        [(2, 1, p(0, 0), "limit pads (1024) exceeded: count 1025"), (2, 257, p(0, 800_000), "limit pads (1024) exceeded: count 1537")]
+    {
+        for numbering in [Some(ArrayNumbering::BallGrid { skip_jedec: true }), None] {
+            let action = Action::Array { objects: vec![1], columns, rows, column_step: p(800_000, 0), row_step, numbering };
+            assert_eq!(full.preview(0, action.clone()).unwrap_err(), expected);
+            assert_eq!(full.execute(0, action).unwrap_err(), expected);
+            assert!(Arc::ptr_eq(&full.snapshot(), &before_full));
+            assert_eq!(full.revision(), 0);
+            assert!(!full.can_undo() && !full.can_redo());
+        }
+    }
+
+    // 32x33 on 1 pad (1,056) and on 500 pads (1,555): BallGrid and plain Array agree on exact totals.
+    for (existing, expected) in [(1, "limit pads (1024) exceeded: count 1056"), (500, "limit pads (1024) exceeded: count 1555")] {
+        let mut s = footprint_with_pads(existing);
+        let before = s.snapshot();
+        for numbering in [Some(ArrayNumbering::BallGrid { skip_jedec: true }), None] {
+            let action = Action::Array { objects: vec![1], columns: 32, rows: 33, column_step: p(800_000, 0), row_step: p(0, 800_000), numbering };
+            assert_eq!(s.preview(0, action.clone()).unwrap_err(), expected);
+            assert_eq!(s.execute(0, action).unwrap_err(), expected);
+            assert!(Arc::ptr_eq(&s.snapshot(), &before));
+            assert_eq!(s.revision(), 0);
+            assert!(!s.can_undo() && !s.can_redo());
+        }
+    }
+}
+
 /// Invalid ball-grid requests (zero dimensions, oversized grids, zero steps, non-pad or multi-object
 /// selections, symbol documents and pad-name collisions) fail atomically with zero state change.
 #[test]
@@ -651,7 +730,7 @@ fn ball_grid_array_refuses_bad_grids_atomically() {
             },
             "Ball-grid dimensions must both be at least 1.",
         ),
-        // Exceeds 1,024 pad limit (33 * 32 = 1056)
+        // Exceeds 1,024 pad limit (2 existing pads + 33 * 32 - 1 = 1057)
         (
             Action::Array {
                 objects: vec![1],
@@ -661,7 +740,7 @@ fn ball_grid_array_refuses_bad_grids_atomically() {
                 row_step: p(0, 800_000),
                 numbering: Some(ArrayNumbering::BallGrid { skip_jedec: true }),
             },
-            "pad limit",
+            "limit pads (1024) exceeded: count 1057",
         ),
         // Zero step along multi-cell axis
         (
@@ -751,4 +830,223 @@ fn ball_grid_array_refuses_bad_grids_atomically() {
     assert!(collision_err.contains("is already used by another pad"), "unexpected collision error: {collision_err}");
     assert_eq!(s.snapshot(), before_collision);
     assert_eq!(s.revision(), rev_before);
+}
+
+/// Symbol authoring enforces `MAX_TERMINALS` before `max_objects()` across Insert, Paste,
+/// Duplicate, and Array (1,280-object full capacity, 0-shape large batches, and multi-unit
+/// symbols with shared terminals).
+#[test]
+fn symbol_terminal_limits_take_precedence_atomically() {
+    let assert_refused = |session: &mut Session, action: Action, expected: &str| {
+        let before = session.snapshot();
+        let rev = session.revision();
+        let can_undo = session.can_undo();
+        let can_redo = session.can_redo();
+        assert_eq!(session.preview(rev, action.clone()).unwrap_err(), expected);
+        assert_eq!(session.execute(rev, action).unwrap_err(), expected);
+        assert!(Arc::ptr_eq(&session.snapshot(), &before));
+        assert_eq!(session.revision(), rev);
+        assert_eq!(session.can_undo(), can_undo);
+        assert_eq!(session.can_redo(), can_redo);
+    };
+    let make_pin = |number: &str, at: Point| Primitive::Pin {
+        number: number.into(),
+        name: None,
+        electrical_type: ElectricalType::Passive,
+        alternates: Vec::new(),
+        at,
+        appearance: None,
+    };
+    let exact_symbol = |pin_count: usize, shape_count: usize| {
+        let terminals: Vec<_> = (1..=pin_count).map(|index| json!({"id": index.to_string(), "electrical_type": "passive"})).collect();
+        let pins: Vec<_> = (1..=pin_count).map(|index| json!({"terminal": index.to_string(), "at_nm": [index * 10_000, 0]})).collect();
+        let drawing: Vec<_> =
+            (1..=shape_count).map(|index| json!({"type": "line", "from_nm": [0, index * 10_000], "to_nm": [100_000, index * 10_000]})).collect();
+        let native = json!({
+            "format": library::SYMBOL_FORMAT_V6,
+            "library": "test-library",
+            "id": "dense",
+            "revision": 1,
+            "name": "Dense symbol",
+            "reference_prefix": "U",
+            "default_value": "Dense",
+            "terminals": terminals,
+            "units": [
+                {"id": "dense", "drawing": drawing, "pins": pins},
+                {"id": "marker", "drawing": [], "pins": []}
+            ]
+        });
+        let definition = library::read_saved_copy(native).unwrap();
+        Session::new(Item::from_symbol(&definition).unwrap(), false).unwrap()
+    };
+
+    let mut pair = exact_symbol(2, 0);
+    assert_array_refused(&mut pair, largest_pair_array(), "limit terminals (1024) exceeded: count 8589672450");
+
+    // 1. Full-capacity 1,280-object exact symbol (1,024 pins + 256 shapes).
+    let mut full = exact_symbol(library::MAX_TERMINALS, library::MAX_SHAPES);
+    assert_eq!(full.snapshot().objects.len(), MAX_EXACT_SYMBOL_OBJECTS);
+    let first_pin_id = *full.snapshot().objects.iter().find(|(_, v)| matches!(v, Primitive::Pin { .. })).unwrap().0;
+    let extra_pin = make_pin("1025", p(0, 100_000));
+    let one_over = "limit terminals (1024) exceeded: count 1025";
+    assert_refused(&mut full, Action::Insert { primitive: extra_pin.clone() }, one_over);
+    assert_refused(&mut full, Action::Paste { primitives: vec![extra_pin.clone()], offset: p(0, 50_000) }, one_over);
+    assert_refused(&mut full, Action::Duplicate { objects: vec![first_pin_id], offset: p(0, 50_000) }, one_over);
+    for numbering in [None, Some(ArrayNumbering::Sequential)] {
+        assert_refused(
+            &mut full,
+            Action::Array { objects: vec![first_pin_id], columns: 2, rows: 1, column_step: p(50_000, 0), row_step: p(0, 0), numbering },
+            one_over,
+        );
+    }
+    // Adding a non-pin shape at 1,280 objects does not claim a terminal overflow.
+    assert_refused(
+        &mut full,
+        Action::Insert { primitive: Primitive::Line { from: p(0, -100_000), to: p(100_000, -100_000) } },
+        "Invalid or oversized native library item.",
+    );
+
+    // 2. 0-shape symbols where Array / Paste / Duplicate cross both 1,024 terminals and 1,280 primitives.
+    let mut bare_full = exact_symbol(library::MAX_TERMINALS, 0);
+    assert_eq!(bare_full.snapshot().objects.len(), library::MAX_TERMINALS);
+    let bare_pin_ids: Vec<u64> = bare_full.snapshot().objects.keys().copied().take(257).collect();
+    let paste_pins: Vec<Primitive> = (0..257).map(|i| make_pin("1", p(i as i64 * 10_000, 100_000))).collect();
+    let expected_1281 = "limit terminals (1024) exceeded: count 1281";
+    assert_refused(
+        &mut bare_full,
+        Action::Array { objects: vec![bare_pin_ids[0]], columns: 2, rows: 129, column_step: p(50_000, 0), row_step: p(0, 50_000), numbering: None },
+        expected_1281,
+    );
+    assert_refused(&mut bare_full, Action::Paste { primitives: paste_pins, offset: p(0, 50_000) }, expected_1281);
+    assert_refused(&mut bare_full, Action::Duplicate { objects: bare_pin_ids, offset: p(0, 50_000) }, expected_1281);
+
+    let mut half = exact_symbol(500, 0);
+    let half_pin_id = *half.snapshot().objects.keys().next().unwrap();
+    assert_refused(
+        &mut half,
+        Action::Array { objects: vec![half_pin_id], columns: 32, rows: 33, column_step: p(50_000, 0), row_step: p(0, 50_000), numbering: None },
+        "limit terminals (1024) exceeded: count 1555",
+    );
+
+    // 3. Multi-unit symbol: 600 pins on active unit `a`, 424 distinct + 10 shared pins on unit `b` (1,024 distinct terminals).
+    let terminals: Vec<_> = (1..=library::MAX_TERMINALS).map(|index| json!({"id": index.to_string(), "electrical_type": "passive"})).collect();
+    let pins_a: Vec<_> = (1..=600).map(|index| json!({"terminal": index.to_string(), "at_nm": [index * 10_000, 0]})).collect();
+    let pins_b: Vec<_> = (601..=library::MAX_TERMINALS)
+        .map(|index| json!({"terminal": index.to_string(), "at_nm": [index * 10_000, 0]}))
+        .chain((1..=10).map(|index| json!({"terminal": index.to_string(), "at_nm": [index * 10_000, 100_000]})))
+        .collect();
+    let multi_native = json!({
+        "format": library::SYMBOL_FORMAT_V6,
+        "library": "test-library",
+        "id": "multi-dense",
+        "revision": 1,
+        "name": "Multi-unit dense symbol",
+        "reference_prefix": "U",
+        "default_value": "MultiDense",
+        "terminals": terminals,
+        "units": [
+            {"id": "a", "drawing": [], "pins": pins_a},
+            {"id": "b", "drawing": [], "pins": pins_b}
+        ]
+    });
+    let mut multi = Session::new(Item::from_symbol(&library::read_saved_copy(multi_native).unwrap()).unwrap(), false).unwrap();
+    let multi_pin_id = *multi.snapshot().objects.keys().next().unwrap();
+    // Inserting an already-existing terminal (`601`) on unit `a` preserves 1,024 distinct terminals and succeeds in preview.
+    let shared_preview = multi.preview(0, Action::Insert { primitive: make_pin("601", p(0, 100_000)) }).unwrap();
+    assert!(shared_preview.changed);
+    assert_refused(&mut multi, Action::Insert { primitive: extra_pin.clone() }, one_over);
+    assert_refused(&mut multi, Action::Paste { primitives: vec![extra_pin], offset: p(0, 50_000) }, one_over);
+    assert_refused(&mut multi, Action::Duplicate { objects: vec![multi_pin_id], offset: p(0, 50_000) }, one_over);
+    assert_refused(
+        &mut multi,
+        Action::Array { objects: vec![multi_pin_id], columns: 2, rows: 1, column_step: p(50_000, 0), row_step: p(0, 0), numbering: None },
+        one_over,
+    );
+}
+
+/// Adding a pad to a full-capacity 1,536-object footprint names `pads` across Insert, Paste,
+/// Duplicate, and Array, while adding a non-pad still reports the envelope primitive limit.
+#[test]
+fn full_capacity_footprint_insert_names_pad_limit_atomically() {
+    let mut definition = Item::new(Kind::Footprint).unwrap().footprint().unwrap();
+    let seed = definition.pads[0].clone();
+    definition.format = footprint::CURRENT_FORMAT.into();
+    definition.pads = (0..footprint::MAX_PADS)
+        .map(|i| footprint::RectPad {
+            number: (i + 1).to_string(),
+            center: p((i % 32) as i64 * 2_000_000, (i / 32) as i64 * 2_000_000),
+            ..seed.clone()
+        })
+        .collect();
+    definition.artwork = (0..footprint::MAX_ARTWORK)
+        .map(|i| footprint::Artwork {
+            purpose: footprint::GraphicPurpose::Fabrication,
+            height_min_nm: None,
+            height_max_nm: None,
+            graphic: Graphic {
+                geometry: Geometry::Line { from: p(0, i as i64 * 10_000), to: p(100_000, i as i64 * 10_000) },
+                stroke_nm: 150_000,
+                fill: Fill::None,
+            },
+        })
+        .collect();
+    definition.non_plated_holes = (0..128)
+        .map(|i| footprint::CircularNpth {
+            center: p(i as i64 * 100_000, -10_000_000),
+            diameter_nm: 1_000_000,
+            machining: Vec::new(),
+            finished_hole: None,
+        })
+        .collect();
+    definition.graphics = (0..64)
+        .map(|i| footprint::GraphicRect {
+            purpose: footprint::GraphicPurpose::Fabrication,
+            height_min_nm: None,
+            height_max_nm: None,
+            center: p(i as i64 * 100_000, -20_000_000),
+            width_nm: 1_000_000,
+            height_nm: 1_000_000,
+            rotation: 0,
+        })
+        .collect();
+    definition.silkscreen = (0..64)
+        .map(|i| footprint::SilkPath {
+            points: vec![p(0, -(30_000_000 + i as i64 * 10_000)), p(100_000, -(30_000_000 + i as i64 * 10_000))],
+            closed: false,
+        })
+        .collect();
+    let mut full = Session::new(Item::from_footprint(&definition).unwrap(), false).unwrap();
+    assert_eq!(full.snapshot().objects.len(), MAX_FOOTPRINT_OBJECTS);
+
+    let before = full.snapshot();
+    let extra_pad = Primitive::Pad { pad: footprint::RectPad { number: "1025".into(), center: p(0, -40_000_000), ..seed } };
+    let expected = "limit pads (1024) exceeded: count 1025";
+    for action in [
+        Action::Insert { primitive: extra_pad.clone() },
+        Action::Paste { primitives: vec![extra_pad], offset: p(0, -1_000_000) },
+        Action::Duplicate { objects: vec![1], offset: p(0, -1_000_000) },
+        Action::Array { objects: vec![1], columns: 2, rows: 1, column_step: p(800_000, 0), row_step: p(0, 0), numbering: None },
+        Action::Array {
+            objects: vec![1],
+            columns: 2,
+            rows: 1,
+            column_step: p(800_000, 0),
+            row_step: p(0, 0),
+            numbering: Some(ArrayNumbering::BallGrid { skip_jedec: true }),
+        },
+    ] {
+        assert_eq!(full.preview(0, action.clone()).unwrap_err(), expected);
+        assert_eq!(full.execute(0, action).unwrap_err(), expected);
+        assert!(Arc::ptr_eq(&full.snapshot(), &before));
+        assert_eq!(full.revision(), 0);
+        assert!(!full.can_undo() && !full.can_redo());
+    }
+
+    // Inserting a non-pad at 1,536 objects still enforces the primitive cap without blaming pads.
+    let hole = footprint::CircularNpth { center: p(0, -50_000_000), diameter_nm: 1_000_000, machining: Vec::new(), finished_hole: None };
+    let extra_hole = Action::Insert { primitive: Primitive::NonPlatedHole { hole } };
+    assert_eq!(full.preview(0, extra_hole.clone()).unwrap_err(), "Invalid or oversized native library item.");
+    assert_eq!(full.execute(0, extra_hole).unwrap_err(), "Invalid or oversized native library item.");
+    assert!(Arc::ptr_eq(&full.snapshot(), &before));
+    assert_eq!(full.revision(), 0);
 }

@@ -106,6 +106,18 @@
       }
     },
     {
+      "file": "mirror-vertical.svg",
+      "source": "crates/chrome/assets/ribbon/mirror-vertical.svg",
+      "sha256": "04806bb9d600cd2a66a2754615044f96f704802d764492f445b4ae66ed206525",
+      "derived_from": {
+        "file": "mirror.svg",
+        "sha256": "1e9d1e8ff7fe351ff4249887381b61a265a7d1f565f5b42417ca40f7bf50a8e8",
+        "change": "Quarter-turn derivative made in this repository: x and y of every path point swapped so the pair mirrors across a horizontal axis",
+        "repository": "https://github.com/tangency-labs/pcbcraft",
+        "license": "MIT OR Apache-2.0"
+      }
+    },
+    {
       "file": "list.svg",
       "source": "assets/family/icons/list.svg",
       "sha256": "eaf5009fd724130dff9ddac6ddbd65ed02c4af9dd931abd77bdf2562fdb27c53",

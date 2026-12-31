@@ -61,6 +61,41 @@ pub(crate) fn drag_area(ui: &mut Ui, rect: Rect, region: &'static str) {
     }
 }
 
+/// Context key for whether the OS draws its own buttons over integrated title bars.
+fn system_buttons_id() -> Id {
+    Id::unique("system-window-buttons")
+}
+
+/// Say whether the OS draws the close, minimize and zoom buttons over the left end of every
+/// integrated title bar, as macOS does. The bars then leave room for them ([`system_buttons_room`])
+/// and omit their own controls. Off until called; applies to all viewports of `ctx`.
+pub fn set_system_window_buttons(ctx: &egui::Context, shown: bool) {
+    ctx.data_mut(|data| data.insert_temp(system_buttons_id(), shown));
+}
+
+/// The room the OS window buttons need, from the window's left edge, in `ui`'s points.
+/// `None` when the app draws its own controls. Zero in full screen, where macOS hides the buttons
+/// until the pointer reaches the top edge. The buttons keep their size when the UI is scaled.
+pub(crate) fn system_buttons_room(ui: &Ui) -> Option<f32> {
+    if !ui.data(|data| data.get_temp::<bool>(system_buttons_id()).unwrap_or(false)) {
+        return None;
+    }
+    let fullscreen = ui.input(|input| input.viewport().fullscreen.unwrap_or(false));
+    Some(if fullscreen { 0.0 } else { solidcraft_ui_kit::window_chrome::TRAFFIC_LIGHTS / ui.ctx().zoom_factor() })
+}
+
+/// Move the layout cursor past the OS window buttons, counting the margin already left of it.
+/// The bar around the buttons moves the window; the OS takes clicks on the buttons first.
+pub(crate) fn skip_system_buttons(ui: &mut Ui) {
+    let Some(room) = system_buttons_room(ui) else { return };
+    let bar = ui.available_rect_before_wrap();
+    let end = ui.ctx().content_rect().left() + room;
+    if end > bar.left() {
+        drag_area(ui, bar.with_max_x(end), "system-buttons");
+        ui.add_space(end - bar.left());
+    }
+}
+
 /// Read maximized state from the OS so the control also tracks system shortcuts.
 fn is_maximized(ui: &Ui) -> bool {
     ui.input(|input| input.viewport().maximized.unwrap_or(false))
@@ -69,7 +104,11 @@ fn is_maximized(ui: &Ui) -> bool {
 /// Add the window controls from right to left, using narrower targets in the compact bar.
 /// Maximize becomes Restore when the OS reports maximized. Glyphs and hover fills use `t`'s
 /// text and hover, so the caller passes the app bar's palette ([`Tokens::on_app_bar`]).
+/// Adds nothing when the OS draws its own buttons ([`set_system_window_buttons`]).
 pub(crate) fn window_controls(ui: &mut Ui, t: Tokens, compact: bool) {
+    if system_buttons_room(ui).is_some() {
+        return;
+    }
     let maximized = is_maximized(ui);
     let maximize = if maximized { "Restore window" } else { "Maximize window" };
     for (label, command) in [

@@ -27,7 +27,8 @@ use uuid::Uuid;
 /// or an earlier stage, the copper is neither checked as a whole nor compared with the pads'
 /// nets, which would only repeat those reasons, and the project is left for the caller to drop.
 /// `refused_routes` counts routing records the reader already refused; when there are any, these
-/// checks are named as waiting even if no record was left to convert.
+/// checks are named as waiting even if no record was left to convert. `added` lists the pad
+/// copper KiCad leaves out, so a refusal it causes can name the pad.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn import<'a>(
     project: &mut Project,
@@ -39,6 +40,7 @@ pub(super) fn import<'a>(
     report: &mut Report,
     refusals: &mut crate::kicad_import::Refusals,
     refused_routes: usize,
+    added: &super::unused_lands::AddedLands<'_>,
     record_ids: &mut super::record_ids::RecordIds,
     progress: &mut dyn FnMut(super::super::Progress),
 ) -> Result<(), CommandError> {
@@ -89,20 +91,7 @@ pub(super) fn import<'a>(
                     tracks.push(track);
                 }
                 RouteGeometry::Arc { layer: name, width_nm, start, mid, end } => {
-                    let (start, mid, end) = (to_point(*start), to_point(*mid), to_point(*end));
-                    let (offset, direction) = circumcenter(start, mid, end).map_err(bad)?;
-                    let layer = layer(name)?;
-                    let [xs, ys] = offset.map(|delta| {
-                        let nearest = delta.round();
-                        let other = if nearest == delta.floor() { delta.ceil() } else { delta.floor() };
-                        [nearest, other]
-                    });
-                    let arc = xs
-                        .into_iter()
-                        .flat_map(|x| ys.map(|y| offset_center(start, [x, y])))
-                        .map(|center| ArcTrack { id, layer, width_nm: *width_nm, center, start, end, direction })
-                        .find(|arc| arc.validate().is_ok() && (ArcTrack { end: mid, ..arc.clone() }).validate().is_ok())
-                        .ok_or_else(|| bad("no native circle fits the endpoints and midpoint within 1 nm at a supported width"))?;
+                    let arc = native_arc(id, layer(name)?, *width_nm, [*start, *mid, *end].map(to_point)).map_err(bad)?;
                     if route.locked {
                         report.note("circular track lock left out");
                     }
@@ -149,7 +138,7 @@ pub(super) fn import<'a>(
     board.vias = vias;
     board.arcs = arcs;
     arc::validate(project, &project.board.arcs).map_err(CommandError::InvalidParams)?;
-    verify_contacts(project, &route_nets, pad_nets, source_nets, report)?;
+    verify_contacts(project, &route_nets, pad_nets, source_nets, (added, copper), report)?;
     if source_nets.is_none() {
         install_local_nets(project, pad_nets, &route_nets)?;
     }
@@ -159,11 +148,13 @@ pub(super) fn import<'a>(
 /// Match source net membership against imported copper islands. Disconnected routes can exist in
 /// the source, or connect via zones that have yet to be imported. Retain explicit via intent
 /// when a source terminal identifies the net, and report islands with no recovered intent.
+/// A disagreement names the routing record that touches copper from `added`, and its pad, if any.
 fn verify_contacts<'a>(
     project: &mut Project,
     routes: &[(&Route, Uuid, Option<SourceNet<'a>>)],
     pad_nets: &BTreeMap<(String, String), SourceNet<'a>>,
     source_nets: Option<&BTreeMap<SourceNet<'a>, BTreeSet<TerminalRef>>>,
+    (added, layers): (&super::unused_lands::AddedLands<'_>, &[String]),
     report: &mut Report,
 ) -> Result<(), CommandError> {
     let view = project
@@ -182,7 +173,18 @@ fn verify_contacts<'a>(
         if seen.insert(island, net).is_some_and(|previous| previous != net)
             || pads.get(&island).is_some_and(|contacts| contacts.len() != 1 || !contacts.contains(&net))
         {
-            return Err(routing_error(route, "connected copper disagrees with KiCad net membership"));
+            let why = "connected copper disagrees with KiCad net membership";
+            let mut steps = super::unused_lands::MAX_STEPS;
+            let touched = routes
+                .iter()
+                .filter(|(_, other, _)| copper.island_for(other) == Some(island))
+                .find_map(|&(other, _, net)| Some((other, added.touched_by(other, net, layers, &mut steps)?)));
+            return Err(match touched {
+                Some((other, pad)) => {
+                    routing_error(other, &format!("{why}: the import adds copper to {pad}, where KiCad leaves out the unused land"))
+                }
+                None => routing_error(route, why),
+            });
         }
         if let Some(net) = net.filter(|_| !pads.contains_key(&island)) {
             detached.entry(island).or_insert((net, 0)).1 += 1;
@@ -246,6 +248,22 @@ fn install_local_nets<'a>(
     let nets = LocalNets::from_rows(rows, &project.board).map_err(CommandError::InvalidParams)?;
     Arc::make_mut(&mut project.board).local_nets = Arc::new(nets);
     Ok(())
+}
+
+/// The native arc through a start, a point on the way and an end. The centre is rounded to
+/// whichever nanometre keeps all three on a native circle; `Err` says why there is none.
+pub(super) fn native_arc(id: Uuid, layer: Uuid, width_nm: i64, [start, mid, end]: [Point; 3]) -> Result<ArcTrack, &'static str> {
+    let (offset, direction) = circumcenter(start, mid, end)?;
+    let [xs, ys] = offset.map(|delta| {
+        let nearest = delta.round();
+        let other = if nearest == delta.floor() { delta.ceil() } else { delta.floor() };
+        [nearest, other]
+    });
+    xs.into_iter()
+        .flat_map(|x| ys.map(|y| offset_center(start, [x, y])))
+        .map(|center| ArcTrack { id, layer, width_nm, center, start, end, direction })
+        .find(|arc| arc.validate().is_ok() && (ArcTrack { end: mid, ..arc.clone() }).validate().is_ok())
+        .ok_or("no native circle fits the endpoints and midpoint within 1 nm at a supported width")
 }
 
 /// Recover the circular center relative to the start while preserving the midpoint's sweep.
