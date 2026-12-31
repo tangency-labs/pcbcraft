@@ -551,7 +551,7 @@ pub(crate) fn plan(source: &Source, params: &Value) -> Result<TunePlan, CommandE
         Point { x_nm: (origin.0 + x).round() as i64, y_nm: (origin.1 + y).round() as i64 }
     };
     // One height: its centerline meander and both tracks' new paths, checked.
-    let attempt = |spec: &Spec| {
+    let attempt = |spec: &Spec| -> Result<_, CommandError> {
         let plan = meander::plan(spec).map_err(stretch)?;
         let mitres = geometry::mitres(&plan.points);
         for left in [pitch_nm / 2., -pitch_nm / 2.] {

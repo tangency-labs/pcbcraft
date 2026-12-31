@@ -857,7 +857,7 @@ pub(crate) fn plan(source: &crate::board::work::Source, params: &Value) -> Resul
     }
     let add = spec.add_nm;
     let placed = Placed { view, query: &query, index, track: &track, spacing_nm: spacing, touching: &touching };
-    let attempt = |spec: &Spec| {
+    let attempt = |spec: &Spec| -> Result<_, CommandError> {
         let plan = meander::plan(spec).map_err(CommandError::InvalidParams)?;
         check_clear(&placed, &plan)?;
         Ok(plan)
