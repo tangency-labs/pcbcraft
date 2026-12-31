@@ -2140,6 +2140,7 @@ fn a_eco_compat_exact_base_command_contracts() {
                 assert!(props.remove("paste").is_some());
             }
             update::PREVIEW_UPDATE => {
+                assert_eq!(props.remove("relink_by_designator"), Some(json!({"type": "boolean"})));
                 assert!(props.remove("remap_choices").is_some());
                 assert!(props.remove("exclude_changes").is_some());
             }

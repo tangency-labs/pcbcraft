@@ -950,11 +950,18 @@ impl EditorViews {
                 .is_some_and(|pane| pane.views().contains(&id))
     }
 
-    /// Project an Update PCB row's part instances. The schematic side remains useful before
-    /// placement, or the PCB side alone when a placed part is pending removal.
-    pub(super) fn probe_update_parts(&mut self, source: ViewId, board: BoardTarget, parts: &BTreeSet<u64>, session: &Session) {
+    /// Project an Update PCB row's schematic and physical part instances separately, so a
+    /// pre-Apply relink highlights the live schematic symbol beside its prior PCB footprint.
+    pub(super) fn probe_update_parts(
+        &mut self,
+        source: ViewId,
+        board: BoardTarget,
+        schematic_parts: &BTreeSet<u64>,
+        board_parts: &BTreeSet<u64>,
+        session: &Session,
+    ) {
         let Some(view) = session.project().and_then(|project| project.board_view(board)) else { return };
-        self.show_report_probe(source, board, parts, view.footprints_for_parts(parts), view, session, None);
+        self.show_report_probe(source, board, schematic_parts, view.footprints_for_parts(board_parts), view, session, None);
     }
 
     /// Project a current finding. The marker, not the owning placement, locates the fault. The
@@ -3054,7 +3061,7 @@ mod tests {
         let peer = views.open_beside(schematic).unwrap();
         let pcb = views.open_beside(peer).unwrap();
         views.switch_workspace(pcb, Workspace::Board, &session);
-        views.probe_update_parts(schematic, board, &part_numbers, &session);
+        views.probe_update_parts(schematic, board, &part_numbers, &part_numbers, &session);
         let report = views.report_probe.as_ref().unwrap();
         assert_eq!(report.symbols_visited, UNITS);
         let (_, symbol_set) = &report.schematic[&project.sheet_target()];

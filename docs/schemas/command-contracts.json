@@ -24518,6 +24518,9 @@
             "minimum": 0,
             "type": "integer"
           },
+          "relink_by_designator": {
+            "type": "boolean"
+          },
           "remap_choices": {
             "items": {
               "additionalProperties": false,

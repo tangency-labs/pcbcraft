@@ -755,7 +755,9 @@ marker, and out-of-date rows do not navigate. Uncheck individual changes to leav
 them for a later review. Rows needed together share a choice, missing footprint
 choices and pad-override conflicts do not block independent updates, and checked
 removals of locked footprints are refused by name. Above the undoable per-board
-[removal limit](../pcb/single-board-update.md#confirming-removals) (default 10), the dialog and MCP list the selected parts and require explicit confirmation. By default, the dialog hands
+[removal limit](../pcb/single-board-update.md#confirming-removals) (default 10), the dialog and MCP list the selected parts and require explicit confirmation.
+**Relink by designator** optionally recovers lost IDs for unique matching parts
+without replacing their existing footprints. By default, the dialog hands
 accepted unplaced parts to a spaced cursor group for one-click placement, with
 quarter-turn rotation and cancellation. Package assignment returns to the review;
 previously unchecked choices require a fresh review. Compatible pad numbers are

@@ -1530,7 +1530,7 @@ fn reviewed_board_updates_share_headless_and_live_authority_rules() {
         Backend,
         live::{Editor, call_editor},
     };
-    use pcbcraft_engine::{APPLY_UPDATE, ASSIGN_FOOTPRINT, PREVIEW_UPDATE};
+    use pcbcraft_engine::{APPLY_UPDATE, ASSIGN_FOOTPRINT, DELETE_SYMBOL, INITIALIZE_UPDATE_BASELINE, PREVIEW_UPDATE, SET_SYMBOL_FIELDS};
     struct OpenEditor {
         session: Session,
         blocked: bool,
@@ -1554,10 +1554,29 @@ fn reviewed_board_updates_share_headless_and_live_authority_rules() {
     }
     let mut setup = Session::default();
     setup.apply("project.new", &json!({"create_board":true})).unwrap();
-    setup.apply(PLACE_RESISTOR, &json!({"x_nm":0,"y_nm":0,"expected_revision":setup.revision()})).unwrap();
-    let component = setup.inspect()["project"]["components"][0]["id"].clone();
+    let connect = |setup: &mut Session| {
+        let symbols = setup.project().unwrap().symbols();
+        let (a, b) = (symbols[0].id(), symbols[1].id());
+        setup
+            .apply(CONNECT_PINS, &json!({"from":{"symbol":a,"terminal":"1"},"to":{"symbol":b,"terminal":"1"},"expected_revision":setup.revision()}))
+            .unwrap();
+    };
     let definition = setup.project().unwrap().footprint_catalog().into_iter().find(|definition| definition.id == "resistor-0402").unwrap();
-    setup.apply(ASSIGN_FOOTPRINT, &json!({"component":component,"library":definition.library,"definition":definition.id,"definition_revision":definition.revision,"mapping":{"1":"1","2":"2"},"expected_revision":setup.revision()})).unwrap();
+    for x_nm in [0, 10_000_000] {
+        setup.apply(PLACE_RESISTOR, &json!({"x_nm":x_nm,"y_nm":0,"expected_revision":setup.revision()})).unwrap();
+        let component = setup.project().unwrap().components().last().unwrap().id();
+        setup.apply(ASSIGN_FOOTPRINT, &json!({"component":component,"library":definition.library,"definition":definition.id,"definition_revision":definition.revision,"mapping":{"1":"1","2":"2"},"expected_revision":setup.revision()})).unwrap();
+    }
+    connect(&mut setup);
+    setup.apply(INITIALIZE_UPDATE_BASELINE, &json!({"expected_revision":setup.revision()})).unwrap();
+    for (x_nm, reference) in [(0, "R1"), (10_000_000, "R2")] {
+        let old = setup.project().unwrap().symbols()[0].id();
+        setup.apply(DELETE_SYMBOL, &json!({"symbol":old,"expected_revision":setup.revision()})).unwrap();
+        setup.apply(PLACE_RESISTOR, &json!({"x_nm":x_nm,"y_nm":0,"expected_revision":setup.revision()})).unwrap();
+        let new = setup.project().unwrap().symbols()[1].id();
+        setup.apply(SET_SYMBOL_FIELDS, &json!({"symbol":new,"reference":reference,"value":"1k","expected_revision":setup.revision()})).unwrap();
+    }
+    connect(&mut setup);
     let snapshot = setup.snapshot().unwrap();
     let mut headless = Headless::with_project(snapshot.clone());
     let mut session = Session::default();
@@ -1566,9 +1585,15 @@ fn reviewed_board_updates_share_headless_and_live_authority_rules() {
     let before = headless.call("project.inspect", json!({})).unwrap();
     let revision = before["revision"].clone();
     assert_eq!(editor.session.revision(), revision.as_u64().unwrap());
-    let params = json!({"command":PREVIEW_UPDATE,"params":{"expected_revision":revision},"inspect":false});
+    let params = json!({"command":PREVIEW_UPDATE,"params":{"expected_revision":revision,"relink_by_designator":true},"inspect":false});
     let headless_report = headless.call("engine.execute", params.clone()).unwrap()["board_update_preview"].clone();
     let live_report = call_editor(&mut editor, &json!({"method":"engine.execute","params":params})).unwrap()["board_update_preview"].clone();
+    assert_eq!(headless_report["changes"]["components"].as_array().unwrap().len(), 2);
+    assert_eq!(headless_report["changes"]["components"][0]["kind"], "relinked");
+    assert_eq!(headless_report["changes"]["components"][1]["kind"], "relinked");
+    let rename = &headless_report["change_choices"][2]["id"];
+    assert!(rename.is_number());
+    assert_eq!(rename, &headless_report["change_choices"][3]["id"]);
     assert_eq!(headless_report["changes"], live_report["changes"]);
     assert_eq!(headless_report["change_choices"], live_report["change_choices"]);
     assert_eq!(headless_report["source"]["content_digest"], live_report["source"]["content_digest"]);
@@ -1577,21 +1602,29 @@ fn reviewed_board_updates_share_headless_and_live_authority_rules() {
     let foreign = json!({"method":"engine.execute","params":{"command":APPLY_UPDATE,"params":{"plan_token":headless_report["plan_token"],"expected_revision":revision}}});
     assert!(call_editor(&mut editor, &foreign).is_err());
     let own = json!({"method":"engine.execute","params":{"command":APPLY_UPDATE,"params":{
-        "plan_token":live_report["plan_token"],"expected_revision":revision,"exclude_changes":[]}}});
+        "plan_token":live_report["plan_token"],"expected_revision":revision,"exclude_changes":[rename]}}});
     editor.blocked = true;
     assert!(call_editor(&mut editor, &own).unwrap_err().message().contains("dialog"));
     editor.blocked = false;
     let adopted = call_editor(&mut editor, &own).unwrap();
-    assert_eq!(adopted["project"]["board"]["accepted_baseline"]["component_count"], 1);
+    assert_eq!(adopted["project"]["board"]["accepted_baseline"]["component_count"], 2);
     assert!(adopted["board_update_preview"].is_null());
     let adopted = headless
         .call(
             "engine.execute",
             json!({"command":APPLY_UPDATE,"params":{
-            "plan_token":headless_report["plan_token"],"expected_revision":revision,"exclude_changes":[]}}),
+            "plan_token":headless_report["plan_token"],"expected_revision":revision,"exclude_changes":[rename]}}),
         )
         .unwrap();
-    assert_eq!(adopted["project"]["board"]["accepted_baseline"]["component_count"], 1);
+    assert_eq!(adopted["project"]["board"]["accepted_baseline"]["component_count"], 2);
+    let params = json!({"command":PREVIEW_UPDATE,"params":{"expected_revision":adopted["revision"]},"inspect":false});
+    let residual = headless.call("engine.execute", params.clone()).unwrap();
+    let live = call_editor(&mut editor, &json!({"method":"engine.execute","params":params})).unwrap();
+    let changes = &residual["board_update_preview"]["changes"];
+    assert_eq!(changes, &live["board_update_preview"]["changes"]);
+    assert_eq!(changes["components"], json!([]));
+    assert_eq!(changes["removed_nets"], headless_report["changes"]["removed_nets"]);
+    assert_eq!(changes["added_nets"], headless_report["changes"]["added_nets"]);
     assert!(
         headless
             .call(

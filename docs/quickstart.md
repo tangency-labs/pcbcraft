@@ -648,6 +648,10 @@ layout use **Layout → Board → Update PCB**. **Create board** explicitly adds
 the first PCB when needed. Existing footprints without recorded accepted state
 first require **Use current state**, which adopts today's schematic, packages and
 connections as the starting point rather than reconstructing earlier history.
+If a previously accepted board lost its schematic part IDs, enable **Relink by
+designator** to review exact, unambiguous matches without replacing compatible
+footprints. Leave it off for ordinary updates and recheck your choices after
+changing it.
 Review **Changes to Be Applied** and uncheck anything that should wait. Related
 rows are checked together. Missing packages and pad-override conflicts skip only
 the related choices; uncheck the removal of a locked footprint, or Update PCB

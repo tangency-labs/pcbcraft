@@ -4978,6 +4978,12 @@ const CATALOG: &[Command] = &[
         params: &[
             BOARD,
             EXPECTED_REVISION,
+            Param {
+                required: false,
+                name: "relink_by_designator",
+                summary: "Offer recovery of missing correspondence using exact, unique designators and compatible packages; default false",
+                kind: ParamKind::Flag,
+            },
             board::relations::commands::REMAP_CHOICES,
             Param {
                 required: false,
