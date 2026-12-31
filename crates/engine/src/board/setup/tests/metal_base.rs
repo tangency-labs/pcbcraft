@@ -518,6 +518,50 @@ fn metal_base_configured_fabrication_omits_bottom_and_drill_and_refuses_drilled_
     assert!(Arc::ptr_eq(&s.snapshot().unwrap(), &before));
 }
 
+/// Panel tooling holes are non-plated drill features and must be refused on a metal-base board
+/// whether or not the fabrication recipe enables drill output.
+#[test]
+fn metal_base_refuses_panel_tooling_holes_with_or_without_drill() {
+    use crate::board::setup::{LayerPurpose, Side};
+
+    let mut s = session(2);
+    let candidate = aluminium(&s);
+    apply(&mut s, SET_BOARD_SETUP, json!({"setup":candidate}));
+    outline(&mut s);
+    let before = s.snapshot().unwrap();
+    let board = before.board_target().unwrap().board;
+    let layers = before.board_view(before.board_target().unwrap()).unwrap().layers();
+    let top = layers.iter().find(|l| l.purpose == LayerPurpose::Copper && l.side == Some(Side::Front)).unwrap().id;
+    let front_mask = layers.iter().find(|l| l.purpose == LayerPurpose::Mask && l.side == Some(Side::Front)).unwrap().id;
+    let revision = s.revision();
+    let can_undo = s.inspect()["can_undo"].clone();
+    for drill in [false, true] {
+        let params = json!({
+            "board": board,
+            "configuration": {
+                "board": board,
+                "name": "Metal Base Panel",
+                "file_stem": "mb-panel",
+                "units": "mm",
+                "gerber_layers": [top, front_mask],
+                "drill": drill,
+                "panel": {
+                    "rows": 1,
+                    "columns": 1,
+                    "spacing_nm": 0,
+                    "rails_nm": [4_000_000, 0, 0, 0],
+                    "tooling_holes": [[2_000_000, 2_000_000, 1_000_000]]
+                }
+            }
+        });
+        let err = s.execute(crate::EXPORT_FABRICATION, &params).unwrap_err();
+        assert!(err.to_string().contains("Metal-base drill tooling"), "drill={drill}: {err}");
+        assert_eq!(s.revision(), revision);
+        assert!(Arc::ptr_eq(&s.snapshot().unwrap(), &before));
+        assert_eq!(s.inspect()["can_undo"], can_undo);
+    }
+}
+
 /// Plated-slot pads have no circular drill diameter, yet they are machined through-holes and
 /// must be refused on a metal-base board even when a configured recipe omits drill files.
 #[test]

@@ -967,9 +967,12 @@ fn metal_base_board_setup_creates_edits_and_undoes() {
     assert!(h.query_by_label("1 · front only").is_some());
     page(&mut h, "Physical stackup");
     assert!(h.query_by_label("Adjust dielectric thickness").is_none());
-    h.get_by_role_and_label(egui::accesskit::Role::Button, "Thermal dielectric");
+    h.get_by_role_and_label(egui::accesskit::Role::Button, "Thermal dielectric").click();
+    h.run();
+    assert_eq!(h.query_all_by_label("Thickness tolerance").filter(|n| n.accesskit_node().role() == egui::accesskit::Role::TextInput).count(), 1);
     h.get_by_role_and_label(egui::accesskit::Role::Button, "Aluminium base").click();
     h.run();
+    assert_eq!(h.query_all_by_label("Thickness tolerance").filter(|n| n.accesskit_node().role() == egui::accesskit::Role::TextInput).count(), 1);
     h.get_by_role_and_label(egui::accesskit::Role::ComboBox, "Base metal").scroll_to_me();
     h.run();
     h.get_by_role_and_label(egui::accesskit::Role::ComboBox, "Base metal").click();

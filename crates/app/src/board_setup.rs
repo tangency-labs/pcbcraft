@@ -232,14 +232,6 @@ impl Candidate {
                     entry.insert("material".into(), json!(material));
                 }
             } else if matches!(self.setup.stackup().strata.get(i), Some(Stratum::ThermalDielectric { .. } | Stratum::MetalBase { .. })) {
-                match self.tolerance.get(i).map(|t| t.value(unit)).transpose()?.flatten() {
-                    Some(n) => {
-                        entry.insert("thickness_tolerance_nm".into(), json!(n));
-                    }
-                    None => {
-                        entry.remove("thickness_tolerance_nm");
-                    }
-                }
                 if let Some(reference) = self.pinned_materials.get(i).copied().flatten() {
                     entry.insert("material".into(), json!(reference));
                 }

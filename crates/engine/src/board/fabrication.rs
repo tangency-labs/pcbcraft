@@ -1415,7 +1415,7 @@ impl BoardView<'_> {
         } else {
             (BTreeMap::new(), BTreeMap::new(), BTreeMap::new())
         };
-        if metal_base && !non_plated.is_empty() {
+        if metal_base && (!non_plated.is_empty() || !layout.holes.is_empty()) {
             return Err(
                 "Metal-base drill tooling and clearance are not supported; remove drilled features before generating fabrication outputs.".into()
             );

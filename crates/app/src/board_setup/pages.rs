@@ -647,9 +647,6 @@ impl Edit {
                                 pinned_material_choice(ui, "pinned_material", reference, &candidate.materials, &format!("{handle}:material"));
                             });
                         }
-                        if let Some(tolerance) = candidate.tolerance.get_mut(i) {
-                            form::named_text(ui, "Thickness tolerance", &mut tolerance.text, format!("{handle}:tolerance"));
-                        }
                     }
                     if matches!(stratum, Stratum::Copper { .. }) {
                         form::field(ui, "Copper role", |ui| {
