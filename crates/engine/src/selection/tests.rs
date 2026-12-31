@@ -4,6 +4,7 @@ use serde_json::json;
 
 mod disconnected;
 mod keep_wires;
+mod sheets;
 
 /// Two components with an authored wire and a footprint exercise every dependent collection.
 fn fixture() -> Session {

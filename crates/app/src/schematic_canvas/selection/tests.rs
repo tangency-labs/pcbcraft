@@ -303,3 +303,194 @@ fn named_anchors_box_select_move_delete_and_filter() {
     assert!(h.state().views.active.schematic.selection.net_labels.iter().all(|id| before.net_labels().iter().any(|label| label.object_id() == *id
         && matches!(label.style, pcbcraft_engine::net_labels::Style::Local | pcbcraft_engine::net_labels::Style::Global))));
 }
+
+/// The two-resistor fixture with a default 16 x 10 grid sheet symbol below them, its top-left
+/// corner at (-8, 10) grid. The child's `OUT` label puts a pin on the right edge at (8, 14)
+/// grid, and a wire runs from that pin to a free end at (20, 14) grid.
+fn sheet_harness() -> (Harness<'static, PcbApp>, String, u64) {
+    use pcbcraft_engine::{
+        hierarchy::{ADD_LABEL, CREATE_CHILD},
+        schematic::WireEndpoint,
+    };
+    let mut h = harness();
+    let app = h.state_mut();
+    let parent = app.session.project().unwrap().sheet_target();
+    let revision = app.session.revision();
+    app.session
+        .apply(CREATE_CHILD, &json!({"sheet":parent.id(),"name":"Child","x_nm":-8*GRID_NM,"y_nm":10*GRID_NM,"expected_revision":revision}))
+        .unwrap();
+    let child = app.session.project().unwrap().sheets().nth(1).unwrap().target;
+    let revision = app.session.revision();
+    app.session
+        .apply(ADD_LABEL, &json!({"sheet":child.id(),"name":"OUT","direction":"output","x_nm":0,"y_nm":0,"expected_revision":revision}))
+        .unwrap();
+    let out = app.session.project().unwrap().for_sheet(child).unwrap().hierarchical_labels()[0].id;
+    let revision = app.session.revision();
+    let to = json!({"x_nm":20*GRID_NM,"y_nm":14*GRID_NM});
+    app.session
+        .apply(DRAW_WIRE, &json!({"sheet":parent.id(),"from":WireEndpoint::SheetPin(out).inspect(),"to":to,"bends":[],"auto_heal":false,"expected_revision":revision}))
+        .unwrap();
+    let block = format!("sheet-symbol-{}", app.session.project().unwrap().for_sheet(parent).unwrap().sheet_symbols()[0].id);
+    h.run();
+    (h, block, out)
+}
+
+/// Click once with modifiers held through the press and release.
+fn click_with(h: &mut Harness<'_, PcbApp>, at: Pos2, modifiers: Modifiers) {
+    h.event(egui::Event::ModifiersChanged(modifiers));
+    h.event(egui::Event::PointerMoved(at));
+    for pressed in [true, false] {
+        h.event(egui::Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers });
+        h.run();
+    }
+    h.event(egui::Event::ModifiersChanged(Modifiers::NONE));
+    h.run();
+}
+
+/// Window boxes take sheet symbols whose whole outline is inside, crossing boxes take sheets
+/// they touch, and the Sheets filter governs both, as it does Select All (#2113).
+#[test]
+fn boxes_and_select_all_include_sheet_symbols_through_the_filter() {
+    let (mut h, block, _) = sheet_harness();
+    let before = h.state().session.inspect();
+    let (from, to) = (point(&h, -22, -8), point(&h, 22, 22));
+    start(&mut h, from, to, PointerButton::Primary, Modifiers::NONE);
+    release(&mut h, to, PointerButton::Primary, Modifiers::NONE);
+    let selection = &h.state().views.active.schematic.selection;
+    assert_eq!(selection.sheets, std::collections::BTreeSet::from([block.clone()]));
+    assert_eq!((selection.symbols.len(), selection.wires.len()), (2, 2));
+    // A window inside the outline holds none of it; a crossing box there touches it. A primary
+    // drag on the body would move the sheet, so these boxes use the secondary button.
+    let (a, b) = (point(&h, -2, 12), point(&h, 2, 18));
+    start(&mut h, a, b, PointerButton::Secondary, Modifiers::NONE);
+    release(&mut h, b, PointerButton::Secondary, Modifiers::NONE);
+    assert!(h.state().views.active.schematic.selection.is_empty());
+    start(&mut h, b, a, PointerButton::Secondary, Modifiers::NONE);
+    release(&mut h, a, PointerButton::Secondary, Modifiers::NONE);
+    assert_eq!(h.state().views.active.schematic.selection.single_sheet().map(|id| format!("sheet-symbol-{id}")), Some(block.clone()));
+    h.state_mut().select_all_schematic();
+    assert_eq!(h.state().views.active.schematic.selection.sheets, std::collections::BTreeSet::from([block.clone()]));
+    let view = h.state().views.active.id();
+    h.state_mut().set_selection_filters(view, &json!({"sheets":false})).unwrap();
+    assert!(h.state().views.active.schematic.selection.sheets.is_empty());
+    start(&mut h, from, to, PointerButton::Primary, Modifiers::NONE);
+    release(&mut h, to, PointerButton::Primary, Modifiers::NONE);
+    assert!(h.state().views.active.schematic.selection.sheets.is_empty());
+    assert_eq!(h.state().views.active.schematic.selection.symbols.len(), 2);
+    h.state_mut().select_all_schematic();
+    assert!(h.state().views.active.schematic.selection.sheets.is_empty());
+    assert_eq!(h.state().session.inspect(), before);
+}
+
+/// Ctrl+click adds a sheet symbol to the selection and removes it again, and a sheet picked
+/// alone by a plain click joins a Ctrl+click like any other selected object.
+#[test]
+fn ctrl_click_toggles_sheet_symbols_in_the_selection() {
+    let (mut h, block, _) = sheet_harness();
+    let body = point(&h, 0, 15);
+    // The crossing box over symbol-2's body from the box tests selects that symbol alone.
+    let (a, b) = (point(&h, -14, 5), point(&h, -16, -5));
+    start(&mut h, a, b, PointerButton::Primary, Modifiers::NONE);
+    release(&mut h, b, PointerButton::Primary, Modifiers::NONE);
+    assert_eq!(h.state().views.active.schematic.selection.single_symbol(), Some("symbol-2"));
+    click_with(&mut h, body, Modifiers::CTRL);
+    let selection = &h.state().views.active.schematic.selection;
+    assert_eq!((selection.len(), selection.sheets.clone()), (2, std::collections::BTreeSet::from([block.clone()])));
+    click_with(&mut h, body, Modifiers::CTRL);
+    assert_eq!(h.state().views.active.schematic.selection.single_symbol(), Some("symbol-2"));
+    // A plain click selects the sheet alone, then Ctrl+click on it again clears it.
+    click_with(&mut h, body, Modifiers::NONE);
+    assert!(h.state().views.active.schematic.selection.is_empty());
+    assert!(matches!(h.state().views.active.schematic.selected_hierarchy, Some((crate::hierarchy::Kind::Sheet, _))));
+    click_with(&mut h, body, Modifiers::CTRL);
+    assert!(h.state().views.active.schematic.selection.is_empty());
+    assert_eq!(h.state().views.active.schematic.selected_hierarchy, None);
+    // A Ctrl box after a plain click on the sheet adds to the sheet rather than replacing it.
+    click_with(&mut h, body, Modifiers::NONE);
+    start(&mut h, a, b, PointerButton::Primary, Modifiers::CTRL);
+    release(&mut h, b, PointerButton::Primary, Modifiers::CTRL);
+    let selection = &h.state().views.active.schematic.selection;
+    assert_eq!((selection.len(), selection.sheets.clone()), (2, std::collections::BTreeSet::from([block])));
+}
+
+/// Dragging a box-selected symbol and sheet symbol by the sheet moves both in one undo step,
+/// with the wire on the sheet's pin following it. Delete over the selected sheet then removes
+/// the whole selection in one step.
+#[test]
+fn a_mixed_selection_moves_and_deletes_with_its_sheet_symbol() {
+    use pcbcraft_engine::schematic::WireEndpoint;
+    let (mut h, _, out) = sheet_harness();
+    let body = point(&h, 0, 15);
+    let (a, b) = (point(&h, -14, 5), point(&h, -16, -5));
+    start(&mut h, a, b, PointerButton::Primary, Modifiers::NONE);
+    release(&mut h, b, PointerButton::Primary, Modifiers::NONE);
+    click_with(&mut h, body, Modifiers::CTRL);
+    assert_eq!(h.state().views.active.schematic.selection.len(), 2);
+    let before = h.state().session.snapshot().unwrap();
+    let old = before.clone();
+    let revision = h.state().session.revision();
+    let to = point(&h, 5, 18);
+    start(&mut h, body, to, PointerButton::Primary, Modifiers::NONE);
+    assert!(matches!(h.state().views.active.schematic.tool, Some(Tool::MoveItems { .. })));
+    release(&mut h, to, PointerButton::Primary, Modifiers::NONE);
+    assert_eq!(h.state().session.revision(), revision + 1, "{:?}", h.state().message);
+    let p = h.state().session.project().unwrap();
+    let shifted = |at: Point| Point { x_nm: at.x_nm + 5 * GRID_NM, y_nm: at.y_nm + 3 * GRID_NM };
+    assert_eq!(p.sheet_symbols()[0].at, shifted(old.sheet_symbols()[0].at));
+    assert_eq!(p.symbols()[0].position, shifted(old.symbols()[0].position));
+    assert_eq!(p.symbols()[1].position, old.symbols()[1].position);
+    let pin = p.endpoint_position(WireEndpoint::SheetPin(out)).unwrap();
+    assert_eq!(pin, shifted(old.endpoint_position(WireEndpoint::SheetPin(out)).unwrap()));
+    let wire = p.wires().iter().find(|wire| wire.endpoints().contains(&WireEndpoint::SheetPin(out))).unwrap();
+    assert_eq!(p.wire_path(wire).first(), Some(&pin));
+    click(&mut h, "Undo");
+    assert!(std::sync::Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
+    assert_eq!(h.state().views.active.schematic.selection.len(), 2);
+    let revision = h.state().session.revision();
+    h.hover_at(body);
+    h.run();
+    h.key_press(Key::Delete);
+    h.run();
+    assert_eq!(h.state().session.revision(), revision + 1);
+    let p = h.state().session.project().unwrap();
+    assert!(p.sheet_symbols().is_empty());
+    assert_eq!(p.symbols().len(), 1);
+    assert!(p.wires().iter().all(|wire| !wire.endpoints().contains(&WireEndpoint::SheetPin(out))));
+    click(&mut h, "Undo");
+    crate::tests::assert_same_content(&before, &h.state().session.snapshot().unwrap());
+}
+
+/// M on a sheet the item selection holds alone leaves the unselected wire on its pin in place, whether
+/// the pointer is over the sheet or over empty canvas, and the ribbon's Move does the same.
+#[test]
+fn moving_a_lone_selected_sheet_disconnects_from_every_entry() {
+    use pcbcraft_engine::schematic::WireEndpoint;
+    for entry in ["over the sheet", "over empty canvas", "ribbon"] {
+        let (mut h, block, out) = sheet_harness();
+        h.state_mut().select(crate::Selection { sheets: std::collections::BTreeSet::from([block]), ..Default::default() });
+        h.run();
+        assert!(h.state().views.active.schematic.selection.single_sheet().is_some(), "{entry}");
+        let before = h.state().session.snapshot().unwrap();
+        let revision = h.state().session.revision();
+        let at = if entry == "over empty canvas" { point(&h, 0, -8) } else { point(&h, 0, 15) };
+        h.hover_at(at);
+        h.run();
+        if entry == "ribbon" {
+            crate::tests::click_tab(&mut h, "Capture");
+            click(&mut h, "Move selected object (M)");
+        } else {
+            h.key_press(Key::M);
+            h.run();
+        }
+        assert!(matches!(h.state().views.active.schematic.tool, Some(Tool::MoveItems { disconnect: true, pickup: true, .. })), "{entry}");
+        let drop = point(&h, 3, 17);
+        h.hover_at(drop);
+        h.run();
+        click_with(&mut h, drop, Modifiers::NONE);
+        assert_eq!(h.state().session.revision(), revision + 1, "{entry}: {:?}", h.state().message);
+        let p = h.state().session.project().unwrap();
+        assert_ne!(p.sheet_symbols()[0].at, before.sheet_symbols()[0].at, "{entry}");
+        assert!(p.wires().iter().all(|wire| !wire.endpoints().contains(&WireEndpoint::SheetPin(out))), "{entry}: the wire stays behind");
+        assert_eq!(p.wire_path(&p.wires()[0]), before.wire_path(&before.wires()[0]), "{entry}");
+    }
+}

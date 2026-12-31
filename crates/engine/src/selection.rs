@@ -38,6 +38,10 @@ pub struct Selection {
     /// Bus entries, `bus-entry-N`; like buses they carry no contact.
     #[serde(skip_serializing_if = "BTreeSet::is_empty")]
     pub bus_entries: BTreeSet<String>,
+    /// Hierarchical sheet symbols on this sheet, `sheet-symbol-N`. Their pins move with them,
+    /// and wires attached to those pins follow as they follow symbol pins.
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    pub sheets: BTreeSet<String>,
 }
 
 impl Selection {
@@ -86,6 +90,30 @@ impl Selection {
         Self { bus_entries: [format!("bus-entry-{id}")].into(), ..Self::default() }
     }
 
+    /// Select exactly one sheet symbol.
+    pub fn one_sheet(id: u64) -> Self {
+        Self { sheets: [format!("sheet-symbol-{id}")].into(), ..Self::default() }
+    }
+
+    /// The parent-side pins of the selected sheet symbols, by their child label IDs: the
+    /// `WireEndpoint::SheetPin` contacts that move with the selection.
+    pub(crate) fn sheet_pin_labels(&self, project: &Project) -> BTreeSet<u64> {
+        if self.sheets.is_empty() {
+            return BTreeSet::new();
+        }
+        project
+            .sheet_symbols()
+            .iter()
+            .filter(|block| self.sheets.contains(&format!("sheet-symbol-{}", block.id)))
+            .flat_map(|block| project.sheet_pins(block).map(|pin| pin.label.id).collect::<Vec<_>>())
+            .collect()
+    }
+
+    /// The sole sheet symbol, only when no other object is selected.
+    pub fn single_sheet(&self) -> Option<u64> {
+        if self.len() == 1 { self.sheets.first().and_then(|id| parse_id(id, "sheet-symbol-")) } else { None }
+    }
+
     /// The sole bus, only when no other object is selected.
     pub fn single_bus(&self) -> Option<u64> {
         if self.len() == 1 { self.buses.first().and_then(|id| parse_id(id, "bus-")) } else { None }
@@ -121,10 +149,11 @@ impl Selection {
             && self.graphics.is_subset(&other.graphics)
             && self.buses.is_subset(&other.buses)
             && self.bus_entries.is_subset(&other.bus_entries)
+            && self.sheets.is_subset(&other.sheets)
     }
 
     /// Total number of selected symbols, wires, named-net anchors, no-connect markers, texts,
-    /// drawings, buses and bus entries.
+    /// drawings, buses, bus entries and sheet symbols.
     pub fn len(&self) -> usize {
         self.symbols.len()
             + self.wires.len()
@@ -134,6 +163,7 @@ impl Selection {
             + self.graphics.len()
             + self.buses.len()
             + self.bus_entries.len()
+            + self.sheets.len()
     }
 
     /// Whether no item is selected.
@@ -165,6 +195,7 @@ impl Selection {
             (&mut result.graphics, &hits.graphics),
             (&mut result.buses, &hits.buses),
             (&mut result.bus_entries, &hits.bus_entries),
+            (&mut result.sheets, &hits.sheets),
         ] {
             for id in incoming {
                 if toggle && out.contains(id) {
@@ -198,6 +229,7 @@ impl Selection {
         self.wires.retain(|id| parse_id(id, "wire-").is_some_and(|id| project.wires.binary_search_by_key(&id, |wire| wire.ordinal).is_ok()));
         self.buses.retain(|id| parse_id(id, "bus-").is_some_and(|id| project.buses().iter().any(|bus| bus.id == id)));
         self.bus_entries.retain(|id| parse_id(id, "bus-entry-").is_some_and(|id| project.bus_entries().iter().any(|entry| entry.id == id)));
+        self.sheets.retain(|id| parse_id(id, "sheet-symbol-").is_some_and(|id| project.sheet_symbols().iter().any(|block| block.id == id)));
     }
 
     /// Parse as [`Self::parse`] does, with the `symbols` and `wires` lists optional as well: a
@@ -216,15 +248,14 @@ impl Selection {
     }
 
     /// Parse bounded canonical ID lists, rejecting extra fields and duplicate identities.
-    /// Optional `net_labels`, `no_connects`, `texts`, `graphics`, `buses` and `bus_entries` lists
-    /// extend the original symbol/wire contract.
+    /// Optional `net_labels`, `no_connects`, `texts`, `graphics`, `buses`, `bus_entries` and
+    /// `sheets` lists extend the original symbol/wire contract.
     /// Identities are checked for form only; [`Self::retain`] drops those absent from a project.
     pub fn parse(value: &Value) -> Option<Self> {
         let object = value.as_object()?;
-        if object
-            .keys()
-            .any(|key| !matches!(key.as_str(), "symbols" | "wires" | "net_labels" | "no_connects" | "texts" | "graphics" | "buses" | "bus_entries"))
-        {
+        if object.keys().any(|key| {
+            !matches!(key.as_str(), "symbols" | "wires" | "net_labels" | "no_connects" | "texts" | "graphics" | "buses" | "bus_entries" | "sheets")
+        }) {
             return None;
         }
         let read = |key: &str, prefix: &str, limit| -> Option<BTreeSet<String>> {
@@ -258,6 +289,7 @@ impl Selection {
         Some(Self {
             buses: optional("buses", "bus-", crate::buses::MAX_BUSES)?,
             bus_entries: optional("bus_entries", "bus-entry-", crate::buses::MAX_ENTRIES)?,
+            sheets: optional("sheets", "sheet-symbol-", crate::sheets::MAX_SHEETS)?,
             no_connects,
             symbols: read("symbols", "symbol-", MAX_SYMBOLS)?,
             wires: read("wires", "wire-", MAX_WIRES)?,
@@ -281,7 +313,7 @@ impl Selection {
         found.retain(project);
         if self.is_empty() || &found != self {
             Err(CommandError::InvalidParams(
-                "selection must contain existing symbols, wires, named-net anchors, no-connect markers, texts, drawings, buses or bus entries"
+                "selection must contain existing symbols, wires, named-net anchors, no-connect markers, texts, drawings, buses, bus entries or sheet symbols"
                     .to_owned(),
             ))
         } else {
@@ -316,7 +348,9 @@ impl Selection {
     /// with orthogonal end legs connecting them to the moved route. Selected buses and bus
     /// entries translate rigidly: they are no contact, so unselected buses, entries and bus
     /// labels stay where they are. An entry whose wire end would land on a no-connect mark is
-    /// refused, as Set Bus Entry refuses it. Any invalid item rejects all.
+    /// refused, as Set Bus Entry refuses it. Selected sheet symbols translate with their pins,
+    /// as Move Sheet moves one, so wires attached to those pins follow; a sheet that would leave
+    /// the schematic bounds refuses the move. Any invalid item rejects all.
     pub fn moved(&self, project: &Project, delta: Point) -> Result<Project, CommandError> {
         self.validate(project)?;
         self.validate_marker_owners(project)?;
@@ -328,6 +362,14 @@ impl Selection {
             if self.symbols.contains(&symbol.id()) {
                 symbol.position = translated(symbol.position, delta)?;
             }
+        }
+        if !self.sheets.is_empty() {
+            for block in Arc::make_mut(&mut next.sheet_mut().subsheets) {
+                if self.sheets.contains(&format!("sheet-symbol-{}", block.id)) {
+                    block.at = translated(block.at, delta)?;
+                }
+            }
+            next.validate_hierarchy().map_err(CommandError::InvalidParams)?;
         }
         for label in Arc::make_mut(&mut next.sheet_mut().net_labels) {
             if self.net_labels.contains(&label.object_id()) {
@@ -380,6 +422,8 @@ impl Selection {
     /// a candidate whose unselected wires would follow their pins over another net's label is refused.
     /// A followed wire keeps the fixed labels and power pins it passed through, and a connected
     /// grab that would pull a selected label off a wire left behind is refused.
+    /// Moved sheet pins that would land on other established nets are refused unless the
+    /// landing accepts joined nets, as Move Sheet refuses them.
     /// This disposable geometric candidate retains source identity records; publication through
     /// the shared session command reconciles net identities and numbers as one transaction.
     pub fn transformed(
@@ -403,6 +447,9 @@ impl Selection {
         let healing = healing.into();
         let next = moved.healed(&base, revision, healing)?;
         next.check_followed_wires(project, &self.wires, healing.landing)?;
+        if !self.sheets.is_empty() {
+            next.review_sheet_pins(project, healing.landing)?;
+        }
         Ok(next)
     }
 
@@ -584,9 +631,13 @@ impl Selection {
     /// Refuse to move a label off a directly contacted pin or a selected route off a power pin outside the selection,
     /// refuse to leave an unselected net or hierarchical label on another pin of a mirrored symbol,
     /// and refuse when a wire following its pins would run over a label, power pin or pin of
-    /// another net, or along another net's wire.
+    /// another net, or along another net's wire. Sheet symbols have no mirrored form, so a
+    /// selection holding one is refused.
     pub fn mirrored(&self, project: &Project, axis: MirrorAxis, revision: u64, landing: crate::wire::Landing) -> Result<Project, CommandError> {
         self.validate(project)?;
+        if !self.sheets.is_empty() {
+            return Err(CommandError::InvalidParams("Sheet symbols cannot be mirrored. Deselect them and mirror the rest.".into()));
+        }
         self.validate_marker_owners(project)?;
         let doubled = self.doubled_pivot(project, axis)?;
         let reflect = |point: Point| reflected(point, axis, doubled);
@@ -749,6 +800,7 @@ fn group_changed(project: &Project, next: &Project) -> bool {
         || next.graphics != project.graphics
         || next.buses != project.buses
         || next.bus_entries != project.bus_entries
+        || next.subsheets != project.subsheets
 }
 
 impl Session {
@@ -809,7 +861,9 @@ impl Session {
     /// Remove a validated group of components, wires, named anchors, buses and bus entries,
     /// incident wires, orphan junctions and unused live components together. With `keep_wires`, unselected
     /// wires attached to a deleted symbol stay and end at the former pin as a free endpoint;
-    /// wires attached to a deleted named anchor are still removed. Accepted footprints
+    /// wires attached to a deleted named anchor are still removed. Selected sheet symbols are
+    /// removed as Remove Sheet Symbol removes one: wires attached to their pins go with them,
+    /// whatever `keep_wires` says, and each child sheet stays in the project as a root sheet. Accepted footprints
     /// remain pending removal when a board baseline is enabled. A failure leaves
     /// every item and history entry unchanged.
     pub(crate) fn delete_items(&mut self, params: &Value) -> Result<(), CommandError> {
@@ -822,10 +876,12 @@ impl Session {
             next.remove_no_connect_attachment(target);
         }
         let deleted: BTreeSet<_> = project.symbols().iter().filter(|s| items.symbols.contains(&s.id())).map(|s| s.ordinal).collect();
+        let sheet_pins = items.sheet_pin_labels(project);
         Arc::make_mut(&mut next.sheet_mut().wires).retain(|wire| {
             !items.wires.contains(&wire.id())
                 && wire.endpoints().iter().all(|end| match end {
                     WireEndpoint::NetLabel(id) => !items.net_labels.contains(&format!("net-label-{id}")),
+                    WireEndpoint::SheetPin(id) => !sheet_pins.contains(id),
                     _ => true,
                 })
         });
@@ -841,6 +897,9 @@ impl Session {
         }
         if !items.bus_entries.is_empty() {
             Arc::make_mut(&mut next.sheet_mut().bus_entries).retain(|entry| !items.bus_entries.contains(&entry.object_id()));
+        }
+        if !items.sheets.is_empty() {
+            Arc::make_mut(&mut next.sheet_mut().subsheets).retain(|block| !items.sheets.contains(&format!("sheet-symbol-{}", block.id)));
         }
         Arc::make_mut(&mut next.sheet_mut().wires).retain(|wire| wire.terminals().iter().all(|pin| !deleted.contains(&pin.symbol)));
         Arc::make_mut(&mut next.units).retain(|_, symbol| !deleted.contains(symbol));

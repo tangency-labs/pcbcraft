@@ -499,7 +499,7 @@ impl Camera {
     }
 
     /// Canvas-relative bounds of the selected symbols, wire paths, named-net anchors, no-connect
-    /// markers, text notes, drawings, buses and bus entries at the current zoom. Nothing for an empty selection or stale IDs.
+    /// markers, text notes, drawings, buses, bus entries and sheet symbol outlines at the current zoom. Nothing for an empty selection or stale IDs.
     /// Label names need a painter to measure, so callers that frame them add those bounds.
     pub(crate) fn selection_bounds(&self, project: &Project, selection: &Selection) -> Rect {
         let mut bounds = Rect::NOTHING;
@@ -543,6 +543,12 @@ impl Camera {
             .flat_map(|entry| [entry.at, entry.wire_end()]);
         for point in buses.chain(entries) {
             bounds = bounds.union(Rect::from_pos(self.screen(point, rect)));
+        }
+        for block in project.sheet_symbols().iter().filter(|block| selection.sheets.contains(&format!("sheet-symbol-{}", block.id))) {
+            let size = project.sheet_symbol_size(block);
+            let corner =
+                pcbcraft_engine::schematic::Point { x_nm: block.at.x_nm.saturating_add(size.x_nm), y_nm: block.at.y_nm.saturating_add(size.y_nm) };
+            bounds = bounds.union(Rect::from_two_pos(self.screen(block.at, rect), self.screen(corner, rect)));
         }
         bounds
     }

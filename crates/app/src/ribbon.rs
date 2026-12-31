@@ -456,6 +456,7 @@ impl Action {
                         || app.views.active.schematic.selection.single_text().is_some()
                         || (self == Self::Move && app.views.active.schematic.selection.single_graphic().is_some())
                         || (self == Self::Move && app.views.active.schematic.selected_hierarchy.is_some())
+                        || (self == Self::Move && app.views.active.schematic.selection.single_sheet().is_some())
                         || (self == Self::Rotate
                             && matches!(app.views.active.schematic.selected_hierarchy, Some((crate::hierarchy::Kind::Label, _))))
                         || match app.views.active.schematic.selected_bus() {
@@ -470,7 +471,8 @@ impl Action {
                     && (app.views.active.schematic.selection.single_symbol().is_some()
                         || app.views.active.schematic.selection.single_text().is_some()
                         || app.views.active.schematic.selection.single_graphic().is_some()
-                        || app.views.active.schematic.selection.len() > 1
+                        // Sheet symbols have no mirrored form.
+                        || (app.views.active.schematic.selection.len() > 1 && app.views.active.schematic.selection.sheets.is_empty())
                         || matches!(app.views.active.schematic.selected_bus(), Some(crate::bus::Item::Entry(_)))
                         || app
                             .views
@@ -732,6 +734,19 @@ impl PcbApp {
                 {
                     if let Some(source) = self.views.active.input(&self.session) {
                         self.graphic_action(source, graphic, crate::sheet_graphics::Action::Move);
+                    }
+                } else if action == Action::Move
+                    && let Some(id) = self.views.active.schematic.selection.single_sheet()
+                {
+                    // As M does: a selection move that leaves attached wires in place.
+                    let origin = self
+                        .views
+                        .active
+                        .snapshot(&self.session)
+                        .and_then(|p| p.sheet_symbols().iter().find(|block| block.id == id).map(|block| block.at));
+                    if let (Some(source), Some(origin)) = (self.views.active.input(&self.session), origin) {
+                        let items = self.views.active.schematic.selection.clone();
+                        self.view_click(source, crate::schematic_canvas::Click::MoveItems { items, origin, pickup: true, disconnect: true });
                     }
                 } else if action == Action::Move
                     && let Some(item) = self.views.active.schematic.selected_bus()

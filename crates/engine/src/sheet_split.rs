@@ -217,8 +217,12 @@ fn check_new_sheet(project: &Project, params: &Value) -> Result<String, CommandE
     Ok(name)
 }
 
-/// Build the preview for a validated selection on the addressed sheet projection.
+/// Build the preview for a validated selection on the addressed sheet projection. A selection
+/// holding sheet symbols is refused: moving a sheet symbol into a new child is not supported.
 fn plan(project: &Project, items: &Selection, name: String) -> Result<Preview, CommandError> {
+    if !items.sheets.is_empty() {
+        return Err(CommandError::InvalidParams("Split Sheet cannot move sheet symbols. Deselect them first.".into()));
+    }
     let mut symbols = Vec::new();
     let mut moved = Moved::default();
     let mut parts = BTreeSet::new();

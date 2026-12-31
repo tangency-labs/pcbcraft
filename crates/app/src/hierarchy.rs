@@ -191,6 +191,8 @@ fn show_text(step: f32) -> bool {
 }
 
 /// Paint native hierarchy geometry with shared chrome colors, metrics and typography.
+/// Sheet symbols in `group_sheets`, the multi-object selection, take the selection accent as a
+/// lone selected sheet does, and are hatched while `moving_group` previews that selection.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn paint(
     painter: &Painter,
@@ -200,6 +202,8 @@ pub(super) fn paint(
     tool: Option<&Tool>,
     pointer: Option<Pos2>,
     selected: Option<(Kind, u64)>,
+    group_sheets: &std::collections::BTreeSet<String>,
+    moving_group: bool,
     hatch_unconfirmed_previews: bool,
     preview_selection: bool,
     preview_items: &std::collections::BTreeSet<(Kind, u64)>,
@@ -223,12 +227,14 @@ pub(super) fn paint(
         let at = moving.filter(|(kind, id, _)| *kind == Kind::Sheet && *id == Some(block.id)).and_then(|(_, _, at)| at).unwrap_or(block.at);
         let size = project.sheet_symbol_size(block);
         let bounds = Rect::from_min_max(camera.screen(at, rect), camera.screen(Point { x_nm: at.x_nm + size.x_nm, y_nm: at.y_nm + size.y_nm }, rect));
-        let color = if selected == Some((Kind::Sheet, block.id)) { tokens.accent } else { tokens.text };
+        let in_group = !group_sheets.is_empty() && group_sheets.contains(&Kind::Sheet.object_id(block.id));
+        let color = if selected == Some((Kind::Sheet, block.id)) || in_group { tokens.accent } else { tokens.text };
         let stroke = Stroke::new(theme::SCHEMATIC_SYMBOL_STROKE, color);
         let hatched = hatch_unconfirmed_previews
             && (moving_this
                 || resizing_sheet == Some(block.id)
                 || preview_items.contains(&(Kind::Sheet, block.id))
+                || (moving_group && in_group)
                 || (preview_selection && selected == Some((Kind::Sheet, block.id))));
         if hatched {
             pcbcraft_chrome::preview_style::hatched_rect(painter, bounds, color, false);
@@ -366,7 +372,7 @@ pub(super) fn bounds(painter: &Painter, project: &Project, camera: &Camera, rect
 }
 
 /// Derive the same screen rectangle for outlines, selection, title hit tests and handles.
-fn block_rect(project: &Project, block: &engine::SheetSymbol, camera: &Camera, rect: Rect) -> Rect {
+pub(super) fn block_rect(project: &Project, block: &engine::SheetSymbol, camera: &Camera, rect: Rect) -> Rect {
     let size = project.sheet_symbol_size(block);
     Rect::from_min_max(camera.screen(block.at, rect), camera.screen(Point { x_nm: block.at.x_nm + size.x_nm, y_nm: block.at.y_nm + size.y_nm }, rect))
 }
@@ -624,6 +630,10 @@ pub(super) fn hovered(project: &Project, camera: &Camera, ctx: &egui::Context, p
 
 /// Consume hierarchy placement, body/corner drags, shortcuts and menus before component selection.
 /// A nested result distinguishes an owned menu with no action from unrelated canvas input.
+/// A sheet symbol that belongs to the multi-object selection `group` leaves body drags, menus
+/// and shortcuts to that selection, so the whole group moves or is deleted. Shift, Ctrl or
+/// Command with a click or drag on a sheet body is left to ordinary selection, which adds or
+/// toggles the sheet or starts a box.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn input(
     ui: &mut Ui,
@@ -635,6 +645,7 @@ pub(super) fn input(
     tool: Option<&Tool>,
     enabled: bool,
     selected: Option<(Kind, u64)>,
+    group: &pcbcraft_engine::selection::Selection,
     filters: crate::selection_filters::Filters,
     keymap: &crate::keymap::Keymap,
     enter: bool,
@@ -688,6 +699,8 @@ pub(super) fn input(
     if tool.is_some() {
         return None;
     }
+    let grouped = |kind: Kind, id: u64| kind == Kind::Sheet && group.len() > 1 && group.sheets.contains(&kind.object_id(id));
+    let modified = ui.input(|i| i.modifiers.shift || i.modifiers.ctrl || i.modifiers.command);
     // A drag on a hierarchical label moves it, as a drag on a net label does.
     if enabled
         && response.drag_started_by(egui::PointerButton::Primary)
@@ -699,6 +712,7 @@ pub(super) fn input(
     }
     if enabled
         && filters.sheets
+        && !modified
         && response.drag_started_by(egui::PointerButton::Primary)
         && let Some(origin) = ui.input(|i| i.pointer.press_origin())
     {
@@ -713,7 +727,12 @@ pub(super) fn input(
             {
                 return Some(Some(drag));
             }
-            if corner.is_some() || hits_sheet(ui.painter(), bounds, project.child_name(block), camera.unit_step(), origin, Tokens::drawing().text) {
+            let body = hits_sheet(ui.painter(), bounds, project.child_name(block), camera.unit_step(), origin, Tokens::drawing().text);
+            // The selection's group move takes a drag on the body of a sheet it holds.
+            if corner.is_none() && body && grouped(Kind::Sheet, block.id) {
+                break;
+            }
+            if corner.is_some() || body {
                 let drag = Drag {
                     block: block.clone(),
                     start: camera.snap(origin, rect),
@@ -738,7 +757,10 @@ pub(super) fn input(
     let menu_id = response.id.with("hierarchy_target");
     let routed = enabled.then(|| crate::editor_workspace::routed_secondary(ui, rect)).flatten();
     if routed.is_some() || response.secondary_clicked() {
-        let target = routed.or_else(|| response.interact_pointer_pos()).and_then(|p| hit(project, camera, ui.ctx(), rect, p, filters));
+        let target = routed
+            .or_else(|| response.interact_pointer_pos())
+            .and_then(|p| hit(project, camera, ui.ctx(), rect, p, filters))
+            .filter(|(kind, id, _)| !grouped(*kind, *id));
         ui.data_mut(|data| match target {
             Some(value) => {
                 data.insert_temp(menu_id, value);
@@ -856,33 +878,47 @@ pub(super) fn input(
         return Some(pin_drag(ui.painter(), project, camera, rect, pointer, true));
     }
     let hovered = response.hover_pos().and_then(|p| hit(project, camera, ui.ctx(), rect, p, filters));
-    let (kind, id) =
-        hovered.map(|(kind, id, _)| (kind, id)).or_else(|| selected.filter(|(kind, id)| kind.allowed(filters) && kind.exists(project, *id)))?;
-    let action = if hovered.is_some() && kind == Kind::Sheet && response.double_clicked() {
-        Some(Action::Enter)
-    } else if keymap.consume(ui.ctx(), crate::keymap::SCHEMATIC_EDIT) {
-        Some(Action::Edit)
-    } else if keymap.consume(ui.ctx(), crate::keymap::SCHEMATIC_MOVE)
-        || (kind == Kind::SheetPin && keymap.consume(ui.ctx(), crate::keymap::SCHEMATIC_GRAB))
-    {
-        Some(Action::Move)
-    } else if keymap.consume_schematic_delete(ui.ctx()) {
-        Some(Action::Delete)
-    } else if kind != Kind::Sheet && keymap.consume(ui.ctx(), crate::keymap::SCHEMATIC_ROTATE) {
-        // A sheet symbol has no R, X or Y; labels and sheet pins take them.
-        Some(Action::Rotate)
-    } else if kind != Kind::Sheet && keymap.consume(ui.ctx(), crate::keymap::SCHEMATIC_MIRROR_X) {
-        Some(Action::Mirror(MirrorAxis::Horizontal))
-    } else if kind != Kind::Sheet && keymap.consume(ui.ctx(), crate::keymap::SCHEMATIC_MIRROR_Y) {
-        Some(Action::Mirror(MirrorAxis::Vertical))
-    } else {
-        None
-    };
-    if let Some(action) = action {
-        return Some(Some(Click::HierarchyAction(kind, id, action)));
+    // Keys over a sheet of the multi-object selection act on the whole selection.
+    let acting = hovered.filter(|(kind, id, _)| !grouped(*kind, *id));
+    let target = acting.map(|(kind, id, _)| (kind, id)).or_else(|| selected.filter(|(kind, id)| kind.allowed(filters) && kind.exists(project, *id)));
+    if let Some((kind, id)) = target {
+        // M over a sheet the item selection holds alone moves it as M does with the pointer
+        // elsewhere: as a selection move that leaves attached wires in place.
+        if kind == Kind::Sheet
+            && group.single_sheet() == Some(id)
+            && let Some(pointer) = response.hover_pos()
+            && keymap.consume(ui.ctx(), crate::keymap::SCHEMATIC_MOVE)
+        {
+            return Some(Some(Click::MoveItems { items: group.clone(), origin: camera.snap(pointer, rect), pickup: true, disconnect: true }));
+        }
+        let action = if acting.is_some() && kind == Kind::Sheet && !modified && response.double_clicked() {
+            Some(Action::Enter)
+        } else if keymap.consume(ui.ctx(), crate::keymap::SCHEMATIC_EDIT) {
+            Some(Action::Edit)
+        } else if keymap.consume(ui.ctx(), crate::keymap::SCHEMATIC_MOVE)
+            || (kind == Kind::SheetPin && keymap.consume(ui.ctx(), crate::keymap::SCHEMATIC_GRAB))
+        {
+            Some(Action::Move)
+        } else if keymap.consume_schematic_delete(ui.ctx()) {
+            Some(Action::Delete)
+        } else if kind != Kind::Sheet && keymap.consume(ui.ctx(), crate::keymap::SCHEMATIC_ROTATE) {
+            // A sheet symbol has no R, X or Y; labels and sheet pins take them.
+            Some(Action::Rotate)
+        } else if kind != Kind::Sheet && keymap.consume(ui.ctx(), crate::keymap::SCHEMATIC_MIRROR_X) {
+            Some(Action::Mirror(MirrorAxis::Horizontal))
+        } else if kind != Kind::Sheet && keymap.consume(ui.ctx(), crate::keymap::SCHEMATIC_MIRROR_Y) {
+            Some(Action::Mirror(MirrorAxis::Vertical))
+        } else {
+            None
+        };
+        if let Some(action) = action {
+            return Some(Some(Click::HierarchyAction(kind, id, action)));
+        }
     }
+    // Shift, Ctrl or Command with a click on a sheet body adds or toggles it in the selection.
     if let Some((kind, id, _)) = hovered
         && response.clicked()
+        && !(kind == Kind::Sheet && modified)
         && let Some(pointer) = response.hover_pos()
     {
         let hits_anchor = |at| camera.screen(at, rect).distance_sq(pointer) <= theme::SCHEMATIC_PIN_HIT_RADIUS.powi(2);
@@ -1249,7 +1285,20 @@ mod tests {
         let tool = Tool::Hierarchy { kind: Kind::Label, id: None, offset: Vec2::ZERO, revision: 0, held: false };
         let mut output = ctx.run_ui(Default::default(), |ui| {
             let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(400., 300.));
-            paint(ui.painter(), rect, &Camera::default(), &project, Some(&tool), Some(rect.center()), None, false, false, &Default::default());
+            paint(
+                ui.painter(),
+                rect,
+                &Camera::default(),
+                &project,
+                Some(&tool),
+                Some(rect.center()),
+                None,
+                &Default::default(),
+                false,
+                false,
+                false,
+                &Default::default(),
+            );
         });
         output.textures_delta.clear();
         pcbcraft_chrome::theme::apply(&ctx, true);

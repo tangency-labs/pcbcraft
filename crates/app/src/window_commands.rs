@@ -904,7 +904,9 @@ mod live {
                     buses["maxItems"] = json!(pcbcraft_engine::buses::MAX_BUSES);
                     let mut bus_entries = ids.clone();
                     bus_entries["maxItems"] = json!(pcbcraft_engine::buses::MAX_ENTRIES);
-                    json!({"type": "object", "properties": {"symbols": ids, "wires": ids, "net_labels": labels, "graphics": graphics, "buses": buses, "bus_entries": bus_entries, "no_connects": pcbcraft_engine::selection::Selection::marker_schema()}, "required": ["symbols", "wires"], "additionalProperties": false})
+                    let mut sheets = ids.clone();
+                    sheets["maxItems"] = json!(pcbcraft_engine::sheets::MAX_SHEETS);
+                    json!({"type": "object", "properties": {"symbols": ids, "wires": ids, "net_labels": labels, "graphics": graphics, "buses": buses, "bus_entries": bus_entries, "sheets": sheets, "no_connects": pcbcraft_engine::selection::Selection::marker_schema()}, "required": ["symbols", "wires"], "additionalProperties": false})
                 }
                 Self::Footprints => ids,
             }
@@ -2332,7 +2334,7 @@ mod live {
         WindowCommand {
             id: "view.select",
             title: "Select",
-            summary: "Replace a schematic view's selection with these symbols, wires, named-net anchors and no-connect markers, as clicking does. Empty lists clear it. Other views highlight it under the Follow selection setting. PCB views take view.select_footprints.",
+            summary: "Replace a schematic view's selection with these symbols, wires, named-net anchors, sheet symbols and no-connect markers, as clicking does. Empty lists clear it. Other views highlight it under the Follow selection setting. PCB views take view.select_footprints.",
             params: &[VIEW, Param { name: "items", summary: "IDs from inspect_project", required: true, kind: Kind::Selection }],
         },
         WindowCommand {
@@ -4926,6 +4928,18 @@ mod live {
             assert_eq!(schema["properties"]["bus_entries"]["maxItems"], json!(pcbcraft_engine::buses::MAX_ENTRIES));
             let select = CATALOG.iter().find(|command| command.id == "view.select").unwrap();
             let items = json!({"symbols":[],"wires":[],"buses":["bus-1"],"bus_entries":["bus-entry-2"]});
+            assert!(select.check(&json!({"view":0,"items":items})).is_ok());
+            assert!(pcbcraft_engine::selection::Selection::parse(&items).is_some());
+        }
+
+        /// The published selection schema lists sheet symbols with the limit `Selection::parse`
+        /// enforces, so a client can select them for group moves and deletes (#2113).
+        #[test]
+        fn selection_schema_lists_sheet_symbols() {
+            let schema = Kind::Selection.schema();
+            assert_eq!(schema["properties"]["sheets"]["maxItems"], json!(pcbcraft_engine::sheets::MAX_SHEETS));
+            let select = CATALOG.iter().find(|command| command.id == "view.select").unwrap();
+            let items = json!({"symbols":[],"wires":[],"sheets":["sheet-symbol-3"]});
             assert!(select.check(&json!({"view":0,"items":items})).is_ok());
             assert!(pcbcraft_engine::selection::Selection::parse(&items).is_some());
         }

@@ -3157,6 +3157,7 @@ impl PcbApp {
                         && (self.views.active.schematic.selection.len() > 1
                             || self.views.active.schematic.selection.single_wire().is_some()
                             || self.views.active.schematic.selection.single_graphic().is_some()
+                            || !self.views.active.schematic.selection.sheets.is_empty()
                             || self.views.active.schematic.selected_bus().is_some())
                     {
                         moving = false;
@@ -3658,7 +3659,7 @@ impl PcbApp {
         }
     }
 
-    /// Select supported items on the focused sheet, buses and bus entries included, respecting
+    /// Select supported items on the focused sheet, buses, bus entries and sheet symbols included, respecting
     /// its category filters. No model data or revision changes; cross-probe highlights never
     /// supply editing targets.
     fn select_all_schematic(&mut self) {
@@ -3672,6 +3673,7 @@ impl PcbApp {
             graphics: project.graphics().iter().map(|graphic| graphic.object_id()).collect(),
             buses: project.buses().iter().map(|bus| bus.object_id()).collect(),
             bus_entries: project.bus_entries().iter().map(|entry| entry.object_id()).collect(),
+            sheets: project.sheet_symbols().iter().map(|block| format!("sheet-symbol-{}", block.id)).collect(),
         };
         self.views.active.filters.retain(&mut selected, Some(&project));
         self.select(selected);
