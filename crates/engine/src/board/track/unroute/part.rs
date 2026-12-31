@@ -649,6 +649,32 @@ async fn exclusive_arms(
                 candidates.remove(&neighbor)
             })
             .await;
+        let mut redundant_vias = Vec::new();
+        for &node in boundary.keys() {
+            yield_unit().await;
+            if junction_vias.get(node) != Some(&true) {
+                continue;
+            }
+            let mut pad_only = false;
+            let mut all_covered = true;
+            for neighbor in contacts.contacts(node, false).await {
+                yield_unit().await;
+                if protected.get(neighbor) == Some(&true) {
+                    if neighbor < pads && boundary.contains_key(&neighbor) {
+                        pad_only = true;
+                    } else {
+                        all_covered = false;
+                        break;
+                    }
+                }
+            }
+            if pad_only && all_covered {
+                redundant_vias.push(node);
+            }
+        }
+        for node in redundant_vias {
+            boundary.remove(&node);
+        }
         let needs_junction = boundary.len() > 1 || boundary.first_key_value().is_some_and(|(&node, _)| track(node).is_some());
         if needs_junction && !one_junction(contacts, lands, tracks, vias, &boundary).await {
             continue;
