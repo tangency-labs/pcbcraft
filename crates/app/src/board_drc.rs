@@ -1340,8 +1340,8 @@ impl Drc {
                 }
                 // Manual page turns and new filters start at the first row, even after
                 // stepping backwards scrolled this page to its last finding. Size the inner
-                // scroll area from the card's maximum body height rather than the outer
-                // auto-shrinking clip rect, which would otherwise ratchet down each frame.
+                // scroll area from the card's maximum body height, not its drawn height, which
+                // shrinks with the list, and never make it taller than the visible card.
                 let outer_clip = ui.clip_rect();
                 let controls_height = (ui.next_widget_position().y - body_top).max(0.);
                 let viewport_cap = if outer_clip.height() > 0. { outer_clip.height().min(max_body) } else { max_body };
