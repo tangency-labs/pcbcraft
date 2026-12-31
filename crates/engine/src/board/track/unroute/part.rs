@@ -554,6 +554,13 @@ async fn reserve_paths(
 /// Remove only selected-pad branches with at most one attachment to the reserved network.
 /// Preserve a component that may bypass retained copper, including any spur. Count
 /// physical junctions, not graph vertices: multiple copper items can meet at one site.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RetainedContact {
+    PadGroup(usize),
+    Via(usize),
+    TrackSite(usize, Point),
+}
+
 async fn exclusive_arms(
     contacts: &Contacts,
     lands: &[Land],
@@ -564,33 +571,65 @@ async fn exclusive_arms(
     selected: impl Fn(usize) -> bool,
 ) -> BTreeSet<usize> {
     let pads = lands.len();
+    let via_start = pads + tracks.len();
     let track = |node: usize| node.checked_sub(pads).and_then(|index| tracks.get(index));
-    let mut protected_sites = BTreeMap::<usize, Vec<(usize, Point)>>::new();
+    let mut junction_vias = vec![false; protected.len()];
+    let mut retained_seeds = Vec::new();
     for &node in island {
         yield_unit().await;
-        if protected.get(node) != Some(&true) {
+        if protected.get(node) == Some(&true) {
+            retained_seeds.push(node);
+        }
+    }
+    contacts
+        .walk_from(retained_seeds, |_, neighbor| {
+            if neighbor >= via_start
+                && protected.get(neighbor) == Some(&false)
+                && junction_vias.get(neighbor) == Some(&false)
+            {
+                junction_vias[neighbor] = true;
+                true
+            } else {
+                false
+            }
+        })
+        .await;
+    let mut retained_contacts = BTreeMap::<usize, Vec<RetainedContact>>::new();
+    for &node in island {
+        yield_unit().await;
+        let is_protected = protected.get(node) == Some(&true);
+        let is_junction_via = junction_vias.get(node) == Some(&true);
+        if !is_protected && !is_junction_via {
             continue;
         }
+        let pad_key = (node < pads).then(|| contacts.pad_nodes(node).into_iter().min().unwrap_or(node));
         for neighbor in contacts.contacts(node, false).await {
             yield_unit().await;
-            if neighbor >= pads
-                && protected.get(neighbor) == Some(&false)
-                && let Some(site) = protected_site(lands, tracks, vias, node, neighbor)
-            {
-                protected_sites.entry(neighbor).or_default().push((node, site));
+            if neighbor < pads || protected.get(neighbor) != Some(&false) || junction_vias.get(neighbor) == Some(&true) {
+                continue;
+            }
+            let contact = if let Some(group) = pad_key {
+                Some(RetainedContact::PadGroup(group))
+            } else if node >= via_start {
+                Some(RetainedContact::Via(node))
+            } else {
+                protected_site(lands, tracks, vias, node, neighbor).map(|site| RetainedContact::TrackSite(node, site))
+            };
+            if let Some(contact) = contact {
+                retained_contacts.entry(neighbor).or_default().push(contact);
             }
         }
     }
-    let shares_protected_site = |a: usize, b: usize| {
-        let (Some(sa), Some(sb)) = (protected_sites.get(&a), protected_sites.get(&b)) else {
+    let shares_retained_contact = |a: usize, b: usize| {
+        let (Some(sa), Some(sb)) = (retained_contacts.get(&a), retained_contacts.get(&b)) else {
             return false;
         };
-        sa.iter().any(|site| sb.contains(site))
+        sa.iter().any(|contact| sb.contains(contact))
     };
     let mut candidates = BTreeSet::new();
     for &node in island {
         yield_unit().await;
-        if protected.get(node) == Some(&false) {
+        if protected.get(node) == Some(&false) && junction_vias.get(node) != Some(&true) {
             candidates.insert(node);
         }
     }
@@ -600,11 +639,11 @@ async fn exclusive_arms(
         let mut boundary = BTreeMap::<_, Vec<_>>::new();
         let branch = contacts
             .walk_from(vec![root], |node, neighbor| {
-                if protected.get(neighbor) == Some(&true) {
+                if protected.get(neighbor) == Some(&true) || junction_vias.get(neighbor) == Some(&true) {
                     boundary.entry(neighbor).or_default().push(node);
                     return false;
                 }
-                if shares_protected_site(node, neighbor) {
+                if shares_retained_contact(node, neighbor) {
                     return false;
                 }
                 candidates.remove(&neighbor)
