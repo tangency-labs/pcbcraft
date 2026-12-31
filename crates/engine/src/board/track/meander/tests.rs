@@ -470,6 +470,22 @@ fn low_round_bumps_are_waves_of_the_same_radius() {
     assert!(plan(&Spec { amplitude_min_nm: Some(9_999), ..little }).unwrap_err().contains("at least 10000 nm"));
 }
 
+/// With a largest height below the half circle, a length between what whole counts of bumps of that
+/// height add is met by lower waves, in both layouts.
+#[test]
+fn low_waves_reach_every_length_between_bump_counts() {
+    let tight = Spec { width_nm: 150_000, spacing_nm: 450_000, amplitude_max_nm: 300_000, ..round(1) };
+    let most = capacity(&tight).unwrap();
+    for layout in [Layout::Spread, Layout::Packed] {
+        for tenth in 1..=10 {
+            let wanted = most * tenth / 10;
+            let plan = plan(&Spec { add_nm: wanted, layout, ..tight }).unwrap();
+            assert!(plan.amplitude_nm.1 <= 300_000, "{layout:?} {wanted}: {plan:?}");
+            assert!((plan.added_nm - wanted as f64).abs() <= 2. * plan.bumps as f64, "{layout:?}: {} for {wanted}", plan.added_nm);
+        }
+    }
+}
+
 /// A bump pitch sets the distance between bumps in both layouts, and one the spacing does not
 /// allow is refused with the least that works.
 #[test]
