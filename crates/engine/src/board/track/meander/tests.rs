@@ -398,8 +398,10 @@ fn round_bumps_reach_the_length_and_keep_the_spacing() {
                     let plan = plan(&Spec { end: Point { x_nm, y_nm }, side, layout, spacing_nm, ..round(add) }).unwrap();
                     assert!((plan.added_nm - add as f64).abs() < 100., "{} for {add}", plan.added_nm);
                     let pieces = chords(&plan);
+                    // Pieces less than half a circle apart along the path are parts of one curve.
+                    let turn = std::f64::consts::PI * plan.chamfer_nm as f64 - 25.;
                     for i in 0..pieces.len() {
-                        for j in i + 3..pieces.len() {
+                        for j in (i + 3..pieces.len()).filter(|&j| pieces[i + 1..j].iter().map(|piece| polyline_length(piece)).sum::<f64>() >= turn) {
                             let near = |a: &[Point], b: &[Point]| segment_distance(a[0], a[1], b[0], b[1]);
                             let gap = pieces[i].windows(2).flat_map(|a| pieces[j].windows(2).map(move |b| near(a, b))).fold(f64::INFINITY, f64::min);
                             assert!(gap >= (200_000 + spacing_nm) as f64 - 25., "pieces {i} and {j} are {gap} nm apart: {plan:?}");
