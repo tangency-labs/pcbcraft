@@ -256,6 +256,16 @@ impl Search {
     }
 }
 
+/// Net labels and hierarchical pins both need a valid declaration when
+/// replacing a bus name. Retain the attempted text for the dry-run report.
+fn replacement_name(name: String, bus: bool) -> Result<String, (String, String)> {
+    let invalid_bus = || bus.then(|| net_labels::bus::members(&name).err()).flatten();
+    match name_refusal(&name).or_else(invalid_bus) {
+        Some(refusal) => Err((name, refusal)),
+        None => Ok(name),
+    }
+}
+
 /// Why a label cannot take `name`, if it cannot.
 fn name_refusal(name: &str) -> Option<String> {
     hierarchy::check_label_name(name)
@@ -334,17 +344,12 @@ impl Project {
             };
             for label in sheet.net_labels.iter() {
                 add(Kind::NetLabels, Address::new(label.object_id()), None, &label.name, &|name| {
-                    let members = || (label.style == net_labels::Style::Bus).then(|| net_labels::bus::members(&name).err()).flatten();
-                    match name_refusal(&name).or_else(members) {
-                        Some(refusal) => Err((name, refusal)),
-                        None => Ok(name),
-                    }
+                    replacement_name(name, label.style == net_labels::Style::Bus)
                 })?;
             }
             for label in sheet.labels.iter() {
-                add(Kind::HierarchicalLabels, Address::new(format!("label-{}", label.id)), None, &label.name, &|name| match name_refusal(&name) {
-                    Some(refusal) => Err((name, refusal)),
-                    None => Ok(name),
+                add(Kind::HierarchicalLabels, Address::new(format!("label-{}", label.id)), None, &label.name, &|name| {
+                    replacement_name(name, label.bus)
                 })?;
             }
             for note in sheet.texts.iter() {
@@ -454,8 +459,8 @@ impl Project {
         review
     }
 
-    /// Refuse changed hierarchical labels that would share a name with another one on their
-    /// sheet, counting the names as they are once all of `matches` are applied.
+    /// Check final electrical names and visible pin names separately, as the
+    /// hierarchy validator does. A caption survives changes to the declaration.
     fn refuse_shared_names(&self, matches: &[Match], refused: &mut BTreeMap<Address, String>) {
         let renamed: BTreeMap<_, _> = matches
             .iter()
@@ -467,10 +472,13 @@ impl Project {
         }
         for sheet in self.sheets.iter() {
             let mut named = BTreeMap::<&str, Vec<u64>>::new();
+            let mut visible = BTreeMap::<&str, Vec<u64>>::new();
             for label in sheet.labels.iter() {
-                named.entry(renamed.get(&label.id).map_or(label.name.as_str(), |found| found.new.as_str())).or_default().push(label.id);
+                let name = renamed.get(&label.id).map_or(label.name.as_str(), |found| found.new.as_str());
+                named.entry(name).or_default().push(label.id);
+                visible.entry(label.bus_caption.as_deref().unwrap_or(name)).or_default().push(label.id);
             }
-            for (name, labels) in named.iter().filter(|(_, labels)| labels.len() > 1) {
+            for (name, labels) in named.iter().chain(&visible).filter(|(_, labels)| labels.len() > 1) {
                 for found in labels.iter().filter_map(|id| renamed.get(id)) {
                     refused.insert(found.address.clone(), format!("Two hierarchical labels on {} would be named {name}.", sheet.sheet_name));
                 }
@@ -582,7 +590,9 @@ impl Session {
             return Err(CommandError::InvalidParams(format!("{}: {refusal}", found.address.id)));
         }
         if refused.is_none() && !matches.is_empty() {
-            let prepared = self.prepare_change(project.with_replacements(&matches.iter().collect::<Vec<_>>())?)?;
+            let candidate = project.with_replacements(&matches.iter().collect::<Vec<_>>())?;
+            candidate.validate_hierarchy().map_err(CommandError::InvalidParams)?;
+            let prepared = self.prepare_change(candidate)?;
             crate::persistence::encode_documents(prepared.snapshot.clone()).map_err(CommandError::InvalidParams)?;
             if !dry_run {
                 self.publish(prepared);

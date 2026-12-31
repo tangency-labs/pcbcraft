@@ -84,7 +84,7 @@ impl Session {
         }
 
         let graph = sheet.borrowed_electrical_connectivity();
-        let declaration = Declaration::parse(&label.name).map_err(CommandError::InvalidParams)?;
+        let declaration = sheet.bus_declaration(&label.name).map_err(CommandError::InvalidParams)?;
         let resolved: Vec<_> = declaration
             .members
             .iter()
@@ -100,6 +100,30 @@ impl Session {
 }
 
 impl Project {
+    /// Expand the authored grammar before resolving each scalar member. A
+    /// variable value is a net name, never a second declaration to parse.
+    pub(crate) fn bus_declaration(&self, name: &str) -> Result<Declaration, String> {
+        let mut declaration = Declaration::parse(name)?;
+        for member in &mut declaration.members {
+            if let std::borrow::Cow::Owned(resolved) = self.resolved_net_name(member) {
+                *member = resolved;
+            }
+        }
+        Ok(declaration)
+    }
+
+    /// A projected port keeps the child sheet's variable bindings on both
+    /// sides of the interface, including sheet-specific title and page fields.
+    pub(crate) fn port_declaration(&self, label: &crate::hierarchy::Label) -> Result<Declaration, String> {
+        if label.name.contains("${")
+            && let Some(block) = self.sheet_symbols().iter().find(|block| self.sheet_pins(block).any(|pin| pin.label.id == label.id))
+            && let Some(child) = self.child_sheet(block.id).and_then(|target| self.for_sheet(target))
+        {
+            return child.bus_declaration(&label.name);
+        }
+        self.bus_declaration(&label.name)
+    }
+
     /// The first same-sheet anchor that gives a member name its net: an ordinary label, a
     /// hierarchical label, a power symbol, or a pin of a sheet symbol placed on this sheet.
     /// Every label or power anchor of one name on a sheet is already joined, so any of them

@@ -15,10 +15,11 @@ struct Paths {
 impl Paths {
     /// A hierarchical label and its parent pin share an ID. On one valid
     /// trunk, join only the full member names present on both ports.
-    fn attach(&mut self, label: &hierarchy::Label, local: &BTreeMap<String, WireEndpoint>, trunk: &mut BTreeMap<String, usize>) {
+    fn attach(&mut self, view: &Project, label: &hierarchy::Label, local: &BTreeMap<String, WireEndpoint>, trunk: &mut BTreeMap<String, usize>) {
         let slots = self.slots.entry(label.id).or_insert_with(|| {
-            bus::members(&label.name)
+            view.port_declaration(label)
                 .unwrap_or_default()
+                .members
                 .into_iter()
                 .map(|name| {
                     let slot = self.parent.len();
@@ -57,8 +58,8 @@ impl Paths {
 
 /// A narrower declaration is legal only when its complete member set is
 /// explicitly grouped on the full bus. A common prefix or overlap is insufficient.
-fn trunk_members<'a>(names: impl Iterator<Item = &'a String>) -> (BusStatus, Vec<String>) {
-    let Ok(declarations) = names.map(|n| bus::Declaration::parse(n)).collect::<Result<Vec<_>, _>>() else {
+fn trunk_members(names: impl Iterator<Item = Result<bus::Declaration, String>>) -> (BusStatus, Vec<String>) {
+    let Ok(declarations) = names.collect::<Result<Vec<_>, _>>() else {
         return (BusStatus::LabelConflict, Vec::new());
     };
     // Preserve the first full declaration's written order for inspection.
@@ -111,7 +112,7 @@ impl Project {
                     .filter(|label| label.style == Style::Bus && group.iter().any(|&i| self.buses[i].contains(label.at)))
                     .collect();
                 let ports: Vec<_> = self.attached_ports(group).collect();
-                let names = labels.iter().map(|l| &l.name).chain(ports.iter().map(|l| &l.name));
+                let names = labels.iter().map(|l| self.bus_declaration(&l.name)).chain(ports.iter().map(|l| self.port_declaration(l)));
                 let (status, members) = trunk_members(names);
                 BusGroup {
                     buses: group.iter().map(|&i| self.buses[i].object_id()).collect(),
@@ -143,7 +144,7 @@ impl Project {
                 local.entry(name.into_owned()).or_insert(end);
             }
             for port in view.hierarchical_labels().iter().filter(|p| p.bus) {
-                paths.attach(port, &local, &mut BTreeMap::new());
+                paths.attach(&view, port, &local, &mut BTreeMap::new());
             }
             let groups = view.bus_groups();
             for (group, spec) in groups.iter().zip(view.bus_declarations(&groups)) {
@@ -152,7 +153,7 @@ impl Project {
                 }
                 let mut trunk = BTreeMap::new();
                 for port in view.attached_ports(group) {
-                    paths.attach(port, &local, &mut trunk);
+                    paths.attach(&view, port, &local, &mut trunk);
                 }
             }
         }
@@ -171,6 +172,35 @@ impl Project {
         self.bus_paths(first_sheet).resolve(|edge| links.push(edge));
     }
 
+    /// Names a new scalar label here would reach through a port. A child
+    /// declaration is local even without a trunk. A projected pin needs a
+    /// valid attached trunk, and an empty member path never produces a warning.
+    pub(crate) fn connected_bus_members(&self) -> BTreeSet<String> {
+        if self.bus_ports().next().is_none() {
+            return BTreeSet::new();
+        }
+        let mut ports: BTreeSet<_> = self.hierarchical_labels().iter().filter(|label| label.bus).map(|label| label.id).collect();
+        let groups = self.bus_groups();
+        for (group, spec) in groups.iter().zip(self.bus_declarations(&groups)) {
+            if spec.status == BusStatus::Named {
+                ports.extend(self.attached_ports(group).map(|port| port.id));
+            }
+        }
+        let mut paths = self.bus_paths(0);
+        let contacts = paths.resolve(|_| {});
+        let graph = self.borrowed_electrical_connectivity();
+        let mut names = BTreeSet::new();
+        for port in ports {
+            let Some(slots) = paths.slots.get(&port) else { continue };
+            for (name, &slot) in slots {
+                if contacts.get(&root(&mut paths.parent, slot)).is_some_and(|&end| graph.overview_net_index(end).is_some()) {
+                    names.insert(name.clone());
+                }
+            }
+        }
+        names
+    }
+
     /// Report actual scalar nets even on pass-through sheets with no local anchors.
     pub(super) fn inspected_bus_ports(&self) -> Vec<Value> {
         if self.bus_ports().next().is_none() {
@@ -181,7 +211,7 @@ impl Project {
         let graph = self.borrowed_electrical_connectivity();
         self.bus_ports()
             .map(|(label, at)| {
-                let declaration = bus::Declaration::parse(&label.name).unwrap_or_default();
+                let declaration = self.port_declaration(label).unwrap_or_default();
                 let members: Vec<_> = declaration
                     .members
                     .iter()

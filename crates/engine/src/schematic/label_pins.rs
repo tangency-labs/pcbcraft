@@ -342,13 +342,13 @@ impl Project {
     }
 
     /// The new names that join something: those on several of the new labels, with their pins,
-    /// and those an anchor the new labels connect to by name already has.
+    /// and those already reachable by name through scalar anchors or bus ports.
     fn joined_names(&self, kind: Kind, additions: &[Addition]) -> (BTreeMap<String, Vec<String>>, BTreeSet<String>) {
         let mut pins = BTreeMap::<String, Vec<String>>::new();
         for addition in additions {
             pins.entry(self.resolved_net_name(&addition.name).into_owned()).or_default().push(addition.terminal.number().to_owned());
         }
-        let mut taken = BTreeSet::new();
+        let mut taken = self.connected_bus_members();
         for info in self.sheets() {
             let own = info.target == self.sheet_target();
             if !own && kind != Kind::Global {

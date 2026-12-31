@@ -1271,3 +1271,67 @@ fn host_trunk_must_not_short_copied_bus_ports() {
         }
     }
 }
+
+/// A flat selection cannot carry its own trunk. A child symbol alone must
+/// not keep a copied local name that would short to a destination label.
+#[test]
+fn flat_copy_isolates_a_local_named_like_a_projected_member() {
+    let mut source = session();
+    let root = source.project().unwrap().sheet_target();
+    port_fixture(&mut source, root, 40 * G, "Receiver", "D[0..1]");
+    local_member(&mut source, root, "D0", 20 * G);
+    let view = source.snapshot().unwrap();
+    let args = json!({"sheet":root.id(),"name":"Flat","objects":[format!("sheet-symbol-{}",view.sheet_symbols()[0].id)],
+        "items":{"symbols":[view.symbols()[0].id()],"net_labels":[view.net_labels()[0].object_id()],"wires":[]}});
+    let block = apply(&mut source, "schematic.capture_block", args);
+    let mut dest = session();
+    let sheet = dest.project().unwrap().sheet_target();
+    let original = local_member(&mut dest, sheet, "D0", 0);
+    apply(&mut dest, "schematic.insert_block", json!({"text":block["block"],"x_nm":100*G,"y_nm":100*G}));
+    let project = dest.project().unwrap();
+    assert_eq!(project.net_labels()[1].name, "D0~1");
+    let copied = project.symbols()[1].terminals()[0];
+    assert!(!project.electrical_connectivity().net_for(original).unwrap().contains(&copied));
+}
+
+/// Each pin resolves its declaration on the owning sheet, including when
+/// inspected on the parent alongside a literal declaration of the same bus.
+#[test]
+fn variable_and_literal_members_share_one_electrical_path() {
+    for (name, variable) in [("{${SIGNAL} CLK}", "${SIGNAL}"), ("{D0 CLK}", "${SIGNAL}"), ("{${TITLE} CLK}", "${TITLE}")] {
+        let mut s = session();
+        let main = s.project().unwrap().sheet_target();
+        let (child, pin) = port_fixture(&mut s, main, 20 * G, "Receiver", name);
+        apply(&mut s, crate::parameters::SET, json!({"scope":"project","name":"SIGNAL","value":"D0"}));
+        apply(&mut s, crate::parameters::SET, json!({"scope":"sheet","sheet":child.id(),"name":"Title","value":"D0"}));
+        let a = local_member(&mut s, main, "D0", 20 * G);
+        let b = local_member(&mut s, child, variable, 20 * G);
+        apply(&mut s, DRAW, json!({"sheet":main.id(),"points":[pin,point(pin.x_nm-10*G,pin.y_nm)]}));
+        for (sheet, bus_name, at) in [(main, "{D0 CLK}", pin), (child, name, Point { x_nm: 0, y_nm: 30 * G })] {
+            apply(&mut s, net_labels::ADD, json!({"sheet":sheet.id(),"style":"bus","name":bus_name,"x_nm":at.x_nm,"y_nm":at.y_nm}));
+            let id = s.project().unwrap().for_sheet(sheet).unwrap().net_labels().last().unwrap().object_id();
+            let info = s.execute(bus::INSPECT, &json!({"sheet":sheet.id(),"id":id})).unwrap();
+            assert_eq!(info["members"][0]["net"], "D0", "{info}");
+        }
+        assert_eq!(inspect_sheet(&mut s, main)["ports"][0]["members"][0]["net"], "D0");
+        assert!(s.project().unwrap().electrical_connectivity().net_for(a).unwrap().contains(&b));
+    }
+}
+
+/// Existing-net warnings include only bus paths with an actual scalar contact.
+#[test]
+fn pin_label_preview_warns_for_a_member_on_the_parent() {
+    let mut s = session();
+    let main = s.project().unwrap().sheet_target();
+    let (child, pin) = port_fixture(&mut s, main, 20 * G, "Receiver", "D[0..1]");
+    local_member(&mut s, main, "D0", 20 * G);
+    apply(&mut s, PLACE_RESISTOR, json!({"sheet":child.id(),"x_nm":20*G,"y_nm":20*G}));
+    let view = s.project().unwrap().for_sheet(child).unwrap();
+    let id = view.symbols()[0].id();
+    let query = json!({"symbol":id,"pins":[{"pin":"1","name":"D0"},{"pin":"2","name":"D1"}],"style":"local"});
+    assert!(view.preview_pin_labels(&query).unwrap().existing.is_empty());
+    apply(&mut s, DRAW, json!({"sheet":main.id(),"points":[pin,point(pin.x_nm-10*G,pin.y_nm)]}));
+    let view = s.project().unwrap().for_sheet(child).unwrap();
+    let preview = view.preview_pin_labels(&query).unwrap();
+    assert_eq!(preview.existing.into_iter().collect::<Vec<_>>(), ["D0"]);
+}

@@ -445,19 +445,18 @@ fn copied_sheet_anchors(context: &Project, view: &Project, original: Option<&Sch
     // A copied port's members retain their spelling on the new sheet. A group
     // label can contain unrelated prefixes, so preserve those members as well.
     for label in view.hierarchical_labels().iter().skip(old_labels).filter(|l| l.bus) {
-        anchors.extend(crate::net_labels::bus::members(&label.name).unwrap_or_default());
-    }
-    // Only copied sheet symbols expose child members to this fragment. A pre-existing
-    // destination pin must not prevent isolation of an unrelated copied local label.
-    let old_blocks = original.map_or(0, |sheet| sheet.subsheets.len());
-    for block in view.sheet_symbols().iter().skip(old_blocks) {
-        for pin in view.sheet_pins(block).filter(|pin| pin.label.bus) {
-            anchors.extend(crate::net_labels::bus::members(&pin.label.name).unwrap_or_default());
-        }
+        anchors.extend(view.port_declaration(label).unwrap_or_default().members);
     }
     if original.is_none() {
+        // Only a new sheet can carry a copied trunk to a projected bus pin.
+        // A flat selection shares the host sheet and must isolate its local names.
+        for block in view.sheet_symbols() {
+            for pin in view.sheet_pins(block).filter(|pin| pin.label.bus) {
+                anchors.extend(view.port_declaration(pin.label).unwrap_or_default().members);
+            }
+        }
         for label in view.net_labels().iter().filter(|l| l.style == crate::net_labels::Style::Bus && l.name.ends_with('}')) {
-            anchors.extend(crate::net_labels::bus::members(&label.name).unwrap_or_default());
+            anchors.extend(view.bus_declaration(&label.name).unwrap_or_default().members);
         }
     }
     anchors

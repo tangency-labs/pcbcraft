@@ -288,3 +288,29 @@ fn the_preview_refuses_texts_the_command_does_not_take() {
     }
     assert_eq!(project.text_matches(&search("CLK", &long[1..])).unwrap().len(), 1);
 }
+
+/// Both the saved declaration and each pin's visible caption must survive a
+/// replacement. Refuse bad names in the preview before changing the snapshot.
+#[test]
+fn replacement_preserves_bus_declarations_and_visible_names() {
+    let (mut s, sheets) = session();
+    for (name, bus, y) in [("D[0..3]", true, 0), ("ENABLE", false, 8 * GRID_NM)] {
+        let mut args = json!({"sheet":sheets[0].id(),"name":name,"bus":bus,"direction":"input","x_nm":0,"y_nm":y});
+        if bus {
+            args["bus_caption"] = json!("DATA");
+        }
+        done(&mut s, hierarchy::ADD_LABEL, args);
+    }
+    let before = s.snapshot().unwrap();
+    for (find, replace) in [("[0..3]", "X"), ("ENABLE", "DATA")] {
+        let mut query = json!({"find":find,"replace":replace,"dry_run":true});
+        let preview = done(&mut s, REPLACE_TEXT, query.clone());
+        assert!(preview["text_replacement"]["changes"][0]["refusal"].is_string(), "{preview}");
+        query["dry_run"] = json!(false);
+        assert!(run(&mut s, REPLACE_TEXT, query).is_err());
+        assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
+    }
+    done(&mut s, REPLACE_TEXT, json!({"find":"[0..3]","replace":"[0..7]"}));
+    let docs = crate::persistence::encode_documents(s.snapshot().unwrap()).unwrap();
+    crate::persistence::decode_documents(&docs).unwrap();
+}
