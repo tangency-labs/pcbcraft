@@ -279,9 +279,7 @@ async fn plan<'a>(view: BoardView<'a>, footprint: &str) -> Result<Planned<'a>, C
                     let mut arm_locks = BTreeSet::new();
                     for &node in &island {
                         yield_unit().await;
-                        if is_locked(node)
-                            && (unlocked_cut.contains(&node) || (node >= via_start && protected.get(node) == Some(&false)))
-                        {
+                        if is_locked(node) && (unlocked_cut.contains(&node) || (node >= via_start && protected.get(node) == Some(&false))) {
                             arm_locks.insert(node);
                         }
                     }
@@ -585,10 +583,7 @@ async fn exclusive_arms(
     }
     contacts
         .walk_from(retained_seeds, |_, neighbor| {
-            if neighbor >= via_start
-                && protected.get(neighbor) == Some(&false)
-                && junction_vias.get(neighbor) == Some(&false)
-            {
+            if neighbor >= via_start && protected.get(neighbor) == Some(&false) && junction_vias.get(neighbor) == Some(&false) {
                 junction_vias[neighbor] = true;
                 true
             } else {
