@@ -255,6 +255,8 @@ pub(in crate::board) fn round_joints(
     for joint in joints(candidate, route, fixed, radius_nm) {
         let (rounded, found) = round_segments(source, next.as_ref().unwrap_or(candidate), &joint.segments, radius_nm, false, Some(query.clone()))?;
         let Some(rounded) = rounded else { continue };
+        // Two arcs can use up the only segment of a route.
+        result.removed.extend(found.removed);
         let is_before = |id: Option<Uuid>| id.is_some() && id == joint.before;
         for (arc, arriving) in found.arcs {
             if is_before(Some(arriving)) {

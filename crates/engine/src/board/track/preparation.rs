@@ -1729,7 +1729,13 @@ impl CopperEditJob {
             self.route.insert(arc, ("vertex", vertex));
             report.added_tracks.push(arc);
         }
+        created.tracks.retain(|id| !corners.removed.contains(id));
+        report.added_tracks.retain(|id| !corners.removed.contains(id));
         report.added_tracks.sort_unstable();
+        for id in &corners.removed {
+            self.added.remove(id);
+            self.route.remove(id);
+        }
         Ok(rounded)
     }
 

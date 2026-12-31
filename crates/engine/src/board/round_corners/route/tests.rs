@@ -120,6 +120,11 @@ fn a_single_segment_rounds_both_its_joints() {
         assert!(found.iter().all(|arc| if full { radius(arc) == radius_nm } else { radius(arc) < radius_nm }));
         let vertices: Vec<u64> = reply["reduced_corners"].as_array().unwrap().iter().map(|corner| corner["vertex"].as_u64().unwrap()).collect();
         assert_eq!(vertices, if full { vec![] } else { vec![0, 1] });
+        // The reply names only copper that is on the board, also when the arcs use up the segment.
+        let left: Vec<Uuid> = serde_json::from_value(reply["track_ids"].clone()).unwrap();
+        assert!(left.iter().all(|id| view(&s).tracks().iter().any(|track| track.id == *id)), "{reply}");
+        let added: Vec<Uuid> = serde_json::from_value(reply["loop_removal"]["added_tracks"].clone()).unwrap();
+        assert_eq!(added.len(), left.len() + 2, "{reply}");
         assert!(one_smooth_chain(&s, &[p(0., 0.), p(30., 10.)]));
     }
 }
