@@ -5131,7 +5131,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: TIDY_FOOTPRINT_REFERENCES,
         title: "Tidy Reference Text",
-        summary: "Tidy footprint reference text. Moves each addressed reference that covers a pad, another reference or the board edge to the first clear side of the footprint body seen on the board: above, below, left, then right, at the automatic reference gap. Clear references, hidden ones and, unless include_moved is true, ones with a saved offset stay put; a reference with no clear side stays put. Footprints are handled in ID order. One undo step.",
+        summary: "Tidy footprint reference text. Moves each addressed reference that covers a pad, a via open in the solder mask, another reference or the board edge to the first clear side of the footprint body seen on the board: above, below, left, then right, at the automatic reference gap. Clear references, hidden ones and, unless include_moved is true, ones with a saved offset stay put; a reference with no clear side stays put. Footprints are handled in ID order. One undo step.",
         params: &[
             BOARD,
             EXPECTED_REVISION,
