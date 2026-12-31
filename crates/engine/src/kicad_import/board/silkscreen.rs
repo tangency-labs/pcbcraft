@@ -4,8 +4,9 @@ use super::{local, outline, routing};
 use crate::{
     CommandError, Project,
     board::{
-        arc::Direction,
+        arc::{ArcTrack, Direction},
         drawing::{Drawing, DrawingArc, Text, VerticalAlign, validate_limits},
+        fabrication::plottable_arc,
         setup::{LayerPurpose, Side},
     },
     kicad_import::Report,
@@ -251,7 +252,8 @@ fn import_shapes(
 
 /// The points and circular edges of an unfilled arc or circle that a native drawing holds exactly:
 /// a circle as two half turns. `None` for other shapes, for fills, which native drawings bound
-/// with straight edges only, and for an arc no whole-nanometre centre fits.
+/// with straight edges only, for an arc no whole-nanometre centre fits, and for a curve too small
+/// for the Gerber writer to plot as an arc, which would block fabrication output.
 fn exact_curve(shape: &SilkShape) -> Option<(Vec<crate::Point>, Vec<DrawingArc>)> {
     if shape.filled {
         return None;
@@ -262,6 +264,9 @@ fn exact_curve(shape: &SilkShape) -> Option<(Vec<crate::Point>, Vec<DrawingArc>)
             // The width only has to be a supported one here; the drawing's own is checked later.
             let width = crate::board::track::MIN_WIDTH_NM;
             let arc = routing::native_arc(uuid::Uuid::from_u128(1), uuid::Uuid::from_u128(1), width, [start, mid, end]).ok()?;
+            if !plottable_arc(&arc) {
+                return None;
+            }
             Some((vec![start, end], vec![DrawingArc { edge: 0, center: arc.center, direction: arc.direction }]))
         }
         Edge::Circle(center, start) => {
@@ -270,6 +275,10 @@ fn exact_curve(shape: &SilkShape) -> Option<(Vec<crate::Point>, Vec<DrawingArc>)
                 x_nm: center.x_nm.checked_mul(2)?.checked_sub(start.x_nm)?,
                 y_nm: center.y_nm.checked_mul(2)?.checked_sub(start.y_nm)?,
             };
+            let (id, width_nm, direction) = (uuid::Uuid::from_u128(1), crate::board::track::MIN_WIDTH_NM, Direction::Clockwise);
+            if !plottable_arc(&ArcTrack { id, layer: id, width_nm, center, start, end: opposite, direction }) {
+                return None;
+            }
             let half = |edge| DrawingArc { edge, center, direction: Direction::Clockwise };
             Some((vec![start, opposite], vec![half(0), half(1)]))
         }

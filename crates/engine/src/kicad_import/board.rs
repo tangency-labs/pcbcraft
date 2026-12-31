@@ -3325,6 +3325,17 @@ mod tests {
         let reopened = decode_packed(&archive).unwrap().project;
         assert_eq!((&silk(&reopened, Side::Front), &silk(&reopened, Side::Back)), (&front, &back));
 
+        // Curves too small to plot as arcs are chorded, so they can't block the fabrication files.
+        let tiny = read(&format!(
+            r#"(gr_circle (center 5 5) (end 5.0005 5) {stroke} (layer "F.SilkS"))
+            (gr_arc (start 8 8) (mid 8.0005 7.9995) (end 8.001 8) {stroke} (layer "F.SilkS"))
+            (gr_circle (center 12 5) (end 12.001 5) {stroke} (layer "F.SilkS"))"#
+        ));
+        let drawings = silk(&tiny.project, Side::Front);
+        assert_eq!(drawings.iter().map(|drawing| drawing.arcs.len()).sum::<usize>(), 2, "{drawings:?}");
+        assert_eq!(drawings.len(), 3);
+        assert!(tiny.project.boards().next().unwrap().fabrication().is_ok());
+
         // A board with more shapes than native drawings still imports, its text included.
         let lines: String =
             (0..MAX_ITEMS).map(|i| format!(r#"(gr_line (start 1 {0}) (end 2 {0}) {stroke} (layer "F.SilkS"))"#, i as f64 / 20. + 1.)).collect();
