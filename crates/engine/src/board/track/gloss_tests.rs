@@ -1469,3 +1469,61 @@ fn gloss_does_not_touch_connected_copper_beside_the_shortcut() {
         assert_eq!(gloss(&mut s, &repeat, "strong", false)["changed"], false);
     }
 }
+
+/// A shortcut whose corner is close to a chain end never touches a connected track that passes
+/// just clear of that end.
+#[test]
+fn gloss_does_not_touch_a_connected_track_that_passes_a_chain_end() {
+    let start = at(0, 50 * MM + 150_000);
+    let end = at(10 * MM, 50 * MM);
+    // Turning the board half a turn around the middle of the chain swaps its ends.
+    let turned = |point: Point| at(start.x_nm + end.x_nm - point.x_nm, start.y_nm + end.y_nm - point.y_nm);
+    // Each of the two shortest elbows has its corner about 0.21 mm from one end. A branch from that
+    // end turns back and passes the end at 0.28 mm, but the corner at only 0.19 mm.
+    for (tip, clear) in [(at(7_900_000, 51 * MM), false), (at(7_900_000, 53 * MM), true)] {
+        let mut s = tests::routed_fixture();
+        set_clearance(&mut s, 20_000);
+        let front = tests::copper_layers(&s)[0];
+        let middle = [at(5 * MM, 55 * MM), at(5 * MM, 45 * MM)];
+        add(&mut s, front, DEFAULT_WIDTH_NM, &[start, at(0, 55 * MM), middle[0], middle[1], at(10 * MM, 45 * MM), end]);
+        let selected = all_tracks(&s);
+        let branch = [end, at(12 * MM, 48 * MM), at(12 * MM, 49_800_000), at(11_500_000, 49_800_000), tip];
+        add(&mut s, front, DEFAULT_WIDTH_NM, &branch);
+        add(&mut s, front, DEFAULT_WIDTH_NM, &branch.map(turned));
+        let unselected: Vec<Uuid> = all_tracks(&s).into_iter().filter(|id| !selected.contains(id)).collect();
+        assert_eq!(unselected.len(), 8);
+
+        gloss(&mut s, &selected, "strong", false);
+        let tracks = tests::view(&s).tracks().to_vec();
+        let own: Vec<&Track> = tracks.iter().filter(|track| !unselected.contains(&track.id)).collect();
+        assert_eq!(own.len() == 2, clear, "an elbow has two segments: {own:?}");
+        for [from, to] in [[branch[3], tip], [turned(branch[3]), turned(tip)]] {
+            for track in &own {
+                let distance = segment_distance(from, to, track.start, track.end);
+                assert!(distance > DEFAULT_WIDTH_NM as f64, "{track:?} touches the passing track: {distance}");
+            }
+        }
+    }
+}
+
+/// A connected track that touches one end of the chain and passes just clear of the other must not
+/// be touched by a shortcut corner near that other end.
+#[test]
+fn gloss_does_not_touch_a_branch_from_one_chain_end_near_the_other() {
+    let (start, end) = (at(0, 50 * MM + 150_000), at(10 * MM, 50 * MM));
+    let mut s = tests::routed_fixture();
+    set_clearance(&mut s, 20_000);
+    let front = tests::copper_layers(&s)[0];
+    add(&mut s, front, DEFAULT_WIDTH_NM, &[start, at(0, 40 * MM), at(10 * MM, 40 * MM), end]);
+    let selected = all_tracks(&s);
+    // This branch passes `end` at 0.3 mm. The elbow corner near `end` would come within 0.15 mm.
+    add(&mut s, front, DEFAULT_WIDTH_NM, &[start, at(20 * MM, 50 * MM + 450_000)]);
+    let branch = all_tracks(&s).into_iter().find(|id| !selected.contains(id)).unwrap();
+
+    gloss(&mut s, &selected, "strong", false);
+    let tracks = tests::view(&s).tracks().to_vec();
+    let has_corner = |corner: Point| tracks.iter().any(|track| track.id != branch && (track.start == corner || track.end == corner));
+    assert!(!has_corner(at(10 * MM - 150_000, 50 * MM + 150_000)), "{tracks:?}");
+    // The elbow with its corner at the end the branch starts from stays allowed.
+    assert!(has_corner(at(150_000, 50 * MM)), "{tracks:?}");
+}

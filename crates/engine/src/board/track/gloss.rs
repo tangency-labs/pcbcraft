@@ -741,10 +741,10 @@ impl<'a> GlossContext<'a> {
 
     /// Whether a single posture leg `a`–`b` satisfies footprint rule areas (`Restriction::Tracks`),
     /// clearance, hole-to-copper spacing, net isolation, and board outline edge clearance against
-    /// the current overlay. Copper already connected to `chain` may touch the leg only at an end of
-    /// the chain, because a contact elsewhere can close a loop. A track is at an end when every
-    /// one of its [`contact_points`] with the leg is within both half widths of that end. A pad
-    /// or via is at an end when it touches the chain's copper there.
+    /// the current overlay. Copper already connected to `chain` may touch the leg only if it also
+    /// touches an end of the chain, because any other contact can close a loop. For a track, every
+    /// one of its [`contact_points`] with the leg must also be within both half widths of an end
+    /// that the track itself touches. Being near an end that the track misses is not enough.
     async fn leg_clear(&self, chain: &Chain, first_src: usize, chain_island: usize, a: Point, b: Point) -> Result<bool, CommandError> {
         let (layer, half) = (chain.layer, chain.width_nm as f64 / 2.);
         if !Posture::Diagonal.allows(a, b) {
@@ -769,18 +769,22 @@ impl<'a> GlossContext<'a> {
                 ObstacleId::Added(id) => self.added_islands.get(&id).copied().unwrap_or(object.island),
             };
             if !object.mechanical && !decision.conflicting_nets && object_island == chain_island {
-                let anchors = [chain.vertices[0], chain.vertices[chain.vertices.len() - 1]];
+                if !decision.touches {
+                    continue;
+                }
+                let mut ends = vec![chain.vertices[0], chain.vertices[chain.vertices.len() - 1]];
+                ends.retain(|&end| object.contour.overlaps_segment(end, end, half));
+                if ends.is_empty() {
+                    return Ok(false);
+                }
                 // An oval pad has a centerline too, but it is judged whole like other pads.
                 let is_track = object.kind == ObjectKind::Track || matches!(decision.obstacle, ObstacleId::Added(_));
-                let elsewhere = if let Some([start, end]) = object.contour.track_centerline().filter(|_| is_track) {
+                if let Some([start, end]) = object.contour.track_centerline().filter(|_| is_track) {
                     let reach = half + object.contour.radius;
-                    let away = |[x, y]: [f64; 2]| anchors.iter().all(|anchor| (x - anchor.x_nm as f64).hypot(y - anchor.y_nm as f64) > reach);
-                    contact_points(a, b, start, end, reach).into_iter().any(away)
-                } else {
-                    decision.touches && !anchors.iter().any(|&anchor| object.contour.overlaps_segment(anchor, anchor, half))
-                };
-                if elsewhere {
-                    return Ok(false);
+                    let away = |[x, y]: [f64; 2]| ends.iter().all(|end| (x - end.x_nm as f64).hypot(y - end.y_nm as f64) > reach);
+                    if contact_points(a, b, start, end, reach).into_iter().any(away) {
+                        return Ok(false);
+                    }
                 }
                 continue;
             }

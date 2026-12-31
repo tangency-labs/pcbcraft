@@ -337,7 +337,8 @@ run over its limit or a thermal pad left with too few spokes, even when another 
 same kind goes away; otherwise gloss is refused with the finding and makes no edits. A chain with a
 physical attachment away from its retained ends is not shortened, even when
 that attachment touches the middle of a segment. A shortcut is also not used if it would
-touch a connected track, pad or via away from the ends of the chain. Locked tracks, differential
+touch a connected track, pad or via that does not touch an end of the chain, or if it would meet
+a connected track away from the end that the track touches. Locked tracks, differential
 pairs, length-matched nets or paths and chains with conflicting board-local nets
 (`local_nets`) are excluded and reported in `skipped`;
 an unresolvable matching-group path refuses with `unavailable` without edits.
