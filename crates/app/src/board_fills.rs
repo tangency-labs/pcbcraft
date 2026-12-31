@@ -367,6 +367,7 @@ pub(super) fn paint(
     appearance: &crate::board_appearance::Appearance,
     palette: Option<&std::collections::BTreeMap<uuid::Uuid, egui::Color32>>,
     pass: Pass<'_>,
+    focus: Option<crate::board_appearance::CopperFocus<'_>>,
 ) -> BTreeSet<Pattern> {
     let mut patterns = BTreeSet::new();
     let Pass { active, on_active, dim_inactive, highlighted } = pass;
@@ -398,6 +399,7 @@ pub(super) fn paint(
         }
         let Some(layer) = layers.iter().find(|l| l.id == zone.layer) else { continue };
         let base = palette.and_then(|palette| palette.get(&zone.net)).copied().unwrap_or_else(|| appearance.color(view, layer));
+        let inactive = dim_inactive && !on && active.is_some();
         for (i, island) in zone.islands.iter().enumerate() {
             let is_highlighted = match active_highlight {
                 Some(Highlight::Pour(id, layer)) => id == zone.id && layer == zone.layer,
@@ -407,14 +409,16 @@ pub(super) fn paint(
             if zone_hidden && !is_highlighted {
                 continue;
             }
-            let color = match active_highlight {
-                Some(_) if is_highlighted => pcbcraft_chrome::board::copper_emphasis(base, Some(true)).gamma_multiply(0.58),
-                Some(_) => pcbcraft_chrome::board::copper_emphasis(base.gamma_multiply(0.32), Some(false)),
-                None => {
-                    pcbcraft_chrome::board::copper_emphasis(base.gamma_multiply(0.32), (dim_inactive && !on && active.is_some()).then_some(false))
+            let color = match (active_highlight, focus) {
+                (Some(_), _) if is_highlighted => pcbcraft_chrome::board::copper_emphasis(base, Some(true)).gamma_multiply(0.58),
+                (Some(_), _) => pcbcraft_chrome::board::copper_emphasis(base.gamma_multiply(0.32), Some(false)),
+                (None, Some(focus)) => {
+                    let ink = pcbcraft_chrome::board::copper_emphasis(base, inactive.then_some(false));
+                    pcbcraft_chrome::board::copper_emphasis(ink, Some(focus.contains_zone(zone.net))).gamma_multiply(0.32)
                 }
+                (None, None) => pcbcraft_chrome::board::copper_emphasis(base.gamma_multiply(0.32), inactive.then_some(false)),
             };
-            let dimmed = active_highlight.map_or(dim_inactive && !on && active.is_some(), |_| !is_highlighted);
+            let dimmed = active_highlight.map_or(inactive, |_| !is_highlighted);
             let warning_ink = pcbcraft_chrome::board::copper_emphasis(egui::Color32::WHITE, dimmed.then_some(false))
                 .gamma_multiply(if is_highlighted { 0.90 } else { 0.66 });
             let mut mesh = egui::Mesh::default();

@@ -17,11 +17,13 @@ locks remain the supported way to lock and unlock objects interactively.
 
 ## Build and open an example
 
-With Git and Rust 1.95 or later installed, clone a checkout you can edit:
+With Git and [rustup](https://rustup.rs/) installed, clone the repository and
+update to the latest stable Rust (1.101 or later).
 
 ```sh
 git clone https://github.com/tangency-labs/pcbcraft.git
 cd pcbcraft
+rustup update stable
 cargo build --locked -p pcbcraft -p pcbcraft-cli
 cargo run --locked -p pcbcraft
 ```
@@ -648,8 +650,11 @@ first require **Use current state**, which adopts today's schematic, packages an
 connections as the starting point rather than reconstructing earlier history.
 Review **Changes to Be Applied** and uncheck anything that should wait. Related
 rows are checked together. Missing packages and pad-override conflicts skip only
-the related choices;
-uncheck the removal of a locked footprint, or Update PCB refuses and names it. Choose **Update PCB** to accept the remaining checked changes; reopen
+the related choices; uncheck the removal of a locked footprint, or Update PCB
+refuses and names it. If the checked changes remove more parts than the board's
+[removal limit](pcb/single-board-update.md#confirming-removals) (10 by default),
+review the references and IDs and confirm, or uncheck changes. You can change
+the limit in this dialog. Choose **Update PCB** to accept the remaining checked changes; reopen
 the review to see what is still pending. The PCB opens with accepted new footprints on the cursor;
 click to place the group, **R**/**Shift+R** to rotate or **Esc**/right-click to cancel.
 Cancellation retains accepted assignments; reopen Update PCB and choose
@@ -865,6 +870,21 @@ definition requires a new revision and explicit reference changes.
 The Board setup dialog uses these same commands; live and headless MCP share them.
 The [representation plan](design/pcb-representation.md) describes the remaining work.
 
+To exchange only the physical stack, describe `pcb.export_stackup_ipc2581` and
+`pcb.preview_stackup_ipc2581`. Export takes a UTC timestamp and returns XML; it
+does not save a file. Preview takes XML text and the current revision and returns
+a candidate, warnings, transient material properties and a setup review token.
+Review these before passing that exact candidate and token to `pcb.set_board_setup`;
+Cancel uses `pcb.cancel_board_setup_preview`. Unqualified external Dk/Df/Tg are
+reported, not stored. The Board setup **Profiles** page exposes the same
+preview-before-apply import and applied-setup export actions for `.xml`/`.cvg`
+files. Desktop export creates a new file atomically without overwriting an existing
+file. Web export starts a download; the browser handles saving and filename conflicts.
+Apply or discard layer, stackup and material edits first. An untouched
+preview can be replaced by another import but blocks export. Strict schema and
+external-file qualification are not yet established. Read the
+[stackup exchange guide](stackup-ipc2581.md) for required dimensions and limits.
+
 For the open desktop window instead, choose **Help → Connect AI assistants… →
 Enable local connection** and copy its configuration into your MCP client. If
 the CLI is not on PATH, replace the configuration's command with the absolute
@@ -921,6 +941,8 @@ contact. Nothing changes until you
 with `pcb.apply_footprint_revision`. Pass the successful unfiltered preview's
 board, instance, revision and acceptance digest plus a complete terminal map.
 Tracks and vias stay in place, so run the board design checks after adoption.
+To apply several reviewed revisions in one Undo step, pass them together to
+`pcb.apply_footprint_revisions`; if any is refused, none is applied.
 
 To find where an exact revision is used in the open project, select that item in
 Parts Library and click **Where used** in Preview. From MCP, pass its exact
@@ -956,6 +978,9 @@ The live editor also offers window commands, including
 `window.set_catalog_mode` with a window ID, `mode` of `expanded` or `compact`,
 and an optional boolean `repeat`.
 It uses the same Dock/Expand handler as the catalog and leaves the project unchanged.
+`window.set_catalog_query` with a window ID and `query` sets the catalog's search
+text as typing in **Search parts** does; an empty `query` clears it, and
+`inspect_editor` reports the text as that window's `catalog_query`.
 Call `inspect_editor` for its window/view IDs, then split the window and switch
 to the light theme:
 
@@ -991,7 +1016,8 @@ Library and View ribbon tabs, canvas, Browser and Properties. Switch back to
 **Schematic** or **PCB layout** through the same picker; the definition's history
 and pending fields remain available when you return. Select a primitive
 on the canvas or in Browser, edit its Properties and choose **Apply**.
-**More properties…** expands the same draft; lengths accept mm, mil or inches.
+**More properties…** expands the same draft; closing it without **Apply**
+discards the unapplied fields. Lengths accept mm, mil or inches.
 All four editors share wheel/pinch zoom up to 102400%; **View → Fit**
 frames the definition in the canvas clear of the panels.
 The picker’s split and window icons open a definition beside the current pane

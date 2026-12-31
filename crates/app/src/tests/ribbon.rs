@@ -147,10 +147,12 @@ fn ribbon_reaches_sheet_and_hierarchical_label_workflows_at_both_widths() {
         click(&mut h, "Sheets menu");
         click(&mut h, "New sheet");
         assert!(matches!(h.state().dialog, Dialog::Sheet(_)));
+        // The suggested name opens selected, so typing replaces it.
         h.get_by_label("Name").type_text("Power");
         h.run();
         click(&mut h, "OK");
         assert_eq!(h.state().session.project().unwrap().sheets().count(), 2);
+        assert!(h.state().session.project().unwrap().sheets().any(|sheet| sheet.name == "Power"));
         click(&mut h, "Undo");
         assert_eq!(h.state().session.project().unwrap().sheets().count(), 1);
         click(&mut h, "Redo");
@@ -245,7 +247,7 @@ fn pcb_tasks_are_grouped_on_separate_tabs() {
     }
     click(&mut h, "Route menu");
     h.get_by_label("Pair");
-    assert!(h.get_by_label("Tune").accesskit_node().is_disabled());
+    h.get_by_label("Tune length");
     for tool in ["Zone", "Pour copper", "Remove pours"] {
         assert!(h.query_by_label(tool).is_none(), "{tool} does not belong in Route");
     }

@@ -10,9 +10,12 @@ use pcbcraft_engine::{
 #[derive(Clone, Debug)]
 pub(super) enum Action {
     /// Commit an ordinary route approach before continuing along its selected guide.
-    CircleEntry,
+    CircleEntry {
+        remove_loops_modifier: bool,
+    },
     Vertex {
         finish: bool,
+        remove_loops_modifier: bool,
     },
     /// Commit only the first previewed section; with one section, match a click's finish rule.
     NextSection {
@@ -21,11 +24,23 @@ pub(super) enum Action {
     Via(String),
 }
 
+impl Action {
+    /// Modifier captured by the placement itself, before a possible later Finish.
+    pub(super) fn cleanup_held(&self) -> bool {
+        match self {
+            Self::Vertex { remove_loops_modifier, .. } | Self::CircleEntry { remove_loops_modifier } => *remove_loops_modifier,
+            Self::NextSection { .. } | Self::Via(_) => false,
+        }
+    }
+}
+
 #[derive(Clone, PartialEq, Eq)]
 struct Key {
     source: ViewInput,
     board: BoardTarget,
     request: Request,
+    /// A head-only solve for a shortened prefix, with or without a continuation.
+    repair: bool,
     /// The draft's fixed vertices, which identify the gesture step this request belongs to.
     prefix: Vec<Point>,
     /// The fixed vertices the plan continues from: `prefix`, or `prefix` with its last vertices
@@ -43,15 +58,41 @@ pub(super) struct Adoption {
     pub replacements: Vec<Replacement>,
     pub via_moves: Vec<ViaMove>,
     pub action: Action,
+    pub repaired_prefix: Option<DisplacementSnapshot>,
+}
+#[derive(Clone, Copy)]
+enum ExplicitFinish {
+    /// Double-click or menu Finish owns the whole leg, even at an adjusted endpoint.
+    Placement,
+    /// An independent Finish may arrive before we know if the click reached copper.
+    Later(FinishPolicy),
 }
 struct Wanted {
     key: Key,
     generation: u64,
     action: Option<Action>,
-    /// Explicit finish arriving while the captured vertex is still validating.
-    finish_requested: bool,
+    finish: Option<ExplicitFinish>,
     /// Retargeted to a preview's first leg; only a two-point single-leg plan may adopt.
     first_section_replan: bool,
+    /// Target request waiting for a dirty-prefix repair at `head` to supply displacements.
+    repair_followup: Option<Key>,
+}
+impl Wanted {
+    fn clear_finish(&mut self) {
+        self.finish = None;
+    }
+
+    /// Use a later explicit policy only for continuing placements, including automatic
+    /// contact attempts adjusted short of their target.
+    fn deferred_finish(&self, adjusted: bool) -> Option<FinishPolicy> {
+        let ExplicitFinish::Later(policy) = self.finish? else { return None };
+        match self.action.as_ref()? {
+            // An automatic finish that fell short is just a continuing bend.
+            Action::Vertex { finish, .. } if adjusted || !finish => Some(policy),
+            Action::NextSection { finish_if_single } if adjusted || !finish_if_single => Some(policy),
+            _ => None,
+        }
+    }
 }
 #[derive(Clone)]
 struct Ready {
@@ -95,6 +136,12 @@ pub(super) struct Planning {
     ready: Option<Ready>,
     /// Last drawable legal path survives a blocked/exhausted replacement under the same source.
     visible: Option<Ready>,
+    /// Cached head-repair displacements for the current dirty prefix.
+    repaired: Option<Ready>,
+    /// Contact memory belongs to the fixed geometry, which can change on an inline or queued repair.
+    pub(super) snap: Option<LatchedSnap>,
+    /// Last hovered target for the off-canvas Place next section button.
+    pub(super) last_preview: Option<(Point, bool)>,
     // Display only: never substitute this probe for the validated click request.
     first_probe: Option<PlanningJob>,
     first_result: Option<Option<Plan>>,
@@ -112,6 +159,13 @@ impl std::fmt::Debug for Planning {
     }
 }
 impl Planning {
+    /// Clear the latched magnetic snap target and last hovered preview target so contact
+    /// snapping cannot reuse copper positions invalidated by a rollback, repair, or reset.
+    pub(super) fn clear_contacts(&mut self) {
+        self.snap = None;
+        self.last_preview = None;
+    }
+
     /// Cancel adoption immediately, independently of when the worker acknowledges cancellation.
     pub(super) fn cancel(&mut self) {
         self.queue.cancel();
@@ -119,6 +173,9 @@ impl Planning {
         self.wanted = None;
         self.ready = None;
         self.visible = None;
+        if self.repaired.take().is_some() {
+            self.clear_contacts();
+        }
         self.first_probe = None;
         self.first_result = None;
         self.prepared_generation = None;
@@ -136,7 +193,14 @@ impl Planning {
             self.cancel();
             return;
         };
-        let fixed_points = slid_prefix(&draft.points, &draft.changes, at, bend.posture, sizes.0).unwrap_or_else(|| draft.points.clone());
+        // A split shove must repair the same head the pointer snapped against. Sliding it toward
+        // the target could move that contact away again. Normal slides resume after adoption.
+        let locked = if draft.shove_prefix_dirty.is_some() { draft.points.len() } else { draft.locked_prefix.min(draft.points.len()) };
+        let fixed_points = slid_prefix(&draft.points, &draft.changes, at, bend.posture, sizes.0)
+            .filter(|slid| {
+                slid[..locked] == draft.points[..locked] && draft.contacts.iter().all(|(index, _)| slid.get(*index) == draft.points.get(*index))
+            })
+            .unwrap_or_else(|| draft.points.clone());
         let head = fixed_points.last().copied().unwrap_or(at);
         let request = Request {
             mode: draft.mode,
@@ -163,6 +227,8 @@ impl Planning {
                 );
                 pieces
             },
+            replacements: draft.replacements.clone(),
+            via_moves: draft.via_moves.clone(),
             head,
             target: at,
             layer,
@@ -176,6 +242,7 @@ impl Planning {
             source: draft.source,
             board,
             request,
+            repair: false,
             prefix: draft.points.clone(),
             fixed_points,
             prefix_widths: draft.segment_widths.clone(),
@@ -197,17 +264,37 @@ impl Planning {
         {
             key.request.previous = ready.plan.points.clone();
         }
+        // Only the repair may use the old shove policy. Keep its exact inputs as a cache
+        // key so cursor motion can reuse the result without borrowing another prefix's moves.
+        let mut repair_followup = None;
+        if let Some(mode) = draft.shove_prefix_dirty {
+            let mut repair = key.clone();
+            repair.repair = true;
+            repair.request.mode = mode;
+            repair.request.target = head;
+            repair.request.previous.clear();
+            if at == head {
+                key = repair;
+            } else if let Some(cached) = self.repaired.as_ref().filter(|r| r.key == repair) {
+                key.request.replacements.clone_from(&cached.plan.replacements);
+                key.request.via_moves.clone_from(&cached.plan.via_moves);
+            } else {
+                repair_followup = Some(std::mem::replace(&mut key, repair));
+            }
+        }
         if let Some(wanted) = &mut self.wanted {
             // The previous hint may change after a completion, with no actual pointer change.
             let hint = std::mem::replace(&mut key.request.previous, wanted.key.request.previous.clone());
-            if wanted.key == key {
+            if wanted.key == key && wanted.repair_followup.is_some() == repair_followup.is_some() {
+                wanted.repair_followup = repair_followup;
                 if action.is_some() {
                     if self.retryable {
                         self.error = None;
                         self.retryable = false;
                         self.submitted = false;
                     }
-                    wanted.finish_requested = false;
+                    self.prepared_generation = None;
+                    wanted.clear_finish();
                     wanted.first_section_replan = false;
                 }
                 wanted.action = action.or(wanted.action.take());
@@ -217,7 +304,8 @@ impl Planning {
         }
         self.queue.cancel();
         self.generation = self.generation.wrapping_add(1);
-        self.wanted = Some(Wanted { key, generation: self.generation, action, finish_requested: false, first_section_replan: false });
+        self.wanted = Some(Wanted { key, generation: self.generation, action, finish: None, first_section_replan: false, repair_followup });
+        self.ready = None;
         self.prepared_generation = None;
         self.submitted = false;
         self.error = None;
@@ -305,9 +393,9 @@ impl Planning {
             self.retryable = false;
             self.submitted = false;
         }
-        wanted.finish_requested = false;
+        wanted.clear_finish();
         wanted.action = Some(if wanted.first_section_replan {
-            Action::Vertex { finish: false }
+            Action::Vertex { finish: false, remove_loops_modifier: false }
         } else {
             let finish_if_single = last_preview.is_some_and(|(target, contacted)| contacted && target == wanted.key.request.target);
             Action::NextSection { finish_if_single }
@@ -318,19 +406,46 @@ impl Planning {
     pub(super) fn committing(&self) -> bool {
         self.wanted.as_ref().is_some_and(|w| w.action.is_some())
     }
+    /// A next-section replan becomes a Vertex but still represents the captured partial click.
+    pub(super) fn pending_first_only(&self) -> Option<bool> {
+        let wanted = self.wanted.as_ref()?;
+        Some(matches!(wanted.action.as_ref()?, Action::NextSection { .. }) || wanted.first_section_replan)
+    }
+    /// Only hover samples live keys. A pending click owns both positive and negative intent.
+    pub(super) fn pending_modifier(&self) -> Option<bool> {
+        let wanted = self.wanted.as_ref()?;
+        let action = wanted.action.as_ref()?;
+        Some(self.deferred_finish().map_or_else(|| action.cleanup_held(), |finish| finish.modifier))
+    }
+    /// An explicit finish after a nonfinishing click revises the terminal contact, not
+    /// closures earlier on the captured leg. Keep this distinction through a section replan.
+    pub(super) fn deferred_finish(&self) -> Option<FinishPolicy> {
+        let wanted = self.wanted.as_ref()?;
+        let adjusted = self.ready.as_ref().is_some_and(|r| r.key == wanted.key && r.plan.adjusted_target.is_some());
+        wanted.deferred_finish(adjusted)
+    }
+    /// Bind Finish to this placement so later key changes cannot replace its policy.
+    pub(super) fn mark_finishing_click(&mut self) {
+        if let Some(wanted) = &mut self.wanted {
+            wanted.finish = Some(ExplicitFinish::Placement);
+        }
+    }
     /// Retain Enter/double-click finishing while an already captured vertex is still pending.
     /// Via actions keep their separate layer-transition intent.
-    pub(super) fn finish_pending_vertex(&mut self) {
+    pub(super) fn finish_pending_vertex(&mut self, policy: FinishPolicy) {
         if let Some(wanted) = &mut self.wanted
+            && wanted.finish.is_none()
             && matches!(wanted.action, Some(Action::Vertex { .. } | Action::NextSection { .. }))
         {
-            wanted.finish_requested = true;
+            self.prepared_generation = None;
+            wanted.finish = Some(ExplicitFinish::Later(policy));
         }
     }
     /// Whether the displayed path resolves the current target or its explicit legal adjustment.
     /// Adjusted endpoints can fix ordinary vertices; they cannot authorize a via at the cursor.
     pub(super) fn current_ready(&self) -> bool {
-        matches!((&self.wanted, &self.ready), (Some(w), Some(r)) if w.key == r.key
+        matches!((&self.wanted, &self.ready), (Some(w), Some(r)) if w.repair_followup.is_none()
+            && w.key == r.key
             && (r.plan.outcome == Outcome::Reached || r.plan.adjusted_target.is_some() && !matches!(w.action.as_ref(), Some(Action::Via(_))))
             && (!(w.first_section_replan && w.action.is_some()) || r.plan.points.len() == 2))
     }
@@ -424,9 +539,51 @@ impl Planning {
                 && ready.key.request.merge_same_net == draft.merge_same_net
         })
     }
+    /// Return the cached dirty-prefix repair only when it matches `draft`'s dirty shove mode,
+    /// source authority, prefix geometry, `fixed_points`, widths, layer changes, active layer,
+    /// merge policy, and base displacements.
+    fn matching_repair(&self, draft: &Draft, width: i64, fixed_points: &[Point]) -> Option<&Ready> {
+        self.repaired.as_ref().filter(|r| {
+            draft.shove_prefix_dirty == Some(r.key.request.mode)
+                && r.key.source == draft.source
+                && r.key.prefix == draft.points
+                && r.key.fixed_points.as_slice() == fixed_points
+                && r.key.prefix_widths == draft.segment_widths
+                && r.key.changes == draft.changes
+                && r.key.request.width_nm == width
+                && r.key.request.layer.to_string() == draft.layer
+                && r.key.request.merge_same_net == draft.merge_same_net
+                && r.key.request.replacements == draft.replacements
+                && r.key.request.via_moves == draft.via_moves
+        })
+    }
+    /// A hover may slide the last corner or shove more copper. Neither is a fixed snap target.
+    /// Until the unslid head has a matching repair the rollback snapshot is not authoritative.
+    pub(super) fn snap_displacements<'a>(
+        &'a self,
+        draft: &'a Draft,
+        bend: Bend,
+        sizes: (i64, i64, i64),
+    ) -> Option<(&'a [Replacement], &'a [ViaMove])> {
+        if draft.shove_prefix_dirty.is_none() {
+            return Some((&draft.replacements, &draft.via_moves));
+        }
+        let repaired = self.matching_repair(draft, sizes.0, &draft.points)?;
+        let key = &repaired.key;
+        (key.sizes == sizes && key.request.posture == bend.posture && key.request.flipped == bend.flipped)
+            .then_some((&repaired.plan.replacements, &repaired.plan.via_moves))
+    }
+    /// Painting may show a slid preview or fall back to the last adopted geometry during repair.
+    fn base_displacements<'a>(&'a self, draft: &'a Draft, width: i64) -> (&'a [Replacement], &'a [ViaMove]) {
+        let fixed_points = self.displayed_ready(draft, width).map_or(draft.points.as_slice(), |ready| ready.key.fixed_points.as_slice());
+        if let Some(repaired) = self.matching_repair(draft, width, fixed_points) {
+            return (&repaired.plan.replacements, &repaired.plan.via_moves);
+        }
+        (&draft.replacements, &draft.via_moves)
+    }
     /// Track and via previews share the same source and gesture eligibility.
     pub(super) fn displacements<'a>(&'a self, draft: &'a Draft, width: i64) -> (&'a [Replacement], &'a [ViaMove]) {
-        self.displayed(draft, width).map_or((&draft.replacements, &draft.via_moves), |plan| (&plan.replacements, &plan.via_moves))
+        self.displayed(draft, width).map_or_else(|| self.base_displacements(draft, width), |plan| (&plan.replacements, &plan.via_moves))
     }
     /// Probe the same retargeted request as a next-section click, at most one inline
     /// planning slice per frame. While pending, never advertise a tail shove as current.
@@ -462,12 +619,12 @@ impl Planning {
     }
 
     pub(super) fn immediate<'a>(&'a self, draft: &'a Draft, width: i64, first_only: bool) -> (&'a [Replacement], &'a [ViaMove]) {
-        if first_only && self.displayed(draft, width).is_some_and(|plan| plan.points.len() >= 3) {
+        if first_only && draft.mode.shoves() && self.displayed(draft, width).is_some_and(|plan| plan.points.len() >= 3) {
             return self
                 .first_result
                 .as_ref()
                 .and_then(Option::as_ref)
-                .map_or((&draft.replacements, &draft.via_moves), |plan| (&plan.replacements, &plan.via_moves));
+                .map_or_else(|| self.base_displacements(draft, width), |plan| (&plan.replacements, &plan.via_moves));
         }
         self.displacements(draft, width)
     }
@@ -502,7 +659,31 @@ impl Planning {
     fn accept(&mut self, key: Key, result: Result<Option<Plan>, String>) {
         match result {
             Ok(Some(plan)) => {
+                if key.repair {
+                    if plan.outcome != Outcome::Reached || plan.points != [key.request.head] {
+                        self.error = Some("Cannot repair the shortened route prefix".into());
+                        return;
+                    }
+                    self.clear_contacts();
+                }
+                if let Some(wanted) = self.wanted.as_mut().filter(|w| w.key == key)
+                    && let Some(followup) = &mut wanted.repair_followup
+                {
+                    followup.request.replacements.clone_from(&plan.replacements);
+                    followup.request.via_moves.clone_from(&plan.via_moves);
+                    self.repaired = Some(Ready { key, plan });
+                    std::mem::swap(&mut wanted.key, followup);
+                    wanted.repair_followup = None;
+                    self.generation = self.generation.wrapping_add(1);
+                    wanted.generation = self.generation;
+                    self.prepared_generation = None;
+                    self.submitted = false;
+                    return;
+                }
                 let ready = Ready { key, plan };
+                if ready.key.repair {
+                    self.repaired = Some(ready.clone());
+                }
                 let draws_leg = ready.plan.points.len() >= 2 && matches!(ready.plan.outcome, Outcome::Reached | Outcome::Blocked { .. });
                 let clear_highlight = ready.key.request.mode == Mode::Highlight && ready.plan.outcome == Outcome::Reached;
                 if draws_leg || clear_highlight {
@@ -529,7 +710,7 @@ impl Planning {
         let mut validation = validation.filter(|_| self.validation_current());
         let wanted = self.wanted.as_mut()?;
         if let Some(error) = &self.error {
-            wanted.finish_requested = false;
+            wanted.clear_finish();
             if !self.retryable {
                 wanted.first_section_replan = false;
             }
@@ -548,29 +729,30 @@ impl Planning {
                 next_section && ready.key.request.mode == Mode::Highlight && !ready.plan.start_blocked && ready.plan.points.len() >= 3;
             if ready.plan.outcome != Outcome::Reached && !adjusted && !highlight_first_leg {
                 wanted.action = None;
-                wanted.finish_requested = false;
+                wanted.clear_finish();
                 wanted.first_section_replan = false;
                 return Some(Err(self.status().unwrap_or_default()));
             }
             if next_section {
                 if ready.plan.points.len() < 2 {
                     wanted.action = None;
-                    wanted.finish_requested = false;
+                    wanted.clear_finish();
                     return Some(Err("No previewed section to place.".into()));
                 }
                 if ready.plan.points.len() >= 3 {
                     // Re-plan and validate only the first previewed leg so later sections, their
                     // displacements and any subsequent via/layer changes are never committed.
-                    let finish = wanted.finish_requested;
+                    let finish = wanted.finish;
                     let next_key = ready.first_section_key();
                     self.queue.cancel();
                     self.generation = self.generation.wrapping_add(1);
                     self.wanted = Some(Wanted {
                         key: next_key,
                         generation: self.generation,
-                        action: Some(Action::Vertex { finish }),
-                        finish_requested: finish,
+                        action: Some(Action::Vertex { finish: false, remove_loops_modifier: false }),
+                        finish,
                         first_section_replan: true,
+                        repair_followup: None,
                     });
                     self.prepared_generation = None;
                     self.submitted = false;
@@ -589,13 +771,13 @@ impl Planning {
                     && matches!(wanted.action.as_ref(), Some(Action::Vertex { .. } | Action::NextSection { .. }));
                 if ready.plan.outcome != Outcome::Reached && !adjusted {
                     wanted.action = None;
-                    wanted.finish_requested = false;
+                    wanted.clear_finish();
                     wanted.first_section_replan = false;
                     return Some(Err(self.status().unwrap_or_default()));
                 }
                 if wanted.first_section_replan && ready.plan.points.len() != 2 {
                     wanted.action = None;
-                    wanted.finish_requested = false;
+                    wanted.clear_finish();
                     wanted.first_section_replan = false;
                     return Some(Err(if ready.plan.points.len() < 2 {
                         "No previewed section to place.".into()
@@ -604,38 +786,68 @@ impl Planning {
                     }));
                 }
                 let points = ready.points();
-                if points.len() > MAX_PATH_POINTS {
+                if let Err(error) = pcbcraft_engine::board::track::validate_path_point_count(points.len()) {
                     wanted.action = None;
-                    wanted.finish_requested = false;
+                    wanted.clear_finish();
                     wanted.first_section_replan = false;
-                    return Some(Err("Route has too many vertices".into()));
+                    return Some(Err(error));
                 }
                 if points.len() >= 2 {
                     match validation {
                         None => return None,
                         Some(Err(error)) => {
                             wanted.action = None;
-                            wanted.finish_requested = false;
+                            wanted.clear_finish();
                             wanted.first_section_replan = false;
                             return Some(Err(error));
                         }
                         Some(Ok(())) => {}
                     }
                 }
+                let deferred = wanted.deferred_finish(adjusted);
                 let mut action = wanted.action.take()?;
+                let explicit = wanted.finish.is_some();
+                let remove_loops_modifier = deferred.map_or_else(|| action.cleanup_held(), |finish| finish.modifier);
                 if let Action::NextSection { finish_if_single } = action {
-                    action = Action::Vertex { finish: if adjusted { wanted.finish_requested } else { wanted.finish_requested || finish_if_single } };
+                    let finish = explicit || (!adjusted && finish_if_single);
+                    action = Action::Vertex { finish, remove_loops_modifier };
                 } else if adjusted {
                     // The actual endpoint is clear of the contacted object, so this fixes a bend
                     // without automatically terminating on copper beneath the blocked cursor.
-                    action = Action::Vertex { finish: wanted.finish_requested };
-                } else if wanted.finish_requested {
-                    action = Action::Vertex { finish: true };
+                    action = Action::Vertex { finish: explicit, remove_loops_modifier };
+                } else if explicit {
+                    action = Action::Vertex { finish: true, remove_loops_modifier };
                 }
                 self.wanted = None;
+                if self.repaired.is_some() {
+                    self.snap = None;
+                    self.last_preview = None;
+                }
                 return Some(Ok(Adoption {
                     points,
                     narrowed: ready.plan.narrowed,
+                    repaired_prefix: self
+                        .repaired
+                        .take()
+                        .filter(|r| {
+                            r.key.prefix == ready.key.prefix
+                                && r.key.fixed_points == ready.key.fixed_points
+                                && r.key.prefix_widths == ready.key.prefix_widths
+                                && r.key.changes == ready.key.changes
+                                && r.key.sizes == sizes
+                        })
+                        .map(|r| {
+                            let segs = r.key.fixed_points.len().saturating_sub(1);
+                            DisplacementSnapshot {
+                                points: r.key.fixed_points,
+                                changes: r.key.changes.len(),
+                                segment_widths: r.key.prefix_widths.unwrap_or_else(|| vec![r.key.sizes.0; segs]),
+                                via_sizes: (r.key.sizes.1, r.key.sizes.2),
+                                shove_mode: r.key.request.mode.shoves().then_some(r.key.request.mode),
+                                replacements: r.plan.replacements,
+                                via_moves: r.plan.via_moves,
+                            }
+                        }),
                     replacements: ready.plan.replacements.clone(),
                     via_moves: ready.plan.via_moves.clone(),
                     action,
@@ -791,16 +1003,25 @@ mod tests {
         let draft = Draft {
             source: view.input(&s).unwrap(),
             mode: Default::default(),
-            shove_prefix_dirty: false,
+            shove_prefix_dirty: None,
             merge_same_net: false,
             via_moves: Vec::new(),
             replacements: Vec::new(),
+            displacement_history: vec![DisplacementSnapshot::origin(Point { x_nm: 0, y_nm: 0 })],
+            locked_prefix: 0,
             contact: None,
+            route_net: RouteNet::default(),
             start: layer.clone(),
             layer,
             points: vec![Point { x_nm: 0, y_nm: 0 }],
             segment_widths: None,
             narrowed_steps: Vec::new(),
+            pending_contact: None,
+            pending_preserve: false,
+            pending_remove_vias: true,
+            preserved_segments: Vec::new(),
+            via_steps: Vec::new(),
+            contacts: Vec::new(),
             changes: Vec::new(),
             clearance_nm: 200_000,
             via_rules: None,
@@ -873,8 +1094,61 @@ mod tests {
         assert!(!state.select_same_net_merge(false));
         assert!(state.draft.as_ref().unwrap().merge_same_net);
         let draft = state.draft.take().unwrap();
-        let command = add(&mut state, draft).unwrap();
+        let command = add(&mut state, draft, false, true, false).unwrap();
         assert_eq!(command.params["merge_same_net"], true);
+    }
+
+    /// Only the combined prefix and continuation count; the first overflow never awaits preparation.
+    #[test]
+    fn route_finish_names_the_first_excess_vertex_before_preparation() {
+        let (s, view, mut draft) = fixture();
+        let source = view.input(&s);
+        let sizes = (250_000, 600_000, 300_000);
+        let maximum = MAX_PATH_POINTS;
+        for count in [maximum, maximum + 1] {
+            draft.points = (0..count - 1).map(|index| Point { x_nm: index as i64 * 250_000, y_nm: 0 }).collect();
+            let head = *draft.points.last().unwrap();
+            let target = Point { x_nm: head.x_nm + 250_000, y_nm: 0 };
+            let mut planning = Planning::default();
+            planning.request(
+                &draft,
+                view.board.target.unwrap(),
+                target,
+                Bend::default(),
+                sizes,
+                Some(Action::Vertex { finish: true, remove_loops_modifier: false }),
+            );
+            let key = planning.wanted.as_ref().unwrap().key.clone();
+            planning.accept(
+                key,
+                Ok(Some(Plan {
+                    adjusted_target: None,
+                    start_blocked: false,
+                    start_blocker: None,
+                    narrowed: None,
+                    replacements: Vec::new(),
+                    via_moves: Vec::new(),
+                    shove: None,
+                    points: vec![head, target],
+                    outcome: Outcome::Reached,
+                    blocker: None,
+                    collisions: Default::default(),
+                    probes: 0,
+                })),
+            );
+            let result = planning.poll(&s, source, Some(&draft.layer), sizes, None);
+            if count == maximum {
+                assert!(result.is_none(), "a fitting route must wait for validation");
+                planning.mark_preparation_requested();
+                let adoption = planning.poll(&s, source, Some(&draft.layer), sizes, Some(Ok(()))).unwrap().unwrap();
+                assert_eq!(adoption.points.len(), count);
+                assert!(matches!(adoption.action, Action::Vertex { finish: true, remove_loops_modifier: false }));
+            } else {
+                assert_eq!(result.unwrap().unwrap_err(), format!("limit path_points ({maximum}) exceeded: count {count}"));
+            }
+            assert!(!planning.committing());
+            assert_eq!(s.revision(), draft.source.revision);
+        }
     }
 
     /// Retain the exact widths after adoption and use them for both paint and the editor's
@@ -888,7 +1162,7 @@ mod tests {
         let mut state = State { width_nm: 350_000, ..Default::default() };
         let widths = [300_000, 200_000, 300_000];
         assert_eq!(state.planning.preview(&draft, state.width_nm), (points.clone(), Some(widths.to_vec())));
-        let command = add(&mut state, draft.clone()).unwrap();
+        let command = add(&mut state, draft.clone(), false, false, false).unwrap();
         assert_eq!(command.params["points"], json!(points));
         assert_eq!(command.params["segment_widths_nm"], json!(widths));
         assert_eq!(command.params["expected_revision"], json!(draft.source.revision));
@@ -896,6 +1170,186 @@ mod tests {
         draft.back_vertex();
         assert_eq!(draft.points, points[..1]);
         assert!(draft.segment_widths.is_none());
+    }
+
+    /// A missed contact cannot bind an override, and backing up restores the prior net.
+    #[test]
+    fn destination_policy_follows_accepted_contacts_only() {
+        let (session, view, mut draft) = fixture();
+        let board = view.board.target.unwrap();
+        let mut appearance = Appearance::default();
+        let (a, b) = (Uuid::from_u128(1), Uuid::from_u128(2));
+        appearance.set_net_loop_override(board, a, NetLoopOverride::AllowLoops).unwrap();
+        appearance.set_net_loop_override(board, b, NetLoopOverride::RemoveLoops).unwrap();
+        let goal = Point { x_nm: 5_000_000, y_nm: 2_000_000 };
+        let stage = |draft: &mut Draft, id| {
+            let net = RouteNet { net_id: Some(id), ..Default::default() };
+            draft.stage_contact(goal, Some(net), board, &appearance, RoutingPreferences::default());
+        };
+        let start = draft.points[0];
+        let bend = Point { x_nm: goal.x_nm, y_nm: 0 };
+        stage(&mut draft, a);
+        let mut planner = Planning::default();
+        let sizes = (250_000, 600_000, 300_000);
+        let finish = Action::Vertex { finish: true, remove_loops_modifier: true };
+        planner.request(&draft, board, goal, Bend::default(), sizes, Some(finish));
+        let refusal = (0..100)
+            .find_map(|_| {
+                planner.mark_preparation_requested();
+                planner.poll(&session, view.input(&session), Some(&draft.layer), sizes, Some(Err("blocked".into())))
+            })
+            .unwrap();
+        assert_eq!(refusal.unwrap_err(), "blocked");
+        assert!(!draft.route_net.identified());
+        assert!(!planner.committing());
+        stage(&mut draft, b);
+        assert!(!draft.pending_contact.as_ref().unwrap().1);
+        stage(&mut draft, a);
+        draft.adopt_path(vec![start, bend], 250_000, None);
+        assert!(!draft.route_net.identified()); // Shift fell short.
+        assert!(draft.contacts.is_empty());
+        stage(&mut draft, a);
+        draft.adopt_path(vec![start, bend, goal], 250_000, None);
+        assert_eq!(draft.route_net.net_id, Some(a));
+        assert_eq!(draft.preserved_segments, [1]);
+        draft.back_vertex();
+        assert!(!draft.route_net.identified());
+        stage(&mut draft, b);
+        draft.adopt_path(vec![start, bend, goal], 250_000, None);
+        assert_eq!(draft.route_net.net_id, Some(b));
+        assert!(draft.preserved_segments.is_empty());
+    }
+
+    /// Every leg of the adopted path uses the original track's connectivity, not the old
+    /// centerline. Unassigned routes can still snap to joints but not unrelated bodies.
+    #[test]
+    fn adopted_shove_contacts_use_replacement_legs_and_source_island() {
+        let (mut session, view, mut draft) = fixture();
+        let p = |x_nm, y_nm| Point { x_nm, y_nm };
+        let old = [p(0, 0), p(10_000_000, 0)];
+        session
+            .apply(
+                pcbcraft_engine::ADD_TRACKS,
+                &json!({"layer": draft.layer, "width_nm": 250_000, "points": old, "expected_revision": session.revision()}),
+            )
+            .unwrap();
+        let board = session.project().unwrap().board_view(view.board.target.unwrap()).unwrap();
+        let id = board.tracks()[0].id;
+        let conn = Connectivity {
+            copper: board.copper().unwrap(),
+            names_pending: false,
+            nets: Default::default(),
+            net_ids: Vec::new(),
+            net_memberships: Vec::new(),
+            pad_nets: Default::default(),
+            zone_nets: Default::default(),
+        };
+        let path = [p(0, 3_000_000), p(4_000_000, 3_000_000), p(4_000_000, 9_000_000)];
+        draft.adopt_displacements(vec![Replacement { track: id, points: path.to_vec() }], Vec::new(), (250_000, 600_000, 300_000));
+        let camera = Camera::default();
+        let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(1000., 800.));
+        let at = |draft: &Draft, point| {
+            let pointer = camera.screen(point, rect);
+            let fixed = SnapDraft { draft, displacements: Some((&draft.replacements, &draft.via_moves)) };
+            draft_target(Some(fixed), pointer, &camera, rect, board, (&draft.layer, false), Some(&conn)).0
+        };
+        let body = p(4_000_000, 6_000_000);
+        assert!(at(&draft, body).contact.is_none());
+        draft.route_net = RouteNet::from_contact(Some(&RouteContact::Copper(id)), Some(&conn));
+        for point in [old[0], old[1], p(5_000_000, 0)] {
+            assert!(at(&draft, point).contact.is_none());
+        }
+        for point in path {
+            let snap = at(&draft, point);
+            assert_eq!(snap.contact, Some(RouteContact::Copper(id)));
+            assert_eq!(snap.point, point);
+            assert!(!snap.mid_segment);
+        }
+        for point in [p(2_000_000, 3_000_000), body] {
+            let snap = at(&draft, point);
+            assert_eq!(snap.contact, Some(RouteContact::Copper(id)));
+            assert!(snap.mid_segment);
+        }
+    }
+
+    /// Guide and body targets both recheck the latch before choosing a net policy.
+    #[test]
+    fn deferred_contact_rechecks_the_magnetic_latch_for_guide_and_body_hits() {
+        let (session, view, mut draft) = fixture();
+        let target = view.board.target.unwrap();
+        let board = session.project().unwrap().board_view(target).unwrap();
+        let mut appearance = Appearance::default();
+        let (a, b) = (Uuid::from_u128(1), Uuid::from_u128(2));
+        appearance.set_net_loop_override(target, a, NetLoopOverride::AllowLoops).unwrap();
+        appearance.set_net_loop_override(target, b, NetLoopOverride::RemoveLoops).unwrap();
+        let layer = draft.layer.clone();
+        let start = draft.points[0];
+        let goal = Point { x_nm: 5_000_000, y_nm: 0 };
+        let net = RouteNet { net_id: Some(a), membership: Some(1), ..Default::default() };
+        draft.stage_contact(goal, Some(net), target, &appearance, RoutingPreferences::default());
+        let mut state = State { draft: Some(draft), ..Default::default() };
+        let camera = Camera::default();
+        let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(1000., 800.));
+        let foreign = Point { x_nm: 8_000_000, y_nm: 0 };
+        let pointer = camera.screen(foreign, rect);
+        let pad = RouteContact::Pad { net: None, membership: Some(2), footprint: "R2".into(), number: "1".into() };
+        state.snap_target((foreign, Some(pad)), pointer, &camera, rect, &layer);
+        let over_contact =
+            |state: &State| state.contact_under_pointer(pointer, &camera, rect, board, &layer, false, state.draft.as_ref().unwrap(), None);
+        assert!(over_contact(&state));
+        let draft = state.draft.as_mut().unwrap();
+        assert!(draft.adopt_path(vec![start, goal], 250_000, None));
+        assert!(!over_contact(&state));
+        state.draft.as_mut().unwrap().back_vertex();
+        assert!(over_contact(&state));
+        let draft = state.draft.as_mut().unwrap();
+        let net = RouteNet { net_id: Some(b), membership: Some(3), ..Default::default() };
+        draft.stage_contact(goal, Some(net), target, &appearance, RoutingPreferences::default());
+        assert!(!draft.adopt_path(vec![start, goal], 250_000, None));
+        let body = Point { x_nm: foreign.x_nm, y_nm: 200_000 };
+        let hit = SnapResult { point: body, contact: Some(RouteContact::Copper(b)), mid_segment: true };
+        let snapped = state.snap_route_target(hit, pointer, &camera, rect, &layer, None);
+        assert!(snapped.mid_segment);
+        assert_eq!(snapped.point, body);
+        assert!(state.planning.snap.is_none());
+    }
+
+    /// A later modifier finish releases the pending landing, not earlier closures.
+    #[test]
+    fn modifier_finish_while_contact_is_pending_releases_only_its_incoming_span() {
+        let (s, view, mut draft) = fixture();
+        let sizes = (250_000, 600_000, 300_000);
+        draft.points.push(Point { x_nm: 2_000_000, y_nm: 0 });
+        draft.contacts.push((1, RouteNet::default()));
+        draft.preserved_segments.push(0);
+        let goal = Point { x_nm: 2_000_000, y_nm: 5_000_000 };
+        draft.pending_contact = Some((goal, true, RouteNet::default()));
+        let mut p = Planning::default();
+        p.request(
+            &draft,
+            view.board.target.unwrap(),
+            goal,
+            Bend::default(),
+            sizes,
+            Some(Action::Vertex { finish: false, remove_loops_modifier: false }),
+        );
+        assert_eq!(p.pending_modifier(), Some(false));
+        p.finish_pending_vertex(FinishPolicy { modifier: true, ..Default::default() });
+        p.finish_pending_vertex(FinishPolicy::default());
+        assert_eq!(p.pending_modifier(), Some(true));
+        let adopted = (0..100)
+            .find_map(|_| {
+                p.mark_preparation_requested();
+                p.poll(&s, view.input(&s), Some(&draft.layer), sizes, Some(Ok(())))
+            })
+            .unwrap()
+            .unwrap();
+        let Action::Vertex { finish: true, remove_loops_modifier } = adopted.action else { panic!("expected finish") };
+        draft.adopt_path(adopted.points, sizes.0, adopted.narrowed);
+        assert_eq!(draft.preserved_segments, [0, 1]);
+        let command = draft.route_command(json!({}), remove_loops_modifier);
+        assert_eq!(command.history.preserved_segments, [0, 1]);
+        assert_eq!(command.history.terminal_segment, Some(1));
     }
 
     /// Replacements keep only the latest target; a click freezes it even before preparation.
@@ -919,7 +1373,7 @@ mod tests {
         assert_eq!(p.preview(&draft, sizes.0).0.last(), Some(&a));
         // Exercise the deferred branch even when this clear target could finish inline.
         p.inline_source = None;
-        p.request(&draft, view.board.target.unwrap(), b, Bend::default(), sizes, Some(Action::Vertex { finish: true }));
+        p.request(&draft, view.board.target.unwrap(), b, Bend::default(), sizes, Some(Action::Vertex { finish: true, remove_loops_modifier: false }));
         assert!(!p.current_ready());
         assert!(!p.validation_current());
         assert_eq!(p.preview(&draft, sizes.0).0.last(), Some(&a));
@@ -934,7 +1388,7 @@ mod tests {
         }
         let Adoption { points, action, .. } = result.unwrap().unwrap();
         assert_eq!(points.last(), Some(&b));
-        assert!(matches!(action, Action::Vertex { finish: true }));
+        assert!(matches!(action, Action::Vertex { finish: true, .. }));
         assert_eq!(s.revision(), draft.source.revision);
     }
 
@@ -961,7 +1415,7 @@ mod tests {
                 Point { x_nm: 5_000_000, y_nm: 0 },
                 Bend::default(),
                 sizes,
-                Some(Action::Vertex { finish: true }),
+                Some(Action::Vertex { finish: true, remove_loops_modifier: false }),
             );
             // Warm planning may finish inline, but still cannot adopt before validation.
             assert!(p.poll(&s, view.input(&s), Some(&draft.layer), sizes, None).is_none());
@@ -1003,7 +1457,14 @@ mod tests {
         let mut p = Planning::default();
         let sizes = (250_000, 600_000, 300_000);
         let target = Point { x_nm: 5_000_000, y_nm: 0 };
-        p.request(&draft, view.board.target.unwrap(), target, Bend::default(), sizes, Some(Action::Vertex { finish: true }));
+        p.request(
+            &draft,
+            view.board.target.unwrap(),
+            target,
+            Bend::default(),
+            sizes,
+            Some(Action::Vertex { finish: true, remove_loops_modifier: false }),
+        );
         for _ in 0..100 {
             assert!(p.poll(&s, view.input(&s), Some(&draft.layer), sizes, None).is_none());
         }
@@ -1058,7 +1519,7 @@ mod tests {
             Point { x_nm: 5_000_000, y_nm: 0 },
             Bend::default(),
             sizes,
-            Some(Action::Vertex { finish: true }),
+            Some(Action::Vertex { finish: true, remove_loops_modifier: false }),
         );
         assert!(p.poll(&s, view.input(&s), Some(&draft.layer), sizes, Some(Ok(()))).unwrap().is_err());
         assert!(s.project().unwrap().board_view(view.board.target.unwrap()).unwrap().tracks().is_empty());
@@ -1121,6 +1582,7 @@ mod tests {
         assert!(p.current_path().is_none());
     }
 
+    /// Probe only displacements on the first leg, even with vias on later legs.
     #[test]
     fn first_section_probe_distinguishes_vias_on_each_leg() {
         use pcbcraft_chrome::board::PreviewState;
@@ -1152,8 +1614,51 @@ mod tests {
             let now = p.immediate(&draft, sizes.0, true).1;
             assert_eq!(full.len(), 1);
             assert_eq!(now.len(), usize::from(first));
+            let shift = egui::Modifiers::SHIFT;
+            let both = shift | egui::Modifiers::ALT;
+            let manual = RoutingPreferences { modifier_loop_removal: true, ..Default::default() };
+            let continued = RoutingPreferences {
+                continue_past_contact_modifier: manual.remove_loops_modifier,
+                remove_loops_modifier: manual.continue_past_contact_modifier,
+                ..Default::default()
+            };
+            let ctrl_shift = shift | egui::Modifiers::CTRL;
+            let custom = RoutingPreferences { remove_loops_modifier: crate::preferences::RouteClickModifier::CtrlShift, ..manual };
+            for (keys, routing, partial) in [(shift, manual, true), (both, manual, false), (both, continued, false), (ctrl_shift, custom, false)] {
+                let mut state = State::default();
+                let ctx = egui::Context::default();
+                ctx.input_mut(|i| i.modifiers = keys);
+                state.prepare_first_shove(&ctx, routing, true);
+                assert_eq!(state.first_only(), partial);
+                assert_eq!(state.first_only(), places_next_section(keys, routing));
+                assert_eq!(p.immediate(&draft, sizes.0, state.first_only()).1.len(), if partial { now.len() } else { full.len() });
+                state.next_section_menu_hovered = true;
+                assert!(state.first_only());
+            }
             let ink = shove_ink(full, now, &[], |m| m.via, true);
             assert_eq!(ink[&full[0].via].last().unwrap().1, if first { PreviewState::CommitHatched } else { PreviewState::DeferredDimmed });
+            let mut state = State { planning: p, ..Default::default() };
+            let ctx = egui::Context::default();
+            for (action, remaining, partial) in [
+                (Action::Vertex { finish: true, remove_loops_modifier: true }, shift, false),
+                (Action::Vertex { finish: false, remove_loops_modifier: false }, shift, false),
+                (Action::NextSection { finish_if_single: false }, egui::Modifiers::NONE, true),
+            ] {
+                state.planning.request(
+                    &draft,
+                    view.board.target.unwrap(),
+                    goal,
+                    Bend { posture: Posture::Orthogonal, flipped: false },
+                    sizes,
+                    Some(action),
+                );
+                ctx.input_mut(|i| i.modifiers = remaining);
+                state.prepare_first_shove(&ctx, manual, true);
+                assert_eq!(state.first_only(), partial);
+                let moves = state.planning.immediate(&draft, sizes.0, state.first_only()).1;
+                assert_eq!(moves.len(), usize::from(first || !partial));
+                state.planning.wanted.as_mut().unwrap().action = None;
+            }
         }
     }
 
@@ -1190,7 +1695,7 @@ mod tests {
         p.mark_preparation_requested();
         let adopted = p.poll(&s, view.input(&s), Some(&draft.layer), sizes, Some(Ok(()))).unwrap().unwrap();
         assert_eq!(adopted.points, vec![draft.points[0], first_end]);
-        assert!(matches!(adopted.action, Action::Vertex { finish: false }));
+        assert!(matches!(adopted.action, Action::Vertex { finish: false, .. }));
     }
 
     /// Retrying a first-section replan after a retryable failure must bind the retained contact
@@ -1243,7 +1748,7 @@ mod tests {
         p.mark_preparation_requested();
         let adopted = p.poll(&s, view.input(&s), Some(&draft.layer), sizes, Some(Ok(()))).unwrap().unwrap();
         assert_eq!(adopted.points, vec![draft.points[0], first_end]);
-        assert!(matches!(adopted.action, Action::Vertex { finish: false }), "mismatched contact flag must not finish at first_end");
+        assert!(matches!(adopted.action, Action::Vertex { finish: false, .. }), "mismatched contact flag must not finish at first_end");
 
         // 2) Matching contacted single-section target preserves finishing.
         let mut single = Planning::default();
@@ -1260,7 +1765,7 @@ mod tests {
         single.mark_preparation_requested();
         let adopted = single.poll(&s, view.input(&s), Some(&draft.layer), sizes, Some(Ok(()))).unwrap().unwrap();
         assert_eq!(adopted.points, vec![draft.points[0], straight]);
-        assert!(matches!(adopted.action, Action::Vertex { finish: true }), "matching contacted single section must still finish");
+        assert!(matches!(adopted.action, Action::Vertex { finish: true, .. }), "matching contacted single section must still finish");
 
         // 3) Explicit Enter during the retried first-section action still finishes.
         let mut with_enter = Planning::default();
@@ -1279,7 +1784,7 @@ mod tests {
         with_enter.retryable = true;
         assert!(with_enter.poll(&s, view.input(&s), Some(&draft.layer), sizes, None).unwrap().is_err());
         assert!(with_enter.request_next_section_on_current(&draft, sizes, Bend::default(), Some((goal, true))));
-        with_enter.finish_pending_vertex();
+        with_enter.finish_pending_vertex(FinishPolicy::default());
         for _ in 0..100 {
             assert!(with_enter.poll(&s, view.input(&s), Some(&draft.layer), sizes, None).is_none());
             if with_enter.current_ready() {
@@ -1289,7 +1794,7 @@ mod tests {
         with_enter.mark_preparation_requested();
         let adopted = with_enter.poll(&s, view.input(&s), Some(&draft.layer), sizes, Some(Ok(()))).unwrap().unwrap();
         assert_eq!(adopted.points, vec![draft.points[0], first_end]);
-        assert!(matches!(adopted.action, Action::Vertex { finish: true }), "explicit Enter must still finish");
+        assert!(matches!(adopted.action, Action::Vertex { finish: true, .. }), "explicit Enter must still finish");
     }
 
     /// Off-canvas Place next section must refuse when the displayed preview is no longer current
@@ -1369,7 +1874,7 @@ mod tests {
         let goal = Point { x_nm: 5_000_000, y_nm: 2_000_000 };
 
         // Test both off-canvas button (`request_next_section_on_current`) and on-canvas (`request`).
-        for use_on_current in [true, false] {
+        for (use_on_current, enter) in [(true, false), (false, false), (true, true), (false, true)] {
             let mut p = Planning::default();
             p.request(&draft, view.board.target.unwrap(), goal, Bend::default(), sizes, None);
             for _ in 0..100 {
@@ -1385,16 +1890,26 @@ mod tests {
             let first_end = ready.plan.points[1];
 
             // Finish track on this blocked preview is refused.
-            p.request(&draft, view.board.target.unwrap(), goal, Bend::default(), sizes, Some(Action::Vertex { finish: true }));
-            p.finish_pending_vertex();
+            p.request(
+                &draft,
+                view.board.target.unwrap(),
+                goal,
+                Bend::default(),
+                sizes,
+                Some(Action::Vertex { finish: true, remove_loops_modifier: false }),
+            );
+            p.finish_pending_vertex(FinishPolicy { modifier: true, ..Default::default() });
             assert!(p.poll(&s, view.input(&s), Some(&draft.layer), sizes, None).unwrap().is_err());
             assert!(!p.committing());
 
-            // Reusing the same preview for Place next section must leave routing open.
+            // Only a fresh Enter may finish the next section; neither retry requests cleanup.
             if use_on_current {
                 assert!(p.request_next_section_on_current(&draft, sizes, Bend::default(), Some((goal, false))));
             } else {
                 p.request(&draft, view.board.target.unwrap(), goal, Bend::default(), sizes, Some(Action::NextSection { finish_if_single: false }));
+            }
+            if enter {
+                p.finish_pending_vertex(FinishPolicy::default());
             }
             assert!(p.poll(&s, view.input(&s), Some(&draft.layer), sizes, None).is_none());
             for _ in 0..100 {
@@ -1408,12 +1923,12 @@ mod tests {
             let adopted = p.poll(&s, view.input(&s), Some(&draft.layer), sizes, Some(Ok(()))).unwrap().unwrap();
             assert_eq!(adopted.points, vec![draft.points[0], first_end]);
             assert!(
-                matches!(adopted.action, Action::Vertex { finish: false }),
-                "stale refused finish must not leak into Place next section (use_on_current={use_on_current})"
+                matches!(adopted.action, Action::Vertex { finish, remove_loops_modifier: false } if finish == enter),
+                "stale refused finish must not leak into Place next section (use_on_current={use_on_current}, enter={enter})"
             );
         }
 
-        // Explicit Enter during the new Place next section action still finishes.
+        // A modified Enter during the new action survives its first-section replan.
         let mut p = Planning::default();
         p.request(&draft, view.board.target.unwrap(), goal, Bend::default(), sizes, None);
         for _ in 0..100 {
@@ -1423,12 +1938,19 @@ mod tests {
             }
         }
         let first_end = p.ready.as_ref().unwrap().plan.points[1];
-        p.request(&draft, view.board.target.unwrap(), goal, Bend::default(), sizes, Some(Action::Vertex { finish: true }));
-        p.finish_pending_vertex();
+        p.request(
+            &draft,
+            view.board.target.unwrap(),
+            goal,
+            Bend::default(),
+            sizes,
+            Some(Action::Vertex { finish: true, remove_loops_modifier: false }),
+        );
+        p.finish_pending_vertex(FinishPolicy::default());
         assert!(p.poll(&s, view.input(&s), Some(&draft.layer), sizes, None).unwrap().is_err());
 
         assert!(p.request_next_section_on_current(&draft, sizes, Bend::default(), Some((goal, false))));
-        p.finish_pending_vertex();
+        p.finish_pending_vertex(FinishPolicy { modifier: true, ..Default::default() });
         assert!(p.poll(&s, view.input(&s), Some(&draft.layer), sizes, None).is_none());
         for _ in 0..100 {
             assert!(p.poll(&s, view.input(&s), Some(&draft.layer), sizes, None).is_none());
@@ -1439,7 +1961,7 @@ mod tests {
         p.mark_preparation_requested();
         let adopted = p.poll(&s, view.input(&s), Some(&draft.layer), sizes, Some(Ok(()))).unwrap().unwrap();
         assert_eq!(adopted.points, vec![draft.points[0], first_end]);
-        assert!(matches!(adopted.action, Action::Vertex { finish: true }), "explicit Enter during Place next section must still finish");
+        assert!(matches!(adopted.action, Action::Vertex { finish: true, remove_loops_modifier: true }));
     }
 
     /// A first-section replan must adopt only a single-leg (two-point) plan: a bent replan such as
@@ -1487,12 +2009,19 @@ mod tests {
         assert!(!p.committing());
 
         // After refusal, a normal click at the same target may still adopt the bent route.
-        p.request(&draft, view.board.target.unwrap(), first_end, Bend::default(), sizes, Some(Action::Vertex { finish: false }));
+        p.request(
+            &draft,
+            view.board.target.unwrap(),
+            first_end,
+            Bend::default(),
+            sizes,
+            Some(Action::Vertex { finish: false, remove_loops_modifier: false }),
+        );
         assert!(p.current_ready());
         p.mark_preparation_requested();
         let adopted = p.poll(&s, view.input(&s), Some(&draft.layer), sizes, Some(Ok(()))).unwrap().unwrap();
         assert_eq!(adopted.points, vec![head, bend, first_end]);
-        assert!(matches!(adopted.action, Action::Vertex { finish: false }));
+        assert!(matches!(adopted.action, Action::Vertex { finish: false, .. }));
 
         // 2) Degenerate one-point replan `[H]` (0 legs) is also refused.
         let (mut p, replan_key, mut zero_leg_plan, _) = retarget();
@@ -1614,6 +2143,514 @@ mod tests {
         assert_eq!(p3.preview_via_layer(&draft2, sizes.0), Some(back.as_str()), "fixed-head via attaches when preview ends at head");
     }
 
+    /// Switching routing mode mid-route keeps fixed vertices, widths, layer changes, and
+    /// already-adopted displacements, forwards them to subsequent planning requests and `ADD_TRACKS`,
+    /// keeps `merge_same_net` locked, and still refuses mode changes while committing.
+    #[test]
+    fn mid_route_mode_switch_keeps_prefix_and_displacements_while_locking_merge_policy() {
+        let (_, view, mut draft) = fixture();
+        draft.mode = Mode::Shove;
+        draft.merge_same_net = true;
+        let pts = [
+            Point { x_nm: 0, y_nm: 0 },
+            Point { x_nm: 2_000_000, y_nm: 0 },
+            Point { x_nm: 4_000_000, y_nm: 1_000_000 },
+            Point { x_nm: 6_000_000, y_nm: 1_000_000 },
+        ];
+        draft.points = pts.to_vec();
+        let repl =
+            Replacement { track: Uuid::from_u128(42), points: vec![Point { x_nm: 0, y_nm: 5_000_000 }, Point { x_nm: 8_000_000, y_nm: 5_000_000 }] };
+        let via_move = ViaMove { via: Uuid::from_u128(99), at: Point { x_nm: 3_000_000, y_nm: 4_000_000 } };
+        draft.replacements = vec![repl.clone()];
+        draft.via_moves = vec![via_move];
+
+        let mut state = State { draft: Some(draft), mode: Mode::Shove, merge_same_net: true, ..Default::default() };
+        let sizes = (250_000, 600_000, 300_000);
+        let goal = Point { x_nm: 9_000_000, y_nm: 1_000_000 };
+
+        // Same-net merge policy stays locked once a prefix exists, while routing mode can switch.
+        assert!(!state.can_change_policy());
+        assert!(state.can_change_mode());
+        assert!(!state.select_same_net_merge(false));
+        assert!(state.select_mode(Mode::Walkaround));
+
+        let active = state.draft.as_ref().unwrap();
+        assert_eq!(active.mode, Mode::Walkaround);
+        assert_eq!(active.points, pts);
+        assert_eq!(active.replacements.as_slice(), std::slice::from_ref(&repl));
+        assert_eq!(active.via_moves, [via_move]);
+
+        // Planning in Walkaround forwards the kept displacements in the Request.
+        state.planning.request(active, view.board.target.unwrap(), goal, Bend::default(), sizes, None);
+        let req = &state.planning.wanted.as_ref().unwrap().key.request;
+        assert_eq!(req.mode, Mode::Walkaround);
+        assert_eq!(req.fixed.len(), 3);
+        assert_eq!(req.replacements.as_slice(), std::slice::from_ref(&repl));
+        assert_eq!(req.via_moves, [via_move]);
+
+        // A latched committing action refuses mode switches until completed or canceled.
+        state.planning.wanted.as_mut().unwrap().action = Some(Action::Vertex { finish: true, remove_loops_modifier: false });
+        assert!(!state.can_change_mode());
+        assert!(!state.select_mode(Mode::Shove));
+
+        // Final ADD_TRACKS payload keeps replacements, via_moves, and merge_same_net even in Walkaround.
+        let draft = state.draft.take().unwrap();
+        let command = add(&mut state, draft, false, false, false).unwrap();
+        assert_eq!(command.params["points"], json!(pts));
+        assert_eq!(command.params["replacements"], json!([repl]));
+        assert_eq!(command.params["via_moves"], json!([via_move]));
+        assert_eq!(command.params["merge_same_net"], true);
+    }
+
+    /// Backspace rolls displacements back to the matching adoption snapshot, keeps
+    /// `shove_prefix_dirty` set across repeated Backspaces inside a split shove adoption and
+    /// across a switch to Walkaround, rolls back via-placement displacements, and preserves
+    /// earlier via moves in `Planning::request`.
+    #[test]
+    fn mixed_mode_backspace_rolls_back_displacements_and_preserves_prior_via_moves() {
+        let (_, view, mut draft) = fixture();
+        draft.mode = Mode::ShoveVias;
+        let sizes = (250_000, 600_000, 300_000);
+        let p = |x_nm, y_nm| Point { x_nm, y_nm };
+        let (p0, p1, p2, p3, p4) = (p(0, 0), p(2_000_000, 0), p(4_000_000, 1_000_000), p(6_000_000, 1_000_000), p(8_000_000, 1_000_000));
+        let follower = Replacement { track: Uuid::from_u128(11), points: vec![p(1_000_000, 2_000_000), p(1_000_000, 4_000_000)] };
+        let via_move = ViaMove { via: Uuid::from_u128(22), at: p(1_000_000, 4_000_000) };
+        let rail = Replacement { track: Uuid::from_u128(33), points: vec![p(3_000_000, 5_000_000), p(7_000_000, 5_000_000)] };
+
+        // Step 1 (ShoveVias): single leg moving a via and its follower track.
+        draft.adopt_path(vec![p0, p1], sizes.0, None);
+        draft.adopt_displacements(vec![follower.clone()], vec![via_move], sizes);
+
+        // Step 2 (Shove): 3-segment adoption adding a track replacement.
+        let mut state = State { draft: Some(draft), mode: Mode::ShoveVias, ..Default::default() };
+        assert!(state.select_mode(Mode::Shove));
+        {
+            let active = state.draft.as_mut().unwrap();
+            active.adopt_path(vec![p0, p1, p2, p3, p4], sizes.0, None);
+            active.adopt_displacements(vec![follower.clone(), rail.clone()], vec![via_move], sizes);
+        }
+
+        // First Backspace splits the 3-segment adoption: rolls back to Step 1's snapshot,
+        // marks the prefix dirty, and keeps prior via_moves in Planning::request.
+        {
+            let active = state.draft.as_mut().unwrap();
+            active.back_vertex();
+            active.rollback_displacements(sizes);
+            assert_eq!(active.points, vec![p0, p1, p2, p3]);
+            assert_eq!(active.replacements.as_slice(), std::slice::from_ref(&follower));
+            assert_eq!(active.via_moves, [via_move]);
+            assert_eq!(active.shove_prefix_dirty, Some(Mode::Shove));
+        }
+        state.planning.request(state.draft.as_ref().unwrap(), view.board.target.unwrap(), p3, Bend::default(), sizes, None);
+        let req = &state.planning.wanted.as_ref().unwrap().key.request;
+        assert_eq!(req.mode, Mode::Shove);
+        assert_eq!(req.replacements.as_slice(), std::slice::from_ref(&follower));
+        assert_eq!(req.via_moves, [via_move]);
+
+        // Second Backspace while still inside the split adoption keeps `shove_prefix_dirty` set.
+        {
+            let active = state.draft.as_mut().unwrap();
+            active.back_vertex();
+            active.rollback_displacements(sizes);
+            assert_eq!(active.points, vec![p0, p1, p2]);
+            assert_eq!(active.shove_prefix_dirty, Some(Mode::Shove));
+        }
+
+        // Switching to Walkaround while dirty must NOT clear `shove_prefix_dirty`.
+        assert!(state.select_mode(Mode::Walkaround));
+        let active = state.draft.as_mut().unwrap();
+        assert_eq!(active.shove_prefix_dirty, Some(Mode::Shove));
+        assert_eq!(active.replacements.as_slice(), std::slice::from_ref(&follower));
+        assert_eq!(active.via_moves, [via_move]);
+
+        // Backspace again lands exactly on Step 1's adoption boundary -> clean again.
+        active.back_vertex();
+        active.rollback_displacements(sizes);
+        assert_eq!(active.points, vec![p0, p1]);
+        assert_eq!(active.shove_prefix_dirty, None);
+        assert_eq!(active.replacements.as_slice(), std::slice::from_ref(&follower));
+        assert_eq!(active.via_moves, [via_move]);
+
+        // Placing a layer-change via with extra displacement and undoing it restores Step 1 cleanly.
+        active.changes.push((1, "back".into()));
+        active.adopt_displacements(vec![follower.clone(), rail], vec![via_move], sizes);
+        active.changes.pop();
+        active.rollback_displacements(sizes);
+        assert_eq!(active.shove_prefix_dirty, None);
+        assert_eq!(active.replacements.as_slice(), std::slice::from_ref(&follower));
+        assert_eq!(active.via_moves, [via_move]);
+
+        // Backspace to the origin clears all displacements cleanly.
+        active.back_vertex();
+        active.rollback_displacements(sizes);
+        assert_eq!(active.points, vec![p0]);
+        assert_eq!(active.shove_prefix_dirty, None);
+        assert!(active.replacements.is_empty());
+        assert!(active.via_moves.is_empty());
+    }
+
+    /// Changing global width or via dimensions after adopting a snapshot prevents Backspace from
+    /// treating that snapshot as clean, keeping `shove_prefix_dirty` set so the retained prefix
+    /// is repaired at its current dimensions.
+    #[test]
+    fn rollback_displacements_marks_dirty_when_width_or_via_size_changes() {
+        let (_, _, mut draft) = fixture();
+        draft.mode = Mode::Shove;
+        let narrow = (250_000, 600_000, 300_000);
+        let wide = (500_000, 600_000, 300_000);
+        let p = |x_nm, y_nm| Point { x_nm, y_nm };
+        let (p0, p1, p2) = (p(0, 0), p(2_000_000, 0), p(4_000_000, 0));
+        let rail = Replacement { track: Uuid::from_u128(91), points: vec![p(0, 1_000_000), p(6_000_000, 1_000_000)] };
+
+        // Step 1: adopt a 0.25 mm Shove prefix that needs no displacement.
+        draft.adopt_path(vec![p0, p1], narrow.0, None);
+        draft.adopt_displacements(Vec::new(), Vec::new(), narrow);
+
+        // Step 2: widen to 0.50 mm and adopt a continuation that displaces a rail beside the prefix.
+        draft.adopt_path(vec![p0, p1, p2], wide.0, None);
+        draft.adopt_displacements(vec![rail.clone()], Vec::new(), wide);
+
+        // Backspace to p1 under 0.50 mm: the 0.25 mm snapshot must NOT be treated as clean.
+        draft.back_vertex();
+        draft.rollback_displacements(wide);
+        assert_eq!(draft.points, vec![p0, p1]);
+        assert!(draft.replacements.is_empty());
+        assert_eq!(draft.shove_prefix_dirty, Some(Mode::Shove));
+
+        // Even with no displacements in Step 2, widening invalidates Step 1's snapshot.
+        let (_, _, mut draft) = fixture();
+        draft.mode = Mode::Shove;
+        draft.adopt_path(vec![p0, p1], narrow.0, None);
+        draft.adopt_displacements(Vec::new(), Vec::new(), narrow);
+        draft.adopt_path(vec![p0, p1, p2], wide.0, None);
+        draft.adopt_displacements(Vec::new(), Vec::new(), wide);
+        draft.back_vertex();
+        draft.rollback_displacements(wide);
+        assert_eq!(draft.shove_prefix_dirty, Some(Mode::Shove));
+
+        // Changing via dimensions after placing a layer-change via also invalidates its snapshot.
+        let (_, _, mut draft) = fixture();
+        draft.mode = Mode::ShoveVias;
+        let big_via = (250_000, 800_000, 400_000);
+        let via_move = ViaMove { via: Uuid::from_u128(92), at: p(1_000_000, 2_000_000) };
+        draft.adopt_path(vec![p0, p1], narrow.0, None);
+        draft.changes.push((1, "back".into()));
+        draft.adopt_displacements(Vec::new(), Vec::new(), narrow);
+        draft.adopt_path(vec![p0, p1, p2], big_via.0, None);
+        draft.adopt_displacements(Vec::new(), vec![via_move], big_via);
+        draft.back_vertex();
+        draft.rollback_displacements(big_via);
+        assert_eq!(draft.points, vec![p0, p1]);
+        assert_eq!(draft.changes.len(), 1);
+        assert!(draft.via_moves.is_empty());
+        assert_eq!(draft.shove_prefix_dirty, Some(Mode::ShoveVias));
+
+        // After two clear narrow Shove adoptions, switching to Walkaround, widening, and
+        // Backspacing must retain the originating Shove repair policy without changing draft.mode.
+        let (_, _, mut draft) = fixture();
+        draft.mode = Mode::Shove;
+        draft.adopt_path(vec![p0, p1], narrow.0, None);
+        draft.adopt_displacements(Vec::new(), Vec::new(), narrow);
+        draft.adopt_path(vec![p0, p1, p2], narrow.0, None);
+        draft.adopt_displacements(Vec::new(), Vec::new(), narrow);
+        draft.mode = Mode::Walkaround;
+        draft.back_vertex();
+        draft.rollback_displacements(wide);
+        assert_eq!(draft.mode, Mode::Walkaround);
+        assert_eq!(draft.shove_prefix_dirty, Some(Mode::Shove));
+
+        // Same for a clear ShoveVias prefix with a fixed via, switched to Walkaround before
+        // resizing the via and Backspacing.
+        let (_, _, mut draft) = fixture();
+        draft.mode = Mode::ShoveVias;
+        draft.adopt_path(vec![p0, p1], narrow.0, None);
+        draft.changes.push((1, "back".into()));
+        draft.adopt_displacements(Vec::new(), Vec::new(), narrow);
+        draft.adopt_path(vec![p0, p1, p2], narrow.0, None);
+        draft.adopt_displacements(Vec::new(), Vec::new(), narrow);
+        draft.mode = Mode::Walkaround;
+        draft.back_vertex();
+        draft.rollback_displacements(big_via);
+        assert_eq!(draft.mode, Mode::Walkaround);
+        assert_eq!(draft.shove_prefix_dirty, Some(Mode::ShoveVias));
+
+        // Neither a new policy nor moves belonging only to the removed leg authorize shove
+        // for an entirely non-shoving prefix.
+        for initial in [Mode::Walkaround, Mode::Highlight] {
+            let (_, _, mut draft) = fixture();
+            draft.mode = initial;
+            draft.adopt_path(vec![p0, p1], narrow.0, None);
+            draft.adopt_displacements(Vec::new(), Vec::new(), narrow);
+            draft.mode = Mode::ShoveVias;
+            draft.adopt_path(vec![p0, p1, p2], narrow.0, None);
+            draft.adopt_displacements(vec![rail.clone()], vec![via_move], narrow);
+            draft.back_vertex();
+            draft.rollback_displacements(wide);
+            assert_eq!(draft.mode, Mode::ShoveVias);
+            assert_eq!(draft.shove_prefix_dirty, None);
+            assert!(draft.via_moves.is_empty() && draft.replacements.is_empty());
+        }
+
+        // Changing width or via size directly via State::select_width / State::select_via
+        // invalidates adopted displacements without requiring Backspace, and restoring the
+        // original dimensions recovers the snapshot cleanly.
+        let (_, _, mut draft) = fixture();
+        draft.mode = Mode::Shove;
+        draft.adopt_path(vec![p0, p1], narrow.0, None);
+        draft.adopt_displacements(vec![rail.clone()], Vec::new(), narrow);
+        let mut state = State {
+            draft: Some(draft),
+            mode: Mode::Shove,
+            width_nm: narrow.0,
+            via_diameter_nm: narrow.1,
+            via_drill_nm: narrow.2,
+            ..Default::default()
+        };
+        assert!(state.select_mode(Mode::Walkaround));
+        state.select_width(wide.0);
+        let active = state.draft.as_ref().unwrap();
+        assert_eq!(active.shove_prefix_dirty, Some(Mode::Shove));
+        assert!(active.replacements.is_empty());
+        state.select_width(narrow.0);
+        let active = state.draft.as_ref().unwrap();
+        assert_eq!(active.shove_prefix_dirty, None);
+        assert_eq!(active.replacements, vec![rail]);
+
+        // Via-size change invalidates a ShoveVias prefix that has a fixed via.
+        let (_, _, mut draft) = fixture();
+        draft.mode = Mode::ShoveVias;
+        draft.adopt_path(vec![p0, p1], narrow.0, None);
+        draft.changes.push((1, "back".into()));
+        draft.adopt_displacements(Vec::new(), vec![via_move], narrow);
+        let mut state = State {
+            draft: Some(draft),
+            mode: Mode::ShoveVias,
+            width_nm: narrow.0,
+            via_diameter_nm: narrow.1,
+            via_drill_nm: narrow.2,
+            ..Default::default()
+        };
+        assert!(state.select_mode(Mode::Walkaround));
+        state.select_via(big_via.1, big_via.2);
+        let active = state.draft.as_ref().unwrap();
+        assert_eq!(active.shove_prefix_dirty, Some(Mode::ShoveVias));
+        assert!(active.via_moves.is_empty());
+    }
+
+    /// A repaired boundary keeps the original policy when a later resize invalidates it.
+    #[test]
+    fn rollback_displacements_after_repair_uses_the_original_policy() {
+        let (session, view, mut draft) = fixture();
+        let sizes = (250_000, 600_000, 300_000);
+        let (origin, head, end) = (pt(0, 0), pt(2_000_000, 0), pt(4_000_000, 0));
+        draft.mode = Mode::ShoveVias;
+        draft.adopt_path(vec![origin, head, end], sizes.0, None);
+        draft.adopt_displacements(Vec::new(), Vec::new(), sizes);
+        draft.mode = Mode::Walkaround;
+        draft.back_vertex();
+        draft.rollback_displacements(sizes);
+        assert_eq!(draft.shove_prefix_dirty, Some(Mode::ShoveVias));
+        let mut planning = Planning::default();
+        let click = Action::Vertex { finish: false, remove_loops_modifier: false };
+        planning.request(&draft, view.board.target.unwrap(), end, Bend::default(), sizes, Some(click));
+        let step = (0..1000)
+            .find_map(|_| {
+                planning.mark_preparation_requested();
+                planning.poll(&session, view.input(&session), Some(&draft.layer), sizes, Some(Ok(())))
+            })
+            .unwrap()
+            .unwrap();
+        draft.adopt_path(step.points, sizes.0, step.narrowed);
+        draft.adopt_repaired_prefix(step.repaired_prefix.unwrap());
+        draft.adopt_displacements(step.replacements, step.via_moves, sizes);
+        draft.back_vertex();
+        draft.rollback_displacements((500_000, sizes.1, sizes.2));
+        assert_eq!(draft.points, [origin, head]);
+        assert_eq!(draft.mode, Mode::Walkaround);
+        assert_eq!(draft.shove_prefix_dirty, Some(Mode::ShoveVias));
+    }
+
+    /// A failed dirty-prefix repair must not overwrite `draft.mode` or `state.mode`:
+    /// both the selected menu policy and the continuation stay in Walkaround.
+    #[test]
+    fn refused_dirty_repair_preserves_selected_draft_mode() {
+        let (session, view, mut draft) = fixture();
+        draft.mode = Mode::Shove;
+        let sizes = (250_000, 600_000, 300_000);
+        let p = |x_nm, y_nm| Point { x_nm, y_nm };
+        let (p0, p1, p2, p3) = (p(0, 0), p(2_000_000, 0), p(4_000_000, 0), p(6_000_000, 0));
+        let rail = Replacement { track: Uuid::from_u128(77), points: vec![p(0, 5_000_000), p(8_000_000, 5_000_000)] };
+        draft.adopt_path(vec![p0, p1, p2], sizes.0, None);
+        draft.adopt_displacements(vec![rail], Vec::new(), sizes);
+
+        let mut state = State { draft: Some(draft), mode: Mode::Shove, ..Default::default() };
+        {
+            let active = state.draft.as_mut().unwrap();
+            active.back_vertex();
+            active.rollback_displacements(sizes);
+            assert_eq!(active.shove_prefix_dirty, Some(Mode::Shove));
+        }
+        assert!(state.select_mode(Mode::Walkaround));
+        assert_eq!(state.policy().0, Mode::Walkaround);
+        assert_eq!(state.draft.as_ref().unwrap().mode, Mode::Walkaround);
+
+        // Request a head repair in Shove mode without mutating draft.mode, then refuse it.
+        let active = state.draft.as_ref().unwrap();
+        state.planning.request(
+            active,
+            view.board.target.unwrap(),
+            p1,
+            Bend::default(),
+            sizes,
+            Some(Action::Vertex { finish: true, remove_loops_modifier: false }),
+        );
+        let repair_key = state.planning.wanted.as_ref().unwrap().key.clone();
+        assert_eq!(repair_key.request.mode, Mode::Shove);
+        state.planning.accept(repair_key, Err("Blocked repair".into()));
+        let result = state.planning.poll(&session, view.input(&session), Some(&active.layer), sizes, None);
+        assert!(matches!(result, Some(Err(_))));
+
+        // Selected mode in both menu policy and live draft remains Walkaround.
+        assert_eq!(state.policy().0, Mode::Walkaround);
+        assert_eq!(state.draft.as_ref().unwrap().mode, Mode::Walkaround);
+
+        // Retry without undoing the dirty prefix. The actual continuation must use Walkaround.
+        state.planning.request(active, view.board.target.unwrap(), p3, Bend::default(), sizes, None);
+        for _ in 0..100 {
+            state.planning.poll(&session, view.input(&session), Some(&active.layer), sizes, None);
+            if state.planning.current_ready() {
+                break;
+            }
+        }
+        assert_eq!(state.planning.current_path(), Some(vec![p0, p1, p3]));
+        assert_eq!(state.planning.wanted.as_ref().unwrap().key.request.mode, Mode::Walkaround);
+    }
+
+    /// A split move is not yet authoritative at click time. The head repair must clear both
+    /// kinds of contact memory and become the only source for ordinary and Alt gestures.
+    #[test]
+    fn dirty_prefix_contacts_wait_for_repair_and_forget_the_old_latch() {
+        let (mut session, view, mut draft) = fixture();
+        let original = pt(3_000_000, 0);
+        session.apply(pcbcraft_engine::ADD_VIA, &json!({"at":original,"expected_revision":session.revision()})).unwrap();
+        let target = view.board.target.unwrap();
+        let board = session.project().unwrap().board_view(target).unwrap();
+        let id = board.vias()[0].id;
+        draft.source = view.input(&session).unwrap();
+        draft.mode = Mode::ShoveVias;
+        let head = pt(6_000_000, 0);
+        draft.adopt_path(vec![pt(0, 0), head, pt(7_000_000, 1_000_000)], 250_000, None);
+        draft.adopt_displacements(Vec::new(), vec![ViaMove { via: id, at: pt(3_000_000, 1_000_000) }], (250_000, 600_000, 300_000));
+        draft.back_vertex();
+        draft.rollback_displacements((250_000, 600_000, 300_000));
+        assert_eq!(draft.shove_prefix_dirty, Some(Mode::ShoveVias));
+        let layer = draft.layer.clone();
+        let mut state = State { draft: Some(draft), ..Default::default() };
+        assert!(state.select_mode(Mode::Walkaround));
+        let sizes = (state.width_nm, state.via_diameter_nm, state.via_drill_nm);
+        let mut camera = Camera::default();
+        camera.set_zoom(5.0);
+        let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(1000., 800.));
+        let pointer = camera.screen(original, rect);
+        let hit = |state: &State, point| {
+            let pos = camera.screen(point, rect);
+            let snap = draft_target(state.snap_draft(), pos, &camera, rect, board, (&layer, false), None).0;
+            let gesture = state.contact_under_pointer(pos, &camera, rect, board, &layer, false, state.draft.as_ref().unwrap(), None);
+            assert_eq!(gesture, snap.contact.is_some());
+            snap
+        };
+        let old = RouteContact::Copper(id);
+        state.snap_target((original, Some(old.clone())), pointer, &camera, rect, &layer);
+        let pending = hit(&state, original);
+        assert!(state.snap_route_target(pending, pointer, &camera, rect, &layer, None).contact.is_none());
+        // Exercise both an off-head continuation repair and a direct head-only preview.
+        for goal in [pt(8_000_000, 2_000_000), head] {
+            state.planning.cancel();
+            state.snap_target((original, Some(old.clone())), pointer, &camera, rect, &layer);
+            state.planning.last_preview = Some((original, true));
+            state.planning.request(state.draft.as_ref().unwrap(), target, goal, state.bend(), sizes, None);
+            for _ in 0..1000 {
+                state.planning.poll(&session, view.input(&session), Some(&layer), sizes, None);
+                if state.planning.repaired.is_some() {
+                    break;
+                }
+            }
+            let moved = state.planning.repaired.as_ref().unwrap().plan.via_moves[0].at;
+            assert_ne!(moved, original);
+            assert!(state.planning.snap.is_none());
+            assert!(state.planning.last_preview.is_none());
+            assert!(hit(&state, original).contact.is_none());
+            assert_eq!(hit(&state, moved).contact, Some(old.clone()));
+            state.diagonal_first = !state.diagonal_first;
+            assert!(hit(&state, moved).contact.is_none(), "changed posture needs its own repair");
+            state.diagonal_first = !state.diagonal_first;
+        }
+    }
+
+    /// When a dirty split prefix has been repaired, `immediate(..., true)` uses the repaired
+    /// prefix displacements instead of leaking stale/empty `draft.replacements`, and `cancel()`
+    /// clears `repaired`, `first_probe`, and `first_result`.
+    #[test]
+    fn dirty_prefix_repair_immediate_uses_repaired_displacements() {
+        let (mut session, view, mut draft) = fixture();
+        let p = |x_nm, y_nm| Point { x_nm, y_nm };
+        let sizes = (250_000, 600_000, 300_000);
+        let rail_pts = [p(-2_000_000, 1_000_000), p(12_000_000, 1_000_000)];
+        session
+            .apply(
+                pcbcraft_engine::ADD_TRACKS,
+                &json!({"layer": draft.layer, "width_nm": sizes.0, "points": rail_pts, "expected_revision": session.revision()}),
+            )
+            .unwrap();
+        let rail_id = session.project().unwrap().boards().next().unwrap().tracks()[0].id;
+        draft.source = view.input(&session).unwrap();
+        draft.mode = Mode::Shove;
+        let (p0, p1, p2) = (p(0, 0), p(1_000_000, 1_000_000), p(4_000_000, 1_000_000));
+        let stale = Replacement { track: rail_id, points: vec![p(-2_000_000, 2_000_000), p(12_000_000, 2_000_000)] };
+        draft.adopt_path(vec![p0, p1, p2], sizes.0, None);
+        draft.adopt_displacements(vec![stale], Vec::new(), sizes);
+        draft.back_vertex();
+        draft.rollback_displacements(sizes);
+        assert_eq!(draft.shove_prefix_dirty, Some(Mode::Shove));
+        assert!(draft.replacements.is_empty());
+
+        let mut planning = Planning::default();
+        let goal = p(5_000_000, 3_000_000);
+        // In Shove mode with a multi-section preview and no first_result yet, immediate(..., true)
+        // must fall back to the repaired prefix displacements rather than empty draft.replacements.
+        planning.request(&draft, view.board.target.unwrap(), goal, Bend { posture: Posture::Orthogonal, flipped: false }, sizes, None);
+        for _ in 0..1000 {
+            planning.poll(&session, view.input(&session), Some(&draft.layer), sizes, None);
+            if planning.current_ready() {
+                break;
+            }
+        }
+        assert!(planning.repaired.is_some());
+        assert!(planning.current_path().unwrap().len() >= 4);
+        assert!(planning.first_result.is_none());
+        let repaired_rail = planning.repaired.as_ref().unwrap().plan.replacements.clone();
+        assert!(repaired_rail.iter().any(|r| r.track == rail_id));
+        assert_eq!(planning.immediate(&draft, sizes.0, true).0, repaired_rail.as_slice());
+
+        // Switching to Walkaround keeps the repaired displacements in immediate(..., true) even
+        // though Walkaround does not run first-section shove probes.
+        draft.mode = Mode::Walkaround;
+        planning.request(&draft, view.board.target.unwrap(), goal, Bend { posture: Posture::Orthogonal, flipped: false }, sizes, None);
+        for _ in 0..1000 {
+            planning.poll(&session, view.input(&session), Some(&draft.layer), sizes, None);
+            if planning.current_ready() {
+                break;
+            }
+        }
+        assert!(!planning.probe_first());
+        assert_eq!(planning.immediate(&draft, sizes.0, true).0, repaired_rail.as_slice());
+
+        planning.cancel();
+        assert!(planning.repaired.is_none());
+        assert!(planning.first_probe.is_none());
+        assert!(planning.first_result.is_none());
+    }
+
     fn pt(x_nm: i64, y_nm: i64) -> Point {
         Point { x_nm, y_nm }
     }
@@ -1681,7 +2718,14 @@ mod tests {
         }
         assert_eq!(p.preview(&draft, sizes.0).0, expected);
         assert_eq!(p.current_path(), Some(expected.clone()));
-        p.request(&draft, view.board.target.unwrap(), end, Bend::default(), sizes, Some(Action::Vertex { finish: true }));
+        p.request(
+            &draft,
+            view.board.target.unwrap(),
+            end,
+            Bend::default(),
+            sizes,
+            Some(Action::Vertex { finish: true, remove_loops_modifier: false }),
+        );
         let mut result = None;
         for _ in 0..100 {
             p.mark_preparation_requested();
@@ -1692,6 +2736,53 @@ mod tests {
         }
         let Adoption { points, .. } = result.unwrap().unwrap();
         assert_eq!(points, expected);
+    }
+
+    /// Continuing past a same-net contact must not slide the contacted vertex off its copper,
+    /// while an ordinary clicked corner in the same place still slides.
+    #[test]
+    fn a_corner_on_a_contact_stays_put_when_the_route_continues() {
+        let (_, view, mut draft) = fixture();
+        let contact = pt(1_000_000, 1_000_000);
+        draft.points.push(contact);
+        let sizes = (250_000, 600_000, 300_000);
+        let end = pt(5_000_000, 1_100_000);
+        let mut p = Planning::default();
+        p.request(&draft, view.board.target.unwrap(), end, Bend::default(), sizes, None);
+        assert_eq!(p.wanted.as_ref().unwrap().key.request.head, pt(1_100_000, 1_100_000));
+        draft.contacts.push((1, Default::default()));
+        p.request(&draft, view.board.target.unwrap(), end, Bend::default(), sizes, None);
+        assert_eq!(p.wanted.as_ref().unwrap().key.request.head, contact);
+        assert_eq!(p.wanted.as_ref().unwrap().key.fixed_points, draft.points);
+    }
+
+    /// Switching routing mode mid-route locks the pre-switch vertices against `slid_prefix`, while
+    /// preserving ordinary slide behavior on vertices placed after the mode switch.
+    #[test]
+    fn mid_route_mode_switch_locks_pre_switch_vertices_from_sliding_while_later_legs_still_slide() {
+        let (_, view, mut draft) = fixture();
+        draft.mode = Mode::Shove;
+        let sizes = (250_000, 600_000, 300_000);
+        let pre_switch = vec![pt(0, 0), pt(1_000_000, 0), pt(2_000_000, 1_000_000), pt(3_000_000, 1_000_000)];
+        draft.adopt_path(pre_switch.clone(), sizes.0, None);
+
+        let mut state = State { draft: Some(draft), mode: Mode::Shove, ..Default::default() };
+        assert!(state.select_mode(Mode::Walkaround));
+        let target = pt(5_000_000, 1_100_000);
+        state.planning.request(state.draft.as_ref().unwrap(), view.board.target.unwrap(), target, Bend::default(), sizes, None);
+        let key = &state.planning.wanted.as_ref().unwrap().key;
+        assert_eq!(key.fixed_points, pre_switch, "pre-switch vertices must not slide on an offset continuation");
+        assert_eq!(key.request.head, pt(3_000_000, 1_000_000));
+
+        // Later legs placed after the mode switch still slide normally when only post-switch vertices move.
+        let mut extended = pre_switch.clone();
+        extended.push(pt(4_000_000, 2_000_000));
+        state.draft.as_mut().unwrap().adopt_path(extended.clone(), sizes.0, None);
+        let later_target = pt(6_000_000, 2_100_000);
+        state.planning.request(state.draft.as_ref().unwrap(), view.board.target.unwrap(), later_target, Bend::default(), sizes, None);
+        let later_key = &state.planning.wanted.as_ref().unwrap().key;
+        assert_eq!(&later_key.fixed_points[..pre_switch.len()], pre_switch.as_slice());
+        assert_eq!(later_key.fixed_points[4], pt(4_100_000, 2_100_000), "post-switch corner should still slide");
     }
 
     /// After a via the next section starts at the via on the new layer and, with nothing in the

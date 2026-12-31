@@ -141,6 +141,8 @@ struct Document {
     host_cards: Vec<egui::Rect>,
     /// The pin the open Pin table points at.
     pin_highlight: Option<canvas::PinHighlight>,
+    /// Floating cards painted over this canvas at its last paint (excluding the navigation bar).
+    covered_cards: Vec<egui::Rect>,
 }
 impl Editors {
     /// Published drawing identity is enough for used-by inspection and creating a part association.
@@ -489,6 +491,7 @@ impl Editors {
                 navigation_bar: None,
                 host_cards: Vec::new(),
                 pin_highlight: None,
+                covered_cards: Vec::new(),
             },
         );
         self.next_id = id;
@@ -881,6 +884,7 @@ impl Document {
         active: bool,
         properties_modal: bool,
         panel: &mut pcbcraft_chrome::workspace::panels::Panel,
+        nav_toggle: &mut crate::nav_mode::NavToggleState,
         keymap: &crate::keymap::Keymap,
         hatch_unconfirmed_previews: bool,
     ) -> bool {
@@ -896,7 +900,7 @@ impl Document {
                 expanded = if properties_modal { pcbcraft_chrome::automation::without_targets(&ui.ctx().clone(), || draw(ui)) } else { draw(ui) };
             }
             authoring::Region::Canvas { area, covered } => {
-                self.canvas(ui, area, covered, navigation, grid, active, keymap, hatch_unconfirmed_previews)
+                self.canvas(ui, area, covered, navigation, grid, active, nav_toggle, keymap, hatch_unconfirmed_previews)
             }
         });
         expanded || std::mem::take(&mut self.details_requested)
@@ -1409,6 +1413,7 @@ impl PcbApp {
         let mut picked = crate::Utilities::default();
         let assistant = self.assistant_toolbar();
         let update = self.update_version_owned();
+        let menu_entry = self.menu_entry_available();
         let preferences_shortcut = self.keymap.display_or_empty(crate::keymap::FILE_PREFERENCES);
         let assistant_shortcut = self.keymap.display_or_empty(crate::keymap::ASSISTANT_TOGGLE);
         // The quick actions show the same keymap entries the dispatch below consumes.
@@ -1541,7 +1546,7 @@ impl PcbApp {
                 }
                 strip = draw_views(ui);
             },
-            |ui, width| picked = crate::utilities(ui, width, assistant, update.as_deref(), &preferences_shortcut, &assistant_shortcut),
+            |ui, width| picked = crate::utilities(ui, width, assistant, update.as_deref(), menu_entry, &preferences_shortcut, &assistant_shortcut),
         );
         if let Some(action) = strip {
             self.strip_action(ui.ctx(), action);
@@ -1897,6 +1902,11 @@ impl PcbApp {
     }
     /// Expanded and compact properties operate on the same revision-bound field draft.
     /// A committed edit replaces the previous shell message and library notice.
+    ///
+    /// Closing the dialog (Close, the header close, Escape or a click outside) discards the
+    /// fields it left unapplied, as Cancel does in a properties dialog. A dirty draft refuses
+    /// every canvas selection, drag and edit, so keeping it after the dialog has gone would
+    /// leave the canvas silently unresponsive.
     pub(super) fn library_properties_dialog(&mut self, ctx: &Context, id: u64, view: crate::ViewId) {
         if self.bind_library_view(view) != Some(id) {
             return;
@@ -1912,7 +1922,12 @@ impl PcbApp {
             self.message = None;
             self.library_editors.notice = None;
         }
-        if !(close || dismissed) {
+        if close || dismissed {
+            if doc.pending() {
+                doc.draft = None;
+                doc.error = None;
+            }
+        } else {
             self.dialog = Dialog::LibraryProperties(id, view);
         }
     }

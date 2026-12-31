@@ -49,7 +49,7 @@ pub const RULE_KINDS: [Property; 11] = [
 ];
 
 /// Decode a record only from a JSON object; derived Serde struct decoders also accept positional arrays.
-fn object<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(deserializer: D) -> Result<T, D::Error> {
+pub(crate) fn object<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(deserializer: D) -> Result<T, D::Error> {
     struct MapOnly<T>(std::marker::PhantomData<T>);
     impl<'de, T: Deserialize<'de>> serde::de::Visitor<'de> for MapOnly<T> {
         type Value = T;
@@ -252,6 +252,7 @@ impl<'de> Deserialize<'de> for Draft {
     }
 }
 
+/// Ensure `kind` is one of the supported dimensional [`RULE_KINDS`].
 fn validate_kind(kind: Property) -> Result<(), String> {
     if !RULE_KINDS.contains(&kind) {
         return Err(format!("{} is not a design rule kind.", kind.as_str()));
@@ -259,7 +260,9 @@ fn validate_kind(kind: Property) -> Result<(), String> {
     Ok(())
 }
 
-fn validate_value(kind: Property, value_nm: i64) -> Result<(), String> {
+/// Validate that `kind` is a supported design-rule property and `value_nm` lies within its
+/// allowed integer-nanometre range.
+pub(crate) fn validate_value(kind: Property, value_nm: i64) -> Result<(), String> {
     validate_kind(kind)?;
     let (min, max) = kind.range();
     if !(min..=max).contains(&value_nm) {
@@ -434,8 +437,8 @@ fn scope_set_schema() -> Value {
     json!({"type":"array","minItems":1,"maxItems":MAX_SCOPE_IDS,"uniqueItems":true,"items":{"type":"string","format":"uuid"}})
 }
 
-/// The command-catalog schema of a draft, with the same bounds as native validation.
-pub(crate) fn draft_schema() -> Value {
+/// Shared property, dimension and conditional per-property bounds for rule commands.
+pub(crate) fn dimension_schema(field: &str) -> (Value, Value, Vec<Value>) {
     let kinds: Vec<_> = RULE_KINDS.iter().map(|property| property.as_str()).collect();
     let min_value = RULE_KINDS.iter().map(|property| property.range().0).min().unwrap_or(0);
     let max_value = RULE_KINDS.iter().map(|property| property.range().1).max().unwrap_or(0);
@@ -444,18 +447,24 @@ pub(crate) fn draft_schema() -> Value {
         .map(|property| {
             let (min, max) = property.range();
             json!({
-                "if":{"required":["kind"],"properties":{"kind":{"const":property.as_str()}}},
+                "if":{"required":[field],"properties":{(field):{"const":property.as_str()}}},
                 "then":{"properties":{"value_nm":{"minimum":min,"maximum":max}}}
             })
         })
         .collect();
+    (json!({"type":"string","enum":kinds}), json!({"type":"integer","minimum":min_value,"maximum":max_value}), kind_ranges)
+}
+
+/// The command-catalog schema of a draft, with the same bounds as native validation.
+pub(crate) fn draft_schema() -> Value {
+    let (kind, dimension, kind_ranges) = dimension_schema("kind");
     json!({
         "type":"object",
         "properties":{
             "name":{"type":"string","minLength":1,"maxLength":200},
-            "kind":{"type":"string","enum":kinds},
+            "kind":kind,
             "scope":{"type":"object","properties":{"boards":scope_set_schema(),"net_classes":scope_set_schema(),"nets":scope_set_schema()},"additionalProperties":false},
-            "value_nm":{"type":"integer","minimum":min_value,"maximum":max_value},
+            "value_nm":dimension,
             "priority":{"type":"integer","minimum":0,"maximum":u32::MAX},
             "enabled":{"type":"object","properties":{"live":{"type":"boolean"},"full":{"type":"boolean"}},"required":["live","full"],"additionalProperties":false}
         },
@@ -538,18 +547,27 @@ impl Session {
     /// Read the project's rules without changing history.
     ///
     /// Without `resolve`, return `{revision, rules}` with the rules in ascending id order.
-    /// With `resolve` (`board`, optional `net`, `kind` and `mode`), return
-    /// `{revision, winner, level, contributors, conflicts}` from [`Project::resolve_design_rule`].
+    /// With `resolve` (`board`, `kind`, `mode`, optional `net` and `layer`), return
+    /// `{revision, winner, level, contributors, conflicts}` from [`Project::resolve_design_rule_on_layer`].
+    /// Net minimum-width queries also include `value_nm` (null if unresolved) and `derived`
+    /// (sizing inputs and status, or null without sizing targets).
     /// No match gives null winner and level; an unresolved match retains its level and conflicts.
     ///
     /// Errors: `Unavailable` when no project is open or the net is not active; `InvalidParams`
-    /// for a malformed `resolve` object; `NotFound` for an unknown board or net.
+    /// for malformed `resolve` or a layer without a net and minimum-width kind; `NotFound`
+    /// for an unknown board, net or copper layer.
     pub(crate) fn design_rule_query(&self, params: &Value) -> Result<Value, CommandError> {
         let project = self.open_project()?;
         if let Some(value) = params.get("resolve") {
             let query = parse_query(value).map_err(CommandError::InvalidParams)?;
-            let mut result = json!(project.resolve_design_rule(query.board, query.net, query.kind, query.mode)?);
+            let resolution = project.resolve_design_rule_on_layer(query.board, query.net, query.kind, query.mode, query.layer)?;
+            let mut result = json!(resolution);
             result["revision"] = json!(self.revision());
+            // Preserve the existing response for objects without a net or for unrelated dimensions.
+            if query.kind == Property::MinTrackWidthNm && query.net.is_some() {
+                result["value_nm"] = json!(resolution.value_nm);
+                result["derived"] = json!(resolution.derived);
+            }
             return Ok(result);
         }
         Ok(json!({"revision":self.revision(),"rules":project.design_rules()}))

@@ -60,10 +60,14 @@ pub fn app_icon() -> Option<std::sync::Arc<egui::IconData>> {
 }
 
 /// Give a native editor viewport the application's integrated title bar.
+/// macOS keeps its frame and draws its own window buttons over the bar's left end.
 pub fn desktop_window_chrome(viewport: egui::ViewportBuilder) -> egui::ViewportBuilder {
     integrated_window_chrome(viewport, cfg!(target_os = "macos"))
 }
 
+/// The window settings behind [`desktop_window_chrome`]. With `macos`, the system frame and its
+/// window buttons stay, over content that reaches under a hidden title bar. Otherwise the window has
+/// no system decorations, and the integrated title bar draws its own buttons.
 fn integrated_window_chrome(viewport: egui::ViewportBuilder, macos: bool) -> egui::ViewportBuilder {
     if macos {
         // AppKit owns edge resizing. Winit cannot begin a native resize from a client gesture.
@@ -71,7 +75,7 @@ fn integrated_window_chrome(viewport: egui::ViewportBuilder, macos: bool) -> egu
             .with_decorations(true)
             .with_titlebar_shown(false)
             .with_title_shown(false)
-            .with_titlebar_buttons_shown(false)
+            .with_titlebar_buttons_shown(true)
             .with_fullsize_content_view(true)
     } else {
         viewport.with_decorations(false)
@@ -80,13 +84,13 @@ fn integrated_window_chrome(viewport: egui::ViewportBuilder, macos: bool) -> egu
 
 #[cfg(test)]
 #[test]
-fn desktop_chrome_hides_the_system_title_bar_and_retains_macos_resize() {
+fn desktop_chrome_hides_the_system_title_bar_and_keeps_macos_buttons_and_resize() {
     let viewport = egui::ViewportBuilder::default().with_title("Board");
     let mac = integrated_window_chrome(viewport.clone(), true);
     assert_eq!(mac.decorations, Some(true));
     assert_eq!(mac.titlebar_shown, Some(false));
     assert_eq!(mac.title_shown, Some(false));
-    assert_eq!(mac.titlebar_buttons_shown, Some(false));
+    assert_eq!(mac.titlebar_buttons_shown, Some(true));
     assert_eq!(mac.fullsize_content_view, Some(true));
     assert_eq!(mac.title, viewport.title);
     let client = integrated_window_chrome(viewport.clone(), false);
@@ -150,6 +154,7 @@ struct Panels {
     parts: crate::parts_browser::PartsBrowser,
     nets: crate::net_inspector::NetInspector,
     comments: crate::comments::Comments,
+    power_tree: crate::power_tree::View,
     ribbon: usize,
     pointer: Option<pcbcraft_engine::schematic::Point>,
     pointer_next: Option<pcbcraft_engine::schematic::Point>,
@@ -166,6 +171,7 @@ impl Default for Panels {
             parts: Default::default(),
             nets: Default::default(),
             comments: Default::default(),
+            power_tree: Default::default(),
             ribbon: 0,
             pointer: None,
             pointer_next: None,
@@ -469,6 +475,13 @@ impl PcbApp {
         self.repaint_editors(ctx);
     }
 
+    /// The search text of `host`'s own Net Inspector, whether or not the host is bound or its
+    /// card is showing. A host that has not been drawn yet has none.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn host_net_inspector_query(&self, host: HostId) -> &str {
+        if host == self.views.host { self.net_inspector.query() } else { self.windows.panels.get(&host).map_or("", |panels| panels.nets.query()) }
+    }
+
     /// Which contextual panels `host` shows and its ribbon tab, whether or not it is bound.
     /// A host that has not been drawn yet reports the panels it will start with.
     #[cfg(not(target_arch = "wasm32"))]
@@ -502,6 +515,35 @@ impl PcbApp {
             browser_collapsed: panels.browser.collapsed,
             nets_collapsed: panels.nets.collapsed,
             comments_collapsed: panels.comments.collapsed,
+        }
+    }
+
+    /// The search text of `host`'s own Parts Catalog, whether or not the host is bound or its
+    /// catalog is showing. A host that has not been drawn yet has none.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn host_catalog_query(&self, host: HostId) -> &str {
+        if host == self.views.host { self.parts.query() } else { self.windows.panels.get(&host).map_or("", |panels| panels.parts.query()) }
+    }
+
+    /// The library choice of `host`'s own Parts Catalog, whether or not the host is bound or its
+    /// catalog is showing. A host that has not been drawn yet shows all libraries.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn host_catalog_collection(&self, host: HostId) -> String {
+        if host == self.views.host {
+            self.parts.collection_key()
+        } else {
+            self.windows.panels.get(&host).map_or_else(|| "all".to_owned(), |panels| panels.parts.collection_key())
+        }
+    }
+
+    /// Whether `host`'s own compact catalog shows only its header, bound or not. A host that has
+    /// not been drawn yet starts with the whole catalog.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn host_catalog_header_only(&self, host: HostId) -> bool {
+        if host == self.views.host {
+            self.parts.header_only()
+        } else {
+            self.windows.panels.get(&host).is_some_and(|panels| panels.parts.header_only())
         }
     }
 
@@ -619,6 +661,9 @@ impl PcbApp {
             Dialog::LabelPins(edit) => {
                 self.views.bind(edit.source.view());
             }
+            Dialog::UnitSwap(edit) => {
+                self.views.bind(edit.source.view());
+            }
             Dialog::NetJoin(review) => {
                 self.views.bind(review.source.view());
             }
@@ -661,7 +706,14 @@ impl PcbApp {
             Dialog::SchematicPdf(edit) => {
                 self.views.bind(edit.view);
             }
+            #[cfg(not(target_arch = "wasm32"))]
+            Dialog::StepExport(edit) => {
+                self.views.bind(edit.view);
+            }
             Dialog::ArrangeCircle(edit) => {
+                self.views.bind(edit.view());
+            }
+            Dialog::FootprintArray(edit) => {
                 self.views.bind(edit.view());
             }
             Dialog::Waive(draft) => {
@@ -777,6 +829,13 @@ impl PcbApp {
         self.windows.panels.retain(|host, _| self.views.hosts.contains_key(host));
     }
 
+    /// `host`'s own Browser, whether or not the host is bound. A host that has not been drawn
+    /// yet has none.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn host_browser(&self, host: HostId) -> Option<&crate::project_browser::ProjectBrowser> {
+        if host == self.views.host { Some(&self.browser) } else { self.windows.panels.get(&host).map(|panels| &panels.browser) }
+    }
+
     /// Exchange only this host's panels; project, files, dialogs and services stay shared.
     #[cfg(not(target_arch = "wasm32"))]
     fn swap_editor_panels(&mut self, host: HostId) {
@@ -785,10 +844,18 @@ impl PcbApp {
         std::mem::swap(&mut self.parts, &mut panels.parts);
         std::mem::swap(&mut self.net_inspector, &mut panels.nets);
         std::mem::swap(&mut self.comments, &mut panels.comments);
+        std::mem::swap(&mut self.power_tree, &mut panels.power_tree);
         std::mem::swap(&mut self.properties_open, &mut panels.properties);
         std::mem::swap(&mut self.ribbon_tab, &mut panels.ribbon);
         std::mem::swap(&mut self.pointer, &mut panels.pointer);
         std::mem::swap(&mut self.pointer_next, &mut panels.pointer_next);
+    }
+
+    /// `host`'s own Net Inspector, whether or not the host is bound. A host that has not been
+    /// drawn yet has none.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn host_net_inspector(&self, host: HostId) -> Option<&crate::net_inspector::NetInspector> {
+        if host == self.views.host { Some(&self.net_inspector) } else { self.windows.panels.get(&host).map(|panels| &panels.nets) }
     }
 
     /// Move the render slot and contextual controls together. The surviving native window keeps
@@ -841,7 +908,10 @@ impl PcbApp {
             draft.host = self.views.main;
         }
         if close_dialog || self.arrangement_dialog_host() == Some(host) {
-            self.dialog = Dialog::None;
+            let dismissed = std::mem::replace(&mut self.dialog, Dialog::None);
+            if let Dialog::BoardSetup(mut edit) = dismissed {
+                self.cancel_ipc_preview(&mut edit);
+            }
         }
         self.windows.panels.remove(&host);
         self.windows.bounds.remove(&host);

@@ -1,6 +1,24 @@
 //! End-to-end retained-island observations from real accepted copper.
 use super::*;
 
+/// Resumable planners must see the same island classifications as a normal refill, even without meshes.
+#[test]
+fn retained_connectivity_matches_incremental_fill_without_meshes() {
+    use std::task::{Context, Poll, Waker};
+    let s = two_islands(false);
+    let board = view(&s);
+    let canceled = std::sync::atomic::AtomicBool::new(false);
+    let mut work = std::pin::pin!(compute_incremental(board, &canceled, false));
+    let mut cx = Context::from_waker(Waker::noop());
+    let actual = loop {
+        if let Poll::Ready(result) = std::future::Future::poll(work.as_mut(), &mut cx) {
+            break result.unwrap();
+        }
+    };
+    assert!(actual.connectivity().next().is_some());
+    assert!(actual.connectivity().eq(compute(board).unwrap().connectivity()));
+}
+
 /// A single back pour reaches two front pads on the left, one on the right and nothing
 /// beyond the second cut. An overlapping pour has no contacts itself but joins both groups.
 #[test]

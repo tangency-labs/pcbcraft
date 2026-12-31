@@ -75,7 +75,16 @@ pub(crate) fn compare(view: BoardView<'_>, reference: BTreeMap<Uuid, Regions>) -
         if signature(&islands) != signature(&expected.islands) {
             changed_zones.insert(zone.id);
         }
-        source.zones.push(ZoneFill { id: zone.id, net: zone.net, layer, islands, dropped: 0, removed: Vec::new(), clearance_nm: 0 });
+        source.zones.push(ZoneFill {
+            id: zone.id,
+            net: zone.net,
+            layer,
+            islands,
+            dropped: 0,
+            removed: Vec::new(),
+            clearance_nm: 0,
+            edge_clearance_nm: 0,
+        });
     }
     join_contacts(&geometry.members, |node| geometry.items[node].island, &mut source, None)?;
     Ok(Comparison { changed_zones, copper_matches: !touches_bridge && source.copper == native.copper })

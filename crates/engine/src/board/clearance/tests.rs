@@ -18,6 +18,21 @@ fn p(x_nm: i64, y_nm: i64) -> Point {
     Point { x_nm, y_nm }
 }
 
+/// A teardown unit may cross from IDs to names, but each removed mapping costs one slot.
+#[test]
+fn geometry_release_budgets_both_intent_maps() {
+    let session = routed_fixture();
+    let mut geometry = BoardGeometry::new(view(&session));
+    let prefix = geometry.items.len() + geometry.lands.len() + geometry.members.len();
+    geometry.intent.ids = (0..19).map(|i| (Uuid::from_u128(i as u128), i)).collect();
+    geometry.intent.names = (0..22).map(|i| (i, format!("N{i}"))).collect();
+    assert_eq!(geometry.release(prefix), 0);
+    for (budget, ids, names, spare) in [(0, 19, 22, 0), (16, 3, 22, 0), (16, 0, 9, 0), (16, 0, 0, 7), (16, 0, 0, 16)] {
+        assert_eq!(geometry.release(budget), spare);
+        assert_eq!((geometry.intent.ids.len(), geometry.intent.names.len()), (ids, names));
+    }
+}
+
 /// Repeated views share one immutable geometry/index; source changes and reopen cannot adopt
 /// stale data. Diagnostic clearances can reuse geometry without reusing result authority.
 #[test]
@@ -136,7 +151,7 @@ fn compare(s: &Session, clearance_nm: i64) {
         .pairs()
         .decisions
         .into_iter()
-        .filter(|d| d.clearance_violation)
+        .filter(|d| d.reportable())
         .map(|d| {
             let mut names = vec![q.objects()[d.first.unwrap()].name.clone(), q.objects()[d.second].name.clone()];
             names.sort();
@@ -473,11 +488,17 @@ fn board_net_query_omits_pad_contact_short_with_or_without_assigned_via() {
             )
             .unwrap();
         }
+        let intent = s.project().unwrap().accepted_net_memberships();
         for name in ["LOCAL", "OTHER"] {
             let result = s.query_board_objects(target, &format!("net = {}", json!(name))).unwrap();
             assert!(!result.objects.iter().any(|object| object.id == track), "shorted track matched {name} (remote via: {expected_via})");
+            let index = *intent.names.iter().find(|(_, net_name)| net_name.as_str() == name).unwrap().0;
+            let selection = view(&s).resolve_connectivity(crate::board::connectivity_selection::Target::Net { index }).unwrap();
+            assert!(!selection.items.tracks.contains(&track), "shorted track selected for {name} (remote via: {expected_via})");
             if expected_via && name == "LOCAL" {
-                assert!(result.objects.iter().any(|object| object.id == view(&s).vias()[0].id));
+                let via_id = view(&s).vias()[0].id;
+                assert!(result.objects.iter().any(|object| object.id == via_id));
+                assert!(selection.items.vias.contains(&via_id));
             }
         }
     }

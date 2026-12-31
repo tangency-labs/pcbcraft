@@ -4,7 +4,9 @@
 //! are combined by the planar kernel and rounded back to whole nanometres; a corner that the
 //! cut creates on a slanted edge can therefore lie up to a nanometre beside that edge, and
 //! [`tidy`] removes it again when the pieces are merged. Fills are derived from the new outlines.
-use super::{MAX_LAYERS, MAX_POINTS, MAX_ZONES, Zone, intersects, material, orient, validate, validate_outline, validate_outline_edges};
+use super::{
+    MAX_LAYERS, MAX_POINTS, MAX_ZONES, Zone, intersects, orient, projected_material, validate, validate_outline_edges, validate_simple_polygon,
+};
 use crate::{CommandError, Project, Session, schematic::Point};
 use pcbcraft_geometry::planar::{Edge, Operation, Regions};
 use serde_json::{Value, json};
@@ -279,7 +281,7 @@ fn polygon(ring: &[Point]) -> Result<Regions, CommandError> {
 
 /// The pieces of `shape` on both sides of `line`, largest first.
 fn divided(shape: &Shape, line: &[Point]) -> Result<Vec<Shape>, CommandError> {
-    let whole = material(&shape.points, &shape.holes).map_err(invalid)?;
+    let whole = projected_material(&shape.points, &shape.holes).map_err(invalid)?;
     let side = polygon(&one_side(shape, line)?)?;
     let kept: Vec<_> = std::iter::once(&shape.points).chain(&shape.holes).collect();
     let mut pieces = Vec::new();
@@ -297,8 +299,8 @@ fn divided(shape: &Shape, line: &[Point]) -> Result<Vec<Shape>, CommandError> {
 
 /// What is left of `shape` without the area inside `cut`, largest piece first.
 fn remainder(shape: &Shape, cut: &[Point]) -> Result<Vec<Shape>, CommandError> {
-    validate_outline(cut).map_err(|_| invalid("The shape needs 3–256 distinct corners and an outline that does not cross itself."))?;
-    let whole = material(&shape.points, &shape.holes).map_err(invalid)?;
+    validate_simple_polygon(cut).map_err(|_| invalid("The shape needs 3–256 distinct corners and an outline that does not cross itself."))?;
+    let whole = projected_material(&shape.points, &shape.holes).map_err(invalid)?;
     let left = whole.boolean(&polygon(cut)?, Operation::Difference).map_err(|error| invalid(error.to_string()))?;
     let kept: Vec<_> = std::iter::once(&shape.points).chain(&shape.holes).collect();
     let mut pieces = shapes(&left, &kept)?;
@@ -326,7 +328,7 @@ pub fn differing_settings(zones: &[&Zone]) -> BTreeSet<String> {
 
 /// One outline over all `zones`, which must be on the same net and layers.
 fn joined(zones: &[&Zone]) -> Result<Shape, CommandError> {
-    let parts = zones.iter().map(|zone| material(&zone.points, &zone.holes)).collect::<Result<Vec<_>, _>>().map_err(invalid)?;
+    let parts = zones.iter().map(|zone| projected_material(&zone.points, &zone.holes)).collect::<Result<Vec<_>, _>>().map_err(invalid)?;
     let whole = Regions::union_all(&parts).map_err(|error| invalid(error.to_string()))?;
     let mut found = shapes(&whole, &[])?;
     match (found.pop(), found.is_empty()) {
@@ -379,6 +381,12 @@ impl Session {
             }
             SPLIT_ZONE | SUBTRACT_FROM_ZONE => {
                 let zone = project.reshaped_zone(one()?)?;
+                if zone.outline_tie.is_some() {
+                    return Err(invalid(format!(
+                        "Zone {} is tied to the Board Outline. Break the outline tie in Properties before editing its outline or holes.",
+                        zone.id
+                    )));
+                }
                 let shape = Shape { points: zone.points.clone(), holes: zone.holes.clone() };
                 let pieces = if command == SPLIT_ZONE {
                     let mut line = points("line")?;
@@ -395,6 +403,12 @@ impl Session {
             MERGE_ZONES => {
                 let ids = ids(params, "zones", MAX_ZONES)?;
                 let zones = ids.iter().map(|id| project.reshaped_zone(*id)).collect::<Result<Vec<_>, _>>()?;
+                if let Some(zone) = zones.iter().find(|zone| zone.outline_tie.is_some()) {
+                    return Err(invalid(format!(
+                        "Zone {} is tied to the Board Outline. Break the outline tie in Properties before merging it.",
+                        zone.id
+                    )));
+                }
                 let keep = params.get("keep").map(|_| serde_json::from_value::<Uuid>(params["keep"].clone())).transpose();
                 let keep = keep.map_err(|error| invalid(error.to_string()))?;
                 let [first, rest @ ..] = zones.as_slice() else { return Err(invalid("Choose zones to merge.")) };

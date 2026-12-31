@@ -68,6 +68,24 @@ fn completed_check(session: &Session, params: &Value) -> CompletedCheck {
     panic!("fixture DRC did not complete");
 }
 
+/// Verify a captured fabrication run sets `uses_rule_overrides` only when a fabrication profile
+/// strictly raises at least one effective design-rule minimum.
+#[test]
+fn captured_fabrication_run_marks_only_profile_limits_that_raised_a_minimum() {
+    let (mut session, content) = clean_fixture();
+    set_recipe(&mut session, &content);
+    let checked_revision = session.revision();
+    let clearance = crate::board::drc::DEFAULT_CLEARANCE_NM;
+    for (spacing, uses_rule_overrides) in [(clearance - 1, false), (clearance, false), (clearance + 1, true)] {
+        let profile = json!({"format":crate::board::fabrication_profile::CURRENT_FORMAT,"id":Uuid::from_u128(7),"revision":1,"name":"Standard",
+            "version_date":"2026-12-13","provenance":{"document":"Synthetic capability table"},"units":{"length":"nm","ratio":"1"},
+            "constraints":{"copper":{"min_copper_spacing_nm":spacing}}});
+        let completed = completed_check(&session, &json!({"board":content["board"],"fabrication_profile":profile}));
+        let captured = session.capture_fabrication_run(RECIPE, checked_revision, Some(&completed)).unwrap();
+        assert_eq!(captured.drc(), DrcFreshness::Clean { checked_revision, uses_rule_overrides });
+    }
+}
+
 /// A saved recipe selects the original outline layer, even after another precedes it.
 #[test]
 fn selected_outline_keeps_the_saved_gerber_layer() {
@@ -105,7 +123,6 @@ fn selected_outline_keeps_the_saved_gerber_layer() {
     s.apply(crate::SET_OUTLINE_FROM_DRAWINGS, &params).unwrap();
     generate(&s);
 }
-
 /// A clean DRC records `Clean`, stays isolated in an already captured run across later edits,
 /// and turns `Stale` on any post-capture edit while a fresh check restores `Clean`.
 #[test]
@@ -289,6 +306,7 @@ fn captured_fabrication_run_identifies_content_across_openings() {
     let later = first.generate().unwrap();
     assert_eq!(before, later);
     assert_eq!(super::super::zip(before.files()).unwrap(), super::super::zip(later.files()).unwrap());
+    assert_eq!(before.clone().into_archive().unwrap(), later.into_archive().unwrap());
     assert_ne!(first.captured_at_utc(), second.captured_at_utc());
     assert_eq!(first.project_guid(), second.project_guid());
     assert_eq!(first.source_revision(), second.source_revision());
@@ -298,8 +316,12 @@ fn captured_fabrication_run_identifies_content_across_openings() {
     let captured_date = "%TF.CreationDate,1970-01-01T00:00:01Z*%\n";
     let reopened_date = "%TF.CreationDate,1970-01-01T00:05:01Z*%\n";
     let ordinary_fill = view(&authored).capture_zone_fill();
-    let ordinary_recipe =
-        view(&authored).fabrication_selection(Selection::recipe(&authored.project().unwrap().output_recipes()[0], "", &ordinary_fill), None).unwrap();
+    let ordinary_recipe = view(&authored)
+        .fabrication_selection(
+            Selection::recipe(&authored.project().unwrap().output_recipes()[0], "", &ordinary_fill),
+            crate::board::fabrication::Build::default(),
+        )
+        .unwrap();
     let capture_header = format!("{captured_date}{project_id}");
     assert_eq!(before.files().len(), layers.len() + 1);
     assert_eq!(before.files().len(), reopened_run.files().len());
@@ -360,8 +382,12 @@ fn captured_drill_only_recipe_accepts_a_native_uuid_without_gerber_support() {
     assert_eq!(drill.project_guid(), id);
     let generated = drill.generate().unwrap();
     let expected_fill = view(&reopened).capture_zone_fill();
-    let expected =
-        view(&reopened).fabrication_selection(Selection::recipe(&reopened.project().unwrap().output_recipes()[0], "", &expected_fill), None).unwrap();
+    let expected = view(&reopened)
+        .fabrication_selection(
+            Selection::recipe(&reopened.project().unwrap().output_recipes()[0], "", &expected_fill),
+            crate::board::fabrication::Build::default(),
+        )
+        .unwrap();
     assert_eq!(generated.files(), expected.files.as_slice());
     assert_eq!(generated.files().len(), 1);
     assert!(generated.files()[0].name.ends_with("-PTH.drl"));

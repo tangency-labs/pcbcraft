@@ -91,6 +91,9 @@ fn a_eco_lazy_large_preview_rereview_cancel_first_apply() {
     for decision_fields in [json!({}), json!({"accept_loss":[],"confirm_remaps":[],"board":board})] {
         let live = preview(&mut s, json!({}), &SOURCE);
         let mut args = decision_fields;
+        // The large-board padding adds retired parts to the accepted baseline.
+        assert!(live["removal_safety"]["parts"].as_array().unwrap().len() > update::DEFAULT_REMOVAL_LIMIT as usize);
+        args["confirm_removals"] = json!(true);
         args["plan_token"] = live["plan_token"].clone();
         let history = s.undo.len();
         let notifications = observer.0.lock().unwrap().len();

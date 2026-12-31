@@ -90,7 +90,8 @@ index, output-frame `center` and winding `direction`. The `min` and `max`
 corners include the extrema of those curves; `width_nm` and `height_nm` are the
 overall dimensions, and `width_mm` and `height_mm` give them in millimeters
 rounded to 0.01 mm. Neither operation writes files or changes the project or
-revision; `execute` does not build or return a ZIP.
+revision. Without `format`, `execute` returns the file text and does not build a ZIP;
+with `format: "zip"` it returns [the archive](#get-the-fabrication-zip).
 
 Pass optional `configuration` with the [content of an output recipe](../formats/native-project-storage.md#authored-output-recipes)
 to generate the same selection as Output Setup. The configuration addresses a
@@ -115,6 +116,55 @@ The report and ZIP manifest record the selected UUID as `variant` even when no
 assembly layers are requested. Base omits this field. Only Gerber X3 assembly
 layers omit unfitted parts. Silkscreen (including reference designators), paste
 openings, copper, solder mask, outline and drill files stay unchanged.
+
+For a stencil that matches the build, add `skip_unfitted_paste: true`. The paste layers then
+leave out the pads and paste artwork of parts the variant does not fit. Without a variant, Base
+applies, so parts marked **Do not populate** are left out. Paste drawn on the board itself stays,
+and so does every other file. The option is off by default, and an export
+without it is unchanged. **Output Setup** has no control for it yet.
+
+To see whether a finished package left that paste out, read its manifest. It has
+`skip_unfitted_paste: true` when the option was on; a manifest without the field means `false`.
+Where you find the manifest depends on the reply:
+
+| Export | Where to look |
+| --- | --- |
+| File list (no `format`) | `fabrication.manifest` |
+| `format: "zip"` | `manifest.json` inside the archive. The reply itself has only `file` and does not say whether the option was on. |
+| Saved recipe, with or without `format: "zip"` | Also `fabrication.run`, which repeats the manifest's fields |
+
+For a panel, add this `panel` object to `configuration` or to the `content` of
+`pcb.set_output_recipe`, then export with the saved recipe ID:
+
+```json
+{
+  "rows": 2, "columns": 3, "spacing_nm": 2000000, "min_gap_nm": 1000000,
+  "rotations": [0, 90], "rails_nm": [4000000, 0, 0, 0],
+  "fiducials": [[2000000, 2000000, 1000000]],
+  "tooling_holes": [[6000000, 2000000, 2000000]]
+}
+```
+
+Only rows, columns and spacing are required. At most 256 copies of the recipe's
+board fit in a grid up to 1 m across. Rotations are clockwise degrees (0, 90,
+180 or 270), left to right then top to bottom; omitted rotations are zero. Each
+column and row fits its widest and tallest rotated profile respectively. Copies
+align at cell top left; the panel starts at the original profile's top left.
+Rails are top, right, bottom, left. Each feature is `[x, y, diameter]` in nm from
+that corner, X right and Y down, and must fit on one rail. Fiducials appear in
+top copper and mask, tooling holes in NPTH. Export keeps the selected output
+origin and requires a closed outline even for drill only. `fabrication.panel_findings`
+reports the minimum gap between profile bounding boxes for multiple copies.
+Set `min_gap_nm` to the fabricator's required routing or scoring clearance
+(default zero). The layout reserves that much space next to each rail. Export
+rejects smaller gaps and reports overlaps once per overlapping pair. Each
+Gerber and drill header identifies every copy by its one-based row-major
+number, the transformed board (0, 0) in output nanometres and clockwise
+rotation. These comments do not add artwork; the
+[connectivity check](#check-connectivity-against-the-schematic) uses them to report a
+panel of several copies as unsupported. Omit X3 assembly
+layers, custom placement columns and the IPC-D-356A test netlist for panel recipes.
+`pcb.export_assembly` accepts only single-board configurations and recipes, not panels.
 
 With `assembly_layers: true`, the package also carries one Gerber X3 component
 layer per side that has a populated placement: `<stem>-Assembly_Top.gbr` and
@@ -170,6 +220,80 @@ no longer reported. Member records are independent of the ZIP filename. They
 support byte checks. Source identity and design-check freshness are reported in
 `fabrication.run` for saved `recipe` runs and remain unavailable on default or
 inline-`configuration` runs. See [desktop/browser publication limits](../editor-guide.md).
+
+## Get the fabrication ZIP
+
+Pass `format: "zip"` to `pcb.export_fabrication` to receive the package as one archive
+instead of the file list. It comes from the builder **Output Setup** saves with: the same
+member names and the same embedded `manifest.json`. A default or `configuration` export
+is the same archive, byte for byte, for the same board revision, configuration and
+`variant`. A saved `recipe` export is a capture with its own time, written to
+`.CreationDate` in every Gerber, so two exports of one recipe at one revision differ in
+those members and in their manifest digests. Only one capture gives identical contents
+and manifest records. No dialog opens and nothing is written on the
+machine that runs PCBcraft. The export stays a read command, in the open editor and in a
+headless session, and `inspect: false` keeps the result.
+
+The reply holds `revision` and `fabrication.file`:
+
+| Field | Content |
+| --- | --- |
+| `name` | The suggested filename: `<stem>-fabrication.zip`, where the stem is the `file_stem` of the configuration or recipe, else the project name |
+| `encoding` | Always `base64`: standard base64 with padding (RFC 4648 section 4) |
+| `contents` | The archive in that encoding |
+| `size_bytes` | The size of the decoded archive |
+| `sha256` | The lowercase hexadecimal SHA-256 of the decoded archive |
+
+A saved `recipe` export also returns `fabrication.run`, the
+[run record](#generate-fabrication-files) of the capture that built this archive: its
+`generator_version` and `files` records are those of the archive's `manifest.json`, and
+its `captured_at_utc` is the creation date in the Gerbers. Keep it with the ZIP. A later
+export is another capture, and its record does not describe this archive.
+
+`zip` is the only format. Without `format` the reply is the file list described above,
+unchanged. An archive larger than 8 MiB (8,388,608 bytes) before encoding is refused as
+`cap_exceeded` with its size, and nothing is returned; omit `format` to get the files as
+text, or select fewer outputs with a `configuration`. The limit is the same in both
+hosts. An archive at the limit is at most 11,184,812 characters of base64, which fits the
+editor's 16 MiB reply. It is also the size the `package` parameter of
+[`pcb.check_fabrication_connectivity`](#check-connectivity-against-the-schematic) and
+[`pcb.check_output_origins`](#check-output-origins) accepts. A headless session takes
+`contents` back as it is. The open editor does not take back every archive it returns: a
+[live request](../mcp.md#live-mcp-in-the-desktop-editor) must fit one 64 KiB (65,536-byte)
+frame, token and base64 included, so it holds an archive of less than 49,152 bytes. A
+larger request is refused with `connection_failed` before any check runs, and a retry
+gives the same refusal. Check a larger archive in a headless session opened on the saved
+project, or save it and review it with [**Open ZIP**](#review-a-fabrication-zip) in
+Manufacturing. The size is not the only limit of the origin check: in both hosts
+`pcb.check_output_origins` reads a `package` of at most 80 coordinate members and refuses
+a larger one as `invalid_params`. A board with many blind or buried via spans writes one
+drill file for each span and can pass that count; then pass up to 64 of its origin records
+as `outputs` instead, which checks those records and not every member of the archive.
+
+This call asks for the archive of the example project, in a session started with
+`pcbcraft-cli mcp --read-only --project examples/dual-led.pc`:
+
+```json
+{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"execute","arguments":{
+  "command":"pcb.export_fabrication","params":{"format":"zip"},"inspect":false}}}
+```
+
+The text of the reply, with `contents` shortened:
+
+```json
+{"fabrication":{"file":{"contents":"UEsDBBQAAAAIAAAAIQCvAcR2...","encoding":"base64","name":"Dual_LED___transistor_flasher-fabrication.zip","sha256":"2e53520343ed4fb8ab3688327864edc7b14c4fd22871546596dbdff782e62847","size_bytes":18147}},"revision":144}
+```
+
+Decode `contents` and write the bytes to `name`. With the reply text saved as
+`reply.json`:
+
+```sh
+python3 -c 'import base64, json; f = json.load(open("reply.json"))["fabrication"]["file"]; open(f["name"], "wb").write(base64.b64decode(f["contents"]))'
+```
+
+The saved file opens in Manufacturing with
+[**Open ZIP**](#review-a-fabrication-zip). To check the members, compare each
+one's size and SHA-256 with its record in `manifest.json`.
 
 ## Inspect a pad's openings
 
@@ -308,12 +432,17 @@ is `incomplete` when any reason is listed:
 | `unreadable_package` | The Manufacturing reader refused the ZIP; the message gives its reason. |
 | `missing_file` | A copper layer of the board setup, the board profile, or a plated or non-plated drill file the board's holes need is absent. |
 | `out_of_sync` | The schematic has changes the board has not accepted, a component on a net has no placed footprint, a terminal on a net maps to no pad, a reference names more than one footprint, a pad is expected on two nets, the board has no accepted baseline, or the package plots copper layers or names references the board does not have. |
-| `unsupported_geometry` | The profile is open, is not a set of separate closed loops, has loops that cross, touch or enclose no area, or contains marks other than strokes, or the geometry kernel could not evaluate a shape. |
+| `unsupported_geometry` | The profile is open, is not a set of separate closed loops, has loops that cross, touch or enclose no area, or contains marks other than strokes, or the geometry kernel could not evaluate a shape, such as a group of copper whose outline is too large for it, or the copper needs more work than the check allows. Copper is united in groups whose bounding boxes meet: groups whose boxes do not meet are evaluated separately, so the size of the whole layer does not count against the kernel's limit, but copper that does not touch can still share a group when its boxes overlap, such as long parallel diagonal tracks. The copper read-back, from grouping the marks by their boxes to the contact tests between pads, holes and copper, has a fixed work limit, so a very large package stops with this reason instead of running indefinitely. The board profile and the cut of all non-plated holes are built once for the whole package outside that limit; the kernel bounds them, and a cut too large for it stops the check with this reason. |
+| `unsupported_panel` | The Gerber or drill headers place more than one copy of the board. The copies' pads share footprint references and pad numbers, so the check cannot tell them apart. |
 
-A missing or unreadable file, or unsupported geometry, stops the check before
-copper is compared, because the opens it would report come from the missing
-evidence. Two `out_of_sync` reasons also stop it with empty `opens` and
-`shorts`: a package that plots more copper layers than the board has, and a
+A missing or unreadable file, a panel of several copies, or unsupported geometry
+stops the check before copper is compared, because the opens it would report come
+from the missing evidence or the repeated names. To check the design behind a panel,
+export the board without `panel` and check that package; this does not verify the
+panel's own files. Panels are recognized by the copy comments PCBcraft writes at the
+start of each header, so keep them there in edited files;
+blank lines around them do not matter. Two `out_of_sync` reasons also
+stop it with empty `opens` and `shorts`: a package that plots more copper layers than the board has, and a
 board without a setup. When only the schematic and board are out of sync, or the
 package names references the board does not place, opens and shorts are still
 listed against the accepted nets.

@@ -565,8 +565,6 @@ pub(super) struct SchematicState {
     pub(super) properties: crate::properties::State,
     pub(super) selection: Selection,
     pub(super) selected_hierarchy: Option<(crate::hierarchy::Kind, u64)>,
-    /// A selected bus or bus entry; buses are outside the shared item selection.
-    pub(super) selected_bus: Option<crate::bus::Item>,
     /// The direction the bus entry tool starts with, kept from its last use in this view.
     pub(super) bus_entry_direction: pcbcraft_engine::buses::Direction,
     pub(super) selected_leg: Option<LegTarget>,
@@ -580,8 +578,19 @@ pub(super) struct SchematicState {
     pub(super) text_edit: Option<crate::inline_text::Edit>,
     pub(super) datasheet_requested: bool,
     pub(super) move_requested: bool,
+    /// Enter was pressed this frame while an item followed the pointer; the canvas places it.
+    pub(super) place_requested: bool,
     /// Status-bar hint after the last click or box reached only objects the filters exclude.
     pub(super) filter_hint: Option<String>,
+}
+
+impl SchematicState {
+    /// The bus or bus entry that is the whole item selection, if one is; buses and entries are
+    /// part of `selection`. Their own keys and status text apply only then; a larger selection
+    /// uses the group commands.
+    pub(super) fn selected_bus(&self) -> Option<crate::bus::Item> {
+        self.selection.single_bus().map(crate::bus::Item::Bus).or_else(|| self.selection.single_bus_entry().map(crate::bus::Item::Entry))
+    }
 }
 
 /// An offer raised by hiding or showing an outer copper layer in the Layers panel: hide the
@@ -1010,6 +1019,7 @@ pub(super) struct BoardState {
     pub(super) properties_menu: Option<(ViewInput, crate::board_canvas::PropertiesTarget)>,
     /// The track, arc, via or footprint the context menu was opened on, for Select matching.
     pub(super) matching_menu: Option<(ViewInput, String)>,
+    pub(super) connectivity_menu: Option<(ViewInput, pcbcraft_engine::board::connectivity_selection::Target)>,
     /// The net under the last right click, offered by the context menu's ratsnest rows.
     pub(super) ratsnest_menu: Option<(ViewInput, crate::board_canvas::RatsnestTarget)>,
     /// The pad or via under the last right click, for the context menu's test point rows.
@@ -1072,6 +1082,18 @@ impl BoardState {
         self.draft.is_some() || self.reference_drag.is_some() || self.movement.active()
     }
 
+    /// Whether an uncommitted board gesture or captured revision authority would be discarded by
+    /// another board edit. Merely arming a tool without points or captured source returns `false`.
+    pub(super) fn has_pending_edit(&self) -> bool {
+        self.clipboard.active()
+            || self.editing_footprint()
+            || self.tracks.has_pending_edit()
+            || self.drawing.has_pending_edit()
+            || self.zones.has_pending_edit()
+            || self.placement.is_some()
+            || self.box_drag.is_some()
+    }
+
     /// Reuse connectivity for the same board and view/revision authority. Missing authority
     /// recomputes without caching, so disposable previews cannot borrow another opening's data.
     pub(super) fn copper_connectivity(
@@ -1089,11 +1111,13 @@ impl BoardState {
         {
             return Ok(cache.connectivity.clone());
         }
-        let pcbcraft_engine::board::track::CopperPresentation { copper, names, net_memberships, net_ids, pad_nets, .. } =
-            board.copper_presentation(include_ids)?;
+        let presentation = board.copper_presentation(include_ids)?;
+        let zone_nets = board.zones().iter().filter_map(|zone| Some((zone.net, presentation.zone_membership(zone.net)?))).collect();
+        let pcbcraft_engine::board::track::CopperPresentation { copper, names, net_memberships, net_ids, pad_nets, .. } = presentation;
         let connectivity = Arc::new(crate::board_appearance::Connectivity {
             copper,
             nets: names,
+            zone_nets,
             net_memberships,
             net_ids,
             pad_nets,
@@ -1462,6 +1486,8 @@ pub(super) struct EditorView {
     pub(super) simulation: Option<crate::circuit_flow::Flow>,
     pub(super) camera: Camera,
     parked_camera: Camera,
+    /// Transient pointer-motion navigation toggle state (Pan, Orbit, Zoom) for this view.
+    pub(crate) nav_toggle: crate::nav_mode::NavToggleState,
     pub(super) schematic: SchematicState,
     pub(super) board: BoardState,
     unavailable: Option<ViewState>,
@@ -1758,6 +1784,12 @@ impl EditorView {
         self.unavailable.is_some()
     }
 
+    /// Whether the pane paints the unavailable-document placeholder. A library, fabrication or 3D
+    /// workspace opened in such a pane covers it, while the missing document stays recorded.
+    pub(super) fn shows_unavailable_document(&self) -> bool {
+        self.unavailable() && !self.auxiliary()
+    }
+
     /// Create an unbound schematic presentation with fresh navigation and interaction state.
     pub(super) fn new(id: ViewId) -> Self {
         Self::new_in_workspace(id, Workspace::Schematic)
@@ -1789,6 +1821,7 @@ impl EditorView {
             simulation: None,
             camera,
             parked_camera,
+            nav_toggle: crate::nav_mode::NavToggleState::default(),
             schematic: SchematicState::default(),
             board: BoardState::default(),
             unavailable: None,
@@ -2039,6 +2072,7 @@ impl EditorView {
             || board.tracks.has_pending_edit()
             || board.dimension.first_name().is_some()
             || self.panels.iter().any(pcbcraft_chrome::workspace::panels::Panel::is_dragging)
+            || board.drc.panel.is_dragging()
             || self.library.as_ref().is_some_and(crate::library_workspace::State::is_resizing)
             || self.schematic.clipboard.active()
             || self.schematic.text_edit.is_some()
@@ -2051,6 +2085,12 @@ impl EditorView {
 
     /// Drop unfinished gestures without altering selection or the document.
     pub(super) fn cancel_gesture(&mut self) {
+        self.nav_toggle.clear();
+        self.cancel_edit_gesture();
+    }
+
+    /// Drop editing previews without undoing a navigation command run from Command Search.
+    pub(super) fn cancel_edit_gesture(&mut self) {
         if self.board.drc.cancel() {
             self.cancel_board_pending_frame();
         }
@@ -2083,6 +2123,7 @@ impl EditorView {
         self.schematic.text_edit = None;
         self.schematic.datasheet_requested = false;
         self.schematic.move_requested = false;
+        self.schematic.place_requested = false;
     }
 
     /// Invalidate captured input and stop wheel animation on focus or host transitions,
@@ -2096,12 +2137,15 @@ impl EditorView {
         for panel in &mut self.panels {
             panel.cancel_drag();
         }
+        self.board.drc.panel.cancel_drag();
         if let Some(library) = &mut self.library {
             library.cancel_resize();
         }
         // A filter, workspace or document change makes the last gesture's hint stale.
         self.schematic.filter_hint = None;
         self.board.filter_hint = None;
+        // A Draw wire press this pane has not consumed must not fire when it regains focus.
+        self.schematic.wire_draft.click_requested = None;
         self.input_epoch += 1;
     }
 
@@ -2191,6 +2235,9 @@ impl EditorView {
             self.binding = binding;
         }
         self.board.target = board_target;
+        if self.board.tracks.last_route.as_ref().is_some_and(|last| !last.matches(self.board.target, session.revision())) {
+            self.board.tracks.last_route = None;
+        }
         let snapshot_changed = !self.snapshot_root.as_ref().zip(root.as_ref()).is_some_and(|(old, new)| std::sync::Arc::ptr_eq(old, new));
         if snapshot_changed || self.sheet_snapshot.as_ref().map(|p| p.sheet_target()) != self.sheet {
             self.sheet_snapshot = root.as_ref().and_then(|p| {
@@ -2231,11 +2278,9 @@ impl EditorView {
             if let Some(sheet) = &self.sheet_snapshot {
                 self.schematic.selection.retain(sheet);
                 self.schematic.selected_hierarchy = self.schematic.selected_hierarchy.filter(|(kind, id)| kind.exists(sheet, *id));
-                self.schematic.selected_bus = self.schematic.selected_bus.filter(|item| item.exists(sheet));
             } else {
                 self.schematic.selection = Selection::default();
                 self.schematic.selected_hierarchy = None;
-                self.schematic.selected_bus = None;
             }
             // A freshly bound view has neither selection. Do not enumerate the whole PCB
             // just to prune an empty selection and reference.

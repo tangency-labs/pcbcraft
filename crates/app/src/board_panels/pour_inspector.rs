@@ -1279,6 +1279,7 @@ impl crate::PcbApp {
         let [left, top, right, bottom] = entry.bounds_nm;
         let bounds_finite = left.is_finite() && top.is_finite() && right.is_finite() && bottom.is_finite();
         self.views.active.board.drc.clear_deferred_frame_hint();
+        self.views.active.board.drc.yield_frame_to_island();
         if bounds_finite {
             let corners =
                 [Point { x_nm: left.floor() as i64, y_nm: top.floor() as i64 }, Point { x_nm: right.ceil() as i64, y_nm: bottom.ceil() as i64 }];

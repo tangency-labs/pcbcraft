@@ -1,8 +1,8 @@
 //! Specctra DSN export of one addressed board, for routing in an external autorouter.
 //!
 //! Written from the public Specctra design-language description: a `pcb` form with
-//! `parser`, `resolution`, `unit`, `structure`, `placement`, `library`, `network` and an
-//! empty `wiring` section. Coordinates are micrometres at [`RESOLUTION_PER_UM`] steps per
+//! `parser`, `resolution`, `unit`, `structure`, `placement`, `library`, `network` and
+//! `wiring` sections, the last with locked tracks and vias as fixed wiring. Coordinates are micrometres at [`RESOLUTION_PER_UM`] steps per
 //! micrometre, with the board's Y-down axis flipped to Specctra's Y-up axis. Each placed
 //! footprint is written at rotation 0 on the front side with its pads already in board
 //! orientation, so a router never applies its own rotation or mirroring to them. Content
@@ -12,6 +12,7 @@ use super::{
     class_rules::NetRules,
     definition::PadShape,
     fabrication::{Output, file_part},
+    geometry::polygon::convex_hull,
     setup::{CopperRole, LayerPurpose, Stratum},
     user_artwork::CopperOwner,
     view::{BoardView, CopperLayers, PadLand},
@@ -20,6 +21,7 @@ use crate::{CommandError, Session, net_classes::Property, schematic::Point};
 use pcbcraft_geometry::planar::Edge;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
+use std::f64::consts::{FRAC_PI_2, FRAC_PI_4, TAU};
 use uuid::Uuid;
 
 #[cfg(test)]
@@ -46,6 +48,14 @@ pub struct Export {
     pub findings: Vec<Value>,
     /// Written layers, components, images, padstacks, nets and classes.
     pub counts: Value,
+}
+
+/// Locked copper on a written net, as one `(wiring ...)` entry each.
+#[derive(Default)]
+struct FixedWiring {
+    text: String,
+    tracks: usize,
+    vias: usize,
 }
 
 /// Exported names in one Specctra namespace (layers, components, images, padstacks, pins of
@@ -136,10 +146,33 @@ fn grid(point: [f64; 2]) -> Point {
     Point { x_nm: point[0].round() as i64, y_nm: point[1].round() as i64 }
 }
 
+/// Outline convex copper, given as its `core` corners grown by `radius`, with straight lines.
+/// Some routers ignore a polygon's aperture width, so the outline itself must cover the copper.
+/// It passes a round corner by at most 8.5 % of `radius`. The core is a [`convex_hull`] with an area.
+fn tangent_outline(core: &[Point], radius: f64) -> Vec<Point> {
+    let heading = |from: Point, to: Point| ((to.y_nm - from.y_nm) as f64).atan2((to.x_nm - from.x_nm) as f64);
+    let mut outline = Vec::with_capacity(2 * core.len());
+    for (i, &corner) in core.iter().enumerate() {
+        let arriving = heading(core[(i + core.len() - 1) % core.len()], corner);
+        let leaving = heading(corner, core[(i + 1) % core.len()]);
+        // A hull turns by 0 to 180 degrees. The offset keeps rounding away from both ends.
+        let turn = (leaving - arriving + FRAC_PI_2).rem_euclid(TAU) - FRAC_PI_2;
+        // One vertex per 45 degrees. The slack absorbs the rounding of the corners to nanometres.
+        let vertices = (turn.abs() / FRAC_PI_4 - 0.01).ceil().max(1.);
+        let step = turn / vertices;
+        let reach = radius / (step / 2.).cos();
+        outline.extend((0..vertices as usize).map(|vertex| {
+            let angle = arriving - FRAC_PI_2 + step * (vertex as f64 + 0.5);
+            grid([corner.x_nm as f64 + reach * angle.cos(), corner.y_nm as f64 + reach * angle.sin()])
+        }));
+    }
+    outline
+}
+
 /// Write one copper land as a Specctra shape on `layer`, relative to its pin at `pin`.
 /// Circles, axis-aligned rectangles and ovals use `circle`, `rect` and `path`; rotated
-/// rectangles, polygons, rounded rectangles (their core with the corner diameter as the
-/// polygon's aperture) and straight-edged analytic lands use `polygon`. A land with curved
+/// rectangles, polygons, rounded rectangles (their round corners traced by
+/// [`tangent_outline`]) and straight-edged analytic lands use `polygon`. A land with curved
 /// edges other than these, holes or several regions returns the reason it is unsupported.
 fn land_shape(land: &PadLand, pin: Point, layer: &str) -> Result<String, &'static str> {
     let layer = token(layer);
@@ -206,21 +239,19 @@ fn land_shape(land: &PadLand, pin: Point, layer: &str) -> Result<String, &'stati
             Ok(path(end(-1.), end(1.), short))
         }
         PadShape::RoundedRectangle if land.corner_radius_nm.min(w.min(h) / 2) <= 0 => Ok(rectangle()),
-        PadShape::RoundedRectangle => {
-            let (mut core, radius) = land.rounded_core();
-            core.dedup();
-            if core.len() > 1 && core.first() == core.last() {
-                core.pop();
-            }
+        PadShape::Polygon { points, stroke_nm: 0 } => Ok(polygon(&points[..], 0)),
+        PadShape::RoundedRectangle | PadShape::Polygon { .. } => {
+            let (core, radius) = land.rounded_core();
+            // Both cores are convex until a turn rounds their corners to whole nanometres.
+            let core = convex_hull(&core);
             let diameter = (2. * radius).round() as i64;
             Ok(match core.as_slice() {
                 [] => return Err("its rounded outline could not be resolved"),
                 [center] => circle(*center, diameter),
                 [a, b] => path(*a, *b, diameter),
-                points => polygon(points, diameter),
+                points => polygon(&tangent_outline(points, radius), 0),
             })
         }
-        PadShape::Polygon { points, stroke_nm } => Ok(polygon(&points[..], *stroke_nm)),
         PadShape::Compound { .. } | PadShape::ChamferedRectangle { .. } | PadShape::Trapezoid { .. } => Err("its shape could not be resolved"),
     }
 }
@@ -300,13 +331,14 @@ impl BoardView<'_> {
     /// Write this board as a Specctra design: copper layers in stack order as signal layers,
     /// the largest closed Board Outline contour as the boundary, each placed footprint as an
     /// image and placement, pad lands as padstacks, the board's nets, the board's default
-    /// width, clearance and via, and one class per distinct set of net-class rules.
+    /// width, clearance and via, one class per distinct set of net-class rules, and locked
+    /// tracks and vias as fixed wiring.
     ///
     /// The output depends only on the board, so the same board gives the same bytes. Fails
     /// without a board setup, copper layers or a closed Board Outline, on a board with blind or
     /// buried vias, and for outline drawings with arc edges, which would otherwise become straight
     /// chords. Everything else the
-    /// file leaves out (routed copper, zones, holes, rule areas, further outline contours,
+    /// file leaves out (unlocked copper, zones, holes, rule areas, further outline contours,
     /// unsupported pad shapes) or renames is reported in the findings.
     pub fn specctra_dsn(self) -> Result<Export, String> {
         self.require_through_vias("Specctra export")?;
@@ -437,9 +469,9 @@ impl BoardView<'_> {
         left_out(&mut findings, "mechanical_slot", slots, "mechanical footprint slots");
         left_out(&mut findings, "footprint_rule_area", rule_areas, "footprint rule areas");
         left_out(&mut findings, "net_tie", net_ties, "net-tie copper bridges inside footprints");
-        left_out(&mut findings, "track", self.tracks().len(), "existing tracks");
+        left_out(&mut findings, "track", self.tracks().iter().filter(|track| !track.locked).count(), "unlocked tracks");
         left_out(&mut findings, "arc", self.arc_tracks().len(), "existing circular tracks");
-        left_out(&mut findings, "via", self.vias().len(), "existing vias");
+        left_out(&mut findings, "via", self.vias().iter().filter(|via| !via.locked).count(), "unlocked vias");
         left_out(&mut findings, "zone", self.zones().len(), "copper zones");
         left_out(&mut findings, "pour_keepout", self.pour_keepouts().len(), "copper pour keepouts");
         left_out(&mut findings, "teardrop", self.teardrops().len(), "teardrops");
@@ -451,6 +483,7 @@ impl BoardView<'_> {
         // Nets and the class each one's rules resolve to.
         let net_rules = NetRules::new(self, self.effective_rules()).map_err(|error| error.to_string())?;
         let mut net_names = Names::default();
+        let mut written_nets = BTreeMap::new();
         let mut network = String::new();
         // The source class names and the nets of each distinct rule set.
         let mut classes: BTreeMap<ClassRules, (BTreeSet<String>, Vec<String>)> = BTreeMap::new();
@@ -463,6 +496,7 @@ impl BoardView<'_> {
             if name.is_some() {
                 renamed(&mut findings, "net", wanted, &net);
             }
+            written_nets.insert(*membership, net.clone());
             network.push_str(&format!("    (net {} (pins {}))\n", token(&net), pins.iter().map(|pin| token(pin)).collect::<Vec<_>>().join(" ")));
             let policy = match &net_rules {
                 Some(net_rules) => net_rules.resolve(project, &[*membership]),
@@ -534,6 +568,7 @@ impl BoardView<'_> {
             network.push_str(&class_block(&name, members, &via, class.width_nm, class.clearance_nm));
         }
 
+        let wiring = self.fixed_wiring(&layers, &written_nets, |size| via_name(&mut padstacks, size), &mut findings);
         let stem = format!("{}-{}", file_part(&project.name), file_part(self.name()));
         let mut text = format!(
             "(pcb {}\n  (parser\n    (string_quote \")\n    (space_in_quoted_tokens on)\n    (host_cad PCBcraft)\n  )\n  (resolution um {RESOLUTION_PER_UM})\n  (unit um)\n  (structure\n",
@@ -562,11 +597,67 @@ impl BoardView<'_> {
             let shapes = body.split_once(':').map_or(body.as_str(), |(_, shapes)| shapes);
             text.push_str(&format!("    (padstack {}\n{shapes}    )\n", token(name)));
         }
-        text.push_str(&format!("  )\n  (network\n{network}  )\n  (wiring)\n)\n"));
+        text.push_str(&format!("  )\n  (network\n{network}  )\n"));
+        if wiring.text.is_empty() {
+            text.push_str("  (wiring)\n)\n");
+        } else {
+            text.push_str(&format!("  (wiring\n{}  )\n)\n", wiring.text));
+        }
 
         let counts = json!({"layers":layers.len(),"components":placed,"images":images.len(),"padstacks":padstacks.written.len(),
-            "nets":nets.len(),"classes":classes.len() + usize::from(!unclassified.is_empty())});
+            "nets":nets.len(),"classes":classes.len() + usize::from(!unclassified.is_empty()),
+            "fixed_tracks":wiring.tracks,"fixed_vias":wiring.vias});
         Ok(Export { file: Output { name: format!("{stem}.dsn"), contents: text }, findings, counts })
+    }
+
+    /// Write each locked track and via whose copper belongs to one of the written `nets` (by board
+    /// membership) as `(type fix)` wiring, tracks first, in board order. `via_padstack` names the
+    /// padstack of a via's diameter and drill. Locked copper without such a net, and all of it when
+    /// the board's copper cannot be resolved, is reported as `locked_copper` findings.
+    fn fixed_wiring(
+        self,
+        layers: &[(Uuid, String)],
+        nets: &BTreeMap<usize, String>,
+        mut via_padstack: impl FnMut((i64, i64)) -> String,
+        findings: &mut Vec<Value>,
+    ) -> FixedWiring {
+        let mut wiring = FixedWiring::default();
+        let locked = self.tracks().iter().filter(|track| track.locked).count() + self.vias().iter().filter(|via| via.locked).count();
+        if locked == 0 {
+            return wiring;
+        }
+        // Zone fill is left out, so the file does not depend on whether the board is filled.
+        let members = match self.routed_copper_presentation() {
+            Ok(copper) => copper.routed_members,
+            Err(error) => {
+                findings.push(json!({"kind":"locked_copper","count":locked,
+                    "message":format!("Not exported: {locked} locked tracks and vias, because their nets cannot be resolved: {error}")}));
+                return wiring;
+            }
+        };
+        let net_of = |id: &Uuid| members.get(id).and_then(|member| nets.get(member));
+        let origin = Point { x_nm: 0, y_nm: 0 };
+        for track in self.tracks().iter().filter(|track| track.locked) {
+            let layer = layers.iter().find(|(id, _)| *id == track.layer);
+            let (Some(net), Some((_, layer))) = (net_of(&track.id), layer) else { continue };
+            wiring.text.push_str(&format!(
+                "    (wire (path {} {} {} {}) (net {}) (type fix))\n",
+                token(layer),
+                um(track.width_nm),
+                xy(track.start, origin),
+                xy(track.end, origin),
+                token(net)
+            ));
+            wiring.tracks += 1;
+        }
+        for via in self.vias().iter().filter(|via| via.locked) {
+            let Some(net) = net_of(&via.id) else { continue };
+            let padstack = via_padstack((via.diameter_nm, via.drill_nm));
+            wiring.text.push_str(&format!("    (via {} {} (net {}) (type fix))\n", token(&padstack), xy(via.at, origin), token(net)));
+            wiring.vias += 1;
+        }
+        left_out(findings, "locked_copper", locked - wiring.tracks - wiring.vias, "locked tracks and vias that are on no exported net");
+        wiring
     }
 }
 
