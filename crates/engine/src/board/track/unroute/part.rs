@@ -599,7 +599,7 @@ async fn exclusive_arms(
         if !is_protected && !is_junction_via {
             continue;
         }
-        let pad_key = (node < pads).then(|| contacts.pad_nodes(node).into_iter().min().unwrap_or(node));
+        let pad_key = (node < pads).then(|| contacts.pad_nodes(node).min().unwrap_or(node));
         for neighbor in contacts.contacts(node, false).await {
             yield_unit().await;
             if neighbor < pads || protected.get(neighbor) != Some(&false) || junction_vias.get(neighbor) == Some(&true) {
