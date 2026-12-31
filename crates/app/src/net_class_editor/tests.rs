@@ -1,6 +1,6 @@
 //! Real Rules controls use the same revision-checked engine commands as external clients.
 use super::*;
-use crate::tests::click;
+use crate::tests::{click, click_footer_close};
 use egui_kittest::{
     Harness,
     kittest::{NodeT, Queryable},
@@ -79,7 +79,7 @@ fn new_class_takes_the_focus_and_cancel_keeps_rules_open() {
     let Dialog::Rules(edit) = &h.state().dialog else { panic!("Cancel keeps Rules open") };
     assert_eq!(edit.selected_class, Some(id));
     assert_eq!(h.get_by_role_and_label(egui::Role::TextInput, "Class name").value().as_deref(), Some("Signal"));
-    click(&mut h, "Close");
+    click_footer_close(&mut h);
     assert!(matches!(h.state().dialog, Dialog::None));
 
     h.state_mut().begin_rules();
@@ -191,7 +191,7 @@ fn rules_window_is_resized_by_its_corner_and_remembers_the_size() {
     let mut h = harness(1200.);
     h.state_mut().begin_rules();
     h.run();
-    let shown = |h: &Harness<'_, PcbApp>| h.get_by_role_and_label(egui::Role::Button, "Close").rect();
+    let shown = |h: &Harness<'_, PcbApp>| h.get_all_by_role_and_label(egui::Role::Button, "Close").last().unwrap().rect();
     let before = shown(&h);
     let ctx = h.ctx.clone();
     let query = json!({"window":0,"prefix":"dialog:rules:resize:bottom_right"});
@@ -206,7 +206,7 @@ fn rules_window_is_resized_by_its_corner_and_remembers_the_size() {
     }
     let after = shown(&h);
     assert!(after.right() > before.right() + 40. && after.bottom() > before.bottom() + 25., "{before:?} -> {after:?}");
-    click(&mut h, "Close");
+    click_footer_close(&mut h);
     h.state_mut().begin_rules();
     h.run();
     assert!((shown(&h).center() - after.center()).length() < 2., "{after:?} -> {:?}", shown(&h));
@@ -272,7 +272,7 @@ fn class_form_controls_create_edit_cancel_and_exact_units() {
         assert_eq!(canonical.call("project.inspect", json!({})).unwrap(), canonical_saved);
         let saved = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
         assert_eq!(encode_documents(decode_documents(&saved).unwrap()).unwrap(), saved);
-        click(&mut h, "Close");
+        click_footer_close(&mut h);
         h.state_mut().run("edit.undo", &json!({}));
         h.run();
         assert_eq!(h.state().session.project().unwrap().net_classes().get(id).unwrap().name, "Power");
@@ -346,7 +346,7 @@ fn selected_wire_assignments_share_inspection_and_history() {
     let target = edit.target.clone().unwrap();
     let saved = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
     assert_eq!(h.state().session.project().unwrap().inspect_net_classes(&target).unwrap()["bindings"][0]["class"], json!(class));
-    click(&mut h, "Close");
+    click_footer_close(&mut h);
     h.state_mut().run("edit.undo", &json!({}));
     h.run();
     assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
@@ -390,7 +390,7 @@ fn net_color_returns_to_pending_rules_for_the_same_persistent_net() {
     let Dialog::Rules(edit) = &h.state().dialog else { panic!("rules") };
     assert!(edit.target.is_none());
     assert!(h.query_by_label("Net color…").is_none());
-    click(&mut h, "Close");
+    click_footer_close(&mut h);
     assert!(Arc::ptr_eq(&project, &h.state().session.snapshot().unwrap()));
 
     let app = h.state_mut();
@@ -495,7 +495,7 @@ fn two_classes_reach_pcb_update_split_and_native_reopen() {
         click(&mut h, "Save class");
         let Dialog::Rules(edit) = &h.state().dialog else { panic!("rules") };
         let id = edit.selected_class.unwrap();
-        click(&mut h, "Close");
+        click_footer_close(&mut h);
         h.state_mut().views.active.schematic.selection.wires = BTreeSet::from([wires[index].clone()]);
         h.state_mut().begin_net_rules();
         h.run();
@@ -509,7 +509,7 @@ fn two_classes_reach_pcb_update_split_and_native_reopen() {
         let inspected = h.state().session.project().unwrap().inspect_net_classes(&target).unwrap();
         assert_eq!(inspected["resolution"]["classes"], json!([id]));
         expected.push((target, inspected));
-        click(&mut h, "Close");
+        click_footer_close(&mut h);
     }
     // Update actual component metadata while preserving the previously accepted board.
     let app = h.state_mut();
@@ -522,7 +522,7 @@ fn two_classes_reach_pcb_update_split_and_native_reopen() {
     click(&mut h, "Update PCB");
     assert_eq!(h.state().message, None);
     if !matches!(h.state().dialog, Dialog::None) {
-        click(&mut h, "Close");
+        click_footer_close(&mut h);
     }
     click(&mut h, "View");
     click(&mut h, "Split editor views");
@@ -707,7 +707,7 @@ fn working_voltage_page_authors_inspects_and_flags_review() {
     use pcbcraft_mcp::Backend;
     let shared = canonical.call("engine.execute", json!({"command":intent::INSPECT,"inspect":false,"params":{"version":1,"target":target}})).unwrap();
     assert_eq!((&shared["intent"], &shared["requirement"]), (&report["intent"], &report["requirement"]));
-    click(&mut h, "Close");
+    click_footer_close(&mut h);
 
     let reference = h.state().session.project().unwrap().inspect_net_registry().unwrap()["nets"]
         .as_array()
@@ -792,7 +792,7 @@ fn working_voltage_page_reaches_and_clears_a_former_net() {
     assert_eq!(h.state().session.revision(), revision + 1);
     let report = h.state().session.project().unwrap().inspect_electrical_intent(&target).unwrap();
     assert_eq!((&report["intent"]["working_voltage"], &report["requirement"]), (&Value::Null, &Value::Null));
-    click(&mut h, "Cancel");
+    click_footer_close(&mut h);
     h.state_mut().run("edit.undo", &json!({}));
     h.run();
     assert_eq!(h.state().session.project().unwrap().inspect_electrical_intent(&target).unwrap()["intent"]["working_voltage"], declared);
