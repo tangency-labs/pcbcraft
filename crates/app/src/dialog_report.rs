@@ -103,6 +103,9 @@ impl Blocker {
             Self::Dialog(DialogReport { kind: "kicad_import", dismiss: None, abandon: Some(operation), window, .. }) => format!(
                 "A KiCad import is loading in window {window}; stop waiting for it with `file.abandon` and `operation` {operation}, or let it finish, before running `{command}`"
             ),
+            Self::Dialog(DialogReport { kind: "easyeda_import", dismiss: None, abandon: Some(operation), window, .. }) => format!(
+                "An EasyEDA import is loading in window {window}; stop waiting for it with `file.abandon` and `operation` {operation}, or let it finish, before running `{command}`"
+            ),
             Self::Dialog(report @ DialogReport { dismiss: None, abandon: Some(operation), .. }) => format!(
                 "The {} dialog in window {} is waiting for a file operation; stop waiting for it with `file.abandon` and `operation` {operation}, or let it finish, before running `{command}`",
                 report.name(),
@@ -174,6 +177,15 @@ fn describe(dialog: &Dialog) -> Option<Description> {
                 _ => ("kicad_import", Some("KiCad Import Report"), fixed("file:import:kicad:close")),
             }
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        Dialog::EasyEDAImport(status) => {
+            use crate::easyeda_import_ui::Status;
+            match status {
+                Status::Loading => ("easyeda_import", Some("Import"), None),
+                Status::Failed(_) => ("easyeda_import", Some("EasyEDA Import Failed"), fixed("file:import:easyeda:close")),
+                _ => ("easyeda_import", Some("EasyEDA Import Report"), fixed("file:import:easyeda:close")),
+            }
+        }
         Dialog::ComponentTable(_) => ("component_table", Some("Component fields"), fixed(dialog_target!("component_table", "close"))),
         Dialog::Variants(_) => ("variants", Some("Assembly variants"), fixed(dialog_target!("variants", "close"))),
         Dialog::Bom(_) => ("bom", Some("Bill of materials"), fixed(dialog_target!("bom", "close"))),
@@ -181,6 +193,8 @@ fn describe(dialog: &Dialog) -> Option<Description> {
         Dialog::Mass(_) => ("mass", Some("Board mass"), fixed(dialog_target!("mass", "close"))),
         Dialog::FabricationCheck(_) => ("fabrication_check", Some("Fabrication check"), fixed(dialog_target!("fabrication_check", "close"))),
         Dialog::AddLibrary(_) => (ADD_LIBRARY, None, None),
+        #[cfg(not(target_arch = "wasm32"))]
+        Dialog::AddConnection(_) => ("add_connection", Some("Add connection"), fixed(dialog_target!("add_connection", "cancel"))),
         Dialog::ViaZoneNet(_) => (VIA_ZONE_NET, None, None),
         Dialog::CommandSearch(_) => (COMMAND_SEARCH, Some("Search commands"), None),
         Dialog::DeleteLibrary(_) => ("delete_library", Some("Delete library"), fixed(dialog_target!("delete_library", "cancel"))),
@@ -208,9 +222,11 @@ fn describe(dialog: &Dialog) -> Option<Description> {
         Dialog::Hierarchy(edit) => ("hierarchy", None, owned(edit.dismiss_target())),
         Dialog::SplitSheet(edit) => ("split_sheet", Some("Move to New Sheet"), owned(edit.dismiss_target())),
         Dialog::MergeSheet(edit) => ("merge_sheet", Some("Merge into Parent Sheet"), owned(edit.dismiss_target())),
+        Dialog::NetJoin(review) => ("net_join", Some("Join Nets?"), owned(review.dismiss_target())),
         Dialog::WireCleanup(edit) => ("wire_cleanup", Some("Clean Up Wires"), owned(edit.dismiss_target())),
         Dialog::ReplaceText(edit) => ("replace_text", Some("Find and Replace"), owned(edit.dismiss_target())),
         Dialog::LabelPins(edit) => ("label_pins", Some("Label Pins"), owned(edit.dismiss_target())),
+        Dialog::UnitSwap(edit) => ("unit_swap", Some("Swap Unit"), owned(edit.dismiss_target())),
         Dialog::NetLabel(_) => ("net_label", None, fixed("net_label_properties:cancel")),
         Dialog::Text(_) => ("text", None, fixed("sheet_text_properties:cancel")),
         Dialog::Footprint(_) => ("footprint_assignment", Some("Assign Footprint"), fixed("footprint_assignment:close")),
@@ -236,6 +252,7 @@ fn describe(dialog: &Dialog) -> Option<Description> {
         Dialog::Decoupling(edit) => ("decoupling", Some("Decoupling"), owned(edit.dismiss_target())),
         Dialog::Fanout(edit) => ("fanout", Some("Fan out to planes"), owned(edit.dismiss_target())),
         Dialog::ArrangeCircle(edit) => ("arrange_circle", Some("Arrange on Circle"), owned(edit.dismiss_target())),
+        Dialog::FootprintArray(edit) => ("footprint_array", Some("Place Footprint Array"), owned(edit.dismiss_target())),
         Dialog::SelectMatching(edit) => ("select_matching", Some("Select Matching"), owned(edit.dismiss_target())),
         Dialog::ArtworkImport(edit) => ("artwork_import", Some("Import Artwork"), owned(edit.dismiss_target())),
         Dialog::TestPoints(edit) => ("test_points", Some("Choose Test Points"), owned(edit.dismiss_target())),
@@ -243,6 +260,8 @@ fn describe(dialog: &Dialog) -> Option<Description> {
         Dialog::OutlinePreview { .. } => ("outline_preview", Some("Set Board Outline"), fixed(dialog_target!("outline_preview", "cancel"))),
         Dialog::BoardSetup(_) => ("board_setup", Some("Board setup"), fixed(dialog_target!("board_setup", "cancel"))),
         Dialog::SchematicPdf(_) => ("schematic_pdf", Some("Export Schematic PDF"), fixed(dialog_target!("schematic_pdf", "cancel"))),
+        #[cfg(not(target_arch = "wasm32"))]
+        Dialog::StepExport(_) => ("step_export", Some("Export STEP"), fixed(dialog_target!("step_export", "cancel"))),
         Dialog::OutputSetup(draft) => ("output_setup", Some("Output Setup"), owned(draft.dismiss_target())),
         #[cfg(not(target_arch = "wasm32"))]
         Dialog::ReplacePackage(replace) => ("replace_package", Some("Replace fabrication package"), owned(replace.dismiss_target())),
@@ -292,6 +311,8 @@ fn describe(dialog: &Dialog) -> Option<Description> {
         Dialog::Agent { .. } => ("agent", None, fixed(dialog_target!("agent", "cancel"))),
         #[cfg(not(target_arch = "wasm32"))]
         Dialog::Updates => ("updates", Some(crate::desktop_update::TITLE), fixed(crate::desktop_update::CLOSE)),
+        #[cfg(not(target_arch = "wasm32"))]
+        Dialog::MenuEntry => ("menu_entry", Some(crate::menu_entry::TITLE), fixed(crate::menu_entry::CLOSE)),
         Dialog::About => ("about", Some("About PCBCraft"), fixed(dialog_target!("about", "close"))),
     })
 }
@@ -329,15 +350,25 @@ impl PcbApp {
             dismiss = None;
         }
         #[cfg(not(target_arch = "wasm32"))]
-        let abandon = (copying || matches!(self.dialog, Dialog::KiCadImport(crate::kicad_import_ui::Status::Loading)))
-            .then(|| self.files.abandonable_operation())
-            .flatten();
+        let abandon = (copying
+            || matches!(
+                self.dialog,
+                Dialog::KiCadImport(crate::kicad_import_ui::Status::Loading) | Dialog::EasyEDAImport(crate::easyeda_import_ui::Status::Loading)
+            ))
+        .then(|| self.files.abandonable_operation())
+        .flatten();
         #[cfg(target_arch = "wasm32")]
         let abandon = None;
         #[cfg(not(target_arch = "wasm32"))]
-        let close_command =
-            matches!(self.dialog, Dialog::KiCadImport(crate::kicad_import_ui::Status::Imported(_) | crate::kicad_import_ui::Status::Failed(_)))
-                .then_some(crate::kicad_import_ui::CLOSE_REPORT);
+        let close_command = match self.dialog {
+            Dialog::KiCadImport(crate::kicad_import_ui::Status::Imported(_) | crate::kicad_import_ui::Status::Failed(_)) => {
+                Some(crate::kicad_import_ui::CLOSE_REPORT)
+            }
+            Dialog::EasyEDAImport(crate::easyeda_import_ui::Status::Imported(_) | crate::easyeda_import_ui::Status::Failed(_)) => {
+                Some(crate::easyeda_import_ui::CLOSE_REPORT)
+            }
+            _ => None,
+        };
         #[cfg(target_arch = "wasm32")]
         let close_command = None;
         Some(DialogReport { kind, title, window: self.dialog_host().0, dismiss, abandon, close_command })
@@ -410,9 +441,17 @@ mod tests {
             | Dialog::Report(_)
             | Dialog::Recovery => Checked::Constructed,
             #[cfg(not(target_arch = "wasm32"))]
-            Dialog::KiCadImport(crate::kicad_import_ui::Status::Loading) => Checked::FileJob,
+            Dialog::KiCadImport(crate::kicad_import_ui::Status::Loading) | Dialog::EasyEDAImport(crate::easyeda_import_ui::Status::Loading) => {
+                Checked::FileJob
+            }
             #[cfg(not(target_arch = "wasm32"))]
-            Dialog::KiCadImport(_) | Dialog::ArchiveFolder { .. } | Dialog::LocalMcp { .. } | Dialog::Updates => Checked::Constructed,
+            Dialog::KiCadImport(_)
+            | Dialog::EasyEDAImport(_)
+            | Dialog::AddConnection(_)
+            | Dialog::ArchiveFolder { .. }
+            | Dialog::LocalMcp { .. }
+            | Dialog::Updates
+            | Dialog::MenuEntry => Checked::Constructed,
             Dialog::Preferences(_)
             | Dialog::ComponentTable(_)
             | Dialog::Variants(_)
@@ -444,9 +483,11 @@ mod tests {
             | Dialog::SplitSheet(_)
             | Dialog::MergeSheet(_)
             | Dialog::WireCleanup(_)
+            | Dialog::NetJoin(_)
             | Dialog::ReplaceText(_)
             | Dialog::DetachBranch(_)
             | Dialog::LabelPins(_)
+            | Dialog::UnitSwap(_)
             | Dialog::Footprint(_)
             | Dialog::BoardColor(_)
             | Dialog::Zone(_)
@@ -466,6 +507,7 @@ mod tests {
             | Dialog::CopyLayout(_)
             | Dialog::OutlinePreview { .. }
             | Dialog::ArrangeCircle(_)
+            | Dialog::FootprintArray(_)
             | Dialog::Decoupling(_)
             | Dialog::OutputSetup(_)
             | Dialog::Dxf(_)
@@ -488,6 +530,7 @@ mod tests {
             | Dialog::BrowseRenderBoard(_)
             | Dialog::Agent { .. }
             | Dialog::FootprintModel(_)
+            | Dialog::StepExport(_)
             | Dialog::ModelImport(_)
             | Dialog::ReplacePackage(_) => Checked::Source,
         }
@@ -513,8 +556,11 @@ mod tests {
         ];
         dialogs.push(Dialog::Updates);
         #[cfg(not(target_arch = "wasm32"))]
+        dialogs.push(Dialog::MenuEntry);
+        #[cfg(not(target_arch = "wasm32"))]
         dialogs.extend([
             Dialog::KiCadImport(crate::kicad_import_ui::Status::Failed("Unreadable file".into())),
+            Dialog::AddConnection(Box::new(crate::native_sources::connection::Flow::choose_provider())),
             Dialog::Recovery,
             Dialog::ArchiveFolder { trash_source: false },
             Dialog::LocalMcp { error: None, copied: false },

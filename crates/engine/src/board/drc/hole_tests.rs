@@ -1,6 +1,7 @@
 //! Optional hole-to-hole and hole-to-copper rules: limits, exclusions, inner layers, parity
 //! with the resumable job, and unchanged behaviour and bytes while unset.
 use super::*;
+use crate::board::movement::MOVE_ITEMS;
 use crate::board::{rules::Values, setup::LayerPurpose, track::tests::view};
 use crate::persistence::{decode_documents, encode_documents};
 use crate::{ADD_TRACKS, ADD_VIA, INITIALIZE_BOARD_SETUP, SET_RULES};
@@ -122,6 +123,24 @@ fn hole_to_copper_checks_inner_layers_and_excludes_own_and_same_net_copper() {
     assert!(findings(&check(&s, json!({"hole_to_copper_nm":350_000})), "hole_to_copper").is_empty());
 }
 
+/// Vias between different layers never come near each other's copper, though the copper index returns
+/// every object that spans several layers. A through via is still compared with both.
+#[test]
+fn blind_via_holes_ignore_copper_on_other_layers() {
+    let mut s = four_layers();
+    let stack: Vec<_> = view(&s).setup().unwrap().copper_stack().map(|copper| copper.layer).collect();
+    for (x_nm, start, end) in [(10 * MM, stack[0], stack[1]), (10 * MM + 600_000, stack[2], stack[3])] {
+        let params = json!({"at":{"x_nm":x_nm,"y_nm":10 * MM},"span":{"start":start,"end":end},
+            "via_diameter_nm":500_000,"via_drill_nm":200_000,"expected_revision":s.revision()});
+        s.apply(ADD_VIA, &params).unwrap();
+    }
+    let report = check(&s, json!({"hole_to_copper_nm":400_000}));
+    assert!(findings(&report, "hole_to_copper").is_empty(), "{report:#}");
+    via(&mut s, 10 * MM, 10 * MM + 650_000);
+    let report = check(&s, json!({"hole_to_copper_nm":400_000}));
+    assert!(!findings(&report, "hole_to_copper").is_empty(), "{report:#}");
+}
+
 /// Plated pad drills are holes too: a header's 1 mm drills at 2.54 mm pitch are 1.54 mm apart,
 /// and each drill is 1.19 mm from the other pad's 1.7 mm land on an unconnected net.
 #[test]
@@ -152,14 +171,14 @@ fn plated_pad_drills_are_checked_by_both_rules() {
     assert!(findings(&relaxed, "hole_to_hole").is_empty() && findings(&relaxed, "hole_to_copper").is_empty(), "{relaxed:#}");
 }
 
-/// Unset rules add no findings, report fields or sources, and saved defaults without them keep
-/// their exact bytes. Setting and clearing the rules round-trips and restores those bytes, and
-/// a later rules edit without `hole_spacing` keeps the saved spacing.
+/// Unset rules add no findings for separate holes, no report fields or sources, and saved
+/// defaults without them keep their exact bytes. Setting and clearing the rules round-trips and
+/// restores those bytes, and a later rules edit without `hole_spacing` keeps the saved spacing.
 #[test]
 fn unset_hole_rules_keep_reports_and_saved_bytes() {
     let mut s = four_layers();
     via(&mut s, 10 * MM, 10 * MM);
-    via(&mut s, 10 * MM + 200_000, 10 * MM);
+    via(&mut s, 10 * MM + 500_000, 10 * MM);
     let report = check(&s, json!({}));
     assert!(report.get("hole_spacing").is_none() && report["sources"].get("hole_to_copper_nm").is_none());
     assert!(findings(&report, "hole_to_hole").is_empty() && findings(&report, "hole_to_copper").is_empty());
@@ -252,7 +271,7 @@ fn hole_steps_split_wide_candidate_windows_without_losing_findings() {
     let run = |budget: usize| {
         let view = view(&s);
         let geometry = crate::board::clearance::BoardGeometry::try_with_arcs(view).unwrap();
-        let mut check = holes::HoleCheck::new(view, &geometry, holes::board_holes(view, &spacing), &spacing);
+        let mut check = holes::HoleCheck::new(view, &geometry, holes::board_holes(view), &spacing);
         let (mut found, mut steps) = (Findings::default(), 1);
         while !check.step(&geometry, budget, &mut found) {
             steps += 1;
@@ -298,6 +317,177 @@ fn dropping_a_job_inside_the_hole_phase_cancels_it() {
     let mut job = s.design_check_job(&params).unwrap();
     while !job.step(3) {}
     assert_eq!(json!(job.take_report().unwrap()), expected);
+}
+
+/// UUIDs of every via centred on one point, in report (text) order.
+fn vias_at(s: &Session, x_nm: i64, y_nm: i64) -> Vec<String> {
+    let mut ids: Vec<_> = view(s).vias().iter().filter(|via| via.at == Point { x_nm, y_nm }).map(|via| via.id.to_string()).collect();
+    ids.sort();
+    ids
+}
+
+/// Put a second 0.3 mm drill via on a point that already has one. Placing refuses a taken
+/// point, so the via is placed 1 mm away and moved there, as an edit or a route can leave it.
+fn stack_via(s: &mut Session, x_nm: i64, y_nm: i64) {
+    let moved = via(s, x_nm + MM, y_nm);
+    let board = view(s).target.board;
+    s.apply(MOVE_ITEMS, &json!({"board":board,"items":{"vias":[moved]},"dx_nm":-MM,"dy_nm":0,"expected_revision":s.revision()})).unwrap();
+}
+
+/// Without a hole-to-hole rule, drills that overlap or only touch are still reported, against
+/// a limit of zero. Any gap passes, and the report gains no rule field or source.
+#[test]
+fn overlapping_holes_are_reported_without_a_hole_rule() {
+    let mut s = four_layers();
+    let mut overlapping = vec![via(&mut s, 10 * MM, 10 * MM), via(&mut s, 10 * MM + 50_000, 10 * MM)];
+    let mut touching = vec![via(&mut s, 10 * MM, 12 * MM), via(&mut s, 10 * MM + 300_000, 12 * MM)];
+    via(&mut s, 10 * MM, 14 * MM);
+    via(&mut s, 10 * MM + 301_000, 14 * MM);
+    overlapping.sort();
+    touching.sort();
+    let report = check(&s, json!({}));
+    let found = findings(&report, "hole_to_hole");
+    assert_eq!(found.len(), 2, "{report:#}");
+    let items: BTreeSet<_> = found.iter().map(|v| v["items"].clone()).collect::<Vec<_>>().into_iter().map(|v| v.to_string()).collect();
+    assert_eq!(items, [json!(overlapping).to_string(), json!(touching).to_string()].into_iter().collect());
+    for finding in found {
+        assert_eq!(finding["message"], "Drilled holes overlap or touch", "{report:#}");
+        assert_eq!(finding["measure"]["limit"], 0, "{report:#}");
+        assert!(finding["measure"]["value"].as_i64().is_some_and(|value| value <= 0), "{report:#}");
+    }
+    assert!(report.get("hole_spacing").is_none() && report["sources"].get("hole_to_hole_nm").is_none(), "{report:#}");
+}
+
+/// Two vias on one point, net and layers are named in the message so one can be removed,
+/// with or without a rule. A blind via on a through via's point is not a copy of it and gets
+/// the plain overlap message.
+#[test]
+fn stacked_vias_are_named_so_one_can_be_removed() {
+    let mut s = four_layers();
+    via(&mut s, 10 * MM, 10 * MM);
+    stack_via(&mut s, 10 * MM, 10 * MM);
+    let copies = vias_at(&s, 10 * MM, 10 * MM);
+    assert_eq!(copies.len(), 2);
+    let stack: Vec<_> = view(&s).setup().unwrap().copper_stack().map(|copper| copper.layer).collect();
+    via(&mut s, 10 * MM, 12 * MM);
+    let blind = json!({"at":{"x_nm":11 * MM,"y_nm":12 * MM},"span":{"start":stack[0],"end":stack[1]},
+        "via_diameter_nm":600_000,"via_drill_nm":300_000,"expected_revision":s.revision()});
+    s.apply(ADD_VIA, &blind).unwrap();
+    let (board, moved) = (view(&s).target.board, vias_at(&s, 11 * MM, 12 * MM));
+    s.apply(MOVE_ITEMS, &json!({"board":board,"items":{"vias":moved},"dx_nm":-MM,"dy_nm":0,"expected_revision":s.revision()})).unwrap();
+    let mixed = vias_at(&s, 10 * MM, 12 * MM);
+    let named = format!("Vias {} and {} are on the same position, net and layers; remove one of them", copies[0], copies[1]);
+    for (overrides, overlap) in [
+        (json!({}), "Drilled holes overlap or touch"),
+        (json!({"hole_to_hole_nm":250_000}), "Drilled holes overlap or touch; distance 0.000 mm is below the 0.250 mm rule"),
+    ] {
+        let report = check(&s, overrides);
+        let found = findings(&report, "hole_to_hole");
+        assert_eq!(found.len(), 2, "{report:#}");
+        let message = |items: &[String]| found.iter().find(|v| v["items"] == json!(items)).map(|v| v["message"].clone());
+        assert_eq!(message(&copies), Some(json!(named)), "{report:#}");
+        assert_eq!(message(&mixed), Some(json!(overlap)), "{report:#}");
+    }
+}
+
+/// Give board-local nets to vias: each entry is a net ID, its name and its vias.
+fn assign_local_nets(s: &mut Session, nets: &[(u32, &str, &[String])]) {
+    use crate::board::local_nets::{LocalNets, Row};
+    let mut project = s.project().unwrap().clone();
+    let board = std::sync::Arc::make_mut(&mut project.board);
+    let mut rows = Vec::new();
+    for &(id, name, vias) in nets {
+        rows.push(Row::Net { id, name: name.into() });
+        rows.extend(vias.iter().map(|via| Row::Copper { object: via.parse().unwrap(), net: id }));
+    }
+    board.local_nets = std::sync::Arc::new(LocalNets::from_rows(rows, board).unwrap());
+    s.open_snapshot(std::sync::Arc::new(project));
+}
+
+/// A via without an assignment can carry a board-local net. Stacked vias on two board-local
+/// nets are not copies and keep the plain overlap message; on one board-local net they are named.
+#[test]
+fn stacked_vias_on_different_board_local_nets_are_not_named_as_copies() {
+    let mut s = four_layers();
+    via(&mut s, 10 * MM, 10 * MM);
+    stack_via(&mut s, 10 * MM, 10 * MM);
+    let copies = vias_at(&s, 10 * MM, 10 * MM);
+    let message = |s: &Session| findings(&check(s, json!({})), "hole_to_hole")[0]["message"].clone();
+    assign_local_nets(&mut s, &[(1, "FIRST", &copies[..1]), (2, "SECOND", &copies[1..])]);
+    assert_eq!(message(&s), "Drilled holes overlap or touch");
+    assign_local_nets(&mut s, &[(1, "FIRST", &copies[..])]);
+    assert_eq!(message(&s), format!("Vias {} and {} are on the same position, net and layers; remove one of them", copies[0], copies[1]));
+}
+
+/// Stacked vias that differ in fabrication protection are not interchangeable, so the finding
+/// does not advise removing one of them.
+#[test]
+fn stacked_vias_with_different_protection_are_not_named_as_copies() {
+    let mut s = four_layers();
+    via(&mut s, 10 * MM, 10 * MM);
+    stack_via(&mut s, 10 * MM, 10 * MM);
+    let copies = vias_at(&s, 10 * MM, 10 * MM);
+    let board = view(&s).target.board;
+    s.apply(crate::SET_VIA_PROTECTION, &json!({"board":board,"vias":[copies[0]],"protection":"tented","expected_revision":s.revision()})).unwrap();
+    let report = check(&s, json!({}));
+    let found = findings(&report, "hole_to_hole");
+    assert_eq!(found.len(), 1, "{report:#}");
+    assert_eq!(found[0]["message"], "Drilled holes overlap or touch", "{report:#}");
+}
+
+/// The removal advice is only for vias that are identical apart from their IDs. A via with a
+/// board-local net stacked on a via without one keeps the plain overlap message.
+#[test]
+fn a_stacked_via_with_a_net_on_one_without_is_not_named_as_a_copy() {
+    let mut s = four_layers();
+    via(&mut s, 10 * MM, 10 * MM);
+    stack_via(&mut s, 10 * MM, 10 * MM);
+    let copies = vias_at(&s, 10 * MM, 10 * MM);
+    assign_local_nets(&mut s, &[(1, "FIRST", &copies[..1])]);
+    let report = check(&s, json!({}));
+    assert_eq!(findings(&report, "hole_to_hole")[0]["message"], "Drilled holes overlap or touch", "{report:#}");
+}
+
+/// A grouped stitching via stacked on an ungrouped via keeps the plain overlap message, so
+/// the group stays removable as a unit. Two vias of one group are copies and are named.
+#[test]
+fn stacked_vias_in_different_stitch_groups_are_not_named_as_copies() {
+    let mut s = four_layers();
+    via(&mut s, 10 * MM, 10 * MM);
+    stack_via(&mut s, 10 * MM, 10 * MM);
+    let (board, copies) = (view(&s).target.board, vias_at(&s, 10 * MM, 10 * MM));
+    let group = uuid::Uuid::from_u128(9);
+    let message = |s: &Session| findings(&check(s, json!({})), "hole_to_hole")[0]["message"].clone();
+    let set = |s: &mut Session, vias: &[String]| {
+        let params = json!({"board":board,"vias":vias,"group":group,"expected_revision":s.revision()});
+        s.apply(crate::board::stitch::SET_VIA_STITCH_GROUP, &params).unwrap();
+    };
+    set(&mut s, &copies[..1]);
+    assert_eq!(message(&s), "Drilled holes overlap or touch");
+    set(&mut s, &copies[1..]);
+    assert_eq!(message(&s), format!("Vias {} and {} are on the same position, net and layers; remove one of them", copies[0], copies[1]));
+}
+
+/// The resumable job reports rule-free overlaps exactly as the synchronous check does.
+#[test]
+fn resumable_job_reports_overlapping_holes_without_a_hole_rule() {
+    let mut s = four_layers();
+    via(&mut s, 10 * MM, 10 * MM);
+    stack_via(&mut s, 10 * MM, 10 * MM);
+    via(&mut s, 10 * MM + 50_000, 10 * MM);
+    via(&mut s, 12 * MM, 10 * MM);
+    let params = json!({"board":view(&s).target.board});
+    let expected = s.check_design(&params).unwrap();
+    assert_eq!(findings(&expected, "hole_to_hole").len(), 3, "{expected:#}");
+    for budget in [1, 7, 4096] {
+        let mut job = s.design_check_job(&params).unwrap();
+        let mut steps = 0;
+        while !job.step(budget) {
+            steps += 1;
+            assert!(steps < 100_000);
+        }
+        assert_eq!(json!(job.take_report().unwrap()), expected, "budget={budget}");
+    }
 }
 
 /// Timing diagnostic for the added cost on a saved command-generated fixture. Set

@@ -20,11 +20,14 @@ use std::{
 };
 use uuid::Uuid;
 
-mod arcs;
+pub(in crate::board) mod arcs;
 mod batch;
+mod bites;
 mod cache;
+mod connectivity;
 pub(in crate::board) mod coverage;
 mod cuts;
+mod dead_ends;
 mod hatch;
 pub(crate) mod inspect;
 mod necks;
@@ -34,6 +37,7 @@ pub mod worker;
 pub(super) use cache::CheckerFill;
 pub use cache::FillJob;
 pub(crate) use cache::{Cache, CapturedZoneFill, Observation as FillObservation, SlotStamp};
+pub use connectivity::{IslandConnectivity, IslandStatus};
 use cuts::{Cuts, near};
 pub use inspect::{ZoneMetrics, summarize_fill};
 use templates::{Keepout, Memo, Thermal};
@@ -131,6 +135,9 @@ pub struct ZoneFill {
     pub dropped: usize,
     pub removed: Vec<RemovedIsland>,
     pub clearance_nm: i64,
+    /// The board-edge clearance this copper was poured with, without the numerical reserve:
+    /// the larger of the board rule and the zone net's class rule at that time.
+    pub edge_clearance_nm: i64,
 }
 
 /// A modeled group in the completed fill graph. IDs are local to this result and give neither
@@ -154,13 +161,20 @@ pub struct Fill {
     pub copper: Copper,
     pub(crate) members: Vec<Vec<usize>>,
     island_components: Vec<Vec<IslandComponent>>,
+    connectivity: Vec<Vec<IslandConnectivity>>,
 }
 
 impl Fill {
     /// Return the completed graph component at these positions in `zones` and `ZoneFill::islands`.
-    /// Missing positions and browser v1 results, which do not carry this partition, return `None`.
+    /// Legacy graph consumers retain their native-only evidence. For both native and isolated
+    /// fills, read the display partition via [`Self::island_connectivity`] instead.
     pub fn island_component(&self, zone: usize, island: usize) -> Option<IslandComponent> {
         self.island_components.get(zone)?.get(island).copied()
+    }
+
+    /// Read the modeled connectivity of a retained island without doing graph work.
+    pub fn island_connectivity(&self, zone: usize, island: usize) -> Option<IslandConnectivity> {
+        self.connectivity.get(zone)?.get(island).copied()
     }
 }
 
@@ -326,14 +340,54 @@ fn obstacles(view: BoardView<'_>, geometry: &BoardGeometry) -> Result<Vec<Obstac
         .collect())
 }
 
-/// Resolve the same closed components and nested cutouts used by DRC and fabrication.
-/// Missing closure or a curved boundary makes fill unavailable; neither zone outlines nor arc chords substitute.
+/// Exact board geometry for inspection and mass calculations, keeping original circular arcs
+/// without fill's chord approximation or sub-micron stock guard.
 pub(super) fn board_region(view: BoardView<'_>) -> Result<Regions, String> {
-    let (stock, _) = view.outline_edges().closed_material()?;
-    if stock.is_empty() {
+    let board = view.outline_edges().exact_material()?;
+    if board.is_empty() {
         return Err("Zone fill needs a closed Board Outline.".into());
     }
-    Ok(stock)
+    Ok(board)
+}
+
+/// Resolve closed components and nested cutouts from an already-captured outline, returning the
+/// flattened board material and the distance to keep from its edges beyond a clearance: the
+/// maximum chord error plus the sub-micron stock guard (zero for straight outlines). The guard
+/// is not applied to the returned material, so the caller erodes it once by the whole distance.
+///
+/// # Errors
+/// Refuses missing closure, unresolved footprint cut-outs, or outlines exceeding the point budget.
+fn board_from_outline(outline: &super::drc::Outline, clearance_nm: i64) -> Result<(Regions, i64), String> {
+    let material = outline.flattened_material(clearance_nm)?;
+    if material.board.is_empty() {
+        return Err("Zone fill needs a closed Board Outline.".into());
+    }
+    Ok((material.board, material.chord_error_nm + material.guard_nm))
+}
+
+/// Resolve the same closed components and nested cutouts used by DRC and fabrication, with the
+/// largest distance between the returned material's edges and the authored outline. Curved
+/// edges, including those of cut-outs, are flattened to chords within that distance of the true
+/// arcs (zero for a straight outline), so a clearance kept from the returned edges plus that
+/// distance also holds from the authored curves. Missing closure makes fill unavailable; zone
+/// outlines never substitute for it.
+fn board_with_error(view: BoardView<'_>) -> Result<(Regions, i64), String> {
+    board_from_outline(&view.outline_edges(), view.effective_rules().values.edge_clearance_nm)
+}
+
+/// The board material a zone with board-edge clearance `edge_nm` may fill: `board` moved in by
+/// that clearance and the numerical reserve, less the same band around open Board Outline paths.
+/// Flattened curved edges can lie up to the chord error outside the true curve, so the board
+/// moves in `chord_error_nm` farther to hold the clearance from the curve itself. That is the
+/// distance [`board_from_outline`] returns, which includes any sub-micron stock guard: the
+/// board is eroded once for each clearance, since the kernel cannot erode an already guarded
+/// curved board a second time.
+fn edge_inset(board: &Regions, outline: &super::drc::Outline, edge_nm: i64, chord_error_nm: i64) -> Result<Regions, String> {
+    let inset = keep_away(board, -(edge_nm + CLEARANCE_RESERVE_NM + chord_error_nm))?;
+    match outline.open_edge_exclusions(edge_nm + CLEARANCE_RESERVE_NM)? {
+        Some(open) => clip(&inset, &open, Operation::Difference),
+        None => Ok(inset),
+    }
 }
 
 /// Choose a camera target on retained copper, falling back to the authored zone when
@@ -383,7 +437,7 @@ pub(super) fn zone_material(zone: &Zone) -> Result<Regions, String> {
     if zone.holes.is_empty() {
         return Regions::polygon(&zone.points.iter().map(|point| [point.x_nm, point.y_nm]).collect::<Vec<_>>()).map_err(|e| e.to_string());
     }
-    super::zones::material(&zone.points, &zone.holes)
+    super::zones::projected_material(&zone.points, &zone.holes)
 }
 
 /// Prefix a finding about one layer of a zone on several layers with that layer's name, so
@@ -397,15 +451,53 @@ fn layer_message(view: BoardView<'_>, zone: &Zone, layer: Uuid, message: String)
     format!("{name}: {message}")
 }
 
+type ZoneRules = BTreeMap<Uuid, (i64, Vec<Uuid>)>;
+
+/// Resolve each active zone net's clearance rules once, skipping duplicate or inactive nets.
+fn pour_rules(view: BoardView<'_>) -> Result<ZoneRules, String> {
+    // Zones address persistent nets directly, even when no pad or via projects that net.
+    let project = view.project();
+    let mut zone_rules = BTreeMap::new();
+    for zone in view.zones() {
+        if zone_rules.contains_key(&zone.net) || project.zone_net_state(zone.net) != "active" {
+            continue;
+        }
+        let rules = super::class_rules::zone_clearance_rules(view, zone.net).map_err(|error| error.to_string())?;
+        zone_rules.insert(zone.net, rules);
+    }
+    Ok(zone_rules)
+}
+
+/// Collect placed footprint pour keepouts with the persistent nets each area allows through;
+/// skips persistent-net lookup when no area carries exceptions, and omits unmapped or ambiguous nets.
+fn pour_keepouts(view: BoardView<'_>) -> Result<Vec<(PourKeepout, BTreeSet<Uuid>)>, String> {
+    use super::footprint_rule_area::Restriction;
+    let areas = super::footprint_rule_area::placed(view, |area| area.disallow.contains(&Restriction::Pours))?;
+    // Zones carry persistent nets, so an area's pad nets are matched in that form. A pad whose
+    // persistent net is missing or ambiguous lets no zone through.
+    let persistent = if areas.iter().any(|placed| !placed.exception.nets().is_empty()) { persistent_memberships(view)? } else { BTreeMap::new() };
+    let footprint_keepouts: Vec<_> = areas
+        .into_iter()
+        .map(|placed| {
+            let allowed: BTreeSet<_> = placed.exception.nets().iter().filter_map(|net| persistent.get(net).copied().flatten()).collect();
+            (placed.area, allowed)
+        })
+        .collect();
+    Ok(footprint_keepouts)
+}
+
 /// The outlines of hatched fills before their openings were cut, by zone and layer.
 type Solids = BTreeMap<(Uuid, Uuid), Vec<Regions>>;
 
 struct ZoneSources<'a> {
     objects: &'a [Obstacle],
     pairs: &'a super::class_rules::PairRules,
-    zone_rules: &'a BTreeMap<Uuid, (i64, Vec<Uuid>)>,
+    zone_rules: &'a ZoneRules,
+    /// Board-edge clearance of each active zone net: the board rule or its larger class rule.
+    zone_edges: &'a BTreeMap<Uuid, i64>,
     /// Pour exclusions on placed footprints, each with the nets it lets through.
     footprint_keepouts: &'a [(PourKeepout, BTreeSet<Uuid>)],
+    build_mesh: bool,
     /// Other zones keep clear of a hatched zone as a whole and never pour into its openings.
     solids: &'a Solids,
 }
@@ -417,7 +509,8 @@ struct ZoneSources<'a> {
 /// with no same-net contact is removed when the zone removes unconnected islands or when it is
 /// below `min_unconnected_island_area_nm2`. A hatched zone's openings are cut before contacts and
 /// areas are taken; the kept islands as they were before that are returned beside the
-/// fill, in the same order.
+/// fill, in the same order. `inset` is the board material already moved in by the board-edge
+/// clearance of the zone's net, which the result records.
 fn zone_fill(
     view: BoardView<'_>,
     (zone, layer): (&Zone, Uuid),
@@ -428,7 +521,7 @@ fn zone_fill(
     canceled: Option<&AtomicBool>,
 ) -> Result<(ZoneFill, Vec<Problem>, Vec<Regions>), String> {
     let mut problems = Vec::new();
-    let ZoneSources { objects, footprint_keepouts, pairs, zone_rules, solids } = *sources;
+    let ZoneSources { objects, footprint_keepouts, pairs, zone_rules, zone_edges, solids, build_mesh } = *sources;
     let rules = view.effective_rules().values;
     let (minimum, classes) = &zone_rules[&zone.net];
     let clearance = zone.options.clearance_nm.unwrap_or_default().max(*minimum) + CLEARANCE_RESERVE_NM;
@@ -443,7 +536,9 @@ fn zone_fill(
     let excluded = footprint_keepouts.iter().filter(|(_, allowed)| !allowed.contains(&zone.net)).map(|(area, _)| area);
     for keepout in view.pour_keepouts().iter().chain(excluded).filter(|area| area.layers.contains(&layer)) {
         check_cancel(canceled)?;
-        let region = super::zones::material(&keepout.points, &keepout.holes).map_err(|e| format!("{}: {e}", keepout.name))?;
+        // A saved keepout may predate the minimum area, and rounding may take a placed footprint
+        // area just under it.
+        let region = super::zones::projected_material(&keepout.points, &keepout.holes).map_err(|e| format!("{}: {e}", keepout.name))?;
         if bounds.zip(region.bounds_nm()).is_some_and(|(stock, exclusion)| near(stock, exclusion, cuts::BOUND_RESERVE_NM)) {
             cuts.push(Keepout::plane(region));
         }
@@ -535,15 +630,26 @@ fn zone_fill(
     let cuts = if thermals.is_empty() {
         Cuts::new(cuts.into_iter().map(|cut| cut.region).collect())
     } else {
-        let (cuts, spokes) = templates::thermal_cuts(&base, cuts, &thermals, memo, canceled)?;
+        let own: Vec<_> = objects.iter().filter(|o| o.net == Some(zone.net) && o.object.layers.contains(&layer)).map(|o| &o.object).collect();
+        let rules = dead_ends::Rules { min_width_nm: zone.options.min_width_nm, own: &own };
+        let (cuts, joined) = templates::thermal_cuts(&base, cuts, &thermals, &rules, memo, canceled)?;
         // Only a removed island or the minimum-width trim can lower a count, and only they
         // need the prepared pads.
         let thermals = (zone.options.min_island_area_nm2 > 0 || zone.options.min_width_nm > 0).then_some(thermals);
-        thermal_diagnostics = Some((thermal_pads, thermals, spokes));
+        thermal_diagnostics = Some((thermal_pads, thermals, joined));
         cuts
     };
     let material = cuts.subtract_zone_clearances(base, canceled).map_err(|err| format!("subtract clearances: {err}"))?;
-    let mut result = ZoneFill { id: zone.id, net: zone.net, layer, islands: Vec::new(), dropped: 0, removed: Vec::new(), clearance_nm: clearance };
+    let mut result = ZoneFill {
+        id: zone.id,
+        net: zone.net,
+        layer,
+        islands: Vec::new(),
+        dropped: 0,
+        removed: Vec::new(),
+        clearance_nm: clearance,
+        edge_clearance_nm: zone_edges[&zone.net],
+    };
     // The minimum-width trim runs on this layer's material, so a multi-layer zone is trimmed on
     // each of its layers independently.
     let (islands, narrow) = open_to_width(&material, zone.options.min_width_nm, canceled).map_err(|err| format!("apply minimum width: {err}"))?;
@@ -616,12 +722,12 @@ fn zone_fill(
             result.dropped += 1;
             result.removed.push(RemovedIsland { reason: RemovalReason::Unconnected, area_nm2, bounds_nm: bounds });
         } else {
-            let mesh = island.display_mesh(5_000).map_err(|e| e.to_string())?;
+            let mesh = if build_mesh { island.display_mesh(5_000).map_err(|e| e.to_string())? } else { DisplayMesh::default() };
             result.islands.push(Island { region: island, mesh, contacts });
             solid.extend(uncut);
         }
     }
-    if let Some((pads, thermals, mut spokes)) = thermal_diagnostics {
+    if let Some((pads, thermals, mut joined)) = thermal_diagnostics {
         // The minimum-width trim can narrow or remove any spoke, so recount every pad.
         if zone.options.min_width_nm > 0 {
             removed_pad_contacts.extend(pads.iter().copied());
@@ -631,9 +737,9 @@ fn zone_fill(
             let regions =
                 if solid.is_empty() { result.islands.iter().map(|island| &island.region).collect::<Vec<_>>() } else { solid.iter().collect() };
             let retained: Vec<_> = regions.into_iter().zip(&result.islands).map(|(region, island)| (region, island.contacts.as_slice())).collect();
-            templates::recount_retained_spokes(&thermals, &pads, &mut spokes, &removed_pad_contacts, &retained, canceled)?;
+            templates::recount_retained_spokes(&thermals, &pads, &mut joined, &removed_pad_contacts, &retained, canceled)?;
         }
-        starved_thermals(view, (zone, layer), pads.into_iter().map(|index| &objects[index]).zip(spokes), &mut problems);
+        starved_thermals(view, (zone, layer), pads.into_iter().map(|index| &objects[index]).zip(joined.counts), &mut problems);
     }
     Ok((result, problems, solid))
 }
@@ -648,7 +754,9 @@ const OPENING_RETRIES: i64 = 3;
 /// the result to the island so no copper moves toward an obstacle. Necks, slivers and spikes
 /// narrower than the width disappear, and convex corners become arcs of half the width; wider
 /// copper and concave corners are unchanged. A neck's removal can split an island in two.
-/// Where the opening itself would leave a thinner neck, [`necks::cut_apart`] cuts it.
+/// Where the opening itself would leave a thinner neck, [`necks::cut_apart`] cuts it. Where it
+/// bites a few micrometres out of the copper beside an obstacle's corner, [`bites::restore`]
+/// first puts the island's own copper back.
 /// Islands with no part that wide vanish and are returned as removed, with their area and
 /// bounds before the opening. A width of 0 returns the islands unchanged.
 ///
@@ -679,8 +787,11 @@ fn open_to_width(material: &Regions, width_nm: i64, canceled: Option<&AtomicBool
         let direct = island.try_open_island(radius, || is_canceled(canceled));
         // A stopped offset must never enter the general geometry fallback.
         check_cancel(canceled)?;
+        // Put back the copper bitten out beside corners first, so the neck cut sees the final
+        // boundary.
+        let finish = |opened: Regions| necks::cut_apart(bites::restore(opened, &island, radius, narrowest), radius, narrowest);
         if let Some(opened) = direct {
-            kept.extend(necks::cut_apart(opened, radius, narrowest).islands());
+            kept.extend(finish(opened).islands());
             continue;
         }
         let opened = match open_in_parts(&island, radius, canceled)? {
@@ -692,7 +803,7 @@ fn open_to_width(material: &Regions, width_nm: i64, canceled: Option<&AtomicBool
             let bounds_nm = island.bounds_nm().ok_or("Removed island has no bounds.")?;
             removed.push(RemovedIsland { reason: RemovalReason::MinimumWidth, area_nm2, bounds_nm });
         } else {
-            kept.extend(necks::cut_apart(opened, radius, narrowest).islands());
+            kept.extend(finish(opened).islands());
         }
     }
     Ok((kept, removed))
@@ -840,6 +951,64 @@ pub fn compute(view: BoardView<'_>) -> Result<Arc<Fill>, String> {
     compute_cancellable(view, None, &mut |_| {})
 }
 
+/// Whether an authored copper zone joins two routed copper islands that are otherwise physically
+/// separate, so omitting zones would change connectivity.
+///
+/// Uses an already completed fill for this snapshot when one is current; otherwise computes the
+/// fill without claiming the cache. Returns `Ok(false)` when the board has no zones. Returns an
+/// error when the fill or its contacts cannot be resolved, so an unavailable fill is never
+/// mistaken for a pour without connectivity effects.
+pub(in crate::board) fn zones_change_connectivity(view: BoardView<'_>) -> Result<bool, String> {
+    if view.zones().is_empty() {
+        return Ok(false);
+    }
+    let fill = match view.filled_zones() {
+        Some(Ok(fill)) if fill.board == view.target => fill,
+        Some(Err(message)) => return Err(message),
+        _ => compute(view)?,
+    };
+    if let Some(problem) = fill.problems.iter().find(|problem| problem.kind == ProblemKind::Unavailable) {
+        return Err(problem.message.clone());
+    }
+    let (geometry, copper, _) = BoardGeometry::try_with_physical_islands(view)?;
+    let mut baseline = BTreeMap::new();
+    for (logical, nodes) in geometry.members.iter().enumerate() {
+        for &node in nodes {
+            baseline.insert(geometry.items[node].island, logical);
+        }
+    }
+    let mut seen = BTreeMap::<usize, usize>::new();
+    let mut check = |fill_island: usize, raw: usize| -> Result<bool, String> {
+        let before = *baseline.get(&raw).ok_or_else(|| "Routed copper island is missing from the fill geometry.".to_owned())?;
+        match seen.get(&fill_island) {
+            Some(&existing) if existing != before => Ok(true),
+            Some(_) => Ok(false),
+            None => {
+                seen.insert(fill_island, before);
+                Ok(false)
+            }
+        }
+    };
+    let mut joined = false;
+    for (key, &island) in &fill.copper.pads {
+        let raw = *copper.pads.get(key).ok_or_else(|| "Fill copper is missing a pad island.".to_owned())?;
+        joined |= check(island, raw)?;
+    }
+    for (key, &island) in &fill.copper.tracks {
+        let raw = *copper.tracks.get(key).ok_or_else(|| "Fill copper is missing a track island.".to_owned())?;
+        joined |= check(island, raw)?;
+    }
+    for (key, &island) in &fill.copper.vias {
+        let raw = *copper.vias.get(key).ok_or_else(|| "Fill copper is missing a via island.".to_owned())?;
+        joined |= check(island, raw)?;
+    }
+    for (key, &island) in &fill.copper.arcs {
+        let raw = *copper.arcs.get(key).ok_or_else(|| "Fill copper is missing an arc island.".to_owned())?;
+        joined |= check(island, raw)?;
+    }
+    Ok(joined)
+}
+
 /// Worker calculation samples cancellation before preparation, between zones and between
 /// indivisible kernel operations, and calls `report` with the count of zones completed so far.
 /// A set flag returns the "Zone fill canceled." error: aborted calculations return no partial
@@ -855,37 +1024,32 @@ pub(in crate::board) fn compute_cancellable(
     let (geometry, copper, members) = BoardGeometry::try_with_physical_islands(view)?;
     let root = |node: usize| geometry.items[node].island;
     let objects = obstacles(view, &geometry)?;
-    let mut fill = Fill { board: view.target, zones: Vec::new(), problems: Vec::new(), copper, members, island_components: Vec::new() };
+    let mut fill = Fill {
+        board: view.target,
+        zones: Vec::new(),
+        problems: Vec::new(),
+        copper,
+        members,
+        island_components: Vec::new(),
+        connectivity: Vec::new(),
+    };
     if view.zones().is_empty() {
         join_contacts(&geometry.members, root, &mut fill, canceled)?;
         return Ok(Arc::new(fill));
     }
-    use super::footprint_rule_area::Restriction;
-    let areas = super::footprint_rule_area::placed(view, |area| area.disallow.contains(&Restriction::Pours))?;
-    // Zones carry persistent nets, so an area's pad nets are matched in that form. A pad whose
-    // persistent net is missing or ambiguous lets no zone through.
-    let persistent = if areas.iter().any(|placed| !placed.exception.nets().is_empty()) { persistent_memberships(view)? } else { BTreeMap::new() };
-    let footprint_keepouts: Vec<_> = areas
-        .into_iter()
-        .map(|placed| {
-            let allowed: BTreeSet<_> = placed.exception.nets().iter().filter_map(|net| persistent.get(net).copied().flatten()).collect();
-            (placed.area, allowed)
-        })
-        .collect();
-    // Zones address persistent nets directly, even when no pad or via projects that net.
-    let project = view.project();
-    let pairs = super::class_rules::PairRules::new(project);
-    let mut zone_rules = BTreeMap::new();
-    for zone in view.zones() {
-        if zone_rules.contains_key(&zone.net) || project.zone_net_state(zone.net) != "active" {
-            continue;
-        }
-        let rules = super::class_rules::zone_clearance_rules(view, zone.net).map_err(|error| error.to_string())?;
-        zone_rules.insert(zone.net, rules);
-    }
+    let footprint_keepouts = pour_keepouts(view)?;
+    let zone_rules = pour_rules(view)?;
+    let pairs = super::class_rules::PairRules::new(view.project());
     let mut solids = Solids::new();
-    let board = board_region(view)?;
-    let inset = std::sync::OnceLock::new();
+    let outline = view.outline_edges();
+    let edge_clearance_nm = view.effective_rules().values.edge_clearance_nm;
+    let (board, chord_error_nm) = board_from_outline(&outline, edge_clearance_nm)?;
+    let has_open_edges = outline.has_open_edges();
+    // A class on a zone's net can ask for more edge clearance than the board rule, so each
+    // distinct value gets its own inset board, built when the first zone needs it.
+    let zone_edges: BTreeMap<_, _> =
+        zone_rules.keys().map(|&net| (net, super::class_rules::zone_edge_clearance_nm(view, net, edge_clearance_nm))).collect();
+    let insets: BTreeMap<_, _> = zone_edges.values().map(|&edge_nm| (edge_nm, std::sync::OnceLock::new())).collect();
     let memo = view.project().zone_geometry_memo();
     let mut zones: Vec<_> = view.zones().iter().collect();
     zones.sort_by_key(|z| (std::cmp::Reverse(z.options.priority), z.id));
@@ -897,20 +1061,22 @@ pub(in crate::board) fn compute_cancellable(
     for priority in zones.chunk_by(|a, b| a.options.priority == b.options.priority) {
         for group in batch::zone_groups(priority) {
             // A group sees the hatched outlines of the groups before it, like their fills.
-            let sources =
-                ZoneSources { objects: &objects, footprint_keepouts: &footprint_keepouts, pairs: &pairs, zone_rules: &zone_rules, solids: &solids };
+            let sources = ZoneSources {
+                objects: &objects,
+                footprint_keepouts: &footprint_keepouts,
+                pairs: &pairs,
+                zone_rules: &zone_rules,
+                zone_edges: &zone_edges,
+                solids: &solids,
+                build_mesh: true,
+            };
             let results = batch::ordered(group, |&zone| {
                 check_cancel(canceled)?;
                 if view.project().zone_net_state(zone.net) != "active" {
                     return Ok(None);
                 }
-                let inset = inset
-                    .get_or_init(|| {
-                        let edge = view.effective_rules().values.edge_clearance_nm + CLEARANCE_RESERVE_NM;
-                        keep_away(&board, -edge)
-                    })
-                    .as_ref()
-                    .map_err(Clone::clone)?;
+                let edge_nm = zone_edges[&zone.net];
+                let inset = insets[&edge_nm].get_or_init(|| edge_inset(&board, &outline, edge_nm, chord_error_nm)).as_ref().map_err(Clone::clone)?;
                 zone.layers
                     .iter()
                     .map(|&layer| {
@@ -930,6 +1096,23 @@ pub(in crate::board) fn compute_cancellable(
                 check_cancel(canceled)?;
                 if let Some(layers) = result? {
                     for (layer, problems, solid) in layers {
+                        if chord_error_nm != 0 || has_open_edges {
+                            for island in &layer.islands {
+                                check_cancel(canceled)?;
+                                // At zero rule retain 1 nm of the numerical reserve, so rounding
+                                // the containment witness cannot move it across the boundary.
+                                let required = layer.edge_clearance_nm.max(1);
+                                let clear = if chord_error_nm != 0 {
+                                    outline.clears_copper(&island.region, required)?
+                                } else {
+                                    outline.clears_open_edges(&island.region, required)?
+                                };
+                                if !clear {
+                                    let target = if chord_error_nm != 0 { "original curved Board Outline" } else { "open Board Outline path" };
+                                    return Err(format!("Zone {} cannot keep its clearance from the {target}.", zone.id));
+                                }
+                            }
+                        }
                         if !solid.is_empty() {
                             solids.insert((zone.id, layer.layer), solid);
                         }
@@ -952,7 +1135,327 @@ pub(in crate::board) fn compute_cancellable(
         }
     }
     join_contacts(&geometry.members, root, &mut fill, canceled)?;
+    check_cancel(canceled)?;
+    connectivity::classify(&mut fill, view, &geometry.lands, false)?;
+    check_cancel(canceled)?;
     Ok(Arc::new(fill))
+}
+
+/// Incremental, cancellable fill for resumable board planners. Yields before preparation,
+/// before each zone and before each island-pair intersection, sampling `canceled` throughout.
+pub(in crate::board) async fn compute_incremental(view: BoardView<'_>, canceled: &AtomicBool, build_mesh: bool) -> Result<Arc<Fill>, String> {
+    super::work::yield_unit().await;
+    check_cancel(Some(canceled))?;
+    view.require_pad_group_drc_support()?;
+    view.require_no_teardrops()?;
+    let (geometry, copper, members) = BoardGeometry::try_with_physical_islands(view)?;
+    let root = |node: usize| geometry.items[node].island;
+    let objects = obstacles(view, &geometry)?;
+    let mut fill = Fill {
+        board: view.target,
+        zones: Vec::new(),
+        problems: Vec::new(),
+        copper,
+        members,
+        island_components: Vec::new(),
+        connectivity: Vec::new(),
+    };
+    if view.zones().is_empty() {
+        join_contacts_incremental(&geometry.members, root, &mut fill, canceled).await?;
+        return Ok(Arc::new(fill));
+    }
+    let footprint_keepouts = pour_keepouts(view)?;
+    let zone_rules = pour_rules(view)?;
+    let pairs = super::class_rules::PairRules::new(view.project());
+    let mut solids = Solids::new();
+    let outline = view.outline_edges();
+    let edge_clearance_nm = view.effective_rules().values.edge_clearance_nm;
+    let (board, chord_error_nm) = board_from_outline(&outline, edge_clearance_nm)?;
+    let has_open_edges = outline.has_open_edges();
+    // As in `compute_cancellable`: a class on a zone's net can ask for more edge clearance than
+    // the board rule, so each distinct value gets its own inset board when a zone first needs it.
+    let zone_edges: BTreeMap<_, _> =
+        zone_rules.keys().map(|&net| (net, super::class_rules::zone_edge_clearance_nm(view, net, edge_clearance_nm))).collect();
+    let insets: BTreeMap<_, _> = zone_edges.values().map(|&edge_nm| (edge_nm, std::cell::OnceCell::new())).collect();
+    let memo = view.project().zone_geometry_memo();
+    let mut zones: Vec<_> = view.zones().iter().collect();
+    zones.sort_by_key(|z| (std::cmp::Reverse(z.options.priority), z.id));
+    let names = crate::nets::NetNames::new(view.project());
+    for zone in zones {
+        super::work::yield_unit().await;
+        check_cancel(Some(canceled))?;
+        if view.project().zone_net_state(zone.net) != "active" {
+            fill.problems.push(Problem {
+                kind: ProblemKind::NetUnavailable,
+                zone: zone.id,
+                message: format!("Zone net is {}.", names.inactive_detail(zone.net)),
+                at: zone.points[0],
+                items: Vec::new(),
+                measure: None,
+            });
+        } else {
+            let edge_nm = zone_edges[&zone.net];
+            let inset = insets[&edge_nm].get_or_init(|| edge_inset(&board, &outline, edge_nm, chord_error_nm)).as_ref().map_err(Clone::clone)?;
+            for &layer in &zone.layers {
+                super::work::yield_unit().await;
+                check_cancel(Some(canceled))?;
+                let sources = ZoneSources {
+                    objects: &objects,
+                    footprint_keepouts: &footprint_keepouts,
+                    pairs: &pairs,
+                    zone_rules: &zone_rules,
+                    zone_edges: &zone_edges,
+                    solids: &solids,
+                    build_mesh,
+                };
+                let (result, problems, solid) =
+                    zone_fill(view, (zone, layer), inset, &sources, &fill.zones, &memo, Some(canceled)).map_err(|err| {
+                        if zone.layers.len() > 1 { format!("Zone {} on layer {layer}: {err}", zone.id) } else { format!("Zone {}: {err}", zone.id) }
+                    })?;
+                if chord_error_nm != 0 || has_open_edges {
+                    for island in &result.islands {
+                        check_cancel(Some(canceled))?;
+                        // At zero rule retain 1 nm of the numerical reserve, so rounding
+                        // the containment witness cannot move it across the boundary.
+                        let required = result.edge_clearance_nm.max(1);
+                        let clear = if chord_error_nm != 0 {
+                            outline.clears_copper(&island.region, required)?
+                        } else {
+                            outline.clears_open_edges(&island.region, required)?
+                        };
+                        if !clear {
+                            let target = if chord_error_nm != 0 { "original curved Board Outline" } else { "open Board Outline path" };
+                            return Err(format!("Zone {} cannot keep its clearance from the {target}.", zone.id));
+                        }
+                    }
+                }
+                if !solid.is_empty() {
+                    solids.insert((zone.id, layer), solid);
+                }
+                fill.zones.push(result);
+                fill.problems.extend(problems);
+            }
+        }
+    }
+    join_contacts_incremental(&geometry.members, root, &mut fill, canceled).await?;
+    super::work::yield_unit().await;
+    check_cancel(Some(canceled))?;
+    connectivity::classify(&mut fill, view, &geometry.lands, false)?;
+    check_cancel(Some(canceled))?;
+    Ok(Arc::new(fill))
+}
+
+/// Incremental, cancellable island-contact merge matching [`join_contacts`].
+async fn join_contacts_incremental(
+    members: &[Vec<usize>],
+    island_of: impl Fn(usize) -> usize,
+    fill: &mut Fill,
+    canceled: &AtomicBool,
+) -> Result<(), String> {
+    let islands: Vec<_> = fill.zones.iter().flat_map(|z| z.islands.iter().map(move |i| (z, i))).collect();
+    let base = fill.members.len();
+    let mut parent: Vec<_> = (0..base + islands.len()).collect();
+    /// Find the disjoint-set root of `i`, compressing visited links in `parent` to the root.
+    fn find(parent: &mut [usize], i: usize) -> usize {
+        if parent[i] != i {
+            parent[i] = find(parent, parent[i]);
+        }
+        parent[i]
+    }
+    fn join(parent: &mut [usize], a: usize, b: usize) {
+        let (a, b) = (find(parent, a), find(parent, b));
+        parent[b] = a;
+    }
+    for nodes in members {
+        if let Some(first) = nodes.first() {
+            for other in &nodes[1..] {
+                join(&mut parent, island_of(*first), island_of(*other));
+            }
+        }
+    }
+    for (index, (_, island)) in islands.iter().enumerate() {
+        for object in &island.contacts {
+            let root = island_of(*object);
+            if root >= base {
+                return Err("zone island contact has no physical copper root".into());
+            }
+            join(&mut parent, base + index, root);
+        }
+    }
+    for i in 0..islands.len() {
+        for j in i + 1..islands.len() {
+            super::work::yield_unit().await;
+            check_cancel(Some(canceled))?;
+            if islands[i].0.layer == islands[j].0.layer
+                && !clip(&islands[i].1.region, &islands[j].1.region, Operation::Intersection)
+                    .map_err(|err| format!("Join zones {} and {}: {err}", islands[i].0.id, islands[j].0.id))?
+                    .is_empty()
+            {
+                join(&mut parent, base + i, base + j);
+            }
+        }
+    }
+    let roots: Vec<_> = (0..base).map(|i| find(&mut parent, i)).collect();
+    let mut canonical = BTreeMap::new();
+    for root in &roots {
+        let next = canonical.len();
+        canonical.entry(*root).or_insert(next);
+    }
+    let mut floating = BTreeMap::new();
+    let mut next_island = base;
+    fill.island_components = fill
+        .zones
+        .iter()
+        .map(|zone| {
+            zone.islands
+                .iter()
+                .map(|_| {
+                    let root = find(&mut parent, next_island);
+                    next_island += 1;
+                    if let Some(&id) = canonical.get(&root) {
+                        IslandComponent::Copper(id)
+                    } else {
+                        let next = floating.len();
+                        IslandComponent::Floating(*floating.entry(root).or_insert(next))
+                    }
+                })
+                .collect()
+        })
+        .collect();
+    for value in
+        fill.copper.pads.values_mut().chain(fill.copper.tracks.values_mut()).chain(fill.copper.vias.values_mut()).chain(fill.copper.arcs.values_mut())
+    {
+        *value = canonical[&roots[*value]];
+    }
+    let mut merged = vec![Vec::new(); canonical.len()];
+    for (index, nodes) in std::mem::take(&mut fill.members).into_iter().enumerate() {
+        merged[canonical[&roots[index]]].extend(nodes);
+    }
+    for nodes in &mut merged {
+        nodes.sort_unstable();
+    }
+    fill.members = merged;
+    Ok(())
+}
+
+/// The board moved in by `edge_nm`, for checking a pour that recorded a smaller board-edge
+/// clearance against straight closed edges. Built once for each distinct clearance in `insets`.
+fn recheck_inset<'a>(
+    view: BoardView<'_>,
+    outline: Option<&super::drc::Outline>,
+    insets: &'a mut BTreeMap<i64, Regions>,
+    edge_nm: i64,
+) -> Result<&'a Regions, String> {
+    Ok(match insets.entry(edge_nm) {
+        std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+        std::collections::btree_map::Entry::Vacant(entry) => {
+            let (board, chord_error_nm) = match outline {
+                Some(outline) => board_from_outline(outline, view.effective_rules().values.edge_clearance_nm)?,
+                None => board_with_error(view)?,
+            };
+            entry.insert(board.offset(-(edge_nm + chord_error_nm)).map_err(|e| e.to_string())?)
+        }
+    })
+}
+
+/// Whether one poured island is nearer the board edge than `edge_nm`. A board with curved
+/// contours (`curved`) is measured against its original curves. Otherwise the island must lie
+/// inside `inset` when the pour needs the straight-edge recheck, and keep clear of the open
+/// Board Outline paths of `open`.
+fn island_violates_edge(
+    region: &Regions,
+    edge_nm: i64,
+    curved: Option<&super::drc::Outline>,
+    open: Option<&super::drc::Outline>,
+    inset: Option<&Regions>,
+) -> Result<bool, String> {
+    if let Some(outline) = curved {
+        return Ok(!outline.clears_copper(region, edge_nm)?);
+    }
+    if let Some(inset) = inset
+        && !clip(region, inset, Operation::Difference)?.is_empty()
+    {
+        return Ok(true);
+    }
+    match open {
+        Some(outline) => Ok(!outline.clears_open_edges(region, edge_nm)?),
+        None => Ok(false),
+    }
+}
+
+/// Incremental, cancellable zone diagnostics for a fill under the board's own effective rules.
+/// Like [`diagnostics_for_fill`], each zone's copper is held to the board-edge clearance of its
+/// own net: the board rule or the net's larger class rule. Yields once per retained island and
+/// repeats a kernel cut only for a pour that recorded less edge clearance than its net now needs.
+pub(in crate::board) async fn diagnostics_for_fill_incremental(
+    view: BoardView<'_>,
+    fill: &Fill,
+    canceled: &AtomicBool,
+) -> Result<Vec<Problem>, String> {
+    let mut problems = fill.problems.clone();
+    let board_rule_nm = view.effective_rules().values.edge_clearance_nm;
+    // Inset boards for the straight-edge recheck, one for each distinct required clearance.
+    let mut insets = BTreeMap::new();
+    let needs_outline = view.authored_outline().into_iter().chain(view.footprint_outline()).any(|d| !d.arcs.is_empty() || !d.closed);
+    let outline = needs_outline.then(|| view.outline_edges());
+    let curved = outline.as_ref().is_some_and(super::drc::Outline::has_curved_contours);
+    let has_open = outline.as_ref().is_some_and(super::drc::Outline::has_open_edges);
+    let (curved_outline, open_outline) = (outline.as_ref().filter(|_| curved), outline.as_ref().filter(|_| has_open));
+    let frame = view.placement_origin().map_or(super::origin::Frame::BOARD_ZERO, |origin| origin.frame());
+    for zone in &fill.zones {
+        let Some(authored) = view.zones().iter().find(|z| z.id == zone.id && z.on_layer(zone.layer)) else {
+            return Ok(unavailable(view, "Missing authored fill zone".into()));
+        };
+        let edge_nm = super::class_rules::zone_edge_clearance_nm(view, zone.net, board_rule_nm);
+        // The pour already kept its own edge clearance from straight closed edges.
+        let inset = if !curved && edge_nm > zone.edge_clearance_nm {
+            match recheck_inset(view, outline.as_ref(), &mut insets, edge_nm) {
+                Ok(inset) => Some(inset),
+                Err(message) => return Ok(unavailable(view, message)),
+            }
+        } else {
+            None
+        };
+        for island in &zone.islands {
+            super::work::yield_unit().await;
+            check_cancel(Some(canceled))?;
+            let violates_edge = match island_violates_edge(&island.region, edge_nm, curved_outline, open_outline, inset) {
+                Ok(violates) => violates,
+                Err(message) => return Ok(unavailable(view, message)),
+            };
+            if violates_edge {
+                problems.push(Problem {
+                    kind: ProblemKind::BoardEdge,
+                    zone: zone.id,
+                    message: layer_message(view, authored, zone.layer, "Filled copper violates the board-edge clearance.".into()),
+                    at: authored.points[0],
+                    items: Vec::new(),
+                    measure: None,
+                });
+            }
+            if let Err(refusal) = super::fabrication::check_pour_island(&island.region, frame) {
+                problems.push(Problem {
+                    kind: ProblemKind::Fabrication,
+                    zone: zone.id,
+                    message: layer_message(
+                        view,
+                        authored,
+                        zone.layer,
+                        format!(
+                            "Filled copper cannot be written to Gerber at {}: {} Fabrication export refuses this zone until the fill here changes.{}",
+                            refusal.location(),
+                            refusal.reason,
+                            super::fabrication::min_width_advice(authored.options.min_width_nm)
+                        ),
+                    ),
+                    at: refusal.at,
+                    items: Vec::new(),
+                    measure: None,
+                });
+            }
+        }
+    }
+    Ok(problems)
 }
 
 /// Reuse the displayed pour during a drag. Object indices and roots refer to the new pose,
@@ -961,7 +1464,15 @@ pub(super) fn preview_copper(view: BoardView<'_>, ready: &Fill) -> Result<Copper
     let (geometry, copper, members) = BoardGeometry::try_with_physical_islands(view)?;
     // Direct pad contacts need no persistent zone-net lookup on a zero-zone fill.
     let membership = if ready.zones.is_empty() { BTreeMap::new() } else { persistent_memberships(view)? };
-    let mut fill = Fill { board: view.target, zones: ready.zones.clone(), problems: Vec::new(), copper, members, island_components: Vec::new() };
+    let mut fill = Fill {
+        board: view.target,
+        zones: ready.zones.clone(),
+        problems: Vec::new(),
+        copper,
+        members,
+        island_components: Vec::new(),
+        connectivity: Vec::new(),
+    };
     for zone in &mut fill.zones {
         for island in &mut zone.islands {
             island.contacts.clear();
@@ -1084,6 +1595,8 @@ fn is_canceled(canceled: Option<&AtomicBool>) -> bool {
 }
 
 #[cfg(test)]
+mod class_edge_tests;
+#[cfg(test)]
 mod class_thermal_tests;
 #[cfg(test)]
 pub(super) mod tests;
@@ -1134,27 +1647,37 @@ pub(super) fn diagnostics_with_fill(view: BoardView<'_>, geometry: &BoardGeometr
 
 /// Check the fill already captured by the caller. This never reads, claims or populates a
 /// live fill slot, and it keeps a diagnostic failure distinct from absent conductive copper.
+/// Each zone's copper is held to the board-edge clearance of its own net: the requested rule or
+/// the net's larger class rule. Copper nearer the board edge than that is a board-edge finding;
+/// an older pour that already keeps the distance is accepted.
 pub(super) fn diagnostics_for_fill(view: BoardView<'_>, geometry: &BoardGeometry, rules: super::rules::Values, fill: &Fill) -> Vec<Problem> {
     let inspect = || -> Result<Vec<Problem>, String> {
         let mut problems = fill.problems.clone();
         // A successful, source-matched pour has already applied the authoring clearance
-        // and edge inset, including the numerical reserve. Repeat the geometric checks only
-        // where a request asks for more than the corresponding cuts guaranteed.
+        // and edge inset, including the numerical reserve. Recheck curved edges even at
+        // the authored rule, independently of the polygon used to construct the pour.
         let authored_rules = view.effective_rules().values;
         let objects = if rules.clearance_nm > authored_rules.clearance_nm { obstacles(view, geometry)? } else { Vec::new() };
-        let inset = (rules.edge_clearance_nm > authored_rules.edge_clearance_nm)
-            .then(|| board_region(view)?.offset(-rules.edge_clearance_nm).map_err(|e| e.to_string()))
-            .transpose()?;
+        let needs_outline = view.authored_outline().into_iter().chain(view.footprint_outline()).any(|d| !d.arcs.is_empty() || !d.closed);
+        let outline = needs_outline.then(|| view.outline_edges());
+        let curved = outline.as_ref().is_some_and(super::drc::Outline::has_curved_contours);
+        let has_open = outline.as_ref().is_some_and(super::drc::Outline::has_open_edges);
+        let (curved_outline, open_outline) = (outline.as_ref().filter(|_| curved), outline.as_ref().filter(|_| has_open));
+        // Inset boards for the straight-edge recheck, one for each distinct required clearance.
+        let mut insets = BTreeMap::new();
         // Fabrication writes pours in the placement origin's frame unless an output setup names
         // another origin; rounding to the file's 1 nm grid differs between frames only at
         // half-nanometre ties.
         let frame = view.placement_origin().map_or(super::origin::Frame::BOARD_ZERO, |origin| origin.frame());
         for (index, zone) in fill.zones.iter().enumerate() {
             let authored = view.zones().iter().find(|z| z.id == zone.id && z.on_layer(zone.layer)).ok_or("Missing authored fill zone")?;
+            let edge_nm = super::class_rules::zone_edge_clearance_nm(view, zone.net, rules.edge_clearance_nm);
+            // The pour already kept its own edge clearance from straight closed edges.
+            let inset =
+                if !curved && edge_nm > zone.edge_clearance_nm { Some(recheck_inset(view, outline.as_ref(), &mut insets, edge_nm)?) } else { None };
             for island in &zone.islands {
-                if let Some(inset) = &inset
-                    && !clip(&island.region, inset, Operation::Difference)?.is_empty()
-                {
+                let violates_edge = island_violates_edge(&island.region, edge_nm, curved_outline, open_outline, inset)?;
+                if violates_edge {
                     problems.push(Problem {
                         kind: ProblemKind::BoardEdge,
                         zone: zone.id,

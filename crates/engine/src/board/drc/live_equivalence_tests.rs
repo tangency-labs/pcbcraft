@@ -564,6 +564,7 @@ fn comparator_fails_on_every_kind_of_difference() {
     let check = PlacementCheck::new(capture(&session, &rules)).unwrap();
     let mut base = check.report().clone();
     let sample = Violation {
+        origin: Default::default(),
         kind: Kind::CourtyardOverlap,
         message: "Courtyards overlap".into(),
         at: point(1_000_000, 2_000_000),
@@ -582,6 +583,7 @@ fn comparator_fails_on_every_kind_of_difference() {
         ("missing violation", |r| r.violations.clear()),
         ("extra violation", |r| {
             r.violations.push(Violation {
+                origin: Default::default(),
                 kind: Kind::HoleToHole,
                 message: "extra".into(),
                 at: point(0, 0),
@@ -595,7 +597,7 @@ fn comparator_fails_on_every_kind_of_difference() {
         ("changed message", |r| r.violations[0].message.push('!')),
         ("changed items", |r| r.violations[0].items.push("footprint-3".into())),
         ("changed nets", |r| {
-            r.violations[0].nets.push(super::ShortNet { net: 0, name: "N1".into(), terminals: Vec::new() });
+            r.violations[0].nets.push(super::ShortNet { net: 0, name: "N1".into(), terminals: Vec::new(), pads: Vec::new(), network: None });
         }),
         ("changed kind", |r| r.violations[0].kind = Kind::Clearance),
         ("changed counts", |r| {
@@ -651,6 +653,30 @@ fn live_selection_matches_placement_and_command_before_paging() {
             assert_eq!(response["revision"], json!(revision));
         }
     }
+    // Review filters select the same findings whether or not the other groups ran, even when no
+    // selected group needs the copper that resolves net names.
+    let mut matched = 0;
+    for (group, kinds) in [
+        ("holes", json!(["hole_to_hole", "hole_to_copper"])),
+        ("silkscreen", json!(["silkscreen_clearance", "silkscreen_unavailable"])),
+        ("courtyards", json!(["courtyard_overlap"])),
+    ] {
+        let names: BTreeSet<_> = super::super::clearance::BoardGeometry::new(view(&session)).items.iter().filter_map(|item| item.net.clone()).collect();
+        assert!(!names.is_empty());
+        for nets in [json!([]), json!(names), json!(["THIS_NET_DOES_NOT_EXIST"])] {
+            let mut params = rules.clone();
+            params["kinds"] = kinds.clone();
+            params["nets"] = nets;
+            let full = session.check_design(&params).unwrap();
+            params["live_checks"] = json!({(group):true});
+            let live = session.check_design(&params).unwrap();
+            for field in ["filter", "violations", "counts", "total", "fingerprint"] {
+                assert_eq!(live[field], full[field], "{group} {field}");
+            }
+            matched += usize::from(params["nets"] == json!(names) && live["total"] != 0);
+        }
+    }
+    assert!(matched > 0, "a net filter must match at least one live finding");
     for invalid in [json!({}), json!({"holes":false}), json!({"silk":true}), json!({"outline":1}), json!([true])] {
         assert!(session.execute(crate::CHECK_DESIGN, &json!({"live_checks":invalid})).is_err());
     }

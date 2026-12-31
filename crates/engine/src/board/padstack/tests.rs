@@ -134,6 +134,7 @@ fn via_contact_prefilter_includes_wider_and_offset_padstack_lands() {
         id: uuid::Uuid::nil(),
         net_assignment: None,
         protection: None,
+        span: None,
         locked: false,
         stitch_group: None,
         at: Point { x_nm: pad.center.x_nm, y_nm: pad.center.y_nm + 1_350_000 },

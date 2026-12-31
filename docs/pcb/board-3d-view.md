@@ -19,10 +19,18 @@ IndexedDB for repeat visits. The cache uses the embedded file's content
 hash, so a changed model gets a new mesh. Clearing site data removes the
 cache. If browser storage is unavailable, the viewer still builds meshes
 from embedded files. Up to two workers process missing meshes in parallel.
+To measure other limits on your own machine, see
+[Browser STEP import limit](../testing/performance-testing.md#browser-step-import-limit).
 
 The browser skips external links, individual files over 16 MiB and models
 exceeding the preview triangle budget. If the STEP worker fails, the bare
 board remains available.
+
+If the browser cannot create the 3D renderer, the pane shows **3D rendering is
+unavailable in this browser** and starts no preview worker. PCB Layout and the
+other workspaces keep working, and the pane tries again after the next board
+edit or visibility change. A preview worker that cannot start reports its
+reason in the pane the same way.
 
 The desktop preview and ray tracer use the same neutral-shaded component
 geometry. **Visibility filters → Components** starts enabled. Each occurrence
@@ -46,12 +54,22 @@ Press `0` for the isometric view and `2` to inspect the two parts underneath.
 [![Six resistors on the top face of a routed board](../book/images/board-3d-components.png)](../book/images/board-3d-components.png)
 [![R7 and R8 on the underside of the same board](../book/images/board-3d-components-bottom.png)](../book/images/board-3d-components-bottom.png)
 
+To check how quickly a large populated board appears and rotates, see the
+[3D board view diagnostics](../testing/performance-testing.md#3d-board-view-diagnostics).
+The offscreen probe times the first complete frame and camera orbit. A separate
+CPU report breaks down the work before upload.
+
 Unbound parts and packages marked as having no body leave the board visible.
 Use `pcb.inspect_model_states` to check missing records, unavailable files,
 hash mismatches or STEP reader failures. To bound memory, the viewer limits
 each model to 500,000 triangles and all placed models to 1,000,000 triangles.
 If a placement exceeds the remaining budget, the viewer skips that whole
-occurrence. Headless snapshots still show the bare board.
+occurrence. Models assigned to a package come first, so footprint defaults are
+left out before them. Headless snapshots still show the bare board.
+
+On desktop, use [**File → Export STEP…**](step-export.md) to take the board and
+its parts to a mechanical CAD program. Exported models keep their pose from this
+view and use their reference designators. Browser builds cannot export STEP.
 
 On desktop, **Recent projects** includes the primary board’s embedded STEP
 models in the thumbnail. Home skips linked models so that browsing recent files
@@ -79,6 +97,36 @@ text field owns keyboard input), unmodified keys select the matching
 Live MCP clients control the same 3D render pane through
 `view.set_render_orientation`, `view.fit`, `view.zoom_to_selection`,
 `view.set_render_card`, `view.set_render_visibility` and `view.set_layer`.
+
+## Net Inspector and opacity
+
+Open the [Sensor Node example](../../examples/sensor-node.pc) and display
+**3D render** beside the schematic and PCB Layout. In the 3D **Browser**,
+open **Net Inspector**, search for **SCL** and click its name. You can also
+start from the schematic by pressing **Backtick** over the SCL wire at pin 30.
+
+[![SCL highlighted at PB6/SCL on the schematic, in red and blue on the PCB, and in gold through the vias in 3D.](../book/images/board-3d-net-inspector.png)](../book/images/board-3d-net-inspector.png)
+
+Follow the gold path from the pad on the left. At each via, compare the
+change in height with the change in trace color in PCB Layout. The rest
+of the assembly fades while the net is highlighted. Inner copper layers
+appear temporarily unless you explicitly set their visibility. Choose
+**Clear** in the 3D Browser to restore the normal view.
+
+If the board has unsupported copper such as teardrops, the inspector can show
+**3D net highlighting unavailable** beside the requested net. The preview
+keeps your opacity settings and shows the board without net emphasis.
+
+In **Layers** and **Visibility filters**, click the half-filled circle to open
+the opacity slider or type a percentage. Click the percentage to reopen the
+control. If the row is hidden, show it before editing its opacity.
+Use **Reset** for one row or **Reset all opacity** in either panel menu.
+Each pane keeps its own values. A track at 50% on a layer at 40% has 20%
+opacity before any inspection fading. The eye and checkbox controls hide
+geometry without changing those percentages. These effects use the interactive
+preview and pause ray tracing. They do not change exported geometry. Blind
+and buried via lands follow their layer spans, but the preview does not yet
+model their physical barrel walls.
 
 ## Selection and Zoom to Selection
 
@@ -125,6 +173,24 @@ openings). The substrate hides parts and pads behind it unless **Substrate** is
 hidden; cut-outs in the outline don't let a click through. Selection is view
 state only: it doesn't change the project or add an undo step. To select from
 3D, open a PCB Layout pane for the same board.
+
+## Model coverage
+
+In the desktop app, **Check models** in the 3D ribbon opens the **Models** panel under the Browser
+and reports the [3D model state](../design/3d-model-records.md#model-states) of
+each placed footprint on the shown board. The check runs
+`pcb.inspect_model_states` on a background worker, so reading library bytes and
+STEP files never blocks the editor. The panel counts footprints by state and
+lists each one without a usable body. When the check knows why, the reason
+appears on hover; `no_body` and `unbound` need none. An edit marks the result as
+changed since the check until **Check again**. The panel is hidden until opened,
+and Close gives its space back to the canvas and stops a check still running;
+reopening it shows the last result without checking again. The browser build does not offer the panel.
+
+Live MCP clients open it through the `toolbar:Models:Check models` target, check
+again with `render_models:check` and close it with `panel:Models:close`.
+`view.set_render_card` with `models` collapses it, and the render inspection
+reports `models_open`. Headless clients call `pcb.inspect_model_states` directly.
 
 ## Headless CLI and MCP snapshots
 
@@ -229,8 +295,11 @@ command below. Both accept an optional `board` UUID and use board/1 coordinates
   external libraries. Missing or unbound models may be absent; `skipped_models`
   counts attempted placements skipped by the renderer, not all missing bindings.
 
-The read-only `pcbcraft_board_solid` library exposes `round_drills` for via,
-circular pad and non-plated hole centres before tessellation. Use the returned
+The read-only `pcbcraft_board_solid` library exposes `round_drills` for through via,
+circular pad and non-plated hole centres before tessellation. `depth_drills` lists
+the holes of blind and buried vias with the depths they run between, and
+`copper_depths_nm` the depth of each copper layer below the top face, which the 3D
+view and the exported board share. Use the returned
 board/1 XY coordinates with Z = 0 for the top face. `measure::Distance` reports
 the length between two points in nanometres or formatted millimetres (for
 example `20.000000 mm`). `measure::Path` reports individual legs and the total.

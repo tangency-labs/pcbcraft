@@ -46,7 +46,15 @@ it starts a wire even with a symbol selected. Plain **Delete** and
 popup or card drag, closes the parts chooser or releases its search focus,
 cancels the active tool, and finally clears the selection. Pressing it
 repeatedly walks down that list. On the **Home** screen it returns to the open
-project.
+project. While Pan, Orbit or Zoom Mode is on, the first **Esc** only turns that
+mode off.
+
+**Pan Mode**, **Orbit Mode** and **Zoom Mode** (`View` section of the Shortcuts
+page, also in Command Search) have no default keys. Once bound, pressing the key
+with the pointer over a canvas or its navigation bar turns the mode on; plain
+pointer motion with no button held then pans, orbits (3D Render only) or zooms
+(vertical motion, following Preferences → Navigation) until the same key or
+**Esc** turns it off. Another mode's key switches modes directly.
 
 ## Application and edit keys
 
@@ -89,7 +97,7 @@ focus — still apply.
 | --- | --- | --- |
 | A | Add symbol | Focuses the parts search (`parts.focus_search`); the catalog offers symbols to place |
 | P | Place power/ground | Focuses the power-symbol collection of the parts panel (`parts.focus_power`) — a different target from A |
-| W | Draw wire | `begin_wire` resets the draft and replaces any active tool; click to place vertices |
+| W | Draw wire | With no active tool: arms the Wire tool, and with the pointer where a click would start a wire (pin lead, open wire end or label anchor) starts the wire there. While drawing wires, W acts as a left click at the pointer: it starts a wire, places a corner, or ends the wire on a target (pin, wire, label), and after a wire ends it starts the next one. With another tool active, `begin_wire` replaces that tool and arms drawing |
 | T | Place text | `begin_text` clears the selection and opens the Place text form; **Place** then follows the pointer and a click places the note. See [text notes](sheet-text.md) |
 | L | Place local label | `begin_net_label` clears the selection and tool, then opens the net-label form for a wire-local name |
 | Ctrl+L (desktop) | Place global label | In a browser use L and set Scope to Global; Ctrl/Cmd+L belongs to the address bar |
@@ -100,16 +108,16 @@ focus — still apply.
 
 These are the context-sensitive keys. When several rows share a key, the first
 matching condition wins: an active tool keeps its own meaning, then a hovered or
-selected net label, text note or sheet symbol takes the key, then the generic symbol or
+selected net label, text note, hierarchical label, sheet pin or sheet symbol takes the key, then the generic symbol or
 selection action.
 
 | Key | Action | Conditions |
 | --- | --- | --- |
-| M | Move, disconnecting | With several items or a single wire selected: picks the group up, leaving attached wiring in place — the pointer must be on the canvas to provide the move origin. With a symbol selected or hovered (selection of at most one): picks that symbol up, leaving its wiring; a selected symbol moves regardless of pointer position and takes priority over a different hovered symbol. No active tool. On a net label, text note or sheet symbol: moves that item. Compare **G**. |
-| G | Grab, keeping connections | Picks up a multi-item selection, a hovered wire reshape handle, or a hovered symbol while retaining external wiring; click to place. Pointer must be over the canvas; no active tool (or a wire tool that has not started). |
-| R | Rotate | While a placement or move tool is active: rotates the preview 90°. While placing a net label or text note: rotates the preview. Hovering a symbol field: rotates the field about its anchor. Hovering a net label or text note: rotates it. Otherwise rotates the hovered or selected symbol 90° counterclockwise. |
-| X | Mirror horizontally | Mirrors the hovered or selected symbol across its center; wiring stays attached. A multi-item selection mirrors as one group about its grid-snapped center. A hovered or selected text note mirrors about its anchor. Include the symbol in the selection if a label would move off a pin it directly touches or a selected wire would move away from a stationary power pin. No active tool. |
-| Y | Mirror vertically | Same as X, on the other axis. Note this is mirror, not the board's rotate-clockwise **Shift+R**. |
+| M | Move, disconnecting | With several items, or a single wire, drawing, bus or bus entry selected: picks the selection up, leaving attached wiring in place — the pointer must be on the canvas to provide the move origin. With a symbol selected or hovered (selection of at most one): picks that symbol up, leaving its wiring; a selected symbol moves regardless of pointer position and takes priority over a different hovered symbol. No active tool. On a net label, text note or sheet symbol: moves that item. Compare **G**. |
+| G | Grab, keeping connections | Picks up a multi-item selection, a selected text note, drawing, bus or bus entry, a hovered wire reshape handle, or a hovered or selected symbol while retaining external wiring; click to place. With no active tool and the Sheets filter on, a sheet pin under the pointer goes first. Then a selected group, text note, drawing, bus or bus entry goes before a wire handle or symbol under the pointer; a selected symbol gives way to one. Buses and bus entries hold no wiring: a wire at an entry's end stays where it is unless it is selected too. Pointer must be over the canvas; no active tool (or a wire tool that has not started). |
+| R | Rotate | While a placement or move tool is active: rotates the preview 90°. While placing a net label or text note: rotates the preview. Hovering a symbol field: rotates the field about its anchor. Hovering a net label or text note: rotates it. Hovering or selecting a hierarchical label: turns it a quarter turn counterclockwise about its anchor (right, up, left, down). Hovering or selecting a sheet pin: leaves it and says to move it to another edge. Otherwise rotates the hovered or selected symbol 90° counterclockwise. |
+| X | Mirror horizontally | Mirrors the hovered or selected symbol across its center; wiring stays attached. A multi-item selection mirrors as one group about its grid-snapped center. A hovered or selected text note mirrors about its anchor. A hovered or selected hierarchical label mirrors its facing about its anchor; one facing up or down is unchanged. A hovered or selected sheet pin on the left or right edge moves to the opposite edge at the same height; on the top or bottom edge it stays and a message names **Y**. Include the symbol in the selection if a label would move off a pin it directly touches or a selected wire would move away from a stationary power pin. No active tool. |
+| Y | Mirror vertically | Same as X, on the other axis: a hierarchical label facing left or right is unchanged, and a sheet pin moves between the top and bottom edges. Note this is mirror, not the board's rotate-clockwise **Shift+R**. |
 | E | Edit | Hovering a visible symbol field: opens inline text editing. Hovering or selecting a symbol: opens its fields. On a net label or text note: opens its properties. On a sheet symbol: edits the sheet. |
 | D | Datasheet | Opens the component datasheet for the hovered or selected symbol. |
 | Q | No-connect | Pointer over a pin lead or open wire end: marks it no-connect. Elsewhere on the canvas: starts the no-connect tool, which then marks the next clicked target. No active tool; pointer on the canvas. |
@@ -124,6 +132,7 @@ selection action.
 | Space | Flip wire bend | While drawing a wire, swaps horizontal-first and vertical-first routing |
 | Backspace | Remove last vertex | While drawing a wire; with no vertices, abandons the start point |
 | Enter | Finish wire | Commits the wire at the pointer's target. The pointer must be inside the canvas resolving to a wire anchor — Enter alone, with no in-canvas pointer, does nothing |
+| Enter | Place | With a symbol, selection, label, sheet, sheet pin, wire handle or text note following the pointer: places it as a click at the pointer would. Repeats of a held key are ignored; held drags still end on release |
 | Ctrl (hold) | Bypass grid | While the wire tool is active, holding the physical **Ctrl** key lets vertices land off-grid. On macOS this is still Ctrl, not ⌘ — this row is an exception to the modifier note above |
 | Esc / right-click | Cancel tool | Right-click cancellation applies to wire, no-connect, move, net-label and text tools |
 | Double-click | Enter sheet | On a sheet symbol, descends into the subsheet; on a symbol or field, opens its edit form |
@@ -143,18 +152,20 @@ listed beside it.
 | Grid (N, Shift+N) | `PcbApp::shortcuts` → `cycle_grid` | `tests/grid_spacing.rs` (`grid_keys_step_through_the_presets`) |
 | Units (Ctrl+U) | `PcbApp::shortcuts` → `preferences.units.toggled` | `tests/display_units.rs` |
 | A, P | `PcbApp::shortcuts` → `parts.focus_search` / `parts.focus_power` (`parts_browser.rs`) | — |
-| W | `PcbApp::shortcuts` → `begin_wire` (replaces the tool) | `tests/tool_modes.rs` (`wire_mode_stays_armed_for_independent_routes_until_cancelled`) |
+| W | `PcbApp::shortcuts` → `draw_wire_shortcut`: from idle `begin_wire` and `Draft::click_requested = KeyClick::Idle` (`schematic_canvas.rs` → `Click::StartWire` over a click-to-wire target); with the Wire tool active no draft reset, `KeyClick::Wire`, which `wires::pick` treats as a primary click at the hovered pointer (`Click::WirePoint`); another tool is replaced by `begin_wire` | `tests/tool_modes.rs` (`wire_mode_stays_armed_for_independent_routes_until_cancelled`, `w_over_a_pin_starts_the_wire_there_and_elsewhere_only_arms`, `w_draws_a_whole_route_like_clicks_and_starts_the_next_one`) |
 | L, Ctrl+L | `PcbApp::shortcuts` → `begin_net_label` (`net_labels.rs`) | `tests/net_labels.rs` |
 | H, S | `PcbApp::shortcuts` → `begin_hierarchy` (`hierarchy.rs`) | `tests/hierarchy.rs` |
 | M | `PcbApp::shortcuts` → `schematic.move_requested`, applied in the canvas block as `Click::MoveItems`/`SymbolAction::DisconnectMove`; labels and sheets route through `net_labels.rs`/`hierarchy.rs` `Action::Move` | `tests/selection_move.rs` (`group_m_…`, `selected_wire_m_…`) |
 | G | `schematic_canvas.rs` → `Click::MoveItems`/`GrabReshape`/`grab_symbol` | `tests/grab.rs` |
-| R | `PcbApp::shortcuts` → `rotate_requested` or the active tool's turns; `net_labels.rs` rotates a placing/hovered label; `Click::RotateField` rotates a field | `tests/grab.rs` (pickup rotation), `tests/net_labels.rs` |
-| X, Y | `PcbApp::shortcuts` → `mirror_requested` → `SymbolAction::Mirror`, or `schematic.mirror_items` for a multi-item selection | `tests/mirror.rs` (`x_and_y_mirror_hovered_symbols…`, `box_selected_groups_mirror…`) |
+| Enter (place) | `PcbApp::shortcuts` → `schematic.place_requested` when `Tool::places_on_click`, joined to `Draft::finish_requested` before the canvas draws | `tests/enter_places.rs` (`enter_places_…`) |
+| R | `PcbApp::shortcuts` → `rotate_requested` or the active tool's turns; `net_labels.rs` rotates a placing/hovered label; `Click::RotateField` rotates a field; `hierarchy.rs` `Action::Rotate` turns a hovered/selected hierarchical label (`schematic.edit_hierarchical_label` with `orientation`) | `tests/grab.rs` (pickup rotation), `tests/net_labels.rs`, `tests/hierarchy.rs` (`r_x_and_y_turn_…`) |
+| X, Y | `PcbApp::shortcuts` → `mirror_requested` → `SymbolAction::Mirror`, or `schematic.mirror_items` for a multi-item selection; `hierarchy.rs` `Action::Mirror` mirrors a hierarchical label's `orientation` or moves a sheet pin with `schematic.move_sheet_pin` | `tests/mirror.rs` (`x_and_y_mirror_hovered_symbols…`, `box_selected_groups_mirror…`), `tests/hierarchy.rs` (`x_and_y_move_a_sheet_pin_…`) |
 | E | `PcbApp::shortcuts` → `edit_requested`; labels/sheets route through `net_labels.rs`/`hierarchy.rs` `Action::Properties`/`Edit` | `tests/net_labels.rs`, `tests/hierarchy.rs` |
 | D | `PcbApp::shortcuts` → `datasheet_requested` → `open_datasheet` | — |
 | Q | `schematic_canvas.rs` → `Click::BeginNoConnect`/`NoConnect` | `tests/no_connect.rs` |
 | Delete/Backspace | `Keymap::consume_schematic_delete` guards selection, bus, net label, text and hierarchy deletion | `clipboard/tests.rs` (recorded shortcuts and unbound deletion) |
 | Esc layers | `workspace_panels.rs` `take_panel_escape` → `parts_browser.rs` `take_escape` → `PcbApp::shortcuts` tool cancel → `select` clear | `tests/selection_move.rs` (`group_m_cancels_on_escape_…`) |
+| Pan/Orbit/Zoom Mode | `PcbApp::nav_mode_shortcuts` → `NavToggleState` ([nav_mode.rs](../../crates/app/src/nav_mode.rs)), applied by `Camera::interact` and the 3D Render `navigate` | `tests/nav_modes.rs` |
 | Alt+Backspace | `PcbApp::shortcuts` → `leave_sheet` (`hierarchy.rs`) | `tests/hierarchy.rs` |
 | Wire Space/Backspace/Enter | `PcbApp::shortcuts` toggles `wire_draft.horizontal_first` for Space, calls `Draft::back` for Backspace, and sets `finish_requested` for Enter; [schematic_canvas/wires.rs](../../crates/app/src/schematic_canvas/wires.rs) `pick` consumes the finish request using the pointer's in-canvas target | `tests/tool_modes.rs` (Enter finish, right-click cancel) |
 | Ctrl grid bypass | `schematic_canvas/wires.rs` `preview` reads `input.modifiers.ctrl` | — |

@@ -9,7 +9,8 @@ every solid, and publishes the record with its asset `models/assets/<sha256>.ste
 (`library.prepare_model_import`, `app.library_import_model`). A project pins
 each loaded record that its parts' packages bind, and `project.set_model_storage`
 links or embeds them. `pcb.inspect_model_states` reports the [state](#model-states)
-of each placed footprint through MCP; no panel shows it yet. This page settles the
+of each placed footprint through MCP and in the 3D view's
+[Models panel](../pcb/board-3d-view.md#model-coverage). This page settles the
 shared contract for [#86](https://github.com/tangency-labs/pcbcraft/issues/86)
 so that later slices can build on it: the standalone 3D view, STEP export, the
 board solid and `board/1` for the Craft bridge
@@ -203,6 +204,35 @@ R(a, b, c) = Rx(a) · Ry(b) · Rz(c)        (column vectors, p' = R · p)
 This is the same rotation as Z, then Y, then X about fixed axes. It is not X,
 then Y, then Z about fixed axes.
 
+### Imported footprint bodies
+
+A footprint's `imported_body_models` entries (set with the `library_edit`
+operation `set_footprint_assets`) also take `rotation_mdeg` as
+`{ "x", "y", "z" }`, each a whole number of millidegrees from 0 to 359,999,
+and turn the body about all three axes. Which order applies depends on the
+body:
+
+- **The linked library default** (asset `pcbcraft-default-step`, written by the
+  footprint's 3D model chooser) uses the native rotation above,
+  `Rx(a) · Ry(b) · Rz(c)`.
+- **Every other imported body**, such as one imported from a KiCad footprint or
+  added directly with `set_footprint_assets`, stores the inverse rotation:
+
+  ```text
+  R = Rz(−c) · Ry(−b) · Rx(−a)        (column vectors, p' = R · p)
+  ```
+
+  This is X, then Y, then Z about the fixed model axes, each turned clockwise
+  as seen from the positive end of its axis. It is the transpose of the native
+  rotation with the same angles.
+
+`offset` is applied after the rotation in both cases, as `A = T(offset) · R`.
+For example, a connector drawn lying with its mating axis along model +X
+stands up, mating axis away from the board, with `{ "x": 0, "y": 90000, "z": 0 }`
+on an imported body and `{ "x": 0, "y": 270000, "z": 0 }` on the linked default.
+The 3D model chooser converts between the two forms with the exact inverse
+rotation, so a compound turn previews as the board shows it.
+
 ### Component pose
 
 A placed footprint at board position `(x, y)`, with rotation `r` whole degrees
@@ -239,9 +269,21 @@ between linking and embedding. This contract fixes where each piece lives.
 In a native library folder:
 
 ```text
-models/<id>.r<revision>.json      # the model record
+models/<stem>-r<revision>.json    # the model record
 models/assets/<sha256>.step       # the exact bytes
 ```
+
+A native library names a new model record like its other records: `<stem>` is
+the [readable file name](../libraries/native-library-sources.md#edit-and-publish-native-items)
+made from the record's display name (lowercase ASCII letters and digits, other
+runs joined by `-`, at most 48 characters), not its `id`. A later revision
+keeps the stem of the model's existing file while the new file name fits the
+128-character limit; a longer one takes the stem made from the display name.
+A stem another record uses gets a `-2`, `-3`, ... suffix, so use the document
+path the import returns instead of working the name out. Readers never take
+identity from the file name;
+the library, `id` and `revision` are read from the record. Only the pinned copy
+in a project is named by `id`.
 
 In a project:
 
@@ -423,7 +465,8 @@ height stands in for a missing model in a mechanical output.
    model control, so a binding can be set, saved and reopened. Parts without a
    binding keep saving as format 6 (implemented).
 5. Model import through a shared command (implemented: `library.prepare_model_import`
-   prepares inline STEP of up to 8 MiB without writing, and the desktop's
+   prepares inline STEP of up to 8 MiB without writing and reports the solid
+   count, file units and model-frame bounding box the reader saw, and the desktop's
    `app.library_import_model` imports up to 64 MiB by path and publishes it).
 
 6. Saved STEP geometry in the desktop Parts Library Preview (implemented):

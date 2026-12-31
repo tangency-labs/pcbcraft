@@ -384,6 +384,21 @@ fn recovery_after_the_asset_and_before_the_record_publishes_the_record() {
     assert!(confirm(&root, &prepared).is_err(), "a changed asset is not confirmed");
 }
 
+/// Recovery that can't tell whether the record is there, because the library folder can't be
+/// opened, reports it as possibly published, never as unwritten; a record known to be absent
+/// that can't be written now is unwritten.
+#[test]
+fn recovery_reports_unknown_presence_as_possibly_published() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("library");
+    let manifest = new_library("workshop", "Workshop", "MIT").unwrap();
+    create(&root, &manifest).unwrap();
+    let prepared = model_import(&root, &manifest);
+    assert!(matches!(recover(&temp.path().join("gone"), &prepared), Err(Failure::Published(_))));
+    std::fs::write(root.join("library.json"), format!("{manifest}\n")).unwrap();
+    assert!(matches!(recover(&root, &prepared), Err(Failure::BeforeWrite(_))));
+}
+
 /// A linked asset directory cannot redirect the model bytes, and no record is published.
 #[cfg(unix)]
 #[test]
@@ -400,4 +415,36 @@ fn a_linked_asset_directory_is_refused() {
     assert!(matches!(publish(&root, &prepared), Err(Failure::BeforeWrite(_))));
     assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 0);
     assert!(!root.join(prepared.documents().keys().next().unwrap()).exists());
+}
+
+/// A new category and its next revision publish through the same storage path as drawings and
+/// parts; revision 1 stays byte-for-byte unchanged and cannot be published again (#2138).
+#[test]
+fn category_revisions_publish_beside_each_other() {
+    use pcbcraft_engine::library::{category_publication, parts::Category, sources::Catalog};
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("library");
+    let manifest = new_library("workshop", "Workshop", "MIT OR Apache-2.0").unwrap();
+    create(&root, &manifest).unwrap();
+    let mut category = Category::read(include_str!("../../../../../examples/native-parts/categories/resistor.json")).unwrap();
+    category.library = "user".into();
+    let tolerance = category.fields.remove("pcbcraft:tolerance").unwrap();
+    let catalog = Catalog::default();
+    let (documents, _) = super::super::read_documents(&root).unwrap();
+    let first = category_publication::prepare(&category, &documents, &catalog, None).unwrap();
+    publish(&root, &first).unwrap();
+    assert_eq!(first.documents().keys().collect::<Vec<_>>(), ["categories/resistor-r1.json"]);
+    let first_bytes = std::fs::read(root.join("categories/resistor-r1.json")).unwrap();
+
+    category.fields.insert("pcbcraft:tolerance".into(), tolerance);
+    let (documents, _) = super::super::read_documents(&root).unwrap();
+    let second = category_publication::prepare(&category, &documents, &catalog, Some(1)).unwrap();
+    publish(&root, &second).unwrap();
+    assert!(publish(&root, &first).is_err());
+    let loaded = super::super::load(&root).unwrap();
+    let mut revisions: Vec<_> = loaded.items().iter().map(|item| item.key.revision).collect();
+    revisions.sort_unstable();
+    assert_eq!(revisions, [1, 2]);
+    assert_eq!(std::fs::read(root.join("categories/resistor-r1.json")).unwrap(), first_bytes);
+    assert_eq!(std::fs::read(root.join("categories/resistor-r2.json")).unwrap(), second.documents()["categories/resistor-r2.json"].as_bytes());
 }

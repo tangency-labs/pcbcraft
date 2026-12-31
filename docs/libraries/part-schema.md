@@ -28,6 +28,7 @@ while **Edit copy** authors a separate library definition.
 | Record | Format | Machine-readable schema |
 | --- | --- | --- |
 | Generic part definition with a package 3D model binding | `pcbcraft-part/7` | [part-v7.schema.json](../schemas/part-v7.schema.json) |
+| Polarized capacitor, with or without model bindings | `pcbcraft-part/8` | [part-v8.schema.json](../schemas/part-v8.schema.json) |
 | Current generic part definition | `pcbcraft-part/6` | [part-v6.schema.json](../schemas/part-v6.schema.json) |
 | Historical part definition with descriptive metadata, with or without device supply ranges | `pcbcraft-part/5` | [part-v5.schema.json](../schemas/part-v5.schema.json) |
 | Historical part definition with device supply ranges only | `pcbcraft-part/4` | [part-v4.schema.json](../schemas/part-v4.schema.json) |
@@ -85,15 +86,53 @@ requires a board-owned instance path; the current schematic-owned placement
 command does not provide that path. Library validity does not imply availability
 in every placement surface.
 
-New generic part drafts and published revisions use `pcbcraft-part/6`, including
-after a symbol, rating or descriptive field is removed. While a package has a
-[3D model binding](../design/3d-model-records.md#binding-to-a-package-variant),
-including an explicit `no_body`, the draft uses `pcbcraft-part/7` instead;
-removing the last binding returns it to format 6. Older formats refuse a
-`model` field rather than dropping it. Historical definitions
+Drafts and published revisions that declare `capacitor_polarity` use
+`pcbcraft-part/8` regardless of package
+[3D model bindings](../design/3d-model-records.md#binding-to-a-package-variant).
+Without capacitor polarity, new generic part drafts and published revisions use
+`pcbcraft-part/7` if any package has a 3D model binding, including an explicit
+`no_body`. Otherwise they use `pcbcraft-part/6`, even after a symbol, rating
+or descriptive field is removed. Removing the last binding from a format 7
+draft returns it to format 6.
+
+Formats earlier than 7 refuse a `model` field rather than dropping it, and
+formats earlier than 8 refuse `capacitor_polarity`. Historical definitions
 remain readable, and existing published and project-pinned revisions retain
 their original format and exact dependency addresses. Manufacturer parts have
 their own schema.
+
+## Capacitor polarity
+
+Format 8 adds a required `capacitor_polarity` to format 7 and requires an exact
+two-terminal symbol. Use `{"kind":"terminals","positive":"2","negative":"1"}`
+with two distinct logical terminal IDs on that symbol, or `{"kind":"unknown"}`
+for a polarized part whose roles need review. Do not add this field on the
+bundled `basic-components/capacitor-polarized` revision 1: it already defines
+both roles.
+Older records do not gain a mapping. Clearing the declaration restores the
+format appropriate for the remaining features. Re-enter roles after changing
+the symbol; don't transfer mappings between revisions. Older readers without
+format-8 support refuse a project that pins a `pcbcraft-part/8` record rather
+than silently dropping its polarity roles; projects that only use the bundled
+`basic-components/capacitor-polarized` revision 1 or parts without custom
+polarity declarations do not write format 8. Upgrade readers or keep a
+pre-adoption snapshot before pinning format-8 parts in shared projects.
+
+On desktop, **Recovery snapshots** can record a pinned format-8 part before
+Save. After an interruption, an older build may still open the saved project
+but cannot recover earlier edits from an entry that replays to a format-8
+part. Before continuing in the older build, use **Recover unsaved work** and
+**Save As** in a compatible build, or close PCBcraft and copy the entry's
+`.pc`, `.journal` and `.lock` files outside the
+[recovery folder](../formats/native-project-storage.md#unsaved-work-recovery-store).
+**Keep for later** leaves the entry intact but does not protect it from cleanup.
+When another recorder starts, it can remove unlocked entries older than 14 days
+or outside the newest 16.
+
+Use the generic part draft or pass the native record to
+`library.prepare_part_publication` to preview the published record and documents
+without saving. Inspect the exact part via `library.resolve_part`. See
+[checking polarity](../schematic/voltage-ratings.md#capacitor-polarity).
 
 ## Exact references
 
@@ -334,6 +373,39 @@ value, else from the selected orderable's specification. A new or changed
 tolerance requirement must be above 0% and at most 100%. Percent text in the
 Value, as in `11k 1%`, is still refused; the message names
 `pcbcraft:tolerance`.
+
+### Creating and revising a category
+
+`library.prepare_category_publication` creates a category or prepares its next
+revision, so an older category can gain a field such as `pcbcraft:tolerance`.
+Pass the complete `pcbcraft-category/1` record as `category`, the destination
+library's native `documents` (including `library.json`) and, to revise an
+existing category, its latest revision as `base_revision`. The record's
+`library` is `user` or the destination library. Its `revision` is replaced by
+the next free revision.
+
+The command checks the record with the normal category rules and then refuses:
+
+- a missing `base_revision` for a category that exists, or one that is not the
+  latest revision, so a change is never published over a revision you haven't seen
+- `pcbcraft:tolerance` declared as anything but a ratio quantity in unit `1`
+- a field whose type, quantity or unit differs from the same field ID in a
+  destination or loaded category, including the base revision. Add a new field
+  ID instead; the refusal names the parts that use the old field
+- a field change under which a destination part that pins the base revision, or
+  an orderable of such a part, would no longer be valid: for example a removed
+  field the part fixes or uses as its primary value, or a narrower choice list.
+  Each affected record is named with its problem
+- a record with the same name, license and fields as its base
+
+The result lists the new `revision`, the `base` reference, a `fields` review
+(`added` with the field `after`, `removed` with the field `before`, or `changed`
+with both) and the
+`dependents`: parts in the destination that pin the base revision. Those parts
+keep their pin until a new part revision adopts the category revision; the
+command never rewrites them. It returns one new document, such as
+`categories/resistor-r2.json`, and writes nothing; see
+[publishing native items](native-library-sources.md#edit-and-publish-native-items).
 
 ### Device supply range
 

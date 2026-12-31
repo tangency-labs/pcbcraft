@@ -1,6 +1,6 @@
 # Drafts skip builds; ordinary PR pushes run repository checks and workspace Clippy.
 # approved-for-ci runs affected native checks; broad checks qualify main and release builds.
-# Release qualification uses Blacksmith, except the Windows desktop presentation smoke test.
+# Upstream release qualification uses Blacksmith, except the Windows desktop presentation smoke test.
 name: CI
 run-name: "CI: ${{ github.sha }}${{ (github.event.action == 'labeled' || github.event.action == 'unlabeled') && github.event.label.name != 'approved-for-ci' && ' (labels)' || '' }}"
 
@@ -30,7 +30,7 @@ env:
 jobs:
   changes:
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft
-    runs-on: ${{ github.ref == 'refs/heads/release' && 'blacksmith-2vcpu-ubuntu-2404' || vars.CI_RUNNER || 'ubuntu-latest' }}
+    runs-on: ${{ github.repository == 'tangency-labs/pcbcraft' && github.ref == 'refs/heads/release' && 'blacksmith-2vcpu-ubuntu-2404' || vars.CI_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 5
     outputs:
       mode: ${{ steps.select.outputs.mode }}
@@ -55,7 +55,7 @@ jobs:
 
   documentation-links:
     needs: changes
-    runs-on: ${{ github.ref == 'refs/heads/release' && 'blacksmith-2vcpu-ubuntu-2404' || vars.CI_RUNNER || 'ubuntu-latest' }}
+    runs-on: ${{ github.repository == 'tangency-labs/pcbcraft' && github.ref == 'refs/heads/release' && 'blacksmith-2vcpu-ubuntu-2404' || vars.CI_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -69,7 +69,7 @@ jobs:
   library-schemas:
     needs: changes
     # Cheap repository/script checks always run, including on documentation-only PRs.
-    runs-on: ${{ github.ref == 'refs/heads/release' && 'blacksmith-2vcpu-ubuntu-2404' || vars.CI_RUNNER || 'ubuntu-latest' }}
+    runs-on: ${{ github.repository == 'tangency-labs/pcbcraft' && github.ref == 'refs/heads/release' && 'blacksmith-2vcpu-ubuntu-2404' || vars.CI_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -85,15 +85,16 @@ jobs:
       - run: node --no-warnings --experimental-vm-modules --test scripts/test-performance-page.cjs scripts/test-rendered-performance-page.cjs
       - run: node --test scripts/test-part-field-name-contract.cjs
       - run: node scripts/test-native-library-picker.cjs
+      - run: node scripts/test-appearance-file-pickers.cjs
 
   quick-compile:
     needs: changes
     if: needs.changes.outputs.quick == 'true'
-    runs-on: ${{ github.ref == 'refs/heads/release' && 'blacksmith-8vcpu-ubuntu-2404' || vars.CI_RUNNER || 'ubuntu-latest' }}
+    runs-on: ${{ github.repository == 'tangency-labs/pcbcraft' && github.ref == 'refs/heads/release' && 'blacksmith-8vcpu-ubuntu-2404' || vars.CI_RUNNER || 'ubuntu-latest' }}
     # The first run may have to fetch the Cargo sources and compile cold.
     timeout-minutes: 30
     env:
-      CARGO_BUILD_JOBS: ${{ github.ref == 'refs/heads/release' && '8' || vars.CI_BUILD_JOBS || '4' }}
+      CARGO_BUILD_JOBS: ${{ github.repository == 'tangency-labs/pcbcraft' && github.ref == 'refs/heads/release' && '8' || vars.CI_BUILD_JOBS || '4' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -111,10 +112,10 @@ jobs:
   linux-tests:
     needs: changes
     if: needs.changes.outputs.native == 'true'
-    runs-on: ${{ github.ref == 'refs/heads/release' && 'blacksmith-8vcpu-ubuntu-2404' || vars.CI_RUNNER || 'ubuntu-latest' }}
+    runs-on: ${{ github.repository == 'tangency-labs/pcbcraft' && github.ref == 'refs/heads/release' && 'blacksmith-8vcpu-ubuntu-2404' || github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && vars.CI_RUNNER_LINUX_NATIVE || vars.CI_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: ${{ needs.changes.outputs.mode == 'full' && 150 || 90 }}
     env:
-      CARGO_BUILD_JOBS: ${{ github.ref == 'refs/heads/release' && '8' || vars.CI_BUILD_JOBS || '4' }}
+      CARGO_BUILD_JOBS: ${{ github.repository == 'tangency-labs/pcbcraft' && github.ref == 'refs/heads/release' && '8' || vars.CI_BUILD_JOBS_LINUX || vars.CI_BUILD_JOBS || '4' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -123,6 +124,14 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
+      - name: Prepare persistent Linux build directory
+        if: runner.environment == 'self-hosted' && runner.name == 'pcbcraft-linux'
+        run: |
+          python -c 'import tomllib'
+          echo "PCBCRAFT_PERSISTENT_CARGO_HOME=$HOME/.cargo" >> "$GITHUB_ENV"
+          echo "CARGO_TARGET_DIR=$HOME/pcbcraft-target" >> "$GITHUB_ENV"
+          echo "CARGO_BUILD_JOBS=3" >> "$GITHUB_ENV"
+          echo "RUST_TEST_THREADS=6" >> "$GITHUB_ENV"
       - uses: ./.github/actions/rust-build-cache
         with:
           target: native
@@ -154,10 +163,11 @@ jobs:
   windows-tests:
     needs: changes
     if: needs.changes.outputs.windows == 'true'
-    runs-on: ${{ github.ref == 'refs/heads/release' && 'blacksmith-8vcpu-windows-2025' || vars.CI_RUNNER_WINDOWS || 'windows-latest' }}
-    timeout-minutes: 150
+    runs-on: ${{ github.repository == 'tangency-labs/pcbcraft' && github.ref == 'refs/heads/release' && 'blacksmith-8vcpu-windows-2025' || vars.CI_RUNNER_WINDOWS || 'windows-latest' }}
+    # A cold standard Windows build took 129 minutes before the engine tests began.
+    timeout-minutes: ${{ github.repository != 'tangency-labs/pcbcraft' && 210 || 150 }}
     env:
-      CARGO_BUILD_JOBS: ${{ github.ref == 'refs/heads/release' && '8' || vars.CI_BUILD_JOBS_WINDOWS || '2' }}
+      CARGO_BUILD_JOBS: ${{ github.repository == 'tangency-labs/pcbcraft' && github.ref == 'refs/heads/release' && '8' || vars.CI_BUILD_JOBS_WINDOWS || '2' }}
     steps:
       - name: Use Git for Windows checkout line endings
         run: git config --global core.autocrlf true
@@ -209,19 +219,36 @@ jobs:
 
   macos-tests:
     needs: changes
-    if: needs.changes.outputs.macos == 'true'
-    runs-on: ${{ github.ref == 'refs/heads/release' && 'blacksmith-6vcpu-macos-15' || vars.CI_RUNNER_MACOS || 'macos-latest' }}
-    timeout-minutes: 150
+    if: needs.changes.outputs.macos == 'true' && (vars.CI_RUNNER_MACOS != 'pcbcraft-mac' || github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    runs-on: ${{ github.repository == 'tangency-labs/pcbcraft' && github.ref == 'refs/heads/release' && 'blacksmith-6vcpu-macos-15' || vars.CI_RUNNER_MACOS || 'macos-latest' }}
+    # Cold builds on the fork's standard Intel runner can exceed 150 minutes before tests start.
+    timeout-minutes: ${{ github.repository != 'tangency-labs/pcbcraft' && (vars.CI_RUNNER_MACOS == 'macos-26-intel' || vars.CI_RUNNER_MACOS == 'pcbcraft-mac') && 330 || 150 }}
     env:
-      CARGO_BUILD_JOBS: ${{ github.ref == 'refs/heads/release' && '6' || vars.CI_BUILD_JOBS_MACOS || '2' }}
+      CARGO_BUILD_JOBS: ${{ github.repository == 'tangency-labs/pcbcraft' && github.ref == 'refs/heads/release' && '6' || vars.CI_BUILD_JOBS_MACOS || '2' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Prepare persistent Mac build directory
+        if: runner.os == 'macOS' && runner.environment == 'self-hosted'
+        shell: bash
+        run: |
+          python -c 'import tomllib'
+          echo "CARGO_TARGET_DIR=$HOME/Library/Caches/pcbcraft-actions/target" >> "$GITHUB_ENV"
       - uses: dtolnay/rust-toolchain@stable
       - uses: ./.github/actions/rust-build-cache
+        if: runner.os != 'macOS' || runner.environment != 'self-hosted'
         with:
           target: native
+      - name: Limit concurrent tests on Intel macOS runners
+        if: github.repository != 'tangency-labs/pcbcraft' && runner.arch == 'X64'
+        env:
+          MAC_TEST_THREADS: ${{ runner.environment == 'self-hosted' && vars.CI_TEST_THREADS_MACOS || '2' }}
+        run: |
+          # Live MCP tests use real editor deadlines. Keep the CI profile's optimization
+          # and leave CPU time for the editor and its socket worker.
+          echo "RUST_TEST_THREADS=$MAC_TEST_THREADS" >> "$GITHUB_ENV"
+          echo 'CARGO_PROFILE_CI_DEBUG=0' >> "$GITHUB_ENV"
       - name: Run macOS workspace tests
         run: cargo test --locked --profile ci --workspace
 
@@ -233,11 +260,12 @@ jobs:
   geometry-webassembly:
     needs: changes
     if: needs.changes.outputs.wasi == 'true'
-    runs-on: ${{ github.ref == 'refs/heads/release' && 'blacksmith-8vcpu-ubuntu-2404' || vars.CI_RUNNER || 'ubuntu-latest' }}
-    # A cold cache must build the engine and geometry test dependency graphs.
-    timeout-minutes: 40
+    runs-on: ${{ github.repository == 'tangency-labs/pcbcraft' && github.ref == 'refs/heads/release' && 'blacksmith-8vcpu-ubuntu-2404' || vars.CI_RUNNER || 'ubuntu-latest' }}
+    # A cold build can spend 34 minutes compiling and testing the engine alone.
+    # Leave time for the separate geometry build and tests on hosted runners.
+    timeout-minutes: 65
     env:
-      CARGO_BUILD_JOBS: ${{ github.ref == 'refs/heads/release' && '8' || vars.CI_BUILD_JOBS || '4' }}
+      CARGO_BUILD_JOBS: ${{ github.repository == 'tangency-labs/pcbcraft' && github.ref == 'refs/heads/release' && '8' || vars.CI_BUILD_JOBS || '4' }}
       CARGO_TARGET_WASM32_WASIP1_RUNNER: node --no-warnings ${{ github.workspace }}/scripts/wasi-test-runner.cjs
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -258,7 +286,8 @@ jobs:
           save-if: ${{ (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/release') && github.event_name != 'pull_request' }}
       - name: Check WASI runner exit status
         run: node --test scripts/test-wasi-test-runner.cjs
-      - run: 'cargo test --locked --profile ci -p pcbcraft-engine --target wasm32-wasip1 --lib board:: -- --test-threads=1'
+      # WASI aborts on panic before libtest can replay captured assertion failures.
+      - run: 'cargo test --locked --profile ci -p pcbcraft-engine --target wasm32-wasip1 --lib board:: -- --test-threads=1 --no-capture'
       - run: 'cargo test --locked --profile ci -p pcbcraft-engine --target wasm32-wasip1 --lib net_classes:: -- --test-threads=1'
       - run: 'cargo test --locked --profile ci -p pcbcraft-engine --target wasm32-wasip1 --lib nets:: -- --test-threads=1'
       - run: 'cargo test --locked --profile ci -p pcbcraft-engine --target wasm32-wasip1 --lib command_search:: -- --test-threads=1'
@@ -268,7 +297,7 @@ jobs:
   licenses:
     needs: changes
     if: needs.changes.outputs.licenses == 'true'
-    runs-on: ${{ github.ref == 'refs/heads/release' && 'blacksmith-8vcpu-ubuntu-2404' || vars.CI_RUNNER || 'ubuntu-latest' }}
+    runs-on: ${{ github.repository == 'tangency-labs/pcbcraft' && github.ref == 'refs/heads/release' && 'blacksmith-8vcpu-ubuntu-2404' || vars.CI_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -283,7 +312,7 @@ jobs:
     # Report the selected stage honestly: passing quick feedback is green, not full qualification.
     if: ${{ always() && (github.event_name != 'pull_request' || !github.event.pull_request.draft) }}
     needs: [changes, documentation-links, library-schemas, quick-compile, linux-tests, windows-tests, windows-smoke, macos-tests, web, geometry-webassembly, licenses]
-    runs-on: ${{ github.ref == 'refs/heads/release' && 'blacksmith-2vcpu-ubuntu-2404' || vars.CI_RUNNER || 'ubuntu-latest' }}
+    runs-on: ${{ github.repository == 'tangency-labs/pcbcraft' && github.ref == 'refs/heads/release' && 'blacksmith-2vcpu-ubuntu-2404' || vars.CI_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 65
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

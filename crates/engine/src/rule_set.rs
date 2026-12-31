@@ -2,10 +2,10 @@
 //!
 //! The document carries board limits, net classes and scoped design rules in the fields and
 //! integer nanometres their own commands use, checked by the same functions. It leaves out
-//! everything tied to one design: which nets are in a class, differential pairs, matching groups,
+//! class memberships, differential pairs, matching groups,
 //! zones, keepouts, decoupling and waivers, as well as fabrication profiles and the stackup.
 //! A class's electrical intent, such as its working voltage, is left out too; an import keeps the
-//! value the receiving project has.
+//! value the receiving project has. Net selectors retain the exact persistent net IDs.
 //!
 //! [`plan`] compares a document with a project without changing it, and [`commands`] publishes an
 //! accepted comparison as one undo step.
@@ -25,26 +25,36 @@ use std::{collections::BTreeSet, io::Write};
 use uuid::Uuid;
 
 mod commands;
+mod diff;
 mod merge;
 mod plan;
+mod template;
 #[cfg(test)]
 mod tests;
 
+pub use diff::{DiffChange, DiffEntry, DiffMappedBy, DiffMapping, DiffMappingEntry, DiffSummary, FieldDiff, RuleSetDiff, diff};
 pub use merge::{Change, Row, Section};
 pub use plan::{MappedBy, Mapping, MappingEntry, Options, Unresolved};
+pub use template::{RuleTemplate, TEMPLATE_FORMAT};
 
-/// Rule sets without drill or slot extensions.
+/// Rule sets without drill or slot extensions or net scopes.
 pub const FORMAT: &str = "pcbcraft-rule-set/1";
-/// Rule sets with board or class drill or slot limits.
+/// Rule sets with board or class drill or slot limits but no net scopes.
 pub const HOLE_FORMAT: &str = "pcbcraft-rule-set/2";
+/// Rule sets with persistent net scopes, with or without drill or slot limits.
+pub const NET_FORMAT: &str = "pcbcraft-rule-set/3";
 /// Largest document in bytes, for input before parsing and for the canonical text.
 pub const MAX_BYTES: usize = 1_048_576;
 /// Return the rule set of one board without changing history.
 pub const EXPORT: &str = "rules.export_set";
+/// Export the rules with local slots instead of project identities.
+pub const EXPORT_TEMPLATE: &str = "rules.export_template";
 /// Compare a rule set with the open project without changing it.
 pub const PREVIEW: &str = "rules.preview_set_import";
 /// Apply a previewed rule set as one undo step.
 pub const IMPORT: &str = "rules.import_set";
+/// Compare two rule-set documents without editing anything.
+pub const DIFF: &str = "rules.diff";
 
 /// Stands in for the board record's own ID while a document or a preview is checked. The ID is
 /// never exported or reported, and an import replaces it.
@@ -144,7 +154,7 @@ pub struct ScopedRule {
     /// The dimension the rule sets.
     #[serde(deserialize_with = "crate::design_rules::rule_kind")]
     pub kind: Property,
-    /// The boards and classes the rule applies to, by their IDs in this file.
+    /// Board and class IDs in this file, and persistent net IDs that must be active at import.
     pub scope: Scope,
     /// The value in integer nanometres.
     pub value_nm: i64,
@@ -235,8 +245,11 @@ impl RuleSet {
         self.write_bounded(std::io::sink()).map(|_| ())
     }
 
-    /// Match the tag to the keys emitted by the board and class serializers.
+    /// Match the tag to the keys emitted by the scope, board and class serializers.
     fn required_format(&self) -> &'static str {
+        if self.scoped_rules.iter().flatten().any(|rule| rule.scope.nets.is_some()) {
+            return NET_FORMAT;
+        }
         let board = self.board.as_ref().is_some_and(|board| board.values.has_hole_limits());
         let classes = self.net_classes.iter().flatten().any(|class| net_classes::has_hole_limits(&class.rules));
         if board || classes { HOLE_FORMAT } else { FORMAT }
@@ -246,7 +259,8 @@ impl RuleSet {
     fn validate_fields(&self) -> Result<(), String> {
         let required = self.required_format();
         if self.format != required {
-            return Err(format!("Rule set format \"{}\" does not match the rules; expected {required}.", self.format));
+            let reason = if required == NET_FORMAT { " for scope.nets" } else { "" };
+            return Err(format!("Rule set format \"{}\" does not match the rules; expected {required}{reason}.", self.format));
         }
         if self.source_board.is_nil() {
             return Err("A rule set needs the ID of the board it came from.".into());
@@ -267,14 +281,19 @@ impl RuleSet {
 
     /// Write the canonical text, stopping once it passes 1 MiB.
     fn write_bounded<W: Write>(&self, inner: W) -> Result<W, String> {
-        let mut writer = BoundedWriter::new(inner, MAX_BYTES);
-        let written = serde_json::to_writer_pretty(&mut writer, self).map_err(|error| error.to_string());
-        let written = written.and_then(|()| writer.write_all(b"\n").map_err(|error| error.to_string()));
-        if writer.exceeded {
-            return Err("Rule set exceeds 1 MiB.".into());
-        }
-        written.map(|()| writer.inner)
+        write_document(self, inner, "Rule set")
     }
+}
+
+/// Canonical text for a rule set or a template, including the final newline in the size limit.
+fn write_document<W: Write>(document: &impl Serialize, inner: W, label: &str) -> Result<W, String> {
+    let mut writer = BoundedWriter::new(inner, MAX_BYTES);
+    let written = serde_json::to_writer_pretty(&mut writer, document).map_err(|error| error.to_string());
+    let written = written.and_then(|()| writer.write_all(b"\n").map_err(|error| error.to_string()));
+    if writer.exceeded {
+        return Err(format!("{label} exceeds 1 MiB."));
+    }
+    written.map(|()| writer.inner)
 }
 
 /// Check one class's dimensions, thermal settings and spacing to other classes. Whether the other
@@ -304,10 +323,8 @@ fn validate_scoped_rules(rules: &[ScopedRule]) -> Result<(), String> {
 }
 
 impl BoardView<'_> {
-    /// The rules of this board and its project as a portable document called `name`. Classes and
-    /// rules are listed in ascending ID order. A board without saved rules of its own omits the
-    /// `board` section, because built-in defaults are not a choice made for it.
-    pub fn rule_set(self, name: &str) -> Result<RuleSet, String> {
+    /// Build and field-validate the rule set without enforcing the 1 MiB rule-set size limit.
+    pub(super) fn build_rule_set(self, name: &str) -> Result<RuleSet, String> {
         let project = self.project();
         let mut classes: Vec<_> = project.net_classes().definitions.iter().map(ClassRules::of).collect();
         classes.sort_by_key(|class| class.id);
@@ -322,7 +339,16 @@ impl BoardView<'_> {
             scoped_rules: Some(rules),
         };
         set.format = set.required_format().into();
-        set.validate()?;
+        set.validate_fields()?;
+        Ok(set)
+    }
+
+    /// The rules of this board and its project as a portable document called `name`. Classes and
+    /// rules are listed in ascending ID order. A board without saved rules of its own omits the
+    /// `board` section, because built-in defaults are not a choice made for it.
+    pub fn rule_set(self, name: &str) -> Result<RuleSet, String> {
+        let set = self.build_rule_set(name)?;
+        set.write_bounded(std::io::sink())?;
         Ok(set)
     }
 }
@@ -331,7 +357,7 @@ impl BoardView<'_> {
 pub(crate) fn document_schema() -> Value {
     json!({
         "type":"object", "required":["format","name","source_board"],
-        "properties":{"format":{"type":"string","enum":[FORMAT, HOLE_FORMAT]}},
-        "description":format!("A complete {FORMAT} document, or {HOLE_FORMAT} with drill or slot limits")
+        "properties":{"format":{"type":"string","enum":[FORMAT, HOLE_FORMAT, NET_FORMAT]}},
+        "description":format!("A complete {FORMAT} document, {HOLE_FORMAT} with drill or slot limits, or {NET_FORMAT} with net scopes")
     })
 }

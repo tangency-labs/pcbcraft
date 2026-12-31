@@ -188,7 +188,7 @@ pub struct ClassPairContribution {
 
 /// Evaluate relationships only where authored operands exist, except supported geometry bounds.
 /// Missing preferences remain unspecified; this never inserts board/built-in policy into a class.
-pub(super) fn relationships(values: &Rules) -> Vec<(Vec<Property>, &'static str)> {
+pub(crate) fn relationships(values: &Rules) -> Vec<(Vec<Property>, &'static str)> {
     use Property::*;
     let mut result = Vec::new();
     for (min, max) in [
@@ -355,7 +355,7 @@ impl Project {
                 |source| match source {
                     crate::board::rules::Source::Builtin => Source::Builtin,
                     crate::board::rules::Source::Board { rule } => Source::Board { rule: *rule },
-                    crate::board::rules::Source::Request => Source::Request,
+                    crate::board::rules::Source::Request | crate::board::rules::Source::FabricationProfile { .. } => Source::Request,
                 },
             );
             let mut candidates = vec![Contribution { source: base_source, value_nm: base }];

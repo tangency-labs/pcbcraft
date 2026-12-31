@@ -68,7 +68,7 @@ pub fn trace_guide(samples: &[Point], width_nm: i64) -> Option<Vec<Point>> {
 /// `request.target`. The request must use walkaround mode, the 45° posture and no `previous`
 /// route; `flipped` does not apply, because the trace chooses every elbow. A trace needing more
 /// than 256 vertices gives an incomplete plan with nothing to add. Otherwise the outcome and its
-/// points follow the walkaround contract: reached, blocked at the last legal point, incomplete
+/// points follow the walkaround contract: reached, blocked at the nearest legal point, incomplete
 /// when the probe budget runs out, or canceled.
 pub fn trace(query: &ClearanceQuery, request: &Request, samples: &[Point], budget: usize, cancel: &dyn Fn() -> bool) -> Result<Plan, CommandError> {
     validate(query, request, samples, budget)?;
@@ -102,6 +102,9 @@ fn validate(query: &ClearanceQuery, request: &Request, samples: &[Point], budget
     }
     if !request.previous.is_empty() {
         return Err(CommandError::InvalidParams("A pointer trace replaces a previous route; give one or the other.".into()));
+    }
+    if !request.replacements.is_empty() || !request.via_moves.is_empty() {
+        return Err(CommandError::InvalidParams("A pointer trace cannot carry prior displacements.".into()));
     }
     if samples.len() > MAX_PATH_POINTS || samples.iter().any(|point| !crate::wire::valid_point(point)) {
         return Err(CommandError::InvalidParams("A pointer trace must contain at most 256 bounded board points.".into()));

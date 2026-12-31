@@ -86,10 +86,13 @@ pub(crate) fn set_schema() -> Value {
     json!({"type":"array","maxItems":MAX_CLASSES,"uniqueItems":true,"items":{"type":"string","format":"uuid"}})
 }
 
-/// Parse typed class-set parameters; catalog membership is checked by the resolver.
+/// Bound the array before deserializing UUIDs; catalog membership is checked by the resolver.
 pub(crate) fn parse_set(value: &Value) -> Result<Vec<Uuid>, CommandError> {
-    let ids: Vec<Uuid> = serde_json::from_value(value.clone()).map_err(|e| CommandError::InvalidParams(e.to_string()))?;
-    if ids.len() > MAX_CLASSES || ids.iter().any(Uuid::is_nil) || ids.iter().collect::<BTreeSet<_>>().len() != ids.len() {
+    if value.as_array().is_some_and(|ids| ids.len() > MAX_CLASSES) {
+        return Err(CommandError::InvalidParams("Class sets require unique non-nil UUIDs within the catalog limit.".into()));
+    }
+    let ids = Vec::<Uuid>::deserialize(value).map_err(|e| CommandError::InvalidParams(e.to_string()))?;
+    if ids.iter().any(Uuid::is_nil) || ids.iter().collect::<BTreeSet<_>>().len() != ids.len() {
         return Err(CommandError::InvalidParams("Class sets require unique non-nil UUIDs within the catalog limit.".into()));
     }
     Ok(ids)
@@ -125,6 +128,11 @@ impl Session {
         };
         if let Some(removal) = removal {
             // Rebinding never rewrites a rule's scope: the author changes or removes the rule.
+            if let Some(directive) =
+                original.schematic_directives().iter().find(|d| d.entries.contains(&crate::directives::Entry::Class { class: id }))
+            {
+                return Err(CommandError::InvalidParams(format!("Schematic directive {} still names this class.", directive.id)));
+            }
             let rules = crate::design_rules::referencing(original, id);
             if !rules.is_empty() {
                 let ids: Vec<_> = rules.iter().map(Uuid::to_string).collect();

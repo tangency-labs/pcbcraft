@@ -48,10 +48,13 @@ impl Sheet {
         self.state["project"]["schematic"]["symbols"].as_array().cloned().unwrap_or_default()
     }
 
-    /// Place a bundled resistor centred at `at` and return its symbol ID.
+    /// Place a bundled resistor centred at `at`, unconnected from pins it touches, and return its symbol ID.
     fn resistor(&mut self, at: Value, rotation: i64) -> String {
         let before: Vec<_> = self.symbols().iter().map(|symbol| symbol["id"].clone()).collect();
-        self.apply(pcbcraft_engine::PLACE_SYMBOL, json!({"definition":"resistor","x_nm":at["x_nm"],"y_nm":at["y_nm"],"rotation":rotation}));
+        self.apply(
+            pcbcraft_engine::PLACE_SYMBOL,
+            json!({"definition":"resistor","x_nm":at["x_nm"],"y_nm":at["y_nm"],"rotation":rotation,"connect_pins":false}),
+        );
         let placed = self.symbols().into_iter().find(|symbol| !before.contains(&symbol["id"])).expect("a new symbol");
         placed["id"].as_str().unwrap().to_owned()
     }
@@ -63,8 +66,9 @@ impl Sheet {
         json!({"x_nm": pin["x_nm"], "y_nm": pin["y_nm"]})
     }
 
-    /// The index of the inspected net holding this pin, after checking that the exported
-    /// netlist and the no-connect check agree on whether the pin is connected.
+    /// The index of the inspected net holding this pin, after checking that the no-connect
+    /// check agrees on whether the pin is connected. The exported netlist lists the pin as
+    /// unconnected when it has no net or only an unnamed placeholder group of wire stubs.
     fn net(&mut self, symbol: &str, terminal: &str) -> Option<usize> {
         let reference = json!({"symbol": symbol, "terminal": terminal});
         let nets = self.state["project"]["schematic"]["netlist"]["nets"].as_array().cloned().unwrap_or_default();
@@ -81,7 +85,8 @@ impl Sheet {
             .unwrap()
             .iter()
             .any(|finding| finding["rule"] == "unconnected_pin" && finding["target"] == target);
-        assert_eq!(net.is_none(), floating, "netlist export disagrees for {reference}");
+        let placeholder = net.is_some_and(|index| nets[index]["placeholder"] == json!(true));
+        assert_eq!(net.is_none() || placeholder, floating, "netlist export disagrees for {reference}");
         assert_eq!(net.is_none(), warned, "no-connect check disagrees for {reference}");
         net
     }
@@ -151,7 +156,7 @@ fn moving_a_part_off_a_wire_disconnects_its_pin() {
     assert!(sheet.net(&r1, "2").is_some(), "a plain move keeps its wire attached, as a drag does");
 }
 
-/// Two pin ends placed on the same point stay apart until joined: `schematic.draw_wire`
+/// Two pin ends placed on the same point with `connect_pins` off stay apart until joined: `schematic.draw_wire`
 /// joins them with a zero-length wire, which survives moving both parts together and goes
 /// when one part is rotated away with `disconnect`.
 #[test]

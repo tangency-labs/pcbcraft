@@ -10,11 +10,16 @@ thread_local! {
 }
 
 impl Bodies {
+    /// Place the embedded models of a board, importing those the worker does not hold yet through
+    /// `read`. At most `imports` models are in flight, two when it is absent, and no import is
+    /// left running on return. The limit changes when a model is imported, never which
+    /// occurrences fit the triangle budget. A `read` that rejects stops the build with its error.
     pub(in crate::render_workspace) async fn embedded(
         models: Vec<PlacedModel>,
         stock: &BoardMesh,
         thickness: i64,
         read: &Function,
+        imports: Option<u32>,
     ) -> Result<Self, JsValue> {
         let mut bounds = Bounds::EMPTY;
         for &[x, y, z] in &stock.positions_nm {
@@ -24,12 +29,16 @@ impl Bodies {
         let mut remaining = MAX_TRIANGLES;
         let mut next = BTreeMap::new();
         let catalog = Catalog::default();
-        // Submit at most two imports concurrently. Consume them in placement order
-        // so scheduling cannot affect which occurrences fit the triangle budget.
+        // Submit at most two imports concurrently, or the diagnostic limit. Consume them in
+        // placement order so scheduling cannot affect which occurrences fit the triangle budget.
         let mut pending_count: usize = models.iter().map(|m| m.placements.len()).sum();
-        let mut jobs = models.into_iter().map(|model| {
+        // A model used both ways is listed twice and imported once: its second entry finds the mesh in
+        // `next`, or is skipped when the first one failed or did not fit.
+        let mut seen = std::collections::BTreeSet::new();
+        let jobs = models.into_iter().map(|model| {
+            let first = seen.insert(model.group_key());
             let cached = PREVIOUS.with_borrow(|old| old.get(&model.group_key()).cloned());
-            let job = if cached.is_none() && model.is_embedded() && model.record.geometry.size_bytes <= 16 * 1024 * 1024 {
+            let job = if first && cached.is_none() && model.is_embedded() && model.record.geometry.size_bytes <= 16 * 1024 * 1024 {
                 model.read(&catalog).ok().and_then(|bytes| {
                     read.call2(&JsValue::UNDEFINED, &JsValue::from_str(&model.record.geometry.sha256), &Uint8Array::from(bytes.as_ref()))
                         .ok()?
@@ -42,21 +51,20 @@ impl Bodies {
             };
             (model, cached, job)
         });
-        let mut prefetched = None;
+        let mut jobs = Ahead::new(jobs, imports);
         let mut status = Ok(());
         while remaining > 0 {
-            let Some((model, cached, job)) = prefetched.take().or_else(|| jobs.next()) else { break };
+            let Some((model, cached, job)) = jobs.next() else { break };
             let count = model.placements.len();
             pending_count -= count;
-            let key = model.group_key();
-            let local = if let Some(local) = cached {
+            let local = if let Some(local) = cached.or_else(|| next.get(&model.group_key()).cloned()) {
                 local
             } else {
                 let Some(job) = job else {
                     result.skipped += count;
                     continue;
                 };
-                prefetched = jobs.next();
+                jobs.fill();
                 let data = match job.await {
                     Ok(data) => data,
                     Err(error) => {
@@ -80,13 +88,15 @@ impl Bodies {
             if kept > 0 {
                 remaining -= kept * local.len();
                 next.insert(model.group_key(), Arc::clone(&local));
-                result.groups.insert(key, Group { local, placements: model.placements[..kept].to_vec() });
+                result.place(&model, local, kept);
             }
         }
-        // The next import may already be running when this model fills the budget
-        // or fails. Drain only that job, without advancing the lazy iterator.
-        if let Some((_, _, Some(job))) = prefetched {
-            let _ = job.await;
+        // Later imports may already be running when this model fills the budget
+        // or fails. Drain only those jobs, without advancing the lazy iterator.
+        for (_, _, job) in jobs.started() {
+            if let Some(job) = job {
+                let _ = job.await;
+            }
         }
         status?;
         result.skipped += pending_count;

@@ -541,6 +541,59 @@ fn annotation_apply_recovers_rename_without_recording_the_token() {
     assert_eq!(recovered.project.components().next().unwrap().reference(), "R1");
 }
 
+/// Adoption recovers the exact pinned documents, never the spent review token.
+#[test]
+fn adoption_preview_token_does_not_enter_recovery_records() {
+    use pcbcraft_engine::{
+        authoring::{
+            Item, Kind,
+            publishing::{new_library, prepare},
+        },
+        library::sources::{APPLY_ADOPTION, LOAD, PREVIEW_ADOPTION, symbol_digest},
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let manifest = new_library("recover-demo", "Recover demo", "MIT OR Apache-2.0").unwrap();
+    let first = prepare(Arc::new(Item::new(Kind::Symbol).unwrap()), &manifest, 0, None, false).unwrap();
+    let mut next = first.item().as_ref().clone();
+    next.name = "Renamed for recovery".into();
+    let second = prepare(Arc::new(next), &manifest, 1, Some(1), false).unwrap();
+    let mut documents = first.documents().clone();
+    documents.extend(second.documents().clone());
+    documents.insert("library.json".into(), manifest);
+    let mut session = Session::default();
+    session.apply("project.new", &json!({})).unwrap();
+    session.execute(LOAD, &json!({"source":"recover-demo","documents":documents})).unwrap();
+    let item = first.item();
+    let symbol = session.libraries().symbol(&item.library, &item.id, item.revision).unwrap();
+    session
+        .apply(
+            PLACE_SYMBOL,
+            &json!({"library":symbol.library,"definition":symbol.id,"definition_revision":symbol.revision(),
+        "definition_digest":symbol_digest(&symbol).unwrap(),"x_nm":0,"y_nm":0,"expected_revision":session.revision()}),
+        )
+        .unwrap();
+    let id = session.project().unwrap().components().next().unwrap().id();
+    let revision = session.revision();
+    let recorder = Arc::new(JournalRecorder::start(dir.path().to_owned(), "entry".to_owned()).unwrap());
+    session.observe_edits(Some(recorder.clone()));
+    let mut params = json!({"instances":[id],"expected_revision":revision});
+    let review = session.execute(PREVIEW_ADOPTION, &params).unwrap();
+    params["preview"] = review["preview"].clone();
+    session.execute(APPLY_ADOPTION, &params).unwrap();
+    session.observe_edits(None);
+    Arc::try_unwrap(recorder).unwrap().finish().unwrap();
+    let bytes = fs::read(entry_file(dir.path(), "entry", "journal")).unwrap();
+    let mut frames = bytes.strip_prefix(MAGIC).unwrap();
+    read_frame(&mut frames).unwrap().unwrap();
+    let (record, _) = decode_record(&read_frame(&mut frames).unwrap().unwrap()).unwrap();
+    assert_eq!(record.command, APPLY_ADOPTION);
+    assert_eq!(record.params, json!({"instances":[id],"expected_revision":revision}));
+    assert!(read_frame(&mut frames).unwrap().is_none());
+    let recovered = recover(dir.path(), "entry").unwrap();
+    assert_eq!(recovered.stop, None);
+    assert_eq!(recovered.documents, encode_documents(session.snapshot().unwrap()).unwrap());
+}
+
 /// A journal with the given edits applied on top of a new project, and the documents after each.
 fn journal_with(dir: &Path, edits: usize) -> (EditJournal, Vec<Documents>) {
     let mut session = Session::default();
@@ -2647,6 +2700,16 @@ fn snapshot_republishes_when_non_empty_journal_returns_to_base_with_damaged_reco
     assert_eq!(journal.snapshot(state_a), Ok(false));
 }
 
+/// Verify a document-byte overflow diagnostic, allowing an optional `<path>: ` prefix.
+fn assert_document_overflow(error: &str) {
+    let maximum = pcbcraft_engine::persistence::MAX_DOCUMENT_BYTES;
+    let prefix = format!("limit document_bytes ({maximum}) exceeded: count ");
+    let valid = error
+        .split_once(&prefix)
+        .is_some_and(|(path, count)| (path.is_empty() || path.ends_with(": ")) && count.parse::<usize>().is_ok_and(|count| count > maximum));
+    assert!(valid, "unexpected error: {error}");
+}
+
 /// Coalescing consecutive edits keeps earlier pending edits until the replacement encodes: if the
 /// newest edit fails to encode, the newest encodable pending edit is still recorded and the fault
 /// for the failed edit is reported; if the newest edit encodes, only it is written.
@@ -2675,7 +2738,7 @@ fn coalescing_keeps_newest_encodable_edit_when_replacement_fails_to_encode() {
 
     record(dir.path(), "entry", &mailbox, &|| {}, None).unwrap();
     let err = rx.recv().unwrap().unwrap_err();
-    assert!(err.contains("size limit"), "unexpected error: {err}");
+    assert_document_overflow(&err);
     assert_eq!(mailbox.state.lock().unwrap().fault.as_ref().map(|f| f.message.as_str()), Some(err.as_str()));
 
     let recovered = recover(dir.path(), "entry").unwrap();
@@ -2750,7 +2813,7 @@ fn compaction_keeps_newest_encodable_state_when_latest_fails_to_encode() {
     record(dir.path(), "entry", &mailbox, &|| {}, None).unwrap();
     a_rx.recv().unwrap().unwrap();
     let err = rx.recv().unwrap().unwrap_err();
-    assert!(err.contains("size limit"), "unexpected error: {err}");
+    assert_document_overflow(&err);
     assert_eq!(mailbox.state.lock().unwrap().fault.as_ref().map(|f| f.message.as_str()), Some(err.as_str()));
 
     let recovered = recover(dir.path(), "entry").unwrap();
@@ -2814,7 +2877,7 @@ fn multi_compaction_fallback_covers_only_retained_candidates() {
     record(dir.path(), "entry", &mailbox, &|| {}, None).unwrap();
     a_rx.recv().unwrap().unwrap();
     let err = rx.recv().unwrap().unwrap_err();
-    assert!(err.contains("size limit"), "unexpected error: {err}");
+    assert_document_overflow(&err);
     assert_eq!(mailbox.state.lock().unwrap().fault.as_ref().map(|f| f.message.as_str()), Some(err.as_str()));
 
     let recovered = recover(dir.path(), "entry").unwrap();
@@ -2863,8 +2926,8 @@ fn explicit_opened_reusing_same_arc_never_steals_compacted_fallbacks() {
     mailbox.close(None);
 
     record(dir.path(), "entry", &mailbox, &|| {}, None).unwrap();
-    assert!(rx1.recv().unwrap().unwrap_err().contains("size limit"));
-    assert!(rx2.recv().unwrap().unwrap_err().contains("size limit"));
+    assert_document_overflow(&rx1.recv().unwrap().unwrap_err());
+    assert_document_overflow(&rx2.recv().unwrap().unwrap_err());
 
     // The compacted entry kept its own fallbacks and recorded `Burst 32`, rather than having them
     // stolen by the earlier explicit `Opened(shared_bad)`.
@@ -2967,7 +3030,7 @@ fn compaction_across_opened_writes_fallback_as_snapshot_and_closes_on_total_fail
 
     record(dir.path(), "entry", &mailbox, &|| {}, None).unwrap();
     old_rx.recv().unwrap().unwrap();
-    assert!(rx.recv().unwrap().unwrap_err().contains("size limit"));
+    assert_document_overflow(&rx.recv().unwrap().unwrap_err());
     let recovered = recover(dir.path(), "entry").unwrap();
     assert_eq!(recovered.stop, None);
     assert_eq!(recovered.project.name, "New Edit 1");
@@ -3014,7 +3077,7 @@ fn compaction_across_opened_writes_fallback_as_snapshot_and_closes_on_total_fail
 
     record(dir2.path(), "entry", &mailbox2, &|| {}, None).unwrap();
     init_rx.recv().unwrap().unwrap();
-    assert!(fail_rx.recv().unwrap().unwrap_err().contains("size limit"));
+    assert_document_overflow(&fail_rx.recv().unwrap().unwrap_err());
     after_rx.recv().unwrap().unwrap();
     let recovered2 = recover(dir2.path(), "entry").unwrap();
     assert_eq!(recovered2.stop, None);

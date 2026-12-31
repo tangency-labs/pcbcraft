@@ -1,10 +1,14 @@
 //! Source registration and background loading are application services, separate from project files.
 use crate::PcbApp;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) mod connection;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) mod git;
 pub(crate) mod items;
 pub(super) mod lifecycle;
 use pcbcraft_engine::library::sources::{self, NativeSource};
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{Value, json};
 use std::sync::{
     Arc,
     mpsc::{self, Receiver, TryRecvError},
@@ -16,6 +20,8 @@ pub(super) const STORAGE_KEY: &str = "pcbcraft.native-library-sources.v1";
 const MAX_STORAGE_BYTES: usize = 64 * 1024;
 /// Status of a library that loaded but would push the saved list past `MAX_STORAGE_BYTES`.
 pub(crate) const LIST_FULL_MESSAGE: &str = "Too many library folders to remember; remove one before adding another";
+/// Ends the status of a source whose folder could not be read while its last loaded library stays in use.
+const KEPT_LAST_LOADED: &str = " · Showing the library as last loaded. Refresh to try again.";
 
 /// Whether `registered` stays within `MAX_STORAGE_BYTES` with `registration` added, or replacing
 /// the registration of the same source. Free of `Sources`, so a worker can check a snapshot.
@@ -60,6 +66,12 @@ struct Job {
     /// Path of an empty folder picked for Add library. The worker sets it before returning
     /// `Ok(None)`, so the host offers **Create a library here** instead of an error (#728).
     empty: Option<Arc<std::sync::OnceLock<String>>>,
+    /// Whether this job came from the startup `pending` queue rather than an explicit user refresh.
+    #[cfg(not(target_arch = "wasm32"))]
+    startup: bool,
+    /// Exact saved `git-snapshot:...` locator checked by this job (for startup reopen or Git refresh).
+    #[cfg(not(target_arch = "wasm32"))]
+    git_locator: Option<String>,
 }
 
 /// None is a cancelled picker; a successful load carries parsed content and an optional personal locator.
@@ -71,10 +83,19 @@ type LoadResult = Result<Option<(Arc<NativeSource>, Option<String>, bool)>, Stri
 pub(super) struct Sources {
     pub(super) registered: Vec<Registration>,
     pending: Vec<Registration>,
+    // Verified offline snapshots that did not load on their own. Each stays here with its status
+    // until the offline restore installs it, a refresh replaces it or it is removed.
+    #[cfg(not(target_arch = "wasm32"))]
+    deferred: std::collections::BTreeMap<String, Arc<NativeSource>>,
     job: Option<Job>,
+    #[cfg(not(target_arch = "wasm32"))]
+    git: git::State,
     pub(super) statuses: std::collections::BTreeMap<String, String>,
     /// Display names for sources whose first read failed before they were registered.
     pub(super) failed_names: std::collections::BTreeMap<String, String>,
+    /// Sources whose last read failed while the catalog kept the library they last loaded. Held
+    /// apart from `statuses`, whose text a discarded or refused retry replaces.
+    kept: std::collections::BTreeMap<String, u64>,
     next: u64,
     #[cfg(target_arch = "wasm32")]
     last_browser_text: Option<String>,
@@ -90,7 +111,38 @@ pub(super) struct Sources {
     /// command can't cancel or confirm it before or after its review dialog opens.
     #[cfg(not(target_arch = "wasm32"))]
     item_delete_command: &'static str,
+    /// How many source reads have finished, whatever their outcome. Reads run one at a time,
+    /// so the running read is number `finished + 1`; see [`Self::running_read`].
+    finished: u64,
+    /// The latest finished reads, by ticket, oldest first and at most [`READ_OUTCOMES`] of them.
+    read_outcomes: std::collections::VecDeque<(u64, ReadOutcome)>,
 }
+
+/// What one finished source read left: the source's status (`None` when the source was
+/// removed) and, when that read made it available, the source's catalog row at that moment
+/// (name, counts and problems), so a later read can't change what is reported for this one.
+#[derive(Debug, Clone, Default)]
+pub(super) struct ReadOutcome {
+    pub(super) status: Option<String>,
+    pub(super) catalog: Option<Value>,
+}
+
+/// A source status cut to the 512 characters `inspect_editor.library_sources` shows. A status
+/// that ends with [`KEPT_LAST_LOADED`] keeps that note whole and loses the end of its error
+/// instead, so a long error can't hide that the items are the library as last loaded.
+#[cfg(not(target_arch = "wasm32"))]
+fn inspected_status(text: &str) -> String {
+    const LIMIT: usize = 512;
+    match text.strip_suffix(KEPT_LAST_LOADED) {
+        Some(error) if text.chars().count() > LIMIT => {
+            error.chars().take(LIMIT.saturating_sub(KEPT_LAST_LOADED.chars().count())).chain(KEPT_LAST_LOADED.chars()).collect()
+        }
+        _ => text.chars().take(LIMIT).collect(),
+    }
+}
+
+/// How many finished reads' outcomes [`Sources`] keeps for waited refreshes to collect.
+const READ_OUTCOMES: usize = 16;
 
 impl Sources {
     /// Remember browser names immediately, including Remove, rather than depending on a later
@@ -118,15 +170,24 @@ impl Sources {
                         && (cfg!(target_arch = "wasm32") || !r.path.is_empty())
                         && r.path.len() <= MAX_PATH_BYTES
                 }) && entries.iter().map(|r| &r.source).collect::<std::collections::BTreeSet<_>>().len() == entries.len()
-            })
-            .unwrap_or_default();
+            });
+        #[cfg(not(target_arch = "wasm32"))]
+        let valid = registered.is_some();
+        let registered = registered.unwrap_or_default();
         let pending = if cfg!(target_arch = "wasm32") { Vec::new() } else { registered.clone() };
         let statuses = if cfg!(target_arch = "wasm32") {
             registered.iter().map(|r| (r.source.clone(), "Needs reopening".into())).collect()
         } else {
             Default::default()
         };
-        Self { pending, registered, statuses, ..Self::default() }
+        Self {
+            #[cfg(not(target_arch = "wasm32"))]
+            git: git::State::restored(&registered, valid),
+            pending,
+            registered,
+            statuses,
+            ..Self::default()
+        }
     }
     /// Persist personal folder registrations on desktop and names/IDs on the browser; never cache definitions.
     pub(super) fn storage_text(&self) -> String {
@@ -171,14 +232,26 @@ impl Sources {
     /// transaction; errors and disconnects are reported to the registration that owns the request.
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn load_path(&mut self, source: String, path: String, ctx: &egui::Context, generation: u64) -> Result<(), String> {
+        self.load_path_inner(source, path, ctx, generation, false)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn load_path_inner(&mut self, source: String, path: String, ctx: &egui::Context, generation: u64, startup: bool) -> Result<(), String> {
         if self.job.is_some() || self.mutation.is_some() {
             return Err("A library read is already running".into());
         }
+        let git_locator = path.starts_with(git::PREFIX).then(|| path.clone());
         let (send, receive) = mpsc::channel();
         let ctx = ctx.clone();
+        let cache = self.git.cache_root();
         std::thread::Builder::new()
             .name("pcbcraft-native-library".into())
             .spawn(move || {
+                if let Some(text) = path.strip_prefix(git::PREFIX) {
+                    let _ = send.send(git::reopen(text, cache));
+                    ctx.request_repaint();
+                    return;
+                }
                 let root = std::path::Path::new(&path);
                 let writable = pcbcraft_storage::library::writable(root);
                 let result = pcbcraft_storage::library::load(root).map(|source| Some((Arc::new(source), Some(path), writable)));
@@ -187,7 +260,7 @@ impl Sources {
             })
             .map_err(|e| e.to_string())?;
         let previous_status = self.statuses.insert(source.clone(), "Loading…".into());
-        self.job = Some(Job { source, previous_status, receive, generation, installing: false, picked: None, empty: None });
+        self.job = Some(Job { source, previous_status, receive, generation, installing: false, picked: None, empty: None, startup, git_locator });
         Ok(())
     }
 
@@ -226,7 +299,17 @@ impl Sources {
             })
             .map_err(|e| e.to_string())?;
         let previous_status = self.statuses.insert(source.clone(), "Loading…".into());
-        self.job = Some(Job { source, previous_status, receive, generation, installing: false, picked: Some(picked), empty: Some(empty) });
+        self.job = Some(Job {
+            source,
+            previous_status,
+            receive,
+            generation,
+            installing: false,
+            picked: Some(picked),
+            empty: Some(empty),
+            startup: false,
+            git_locator: None,
+        });
         Ok(())
     }
 
@@ -284,8 +367,19 @@ impl Sources {
             });
         }
         let previous_status = self.statuses.insert(source.clone(), "Loading…".into());
-        self.job =
-            Some(Job { source, previous_status, receive, generation, installing: cfg!(not(target_arch = "wasm32")), picked: None, empty: None });
+        self.job = Some(Job {
+            source,
+            previous_status,
+            receive,
+            generation,
+            installing: cfg!(not(target_arch = "wasm32")),
+            picked: None,
+            empty: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            startup: false,
+            #[cfg(not(target_arch = "wasm32"))]
+            git_locator: None,
+        });
         Ok(())
     }
 
@@ -330,6 +424,76 @@ impl Sources {
         self.job.is_some()
     }
 
+    /// Only the entry that survived the failed read is read-only. A live load can replace
+    /// it between editor frames, before the next poll retires the old status.
+    pub(super) fn kept_last_loaded(&self, catalog: &sources::Catalog, source: &str) -> bool {
+        self.kept.get(source).is_some_and(|generation| catalog.source_generation(source) == Some(*generation))
+    }
+
+    /// Ignore a stale notice even when inspection immediately follows a live replacement.
+    pub(super) fn status(&self, catalog: &sources::Catalog, source: &str) -> Option<&str> {
+        let text = self.statuses.get(source)?;
+        if self.kept.contains_key(source) && !self.kept_last_loaded(catalog, source) && text.ends_with(KEPT_LAST_LOADED) {
+            return catalog.has_available_source(source).then_some("Available");
+        }
+        Some(text)
+    }
+
+    /// Report a read of `source` that installed nothing. The text is followed by
+    /// [`KEPT_LAST_LOADED`] while a failed read is recorded and the catalog still serves the
+    /// library last loaded, so the source row keeps saying what its items are.
+    fn report(&mut self, session: &pcbcraft_engine::Session, source: String, text: String) {
+        let kept = self.kept_last_loaded(session.libraries(), &source);
+        self.statuses.insert(source, if kept { text + KEPT_LAST_LOADED } else { text });
+    }
+
+    /// Report `source` available after its library was installed, ending any earlier failed read.
+    pub(super) fn set_available(&mut self, source: &str) {
+        self.kept.remove(source);
+        self.statuses.insert(source.into(), "Available".into());
+    }
+
+    /// The running read's ticket and source, if a read is running. Its ticket is at most
+    /// [`Self::finished_reads`] once it has finished, cancelled and discarded results included.
+    pub(super) fn running_read(&self) -> Option<(u64, &str)> {
+        self.job.as_ref().map(|job| (self.finished + 1, job.source.as_str()))
+    }
+
+    /// How many source reads have finished; compare a ticket from [`Self::running_read`].
+    pub(super) fn finished_reads(&self) -> u64 {
+        self.finished
+    }
+
+    /// What the read with `ticket` left when it finished, or `None` if that outcome is no longer
+    /// kept (or the read hasn't finished), when a caller falls back to the current state.
+    pub(super) fn read_outcome(&self, ticket: u64) -> Option<&ReadOutcome> {
+        self.read_outcomes.iter().find(|(done, _)| *done == ticket).map(|(_, outcome)| outcome)
+    }
+
+    /// The local folder reads for `inspect_editor.library_sources`: the source being read now
+    /// (`null` when none), and the status of every registered local folder (`Loading…` while
+    /// read, `Available`, or why it isn't). A caller needs no open project to follow a refresh.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn folder_status(&self, catalog: &sources::Catalog) -> Value {
+        let reading = self.job.as_ref().map(|job| job.source.as_str());
+        let sources: std::collections::BTreeMap<_, _> = self
+            .registered
+            .iter()
+            .filter(|r| !r.path.is_empty() && !r.path.starts_with(git::PREFIX))
+            .filter_map(|r| self.status(catalog, &r.source).map(|text| (&r.source, inspected_status(text))))
+            .collect();
+        json!({"reading": reading, "sources": sources})
+    }
+
+    /// End the running read, counting it as finished.
+    fn take_job(&mut self) -> Option<Job> {
+        let job = self.job.take();
+        if job.is_some() {
+            self.finished += 1;
+        }
+        job
+    }
+
     /// Shared desktop and live-editor exclusion. Adoption reads the catalog before editing
     /// the project, so even an ordinary refresh (not an install) must finish first.
     pub(super) fn command_refusal(&self, command: &str) -> Option<&'static str> {
@@ -354,8 +518,28 @@ impl Sources {
         let (send, receive) = mpsc::channel();
         let source = source.to_owned();
         let previous_status = self.statuses.insert(source.clone(), "Loading…".into());
-        self.job = Some(Job { source, previous_status, receive, generation, installing: false, picked: None, empty: None });
+        self.job = Some(Job {
+            source,
+            previous_status,
+            receive,
+            generation,
+            installing: false,
+            picked: None,
+            empty: None,
+            startup: false,
+            git_locator: None,
+        });
         move || send.send(Ok(None)).unwrap()
+    }
+
+    /// Hold a library deletion inspection open, without starting a filesystem worker. The release
+    /// reports a deletion of an unregistered folder, which changes nothing.
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(super) fn hold_mutation_for_test(&mut self) -> impl FnOnce() + use<> {
+        assert!(self.mutation.is_none());
+        let (send, receive) = mpsc::channel();
+        self.mutation = Some(lifecycle::Job { receive });
+        move || assert!(send.send(Ok(lifecycle::Outcome::Deleted { source: String::new(), path: String::new() })).is_ok())
     }
 
     /// Folder deletion owns separate mutation authority; an immutable publication can coexist
@@ -368,27 +552,151 @@ impl Sources {
     pub(super) fn remove(&mut self, source: &str, session: &mut pcbcraft_engine::Session) {
         self.registered.retain(|r| r.source != source);
         self.pending.retain(|r| r.source != source);
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.deferred.remove(source).is_some() {
+            // Removing an uninstalled peer changes the retry set, not the catalog generation.
+            self.git.retry_generation = None;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        self.git.cache_unverified.remove(source);
         self.statuses.remove(source);
         self.failed_names.remove(source);
+        self.kept.remove(source);
         let _ = session.execute(sources::REMOVE, &json!({"source":source}));
     }
 
-    /// Consume a worker result only while its registration request is still current.
-    /// Failed reads make sources unavailable; revision history limits preserve their prior
-    /// availability. Refreshes never change pinned project copies or project history.
-    /// Cancelled pickers restore their prior status only while the source request remains current.
-    fn poll(&mut self, session: &mut pcbcraft_engine::Session, ctx: &egui::Context) {
+    /// Record the cache verification verdict from a Git worker only if the saved registration
+    /// still points to the exact locator that the worker checked.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn record_git_cache_outcome(&mut self, source: &str, checked_locator: Option<&str>, cache_verified: Option<bool>) {
+        let (Some(verified), Some(checked_locator)) = (cache_verified, checked_locator) else {
+            return;
+        };
+        if !self.registered.iter().any(|r| r.source == source && r.path == checked_locator) {
+            return;
+        }
+        if verified {
+            self.git.cache_unverified.remove(source);
+        } else {
+            self.git.cache_unverified.insert(source.to_owned());
+        }
+    }
+
+    /// Preserve a saved startup registration whose ID is temporarily occupied by a live catalog
+    /// source so it can still restore offline if that occupant is later removed via the engine.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn park_occupied_startup(&mut self, source_id: &str, verified_git: Option<Arc<NativeSource>>, previous_status: Option<String>) {
+        if let Some(source) = verified_git {
+            self.git.cache_unverified.remove(source_id);
+            let deferred_bytes: usize = self.deferred.iter().filter(|(id, _)| id.as_str() != source_id).map(|(_, s)| s.bytes()).sum();
+            if deferred_bytes + source.bytes() <= sources::MAX_CATALOG_BYTES {
+                self.deferred.insert(source_id.to_owned(), source);
+                self.git.retry_generation = None;
+            } else if let Some(reg) = self.registered.iter().find(|r| r.source == source_id).cloned()
+                && !self.pending.iter().any(|r| r.source == source_id)
+            {
+                self.pending.push(reg);
+            }
+        } else if let Some(reg) = self.registered.iter().find(|r| r.source == source_id).cloned()
+            && !self.pending.iter().any(|r| r.source == source_id)
+            && !self.deferred.contains_key(source_id)
+        {
+            self.pending.push(reg);
+        }
+        if let Some(previous) = previous_status {
+            self.statuses.insert(source_id.to_owned(), previous);
+        } else {
+            self.statuses.remove(source_id);
+        }
+    }
+
+    /// Take the running read's result, if it has one, and apply it: install the source or record
+    /// why not in its status. Returns false where the rest of [`Self::poll`] (restoring deferred
+    /// Git sources and starting a pending read) waits for a later pass.
+    fn finish_read(&mut self, session: &mut pcbcraft_engine::Session, ctx: &egui::Context) -> bool {
         let result = self.job.as_ref().map(|job| job.receive.try_recv());
         if let Some(result) = result {
+            #[cfg(not(target_arch = "wasm32"))]
+            let active = if matches!(&result, Err(TryRecvError::Empty)) { None } else { self.git.active.take() };
+            #[cfg(not(target_arch = "wasm32"))]
+            let mode = if matches!(&result, Err(TryRecvError::Empty)) { git::WorkerMode::Direct } else { std::mem::take(&mut self.git.worker_mode) };
+            #[cfg(not(target_arch = "wasm32"))]
+            let cancelled = active.as_ref().is_some_and(|p| p.cancelled.load(std::sync::atomic::Ordering::Relaxed));
+            #[cfg(not(target_arch = "wasm32"))]
+            let cache_verified = if cancelled { None } else { active.as_ref().and_then(|p| p.cache_verified()) };
+            #[cfg(not(target_arch = "wasm32"))]
+            let result = if cancelled { Ok(Ok(None)) } else { result };
+            #[cfg(not(target_arch = "wasm32"))]
+            if mode == git::WorkerMode::Preview {
+                if let Some(job) = self.job.take() {
+                    self.finish_git_preview(session, job.source, job.generation, result);
+                    ctx.request_repaint();
+                }
+                return false;
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            if mode == git::WorkerMode::Save {
+                if let Some(job) = self.job.take() {
+                    self.finish_git_save(job.source, job.generation, result);
+                    ctx.request_repaint();
+                }
+                return false;
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            let preserve = active.is_some();
+            #[cfg(not(target_arch = "wasm32"))]
+            if preserve
+                && let Some(job) = &self.job
+                && !self.registered.iter().any(|r| r.source == job.source)
+                && let Some(old) = self.git.latest_attempt.replace(job.source.clone())
+                && old != job.source
+                && !self.registered.iter().any(|r| r.source == old)
+            {
+                self.statuses.remove(&old);
+            }
+            #[cfg(target_arch = "wasm32")]
+            let preserve = false;
             match result {
                 Ok(result) => {
-                    if let Some(job) = self.job.take()
+                    if let Some(job) = self.take_job()
                         && self.statuses.contains_key(&job.source)
                     {
-                        if job.generation != session.libraries().generation() {
-                            self.statuses.insert(job.source, "Library sources changed during loading; load this source again".into());
+                        #[cfg(not(target_arch = "wasm32"))]
+                        let startup_git_cache = !preserve
+                            && matches!(
+                                &result,
+                                Ok(Some((_, Some(path), false)))
+                                    if path.starts_with(git::PREFIX)
+                                        && self.registered.iter().any(|r| r.source == job.source && r.path == *path)
+                            );
+                        #[cfg(target_arch = "wasm32")]
+                        let startup_git_cache = false;
+                        #[cfg(not(target_arch = "wasm32"))]
+                        let occupied_startup =
+                            !preserve && (job.startup || job.git_locator.is_some()) && session.libraries().has_available_source(&job.source);
+                        #[cfg(not(target_arch = "wasm32"))]
+                        if occupied_startup {
+                            let verified_git =
+                                if startup_git_cache { if let Ok(Some((source, _, _))) = result { Some(source) } else { None } } else { None };
+                            self.park_occupied_startup(&job.source, verified_git, job.previous_status);
                             ctx.request_repaint();
-                            return;
+                            return false;
+                        }
+                        #[cfg(not(target_arch = "wasm32"))]
+                        self.record_git_cache_outcome(&job.source, job.git_locator.as_deref(), cache_verified);
+                        // An unrelated load can invalidate this job without replacing its entry.
+                        // Never attribute a late failure to an entry installed after the read began.
+                        if result.is_err()
+                            && !preserve
+                            && let Some(installed) = session.libraries().source_generation(&job.source)
+                            && installed <= job.generation
+                        {
+                            self.kept.insert(job.source.clone(), installed);
+                        }
+                        if job.generation != session.libraries().generation() && !startup_git_cache {
+                            self.report(session, job.source, "Library sources changed during loading; load this source again".into());
+                            ctx.request_repaint();
+                            return false;
                         }
                         let picked = job.picked.as_ref().and_then(|picked| picked.get().cloned());
                         let empty = job.empty.as_ref().and_then(|empty| empty.get().cloned());
@@ -404,25 +712,40 @@ impl Sources {
                                     if let Some(name) = picked {
                                         self.failed_names.insert(job.source.clone(), name);
                                     }
-                                    self.statuses.insert(job.source, LIST_FULL_MESSAGE.into());
+                                    self.report(session, job.source, LIST_FULL_MESSAGE.into());
                                 } else {
-                                    match session.install_library_source(&job.source, source) {
+                                    match session.install_library_source(&job.source, source.clone()) {
                                         Ok(()) => {
+                                            #[cfg(not(target_arch = "wasm32"))]
+                                            {
+                                                self.deferred.remove(&job.source);
+                                                self.git.cache_unverified.remove(&job.source);
+                                            }
+                                            self.pending.retain(|r| r.source != job.source);
                                             self.failed_names.remove(&job.source);
-                                            self.statuses.insert(job.source.clone(), "Available".into());
+                                            self.set_available(&job.source);
                                             if let Some(registration) = registration {
                                                 self.registered.retain(|r| r.source != job.source);
                                                 self.registered.push(registration);
                                             }
                                         }
                                         Err(error) => {
-                                            if !matches!(error, pcbcraft_engine::CommandError::CapExceeded(_)) {
+                                            #[cfg(not(target_arch = "wasm32"))]
+                                            if !preserve
+                                                && registration.is_some_and(|r| r.path.starts_with(git::PREFIX))
+                                                && self.deferred.values().map(|s| s.bytes()).sum::<usize>() + source.bytes()
+                                                    <= sources::MAX_CATALOG_BYTES
+                                            {
+                                                self.deferred.insert(job.source.clone(), source);
+                                                self.git.retry_generation = None;
+                                            }
+                                            if !preserve && !matches!(error, pcbcraft_engine::CommandError::CapExceeded(_)) {
                                                 session.mark_library_unavailable(&job.source);
                                             }
                                             if let Some(name) = picked {
                                                 self.failed_names.insert(job.source.clone(), name);
                                             }
-                                            self.statuses.insert(job.source, error.to_string());
+                                            self.report(session, job.source, error.to_string());
                                         }
                                     }
                                 }
@@ -439,36 +762,126 @@ impl Sources {
                                 }
                             }
                             Err(error) => {
-                                session.mark_library_unavailable(&job.source);
                                 if let Some(name) = picked {
                                     self.failed_names.insert(job.source.clone(), name);
                                 }
-                                self.statuses.insert(job.source, error);
+                                self.report(session, job.source, error);
                             }
                         }
                         ctx.request_repaint();
                     }
                 }
                 Err(TryRecvError::Disconnected) => {
-                    if let Some(job) = self.job.take()
+                    if let Some(job) = self.take_job()
                         && self.statuses.contains_key(&job.source)
                     {
-                        if job.generation != session.libraries().generation() {
-                            self.statuses.insert(job.source, "Library sources changed during loading; load this source again".into());
+                        #[cfg(not(target_arch = "wasm32"))]
+                        if !preserve && (job.startup || job.git_locator.is_some()) && session.libraries().has_available_source(&job.source) {
+                            self.park_occupied_startup(&job.source, None, job.previous_status);
                             ctx.request_repaint();
-                            return;
+                            return false;
                         }
-                        session.mark_library_unavailable(&job.source);
-                        self.statuses.insert(job.source, "Library reader disconnected".into());
+                        if job.generation != session.libraries().generation() {
+                            self.report(session, job.source, "Library sources changed during loading; load this source again".into());
+                            ctx.request_repaint();
+                            return false;
+                        }
+                        // A source already serving its last loaded library after a failed read keeps it.
+                        if !preserve && !self.kept_last_loaded(session.libraries(), &job.source) {
+                            session.mark_library_unavailable(&job.source);
+                        }
+                        self.report(session, job.source, "Library reader disconnected".into());
                     }
                 }
                 Err(TryRecvError::Empty) => ctx.request_repaint_after(std::time::Duration::from_millis(50)),
             }
         }
+        true
+    }
+
+    /// Consume a worker result only while its registration request is still current.
+    /// A folder that cannot be read, or whose content does not load as a library, keeps serving
+    /// the library it last loaded and reports the error with [`KEPT_LAST_LOADED`]; a source with
+    /// nothing loaded just reports the error. That failure stays recorded for
+    /// [`Self::kept_last_loaded`] while later retries are discarded or refused.
+    /// A loaded library the catalog refuses to install makes the source unavailable, except that
+    /// revision history limits preserve its prior availability. Refreshes never change pinned
+    /// project copies or project history.
+    /// Cancelled pickers restore their prior status only while the source request remains current.
+    fn poll(&mut self, session: &mut pcbcraft_engine::Session, ctx: &egui::Context) {
+        // Live commands can replace or remove an entry without going through this manager.
+        self.kept.retain(|id, generation| {
+            if session.libraries().source_generation(id) == Some(*generation) {
+                return true;
+            }
+            // A picker opened after replacement can still hold the obsolete notice for Cancel.
+            let available = session.libraries().has_available_source(id);
+            if let Some(job) = self.job.as_mut().filter(|job| job.source == *id)
+                && job.previous_status.as_deref().is_some_and(|text| text.ends_with(KEPT_LAST_LOADED))
+            {
+                job.previous_status = available.then(|| "Available".into());
+            }
+            if self.statuses.get(id).is_some_and(|text| text.ends_with(KEPT_LAST_LOADED)) {
+                if available {
+                    self.statuses.insert(id.clone(), "Available".into());
+                } else {
+                    self.statuses.remove(id);
+                }
+            }
+            false
+        });
+        // The read this pass may finish, by its ticket and source.
+        let finishing = self.job.as_ref().map(|job| (self.finished + 1, job.source.clone()));
+        let carry_on = self.finish_read(session, ctx);
+        // Record the finished read's outcome before the drain below can start another read of
+        // the same source and overwrite its status.
+        if let Some((ticket, source)) = finishing
+            && self.finished >= ticket
+        {
+            let status = self.statuses.get(&source).cloned();
+            let catalog = (status.as_deref() == Some("Available"))
+                .then(|| session.libraries().inspect().as_array().into_iter().flatten().find(|row| row["source"] == source.as_str()).cloned())
+                .flatten();
+            self.read_outcomes.push_back((ticket, ReadOutcome { status, catalog }));
+            while self.read_outcomes.len() > READ_OUTCOMES {
+                self.read_outcomes.pop_front();
+            }
+        }
+        if !carry_on {
+            return;
+        }
         #[cfg(not(target_arch = "wasm32"))]
-        if self.job.is_none() && self.mutation.is_none() && !self.pending.is_empty() {
-            let registration = self.pending.remove(0);
-            if let Err(error) = self.load_path(registration.source.clone(), registration.path, ctx, session.libraries().generation()) {
+        if self.job.is_none()
+            && !self.pending.iter().any(|r| !session.libraries().has_available_source(&r.source))
+            && !self.deferred.is_empty()
+            && self.git.retry_generation != Some(session.libraries().generation())
+        {
+            // Restore only deferred entries whose ID is not currently occupied by an available live
+            // source; occupied entries remain deferred so they can restore offline if that temporary
+            // occupant is later removed via the engine.
+            let ids: Vec<_> = self.deferred.keys().filter(|id| !session.libraries().has_available_source(id)).cloned().collect();
+            if !ids.is_empty() {
+                // The restore repeats its own passes while one installs anything. Record the generation
+                // only after the whole call; a later catalog change or a removal runs it again.
+                let mut errors = session.restore_git_sources(&mut self.deferred);
+                for id in ids {
+                    match errors.remove(&id) {
+                        Some(error) => {
+                            self.statuses.insert(id, error);
+                        }
+                        None => self.set_available(&id),
+                    }
+                }
+            }
+            self.git.retry_generation = Some(session.libraries().generation());
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.job.is_none()
+            && self.mutation.is_none()
+            && let Some(index) = self.pending.iter().position(|r| !session.libraries().has_available_source(&r.source))
+        {
+            let registration = self.pending.remove(index);
+            if let Err(error) = self.load_path_inner(registration.source.clone(), registration.path, ctx, session.libraries().generation(), true) {
                 self.statuses.insert(registration.source, error);
             }
         }
@@ -531,11 +944,34 @@ impl PcbApp {
     }
 
     /// Poll the shared catalog service once per root frame, independently of project replacement.
+    /// A successful reread of the captured folder lets a later publication retry update that entry.
     pub(super) fn poll_library_sources(&mut self, ctx: &egui::Context) {
         self.poll_library_mutation(ctx);
         let generation = self.session.libraries().generation();
         if !self.library_editors.publisher.busy() {
             self.library_sources.poll(&mut self.session, ctx);
+            #[cfg(not(target_arch = "wasm32"))]
+            if self.session.libraries().generation() != generation
+                && let Some(request) = self.library_editors.publisher.recovery.as_mut()
+                && self.session.libraries().source_generation(&request.source) == Some(self.session.libraries().generation())
+                && self.library_sources.registered.iter().any(|r| r.source == request.source && r.path == request.path)
+            {
+                request.generation = self.session.libraries().generation();
+            }
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(outcome) = self.library_sources.git.preview_outcome.take()
+            && let crate::Dialog::AddConnection(flow) = &mut self.dialog
+        {
+            flow.on_preview_outcome(outcome);
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(outcome) = self.library_sources.git.save_outcome.take() {
+            self.finish_connection_save(ctx, outcome);
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if !matches!(&self.dialog, crate::Dialog::AddConnection(flow) if flow.has_staged_preview()) {
+            self.library_sources.clear_staged_git_preview();
         }
         #[cfg(target_arch = "wasm32")]
         if let Err(error) = self.library_sources.persist_browser() {

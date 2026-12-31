@@ -9,11 +9,11 @@ mod tests;
 
 use crate::{Project, board::track};
 pub(crate) use commands::{clearances_schema, parse_clearances, parse_set, parse_thermal, rules_schema, set_schema, thermal_schema};
-pub(crate) use resolve::pair_clearance;
 pub use resolve::{
     ClassPairContribution, Conflict, Contribution, ContributionStatus, PairResolution, Resolution, Source, ThermalContribution, ThermalResolution,
     ThermalSetting,
 };
+pub(crate) use resolve::{pair_clearance, relationships};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
@@ -373,6 +373,11 @@ impl Catalog {
     /// Report whether any class carries authored electrical intent.
     pub(crate) fn has_authored_intent(&self) -> bool {
         self.definitions.iter().any(|class| !class.authored_intent.is_empty())
+    }
+
+    /// Whether any class carries a current or temperature-rise target, which needs a newer project header.
+    pub(crate) fn has_sizing(&self) -> bool {
+        self.definitions.iter().any(|class| class.authored_intent.has_sizing())
     }
 
     /// Whether any class carries thermal settings.

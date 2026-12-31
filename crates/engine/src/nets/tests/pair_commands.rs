@@ -227,7 +227,7 @@ fn pair_budget_refuses_growth_without_touching_undo_or_redo() {
     let mut large = edit(&"😀".repeat(MAX_PAIR_NAME_CHARS));
     large["expected_revision"] = json!(revision);
     let error = session.apply(UPDATE_PAIR, &large).unwrap_err();
-    assert!(matches!(&error, CommandError::CapExceeded(message) if message.contains("size limit")));
+    assert!(matches!(&error, CommandError::CapExceeded(message) if crate::limits::reports_document_overflow(message)), "{error}");
     large["dry_run"] = json!(true);
     assert_eq!(session.execute(UPDATE_PAIR, &large).unwrap_err(), error);
     assert_eq!(session.revision(), revision);
@@ -419,6 +419,7 @@ fn large_board_pair_registry_sizing_respects_the_poll_budget() {
         points: vec![crate::Point { x_nm: 0, y_nm: 0 }, crate::Point { x_nm: 10_000_000, y_nm: 0 }, crate::Point { x_nm: 0, y_nm: 10_000_000 }],
         holes: Vec::new(),
         options: crate::board::zones::Options::default(),
+        outline_tie: None,
     });
     let original_bytes = encode_documents(Arc::new(project)).unwrap();
     session.open_snapshot(decode_documents(&original_bytes).unwrap());

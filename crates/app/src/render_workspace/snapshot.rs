@@ -19,15 +19,13 @@ use super::{
     thumbnail::{CHORD_NM, MAX_RASTER_WORK, Raster, bounds},
 };
 
-/// Exact top-face drill centres, sorted in board/1 order for indexed measurements.
+/// Exact top-face drill centres, sorted in board/1 order for indexed measurements. They include
+/// blind vias from the top, whose holes the board solid leaves out.
 pub fn drill_centres(board: BoardView<'_>) -> Vec<[i64; 3]> {
-    let mut points: Vec<_> = pcbcraft_board_solid::round_drills(board)
-        .into_iter()
-        .map(|hole| {
-            let [x, y] = hole.center.0;
-            [x, y, 0]
-        })
-        .collect();
+    let blind =
+        board.vias().iter().filter(|via| via.span.is_some() && board.via_on_face(via, false)).map(|via| pcbcraft_board_solid::board1_xy(via.at));
+    let mut points: Vec<_> =
+        pcbcraft_board_solid::round_drills(board).into_iter().map(|hole| hole.center.0).chain(blind).map(|[x, y]| [x, y, 0]).collect();
     points.sort_unstable();
     points
 }
@@ -288,7 +286,7 @@ pub struct Snapshot {
 /// (the one the desktop 3D view draws) is reused; otherwise the same calculation the desktop's
 /// fill job runs is made here, synchronously, without saving anything. Removed pours stay
 /// removed, as on the desktop.
-fn current_fill(board: BoardView<'_>) -> (Option<Arc<Fill>>, Pours) {
+pub(super) fn current_fill(board: BoardView<'_>) -> (Option<Arc<Fill>>, Pours) {
     if board.zones().is_empty() {
         return (None, Pours::None);
     }

@@ -25,7 +25,7 @@ pub mod tolerance;
 mod value;
 pub use category::{Category, CategoryBinding, Field, FieldType, field_id};
 pub(crate) use definition::PartFormatError;
-pub use definition::{PartDefinition, PartLink};
+pub use definition::{CapacitorPolarity, PartDefinition, PartLink};
 pub use package::{
     MAX_MAP_REVIEW_FINDINGS, MAX_MAP_REVIEW_ID_BYTES, MAX_MAP_REVIEW_INVENTORY_ENTRIES, Package, PackageMapFinding, PackageMapFindingKind,
     PackageMapReview,
@@ -45,6 +45,8 @@ pub const CURRENT_PART_FORMAT: &str = "pcbcraft-part/6";
 /// Native format for parts whose packages carry a 3D model binding. Writers use it only while a
 /// binding is present; see [`PartDefinition::authored_format`].
 pub const BOUND_PART_FORMAT: &str = "pcbcraft-part/7";
+/// Generic part declaring a polarized capacitor, with or without package models.
+pub const POLARIZED_PART_FORMAT: &str = "pcbcraft-part/8";
 /// Maximum authored supply ranges per part, shared by draft editing, native decoding and the part/4 schema.
 pub const MAX_TERMINAL_RATINGS: usize = 128;
 /// Retained electrical-only records preserve their original encoding.
