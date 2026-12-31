@@ -1,6 +1,6 @@
 use super::*;
 use crate::{
-    Project, Session,
+    CommandError, Project, Session,
     persistence::{ENTRY_POINT, decode_documents, decode_packed, encode_documents, encode_packed},
     selection::Selection,
 };
@@ -308,22 +308,32 @@ fn exhausted_registry_preserves_the_project_revision_history_and_update_preview(
         generated_number: Some(MAX_RECORDS as u32 + 1),
         ..template
     });
-    assert_eq!(excessive.net_registry.validate(&excessive).unwrap_err(), "Net registry requires adopted occurrences and a bounded record count.");
+    assert_eq!(
+        excessive.net_registry.validate(&excessive).unwrap_err(),
+        format!("limit net_records ({MAX_RECORDS}) exceeded: count {}", MAX_RECORDS + 1)
+    );
     apply(&mut session, crate::board::update::PREVIEW_UPDATE, json!({}));
     let before = session.snapshot().unwrap();
+    let documents = crate::persistence::encode_documents(before.clone()).unwrap();
     let revision = session.revision();
     let report = session.board_update_report();
     let undo = session.undo.len();
     let redo = session.redo.len();
     let result =
         session.apply(crate::net_labels::ADD, &json!({"name":"REFUSED","style":"local","x_nm":0,"y_nm":25_400_000,"expected_revision":revision}));
-    assert!(matches!(result, Err(crate::CommandError::Unavailable(ref reason)) if reason == "Net identity registry is full."));
+    let error = result.unwrap_err();
+    assert!(
+        matches!(error, CommandError::Unavailable(ref message) if message == &format!("limit net_records ({MAX_RECORDS}) exceeded: count {}", MAX_RECORDS + 1)),
+        "{error}"
+    );
     assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
     assert_eq!(session.revision(), revision);
     assert_eq!((session.undo.len(), session.redo.len()), (undo, redo));
     assert_eq!(session.board_update_report(), report);
+    assert_eq!(crate::persistence::encode_documents(session.snapshot().unwrap()).unwrap(), documents);
 
     // Block preview must reconcile the same final candidate as an ordinary insertion.
+    let expected = format!("limit net_records ({MAX_RECORDS}) exceeded: count {}", MAX_RECORDS + 1);
     let mut block = Session::default();
     block.apply("project.new", &json!({})).unwrap();
     apply(&mut block, crate::net_labels::ADD, json!({"name":"NEW_NET","style":"local","x_nm":0,"y_nm":0}));
@@ -332,14 +342,14 @@ fn exhausted_registry_preserves_the_project_revision_history_and_update_preview(
     for dry_run in [true, false] {
         let params = json!({"text":text,"x_nm":0,"y_nm":25_400_000,"dry_run":dry_run,"expected_revision":revision});
         let refused = session.execute(crate::clipboard::blocks::INSERT, &params);
-        assert!(matches!(refused, Err(crate::CommandError::Unavailable(reason)) if reason == "Net identity registry is full."));
+        assert!(matches!(refused, Err(crate::CommandError::Unavailable(reason)) if reason == expected));
         assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
         assert_eq!(session.revision(), revision);
         assert_eq!((session.undo.len(), session.redo.len()), (undo, redo));
         assert_eq!(session.board_update_report(), report);
 
         let refused = session.apply(crate::clipboard::blocks::INSERT, &params);
-        assert!(matches!(refused, Err(crate::CommandError::Unavailable(reason)) if reason == "Net identity registry is full."));
+        assert!(matches!(refused, Err(crate::CommandError::Unavailable(reason)) if reason == expected));
         assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
         assert_eq!(session.revision(), revision);
         assert_eq!((session.undo.len(), session.redo.len()), (undo, redo));
@@ -488,7 +498,10 @@ fn canonical_creation_priority_explicit_selection_and_four_anchor_cap() {
     assert_eq!(explicit.fallbacks.first().unwrap().kind, AnchorKind::Label);
     let mut reserved = (1..=MAX_RECORDS as u128).map(Uuid::from_u128).collect();
     let error = reconcile::allocate(MAX_RECORDS, &mut reserved).unwrap_err();
-    assert!(matches!(error, crate::CommandError::Unavailable(ref reason) if reason == "Net identity registry is full."), "{error:?}");
+    assert!(
+        matches!(error, CommandError::Unavailable(ref message) if message == &format!("limit net_records ({MAX_RECORDS}) exceeded: count {}", MAX_RECORDS + 1)),
+        "{error}"
+    );
     assert_eq!(reserved.len(), MAX_RECORDS);
 }
 

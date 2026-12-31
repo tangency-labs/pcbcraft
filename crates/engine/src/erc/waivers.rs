@@ -1,7 +1,7 @@
 //! ERC findings a designer has reviewed and accepted, saved with the project.
 //!
 //! A waiver names one finding by its key and keeps a fingerprint of the circuit behind it: the pins
-//! on its net, a pin's type, or the voltages that were compared. While the fingerprint matches, the
+//! on its net, a pin's type, the names of a net, or the voltages that were compared. While the fingerprint matches, the
 //! finding is listed as waived and does not count. When the circuit changes, the finding counts
 //! again and the waiver is reported as stale. Rules apply waivers before they cut their lists, so
 //! a waiver also works for a finding beyond the detailed list.
@@ -23,7 +23,7 @@ pub const MAX_WAIVERS: usize = 1_000;
 /// Longest reason, in characters.
 pub const MAX_REASON: usize = 500;
 /// Longest finding key, in bytes.
-const MAX_KEY_LEN: usize = 256;
+pub(super) const MAX_KEY_LEN: usize = 256;
 /// Hexadecimal digits of a fingerprint.
 const FINGERPRINT_LEN: usize = 32;
 
@@ -89,6 +89,13 @@ pub enum Finding {
     VoltageRating(super::voltage_rating::Finding),
     /// A reversed polarized capacitor finding.
     CapacitorPolarity(super::capacitor_polarity::Finding),
+    MultipleNetNames(super::multiple_net_names::Finding),
+    /// A net with open-collector or open-emitter pins that lacks a pull resistor or other drive.
+    MissingPull(super::missing_pull::Finding),
+    /// A single-pin net (`single_pin_net`) or strict-only passive-only net (`passive_only_net`) finding.
+    NetPopulation(super::net_population::Finding),
+    /// A case-only or local/global label conflict.
+    LabelNames(super::label_names::Finding),
 }
 
 impl From<super::undriven_input::Finding> for Finding {
@@ -100,6 +107,18 @@ impl From<super::undriven_input::Finding> for Finding {
 impl From<super::multiply_driven::Finding> for Finding {
     fn from(finding: super::multiply_driven::Finding) -> Self {
         Self::MultiplyDriven(finding)
+    }
+}
+
+impl From<super::missing_pull::Finding> for Finding {
+    fn from(finding: super::missing_pull::Finding) -> Self {
+        Self::MissingPull(finding)
+    }
+}
+
+impl From<super::net_population::Finding> for Finding {
+    fn from(finding: super::net_population::Finding) -> Self {
+        Self::NetPopulation(finding)
     }
 }
 
@@ -124,8 +143,8 @@ pub(crate) struct Screen<'a> {
 }
 
 impl<'a> Screen<'a> {
-    pub(crate) fn new(waivers: &'a [Waiver]) -> Self {
-        Self { open: waivers.iter().map(|waiver| (waiver, false)).collect(), ..Self::default() }
+    pub(crate) fn new(waivers: impl IntoIterator<Item = &'a Waiver>) -> Self {
+        Self { open: waivers.into_iter().map(|waiver| (waiver, false)).collect(), ..Self::default() }
     }
 
     /// Whether a waiver without its finding so far, or a finding to record, is left to look for.
@@ -274,7 +293,7 @@ impl Session {
         }
         let mut screen = Screen { probe: Some(&finding), ..Screen::default() };
         for rule in super::rules() {
-            rule.screened(project, self.revision(), &mut screen);
+            rule.screened(project, self.revision(), true, &mut screen);
         }
         let Some(circuit) = screen.circuit else {
             let hint = if finding.sheet.is_none() && finding.key.starts_with("bus_") { " A bus finding also needs its sheet." } else { "" };

@@ -269,7 +269,8 @@ fn failed_opens_preserve_the_active_project_and_dirty_state() {
         documents.insert(path.to_owned(), serde_json::to_vec(&value).unwrap());
         cases.push((kind, encode_packed_documents(documents).unwrap()));
     }
-    cases.push(("size limit", vec![b' '; MAX_DOCUMENT_BYTES + 1]));
+    let size_error = format!("limit document_bytes ({MAX_DOCUMENT_BYTES}) exceeded: count {}", MAX_DOCUMENT_BYTES + 1);
+    cases.push((size_error.as_str(), vec![b' '; MAX_DOCUMENT_BYTES + 1]));
     for (kind, payload) in cases {
         fs::write(&invalid, payload).unwrap();
         let error = load(&invalid).err().unwrap();
@@ -278,6 +279,37 @@ fn failed_opens_preserve_the_active_project_and_dirty_state() {
         assert!(matches!(complete(&mut fixture.files, &mut fixture.session, Err(error)), Some(Update::Error(_))));
         assert!(Arc::ptr_eq(&before, &fixture.session.snapshot().unwrap()));
         assert_eq!(fixture.session.revision(), revision);
+        assert!(fixture.files.dirty(&fixture.session));
+    }
+}
+
+/// Opening a split entry directly names the rejected file without replacing the dirty project.
+#[test]
+fn oversized_split_entry_open_names_the_document_and_keeps_the_editor_state() {
+    let mut fixture = Fixture::open();
+    move_symbol(&mut fixture.session, "symbol-2", 0, STEP);
+    let before = fixture.session.snapshot().unwrap();
+    let revision = fixture.session.revision();
+    let target = fixture.files.saved.as_ref().unwrap().target.path().to_owned();
+    assert!(fixture.files.dirty(&fixture.session));
+
+    for name in [ENTRY_POINT, "project.pc"] {
+        let path = fixture.dir.path().join(name);
+        // Larger than the observed prefix: report the first excess byte, not the file length.
+        std::fs::File::create(&path).unwrap().set_len((MAX_DOCUMENT_BYTES + 4096) as u64).unwrap();
+        let (_, chosen) = normalize(&path).unwrap();
+        let expected = format!(
+            "Could not read project {}: limit document_bytes ({MAX_DOCUMENT_BYTES}) exceeded: count {}",
+            chosen.display(),
+            MAX_DOCUMENT_BYTES + 1
+        );
+        assert!(matches!(
+            complete(&mut fixture.files, &mut fixture.session, load(&path).map(Outcome::Opened)),
+            Some(Update::Error(error)) if error == expected
+        ));
+        assert!(Arc::ptr_eq(&before, &fixture.session.snapshot().unwrap()));
+        assert_eq!(fixture.session.revision(), revision);
+        assert_eq!(fixture.files.saved.as_ref().unwrap().target.path(), target.as_path());
         assert!(fixture.files.dirty(&fixture.session));
     }
 }

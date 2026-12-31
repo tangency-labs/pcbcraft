@@ -101,7 +101,11 @@ fn bare_board_migrates_to_current_folder_and_archive_bytes() {
 /// byte. Padding a valid document with whitespace does not change its canonical encoding.
 #[test]
 fn split_document_byte_boundary_is_inclusive() {
-    let canonical = documents(&session());
+    let session = session();
+    let before = session.snapshot().unwrap();
+    let revision = session.revision();
+    let history = (session.undo.len(), session.redo.len());
+    let canonical = documents(&session);
     let mut documents = canonical.clone();
     documents.get_mut(ENTRY_POINT).unwrap().resize(MAX_DOCUMENT_BYTES, b' ');
     assert_eq!(encode_documents(decode_documents(&documents).unwrap()).unwrap(), canonical);
@@ -110,11 +114,47 @@ fn split_document_byte_boundary_is_inclusive() {
         assert_eq!(encode_documents(decode_packed(&archive).unwrap().project).unwrap(), canonical);
     }
     documents.get_mut(ENTRY_POINT).unwrap().push(b' ');
-    assert_eq!(decode_documents(&documents).unwrap_err(), "project.json: document exceeds its size limit");
+    let expected = format!("{ENTRY_POINT}: limit document_bytes ({MAX_DOCUMENT_BYTES}) exceeded: count {}", MAX_DOCUMENT_BYTES + 1);
+    assert_eq!(decode_documents(&documents).unwrap_err(), expected);
     for prefix in ["", "wrapped/"] {
         let archive = zip_files(&documents, prefix, false);
-        assert_eq!(decode_packed(&archive).err().unwrap(), format!("{prefix}project.json: ZIP payload exceeds its size limit"));
+        assert_eq!(decode_packed(&archive).err().unwrap(), format!("{prefix}{expected}"));
     }
+    let entry = documents.remove(ENTRY_POINT).unwrap();
+    documents.insert("project.pc".into(), entry);
+    for prefix in ["", "wrapped/"] {
+        let archive = zip_files(&documents, prefix, false);
+        assert_eq!(
+            decode_packed(&archive).err().unwrap(),
+            format!("{prefix}project.pc: limit document_bytes ({MAX_DOCUMENT_BYTES}) exceeded: count {}", MAX_DOCUMENT_BYTES + 1)
+        );
+    }
+    assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
+    assert_eq!(session.revision(), revision);
+    assert_eq!((session.undo.len(), session.redo.len()), history);
+    assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), canonical);
+}
+
+/// The component-record bound is separate from the placed symbols and wires in the sheets.
+#[test]
+fn split_project_refuses_first_excess_part_instance_record() {
+    let mut docs = documents(&session());
+    let maximum = crate::schematic::MAX_SYMBOLS;
+    edit(&mut docs, ENTRY_POINT, |project| {
+        let components = project["components"].as_array_mut().unwrap();
+        let mut template = components[0].clone();
+        for index in components.len()..=maximum {
+            let number = index + 1;
+            template["id"] = json!(100_000 + number);
+            template["reference_number"] = json!(number);
+            template["reference"] = json!(format!("R{number}"));
+            components.push(template.clone());
+        }
+    });
+    assert_eq!(
+        decode_documents(&docs).unwrap_err(),
+        format!("{ENTRY_POINT}, sheets, board.json: limit part_instances ({maximum}) exceeded: count {}", maximum + 1)
+    );
 }
 
 /// Split and legacy forms retain identities, pin mappings, wire geometry and sheet names.
@@ -561,6 +601,25 @@ fn binary_project_assets_round_trip_in_their_own_manifest_list() {
     );
 }
 
+/// Oversized binary project assets are refused under the 8 MiB asset limit, never misreported as
+/// the 18 MiB JSON `document_bytes` cap, in both split-document and root/wrapped packed opens.
+#[test]
+fn oversized_binary_project_asset_never_reports_document_bytes() {
+    let path = format!("assets/{}", "a".repeat(64));
+    for size in [MAX_ASSET_BYTES + 1, MAX_DOCUMENT_BYTES + 1] {
+        let mut input = documents(&session());
+        input.insert(path.clone(), vec![0u8; size]);
+        let direct = decode_documents(&input).unwrap_err();
+        assert_eq!(direct, format!("{path}: asset payload is empty or exceeds its size limit"));
+        assert!(!direct.contains("document_bytes"), "{direct}");
+        for prefix in ["", "wrapped/"] {
+            let error = decode_packed(&zip_files(&input, prefix, false)).err().unwrap();
+            assert_eq!(error, format!("{prefix}{path}: asset payload is empty or exceeds its size limit"));
+            assert!(!error.contains("document_bytes"), "{error}");
+        }
+    }
+}
+
 /// ZIP links and payloads over per-part limits are refused before document adoption.
 #[test]
 fn rejects_links_oversized_parts_and_truncated_archives() {
@@ -569,10 +628,15 @@ fn rejects_links_oversized_parts_and_truncated_archives() {
         writer.add_symlink(path, "/tmp/elsewhere", SimpleFileOptions::default()).unwrap();
         assert!(decode_packed(&writer.finish().unwrap().into_inner()).err().unwrap().contains("unsupported ZIP entry"));
     }
-    for path in ["board.json", "__MACOSX/._project.json", "sheets/.DS_Store"] {
+    for path in ["board.json", "__MACOSX/project.json", "sheets/.DS_Store"] {
         let mut d = documents(&session());
         d.insert(path.to_owned(), vec![b' '; MAX_DOCUMENT_BYTES + 1]);
-        assert!(decode_packed(&zip_files(&d, "", false)).err().unwrap().contains("size limit"));
+        let error = decode_packed(&zip_files(&d, "", false)).err().unwrap();
+        if path == "board.json" {
+            assert_eq!(error, format!("{path}: limit document_bytes ({MAX_DOCUMENT_BYTES}) exceeded: count {}", MAX_DOCUMENT_BYTES + 1));
+        } else {
+            assert!(error.contains("size limit"), "{error}");
+        }
     }
     for path in ["__MACOSX/../outside", "sheets/../.DS_Store"] {
         let mut d = documents(&session());
@@ -660,6 +724,231 @@ fn drawing_sheet_formats_are_newer_than_releases_without_drawings() {
         let refused = refuse_newer_format("sheets/s.json", format, "pcbcraft-sheet/17").unwrap_err();
         assert!(refused.contains("saved by a newer PCBCraft"), "{format}: {refused}");
     }
+}
+
+/// A reader that predates panels can identify the newer envelope even when it cannot decode the recipe.
+#[test]
+fn panel_recipe_signals_a_newer_project_to_a_reader_up_to_86() {
+    use super::documents::{SIZING_PROJECT_FORMAT, refuse_newer_format};
+    let mut s = Session::default();
+    s.apply("project.new", &json!({"create_board":true})).unwrap();
+    let board = s.project().unwrap().board_target().unwrap().board;
+    apply(
+        &mut s,
+        crate::SET_OUTPUT_RECIPE,
+        json!({"recipe":Uuid::from_u128(1),"content":{
+            "name":"Panel","board":board,"units":"mm","file_stem":"panel","gerber_layers":[],"drill":true,
+            "panel":{"rows":1,"columns":2,"spacing_nm":1_000_000}
+        }}),
+    );
+    let saved = documents(&s);
+    let entry: Value = serde_json::from_slice(&saved[ENTRY_POINT]).unwrap();
+    let refused = refuse_newer_format(ENTRY_POINT, entry["format"].as_str().unwrap(), SIZING_PROJECT_FORMAT).unwrap_err();
+    assert_eq!(refused, newer(ENTRY_POINT, "pcbcraft-project/87", "pcbcraft-project/86"));
+}
+
+/// A project with sizing targets stays readable in project/86, advances to project/87 when a
+/// panel recipe is added and project/89 with directives. Reopen and clear each addition to
+/// recover the preceding format and bytes.
+#[test]
+fn project_with_sizing_target_and_panel_round_trips_and_keeps_format_86_readable() {
+    use super::documents::{SIZING_PROJECT_FORMAT, refuse_newer_format};
+    let mut s = Session::default();
+    s.apply("project.new", &json!({"create_board":true})).unwrap();
+    apply(&mut s, crate::net_labels::ADD, json!({"name":"VIN","style":"local","x_nm":0,"y_nm":0}));
+    apply(&mut s, crate::net_classes::CREATE, json!({"name":"Power","rules":{}}));
+    let (board, class_target, net_target) = {
+        use crate::nets::{AnchorKind, NetAddress};
+        let project = s.project().unwrap();
+        let board = project.board_target().unwrap().board;
+        let class_id = project.net_classes().definitions[0].id;
+        let label = project.net_labels().iter().find(|label| label.name == "VIN").unwrap();
+        let net_id = project.net_registry.records.iter().find(|r| r.primary.kind == AnchorKind::Label && r.primary.object == label.id).unwrap().id;
+        let net_address = NetAddress { project: project.id(), scope: project.net_scope(), net: net_id };
+        (board, json!({"kind":"net_class","project":project.id(),"class":class_id}), json!({"kind":"net","address":net_address}))
+    };
+    let class_intent = json!({"allowed_temperature_rise":{"value":"10","unit":"K"}});
+    let net_intent = json!({"maximum_continuous_current":{"value":"3","unit":"A"}});
+    apply(&mut s, crate::nets::intent::SET, json!({"version":1,"target":class_target,"intent":class_intent}));
+    apply(&mut s, crate::nets::intent::SET, json!({"version":1,"target":net_target,"intent":net_intent}));
+    let sizing_only = documents(&s);
+    assert_eq!(document_format(&sizing_only[ENTRY_POINT]).as_deref(), Some("pcbcraft-project/86"));
+    let reopened_86 = decode_documents(&sizing_only).unwrap();
+    assert_eq!(reopened_86.net_classes(), s.project().unwrap().net_classes());
+    assert_eq!(reopened_86.net_registry, s.project().unwrap().net_registry);
+    assert_eq!(encode_documents(reopened_86).unwrap(), sizing_only);
+
+    let recipe = Uuid::from_u128(0x87);
+    apply(
+        &mut s,
+        crate::SET_OUTPUT_RECIPE,
+        json!({"recipe":recipe,"content":{
+            "name":"Panel","board":board,"units":"mm","file_stem":"panel","gerber_layers":[],"drill":true,
+            "panel":{"rows":2,"columns":3,"spacing_nm":1_000_000,"rotations":[0,90]}
+        }}),
+    );
+    let combined = documents(&s);
+    assert_eq!(document_format(&combined[ENTRY_POINT]).as_deref(), Some("pcbcraft-project/87"));
+    let reopened = decode_documents(&combined).unwrap();
+    assert_eq!(reopened.net_classes(), s.project().unwrap().net_classes());
+    assert_eq!(reopened.net_registry, s.project().unwrap().net_registry);
+    assert_eq!(reopened.output_recipes(), s.project().unwrap().output_recipes());
+    assert_eq!(encode_documents(reopened.clone()).unwrap(), combined);
+    let mut reopened_session = Session::default();
+    reopened_session.open_snapshot(reopened);
+    let class_report = reopened_session.execute(crate::nets::intent::INSPECT, &json!({"version":1,"target":class_target})).unwrap();
+    let net_report = reopened_session.execute(crate::nets::intent::INSPECT, &json!({"version":1,"target":net_target})).unwrap();
+    assert_eq!(class_report["intent"]["allowed_temperature_rise"], json!({"value":"10","unit":"K"}));
+    assert_eq!(net_report["intent"]["maximum_continuous_current"], json!({"value":"3","unit":"A"}));
+
+    let refused_reader = refuse_newer_format(ENTRY_POINT, "pcbcraft-project/87", SIZING_PROJECT_FORMAT).unwrap_err();
+    assert_eq!(refused_reader, newer(ENTRY_POINT, "pcbcraft-project/87", "pcbcraft-project/86"));
+
+    let mut downgraded = combined.clone();
+    edit(&mut downgraded, ENTRY_POINT, |v| v["format"] = json!("pcbcraft-project/86"));
+    assert!(decode_documents(&downgraded).unwrap_err().contains("panel recipes require pcbcraft-project/87"));
+
+    let mut missing_panel = combined.clone();
+    edit(&mut missing_panel, ENTRY_POINT, |v| {
+        v["output_recipes"][0]["content"].as_object_mut().unwrap().remove("panel");
+    });
+    assert!(decode_documents(&missing_panel).unwrap_err().contains("panel recipes require pcbcraft-project/87"));
+
+    let project = s.project().unwrap();
+    let id = project.id();
+    let directive = crate::directives::Directive {
+        id: Uuid::from_u128(0x88),
+        net: project.net_registry.records[0].id,
+        entries: vec![crate::directives::Entry::Class { class: project.net_classes().definitions[0].id }],
+        topology_changed: false,
+    };
+    s.set_schematic_directives(id, s.revision(), vec![directive]).unwrap();
+    let with_directives = documents(&s);
+    assert_eq!(document_format(&with_directives[ENTRY_POINT]).as_deref(), Some("pcbcraft-project/89"));
+    let reopened = decode_documents(&with_directives).unwrap();
+    assert_eq!(reopened.output_recipes(), s.project().unwrap().output_recipes());
+    assert_eq!(reopened.schematic_directives(), s.project().unwrap().schematic_directives());
+    assert_eq!(encode_documents(reopened).unwrap(), with_directives);
+    s.set_schematic_directives(id, s.revision(), vec![]).unwrap();
+    assert_eq!(documents(&s), combined);
+
+    apply(&mut s, crate::SET_OUTPUT_RECIPE, json!({"recipe":recipe,"content":Value::Null}));
+    let without_panel = documents(&s);
+    assert_eq!(document_format(&without_panel[ENTRY_POINT]).as_deref(), Some("pcbcraft-project/86"));
+    assert_eq!(without_panel, sizing_only);
+}
+
+/// A project with sizing targets (/86) and a panel recipe (/87) advances to project/88 only when
+/// BOM-only parts are present, round-trips all three settings intact (including with either sizing
+/// or panel omitted), and returns to /87 and /86 as BOM-only parts and the panel are removed.
+#[test]
+fn project_with_sizing_panel_and_bom_only_parts_round_trips_format_88() {
+    use super::documents::{BOM_PARTS_PROJECT_FORMAT, PANEL_PROJECT_FORMAT, refuse_newer_format};
+    let mut s = Session::default();
+    s.apply("project.new", &json!({"create_board":true})).unwrap();
+    apply(&mut s, PLACE_SYMBOL, json!({"definition":"resistor","x_nm":0,"y_nm":0}));
+    apply(&mut s, crate::net_labels::ADD, json!({"name":"VIN","style":"local","x_nm":0,"y_nm":10_160_000}));
+    apply(&mut s, crate::net_classes::CREATE, json!({"name":"Power","rules":{}}));
+    let (board, component_id, class_target, net_target) = {
+        use crate::nets::{AnchorKind, NetAddress};
+        let project = s.project().unwrap();
+        let board = project.board_target().unwrap().board;
+        let component_id = project.components().next().unwrap().id();
+        let class_id = project.net_classes().definitions[0].id;
+        let label = project.net_labels().iter().find(|label| label.name == "VIN").unwrap();
+        let net_id = project.net_registry.records.iter().find(|r| r.primary.kind == AnchorKind::Label && r.primary.object == label.id).unwrap().id;
+        let net_address = NetAddress { project: project.id(), scope: project.net_scope(), net: net_id };
+        (board, component_id, json!({"kind":"net_class","project":project.id(),"class":class_id}), json!({"kind":"net","address":net_address}))
+    };
+
+    // Sizing targets select project/86.
+    let class_intent = json!({"allowed_temperature_rise":{"value":"10","unit":"K"}});
+    let net_intent = json!({"maximum_continuous_current":{"value":"3","unit":"A"}});
+    apply(&mut s, crate::nets::intent::SET, json!({"version":1,"target":class_target,"intent":class_intent}));
+    apply(&mut s, crate::nets::intent::SET, json!({"version":1,"target":net_target,"intent":net_intent}));
+    let sizing_only = documents(&s);
+    assert_eq!(document_format(&sizing_only[ENTRY_POINT]).as_deref(), Some("pcbcraft-project/86"));
+
+    // Adding a panel recipe advances to project/87 without using /88.
+    let recipe = Uuid::from_u128(0x88);
+    let panel_content = json!({
+        "name":"Panel","board":board,"units":"mm","file_stem":"panel","gerber_layers":[],"drill":true,
+        "panel":{
+            "rows":2,"columns":3,"spacing_nm":1_000_000,"rotations":[0,90],
+            "rails_nm":[4_000_000,0,0,0],"fiducials":[[2_000_000,2_000_000,1_000_000]],
+            "tooling_holes":[[6_000_000,2_000_000,2_000_000]]
+        }
+    });
+    apply(&mut s, crate::SET_OUTPUT_RECIPE, json!({"recipe":recipe,"content":panel_content}));
+    let sizing_and_panel = documents(&s);
+    assert_eq!(document_format(&sizing_and_panel[ENTRY_POINT]).as_deref(), Some("pcbcraft-project/87"));
+
+    // Attaching BOM-only parts advances to project/88 while keeping sizing targets and panel recipe.
+    let screw = json!({
+        "value":"M3 screw",
+        "quantity":4,
+        "manufacturer":"McMaster-Carr",
+        "mpn":"91292A113",
+        "description":"M3x8 socket head screw",
+        "fields":{"Cost":"$0.05"}
+    });
+    apply(&mut s, crate::part_instances::SET_FIELDS, json!({"edits":[{"component":component_id,"bom_parts":[screw]}]}));
+    let combined = documents(&s);
+    assert_eq!(document_format(&combined[ENTRY_POINT]).as_deref(), Some(BOM_PARTS_PROJECT_FORMAT));
+    assert_eq!(BOM_PARTS_PROJECT_FORMAT, "pcbcraft-project/88");
+
+    let reopened = decode_documents(&combined).unwrap();
+    assert!(has_current_write_formats(&combined, &reopened));
+    assert_eq!(reopened.net_classes(), s.project().unwrap().net_classes());
+    assert_eq!(reopened.net_registry, s.project().unwrap().net_registry);
+    assert_eq!(reopened.output_recipes(), s.project().unwrap().output_recipes());
+    assert_eq!(reopened.components().next().unwrap().bom_parts, s.project().unwrap().components().next().unwrap().bom_parts);
+    assert_eq!(encode_documents(reopened.clone()).unwrap(), combined);
+
+    let mut reopened_session = Session::default();
+    reopened_session.open_snapshot(reopened);
+    let class_report = reopened_session.execute(crate::nets::intent::INSPECT, &json!({"version":1,"target":class_target})).unwrap();
+    let net_report = reopened_session.execute(crate::nets::intent::INSPECT, &json!({"version":1,"target":net_target})).unwrap();
+    assert_eq!(class_report["intent"]["allowed_temperature_rise"], json!({"value":"10","unit":"K"}));
+    assert_eq!(net_report["intent"]["maximum_continuous_current"], json!({"value":"3","unit":"A"}));
+    let bom = reopened_session.execute(crate::EXPORT_BOM, &json!({"format":"csv","grouped":false})).unwrap();
+    assert!(bom["file"]["contents"].as_str().unwrap().contains("M3 screw"));
+
+    // A reader up to project/87 refuses project/88 as newer.
+    let refused_reader = refuse_newer_format(ENTRY_POINT, BOM_PARTS_PROJECT_FORMAT, PANEL_PROJECT_FORMAT).unwrap_err();
+    assert_eq!(refused_reader, newer(ENTRY_POINT, "pcbcraft-project/88", "pcbcraft-project/87"));
+
+    // Earlier formats refuse BOM-only parts; project/88 refuses missing BOM-only parts.
+    for earlier in ["pcbcraft-project/86", "pcbcraft-project/87"] {
+        let mut downgraded = combined.clone();
+        edit(&mut downgraded, ENTRY_POINT, |v| v["format"] = json!(earlier));
+        assert!(decode_documents(&downgraded).unwrap_err().contains("BOM-only parts require pcbcraft-project/88"));
+    }
+    let mut without_bom = combined.clone();
+    edit(&mut without_bom, ENTRY_POINT, |v| {
+        v["components"][0].as_object_mut().unwrap().remove("bom_parts");
+    });
+    assert!(decode_documents(&without_bom).unwrap_err().contains("that format requires them"));
+
+    // Panel recipes and sizing targets are each independently optional inside project/88.
+    apply(&mut s, crate::SET_OUTPUT_RECIPE, json!({"recipe":recipe,"content":Value::Null}));
+    let sizing_and_bom = documents(&s);
+    assert_eq!(document_format(&sizing_and_bom[ENTRY_POINT]).as_deref(), Some(BOM_PARTS_PROJECT_FORMAT));
+    assert_eq!(encode_documents(decode_documents(&sizing_and_bom).unwrap()).unwrap(), sizing_and_bom);
+    apply(&mut s, crate::SET_OUTPUT_RECIPE, json!({"recipe":recipe,"content":panel_content}));
+    assert_eq!(documents(&s), combined);
+
+    // Clearing BOM-only parts returns to project/87 with sizing + panel bytes unchanged.
+    apply(&mut s, crate::part_instances::SET_FIELDS, json!({"edits":[{"component":component_id,"bom_parts":[]}]}));
+    let after_clearing_bom = documents(&s);
+    assert_eq!(document_format(&after_clearing_bom[ENTRY_POINT]).as_deref(), Some("pcbcraft-project/87"));
+    assert_eq!(after_clearing_bom, sizing_and_panel);
+
+    // Removing the panel recipe returns to project/86 with sizing bytes unchanged.
+    apply(&mut s, crate::SET_OUTPUT_RECIPE, json!({"recipe":recipe,"content":Value::Null}));
+    let after_clearing_panel = documents(&s);
+    assert_eq!(document_format(&after_clearing_panel[ENTRY_POINT]).as_deref(), Some("pcbcraft-project/86"));
+    assert_eq!(after_clearing_panel, sizing_only);
 }
 
 /// A project saved with custom placement columns writes `pcbcraft-project/83`, so a reader that
@@ -755,6 +1044,34 @@ fn a_format_86_project_with_a_sizing_target_is_refused_by_a_format_85_reader() {
     assert_eq!(refused, newer(ENTRY_POINT, "pcbcraft-project/86", "pcbcraft-project/85"));
 }
 
+/// Readers up to project/86, project/87 or project/88 identify a saved directive as requiring a newer build.
+#[test]
+fn schematic_directives_signal_a_newer_project_to_readers_up_to_88() {
+    use super::documents::{BOM_PARTS_PROJECT_FORMAT, PANEL_PROJECT_FORMAT, SIZING_PROJECT_FORMAT, refuse_newer_format};
+    use crate::{
+        directives::{Directive, Entry},
+        net_classes::Property,
+    };
+    let mut s = Session::default();
+    s.apply("project.new", &json!({})).unwrap();
+    apply(&mut s, crate::net_labels::ADD, json!({"name":"CLK","style":"local","x_nm":0,"y_nm":0}));
+    let project = s.project().unwrap();
+    let net = project.net_registry.records[0].id;
+    let directive = Directive {
+        id: Uuid::from_u128(1),
+        net,
+        topology_changed: false,
+        entries: vec![Entry::Rule { property: Property::ClearanceNm, value_nm: 150_000, priority: 1 }],
+    };
+    s.set_schematic_directives(project.id(), s.revision(), vec![directive]).unwrap();
+    let format = document_format(&documents(&s)[ENTRY_POINT]).unwrap();
+    assert_eq!(format, "pcbcraft-project/89");
+    for newest in [SIZING_PROJECT_FORMAT, PANEL_PROJECT_FORMAT, BOM_PARTS_PROJECT_FORMAT] {
+        let refused = refuse_newer_format(ENTRY_POINT, &format, newest).unwrap_err();
+        assert_eq!(refused, newer(ENTRY_POINT, "pcbcraft-project/89", newest));
+    }
+}
+
 /// Each versioned document saved by a newer release is refused as newer before any field or
 /// cross-document check, through full decoding and the entry-point path helpers alike. The input
 /// is the production encoder's output with only the format number raised.
@@ -769,9 +1086,9 @@ fn newer_document_formats_are_refused_as_newer() {
     apply(&mut s, PLACE_FOOTPRINT, json!({"symbol":symbol,"definition":"resistor-0402","mapping":{"1":"1","2":"2"},"x_nm":0,"y_nm":0}));
     let saved = documents(&s);
     let newest = |path: &str| match path {
-        ENTRY_POINT => super::documents::SIZING_PROJECT_FORMAT,
+        ENTRY_POINT => super::documents::DIRECTIVES_PROJECT_FORMAT,
         path if path.ends_with("/instances.json") => CURRENT_INSTANCES_FORMAT,
-        path if path.ends_with("/board.json") => super::documents::TIED_PLANE_BOARD_FORMAT,
+        path if path.ends_with("/board.json") => super::documents::REMOVAL_LIMIT_BOARD_FORMAT,
         path if path.starts_with("sheets/") => super::documents::DRAWING_LOCK_SHEET_FORMAT,
         path if path.starts_with("library/symbols/") => crate::library::SYMBOL_FORMAT_V13,
         path if path.starts_with("library/footprints/") => *crate::board::definition::FORMATS.last().unwrap(),
@@ -804,10 +1121,10 @@ fn newer_document_formats_are_refused_as_newer() {
     let board = board_path(&saved);
     let mut extended = saved.clone();
     edit(&mut extended, &board, |value| {
-        value["format"] = json!("pcbcraft-board/102");
+        value["format"] = json!("pcbcraft-board/103");
         value["field_from_the_future"] = json!(true);
     });
-    assert_eq!(decode_documents(&extended).unwrap_err(), newer(&board, "pcbcraft-board/102", super::documents::TIED_PLANE_BOARD_FORMAT));
+    assert_eq!(decode_documents(&extended).unwrap_err(), newer(&board, "pcbcraft-board/103", super::documents::REMOVAL_LIMIT_BOARD_FORMAT));
 
     // Retired or skipped older numbers keep their own refusal.
     let mut skipped = saved.clone();

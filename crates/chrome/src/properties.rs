@@ -4,9 +4,18 @@ use egui::{Align, Layout, RichText, Ui, vec2};
 
 /// Render a compact selected-object heading with a secondary value and no instructional copy.
 pub fn identity(ui: &mut Ui, reference: &str, value: &str) {
+    identity_with_state(ui, reference, value, None);
+}
+
+/// [`identity`] with an optional state line under the value, such as "Do not populate", in the
+/// body ink so it reads apart from the dimmed value. `None` draws exactly [`identity`].
+pub fn identity_with_state(ui: &mut Ui, reference: &str, value: &str, state: Option<&str>) {
     let t = Tokens::get();
     ui.label(RichText::new(reference).font(fonts::interface_heading(ui, t.font_intro)));
     ui.add(egui::Label::new(RichText::new(value).color(t.text_dim)).truncate());
+    if let Some(state) = state {
+        ui.add(egui::Label::new(RichText::new(state).color(t.text)).truncate());
+    }
     ui.add_space(t.space_8);
 }
 
@@ -95,9 +104,14 @@ pub fn input(value: &mut String) -> egui::TextEdit<'_> {
 
 /// A single-line editable field with a stable accessible name, independent of label placement.
 pub fn text(ui: &mut Ui, label: &str, value: &mut String) -> egui::Response {
+    text_with_hint(ui, label, value, "")
+}
+
+/// [`text`] showing greyed `hint` while the field is empty; the hint is never part of the value.
+pub fn text_with_hint(ui: &mut Ui, label: &str, value: &mut String, hint: &str) -> egui::Response {
     ui.horizontal(|ui| {
         let label_response = label_cell(ui, label);
-        let response = crate::controls::text(ui, value).labelled_by(label_response.id);
+        let response = crate::controls::text_with_hint(ui, value, hint).labelled_by(label_response.id);
         crate::automation::publish(ui, &response, format!("field:{label}"));
         response
     })
@@ -107,6 +121,13 @@ pub fn text(ui: &mut Ui, label: &str, value: &mut String) -> egui::Response {
 /// Register a caller-owned identity for the shared labelled text field.
 pub fn named_text(ui: &mut Ui, label: &str, value: &mut String, handle: impl Into<String>) -> egui::Response {
     let response = text(ui, label, value);
+    crate::automation::publish(ui, &response, handle);
+    response
+}
+
+/// [`named_text`] showing greyed `hint` while the field is empty.
+pub fn named_text_with_hint(ui: &mut Ui, label: &str, value: &mut String, hint: &str, handle: impl Into<String>) -> egui::Response {
+    let response = text_with_hint(ui, label, value, hint);
     crate::automation::publish(ui, &response, handle);
     response
 }

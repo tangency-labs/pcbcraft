@@ -435,7 +435,7 @@ fn driving_rows_with_an_island_area_limit_select_format_82() {
     let error = as_header("pcbcraft-board/80");
     assert!(
         error.contains(
-            "min_unconnected_island_area_nm2 requires board format 73, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100 or 101"
+            "min_unconnected_island_area_nm2 requires board format 73, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101 or 102"
         ),
         "{error}"
     );
@@ -443,7 +443,7 @@ fn driving_rows_with_an_island_area_limit_select_format_82() {
         let error = as_header(header);
         assert!(
             error.contains(
-                "driving relations require board format 80, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 97, 98, 99, 100 or 101"
+                "driving relations require board format 80, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 97, 98, 99, 100, 101 or 102"
             ),
             "{header}: {error}"
         );

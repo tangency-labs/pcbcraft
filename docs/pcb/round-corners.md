@@ -52,9 +52,15 @@ Collinear joints are not corners. If no corner remains, the request is
 refused with reason `no_corners`.
 
 Each arc is tangent to both segments, which are shortened to its tangent
-points. A segment that shrinks to nothing is removed and listed in
-`removed`. Arc ends are on whole nanometres within the record's
-1 nm end-on-circle tolerance.
+points. When three consecutive selected segments on one layer with equal width
+form a convex chamfer (a mitre segment between two non-collinear legs, with no
+branch, arc or via at either joint) and the requested tangent arc about their
+virtual apex spans the mitre segment, the command replaces the mitre directly
+with one tangent arc, removes the mitre segment, and lists it in `removed` (and
+as `mitre` on that corner's report row). A segment that shrinks to nothing is
+also removed and listed in `removed`. Arc ends are on whole nanometres within
+the record's 1 nm end-on-circle tolerance. Clearance, edge clearance, keepouts
+and connectivity are checked against the original mitred geometry.
 
 ## Differential pairs
 

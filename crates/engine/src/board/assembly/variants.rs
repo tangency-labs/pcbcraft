@@ -101,6 +101,11 @@ impl Variant {
         self.choice(part).unwrap_or(!part.metadata.attributes.do_not_populate)
     }
 
+    /// Whether `part` is fitted in `variant`, or in Base when no variant is given.
+    pub(crate) fn fits(variant: Option<&Self>, part: &PartInstance) -> bool {
+        variant.map_or(!part.metadata.attributes.do_not_populate, |build| build.fitted(part))
+    }
+
     /// Component IDs of choices, overrides and substitutions whose part no longer exists in
     /// `project`, in ordinal order.
     pub fn stale(&self, project: &Project) -> Vec<String> {
@@ -157,6 +162,14 @@ impl Variant {
             override_into(&mut effective, part, key, value);
         }
         Ok(Cow::Owned(effective))
+    }
+
+    /// A stored value override of `part` as this build's BOM shows it: a quantity of the listed
+    /// selection (the substitute, else Base's) in its display form, any other text as stored.
+    /// Reads the selection only, so a table can call it for every cell it draws.
+    pub(crate) fn shown_value<'v>(&self, part: &PartInstance, value: &'v str) -> Cow<'v, str> {
+        let selection = self.substitutions.get(&part.ordinal).or(part.part.as_ref());
+        selection.and_then(|selection| selection.display_primary_input(value)).map_or(Cow::Borrowed(value), Cow::Owned)
     }
 
     /// `project` with every part as this build lists it ([`Self::effective`]), so that text which

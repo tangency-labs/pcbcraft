@@ -6,9 +6,11 @@ import uuid
 from pathlib import Path
 
 from jsonschema import Draft202012Validator
+from referencing import Registry, Resource
 
 ROOT = Path(__file__).resolve().parent.parent
 SCHEMA = ROOT / "docs/schemas/rule-set.schema.json"
+TEMPLATE_SCHEMA = ROOT / "docs/schemas/rule-template-v1.schema.json"
 CONTRACTS = ROOT / "docs/schemas/command-contracts.json"
 # The engine tests read, write and import the same file.
 FIXTURE = ROOT / "crates/engine/src/rule_set/fixtures/five-rules.json"
@@ -149,6 +151,97 @@ class RuleSetSchemaTests(unittest.TestCase):
         self.assertEqual(portable, set(defs["scoped_rule"]["required"]))
         self.assertEqual(portable - set(rule["properties"]), {"id"})
         self.assertEqual(set(rule["properties"]) - portable, {"rule_set", "values"})
+
+
+class RuleTemplateSchemaTests(unittest.TestCase):
+    """Check the published versioned rule-template schema alongside rule-set.schema.json."""
+
+    @classmethod
+    def setUpClass(cls):
+        """Load both schemas into a local registry so $ref resolves offline."""
+        cls.rule_set_schema = read(SCHEMA)
+        cls.schema = read(TEMPLATE_SCHEMA)
+        Draft202012Validator.check_schema(cls.schema)
+        registry = Registry().with_resources([
+            (cls.rule_set_schema["$id"], Resource.from_contents(cls.rule_set_schema)),
+            (cls.schema["$id"], Resource.from_contents(cls.schema)),
+        ])
+        cls.validator = Draft202012Validator(cls.schema, registry=registry)
+        cls.minimal = {
+            "format": "pcbcraft-rule-template/1",
+            "net_classes": [],
+            "scoped_rules": [],
+        }
+        cls.full = {
+            "format": "pcbcraft-rule-template/1",
+            "board": {
+                "values": {
+                    "clearance_nm": 150000,
+                    "min_track_width_nm": 120000,
+                    "edge_clearance_nm": 250000,
+                    "min_annular_ring_nm": 100000,
+                    "min_via_diameter_nm": 450000,
+                    "max_via_diameter_nm": 2000000,
+                    "min_via_drill_nm": 200000,
+                    "max_via_drill_nm": 1000000,
+                    "preferred_track_width_nm": 200000,
+                    "preferred_via_diameter_nm": 600000,
+                    "preferred_via_drill_nm": 300000,
+                    "min_plated_drill_nm": 250000,
+                },
+                "hole_spacing": {"hole_to_hole_nm": 250000},
+                "solder_mask": {"min_mask_sliver_nm": 100000},
+                "parallel_runs": [
+                    {"classes": [0, None], "layers": "same", "gap_nm": 300000, "length_nm": 20000000},
+                ],
+            },
+            "net_classes": [
+                {"rules": {"clearance_nm": 200000}, "clearance_to": {"1": 400000}, "thermal": {"connection": "solid"}},
+                {"rules": {"min_track_width_nm": 120000}},
+            ],
+            "scoped_rules": [
+                {
+                    "kind": "min_track_width_nm",
+                    "scope": {"boards": [0], "net_classes": [1], "nets": [0]},
+                    "value_nm": 300000,
+                    "priority": 1,
+                    "enabled": {"live": True, "full": True},
+                }
+            ],
+        }
+
+    def accepts(self, document):
+        """Whether the template schema accepts `document`."""
+        return self.validator.is_valid(document)
+
+    def test_valid_templates_validate(self):
+        """Minimal and full templates validate against rule-template-v1.schema.json."""
+        self.validator.validate(self.minimal)
+        self.validator.validate(self.full)
+
+    def test_project_fields_and_bad_slots_are_refused(self):
+        """Project names/IDs, bad slot keys, out-of-range slots and default-only drill fields fail."""
+        for path, value in [
+            (["format"], "pcbcraft-rule-template/2"),
+            (["name"], "Project name"),
+            (["source_board"], str(uuid.UUID(int=1))),
+            (["net_classes"], MISSING),
+            (["scoped_rules"], MISSING),
+            (["board", "values", "min_plated_drill_nm"], 0),
+            (["board", "hole_spacing"], {}),
+            (["board", "solder_mask"], {}),
+            (["board", "parallel_runs", 0, "classes"], [256, None]),
+            (["net_classes", 0, "name"], "Power"),
+            (["net_classes", 0, "id"], str(uuid.UUID(int=1))),
+            (["net_classes", 0, "clearance_to"], {"01": 400000}),
+            (["net_classes", 0, "clearance_to"], {"256": 400000}),
+            (["scoped_rules", 0, "name"], "Wide tracks"),
+            (["scoped_rules", 0, "id"], str(uuid.UUID(int=2))),
+            (["scoped_rules", 0, "scope", "net_classes"], []),
+            (["scoped_rules", 0, "scope", "net_classes"], [256]),
+        ]:
+            with self.subTest(path=path, value=value):
+                self.assertFalse(self.accepts(changed(self.full, path, value)))
 
 
 if __name__ == "__main__":

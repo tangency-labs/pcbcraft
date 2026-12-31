@@ -40,7 +40,7 @@ Dragging a drawing's line moves it. With one drawing selected, its points (a
 line's vertices, a rectangle's corners) show square handles; dragging a handle
 moves that point, and a rectangle keeps the opposite corner fixed. A handle
 under a symbol, field, pin or wire yields to that object, so the drag moves it
-instead. **M** picks
+instead. **M** or **G** picks
 the selected drawing up, **X** and **Y** mirror it about its center and
 **Delete** removes it. The right-click menu offers Move and Delete. Drawings
 don't rotate on their own: edit their points instead. In a larger selection,

@@ -98,6 +98,8 @@ fn shove_request(s: &Session) -> Request {
         mode: Mode::ShoveVias,
         merge_same_net: false,
         fixed: Vec::new(),
+        replacements: Vec::new(),
+        via_moves: Vec::new(),
         head: p(20, VIA.1 + 3),
         target: p(80, VIA.1 + 3),
         layer: copper_layers(s)[0],
