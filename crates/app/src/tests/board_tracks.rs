@@ -3423,6 +3423,7 @@ fn routed_secondary_click_cancels_text_placement() {
             None,
             filters,
             &crate::keymap::Keymap::default(),
+            false,
         );
     });
     output.textures_delta.clear();
@@ -3447,6 +3448,7 @@ fn routed_secondary_click_cancels_text_placement() {
             None,
             filters,
             &crate::keymap::Keymap::default(),
+            false,
         );
     });
     output.textures_delta.clear();
@@ -10339,6 +10341,8 @@ fn shove_from_an_unconnected_pad_pushes_both_rails_forward() {
             mode: Mode::Shove,
             merge_same_net: false,
             fixed: Vec::new(),
+            replacements: Vec::new(),
+            via_moves: Vec::new(),
             head: start,
             target: end,
             origin: None,
@@ -12338,6 +12342,686 @@ fn opposite_silk_precedes_active_track() {
     };
     let silk = order(Point { x_nm: -400_000, y_nm: 650_000 }, Point { x_nm: 400_000, y_nm: 650_000 });
     assert!(silk < order(path[0], path[1]));
+}
+
+/// A route started in Shove mode keeps its 3 fixed segments and displaced track after switching
+/// mid-route to Walkaround from the route context menu, commits atomically, and undoes cleanly.
+#[test]
+fn push_mode_route_switched_to_walkaround_after_three_segments_keeps_prefix_and_commits() {
+    let mut h = routable();
+    let p = |x_nm, y_nm| Point { x_nm, y_nm };
+    let layer = layer_named(&h, "Top");
+    let rev = h.state().session.revision();
+    // Place an unlocked obstacle track across the shove path in open canvas space.
+    let rail_pts = [p(-2_000_000, -7_620_000), p(12_000_000, -7_620_000)];
+    h.state_mut().run(pcbcraft_engine::ADD_TRACKS, &json!({"layer": layer, "width_nm": 250_000, "points": rail_pts, "expected_revision": rev}));
+    h.run();
+    assert_eq!(h.state().message, None);
+    let rail = tracks(&h).into_iter().find(|t| t.start == rail_pts[0] && t.end == rail_pts[1]).unwrap();
+    let before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+    let revision = h.state().session.revision();
+
+    let v0 = p(1_270_000, -6_350_000);
+    let v1 = p(2_540_000, -6_350_000);
+    let v2 = p(5_080_000, -7_620_000);
+    let v3 = p(7_620_000, -7_620_000);
+    let v4 = p(10_160_000, -6_350_000);
+
+    h.key_press(Key::X);
+    h.run();
+    right_click_route(&mut h, v0);
+    click(&mut h, "Shove tracks");
+    click_route(&mut h, v0);
+    for vertex in [v1, v2, v3] {
+        h.hover_at(at(&h, vertex));
+        h.run_steps(200);
+        click_route(&mut h, vertex);
+        h.run_steps(200);
+    }
+    let prefix = h.state().views.active.board.tracks.fixed_route_points().unwrap().to_vec();
+    assert!(prefix.len() >= 4, "expected at least 3 fixed segments before switching mode: {prefix:?}");
+    let shoved = h.state().views.active.board.tracks.displacements().0.to_vec();
+    assert!(shoved.iter().any(|r| r.track == rail.id), "shove prefix should displace obstacle track: {shoved:?}");
+
+    // Switch mid-route to Walkaround via the route context menu.
+    right_click_route(&mut h, v3);
+    click(&mut h, "Walk around obstacles");
+    h.run();
+    assert_eq!(
+        h.state().views.active.board.tracks.fixed_route_points().unwrap(),
+        prefix.as_slice(),
+        "switching mode mid-route must preserve the fixed prefix"
+    );
+    assert_eq!(
+        h.state().views.active.board.tracks.displacements().0,
+        shoved.as_slice(),
+        "switching mode mid-route must keep already-adopted displacements"
+    );
+
+    // Finish a 4th leg in Walkaround mode and commit in one undo step.
+    h.hover_at(at(&h, v4));
+    h.run_steps(200);
+    click_route(&mut h, v4);
+    h.key_press(Key::Enter);
+    h.run_steps(200);
+    assert_eq!(h.state().message, None);
+    assert_eq!(h.state().session.revision(), revision + 1);
+    let after = tracks(&h);
+    assert_ne!(after.iter().find(|t| t.id == rail.id).unwrap(), &rail, "displaced neighbor must be published");
+
+    h.state_mut().run("edit.undo", &json!({}));
+    h.run();
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+}
+
+/// Undoing a shoved leg after switching to Walkaround rolls back that leg's displacement so
+/// untouched neighbor copper is not moved on Finish.
+#[test]
+fn shove_to_walkaround_backspace_rolls_back_undone_displacement() {
+    let mut h = routable();
+    let p = |x_nm, y_nm| Point { x_nm, y_nm };
+    let layer = layer_named(&h, "Top");
+    let rev = h.state().session.revision();
+    let rail_pts = [p(-2_000_000, -7_620_000), p(12_000_000, -7_620_000)];
+    h.state_mut().run(pcbcraft_engine::ADD_TRACKS, &json!({"layer": layer, "width_nm": 250_000, "points": rail_pts, "expected_revision": rev}));
+    h.run();
+    assert_eq!(h.state().message, None);
+    let rail = tracks(&h).into_iter().find(|t| t.start == rail_pts[0] && t.end == rail_pts[1]).unwrap();
+    let revision = h.state().session.revision();
+
+    let v0 = p(1_270_000, -6_350_000);
+    let v1 = p(2_540_000, -6_350_000);
+    let v2 = p(5_080_000, -7_620_000);
+
+    h.key_press(Key::X);
+    h.run();
+    right_click_route(&mut h, v0);
+    click(&mut h, "Shove tracks");
+    click_route(&mut h, v0);
+    // Leg 1 is clear of the obstacle rail.
+    h.hover_at(at(&h, v1));
+    h.run_steps(200);
+    click_route(&mut h, v1);
+    h.run_steps(200);
+    assert!(h.state().views.active.board.tracks.displacements().0.is_empty(), "leg 1 should not displace the rail");
+    let len_after_leg1 = h.state().views.active.board.tracks.fixed_route_points().unwrap().len();
+
+    // Leg 2 shoves the obstacle rail.
+    h.hover_at(at(&h, v2));
+    h.run_steps(200);
+    click_route(&mut h, v2);
+    h.run_steps(200);
+    assert!(h.state().views.active.board.tracks.displacements().0.iter().any(|r| r.track == rail.id), "leg 2 should displace the obstacle rail");
+
+    // Switch to Walkaround, Backspace all vertices back to leg 1, and Finish.
+    right_click_route(&mut h, v2);
+    click(&mut h, "Walk around obstacles");
+    h.run();
+    while h.state().views.active.board.tracks.fixed_route_points().unwrap().len() > len_after_leg1 {
+        h.key_press(Key::Backspace);
+        h.run();
+    }
+    assert!(h.state().views.active.board.tracks.displacements().0.is_empty(), "rolling back to leg 1 must drop the undone leg's displacement");
+    h.key_press(Key::Enter);
+    h.run_steps(200);
+    assert_eq!(h.state().message, None);
+    assert_eq!(h.state().session.revision(), revision + 1);
+    assert_eq!(tracks(&h).iter().find(|t| t.id == rail.id).unwrap(), &rail, "untouched neighbor rail must stay unmoved");
+}
+
+/// Splitting a multi-segment Shove adoption with Backspace, switching to Walkaround, and
+/// pressing Finish re-plans the shortened dirty prefix in Shove mode instead of committing
+/// stale or unvalidated displacements.
+#[test]
+fn shove_backspace_to_walkaround_finish_revalidates_split_prefix() {
+    check_split_prefix(None);
+    check_split_prefix(Some(false));
+    check_split_prefix(Some(true));
+}
+
+/// Finish at the retained head, after a free click, or directly from the off-head menu.
+fn check_split_prefix(menu_finish: Option<bool>) {
+    let mut h = routable();
+    let p = |x_nm, y_nm| Point { x_nm, y_nm };
+    let layer = layer_named(&h, "Top");
+    let rev = h.state().session.revision();
+    let rail_pts = [p(-2_000_000, -7_620_000), p(12_000_000, -7_620_000)];
+    h.state_mut().run(pcbcraft_engine::ADD_TRACKS, &json!({"layer": layer, "width_nm": 250_000, "points": rail_pts, "expected_revision": rev}));
+    h.run();
+    assert_eq!(h.state().message, None);
+    let rail = tracks(&h).into_iter().find(|t| t.start == rail_pts[0] && t.end == rail_pts[1]).unwrap();
+    let before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+    let revision = h.state().session.revision();
+
+    let v0 = p(1_270_000, -6_350_000);
+    let v2 = p(5_080_000, -7_620_000);
+
+    h.key_press(Key::X);
+    h.run();
+    right_click_route(&mut h, v0);
+    click(&mut h, "Shove tracks");
+    // Diagonal-first so segment 1 lands on the rail and segment 2 continues horizontally along it.
+    h.key_press(Key::Slash);
+    h.run();
+    click_route(&mut h, v0);
+    h.hover_at(at(&h, v2));
+    h.run_steps(200);
+    click_route(&mut h, v2);
+    h.run_steps(200);
+    let adopted = h.state().views.active.board.tracks.fixed_route_points().unwrap().to_vec();
+    assert!(adopted.len() >= 3, "expected multi-segment shove adoption: {adopted:?}");
+    assert!(h.state().views.active.board.tracks.displacements().0.iter().any(|r| r.track == rail.id), "adoption should displace the rail");
+
+    // Backspace once splits the multi-segment adoption, dropping stale displacements and marking dirty.
+    h.key_press(Key::Backspace);
+    h.run();
+    let shortened = h.state().views.active.board.tracks.fixed_route_points().unwrap().to_vec();
+    assert_eq!(shortened.len(), adopted.len() - 1);
+
+    // Switch to Walkaround while dirty: stale displacements stay cleared, then placing a free
+    // Walkaround leg repairs the shortened prefix first and continues in Walkaround mode.
+    right_click_route(&mut h, *shortened.last().unwrap());
+    click(&mut h, "Walk around obstacles");
+    h.run();
+    assert!(h.state().views.active.board.tracks.fixed_replacements().is_empty(), "split Backspace must not keep stale displacements");
+    assert_eq!(shortened.last().unwrap().y_nm, rail.start.y_nm);
+    let continuation = p(7_620_000, -6_350_000);
+    match menu_finish {
+        None => h.key_press(Key::Enter),
+        Some(false) => {
+            h.hover_at(at(&h, continuation));
+            h.run_steps(200);
+            click_route(&mut h, continuation);
+            h.run_steps(200);
+            let extended = h.state().views.active.board.tracks.fixed_route_points().unwrap();
+            assert!(extended.starts_with(&shortened));
+            assert_eq!(extended.last().copied(), Some(continuation));
+            assert_eq!(h.state().session.revision(), revision);
+            h.key_press(Key::Enter);
+        }
+        Some(true) => {
+            right_click_route(&mut h, continuation);
+            click(&mut h, "Finish track");
+        }
+    }
+    h.run_steps(200);
+    assert_eq!(h.state().message, None);
+    assert_eq!(h.state().session.revision(), revision + 1);
+    assert_ne!(tracks(&h).iter().find(|t| t.id == rail.id).unwrap(), &rail, "shortened crossing prefix must displace the rail");
+    if menu_finish.is_some() {
+        assert!(tracks(&h).iter().any(|t| t.end == continuation));
+    }
+
+    h.state_mut().run("edit.undo", &json!({}));
+    h.run();
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+}
+
+/// A shove on Top moves the through-via on Bottom too. A normal Walkaround click at its
+/// old center must place a vertex, not auto-finish against the unedited board snapshot.
+#[test]
+fn adopted_shove_contacts_follow_via_across_layers_and_rollback() {
+    let mut h = routable();
+    let p = |x_nm| Point { x_nm, y_nm: -7_620_000 };
+    let (start, original, head) = (p(2_540_000), p(5_080_000), p(7_620_000));
+    let rev = h.state().session.revision();
+    h.state_mut().run(pcbcraft_engine::ADD_VIA, &json!({"at": original, "expected_revision": rev}));
+    h.run();
+    let revision = h.state().session.revision();
+    let bottom = layer_named(&h, "Bottom");
+    // Separate the two centers beyond both magnetic pickup and release radii.
+    h.state_mut().views.active.camera.set_zoom(5.0);
+    h.state_mut().views.active.camera.center_on(original);
+    h.key_press(Key::X);
+    h.run();
+    right_click_route(&mut h, start);
+    click(&mut h, "Shove tracks and vias");
+    click_route(&mut h, start);
+    h.hover_at(at(&h, head));
+    h.run_steps(200);
+    click_route(&mut h, head);
+    h.run_steps(200);
+    via_at(&mut h, head);
+    h.run_steps(200);
+    assert_eq!(h.state().views.active.board.active_layer.as_deref(), Some(bottom.as_str()));
+    right_click_route(&mut h, head);
+    click(&mut h, "Walk around obstacles");
+    h.run();
+    let moved = h.state().views.active.board.tracks.displacements().1[0].at;
+    assert_ne!(moved, original);
+    h.hover_at(at(&h, moved));
+    h.run_steps(200);
+    assert_eq!(h.state().views.active.board.tracks.preview_target_for_test(), Some((moved, true)));
+    h.hover_at(at(&h, original));
+    h.run_steps(200);
+    assert_eq!(h.state().views.active.board.tracks.preview_target_for_test(), Some((original, false)));
+    click_route(&mut h, original);
+    h.run_steps(200);
+    assert_eq!(h.state().session.revision(), revision);
+    assert_eq!(h.state().views.active.board.tracks.fixed_route_points().unwrap().last(), Some(&original));
+
+    // Back through the bottom leg and the layer change. Latch the moved via on Top, then
+    // undo the shove itself without moving the pointer or changing the board revision.
+    for _ in 0..2 {
+        h.key_press(Key::Backspace);
+        h.run();
+    }
+    h.hover_at(at(&h, moved));
+    h.run_steps(200);
+    assert_eq!(h.state().views.active.board.tracks.preview_target_for_test(), Some((moved, true)));
+    h.key_press(Key::Backspace);
+    h.run_steps(200);
+    assert!(!h.state().views.active.board.tracks.preview_target_for_test().unwrap().1);
+    h.hover_at(at(&h, original));
+    h.run_steps(200);
+    assert_eq!(h.state().views.active.board.tracks.preview_target_for_test(), Some((original, true)));
+}
+
+/// Splitting an elbow leaves the via at the elbow displaced even though the last recorded
+/// displacement snapshot is empty. Only its repaired center is a Walkaround snap target.
+#[test]
+fn dirty_prefix_contacts_follow_the_repaired_via_on_hover_and_click() {
+    for click_via in [false, true] {
+        let mut h = routable();
+        let start = Point { x_nm: 2_540_000, y_nm: -7_620_000 };
+        let elbow = Point { x_nm: 7_620_000, y_nm: -7_620_000 };
+        let end = Point { x_nm: 8_890_000, y_nm: -6_350_000 };
+        let rev = h.state().session.revision();
+        h.state_mut().run(pcbcraft_engine::ADD_VIA, &json!({"at": elbow, "expected_revision": rev}));
+        h.run();
+        let revision = h.state().session.revision();
+        h.state_mut().views.active.camera.set_zoom(5.0);
+        h.state_mut().views.active.camera.center_on(elbow);
+        h.key_press(Key::X);
+        h.run();
+        right_click_route(&mut h, start);
+        click(&mut h, "Shove tracks and vias");
+        click_route(&mut h, start);
+        h.hover_at(at(&h, end));
+        h.run_steps(200);
+        click_route(&mut h, end);
+        h.run_steps(200);
+        assert_eq!(h.state().views.active.board.tracks.fixed_route_points().unwrap(), &[start, elbow, end]);
+        h.key_press(Key::Backspace);
+        h.run();
+        right_click_route(&mut h, elbow);
+        click(&mut h, "Walk around obstacles");
+        h.hover_at(at(&h, end));
+        h.run_steps(200);
+        let moved = h.state().views.active.board.tracks.displacements().1[0].at;
+        assert_ne!(moved, elbow);
+        for (point, contact) in [(moved, true), (elbow, false)] {
+            h.hover_at(at(&h, point));
+            h.run_steps(200);
+            assert_eq!(h.state().views.active.board.tracks.preview_target_for_test(), Some((point, contact)));
+        }
+        let target = if click_via { moved } else { elbow };
+        h.hover_at(at(&h, target));
+        h.run_steps(200);
+        let route = &h.state().views.active.board.tracks;
+        assert_eq!(route.preview_target_for_test(), Some((target, click_via)));
+        let preview = route.preview_route_points().unwrap();
+        click_route(&mut h, target);
+        h.run_steps(200);
+        assert_eq!(h.state().message, None);
+        assert_eq!(h.state().session.revision(), revision);
+        let fixed = h.state().views.active.board.tracks.fixed_route_points().unwrap();
+        if click_via {
+            // Walkaround must still stop short of this unrelated island. A snap is not
+            // permission to connect: the click fixes only the legal adjusted preview.
+            assert_ne!(preview.last(), Some(&moved));
+            assert!(preview.len() > 2, "expected an approach to the via: {preview:?}");
+            assert_eq!(fixed, preview);
+        } else {
+            assert_eq!(fixed, &[start, elbow], "the vacated center must not auto-finish");
+        }
+    }
+}
+
+/// Switching from ShoveVias to Shove and pressing Backspace on a subsequent clean leg preserves
+/// the earlier via move so Shove continues routing and commits without hitting the unmoved via.
+#[test]
+fn shove_vias_to_shove_backspace_preserves_prior_via_move() {
+    let mut h = routable();
+    let p = |x_nm, y_nm| Point { x_nm, y_nm };
+    let original = p(5_080_000, -7_920_000);
+    let rev = h.state().session.revision();
+    h.state_mut().run(pcbcraft_engine::ADD_VIA, &json!({"at": original, "expected_revision": rev}));
+    h.run();
+    let id = vias(&h)[0].id;
+    let before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+    let revision = h.state().session.revision();
+
+    let start = p(2_540_000, -7_620_000);
+    let mid = p(7_620_000, -7_620_000);
+    let clean_leg = p(10_160_000, -6_350_000);
+    let final_end = p(10_160_000, -8_890_000);
+
+    h.key_press(Key::X);
+    h.run();
+    right_click_route(&mut h, start);
+    click(&mut h, "Shove tracks and vias");
+    click_route(&mut h, start);
+    h.hover_at(at(&h, mid));
+    h.run_steps(200);
+    click_route(&mut h, mid);
+    h.run_steps(200);
+    let moved_at = {
+        let moves = h.state().views.active.board.tracks.displacements().1;
+        assert_eq!(moves.len(), 1, "leg 1 should shove the obstructing via");
+        assert_eq!(moves[0].via, id);
+        assert_ne!(moves[0].at, original);
+        moves[0].at
+    };
+
+    // Switch to Shove (tracks only), place a clean leg, then Backspace once.
+    right_click_route(&mut h, mid);
+    click(&mut h, "Shove tracks");
+    h.run();
+    h.hover_at(at(&h, clean_leg));
+    h.run_steps(200);
+    click_route(&mut h, clean_leg);
+    h.run_steps(200);
+    h.key_press(Key::Backspace);
+    h.run();
+    assert_eq!(
+        h.state().views.active.board.tracks.displacements().1,
+        &[pcbcraft_engine::board::route::ViaMove { via: id, at: moved_at }],
+        "Backspace after switching to Shove must keep the prior via move"
+    );
+
+    // Continue routing in Shove mode and finish atomically with the preserved via move.
+    h.hover_at(at(&h, final_end));
+    h.run_steps(200);
+    click_route(&mut h, final_end);
+    h.run_steps(200);
+    h.key_press(Key::Enter);
+    h.run_steps(200);
+    assert_eq!(h.state().message, None);
+    assert_eq!(h.state().session.revision(), revision + 1);
+    assert_eq!((vias(&h)[0].id, vias(&h)[0].at), (id, moved_at));
+
+    h.state_mut().run("edit.undo", &json!({}));
+    h.run();
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+}
+
+/// Switching from Shove to Walkaround after a three-segment prefix locks those pre-switch vertices
+/// against sub-width `slid_prefix` adjustment on an offset continuation, while post-switch legs
+/// still slide normally.
+#[test]
+fn mode_switch_locks_pre_switch_prefix_against_offset_continuation_slide() {
+    let mut h = routable();
+    assert!(h.state_mut().views.active.camera.set_snap_nm(100_000));
+    let p = |x_nm, y_nm| Point { x_nm, y_nm };
+    let y0 = -8_000_000;
+    let before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+    let revision = h.state().session.revision();
+
+    let v0 = p(0, y0);
+    let v1 = p(1_000_000, y0);
+    let v2 = p(2_000_000, y0 + 1_000_000);
+    let v3 = p(3_000_000, y0 + 1_000_000);
+    let expected_prefix = vec![v0, v1, v2, v3];
+
+    h.key_press(Key::X);
+    h.run();
+    right_click_route(&mut h, v0);
+    click(&mut h, "Shove tracks");
+    click_route(&mut h, v0);
+    for vertex in [v1, v2, v3] {
+        h.hover_at(at(&h, vertex));
+        h.run_steps(200);
+        click_route(&mut h, vertex);
+        h.run_steps(200);
+    }
+    assert_eq!(h.state().views.active.board.tracks.fixed_route_points().unwrap(), expected_prefix.as_slice());
+
+    // Switch to Walkaround and place an offset target (0.10 mm < 0.25 mm width).
+    right_click_route(&mut h, v3);
+    click(&mut h, "Walk around obstacles");
+    h.run();
+    let offset_target = p(5_000_000, y0 + 1_100_000);
+    h.hover_at(at(&h, offset_target));
+    h.run_steps(200);
+    click_route(&mut h, offset_target);
+    h.run_steps(200);
+    let after_offset = h.state().views.active.board.tracks.fixed_route_points().unwrap().to_vec();
+    assert_eq!(
+        &after_offset[..expected_prefix.len()],
+        expected_prefix.as_slice(),
+        "offset continuation after mode switch must not slide pre-switch vertices: {after_offset:?}"
+    );
+    assert_eq!(after_offset.last().copied(), Some(offset_target));
+
+    // Place a post-switch diagonal corner and offset continuation: that post-switch corner still slides.
+    let post_corner = p(6_000_000, y0 + 2_100_000);
+    h.hover_at(at(&h, post_corner));
+    h.run_steps(200);
+    click_route(&mut h, post_corner);
+    h.run_steps(200);
+    let post_offset = p(8_000_000, y0 + 2_200_000);
+    h.hover_at(at(&h, post_offset));
+    h.run_steps(200);
+    click_route(&mut h, post_offset);
+    h.run_steps(200);
+    let after_post = h.state().views.active.board.tracks.fixed_route_points().unwrap().to_vec();
+    assert_eq!(&after_post[..expected_prefix.len()], expected_prefix.as_slice());
+    assert!(after_post.contains(&p(6_100_000, y0 + 2_200_000)), "post-switch corner should still slide for a sub-width offset: {after_post:?}");
+
+    h.key_press(Key::Enter);
+    h.run_steps(200);
+    assert_eq!(h.state().message, None);
+    assert_eq!(h.state().session.revision(), revision + 1);
+    h.state_mut().run("edit.undo", &json!({}));
+    h.run();
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+}
+
+/// Pressing Backspace after a same-mode Shove slide cannot falsely match the pre-slide snapshot by
+/// vertex count alone: switching to Walkaround and pressing Finish must repair the slid prefix in
+/// Shove mode so the rail violated by the slid vertex is displaced atomically.
+#[test]
+fn same_mode_slide_then_backspace_and_walkaround_finish_repairs_slid_prefix() {
+    let mut h = routable();
+    assert!(h.state_mut().views.active.camera.set_snap_nm(100_000));
+    let p = |x_nm, y_nm| Point { x_nm, y_nm };
+    let y0 = -8_000_000;
+    let layer = layer_named(&h, "Top");
+    let rev = h.state().session.revision();
+    // Rail at y0 + 1.50 mm: clear of (1.0, y0 + 1.0) at 0.50 mm center distance,
+    // but closer than 0.45 mm (width 0.25 + clearance 0.20) to slid vertex (1.1, y0 + 1.1).
+    let rail_pts = [p(-1_000_000, y0 + 1_500_000), p(7_000_000, y0 + 1_500_000)];
+    h.state_mut().run(pcbcraft_engine::ADD_TRACKS, &json!({"layer": layer, "width_nm": 250_000, "points": rail_pts, "expected_revision": rev}));
+    h.run();
+    assert_eq!(h.state().message, None);
+    let rail = tracks(&h).into_iter().find(|t| t.start == rail_pts[0] && t.end == rail_pts[1]).unwrap();
+    let before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+    let revision = h.state().session.revision();
+
+    let v0 = p(0, y0);
+    let v1 = p(1_000_000, y0 + 1_000_000);
+    let v2 = p(5_000_000, y0 + 1_100_000);
+
+    h.key_press(Key::X);
+    h.run();
+    right_click_route(&mut h, v0);
+    click(&mut h, "Shove tracks");
+    click_route(&mut h, v0);
+    // Leg 1 to (1.0, y0 + 1.0): clear of the rail at y0 + 1.50 mm.
+    h.hover_at(at(&h, v1));
+    h.run_steps(200);
+    click_route(&mut h, v1);
+    h.run_steps(200);
+    assert_eq!(h.state().views.active.board.tracks.fixed_route_points().unwrap(), &[v0, v1]);
+    assert!(h.state().views.active.board.tracks.displacements().0.is_empty(), "pre-slide leg must not displace the rail");
+
+    // Leg 2 to (5.0, y0 + 1.1): slides v1 to (1.1, y0 + 1.1) and shoves the rail.
+    h.hover_at(at(&h, v2));
+    h.run_steps(200);
+    click_route(&mut h, v2);
+    h.run_steps(200);
+    let slid_head = p(1_100_000, y0 + 1_100_000);
+    assert_eq!(
+        h.state().views.active.board.tracks.fixed_route_points().unwrap(),
+        &[v0, slid_head, v2],
+        "same-mode extension should slide the prior vertex"
+    );
+    assert!(h.state().views.active.board.tracks.displacements().0.iter().any(|r| r.track == rail.id), "slid extension must displace the rail");
+
+    // Backspace pops only v2, leaving [v0, slid_head] — same vertex count as [v0, v1] but different geometry.
+    h.key_press(Key::Backspace);
+    h.run();
+    assert_eq!(h.state().views.active.board.tracks.fixed_route_points().unwrap(), &[v0, slid_head]);
+    assert!(
+        h.state().views.active.board.tracks.displacements().0.is_empty(),
+        "rollback past invalidated pre-slide snapshot must clear stale displacements and mark dirty"
+    );
+
+    // Switch to Walkaround and Finish: must run Shove head repair for [v0, slid_head] and displace the rail.
+    right_click_route(&mut h, slid_head);
+    click(&mut h, "Walk around obstacles");
+    h.run();
+    h.key_press(Key::Enter);
+    h.run_steps(200);
+    assert_eq!(h.state().message, None);
+    assert_eq!(h.state().session.revision(), revision + 1);
+    assert_ne!(tracks(&h).iter().find(|t| t.id == rail.id).unwrap(), &rail, "Finish must repair slid prefix and displace the rail");
+    assert!(tracks(&h).iter().any(|t| (t.start == v0 && t.end == slid_head) || (t.start == slid_head && t.end == v0)));
+
+    h.state_mut().run("edit.undo", &json!({}));
+    h.run();
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+}
+
+/// Increasing the track width mid-route after adopting a clear Shove prefix invalidates the
+/// narrower snapshot: Backspace back to the first boundary marks the widened prefix dirty so
+/// Enter repairs and displaces the adjacent rail instead of failing final validation.
+#[test]
+fn width_increase_then_backspace_repairs_shove_prefix_on_finish() {
+    for switch_first in [false, true] {
+        let mut h = routable();
+        let p = |x_nm, y_nm| Point { x_nm, y_nm };
+        let layer = layer_named(&h, "Top");
+        let rev = h.state().session.revision();
+        // Place a horizontal rail 0.50 mm below the route: at 0.25 mm width the 0.25 mm gap clears
+        // the 0.20 mm rule without displacement, while at 0.50 mm width the 0.125 mm gap needs shove.
+        let rail_pts = [p(-2_000_000, -6_850_000), p(12_000_000, -6_850_000)];
+        h.state_mut().run(pcbcraft_engine::ADD_TRACKS, &json!({"layer": layer, "width_nm": 250_000, "points": rail_pts, "expected_revision": rev}));
+        h.run();
+        assert_eq!(h.state().message, None);
+        let rail = tracks(&h).into_iter().find(|t| t.start == rail_pts[0] && t.end == rail_pts[1]).unwrap();
+        let before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+        let revision = h.state().session.revision();
+
+        // Keep the pickup well above the rail so widening the route never fails pickup clearance;
+        // at v1 the route sits 0.50 mm above the rail, clear at 0.25 mm width (0.25 mm gap) and
+        // needing shove at 0.50 mm width (0.125 mm gap < 0.20 mm rule).
+        let v0 = p(1_270_000, -5_080_000);
+        let v1 = p(1_270_000, -6_350_000);
+        let v2 = p(6_350_000, -6_350_000);
+
+        h.key_press(Key::X);
+        h.run();
+        right_click_route(&mut h, v0);
+        click(&mut h, "Shove tracks");
+        h.state_mut().views.active.board.tracks.width_nm = 250_000;
+        click_route(&mut h, v0);
+
+        // Step 1: adopt a 0.25 mm Shove prefix that needs no displacement.
+        h.hover_at(at(&h, v1));
+        h.run_steps(200);
+        click_route(&mut h, v1);
+        h.run_steps(200);
+        assert_eq!(h.state().views.active.board.tracks.fixed_route_points().unwrap(), &[v0, v1]);
+        assert!(h.state().views.active.board.tracks.displacements().0.is_empty(), "0.25 mm prefix should not displace the rail");
+
+        // Widen before adoption, or keep both adoptions clear and widen after the switch.
+        if !switch_first {
+            h.state_mut().views.active.board.tracks.select_width(500_000);
+        }
+        h.hover_at(at(&h, v2));
+        h.run_steps(200);
+        click_route(&mut h, v2);
+        h.run_steps(200);
+        assert_eq!(h.state().views.active.board.tracks.fixed_route_points().unwrap(), &[v0, v1, v2]);
+        if switch_first {
+            assert!(h.state().views.active.board.tracks.displacements().0.is_empty());
+            right_click_route(&mut h, v2);
+            click(&mut h, "Walk around obstacles");
+            h.run();
+            h.state_mut().views.active.board.tracks.select_width(500_000);
+        } else {
+            assert!(h.state().views.active.board.tracks.displacements().0.iter().any(|r| r.track == rail.id));
+        }
+
+        // Step 3: Backspace back to v1 and press Enter: Finish must repair the widened prefix and commit cleanly.
+        h.key_press(Key::Backspace);
+        h.run();
+        assert_eq!(h.state().views.active.board.tracks.fixed_route_points().unwrap(), &[v0, v1]);
+        h.key_press(Key::Enter);
+        h.run_steps(200);
+        assert_eq!(h.state().message, None);
+        assert_eq!(h.state().session.revision(), revision + 1);
+        assert_ne!(tracks(&h).iter().find(|t| t.id == rail.id).unwrap(), &rail, "widened prefix repair must displace the rail");
+        assert!(tracks(&h).iter().any(|t| t.width_nm == 500_000 && ((t.start == v0 && t.end == v1) || (t.start == v1 && t.end == v0))));
+
+        h.state_mut().run("edit.undo", &json!({}));
+        h.run();
+        assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+    }
+}
+
+/// Widening a uniform Shove prefix after switching to Walkaround marks the prefix dirty even
+/// without Backspace, so pressing Enter repairs it under the retained Shove policy and displaces
+/// the adjacent rail instead of submitting stale displacements.
+#[test]
+fn width_increase_after_mode_switch_repairs_shove_prefix_on_finish_without_backspace() {
+    let mut h = routable();
+    let p = |x_nm, y_nm| Point { x_nm, y_nm };
+    let layer = layer_named(&h, "Top");
+    let rev = h.state().session.revision();
+    let rail_pts = [p(-2_000_000, -6_850_000), p(12_000_000, -6_850_000)];
+    h.state_mut().run(pcbcraft_engine::ADD_TRACKS, &json!({"layer": layer, "width_nm": 250_000, "points": rail_pts, "expected_revision": rev}));
+    h.run();
+    assert_eq!(h.state().message, None);
+    let rail = tracks(&h).into_iter().find(|t| t.start == rail_pts[0] && t.end == rail_pts[1]).unwrap();
+    let before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+    let revision = h.state().session.revision();
+
+    let v0 = p(1_270_000, -5_080_000);
+    let v1 = p(1_270_000, -6_350_000);
+
+    h.key_press(Key::X);
+    h.run();
+    right_click_route(&mut h, v0);
+    click(&mut h, "Shove tracks");
+    h.state_mut().views.active.board.tracks.width_nm = 250_000;
+    click_route(&mut h, v0);
+
+    // Adopt a 0.25 mm Shove prefix that needs no displacement.
+    h.hover_at(at(&h, v1));
+    h.run_steps(200);
+    click_route(&mut h, v1);
+    h.run_steps(200);
+    assert_eq!(h.state().views.active.board.tracks.fixed_route_points().unwrap(), &[v0, v1]);
+    assert!(h.state().views.active.board.tracks.displacements().0.is_empty());
+
+    // Switch to Walkaround, widen to 0.50 mm, and press Enter directly without Backspace.
+    right_click_route(&mut h, v1);
+    click(&mut h, "Walk around obstacles");
+    h.run();
+    h.state_mut().views.active.board.tracks.select_width(500_000);
+    h.key_press(Key::Enter);
+    h.run_steps(200);
+    assert_eq!(h.state().message, None);
+    assert_eq!(h.state().session.revision(), revision + 1);
+    assert_ne!(tracks(&h).iter().find(|t| t.id == rail.id).unwrap(), &rail, "widened prefix repair must displace the rail");
+    assert!(tracks(&h).iter().any(|t| t.width_nm == 500_000 && ((t.start == v0 && t.end == v1) || (t.start == v1 && t.end == v0))));
+
+    h.state_mut().run("edit.undo", &json!({}));
+    h.run();
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
 }
 
 /// Check cross-probing and follow preferences across editors and a four-layer render without edits.

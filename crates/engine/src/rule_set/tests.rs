@@ -200,6 +200,188 @@ fn exported_bytes_are_deterministic() {
     assert!(project.board_view(project.board_target().unwrap()).unwrap().rule_set("Bare").unwrap().board.is_none());
 }
 
+/// Template slots preserve cross-references, including wildcards and combined selectors. Nothing
+/// identifying the source project, its classes, nets, board or rules should be needed to read it.
+#[test]
+fn template_preserves_relationships_without_source_objects() {
+    let mut session = source();
+    for (name, x) in [("PrivateClock", 0), ("PrivateData", 25_400_000)] {
+        edit(&mut session, crate::net_labels::ADD, json!({"name":name,"style":"local","x_nm":x,"y_nm":0})).unwrap();
+    }
+    let project = session.project().unwrap();
+    let nets: Vec<_> = project.net_registry.records.iter().filter(|record| matches!(record.state, nets::State::Active {})).map(|r| r.id).collect();
+    assert_eq!(nets.len(), 2);
+    let power_id = named(&session, "Power").id;
+    let signal_id = named(&session, "Signal").id;
+    let power = usize::from(power_id > signal_id);
+    let signal = 1 - power;
+    rule(&mut session, "Private rule", json!({"nets":nets,"net_classes":[power_id]}));
+    rule(&mut session, "Private rule", json!({"nets":[nets[0]]}));
+    rule(&mut session, "Private rule", json!({"nets":[nets[1]]}));
+    let original = export(&mut session);
+    let before = session.snapshot().unwrap();
+    let revision = session.revision();
+    let reply = session.execute(EXPORT_TEMPLATE, &json!({"board":board(&session)})).unwrap();
+    assert_eq!(reply["revision"], revision);
+    let template = &reply["template"];
+    assert_eq!(template["format"], TEMPLATE_FORMAT);
+    assert_eq!(template, &session.execute(EXPORT_TEMPLATE, &json!({})).unwrap()["template"]);
+    assert_eq!(session.revision(), revision);
+    assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
+    assert_eq!(export(&mut session), original);
+
+    let text = template.to_string();
+    for name in ["\"name\"", "\"id\"", "source_board", "Power", "Signal", "Everywhere", "Private", "Template"] {
+        assert!(!text.contains(name), "{text}");
+    }
+    let records = ["net_classes", "scoped_rules"].into_iter().flat_map(|key| original[key].as_array().unwrap());
+    for id in records.map(|record| record["id"].clone()).chain([original["source_board"].clone(), json!(nets[0]), json!(nets[1])]) {
+        assert!(!text.contains(id.as_str().unwrap()), "{text}");
+    }
+    let mut expected_board = original["board"].clone();
+    expected_board["parallel_runs"][0]["classes"] = json!([power, null]);
+    expected_board["parallel_runs"][1]["classes"] = json!([signal, power]);
+    assert_eq!(template["board"], expected_board);
+    let classes = &template["net_classes"];
+    assert_eq!(classes[power]["rules"], original["net_classes"][power]["rules"]);
+    assert_eq!(classes[power]["thermal"], json!({"connection":"solid"}));
+    assert_eq!(classes[power]["clearance_to"], json!({(signal.to_string()):800_000}));
+    assert_eq!(classes[signal], json!({"rules":{"max_via_drill_nm":500_000}}));
+    let rules = template["scoped_rules"].as_array().unwrap();
+    let mut scopes = vec![
+        json!({}),
+        json!({"boards":[0],"net_classes":[0,1]}),
+        json!({"nets":[0,1],"net_classes":[power]}),
+        json!({"nets":[0]}),
+        json!({"nets":[1]}),
+    ];
+    for rule in rules {
+        let scope = scopes.swap_remove(scopes.iter().position(|scope| scope == &rule["scope"]).unwrap());
+        assert_eq!(*rule, json!({"kind":"clearance_nm","scope":scope,"value_nm":250_000,"priority":2,"enabled":{"live":false,"full":true}}));
+    }
+    assert!(scopes.is_empty());
+    let decoded = RuleTemplate::decode(text.as_bytes()).unwrap();
+    let bytes = decoded.encode().unwrap();
+    assert!(bytes.ends_with(b"}\n"));
+    assert_eq!(RuleTemplate::decode(&bytes).unwrap(), decoded);
+    assert!(RuleSet::decode(&bytes).is_err());
+    assert!(session.execute(PREVIEW, &json!({"document":template})).is_err());
+    assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
+}
+
+#[test]
+fn template_omits_default_drill_and_slot_limits_and_preserves_overrides() {
+    let template = source().execute(EXPORT_TEMPLATE, &json!({})).unwrap()["template"].clone();
+    for &field in crate::board::rules::HOLE_DRILL_LIMIT_FIELDS {
+        // Default limits are absent, so insert a key rather than replacing an existing value.
+        assert!(template["board"]["values"].get(field).is_none(), "{field}");
+        let mut document = template.clone();
+        document["board"]["values"][field] = json!(if field.starts_with("min_") { 0 } else { 100_000_000 });
+        assert!(RuleTemplate::decode(document.to_string().as_bytes()).is_err(), "{field}");
+        document["board"]["values"][field] = json!(250_000);
+        let decoded = RuleTemplate::decode(document.to_string().as_bytes()).unwrap();
+        assert_eq!(serde_json::to_value(decoded).unwrap(), document, "{field}");
+    }
+}
+
+#[test]
+fn template_enum_fields_require_strings() {
+    let mut template = source().execute(EXPORT_TEMPLATE, &json!({})).unwrap()["template"].clone();
+    template["net_classes"][0]["thermal"] = json!({"thermal_gap_nm":200_000,"spoke_width_nm":300_000});
+    let decode = |document: &Value| RuleTemplate::decode(document.to_string().as_bytes());
+    assert_eq!(serde_json::to_value(decode(&template).unwrap()).unwrap(), template);
+    template["net_classes"][0]["thermal"]["connection"] = json!("solid");
+    let layers = "/board/parallel_runs/0/layers";
+    let connection = "/net_classes/0/thermal/connection";
+    for (path, name) in [(layers, "same"), (layers, "neighboring"), (connection, "solid"), (connection, "thermal"), (connection, "none")] {
+        let valid = with(&template, path, json!(name));
+        assert_eq!(serde_json::to_value(decode(&valid).unwrap()).unwrap(), valid);
+        let object = with(&template, path, json!({(name):null}));
+        let error = decode(&object).unwrap_err();
+        assert!(error.contains("string"), "{path}: {error}");
+    }
+    for path in [layers, connection] {
+        for value in [json!(null), json!("unknown"), json!(0), json!(false), json!([])] {
+            assert!(decode(&with(&template, path, value)).is_err(), "{path}");
+        }
+    }
+}
+
+#[test]
+fn template_rejects_project_fields_bad_slots_and_invalid_limits() {
+    let mut session = source();
+    let template = session.execute(EXPORT_TEMPLATE, &json!({})).unwrap()["template"].clone();
+    for (path, value) in [
+        ("/format", json!("pcbcraft-rule-template/2")),
+        ("/board/values/clearance_nm", json!(-1)),
+        ("/board/parallel_runs/0/classes", json!([2, null])),
+        ("/net_classes/0", json!({"rules":{},"name":"Power"})),
+        ("/net_classes/0", json!({"rules":{},"thermal":["solid"]})),
+        ("/net_classes/0", json!({"rules":{},"thermal":{"unknown":1}})),
+        ("/net_classes/0", json!({"rules":{},"thermal":{"thermal_gap_nm":null}})),
+        ("/net_classes/0", json!({"rules":{},"thermal":{"spoke_width_nm":null}})),
+        ("/board/hole_spacing", json!({})),
+        ("/board/solder_mask", json!({})),
+        ("/net_classes/0", json!({"rules":{},"clearance_to":{"0":1}})),
+        ("/net_classes/0", json!({"rules":{},"clearance_to":{"2":1}})),
+        ("/net_classes/0", json!({"rules":{},"clearance_to":{"01":100_000}})),
+        ("/net_classes/0", json!({"rules":{},"clearance_to":{"+1":100_000}})),
+        ("/net_classes/0", json!({"rules":{"clearance_nm":-1}})),
+        ("/scoped_rules/0/value_nm", json!(-1)),
+        ("/scoped_rules/0/scope", json!({"boards":null})),
+        ("/scoped_rules/0/scope", json!({"net_classes":[]})),
+        ("/scoped_rules/0/scope", json!({"net_classes":[2]})),
+        ("/scoped_rules/0/scope", json!({"net_classes":[0,0]})),
+        ("/scoped_rules/0/scope", json!({"net_classes":[1,0]})),
+        ("/scoped_rules/0/scope", json!({"nets":[1]})),
+        ("/scoped_rules/0/scope", json!({"nets":[Uuid::from_u128(1)]})),
+    ] {
+        let invalid = with(&template, path, value);
+        assert!(RuleTemplate::decode(invalid.to_string().as_bytes()).is_err(), "{invalid}");
+    }
+    let duplicate_slot = with(&template, "/net_classes/0", json!({"rules":{},"clearance_to":{"1":100_000,"01":200_000}}));
+    assert!(RuleTemplate::decode(duplicate_slot.to_string().as_bytes()).is_err());
+    let mut named = template.clone();
+    named["scoped_rules"][0]["name"] = json!("Local");
+    assert!(RuleTemplate::decode(named.to_string().as_bytes()).is_err());
+    let repeated = template.to_string().replacen('{', "{\"net_classes\":[],", 1);
+    assert!(RuleTemplate::decode(repeated.as_bytes()).is_err());
+    assert!(RuleTemplate::decode(&vec![b' '; MAX_BYTES + 1]).unwrap_err().contains("1 MiB"));
+    let bare = empty().execute(EXPORT_TEMPLATE, &json!({})).unwrap();
+    assert_eq!(bare["template"], json!({"format":TEMPLATE_FORMAT,"net_classes":[],"scoped_rules":[]}));
+}
+
+/// A project whose full rule set exceeds 1 MiB (due to UUIDs and names) can still export a
+/// template when the template itself fits within 1 MiB, while ordinary export still refuses it.
+#[test]
+fn template_exports_when_rule_set_exceeds_limit_but_template_fits() {
+    let mut session = empty();
+    for index in 0..256 {
+        let name = format!("Net{index}");
+        edit(&mut session, crate::net_labels::ADD, json!({"name":name,"style":"local","x_nm":index * 2_540_000,"y_nm":0})).unwrap();
+    }
+    let nets: Vec<Uuid> = session
+        .project()
+        .unwrap()
+        .net_registry
+        .records
+        .iter()
+        .filter(|record| matches!(record.state, nets::State::Active {}))
+        .map(|r| r.id)
+        .collect();
+    assert_eq!(nets.len(), 256);
+    for index in 0..81 {
+        rule(&mut session, &format!("Rule {index}"), json!({"nets":nets}));
+    }
+    let export_err = session.execute(EXPORT, &json!({"name":"Oversized"})).unwrap_err();
+    assert!(matches!(export_err, CommandError::InvalidParams(ref msg) if msg.contains("1 MiB")), "{export_err}");
+    let reply = session.execute(EXPORT_TEMPLATE, &json!({})).unwrap();
+    let template_bytes = serde_json::to_vec(&reply["template"]).unwrap();
+    let decoded = RuleTemplate::decode(&template_bytes).unwrap();
+    assert!(decoded.encode().unwrap().len() <= MAX_BYTES);
+    assert_eq!(reply["template"]["scoped_rules"].as_array().unwrap().len(), 81);
+}
+
 /// Importing the same file again matches every record and adds no undo step.
 #[test]
 fn a_repeated_import_changes_nothing() {
@@ -660,8 +842,10 @@ fn stale_acceptance_and_revision_change_nothing() {
 fn rule_sets_need_a_board() {
     let mut session = Session::default();
     session.apply("project.new", &json!({})).unwrap();
-    assert!(!session.available(EXPORT));
-    assert!(matches!(session.execute(EXPORT, &json!({})), Err(CommandError::Unavailable(_))));
+    for command in [EXPORT, EXPORT_TEMPLATE] {
+        assert!(!session.available(command));
+        assert!(matches!(session.execute(command, &json!({})), Err(CommandError::Unavailable(_))));
+    }
 }
 
 /// The edit's own checks count in the preview. Stored teardrops refuse new board limits, so the
@@ -774,6 +958,53 @@ fn only_scoped_rules_that_limit_something_are_kept() {
         import(&mut session, &missing, json!({"remove_missing":true,"apply_looser_limits":true}));
         assert!(session.project().unwrap().design_rules().is_empty());
     }
+}
+/// A net class named by a schematic directive cannot be removed by `rule_set.import`, and
+/// `rule_set.preview` reports the directive alongside any other class-in-use error.
+#[test]
+fn a_removed_class_referenced_by_a_schematic_directive_is_refused() {
+    let mut session = empty();
+    let dir_class = class(&mut session, "DirectiveClass", json!({}));
+    let other_class = class(&mut session, "OtherClass", json!({}));
+    rule(&mut session, "Other rule", json!({"net_classes":[other_class]}));
+    edit(&mut session, crate::net_labels::ADD, json!({"name":"SIG","style":"local","x_nm":0,"y_nm":0})).unwrap();
+    let project = session.project().unwrap();
+    let project_id = project.id();
+    let net = project.net_registry.records.iter().find(|record| record.primary.object == project.net_labels()[0].id).unwrap().id;
+    let directive = crate::directives::Directive {
+        id: Uuid::from_u128(77),
+        net,
+        entries: vec![crate::directives::Entry::Class { class: dir_class }],
+        topology_changed: false,
+    };
+    let rev = session.revision();
+    session.set_schematic_directives(project_id, rev, vec![directive.clone()]).unwrap();
+
+    let mut classes_only = export(&mut empty());
+    classes_only.as_object_mut().unwrap().remove("scoped_rules");
+    // Both removed classes are reported together so another error never hides the directive user.
+    let review = refused(&mut session, &classes_only, json!({"remove_missing":true}));
+    let errors: Vec<&str> = review["errors"].as_array().unwrap().iter().map(|e| e.as_str().unwrap()).collect();
+    assert_eq!(errors.len(), 2, "{review}");
+    assert!(errors.iter().any(|e| e.contains("\"DirectiveClass\"") && e.contains(&format!("schematic directive {}", directive.id))), "{review}");
+    assert!(errors.iter().any(|e| e.contains("\"OtherClass\"") && e.contains("design rule \"Other rule\"")), "{review}");
+
+    // When only the directive-referenced class would be removed, preview and import still refuse
+    // with the directive message rather than a raw encoder error.
+    let mut keep_other = export(&mut session);
+    keep_other.as_object_mut().unwrap().remove("scoped_rules");
+    keep_other["net_classes"].as_array_mut().unwrap().retain(|c| c["name"] != "DirectiveClass");
+    let review = refused(&mut session, &keep_other, json!({"remove_missing":true}));
+    let errors: Vec<&str> = review["errors"].as_array().unwrap().iter().map(|e| e.as_str().unwrap()).collect();
+    assert_eq!(errors.len(), 1, "{review}");
+    assert!(errors[0].contains("\"DirectiveClass\"") && errors[0].contains(&format!("schematic directive {}", directive.id)), "{review}");
+
+    // Removing the schematic directive allows the unused class to be removed on import.
+    let rev = session.revision();
+    session.set_schematic_directives(project_id, rev, vec![]).unwrap();
+    import(&mut session, &keep_other, json!({"remove_missing":true}));
+    assert_eq!(session.project().unwrap().net_classes().definitions.len(), 1);
+    assert_eq!(session.project().unwrap().net_classes().definitions[0].name, "OtherClass");
 }
 
 /// Unsupported scope selectors and non-portable rule kinds fail decoding by name and never

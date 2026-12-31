@@ -27,6 +27,7 @@ mod cache;
 mod connectivity;
 pub(in crate::board) mod coverage;
 mod cuts;
+mod dead_ends;
 mod hatch;
 pub(crate) mod inspect;
 mod necks;
@@ -436,7 +437,7 @@ pub(super) fn zone_material(zone: &Zone) -> Result<Regions, String> {
     if zone.holes.is_empty() {
         return Regions::polygon(&zone.points.iter().map(|point| [point.x_nm, point.y_nm]).collect::<Vec<_>>()).map_err(|e| e.to_string());
     }
-    super::zones::material(&zone.points, &zone.holes)
+    super::zones::projected_material(&zone.points, &zone.holes)
 }
 
 /// Prefix a finding about one layer of a zone on several layers with that layer's name, so
@@ -535,7 +536,9 @@ fn zone_fill(
     let excluded = footprint_keepouts.iter().filter(|(_, allowed)| !allowed.contains(&zone.net)).map(|(area, _)| area);
     for keepout in view.pour_keepouts().iter().chain(excluded).filter(|area| area.layers.contains(&layer)) {
         check_cancel(canceled)?;
-        let region = super::zones::material(&keepout.points, &keepout.holes).map_err(|e| format!("{}: {e}", keepout.name))?;
+        // A saved keepout may predate the minimum area, and rounding may take a placed footprint
+        // area just under it.
+        let region = super::zones::projected_material(&keepout.points, &keepout.holes).map_err(|e| format!("{}: {e}", keepout.name))?;
         if bounds.zip(region.bounds_nm()).is_some_and(|(stock, exclusion)| near(stock, exclusion, cuts::BOUND_RESERVE_NM)) {
             cuts.push(Keepout::plane(region));
         }
@@ -627,11 +630,13 @@ fn zone_fill(
     let cuts = if thermals.is_empty() {
         Cuts::new(cuts.into_iter().map(|cut| cut.region).collect())
     } else {
-        let (cuts, spokes) = templates::thermal_cuts(&base, cuts, &thermals, memo, canceled)?;
+        let own: Vec<_> = objects.iter().filter(|o| o.net == Some(zone.net) && o.object.layers.contains(&layer)).map(|o| &o.object).collect();
+        let rules = dead_ends::Rules { min_width_nm: zone.options.min_width_nm, own: &own };
+        let (cuts, joined) = templates::thermal_cuts(&base, cuts, &thermals, &rules, memo, canceled)?;
         // Only a removed island or the minimum-width trim can lower a count, and only they
         // need the prepared pads.
         let thermals = (zone.options.min_island_area_nm2 > 0 || zone.options.min_width_nm > 0).then_some(thermals);
-        thermal_diagnostics = Some((thermal_pads, thermals, spokes));
+        thermal_diagnostics = Some((thermal_pads, thermals, joined));
         cuts
     };
     let material = cuts.subtract_zone_clearances(base, canceled).map_err(|err| format!("subtract clearances: {err}"))?;
@@ -722,7 +727,7 @@ fn zone_fill(
             solid.extend(uncut);
         }
     }
-    if let Some((pads, thermals, mut spokes)) = thermal_diagnostics {
+    if let Some((pads, thermals, mut joined)) = thermal_diagnostics {
         // The minimum-width trim can narrow or remove any spoke, so recount every pad.
         if zone.options.min_width_nm > 0 {
             removed_pad_contacts.extend(pads.iter().copied());
@@ -732,9 +737,9 @@ fn zone_fill(
             let regions =
                 if solid.is_empty() { result.islands.iter().map(|island| &island.region).collect::<Vec<_>>() } else { solid.iter().collect() };
             let retained: Vec<_> = regions.into_iter().zip(&result.islands).map(|(region, island)| (region, island.contacts.as_slice())).collect();
-            templates::recount_retained_spokes(&thermals, &pads, &mut spokes, &removed_pad_contacts, &retained, canceled)?;
+            templates::recount_retained_spokes(&thermals, &pads, &mut joined, &removed_pad_contacts, &retained, canceled)?;
         }
-        starved_thermals(view, (zone, layer), pads.into_iter().map(|index| &objects[index]).zip(spokes), &mut problems);
+        starved_thermals(view, (zone, layer), pads.into_iter().map(|index| &objects[index]).zip(joined.counts), &mut problems);
     }
     Ok((result, problems, solid))
 }

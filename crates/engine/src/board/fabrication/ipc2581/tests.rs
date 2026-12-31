@@ -146,6 +146,66 @@ fn the_bom_marks_parts_that_are_not_fitted() {
     assert_eq!(report["counts"]["components"], 3);
 }
 
+/// Four screws share one mechanical BOM line and do not replace their owner's placement.
+#[test]
+fn attached_screws_have_quantity_without_a_placement() {
+    let mut s = round_trip_fixture().unwrap();
+    let owner = s.project().unwrap().components().next().unwrap().id();
+    let edit = json!({"component":owner,"reference":"J1","bom_parts":[{"value":"M3 screw","mpn":"M3-8","quantity":4}]});
+    s.execute(crate::part_instances::SET_FIELDS, &json!({"expected_revision":s.revision(),"edits":[edit]})).unwrap();
+    let report = export(&mut s);
+    let document = Document::parse(text(&report)).unwrap();
+    check_references(&document);
+    let items = all(&document, "BomItem");
+    let screws = items.iter().find(|item| item.attribute("OEMDesignNumberRef") == Some("M3-8")).unwrap();
+    assert_eq!(screws.attribute("quantity"), Some("4"));
+    assert_eq!(screws.attribute("category"), Some("MECHANICAL"));
+    assert_eq!(screws.attribute("pinCount"), None);
+    assert_eq!(child(*screws, "RefDes").attribute("packageRef"), None);
+    let components = all(&document, "Component");
+    assert_eq!(components.len(), 3);
+    assert!(components.iter().all(|component| component.attribute("part") != Some("M3-8")));
+}
+
+/// An excluded-from-board part with a BOM-only attachment that shares its reference with another
+/// part is refused before writing the BOM, and exports cleanly once the duplicate is repaired.
+#[test]
+fn duplicate_reference_on_excluded_attachment_owner_is_refused() {
+    use crate::schematic::fields::{Attributes, Metadata};
+    let mut s = round_trip_fixture().unwrap();
+    s.apply(crate::PLACE_RESISTOR, &json!({"x_nm":-50_800_000,"y_nm":0,"expected_revision":s.revision()})).unwrap();
+    let added_symbol = s.project().unwrap().symbols.last().unwrap().id();
+    let metadata = Metadata { attributes: Attributes { exclude_from_board: true, ..Attributes::default() }, ..Metadata::default() };
+    s.apply(crate::SET_SYMBOL_FIELDS, &json!({"symbol":added_symbol,"reference":"J1","metadata":metadata,"expected_revision":s.revision()})).unwrap();
+    let owner = s.project().unwrap().components().find(|part| part.reference() == "J1").unwrap().id();
+    let edit = json!({"component":owner,"bom_parts":[{"value":"M3 screw","mpn":"M3-8","quantity":4}]});
+    s.execute(crate::part_instances::SET_FIELDS, &json!({"expected_revision":s.revision(),"edits":[edit]})).unwrap();
+
+    // Rewrite the excluded attachment owner's reference to collide with placed R1 on disk.
+    let mut docs = crate::persistence::encode_documents(s.snapshot().unwrap()).unwrap();
+    let mut entry: Value = serde_json::from_slice(&docs[crate::persistence::ENTRY_POINT]).unwrap();
+    let components = entry["components"].as_array_mut().unwrap();
+    let excluded = components.iter_mut().find(|component| component["reference"] == "J1").unwrap();
+    excluded["reference"] = json!("R1");
+    docs.insert(crate::persistence::ENTRY_POINT.into(), serde_json::to_vec(&entry).unwrap());
+    let loaded = crate::persistence::decode_documents(&docs).unwrap();
+    let mut duplicated = Session::default();
+    duplicated.open_snapshot(loaded);
+
+    let err = duplicated.execute(EXPORT_IPC2581, &json!({})).unwrap_err();
+    assert!(matches!(&err, CommandError::Unavailable(message) if message.contains("Duplicate references in the selected output: R1.")), "{err:?}");
+
+    // Repairing the duplicate unblocks IPC-2581 export and preserves the attached hardware line.
+    let preview = duplicated.execute(crate::annotation::PREVIEW, &json!({"options":{"reset_duplicates":true}})).unwrap();
+    let token = preview["token"].as_str().unwrap().to_owned();
+    duplicated.apply(crate::annotation::APPLY, &json!({"token":token})).unwrap();
+    let report = export(&mut duplicated);
+    let document = Document::parse(text(&report)).unwrap();
+    check_references(&document);
+    let screws = all(&document, "BomItem").into_iter().find(|item| item.attribute("OEMDesignNumberRef") == Some("M3-8")).unwrap();
+    assert_eq!(screws.attribute("quantity"), Some("4"));
+}
+
 /// Every placement has the ID of the BOM entry that lists its reference: for equal values in
 /// different packages, for MPNs that only differ in a character the format cannot hold, and for a
 /// part left out of the BOM.
