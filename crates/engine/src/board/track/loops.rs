@@ -1973,8 +1973,9 @@ impl IslandContext<'_> {
     }
 
     /// Remove the `stubs` at vertices that lost every track, via and pad with the planned chains;
-    /// such a stub, for example a small corner arc, is part of the removed path. Returns the ones
-    /// that must stay. They would be left without contact, which cancels the island's removals.
+    /// such a stub, for example a small corner arc, is part of the removed path. Copper of the new
+    /// route over the stub does not keep it: the stub's old neighbors are gone, so it leads nowhere.
+    /// Returns the ones that must stay. One left without contact cancels the island's removals.
     async fn remove_stubs_async(
         &self,
         stubs: &BTreeMap<usize, Vec<usize>>,
@@ -1996,23 +1997,27 @@ impl IslandContext<'_> {
                 yield_unit().await;
             }
             let (Some(vert), Some(neighbors)) = (verts.get(vertex), adj.get(vertex)) else { continue };
-            let mut used = vert.has_pad || vert.has_added || vert.has_displaced || neighbors.is_empty();
+            let mut used = vert.has_pad || vert.has_displaced;
+            let mut lost_track = false;
             for &(edge, _) in neighbors {
+                if used {
+                    break;
+                }
                 steps = steps.saturating_add(1);
                 if steps.is_multiple_of(WORK_CHUNK) {
                     yield_unit().await;
                 }
-                used = used
-                    || edges.get(edge).is_none_or(|edge| {
-                        edge.is_added
-                            || edge.is_displaced
-                            || !removed_sub_edges.get(&edge.track_local).is_some_and(|subs| subs.contains(&edge.sub_index))
-                    });
-                if used {
+                let Some(edge) = edges.get(edge) else {
+                    used = true;
                     break;
+                };
+                if edge.is_added {
+                    continue;
                 }
+                lost_track = removed_sub_edges.get(&edge.track_local).is_some_and(|subs| subs.contains(&edge.sub_index));
+                used = edge.is_displaced || !lost_track;
             }
-            if used {
+            if used || !lost_track {
                 continue;
             }
             for &local in &vert.old_vias {
