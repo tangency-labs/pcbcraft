@@ -971,16 +971,17 @@ fn retrace_largest_fit_refreshes_stale_cap_stop_when_recovery_hits_new_blocker()
 }
 
 /// In exact Match mode, provisional parallel-run removals while a dependent shrink is held
-/// must be jointly reconsidered once surviving widths change: an unopposed track (F) reaches
-/// its target on the first apply, while a newly locally-blocked track (E) refreshes its stale
-/// parallel_run(D) stop to clearance(B).
+/// must be jointly reconsidered against pinned accepted widths once surviving widths change:
+/// an unopposed track (F) and its mutually dependent contact/clearance cycle (X, Y, Z) reach
+/// their targets on the first apply, while a newly locally-blocked track (E) refreshes its
+/// stale parallel_run(D) stop to clearance(B).
 #[test]
 fn exact_match_reconsiders_provisional_parallel_removals_and_refreshes_stale_stop() {
     use crate::board::{geometry::Contour, track::Track};
     use std::sync::Arc;
-    for with_f in [false, true] {
+    for (with_f, cycle) in [(false, false), (true, false), (true, true)] {
         for reverse in [false, true] {
-            let [b, d, e, f] = if reverse { [4, 3, 2, 1] } else { [1, 2, 3, 4] }.map(Uuid::from_u128);
+            let [b, d, e, f, x, y, z] = if reverse { [7, 6, 5, 4, 3, 2, 1] } else { [1, 2, 3, 4, 5, 6, 7] }.map(Uuid::from_u128);
             let [leg1, leg2, leg3, leg4] = [101, 102, 103, 104].map(Uuid::from_u128);
             let mut s = fixture(2);
             route(&mut s, 5, &[(38 * MM, 5 * MM)]);
@@ -1048,17 +1049,52 @@ fn exact_match_reconsiders_provisional_parallel_removals_and_refreshes_stale_sto
                     locked: false,
                 });
             }
+            if cycle {
+                // F needs X to shrink, X needs Y to grow, Y needs Z to shrink, and Z needs F to grow.
+                tracks.push(Track {
+                    id: x,
+                    layer,
+                    width_nm: 600_000,
+                    start: Point { x_nm: 26 * MM, y_nm: 11_250_000 },
+                    end: Point { x_nm: 28_820_000, y_nm: 11_250_000 },
+                    locked: false,
+                });
+                tracks.push(Track {
+                    id: y,
+                    layer,
+                    width_nm: WIDTH,
+                    start: Point { x_nm: 26_500_000, y_nm: 11_600_000 },
+                    end: Point { x_nm: 26_500_000, y_nm: 13 * MM },
+                    locked: false,
+                });
+                tracks.push(Track {
+                    id: z,
+                    layer,
+                    width_nm: 600_000,
+                    start: Point { x_nm: 27_023_000, y_nm: 12_500_000 },
+                    end: Point { x_nm: 28_993_000, y_nm: 12_500_000 },
+                    locked: false,
+                });
+            }
             tracks.sort_by_key(|t| t.id);
             s.open_snapshot(project);
             let board = view(&s).target.board;
             let rules = Values { clearance_nm: 90_000, min_track_width_nm: 365_000, preferred_track_width_nm: 370_000, ..Values::default() };
             apply(&mut s, SET_RULES, json!({"board":board,"rules":rules,"parallel_runs":[limit([None, None], "same", 125, 1)]}));
-            let selected = if with_f { vec![b, d, e, f] } else { vec![b, d, e] };
+            let mut changed = vec![b, d];
+            if with_f {
+                changed.push(f);
+            }
+            if cycle {
+                changed.extend([x, y, z]);
+            }
+            let mut selected = changed.clone();
+            selected.push(e);
             let params = json!({"tracks":selected,"match_preferred":true});
             let before = view(&s).tracks().to_vec();
             let history = (s.revision(), s.undo.len());
             let mut expected = s.check_design(&json!({})).unwrap()["counts"].clone();
-            let width_drop = if with_f { 2_u64 } else { 1_u64 };
+            let width_drop = 1 + u64::from(with_f) + u64::from(cycle);
             expected["track_width"] = json!(expected["track_width"].as_u64().unwrap() - width_drop);
             let shown = retrace(&mut s, params.clone(), None).unwrap();
             let segment = |id: Uuid| shown["segments"].as_array().unwrap().iter().find(|row| row["track"] == json!(id)).unwrap();
@@ -1066,11 +1102,12 @@ fn exact_match_reconsiders_provisional_parallel_removals_and_refreshes_stale_sto
             assert_eq!(segment(e)["stop"], clearance, "{shown}");
             assert_eq!(segment(e)["new_width_nm"], WIDTH, "{shown}");
             assert_eq!(shown["narrowed"], json!([]), "{shown}");
-            assert_eq!(shown["changes"].as_object().unwrap().len(), if with_f { 3 } else { 2 }, "{shown}");
+            assert_eq!(shown["changes"].as_object().unwrap().len(), changed.len(), "{shown}");
             assert_eq!((s.revision(), s.undo.len()), history);
             assert_eq!(retrace(&mut s, params.clone(), Some(&shown["changes"])).unwrap(), shown);
             assert_eq!((s.revision(), s.undo.len()), (history.0 + 1, history.1 + 1));
-            for id in if with_f { vec![b, d, f] } else { vec![b, d] } {
+            for id in changed {
+                assert_eq!(segment(id)["new_width_nm"], 370_000, "{shown}");
                 assert_eq!(segment(id)["stop"]["reason"], "last_step", "{shown}");
                 assert_eq!(width(&s, id), 370_000, "{shown}");
             }
@@ -1080,6 +1117,10 @@ fn exact_match_reconsiders_provisional_parallel_removals_and_refreshes_stale_sto
                 Contour::capsule(t.start, t.end, t.width_nm as f64 / 2.)
             };
             assert!(copper(b).touches(&copper(d)));
+            if cycle {
+                assert!(copper(x).touches(&copper(y)));
+                assert!(copper(z).touches(&copper(f)));
+            }
             assert!(findings(&s).is_empty());
             assert_eq!(s.check_design(&json!({})).unwrap()["counts"], expected);
             let repeat = retrace(&mut s, params, None).unwrap();

@@ -1364,9 +1364,9 @@ enum ExactTrial<'a> {
     Optimistic(&'a [Option<Target>]),
     /// Re-evaluate solo parallel viability of all planned growths against the shrinks that
     /// survived local planning, including rows locally rejected as clearance rivals.
-    Surviving(&'a [Option<Target>]),
+    Surviving(&'a [Option<Target>], &'a [bool]),
     /// Check preferred widths against the shrinks that actually survived planning.
-    Preferred,
+    Preferred(&'a [bool]),
     /// Check additional steps against the already safe retraced widths.
     Steps,
 }
@@ -1454,17 +1454,19 @@ impl<'a> ParallelGuard<'a> {
             let width = match phase {
                 ExactTrial::Optimistic(goals) if goals[i].as_ref().is_some_and(|goal| goal.pad_stop.is_none()) => row.preferred,
                 ExactTrial::Optimistic(_) => original,
-                ExactTrial::Surviving(goals) if goals[i].as_ref().is_some_and(|goal| goal.pad_stop.is_none()) && row.preferred > original => {
+                ExactTrial::Surviving(goals, _) if goals[i].as_ref().is_some_and(|goal| goal.pad_stop.is_none()) && row.preferred > original => {
                     row.preferred
                 }
-                ExactTrial::Surviving(_) => row.width_nm,
-                ExactTrial::Preferred => row.retraced_nm,
+                ExactTrial::Surviving(_, _) => row.width_nm,
+                ExactTrial::Preferred(_) => row.retraced_nm,
                 ExactTrial::Steps => row.width_nm,
             };
             let base = match phase {
                 ExactTrial::Steps => row.retraced_nm,
-                ExactTrial::Surviving(_) => original.min(row.width_nm),
-                ExactTrial::Optimistic(_) | ExactTrial::Preferred => original.min(width),
+                ExactTrial::Surviving(_, pinned) if pinned[i] => row.width_nm,
+                ExactTrial::Surviving(_, _) => original.min(row.width_nm),
+                ExactTrial::Preferred(pinned) if pinned[i] => row.retraced_nm,
+                ExactTrial::Optimistic(_) | ExactTrial::Preferred(_) => original.min(width),
             };
             widths.push((row.track.id, width));
             baseline.push((row.track.id, base));
@@ -1500,7 +1502,7 @@ impl<'a> ParallelGuard<'a> {
             baseline[i] = base;
             if let Some(run) = worse_runs(&self.before, &trial).first() {
                 solo.push((i, rollback, self.run_stop(row, &trial[run].items)));
-            } else if !matches!(phase, ExactTrial::Optimistic(_) | ExactTrial::Surviving(_)) {
+            } else if !matches!(phase, ExactTrial::Optimistic(_) | ExactTrial::Surviving(_, _)) {
                 joint.push((i, rollback, self.run_stop(row, items)));
             }
         }
@@ -2016,10 +2018,9 @@ async fn recover_growth(
 }
 
 /// Parallel competition is provisional for this set of goals, not a lasting cap. Discard it
-/// whenever the design gate holds or releases a row. Within this pass each retry either removes
-/// at least one growth from `goals` or reinstates at least one provisionally removed goal once
-/// surviving shrinks free it (at most once per row), so at most `3 * rows.len() + 1` local plans
-/// are needed.
+/// whenever the design gate holds or releases a row. Between retries that pin a new shrink,
+/// each rejection removes at least one growth. With S shrinks and G growths this takes at most
+/// (S + 1) * (G + 1) local plans, even if successive shrinks lift different stops on one row.
 async fn exact_with_parallel(
     overlay: &mut Overlay<'_>,
     around: &Surroundings<'_>,
@@ -2033,7 +2034,7 @@ async fn exact_with_parallel(
         rows[i].stop = Some(stop);
     }
     let mut provisional: Vec<Option<(Target, Vec<i64>, Stop)>> = vec![None; rows.len()];
-    let mut reinstated = vec![false; rows.len()];
+    let mut pinned = vec![false; rows.len()];
     loop {
         exact(overlay, around, rows, goals).await?;
         let shrink_blocked = rows.iter().zip(goals.iter()).any(|(row, goal)| {
@@ -2042,16 +2043,16 @@ async fn exact_with_parallel(
         for row in rows.iter_mut() {
             row.retraced_nm = row.width_nm;
         }
-        let mut limits = if shrink_blocked { guard.exact_limits(rows, ExactTrial::Surviving(goals)).await? } else { Vec::new() };
+        let mut limits = if shrink_blocked { guard.exact_limits(rows, ExactTrial::Surviving(goals, &pinned)).await? } else { Vec::new() };
         if limits.is_empty() {
-            limits = guard.exact_limits(rows, ExactTrial::Preferred).await?;
+            limits = guard.exact_limits(rows, ExactTrial::Preferred(&pinned)).await?;
         }
         if limits.is_empty() {
-            let mut reinstated_any = false;
-            let current_widths: Vec<i64> = rows.iter().map(|row| row.width_nm).collect();
+            let mut to_reinstate = Vec::new();
             for i in ordered_rows(rows, |row| row.width_nm != row.preferred) {
                 let Some((target, recorded_widths, recorded_stop)) = provisional[i].take() else { continue };
-                if rows.iter().zip(&recorded_widths).all(|(row, &then)| row.width_nm >= then) {
+                // Dropping a competing growth is not a shrink: genuine rivals must stay symmetric.
+                if rows.iter().zip(&recorded_widths).enumerate().all(|(j, (row, &then))| pinned[j] || row.width_nm >= then.min(row.track.width_nm)) {
                     provisional[i] = Some((target, recorded_widths, recorded_stop));
                     continue;
                 }
@@ -2060,30 +2061,20 @@ async fn exact_with_parallel(
                     provisional[i] = Some((target, checked, recorded_stop));
                     continue;
                 }
-                yield_unit().await;
-                let trial = rows[i].preferred;
-                if let Some(local) = rows[i].probe(overlay, around).clearance(trial, &rows[i].contacts)? {
-                    rows[i].stop = Some(local);
-                    continue;
+                // A solo clearance test here would miss cycles where growth supports the
+                // very shrink needed to free its clearance. Retry those goals together.
+                to_reinstate.push((i, target));
+            }
+            if !to_reinstate.is_empty() {
+                for ((row, goal), is_pinned) in rows.iter_mut().zip(goals.iter_mut()).zip(pinned.iter_mut()) {
+                    if goal.is_some() && row.width_nm == row.preferred {
+                        *is_pinned = true;
+                        *goal = None;
+                    }
                 }
-                if let Some(fresh) = guard.trial_stop(rows, i, trial).await? {
-                    rows[i].stop = Some(fresh.clone());
-                    provisional[i] = Some((target, current_widths.clone(), fresh));
-                    continue;
-                }
-                if !reinstated[i] {
-                    reinstated[i] = true;
+                for (i, target) in to_reinstate {
                     goals[i] = Some(target);
                     rows[i].stop = None;
-                    reinstated_any = true;
-                }
-            }
-            if reinstated_any {
-                for (row, goal) in rows.iter_mut().zip(goals.iter()) {
-                    if goal.is_some() {
-                        yield_unit().await;
-                        row.reset(overlay)?;
-                    }
                 }
                 continue;
             }
