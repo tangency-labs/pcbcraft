@@ -233,7 +233,7 @@ pub(super) struct Drc {
     requested: Vec<Cursor>,
     /// Opt-in supplemental Pour island warnings section inside the DRC card (off by default).
     pub(super) show_pour_island_warnings: bool,
-    /// Height the supplemental section took when last shown, reserved below the finding list.
+    /// Height the supplemental section wanted when last shown, reserved below the finding list.
     pour_section_height: f32,
     /// A pour island jump took over the camera, so layout changes must not reframe the finding
     /// focused earlier. Focusing a finding again clears this.
@@ -1253,6 +1253,8 @@ impl Drc {
                 });
 
                 let section_top = ui.next_widget_position().y;
+                // Height the warning rows want beyond what this pass could give them.
+                let mut rows_short = 0.;
                 // Optional supplemental Pour island warnings section (off by default).
                 // Never alters native DRC report schema, counts, pass status, waivers or cursors.
                 ui.add_space(4.0);
@@ -1327,10 +1329,15 @@ impl Drc {
                                     )));
                                 }
                                 if !pour_islands.entries.is_empty() {
-                                    egui::ScrollArea::vertical()
+                                    let count = pour_islands.entries.len() as f32;
+                                    let wanted = (count * 24. + (count - 1.) * ui.spacing().item_spacing.y).min(144.);
+                                    // Keep two rows usable on a short card, which scrolls as a whole.
+                                    let left = max_body - (ui.next_widget_position().y - body_top);
+                                    let height = left.clamp(wanted.min(56.), wanted);
+                                    let shown = egui::ScrollArea::vertical()
                                         .id_salt(("board_drc_pour_islands", view.0))
-                                        .max_height(144.0)
-                                        .min_scrolled_height(0.0)
+                                        .max_height(height)
+                                        .min_scrolled_height(height)
                                         .auto_shrink([false, true])
                                         .show_rows(ui, 24.0, pour_islands.entries.len(), |ui, range| {
                                             for idx in range {
@@ -1357,12 +1364,15 @@ impl Drc {
                                                 });
                                             }
                                         });
+                                    rows_short = (wanted - shown.inner_rect.height()).max(0.);
                                 }
                             }
                         }
                     }
                 }
-                let section_height = (ui.next_widget_position().y - section_top).max(0.);
+                // Reserve the wanted height, not the clipped one: otherwise the findings list keeps
+                // the space and the warning rows never get it back.
+                let section_height = (ui.next_widget_position().y - section_top + rows_short).max(0.);
                 if (self.pour_section_height - section_height).abs() > 0.5 {
                     self.pour_section_height = section_height;
                     ui.ctx().request_repaint();
