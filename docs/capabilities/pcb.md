@@ -100,6 +100,14 @@
   output refuses a board with such a via.
 - MCP can place [linear and circular arrays of standalone plated vias](../pcb-layout-workflow.md#place-a-via-array)
   in one edit.
+- `pcb.fence_route` places one or two rows of grouped shielding vias along a routed track chain
+  (straight segments and/or circular arcs) or an active differential pair (strictly on the outward
+  sides) at a requested centerline offset and row-measured pitch in one undo step, skipping sites
+  that would add a design-check finding (counted separately from occupied via centers) and
+  supporting `dry_run` preview and group removal through `pcb.remove_stitch_group`
+  ([Stitch groups](../pcb/stitch-groups.md)). It is available through live and headless MCP (no
+  PCB Layout editor control yet). Boards with teardrops or unfilled zones are not supported yet
+  and return `unavailable`.
 - Modify › Place Array… and `pcb.place_footprint_array` repeat a selection of unlocked footprints
   in a bounded grid (rows, columns, signed row/column pitch and corner anchor) or circular
   (count, center, even or set angle step, direction and optional copy rotation) array in the
@@ -425,7 +433,7 @@
   Properties can set board-local text appearance or rename the shared designator. The changes
   appear in silkscreen output. Footprints without silkscreen reference lettering show an
   editor-only label that grows with zoom up to a fixed size. Modify › Tidy Reference Text and
-  `pcb.tidy_footprint_references` move default references clear of pads, other references and
+  `pcb.tidy_footprint_references` move default references clear of pads, open vias, other references and
   the board edge ([Tidy reference text](../pcb/tidy-reference-text.md)). With several footprints
   selected, Properties and `pcb.set_footprint_reference_settings` change or reset visibility,
   font, height, stroke width, rotation and alignment on all of them in one undo step, keeping

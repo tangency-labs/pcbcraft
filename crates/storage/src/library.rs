@@ -306,6 +306,31 @@ mod tests {
         fs::write(root.join("symbols/resistor.json"), include_str!("../../../libraries/basic-components/symbols/resistor.json")).unwrap();
     }
 
+    /// Folder reads retain source release metadata without rewriting it or hiding adjacent items.
+    #[test]
+    fn folder_reads_revision_reason_with_the_exact_native_record() {
+        use pcbcraft_engine::library::revision_change::{Change, Reason};
+        let root = tempfile::tempdir().unwrap();
+        fixture(root.path());
+        let plain = root.path().join("symbols/resistor.json");
+        let bytes = fs::read_to_string(&plain).unwrap();
+        let change = Change { reason: Reason::Specification, note: "Update the specified title".into() };
+        let wrapped = change.encode_record(&bytes).unwrap();
+        let path = root.path().join("symbols/resistor.pcrelease.json");
+        fs::remove_file(plain).unwrap();
+        fs::write(&path, &wrapped).unwrap();
+        assert_eq!(
+            Change { reason: Reason::Other, note: " ".into() }.encode_record(&bytes),
+            Err("`change note` must be 1 to 1024 characters on one line".into())
+        );
+        let source = load(root.path()).unwrap();
+        assert!(source.problems().is_empty());
+        let item = &source.items()[0];
+        assert_eq!(item.key.library, "local-demo");
+        assert_eq!(item.change(), Some(&change));
+        assert_eq!(fs::read_to_string(&path).unwrap(), wrapped);
+    }
+
     /// Folder moves retain identities; bad files don't hide good ones, and no source file is written.
     #[test]
     fn folder_loading_is_read_only_and_independent_of_location() {

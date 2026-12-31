@@ -128,6 +128,11 @@ impl Session {
         };
         if let Some(removal) = removal {
             // Rebinding never rewrites a rule's scope: the author changes or removes the rule.
+            if let Some(directive) =
+                original.schematic_directives().iter().find(|d| d.entries.contains(&crate::directives::Entry::Class { class: id }))
+            {
+                return Err(CommandError::InvalidParams(format!("Schematic directive {} still names this class.", directive.id)));
+            }
             let rules = crate::design_rules::referencing(original, id);
             if !rules.is_empty() {
                 let ids: Vec<_> = rules.iter().map(Uuid::to_string).collect();

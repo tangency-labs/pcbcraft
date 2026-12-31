@@ -692,7 +692,11 @@ fn schematic_cases(coverage: &mut Coverage) {
             ("schematic.replace_text", Payload("text_replacement"), json!({"find":"N","replace":"M","dry_run":true,"expected_revision":null})),
             ("schematic.place_graphic", Edit, json!({"shape":rectangle,"style":"dashed","expected_revision":null})),
             ("schematic.place_resistor", Edit, json!({"x_nm":-25_400_000,"y_nm":0,"expected_revision":null})),
-            ("schematic.place_symbol", Edit, json!({"definition":"resistor","x_nm":-25_400_000,"y_nm":0,"expected_revision":null})),
+            (
+                "schematic.place_symbol",
+                EditWith(&["symbol_id"]),
+                json!({"definition":"resistor","x_nm":-25_400_000,"y_nm":0,"expected_revision":null}),
+            ),
             ("schematic.power_tree", Read, json!({})),
             (
                 "schematic.prepare_text_paste",
@@ -849,6 +853,13 @@ fn classification_cases(coverage: &mut Coverage) {
         &[
             ("net_classes.remove", Edit, json!({"class":class,"expected_revision":null})),
             ("net_classes.update", Edit, json!({"class":class,"name":"Signal","rules":{"clearance_nm":450_000},"expected_revision":null})),
+            (
+                "schematic.set_directives",
+                Edit,
+                json!({"project":target["project"],"expected_revision":null,"directives":[{
+                    "id":"00000000-0000-4000-8000-000000000042","net":target["net"],"entries":[{"kind":"class","class":class}]
+                }]}),
+            ),
             ("nets.inspect_classes", Payload("net_assignments"), json!({"target":target})),
             ("nets.set_classes", Edit, json!({"target":target,"classes":[class],"expected_revision":null})),
             ("nets.set_classes_bulk", Edit, json!({"targets":[{"target":target,"classes":[class]}],"expected_revision":null})),
@@ -1192,6 +1203,8 @@ fn board_cases(coverage: &mut Coverage) {
     seed(&mut s, "schematic.connect_pins", json!({"from":terminal(0, "1"),"to":terminal(1, "1")}));
     seed(&mut s, "schematic.connect_pins", json!({"from":terminal(1, "2"),"to":terminal(2, "1")}));
     let pad = |index: usize| json!({"footprint":parts[index].1,"pad":"1"});
+    coverage
+        .run(&s, &[("pcb.resolve_connectivity", Payload("pads"), json!({"board":board,"target":{"kind":"pad","footprint":parts[0].1,"pad":"1"}}))]);
     coverage.run(&s, &[("pcb.inspect_pad_openings", Payload("openings"), json!({"target":pad(0),"side":"front"}))]);
     let series = parts[1].1.clone();
     coverage.run(&s, &[("pcb.measure_signal_path", Payload("signal_path"), json!({"from":pad(0),"to":pad(2),"through":[series]}))]);
@@ -1660,6 +1673,7 @@ const EXCLUSIONS: &[(&str, &[&str])] = &[
             "pcb.check_reference_copper",
             "pcb.delete_tracks",
             "pcb.escape_pads",
+            "pcb.fence_route",
             "pcb.move_tracks",
             "pcb.reshape_tracks",
             "pcb.set_arc_tracks",

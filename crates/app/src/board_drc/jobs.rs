@@ -1356,7 +1356,7 @@ mod native {
             let target = session.project().unwrap().board_target().unwrap();
             let layers = session.project().unwrap().board_view(target).unwrap().layers();
             let outline = layers.iter().find(|l| l.purpose == pcbcraft_engine::board::setup::LayerPurpose::Outline).unwrap().id;
-            let copper: Vec<_> = layers.iter().filter(|l| l.purpose == pcbcraft_engine::board::setup::LayerPurpose::Copper).map(|l| l.id).collect();
+            let copper: Vec<_> = session.project().unwrap().board_view(target).unwrap().setup().unwrap().copper_stack().map(|l| l.layer).collect();
             let rect = |x0: i64, y0: i64, x1: i64, y1: i64| {
                 serde_json::json!([
                     {"x_nm":x0 * 1_000_000,"y_nm":y0 * 1_000_000},
@@ -1420,6 +1420,138 @@ mod native {
             let (next_revision, report) = session.commit_copper_edit_with_report(prepared).unwrap();
             assert_eq!(next_revision, revision + 1);
             assert!(report.unwrap()["stitching"]["placed"].as_u64().unwrap() > 0);
+            assert_eq!(ACTIVE_WORKERS.load(Ordering::Acquire), 0);
+        }
+
+        /// A real native worker prepares `pcb.fence_route` off the editor thread, honors
+        /// shared cancellation cleanly, and commits the fence vias in one undo step.
+        #[test]
+        fn native_fence_worker_prepares_without_publication_and_cancels_cleanly() {
+            let _lock = TEST_LOCK.lock().unwrap();
+            let mut session = pcbcraft_engine::Session::default();
+            session.apply("project.new", &serde_json::json!({"create_board":true})).unwrap();
+            session
+                .apply(pcbcraft_engine::INITIALIZE_BOARD_SETUP, &serde_json::json!({"copper_layers":2,"expected_revision":session.revision()}))
+                .unwrap();
+            for i in 0..4i64 {
+                let x = (-6 + i * 4) * 1_000_000;
+                session
+                    .apply(
+                        "schematic.place_symbol",
+                        &serde_json::json!({"definition":"resistor","x_nm":x,"y_nm":20_000_000,"expected_revision":session.revision()}),
+                    )
+                    .unwrap();
+                let symbol = session.project().unwrap().symbols().last().unwrap().id();
+                session
+                    .apply(
+                        pcbcraft_engine::PLACE_FOOTPRINT,
+                        &serde_json::json!({"symbol":symbol,"definition":"resistor-0402","mapping":{"1":"1","2":"2"},"x_nm":x,"y_nm":20_000_000,"expected_revision":session.revision()}),
+                    )
+                    .unwrap();
+            }
+            let symbols: Vec<_> = session.project().unwrap().symbols().iter().map(|s| s.id()).collect();
+            for pair in symbols.as_chunks::<2>().0 {
+                session
+                    .apply(
+                        "schematic.connect_pins",
+                        &serde_json::json!({"from":{"symbol":pair[0],"terminal":"1"},"to":{"symbol":pair[1],"terminal":"1"},"expected_revision":session.revision()}),
+                    )
+                    .unwrap();
+            }
+            session.apply(pcbcraft_engine::INITIALIZE_UPDATE_BASELINE, &serde_json::json!({"expected_revision":session.revision()})).unwrap();
+            let target = session.project().unwrap().board_target().unwrap();
+            let layers = session.project().unwrap().board_view(target).unwrap().layers();
+            let outline = layers.iter().find(|l| l.purpose == pcbcraft_engine::board::setup::LayerPurpose::Outline).unwrap().id;
+            let copper: Vec<_> = session.project().unwrap().board_view(target).unwrap().setup().unwrap().copper_stack().map(|l| l.layer).collect();
+            session
+                .apply(
+                    pcbcraft_engine::ADD_DRAWING,
+                    &serde_json::json!({"layer":outline,"closed":true,"points":[
+                        {"x_nm":-10_000_000,"y_nm":-10_000_000},{"x_nm":30_000_000,"y_nm":-10_000_000},
+                        {"x_nm":30_000_000,"y_nm":30_000_000},{"x_nm":-10_000_000,"y_nm":30_000_000}
+                    ],"expected_revision":session.revision()}),
+                )
+                .unwrap();
+            let fps: Vec<_> = session.project().unwrap().board_view(target).unwrap().footprints().map(|f| f.id.clone()).collect();
+            let gnd_target =
+                session.project().unwrap().board_view(target).unwrap().net_class_target_for_copper(&format!("{}:1", fps[0])).unwrap().unwrap();
+            let sig_target =
+                session.project().unwrap().board_view(target).unwrap().net_class_target_for_copper(&format!("{}:1", fps[2])).unwrap().unwrap();
+            session
+                .apply(
+                    pcbcraft_engine::ADD_VIA,
+                    &serde_json::json!({"at":{"x_nm":-5_000_000,"y_nm":0},"target":sig_target,"via_diameter_nm":400_000,"via_drill_nm":200_000,"expected_revision":session.revision()}),
+                )
+                .unwrap();
+            session
+                .apply(
+                    pcbcraft_engine::ADD_TRACKS,
+                    &serde_json::json!({"layer":copper[0],"width_nm":150_000,"points":[{"x_nm":-5_000_000,"y_nm":0},{"x_nm":0,"y_nm":0}],"expected_revision":session.revision()}),
+                )
+                .unwrap();
+            session
+                .apply(
+                    pcbcraft_engine::ADD_TRACKS,
+                    &serde_json::json!({"layer":copper[0],"width_nm":150_000,"points":[{"x_nm":0,"y_nm":0},{"x_nm":3_000_000,"y_nm":0}],"expected_revision":session.revision()}),
+                )
+                .unwrap();
+            // Give both fence rows a path to the shielding pads through the top pour.
+            session
+                .apply(
+                    pcbcraft_engine::board::zones::ADD_ZONE,
+                    &serde_json::json!({"layer":copper[0],"target":gnd_target,"points":[
+                        {"x_nm":-8_000_000,"y_nm":-6_000_000},{"x_nm":12_000_000,"y_nm":-6_000_000},
+                        {"x_nm":12_000_000,"y_nm":23_000_000},{"x_nm":-8_000_000,"y_nm":23_000_000}
+                    ],"expected_revision":session.revision()}),
+                )
+                .unwrap();
+            let leg = session
+                .project()
+                .unwrap()
+                .board_view(target)
+                .unwrap()
+                .tracks()
+                .iter()
+                .find(|t| t.start.x_nm == 0 && t.end.x_nm == 3_000_000)
+                .unwrap()
+                .id;
+            let before = session.snapshot().unwrap();
+            let revision = session.revision();
+            let params = serde_json::json!({
+                "board": target.board,
+                "target": gnd_target,
+                "tracks": [leg],
+                "offset_nm": 500_000,
+                "pitch_nm": 1_000_000,
+                "via_diameter_nm": 400_000,
+                "via_drill_nm": 200_000,
+                "group": "00000000-0000-0000-0000-0000000fe0ce",
+                "expected_revision": revision,
+            });
+            let job = session.prepare_copper_edit(pcbcraft_engine::FENCE_ROUTE, &params).unwrap();
+            let completion = cancel_copper_worker(job);
+            assert!(!completion.retryable());
+            assert!(matches!(completion.report, Ok(None)));
+            assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
+            assert_eq!(session.revision(), revision);
+            assert_eq!(ACTIVE_WORKERS.load(Ordering::Acquire), 0);
+
+            let job = session.prepare_copper_edit(pcbcraft_engine::FENCE_ROUTE, &params).unwrap();
+            let mut running = Running::start(Request { id: 3, job });
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            let completion = loop {
+                if let Some(done) = running.poll() {
+                    break done;
+                }
+                assert!(std::time::Instant::now() < deadline);
+                std::thread::yield_now();
+            };
+            let prepared = completion.report.unwrap().unwrap().unwrap();
+            assert!(prepared.is_effectful());
+            assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
+            let (next_revision, report) = session.commit_copper_edit_with_report(prepared).unwrap();
+            assert_eq!(next_revision, revision + 1);
+            assert_eq!(report.unwrap()["fence"]["placed"], 8);
             assert_eq!(ACTIVE_WORKERS.load(Ordering::Acquire), 0);
         }
     }
