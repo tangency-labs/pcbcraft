@@ -943,7 +943,12 @@ impl State {
     /// Draw a path with the reductions validated for these points and this radius.
     fn rounded(&self, points: &[Point], layers: &[&str], widths: Option<&[i64]>, tolerance_nm: f64) -> rounded::RoundedPath {
         let width = |index: usize| widths.map_or(self.width_nm, |widths| widths[index]);
-        rounded::RoundedPath::new(points, layers, width, self.corner_radius.nm, self.known_corners(points), tolerance_nm)
+        let path = rounded::RoundedPath::new(points, layers, width, self.corner_radius.nm, self.known_corners(points), tolerance_nm);
+        let joints = self.preparation.ready_route_points_match(points, self.corner_radius.requested()).then(|| self.preparation.joint_preview());
+        match joints.flatten() {
+            Some(joints) => path.with_joints(&joints.arcs, tolerance_nm),
+            None => path,
+        }
     }
 
     /// Change between 45° and 90° corners for the sections that follow. Returns the new choice.
@@ -1412,6 +1417,12 @@ impl State {
         (self.draft.is_some() || self.segment.is_some() || self.committed.is_some() || !self.committed_paths.is_empty())
             .then(|| self.preparation.loop_removal_preview())
             .flatten()
+    }
+
+    /// The tracks that the rounded joints of the current route or its pending commit shorten.
+    fn shortened_by_joints(&self) -> std::collections::BTreeMap<Uuid, (Point, Point)> {
+        let routing = self.draft.is_some() || self.committed.is_some();
+        routing.then(|| self.preparation.joint_preview()).flatten().map(|joints| joints.shortened).unwrap_or_default()
     }
 
     /// Whether a prepared removal overlay was actually painted in the test frame.
@@ -2322,6 +2333,10 @@ fn apply_loop_params(params: &mut serde_json::Value, remove_loops: bool, remove_
     if remove_loops {
         params["remove_loops"] = json!(true);
         params["remove_vias"] = json!(remove_vias);
+        // A rounded route also rounds the corners where it meets the track it continues.
+        if params.get("corner_radius_nm").is_some() {
+            params["round_joints"] = json!(true);
+        }
     }
 }
 
@@ -3823,6 +3838,7 @@ pub(super) fn paint(
     };
     // Paint the proposed path through publication, including any bends between fixed ends.
     let removal_preview = state.loop_removal_preview();
+    let shortened = state.shortened_by_joints();
     let dragged: std::collections::BTreeMap<_, _> = state.displayed_drag_paths().iter().map(|r| (r.track, r)).collect();
     let (replacements, visible_moves) = state.displacements();
     let draft = state.draft.as_ref().filter(|_| hatch_unconfirmed_previews && !drag_active);
@@ -3934,6 +3950,13 @@ pub(super) fn paint(
         }
         let carried_match = carried.iter().find(|t| t.id == track.id);
         let original = carried_match.unwrap_or(track);
+        if attached.is_none()
+            && let Some(&(start, end)) = shortened.get(&track.id)
+        {
+            labels.cover_track([camera.screen(start, rect), camera.screen(end, rect)], width);
+            segment(color, start, end, track.width_nm, selected, emphasized);
+            continue;
+        }
         let fallback = preserved.get(&track.id).copied().unwrap_or([moved(original.start, selected), moved(original.end, selected)]);
         let points = attached.map_or(fallback.as_slice(), |path| &path.points);
         let is_preview = attached.is_some()

@@ -7024,6 +7024,9 @@
             "maxItems": 65536,
             "type": "array"
           },
+          "round_joints": {
+            "type": "boolean"
+          },
           "segment_widths_nm": {
             "items": {
               "maximum": 10000000,

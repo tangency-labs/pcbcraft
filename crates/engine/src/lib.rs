@@ -6278,6 +6278,12 @@ evaluates one width or gap trial; returns one status, the method block, the cove
                 kind: ParamKind::ViaDrill,
             },
             Param {
+                name: "round_joints",
+                required: false,
+                summary: "With `corner_radius_nm` and `remove_loops`, also round the corner where the route's first or last point ends on exactly one remaining straight track of the same width. That track is shortened in the same undo step. A joint at a pad, a via, a branch or a locked track, or without room, stays sharp. The arcs are listed in `arc_ids`; defaults to false",
+                kind: ParamKind::Flag,
+            },
+            Param {
                 name: "remove_loops",
                 required: false,
                 summary: "Remove redundant old loop spans (splitting straight segments at interior contact points when needed) in the same undo step; keep wider paths, locked copper, displaced copper, copper touching a pour that may carry the island's net, and paths with internal vias that have an explicit net assignment (including board-local nets) or a test-point mark",

@@ -4,7 +4,7 @@
 
 use pcbcraft_engine::{
     board::{
-        arc::geometry::ArcGeometry,
+        arc::{ArcTrack, geometry::ArcGeometry},
         round_corners::route::{RoutePreview, preview},
         track::Track,
     },
@@ -28,6 +28,17 @@ pub(super) struct RoundedPath {
 }
 
 impl RoundedPath {
+    /// Draw the rounded joints with the tracks that the route continues, each arc at its vertex and
+    /// in the direction of the route.
+    pub(super) fn with_joints(mut self, joints: &[(usize, ArcTrack)], tolerance_nm: f64) -> Self {
+        for (vertex, arc) in joints {
+            if let (Some(points), Ok(arc)) = (self.vertices.get_mut(*vertex), ArcGeometry::from_track(arc)) {
+                *points = arc.display_points(tolerance_nm);
+            }
+        }
+        self
+    }
+
     /// Round `points` with `radius_nm`. `layers` and `widths` give each segment's layer and
     /// width; `known` are the corners that the latest answer gave a smaller radius.
     pub(super) fn new(
@@ -75,7 +86,10 @@ impl RoundedPath {
             }
             // The next segment's arc replaces this end when it goes on in the same line.
             if let Some((_, line)) = lines.last_mut() {
-                line.push(self.vertices[index + 1][0]);
+                let next = &self.vertices[index + 1];
+                // No segment follows the last vertex, so an arc there belongs to this line.
+                let last = index + 2 == self.vertices.len();
+                line.extend(if last { next.as_slice() } else { &next[..1] });
             }
         }
         lines
