@@ -1733,6 +1733,12 @@ impl PcbApp {
         if pair.fixed_count() > fixed && pair.notice.take().is_some_and(|notice| self.message.as_ref() == Some(&notice)) {
             self.message = None;
         }
+        if let Some(target) = pick.connected
+            && source.is_some_and(|source| self.views.active.accepts(source, &self.session))
+        {
+            self.message = self.select_connectivity(id, target).err();
+            self.repaint_editors(ui.ctx());
+        }
         if pick.toggle_auto_remove_loops && owner_enabled {
             self.preferences.routing.auto_remove_loops = !self.preferences.routing.auto_remove_loops;
             self.loop_notice = Some(if self.preferences.routing.auto_remove_loops {

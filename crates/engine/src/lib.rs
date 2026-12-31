@@ -495,6 +495,8 @@ enum ParamKind {
     RegionKinds,
     /// One track, arc or via UUID, or a placed footprint ID.
     MatchObject,
+    /// A board pad, copper UUID or membership index.
+    ConnectivityTarget,
     /// Unique properties two board objects can share.
     MatchProperties,
     /// Bus selector: `{name, sheet?}` or `{sheet, label}`.
@@ -1070,6 +1072,7 @@ impl ParamKind {
             Self::RegionKinds => {
                 json!({"type":"array","minItems":1,"maxItems":board::region::KINDS.len(),"uniqueItems":true,"items":{"enum":board::region::KINDS}})
             }
+            Self::ConnectivityTarget => board::connectivity_selection::Target::schema(),
             Self::MatchObject => json!({"anyOf":[Self::DrawingId.schema(),Self::FootprintId.schema()]}),
             Self::MatchProperties => {
                 let names = board::matching_objects::Property::ALL.map(board::matching_objects::Property::as_str);
@@ -2104,6 +2107,7 @@ impl ParamKind {
                 })
                 .map(|_| ())
                 .ok_or("must list unique kinds from footprints, pads, tracks, arcs, vias and zones"),
+            Self::ConnectivityTarget => board::connectivity_selection::Target::parse(value).map(|_| ()),
             Self::MatchObject => [Self::DrawingId, Self::FootprintId]
                 .iter()
                 .any(|kind| kind.validate(value).is_ok())
@@ -7527,6 +7531,16 @@ evaluates one width or gap trial; returns one status, the method block, the cove
         ],
     },
     Command {
+        id: board::connectivity_selection::RESOLVE,
+        title: "Resolve Board Connectivity",
+        summary: "List connected pads and copper on a board. Pad and routed targets resolve one connected island including ready pours, unsplit zones resolve their component (split zones are refused), and net targets resolve the whole net without changing the project or view selection.",
+        params: &[
+            BOARD,
+            Param { required: false, ..EXPECTED_REVISION },
+            Param { name: "target", required: true, summary: "Board pad, copper UUID or net membership", kind: ParamKind::ConnectivityTarget },
+        ],
+    },
+    Command {
         id: board::preroute::PREROUTE_CHECK,
         title: "Pre-Route Check",
         summary: "Report pre-route obstacles without editing the board. Check for local pad enclosures, missing outline and optional grid offsets. Counts cover all findings; at most 1000 are listed.",
@@ -11017,6 +11031,7 @@ impl Session {
             | board::plane_zone::APPLY_PLANE_ZONE
             | board::replication::MATCH_BLOCK_TARGETS
             | board::class_rules::ROUTE_RULES
+            | board::connectivity_selection::RESOLVE
             | board::preroute::PREROUTE_CHECK
             | board::impedance::CALCULATE_IMPEDANCE
             | board::via_nets::INSPECT_VIA_CONTACTS
@@ -11726,6 +11741,10 @@ impl Session {
         if id == board::matching_objects::FIND_MATCHING {
             self.validate_project_command(id, params)?;
             return self.matching_objects(params);
+        }
+        if id == board::connectivity_selection::RESOLVE {
+            self.validate_project_command(id, params)?;
+            return self.connectivity_selection(params);
         }
         if id == board::bus_selection::RESOLVE_BUS {
             self.validate_project_command(id, params)?;
@@ -12873,6 +12892,7 @@ impl Session {
                 | board::plane_zone::APPLY_PLANE_ZONE
                 | board::replication::MATCH_BLOCK_TARGETS
                 | board::class_rules::ROUTE_RULES
+                | board::connectivity_selection::RESOLVE
                 | board::preroute::PREROUTE_CHECK
                 | board::via_nets::INSPECT_VIA_CONTACTS
                 | board::circular_guide::INSPECT_GUIDES
@@ -13605,6 +13625,9 @@ impl Session {
             }
             board::matching_objects::FIND_MATCHING => {
                 self.matching_objects(params)?;
+            }
+            board::connectivity_selection::RESOLVE => {
+                self.connectivity_selection(params)?;
             }
             board::bus_selection::RESOLVE_BUS => {
                 self.resolve_bus_connections(params)?;
