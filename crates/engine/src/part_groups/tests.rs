@@ -284,7 +284,14 @@ fn maximum_memberships_save_and_reload_in_both_storage_homes() {
         }
         assert_eq!(s.project().unwrap().part_group_memberships().len(), MAX_MEMBERSHIPS);
         let snapshot = s.snapshot().unwrap();
-        refuse(&mut s, crate::PLACE_RESISTOR, json!({"x_nm":0,"y_nm":0}), CapExceeded, "already has 4096 symbols");
+        let maximum = crate::schematic::MAX_SYMBOLS;
+        refuse(
+            &mut s,
+            crate::PLACE_RESISTOR,
+            json!({"x_nm":0,"y_nm":0}),
+            CapExceeded,
+            &format!("limit symbols ({maximum}) exceeded: count {}", maximum + 1),
+        );
         assert!(Arc::ptr_eq(&snapshot, &s.snapshot().unwrap()));
 
         // The live worker takes an immutable job, even on a schematic without a board.

@@ -574,6 +574,8 @@ pub(super) struct SchematicState {
     pub(super) text_edit: Option<crate::inline_text::Edit>,
     pub(super) datasheet_requested: bool,
     pub(super) move_requested: bool,
+    /// Enter was pressed this frame while an item followed the pointer; the canvas places it.
+    pub(super) place_requested: bool,
     /// Status-bar hint after the last click or box reached only objects the filters exclude.
     pub(super) filter_hint: Option<String>,
 }
@@ -2092,6 +2094,7 @@ impl EditorView {
         self.schematic.text_edit = None;
         self.schematic.datasheet_requested = false;
         self.schematic.move_requested = false;
+        self.schematic.place_requested = false;
     }
 
     /// Invalidate captured input and stop wheel animation on focus or host transitions,

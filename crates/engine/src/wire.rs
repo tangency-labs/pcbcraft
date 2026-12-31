@@ -815,9 +815,7 @@ impl Session {
     pub(crate) fn draw_wire(&mut self, params: &Value) -> Result<(), CommandError> {
         self.check_revision(params)?;
         let project = self.open_project()?;
-        if project.wires.len() >= MAX_WIRES {
-            return Err(CommandError::CapExceeded("the schematic wire limit has been reached".to_owned()));
-        }
+        crate::limits::check("wires", MAX_WIRES, project.wires.len() + 1).map_err(CommandError::CapExceeded)?;
         let parse = |key: &str| Anchor::parse(&params[key]).ok_or_else(|| CommandError::InvalidParams(format!("invalid {key} wire endpoint")));
         let anchors = [parse("from")?, parse("to")?];
         if anchors.into_iter().any(|anchor| anchor.is_bus_label(project)) {
@@ -956,9 +954,7 @@ impl Session {
     /// pruned. Limits on wires, bends and IDs are checked before anything changes.
     fn replace_wire(&mut self, index: usize, pieces: Vec<Piece>) -> Result<(), CommandError> {
         let project = self.open_project()?;
-        if project.wires.len() - 1 + pieces.len() > MAX_WIRES {
-            return Err(CommandError::CapExceeded("the schematic wire limit has been reached".to_owned()));
-        }
+        crate::limits::check("wires", MAX_WIRES, project.wires.len() - 1 + pieces.len()).map_err(CommandError::CapExceeded)?;
         let mut next = if pieces.is_empty() { 0 } else { self.next_object_id()? };
         // At most two new endpoints per piece, then the new wire IDs, which must be the highest.
         if next > MAX_OBJECT_ID - 3 * pieces.len() as u64 {

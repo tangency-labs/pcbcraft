@@ -197,8 +197,18 @@ reach the remaining material. Beyond its own pad's gap, a spoke ends where it en
 another pad's thermal gap, so it leaves no stub there and does not connect to that
 pad. Inside its own pad's gap a spoke keeps its full width, also where the gap of a
 closely spaced pad overlaps it. A pad whose smaller gap lies wholly inside a
-neighbor's gap can therefore still be crossed by that neighbor's spoke. Solid
-connects pads directly; None leaves gaps.
+neighbor's gap can therefore still be crossed by that neighbor's spoke.
+
+A spoke that ends at copper of another net or at the pour's edge is left out, so a pad
+with such a neighbor has fewer spokes and no dead-end stub. The minimum copper width
+below counts here: a spoke with only narrower copper beside its end is left out too.
+The stub stays only where it touches a track, via or pad of the zone's net that does
+not touch the pad itself, and it does not count as a spoke then. Only the copper right
+around the spoke's end decides. A spoke into a pocket that is wide enough for the
+minimum width stays and counts, even if the pocket has no other way out.
+
+Solid connects pads directly; None leaves gaps.
+
 A spoke counts toward its pad only when one unbroken piece of it touches the pad
 and reaches past the thermal gap into copper that survives minimum-area removal.
 A pad that one spoke reaches still joins the zone, and DRC reports it as

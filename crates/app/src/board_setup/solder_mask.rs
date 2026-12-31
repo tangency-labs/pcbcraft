@@ -5,7 +5,7 @@ use pcbcraft_engine::board::{materials::Source, setup::SolderMask};
 
 /// One side's draft text. Blank fields mean no entry; a source revision or locator set through
 /// the command survives only while the source document text is unchanged.
-#[derive(Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub(super) struct Fields {
     original: Option<SolderMask>,
     thickness: Length,

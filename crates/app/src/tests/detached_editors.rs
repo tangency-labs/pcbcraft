@@ -18,6 +18,7 @@ mod browser_folds;
 mod input;
 mod net_inspector_query;
 mod pane_drag;
+mod schematic_net_folds;
 mod window_size;
 
 /// A nested Assistant viewport does not begin editor collection and must not publish its
@@ -2411,6 +2412,74 @@ fn review_arrangement_dialog_owner_in_parts_library() {
     assert_eq!(h.state().arrangement_dialog_host(), Some(HostId(1)));
     assert!(h.query_by_label("Arrangement name").is_none());
     assert!(peer.borrow().nodes.values().any(|n| n.role() == egui::accesskit::Role::TextInput));
+}
+
+/// A detached window's catalog keeps its own library choice. A library chosen there by hand
+/// and one sent with `window.set_catalog_collection` to that window are reported for that
+/// window only, and the main window's catalog and the shared document stay as they were. With
+/// both catalogs open on different libraries, a choice sent to one leaves the other alone.
+/// Home hides the main window's catalog only, so the detached one still takes a choice. A
+/// window whose catalog is not showing and a window that has closed are refused.
+#[test]
+fn detached_catalog_collection_command_edits_only_the_addressed_window() {
+    let (mut h, peer) = multi_window();
+    detach(&mut h);
+    let ctx = h.ctx.clone();
+    let before = h.state().session.snapshot().unwrap();
+    let collection = |h: &Harness<'_, PcbApp>, window: u64| {
+        let inspected = crate::window_commands::inspect_editor(h.state());
+        inspected["windows"].as_array().unwrap().iter().find(|entry| entry["id"] == window).unwrap()["catalog_collection"].clone()
+    };
+    let (basic, power) = (json!("library:basic-components"), json!("library:power"));
+    child_key(&mut h, &peer, Key::A, Modifiers::NONE);
+    assert_eq!((collection(&h, 1), collection(&h, 0)), (json!("all"), json!("all")), "both catalogs start on all libraries");
+    // A wide chooser lists the libraries as rows; a narrow one offers them in its Library list.
+    if !peer.borrow().nodes.values().any(|node| node.label() == Some("Basic components")) {
+        // The list shows its current choice. The child paints its options after the click settles.
+        let list = child_rect(&peer, "All libraries").center();
+        child_click_at(&mut h, &peer, list);
+        h.run();
+        h.run();
+    }
+    let row = child_rect(&peer, "Basic components").center();
+    child_click_at(&mut h, &peer, row);
+    h.run();
+    assert_eq!((collection(&h, 1), collection(&h, 0)), (basic.clone(), json!("all")), "each window reports its own chosen library");
+    h.state_mut().run_window_command(&ctx, "window.set_catalog_collection", &json!({"window":1,"collection":"library:power"})).unwrap();
+    h.run();
+    assert_eq!((collection(&h, 1), collection(&h, 0)), (power.clone(), json!("all")));
+    assert!(!h.state().parts.open, "the main window's catalog stays closed");
+
+    let refused =
+        h.state_mut().run_window_command(&ctx, "window.set_catalog_collection", &json!({"window":0,"collection":"library:power"})).unwrap_err();
+    assert!(refused.contains("Open the Parts Catalog"), "{refused}");
+
+    h.state_mut().run_window_command(&ctx, "window.set_catalog_mode", &json!({"window":0,"mode":"compact"})).unwrap();
+    h.run();
+    assert_eq!((collection(&h, 1), collection(&h, 0)), (power.clone(), json!("all")), "opening the main catalog copies no choice");
+    h.state_mut().run_window_command(&ctx, "window.set_catalog_collection", &json!({"window":0,"collection":"library:basic-components"})).unwrap();
+    h.run();
+    assert_eq!((collection(&h, 1), collection(&h, 0)), (power.clone(), basic.clone()));
+    h.state_mut().run_window_command(&ctx, "window.set_catalog_collection", &json!({"window":1,"collection":"all"})).unwrap();
+    h.run();
+    assert_eq!((collection(&h, 1), collection(&h, 0)), (json!("all"), basic.clone()), "the main catalog keeps its library");
+
+    h.state_mut().run_window_command(&ctx, "app.set_home", &json!({"shown":true})).unwrap();
+    h.run();
+    let refused = h.state_mut().run_window_command(&ctx, "window.set_catalog_collection", &json!({"window":0,"collection":"all"})).unwrap_err();
+    assert!(refused.contains("Home is showing"), "{refused}");
+    h.state_mut().run_window_command(&ctx, "window.set_catalog_collection", &json!({"window":1,"collection":"library:power"})).unwrap();
+    h.run();
+    assert_eq!((collection(&h, 1), collection(&h, 0)), (power, basic.clone()), "Home hides only the main window's catalog");
+    h.state_mut().run_window_command(&ctx, "app.set_home", &json!({"shown":false})).unwrap();
+    h.run();
+
+    h.state_mut().run_window_command(&ctx, "window.close", &json!({"window":1})).unwrap();
+    h.run();
+    let refused = h.state_mut().run_window_command(&ctx, "window.set_catalog_collection", &json!({"window":1,"collection":"all"})).unwrap_err();
+    assert!(refused.contains("There is no open window 1"), "{refused}");
+    assert_eq!(collection(&h, 0), basic);
+    assert!(Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
 }
 
 /// A detached host switches only its own catalog, preserving its query and the shared

@@ -104,9 +104,14 @@ pub fn input(value: &mut String) -> egui::TextEdit<'_> {
 
 /// A single-line editable field with a stable accessible name, independent of label placement.
 pub fn text(ui: &mut Ui, label: &str, value: &mut String) -> egui::Response {
+    text_with_hint(ui, label, value, "")
+}
+
+/// [`text`] showing greyed `hint` while the field is empty; the hint is never part of the value.
+pub fn text_with_hint(ui: &mut Ui, label: &str, value: &mut String, hint: &str) -> egui::Response {
     ui.horizontal(|ui| {
         let label_response = label_cell(ui, label);
-        let response = crate::controls::text(ui, value).labelled_by(label_response.id);
+        let response = crate::controls::text_with_hint(ui, value, hint).labelled_by(label_response.id);
         crate::automation::publish(ui, &response, format!("field:{label}"));
         response
     })
@@ -116,6 +121,13 @@ pub fn text(ui: &mut Ui, label: &str, value: &mut String) -> egui::Response {
 /// Register a caller-owned identity for the shared labelled text field.
 pub fn named_text(ui: &mut Ui, label: &str, value: &mut String, handle: impl Into<String>) -> egui::Response {
     let response = text(ui, label, value);
+    crate::automation::publish(ui, &response, handle);
+    response
+}
+
+/// [`named_text`] showing greyed `hint` while the field is empty.
+pub fn named_text_with_hint(ui: &mut Ui, label: &str, value: &mut String, hint: &str, handle: impl Into<String>) -> egui::Response {
+    let response = text_with_hint(ui, label, value, hint);
     crate::automation::publish(ui, &response, handle);
     response
 }
