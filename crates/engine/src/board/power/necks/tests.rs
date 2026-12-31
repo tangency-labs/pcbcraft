@@ -769,7 +769,7 @@ fn fill_snapshot_controls_both_pad_entries_and_pour_checks() {
     let target = json!({"kind":"persistent","project":address["project"],"scope":address["scope"],"net":net});
     session.apply(crate::ADD_VIA, &json!({"at":at,"target":target,"expected_revision":session.revision()})).unwrap();
     session.apply(ADD_TRACKS, &json!({"layer":layer,"points":[at,end],"width_nm":width,"expected_revision":session.revision()})).unwrap();
-    let points = [point(0, -1_000_000), point(4_000_000, -1_000_000), point(4_000_000, 5_000_000), point(0, 5_000_000)];
+    let points = [point(-1_000_000, -1_000_000), point(4_000_000, -1_000_000), point(4_000_000, 5_000_000), point(-1_000_000, 5_000_000)];
     let options = crate::board::zones::Options { connection: crate::board::zones::Connection::Solid, min_width_nm: 0, ..Default::default() };
     session
         .apply(
