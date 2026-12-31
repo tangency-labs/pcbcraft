@@ -43030,6 +43030,20 @@
       "params": {
         "additionalProperties": false,
         "properties": {
+          "severities": {
+            "additionalProperties": false,
+            "properties": {
+              "lone_global_label": {
+                "enum": [
+                  "ignore",
+                  "warning",
+                  "error"
+                ],
+                "type": "string"
+              }
+            },
+            "type": "object"
+          },
           "strict": {
             "default": false,
             "type": "boolean"

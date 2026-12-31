@@ -258,7 +258,9 @@ pair, including sheet-local interface conflicts, with navigable endpoints. ERC c
 [one finding with a reason](../schematic/erc-waivers.md) until what that finding depends on changes.
 ERC also warns about local, global and power-symbol names differing only in case, and the same
 exact name used by local and global labels (`label_names`; bus and hierarchical labels are
-excluded). **Show** navigates to the first listed placement.
+excluded). It can also flag a global label used only once: choose Warning or Error for **Lone
+global label** in the ERC dialog and run again, or set the run's severity through MCP (default
+Ignore). **Show** navigates to the first listed placement.
 The read-only [power tree](../schematic/power-tree.md) (**Analyze → Power Tree**, `schematic.power_tree`)
 follows supplies through converters to loads and shows voltage rating findings beside the parts.
 Independent parent sheet-pin mismatch checks, missing power drivers,

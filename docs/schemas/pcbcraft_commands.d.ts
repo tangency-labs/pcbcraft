@@ -7686,6 +7686,9 @@ export interface CommandSignatures {
     };
   }): unknown;
   "schematic.run_erc"(options: {
+    "severities"?: {
+      "lone_global_label"?: ("ignore" | "warning" | "error");
+    };
     "strict"?: boolean;
   }): unknown;
   "schematic.set_bus"(options: {

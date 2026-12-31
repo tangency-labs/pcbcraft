@@ -313,6 +313,8 @@ enum ParamKind {
     ClipboardText,
     ClipboardHierarchyObjects,
     ReferencePolicy,
+    /// Severities for configurable ERC finding rules.
+    ErcSeverities,
     CreateBoard,
     PartMetadata,
     SimulationSource,
@@ -963,6 +965,11 @@ impl ParamKind {
             }
             Self::ClipboardText => json!({"type":"string","maxLength":clipboard::MAX_BYTES}),
             Self::ReferencePolicy => json!({"type":"string","enum":["renumber","preserve"]}),
+            Self::ErcSeverities => json!({
+                "type":"object",
+                "properties":{"lone_global_label":{"type":"string","enum":["ignore","warning","error"]}},
+                "additionalProperties":false
+            }),
             Self::CreateBoard => json!({"type":"boolean"}),
             Self::PartMetadata => schematic::fields::metadata_schema(),
             Self::SimulationSource => schematic::source::schema(),
@@ -1706,6 +1713,8 @@ impl ParamKind {
             Self::ReferencePolicy if matches!(value.as_str(), Some("renumber" | "preserve")) => Ok(()),
             Self::ClipboardText => Err("must be UTF-8 text of at most 8 MiB"),
             Self::ReferencePolicy => Err("must be renumber or preserve"),
+            Self::ErcSeverities if erc::Severities::from_value(value).is_ok() => Ok(()),
+            Self::ErcSeverities => Err("must map lone_global_label to ignore, warning or error"),
             Self::CreateBoard if value.is_boolean() => Ok(()),
             Self::CreateBoard => Err("must be a boolean"),
             Self::TextLayout => serde_json::from_value::<schematic::fields::Layout>(value.clone())
@@ -3718,17 +3727,20 @@ const CATALOG: &[Command] = &[
         id: erc::RUN,
         title: "Run ERC",
         summary: "Run all electrical rules on the current revision. Keep the result as the session's ERC report. Read-only: no project edit or undo step. The first rule is the no-connect check, with its existing finding keys.",
-        params: &[Param {
-            name: "strict",
-            kind: ParamKind::StrictErc,
-            required: false,
-            summary: "Also warn about passive-only nets. Defaults to false.",
-        }],
+        params: &[
+            Param { name: "strict", kind: ParamKind::StrictErc, required: false, summary: "Also warn about passive-only nets. Defaults to false." },
+            Param {
+                name: "severities",
+                required: false,
+                kind: ParamKind::ErcSeverities,
+                summary: "Severity per configurable rule: lone_global_label is ignore (default), warning or error",
+            },
+        ],
     },
     Command {
         id: erc::REPORT,
         title: "ERC Report",
-        summary: "Read the latest ERC report. A report from an older revision is stale and returns no findings, along with the previous strict mode and rerun_params, until schematic.run_erc runs again.",
+        summary: "Read the latest ERC report. A report from an older revision is stale and returns no findings, along with the previous strict mode, severities and rerun_params, until schematic.run_erc runs again.",
         params: &[],
     },
     Command {
@@ -13288,7 +13300,7 @@ impl Session {
             no_connect::CHECK | erc::REPORT | erc::power_tree::POWER_TREE | schematic::overlaps::CHECK => {
                 self.open_project()?;
             }
-            erc::RUN => self.run_erc(params["strict"].as_bool().unwrap_or(false))?,
+            erc::RUN => self.run_erc(params)?,
             net_classes::CREATE | net_classes::UPDATE | net_classes::REMOVE => self.edit_net_class(id, params)?,
             net_classes::INSPECT | net_classes::RESOLVE => {
                 self.net_class_query(id, params)?;

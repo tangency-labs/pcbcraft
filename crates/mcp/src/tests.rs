@@ -615,7 +615,15 @@ fn erc_run_and_report_are_shared_with_mcp() {
     crate::backend::call_session(&mut s, "engine.execute", &json!({"command":"project.rename","params":{"name":"Changed"},"inspect":false})).unwrap();
     assert_eq!(
         call(&mut s, erc::REPORT),
-        json!({"revision":s.revision(),"status":"stale","report_revision":revision,"strict":false,"rerun":erc::RUN,"rerun_params":{"strict":false}})
+        json!({
+            "revision": s.revision(),
+            "status": "stale",
+            "report_revision": revision,
+            "strict": false,
+            "severities": {"lone_global_label": "ignore"},
+            "rerun": erc::RUN,
+            "rerun_params": {"strict": false, "severities": {"lone_global_label": "ignore"}},
+        })
     );
 }
 
@@ -940,6 +948,35 @@ fn erc_label_name_findings_are_visible_without_mcp_inspection() {
     assert!(std::sync::Arc::ptr_eq(&before, &s.snapshot().unwrap()));
     assert_eq!(s.revision(), revision);
     assert_eq!(s.inspect(), inspected, "no undo step or other session-visible change");
+}
+
+/// MCP can raise lone global label severity without inspection, then read the same report;
+/// the shared engine rejects an array instead of the advertised severity object.
+#[test]
+fn erc_lone_global_label_severity_is_shared_with_mcp() {
+    use pcbcraft_engine::{erc, net_labels};
+    let mut s = Session::default();
+    s.apply("project.new", &json!({})).unwrap();
+    let sheet = s.project().unwrap().sheet_target().id();
+    s.apply(net_labels::ADD, &json!({"sheet":sheet,"name":"SPARE","style":"global","x_nm":0,"y_nm":0,"expected_revision":s.revision()})).unwrap();
+    let snapshot = s.snapshot().unwrap();
+    let revision = s.revision();
+    let inspected = s.inspect();
+    let call = |s: &mut Session, command, params| {
+        crate::backend::call_session(s, "engine.execute", &json!({"command":command,"params":params,"inspect":false}))
+    };
+    let ran = call(&mut s, erc::RUN, json!({"severities":{"lone_global_label":"warning"}})).unwrap();
+    let rule = ran["erc_report"]["rules"].as_array().unwrap().iter().find(|entry| entry["rule"] == "label_names").unwrap();
+    let level = &rule["result"]["label_names"]["findings"][0];
+    assert_eq!(level["key"], "lone_global_label/SPARE");
+    assert_eq!(level["severity"], "warning");
+    assert_eq!(call(&mut s, erc::REPORT, json!({})).unwrap(), ran);
+    let refused = call(&mut s, erc::RUN, json!({"severities":["warning"]})).unwrap_err();
+    assert!(refused.message().contains("`severities` must map lone_global_label to ignore, warning or error"));
+    assert_eq!(call(&mut s, erc::REPORT, json!({})).unwrap(), ran);
+    assert!(std::sync::Arc::ptr_eq(&snapshot, &s.snapshot().unwrap()));
+    assert_eq!(s.revision(), revision);
+    assert_eq!(s.inspect(), inspected, "MCP has not added an Undo step");
 }
 
 /// The same public command accepts wire-end identity and returns termination findings even

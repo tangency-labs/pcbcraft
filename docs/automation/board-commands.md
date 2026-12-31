@@ -375,15 +375,19 @@ preserved and remain reportable.
 
 `schematic.run_erc` runs every rule in the ERC registry in a fixed order and
 keeps the result as the session's ERC report. Both ERC commands require an
-open project, work with `inspect:false` and do not change
-project data, revision or undo history. A successful run returns `revision`,
-`status` (set to `"current"`) and `erc_report`. Pass `{"strict":true}` to
-`schematic.run_erc` to include passive-only nets, or toggle **Strict** in the
-ERC dialog to rerun in that mode. `erc_report.strict` records the choice for
-that run only (default `false`). `schematic.erc_report` takes no parameters.
+open project, work with `inspect:false` and do not change project data,
+revision or undo history. A successful run returns `revision`, `status` (set to
+`"current"`) and `erc_report`. Pass `{"strict":true}` to `schematic.run_erc` to
+include passive-only nets, or toggle **Strict** in the ERC dialog to rerun in
+that mode (`erc_report.strict` defaults to `false`). A run also accepts an
+optional `severities` object, for example
+`{"severities":{"lone_global_label":"warning"}}`. The rule accepts `ignore`
+(default), `warning` or `error`. Leaving out the object or its rule uses the
+default; unknown rule names or values are rejected without replacing the
+previous report. `schematic.erc_report` takes no parameters.
 
-The `erc_report` object contains `project`, the `revision` it ran on,
-`total_findings` and a `rules` array. [Waived findings](../schematic/erc-waivers.md)
+The `erc_report` object contains `project`, the `revision` it ran on, `strict`,
+`severities` (including defaults), `total_findings` and a `rules` array. [Waived findings](../schematic/erc-waivers.md)
 are left out of the rules and the counts; the report lists them in `waived` and
 waivers that no longer apply in `stale_waivers`, both omitted when empty. Each rule has a stable `rule` id,
 `title`, `total_findings`, `truncated` and a `result` keyed by result kind.
@@ -484,27 +488,33 @@ The rules, in this order, are:
   least two pins, all passive. Such nets can be intentional, for example a
   junction between two resistors. Both rules list up to 256 findings and 64
   addressed `pins` per finding with `total_pins` and `pins_truncated`.
-- `label_names`: `result.label_names` reports two project-wide warnings, even
-  without a wire between the labels. `case_only_names` groups distinct local,
-  global and power names whose Unicode lowercase spellings match, such as `CLK`
-  and `clk`. `local_global_same_name` groups local and global text labels with
-  the same exact spelling, excluding power symbols. Both compare resolved names
-  and ignore bus and hierarchical labels. The `key` is the rule followed by `/`
-  and the percent-escaped lowercase or exact spelling respectively. Keys longer
-  than 256 bytes use `long/` and a fingerprint instead of the escaped spelling.
-  `findings` lists up to 256 warnings in key order, each with up to 64 `names`
-  in byte order and 16 `placements` per name (`source`, `sheet`, `object`, `at`).
-  `total_findings`, `total_names` and `total_placements` count omitted entries;
-  `truncated` flags shortened lists.
+- `label_names`: `result.label_names` reports project-wide label-name findings,
+  even without a wire between the labels. `case_only_names` groups distinct
+  local, global and power names whose Unicode lowercase spellings match, such as
+  `CLK` and `clk`. `local_global_same_name` groups local and global text labels
+  with the same exact spelling, excluding power symbols. When enabled via
+  `severities.lone_global_label`, `lone_global_label` identifies one global
+  label by sheet and object ID if no other global label or power symbol uses its
+  exact spelling; local labels and differently cased spellings do not count as
+  partners. All three compare resolved names and ignore bus and hierarchical
+  labels. The `key` is the rule followed by `/` and the percent-escaped
+  lowercase (case-only) or exact (local/global and lone global) spelling. Keys
+  longer than 256 bytes use `long/` and a fingerprint instead of the escaped
+  spelling. `findings` lists up to 256 findings in key order, each with up to 64
+  `names` in byte order and 16 `placements` per name (`source`, `sheet`,
+  `object`, `at`). `total_findings`, `total_errors`, `total_names` and
+  `total_placements` count omitted entries; `truncated` flags shortened lists.
 
-Two runs in the same mode on one revision return identical bytes.
+Two runs on one revision in the same mode and with equal severities return
+identical bytes.
 
 `schematic.erc_report` reads the cached report without running anything.
 Before the first run it returns `status: "not_run"`. After an edit, Undo or
-Redo it returns `status: "stale"`, `report_revision`, `strict` (the previous
-run's mode), and `rerun_params` (`{"strict": ...}`), with no findings.
-In both cases `rerun` names the command to run next; pass `rerun_params` on a
-stale report to repeat the previous mode. Closing, opening,
+Redo it returns `status: "stale"`, `report_revision`, `strict` and `severities`
+(the previous run's mode and severities), and `rerun_params`
+(`{"strict": ..., "severities": ...}`), with no findings. In both cases `rerun`
+names the command to run next; pass `rerun_params` on a stale report to repeat
+the previous mode and severities. Closing, opening,
 creating or importing a project discards the previous project's report. The
 ERC dialog shows the same report and allows live MCP to read it while the
 dialog is open; edits remain blocked by the dialog.
