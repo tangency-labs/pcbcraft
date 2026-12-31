@@ -216,16 +216,25 @@ fn export_step_refuses_a_board_without_an_outline() {
 /// Accept each export option once and reject repeated flags.
 #[test]
 fn export_step_flags_parse_once_each() {
-    let options = |flags: &[&str]| step_options(&flags.iter().map(OsString::from).collect::<Vec<_>>());
-    assert_eq!(options(&[]), Some(StepOptions::default()));
+    let options = |flags: &[&str]| {
+        let flags: Vec<_> = flags.iter().map(OsString::from).collect();
+        step_options(&flags).map(|(options, libraries)| (options, libraries.into_iter().map(Path::to_owned).collect::<Vec<_>>()))
+    };
+    assert_eq!(options(&[]), Some((StepOptions::default(), vec![])));
     assert_eq!(
         options(&["--copper", "--origin-nm", "10", "-6", "1", "--no-components", "--exclude-dnp"]),
-        Some(StepOptions { include_components: false, include_copper: true, exclude_dnp: true, origin_nm: [10, -6, 1] })
+        Some((StepOptions { include_components: false, include_copper: true, exclude_dnp: true, origin_nm: [10, -6, 1] }, vec![]))
+    );
+    // `--library` repeats, and takes the next argument whatever it looks like.
+    assert_eq!(
+        options(&["--library", "a", "--copper", "--library", "--copper"]),
+        Some((StepOptions { include_copper: true, ..StepOptions::default() }, vec![PathBuf::from("a"), PathBuf::from("--copper")]))
     );
     for bad in [
         &["--copper", "--copper"][..],
         &["--dnp"],
         &["--size", "2x2"],
+        &["--library"],
         &["--origin-nm", "0", "1"],
         &["--origin-nm", "1", "2", "3", "--origin-nm", "1", "2", "3"],
     ] {

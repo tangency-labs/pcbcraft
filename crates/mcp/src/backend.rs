@@ -1069,6 +1069,17 @@ impl Headless {
         self.session.model_catalog()
     }
 
+    /// Install a library the host has read, such as a folder with its 3D model files, as source
+    /// `id`. This is host setup, so it works in every scope and changes no project. It is refused
+    /// for the same reasons as `library.load_source`.
+    pub fn install_library_source(
+        &mut self,
+        id: &str,
+        source: std::sync::Arc<pcbcraft_engine::library::sources::NativeSource>,
+    ) -> Result<(), CommandError> {
+        self.session.install_library_source(id, source)
+    }
+
     /// Offer `file.save_as` through the host's storage writer. Discovery then lists it; an
     /// edit-scope session runs it and a read-only one refuses it with `out_of_scope`. Without
     /// this, `file.save_as` is refused like every other window command.
