@@ -127,10 +127,8 @@ impl Harness {
         let Draft::Part(part) = &mut draft else { panic!("expected generic part draft") };
         part.id = id.into();
         part.name = name.into();
-        part.category = Some(CategoryBinding {
-            definition: Reference { library: LIB.into(), id: "power-part".into(), revision: 1 },
-            primary_value: None,
-        });
+        part.category =
+            Some(CategoryBinding { definition: Reference { library: LIB.into(), id: "power-part".into(), revision: 1 }, primary_value: None });
         if let Some(a) = rated_out_a {
             part.fixed_parameters.insert(RATED_OUTPUT_CURRENT_FIELD.into(), Value::Quantity { value: a.into(), unit: "A".into() });
         }

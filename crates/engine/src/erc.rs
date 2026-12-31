@@ -122,7 +122,9 @@ pub const PASSIVE_ONLY_NET: Rule = Rule {
 pub const POWER_BUDGET: Rule = Rule {
     id: power_budget::RULE_ID,
     title: "Power rail current budgets",
-    evaluate: |project, revision, _, screen| RuleResult::PowerBudget(power_budget::screen(project, revision, power_budget::DEFAULT_MARGIN_PERCENT, screen)),
+    evaluate: |project, revision, _, screen| {
+        RuleResult::PowerBudget(power_budget::screen(project, revision, power_budget::DEFAULT_MARGIN_PERCENT, screen))
+    },
 };
 
 /// Consumer input-voltage range: rail working voltage against inclusive supply bounds and typed UVLO.

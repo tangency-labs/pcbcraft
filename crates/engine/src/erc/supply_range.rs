@@ -224,12 +224,7 @@ fn return_states(tree: &PowerTree) -> HashMap<Uuid, ReturnState> {
     let mut states = HashMap::new();
     let classify = |voltage: Option<&VoltageInfo>| match voltage {
         None => ReturnState::Unstated,
-        Some(v)
-            if v.review == "current"
-                && v.basis == "dc"
-                && v.magnitude.value == "0"
-                && matches!(v.reference, VoltageRefInfo::Earth) =>
-        {
+        Some(v) if v.review == "current" && v.basis == "dc" && v.magnitude.value == "0" && matches!(v.reference, VoltageRefInfo::Earth) => {
             ReturnState::Zero
         }
         Some(_) => ReturnState::NonZero,
@@ -289,11 +284,7 @@ fn pin_appearances(project: &Project, component_ordinal: u64, terminal: &str) ->
             }
         }
     }
-    if out.is_empty() {
-        super::voltage_rating::appearances(project, component_ordinal)
-    } else {
-        out
-    }
+    if out.is_empty() { super::voltage_rating::appearances(project, component_ordinal) } else { out }
 }
 
 fn terminal_label(reference: &str, terminal: &str, name: Option<&str>) -> String {
@@ -490,14 +481,7 @@ fn evaluate_tree(project: &Project, tree: &PowerTree, screen: &mut Screen, repor
                 violated = true;
                 let key = format!("{rule}/{comp_id}/{}/{}", pin.terminal, rail.rail);
                 let circuit = || {
-                    vec![
-                        rule.to_owned(),
-                        comp_id.to_owned(),
-                        pin.terminal.clone(),
-                        rail.rail.clone(),
-                        rail_volts.to_owned(),
-                        bound_volts.to_owned(),
-                    ]
+                    vec![rule.to_owned(), comp_id.to_owned(), pin.terminal.clone(), rail.rail.clone(), rail_volts.to_owned(), bound_volts.to_owned()]
                 };
                 let build = || Finding {
                     key: key.clone(),
@@ -511,12 +495,7 @@ fn evaluate_tree(project: &Project, tree: &PowerTree, screen: &mut Screen, repor
                         terminal: pin.terminal.clone(),
                         name: pin.name.clone(),
                     },
-                    rail: RailInfo {
-                        rail: rail.rail.clone(),
-                        net_id: rail.net_id,
-                        name: rail.name.clone(),
-                        voltage_volts: rail_volts.to_owned(),
-                    },
+                    rail: RailInfo { rail: rail.rail.clone(), net_id: rail.net_id, name: rail.name.clone(), voltage_volts: rail_volts.to_owned() },
                     supply_range: supply_range.cloned(),
                     uvlo_volts: uvlo_volts.map(str::to_owned),
                     bound_volts: bound_volts.to_owned(),

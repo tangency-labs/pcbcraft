@@ -501,11 +501,7 @@ fn evaluate_tree(project: &Project, tree: &PowerTree, margin_percent: u8, screen
         let sum_disp = display_quantity(&sum_str, "A");
         let rated_disp = display_quantity(&rated_str, "A");
         let message = if over_error {
-            format!(
-                "{driver_ref} on {}: load {sum_disp} exceeds {rated_disp} rated output ({percent}%) [{}]",
-                rail.name,
-                contrib_summary.join(", ")
-            )
+            format!("{driver_ref} on {}: load {sum_disp} exceeds {rated_disp} rated output ({percent}%) [{}]", rail.name, contrib_summary.join(", "))
         } else {
             format!(
                 "{driver_ref} on {}: load {sum_disp} exceeds {margin_percent}% margin of {rated_disp} rated output ({percent}%) [{}]",

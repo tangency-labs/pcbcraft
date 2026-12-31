@@ -1242,9 +1242,8 @@ fn erc_dialog_and_live_mcp_read_the_same_report() {
     let rules = read["erc_report"]["rules"].as_array().unwrap();
     let passive = rules.iter().find(|rule| rule["rule"] == "passive_only_net").unwrap();
     assert_eq!(passive["result"]["passive_only_net_check"]["enabled"], false);
-    let titles = rules.iter().filter(|rule| {
-        !matches!(rule["rule"].as_str(), Some("voltage_rating" | "passive_only_net" | "power_budget" | "supply_range"))
-    });
+    let titles =
+        rules.iter().filter(|rule| !matches!(rule["rule"].as_str(), Some("voltage_rating" | "passive_only_net" | "power_budget" | "supply_range")));
     let titles = titles.map(|rule| rule["title"].as_str().unwrap()).collect::<Vec<_>>().join(" · ");
     h.get_by_label(&format!("Revision {} · {titles}", read["revision"]));
     h.get_by_label(&format!("No-connect markers: {} · Findings: {}", check["total_markers"], read["erc_report"]["total_findings"]));

@@ -106,10 +106,7 @@ impl Harness {
         let Draft::Part(part) = &mut draft else { panic!("expected generic part draft") };
         part.id = id.into();
         part.name = name.into();
-        part.category = Some(CategoryBinding {
-            definition: Reference { library: LIB.into(), id: "ic".into(), revision: 1 },
-            primary_value: None,
-        });
+        part.category = Some(CategoryBinding { definition: Reference { library: LIB.into(), id: "ic".into(), revision: 1 }, primary_value: None });
         for pin in pins {
             if let Some((min, max)) = pin.supply_range {
                 part.set_supply_range(pin.number, min, max).unwrap();
@@ -272,12 +269,7 @@ impl Harness {
 #[test]
 fn supply_above_max_below_min_below_uvlo_and_inclusive_boundaries() {
     let mut h = Harness::new();
-    h.register_part(
-        "src",
-        "Supply",
-        &[PinSpec { number: "1", name: "VOUT", electrical_type: ElectricalType::PowerOut, supply_range: None }],
-        None,
-    );
+    h.register_part("src", "Supply", &[PinSpec { number: "1", name: "VOUT", electrical_type: ElectricalType::PowerOut, supply_range: None }], None);
     h.register_part(
         "mcu-3v3",
         "MCU 1.8..3.6V",
@@ -326,12 +318,7 @@ fn supply_above_max_below_min_below_uvlo_and_inclusive_boundaries() {
 #[test]
 fn missing_voltage_and_missing_bounds_reported_as_not_checked_and_reopen_round_trips() {
     let mut h = Harness::new();
-    h.register_part(
-        "src",
-        "Supply",
-        &[PinSpec { number: "1", name: "VOUT", electrical_type: ElectricalType::PowerOut, supply_range: None }],
-        None,
-    );
+    h.register_part("src", "Supply", &[PinSpec { number: "1", name: "VOUT", electrical_type: ElectricalType::PowerOut, supply_range: None }], None);
     h.register_part(
         "load-rated",
         "Rated",
@@ -363,10 +350,7 @@ fn missing_voltage_and_missing_bounds_reported_as_not_checked_and_reopen_round_t
     h.session.execute(erc::RUN, &json!({})).unwrap();
     let key = h.session.erc_report().unwrap().0.supply_range().unwrap().findings[0].key.clone();
     h.session
-        .apply(
-            erc::waivers::WAIVE,
-            &json!({"finding": {"key": key}, "reason": "Verified tolerant", "expected_revision": h.session.revision()}),
-        )
+        .apply(erc::waivers::WAIVE, &json!({"finding": {"key": key}, "reason": "Verified tolerant", "expected_revision": h.session.revision()}))
         .unwrap();
     assert_eq!(h.session.execute(erc::REPORT, &json!({})).unwrap()["status"], "stale");
 

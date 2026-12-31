@@ -3582,12 +3582,7 @@ const CATALOG: &[Command] = &[
         title: "Run ERC",
         summary: "Run all electrical rules on the current revision. Keep the result as the session's ERC report. Read-only: no project edit or undo step. The first rule is the no-connect check, with its existing finding keys.",
         params: &[
-            Param {
-                name: "strict",
-                kind: ParamKind::StrictErc,
-                required: false,
-                summary: "Also warn about passive-only nets. Defaults to false.",
-            },
+            Param { name: "strict", kind: ParamKind::StrictErc, required: false, summary: "Also warn about passive-only nets. Defaults to false." },
             Param {
                 name: "power_budget_margin_percent",
                 kind: ParamKind::PowerBudgetMarginPercent,
