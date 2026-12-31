@@ -986,6 +986,60 @@ fn power_flags_are_left_out_rather_than_refused_on_a_pin() {
     assert!(imported.report.notes().any(|(what, n)| what.starts_with("power flags") && n == 1));
 }
 
+/// The wires, label names and dangling-wire findings of an import, with its report's counts of
+/// left-out stubs and labels.
+fn flag_leftovers(items: &[String]) -> (Imported, usize, Vec<String>, usize, (usize, usize)) {
+    let imported = import(&file(&items.concat()), "Stubs").unwrap();
+    let labels = imported.project.net_labels().iter().map(|label| label.name.clone()).collect();
+    let findings =
+        crate::erc::run(&imported.project, 1).no_connect().unwrap().wire_findings.iter().filter(|finding| finding.rule == "dangling_wire").count();
+    let count = |start: &str| imported.report.notes().find(|(what, _)| what.starts_with(start)).map_or(0, |(_, count)| count);
+    let counts = (count("wire stubs"), count("labels that only named"));
+    let wires = imported.project.wires().len();
+    (imported, wires, labels, findings, counts)
+}
+
+/// A wire that only led to a power flag goes with it, and so does a label then left on nothing;
+/// the label of the same name on a part stays (#2129).
+#[test]
+fn a_power_flag_takes_its_stub_and_label_along() {
+    let label = |x: f64, y: f64| format!(r#"(global_label "VBUS" (shape input) (at {x} {y} 0))"#);
+    let flag = |reference: &str, x: f64, y: f64| place("power:PWR_FLAG", reference, x, y, 0, "");
+    let part = |reference: &str, x: f64| [place("T:R", reference, x, 0.0, 0, ""), wire(&[(x, 3.81), (x, 7.62)]), label(x, 7.62)];
+    let with = |more: &[String]| flag_leftovers(&[&part("R1", 0.0)[..], &part("R2", 40.64)[..], more].concat());
+    let kept = vec!["VBUS".to_owned(); 2];
+    let joined = net(&["R1.2", "R2.2"]);
+    let stub = with(&[label(20.32, 0.0), wire(&[(20.32, 0.0), (21.59, 0.0), (21.59, 2.54)]), flag("#FLG01", 21.59, 2.54)]);
+    assert_eq!((stub.1, stub.2, stub.3, stub.4), (2, kept.clone(), 0, (1, 1)));
+    assert!(nets(&stub.0.project).contains(&joined));
+    // A flag right on a label, and one at each end of a wire with the label between them.
+    let bare = with(&[label(20.32, 0.0), flag("#FLG01", 20.32, 0.0)]);
+    assert_eq!((bare.1, bare.2, bare.4), (2, kept.clone(), (0, 1)));
+    let between = with(&[label(20.32, 0.0), wire(&[(17.78, 0.0), (22.86, 0.0)]), flag("#FLG01", 17.78, 0.0), flag("#FLG02", 22.86, 0.0)]);
+    assert_eq!((between.1, between.2, between.4), (2, kept, (2, 1)));
+}
+
+/// Leaving a flag's stub out stops where the wire meets anything else: another wire, a label on
+/// the way to a part, or a part's pin.
+#[test]
+fn a_power_flag_stub_ends_where_the_wire_carries_on() {
+    let flag = |x: f64, y: f64| place("power:PWR_FLAG", "#FLG01", x, y, 0, "");
+    let pair = [place("T:R", "R1", 0.0, 0.0, 0, ""), place("T:R", "R2", 0.0, 20.32, 180, ""), wire(&[(0.0, 3.81), (0.0, 16.51)])];
+    let with = |more: &[String]| flag_leftovers(&[pair.to_vec(), more.to_vec()].concat());
+    let joined = net(&["R1.2", "R2.2"]);
+    let branch = with(&[wire(&[(0.0, 10.16), (5.08, 10.16)]), "(junction (at 0 10.16))".into(), flag(5.08, 10.16)]);
+    assert_eq!((branch.1, branch.3, branch.4), (1, 0, (1, 0)));
+    assert!(nets(&branch.0.project).contains(&joined));
+    let label = r#"(label "SENSE" (at 5.08 10.16 0))"#.to_owned();
+    let named = with(&[wire(&[(0.0, 10.16), (5.08, 10.16), (10.16, 10.16)]), "(junction (at 0 10.16))".into(), label, flag(10.16, 10.16)]);
+    assert_eq!((named.2, named.3, named.4), (vec!["SENSE".to_owned()], 0, (1, 0)));
+    assert!(nets(&named.0.project).contains(&joined));
+    let pin = with(&[wire(&[(0.0, -3.81), (0.0, -7.62)]), flag(0.0, -7.62)]);
+    assert_eq!((pin.1, pin.3, pin.4), (1, 0, (1, 0)));
+    // A flag on the wire itself has no stub.
+    assert_eq!(with(&[flag(0.0, 10.16)]).4, (0, 0));
+}
+
 #[test]
 fn an_alternate_body_style_that_moves_pins_refuses_its_symbol() {
     let text = |alternate_x: f64| {
