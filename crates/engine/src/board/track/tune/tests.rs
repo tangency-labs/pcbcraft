@@ -614,8 +614,14 @@ fn the_fit_layout_finds_a_height_beside_a_neighbour() {
     let free = tune(&mut s, request("fit", "round")).unwrap()["tune_track_length"].clone();
     let height = free["amplitude_nm"]["max"].as_i64().unwrap();
     assert!(height >= 400_000, "half circles come first where there is room: {free}");
+    // A bump of the least height that is tried is refused here, and a lower wave takes its place.
+    let tight = beside(height + segment.width_nm + 200_000 - 5_000);
+    route(&mut s, segment.layer, &tight).unwrap();
+    let lower = tune(&mut s, request("fit", "round")).unwrap()["tune_track_length"].clone();
+    assert!(lower["amplitude_nm"]["max"].as_i64().unwrap() < height && lower["bumps"].as_u64() > free["bumps"].as_u64(), "{lower}");
+    s.apply("edit.undo", &json!({})).unwrap();
     // Room for the height that was found, with the 0.2 mm clearance and both half widths, and little more.
-    let room = beside(height + 400_000 + 20_000);
+    let room = beside(height + segment.width_nm + 200_000 + 20_000);
     route(&mut s, segment.layer, &room).unwrap();
     assert!(tune(&mut s, request("packed", "round")).unwrap_err().contains("inside the 200000 nm clearance"));
     let fitted = tune(&mut s, request("fit", "round")).unwrap()["tune_track_length"].clone();
