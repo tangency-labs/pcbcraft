@@ -1,7 +1,11 @@
 //! Content-addressed payloads carried with a native project.
 
+use crate::board::definition;
 use sha2::{Digest, Sha256};
-use std::{collections::BTreeMap, sync::Arc};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 
 pub(crate) type Payloads = BTreeMap<String, Arc<[u8]>>;
 /// Maximum bytes in one non-model binary asset.
@@ -107,22 +111,39 @@ pub(crate) fn footprint_models(
     })
 }
 
+/// Cleared schematic assignments and deleted board placements can leave cached definitions.
+/// Count only those the writer will pin, building the key set only if a STEP body needs it.
+fn collect_retained_steps(
+    paths: &mut BTreeSet<String>,
+    definitions: &BTreeMap<definition::Key, Arc<definition::FootprintDefinition>>,
+    used_keys: impl Fn() -> BTreeSet<definition::Key>,
+) {
+    let mut used = None;
+    for (key, definition) in definitions {
+        for path in footprint_steps(definition) {
+            if used.get_or_insert_with(&used_keys).contains(key) {
+                paths.insert(path.clone());
+            }
+        }
+    }
+}
+
 /// Keep imported bodies independent of changes to the library's Link/Embed preferences.
-pub(crate) fn packaged_steps(project: &crate::Project) -> std::collections::BTreeSet<String> {
+pub(crate) fn packaged_steps(project: &crate::Project) -> BTreeSet<String> {
     let parts = project
         .components
         .values()
         .filter_map(|component| component.part.as_ref())
         .chain(project.assembly_variants.iter().flat_map(|variant| variant.substitutions.values()));
-    project
-        .board
-        .definitions
-        .values()
-        .chain(project.schematic_packages.definitions.values())
-        .chain(parts.flat_map(|selection| selection.resolved.footprints.values()))
+    let mut paths = parts
+        .flat_map(|selection| selection.resolved.footprints.values())
         .flat_map(|definition| footprint_steps(definition).cloned())
         .chain(project.local_library.footprints().flatten().flat_map(|fp| footprint_steps(&fp).cloned().collect::<Vec<_>>()))
-        .collect()
+        .collect();
+    collect_retained_steps(&mut paths, &project.board.definitions, || project.board.used_package_keys());
+    let schematic = &project.schematic_packages;
+    collect_retained_steps(&mut paths, &schematic.definitions, || schematic.assignments.values().map(|assignment| assignment.key()).collect());
+    paths
 }
 
 /// Require the declared content address and a project payload for every packaged asset.

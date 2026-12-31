@@ -260,15 +260,17 @@ impl CapturedRun {
     /// encodes the selected manufacturing files; it does not read, write or lock a
     /// destination.
     pub fn generate(&self) -> Result<GeneratedRun, String> {
-        self.generate_for_build(super::Build::default())
+        self.generate_for_build(super::Build::default(), false)
     }
 
-    /// Generate files, origin metadata and provenance from this captured snapshot for `build`. Uses only the captured project, recipe, board and zone fill, records the
-    /// validated fabrication origin (and separate test-netlist origin when present) in the
-    /// manifest, and reviews the assembled ZIP when assembly layers are enabled. Refuses missing
+    /// Generate files, origin metadata and provenance from this captured snapshot for `build`.
+    /// Uses only the captured project, recipe, board and zone fill, records the validated
+    /// fabrication origin (and separate test-netlist origin when present) in the manifest, and reviews the assembled ZIP when assembly layers are enabled. When
+    /// `neutral_net_names` is true, copper Gerber `.N` attributes use deterministic placeholders
+    /// while preserving the captured recipe's snapshot headers and provenance. Refuses missing
     /// captured recipe or board state, non-millimeter units, assembly profile selections,
     /// invalid origin coordinates, or any fabrication/review failure.
-    pub(super) fn generate_for_build(&self, build: super::Build<'_>) -> Result<GeneratedRun, String> {
+    pub(super) fn generate_for_build(&self, build: super::Build<'_>, neutral_net_names: bool) -> Result<GeneratedRun, String> {
         let recipe =
             self.project.output_recipes().iter().find(|saved| saved.id == self.recipe).ok_or("The captured output recipe is unavailable.")?;
         if recipe.content.units != Units::Mm {
@@ -283,9 +285,16 @@ impl CapturedRun {
         } else {
             super::file_attributes::snapshot_header(&self.project.name, self.project_guid(), self.captured_at_utc(), self.source_revision())?
         };
-        let fabrication = view.fabrication_selection(Selection::recipe(recipe, &header, &self.zone_fill), build)?;
+        let fabrication = super::job::finish(view.write_fabrication(
+            Selection::recipe(recipe, &header, &self.zone_fill),
+            build,
+            neutral_net_names,
+            None,
+            |_, _| {},
+        ))?;
         let mut manifest = Manifest::from_outputs(&fabrication.files, true);
         build.record(&mut manifest);
+        manifest.neutral_net_names = neutral_net_names;
         manifest.set_fabrication_origin(fabrication.origin.record()?);
         let archive = if recipe.content.assembly_layers { Some(super::review_assembly_archive(&fabrication.files, &manifest)?) } else { None };
         let recipe_bytes = serde_json::to_vec(recipe).map_err(|error| error.to_string())?;

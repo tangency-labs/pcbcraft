@@ -1258,13 +1258,16 @@ editor contracts; headless project sessions do not host authoring documents.
 
 ### Net changes from schematic moves
 
-`schematic.move_items`, `schematic.mirror_items`, `schematic.move_symbol`,
-`schematic.rotate_symbol` and `schematic.mirror_symbol` add `net_changes` to their
+`schematic.move_items`, `schematic.rotate_items`, `schematic.mirror_items`,
+`schematic.move_symbol`, `schematic.rotate_symbol` and `schematic.mirror_symbol` add `net_changes` to their
 result, also with `inspect: false`. A move keeps its connections by default, but
 some edits still change nets: `disconnect: true` leaves unselected wiring behind, so a
 label moved that way leaves its net, and a symbol moved onto another pin joins that
-net. A connected grab that would pull a selected label off an unselected wire is
-refused (select the wire too), and so is its dry run. The report compares the
+net. A connected grab that would pull a selected net label or hierarchical label off an
+unselected wire is refused (select the wire too), and so is its dry run. So is one that
+takes such a label off a pin it sits on and leaves the two on different nets (select the
+part or sheet symbol too). A group rotation or mirror refuses both cases too. The
+report compares the
 project before and after the edit:
 
 ```json
@@ -1308,7 +1311,8 @@ stay unchanged. A dry run allocates IDs only for its plan, so an `added` ID (and
 `successors` entry naming it) differs from the one the edit later allocates. The
 live editor answers the same report.
 
-In `items` for `schematic.move_items` and `schematic.mirror_items`, every list is
+In `items` for `schematic.move_items`, `schematic.rotate_items` and
+`schematic.mirror_items`, every list is
 optional and defaults to empty, so `{"net_labels": ["net-label-4"]}` moves one label.
 Other commands that take `items` still require `symbols` and `wires`.
 
@@ -1441,7 +1445,9 @@ On Windows, reopen the session after moving the project; export refuses a
 missing or replaced project directory.
 `include_components` (default `true`), `include_copper` (default `false`) and
 `exclude_dnp` (default `false`) choose what the file holds, and `board` names a
-board when the project has several. `origin_nm` (default `[0, 0, 0]`) gives the
+board when the project has several. Supply `variant` (exact name or UUID) for
+only that build's fitted parts and substituted models; omit it for Base. Unknown
+builds are refused by name. `origin_nm` (default `[0, 0, 0]`) gives the
 board/1 point `[x, y, z]` in nanometres that maps to STEP zero. Parts are named
 by reference designator (disambiguated as occurrence names on collisions or
 reserved names). The result lists `components` (each with its generated

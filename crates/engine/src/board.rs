@@ -74,6 +74,7 @@ pub mod pad_process;
 pub mod padstack;
 mod pair_index;
 pub mod panel;
+pub mod parallel;
 pub mod placement_forces;
 pub mod placement_report;
 pub mod plane_zone;

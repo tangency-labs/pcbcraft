@@ -134,6 +134,10 @@ including text from KiCad import, uses the same strokes in Layout and Gerbers, a
 Silkscreen, mask and paste artwork is included in the matching fabrication layer; documentation-layer
 graphics remain native board content. [Gerber X2 copper exports](../editor-guide.md#pcb-layout)
 include net and component ownership attributes and identify pins on outer copper.
+A recipe-free [`pcb.export_fabrication`](../manufacturing/fabrication-mcp.md) call
+can use neutral net names (`N1`, `N2`, …) without changing geometry or component
+and pin attributes. Output Setup offers **Replace Gerber net names** for a
+single ZIP. Both paths keep design names by default.
 The Gerber profile plots each closed Board Outline contour as a separate loop,
 including cutouts. Without footprint outline paths, Gerber omits open paths and
 plots curved outline edges as native arcs. Any footprint outline path, even a
