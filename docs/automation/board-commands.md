@@ -814,6 +814,48 @@ Placing footprints drags no tracks, so `pcb.place_footprint`,
 footprint the command placed, also two of one group, in the same form and with the same
 limit. The placement is still made.
 
+## Placed pad properties
+
+`pcb.set_pad_properties` replaces the properties of one pad on one placed
+footprint, or resets them with `properties: null`. It is the command behind
+**Pad Properties** in PCB Layout. `properties` is the complete pad. Lengths are
+integer nanometres and `rotation` is whole degrees. Only names ending in `_mdeg`
+are millidegrees: a slot at 90 degrees has `"rotation_mdeg": 90000`.
+
+```json
+{
+  "footprint": "footprint-1",
+  "pad": "1",
+  "properties": {
+    "number": "1",
+    "center": {"x_nm": -825000, "y_nm": 0},
+    "width_nm": 800000,
+    "height_nm": 950000,
+    "rotation": 0,
+    "shape": "rectangle",
+    "copper": "component_side"
+  },
+  "expected_revision": 12
+}
+```
+
+All seven properties in the example are required. `number`, `center` and
+`copper` must match the pad in the footprint definition. The remaining
+properties are optional; leave one out instead of sending null. An optional
+property that you leave out is removed from the pad, so repeat the ones to keep.
+`process` and `finished_hole` are the exception: they come from the footprint
+definition, stay in effect when you leave them out, and can only be changed there.
+
+`describe_command` lists the properties. `$defs/pad` in the
+[footprint schema](../schemas/footprint-v26.schema.json) defines the structure of
+all of them except `opposite_copper`, which that format replaces with `pad_stack`.
+The command still takes it; its structure is `$defs/land` in the
+[format 14 schema](../schemas/footprint-v14.schema.json).
+
+A refusal names all missing required properties, the first property that can't be
+read, the one that differs from the footprint definition, or the geometry rule
+the pad breaks.
+
 ## Placing a footprint next to a pad
 
 `pcb.place_near_pad` moves one footprint next to a pad of another footprint, so

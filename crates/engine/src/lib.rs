@@ -2386,8 +2386,7 @@ impl ParamKind {
             Self::DxfUnits if serde_json::from_value::<board::dxf::Unit>(value.clone()).is_ok() => Ok(()),
             Self::DxfUnits => Err("must be mm or inch"),
             Self::PlacementOrigin => Err("must be a board_zero, outline_lower_left or in-range point origin, or null to reset"),
-            Self::PlacedPadProperties if board::padstack::valid_properties(value) => Ok(()),
-            Self::PlacedPadProperties => Err("must contain valid pad properties or null"),
+            Self::PlacedPadProperties => board::padstack::check_properties(value).map_err(|_| "must contain valid pad properties or null"),
             Self::PhysicalPadId if value.as_str().and_then(schematic::PinNumber::new).is_some() => Ok(()),
             Self::PhysicalPadId => Err("must identify a physical pad"),
             Self::TestPointTarget if board::test_points::valid_target(value) => Ok(()),
@@ -5058,12 +5057,7 @@ const CATALOG: &[Command] = &[
             BOARD,
             Param { required: true, name: "footprint", summary: "Placed footprint ID", kind: ParamKind::FootprintId },
             Param { required: true, name: "pad", summary: "Physical pad number", kind: ParamKind::PhysicalPadId },
-            Param {
-                required: true,
-                name: "properties",
-                summary: "Replacement pad geometry or null to inherit the pinned definition",
-                kind: ParamKind::PlacedPadProperties,
-            },
+            Param { required: true, name: "properties", summary: board::padstack::PROPERTIES_SUMMARY, kind: ParamKind::PlacedPadProperties },
             EXPECTED_REVISION,
         ],
     },
@@ -15238,6 +15232,12 @@ fn declared_value<'a>(command: &Command, param: &Param, given: &'a Map<String, V
     Ok(value)
 }
 
+/// Check one given parameter before its command runs.
+///
+/// # Errors
+/// Returns `InvalidParams`, normally starting with the parameter's name. Kinds with their own
+/// checker, such as pad properties, keep its detailed reason; the others give the fixed text of
+/// [`ParamKind::validate`].
 fn check_param_value(command: &Command, param: &Param, value: &Value) -> Result<(), CommandError> {
     if let (ParamKind::TrackPath, Some(points)) = (param.kind, value.as_array()) {
         board::track::validate_path_point_count(points.len()).map_err(CommandError::InvalidParams)?;
@@ -15252,6 +15252,8 @@ fn check_param_value(command: &Command, param: &Param, value: &Value) -> Result<
             .filter(|n| (1..=i64::from(u32::MAX)).contains(n))
             .map(|_| ())
             .ok_or_else(|| "must be a positive 32-bit revision".to_owned())
+    } else if matches!(param.kind, ParamKind::PlacedPadProperties) {
+        board::padstack::check_properties(value)
     } else if matches!(param.kind, ParamKind::PinRemaps) {
         authoring::remap::decode(value).map(|_| ())
     } else if matches!(param.kind, ParamKind::LandPatternInput) {
