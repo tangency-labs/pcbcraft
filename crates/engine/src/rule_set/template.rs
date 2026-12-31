@@ -222,6 +222,14 @@ impl RuleTemplate {
         write_document(self, Vec::new(), "Rule template")
     }
 
+    /// Check the template on its own, with the validators of the saved records.
+    ///
+    /// # Errors
+    ///
+    /// Fails for another format, too many classes or rules, a class slot outside `net_classes`, a
+    /// class clearance to itself, or board and net slots that do not start at zero or leave gaps
+    /// (slot zero is always the exporting board). Also fails for board, class or rule values and
+    /// scopes that the saved records would refuse.
     fn validate_fields(&self) -> Result<(), String> {
         if self.format != TEMPLATE_FORMAT {
             return Err(format!("Expected {TEMPLATE_FORMAT}."));

@@ -743,7 +743,8 @@ fn discovery_schema_and_param_checks_match_every_kind_and_scope_bound() {
             }
         }
         let all_of = published["allOf"].as_array().unwrap();
-        assert_eq!(all_of.len(), RULE_KINDS.len());
+        // One range per kind, then the named-set and class-pair conditions.
+        assert_eq!(all_of.len(), RULE_KINDS.len() + 2);
         for property in RULE_KINDS {
             let (min, max) = property.range();
             let entry = all_of.iter().find(|item| item["if"]["properties"]["kind"]["const"] == json!(property.as_str())).unwrap();

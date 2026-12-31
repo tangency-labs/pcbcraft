@@ -14,6 +14,10 @@ fn reference(set: Uuid, scope: Value) -> Value {
     json!({"name":"Spacing","kind":"clearance_nm","scope":scope,"rule_set":set,"priority":1,"enabled":{"live":true,"full":true}})
 }
 
+/// Editing one named set changes both matrix cells and the unary rule that borrow from it, as one
+/// undo step that advances only the set's revision. Undo, redo and reopening keep the values and
+/// their sources, pair lookup is symmetric, and a board cell can lower an inherited value but not
+/// a `clearance_to` minimum.
 #[test]
 fn one_set_edit_updates_two_cells_and_a_unary_scope_with_one_undo() {
     let mut s = board_fixture();
@@ -80,6 +84,9 @@ fn one_set_edit_updates_two_cells_and_a_unary_scope_with_one_undo() {
     assert_eq!(pair.cells[0].value_nm, 350_000);
 }
 
+/// A definition needs exactly one valid value source and a valid scope, and a set or class in use
+/// cannot be removed, nor can a set drop a borrowed dimension. Refused edits leave the project
+/// unchanged, and opening a saved record with the same kinds of fault fails.
 #[test]
 fn reject_dangling_or_ambiguous_sources_before_publication_and_on_open() {
     let mut s = board_fixture();

@@ -13,6 +13,10 @@ pub enum Mode {
 }
 
 impl Scope {
+    /// Whether a unary lookup for an object on `board` selects this scope. Every present term must
+    /// match, and an absent term matches everything: `nets` needs the object's `net`, and
+    /// `net_classes` needs any one of its `classes`. A class-pair cell never matches, because it
+    /// applies between two objects.
     fn matches(&self, board: Uuid, net: Option<Uuid>, classes: &BTreeSet<Uuid>) -> bool {
         self.class_pair.is_none()
             && self.boards.as_ref().is_none_or(|ids| ids.contains(&board))

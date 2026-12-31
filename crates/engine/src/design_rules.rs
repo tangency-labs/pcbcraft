@@ -403,7 +403,8 @@ impl Rule {
     }
 }
 
-/// The saved `design_rules` record of a project. A project without rules omits it.
+/// The saved `design_rules` record of a project. A project omits it only when it has neither
+/// rules nor named sets; a record that holds sets may have no rules.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Record {
     /// The oldest supported vocabulary that expresses the catalog: [`FORMAT`], [`NET_FORMAT`] or [`SET_FORMAT`].
@@ -535,9 +536,24 @@ pub(crate) fn dimension_schema(field: &str) -> (Value, Value, Vec<Value>) {
     (json!({"type":"string","enum":kinds}), json!({"type":"integer","minimum":min_value,"maximum":max_value}), kind_ranges)
 }
 
-/// The command-catalog schema of a draft, with the same bounds as native validation.
+/// The command-catalog schema of a definition, with the same bounds as native validation.
+///
+/// `oneOf` separates a named set, an inline rule and a rule that borrows from a set. It lists only
+/// required names, and the added conditions apply only to definitions that name `values` or
+/// `class_pair`, so every rule that was valid before named sets still matches exactly one form.
 pub(crate) fn draft_schema() -> Value {
-    let (kind, dimension, kind_ranges) = dimension_schema("kind");
+    let (kind, dimension, mut conditions) = dimension_schema("kind");
+    conditions.push(json!({
+        "if":{"required":["values"]},
+        "then":{"properties":{"kind":false,"scope":false,"value_nm":false,"rule_set":false,"priority":false,"enabled":false}}
+    }));
+    conditions.push(json!({
+        "if":{"required":["scope"],"properties":{"scope":{"required":["class_pair"]}}},
+        "then":{"properties":{
+            "kind":{"const":Property::ClearanceNm.as_str()},
+            "enabled":{"const":{"live":true,"full":true}}
+        }}
+    }));
     let mut values = crate::net_classes::rules_schema();
     if let Some(fields) = values["properties"].as_object_mut() {
         fields.retain(|name, _| RULE_KINDS.iter().any(|kind| kind.as_str() == name));
@@ -559,21 +575,13 @@ pub(crate) fn draft_schema() -> Value {
             "enabled":{"type":"object","properties":{"live":{"type":"boolean"},"full":{"type":"boolean"}},"required":["live","full"],"additionalProperties":false}
         },
         "required":["name"],
-        "if":{"required":["values"]},"then":{"maxProperties":2},
-        "else":{
-            "if":{"required":["scope"],"properties":{"scope":{"required":["class_pair"]}}},
-            "then":{"properties":{
-                "kind":{"const":Property::ClearanceNm.as_str()},
-                "enabled":{"const":{"live":true,"full":true}}
-            }}
-        },
         "oneOf":[
             {"required":["values"]},
             {"required":["kind","scope","priority","enabled","value_nm"]},
             {"required":["kind","scope","priority","enabled","rule_set"]}
         ],
         "additionalProperties":false,
-        "allOf":kind_ranges
+        "allOf":conditions
     })
 }
 

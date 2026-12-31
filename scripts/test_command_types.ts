@@ -121,6 +121,26 @@ client["pcb.fence_route"]({ ...fenceCommon, tracks: undefined });
 client["pcb.fence_route"]({ ...fenceCommon, pair: undefined, positive_tracks: undefined, negative_tracks: undefined });
 // @ts-expect-error tracks and pair forms are mutually exclusive
 client["pcb.fence_route"]({ ...fenceCommon, tracks: ["track-1"], pair: waiver.board });
+const shared = { name: "Isolation", values: { clearance_nm: 300_000 } };
+const unscoped = {
+  name: "Spacing",
+  kind: "clearance_nm" as const,
+  priority: 1,
+  enabled: { live: true, full: true },
+};
+const scoped = { ...unscoped, scope: {} };
+client["rules.create"]({ expected_revision: 1, definition: shared });
+client["rules.create"]({ expected_revision: 1, definition: { ...scoped, value_nm: 300_000 } });
+client["rules.create"]({ expected_revision: 1, definition: { ...scoped, rule_set: waiver.board } });
+// @ts-expect-error an inline value and a set reference are mutually exclusive
+client["rules.create"]({ expected_revision: 1, definition: { ...scoped, value_nm: 300_000, rule_set: waiver.board } });
+// @ts-expect-error a scoped rule needs a value source
+client["rules.create"]({ expected_revision: 1, definition: scoped });
+// @ts-expect-error a rule needs a scope
+client["rules.create"]({ expected_revision: 1, definition: { ...unscoped, value_nm: 300_000 } });
+client["rules.update"]({ expected_revision: 1, rule: waiver.board, definition: shared });
+// @ts-expect-error a named set has no scope
+client["rules.update"]({ expected_revision: 1, rule: waiver.board, definition: { ...shared, scope: {} } });
 const variant = { expected_revision: 1, variant: "27b22cbc-faea-4fb3-8cd5-2fa4a5415385" };
 client["project.set_variant_overrides"]({
   ...variant,

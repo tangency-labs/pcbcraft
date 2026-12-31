@@ -40,6 +40,8 @@ pub fn catalogue() -> Value {
     json!({"format":"pcbcraft-rule-kinds/1", "evaluation":"not_evaluated", "kinds":kinds})
 }
 
+/// Describe one kind that scoped rules can author. The role is `preference`, `maximum` or
+/// `minimum`, in that order of precedence, and only clearance can also target a class pair.
 fn dimension(property: Property) -> Value {
     let (minimum, maximum) = property.range();
     let role = if property.is_preference() {

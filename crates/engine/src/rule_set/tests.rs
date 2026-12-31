@@ -83,6 +83,8 @@ fn source() -> Session {
     session
 }
 
+/// Exports refuse a project with a named set or a class-pair cell. An import keeps the project's
+/// sets, and refuses to replace or remove a rule that borrows from one and to read a cell.
 #[test]
 fn portable_rules_preserve_native_sets_and_refuse_lossy_changes() {
     let mut session = empty();

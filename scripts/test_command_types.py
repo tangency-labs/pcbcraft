@@ -128,6 +128,42 @@ class CommandTypes(unittest.TestCase):
         self.assertIn('"a": string;\n    "b"?: never;', output)
         self.assertIn('"a"?: never;\n    "b": number;', output)
 
+    def test_design_rule_definitions_exclude_the_other_forms(self):
+        """A named set, an inline rule and a borrowing rule each forbid the others' fields."""
+        source = generator.SCHEMAS / "command-contracts.json"
+        contracts = json.loads(source.read_text(encoding="utf-8"))
+        fields = {"kind", "scope", "priority", "enabled", "value_nm", "rule_set", "values"}
+        shared = {"kind", "scope", "priority", "enabled"}
+        for command in ("rules.create", "rules.update"):
+            with self.subTest(command=command):
+                definition = contracts["commands"][command]["params"]["properties"]["definition"]
+                output = generator.SchemaTypes(contracts).render(definition, definition)
+                branches = output.split(" & (", 1)[1].split("} | {")
+                self.assertEqual(len(branches), 3)
+                for branch, required in zip(branches, ({"values"}, shared | {"value_nm"}, shared | {"rule_set"})):
+                    forbidden = set(re.findall(r'^  "([^"]+)"\?: never;', branch, re.MULTILINE))
+                    self.assertEqual(set(re.findall(r'^  "([^"]+)": ', branch, re.MULTILINE)), required)
+                    self.assertEqual(forbidden, fields - required)
+
+    def test_exclusions_need_one_missing_name_and_a_required_only_guard(self):
+        """Overlapping forms exclude one distinguishing name; other guards exclude nothing."""
+        params = {
+            "type": "object",
+            "properties": {key: {"type": "string"} for key in "abcd"},
+            "oneOf": [{"required": ["a", "b"]}, {"required": ["a", "c"]}, {"required": ["d"]}],
+        }
+        output = generator.generate(snapshot(params))
+        self.assertIn('"a": string;\n    "b": string;\n    "c"?: never;\n    "d"?: never;', output)
+        self.assertIn('"a": string;\n    "b"?: never;\n    "c": string;\n    "d"?: never;', output)
+        # Forbidding either "a" or "b" alone would refuse valid input, so neither is excluded.
+        self.assertIn('{\n    "d": string;\n  }', output)
+        exclude = {"properties": {"a": False}}
+        guarded = generator.generate(snapshot({**params, "allOf": [{"if": {"required": ["d"]}, "then": exclude}]}))
+        self.assertIn('{\n    "a"?: never;\n    "d": string;\n  }', guarded)
+        for guard in ({"required": ["b", "d"]}, {"required": ["d"], "properties": {"d": {"const": "x"}}}):
+            with self.subTest(guard=guard):
+                self.assertEqual(output, generator.generate(snapshot({**params, "allOf": [{"if": guard, "then": exclude}]})))
+
     def test_fence_route_and_constraint_only_branches_preserve_concrete_types(self):
         source = generator.SCHEMAS / "command-contracts.json"
         contracts = json.loads(source.read_text(encoding="utf-8"))

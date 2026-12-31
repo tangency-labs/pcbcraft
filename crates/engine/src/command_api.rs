@@ -261,8 +261,9 @@ const RESTRICTIONS: &[&str] = &["pattern", "format", "const", "multipleOf"];
 /// - `prefixItems`: compared item by item; a changed length is breaking.
 /// - `examples`: an annotation, so compatible.
 /// - `if`/`then`/`else`: adding `if` and `then` together with no `else` is compatible for an
-///   object schema if the guard requires a name excluded by the old closed schema or restricts
-///   an old required enum property to new values. Other changes are breaking.
+///   object schema if the guard requires a name excluded by the old closed schema, restricts
+///   an old required enum property to new values, or does either inside an old required object
+///   property. Other changes are breaking.
 /// - `allOf`: adding it, or appending entries to an existing `allOf` while keeping every earlier
 ///   entry unchanged, is compatible when every added entry is an `if`/`then` pair (no `else`)
 ///   whose guard is disjoint from the old schema by the same rule as a top-level `if`/`then`, so
@@ -373,7 +374,7 @@ fn schema(walk: &mut Walk, path: &str, old: &Value, new: &Value) {
         walk.push(false, path, format!("changed from {old} to {new}"));
         return;
     }
-    let closed = old_object.get("additionalProperties") == Some(&Value::Bool(false)) && !old_object.contains_key("patternProperties");
+    let closed = is_closed(old_object);
     let compatible_if_then = is_disjoint_if_then(old_object, new_object, closed);
     let compatible_all_of = is_disjoint_all_of(old_object, new_object, closed);
     let compatible_dependent_required = is_disjoint_dependent_required(old_object, new_object, closed);
@@ -394,6 +395,11 @@ fn schema(walk: &mut Walk, path: &str, old: &Value, new: &Value) {
             }
         }
     }
+}
+
+/// Whether an object schema refuses every name it does not list in `properties`.
+fn is_closed(schema: &Map<String, Value>) -> bool {
+    schema.get("additionalProperties") == Some(&Value::Bool(false)) && !schema.contains_key("patternProperties")
 }
 
 /// Compare JSON values under JSON Schema equality, including numerically equal values nested
@@ -562,8 +568,8 @@ fn types_overlap(left: &BTreeSet<&str>, right: &BTreeSet<&str>) -> bool {
 }
 
 /// Whether the object guard `if_obj` cannot match any input the old object schema accepted:
-/// it requires a name the old closed schema refused, or restricts an old required enum property
-/// to values outside that enum.
+/// it requires a name the old closed schema refused, restricts an old required enum property
+/// to values outside that enum, or applies such a guard to an old required object property.
 fn is_disjoint_guard(old: &Map<String, Value>, if_obj: &Map<String, Value>, closed: bool) -> bool {
     if old.get("type").and_then(Value::as_str) != Some("object") {
         return false;
@@ -588,6 +594,11 @@ fn is_disjoint_guard(old: &Map<String, Value>, if_obj: &Map<String, Value>, clos
     if_props.iter().any(|(prop, cond)| {
         if !old_required.iter().any(|name| name.as_str() == Some(prop.as_str())) {
             return false;
+        }
+        if let (Some(old_prop), Some(cond)) = (old_props.get(prop).and_then(Value::as_object), cond.as_object())
+            && is_disjoint_guard(old_prop, cond, is_closed(old_prop))
+        {
+            return true;
         }
         let Some(old_enum) = old_props.get(prop).and_then(|s| s.get("enum")).and_then(Value::as_array) else {
             return false;

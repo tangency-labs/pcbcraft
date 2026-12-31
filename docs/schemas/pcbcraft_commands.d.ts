@@ -6518,6 +6518,12 @@ export interface CommandSignatures {
         "preferred_via_drill_nm"?: number;
       };
     } & ({
+      "enabled"?: never;
+      "kind"?: never;
+      "priority"?: never;
+      "rule_set"?: never;
+      "scope"?: never;
+      "value_nm"?: never;
       "values": {
         "clearance_nm"?: number;
         "edge_clearance_nm"?: number;
@@ -6538,6 +6544,7 @@ export interface CommandSignatures {
       };
       "kind": ("clearance_nm" | "min_track_width_nm" | "edge_clearance_nm" | "min_annular_ring_nm" | "min_via_diameter_nm" | "max_via_diameter_nm" | "min_via_drill_nm" | "max_via_drill_nm" | "preferred_track_width_nm" | "preferred_via_diameter_nm" | "preferred_via_drill_nm");
       "priority": number;
+      "rule_set"?: never;
       "scope": {
         "boards"?: Array<string>;
         "class_pair"?: Array<string>;
@@ -6560,6 +6567,7 @@ export interface CommandSignatures {
         "net_classes"?: Array<string>;
         "nets"?: Array<string>;
       };
+      "value_nm"?: never;
       "values"?: never;
     }));
     "expected_revision": number;
@@ -6650,6 +6658,12 @@ export interface CommandSignatures {
         "preferred_via_drill_nm"?: number;
       };
     } & ({
+      "enabled"?: never;
+      "kind"?: never;
+      "priority"?: never;
+      "rule_set"?: never;
+      "scope"?: never;
+      "value_nm"?: never;
       "values": {
         "clearance_nm"?: number;
         "edge_clearance_nm"?: number;
@@ -6670,6 +6684,7 @@ export interface CommandSignatures {
       };
       "kind": ("clearance_nm" | "min_track_width_nm" | "edge_clearance_nm" | "min_annular_ring_nm" | "min_via_diameter_nm" | "max_via_diameter_nm" | "min_via_drill_nm" | "max_via_drill_nm" | "preferred_track_width_nm" | "preferred_via_diameter_nm" | "preferred_via_drill_nm");
       "priority": number;
+      "rule_set"?: never;
       "scope": {
         "boards"?: Array<string>;
         "class_pair"?: Array<string>;
@@ -6692,6 +6707,7 @@ export interface CommandSignatures {
         "net_classes"?: Array<string>;
         "nets"?: Array<string>;
       };
+      "value_nm"?: never;
       "values"?: never;
     }));
     "expected_revision": number;

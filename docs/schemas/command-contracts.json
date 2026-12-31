@@ -37032,40 +37032,52 @@
                     }
                   }
                 }
-              }
-            ],
-            "else": {
-              "if": {
-                "properties": {
-                  "scope": {
-                    "required": [
-                      "class_pair"
-                    ]
-                  }
-                },
-                "required": [
-                  "scope"
-                ]
               },
-              "then": {
-                "properties": {
-                  "enabled": {
-                    "const": {
-                      "full": true,
-                      "live": true
+              {
+                "if": {
+                  "required": [
+                    "values"
+                  ]
+                },
+                "then": {
+                  "properties": {
+                    "enabled": false,
+                    "kind": false,
+                    "priority": false,
+                    "rule_set": false,
+                    "scope": false,
+                    "value_nm": false
+                  }
+                }
+              },
+              {
+                "if": {
+                  "properties": {
+                    "scope": {
+                      "required": [
+                        "class_pair"
+                      ]
                     }
                   },
-                  "kind": {
-                    "const": "clearance_nm"
+                  "required": [
+                    "scope"
+                  ]
+                },
+                "then": {
+                  "properties": {
+                    "enabled": {
+                      "const": {
+                        "full": true,
+                        "live": true
+                      }
+                    },
+                    "kind": {
+                      "const": "clearance_nm"
+                    }
                   }
                 }
               }
-            },
-            "if": {
-              "required": [
-                "values"
-              ]
-            },
+            ],
             "oneOf": [
               {
                 "required": [
@@ -37282,9 +37294,6 @@
             "required": [
               "name"
             ],
-            "then": {
-              "maxProperties": 2
-            },
             "type": "object"
           },
           "expected_revision": {
@@ -37773,40 +37782,52 @@
                     }
                   }
                 }
-              }
-            ],
-            "else": {
-              "if": {
-                "properties": {
-                  "scope": {
-                    "required": [
-                      "class_pair"
-                    ]
-                  }
-                },
-                "required": [
-                  "scope"
-                ]
               },
-              "then": {
-                "properties": {
-                  "enabled": {
-                    "const": {
-                      "full": true,
-                      "live": true
+              {
+                "if": {
+                  "required": [
+                    "values"
+                  ]
+                },
+                "then": {
+                  "properties": {
+                    "enabled": false,
+                    "kind": false,
+                    "priority": false,
+                    "rule_set": false,
+                    "scope": false,
+                    "value_nm": false
+                  }
+                }
+              },
+              {
+                "if": {
+                  "properties": {
+                    "scope": {
+                      "required": [
+                        "class_pair"
+                      ]
                     }
                   },
-                  "kind": {
-                    "const": "clearance_nm"
+                  "required": [
+                    "scope"
+                  ]
+                },
+                "then": {
+                  "properties": {
+                    "enabled": {
+                      "const": {
+                        "full": true,
+                        "live": true
+                      }
+                    },
+                    "kind": {
+                      "const": "clearance_nm"
+                    }
                   }
                 }
               }
-            },
-            "if": {
-              "required": [
-                "values"
-              ]
-            },
+            ],
             "oneOf": [
               {
                 "required": [
@@ -38023,9 +38044,6 @@
             "required": [
               "name"
             ],
-            "then": {
-              "maxProperties": 2
-            },
             "type": "object"
           },
           "expected_revision": {

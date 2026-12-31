@@ -166,6 +166,11 @@ pub struct ScopedRule {
 
 impl ScopedRule {
     /// The portable part of a saved rule.
+    ///
+    /// # Errors
+    ///
+    /// Fails for a rule that borrows its value from a named set and for a class-pair cell, because
+    /// the portable formats have no form for either.
     fn of(rule: &Rule) -> Result<Self, String> {
         let Rule { id, revision: _, name, kind, scope, value_nm, rule_set: _, priority, enabled } = rule;
         let value_nm = value_nm.ok_or_else(|| format!("Portable rule sets cannot represent the named set reference in \"{name}\"."))?;
@@ -337,6 +342,11 @@ fn validate_scoped_rules(rules: &[ScopedRule]) -> Result<(), String> {
 
 impl BoardView<'_> {
     /// Build and field-validate the rule set without enforcing the 1 MiB rule-set size limit.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the project has any named set, even one no rule uses, or a class-pair cell,
+    /// because leaving them out would lose rules. Also fails when a field is invalid.
     pub(super) fn build_rule_set(self, name: &str) -> Result<RuleSet, String> {
         let project = self.project();
         let mut classes: Vec<_> = project.net_classes().definitions.iter().map(ClassRules::of).collect();
