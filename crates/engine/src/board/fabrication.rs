@@ -846,8 +846,8 @@ fn near_full_arc_split(track: ArcEdge) -> Option<Point> {
 
 /// Whether the Gerber writer can plot this arc: both ends of every plotted sweep are at least
 /// [`MIN_ARC_CHORD_NM`] apart. Output coordinates only shift and flip board ones, so the board
-/// distances decide. Edits that create arcs use it to refuse one that would block export.
-pub(super) fn plottable_arc(track: &ArcTrack) -> bool {
+/// distances decide. Edits and imports that create arcs use it to avoid one that would block export.
+pub(crate) fn plottable_arc(track: &ArcTrack) -> bool {
     plottable_edge(track_edge(track))
 }
 
