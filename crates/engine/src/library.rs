@@ -32,6 +32,7 @@ pub mod file_names;
 pub mod filter;
 pub mod model_import;
 pub mod parts;
+pub mod revision_change;
 pub mod sources;
 #[cfg(test)]
 mod symbol_source_tests;

@@ -419,10 +419,10 @@ fn bom_parts_validation_and_persistence_format_88() {
     refused(
         &saved,
         |v| {
-            v["format"] = json!("pcbcraft-project/89");
+            v["format"] = json!("pcbcraft-project/90");
             v["components"][0]["bom_parts"][0]["future"] = json!(true);
         },
-        "saved by a newer PCBCraft in format pcbcraft-project/89; this version reads formats up to pcbcraft-project/88",
+        "saved by a newer PCBCraft in format pcbcraft-project/90; this version reads formats up to pcbcraft-project/89",
     );
 
     // Comments and decoupling remain optional and round-trip under the BOM-only header.

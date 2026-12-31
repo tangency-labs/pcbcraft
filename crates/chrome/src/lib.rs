@@ -29,6 +29,7 @@ pub mod frame_rate;
 pub mod grid;
 pub mod home;
 pub mod i18n;
+pub mod library_adoption;
 pub mod library_sources;
 pub mod library_workspace;
 pub mod loading_mark;
