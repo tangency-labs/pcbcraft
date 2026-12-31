@@ -15,6 +15,10 @@ use crate::{
 };
 use std::{cell::Cell, sync::Arc};
 
+/// Import a board without a schematic: selected part R1 has a front pad at the origin, and R2 has
+/// a pad on the same net at (10, 0) mm on layer `back`. `routing` is KiCad copper, whose vias get
+/// a board-local net. `automatic_vias` lists x positions in nm on y = 0 for native vias without a
+/// net. Returns the session, dry-run arguments for R1, and R2's footprint ID.
 fn standalone_arm(back: &str, routing: &str, automatic_vias: &[i64]) -> (Session, Value, String) {
     let source = format!(
         r#"(kicad_pcb (version 20260206)
@@ -42,6 +46,9 @@ fn standalone_arm(back: &str, routing: &str, automatic_vias: &[i64]) -> (Session
     (session, args, other)
 }
 
+/// A via with a board-local net anchors itself and the track beyond it, so only the pad-side track
+/// goes. With an automatic via at the same place, both tracks and the via are removed. Preview
+/// matches apply, and Undo restores the board.
 #[test]
 fn unroute_part_keeps_board_local_via_and_far_track_but_removes_automatic_via() {
     for assigned in [true, false] {
@@ -154,6 +161,8 @@ fn unroute_part_checks_escaped_report_size_before_publishing() {
     assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), encode_documents(snapshot).unwrap());
 }
 
+/// A via on the retained pad survives even when unlocked. Locked off-center it blocks the arm and is
+/// named; locked at the pad center it is harmless, and only the arm's own track lock is named.
 #[test]
 fn unroute_part_reports_lock_even_when_unlocked_via_survives_on_retained_pad() {
     check_rescued_via(9_200_000, false);
@@ -161,6 +170,9 @@ fn unroute_part_reports_lock_even_when_unlocked_via_survives_on_retained_pad() {
     check_rescued_via(10_000_000, true);
 }
 
+/// Three two-segment arms leave the selected pad, with one, two or three outer segments locked. One
+/// lock does not hold the pad. Two or three do, and every one of them must be reported even though
+/// any pair would be enough.
 #[test]
 fn unroute_part_reports_redundant_pairs_of_locked_star_arms() {
     // The selected pad is at the origin; the other same-net pad at (10, 0) is isolated.
@@ -199,6 +211,9 @@ fn unroute_part_reports_redundant_pairs_of_locked_star_arms() {
     }
 }
 
+/// Cover every combination of two outer track locks and a lock on a via at the selected pad. The via
+/// blocks alone, while the tracks block only as a pair. The report must name each cause that applies
+/// and leave out a single harmless track lock.
 #[test]
 fn unroute_part_reports_independent_via_and_joint_outer_locks() {
     let routing = r#"
@@ -250,6 +265,8 @@ fn unroute_part_reports_independent_via_and_joint_outer_locks() {
     }
 }
 
+/// On a chain of 1,024 locked tracks only the one at the selected pad is a blocker. Finding it takes
+/// at most three path reservations, with at most one reservation check per step.
 #[test]
 fn unroute_part_locked_end_chain_needs_only_one_residual_probe() {
     use std::fmt::Write;
@@ -284,6 +301,8 @@ fn unroute_part_locked_end_chain_needs_only_one_residual_probe() {
     assert_eq!(report.unwrap()["lock_blocked"][0]["locked_tracks"], json!([first]));
 }
 
+/// A locked stub beyond the removed track, and a selected pad that stays on the trunk, are not
+/// reported as blocked. Adding a third pad with a locked arm reports only that pad and that lock.
 #[test]
 fn unroute_part_excludes_harmless_far_lock_and_unchanged_trunk_pad() {
     for blocked in [false, true] {
@@ -347,6 +366,9 @@ fn unroute_part_excludes_harmless_far_lock_and_unchanged_trunk_pad() {
     }
 }
 
+/// Route one arm from R1 to R2 with an automatic via at `x_nm`, on R2's pad. Unlocked, the arm goes
+/// and the via stays. Then lock the via, and the arm too when `lock_track` is set: preview and apply
+/// must change nothing and name the track lock if there is one, otherwise the via lock.
 fn check_rescued_via(x_nm: i64, lock_track: bool) {
     let routing = r#"(segment (start 0 0) (end 10 0) (width 0.25) (layer "F.Cu") (net 1))"#;
     let (mut session, mut args, other) = standalone_arm("F.Cu", routing, &[x_nm]);
@@ -474,6 +496,35 @@ fn two_nets() -> TwoNets {
         junction_via,
         isolated_via,
         second,
+    }
+}
+
+/// The prepared edit reports the requested `dry_run` through its accessor, as the report does,
+/// without a loop-removal report. Only the apply can publish.
+#[test]
+fn prepared_unroute_part_dry_run_flag_matches_request() {
+    let TwoNets { mut session, mut args, .. } = two_nets();
+    let before = session.snapshot().unwrap();
+    let revision = session.revision();
+    for dry_run in [Some(true), Some(false), None] {
+        if let Some(flag) = dry_run {
+            args["dry_run"] = json!(flag);
+        } else {
+            args.as_object_mut().unwrap().remove("dry_run");
+        }
+        let mut job = session.prepare_copper_edit(UNROUTE_PART, &args).unwrap();
+        while !job.step(128) {}
+        let prepared = job.take_result().unwrap().unwrap();
+        let preview = dry_run == Some(true);
+        assert_eq!(prepared.dry_run(), preview, "dry_run={dry_run:?}");
+        assert_eq!(prepared.is_effectful(), !preview, "dry_run={dry_run:?}");
+        assert!(prepared.loop_removal().is_none());
+        if preview {
+            let (unchanged, report) = session.commit_copper_edit_with_report(prepared).unwrap();
+            assert_eq!(unchanged, revision);
+            assert_eq!(report.unwrap()["dry_run"], json!(true));
+            assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
+        }
     }
 }
 
@@ -1250,6 +1301,7 @@ fn unroute_part_removes_collinear_unlocked_arm_on_locked_track() {
     assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), before);
 }
 
+/// The `kept_by_net` group expected when the whole T-shaped island of `two_nets` stays.
 fn kept_tee(fixture: &TwoNets) -> Value {
     let mut tracks = [fixture.trunk, fixture.arm];
     let mut vias = [fixture.branch_via, fixture.junction_via];
@@ -1487,6 +1539,8 @@ fn unroute_part_refuses_non_linear_copper_without_edit() {
 
 /// An explicitly assigned via with a non-empty net registry drives schematic `GraphBuilder`
 /// and anchor resolution cooperatively without synchronously draining `Graph::build`.
+/// The step counts do not measure the length of a poll: on a cold snapshot the first
+/// `GraphBuilder` step still builds the electrical connectivity in one go.
 #[test]
 fn unroute_part_assigned_via_builds_net_graph_cooperatively() {
     let TwoNets { mut session, mut args, tee_net, second_net, arm, branch_via, second, .. } = two_nets();

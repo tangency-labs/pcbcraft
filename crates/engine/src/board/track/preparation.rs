@@ -868,6 +868,8 @@ impl CopperEditJob {
                 | crate::board::circular_guide::ROUTE_GUIDE
                 | crate::STITCH_ZONES
                 | crate::FENCE_ROUTE
+                | unroute::UNROUTE_CONNECTION
+                | unroute::part::UNROUTE_PART
         ) && self.params["dry_run"].as_bool() == Some(true)
     }
 

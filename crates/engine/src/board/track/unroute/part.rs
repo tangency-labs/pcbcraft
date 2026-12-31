@@ -65,6 +65,9 @@ struct PartContext<'a> {
 
 /// Validate the same prospective deletion for preview and apply. Only apply returns a candidate.
 /// Planning yields per footprint, pad, membership, contact, and traversal step, as pad-to-pad unroute does.
+/// The exception is the snapshot's electrical connectivity. A board with an assigned via or
+/// without an accepted baseline reads it, and if the cache is cold the whole-project build
+/// runs inside one step. It is built at most once per snapshot; later reads reuse the cache.
 pub(super) async fn prepare(project: &Project, target: BoardTarget, params: &Value) -> Prepared {
     let view = project.board_view(target).ok_or_else(|| CommandError::Unavailable("Board unavailable.".into()))?;
     let footprint = params["footprint"].as_str().unwrap_or_default();
@@ -454,6 +457,8 @@ async fn detached_pads(contacts: &Contacts, nodes: &[usize], pads: usize, select
     detached
 }
 
+/// Add one track or via to its net's report group, naming the net when the group is created.
+/// Any other node adds no ID.
 fn push_copper<'a>(
     report: &mut BTreeMap<usize, NetCopper>,
     net: usize,
@@ -470,6 +475,7 @@ fn push_copper<'a>(
     }
 }
 
+/// Move an ordered set into a vector, yielding before each item.
 async fn collect_set<T>(set: BTreeSet<T>) -> Vec<T> {
     let mut items = Vec::with_capacity(set.len());
     for item in set {
@@ -479,6 +485,7 @@ async fn collect_set<T>(set: BTreeSet<T>) -> Vec<T> {
     items
 }
 
+/// Return the groups in net order with sorted IDs, yielding before each group.
 async fn finalize_groups(report: BTreeMap<usize, NetCopper>) -> Vec<NetCopper> {
     let mut groups = Vec::with_capacity(report.len());
     for mut group in report.into_values() {
@@ -575,9 +582,8 @@ async fn reserve_paths(
     true
 }
 
-/// Remove only selected-pad branches with at most one attachment to the reserved network.
-/// Preserve a component that may bypass retained copper, including any spur. Count
-/// physical junctions, not graph vertices: multiple copper items can meet at one site.
+/// Retained copper that an unprotected item touches. Two items sharing one contact meet only
+/// at that retained pad, via or track site, so they belong to separate branches.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum RetainedContact {
     PadGroup(usize),
@@ -585,6 +591,12 @@ enum RetainedContact {
     TrackSite(usize, Point),
 }
 
+/// Remove only selected-pad branches with at most one attachment to the reserved network.
+/// Preserve a component that may bypass retained copper, including any spur. Count
+/// physical junctions, not graph vertices: multiple copper items can meet at one site.
+/// `protected` must hold the paths `reserve_paths` marked for this island, whose pads must not
+/// overlap. Returned nodes are unprotected tracks and vias; the caller still has to restore
+/// automatic vias that touch surviving copper with `prune_surviving_vias`.
 async fn exclusive_arms(
     contacts: &Contacts,
     lands: &[Land],
@@ -871,6 +883,8 @@ async fn one_pad_junction(contacts: &Contacts, lands: &[Land], tracks: &[Track],
     true
 }
 
+/// Return a track's or via's centerline and copper radius in nanometers, with a via as a
+/// zero-length segment. Pads and out-of-range nodes return `None`.
 fn copper_capsule(lands: &[Land], tracks: &[Track], vias: &[Via], node: usize) -> Option<([Point; 2], f64)> {
     let pads = lands.len();
     if let Some(track) = node.checked_sub(pads).and_then(|index| tracks.get(index)) {
@@ -880,6 +894,7 @@ fn copper_capsule(lands: &[Land], tracks: &[Track], vias: &[Via], node: usize) -
     }
 }
 
+/// Return the point on segment `ab` nearest to `p`, or `a` for a zero-length segment.
 fn closest_point_on_segment(p: (f64, f64), [a, b]: [Point; 2]) -> (f64, f64) {
     let (ax, ay) = (a.x_nm as f64, a.y_nm as f64);
     let (dx, dy) = ((b.x_nm - a.x_nm) as f64, (b.y_nm - a.y_nm) as f64);
@@ -888,6 +903,10 @@ fn closest_point_on_segment(p: (f64, f64), [a, b]: [Point; 2]) -> (f64, f64) {
     (ax + t * dx, ay + t * dy)
 }
 
+/// Pick a point in the copper shared by a disc of radius `r_p` at `p` and a capsule of radius
+/// `r_q` around `seg_q`: the middle of their overlap on the line from `p` to the nearest
+/// centerline point, or `p` itself when it lies on that centerline. Assumes the two touch, and
+/// rounds to whole nanometers.
 fn contact_witness_point(p: (f64, f64), r_p: f64, seg_q: [Point; 2], r_q: f64) -> Point {
     let q = closest_point_on_segment(p, seg_q);
     let (dx, dy) = (q.0 - p.0, q.1 - p.1);
@@ -903,6 +922,10 @@ fn contact_witness_point(p: (f64, f64), r_p: f64, seg_q: [Point; 2], r_q: f64) -
     Point { x_nm: x.round() as i64, y_nm: y.round() as i64 }
 }
 
+/// Check that capsule A's contact with capsule B stays inside the pad. Samples a witness point
+/// where A's centerline enters and leaves B's reach, and halfway between; a zero-length A has
+/// one sample. Assumes the capsules touch on a shared layer. True certifies only the sampled
+/// points, not every point of the overlap on a concave pad.
 fn interval_within_pad(pad_contour: &PadContour, seg_a: [Point; 2], r_a: f64, seg_b: [Point; 2], r_b: f64) -> bool {
     let (t0, t1) = if seg_a[0] == seg_a[1] {
         (0.0, 0.0)
@@ -920,6 +943,9 @@ fn interval_within_pad(pad_contour: &PadContour, seg_a: [Point; 2], r_a: f64, se
     pad_contour.covers_point(sample(t0)) && pad_contour.covers_point(sample(t1)) && (t0 == t1 || pad_contour.covers_point(sample(0.5 * (t0 + t1))))
 }
 
+/// Check a retained track or via against an arm track or via, sampling the contact along each
+/// centerline in turn with `interval_within_pad`. Both items must already touch, and the caller
+/// checks that they share a layer with the pad. Returns false when either node is a pad.
 fn hit_within_pad(pad_contour: &PadContour, lands: &[Land], tracks: &[Track], vias: &[Via], protected_node: usize, hit_node: usize) -> bool {
     let Some((seg_p, r_p)) = copper_capsule(lands, tracks, vias, protected_node) else {
         return false;
@@ -1001,6 +1027,11 @@ async fn one_junction(contacts: &Contacts, lands: &[Land], tracks: &[Track], via
     visited.into_iter().all(|seen| seen)
 }
 
+/// Return the one centerline or center point where an arm track or via meets a protected item.
+/// Assumes the two are already in contact. A track arm must end on the center of a protected
+/// pad or via, or meet a protected track at `junction_site`; a via arm must sit on that center
+/// or on the track's centerline. `None` means the contact is off-center or ambiguous, or the
+/// arm node is a pad. The caller checks layers.
 fn protected_site(lands: &[Land], tracks: &[Track], vias: &[Via], protected_node: usize, arm_node: usize) -> Option<Point> {
     let pads = lands.len();
     let track = |node: usize| node.checked_sub(pads).and_then(|index| tracks.get(index));
@@ -1016,6 +1047,8 @@ fn protected_site(lands: &[Land], tracks: &[Track], vias: &[Via], protected_node
     }
 }
 
+/// Whether two boundary items share a copper layer. `None` is a through via, which has copper
+/// on every layer.
 fn shares_junction_layer(a: Option<&[Uuid]>, b: Option<&[Uuid]>) -> bool {
     match (a, b) {
         (None, None) => true,
@@ -1024,10 +1057,12 @@ fn shares_junction_layer(a: Option<&[Uuid]>, b: Option<&[Uuid]>) -> bool {
     }
 }
 
+/// Exact cross product of `ab` and `cd`; zero means the segments are parallel or one is empty.
 fn cross(a: Point, b: Point, c: Point, d: Point) -> i128 {
     i128::from(b.x_nm - a.x_nm) * i128::from(d.y_nm - c.y_nm) - i128::from(b.y_nm - a.y_nm) * i128::from(d.x_nm - c.x_nm)
 }
 
+/// Whether `p` lies exactly on the track's centerline, ends included.
 fn on_centerline(track: &Track, p: Point) -> bool {
     cross(track.start, track.end, track.start, p) == 0
         && (track.start.x_nm.min(track.end.x_nm)..=track.start.x_nm.max(track.end.x_nm)).contains(&p.x_nm)
