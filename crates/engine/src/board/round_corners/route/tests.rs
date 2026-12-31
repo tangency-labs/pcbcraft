@@ -159,7 +159,10 @@ fn joints_that_something_else_holds_stay_sharp() {
         run(&mut s, ADD_TRACKS, json!({"layer": layer, "width_nm": width, "points": [p(0., 30.), p(10., 30.)]})).unwrap();
         let track = view(&s).tracks().iter().find(|track| track.end == p(10., 30.)).unwrap().clone();
         match case {
-            "locked" => run(&mut s, crate::SET_COPPER_LOCKED, json!({"tracks": [track.id], "locked": true})).map(drop).unwrap(),
+            "locked" => {
+                let board = view(&s).target.board;
+                run(&mut s, crate::SET_COPPER_LOCKED, json!({"board": board, "tracks": [track.id], "locked": true})).map(drop).unwrap()
+            }
             "via" => run(&mut s, ADD_VIA, json!({"at": p(10., 30.)})).map(drop).unwrap(),
             "branch" => {
                 run(&mut s, ADD_TRACKS, json!({"layer": layer, "width_nm": 250_000, "points": [p(10., 30.), p(10., 25.)]})).map(drop).unwrap()
