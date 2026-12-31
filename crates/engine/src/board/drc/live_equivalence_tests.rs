@@ -655,14 +655,15 @@ fn live_selection_matches_placement_and_command_before_paging() {
     }
     // Review filters select the same findings whether or not the other groups ran, even when no
     // selected group needs the copper that resolves net names.
+    let geometry = super::super::clearance::BoardGeometry::new(view(&session));
+    let names: BTreeSet<_> = geometry.items.iter().filter_map(|item| item.net.clone()).collect();
+    assert!(!names.is_empty());
     let mut matched = 0;
     for (group, kinds) in [
         ("holes", json!(["hole_to_hole", "hole_to_copper"])),
         ("silkscreen", json!(["silkscreen_clearance", "silkscreen_unavailable"])),
         ("courtyards", json!(["courtyard_overlap"])),
     ] {
-        let names: BTreeSet<_> = super::super::clearance::BoardGeometry::new(view(&session)).items.iter().filter_map(|item| item.net.clone()).collect();
-        assert!(!names.is_empty());
         for nets in [json!([]), json!(names), json!(["THIS_NET_DOES_NOT_EXIST"])] {
             let mut params = rules.clone();
             params["kinds"] = kinds.clone();
