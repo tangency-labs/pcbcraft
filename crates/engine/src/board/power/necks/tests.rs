@@ -770,7 +770,7 @@ fn fill_snapshot_controls_both_pad_entries_and_pour_checks() {
     let target = json!({"kind":"persistent","project":address["project"],"scope":address["scope"],"net":net});
     session.apply(crate::ADD_VIA, &json!({"at":at,"target":target,"expected_revision":session.revision()})).unwrap();
     session.apply(ADD_TRACKS, &json!({"layer":layer,"points":[at,end],"width_nm":width,"expected_revision":session.revision()})).unwrap();
-    let points = [point(0, -1_000_000), point(4_000_000, -1_000_000), point(4_000_000, 5_000_000), point(0, 5_000_000)];
+    let points = [point(-1_000_000, -1_000_000), point(4_000_000, -1_000_000), point(4_000_000, 5_000_000), point(-1_000_000, 5_000_000)];
     let options = crate::board::zones::Options { connection: crate::board::zones::Connection::Solid, min_width_nm: 0, ..Default::default() };
     session
         .apply(
@@ -1130,4 +1130,155 @@ fn partial_pad_to_pour_overlap_checks_actual_join_width() {
         super::pour_neck(&pour, required_nm, &[(narrow_pad, narrow_bounds)]).is_err(),
         "external pad vanishing without a split must be unchecked, not ok or a fabricated width"
     );
+
+    // Wide pad with a tiny overhang mostly inside the pour must still pass cleanly.
+    let tiny_overhang_pad = rect(-50_000, 1_500_000, 950_000, 2_500_000);
+    let tiny_overhang_bounds = tiny_overhang_pad.bounds_nm().unwrap();
+    assert!(
+        super::pour_neck(&pour, required_nm, &[(tiny_overhang_pad, tiny_overhang_bounds)]).unwrap().is_none(),
+        "wide pad mostly inside a wide pour must not be flagged or marked unchecked"
+    );
+
+    // Narrow pad reaching deeply into a wide pour (1 mm outside, 1 mm inside, 200_000 nm wide)
+    // must not report ok even though its buried portion overlaps the pour's surviving core.
+    let deep_narrow_pad = rect(-1_000_000, 1_500_000, 1_000_000, 1_700_000);
+    let deep_narrow_bounds = deep_narrow_pad.bounds_nm().unwrap();
+    assert!(
+        super::pour_neck(&pour, required_nm, &[(deep_narrow_pad, deep_narrow_bounds)]).is_err(),
+        "narrow pad reaching deeply into a wide pour must count as unchecked, not ok"
+    );
+}
+
+/// A narrow pour strip or narrow annular ring touched by a wide same-net pad must never
+/// report `ok` when the pour itself vanishes under erosion while the pad's core survives.
+#[test]
+fn narrow_pour_beside_wide_pad_never_reports_ok() {
+    use pcbcraft_geometry::planar::{Operation, Regions};
+    let rect = |x0, y0, x1, y1| Regions::polygon(&[[x0, y0], [x1, y0], [x1, y1], [x0, y1]]).unwrap();
+
+    // Narrow strip (200_000 nm wide) overlapped by a 1 mm wide pad; required 300_387 nm.
+    let strip = rect(0, 0, 3_000_000, 200_000);
+    let wide_pad = rect(-900_000, -400_000, 100_000, 600_000);
+    let wide_pad_bounds = wide_pad.bounds_nm().unwrap();
+    let strip_res = super::pour_neck(&strip, 300_387, &[(wide_pad, wide_pad_bounds)]);
+    assert!(!matches!(strip_res, Ok(None)), "narrow strip beside wide pad must not report ok, got {strip_res:?}");
+
+    // Narrow 100_000 nm ring touched by a 1.2 mm pad; required 200_000 nm.
+    let outer = Regions::circle([0, 0], 600_000).unwrap();
+    let inner = Regions::circle([0, 0], 500_000).unwrap();
+    let ring = outer.boolean(&inner, Operation::Difference).unwrap();
+    let ring_pad = rect(450_000, -600_000, 1_650_000, 600_000);
+    let ring_pad_bounds = ring_pad.bounds_nm().unwrap();
+    let ring_res = super::pour_neck(&ring, 200_000, &[(ring_pad, ring_pad_bounds)]);
+    assert!(!matches!(ring_res, Ok(None)), "narrow ring touched by wide pad must not report ok, got {ring_res:?}");
+}
+
+/// A pour whose exact width equals an odd `required_nm` must never be falsely reported as a
+/// neck at any tested position.
+#[test]
+fn odd_exact_width_pour_passes_across_positions() {
+    use pcbcraft_geometry::planar::Regions;
+    let rect = |x0, y0, x1, y1| Regions::polygon(&[[x0, y0], [x1, y0], [x1, y1], [x0, y1]]).unwrap();
+    let required_nm = 300_387;
+    for offset in [0_i64, 1, 7, 13, 100, 123_457, -50_003, 999_999] {
+        let pour = rect(offset, offset, offset + 2_000_000, offset + required_nm);
+        let res = super::pour_neck(&pour, required_nm, &[]).unwrap();
+        assert!(res.is_none(), "exact odd width {required_nm} at offset {offset} must pass, got {res:?}");
+    }
+}
+
+/// A pour finger narrower than the requirement that ends on a same-net pad it fully covers
+/// erodes away without a split, so it must count as unchecked. This holds for a pad at the
+/// finger's tip and for one just past its mouth. The same small pad near the edge of the wide
+/// pour, or in a finger that is wide enough, passes.
+#[test]
+fn narrow_finger_to_covered_pad_never_reports_ok() {
+    use pcbcraft_geometry::planar::Regions;
+    let rect = |x0, y0, x1, y1| Regions::polygon(&[[x0, y0], [x1, y0], [x1, y1], [x0, y1]]).unwrap();
+    // A 4 x 4 mm body with a 2 mm long finger centered on x = 2 mm.
+    let fingered = |half: i64| {
+        Regions::polygon(&[
+            [0, 0],
+            [4_000_000, 0],
+            [4_000_000, 4_000_000],
+            [2_000_000 + half, 4_000_000],
+            [2_000_000 + half, 6_000_000],
+            [2_000_000 - half, 6_000_000],
+            [2_000_000 - half, 4_000_000],
+            [0, 4_000_000],
+        ])
+        .unwrap()
+    };
+    let check = |pour: &Regions, pad: Regions| {
+        let bounds = pad.bounds_nm().unwrap();
+        super::pour_neck(pour, 781_437, &[(pad, bounds)])
+    };
+    let narrow = fingered(200_000);
+    let tip = || rect(1_850_000, 5_100_000, 2_150_000, 5_900_000);
+    assert!(super::pour_neck(&narrow, 781_437, &[]).unwrap().is_none(), "without a pad the finger is a dead end, not a connection");
+    assert!(check(&narrow, tip()).is_err(), "a narrow finger to a covered pad must count as unchecked");
+    assert!(check(&narrow, rect(1_850_000, 4_040_000, 2_150_000, 4_840_000)).is_err(), "touching wide copper at the finger's mouth is not enough");
+    assert!(check(&narrow, rect(10_000, 1_000_000, 310_000, 1_800_000)).unwrap().is_none(), "a small pad near the edge of a wide pour passes");
+    assert!(check(&fingered(400_000), tip()).unwrap().is_none(), "a finger wider than required passes");
+}
+
+/// A pad that is not convex must itself lie near wide copper: a ring around a wide core whose
+/// center is inside that core is reached only when its own copper is within the radius.
+#[test]
+fn ring_pad_is_not_reached_through_its_empty_center() {
+    use pcbcraft_geometry::planar::Regions;
+    let core = Regions::polygon(&[[-500_000, -500_000], [500_000, -500_000], [500_000, 500_000], [-500_000, 500_000]]).unwrap();
+    let reached = |radius_nm: f64| {
+        let ring = Regions::circular_ring([0, 0], radius_nm, 50_000.0).unwrap();
+        let bounds = ring.bounds_nm().unwrap();
+        super::wide_copper_reaches(&core, &ring, bounds, 100_000).unwrap()
+    };
+    assert!(!reached(2_000_000.0));
+    assert!(reached(600_000.0));
+}
+
+/// Through the command, a filled zone whose narrow finger covers the only pad it serves leaves
+/// the net `zones_unchecked` with no finding, never `ok`.
+#[test]
+fn filled_narrow_finger_over_a_pad_leaves_the_net_unchecked() {
+    let mut session = routed_fixture();
+    set_thickness(&mut session);
+    add_outline(&mut session);
+    let board = view(&session).target.board;
+    let layer = copper_layers(&session)[0];
+    let pad = routed_pad(&session);
+    let net = net_of(&session, pad.net_membership.unwrap());
+    let target = net_target(&session, net);
+    set_intent(&mut session, target, inputs("2", "10"));
+    let land = super::pad_region(&pad.copper_land_on(layer).unwrap()).unwrap();
+    let [x0, y0, x1, y1] = land.bounds_nm().unwrap().map(|v| v.round() as i64);
+    let (left, right, top) = (x0 - 10_000, x1 + 10_000, y1 + 10_000);
+    assert!(right - left < required(&session, layer, "2"), "the finger must be narrower than required");
+    let (cx, mouth, bottom) = (x0.midpoint(x1), y0 - 2_000_000, y0 - 6_000_000);
+    let points = [
+        [cx - 2_000_000, bottom],
+        [cx + 2_000_000, bottom],
+        [cx + 2_000_000, mouth],
+        [right, mouth],
+        [right, top],
+        [left, top],
+        [left, mouth],
+        [cx - 2_000_000, mouth],
+    ]
+    .map(|[x_nm, y_nm]| Point { x_nm, y_nm });
+    let options = crate::board::zones::Options { connection: crate::board::zones::Connection::Solid, min_width_nm: 0, ..Default::default() };
+    session
+        .apply(
+            crate::board::zones::ADD_ZONE,
+            &json!({"layer":layer,"net":net,"points":points,"options":options,"expected_revision":session.revision()}),
+        )
+        .unwrap();
+    let refilled = session.execute(crate::board::fill::REFILL_ZONES, &json!({"board":board})).unwrap();
+    assert_eq!(refilled["zone_fill"]["result"]["state"], "ready");
+    let report = necks(&mut session);
+    let row = row(&report, net);
+    assert_eq!(row["status"], "zones_unchecked");
+    assert_eq!(row["zones_unchecked"], 1);
+    assert_eq!(row["zones_checked"], 0);
+    assert_eq!(report["findings"], json!([]));
 }
