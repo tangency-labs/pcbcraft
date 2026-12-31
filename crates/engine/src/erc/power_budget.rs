@@ -549,3 +549,6 @@ fn evaluate_tree(project: &Project, tree: &PowerTree, margin_percent: u8, screen
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

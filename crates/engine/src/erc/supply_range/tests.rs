@@ -1,0 +1,374 @@
+use super::*;
+use crate::{
+    CONNECT_PINS, Session,
+    authoring::{Action, Item, Kind, Primitive, Session as AuthoringSession, publishing::new_library},
+    erc,
+    library::{
+        parts::{CATEGORY_FORMAT, Category, CategoryBinding, Field, FieldType, Package, Quantity, Reference},
+        sources,
+    },
+    net_labels, nets,
+    part_authoring::Record as Draft,
+    part_instances::PLACE_PART,
+    persistence::{decode_documents, encode_documents},
+    schematic::{ElectricalType, Point},
+};
+use serde_json::json;
+use std::collections::{BTreeMap, BTreeSet};
+
+const LIB: &str = "supply-range-test";
+const LICENSE: &str = "MIT OR Apache-2.0";
+
+struct PinSpec<'a> {
+    number: &'a str,
+    name: &'a str,
+    electrical_type: ElectricalType,
+    supply_range: Option<(&'a str, &'a str)>,
+}
+
+struct Harness {
+    session: Session,
+    documents: sources::Documents,
+    next_x: i64,
+}
+
+impl Harness {
+    fn new() -> Self {
+        let mut session = Session::default();
+        session.apply("project.new", &json!({"create_board": false})).unwrap();
+        let category = Category {
+            format: CATEGORY_FORMAT.into(),
+            library: LIB.into(),
+            id: "ic".into(),
+            revision: 1,
+            name: "IC".into(),
+            license: LICENSE.into(),
+            fields: BTreeMap::from([(
+                UVLO_FIELD.into(),
+                Field { name: "Input UVLO".into(), value_type: FieldType::Quantity { quantity: Quantity::Voltage, unit: "V".into() } },
+            )]),
+        };
+        let documents = sources::Documents::from([
+            ("library.json".into(), new_library(LIB, "Supply range fixture", LICENSE).unwrap()),
+            ("categories/ic.json".into(), category.encode().unwrap()),
+        ]);
+        let mut fp = Item::new(Kind::Footprint).unwrap();
+        fp.id = "pkg-fp".into();
+        if let Some(Primitive::Pad { mut pad }) = fp.objects.get(&2).cloned() {
+            pad.number = "3".into();
+            pad.center = Point { x_nm: 1_500_000, y_nm: 0 };
+            fp.objects.insert(3, Primitive::Pad { pad: pad.clone() });
+            let mut editor = AuthoringSession::new(fp, false).unwrap();
+            pad.number = "4".into();
+            pad.center = Point { x_nm: 2_500_000, y_nm: 0 };
+            let rev = editor.revision();
+            editor.execute(rev, Action::Insert { primitive: Primitive::Pad { pad } }).unwrap();
+            fp = (*editor.snapshot()).clone();
+        }
+        let mut h = Self { session, documents, next_x: 0 };
+        h.publish_item(fp);
+        h
+    }
+
+    fn publish_item(&mut self, item: Item) {
+        let prepared = self.session.execute(sources::PREPARE_PUBLICATION, &json!({"item": item, "documents": &self.documents})).unwrap();
+        self.documents.extend(serde_json::from_value::<sources::Documents>(prepared["documents"].clone()).unwrap());
+        self.load_library();
+    }
+
+    fn load_library(&mut self) {
+        let list = self.session.execute(sources::LOAD, &json!({"source": LIB, "documents": &self.documents})).unwrap();
+        let loaded = list.as_array().unwrap().iter().find(|s| s["source"] == LIB).unwrap();
+        assert_eq!(loaded["problems"], json!([]));
+    }
+
+    fn register_part(&mut self, id: &str, name: &str, pins: &[PinSpec<'_>], uvlo_v: Option<&str>) {
+        let mut symbol = Item::new(Kind::Symbol).unwrap();
+        symbol.id = id.into();
+        symbol.name = name.into();
+        symbol.objects.clear();
+        for (idx, pin) in pins.iter().enumerate().take(3) {
+            symbol.objects.insert(
+                (idx + 1) as u64,
+                Primitive::Pin {
+                    number: pin.number.into(),
+                    name: Some(pin.name.into()),
+                    electrical_type: pin.electrical_type,
+                    alternates: Vec::new(),
+                    at: Point { x_nm: 0, y_nm: (idx as i64) * 2_540_000 },
+                    appearance: Some(crate::schematic::PinAppearance::default()),
+                },
+            );
+        }
+        self.publish_item(symbol);
+
+        let mut draft = Draft::new_part(Reference { library: LIB.into(), id: id.into(), revision: 1 }).unwrap();
+        let Draft::Part(part) = &mut draft else { panic!("expected generic part draft") };
+        part.id = id.into();
+        part.name = name.into();
+        part.category = Some(CategoryBinding {
+            definition: Reference { library: LIB.into(), id: "ic".into(), revision: 1 },
+            primary_value: None,
+        });
+        for pin in pins {
+            if let Some((min, max)) = pin.supply_range {
+                part.set_supply_range(pin.number, min, max).unwrap();
+            }
+        }
+        if let Some(v) = uvlo_v {
+            part.fixed_parameters.insert(UVLO_FIELD.into(), Value::Quantity { value: v.into(), unit: "V".into() });
+        }
+        let mut mapping = BTreeMap::new();
+        let mut mapped_pads = BTreeSet::new();
+        for (idx, pin) in pins.iter().enumerate() {
+            let pad = (idx + 1).to_string();
+            mapped_pads.insert(pad.clone());
+            mapping.insert(pin.number.into(), vec![pad]);
+        }
+        let unconnected_pads = ["1", "2", "3", "4"].into_iter().filter(|pad| !mapped_pads.contains(*pad)).map(str::to_owned).collect();
+        part.packages.insert(
+            "pkg".into(),
+            Package {
+                model: None,
+                name: "Test package".into(),
+                footprint: Reference { library: LIB.into(), id: "pkg-fp".into(), revision: 1 },
+                mapping,
+                unconnected_pads,
+            },
+        );
+        let prepared = self.session.execute(sources::PREPARE_PART_PUBLICATION, &json!({"record": draft, "documents": &self.documents})).unwrap();
+        self.documents.extend(serde_json::from_value::<sources::Documents>(prepared["documents"].clone()).unwrap());
+        self.load_library();
+    }
+
+    fn place_part(&mut self, id: &str, reference: &str, value: &str) -> String {
+        let resolved = self.session.execute(sources::RESOLVE_PART, &json!({"library": LIB, "definition": id, "definition_revision": 1})).unwrap();
+        let sheet = self.session.project().unwrap().sheet_target();
+        let x_nm = self.next_x;
+        self.next_x += 30_480_000;
+        let rev = self.session.revision();
+        self.session
+            .apply(
+                PLACE_PART,
+                &json!({
+                    "library": LIB,
+                    "definition": id,
+                    "definition_revision": 1,
+                    "definition_digest": resolved["digest"],
+                    "sheet": sheet.id(),
+                    "x_nm": x_nm,
+                    "y_nm": 0,
+                    "expected_revision": rev
+                }),
+            )
+            .unwrap();
+        let sym = self.session.project().unwrap().symbols().last().unwrap().clone();
+        let sym_id = sym.id();
+        let rev = self.session.revision();
+        self.session
+            .apply(
+                "schematic.set_symbol_fields",
+                &json!({
+                    "sheet": sheet.id(),
+                    "symbol": sym_id,
+                    "reference": reference,
+                    "value": value,
+                    "expected_revision": rev
+                }),
+            )
+            .unwrap();
+        sym_id
+    }
+
+    fn connect(&mut self, from_sym: &str, from_pin: &str, to_sym: &str, to_pin: &str) {
+        let sheet = self.session.project().unwrap().sheet_target();
+        let rev = self.session.revision();
+        self.session
+            .apply(
+                CONNECT_PINS,
+                &json!({
+                    "sheet": sheet.id(),
+                    "from": {"symbol": from_sym, "terminal": from_pin},
+                    "to": {"symbol": to_sym, "terminal": to_pin},
+                    "expected_revision": rev
+                }),
+            )
+            .unwrap();
+    }
+
+    fn label_pin(&mut self, sym_id: &str, pin_number: &str, name: &str) {
+        let sheet = self.session.project().unwrap().sheet_target();
+        let point = {
+            let project = self.session.project().unwrap();
+            let sym = project.symbols().iter().find(|s| s.id() == sym_id).unwrap();
+            let idx = sym.definition.pin_index(pin_number).unwrap();
+            sym.pins()[idx]
+        };
+        let rev = self.session.revision();
+        self.session
+            .apply(
+                net_labels::ADD,
+                &json!({
+                    "sheet": sheet.id(),
+                    "name": name,
+                    "style": "global",
+                    "x_nm": point.x_nm,
+                    "y_nm": point.y_nm,
+                    "expected_revision": rev
+                }),
+            )
+            .unwrap();
+    }
+
+    fn promote_pin(&mut self, sym_id: &str, pin_number: &str) -> Uuid {
+        let sheet = self.session.project().unwrap().sheet_target();
+        let rev = self.session.revision();
+        self.session
+            .apply(
+                nets::PROMOTE,
+                &json!({
+                    "sheet": sheet.id(),
+                    "anchor": {"symbol": sym_id, "terminal": pin_number},
+                    "expected_revision": rev
+                }),
+            )
+            .unwrap();
+        let project = self.session.project().unwrap();
+        let electrical = project.borrowed_electrical_connectivity();
+        let ids = project.persistent_net_ids().unwrap();
+        let sym_ord = project.symbols().iter().find(|s| s.id() == sym_id).unwrap().ordinal;
+        for (idx, group) in electrical.nets.iter().enumerate() {
+            if group.iter().any(|t| t.symbol == sym_ord && t.number() == pin_number) {
+                return ids[idx].unwrap();
+            }
+        }
+        panic!("promoted net id not found");
+    }
+
+    fn set_net_voltage_vs_earth(&mut self, net_id: Uuid, value: &str) {
+        let project_id = self.session.project().unwrap().id();
+        let scope = self.session.project().unwrap().net_scope();
+        let rev = self.session.revision();
+        self.session
+            .apply(
+                nets::intent::SET,
+                &json!({
+                    "version": 1,
+                    "target": {"kind": "net", "address": {"project": project_id, "scope": scope, "net": net_id}},
+                    "intent": {
+                        "working_voltage": {
+                            "magnitude": {"value": value, "unit": "V"},
+                            "basis": "dc",
+                            "reference": {"kind": "earth"}
+                        }
+                    },
+                    "expected_revision": rev
+                }),
+            )
+            .unwrap();
+    }
+}
+
+#[test]
+fn supply_above_max_below_min_below_uvlo_and_inclusive_boundaries() {
+    let mut h = Harness::new();
+    h.register_part(
+        "src",
+        "Supply",
+        &[PinSpec { number: "1", name: "VOUT", electrical_type: ElectricalType::PowerOut, supply_range: None }],
+        None,
+    );
+    h.register_part(
+        "mcu-3v3",
+        "MCU 1.8..3.6V",
+        &[PinSpec { number: "1", name: "VDD", electrical_type: ElectricalType::PowerIn, supply_range: Some(("1.8 V", "3.6 V")) }],
+        Some("2.0"),
+    );
+
+    // 5 V rail on 3.6 V max input -> supply_above_max naming both values.
+    let s1 = h.place_part("src", "U1", "SRC5V");
+    let l1 = h.place_part("mcu-3v3", "U2", "MCU");
+    h.connect(&s1, "1", &l1, "1");
+    h.label_pin(&s1, "1", "+5V");
+    let n5 = h.promote_pin(&s1, "1");
+    h.set_net_voltage_vs_earth(n5, "5");
+
+    let r = check(h.session.project().unwrap(), h.session.revision());
+    assert_eq!((r.total_within_range, r.total_findings, r.total_errors), (0, 1, 1));
+    assert_eq!(r.findings[0].rule, SUPPLY_ABOVE_MAX);
+    assert!(r.findings[0].message.contains("3.6 V") && r.findings[0].message.contains("5 V"));
+
+    // Inclusive boundary: 3.6 V passes.
+    h.set_net_voltage_vs_earth(n5, "3.6");
+    let r = check(h.session.project().unwrap(), h.session.revision());
+    assert_eq!((r.total_within_range, r.total_findings), (1, 0));
+
+    // Below UVLO (1.9 V is >= 1.8 V supply_min, but < 2.0 V UVLO) -> supply_below_uvlo.
+    h.set_net_voltage_vs_earth(n5, "1.9");
+    let r = check(h.session.project().unwrap(), h.session.revision());
+    assert_eq!((r.total_within_range, r.total_findings, r.total_errors), (0, 1, 1));
+    assert_eq!(r.findings[0].rule, SUPPLY_BELOW_UVLO);
+    assert!(r.findings[0].message.contains("1.9 V") && r.findings[0].message.contains("2 V"));
+
+    // Below supply_min (1.5 V < 1.8 V and < 2.0 V UVLO) -> both findings reported.
+    h.set_net_voltage_vs_earth(n5, "1.5");
+    let r = check(h.session.project().unwrap(), h.session.revision());
+    assert_eq!(r.total_findings, 2);
+    assert!(r.findings.iter().any(|f| f.rule == SUPPLY_BELOW_MIN));
+    assert!(r.findings.iter().any(|f| f.rule == SUPPLY_BELOW_UVLO));
+
+    // Inclusive UVLO boundary: 2.0 V passes.
+    h.set_net_voltage_vs_earth(n5, "2");
+    let r = check(h.session.project().unwrap(), h.session.revision());
+    assert_eq!((r.total_within_range, r.total_findings), (1, 0));
+}
+
+#[test]
+fn missing_voltage_and_missing_bounds_reported_as_not_checked_and_reopen_round_trips() {
+    let mut h = Harness::new();
+    h.register_part(
+        "src",
+        "Supply",
+        &[PinSpec { number: "1", name: "VOUT", electrical_type: ElectricalType::PowerOut, supply_range: None }],
+        None,
+    );
+    h.register_part(
+        "load-rated",
+        "Rated",
+        &[PinSpec { number: "1", name: "VDD", electrical_type: ElectricalType::PowerIn, supply_range: Some(("1.8 V", "3.6 V")) }],
+        None,
+    );
+    h.register_part(
+        "load-unrated",
+        "Unrated",
+        &[PinSpec { number: "1", name: "VDD", electrical_type: ElectricalType::PowerIn, supply_range: None }],
+        None,
+    );
+
+    let s1 = h.place_part("src", "U1", "SRC");
+    let l1 = h.place_part("load-rated", "U2", "RATED");
+    let l2 = h.place_part("load-unrated", "U3", "UNRATED");
+    h.connect(&s1, "1", &l1, "1");
+    h.connect(&s1, "1", &l2, "1");
+    h.label_pin(&s1, "1", "VUNSTATED");
+
+    let r = check(h.session.project().unwrap(), h.session.revision());
+    assert_eq!((r.total_within_range, r.total_findings, r.total_not_checked), (0, 0, 2));
+    assert!(r.not_checked.iter().any(|n| n.reason == Reason::MissingRailVoltage && n.reference.as_deref() == Some("U2")));
+    assert!(r.not_checked.iter().any(|n| n.reason == Reason::MissingSupplyRange && n.reference.as_deref() == Some("U3")));
+
+    // Set 5 V, waive, undo, and reopen.
+    let net_id = h.promote_pin(&s1, "1");
+    h.set_net_voltage_vs_earth(net_id, "5");
+    h.session.execute(erc::RUN, &json!({})).unwrap();
+    let key = h.session.erc_report().unwrap().0.supply_range().unwrap().findings[0].key.clone();
+    h.session.apply(erc::waivers::ADD, &json!({"finding": key, "reason": "Verified tolerant", "expected_revision": h.session.revision()})).unwrap();
+    assert_eq!(h.session.execute(erc::REPORT, &json!({})).unwrap()["status"], "stale");
+
+    h.session.undo().unwrap();
+    let encoded = encode_documents(h.session.project().unwrap()).unwrap();
+    let reopened = decode_documents(&encoded).unwrap();
+    let r = check(&reopened, 0);
+    assert_eq!((r.total_findings, r.total_errors), (1, 1));
+    assert_eq!(r.findings[0].rule, SUPPLY_ABOVE_MAX);
+}

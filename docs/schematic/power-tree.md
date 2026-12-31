@@ -67,8 +67,9 @@ Voltages are the [working voltages](../formats/electrical-intent.md) declared on
 net classes. **Reference nets** lists the nets those voltages are measured against, and
 **Missing or unresolved evidence** says what the tree could not work out.
 
-The tree does not calculate current or power budgets, and it does not check supply input
-ranges, protection or back-feeding.
+The tree itself does not calculate current or power budgets or check supply input
+ranges (see [Power rail current budget and supply range](power-budget-and-supply-range.md)
+for the ERC rules), and protection and back-feed analysis are separate work.
 
 ## JSON
 

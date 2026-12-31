@@ -552,3 +552,6 @@ fn evaluate_tree(project: &Project, tree: &PowerTree, screen: &mut Screen, repor
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

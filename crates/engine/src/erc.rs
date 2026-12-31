@@ -566,12 +566,6 @@ impl Session {
         Some((report, status))
     }
 
-    /// Run the registry on the current revision and keep the result. Changes no project state,
-    /// history or revision; the caller has already checked scope and parameters.
-    pub(crate) fn run_erc(&mut self, strict: bool) -> Result<(), CommandError> {
-        self.run_erc_with_options(strict, power_budget::DEFAULT_MARGIN_PERCENT)
-    }
-
     /// Run the registry with explicit strict mode and power-budget warning margin percentage.
     pub(crate) fn run_erc_with_options(&mut self, strict: bool, power_budget_margin_percent: u8) -> Result<(), CommandError> {
         let report = run_with_options(self.open_project()?, self.revision(), strict, power_budget_margin_percent);

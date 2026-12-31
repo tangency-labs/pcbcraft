@@ -7173,6 +7173,7 @@ export interface CommandSignatures {
     };
   }): unknown;
   "schematic.run_erc"(options: {
+    "power_budget_margin_percent"?: number;
     "strict"?: boolean;
   }): unknown;
   "schematic.set_bus"(options: {
