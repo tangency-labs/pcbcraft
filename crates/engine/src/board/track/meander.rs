@@ -322,6 +322,11 @@ pub fn plan(spec: &Spec) -> Result<Meander, String> {
     };
     // The summed bump heights that add exactly `add` with `n` bumps.
     let total = |n: usize| {
+        // Low waves gain little per height, so the whole nanometre that a capacity drops would cost
+        // several of height.
+        if spec.corners == Corners::Round && (n as f64 * most - add).abs() < 1. {
+            return n as i64 * spec.amplitude_max_nm;
+        }
         let each = spec.corners.amplitude_for(add / n as f64, chamfer as f64);
         if spec.corners.turn(each, chamfer as f64).is_some() {
             (n as f64 * each).round() as i64

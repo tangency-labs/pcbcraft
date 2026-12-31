@@ -172,7 +172,7 @@ meander at least the spacing, edge to edge, from any part more than two segments
 it. At least one pitch of straight track stays at each end of the segment. Round bumps keep only
 what the copper joined there calls for, at most one pitch: nothing where the route goes straight on
 or bends away from the bumps, and at a pad, a via or a bend toward the bumps enough for the nearest
-leg to stay the spacing away from it. Every bump lies
+leg to stay the spacing away from it. A track without a net always keeps one pitch. Every bump lies
 within `from_nm` to `to_nm` when they are given.
 
 With `layout: "spread"` (the default) the command uses the most equal bumps the segment

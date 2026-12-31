@@ -742,7 +742,8 @@ pub(crate) fn plan(source: &crate::board::work::Source, params: &Value) -> Resul
     let source = &query.objects()[index];
     let touching: BTreeSet<usize> =
         query.probe(&source.contour, &source.layers, Some(index))?.decisions.iter().filter(|d| d.touches).map(|d| d.second).collect();
-    if corners == Corners::Round {
+    // Without a net the tracks joined there need their clearance from the bumps.
+    if corners == Corners::Round && nets.len() == 1 {
         spec.leads_nm = Some(leads(&spec, &query, &touching));
     }
     if at_most {

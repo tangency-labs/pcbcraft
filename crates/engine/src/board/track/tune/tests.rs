@@ -556,45 +556,41 @@ fn a_corner_cut_does_not_go_with_round_bumps() {
 #[test]
 fn round_bumps_start_close_to_a_harmless_end() {
     const MM: i64 = 1_000_000;
-    let at = |x_nm: i64, y_nm: i64| Point { x_nm, y_nm };
-    // The track before a 0.15 mm wide segment from (0, 0) along +x, and whether a via is there.
-    let shortest = |before: Option<Point>, via: bool| -> i64 {
+    // The least length of a 0.15 mm wide segment along +x that holds a bump on its right, toward +y.
+    // The route comes from a pad well above it over the point `before`, relative to the segment.
+    let shortest = |before: (i64, i64), via: bool| -> i64 {
         (24..=52)
             .map(|step| step * 50_000)
             .find(|&length| {
-                let (mut s, front, _) = crate::board::track::loop_tests::blank_two_layer_board();
-                let board = json!(s.project().unwrap().board_target().unwrap().board);
-                let mut add = |points: Vec<Point>| {
-                    let params = json!({"board":board,"layer":front,"width_nm":150_000,"points":points,"expected_revision":s.revision()});
-                    s.apply(crate::board::track::ADD_TRACKS, &params).unwrap();
-                };
-                add(vec![at(0, 0), at(length, 0)]);
-                if let Some(before) = before {
-                    add(vec![before, at(0, 0)]);
-                }
+                let mut s = routed_fixture();
+                let front = copper_layers(&s)[0];
+                let pad = net_pads(&s).1[0].2;
+                let start = Point { x_nm: pad.x_nm + 6 * MM, y_nm: pad.y_nm + 6 * MM };
+                let end = Point { x_nm: start.x_nm + length, ..start };
+                let points = [pad, Point { x_nm: start.x_nm + before.0, y_nm: start.y_nm + before.1 }, start, end];
+                let params = json!({"layer":front,"width_nm":150_000,"points":points,"expected_revision":s.revision()});
+                s.apply(crate::board::track::ADD_TRACKS, &params).unwrap();
                 if via {
-                    s.apply(crate::board::track::ADD_VIA, &json!({"board":board,"at":at(0, 0),"expected_revision":s.revision()})).unwrap();
+                    s.apply(crate::board::track::ADD_VIA, &json!({"at":start,"expected_revision":s.revision()})).unwrap();
                 }
-                let track = view(&s).tracks().iter().find(|t| (t.start, t.end) == (at(0, 0), at(length, 0))).unwrap().id;
-                let params = json!({"track":track,"corners":"round","spacing_nm":450_000,"side":"left","amplitude_max_nm":900_000,
+                let track = view(&s).tracks().iter().find(|t| (t.start, t.end) == (start, end)).unwrap().id;
+                let params = json!({"track":track,"corners":"round","spacing_nm":450_000,"side":"right","amplitude_max_nm":900_000,
                     "add_length_nm":10 * MM,"at_most":true});
                 match tune(&mut s, params) {
                     Ok(_) => true,
                     Err(reason) => {
-                        assert!(reason.contains("one bump needs at least"), "{length}: {reason}");
+                        assert!(reason.contains("one bump needs at least"), "{length} {before:?} {via}: {reason}");
                         false
                     }
                 }
             })
             .unwrap()
     };
-    // Left is toward negative y.
-    assert_eq!(shortest(None, false), 1_200_000);
-    assert_eq!(shortest(Some(at(-2 * MM, 0)), false), 1_200_000, "straight on");
-    assert_eq!(shortest(Some(at(-2 * MM, 2 * MM)), false), 1_200_000, "bends away");
-    let toward = shortest(Some(at(-2 * MM, -2 * MM)), false);
+    assert_eq!(shortest((-2 * MM, 0), false), 1_200_000, "straight on");
+    assert_eq!(shortest((-2 * MM, -2 * MM), false), 1_200_000, "bends away");
+    let toward = shortest((-2 * MM, 2 * MM), false);
     assert!((1_400_000..1_600_000).contains(&toward), "bends toward the bumps: {toward}");
-    assert_eq!(shortest(Some(at(0, -2 * MM)), false), 1_800_000, "runs beside the bump");
-    let via = shortest(None, true);
+    assert_eq!(shortest((0, 2 * MM), false), 1_800_000, "runs beside the bump");
+    let via = shortest((-2 * MM, 0), true);
     assert!((1_500_000..=1_800_000).contains(&via), "a via at the end: {via}");
 }
