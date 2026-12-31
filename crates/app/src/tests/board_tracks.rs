@@ -1117,6 +1117,52 @@ fn a_track_lines_up_with_its_end_pad() {
     assert!(target.is_some_and(|at| at.y_nm != end.y_nm) && lined_up.is_none(), "with Snap to grid off a free point is exact");
 }
 
+/// Near a line along a pad turned by 45 degrees, a route's free point moves exactly onto it: along the
+/// start pad while only the start is placed, along the end pad, and to the crossing of a line of each.
+/// Held Ctrl leaves the point alone.
+#[test]
+fn a_track_lines_up_along_turned_pads() {
+    let mut h = routable();
+    let footprints: Vec<_> = {
+        let board = h.state().session.project().unwrap().boards().next().unwrap();
+        board.footprints().map(|footprint| (footprint.id, footprint.position)).collect()
+    };
+    // The second part sits 3 mm higher, so the start's diagonal crosses the end pad's level line in the open.
+    for (rise, (id, at)) in [0, 3_000_000].into_iter().zip(&footprints) {
+        let revision = h.state().session.revision();
+        let params = json!({"footprint":id,"x_nm":at.x_nm,"y_nm":at.y_nm - rise,"rotation":45,"side":"front","expected_revision":revision});
+        h.state_mut().run(pcbcraft_engine::SET_FOOTPRINT_TRANSFORM, &params);
+        assert_eq!(h.state().message, None);
+    }
+    h.run();
+    let line = airwires(&h)[0].clone();
+    let (start, end) =
+        if line.from.position.x_nm < line.to.position.x_nm { (line.from.position, line.to.position) } else { (line.to.position, line.from.position) };
+    h.key_press(Key::X);
+    h.run();
+    click_route(&mut h, start);
+    let hover = |h: &mut Harness<'_, PcbApp>, point: Point| {
+        let pos = at(h, point) + egui::vec2(4., 0.);
+        h.hover_at(pos);
+        h.run();
+        h.state().views.active.board.tracks.lined_up_for_test()
+    };
+    let diagonal = |from: Point, to: Point| (to.x_nm - from.x_nm).abs() == (to.y_nm - from.y_nm).abs();
+    let along_start = Point { x_nm: start.x_nm + 2_000_000, y_nm: start.y_nm - 2_000_000 };
+    let (target, lined_up) = hover(&mut h, along_start);
+    assert!(target.is_some_and(|at| at != start && diagonal(start, at)), "{target:?} from {start:?}");
+    assert_eq!(lined_up, Some(start));
+    let along_end = Point { x_nm: end.x_nm - 1_500_000, y_nm: end.y_nm + 1_500_000 };
+    let (target, lined_up) = hover(&mut h, along_end);
+    assert!(target.is_some_and(|at| diagonal(end, at)), "{target:?} to {end:?}");
+    assert_eq!(lined_up, Some(end));
+    let crossing = Point { x_nm: start.x_nm + (end.y_nm - start.y_nm).abs(), y_nm: end.y_nm };
+    assert_eq!(hover(&mut h, crossing).0, Some(crossing));
+    h.event(egui::Event::ModifiersChanged(Modifiers::CTRL));
+    let (target, lined_up) = hover(&mut h, along_start);
+    assert!(target.is_some_and(|at| !diagonal(start, at)) && lined_up.is_none());
+}
+
 /// Held Ctrl updates the preview without pointer movement, places free vertices and vias off-grid,
 /// and still attaches exactly to a nearby pad. Releasing Ctrl restores the current view grid.
 #[test]
