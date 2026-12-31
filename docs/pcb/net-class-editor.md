@@ -34,7 +34,8 @@ Select a schematic wire or net label, or PCB tracks/vias, and use **Net rules…
 in Properties to open **Effective net rules**. Alternatively, search the chooser for a
 current supported net. [Shared readable names](../schematic/net-labels.md#generated-names-and-copper-labels) help browsing; typed component, occurrence
 and net identities determine the target. Select the complete set of classes and
-choose **Assign classes**. Clearing all boxes removes the assignment. A previously
+choose **Assign classes**. Schematic Properties also lists the assigned classes of the
+selected wire's or label's net below **Net rules…**. Clearing all boxes removes the assignment. A previously
 derived net is promoted only when a nonempty assignment is saved.
 
 In the standalone Rules window, **Net color…** edits the board's personal
