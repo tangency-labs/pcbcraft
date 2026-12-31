@@ -1620,11 +1620,49 @@ fn junction(
             best = Some(Witness { gap, projected, point: (wx, wy) });
         }
     }
+    // Ends that meet decide first: near a smooth joint the circles cross at a poorly
+    // defined point. Otherwise two arcs may still meet away from the other arc's ends.
+    if best.as_ref().is_some_and(|best| best.gap > CENTERLINE_MEET_NM)
+        && let Some((px, py)) = other.contour.arc_geometry().and_then(|other_arc| arcs_meet(arc, other_arc))
+    {
+        let meet = Point { x_nm: px.round() as i64, y_nm: py.round() as i64 };
+        return ((meet, meet), 0., false);
+    }
     let Witness { gap, projected, point } = best.unwrap_or(Witness { gap: 0., projected: (cx, cy), point: (cx, cy) });
     let ((px, py), (wx, wy)) = (projected, point);
     let arc_point = Point { x_nm: px.round() as i64, y_nm: py.round() as i64 };
     let witness = Point { x_nm: wx.round() as i64, y_nm: wy.round() as i64 };
     if left_arc.is_some() { ((arc_point, witness), gap, false) } else { ((witness, arc_point), gap, false) }
+}
+
+/// Where the centrelines of two arcs meet: an end of `first` on `second`'s side, a crossing, or
+/// a point where they touch without crossing. `None` when they only come near each other. Two
+/// separate crossings are refused by [`junction`] before this is asked.
+fn arcs_meet(first: &ArcGeometry, second: &ArcGeometry) -> Option<(f64, f64)> {
+    let on = |arc: &ArcGeometry, (px, py): (f64, f64)| {
+        let (cx, cy) = arc.center();
+        ((px - cx).hypot(py - cy) - arc.radius()).abs() <= CENTERLINE_MEET_NM && arc.contains_angle((py - cy).atan2(px - cx))
+    };
+    let ends = [first.start_point(), first.end_point()].map(|end| (end.x_nm as f64, end.y_nm as f64));
+    if let Some(end) = ends.into_iter().find(|&end| on(second, end)) {
+        return Some(end);
+    }
+    let ((ax, ay), (bx, by)) = (first.center(), second.center());
+    let (dx, dy) = (bx - ax, by - ay);
+    let distance = dx.hypot(dy);
+    if distance == 0. {
+        return None;
+    }
+    let (r1, r2) = (first.radius(), second.radius());
+    let along = (distance * distance - r2 * r2 + r1 * r1) / (2. * distance);
+    // Circles that just fail to touch give a slightly negative square; `on` keeps only a
+    // point that lies on both within tolerance.
+    let height = (r1 * r1 - along * along).max(0.).sqrt();
+    let (ux, uy) = (dx / distance, dy / distance);
+    [height, -height]
+        .into_iter()
+        .map(|height| (ax + along * ux - height * uy, ay + along * uy + height * ux))
+        .find(|&point| on(first, point) && on(second, point))
 }
 
 /// Clamp an angle into the arc's swept range, keeping the nearer end.
