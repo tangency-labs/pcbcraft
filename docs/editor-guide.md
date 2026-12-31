@@ -1665,6 +1665,15 @@ other violations are errors. The overall counts and board status include both,
 even when no findings match. **Details** shows the checked revision, rule values and
 overall breakdown. Collapse **Finding filters** to give the list more room.
 
+Active findings start expanded in groups by kind. Each heading shows the severity
+and matching count across pages. A split group repeats its heading on each page,
+for example **Clearance · Error · 3 on this page of 8 matches**. Click the heading
+or tab to it and press **Enter** or **Space** to fold or unfold that kind. **Collapse
+all** and **Expand all** affect every matching kind, even on other pages. Folding
+hides rows without changing the selection, markers, totals or separate waiver lists.
+This board view remembers folds across filters, paging and reruns; they aren't
+saved with the project.
+
 By default DRC opens on the right, or below the board in a narrow workspace.
 Drag the divider to resize it. Use **DRC position** to dock on either side or float
 the card instead. Collapse and expand the card to reclaim space without resetting
@@ -1673,7 +1682,9 @@ the filters, selected row or list scroll position.
 **Next** (**F3**) and **Previous** (**Shift+F3**) select and frame matches just like
 a click. In a browser use **F8** and **Shift+F8**. Change **Next finding** and
 **Previous finding** under Board in the shortcut settings. The position counts
-across pages, wrapping from the last match to the first and vice versa.
+across pages, wrapping from the last match to the first and vice versa. Stepping
+includes folded findings. Stepping and restoring a selection on rerun open the
+target group and scroll to the row. You can fold it again without losing your place.
 
 When there are more, a row above the list shows the listed range and the total, such
 as "1001–2000 of 2500 findings", with **Previous page** and **Next page** (live

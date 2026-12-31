@@ -3900,10 +3900,22 @@ impl PcbApp {
                 let _ = self.navigate_board_layer(view, direction);
             }
         }
-        if self.parts.is_modal()
-            || (ctx.egui_wants_keyboard_input() && !pcbcraft_chrome::workspace::browser_has_keyboard_focus(ctx))
-            || !matches!(self.dialog, Dialog::None)
-        {
+        if self.parts.is_modal() || !matches!(self.dialog, Dialog::None) {
+            return;
+        }
+        if ctx.egui_wants_keyboard_input() && !pcbcraft_chrome::workspace::browser_has_keyboard_focus(ctx) {
+            if !self.home
+                && !assistant_keys
+                && !self.views.active.auxiliary()
+                && !egui::Popup::is_any_open(ctx)
+                && !ctx.text_edit_focused()
+                && self.views.active.workspace == Workspace::Board
+                && !self.views.active.schematic.clipboard.active()
+                && !self.views.active.board.clipboard.active()
+                && self.views.active.board.drc.has_fold_control_focus(ctx)
+            {
+                self.views.active.board.drc.shortcuts_from_fold_focus(ctx, &self.keymap);
+            }
             return;
         }
         if self.clipboard_shortcuts(ctx, assistant_keys) {

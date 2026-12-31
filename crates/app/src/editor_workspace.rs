@@ -2350,10 +2350,14 @@ impl PcbApp {
         let mut reference_focus = None;
         #[cfg(not(target_arch = "wasm32"))]
         let mut compare_focus = None;
+        let mut fold_relayout = false;
         if board && board_panel.is_some() {
             use pcbcraft_chrome::workspace::panels::Position;
             // Respect the same window-edge vs focused-pane preference as the other cards.
             let drc = &mut self.views.active.board.drc;
+            let previous_card = drc.rect;
+            let same_canvas = drc.canvas == panel_canvas;
+            let folded_last_pass = drc.manual_fold;
             drc.canvas = panel_canvas;
             let below_cards = |mut canvas: Rect, side: Position| {
                 let bottom = slot_panels
@@ -2377,7 +2381,17 @@ impl PcbApp {
             ) {
                 ui.ctx().request_repaint();
             }
-            match self.views.active.board.drc.show(ui, drc_area, &self.session, target, self.preferences.units, view) {
+            let drc = &mut self.views.active.board.drc;
+            let action = drc.show(ui, drc_area, &self.session, target, self.preferences.units, view);
+            // A manual fold can change a side card's natural height (on the next pass for
+            // bulk buttons below the list). Keep the new Fit area, not a new camera position.
+            fold_relayout = (drc.manual_fold || folded_last_pass)
+                && matches!(action, crate::board_drc::Action::None)
+                && same_canvas
+                && previous_card.min == drc.rect.min
+                && previous_card.right() == drc.rect.right()
+                && previous_card.bottom() != drc.rect.bottom();
+            match action {
                 crate::board_drc::Action::Focus { at, board, index } => {
                     self.focus_drc_finding(at, board, index);
                     self.repaint_editors(ui.ctx());
@@ -2628,6 +2642,7 @@ impl PcbApp {
                         let settled = view.camera.set_uncovered(canvas, uncovered);
                         // Reframe only when layout changes; ordinary pan and zoom stay under user control.
                         if changed
+                            && !fold_relayout
                             && !pending
                             && uncovered.is_positive()
                             && let Some(index) = drc.focused()
