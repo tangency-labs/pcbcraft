@@ -1242,6 +1242,7 @@ mod tests {
             net_ids: Vec::new(),
             net_memberships: Vec::new(),
             pad_nets: Default::default(),
+            zone_nets: Default::default(),
         };
         let path = [p(0, 3_000_000), p(4_000_000, 3_000_000), p(4_000_000, 9_000_000)];
         draft.adopt_displacements(vec![Replacement { track: id, points: path.to_vec() }], Vec::new(), (250_000, 600_000, 300_000));
