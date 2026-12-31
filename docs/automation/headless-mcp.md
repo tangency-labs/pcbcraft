@@ -131,8 +131,22 @@ project inspection disabled. `dry_run` and `all_or_nothing` are supported. See
 `pcb.check_design` checks the addressed board without editing it; `execute` returns
 `design_check` with the `rules` used, `violations` (each with a `kind`, `message`,
 representative `at` point and `items`), `counts` per kind and the `total`.
-[Waived findings](../pcb/waivers.md) are listed in `waived` and are not counted. `counts` and
-`total` always cover every finding, while `violations` lists one page of them in a
+[Waived findings](../pcb/waivers.md) are listed in `waived` and are not counted.
+Optional `severities`, `kinds` and `nets` arrays restrict the report, not the checks.
+For example, `{"severities":["error"],"kinds":["clearance"],"nets":["N1"]}` shows
+clearances involving N1. `warning` marks incomplete checks (for example, a missing
+outline); other findings are `error`. Neither category counts as a pass. An empty or
+omitted list allows all values. A finding must match each list, but any one value
+within a list suffices. Net names match exactly, including case and sheet qualifiers,
+against a finding's named nets, involved copper memberships or active zone net.
+Omit all three lists to keep the [v1 report](../schemas/drc-report-v1.schema.json),
+where `counts` and `total` cover the board. Supplying any list, even `"nets":[]`,
+selects the [v2 report](../schemas/drc-report-v2.schema.json) for both blocking and
+job results. Its `filter` gives all three lists without duplicates. `overall` gives the board's
+unfiltered `counts`, `total`, `errors`, `warnings` and `passed` (true only at zero
+overall findings). Zero matches does not mean the board is clean. Keep the same filters when paging; start again without a cursor
+when changing them. `counts`, `total` and `fingerprint` cover all matching findings,
+while `violations` lists one page of them in a
 deterministic order (kind, then position, then items). `limit` (1–1000, default 1000)
 sets the page size. The report gives `next`, an opaque cursor for the last listed finding,
 or `null` once the page reaches the last finding. Repeat the request with `after` set to
@@ -141,16 +155,19 @@ however late the page is. `offset` (0–9000, default 0) is also accepted and th
 echoes `offset`, the position of its first listed finding, and `limit`, and gives
 `next_offset`. An offset page keeps its whole prefix in memory, so offsets above 9000 are
 refused and point to `after`; `offset` and `after` cannot be combined. Pages of the same
-revision and rules never overlap or skip while the copper pours stay as they are. Each
-report also gives `fingerprint`, 32 hex digits that digest every finding, listed or not,
+revision, rules and filters never overlap or skip while the copper pours stay as they are. Each
+report also gives `fingerprint`, 32 hex digits that digest every match, listed or not,
 so all pages of one finding set share it. `pcb.unfill_zones` and `pcb.refill_zones` keep
 the revision but can change the findings: pass the first page's `fingerprint` with each
 later page request, and the report adds `stale`, which is `true` when this check's
-findings differ from that page's. A solder-mask bridge or jumper-net cursor also returns `stale: true`
-if its compact lookup index no longer identifies the same finding, even without a requested
-fingerprint. Discard a stale page and read again from the first page. A `fingerprint`
+findings differ from that page's. A solder-mask bridge, jumper-net, matching-group finding, or large item list uses a
+compact cursor. A large list can require an extra checker pass to recover the exact
+ordering key. If the compact position no longer identifies the same finding, the
+report returns `stale: true` even without a requested fingerprint. Discard a stale page and read again from the first page. A `fingerprint`
 that is not 32 lowercase hex digits, or an `after` that is not an earlier report's
-`next`, is refused as `invalid_params`. A page at or past `total` is empty. A
+`next`, is refused as `invalid_params`. Cursor encodings are versioned independently
+of the report: after an engine upgrade or rollback restart without `after` or
+`fingerprint`, even when reading v1 reports. A page at or past `total` is empty. A
 non-integer, negative or out-of-range `offset` or `limit` is
 refused as `invalid_params`. For pads, tracks, vias and holes, a `clearance` finding's `at` is the
 middle of the gap between the nearest copper of its two objects, an `outside_board`
@@ -347,6 +364,25 @@ which holds about 1,600 via UUIDs; a longer `vias` list fails with
 `connection_failed` before the editor receives it, and no via changes. To group a
 larger selection in one undo step, use headless MCP on the saved project;
 splitting the list into several live requests makes each one its own undo step.
+
+`pcb.fence_route` places one or two rows of shielding vias along a selected track chain
+(`tracks`, ordered unique UUIDs of straight tracks and/or circular arcs) or an active
+differential pair (`pair`, `positive_tracks`, `negative_tracks`) in one stitch group (`group`)
+and one undo step. It takes `board`, `expected_revision`, `target` (active shielding net,
+different from the fenced signal net(s)), `offset_nm` (centerline-to-via-center distance),
+`pitch_nm` (spacing along each fence row, larger than the via diameter), plus optional `sides`
+(`both`, `left`, or `right`; default `both`), `via_diameter_nm`, `via_drill_nm`, and `dry_run`.
+Corners use exact radius-preserving circular fillets on the outside and analytical curve
+trimming on the inside (supporting straight segments and circular arcs); differential pair
+fences place rows strictly on the outward sides of the pair and verify every segment's
+resolved net identity. Incremental design checking (with zone fill on zoned boards) drops any
+site that would add a finding and reports it in `fence.skipped`, while keeping zone fill
+consistent and never joining different nets. The result's `fence` object reports `sites`,
+`occupied`, `placed`, `vias` (`at` in preview, `id` and `at` on apply), and `skipped` (`at`, `rule`).
+`fence.net` is the shielding net UUID, or `null` if the target is an unregistered derived
+anchor and the request only previews or places no vias. Preview checks the same document
+size limit as apply. Applying the preview at the same revision uses the same coordinates.
+Boards with teardrops or unfilled zones return `unavailable`.
 
 `pcb.stitch_zones` takes `board`, `expected_revision`, `zones` (two or more zone
 UUIDs of one active net on at least two copper layers), `pitch_nm` (larger than the

@@ -33,3 +33,12 @@ via carries if you want `pcb.remove_stitch_group` to remove only that batch, or 
 Both placed and skipped sites are reported row by row (increasing Y, then X).
 With `dry_run: true`, each proposed via has only its position (`at`). Applying the same
 request at the same revision returns those positions with the new via IDs (`id`).
+
+`pcb.fence_route` places one or two rows of ordinary grouped shielding vias along a routed
+track chain (straight segments and/or circular arcs) or an active differential pair at exact
+centerline offset (`offset_nm`) and row-measured pitch (`pitch_nm`). For a differential pair,
+rows are placed strictly on the outward sides of the coupled legs, never between them. Every
+surviving batch is checked by the shared incremental design check (including circular copper
+and zone fill when zones are present) so placed vias never join different nets or add findings.
+Skipped sites are reported with their rule, `dry_run` previews without editing, and the whole
+fence can be removed at once with `pcb.remove_stitch_group`.

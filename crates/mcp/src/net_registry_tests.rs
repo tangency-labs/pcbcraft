@@ -1740,6 +1740,121 @@ fn zone_stitching_reports_survive_disabled_inspection_live_and_headless() {
     }
 }
 
+/// Via fencing returns the exact `fence` report through both live and headless MCP dispatch
+/// even when full inspection is suppressed (`inspect: false`), with side-effect-free `dry_run`.
+#[test]
+fn fence_route_shares_live_and_headless_reports_without_inspection() {
+    use pcbcraft_engine::{
+        ADD_DRAWING, ADD_TRACKS, ADD_VIA, CONNECT_PINS, FENCE_ROUTE, INITIALIZE_BOARD_SETUP, INITIALIZE_UPDATE_BASELINE, PLACE_FOOTPRINT,
+        PLACE_SYMBOL, board::setup::LayerPurpose,
+    };
+    let mut setup = Session::default();
+    let apply = |s: &mut Session, command: &str, mut params: Value| {
+        params["expected_revision"] = json!(s.revision());
+        s.apply(command, &params).unwrap();
+    };
+    setup.apply("project.new", &json!({"create_board":true})).unwrap();
+    apply(&mut setup, INITIALIZE_BOARD_SETUP, json!({"copper_layers":2}));
+    for i in 0..4i64 {
+        let x = (-6 + i * 4) * 1_000_000;
+        apply(&mut setup, PLACE_SYMBOL, json!({"definition":"resistor","x_nm":x,"y_nm":20_000_000}));
+        let symbol = setup.project().unwrap().symbols().last().unwrap().id();
+        apply(
+            &mut setup,
+            PLACE_FOOTPRINT,
+            json!({"symbol":symbol,"definition":"resistor-0402","mapping":{"1":"1","2":"2"},"x_nm":x,"y_nm":20_000_000}),
+        );
+    }
+    let symbols: Vec<_> = setup.project().unwrap().symbols().iter().map(|s| s.id()).collect();
+    apply(&mut setup, CONNECT_PINS, json!({"from":{"symbol":symbols[0],"terminal":"1"},"to":{"symbol":symbols[1],"terminal":"1"}}));
+    apply(&mut setup, CONNECT_PINS, json!({"from":{"symbol":symbols[2],"terminal":"1"},"to":{"symbol":symbols[3],"terminal":"1"}}));
+    apply(&mut setup, INITIALIZE_UPDATE_BASELINE, json!({}));
+    let board = setup.project().unwrap().board_target().unwrap();
+    let layers = setup.project().unwrap().board_view(board).unwrap().layers();
+    let outline = layers.iter().find(|l| l.purpose == LayerPurpose::Outline).unwrap().id;
+    let copper: Vec<_> = setup.project().unwrap().board_view(board).unwrap().setup().unwrap().copper_stack().map(|l| l.layer).collect();
+    apply(
+        &mut setup,
+        ADD_DRAWING,
+        json!({"layer":outline,"closed":true,"points":[
+            {"x_nm":-10_000_000,"y_nm":-10_000_000},{"x_nm":30_000_000,"y_nm":-10_000_000},
+            {"x_nm":30_000_000,"y_nm":30_000_000},{"x_nm":-10_000_000,"y_nm":30_000_000}
+        ]}),
+    );
+    let fps: Vec<_> = setup.project().unwrap().board_view(board).unwrap().footprints().map(|fp| fp.id.clone()).collect();
+    let gnd_target = setup.project().unwrap().board_view(board).unwrap().net_class_target_for_copper(&format!("{}:1", fps[0])).unwrap().unwrap();
+    let sig_target = setup.project().unwrap().board_view(board).unwrap().net_class_target_for_copper(&format!("{}:1", fps[2])).unwrap().unwrap();
+    apply(&mut setup, ADD_VIA, json!({"at":{"x_nm":-5_000_000,"y_nm":0},"target":sig_target,"via_diameter_nm":400_000,"via_drill_nm":200_000}));
+    apply(&mut setup, ADD_TRACKS, json!({"layer":copper[0],"width_nm":150_000,"points":[{"x_nm":-5_000_000,"y_nm":0},{"x_nm":0,"y_nm":0}]}));
+    apply(&mut setup, ADD_TRACKS, json!({"layer":copper[0],"width_nm":150_000,"points":[{"x_nm":0,"y_nm":0},{"x_nm":3_000_000,"y_nm":0}]}));
+    let leg = setup.project().unwrap().board_view(board).unwrap().tracks().iter().find(|t| t.start.x_nm == 0 && t.end.x_nm == 3_000_000).unwrap().id;
+    // The shielding vias must reach a GND pad through the top pour.
+    apply(
+        &mut setup,
+        pcbcraft_engine::board::zones::ADD_ZONE,
+        json!({"layer":copper[0],"target":gnd_target,"points":[
+            {"x_nm":-8_000_000,"y_nm":-6_000_000},{"x_nm":12_000_000,"y_nm":-6_000_000},
+            {"x_nm":12_000_000,"y_nm":23_000_000},{"x_nm":-8_000_000,"y_nm":23_000_000}
+        ]}),
+    );
+    let snapshot = setup.snapshot().unwrap();
+    let mut headless = Headless::with_project(snapshot.clone());
+    let mut session = Session::default();
+    session.open_snapshot(snapshot.clone());
+    let mut editor = OpenEditor { session, blocked: false };
+    let comparable = |result: &Value| {
+        let mut report = result["fence"].clone();
+        let at: Vec<_> = report["vias"].as_array().unwrap().iter().map(|via| via["at"].clone()).collect();
+        report["vias"] = json!(at);
+        report["net"] = Value::Null;
+        (result["revision"].clone(), report)
+    };
+    let start = editor.session.revision();
+    let mut preview_vias = Value::Null;
+    for dry_run in [true, false] {
+        let request = json!({
+            "command": FENCE_ROUTE,
+            "inspect": false,
+            "params": {
+                "board": board.board,
+                "target": gnd_target,
+                "tracks": [leg],
+                "offset_nm": 500_000,
+                "pitch_nm": 1_000_000,
+                "via_diameter_nm": 400_000,
+                "via_drill_nm": 200_000,
+                "group": "00000000-0000-0000-0000-0000000fe0ce",
+                "dry_run": dry_run,
+                "expected_revision": editor.session.revision()
+            }
+        });
+        let live = call_editor(&mut editor, &json!({"method":"engine.execute","params":request})).unwrap();
+        let headless_result = headless.call("engine.execute", request).unwrap();
+        assert_eq!(comparable(&live), comparable(&headless_result));
+        assert_eq!(live["fence"]["placed"], 8);
+        if dry_run {
+            assert!(Arc::ptr_eq(&snapshot, &editor.session.snapshot().unwrap()));
+            assert_eq!(live["fence"]["vias"], headless_result["fence"]["vias"]);
+            for via in live["fence"]["vias"].as_array().unwrap() {
+                assert!(via.get("id").is_none());
+                assert!(via["at"].is_object());
+            }
+            preview_vias = live["fence"]["vias"].clone();
+        } else {
+            assert_eq!(live["revision"], json!(start + 1));
+            let applied_vias = live["fence"]["vias"].as_array().unwrap();
+            let positions: Vec<_> = applied_vias.iter().map(|via| json!({"at": via["at"]})).collect();
+            assert_eq!(preview_vias, json!(positions));
+            let board_view = editor.session.project().unwrap().board_view(board).unwrap();
+            for via in applied_vias {
+                let id = via["id"].as_str().unwrap();
+                let committed = board_view.vias().iter().find(|v| v.id.to_string() == id).unwrap();
+                assert_eq!(via["at"], json!(committed.at));
+            }
+        }
+    }
+}
+
 /// `nets.propose_pairs` appears in live and headless catalogs, returns the exact same review list
 /// with `inspect: false` or `true` in edit and read-only sessions, respects modal refusal, and
 /// leaves revision and snapshot untouched.

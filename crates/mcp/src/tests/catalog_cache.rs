@@ -53,6 +53,7 @@ fn list_commands_if_none_match_answers_unchanged_only_for_the_current_revision()
     let names: Vec<Value> = crate::tool_definitions().into_iter().map(|tool| tool["name"].clone()).collect();
     let expected = [
         "list_commands",
+        "skill_reference",
         "describe_command",
         "describe_commands",
         "execute",

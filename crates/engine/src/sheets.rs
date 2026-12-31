@@ -281,6 +281,7 @@ pub fn scoped_command(id: &str) -> bool {
         && !matches!(
             id,
             crate::clipboard_text::LABELS
+                | crate::directives::SET
                 | crate::no_connect::SET
                 | crate::no_connect::CHECK
                 | crate::erc::RUN

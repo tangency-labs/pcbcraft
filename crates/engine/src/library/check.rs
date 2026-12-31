@@ -933,8 +933,8 @@ struct Transported {
 }
 
 impl Transported {
-    /// Decode every footprint, symbol and part document. Category, manufacturer part, 3D model
-    /// and lifecycle assertion records own no pads or package maps and are not decoded.
+    /// Check the native text of each footprint, symbol and part, keeping the source path even
+    /// for a release record. Other kinds own no pads or package maps and are not decoded.
     fn read(documents: &Documents, work: &mut Budget) -> Result<Self, CheckError> {
         work.checkpoint()?;
         if documents.len() <= MAX_FILES {
@@ -959,7 +959,10 @@ impl Transported {
             work.checkpoint()?;
             let malformed = |reason: &str| CheckError::Malformed { file: path.clone(), reason: reason.into() };
             let library = library.as_deref().ok_or_else(|| malformed("library.json is required to bind document identity"))?;
-            if path.starts_with("footprints/") {
+            let Some((kind @ ("footprints" | "symbols" | "parts"), _)) = path.split_once('/') else { continue };
+            let decoded = super::revision_change::decode_source_record(path, text).map_err(|reason| malformed(&reason))?;
+            let text = decoded.as_ref().map_or(text.as_str(), |(_, native)| native.as_str());
+            if kind == "footprints" {
                 let definition = decode_footprint(path, text)?;
                 if definition.library != library {
                     return Err(malformed("Footprint library does not match library.json"));
@@ -971,7 +974,7 @@ impl Transported {
                 let source = CaptureSource::Document { path: path.clone() };
                 let footprint = capture_definition(reference.clone(), source, &definition, work)?;
                 transported.footprints.insert(reference, footprint);
-            } else if path.starts_with("symbols/") {
+            } else if kind == "symbols" {
                 reject_duplicate_json_keys(text).map_err(|reason| malformed(&reason))?;
                 let symbol = parse_symbol(text).map_err(|reason| malformed(&reason))?;
                 let reference = Reference { library: library.into(), id: symbol.id.clone(), revision: symbol.revision() };
@@ -982,7 +985,7 @@ impl Transported {
                 if transported.symbols.insert(reference, terminals).is_some() {
                     return Err(malformed("Another document defines the same symbol revision"));
                 }
-            } else if path.starts_with("parts/") {
+            } else {
                 let part = decode_part(path, text)?;
                 if part.library != library {
                     return Err(malformed("Part library does not match library.json"));
