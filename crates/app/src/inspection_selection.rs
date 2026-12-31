@@ -232,6 +232,7 @@ impl PcbApp {
                     crate::keymap::SCHEMATIC_MOVE,
                     crate::keymap::SCHEMATIC_GRAB,
                     crate::keymap::SCHEMATIC_ROTATE,
+                    crate::keymap::SCHEMATIC_ROTATE_CW,
                     crate::keymap::SCHEMATIC_EDIT,
                     crate::keymap::SCHEMATIC_MIRROR_X,
                     crate::keymap::SCHEMATIC_MIRROR_Y,

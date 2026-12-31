@@ -148,7 +148,12 @@ exists there.
 
 ### Bus wires and entries
 
-**Bus** in the Connect group draws a bus: a heavy line with horizontal and
+Press **B** on a schematic or choose **Bus** in the Connect group. The wiring
+crosshair follows the pointer. A dot marks the snapped point and a ring marks
+a bus or bus label where the line can connect. In PCB layout **B**
+still pours copper.
+
+A bus is a heavy line with horizontal and
 vertical legs on the grid. Click a start point, then each corner; a click off
 both axes adds a horizontal-first corner. Click the last point again, press
 Enter, or click on another bus or a bus label to finish. Backspace removes the

@@ -199,9 +199,12 @@ in memory with the open symbol, without creating pins, altering symbol history o
 with its stated electrical type. Pins stay on the 1.27 mm grid within 12.7 mm of the
 unit center, so a unit side holds at most 17 pins (21 when the neighboring sides
 are empty); a larger side is refused with the unit and side named, and the preview
-reply reports it as `generation_error` with `can_generate` false. The body is at least
-10.16 mm wide and high when the leads leave room for that. It grows within the same 12.7 mm
-limit until every pin name fits inside it without running into the names on the other sides.
+reply reports it as `generation_error` with `can_generate` false. If a unit has pins on more
+than one side, its body is at least 10.16 mm wide and high. If all its pins are on one side, as on
+a connector or test point, the body is only as large as the pins and their names need, from
+2.54 mm; a name too long for the largest body brings the 10.16 mm minimum back. The body grows
+within the same 12.7 mm limit until every pin name fits inside it without running into the names
+on the other sides.
 With 2.54 mm leads, names can widen or heighten the body to 20.32 mm; only a long row of pins
 on sides without neighbors makes it larger. If the names are too long even for that, the
 symbol is still generated, at the size with the fewest names from different sides running into

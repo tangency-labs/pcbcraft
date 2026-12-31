@@ -12,10 +12,12 @@
 //! Top and bottom pin names sit inside the body rotated along their leads so long names never
 //! overlap neighbouring pins.
 //!
-//! The pin counts set the pitch, the leads and the smallest body. The body then grows, one grid
-//! step at a time and only as far as the 12.7 mm limit allows, until every pin name fits inside
-//! it clear of the names on the other sides. Names too long for that still generate a symbol, at
-//! the size with the fewest names from different sides running into each other.
+//! The pin counts set the pitch, the leads and the smallest body: 10.16 mm wide and high when
+//! several sides carry pins, and only what the pins need when they all sit on one side, as on a
+//! connector or test point. The body then grows, one grid step at a time and only as far as the
+//! 12.7 mm limit allows, until every pin name fits inside it clear of the names on the other
+//! sides. Names too long for that still generate a symbol, at the size with the fewest names from
+//! different sides running into each other.
 //!
 //! The Symbol Editor's Generate symbol and the headless `library.generate_symbol_from_pin_table`
 //! command share the same action: the command returns the unsaved item and its layout.
@@ -41,7 +43,8 @@ pub const MAX_PINS_PER_SIDE: usize = 17;
 pub const MAX_PINS_PER_LONE_SIDE: usize = 21;
 /// Grid steps from a unit's centre to the farthest pin position (12.7 mm).
 const REACH: i64 = MAX_PIN_OFFSET_NM / GRID_NM;
-/// Smallest body half-size in grid steps (a 10.16 mm body) when the leads leave room for it.
+/// Smallest body half-size in grid steps (a 10.16 mm body) for a unit with pins on several sides.
+/// A unit with pins on one side gets a smaller body when its pin names fit inside that.
 const MIN_HALF: i64 = 4;
 /// Pin pitch and lead length in grid steps, from the roomiest layout to the densest.
 const LAYOUTS: [(i64, i64); 3] = [(2, 2), (1, 2), (1, 1)];
@@ -207,9 +210,11 @@ fn layout_unit<'a>(unit: &str, pins: impl Iterator<Item = (usize, &'a PlannedPin
     }
     let vertical = sides.left.len().max(sides.right.len());
     let horizontal = sides.top.len().max(sides.bottom.len());
+    let occupied = [&sides.left, &sides.right, &sides.top, &sides.bottom].into_iter().filter(|side| !side.is_empty()).count();
+    let floor = if occupied > 1 { MIN_HALF } else { 1 };
     let (pitch, lead, min_half_width, min_half_height) = LAYOUTS
         .iter()
-        .find_map(|&(pitch, lead)| fit(vertical, horizontal, pitch, lead).map(|(width, height)| (pitch, lead, width, height)))
+        .find_map(|&(pitch, lead)| fit(vertical, horizontal, pitch, lead, floor).map(|(width, height)| (pitch, lead, width, height)))
         .ok_or_else(|| capacity_message(unit, &sides))?;
 
     let grid = |steps: i64| steps.checked_mul(GRID_NM).ok_or_else(|| "Symbol generation coordinate overflow.".to_owned());
@@ -333,9 +338,10 @@ fn name_ink(appearance: &PinAppearance, name: &str) -> Option<Area> {
 /// which every name lies inside the body and clear of the names on the other sides.
 ///
 /// When no size achieves that, the one with the fewest crowded pairs of names wins, then the one
-/// with the fewest names leaving the body, then the smallest. Between equally small bodies the
-/// wider one wins. Names on the same side are not compared, because the body size does not move
-/// them relative to each other.
+/// with the fewest names leaving the body, then the smallest. If some name leaves the body anyway,
+/// sizes of at least [`MIN_HALF`] go first, so an overlong name doesn't stick out of a tiny body.
+/// Between equally small bodies the wider one wins. Names on the same side are not compared,
+/// because the body size does not move them relative to each other.
 fn body_for_names(labels: &[NameLabel], min: (i64, i64), lead: i64) -> (i64, i64) {
     let limit = REACH - lead;
     let sizes = (min.0..=limit.max(min.0)).flat_map(|width| (min.1..=limit.max(min.1)).map(move |height| (width, height)));
@@ -356,18 +362,20 @@ fn body_for_names(labels: &[NameLabel], min: (i64, i64), lead: i64) -> (i64, i64
                 })
                 .sum();
             let outside = areas.iter().filter(|(_, area)| !area.within(width * GRID_NM, height * GRID_NM)).count();
-            (crowded, outside, width + height, height)
+            let cramped = outside > 0 && width.min(height) < MIN_HALF;
+            (crowded, outside, cramped, width + height, height)
         })
         .unwrap_or(min)
 }
 
 /// Smallest body half-width and half-height in grid steps when `vertical` pins per left/right side and
-/// `horizontal` pins per top/bottom side fit at this pitch and lead length, or `None`.
+/// `horizontal` pins per top/bottom side fit at this pitch and lead length, or `None`. Neither is
+/// smaller than `floor`.
 ///
 /// Pins along a side sit at least one grid step inside the body's corners, and every connection
 /// point stays within [`REACH`] grid steps of the centre on both axes.
-fn fit(vertical: usize, horizontal: usize, pitch: i64, lead: i64) -> Option<(i64, i64)> {
-    let floor = MIN_HALF.min(REACH - lead);
+fn fit(vertical: usize, horizontal: usize, pitch: i64, lead: i64, floor: i64) -> Option<(i64, i64)> {
+    let floor = floor.min(REACH - lead);
     let vertical_extent = extent(vertical, pitch)?;
     let horizontal_extent = extent(horizontal, pitch)?;
     let half_height = vertical_extent.saturating_add(1).max(floor);

@@ -80,6 +80,27 @@ fn export_step_writes_the_assembly_through_mcp() {
     assert_eq!(occurrences(&std::fs::read(&board).unwrap()), 3);
 }
 
+#[test]
+fn export_step_through_mcp_follows_variant_population() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("lite.step");
+    let mut session = pcbcraft_engine::Session::default();
+    session.open_snapshot(example());
+    let id = "11110000-0000-4000-8000-000000000001";
+    session.apply("project.create_variant", &json!({"variant": id, "name": "Lite", "expected_revision": session.revision()})).unwrap();
+    session
+        .apply(
+            "project.set_variant_population",
+            &json!({"variant": id, "population": {"component-8": false}, "expected_revision": session.revision()}),
+        )
+        .unwrap();
+    let mut cli = CliHeadless::new(Headless::with_scope(SessionScope::Edit, session.snapshot()));
+    let report = reply(&export(&mut cli, json!({"path": path, "variant": "Lite"})));
+    assert_eq!(report["components"].as_array().unwrap().len(), 13);
+    assert_eq!(report["excluded"][0]["reference"], "R1");
+    assert_eq!(occurrences(&std::fs::read(path).unwrap()), 14);
+}
+
 /// Discovery marks `pcb.export_step` `"allowed": false` exactly where `execute` refuses it with
 /// `out_of_scope`: in a read-only session, in the detailed list and in `describe_command`, and
 /// `allowed_only` leaves it out there. An edit session lists it unmarked.
@@ -127,6 +148,10 @@ fn export_step_refusals_are_coded() {
         assert_eq!(code(&export(&mut edit, json!({"path":root.join("bad.step"),"origin_nm":origin}))), "invalid_params");
     }
     assert_eq!(code(&export(&mut edit, json!({"path": taken}))), "invalid_params");
+    assert_eq!(code(&export(&mut edit, json!({"path": root.join("bad.step"), "variant": false}))), "invalid_params");
+    let unknown = export(&mut edit, json!({"path": root.join("missing.step"), "variant": "Winter", "include_components": false}));
+    assert_eq!(code(&unknown), "unavailable");
+    assert!(unknown.to_string().contains("Winter"));
     assert_eq!(code(&export(&mut edit, json!({"path": source.join("d.step")}))), "invalid_params");
     assert_eq!(std::fs::read(&taken).unwrap(), b"keep");
     let mut left: Vec<_> = std::fs::read_dir(&root).unwrap().map(|entry| entry.unwrap().file_name()).collect();
@@ -220,12 +245,15 @@ fn export_step_flags_parse_once_each() {
     assert_eq!(options(&[]), Some(StepOptions::default()));
     assert_eq!(
         options(&["--copper", "--origin-nm", "10", "-6", "1", "--no-components", "--exclude-dnp"]),
-        Some(StepOptions { include_components: false, include_copper: true, exclude_dnp: true, origin_nm: [10, -6, 1] })
+        Some(StepOptions { include_components: false, include_copper: true, exclude_dnp: true, variant: None, origin_nm: [10, -6, 1] })
     );
+    assert_eq!(options(&["--variant", "Lite build", "--copper"]).unwrap().variant.as_deref(), Some("Lite build"));
     for bad in [
         &["--copper", "--copper"][..],
         &["--dnp"],
         &["--size", "2x2"],
+        &["--variant"],
+        &["--variant", "A", "--variant", "B"],
         &["--origin-nm", "0", "1"],
         &["--origin-nm", "1", "2", "3", "--origin-nm", "1", "2", "3"],
     ] {

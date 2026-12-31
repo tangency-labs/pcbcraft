@@ -165,8 +165,10 @@ fn pairwise_and_indexed_islands_agree_around_the_switch_size() {
         let expected = exhaustive(IslandBuilder::new(&lands, &tracks, &vias), items).finish(&lands, &tracks, &vias);
         let pads = exhaustive(IslandBuilder::pad_contacts(&lands, &tracks, &vias, &expected.1), lands.len()).finish(&lands, &tracks, &vias);
         let copper_items = CopperItems { lands: &lands, tracks: &tracks, vias: &vias, arcs: &[] };
-        assert_eq!(build_islands(copper_items, None), Ok(expected.clone()));
-        assert_eq!(build_islands(copper_items, Some(&DirectPadTies::default())), Ok(pads.clone()));
+        for workers in [1, 4] {
+            assert_eq!(build_islands(copper_items, None, workers), Ok(expected.clone()));
+            assert_eq!(build_islands(copper_items, Some(&DirectPadTies::default()), workers), Ok(pads.clone()));
+        }
         assert_eq!(IslandBuilder::complete(&lands, &tracks, &vias, None).finish(&lands, &tracks, &vias), expected);
         assert_eq!(IslandBuilder::complete(&lands, &tracks, &vias, Some(&DirectPadTies::default())).finish(&lands, &tracks, &vias), pads);
         for pairwise in [true, false] {
@@ -929,7 +931,7 @@ pub(crate) fn add_unrouted_board_padding(project: &mut Project, footprints: usiz
 }
 
 /// Leave exactly `slack` bytes available in a valid board with a routed fixture baseline.
-fn fill_board_to_slack(project: &mut Project, slack: usize) {
+pub(crate) fn fill_board_to_slack(project: &mut Project, slack: usize) {
     add_unrouted_board_padding(project, 36);
     let path = project.board_document_path().unwrap();
     let bytes = encode_documents(Arc::new(project.clone())).unwrap()[&path].len();

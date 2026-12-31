@@ -153,3 +153,97 @@ fn unknown_orientation_is_refused_without_a_change() {
         }
     }
 }
+
+/// R turns a facing a quarter turn counterclockwise on screen (right → up → left → down), and
+/// four turns come back; X swaps left and right, Y swaps up and down, and a facing along the
+/// mirror line stays (#2124).
+#[test]
+fn turning_and_mirroring_a_facing() {
+    use schematic::MirrorAxis::{Horizontal, Vertical};
+    assert_eq!([Right, Up, Left, Down].map(turned_orientation), [Up, Left, Down, Right]);
+    for facing in [Right, Down, Left, Up] {
+        let turned = (0..4).fold(facing, |facing, _| turned_orientation(facing));
+        assert_eq!(turned, facing);
+    }
+    assert_eq!([Right, Down, Left, Up].map(|facing| mirrored_orientation(facing, Horizontal)), [Left, Down, Right, Up]);
+    assert_eq!([Right, Down, Left, Up].map(|facing| mirrored_orientation(facing, Vertical)), [Right, Up, Left, Down]);
+}
+
+/// A sheet pin mirrors to the opposite edge at the same offset along it: X between the left
+/// and right edges, Y between the top and bottom. The other axis leaves it where it is, and
+/// the move goes through `schematic.move_sheet_pin` as one undoable edit (#2124).
+#[test]
+fn a_sheet_pin_mirrors_to_the_opposite_edge() {
+    use schematic::MirrorAxis::{Horizontal, Vertical};
+    const G: i64 = schematic::GRID_NM;
+    let mut s = Session::default();
+    s.apply("project.new", &json!({"create_board":true})).unwrap();
+    let parent = s.project().unwrap().sheet_target();
+    apply(&mut s, CREATE_CHILD, json!({"name":"Child","x_nm":0,"y_nm":0}));
+    let child = s.project().unwrap().sheets().nth(1).unwrap().target;
+    apply(&mut s, ADD_LABEL, json!({"sheet":child.id(),"name":"OUT","direction":"output","x_nm":0,"y_nm":0}));
+    let label = labels(&s, child)[0].id;
+    let pin_at = |s: &Session| {
+        let p = s.project().unwrap().for_sheet(parent).unwrap();
+        let block = &p.sheet_symbols()[0];
+        p.sheet_pins(block).find(|pin| pin.label.id == label).map(|pin| (pin.at, pin.edge)).unwrap()
+    };
+    let mirrored = |s: &Session, axis| {
+        let p = s.project().unwrap().for_sheet(parent).unwrap();
+        p.mirrored_sheet_pin(&p.sheet_symbols()[0], label, axis)
+    };
+    let block = s.project().unwrap().for_sheet(parent).unwrap().sheet_symbols()[0].id;
+    let mv = |s: &mut Session, at: Point| {
+        apply(
+            s,
+            MOVE_SHEET_PIN,
+            json!({"sheet":parent.id(),"id":format!("sheet-symbol-{block}"),"pin":format!("label-{label}"),"x_nm":at.x_nm,"y_nm":at.y_nm}),
+        );
+    };
+
+    assert_eq!(pin_at(&s), (Point { x_nm: 16 * G, y_nm: 4 * G }, PinEdge::Right));
+    assert_eq!(mirrored(&s, Vertical), None, "Y leaves a right-edge pin");
+    let to = mirrored(&s, Horizontal).unwrap();
+    assert_eq!(to, Point { x_nm: 0, y_nm: 4 * G });
+    mv(&mut s, to);
+    assert_eq!(pin_at(&s), (to, PinEdge::Left));
+    assert_eq!(mirrored(&s, Horizontal), Some(Point { x_nm: 16 * G, y_nm: 4 * G }), "X takes it back");
+
+    mv(&mut s, Point { x_nm: 6 * G, y_nm: 0 });
+    assert_eq!(pin_at(&s).1, PinEdge::Top);
+    assert_eq!(mirrored(&s, Horizontal), None, "X leaves a top-edge pin");
+    let to = mirrored(&s, Vertical).unwrap();
+    assert_eq!(to, Point { x_nm: 6 * G, y_nm: 10 * G });
+    mv(&mut s, to);
+    assert_eq!(pin_at(&s), (to, PinEdge::Bottom));
+    assert_eq!(mirrored(&s, Vertical), Some(Point { x_nm: 6 * G, y_nm: 0 }));
+    s.apply("edit.undo", &Value::Null).unwrap();
+    assert_eq!(pin_at(&s), (Point { x_nm: 6 * G, y_nm: 0 }, PinEdge::Top));
+}
+
+/// On a sheet symbol off the grid, a mirrored pin keeps its exact offset along the edge, so the
+/// same mirror twice restores it, while a move to any other point still snaps to the grid.
+#[test]
+fn mirroring_a_sheet_pin_twice_restores_it_on_a_sheet_off_the_grid() {
+    use schematic::MirrorAxis::Horizontal;
+    const G: i64 = schematic::GRID_NM;
+    let (mut s, child) = child_sheet();
+    apply(&mut s, ADD_LABEL, json!({"sheet":child.id(),"name":"OUT","direction":"output","x_nm":0,"y_nm":0}));
+    let label = labels(&s, child)[0].id;
+    let mut p = s.project().unwrap().clone();
+    Arc::make_mut(&mut p.sheet_mut().subsheets)[0].at = Point { x_nm: 300_000, y_nm: 300_000 };
+    let object = format!("sheet-symbol-{}", p.sheet_symbols()[0].id);
+    let pin_at = |p: &Project| p.sheet_pins(&p.sheet_symbols()[0]).find(|pin| pin.label.id == label).map(|pin| (pin.at, pin.edge)).unwrap();
+    let start = pin_at(&p);
+    assert_eq!(start.1, PinEdge::Right);
+    assert_ne!(start.0.y_nm.rem_euclid(G), 0);
+    let flip = |p: &Project| {
+        let to = p.mirrored_sheet_pin(&p.sheet_symbols()[0], label, Horizontal).unwrap();
+        p.moved_sheet_pin(&object, &format!("label-{label}"), to).unwrap()
+    };
+    let once = flip(&p);
+    assert_eq!(pin_at(&once), (Point { x_nm: 300_000, y_nm: start.0.y_nm }, PinEdge::Left));
+    assert_eq!(pin_at(&flip(&once)), start);
+    let moved = p.moved_sheet_pin(&object, &format!("label-{label}"), Point { x_nm: start.0.x_nm, y_nm: start.0.y_nm + G }).unwrap();
+    assert_eq!(pin_at(&moved).0.y_nm.rem_euclid(G), 0);
+}

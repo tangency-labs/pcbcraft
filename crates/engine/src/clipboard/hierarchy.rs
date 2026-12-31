@@ -23,6 +23,34 @@ pub(crate) fn hierarchy_objects(value: Option<&Value>) -> Option<BTreeSet<String
     Some(objects)
 }
 
+/// Move a selection's sheet symbols and hierarchical labels into the hierarchy objects, so a
+/// copy, cut or block capture takes each sheet with its child sheet tree and each label, as
+/// naming them in `objects` does. Selected sheet pins are dropped: callers first refuse pins
+/// whose sheet symbol is not selected ([`refuse_loose_sheet_pins`]), and the rest go with
+/// their sheet.
+pub(crate) fn with_selected_sheets(mut items: Selection, mut objects: BTreeSet<String>) -> (Selection, BTreeSet<String>) {
+    objects.append(&mut items.sheets);
+    objects.append(&mut items.hierarchical_labels);
+    items.sheet_pins.clear();
+    (items, objects)
+}
+
+/// Refuse a copy or cut of a selected sheet pin whose sheet symbol is neither selected in
+/// `items` nor named in `objects`: the pin is its child sheet's label and cannot travel on its
+/// own.
+pub(crate) fn refuse_loose_sheet_pins(project: &Project, items: &Selection, objects: &BTreeSet<String>) -> Result<(), CommandError> {
+    let pins = Selection {
+        sheets: items.sheets.iter().chain(objects.iter().filter(|id| id.starts_with("sheet-symbol-"))).cloned().collect(),
+        sheet_pins: items.sheet_pins.clone(),
+        ..Selection::default()
+    };
+    if pins.loose_sheet_pins(project).is_empty() {
+        Ok(())
+    } else {
+        Err(invalid("Sheet pins cannot be copied or cut on their own. Deselect them, or select their sheet symbol too."))
+    }
+}
+
 /// Follow only the selected block roots. Unrelated root documents and siblings never enter a
 /// clipboard; the native single-parent/cycle rules remain authoritative.
 pub(super) fn descendants(project: &Project, blocks: &[model::SheetSymbol]) -> Result<BTreeSet<Uuid>, CommandError> {
@@ -66,7 +94,15 @@ impl Fragment {
     /// Capture root objects plus complete selected child subtrees, retaining explicit interface
     /// endpoint identities. Unselected root endpoint owners become shared free endpoints.
     /// Root and descendant occurrence IDs remain attached to the retained source capture.
+    /// Sheet symbols and hierarchical labels listed in `items` are captured as if named in
+    /// `objects`; listed sheet pins go with their sheet symbol, selected or named in `objects`,
+    /// and any other listed sheet pin refuses the capture.
     pub fn capture_with_hierarchy(project: &Project, items: &Selection, objects: &BTreeSet<String>, cut: bool) -> Result<Self, CommandError> {
+        refuse_loose_sheet_pins(project, items, objects)?;
+        if !items.sheets.is_empty() || !items.hierarchical_labels.is_empty() || !items.sheet_pins.is_empty() {
+            let (items, objects) = with_selected_sheets(items.clone(), objects.clone());
+            return Self::capture_with_hierarchy(project, &items, &objects, cut);
+        }
         if objects.is_empty() {
             return Self::capture(project, items);
         }
@@ -135,6 +171,9 @@ impl Fragment {
     /// extended payloads and empty roots. Native decoding already checked geometry and hierarchy.
     pub(super) fn validate_scope(&self, extended: bool) -> Result<(), CommandError> {
         let p = &self.project;
+        if !p.schematic_directives().is_empty() {
+            return Err(invalid("clipboard cannot transfer project-owned schematic directives"));
+        }
         if !p.design_rules().is_empty() {
             return Err(invalid("clipboard cannot transfer project-owned design rules"));
         }
@@ -402,6 +441,8 @@ impl Session {
         self.check_revision(params)?;
         let items = Selection::parse(&params["items"]).ok_or_else(|| invalid("invalid selection"))?;
         let project = self.open_project()?;
+        refuse_loose_sheet_pins(project, &items, objects)?;
+        let (items, _) = with_selected_sheets(items, BTreeSet::new());
         Fragment::capture_with_hierarchy(project, &items, objects, true)?;
         let (blocks, labels) = selected(project, objects)?;
         let label_ids: BTreeSet<_> = labels.iter().map(|l| l.id).collect();

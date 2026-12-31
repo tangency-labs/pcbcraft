@@ -41,7 +41,11 @@ impl Motion {
             let guide = super::super::posture::elbow(request.head, request.target, request.posture, request.flipped);
             let pickup = pickup(query, request).unwrap();
             let route = gesture_geometry(query, request, &pickup.nets, &guide).unwrap();
-            Self::vias(query, &route, &chains, &pickup, MAX_BUDGET, &AtomicUsize::new(0)).await.unwrap().vias
+            let empty = BTreeSet::new();
+            Self::vias(query, &route, &chains, &pickup, MAX_BUDGET, &AtomicUsize::new(0), PriorView::plain(&chains, &empty, &empty))
+                .await
+                .unwrap()
+                .vias
         });
         let mut cx = Context::from_waker(Waker::noop());
         for _ in 0..MAX_BUDGET {
@@ -61,6 +65,7 @@ impl Motion {
         pickup: &Pickup,
         budget: usize,
         progress: &AtomicUsize,
+        prior: PriorView<'_>,
     ) -> Result<Self, CommandError> {
         let view = query.authority().view().ok_or_else(|| CommandError::Unavailable("Missing board.".into()))?;
         let mut result = Self::default();
@@ -78,6 +83,7 @@ impl Motion {
                     let item = &query.objects()[i];
                     if item.kind != ObjectKind::Via
                         || pickup.islands.contains(&item.island)
+                        || prior.frozen.contains(&prior.owner[i])
                         || result.contours.contains_key(&i)
                         || (!pickup.nets.is_empty() && pickup.nets == item.intended_nets)
                     {
@@ -114,6 +120,8 @@ impl Motion {
                     }
                     if let Some(track) = chains.tracks.get(&j)
                         && !track.locked
+                        && !prior.frozen.contains(&prior.owner[j])
+                        && !prior.replaced_owners.contains(&prior.owner[j])
                         && [track.start, track.end].contains(&item.at)
                         && !result.contours.contains_key(&j)
                     {
@@ -238,7 +246,7 @@ impl Motion {
     }
 
     /// Keep moved joints fixed throughout the subsequent track cascade.
-    fn projection(&self, query: &ClearanceQuery, chains: &Chains) -> Result<Option<(ClearanceQuery, BTreeSet<usize>)>, CommandError> {
+    fn projection(&self, query: &ClearanceQuery, owner: &[usize]) -> Result<Option<(ClearanceQuery, BTreeSet<usize>)>, CommandError> {
         if self.vias.is_empty() {
             return Ok(None);
         }
@@ -247,7 +255,7 @@ impl Motion {
         for (&i, shape) in &self.contours {
             items[i].at = shape.core[0];
             items[i].contour = shape.clone();
-            frozen.insert(chains.owner[i]);
+            frozen.insert(owner[i]);
         }
         Ok(Some((query.with_objects(items)?, frozen)))
     }
@@ -261,12 +269,15 @@ impl Motion {
         pickup: &Pickup,
         budget: usize,
         progress: Arc<AtomicUsize>,
+        prior: PriorView<'_>,
     ) -> Result<Option<Plan>, CommandError> {
         let guide = super::super::posture::elbow(request.head, request.target, request.posture, request.flipped);
         let route = gesture_geometry(query, request, &pickup.nets, &guide)?;
-        let motion = Self::vias(query, &route, chains, pickup, budget, &progress).await?;
-        let Some((projected, frozen)) = motion.projection(query, chains)? else { return Ok(None) };
-        let search = Search::prepare(&projected, chains, request, budget, progress, pickup.clone(), &frozen).await?;
+        let motion = Self::vias(query, &route, chains, pickup, budget, &progress, prior).await?;
+        let Some((projected, frozen)) = motion.projection(query, prior.owner)? else { return Ok(None) };
+        let combined: BTreeSet<usize> = prior.frozen.iter().chain(&frozen).copied().collect();
+        let search_prior = PriorView { frozen: &combined, ..prior };
+        let search = Search::prepare(&projected, chains, request, budget, progress, pickup.clone(), search_prior).await?;
         // At a fixed vertex the open guide is a single point. The ordinary walker
         // certifies that point before the cascade rechecks the whole fixed prefix.
         let approach = if request.head == request.target { Approach::Walk(request.flipped) } else { Approach::Continue(guide) };
@@ -413,6 +424,8 @@ pub(in crate::board::route) async fn drag(
         layer: primary.layer,
         origin: None,
         fixed,
+        replacements: Vec::new(),
+        via_moves: Vec::new(),
         merge_same_net,
         mode: Mode::Shove,
         posture: Posture::Diagonal,
@@ -420,16 +433,16 @@ pub(in crate::board::route) async fn drag(
         previous: Vec::new(),
     };
     let pickup = Pickup { source: origin, nets, islands: BTreeSet::from([island]) };
+    let empty = BTreeSet::new();
     let motion = if mode == Mode::ShoveVias {
         let route = gesture_geometry(&projected, &request, &pickup.nets, &[head, target])?;
-        Motion::vias(&projected, &route, &chains, &pickup, budget, &progress).await?
+        Motion::vias(&projected, &route, &chains, &pickup, budget, &progress, PriorView::plain(&chains, &empty, &empty)).await?
     } else {
         Motion::default()
     };
-    let projection = motion.projection(&projected, &chains)?;
-    let fixed = BTreeSet::new();
-    let (geometry, frozen) = projection.as_ref().map_or((&projected, &fixed), |(q, f)| (q, f));
-    let mut search = Search::prepare(geometry, &chains, &request, budget, progress, pickup, frozen).await?;
+    let projection = motion.projection(&projected, &chains.owner)?;
+    let (geometry, frozen) = projection.as_ref().map_or((&projected, &empty), |(q, f)| (q, f));
+    let mut search = Search::prepare(geometry, &chains, &request, budget, progress, pickup, PriorView::plain(&chains, frozen, &empty)).await?;
     // Track each moved leg's motion in the cascade's contour order. Followers
     // that pivot around a stationary endpoint keep the primary push direction.
     fixed_motion.push(primary_motion);
@@ -619,6 +632,8 @@ async fn walk_drag(
                 layer: old.layers[0],
                 origin: None,
                 fixed: Vec::new(),
+                replacements: Vec::new(),
+                via_moves: Vec::new(),
                 merge_same_net,
                 mode: Mode::Walkaround,
                 posture: Posture::Diagonal,
@@ -750,6 +765,8 @@ mod tests {
                 FixedCopper::Segment { start: at(30_000_000, 30_000_000), end: at(30_000_000, 31_000_000), layer, width_nm: 250_000 },
                 FixedCopper::Segment { start: at(42_000_000, 31_000_000), end: at(43_000_000, 32_000_000), layer, width_nm: 250_000 },
             ],
+            replacements: Vec::new(),
+            via_moves: Vec::new(),
             mode: Mode::Shove,
             merge_same_net: false,
         };
@@ -757,7 +774,9 @@ mod tests {
             let chains = chains::capture(&query).await.unwrap();
             let pickup = Pickup { source: None, nets: Vec::new(), islands: BTreeSet::new() };
             let progress = Arc::new(AtomicUsize::new(0));
-            let mut search = Search::prepare(&query, &chains, &request, 10_000, progress, pickup, &BTreeSet::new()).await.unwrap();
+            let empty = BTreeSet::new();
+            let mut search =
+                Search::prepare(&query, &chains, &request, 10_000, progress, pickup, PriorView::plain(&chains, &empty, &empty)).await.unwrap();
             let fixed = search.fixed.clone();
             let motion = vec![(at(0, 0), at(0, 1)), (at(1, 0), at(1, 1)), (at(2, 0), at(2, 1))];
             search.drag_directions = Some(motion.clone());

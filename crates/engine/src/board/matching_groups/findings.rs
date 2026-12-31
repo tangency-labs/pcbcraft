@@ -37,6 +37,7 @@ pub(crate) struct GroupCheck {
     done: usize,
     lengths: BTreeMap<Member, MemberLength>,
     fill: Option<std::sync::Arc<crate::board::fill::Fill>>,
+    workers: usize,
     /// The prepared copper, or why it could not be prepared, and the net correspondence;
     /// `None` until the first step.
     inputs: Option<(Result<PreparedCopper, CommandError>, NetCounterparts)>,
@@ -64,7 +65,7 @@ impl GroupCheck {
             return true;
         }
         let Some((prepared, counterparts)) = self.inputs.take() else {
-            let (copper, counterparts) = report::prepare_inputs(view, &report::ZoneFill::Captured(self.fill.clone()));
+            let (copper, counterparts) = report::prepare_inputs_with_workers(view, &report::ZoneFill::Captured(self.fill.clone()), self.workers);
             self.inputs = Some((copper.map(BoardCopper::detach), counterparts));
             return false;
         };
@@ -115,29 +116,58 @@ impl BoardView<'_> {
     /// captured (`None`: no completed fill, so zones take part by their authored outlines). A
     /// board without groups returns `None` and prepares no copper.
     pub(crate) fn matching_group_check(self, fill: Option<std::sync::Arc<crate::board::fill::Fill>>) -> Option<GroupCheck> {
+        self.matching_group_check_with_workers(fill, crate::board::parallel::default_worker_count())
+    }
+
+    /// [`Self::matching_group_check`] using at most `workers` native threads when preparing board
+    /// copper.
+    pub(crate) fn matching_group_check_with_workers(
+        self,
+        fill: Option<std::sync::Arc<crate::board::fill::Fill>>,
+        workers: usize,
+    ) -> Option<GroupCheck> {
         let groups = &self.project().board.matching_groups;
         if groups.is_empty() {
             return None;
         }
         let mut seen = BTreeSet::new();
         let members = groups.iter().flat_map(|group| group.members.iter().copied()).filter(|member| seen.insert(*member)).collect();
-        Some(GroupCheck { members, done: 0, lengths: BTreeMap::new(), fill, inputs: None })
+        Some(GroupCheck { members, done: 0, lengths: BTreeMap::new(), fill, workers, inputs: None })
     }
 }
 
 impl<'a> BoardView<'a> {
     /// Evaluate every matching group on this board as `pcb.matching_group_report` does, but
-    /// against the zone `fill` the caller captured, in one call: [`Self::matching_group_check`]
+    /// against the zone `fill` the caller captured, in one call: [`Self::matching_group_check_with_workers`]
     /// stepped without a limit. A board without groups returns `None` and prepares no copper;
-    /// otherwise the copper is prepared once for all groups.
-    pub(crate) fn matching_group_evaluation(self, fill: Option<std::sync::Arc<crate::board::fill::Fill>>) -> Option<Evaluation<'a>> {
-        let mut check = self.matching_group_check(fill)?;
+    /// otherwise the copper is prepared once for all groups using at most `workers` native threads.
+    pub(crate) fn matching_group_evaluation_with_workers(
+        self,
+        fill: Option<std::sync::Arc<crate::board::fill::Fill>>,
+        workers: usize,
+    ) -> Option<Evaluation<'a>> {
+        let mut check = self.matching_group_check_with_workers(fill, workers)?;
         while !check.step(self, usize::MAX) {}
         Some(check.finish(self))
     }
 }
 
 impl Evaluation<'_> {
+    /// Net and pair measurements resolve board names before checking topology. Use those
+    /// names even when there are no route objects or end pads to put on the wire finding.
+    pub(crate) fn member_matches_net(&self, finding: &Violation, names: &BTreeSet<String>) -> bool {
+        let Some((_, Some(member))) = finding.matching_group() else { return false };
+        let Some(length) = self.lengths.get(&member) else { return false };
+        match member {
+            Member::Net { .. } => length.name.as_ref().is_some_and(|name| names.contains(name)),
+            Member::Pair { .. } => length.pair.as_ref().is_some_and(|pair| {
+                ["positive", "negative"].into_iter().any(|side| pair[side]["net_name"].as_str().is_some_and(|name| names.contains(name)))
+            }),
+            // Paths have authored endpoints rather than a declared net.
+            Member::Path { .. } => false,
+        }
+    }
+
     /// Give `sink` the design check findings of every group, group by group in board order and
     /// in the same order on every call: a member outside its group's length tolerance
     /// ([`Kind::MatchingGroupLength`]), a pair member over the group's skew limit
@@ -223,9 +253,17 @@ fn member_place(member: &Member, length: Option<&MemberLength>, locate: &dyn Fn(
     (at, pads.into_iter().chain(objects).collect())
 }
 
-/// A finding without nets or clearance detail.
-fn finding(kind: Kind, message: String, (at, items): (Point, Vec<String>), measure: Option<Measure>) -> Violation {
-    Violation { origin: Origin::Standard, kind, message, at, items, clearance: None, nets: Vec::new(), measure }
+/// A finding without nets or clearance detail, carrying its group and optional member identity
+/// as non-wire navigation metadata.
+fn finding(
+    group: uuid::Uuid,
+    member: Option<Member>,
+    kind: Kind,
+    message: String,
+    (at, items): (Point, Vec<String>),
+    measure: Option<Measure>,
+) -> Violation {
+    Violation { origin: Origin::MatchingGroup { group, member }, kind, message, at, items, clearance: None, nets: Vec::new(), measure }
 }
 
 /// The findings of one group from its report `row`, as [`report::evaluate`] returns it,
@@ -272,7 +310,7 @@ pub(super) fn group_findings(
         None
     };
     if let Some(reason) = unsettled {
-        found(finding(Kind::MatchingGroupUnchecked, format!("{name} is not checked: {reason}"), group_place(), None));
+        found(finding(group.id, None, Kind::MatchingGroupUnchecked, format!("{name} is not checked: {reason}"), group_place(), None));
     }
     let basis = match group.tolerance {
         Tolerance::Absolute { .. } => "the longest member",
@@ -288,7 +326,7 @@ pub(super) fn group_findings(
                 entry["reasons"].as_array().map(|reasons| reasons.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
             let why = if reasons.is_empty() { status.replace('_', " ") } else { format!("{}: {}", status.replace('_', " "), reasons.join("; ")) };
             let message = format!("{name}: {label} is not checked ({why})");
-            found(finding(Kind::MatchingGroupUnchecked, message, member_place(member, length, locate), None));
+            found(finding(group.id, Some(*member), Kind::MatchingGroupUnchecked, message, member_place(member, length, locate), None));
             continue;
         }
         let failures: Vec<&str> =
@@ -304,14 +342,14 @@ pub(super) fn group_findings(
                 mm(tolerance)
             );
             let measure = Measure::new(deviation.saturating_abs() as f64, tolerance);
-            found(finding(Kind::MatchingGroupLength, message, member_place(member, length, locate), Some(measure)));
+            found(finding(group.id, Some(*member), Kind::MatchingGroupLength, message, member_place(member, length, locate), Some(measure)));
         }
         if let (true, Some(skew), Some(limit)) =
             (failures.contains(&"pair_skew"), entry["pair_skew"]["skew_nm"].as_i64(), entry["pair_skew"]["limit_nm"].as_i64())
         {
             let message = format!("{name}: {label} has {} skew (positive minus negative side), over the {} limit", signed_mm(skew), mm(limit));
             let measure = Measure::new(skew.saturating_abs() as f64, limit);
-            found(finding(Kind::MatchingGroupPairSkew, message, member_place(member, length, locate), Some(measure)));
+            found(finding(group.id, Some(*member), Kind::MatchingGroupPairSkew, message, member_place(member, length, locate), Some(measure)));
         }
     }
 }
