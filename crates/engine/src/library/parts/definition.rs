@@ -103,9 +103,7 @@ impl PartDefinition {
     /// Reopen a pinned project record under the same document cap as the canonical writer.
     /// The separate external source parser still applies its stricter file limit.
     pub(crate) fn read_saved(text: &str) -> Result<Self, String> {
-        if text.len() > crate::persistence::MAX_DOCUMENT_BYTES {
-            return Err("Pinned dependency exceeds its native document limit.".into());
-        }
+        crate::limits::check("document_bytes", crate::persistence::MAX_DOCUMENT_BYTES, text.len())?;
         Self::validate_decoded(serde_json::from_str(text).map_err(|error| error.to_string())?)
     }
 

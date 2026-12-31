@@ -96,7 +96,9 @@ impl LiveEditor<'_> {
         if let Some(blocker) = self.modal_blocker(command) {
             return Some((blocker.message(command), Some(blocker)));
         }
-        if app.parts.is_modal() && !matches!(command, "window.set_catalog_mode" | "window.set_catalog_query" | "window.set_panel") {
+        if app.parts.is_modal()
+            && !matches!(command, "window.set_catalog_collection" | "window.set_catalog_mode" | "window.set_catalog_query" | "window.set_panel")
+        {
             return Some((format!("Close the Parts Catalog or switch it to compact mode before running `{command}`"), None));
         }
         if pcbcraft_engine::replaces_project(command) && app.files.dirty(&app.session) {
@@ -134,7 +136,7 @@ impl Editor for LiveEditor<'_> {
     }
 
     /// Hold commands while an inline edit, dialog, file operation or project close owns the editor, as the
-    /// GUI disables its controls. Catalog mode, search text and panel commands can use its own
+    /// GUI disables its controls. Catalog library, mode, search text and panel commands can use its own
     /// modal controls, including closing the catalog through the same panel command that opened it.
     /// New Project waits for unsaved changes to be saved or
     /// discarded in the editor, which is where the GUI asks.

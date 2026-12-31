@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <title>Mirror vertical</title>
+  <path d="M6 32L12 32M20 32L26 32M34 32L40 32M48 32L54 32" fill="none" stroke="#6f879c" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M50 8L50 28L16 28Z" fill="#b8c3cf"/>
+  <path d="M50 56L50 36L16 36Z" fill="#328bd3"/>
+  <path d="M50 8L50 28L16 28Z" fill="none" stroke="#34465b" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M50 56L50 36L16 36Z" fill="none" stroke="#34465b" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
+</svg>

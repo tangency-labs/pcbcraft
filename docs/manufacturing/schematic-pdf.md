@@ -91,8 +91,9 @@ line or the next text on its row. Zone markers keep their size.
 
 ## Fitted parts and variants
 
-A part that the printed build does not fit is crossed out, and a note in the
-lower left corner of its sheet says what the cross means. In Base these are the
+A part that the printed build does not fit prints in a lighter ink, is crossed
+out, and carries a **DNP** tag after its reference, so it still reads in grayscale.
+A note in the lower left corner of its sheet says what the cross means. In Base these are the
 parts with **Do not populate**. A variant prints the values and fields it
 overrides or takes from a substituted part, and its name stands on every page.
 References to a part, such as `${VALUE}` or `${R1:VALUE}`, show the printed

@@ -14,9 +14,7 @@ use uuid::Uuid;
 /// Allocate one net at the current record count. The collision set also reserves pair UUIDs,
 /// but those do not consume net-record capacity.
 pub(super) fn allocate(net_count: usize, ids: &mut BTreeSet<Uuid>) -> Result<Uuid, CommandError> {
-    if net_count >= MAX_RECORDS {
-        return Err(CommandError::Unavailable("Net identity registry is full.".into()));
-    }
+    crate::limits::check("net_records", MAX_RECORDS, net_count + 1).map_err(CommandError::Unavailable)?;
     for _ in 0..4 {
         let id = crate::fresh_id()?;
         if ids.insert(id) {
