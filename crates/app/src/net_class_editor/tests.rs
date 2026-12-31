@@ -94,6 +94,7 @@ fn new_class_takes_the_focus_and_cancel_keeps_rules_open() {
 #[test]
 fn rules_window_is_resized_by_its_corner_and_remembers_the_size() {
     let mut h = harness(1200.);
+    h.state_mut().automation.observing = true;
     h.state_mut().begin_rules();
     h.run();
     let shown = |h: &Harness<'_, PcbApp>| h.get_all_by_role_and_label(egui::Role::Button, "Close").last().unwrap().rect();
@@ -650,7 +651,7 @@ fn working_voltage_page_authors_inspects_and_flags_review() {
     let saved = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
     let reopened = decode_documents(&saved).unwrap().inspect_electrical_intent(&target).unwrap();
     assert_eq!(reopened, report);
-    click(&mut h, "Cancel");
+    click_footer_close(&mut h);
     h.state_mut().run("edit.undo", &json!({}));
     h.run();
     assert_eq!(h.state().session.project().unwrap().inspect_electrical_intent(&target).unwrap()["intent"]["working_voltage"], declared);
