@@ -25,7 +25,7 @@ fn args(s: &Session, ids: &[Uuid], property: &str, value: impl Into<Value>) -> V
     json!({"ids":ids,"property":property,"value":value,"expected_revision":s.revision()})
 }
 
-/// Preview an edit, apply it, and check that both report the same changes and that only the
+/// Preview an edit, apply it, and check that both report the same changes and counts and that only the
 /// applied edit publishes, as one revision. Returns the changes.
 fn set(s: &mut Session, ids: &[Uuid], property: &str, value: impl Into<Value>) -> Value {
     let mut params = args(s, ids, property, value);
@@ -97,6 +97,9 @@ fn one_width_over_many_tracks_is_one_undo_step() {
     assert_eq!((s.revision(), s.undo.len()), (revision, undo));
 }
 
+/// `max_objects` counts every selected object, including those already at the value. Preview and
+/// apply refuse a selection above the cap without editing any of it, and accept one equal to the
+/// cap with the same counts. A repeat that changes nothing, or a refusal, keeps the Redo history.
 #[test]
 fn property_cap_counts_the_whole_selection_and_repeats_preserve_redo() {
     let (mut s, tracks, vias) = fixture();
@@ -135,6 +138,9 @@ fn property_cap_counts_the_whole_selection_and_repeats_preserve_redo() {
     assert!(view(&s).tracks().iter().all(|track| !track.locked));
 }
 
+/// A malformed `max_objects` is refused. A duplicate, unsuitable or unknown ID and a stale revision
+/// are each reported as such even when the selection also exceeds the cap. The cap in turn is
+/// reported before the lock check that would refuse the resize. Every refusal leaves the session alone.
 #[test]
 fn property_cap_validates_selection_and_revision_before_refusing_a_resize() {
     let (mut s, tracks, vias) = fixture();

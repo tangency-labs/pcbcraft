@@ -366,10 +366,12 @@ fn truncation_marker(value: &Value) -> Value {
     json!({"truncated": true, "bytes": value.to_string().len()})
 }
 
+/// Whether `value` holds exactly the four unsigned `property_edit` counts and nothing else.
 fn is_property_counts(value: &Value) -> bool {
     value.as_object().is_some_and(|map| map.len() == 4) && ["matched", "changed", "already_ok", "refused"].iter().all(|&key| value[key].is_u64())
 }
 
+/// Whether `value` is a truncation marker with valid property counts as its only extra field.
 fn is_property_truncation_marker(value: &Value) -> bool {
     value.as_object().is_some_and(|obj| obj.len() == 3)
         && value["truncated"] == true
@@ -377,6 +379,8 @@ fn is_property_truncation_marker(value: &Value) -> bool {
         && value.get("property_edit").is_some_and(is_property_counts)
 }
 
+/// Whether a step result is already a marker to keep as it is. Only a `pcb.set_property` step
+/// (`property`) may carry counts in its marker.
 fn is_step_result_marker(property: bool, value: &Value) -> bool {
     is_truncation_marker(value) || (property && is_property_truncation_marker(value))
 }
@@ -494,6 +498,11 @@ fn bound_step_error_value(error: &mut Value, compact: bool) {
     *error = Value::Object(bounded);
 }
 
+/// Rebuild a step entry from its known fields, dropping any others and bounding each one kept.
+/// A result that is already a marker, including an engine marker with valid property counts, stays
+/// as it is with its original byte size. So does a result of at most 48 bytes. Any other result
+/// becomes a marker with its encoded size, plus its counts if they are valid and the command is
+/// `pcb.set_property`. `compact_error` reduces an error to its code and size.
 fn bound_step_entry(step: &mut Value, compact_error: bool) {
     let Some(map) = step.as_object() else {
         *step = truncation_marker(step);
@@ -551,6 +560,10 @@ fn select_steps_subset(steps: &[Value], keep: usize, highlight: Option<usize>) -
     selected
 }
 
+/// Shorten each step `result` or `error` larger than [`BATCH_STEP_RESULT_LIMIT`]. A larger result
+/// becomes a marker with its encoded size, plus its counts if they are valid and the command is
+/// `pcb.set_property`. Smaller results and existing markers, including engine markers with valid
+/// property counts, stay as they are with their original byte size.
 fn enforce_step_payload_limits(body: &mut Value, is_error: bool) {
     let Some(steps) = batch_steps_mut(body, is_error) else {
         return;
