@@ -168,6 +168,21 @@ impl Project {
         self.junctions.iter().map(|(&id, &point)| (id, point))
     }
 
+    /// Pins contribute one connection of their own. Yield each pin shared by at least two
+    /// wire ends once, with the first attached wire for styling. Match endpoint identities
+    /// so an unrelated route crossing the pin cannot add a dot.
+    pub fn pin_junctions(&self) -> impl Iterator<Item = (WireEndpoint, &Wire)> {
+        let mut pins = BTreeMap::new();
+        for wire in self.wires() {
+            for end in wire.endpoints() {
+                if matches!(end, WireEndpoint::Terminal(_) | WireEndpoint::SheetPin(_)) {
+                    pins.entry(end).and_modify(|(_, shared)| *shared = true).or_insert((wire, false));
+                }
+            }
+        }
+        pins.into_iter().filter_map(|(end, (wire, shared))| shared.then_some((end, wire)))
+    }
+
     /// Resolve the drawn polyline, adapting the end legs when a connected symbol moves or rotates.
     pub fn wire_path(&self, wire: &Wire) -> Vec<Point> {
         let [Some(from), Some(to)] = wire.endpoints.map(|end| self.endpoint_position(end)) else {
