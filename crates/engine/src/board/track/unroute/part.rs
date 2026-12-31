@@ -915,10 +915,8 @@ fn interval_within_pad(pad_contour: &PadContour, seg_a: [Point; 2], r_a: f64, se
         })
     };
     let sample = |t: f64| {
-        let p = (
-            seg_a[0].x_nm as f64 + t * (seg_a[1].x_nm - seg_a[0].x_nm) as f64,
-            seg_a[0].y_nm as f64 + t * (seg_a[1].y_nm - seg_a[0].y_nm) as f64,
-        );
+        let p =
+            (seg_a[0].x_nm as f64 + t * (seg_a[1].x_nm - seg_a[0].x_nm) as f64, seg_a[0].y_nm as f64 + t * (seg_a[1].y_nm - seg_a[0].y_nm) as f64);
         contact_witness_point(p, r_a, seg_b, r_b)
     };
     pad_contour.covers_point(sample(t0)) && pad_contour.covers_point(sample(t1)) && (t0 == t1 || pad_contour.covers_point(sample(0.5 * (t0 + t1))))
