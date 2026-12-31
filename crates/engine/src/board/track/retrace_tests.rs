@@ -2640,3 +2640,85 @@ fn retrace_exact_match_viability_recovers_shrink_after_provisional_growth_reopen
         assert_eq!(segment(&shown, trunk_c)["stop"], json!({"reason":"attachment","blocker":branch_b}), "{shown}");
     }
 }
+
+/// A header whose plated pads are open 0.3 mm beyond their copper on both faces, and a track from
+/// its first pad that ends in the opening of the second without touching that pad's copper.
+fn plated_mask_opening() -> (Session, Uuid) {
+    let (mut s, board, front) = fixture(300_000);
+    for x_nm in [0, 15_000_000] {
+        s.apply(crate::PLACE_RESISTOR, &json!({"x_nm":x_nm,"y_nm":0,"expected_revision":s.revision()})).unwrap();
+    }
+    let symbols: Vec<_> = s.project().unwrap().symbols().iter().map(|symbol| symbol.id()).collect();
+    for terminal in ["1", "2"] {
+        let [from, to] = [0, 1].map(|index| json!({"symbol":symbols[index],"terminal":terminal}));
+        s.apply(crate::CONNECT_PINS, &json!({"from":from,"to":to,"expected_revision":s.revision()})).unwrap();
+    }
+    let components: Vec<_> = s.project().unwrap().components().map(|component| component.id()).collect();
+    for (component, x_nm) in components.iter().zip([0, 15_000_000]) {
+        let assign = json!({"component":component,"library":"basic-components","definition":"header-1x02-254","definition_revision":3,
+            "mapping":{"1":"1","2":"2"},"expected_revision":s.revision()});
+        s.apply(crate::ASSIGN_FOOTPRINT, &assign).unwrap();
+        s.apply(crate::PLACE_ASSIGNED_FOOTPRINT, &json!({"component":component,"x_nm":x_nm,"y_nm":0,"expected_revision":s.revision()})).unwrap();
+    }
+    s.apply(crate::board::update::INITIALIZE_BASELINE, &json!({"expected_revision":s.revision()})).unwrap();
+    let mut project = s.snapshot().unwrap();
+    for definition in Arc::make_mut(&mut Arc::make_mut(&mut project).board).definitions.values_mut() {
+        Arc::make_mut(definition).process = Some(Process { mask_margin_nm: Some(300_000), ..Process::default() });
+    }
+    s.open_snapshot(project);
+    let [own, foreign] = ["1", "2"].map(|number| {
+        let footprint = view(&s).footprints().min_by_key(|footprint| footprint.pads[0].center.x_nm).unwrap();
+        footprint.pads.iter().find(|pad| pad.number == number).unwrap().center
+    });
+    let exposed = add(&mut s, board, front, 300_000, &[(own.x_nm, own.y_nm), (foreign.x_nm, foreign.y_nm + 1_300_000)])[0];
+    (s, exposed)
+}
+
+/// The kinds of the findings that the design gate calls new when `s` becomes `next`.
+fn gate_findings(s: &Session, next: &Arc<crate::Project>) -> Vec<Option<crate::board::drc::Kind>> {
+    use std::{
+        pin::pin,
+        sync::atomic::AtomicBool,
+        task::{Context, Poll, Waker},
+    };
+    let snapshot = s.snapshot().unwrap();
+    let source = crate::board::work::Source {
+        fill_authority: snapshot.fill_authority(),
+        fill_slot_stamp: None,
+        session: Arc::new(()),
+        opening: 0,
+        revision: s.revision(),
+        target: view(s).target,
+        effective: view(s).effective_rules(),
+        snapshot,
+    };
+    let (canceled, host) = (AtomicBool::new(false), super::host_fill::HostFill::default());
+    let mut gate = super::design_gate::DesignGate::new(&source, &canceled, &host, "Canceled.");
+    let mut findings = pin!(gate.new_findings(next));
+    loop {
+        if let Poll::Ready(found) = findings.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
+            return found.unwrap().into_iter().map(|finding| finding.kind).collect();
+        }
+    }
+}
+
+/// A plated pad is open on both faces under one name. A bridge that leaves its front opening does
+/// not excuse a new one in the back opening, while a narrower track in the same opening is no news.
+#[test]
+fn a_mask_bridge_on_the_other_face_is_a_new_finding() {
+    let (mut s, exposed) = plated_mask_opening();
+    let board = view(&s).target.board;
+    let back = super::tests::copper_layers(&s)[1];
+    assert_eq!(counts(&mut s, board)["solder_mask_bridge"], 1);
+
+    let narrower = with_width(&s, exposed, 200_000);
+    assert_eq!(gate_findings(&s, &narrower.snapshot().unwrap()), []);
+
+    let mut moved = s.snapshot().unwrap();
+    let tracks = &mut Arc::make_mut(&mut Arc::make_mut(&mut moved).board).tracks;
+    tracks.iter_mut().find(|track| track.id == exposed).unwrap().layer = back;
+    let mut other_face = Session::default();
+    other_face.open_snapshot(moved.clone());
+    assert_eq!(counts(&mut other_face, board)["solder_mask_bridge"], 1);
+    assert_eq!(gate_findings(&s, &moved), [Some(crate::board::drc::Kind::SolderMaskBridge)]);
+}

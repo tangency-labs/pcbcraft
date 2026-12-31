@@ -221,6 +221,21 @@ impl Names<'_> {
         straight.or_else(|| self.view.arc_tracks().iter().find(|arc| arc.id == id).map(|arc| arc.layer))
     }
 
+    /// What a finding is compared by. Two findings can only be the same one when their keys are
+    /// equal. The key holds the kind, the parallel rule or solder-mask face the finding came from,
+    /// the layer it was measured on, and names that depend on the kind:
+    /// - an unrouted net: its nets, because the pads a missing line joins are a choice;
+    /// - a parallel run: both nets and the layers of its tracks;
+    /// - a short or solder-mask bridge: its pads, vias, holes and drawings, or all its items when it
+    ///   has only tracks and zones;
+    /// - a zone that misses a connection: the zone;
+    /// - any other kind: all its items.
+    ///
+    /// All items of a parallel run, all nets and items of a short or bridge, and the other items of
+    /// a zone finding are members: they may go but not be added. A parallel run may get shorter but
+    /// not longer (see [`Identity::continues`]).
+    /// Item names go through `aliases` first, so tracks that an edit merges or replaces compare
+    /// equal. Pads and other fixed items, and the items of a zone finding, keep their own names.
     fn identity(&self, finding: &Violation) -> Identity {
         let nets = || finding.nets.iter().map(|net| net.net.to_string()).collect::<BTreeSet<_>>();
         let named = || finding.items.iter().map(|item| self.aliases.get(item).unwrap_or(item).clone()).collect::<BTreeSet<_>>();
@@ -242,7 +257,12 @@ impl Names<'_> {
             Kind::ZoneDisconnected => (finding.items.iter().take(1).cloned().collect(), finding.items.iter().skip(1).cloned().collect()),
             _ => (named(), BTreeSet::new()),
         };
-        let rule = if let Origin::Parallel(index) = finding.origin { index.to_string() } else { String::new() };
+        let rule = match finding.origin {
+            Origin::Parallel(index) => index.to_string(),
+            // A through-hole pad is open on both faces, so its name does not tell them apart.
+            Origin::MaskFace(side) => format!("{side:?}"),
+            _ => String::new(),
+        };
         let layer = finding.measure.and_then(|measure| measure.layer).map(|layer| layer.to_string()).unwrap_or_default();
         let names = names.into_iter().collect::<Vec<_>>().join(" ");
         let length_nm = finding.measure.filter(|_| finding.kind == Kind::ParallelRun).map_or(0, |measure| measure.value);

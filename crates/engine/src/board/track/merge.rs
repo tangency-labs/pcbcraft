@@ -349,6 +349,40 @@ async fn plan(project: &Project, view: BoardView<'_>, selected: &BTreeSet<Uuid>)
     plan
 }
 
+/// How far the kept spans of one sweep reach along the line, by board-local net. Kept spans never
+/// start after the span being placed, so one that reaches its far end covers it.
+#[derive(Default)]
+struct Reach {
+    /// `(board-local net, far end, index)` of every kept span.
+    by_net: BTreeSet<(Option<usize>, i128, usize)>,
+    /// `(far end, index)` of every kept span.
+    all: BTreeSet<(i128, usize)>,
+}
+
+impl Reach {
+    fn insert(&mut self, net: Option<usize>, high_t: i128, index: usize) {
+        self.by_net.insert((net, high_t, index));
+        self.all.insert((high_t, index));
+    }
+
+    fn remove(&mut self, net: Option<usize>, high_t: i128, index: usize) {
+        self.by_net.remove(&(net, high_t, index));
+        self.all.remove(&(high_t, index));
+    }
+
+    /// The kept span that can absorb a span on `net` ending at `high_t`. A span with a net takes
+    /// a cover on its own net first, then one without a net; a span without a net takes any.
+    fn covering(&self, net: Option<usize>, high_t: i128) -> Option<usize> {
+        if net.is_none() {
+            return self.all.last().filter(|&&(high, _)| high >= high_t).map(|&(_, index)| index);
+        }
+        [net, None].into_iter().find_map(|net| {
+            let &(_, high, index) = self.by_net.range((net, i128::MIN, 0)..=(net, i128::MAX, usize::MAX)).next_back()?;
+            (high >= high_t).then_some(index)
+        })
+    }
+}
+
 /// The layer, width and board copper shared by every span of one line.
 struct Join<'a> {
     layer: Uuid,
@@ -361,9 +395,10 @@ struct Join<'a> {
 
 impl Join<'_> {
     /// Merge the spans of one line until none can merge, returning whether any span merged.
-    /// Each pass sweeps the spans in order along the line, tracking the furthest-reaching kept
-    /// span and indexing kept spans by their far end. A span covered by the furthest-reaching
-    /// kept span is absorbed into it; otherwise a span starting at any earlier kept span's far
+    /// Each pass sweeps the spans in order along the line, indexing kept spans by their far end
+    /// and by how far each board-local net reaches (see [`Reach`]). A span covered by a kept span
+    /// without a conflicting board-local net is absorbed into it, even when a span of another net
+    /// lies between them; otherwise a span starting at any earlier kept span's far
     /// end joins that span when `continues_straight` holds and the shared end is free (see
     /// [`Self::free_end`]). Every merge removes a span, so the passes end; a later pass absorbs
     /// any intermediate overlapping spans now covered by the extended run and adds joins that
@@ -375,32 +410,33 @@ impl Join<'_> {
             let mut merged = false;
             let mut kept: Vec<Span> = Vec::with_capacity(spans.len());
             let mut by_high: BTreeMap<i128, usize> = BTreeMap::new();
-            let mut furthest = 0usize;
+            let mut reach = Reach::default();
             for span in spans.drain(..) {
                 yield_unit().await;
-                if !kept.is_empty() {
-                    if span.high_t <= kept[furthest].high_t && self.compatible_local_nets(&kept[furthest], &span) {
-                        self.absorb(&mut kept[furthest], span, ends, removed);
-                        merged = true;
-                        continue;
-                    }
-                    if let Some(&idx) = by_high.get(&span.low_t)
-                        && continues_straight(kept[idx].low, kept[idx].high, span.high)
-                        && self.compatible_local_nets(&kept[idx], &span)
-                        && self.free_end(kept[idx].high, ends).await
-                    {
-                        by_high.remove(&span.low_t);
-                        self.absorb(&mut kept[idx], span, ends, removed);
-                        by_high.insert(kept[idx].high_t, idx);
-                        furthest = idx;
-                        merged = true;
-                        continue;
-                    }
+                if let Some(idx) = reach.covering(self.local_net(&span), span.high_t) {
+                    reach.remove(self.local_net(&kept[idx]), kept[idx].high_t, idx);
+                    self.absorb(&mut kept[idx], span, ends, removed);
+                    reach.insert(self.local_net(&kept[idx]), kept[idx].high_t, idx);
+                    merged = true;
+                    continue;
+                }
+                if let Some(&idx) = by_high.get(&span.low_t)
+                    && continues_straight(kept[idx].low, kept[idx].high, span.high)
+                    && self.compatible_local_nets(&kept[idx], &span)
+                    && self.free_end(kept[idx].high, ends).await
+                {
+                    by_high.remove(&span.low_t);
+                    reach.remove(self.local_net(&kept[idx]), kept[idx].high_t, idx);
+                    self.absorb(&mut kept[idx], span, ends, removed);
+                    by_high.insert(kept[idx].high_t, idx);
+                    reach.insert(self.local_net(&kept[idx]), kept[idx].high_t, idx);
+                    merged = true;
+                    continue;
                 }
                 let idx = kept.len();
                 by_high.insert(span.high_t, idx);
+                reach.insert(self.local_net(&span), span.high_t, idx);
                 kept.push(span);
-                furthest = idx;
             }
             *spans = kept;
             if !merged {
@@ -450,13 +486,15 @@ impl Join<'_> {
 
     /// Whether two spans do not carry conflicting board-local net assignments.
     fn compatible_local_nets(&self, a: &Span, b: &Span) -> bool {
-        match (
-            a.local_net_carrier.and_then(|id| self.project.board.local_nets.copper(id)),
-            b.local_net_carrier.and_then(|id| self.project.board.local_nets.copper(id)),
-        ) {
+        match (self.local_net(a), self.local_net(b)) {
             (Some(na), Some(nb)) => na == nb,
             _ => true,
         }
+    }
+
+    /// The board-local net assigned to a merged run, if any.
+    fn local_net(&self, span: &Span) -> Option<usize> {
+        span.local_net_carrier.and_then(|id| self.project.board.local_nets.copper(id))
     }
 }
 

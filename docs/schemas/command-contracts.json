@@ -25700,6 +25700,33 @@
     "pcb.retrace_tracks": {
       "params": {
         "additionalProperties": false,
+        "anyOf": [
+          {
+            "not": {
+              "required": [
+                "reviewed"
+              ]
+            },
+            "properties": {
+              "dry_run": {
+                "const": true
+              }
+            },
+            "required": [
+              "dry_run"
+            ]
+          },
+          {
+            "properties": {
+              "dry_run": {
+                "const": false
+              }
+            },
+            "required": [
+              "reviewed"
+            ]
+          }
+        ],
         "oneOf": [
           {
             "required": [
@@ -25724,6 +25751,7 @@
         ],
         "properties": {
           "all_routes": {
+            "const": true,
             "type": "boolean"
           },
           "board": {

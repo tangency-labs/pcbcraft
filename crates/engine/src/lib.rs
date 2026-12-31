@@ -3201,6 +3201,13 @@ impl Command {
         }
         if self.id == RETRACE_TRACKS {
             schema["oneOf"] = json!([{"required":["tracks"]},{"required":["target"]},{"required":["targets"]},{"required":["all_routes"]}]);
+            // The selector is a flag that can only be set, never turned off.
+            schema["properties"]["all_routes"]["const"] = json!(true);
+            // A preview takes no reviewed changes; an apply needs them.
+            schema["anyOf"] = json!([
+                {"required":["dry_run"],"properties":{"dry_run":{"const":true}},"not":{"required":["reviewed"]}},
+                {"required":["reviewed"],"properties":{"dry_run":{"const":false}}}
+            ]);
         }
         if self.id == STRAIGHTEN_TRACKS {
             schema["oneOf"] = json!([{"required": ["tracks"]}, {"required": ["target"]}]);

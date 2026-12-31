@@ -237,6 +237,16 @@ fn segments_intersect_or_touch(a: Point, b: Point, c: Point, d: Point) -> bool {
     point_on_segment(c, a, b) || point_on_segment(d, a, b) || point_on_segment(a, c, d) || point_on_segment(b, c, d)
 }
 
+/// Where the segments `a`–`b` and `c`–`d` meet, unless they are parallel or apart.
+fn crossing_point(a: Point, b: Point, c: Point, d: Point) -> Option<[f64; 2]> {
+    let (from, to) = (cross_i128(a, b, c), cross_i128(a, b, d));
+    if from == to || !segments_intersect_or_touch(a, b, c, d) {
+        return None;
+    }
+    let along = from as f64 / (from - to) as f64;
+    Some([c.x_nm as f64 + (d.x_nm - c.x_nm) as f64 * along, c.y_nm as f64 + (d.y_nm - c.y_nm) as f64 * along])
+}
+
 /// Stable bottom-up merge sort yielding every `WORK_CHUNK` comparisons/writes so large
 /// track or obstacle lists never starve cooperative polling.
 async fn merge_sort_by_key_async<T: Copy, K: Ord, F: FnMut(&T) -> K>(mut items: Vec<T>, mut key: F) -> Vec<T> {
@@ -626,8 +636,11 @@ impl<'a> GlossContext<'a> {
     /// Whether replacing `old_slice` with `cand` (sharing endpoints) sweeps over no obstacle
     /// point on `chain.layer`, keeping the route in the same homotopy class. Source copper
     /// already removed from the working overlay by an earlier glossed chain is skipped; that
-    /// chain's replacement vertices come from `glossed_points` instead. Queries only obstacle
-    /// points inside the swept loop's X range so large boards avoid per-chain full scans.
+    /// chain's replacement vertices come from `glossed_points` instead. Pads, vias and other
+    /// copper touching an end of the chain are skipped whole. Of a track attached there only an
+    /// end that is the chain's own end is skipped: its midpoint and other end must stay outside
+    /// the loop. Queries only obstacle points inside the swept loop's X range so large boards
+    /// avoid per-chain full scans.
     async fn homotopy_clear(&self, chain: &Chain, chain_src: &BTreeSet<usize>, old_slice: &[Point], cand: &[Point], steps: &mut usize) -> bool {
         if old_slice.len() < 2 || cand.len() < 2 {
             return true;
@@ -685,7 +698,9 @@ impl<'a> GlossContext<'a> {
                     continue;
                 }
                 let object = &self.query.objects()[idx];
-                if object.contour.overlaps_segment(start, start, half) || object.contour.overlaps_segment(end, end, half) {
+                if object.kind != ObjectKind::Track
+                    && (object.contour.overlaps_segment(start, start, half) || object.contour.overlaps_segment(end, end, half))
+                {
                     continue;
                 }
                 if strictly_inside_loop_async(pt, &loop_pts, steps).await {
@@ -718,12 +733,14 @@ impl<'a> GlossContext<'a> {
 
     /// Whether a single posture leg `a`–`b` satisfies footprint rule areas (`Restriction::Tracks`),
     /// clearance, hole-to-copper spacing, net isolation, and board outline edge clearance against
-    /// the current overlay.
-    async fn leg_clear(&self, layer: Uuid, width_nm: i64, first_src: usize, chain_island: usize, a: Point, b: Point) -> Result<bool, CommandError> {
+    /// the current overlay. Copper already connected to `chain` may touch the leg, except a track
+    /// whose centerline meets it away from both ends of the chain: that adds a second contact.
+    async fn leg_clear(&self, chain: &Chain, first_src: usize, chain_island: usize, a: Point, b: Point) -> Result<bool, CommandError> {
+        let (layer, half) = (chain.layer, chain.width_nm as f64 / 2.);
         if !Posture::Diagonal.allows(a, b) {
             return Ok(false);
         }
-        let contour = Contour::capsule(a, b, width_nm as f64 / 2.);
+        let contour = Contour::capsule(a, b, half);
         let nets = &self.query.objects()[first_src].intended_nets;
         if self.query.authority().restricted_area(&contour, &[layer], Restriction::Tracks, nets)?.is_some() {
             return Ok(false);
@@ -742,6 +759,16 @@ impl<'a> GlossContext<'a> {
                 ObstacleId::Added(id) => self.added_islands.get(&id).copied().unwrap_or(object.island),
             };
             if !object.mechanical && !decision.conflicting_nets && object_island == chain_island {
+                let is_track = object.kind == ObjectKind::Track || matches!(decision.obstacle, ObstacleId::Added(_));
+                if is_track
+                    && let Some([start, end]) = object.contour.track_centerline()
+                    && let Some([x, y]) = crossing_point(a, b, start, end)
+                    && [chain.vertices[0], chain.vertices[chain.vertices.len() - 1]]
+                        .iter()
+                        .all(|anchor| (x - anchor.x_nm as f64).hypot(y - anchor.y_nm as f64) > half + object.contour.radius)
+                {
+                    return Ok(false);
+                }
                 continue;
             }
             if decision.conflicting_nets || decision.clearance_violation || decision.touches {
@@ -910,7 +937,7 @@ impl<'a> GlossContext<'a> {
                         let mut all_clear = true;
                         for leg in cand.windows(2) {
                             yield_unit().await;
-                            match self.leg_clear(chain.layer, chain.width_nm, first_src, chain_island, leg[0], leg[1]).await {
+                            match self.leg_clear(chain, first_src, chain_island, leg[0], leg[1]).await {
                                 Ok(true) => {}
                                 Ok(false) => {
                                     all_clear = false;

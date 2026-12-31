@@ -551,3 +551,52 @@ fn merge_tracks_defers_track_id_validation_and_candidate_preparation_off_editor_
     assert_eq!(report.unwrap()["merge_tracks"]["changed"], json!(true));
     assert_eq!(tests::view(&s).tracks().len(), 1);
 }
+
+/// A span kept apart by its own board-local net does not hide an earlier span that covers a later
+/// one on the same net. The outer span takes the later one and leaves the middle one alone.
+#[test]
+fn covered_span_merges_past_a_span_on_another_local_net() {
+    use crate::board::local_nets::{LocalNets, Row};
+    let mut s = tests::routed_fixture();
+    let front = tests::copper_layers(&s)[0];
+    let y = 40 * MM;
+    let spans = [(0, 10), (1, 2), (3, 4)].map(|(from, to)| [at(from * MM, y), at(to * MM, y)]);
+    let [outer, other, inner] = spans.map(|[from, to]| {
+        let before = all_tracks(&s);
+        add(&mut s, front, DEFAULT_WIDTH_NM, &[from, to]);
+        all_tracks(&s).into_iter().find(|id| !before.contains(id)).unwrap()
+    });
+    let mut project = s.project().unwrap().clone();
+    let native = std::sync::Arc::make_mut(&mut project.board);
+    let rows = vec![
+        Row::Net { id: 1, name: "FIRST".into() },
+        Row::Copper { object: outer, net: 1 },
+        Row::Copper { object: inner, net: 1 },
+        Row::Net { id: 2, name: "SECOND".into() },
+        Row::Copper { object: other, net: 2 },
+    ];
+    native.local_nets = std::sync::Arc::new(LocalNets::from_rows(rows, native).unwrap());
+    s.open_snapshot(std::sync::Arc::new(project));
+    let net = |s: &Session, id: Uuid| s.project().unwrap().board.local_nets.copper(id);
+    let (first, second) = (net(&s, outer), net(&s, other));
+    assert!(first.is_some() && second.is_some() && first != second);
+    let before = encode_documents(s.snapshot().unwrap()).unwrap();
+
+    let report = merge(&mut s, &[outer, other, inner], false);
+    assert_eq!(report["changed"], true, "{report}");
+    let kept = outer.min(inner);
+    assert_eq!(report["removed"], json!([outer.max(inner)]));
+    let tracks = tests::view(&s).tracks().to_vec();
+    assert_eq!(tracks.len(), 2);
+    for (id, [from, to], local) in [(kept, spans[0], first), (other, spans[1], second)] {
+        let track = tracks.iter().find(|track| track.id == id).unwrap();
+        assert_eq!(ends(track.start, track.end), ends(from, to));
+        assert_eq!(net(&s, id), local);
+    }
+
+    let revision = s.revision();
+    assert_eq!(merge(&mut s, &[kept, other], false)["changed"], false);
+    assert_eq!(s.revision(), revision);
+    s.apply("edit.undo", &json!({})).unwrap();
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), before);
+}

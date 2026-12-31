@@ -1385,3 +1385,51 @@ fn gloss_refuses_a_thermal_finding_that_replaces_another() {
         assert_eq!(history, (s.revision(), s.undo.len()));
     }
 }
+
+/// A detour from `anchor` 10 mm up, across and down to `end`, and an unselected branch from the
+/// same anchor to `far`. Returns the session, the detour's tracks and the branch.
+fn branched_detour(anchor: Point, end: Point, far: Point) -> (Session, Vec<Uuid>, Uuid) {
+    let mut s = tests::routed_fixture();
+    let front = tests::copper_layers(&s)[0];
+    let top = anchor.y_nm + 10 * MM;
+    add(&mut s, front, DEFAULT_WIDTH_NM, &[anchor, at(anchor.x_nm, top), at(end.x_nm, top), end]);
+    let selected = all_tracks(&s);
+    add(&mut s, front, DEFAULT_WIDTH_NM, &[anchor, far]);
+    let branch = all_tracks(&s).into_iter().find(|id| !selected.contains(id)).unwrap();
+    (s, selected, branch)
+}
+
+/// A shortcut never encloses a branch that leaves an end of the chain and stops inside the detour.
+#[test]
+fn gloss_does_not_enclose_a_branch_attached_to_the_chain_end() {
+    let (anchor, end) = (at(0, 50 * MM), at(10 * MM, 50 * MM));
+    let straight = |s: &Session| {
+        let direct = |track: &Track| (track.start == anchor && track.end == end) || (track.start == end && track.end == anchor);
+        tests::view(s).tracks().iter().any(direct)
+    };
+    // A branch pointing away from the detour leaves the straight shortcut free.
+    let (mut s, selected, _) = branched_detour(anchor, end, at(-4 * MM, 46 * MM));
+    gloss(&mut s, &selected, "strong", false);
+    assert!(straight(&s));
+
+    let (mut s, selected, branch) = branched_detour(anchor, end, at(4 * MM, 54 * MM));
+    gloss(&mut s, &selected, "strong", false);
+    assert!(!straight(&s), "the straight shortcut would enclose the branch");
+    assert!(all_tracks(&s).contains(&branch));
+}
+
+/// A shortcut never crosses a branch that leaves an end of the chain, whether or not the branch
+/// has its midpoint inside the detour.
+#[test]
+fn gloss_does_not_cross_a_branch_attached_to_the_chain_end() {
+    let (anchor, end) = (at(0, 50 * MM), at(10 * MM, 52 * MM));
+    for far in [at(12 * MM, 51 * MM), at(40 * MM, 55 * MM)] {
+        let (mut s, selected, branch) = branched_detour(anchor, end, far);
+        gloss(&mut s, &selected, "strong", false);
+        let tracks = tests::view(&s).tracks().to_vec();
+        let own = tracks.iter().find(|track| track.id == branch).unwrap();
+        for track in tracks.iter().filter(|track| track.id != branch && track.start != anchor && track.end != anchor) {
+            assert!(segment_distance(own.start, own.end, track.start, track.end) > 0., "{track:?} crosses the branch to {far:?}");
+        }
+    }
+}

@@ -685,16 +685,16 @@ fn bridge_violation(view: BoardView<'_>, intent: &crate::board::via_nets::Member
         [first] => *first,
         [] => Point { x_nm: 0, y_nm: 0 },
     };
-    let face = if side == 0 { "Front" } else { "Back" };
+    let face = if side == 0 { crate::board::setup::Side::Front } else { crate::board::setup::Side::Back };
     let labels: Vec<_> = nets
         .iter()
         .map(|net| if net.name.is_empty() { format!("net {}", net.net + 1) } else { format!("{} (net {})", net.name, net.net + 1) })
         .collect();
     let items = component.items.into_iter().map(|item| item.to_string()).collect();
     Violation {
-        origin: super::Origin::Standard,
+        origin: super::Origin::MaskFace(face),
         kind: Kind::SolderMaskBridge,
-        message: format!("{face} solder-mask opening exposes copper of different nets {}", labels.join(", ")),
+        message: format!("{face:?} solder-mask opening exposes copper of different nets {}", labels.join(", ")),
         at,
         items,
         clearance: None,

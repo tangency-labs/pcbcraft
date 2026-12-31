@@ -4922,7 +4922,7 @@ export interface CommandSignatures {
     });
   }): unknown;
   "pcb.retrace_tracks"(options: ({
-    "all_routes"?: boolean;
+    "all_routes"?: true;
     "board": string;
     "dry_run"?: boolean;
     "expected_revision": number;
@@ -5057,10 +5057,21 @@ export interface CommandSignatures {
     })>;
     "tracks"?: never;
   } | {
-    "all_routes": boolean;
+    "all_routes": true;
     "target"?: never;
     "targets"?: never;
     "tracks"?: never;
+  }) & ({
+    "dry_run": true;
+    "reviewed"?: never;
+  } | {
+    "dry_run"?: false;
+    "reviewed": Record<string, {
+      "new_width_nm": number;
+      "old_width_nm": number;
+      "requested_width_nm": number;
+      "revision": number;
+    }>;
   }))): unknown;
   "pcb.round_track_corners"(options: ({
     "board"?: string;
