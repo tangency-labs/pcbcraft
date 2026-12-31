@@ -804,6 +804,40 @@ Placing footprints drags no tracks, so `pcb.place_footprint`,
 footprint the command placed, also two of one group, in the same form and with the same
 limit. The placement is still made.
 
+## Placed pad properties
+
+`pcb.set_pad_properties` replaces the properties of one pad on one placed
+footprint, or resets them with `properties: null`. It is the command behind
+**Pad Properties** in PCB Layout. `properties` is the complete pad, in integer
+nanometres and whole degrees:
+
+```json
+{
+  "footprint": "footprint-1",
+  "pad": "1",
+  "properties": {
+    "number": "1",
+    "center": {"x_nm": -825000, "y_nm": 0},
+    "width_nm": 800000,
+    "height_nm": 950000,
+    "rotation": 0,
+    "shape": "rectangle",
+    "copper": "component_side"
+  },
+  "expected_revision": 12
+}
+```
+
+All seven properties in the example are required. `number`, `center` and
+`copper` must match the pad in the footprint definition. The remaining
+properties are optional; leave one out instead of sending null. An optional
+property that you leave out is removed from the pad, so repeat the ones to keep.
+`describe_command` lists the properties, and `$defs/pad` in the
+[footprint schema](../schemas/footprint-v26.schema.json) defines their structure.
+
+A refusal names all missing required properties, the property that can't be
+read, or the geometry rule the pad breaks.
+
 ## Placing a footprint next to a pad
 
 `pcb.place_near_pad` moves one footprint next to a pad of another footprint, so
