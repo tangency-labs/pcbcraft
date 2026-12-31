@@ -18,7 +18,7 @@ use pcbcraft_engine::board::{
 use serde_json::json;
 
 /// Preserve exact stored nanometers when a rounded display string has not been edited.
-#[derive(Debug)]
+#[derive(Clone, Debug, PartialEq)]
 struct Length {
     original: Option<i64>,
     initial: String,
@@ -43,7 +43,7 @@ impl Length {
 }
 
 /// Ply text fields retain partial input and exact unedited dimensions for the lifetime of a draft.
-#[derive(Debug)]
+#[derive(Clone, Debug, PartialEq)]
 struct PlyFields {
     resin: String,
     nominal: Length,
@@ -59,11 +59,13 @@ impl PlyFields {
 }
 
 /// A draft retains every material/construction field while exposing names and finished thickness.
-#[derive(Debug)]
+#[derive(Clone, Debug, PartialEq)]
 struct Candidate {
     setup: BoardSetup,
     names: Vec<String>,
     thickness: Vec<Length>,
+    finished: Length,
+    finished_tolerance: Length,
     material_labels: Vec<String>,
     enabled: Vec<bool>,
     constructions: Vec<Option<Construction>>,
@@ -96,11 +98,17 @@ impl Candidate {
             .iter()
             .map(|s| if let Stratum::Dielectric { construction, .. } = s { construction.clone() } else { None })
             .collect();
+        let finished = Length::new(setup.stackup().finished_thickness_nm, unit);
+        let finished_tolerance = Length::new(setup.stackup().finished_thickness_tolerance_nm, unit);
         let tolerance = setup
             .stackup()
             .strata
             .iter()
-            .map(|s| Length::new(if let Stratum::Dielectric { thickness_tolerance_nm, .. } = s { *thickness_tolerance_nm } else { None }, unit))
+            .map(|s| match s {
+                Stratum::Copper { thickness_tolerance_nm, .. } | Stratum::Dielectric { thickness_tolerance_nm, .. } => {
+                    Length::new(*thickness_tolerance_nm, unit)
+                }
+            })
             .collect();
         let materials = setup.materials().to_vec();
         let plies = setup
@@ -114,7 +122,22 @@ impl Candidate {
         let roles = setup.stackup().strata.iter().map(|s| if let Stratum::Copper { role, .. } = s { *role } else { None }).collect();
         let groups = setup.stackup().layer_groups.clone();
         let masks = [Side::Front, Side::Back].map(|side| solder_mask::Fields::new(setup.solder_mask(side), unit));
-        Self { setup, names, thickness, material_labels, enabled, constructions, roles, groups, tolerance, materials, plies, masks }
+        Self {
+            setup,
+            names,
+            thickness,
+            finished,
+            finished_tolerance,
+            material_labels,
+            enabled,
+            constructions,
+            roles,
+            groups,
+            tolerance,
+            materials,
+            plies,
+            masks,
+        }
     }
     /// Build and validate the complete candidate, preserving layer identities, pinned materials,
     /// construction, tolerances and fields not edited by this first graphical form.
@@ -132,6 +155,14 @@ impl Candidate {
         });
         value["materials"] = json!(self.materials);
         value["stackup"]["layer_groups"] = json!(self.groups);
+        for (key, length) in [("finished_thickness_nm", &self.finished), ("finished_thickness_tolerance_nm", &self.finished_tolerance)] {
+            let stackup = value["stackup"].as_object_mut().ok_or("Invalid stackup draft")?;
+            if let Some(n) = length.value(unit)? {
+                stackup.insert(key.into(), json!(n));
+            } else {
+                stackup.remove(key);
+            }
+        }
         for (fields, side) in self.masks.iter().zip(["front", "back"]) {
             let stackup = value["stackup"].as_object_mut().ok_or("Invalid stackup draft")?;
             match fields.value(side, unit)? {
@@ -148,6 +179,11 @@ impl Candidate {
                 None => {
                     entry.remove("thickness_nm");
                 }
+            }
+            if let Some(n) = self.tolerance[i].value(unit)? {
+                entry.insert("thickness_tolerance_nm".into(), json!(n));
+            } else {
+                entry.remove("thickness_tolerance_nm");
             }
             if matches!(self.setup.stackup().strata[i], Stratum::Copper { .. }) {
                 if let Some(role) = self.roles[i] {
@@ -177,14 +213,6 @@ impl Candidate {
                         entry.remove("construction");
                     }
                 }
-                match self.tolerance[i].value(unit)? {
-                    Some(n) => {
-                        entry.insert("thickness_tolerance_nm".into(), json!(n));
-                    }
-                    None => {
-                        entry.remove("thickness_tolerance_nm");
-                    }
-                }
                 let material = &self.material_labels[i];
                 if material.is_empty() {
                     entry.remove("material");
@@ -207,6 +235,7 @@ pub(super) struct Edit {
     original_copper: u64,
     rules: Option<Box<crate::board_rules::Edit>>,
     classes: Option<Box<crate::net_class_editor::Edit>>,
+    initial_silkscreen: pcbcraft_engine::board::silkscreen::Settings,
     silkscreen: [Length; 3],
     text_readability: pcbcraft_engine::board::silkscreen::TextReadability,
     candidate: Candidate,
@@ -221,6 +250,11 @@ pub(super) struct Edit {
     profile_name: String,
     profile_ticket: Option<u64>,
     profile_notice: Option<String>,
+    ipc_stackup_name: String,
+    ipc_preview: Option<profiles::IpcPreview>,
+    ipc_export_unmapped: Vec<String>,
+    ipc_notice: Option<String>,
+    applied_setup: Option<serde_json::Value>,
     new_name: String,
     new_purpose: LayerPurpose,
     new_side: Option<Side>,
@@ -317,6 +351,7 @@ impl PcbApp {
             rules: None,
             classes: None,
             candidate: Candidate::new(setup, self.preferences.units),
+            initial_silkscreen: silkscreen,
             #[cfg(not(target_arch = "wasm32"))]
             reference: reference::Draft::new(board.map(|board| board.reference_intent().clone()).unwrap_or_default()),
             silkscreen: [silkscreen.text_height_nm, silkscreen.stroke_width_nm, silkscreen.pad_clearance_nm]
@@ -331,6 +366,11 @@ impl PcbApp {
             profile_name: "Board setup".into(),
             profile_ticket: None,
             profile_notice: None,
+            ipc_stackup_name: String::new(),
+            ipc_preview: None,
+            ipc_export_unmapped: Vec::new(),
+            ipc_notice: None,
+            applied_setup: board.and_then(|board| board.setup()).and_then(|setup| serde_json::to_value(setup).ok()),
             new_name: String::new(),
             new_purpose: LayerPurpose::User,
             new_side: None,
@@ -341,7 +381,7 @@ impl PcbApp {
     /// Rebind retained drafts only after this setup host's own validated command advances
     /// the revision. A successful no-op keeps reviews intact. A changed view/target/epoch
     /// is still refused, even for a no-op.
-    fn refresh_setup_rule_context(&self, edit: &mut Edit) -> bool {
+    fn refresh_setup_rule_context(&mut self, edit: &mut Edit) -> bool {
         let previous = edit.source;
         let mut source = previous;
         source.revision = self.session.revision();
@@ -375,6 +415,10 @@ impl PcbApp {
             classes.context_after_owned_command(source, project);
         }
         edit.error = None;
+        // An unrelated rule save may renew an unchanged review, not approve unseen edits.
+        if edit.ipc_draft_matches() {
+            self.refresh_ipc_preview(edit);
+        }
         true
     }
 
@@ -386,6 +430,7 @@ impl PcbApp {
     /// Only this form's pending profile job blocks publication; abandoned jobs retain their slot.
     pub(super) fn board_setup_dialog(&mut self, ctx: &Context, mut edit: Box<Edit>) {
         if self.views.view(edit.source.view()).is_none() {
+            self.cancel_ipc_preview(&mut edit);
             return;
         }
         let valid = self.views.view(edit.source.view()).is_some_and(|v| v.accepts(edit.source, &self.session));
@@ -395,6 +440,7 @@ impl PcbApp {
             edit.reference.invalidate_review();
         }
         self.poll_setup_profile(&mut edit, valid);
+        let stale_ipc = edit.ipc_preview.is_some() && (!valid || !edit.ipc_review_current(&self.session));
         let can_apply = valid
             && edit.profile_ticket.is_none()
             && match edit.page {
@@ -405,7 +451,7 @@ impl PcbApp {
                     edit.material_edit.is_none()
                         && edit.classes.as_ref().is_some_and(|classes| classes.source() == edit.source && classes.can_apply())
                 }
-                _ => true,
+                _ => edit.material_edit.is_some() || (!stale_ipc && edit.ipc_preview.as_ref().is_none_or(|p| p.can_apply)),
             };
         let profile_busy = self.board_profile_files.busy();
         let mut profile_action = None;
@@ -419,7 +465,7 @@ impl PcbApp {
         };
         let previous_page = edit.page;
         let mut class_actions = None;
-        let error = edit.error.clone();
+        let error = edit.error.clone().or_else(|| stale_ipc.then(|| "Refresh or discard the IPC-2581 preview on Profiles before applying.".into()));
         let mut page = edit.page;
         let action = pcbcraft_chrome::catalog::settings_form(
             ctx,
@@ -442,7 +488,7 @@ impl PcbApp {
                             let board = self.session.project().and_then(|project| edit.board.and_then(|target| project.board_view(target)));
                             reference_action = edit.references(ui, board, valid);
                         }
-                        Page::Profiles => profile_action = edit.profiles(ui, profile_busy),
+                        Page::Profiles => profile_action = edit.profiles(ui, profile_busy, stale_ipc, valid),
                         Page::BoardDefaults => {
                             if edit.rules.is_none() && valid {
                                 edit.rules = self.session.snapshot().and_then(|project| {
@@ -471,6 +517,7 @@ impl PcbApp {
             },
         );
         if action.close {
+            self.cancel_ipc_preview(&mut edit);
             return;
         }
         edit.page = page;
@@ -517,6 +564,8 @@ impl PcbApp {
         }
         if let Some(action) = profile_action {
             self.start_setup_profile(ctx, &mut edit, action);
+            self.dialog = Dialog::BoardSetup(edit);
+            return;
         }
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(action) = reference_action
@@ -527,7 +576,7 @@ impl PcbApp {
             self.dialog = Dialog::BoardSetup(edit);
             return;
         }
-        let apply = action.primary && page == previous_page;
+        let apply = action.primary && can_apply && page == previous_page;
         if apply && valid && edit.profile_ticket.is_none() {
             if edit.material_edit.is_some() {
                 edit.error = edit.save_material().err();
@@ -542,20 +591,23 @@ impl PcbApp {
                 pcbcraft_engine::SET_BOARD_SETUP
             };
             let result = edit.candidate.value(edit.unit).and_then(|setup| {
-                let silkscreen = edit.silk_style()?;
-                let mut value = serde_json::to_value(&setup).map_err(|e| e.to_string())?;
-                if command == pcbcraft_engine::SET_BOARD_SETUP && setup.stackup().layer_groups.is_empty() {
-                    value["stackup"]["layer_groups"] = json!([]);
-                }
-                let params = json!({"setup":value,"silkscreen":silkscreen});
-                #[cfg(not(target_arch = "wasm32"))]
-                let params = if command == pcbcraft_engine::SET_BOARD_SETUP {
-                    let mut params = params;
-                    edit.reference.write_params(&edit.candidate, &mut params)?;
+                let mut params = if let Some(preview) = &edit.ipc_preview {
+                    // Widgets can edit the draft in the same frame as the primary action.
+                    if !preview.can_apply || !edit.ipc_review_current(&self.session) {
+                        return Err("Refresh the IPC-2581 preview on Profiles before applying.".into());
+                    }
+                    let mut params = preview.replacement_params.clone();
+                    params["plan_token"] = json!(preview.plan_token);
                     params
                 } else {
+                    let mut params = if command == pcbcraft_engine::SET_BOARD_SETUP { edit.reference_params()? } else { json!({}) };
+                    params["silkscreen"] = json!(edit.silk_style()?);
                     params
                 };
+                params["setup"] = serde_json::to_value(&setup).map_err(|e| e.to_string())?;
+                if command == pcbcraft_engine::SET_BOARD_SETUP && setup.stackup().layer_groups.is_empty() {
+                    params["setup"]["stackup"]["layer_groups"] = json!([]);
+                }
                 Ok(params)
             });
             match result {
@@ -585,6 +637,8 @@ impl PcbApp {
                         if !edit.pending_rule_pages() {
                             return;
                         }
+                        edit.ipc_preview = None;
+                        edit.ipc_notice = None;
                         #[cfg(not(target_arch = "wasm32"))]
                         let changed = self.session.revision() != edit.source.revision;
                         if self.refresh_setup_rule_context(&mut edit) {
@@ -598,11 +652,13 @@ impl PcbApp {
                                     edit.reference = reference::Draft::new(board.reference_intent().clone());
                                 }
                                 edit.original_copper = setup.stackup().strata.len().div_ceil(2) as u64;
+                                edit.initial_silkscreen = board.silkscreen();
                                 edit.silkscreen =
                                     [board.silkscreen().text_height_nm, board.silkscreen().stroke_width_nm, board.silkscreen().pad_clearance_nm]
                                         .map(|value| Length::new(Some(value), edit.unit));
                                 edit.text_readability = board.silkscreen().text_readability;
                                 edit.initializing = false;
+                                edit.applied_setup = serde_json::to_value(setup).ok();
                                 edit.locked.clear();
                                 edit.target_thickness.clear();
                             }
@@ -613,6 +669,17 @@ impl PcbApp {
             }
         }
         self.dialog = Dialog::BoardSetup(edit);
+    }
+}
+
+#[cfg(test)]
+impl PcbApp {
+    /// Deliver an IPC-2581 XML payload through the board-setup file worker for cross-module UI tests.
+    pub(crate) fn deliver_ipc2581_import_for_test(&mut self, xml: String) {
+        let (ticket, send) = self.board_profile_files.stand_in();
+        let Dialog::BoardSetup(edit) = &mut self.dialog else { panic!("board setup dialog not open") };
+        edit.profile_ticket = Some(ticket);
+        send.send(Ok(profile_io::Outcome::IpcImported(xml))).unwrap();
     }
 }
 

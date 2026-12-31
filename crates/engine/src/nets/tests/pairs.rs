@@ -388,6 +388,40 @@ fn pair_keeps_retired_member_and_reuses_the_relationship_through_history() {
     }
 }
 
+/// Review each role independently when the primary anchor stays on one split branch.
+#[test]
+fn directives_review_surviving_splits_through_history_and_reopen() {
+    for role in 0..3 {
+        let (mut session, pins) = circuit(8, false);
+        connect(&mut session, &pins[0], &pins[1]);
+        let middle = connect(&mut session, &pins[1], &pins[2]);
+        connect(&mut session, &pins[2], &pins[3]);
+        connect(&mut session, &pins[4], &pins[5]);
+        connect(&mut session, &pins[6], &pins[7]);
+        let mut nets = [promote(&mut session, &pins[0]), promote(&mut session, &pins[4]), promote(&mut session, &pins[6])];
+        nets.swap(0, role);
+        let project = session.project().unwrap().id();
+        let id = Uuid::from_u128(42);
+        let params = json!({"project":project,"directives":[{"id":id,"net":nets[0],"entries":[
+            {"kind":"pair","negative":nets[1],"name":"D","gap_nm":200000},{"kind":"reference","net":nets[2]}
+        ]}]});
+        apply(&mut session, crate::directives::SET, params.clone());
+        assert_eq!(session.inspect()["project"]["directives_needing_review"], json!([]));
+        apply(&mut session, crate::DELETE_WIRE, json!({"wire":middle}));
+        assert_eq!(id_for(&session, &pins[0]), nets[role]);
+        assert_ne!(id_for(&session, &pins[2]), nets[role]);
+        assert_eq!(session.inspect()["project"]["directives_needing_review"], json!([id]));
+        let reopened = decode_documents(&encode_documents(session.snapshot().unwrap()).unwrap()).unwrap();
+        assert!(reopened.schematic_directives()[0].topology_changed);
+        apply(&mut session, "edit.undo", json!({}));
+        assert_eq!(session.inspect()["project"]["directives_needing_review"], json!([]));
+        apply(&mut session, "edit.redo", json!({}));
+        assert_eq!(session.inspect()["project"]["directives_needing_review"], json!([id]));
+        apply(&mut session, crate::directives::SET, params);
+        assert_eq!(session.inspect()["project"]["directives_needing_review"], json!([]));
+    }
+}
+
 /// A split where the member net UUID survives on one branch still changes its endpoint
 /// membership and must flag the pair `NeedsReview` while keeping original pair and member IDs.
 #[test]
@@ -511,7 +545,10 @@ fn pair_ids_do_not_consume_net_record_capacity() {
             }),
         )
         .unwrap_err();
-    assert!(matches!(error, crate::CommandError::Unavailable(ref reason) if reason == "Net identity registry is full."), "{error:?}");
+    assert!(
+        matches!(error, crate::CommandError::Unavailable(ref reason) if reason == &format!("limit net_records ({MAX_RECORDS}) exceeded: count {}", MAX_RECORDS + 1)),
+        "{error:?}"
+    );
     assert_eq!(session.revision(), revision);
     assert!(Arc::ptr_eq(&full, &session.snapshot().unwrap()));
 }

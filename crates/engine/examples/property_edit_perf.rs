@@ -188,6 +188,10 @@ fn diagnostic_input_reader_has_a_cause_specific_cap() {
         let input = std::io::Cursor::new(prefix).chain(std::io::repeat(0).take(cap + 1 - 4));
         let error = persistence::read_bytes(input).unwrap_err();
         assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
-        assert!(error.to_string().contains("native file size limit"), "{error}");
+        if encoding == persistence::Encoding::Json {
+            assert_eq!(error.to_string(), format!("limit document_bytes ({cap}) exceeded: count {}", cap + 1));
+        } else {
+            assert!(error.to_string().contains("native file size limit"), "{error}");
+        }
     }
 }

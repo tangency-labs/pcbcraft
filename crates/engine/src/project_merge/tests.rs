@@ -893,6 +893,67 @@ fn clearing_board_net_sizing_targets_on_both_sides_steps_the_project_format_back
     }
 }
 
+/// Schematic directives need `pcbcraft-project/89` in the merged project too, beside a first
+/// comment from the other copy. When each copy clears a different directive, the header steps back.
+#[test]
+fn schematic_directives_select_the_merged_project_format() {
+    use crate::{
+        directives::{Directive, Entry},
+        net_classes::Property,
+    };
+    let net_of = |session: &Session, name: &str| {
+        let project = session.project().unwrap();
+        let label = project.net_labels().iter().find(|label| label.name == name).unwrap().id;
+        project.net_registry.records.iter().find(|record| record.primary.object == label).unwrap().id
+    };
+    let set = |session: &mut Session, list: Vec<Directive>| {
+        let id = session.project().unwrap().id();
+        let rev = session.revision();
+        session.set_schematic_directives(id, rev, list).unwrap();
+    };
+    let rule = |id: u128, net: uuid::Uuid| Directive {
+        id: uuid::Uuid::from_u128(id),
+        net,
+        topology_changed: false,
+        entries: vec![Entry::Rule { property: Property::ClearanceNm, value_nm: 150_000, priority: 1 }],
+    };
+    let plain = edited(&base(), |session| {
+        for (index, name) in ["FIRST", "SECOND"].into_iter().enumerate() {
+            let y_nm = 25_400_000 * (index as i64 + 1);
+            apply(session, crate::net_labels::ADD, json!({"name":name,"style":"local","x_nm":0,"y_nm":y_nm}));
+        }
+    });
+    let (first_net, second_net) = {
+        let session = open(&plain);
+        (net_of(&session, "FIRST"), net_of(&session, "SECOND"))
+    };
+    let d1 = rule(1, first_net);
+    let d2 = rule(2, second_net);
+
+    let comments = edited(&plain, |session| {
+        comment(session, json!({"at":{"x_nm":0,"y_nm":0}}));
+    });
+    let directed = edited(&plain, |session| set(session, vec![d1.clone()]));
+    for (ours, theirs) in [(&comments, &directed), (&directed, &comments)] {
+        let merged = merge(&plain, ours, theirs, None).unwrap().documents;
+        let entry = &parse(&merged).unwrap()[ENTRY_POINT];
+        assert_eq!((&entry["format"], &entry["comments"]), (&json!("pcbcraft-project/89"), &json!(true)));
+        let session = open(&merged);
+        assert_eq!(session.project().unwrap().review_comments().len(), 1);
+        assert_eq!(session.project().unwrap().schematic_directives(), std::slice::from_ref(&d1));
+        assert_eq!(save(&session), merged);
+    }
+
+    let both = edited(&directed, |session| set(session, vec![d1.clone(), d2.clone()]));
+    let ours = edited(&both, |session| set(session, vec![d2.clone()]));
+    let theirs = edited(&both, |session| set(session, vec![d1.clone()]));
+    let merged = merge(&both, &ours, &theirs, None).unwrap().documents;
+    assert_eq!(parse(&merged).unwrap()[ENTRY_POINT]["format"], "pcbcraft-project/68");
+    assert!(parse(&merged).unwrap()[ENTRY_POINT].get("schematic_directives").is_none());
+    assert_eq!(merged, plain);
+    assert_eq!(save(&open(&merged)), merged);
+}
+
 #[test]
 fn merged_disjoint_drill_resets_restore_the_core_rule_format() {
     check_drill_resets(false);
@@ -1159,4 +1220,32 @@ fn decoupling_ties_merge_one_by_one() {
 
     let merged = merge(&added, &edit(&added, json!({"remove":[ids[0]]})), &edit(&added, json!({"remove":[ids[1]]})), None).unwrap();
     assert!(decode_documents(&merged.documents).unwrap().decoupling().is_empty());
+}
+
+/// A non-default `removal_limit` whose value falls inside the renumbered object-ID range `(after,
+/// last]` is treated as a plain count and survives three-way merge renumbering unchanged.
+#[test]
+fn removal_limit_in_renumbered_id_range_survives_merge() {
+    let base = base();
+    let after = parse(&base).unwrap()[ENTRY_POINT]["numeric_id_high_water"].as_u64().unwrap();
+    let ours = edited(&base, |session| {
+        let symbol = resistor(session, 3);
+        rename(session, &symbol, "R50");
+        update_board(session);
+    });
+    let mut chosen = 0u32;
+    let theirs = edited(&base, |session| {
+        let symbol = resistor(session, 4);
+        rename(session, &symbol, "R60");
+        update_board(session);
+        let last = session.project().unwrap().numeric_id_high_water.unwrap();
+        let limit = (after + 1..=last).find(|&n| n != u64::from(crate::board::update::DEFAULT_REMOVAL_LIMIT)).unwrap();
+        chosen = u32::try_from(limit).unwrap();
+        apply(session, crate::SET_REMOVAL_LIMIT, json!({"limit":chosen}));
+    });
+    assert!(u64::from(chosen) > after);
+    let merged = merge(&base, &ours, &theirs, None).unwrap();
+    assert!(merged.renumbered > 0);
+    let project = decode_documents(&merged.documents).unwrap();
+    assert_eq!(project.board.removal_limit, Some(chosen));
 }

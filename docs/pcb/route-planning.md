@@ -19,8 +19,11 @@ an octagon (or rectangle for 90°) grown by the copper's radius, half the route
 width and the pair's clearance, round the cheaper side until the elbow to the
 target is clear. Copper met while following a hull joins it. When the walk blocks
 further on, it returns to the most recent obstacle and goes round its other side;
-a route that blocks either way reports its first try. A final pass replaces runs of
-corners with elbows where they are legal. All coordinates stay
+a route that blocks either way reports its first try, up to that try's nearest point
+to the target. Final passes replace runs of corners with elbows where they are legal,
+drop loops and retraced legs, and cut corners that turn by more than 90° where the
+cut is legal. A loop whose diagonal legs cross between whole nanometres stays, because
+the crossing has no exact point. All coordinates stay
 whole nanometres and every leg stays in the posture.
 
 Every kept leg is confirmed with the captured [snapshot copper query](copper-clearance-query.md):
@@ -44,7 +47,7 @@ that joins distinct nets on different legs.
 | Outcome | Points |
 | --- | --- |
 | `reached` | From the head to the target |
-| `blocked` | From the head to `last_legal`, the farthest legal point; `blocker` names the copper that stopped it, absent for the board edge. When the head itself breaks clearance, the head alone |
+| `blocked` | From the head to `last_legal`, the nearest point to the target that the reported try reached; `blocker` names the copper it was going round or toward there, absent for the board edge; the walk itself may have stopped later, at other copper. When the head itself breaks clearance, the head alone |
 | `incomplete` | The head alone: the probe budget or a search bound ran out first |
 | `canceled` | The head alone: the caller's cancellation flag was raised |
 | `stale` | None: the query no longer describes the session's current board |
@@ -187,7 +190,7 @@ that is clear is kept as traced. Where the trace crosses other copper or the boa
 edge clearance, the route walks round from the last kept point to the next guide
 vertex that is clear in itself, at the effective clearance, and follows the trace
 again from there. It tries at most four such vertices per obstruction; when none is
-reached, the route is `blocked` at the first try's last legal point and names the
+reached, the route is `blocked` at the first try's nearest point to that vertex and names the
 blocking copper. The whole path is confirmed with its complete membership, like a
 walkaround plan. A trace that loops back within its own track spacing keeps its
 longest prefix that a track path may carry and is `blocked` there without a
@@ -289,7 +292,10 @@ separates frame feedback from CPU service cost and physical presentation latency
 
 The solver plans one copper layer at a time. The editor retains its existing through-via
 and layer-change gesture, validating each proposed via with the entire path before
-changing layer. It does not search for a multilayer route or choose via locations.
+changing layer. A placed via that breaks clearance stops the route in every mode, naming
+the copper it is too close to. In **Shove** modes, an unlocked track near the via is pushed
+clear instead (in **Shove through vias**, also an unlocked via). The solver does not
+search for a multilayer route or choose via locations.
 On a board with [copper zones](copper-zone-outlines.md), routing checks authored
 copper and mechanical openings. Filled copper is not a blocking obstacle: a pour
 of another net is derived from the committed copper, so the refill clears around
@@ -341,8 +347,15 @@ eases the track back there. A drop with no room to move leaves the original
 copper in place.
 
 Router Settings apply to the current PCB pane. The panel can stay open while
-you work, either floating or docked on either side. Finish or cancel the active
-edit before changing its policy.
+you work, either floating or docked on either side. You can switch **Routing new
+tracks** (including **Shove through vias**) mid-route from **Router Settings** or
+the route context menu; fixed vertices, layer changes and widths stay in place
+for the remaining legs, while already-adopted shove displacements are carried
+forward (previously moved vias and their attached track chains remain frozen,
+while ordinary displaced tracks may move again if a later Shove leg meets them),
+and everything finishes together in one undo step. Finish or cancel a held drag
+or active edit before changing **Merge same-net copper** or **Dragging existing
+tracks**.
 
 - **Highlight collisions** marks existing tracks, pads and vias that block the
   proposal. Clearance warnings allow placement while the copper is still
@@ -438,7 +451,11 @@ can authorize placement.
 **Merge same-net copper** defaults off. Displaced source tracks that were
 originally separated must retain clearance, even if they already belong to one
 net or are joined through another branch. Existing direct contacts retain a
-local exemption around their junctions. Enabling the option also permits new
+local exemption around their junctions. The shove search holds each displaced
+leg to that same exemption: a push that would bring a track into new contact
+with copper of its own net, or inside its clearance away from their original
+junction, is blocked and names that copper instead of returning a plan that
+placement refuses. Enabling the option also permits new
 contact within the original resolved net or physical island. With merging off,
 a displaced track entering a neighbor’s clearance queues that neighbor immediately,
 even on the same net; the incoming route need not reach it first. It never permits
@@ -446,9 +463,14 @@ joining different nets, moving locked copper or losing an existing connection.
 The setting is captured with the gesture and cannot change after fixing a
 vertex; it does not rewrite a saved board preference.
 
-`pcb.plan_route` accepts `mode: "shove"`, optional `merge_same_net` and bounded
-`fixed` segment/via geometry for an existing gesture prefix. The result includes
-source-addressed `replacements` and `shove` work counters. A refused shove's
+`pcb.plan_route` accepts `mode: "shove"`, optional `merge_same_net`, bounded
+`fixed` segment/via geometry for an existing gesture prefix, and optional prior
+`replacements` and `via_moves` carried from earlier legs when switching routing
+modes mid-route. Walkaround and Highlight project those prior displacements so
+subsequent legs avoid moved copper without colliding with stale positions and
+keep the displacements for final publication; Shove and Shove through vias keep
+fixed prefix copper and prior via moves in place while planning further legs.
+The result includes source-addressed `replacements` and `shove` work counters. A refused shove's
 `blocker` names the copper the user must move: an obstacle that never moves
 when the route meets one directly, or the pad, via, arc or locked track met
 while trying to displace a pushed track. When no such obstacle was met, for
@@ -678,6 +700,11 @@ The command refuses, with the board, revision and history unchanged:
   or the layer the route is already on), a change where the centerline turns, a change at the
   last vertex together with end pads, and a via pair without enough straight centerline either
   side for its via pitch (the vertex, segment, pitch and via size are named);
+- end pads in the opposite lane order to the start pads, so the two tracks would have to cross
+  (the side each track arrives on and the side its end pad lies on are named). Moving the
+  centerline cannot fix this: check the end pads, route to the pads at the other end of the pair,
+  or leave the end pads out and add the crossover by hand. Pads that do not sit clearly side by
+  side across the route at either end are not checked for order;
 - a fan that would turn back into the coupled run, or tracks and vias of the two members that
   come within their clearance of each other;
 - a new via drill that would overlap or touch an existing hole, of any net, or come closer
@@ -793,6 +820,12 @@ The preview draws both tracks in their layers' colours, the via pairs, their cle
 the centerline and markers on the pads. The route ends at the pointer and never runs past it:
 where a step or corner has no room before the pointer, the route stops short of it, and a click
 places exactly what the preview shows.
+While a validated preview is current, and after finishing a pair until the next edit, undo, new
+pair start or leaving the tool, the status bar shows the pair's uncoupled length at each end for
+both members (`—` at the end when routing without end pads), its coupled length and its skew in
+the view's display units, read from the same `pcb.route_pair` report MCP clients receive. Stale
+or refused previews do not show outdated lengths. Length and skew readouts report routed copper
+geometry only and are not proof of controlled impedance or signal integrity.
 When the command refuses the current centerline, its reason is shown in the status bar and the
 last accepted preview stays dimmed. A clicked vertex stays pending until its check passes.
 **Backspace** cancels a pending click without removing an earlier vertex. A result for an older

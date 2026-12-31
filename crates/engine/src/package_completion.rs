@@ -164,6 +164,7 @@ impl PackageCompletionJob {
             None
         } else {
             let (next, terminals) = transfer(before, &moves);
+            next.validate_simulation_setups().map_err(CommandError::InvalidParams)?;
             if is_cancelled() {
                 return Ok(None);
             }
@@ -175,7 +176,7 @@ impl PackageCompletionJob {
                 self.source.defer_net_reconciliation,
                 self.source.relation_stage,
                 next,
-                |candidate, _| candidate.rekey_nets(before, &terminals),
+                |candidate, _| candidate.rekey_nets(before, &terminals, "Package completion"),
                 |disclosure| disclosure.refuse_decisions(WOULD_LOSE, REMAP_REQUIRED),
             )?;
             if self.dry_run {
@@ -276,8 +277,8 @@ fn owners(project: &Project) -> BTreeMap<u64, Owner<'_>> {
     owners
 }
 
-/// A package key excludes placement and reference but includes pinned part, ranked alternates, package,
-/// fields and groups.
+/// A package key excludes placement and reference but includes pinned part, ranked alternates,
+/// BOM-only parts, package, fields and groups.
 /// Symbol digests are computed once per shared definition, not once per placement.
 fn match_key(project: &Project, id: u64, digests: &mut BTreeMap<*const crate::SymbolDefinition, String>) -> Result<Vec<u8>, CommandError> {
     let part = &project.components[&id];
@@ -295,6 +296,7 @@ fn match_key(project: &Project, id: u64, digests: &mut BTreeMap<*const crate::Sy
         &part.metadata,
         part.part.as_ref().map(crate::part_instances::Selection::record),
         &part.alternates,
+        &part.bom_parts,
         assignment,
         project.part_group_memberships().groups_of(id),
     ))
@@ -441,41 +443,11 @@ fn plan_moves<'a>(
 /// stable geometry; retire desired package choices without changing accepted board placements.
 /// Review comments on a renumbered pin move to its new terminal.
 fn transfer(before: &Project, moves: &[Move<'_>]) -> (Project, BTreeMap<Terminal, Terminal>) {
-    let by_symbol: BTreeMap<_, _> = moves.iter().map(|change| (change.symbol.ordinal, change)).collect();
+    let slots = moves.iter().map(|change| (change.symbol.ordinal, (change.target, change.slot))).collect();
     let retired: BTreeSet<_> = moves.iter().map(|change| change.symbol.component).collect();
     let terminals: BTreeMap<_, _> = moves.iter().flat_map(|change| change.pins.iter().copied()).filter(|(from, to)| from != to).collect();
-    let remap = |end| match end {
-        WireEndpoint::Terminal(pin) => WireEndpoint::Terminal(terminals.get(&pin).copied().unwrap_or(pin)),
-        _ => end,
-    };
     let mut next = before.clone();
-    let units = Arc::make_mut(&mut next.units);
-    for sheet in Arc::make_mut(&mut next.sheets) {
-        if !sheet.symbols.iter().any(|symbol| by_symbol.contains_key(&symbol.ordinal)) {
-            continue;
-        }
-        for symbol in Arc::make_mut(&mut sheet.symbols) {
-            if let Some(change) = by_symbol.get(&symbol.ordinal) {
-                units.remove(&(symbol.component, symbol.unit.clone()));
-                symbol.component = change.target;
-                symbol.definition = before.components[&change.target].definition.clone();
-                symbol.unit_index = change.slot;
-                symbol.unit = symbol.definition.units[change.slot].unit_id().to_owned();
-                units.insert((symbol.component, symbol.unit.clone()), symbol.ordinal);
-            }
-        }
-        for wire in Arc::make_mut(&mut sheet.wires) {
-            wire.endpoints = wire.endpoints.map(remap);
-            // Save and reopen use canonical endpoint order only for undirected links.
-            if wire.bends.is_none() {
-                wire.endpoints.sort_unstable();
-            }
-        }
-        for leg in Arc::make_mut(&mut sheet.generated_legs) {
-            [leg.end, leg.other] = [leg.end, leg.other].map(remap);
-        }
-        sheet.connectivity = Arc::default();
-    }
+    rebind_units(&mut next, &slots, &terminals);
     let drops_assignments = before.package_assignments().keys().any(|id| retired.contains(id));
     if before.board_target().is_some() {
         if drops_assignments || before.board.baseline.is_some() {
@@ -496,7 +468,45 @@ fn transfer(before: &Project, moves: &[Move<'_>]) -> (Project, BTreeMap<Terminal
         packages.definitions.retain(|key, _| used.contains(key));
     }
     Arc::make_mut(&mut next.components).retain(|id, _| !retired.contains(id));
-    // Comments on a renumbered pin follow it in the same edit.
-    crate::review_comments::follow_terminals(&mut next.review_comments, &terminals);
     (next, terminals)
+}
+
+/// Give each placed symbol in `slots` its new component and unit slot, and move the wires,
+/// generated legs, review comments and simulation probes on a renumbered pin to its new terminal. Drawings, poses
+/// and wire geometry stay. Every old unit address is released before the new ones are taken, so
+/// two units of one component can trade places. The caller reconciles net identities.
+pub(crate) fn rebind_units(next: &mut Project, slots: &BTreeMap<u64, (u64, usize)>, terminals: &BTreeMap<Terminal, Terminal>) {
+    let remap = |end| match end {
+        WireEndpoint::Terminal(pin) => WireEndpoint::Terminal(terminals.get(&pin).copied().unwrap_or(pin)),
+        _ => end,
+    };
+    let units = Arc::make_mut(&mut next.units);
+    units.retain(|_, symbol| !slots.contains_key(symbol));
+    for sheet in Arc::make_mut(&mut next.sheets) {
+        if !sheet.symbols.iter().any(|symbol| slots.contains_key(&symbol.ordinal)) {
+            continue;
+        }
+        for symbol in Arc::make_mut(&mut sheet.symbols) {
+            if let Some(&(component, slot)) = slots.get(&symbol.ordinal) {
+                symbol.component = component;
+                symbol.definition = next.components[&component].definition.clone();
+                symbol.unit_index = slot;
+                symbol.unit = symbol.definition.units[slot].unit_id().to_owned();
+                units.insert((component, symbol.unit.clone()), symbol.ordinal);
+            }
+        }
+        for wire in Arc::make_mut(&mut sheet.wires) {
+            wire.endpoints = wire.endpoints.map(remap);
+            // Save and reopen use canonical endpoint order only for undirected links.
+            if wire.bends.is_none() {
+                wire.endpoints.sort_unstable();
+            }
+        }
+        for leg in Arc::make_mut(&mut sheet.generated_legs) {
+            [leg.end, leg.other] = [leg.end, leg.other].map(remap);
+        }
+        sheet.connectivity = Arc::default();
+    }
+    crate::review_comments::follow_terminals(&mut next.review_comments, terminals);
+    crate::simulation_setup::follow_terminals(&mut next.simulation_setups, terminals);
 }

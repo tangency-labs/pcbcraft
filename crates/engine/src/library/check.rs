@@ -6,13 +6,14 @@
 //! authored pad in its authored order without deduplication, and reports each defect with its
 //! measured value, limit and basis. Geometry and footprint rules measure pads, courtyards,
 //! silkscreen and orientation marks that the native format accepts and cite the standard clause
-//! their limit comes from. It writes no file, changes no project and records no history step.
+//! or project rule behind their limit. It writes no file, changes no project and records no history step.
 mod assignments;
 mod budget;
 mod curves;
 use curves::CircularPath;
 mod handoff;
 mod listing;
+mod paste;
 
 use super::{
     parse_manifest, parse_symbol,
@@ -28,9 +29,11 @@ use crate::{
             Artwork, CircularNpth, CopperBinding, FootprintDefinition, GraphicPurpose, GraphicRect, MAX_ARTWORK as NATIVE_MAX_ARTWORK,
             MAX_MECHANICAL_HOLES, MAX_OFFSET_NM, PadShape, RectPad, SilkPath,
         },
+        fabrication::opening_area::{self, Area},
         geometry::Contour,
         pad_process::Process,
         padstack::{LandGeometry, LayerFeature, OffsetLand},
+        user_artwork,
     },
     library_graphics::{Fill, Geometry},
     part_authoring::Record,
@@ -133,6 +136,12 @@ pub struct FootprintCapture {
     pub graphics: Vec<GraphicRect>,
     /// Parameterized artwork (fabrication, silkscreen, courtyard) in authored order.
     pub artwork: Vec<Artwork>,
+    /// Mounting-side copper outlines by owner pad, in footprint coordinates.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub mounting_copper: BTreeMap<String, Vec<Vec<Point>>>,
+    /// Independent mounting-face paste shapes may cover a land with no pad-owned paste.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub mounting_paste_artwork: Vec<user_artwork::Artwork>,
     /// Silkscreen centreline paths in authored order.
     pub silkscreen: Vec<SilkPath>,
     /// Footprint-level process defaults inherited by pads without per-pad overrides.
@@ -215,6 +224,8 @@ pub struct Capture {
     findings: Vec<Finding>,
     /// Findings past the listed ones in report order, per rule.
     omitted: BTreeMap<RuleId, usize>,
+    /// Paste options evaluated when constructing this capture (does not alter `digest`).
+    paste_options: PasteOptions,
 }
 
 /// A capture that cannot be checked. There is no partial or clean report for it.
@@ -301,6 +312,9 @@ pub enum RuleId {
     /// A multi-pad footprint has neither a distinct pin-1 land nor an orientation mark near pin 1.
     #[serde(rename = "footprint.pin1.missing")]
     FootprintPin1Missing,
+    /// An exposed surface pad's mounting-side paste coverage is outside the configured band.
+    #[serde(rename = "paste.pad.coverage")]
+    PastePadCoverage,
 }
 
 impl RuleId {
@@ -320,11 +334,14 @@ impl RuleId {
             Self::FootprintCourtyardEnclosure => "footprint.courtyard.enclosure",
             Self::PadSilkscreenOverlap => "pad.silkscreen.overlap",
             Self::FootprintPin1Missing => "footprint.pin1.missing",
+            Self::PastePadCoverage => "paste.pad.coverage",
         }
     }
 
     /// Repetition rules allow at most one, presence rules require at least one, ring and
-    /// clearance limits are inclusive, and the paste ratio must exceed its limit.
+    /// clearance limits are inclusive, and the paste ratio must exceed its limit. Configurable
+    /// paste rules supply limits from [`PasteOptions`] through [`Finding::with_limit`] (coverage)
+    /// or [`Finding::with_limit_and_basis`] (area ratio).
     fn limit(self) -> Limit {
         let (value, unit, comparator) = match self {
             Self::PadNumberRepeated | Self::PackagePadRepeated | Self::SymbolContactMixed => (1, Unit::Count, Comparator::Max),
@@ -338,6 +355,7 @@ impl RuleId {
             Self::PadPasteAreaRatio => (MIN_AREA_RATIO_PER_MILLE, Unit::PerMille, Comparator::ExclusiveMin),
             Self::FootprintCourtyardEnclosure => (MIN_COURTYARD_ENCLOSURE_NM, Unit::Nm, Comparator::Min),
             Self::PadSilkscreenOverlap => (MIN_SILK_PAD_CLEARANCE_NM, Unit::Nm, Comparator::Min),
+            Self::PastePadCoverage => (i64::from(DEFAULT_COVERAGE_MAX_PPM), Unit::Ppm, Comparator::Max),
         };
         Limit { value, unit, comparator }
     }
@@ -346,6 +364,7 @@ impl RuleId {
     fn basis(self) -> Basis {
         match self {
             Self::PadNumberRepeated => Basis::ProjectRule { doc: "docs/libraries/footprint-schema.md", section: "Semantic validation" },
+            Self::PastePadCoverage => Basis::ProjectRule { doc: "docs/libraries/footprint-schema.md", section: "Paste coverage" },
             Self::PackageTerminalUnmapped | Self::PackagePadUnaccounted | Self::PackagePadNotInFootprint | Self::PackagePadRepeated => {
                 Basis::ProjectRule { doc: "docs/libraries/part-schema.md", section: "Package maps" }
             }
@@ -460,10 +479,136 @@ impl Rule {
     }
 }
 
+/// Default minimum paste coverage for exposed pads (50% = 500,000 ppm). Project default, not a standard.
+pub const DEFAULT_COVERAGE_MIN_PPM: u32 = 500_000;
+/// Default maximum paste coverage for exposed pads (80% = 800,000 ppm). Project default, not a standard.
+pub const DEFAULT_COVERAGE_MAX_PPM: u32 = 800_000;
+/// Default stencil foil thickness (0.125 mm = 125,000 nm; IPC-7525 Table 1 range).
+pub const DEFAULT_STENCIL_THICKNESS_NM: u32 = STENCIL_FOIL_NM as u32;
+/// Default minimum stencil aperture area ratio in thousandths (0.660 = 660; IPC-7525 §3.2.1.1).
+pub const DEFAULT_AREA_RATIO_MIN_PER_MILLE: u32 = MIN_AREA_RATIO_PER_MILLE as u32;
+/// Smallest accepted stencil thickness (10 µm = 10,000 nm).
+pub const MIN_STENCIL_THICKNESS_NM: u32 = 10_000;
+/// Largest accepted stencil thickness (1 mm = 1,000,000 nm).
+pub const MAX_STENCIL_THICKNESS_NM: u32 = 1_000_000;
+/// Largest accepted coverage limit (1,000% = 10,000,000 ppm).
+pub const MAX_COVERAGE_PPM: u32 = 10_000_000;
+/// Smallest accepted minimum area ratio (0.001 = 1 per mille).
+pub const MIN_AREA_RATIO_PER_MILLE_LIMIT: u32 = 1;
+/// Largest accepted minimum area ratio (10.000 = 10,000 per mille).
+pub const MAX_AREA_RATIO_PER_MILLE_LIMIT: u32 = 10_000;
+/// Maximum number of footprint entries in `paste.exposed_pads`.
+pub(crate) const MAX_EXPOSED_PAD_FOOTPRINTS: usize = 256;
+/// Maximum number of pad numbers listed for one footprint in `paste.exposed_pads`.
+pub(crate) const MAX_EXPOSED_PADS_PER_FOOTPRINT: usize = 64;
+
+/// Configurable thresholds and exposed-pad selection for the paste checks.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct PasteOptions {
+    /// Minimum allowed mounting-side paste coverage for an exposed pad, in ppm (default 500,000 = 50%).
+    pub coverage_min_ppm: u32,
+    /// Maximum allowed mounting-side paste coverage for an exposed pad, in ppm (default 800,000 = 80%).
+    pub coverage_max_ppm: u32,
+    /// Stencil thickness used for aperture area-ratio checks, in nm (default 125,000 = 0.125 mm).
+    pub stencil_thickness_nm: u32,
+    /// Strict minimum stencil aperture area ratio in thousandths (default 660 = > 0.660; IPC-7525 §3.2.1.1).
+    pub area_ratio_min_per_mille: u32,
+    /// Optional explicit map from footprint ID (or `library/id`) to exposed pad numbers, overriding the largest-pad heuristic.
+    #[serde(default, deserialize_with = "crate::persistence::present", skip_serializing_if = "Option::is_none")]
+    pub exposed_pads: Option<BTreeMap<String, Vec<String>>>,
+}
+
+impl Default for PasteOptions {
+    fn default() -> Self {
+        Self {
+            coverage_min_ppm: DEFAULT_COVERAGE_MIN_PPM,
+            coverage_max_ppm: DEFAULT_COVERAGE_MAX_PPM,
+            stencil_thickness_nm: DEFAULT_STENCIL_THICKNESS_NM,
+            area_ratio_min_per_mille: DEFAULT_AREA_RATIO_MIN_PER_MILLE,
+            exposed_pads: None,
+        }
+    }
+}
+
+impl PasteOptions {
+    /// Validate numeric bounds and exposed-pad map shape before evaluating any footprint.
+    pub(crate) fn validate(&self) -> Result<(), CheckError> {
+        let malformed = |reason: String| CheckError::Malformed { file: "paste".into(), reason };
+        if self.coverage_min_ppm >= self.coverage_max_ppm || self.coverage_max_ppm > MAX_COVERAGE_PPM {
+            return Err(malformed(format!(
+                "coverage_min_ppm ({}) must be less than coverage_max_ppm ({}) and at most {MAX_COVERAGE_PPM}",
+                self.coverage_min_ppm, self.coverage_max_ppm
+            )));
+        }
+        if !(MIN_STENCIL_THICKNESS_NM..=MAX_STENCIL_THICKNESS_NM).contains(&self.stencil_thickness_nm) {
+            return Err(malformed(format!(
+                "stencil_thickness_nm ({}) must be between {MIN_STENCIL_THICKNESS_NM} and {MAX_STENCIL_THICKNESS_NM}",
+                self.stencil_thickness_nm
+            )));
+        }
+        if !(MIN_AREA_RATIO_PER_MILLE_LIMIT..=MAX_AREA_RATIO_PER_MILLE_LIMIT).contains(&self.area_ratio_min_per_mille) {
+            return Err(malformed(format!(
+                "area_ratio_min_per_mille ({}) must be between {MIN_AREA_RATIO_PER_MILLE_LIMIT} and {MAX_AREA_RATIO_PER_MILLE_LIMIT}",
+                self.area_ratio_min_per_mille
+            )));
+        }
+        if let Some(map) = &self.exposed_pads {
+            if map.len() > MAX_EXPOSED_PAD_FOOTPRINTS {
+                return Err(CheckError::TooLarge { what: "paste.exposed_pads footprints".into(), limit: MAX_EXPOSED_PAD_FOOTPRINTS });
+            }
+            for (footprint, pads) in map {
+                if footprint.is_empty() || footprint.len() > 129 {
+                    return Err(malformed(format!("invalid footprint key {footprint:?} in exposed_pads")));
+                }
+                if pads.len() > MAX_EXPOSED_PADS_PER_FOOTPRINT {
+                    return Err(CheckError::TooLarge { what: format!("paste.exposed_pads[{footprint:?}]"), limit: MAX_EXPOSED_PADS_PER_FOOTPRINT });
+                }
+                for pad in pads {
+                    if pad.is_empty() || pad.len() > 64 {
+                        return Err(malformed(format!("invalid pad number {pad:?} for footprint {footprint:?} in exposed_pads")));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// How exposed pads were identified for this run.
+    fn exposed_pad_basis(&self) -> &'static str {
+        if self.exposed_pads.is_some() { "explicit" } else { "largest_pad_heuristic" }
+    }
+}
+
+/// Publish the optional `paste` parameter schema for `library.check`.
+pub(crate) fn paste_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "coverage_min_ppm": {"type": "integer", "minimum": 0, "maximum": MAX_COVERAGE_PPM - 1},
+            "coverage_max_ppm": {"type": "integer", "minimum": 1, "maximum": MAX_COVERAGE_PPM},
+            "stencil_thickness_nm": {"type": "integer", "minimum": MIN_STENCIL_THICKNESS_NM, "maximum": MAX_STENCIL_THICKNESS_NM},
+            "area_ratio_min_per_mille": {"type": "integer", "minimum": MIN_AREA_RATIO_PER_MILLE_LIMIT, "maximum": MAX_AREA_RATIO_PER_MILLE_LIMIT},
+            "exposed_pads": {
+                "type": "object",
+                "maxProperties": MAX_EXPOSED_PAD_FOOTPRINTS,
+                "propertyNames": {"type": "string", "minLength": 1, "maxLength": 129},
+                "additionalProperties": {
+                    "type": "array",
+                    "maxItems": MAX_EXPOSED_PADS_PER_FOOTPRINT,
+                    "items": {"type": "string", "minLength": 1, "maxLength": 64}
+                }
+            }
+        },
+        "additionalProperties": false
+    })
+}
+
 /// The built-in rules, in report order. Strict loading and publication refuse each map and
-/// repetition defect, so those are required errors. Annular-ring, paste area-ratio, courtyard,
-/// silkscreen and pin-1 rules are design guidance the native format accepts, so they are warnings
-/// an override may lower or raise. Every rule runs at every stage.
+/// repetition defect, so those are required errors. Annular-ring, paste area-ratio, mixed-contact,
+/// courtyard, silkscreen, pin-1 and exposed-pad paste coverage rules are design guidance the
+/// native format accepts, so they are warnings an override may lower or raise. Every rule runs
+/// at every stage.
 pub const RULES: &[Rule] = &[
     Rule { id: RuleId::PadNumberRepeated, severity: Severity::Error, stages: ALL_STAGES, required: true },
     Rule { id: RuleId::PackageTerminalUnmapped, severity: Severity::Error, stages: ALL_STAGES, required: true },
@@ -478,6 +623,7 @@ pub const RULES: &[Rule] = &[
     Rule { id: RuleId::FootprintCourtyardEnclosure, severity: Severity::Warning, stages: ALL_STAGES, required: false },
     Rule { id: RuleId::PadSilkscreenOverlap, severity: Severity::Warning, stages: ALL_STAGES, required: false },
     Rule { id: RuleId::FootprintPin1Missing, severity: Severity::Warning, stages: ALL_STAGES, required: false },
+    Rule { id: RuleId::PastePadCoverage, severity: Severity::Warning, stages: ALL_STAGES, required: false },
 ];
 
 /// Publish each registered rule as an optional override, with only the severities it permits.
@@ -556,20 +702,34 @@ pub struct PadOccurrenceRef {
 }
 
 /// Units of measured values. Map rules count; reported rings and area ratios are rounded down
-/// to whole nanometres and thousandths, respectively.
+/// to whole nanometres and thousandths, respectively; paste coverage is in parts per million.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Unit {
     Count,
     Nm,
     PerMille,
+    /// Parts per million (1,000,000 = 100%).
+    Ppm,
 }
 
 /// A measured value.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub struct Quantity {
-    pub value: i64,
+    /// Raw coverage of a tiny land can exceed even the unsigned JSON integer range.
+    #[serde(serialize_with = "serialize_measurement")]
+    pub value: i128,
     pub unit: Unit,
+}
+
+/// Match `pcb.inspect_pad_openings`: keep ordinary measurements numeric, and preserve
+/// the exact decimal for values that cannot be represented by a serde_json integer.
+fn serialize_measurement<S: serde::Serializer>(value: &i128, serializer: S) -> Result<S::Ok, S::Error> {
+    if (i128::from(i64::MIN)..=i128::from(u64::MAX)).contains(value) {
+        serializer.serialize_i128(*value)
+    } else {
+        json!({"status":"overflow","decimal":value.to_string()}).serialize(serializer)
+    }
 }
 
 /// How a measured value must compare with its limit.
@@ -661,10 +821,27 @@ impl Finding {
             subject,
             occurrences,
             fabrication: Vec::new(),
-            measured: Quantity { value, unit: limit.unit },
+            measured: Quantity { value: value.into(), unit: limit.unit },
             limit,
             basis: rule.basis(),
         }
+    }
+
+    /// A numeric finding with a per-run limit (configured through [`PasteOptions`]).
+    fn with_limit(rule: RuleId, subject: Subject, measured: Quantity, limit: Limit, occurrences: Vec<PadOccurrenceRef>) -> Self {
+        Self::with_limit_and_basis(rule, subject, measured, limit, rule.basis(), occurrences)
+    }
+
+    /// A numeric finding with a per-run limit and basis condition.
+    fn with_limit_and_basis(
+        rule: RuleId,
+        subject: Subject,
+        measured: Quantity,
+        limit: Limit,
+        basis: Basis,
+        occurrences: Vec<PadOccurrenceRef>,
+    ) -> Self {
+        Self { rule, severity: Severity::Error, subject, occurrences, fabrication: Vec::new(), measured, limit, basis }
     }
 }
 
@@ -684,6 +861,12 @@ pub struct Report {
     omitted: usize,
     /// Every finding of each rule that ran, listed or not, in rule order.
     totals: BTreeMap<RuleId, usize>,
+    /// Explicit assumptions used by default paste rules when they ran.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    assumptions: Vec<&'static str>,
+    /// How exposed pads were identified (`"largest_pad_heuristic"` or `"explicit"`) when paste coverage ran.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    exposed_pad_basis: Option<&'static str>,
 }
 
 impl Report {
@@ -724,6 +907,14 @@ impl Report {
     pub fn blocks_publish(&self) -> bool {
         self.blocks_publish
     }
+    /// Explicit assumptions active for the paste checks in this run.
+    pub fn assumptions(&self) -> &[&'static str] {
+        &self.assumptions
+    }
+    /// How exposed pads were identified when `paste.pad.coverage` ran (`"largest_pad_heuristic"` or `"explicit"`).
+    pub fn exposed_pad_basis(&self) -> Option<&'static str> {
+        self.exposed_pad_basis
+    }
 }
 
 /// The only field read before the full structural decode, so a format is named before its fields.
@@ -742,8 +933,8 @@ struct Transported {
 }
 
 impl Transported {
-    /// Decode every footprint, symbol and part document. Category, manufacturer part, 3D model
-    /// and lifecycle assertion records own no pads or package maps and are not decoded.
+    /// Check the native text of each footprint, symbol and part, keeping the source path even
+    /// for a release record. Other kinds own no pads or package maps and are not decoded.
     fn read(documents: &Documents, work: &mut Budget) -> Result<Self, CheckError> {
         work.checkpoint()?;
         if documents.len() <= MAX_FILES {
@@ -768,7 +959,10 @@ impl Transported {
             work.checkpoint()?;
             let malformed = |reason: &str| CheckError::Malformed { file: path.clone(), reason: reason.into() };
             let library = library.as_deref().ok_or_else(|| malformed("library.json is required to bind document identity"))?;
-            if path.starts_with("footprints/") {
+            let Some((kind @ ("footprints" | "symbols" | "parts"), _)) = path.split_once('/') else { continue };
+            let decoded = super::revision_change::decode_source_record(path, text).map_err(|reason| malformed(&reason))?;
+            let text = decoded.as_ref().map_or(text.as_str(), |(_, native)| native.as_str());
+            if kind == "footprints" {
                 let definition = decode_footprint(path, text)?;
                 if definition.library != library {
                     return Err(malformed("Footprint library does not match library.json"));
@@ -780,7 +974,7 @@ impl Transported {
                 let source = CaptureSource::Document { path: path.clone() };
                 let footprint = capture_definition(reference.clone(), source, &definition, work)?;
                 transported.footprints.insert(reference, footprint);
-            } else if path.starts_with("symbols/") {
+            } else if kind == "symbols" {
                 reject_duplicate_json_keys(text).map_err(|reason| malformed(&reason))?;
                 let symbol = parse_symbol(text).map_err(|reason| malformed(&reason))?;
                 let reference = Reference { library: library.into(), id: symbol.id.clone(), revision: symbol.revision() };
@@ -791,7 +985,7 @@ impl Transported {
                 if transported.symbols.insert(reference, terminals).is_some() {
                     return Err(malformed("Another document defines the same symbol revision"));
                 }
-            } else if path.starts_with("parts/") {
+            } else {
                 let part = decode_part(path, text)?;
                 if part.library != library {
                     return Err(malformed("Part library does not match library.json"));
@@ -945,6 +1139,7 @@ where
 {
     graphics: R,
     artwork: A,
+    layer_artwork: &'a [user_artwork::Artwork],
     silkscreen: S,
     courtyard_required: bool,
     has_courtyard: bool,
@@ -1025,6 +1220,8 @@ fn capture_footprint<'a>(
         holes: captured,
         graphics: captured_graphics,
         artwork: captured_artwork,
+        mounting_copper: paste::capture_copper(graphic_input.layer_artwork, work)?,
+        mounting_paste_artwork: paste::capture_paste_artwork(graphic_input.layer_artwork, work)?,
         silkscreen: captured_silkscreen,
         courtyard_required: graphic_input.courtyard_required,
         has_courtyard: graphic_input.has_courtyard,
@@ -1050,6 +1247,7 @@ fn capture_definition(
         FootprintGraphics {
             graphics: definition.graphics.iter(),
             artwork: definition.artwork.iter(),
+            layer_artwork: &definition.layer_artwork,
             silkscreen: definition.silkscreen.iter(),
             courtyard_required: definition.courtyard_required,
             has_courtyard: definition.has_courtyard(),
@@ -1093,7 +1291,14 @@ fn draft_footprint(item: &Item, work: &mut Budget) -> Result<FootprintCapture, C
         CaptureSource::Draft,
         pads,
         holes,
-        FootprintGraphics { graphics, artwork, silkscreen, courtyard_required: item.courtyard_required, has_courtyard: item.has_courtyard() },
+        FootprintGraphics {
+            graphics,
+            artwork,
+            layer_artwork: &item.layer_artwork,
+            silkscreen,
+            courtyard_required: item.courtyard_required,
+            has_courtyard: item.has_courtyard(),
+        },
         item.process,
         work,
     )
@@ -1202,7 +1407,7 @@ impl Capture {
         Self::new_bounded(documents, item, record, catalog, &mut Budget::work(MAX_WORK), &mut Budget::report(MAX_REPORT_BYTES))
     }
 
-    /// Capture the requested documents and drafts within both work and report budgets.
+    /// Capture the requested documents and drafts within both work and report budgets using default paste options.
     fn new_bounded(
         documents: &Documents,
         item: Option<&Item>,
@@ -1211,6 +1416,20 @@ impl Capture {
         work: &mut Budget,
         output: &mut Budget,
     ) -> Result<Self, CheckError> {
+        Self::with_paste(documents, item, record, catalog, work, output, PasteOptions::default())
+    }
+
+    /// Capture the requested documents and drafts within both work and report budgets with explicit paste options.
+    fn with_paste(
+        documents: &Documents,
+        item: Option<&Item>,
+        record: Option<&Record>,
+        catalog: &Catalog,
+        work: &mut Budget,
+        output: &mut Budget,
+        paste: PasteOptions,
+    ) -> Result<Self, CheckError> {
+        paste.validate()?;
         let Transported { mut footprints, mut symbols, mut contacts, mut parts } = Transported::read(documents, work)?;
         let draft = item.map(|item| draft_footprint(item, work)).transpose()?;
         match record {
@@ -1254,7 +1473,7 @@ impl Capture {
         // Evaluation charges each package's traversal of its symbol terminals. Share the
         // terminal list itself, including when it is serialized into the capture digest.
         contacts.sort_by(|a, b| (&a.symbol, &a.unit, a.at_nm, &a.source).cmp(&(&b.symbol, &b.unit, b.at_nm, &b.source)));
-        let (findings, omitted) = evaluate_with_symbols(&footprints, &packages, &contacts, Some(&symbols), work, output)?;
+        let (findings, omitted) = evaluate_with_symbols(&footprints, &packages, &contacts, Some(&symbols), work, output, &paste)?;
         for package in &mut packages {
             if let Some(symbol) = &package.symbol {
                 work.checkpoint()?;
@@ -1266,7 +1485,7 @@ impl Capture {
         work.checkpoint()?;
         encoded.map_err(|error| CheckError::Malformed { file: "capture".into(), reason: error.to_string() })?;
         let digest = format!("{:x}", hash.sha.finalize());
-        Ok(Self { footprints, packages, contacts, digest, findings, omitted })
+        Ok(Self { footprints, packages, contacts, digest, findings, omitted, paste_options: paste })
     }
 
     /// Captured footprints sorted by exact reference and source.
@@ -1339,35 +1558,23 @@ fn loop_perimeter_nm(edges: &[pcbcraft_geometry::planar::Edge]) -> f64 {
         .sum()
 }
 
-/// Unrounded stencil area ratio of one paste aperture in thousandths: aperture area over wall
-/// area on a [`STENCIL_FOIL_NM`] foil. When an analytic paste opening splits into multiple
-/// islands, returns the smallest island's area ratio.
-fn land_area_ratio_per_mille(geometry: &LandGeometry) -> Option<f64> {
+/// Floored stencil area ratio of one paste aperture in thousandths when it fails the strict
+/// `> min_per_mille / 1000` check on `stencil_thickness_nm` foil. Basic shapes compare exact
+/// fixed-point `i128` area and perimeter before flooring; analytic openings split into islands
+/// and return the smallest failing island's ratio.
+fn undersized_land_area_ratio_per_mille(geometry: &LandGeometry, stencil_thickness_nm: u32, min_per_mille: u32) -> Option<i64> {
     if !(1..=MAX_OFFSET_NM).contains(&geometry.width_nm) || !(1..=MAX_OFFSET_NM).contains(&geometry.height_nm) {
         return None;
     }
-    let foil = STENCIL_FOIL_NM as f64;
     match &geometry.shape {
         PadShape::Rectangle | PadShape::RoundedRectangle | PadShape::Oval | PadShape::Circle => {
-            let (width, height) = (geometry.width_nm as f64, geometry.height_nm as f64);
-            let half_short = geometry.width_nm.min(geometry.height_nm) as f64 / 2.;
-            let radius = match &geometry.shape {
-                PadShape::Rectangle => 0.,
-                PadShape::RoundedRectangle => (geometry.corner_radius_nm as f64).clamp(0., half_short),
-                _ => half_short,
-            };
-            // For a circular outline, cancel π so equality does not depend on floating roundoff.
-            if width == height && radius == width / 2. {
-                return Some(1000. * width / (4. * foil));
-            }
-            let area = width * height - (4. - std::f64::consts::PI) * radius * radius;
-            let perimeter = 2. * (width + height) - (8. - 2. * std::f64::consts::PI) * radius;
-            Some(1000. * area / (perimeter * foil))
+            opening_area::undersized_basic_area_ratio_per_mille(geometry, stencil_thickness_nm, min_per_mille)
         }
         PadShape::Polygon { points, stroke_nm } => {
             if !PadShape::valid_polygon(points, *stroke_nm) {
                 return None;
             }
+            let foil = f64::from(stencil_thickness_nm);
             let (mut twice_area, mut perimeter) = (0.0_f64, 0.0_f64);
             for (index, &a) in points.iter().enumerate() {
                 let b = points[(index + 1) % points.len()];
@@ -1382,11 +1589,16 @@ fn land_area_ratio_per_mille(geometry: &LandGeometry) -> Option<f64> {
                 area += perimeter * r + std::f64::consts::PI * r * r;
                 perimeter += 2. * std::f64::consts::PI * r;
             }
-            if area > 0. && perimeter > 0. { Some(1000. * area / (perimeter * foil)) } else { None }
+            if !(area > 0. && perimeter > 0.) {
+                return None;
+            }
+            let ratio = 1000. * area / (perimeter * foil);
+            if ratio <= f64::from(min_per_mille) { Some(ratio.floor() as i64) } else { None }
         }
         PadShape::Compound { .. } | PadShape::ChamferedRectangle { .. } | PadShape::Trapezoid { .. } => {
+            let foil = f64::from(stencil_thickness_nm);
             let material = geometry.shape.analytic_material([geometry.width_nm, geometry.height_nm]).ok()?;
-            material
+            let ratio = material
                 .islands()
                 .filter_map(|island| {
                     let area = island.area().ok()?.value_nm2;
@@ -1398,12 +1610,13 @@ fn land_area_ratio_per_mille(geometry: &LandGeometry) -> Option<f64> {
                         .sum();
                     if area > 0. && perimeter > 0. { Some(1000. * area / (perimeter * foil)) } else { None }
                 })
-                .reduce(f64::min)
+                .reduce(f64::min)?;
+            if ratio <= f64::from(min_per_mille) { Some(ratio.floor() as i64) } else { None }
         }
     }
 }
 
-/// Resolved paste apertures of one captured pad: explicit windowed paste openings (formats 15/21),
+/// Resolved paste apertures of one captured pad: explicit windowed paste openings,
 /// per-side paste overrides (format 9+), process-derived paste offsets (format 14+), or the
 /// default mounting copper land on a surface pad.
 fn paste_apertures(pad: &RectPad, footprint_process: Option<Process>) -> Vec<LandGeometry> {
@@ -1445,9 +1658,12 @@ fn paste_apertures(pad: &RectPad, footprint_process: Option<Process>) -> Vec<Lan
     apertures
 }
 
-/// Minimum unrounded stencil area ratio across the resolved paste apertures of one pad.
-fn area_ratio_per_mille(pad: &RectPad, footprint_process: Option<Process>) -> Option<f64> {
-    paste_apertures(pad, footprint_process).iter().filter_map(land_area_ratio_per_mille).reduce(f64::min)
+/// Smallest failing stencil area ratio across the resolved paste apertures of one pad.
+fn undersized_pad_area_ratio_per_mille(pad: &RectPad, footprint_process: Option<Process>, options: &PasteOptions) -> Option<i64> {
+    paste_apertures(pad, footprint_process)
+        .iter()
+        .filter_map(|geometry| undersized_land_area_ratio_per_mille(geometry, options.stencil_thickness_nm, options.area_ratio_min_per_mille))
+        .min()
 }
 
 /// Return the measured ring only when it is below the inclusive minimum. The contour compares
@@ -1491,7 +1707,12 @@ fn undersized_plated_ring_nm(pad: &RectPad, (origin, land): &(Point, Contour)) -
 
 /// Annular-ring, paste area-ratio, courtyard, silkscreen and pin-1 findings for one footprint,
 /// offered directly into `listing` under the work cancellation checkpoints and report byte budget.
-fn geometry_findings(footprint: &FootprintCapture, work: &mut Budget, listing: &mut Listing<'_>) -> Result<(), CheckError> {
+fn geometry_findings(
+    footprint: &FootprintCapture,
+    paste_options: &PasteOptions,
+    work: &mut Budget,
+    listing: &mut Listing<'_>,
+) -> Result<(), CheckError> {
     let valid_holes: Vec<_> = footprint.holes.iter().filter(|hole| hole.hole.valid()).collect();
     let holes_envelope = (!valid_holes.is_empty()).then(|| {
         valid_holes.iter().fold([f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY], |[min_x, min_y, max_x, max_y], hole| {
@@ -1506,12 +1727,26 @@ fn geometry_findings(footprint: &FootprintCapture, work: &mut Budget, listing: &
         let pad_bytes = Budget::finding_bytes(&footprint.reference, &footprint.source, None, &occurrence.number, 1);
 
         let paste = RuleId::PadPasteAreaRatio;
-        if let Some(ratio) = area_ratio_per_mille(&occurrence.pad, footprint.process).filter(|ratio| paste.limit().broken_by(*ratio)) {
-            let value = ratio.floor() as i64;
+        if let Some(value) = undersized_pad_area_ratio_per_mille(&occurrence.pad, footprint.process, paste_options) {
+            let limit =
+                Limit { value: i64::from(paste_options.area_ratio_min_per_mille), unit: Unit::PerMille, comparator: Comparator::ExclusiveMin };
+            let basis = if paste_options.area_ratio_min_per_mille != DEFAULT_AREA_RATIO_MIN_PER_MILLE {
+                Basis::ProjectRule { doc: "docs/libraries/footprint-schema.md", section: "Paste coverage" }
+            } else if paste_options.stencil_thickness_nm == DEFAULT_STENCIL_THICKNESS_NM {
+                paste.basis()
+            } else {
+                Basis::Standard {
+                    doc: "IPC-7525",
+                    edition: "May 2000",
+                    clause: "3.2.1.1",
+                    table: None,
+                    condition: "resolved paste aperture on the configured stencil foil",
+                }
+            };
             listing.offer(paste, pad_key, Some(&occ_ref), pad_bytes, || {
                 let subject =
                     Subject::Pad { footprint: footprint.reference.clone(), number: occurrence.number.clone(), source: footprint.source.clone() };
-                Finding::measured(paste, subject, value, vec![occ_ref])
+                Finding::with_limit_and_basis(paste, subject, Quantity { value: value.into(), unit: Unit::PerMille }, limit, basis, vec![occ_ref])
             })?;
         }
 
@@ -3627,7 +3862,23 @@ fn report(capture: &Capture, rules: &[Rule], stage: Stage) -> Report {
         }
     }
     let Tally { counts, blocks_publish, totals } = tally;
-    Report { capture_digest: capture.digest.clone(), stage, findings, counts, blocks_publish, truncated: omitted > 0, omitted, totals }
+    let mut assumptions = Vec::new();
+    if ran(RuleId::PadPasteAreaRatio).is_some() && capture.paste_options.stencil_thickness_nm == DEFAULT_STENCIL_THICKNESS_NM {
+        assumptions.push("Stencil foil thickness 0.125 mm is an assumed typical value from the IPC-7525 Table 1 range.");
+    }
+    let exposed_pad_basis = ran(RuleId::PastePadCoverage).map(|_| capture.paste_options.exposed_pad_basis());
+    Report {
+        capture_digest: capture.digest.clone(),
+        stage,
+        findings,
+        counts,
+        blocks_publish,
+        truncated: omitted > 0,
+        omitted,
+        totals,
+        assumptions,
+        exposed_pad_basis,
+    }
 }
 
 /// Findings per severity and per rule, listed or not.
@@ -3660,7 +3911,7 @@ fn evaluate(
     work: &mut Budget,
     output: &mut Budget,
 ) -> Result<Vec<Finding>, CheckError> {
-    evaluate_with_symbols(footprints, packages, &[], None, work, output).map(|(findings, _)| findings)
+    evaluate_with_symbols(footprints, packages, &[], None, work, output, &PasteOptions::default()).map(|(findings, _)| findings)
 }
 
 /// Evaluate every built-in rule. With `symbols`, read resolved symbol terminals from it and
@@ -3674,8 +3925,10 @@ fn evaluate_with_symbols(
     symbols: Option<&BTreeMap<Reference, Arc<[String]>>>,
     work: &mut Budget,
     output: &mut Budget,
+    paste: &PasteOptions,
 ) -> Result<(Vec<Finding>, BTreeMap<RuleId, usize>), CheckError> {
     let mut listing = Listing::new(output)?;
+    paste::evaluate(footprints, paste, work, &mut listing)?;
     let mut published = BTreeMap::new();
     for footprint in footprints {
         work.checkpoint()?;
@@ -3688,7 +3941,7 @@ fn evaluate_with_symbols(
                 Finding::new(RuleId::PadNumberRepeated, subject, occurrences.len(), occurrences.clone())
             })?;
         }
-        geometry_findings(footprint, work, &mut listing)?;
+        geometry_findings(footprint, paste, work, &mut listing)?;
         // Package maps name published footprints, so a draft never stands in for one.
         if footprint.source != CaptureSource::Draft {
             published.insert(&footprint.reference, groups);
@@ -3861,7 +4114,12 @@ pub(crate) fn execute(params: &Value, catalog: &Catalog, cancel: Option<Arc<Atom
         severity: params.get("severity").map(BTreeMap::deserialize).transpose().map_err(invalid)?.unwrap_or_default(),
     };
     let mut output = Budget::report(MAX_REPORT_BYTES).with_cancel(cancel);
-    let capture = command_failure(Capture::new_bounded(&documents, item.as_ref(), record.as_ref(), catalog, &mut work, &mut output))?;
+    let paste = match params.get("paste") {
+        Some(value) if value.is_object() => PasteOptions::deserialize(value).map_err(invalid)?,
+        Some(_) => return Err(CommandError::InvalidParams("paste must be a JSON object".into())),
+        None => PasteOptions::default(),
+    };
+    let capture = command_failure(Capture::with_paste(&documents, item.as_ref(), record.as_ref(), catalog, &mut work, &mut output, paste))?;
     let report = command_failure(check_with(&capture, &options, RULES))?;
     serde_json::to_value(report).map_err(invalid)
 }
