@@ -22,11 +22,13 @@ use craft_plugin::{CommandSchema, DesignToken, Effect, FileGrant, HostError, Log
 use serde_json::{Value, json};
 use web_time::Instant;
 
-use crate::{CommandError, PLACE_SYMBOL, Project, Session, annotation, command, is_read_command, schematic::sheet_inspect::INSPECT_SHEET};
+use crate::{
+    CommandError, PLACE_SYMBOL, Project, SET_PROPERTY, Session, annotation, command, is_read_command, schematic::sheet_inspect::INSPECT_SHEET,
+};
 
 /// Review additions for effects outside the open project, not just session scope.
 /// In particular, an editable session could replace the entire project or load a library.
-pub const COMMANDS: &[&str] = &[INSPECT_SHEET, "project.rename", PLACE_SYMBOL, annotation::PREVIEW, annotation::APPLY];
+pub const COMMANDS: &[&str] = &[INSPECT_SHEET, "project.rename", PLACE_SYMBOL, annotation::PREVIEW, annotation::APPLY, SET_PROPERTY];
 
 /// Notifications delivered synchronously to the caller, not stored in the project.
 #[derive(Debug, PartialEq)]

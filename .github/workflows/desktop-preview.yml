@@ -11,6 +11,10 @@ on:
       artifact-prefix:
         required: true
         type: string
+      linux-runner:
+        description: Dedicated Ubuntu 22.04 packaging runner for trusted callers
+        type: string
+        default: ''
       nightly:
         type: boolean
         default: false
@@ -25,8 +29,8 @@ env:
 jobs:
   package:
     name: Package ${{ matrix.platform }}
-    runs-on: ${{ github.repository == 'tangency-labs/pcbcraft' && matrix.runner || matrix.hosted }}
-    timeout-minutes: ${{ github.repository == 'tangency-labs/pcbcraft' && 60 || 150 }}
+    runs-on: ${{ github.repository == 'tangency-labs/pcbcraft' && matrix.runner || (matrix.platform == 'macos-universal' && vars.CI_RUNNER_MACOS_RELEASE) || (matrix.platform == 'linux-x86_64' && inputs.linux-runner) || matrix.hosted }}
+    timeout-minutes: ${{ github.repository == 'tangency-labs/pcbcraft' && matrix.platform != 'macos-universal' && 60 || matrix.platform == 'macos-universal' && 330 || 150 }}
     strategy:
       fail-fast: false
       matrix:
@@ -37,19 +41,36 @@ jobs:
           - platform: windows-x64
             runner: blacksmith-8vcpu-windows-2025
             hosted: windows-2025
-          - platform: macos-aarch64
+          - platform: macos-universal
             runner: blacksmith-6vcpu-macos-15
-            hosted: macos-15
+            hosted: macos-26
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           ref: ${{ inputs.ref || github.sha }}
           persist-credentials: false
+      - name: Prepare persistent Linux package directory
+        if: runner.environment == 'self-hosted' && runner.name == 'pcbcraft-linux-packages'
+        run: |
+          source /etc/os-release
+          test "$ID:$VERSION_ID" = ubuntu:22.04
+          "$HOME/package-python/bin/python" -c 'import tomllib'
+          echo "$HOME/package-python/bin" >> "$GITHUB_PATH"
+          echo "CARGO_TARGET_DIR=$HOME/pcbcraft-target" >> "$GITHUB_ENV"
+          echo "CARGO_BUILD_JOBS=4" >> "$GITHUB_ENV"
+      - name: Prepare persistent Mac build directory
+        if: runner.os == 'macOS' && runner.environment == 'self-hosted'
+        shell: bash
+        run: |
+          python -c 'import tomllib'
+          echo "CARGO_TARGET_DIR=$HOME/Library/Caches/pcbcraft-actions/target" >> "$GITHUB_ENV"
       - uses: dtolnay/rust-toolchain@stable
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        if: runner.environment != 'self-hosted' || (runner.os != 'macOS' && runner.name != 'pcbcraft-linux-packages')
         with:
           python-version: '3.12'
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6
+        if: runner.environment != 'self-hosted' || (runner.os != 'macOS' && runner.name != 'pcbcraft-linux-packages')
         with:
           key: desktop-preview-${{ matrix.platform }}
           save-if: ${{ (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/release') && github.event_name != 'pull_request' }}
@@ -60,8 +81,17 @@ jobs:
         run: |
           revision="$(git rev-parse --short HEAD)"
           echo "revision=$revision" >> "$GITHUB_OUTPUT"
-      - run: cargo build --locked --release -p pcbcraft -p pcbcraft-cli -p pcbcraft-cli-bundle
+      - name: Build desktop and CLI binaries
+        shell: bash
+        run: |
+          args=()
+          if [[ "$RUNNER_OS" == macOS ]]; then
+            rustup target add aarch64-apple-darwin x86_64-apple-darwin
+            args+=(--target aarch64-apple-darwin --target x86_64-apple-darwin --jobs "$MAC_BUILD_JOBS")
+          fi
+          cargo build --locked --release -p pcbcraft -p pcbcraft-cli -p pcbcraft-cli-bundle "${args[@]}"
         env:
+          MAC_BUILD_JOBS: ${{ runner.environment == 'self-hosted' && vars.CI_BUILD_JOBS_MACOS || '2' }}
           MACOSX_DEPLOYMENT_TARGET: '11.0'
           PCBCRAFT_PACKAGED_BUILD: "1"
           PCBCRAFT_BUILD_SHA: ${{ inputs.ref || github.sha }}
@@ -94,13 +124,13 @@ jobs:
             # A release commit from before --symbols: save the symbols in the same build ID tree before
             # its packager strips the copies.
             for program in pcbcraft pcbcraft-cli pcbcraft-cli-bundle; do
-              id="$(readelf --notes "target/release/$program" | sed -n 's/.*Build ID: \([0-9a-f]*\).*/\1/p')"
+              id="$(readelf --notes "$CARGO_TARGET_DIR/release/$program" | sed -n 's/.*Build ID: \([0-9a-f]*\).*/\1/p')"
               [[ -n "$id" ]] || { echo "::error::$program has no GNU build ID"; exit 1; }
               mkdir -p "dist/symbols/.build-id/${id:0:2}"
-              objcopy --only-keep-debug "target/release/$program" "dist/symbols/.build-id/${id:0:2}/${id:2}.debug"
+              objcopy --only-keep-debug "$CARGO_TARGET_DIR/release/$program" "dist/symbols/.build-id/${id:0:2}/${id:2}.debug"
             done
           fi
-      - run: python -B scripts/package-desktop.py ${{ matrix.platform }} --bin-dir target/release --output dist/preview ${{ steps.symbols.outputs.option }}
+      - run: python -B scripts/package-desktop.py ${{ matrix.platform }} --bin-dir "${{ env.CARGO_TARGET_DIR }}/release" --output dist/preview ${{ steps.symbols.outputs.option }}
         env:
           PCBCRAFT_PACKAGE_RELEASE: ${{ inputs.nightly && format('0.{0}.{1}', github.run_id, github.run_attempt) || '1' }}
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
