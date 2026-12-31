@@ -551,8 +551,8 @@ fn a_corner_cut_does_not_go_with_round_bumps() {
 }
 
 /// Round bumps keep only the straight track that what joins the segment calls for: none where the
-/// route goes straight on or bends away, some where it bends toward the bumps or ends on a via, and
-/// a pitch where it doubles back beside them.
+/// route goes straight on or bends away, some where it bends toward the bumps, runs beside them or
+/// ends on a via.
 #[test]
 fn round_bumps_start_close_to_a_harmless_end() {
     const MM: i64 = 1_000_000;
@@ -590,7 +590,8 @@ fn round_bumps_start_close_to_a_harmless_end() {
     assert_eq!(shortest((-2 * MM, -2 * MM), false), 1_200_000, "bends away");
     let toward = shortest((-2 * MM, 2 * MM), false);
     assert!((1_400_000..1_600_000).contains(&toward), "bends toward the bumps: {toward}");
-    assert_eq!(shortest((0, 2 * MM), false), 1_800_000, "runs beside the bump");
+    // The nearest leg is then one pitch from the track beside it.
+    assert_eq!(shortest((0, 2 * MM), false), 1_500_000, "runs beside the bump");
     let via = shortest((-2 * MM, 0), true);
     assert!((1_500_000..=1_800_000).contains(&via), "a via at the end: {via}");
 }
