@@ -890,6 +890,31 @@ fn clearing_the_last_substitutions_steps_variant_storage_back() {
     }
 }
 
+/// A substitute's embedded model from one copy and BOM-only parts from the other need
+/// `pcbcraft-project/90` together, whichever copy is ours.
+#[test]
+fn variant_storage_merges_with_bom_only_parts() {
+    let (session, path, component, variant) = crate::persistence::embedded_substitution();
+    let substituted = save(&session);
+    let base = edited(&substituted, |s| {
+        apply(s, "project.set_variant_substitution", json!({"component":component,"variant":variant,"substitute":null}));
+    });
+    let attach = |documents: &Documents| {
+        let edits = json!({"edits":[{"component":component,"bom_parts":[{"value":"M3 screw","quantity":2}]}]});
+        edited(documents, |s| apply(s, crate::part_instances::SET_FIELDS, edits))
+    };
+    let hardware = attach(&base);
+    let expected = attach(&substituted);
+    assert_eq!(parse(&base).unwrap()[ENTRY_POINT]["format"], "pcbcraft-project/72");
+    assert_eq!(parse(&hardware).unwrap()[ENTRY_POINT]["format"], "pcbcraft-project/88");
+    assert_eq!(parse(&expected).unwrap()[ENTRY_POINT]["format"], "pcbcraft-project/90");
+    for (ours, theirs) in [(&substituted, &hardware), (&hardware, &substituted)] {
+        let merged = merge(&base, ours, theirs, None).unwrap().documents;
+        assert_eq!(merged, expected);
+        assert_eq!(decode_documents(&merged).unwrap().asset_payload(&path), Some(substituted[&path].as_slice()));
+    }
+}
+
 #[test]
 fn a_first_comment_merges_with_a_first_class_drill_limit() {
     let base = base();

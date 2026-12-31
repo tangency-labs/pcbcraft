@@ -1290,6 +1290,109 @@ fn a_format_90_project_with_a_substitute_only_embedded_model_is_refused_by_earli
     assert_eq!(document_format(&cleared[ENTRY_POINT]).as_deref(), Some("pcbcraft-project/86"));
 }
 
+/// BOM-only parts (`/88`), schematic directives (`/89`), panels and sizing targets stay optional
+/// beside a substitution-only embedded model. Each earlier header refuses the combined project, and
+/// clearing one record at a time restores the exact bytes and header of the remaining ones.
+#[test]
+fn format_90_round_trips_beside_bom_parts_directives_panels_and_sizing() {
+    use super::documents::{BOM_PARTS_PROJECT_FORMAT, DIRECTIVES_PROJECT_FORMAT, PANEL_PROJECT_FORMAT, omitted_entry_bytes};
+    use crate::directives::{Directive, Entry};
+
+    let check = |s: &Session, format: &str| {
+        let saved = documents(s);
+        assert_eq!(document_format(&saved[ENTRY_POINT]).as_deref(), Some(format));
+        let reopened = decode_documents(&saved).unwrap();
+        assert!(has_current_write_formats(&saved, &reopened));
+        assert_eq!(encode_documents(reopened).unwrap(), saved);
+        saved
+    };
+    let bom_parts = |s: &mut Session, component: &str, parts: Value| {
+        apply(s, crate::part_instances::SET_FIELDS, json!({"edits":[{"component":component,"bom_parts":parts}]}));
+    };
+    let directives = |s: &mut Session, list: Vec<Directive>| {
+        let id = s.project().unwrap().id();
+        s.set_schematic_directives(id, s.revision(), list).unwrap();
+    };
+
+    let (mut s, path, component, variant) = embedded_substitution();
+    apply(&mut s, crate::net_labels::ADD, json!({"name":"VIN","style":"local","x_nm":0,"y_nm":25_400_000}));
+    apply(&mut s, crate::net_classes::CREATE, json!({"name":"Power","rules":{}}));
+    let sheet = s.project().unwrap().sheet_target().id();
+    apply(&mut s, crate::simulation_setup::SET_SETUP, json!({"sheet":sheet,"configuration":{"playback_speed":2.0}}));
+    let comment = json!({"expected_revision":s.revision(),"at":{"x_nm":0,"y_nm":0},"text":"Check substitute body","author":"Ada"});
+    s.execute(crate::review_comments::ADD, &comment).unwrap();
+    let substitute_only = check(&s, VARIANT_MODEL_STORAGE_PROJECT_FORMAT);
+
+    let project = s.project().unwrap();
+    let class = project.net_classes().definitions[0].id;
+    let target = json!({"kind":"net_class","project":project.id(),"class":class});
+    let board = project.board_target().unwrap().board;
+    let directive = Directive {
+        id: Uuid::from_u128(0x90),
+        net: project.net_registry.records[0].id,
+        entries: vec![Entry::Class { class }],
+        topology_changed: false,
+    };
+
+    // The substitute alone keeps the ownership flags, so only the directives count as omitted.
+    directives(&mut s, vec![directive.clone()]);
+    let directed = check(&s, VARIANT_MODEL_STORAGE_PROJECT_FORMAT);
+    let full = s.snapshot().unwrap();
+    let mut stripped = (*full).clone();
+    stripped.schematic_directives = Arc::default();
+    assert_eq!(omitted_entry_bytes(&full, &stripped).unwrap(), directed[ENTRY_POINT].len() - substitute_only[ENTRY_POINT].len());
+    assert_eq!(encode_documents(Arc::new(stripped)).unwrap(), substitute_only);
+    let mut empty = directed.clone();
+    edit(&mut empty, ENTRY_POINT, |v| v["schematic_directives"] = json!([]));
+    assert!(decode_documents(&empty).unwrap_err().contains("must hold at least one directive"));
+
+    let hardware = json!([{"value":"M3 screw","quantity":2}]);
+    bom_parts(&mut s, &component, hardware.clone());
+    apply(
+        &mut s,
+        crate::SET_OUTPUT_RECIPE,
+        json!({"recipe":Uuid::from_u128(1),"content":{
+            "name":"Panel","board":board,"units":"mm","file_stem":"panel","gerber_layers":[],"drill":true,
+            "panel":{"rows":1,"columns":2,"spacing_nm":1_000_000}
+        }}),
+    );
+    apply(&mut s, crate::nets::intent::SET, json!({"version":1,"target":target,"intent":{"allowed_temperature_rise":{"value":"10","unit":"K"}}}));
+    let combined = check(&s, VARIANT_MODEL_STORAGE_PROJECT_FORMAT);
+    let entry: Value = serde_json::from_slice(&combined[ENTRY_POINT]).unwrap();
+    assert_eq!((&entry["comments"], &entry["simulation_setup"]), (&json!(true), &json!(true)));
+    let reopened = decode_documents(&combined).unwrap();
+    assert_eq!(reopened.asset_payload(&path), Some(combined[&path].as_slice()));
+    assert_eq!(reopened.schematic_directives(), std::slice::from_ref(&directive));
+    assert_eq!(reopened.components().next().unwrap().bom_parts.len(), 1);
+    assert_eq!(reopened.output_recipes(), s.project().unwrap().output_recipes());
+    assert!(reopened.net_classes().has_sizing());
+
+    // Each earlier header refuses the first record it cannot hold; /89 lacks only the embedded model.
+    for (earlier, reason) in [
+        (PANEL_PROJECT_FORMAT, "schematic_directives"),
+        (BOM_PARTS_PROJECT_FORMAT, "schematic_directives"),
+        (DIRECTIVES_PROJECT_FORMAT, "require pcbcraft-project/90"),
+    ] {
+        let mut downgraded = combined.clone();
+        edit(&mut downgraded, ENTRY_POINT, |v| v["format"] = json!(earlier));
+        let error = decode_documents(&downgraded).unwrap_err();
+        assert!(error.contains(reason), "{earlier}: {error}");
+    }
+
+    // Without the substitute the header follows the newest remaining record.
+    apply(&mut s, "project.set_variant_substitution", json!({"variant":variant,"component":component,"substitute":null}));
+    let without_substitute = check(&s, DIRECTIVES_PROJECT_FORMAT);
+    assert!(!without_substitute.contains_key(&path));
+    directives(&mut s, vec![]);
+    let with_hardware = check(&s, BOM_PARTS_PROJECT_FORMAT);
+    bom_parts(&mut s, &component, json!([]));
+    check(&s, PANEL_PROJECT_FORMAT);
+    bom_parts(&mut s, &component, hardware);
+    assert_eq!(check(&s, BOM_PARTS_PROJECT_FORMAT), with_hardware);
+    directives(&mut s, vec![directive]);
+    assert_eq!(check(&s, DIRECTIVES_PROJECT_FORMAT), without_substitute);
+}
+
 /// Losing the substitute record must not block electrical editing. Its package binding survives
 /// recovery, but without a record to verify the bytes they no longer select project/90.
 #[test]
