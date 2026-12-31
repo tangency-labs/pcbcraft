@@ -9,11 +9,11 @@
 //! [`calculate_cross_section`], which needs no project. Missing values are named, never defaulted.
 //!
 //! Closed-form models, field solvers and imported values plug into [`ImpedanceSolver`]; this
-//! command uses [`Stripline`] for buried single-ended traces and [`EdgeCoupledStripline`] for
-//! buried edge-coupled differential pairs. Edge-coupled microstrip remains unsupported until
-//! follow-up work builds on [`microstrip`] (`pcb.estimate_impedance`, #1235). [`microstrip`] is
-//! the separate estimate behind `pcb.estimate_impedance`; it states its own scope and applies no
-//! default error bound. Stackup
+//! command uses [`Stripline`] for buried single-ended traces, [`EdgeCoupledStripline`] for
+//! buried edge-coupled differential pairs and [`SurfaceMicrostrip`] for outer single-ended traces.
+//! Edge-coupled microstrip remains unsupported until follow-up work builds on [`microstrip`]
+//! (#1235), the model behind both [`SurfaceMicrostrip`] and `pcb.estimate_impedance`; it states
+//! its own scope and applies no default error bound. Stackup
 //! resolution uses only explicitly authored strata, thicknesses, pinned material dielectric
 //! reports and the recorded solder mask (through [`MASK_RULE`] / [`LAMINATE_TO_COVER_RULE`]). It
 //! does not interpolate frequencies or combine mixed dielectric plies. The band comparison types
@@ -29,7 +29,7 @@ use uuid::Uuid;
 use super::{
     materials::{Construction, DielectricReport, DielectricValueKind, Material, MaterialRef, MeasurementAxis, ReportBasis, Source as MaterialSource},
     setup::{BoardSetup, Side, Stratum, ThicknessBasis},
-    view::BoardTarget,
+    view::{BoardTarget, BoardView},
 };
 use crate::{CommandError, Session, schematic::MAX_CENTER_NM};
 
@@ -41,9 +41,11 @@ mod edge_coupled;
 pub mod microstrip;
 mod routed;
 mod stripline;
+mod surface;
 
 pub use edge_coupled::EdgeCoupledStripline;
 pub use stripline::Stripline;
+pub use surface::SurfaceMicrostrip;
 
 pub use command::ESTIMATE_IMPEDANCE;
 pub(crate) use command::{
@@ -781,10 +783,22 @@ pub trait ImpedanceSolver {
 /// Select the built-in model without treating the caller's preference as provenance.
 pub(super) fn command_solver(topology: Topology) -> &'static dyn ImpedanceSolver {
     match topology {
+        Topology::SurfaceMicrostrip => &SurfaceMicrostrip { hatched_reference: false },
         Topology::SymmetricStripline | Topology::AsymmetricStripline => &Stripline,
         Topology::EdgeCoupledStripline => &EdgeCoupledStripline,
         _ => &UnimplementedModelSolver,
     }
+}
+
+/// Whether a single-ended surface request's trace lies over a layer where every zone is hatched.
+fn hatched_below(view: BoardView<'_>, request: &ImpedanceRequest) -> bool {
+    let Some(setup) = view.setup().filter(|_| request.topology == Topology::SurfaceMicrostrip) else { return false };
+    let side = match copper_stratum_index(setup, request.signal_layer) {
+        Some(0) => Side::Front,
+        Some(index) if index + 1 == setup.stackup().strata.len() => Side::Back,
+        _ => return false,
+    };
+    command::reference_is_hatched(view, setup, side, None)
 }
 
 /// Fallback solver: no method is registered, so every result is `unsupported`.
@@ -1973,7 +1987,24 @@ impl Session {
                 cover_dk_millionths: parsed.cover_dk_millionths,
                 uncoated: parsed.uncoated.unwrap_or(false),
             };
-            calculate_impedance(project.board_setup(), &request, command_solver(request.topology))?
+            let hatched = project.board_view(target).is_some_and(|view| hatched_below(view, &request));
+            let solver: &dyn ImpedanceSolver =
+                if hatched { &SurfaceMicrostrip { hatched_reference: true } } else { command_solver(request.topology) };
+            let mut result = calculate_impedance(project.board_setup(), &request, solver)?;
+            if hatched {
+                if matches!(result.status, CalculationStatus::MissingInput) {
+                    // Supplying what is missing would only lead to this refusal, so give it now.
+                    let reasons = vec![microstrip::HATCHED_REFERENCE.to_owned()];
+                    let mut refusal = unsupported_stack_result(result.topology, result.trial, solver, result.inputs, reasons);
+                    refusal.method.validity.checked = true;
+                    refusal.method.validity.in_range = Some(false);
+                    refusal.requested_model = result.requested_model;
+                    result = refusal;
+                }
+                // A section can't say its plane is hatched, so another trial of it would get a number.
+                result.cross_section = None;
+            }
+            result
         };
         result.board = Some(target);
         Ok(json!({

@@ -23,13 +23,17 @@ std::thread_local! {
 
 /// Explicitly adopt current supported logical inputs before retaining physical removals.
 pub const INITIALIZE_BASELINE: &str = "pcb.initialize_update_baseline";
+/// Largest number of selected removals allowed without confirmation on an unconfigured board.
+pub const DEFAULT_REMOVAL_LIMIT: u32 = 10;
+/// Change the board's removal confirmation threshold in one undo step.
+pub const SET_REMOVAL_LIMIT: &str = "pcb.set_removal_limit";
 mod codec;
 mod commands;
 pub(crate) use codec::BaselineEncoding;
 #[cfg(test)]
 pub(crate) use commands::MAX_PREVIEW_BYTES;
-pub use commands::{APPLY_UPDATE, BoardUpdatePreview, CANCEL_UPDATE, PREVIEW_UPDATE};
-pub(crate) use commands::{CachedPlan, parse_exclude_changes};
+pub use commands::{APPLY_UPDATE, BoardUpdatePreview, CANCEL_UPDATE, PREVIEW_UPDATE, RemovalPart, RemovalSafety};
+pub(crate) use commands::{CachedPlan, parse_exclude_changes, parse_removal_limit};
 mod selection;
 pub use selection::ChangeChoice;
 

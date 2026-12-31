@@ -73,6 +73,7 @@ mod display_units;
 #[cfg(not(target_arch = "wasm32"))]
 mod easyeda_import;
 mod editor_views;
+mod enter_places;
 #[cfg(not(target_arch = "wasm32"))]
 mod example_projects;
 mod fabrication_check;
@@ -926,6 +927,39 @@ fn integrated_titlebar_keeps_window_controls_accessible() {
     harness.step();
     let commands = &harness.output().viewport_output[&egui::ViewportId::ROOT].commands;
     assert!(commands.contains(&egui::ViewportCommand::Maximized(true)));
+}
+
+/// Where the OS draws the window buttons, the bar paints none of its own and starts after them.
+/// The room follows the UI scale and closes in full screen, where the OS hides its buttons.
+#[test]
+fn system_window_buttons_replace_the_painted_controls() {
+    let room = 76.0;
+    for (width, zoom) in [(1000.0, 1.0), (320.0, 2.0)] {
+        let mut h = harness();
+        h.state_mut().integrated_titlebar = true;
+        new_project(&mut h);
+        h.ctx.set_zoom_factor(zoom);
+        // The pass that adopts a new scale derives its own size, so resize after it.
+        h.run();
+        h.set_size(egui::vec2(width, 520.0));
+        h.run();
+        h.get_by_label("Close window");
+        let painted = h.get_by_label("Home").rect().left();
+
+        h.state_mut().system_window_buttons = true;
+        h.run();
+        for label in ["Close window", "Maximize window", "Minimize window"] {
+            assert!(h.query_by_label(label).is_none(), "{label} at {width}");
+        }
+        let windowed = h.get_by_label("Home").rect().left();
+        assert!(windowed >= room / zoom, "{windowed} at {width}");
+        assert!(h.get_by_label("Preferences").rect().right() <= width);
+
+        h.input_mut().viewports.entry(egui::ViewportId::ROOT).or_default().fullscreen = Some(true);
+        h.run();
+        assert!((h.get_by_label("Home").rect().left() - painted).abs() < 0.1, "full screen at {width}");
+        assert!(h.query_by_label("Close window").is_none());
+    }
 }
 
 /// Project titles use free bar space and truncate only when utilities need the room.
@@ -3623,6 +3657,8 @@ fn finishing_project_open_dismisses_unapplied_preferences_and_stops_capture() ->
 // Compile the native integration predicate here so app tests exercise the shipped patch.
 #[path = "../../../vendor/egui-winit/src/canvas_shortcut.rs"]
 mod native_canvas_shortcut;
+#[cfg(not(target_arch = "wasm32"))]
+mod schematic_net_folds;
 mod schematic_pdf_export;
 #[cfg(not(target_arch = "wasm32"))]
 mod step_export_menu;

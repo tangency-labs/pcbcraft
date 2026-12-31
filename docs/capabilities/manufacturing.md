@@ -89,8 +89,9 @@
   commands: up to 128 named builds per project, no board needed, each choosing fitted or not
   fitted per part over Base, picked as the build in the BOM table and supported in
   `pcb.export_assembly` and `pcb.export_fabrication`. Fabrication records the variant UUID
-  in the manifest and omits unfitted parts only from X3 assembly layers. Silkscreen,
-  paste and other bare-board files are unchanged. See
+  in the manifest and omits unfitted parts only from X3 assembly layers. Silkscreen
+  and other bare-board files are unchanged, and so is paste unless `skip_unfitted_paste`
+  asks for a stencil without the unfitted parts. See
   [assembly variants](../manufacturing/bom-and-placement.md#assembly-variants) and
   [fabrication through MCP](../manufacturing/fabrication-mcp.md#generate-fabrication-files).
 - A named placement origin can be board zero, the outline's lower-left corner or a fixed point.
@@ -105,6 +106,12 @@
   warns about declared polarized packages with neither an orientation mark nor a stated zero
   orientation. Footprint editor authoring, placement export and design-check waivers are not part
   of this check.
+
+- [IPC-2581 stackup exchange](../stackup-ipc2581.md) supports revision C export and
+  revision B/C import review through Board setup **Profiles** and MCP. Adoption
+  uses ordinary setup Apply. External Dk/Df/Tg without a stated basis are reported,
+  not stored. Strict schema validation and external-board qualification have not
+  been run. This is not full-board IPC-2581 import/export.
 
 ## Remaining scope
 

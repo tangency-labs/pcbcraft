@@ -1208,7 +1208,8 @@ fn aggregate_report_lists_a_prefix_and_counts_the_rest() -> Result<(), Box<dyn s
             "footprint.courtyard.missing": 0,
             "footprint.courtyard.enclosure": 0,
             "pad.silkscreen.overlap": 0,
-            "footprint.pin1.missing": 0
+            "footprint.pin1.missing": 0,
+            "paste.pad.coverage": 0
         })
     );
     assert!(serde_json::to_vec(&two)?.len() <= limit);
@@ -1701,6 +1702,453 @@ fn check_place_stage_and_info_findings() {
         assert_eq!(value["findings"][0]["severity"], "info");
         assert_eq!(value["counts"], json!({"error":0,"warning":0,"info":1}));
     }
+}
+
+#[test]
+fn paste_coverage_and_window_ratio_use_resolved_openings() {
+    let mut fixture = fixture();
+    let mut doc: Value = serde_json::from_str(&fixture.documents[&fixture.footprint_path]).unwrap();
+    doc["format"] = json!(CURRENT_FORMAT);
+    doc["pads"] = json!([{
+        "number":"EP", "center":{"x_nm":0,"y_nm":0}, "width_nm":2_000_000,"height_nm":2_000_000,
+        "shape":"rectangle", "rotation":0, "copper":"component_side"
+    }]);
+    let run = |fixture: &mut Fixture, doc: &Value, paste: Value| {
+        let docs = edited(fixture, |_| doc.to_string());
+        fixture.session.execute(CHECK, &json!({"documents":docs,"paste":paste})).unwrap()
+    };
+    let full = run(&mut fixture, &doc, json!({}));
+    assert_eq!(full["findings"].as_array().unwrap().len(), 1);
+    assert_eq!(full["exposed_pad_basis"], "largest_pad_heuristic");
+    let finding = &full["findings"][0];
+    assert_eq!(finding["rule"], "paste.pad.coverage");
+    assert_eq!(finding["subject"]["number"], "EP");
+    assert_eq!(finding["measured"], json!({"value":1_000_000,"unit":"ppm"}));
+    assert_eq!(finding["limit"], json!({"value":800_000,"unit":"ppm","comparator":"max"}));
+    let custom = run(&mut fixture, &doc, json!({"coverage_max_ppm":1_000_000}));
+    assert_eq!(custom["findings"], json!([]));
+    assert_eq!(full["capture_digest"], custom["capture_digest"]);
+    doc["process"] = json!({"paste_margin_nm":-200_000});
+    assert_eq!(run(&mut fixture, &doc, json!({}))["findings"], json!([])); // 64%
+    doc["pads"][0]["process"] = json!({"paste_margin_nm":100_000});
+    // Positive process offsets round the corners: (2.2² - (4 - π) × 0.1²) / 2².
+    assert_eq!(run(&mut fixture, &doc, json!({}))["findings"][0]["measured"]["value"], 1_207_854);
+    doc["pads"][0]["pad_stack"] = json!({"mounting_paste":{"kind":"omitted"}});
+    let empty = run(&mut fixture, &doc, json!({}));
+    assert_eq!(empty["findings"][0]["measured"]["value"], 0);
+    assert_eq!(empty["findings"][0]["limit"], json!({"value":500_000,"unit":"ppm","comparator":"min"}));
+    let window = |x, w, h| json!({"geometry":{"shape":"rectangle","width_nm":w,"height_nm":h,"rotation":0},"offset":{"x_nm":x,"y_nm":0}});
+    doc["pads"][0]["pad_stack"] = json!({"mounting_paste_openings":[window(-500_000,800_000,1_625_000),window(500_000,800_000,1_625_000)]});
+    assert_eq!(run(&mut fixture, &doc, json!({}))["findings"], json!([])); // 65%
+    doc["pads"][0]["pad_stack"]["mounting_paste_openings"][1] = window(500_000, 200_000, 200_000);
+    let split = run(&mut fixture, &doc, json!({"exposed_pads":{}}));
+    assert_eq!(split["exposed_pad_basis"], "explicit");
+    assert_eq!(split["findings"].as_array().unwrap().len(), 1);
+    let ratio = &split["findings"][0];
+    assert_eq!(ratio["rule"], "pad.paste.area_ratio");
+    assert_eq!(ratio["subject"]["number"], "EP");
+    // 0.2 x 0.2 mm window at default 0.125 mm foil: 0.04 / (0.8 * 0.125) = 0.400.
+    assert_eq!(ratio["measured"], json!({"value":400,"unit":"per_mille"}));
+    assert_eq!(ratio["limit"], json!({"value":660,"unit":"per_mille","comparator":"exclusive_min"}));
+    assert_eq!(ratio["basis"]["doc"], "IPC-7525");
+    // At 0.12 mm foil: 0.04 / (0.8 * 0.12) = 0.4166... -> floored 416; thinner 0.075 mm foil passes (> 0.666).
+    let at_120 = run(&mut fixture, &doc, json!({"exposed_pads":{},"stencil_thickness_nm":120_000}));
+    assert_eq!(at_120["findings"][0]["measured"], json!({"value":416,"unit":"per_mille"}));
+    assert_eq!(run(&mut fixture, &doc, json!({"exposed_pads":{},"stencil_thickness_nm":75_000}))["findings"], json!([]));
+    // Exact 0.500 ratio at 0.100 mm foil fails exclusive_min 500 and passes 499; at 0.075 mm foil (0.6666...), 667 flags it.
+    let exact_500 = run(&mut fixture, &doc, json!({"exposed_pads":{},"stencil_thickness_nm":100_000,"area_ratio_min_per_mille":500}));
+    assert_eq!(exact_500["findings"][0]["measured"], json!({"value":500,"unit":"per_mille"}));
+    assert_eq!(exact_500["findings"][0]["limit"], json!({"value":500,"unit":"per_mille","comparator":"exclusive_min"}));
+    assert_eq!(exact_500["findings"][0]["basis"]["kind"], "project_rule");
+    assert_eq!(
+        run(&mut fixture, &doc, json!({"exposed_pads":{},"stencil_thickness_nm":100_000,"area_ratio_min_per_mille":499}))["findings"],
+        json!([])
+    );
+    let at_667 = run(&mut fixture, &doc, json!({"exposed_pads":{},"stencil_thickness_nm":75_000,"area_ratio_min_per_mille":667}));
+    assert_eq!(at_667["findings"][0]["measured"], json!({"value":666,"unit":"per_mille"}));
+    assert_eq!(at_667["findings"][0]["limit"], json!({"value":667,"unit":"per_mille","comparator":"exclusive_min"}));
+    assert_eq!(at_667["findings"][0]["basis"]["kind"], "project_rule");
+    // A 350000 nm square on default 0.125 mm foil has ratio 0.700: passes IPC-7525 (>0.660), fails configured 800 with project_rule basis.
+    let mut sq = doc.clone();
+    sq.as_object_mut().unwrap().remove("process");
+    sq["pads"] = json!([{
+        "number":"1", "center":{"x_nm":0,"y_nm":0}, "width_nm":350_000,"height_nm":350_000,
+        "shape":"rectangle", "rotation":0, "copper":"component_side"
+    }]);
+    assert_eq!(run(&mut fixture, &sq, json!({}))["findings"], json!([]));
+    let custom_min = run(&mut fixture, &sq, json!({"area_ratio_min_per_mille":800}));
+    assert_eq!(custom_min["findings"][0]["rule"], "pad.paste.area_ratio");
+    assert_eq!(custom_min["findings"][0]["measured"], json!({"value":700,"unit":"per_mille"}));
+    assert_eq!(custom_min["findings"][0]["limit"], json!({"value":800,"unit":"per_mille","comparator":"exclusive_min"}));
+    assert_eq!(
+        custom_min["findings"][0]["basis"],
+        json!({"kind":"project_rule","doc":"docs/libraries/footprint-schema.md","section":"Paste coverage"})
+    );
+    let id = fixture.footprint.id.clone();
+    let both = run(&mut fixture, &doc, json!({"exposed_pads":{(id):["EP"]}}));
+    assert_eq!(both["counts"]["warning"], 2);
+    // An invalid surface pad or invalid footprint process is skipped by paste coverage rather than aborting structural rules.
+    let mut bad = doc.clone();
+    bad["process"] = json!({"paste_ratio_ppm": 9_999_999});
+    bad["pads"] = json!([
+        {"number":"1", "center":{"x_nm":0,"y_nm":0}, "width_nm":0,"height_nm":400_000, "shape":"rectangle", "rotation":0, "copper":"component_side"},
+        {"number":"1", "center":{"x_nm":1_000_000,"y_nm":0}, "width_nm":400_000,"height_nm":400_000, "shape":"rectangle", "rotation":0, "copper":"component_side"}
+    ]);
+    let bad_report = run(&mut fixture, &bad, json!({}));
+    assert_eq!(bad_report["totals"]["pad.number.repeated"], 1);
+    assert_eq!(bad_report["totals"]["paste.pad.coverage"], 0);
+    for invalid in [
+        json!({"exposed_pads":{"missing":["EP"]}}),
+        json!({"stencil_thickness_nm":0}),
+        json!({"coverage_min_ppm":800_000}),
+        json!([500_000, 800_000, 125_000, 660, {}]),
+        json!([]),
+    ] {
+        assert!(matches!(
+            fixture.session.execute(CHECK, &json!({"documents":fixture.documents,"paste":invalid})),
+            Err(CommandError::InvalidParams(_))
+        ));
+    }
+}
+
+#[test]
+fn paste_coverage_unites_only_mounting_copper_owned_by_the_pad() {
+    use user_artwork::{Artwork as LayerArtwork, CopperOwner, LayerRef, LocalSide};
+
+    let mut fixture = fixture();
+    let mut doc: Value = serde_json::from_str(&fixture.documents[&fixture.footprint_path]).unwrap();
+    let first = land("1", 0, (1_000_000, 1_000_000), PadShape::Rectangle, None);
+    let second = land("2", 3_000_000, (1_000_000, 1_000_000), PadShape::Rectangle, None);
+    doc["format"] = json!(CURRENT_FORMAT);
+    doc["pads"] = json!([first, second]);
+    let run = |fixture: &mut Fixture, doc: &Value, paste: Value| {
+        let docs = edited(fixture, |_| doc.to_string());
+        fixture.session.execute(CHECK, &json!({"documents":docs,"paste":paste})).unwrap()
+    };
+    let explicit = json!({"exposed_pads":{(fixture.footprint.id.clone()):["1"]}});
+    let bare = run(&mut fixture, &doc, explicit.clone());
+    assert_eq!(bare["findings"][0]["measured"]["value"], 1_000_000);
+    let overlay = |side, number: &str, left, right| LayerArtwork::Shape {
+        layer: LayerRef::Copper { side, owner: CopperOwner::Pad { number: number.into() } },
+        shape: Graphic {
+            geometry: Geometry::Rectangle { min: Point { x_nm: left, y_nm: -500_000 }, max: Point { x_nm: right, y_nm: 500_000 } },
+            stroke_nm: 0,
+            fill: Fill::Solid,
+        },
+    };
+    // A 1.5 mm² rectangle overlaps half the base. Neither its overlap nor the extra
+    // copper grows the default paste, and exactly 50% is inside the default band.
+    let extension = overlay(LocalSide::Mounting, "1", -1_500_000, 0);
+    doc["layer_artwork"] = json!([extension]);
+    let united = run(&mut fixture, &doc, explicit.clone());
+    assert_ne!(bare["capture_digest"], united["capture_digest"]);
+    assert_eq!(united["findings"], json!([]));
+    // Only the union makes pad 1 twice its runner-up. Raise the minimum to expose the measurement.
+    let heuristic = run(&mut fixture, &doc, json!({"coverage_min_ppm":500_001}));
+    assert_eq!(heuristic["capture_digest"], united["capture_digest"]);
+    assert_eq!(heuristic["findings"][0]["subject"]["number"], "1");
+    assert_eq!(heuristic["findings"][0]["measured"], json!({"value":500_000,"unit":"ppm"}));
+    doc["layer_artwork"] =
+        json!([extension, overlay(LocalSide::Opposite, "1", 0, 1_500_000), overlay(LocalSide::Mounting, "2", 3_000_000, 4_500_000)]);
+    assert_eq!(run(&mut fixture, &doc, explicit)["findings"], json!([]));
+    assert_eq!(run(&mut fixture, &doc, json!({"coverage_min_ppm":500_001}))["findings"], json!([]), "the two unions tie");
+
+    let mut draft = Item::new(Kind::Footprint).unwrap();
+    draft.objects.clear();
+    draft.objects.insert(1, Primitive::Pad { pad: first });
+    draft.layer_artwork.push(overlay(LocalSide::Mounting, "1", -2_000_000, 0));
+    let report = check(&Capture::from_item(&draft).unwrap());
+    assert_eq!(measured(&report, RuleId::PastePadCoverage), [("1".into(), 400_000)]);
+    draft.layer_artwork.resize(user_artwork::MAX_ARTWORK + 1, extension);
+    assert!(matches!(Capture::from_item(&draft), Err(CheckError::TooLarge { limit: user_artwork::MAX_ARTWORK, .. })));
+}
+
+#[test]
+fn paste_coverage_skips_invalid_and_disconnected_pad_copper() {
+    use user_artwork::{Artwork as LayerArtwork, CopperOwner, LayerRef, LocalSide};
+
+    let mut fixture = fixture();
+    let mut doc: Value = serde_json::from_str(&fixture.documents[&fixture.footprint_path]).unwrap();
+    doc["format"] = json!(CURRENT_FORMAT);
+    let pad_one = land("1", 0, (1_000_000, 1_000_000), PadShape::Rectangle, None);
+    let pad_dup = land("1", 3_000_000, (1_000_000, 1_000_000), PadShape::Rectangle, None);
+    let pad_two = land("2", 3_000_000, (1_000_000, 1_000_000), PadShape::Rectangle, None);
+    let run = |fixture: &mut Fixture, doc: &Value, paste: Value| {
+        let docs = edited(fixture, |_| doc.to_string());
+        fixture.session.execute(CHECK, &json!({"documents":docs,"paste":paste})).unwrap()
+    };
+    let polyline = |points: Vec<Point>| LayerArtwork::Shape {
+        layer: LayerRef::Copper { side: LocalSide::Mounting, owner: CopperOwner::Pad { number: "1".into() } },
+        shape: Graphic { geometry: Geometry::Polyline { points, closed: true }, stroke_nm: 0, fill: Fill::Solid },
+    };
+
+    // F1: invalid closed pad-owned polylines (self-crossing bowtie and 3-point repeated-endpoint
+    // loop) are ignored during capture and never abort structural rules with InvalidParams.
+    doc["pads"] = json!([pad_one, pad_dup]);
+    let bowtie = polyline(vec![
+        Point { x_nm: -500_000, y_nm: -500_000 },
+        Point { x_nm: 500_000, y_nm: 500_000 },
+        Point { x_nm: 500_000, y_nm: -500_000 },
+        Point { x_nm: -500_000, y_nm: 500_000 },
+    ]);
+    let repeated_loop =
+        polyline(vec![Point { x_nm: -500_000, y_nm: -500_000 }, Point { x_nm: 500_000, y_nm: 500_000 }, Point { x_nm: -500_000, y_nm: -500_000 }]);
+    let explicit_paste = json!({"exposed_pads":{(fixture.footprint.id.clone()):["1"]}});
+    doc["layer_artwork"] = json!([bowtie, repeated_loop]);
+    let invalid_report = run(&mut fixture, &doc, explicit_paste.clone());
+    assert_eq!(invalid_report["totals"]["pad.number.repeated"], 1);
+    assert_eq!(invalid_report["totals"]["paste.pad.coverage"], 2);
+
+    // F2: a disconnected pad-owned mounting copper island is rejected as unconnected rather than
+    // summed into copper area, so it neither lowers coverage nor triggers the 2x heuristic.
+    // Both base lands must still participate in the ranking: neither is twice the other.
+    doc["pads"] = json!([pad_one, pad_two]);
+    let disconnected = LayerArtwork::Shape {
+        layer: LayerRef::Copper { side: LocalSide::Mounting, owner: CopperOwner::Pad { number: "1".into() } },
+        shape: Graphic {
+            geometry: Geometry::Rectangle { min: Point { x_nm: -3_000_000, y_nm: -500_000 }, max: Point { x_nm: -2_000_000, y_nm: 500_000 } },
+            stroke_nm: 0,
+            fill: Fill::Solid,
+        },
+    };
+    doc["layer_artwork"] = json!([disconnected]);
+    let explicit = run(&mut fixture, &doc, explicit_paste);
+    assert_eq!(explicit["totals"]["paste.pad.coverage"], 0);
+    let heuristic = run(&mut fixture, &doc, json!({"coverage_min_ppm":500_001}));
+    assert_eq!(heuristic["totals"]["paste.pad.coverage"], 0);
+    // A disconnected runner-up still permits a genuinely dominant pad to be measured.
+    doc["pads"][1]["width_nm"] = json!(2_000_000);
+    assert_eq!(run(&mut fixture, &doc, json!({}))["totals"]["paste.pad.coverage"], 1);
+}
+
+#[test]
+fn paste_coverage_skips_separate_mounting_paste_only_on_contact() {
+    use crate::board::padstack::{CopperOverride, CopperSelector, PadStack};
+    use user_artwork::{Artwork as LayerArtwork, LayerRef, LocalSide, TechnicalPurpose};
+
+    let mut fixture = fixture();
+    let mut doc: Value = serde_json::from_str(&fixture.documents[&fixture.footprint_path]).unwrap();
+    doc["format"] = json!(CURRENT_FORMAT);
+    let mut ep = land("EP", 0, (2_000_000, 2_000_000), PadShape::Rectangle, None);
+    ep.pad_stack = Some(Box::new(PadStack { mounting_paste: Some(LayerFeature::Omitted), ..PadStack::default() }));
+    doc["pads"] = json!([ep]);
+    let run = |fixture: &mut Fixture, doc: &Value, paste: Value| {
+        let docs = edited(fixture, |_| doc.to_string());
+        fixture.session.execute(CHECK, &json!({"documents":docs,"paste":paste})).unwrap()
+    };
+    let bare = run(&mut fixture, &doc, json!({}));
+    assert_eq!(bare["totals"]["paste.pad.coverage"], 1);
+    let artwork = |side, x: i64| LayerArtwork::Shape {
+        layer: LayerRef::Technical { purpose: TechnicalPurpose::Paste, side },
+        shape: Graphic {
+            geometry: Geometry::Rectangle { min: Point { x_nm: x - 400_000, y_nm: -812_500 }, max: Point { x_nm: x + 400_000, y_nm: 812_500 } },
+            stroke_nm: 0,
+            fill: Fill::Solid,
+        },
+    };
+    // Two 0.8 x 1.625 mm rectangles print 65%, not the 0% implied by the omitted pad aperture.
+    doc["layer_artwork"] = json!([artwork(LocalSide::Mounting, -500_000), artwork(LocalSide::Mounting, 500_000)]);
+    let printed = run(&mut fixture, &doc, json!({}));
+    assert_ne!(bare["capture_digest"], printed["capture_digest"]);
+    assert_eq!(printed["totals"]["paste.pad.coverage"], 0);
+    doc["layer_artwork"] = json!([artwork(LocalSide::Opposite, 0), artwork(LocalSide::Mounting, 3_000_000)]);
+    assert_eq!(run(&mut fixture, &doc, json!({}))["totals"]["paste.pad.coverage"], 1);
+    doc["layer_artwork"] = json!([]);
+    let paste_only = |number, x| {
+        let mut pad = land(number, x, (800_000, 1_625_000), PadShape::Rectangle, None);
+        pad.pad_stack = Some(Box::new(PadStack {
+            copper: vec![CopperOverride { layer: CopperSelector::Mounting, feature: LayerFeature::Omitted }],
+            mounting_paste: Some(LayerFeature::Shape { land: OffsetLand { geometry: pad.land(), offset: Point { x_nm: 0, y_nm: 0 } } }),
+            ..PadStack::default()
+        }));
+        pad
+    };
+    doc["pads"] = json!([ep, paste_only("P1", -500_000), paste_only("P2", 500_000)]);
+    let explicit = json!({"exposed_pads":{(fixture.footprint.id.clone()):["EP"]}});
+    assert_eq!(run(&mut fixture, &doc, explicit.clone())["totals"]["paste.pad.coverage"], 0);
+    doc["pads"] = json!([ep, paste_only("P1", 3_000_000)]);
+    assert_eq!(run(&mut fixture, &doc, json!({}))["totals"]["paste.pad.coverage"], 1);
+    // A narrow stroke over pad-owned copper also makes the percentage ambiguous.
+    doc["layer_artwork"] = json!([LayerArtwork::Shape {
+        layer: LayerRef::Technical { purpose: TechnicalPurpose::Paste, side: LocalSide::Mounting },
+        shape: Graphic {
+            geometry: Geometry::Line { from: Point { x_nm: -1_500_000, y_nm: -200_000 }, to: Point { x_nm: -1_500_000, y_nm: 200_000 } },
+            stroke_nm: 100_000,
+            fill: Fill::None,
+        },
+    }]);
+    assert_eq!(run(&mut fixture, &doc, explicit.clone())["totals"]["paste.pad.coverage"], 1);
+    let mut extension = artwork(LocalSide::Mounting, -1_200_000);
+    if let LayerArtwork::Shape { layer, .. } = &mut extension {
+        *layer = LayerRef::Copper { side: LocalSide::Mounting, owner: user_artwork::CopperOwner::Pad { number: "EP".into() } };
+    }
+    doc["layer_artwork"].as_array_mut().unwrap().push(json!(extension));
+    assert_eq!(run(&mut fixture, &doc, explicit)["totals"]["paste.pad.coverage"], 0);
+}
+
+#[test]
+fn paste_coverage_skips_contacting_mounting_paste_text_and_keeps_controls() {
+    use crate::board::padstack::PadStack;
+    use user_artwork::{Artwork as LayerArtwork, Content, LayerRef, LocalSide, TechnicalPurpose, Text, TextStyle};
+
+    let mut fixture = fixture();
+    let mut doc: Value = serde_json::from_str(&fixture.documents[&fixture.footprint_path]).unwrap();
+    doc["format"] = json!(CURRENT_FORMAT);
+    let mut ep = land("EP", 0, (4_000_000, 4_000_000), PadShape::Rectangle, None);
+    let aperture =
+        OffsetLand { geometry: LandGeometry { width_nm: 1_999_996, height_nm: 4_000_000, ..ep.land() }, offset: Point { x_nm: -1_000_000, y_nm: 0 } };
+    ep.pad_stack = Some(Box::new(PadStack { mounting_paste: Some(LayerFeature::Shape { land: aperture }), ..PadStack::default() }));
+    doc["pads"] = json!([ep]);
+    let run = |fixture: &mut Fixture, doc: &Value| {
+        let docs = edited(fixture, |_| doc.to_string());
+        fixture.session.execute(CHECK, &json!({"documents":docs})).unwrap()
+    };
+    let text = |side, x_nm, content| LayerArtwork::Text {
+        layer: LayerRef::Technical { purpose: TechnicalPurpose::Paste, side },
+        text: Text {
+            at: Point { x_nm, y_nm: 0 },
+            style: TextStyle {
+                height_nm: 1_000_000,
+                width_nm: 1_000_000,
+                stroke_nm: 150_000,
+                rotation_mdeg: 0,
+                horizontal: None,
+                vertical: None,
+                mirrored: false,
+            },
+            content,
+        },
+    };
+    let bare = run(&mut fixture, &doc);
+    assert_eq!(bare["totals"]["paste.pad.coverage"], 1);
+    let finding = bare["findings"].as_array().unwrap().iter().find(|f| f["rule"] == "paste.pad.coverage").unwrap();
+    assert_eq!(finding["measured"]["value"], 499_999);
+
+    // Literal mounting paste text touching the uncovered half skips the partial coverage finding.
+    doc["layer_artwork"] = json!([text(LocalSide::Mounting, 1_000_000, Content::Literal { value: "X".into() })]);
+    let touching = run(&mut fixture, &doc);
+    assert_ne!(bare["capture_digest"], touching["capture_digest"]);
+    assert_eq!(touching["totals"]["paste.pad.coverage"], 0);
+
+    // Controls: moving the literal X off the pad or to the opposite face retains the low finding.
+    doc["layer_artwork"] = json!([text(LocalSide::Mounting, 4_000_000, Content::Literal { value: "X".into() })]);
+    assert_eq!(run(&mut fixture, &doc)["totals"]["paste.pad.coverage"], 1);
+    doc["layer_artwork"] = json!([text(LocalSide::Opposite, 1_000_000, Content::Literal { value: "X".into() })]);
+    assert_eq!(run(&mut fixture, &doc)["totals"]["paste.pad.coverage"], 1);
+
+    // Placement-dependent mounting paste text cannot prove separation at library check time.
+    doc["layer_artwork"] = json!([text(LocalSide::Mounting, 4_000_000, Content::Reference)]);
+    assert_eq!(run(&mut fixture, &doc)["totals"]["paste.pad.coverage"], 0);
+    doc["layer_artwork"] = json!([text(LocalSide::Mounting, 5_000_000, Content::Literal { value: "${P}".into() })]);
+    assert_eq!(run(&mut fixture, &doc)["totals"]["paste.pad.coverage"], 0);
+}
+
+#[test]
+fn paste_coverage_rounds_before_comparing_and_rejects_named_through_holes() {
+    use crate::board::padstack::PadStack;
+
+    let mut fixture = fixture();
+    let mut doc: Value = serde_json::from_str(&fixture.documents[&fixture.footprint_path]).unwrap();
+    doc["format"] = json!(CURRENT_FORMAT);
+    let mut ep = land("EP", 0, (2_500_000, 1_000_000), PadShape::Rectangle, None);
+    let hole = land("TH", 5_000_000, (3_000_000, 3_000_000), PadShape::Rectangle, Some(500_000));
+    let aperture = OffsetLand { geometry: LandGeometry { width_nm: 2_000_001, ..ep.land() }, offset: Point { x_nm: 0, y_nm: 0 } };
+    ep.pad_stack = Some(Box::new(PadStack { mounting_paste: Some(LayerFeature::Shape { land: aperture }), ..PadStack::default() }));
+    doc["pads"] = json!([ep, hole]);
+    let docs = edited(&fixture, |_| doc.to_string());
+    let report = fixture.session.execute(CHECK, &json!({"documents":docs})).unwrap();
+    assert_eq!(report["totals"]["paste.pad.coverage"], 0, "800000.4 ppm rounds into the band");
+    let report = fixture.session.execute(CHECK, &json!({"documents":docs,"paste":{"coverage_max_ppm":799_999}})).unwrap();
+    let finding = report["findings"].as_array().unwrap().iter().find(|f| f["rule"] == "paste.pad.coverage").unwrap();
+    assert_eq!(finding["subject"]["number"], "EP");
+    assert_eq!(finding["measured"]["value"], 800_000);
+    let paste = json!({"exposed_pads":{(fixture.footprint.id.clone()):["TH"]}});
+    assert!(matches!(fixture.session.execute(CHECK, &json!({"documents":docs,"paste":paste})), Err(CommandError::InvalidParams(_))));
+}
+
+#[test]
+fn paste_coverage_preserves_oversized_measurements_and_other_findings() {
+    use crate::board::padstack::PadStack;
+
+    let mut fixture = fixture();
+    let mut doc: Value = serde_json::from_str(&fixture.documents[&fixture.footprint_path]).unwrap();
+    doc["format"] = json!(CURRENT_FORMAT);
+    let mut tiny = land("1", 0, (10, 10), PadShape::Rectangle, None);
+    let aperture = OffsetLand {
+        geometry: LandGeometry { width_nm: 50_000_000, height_nm: 50_000_000, rotation: 0, shape: PadShape::Rectangle, corner_radius_nm: 0 },
+        offset: Point { x_nm: 0, y_nm: 0 },
+    };
+    tiny.pad_stack = Some(Box::new(PadStack { mounting_paste: Some(LayerFeature::Shape { land: aperture }), ..PadStack::default() }));
+    doc["pads"] = json!([tiny, land("2", 3_000_000, (200_000, 200_000), PadShape::Rectangle, None)]);
+    for (width, expected) in [(10, json!({"status":"overflow","decimal":"25000000000000000000"})), (20, json!(12_500_000_000_000_000_000u64))] {
+        doc["pads"][0]["width_nm"] = json!(width);
+        let docs = edited(&fixture, |_| doc.to_string());
+        let params = json!({
+            "documents":docs, "paste":{"exposed_pads":{(fixture.footprint.id.clone()):["1"]}},
+            "severity":{"paste.pad.coverage":"error"}
+        });
+        let report = fixture.session.execute(CHECK, &params).unwrap();
+        assert_eq!(report["counts"], json!({"error":1,"warning":1,"info":0}));
+        assert_eq!(report["blocks_publish"], true);
+        assert_eq!(report["totals"]["paste.pad.coverage"], 1);
+        assert_eq!(report["totals"]["pad.paste.area_ratio"], 1);
+        assert_eq!(report["findings"][0]["subject"]["number"], "2");
+        assert_eq!(report["findings"][0]["measured"], json!({"value":400,"unit":"per_mille"}));
+        let high = &report["findings"][1];
+        assert_eq!(high["rule"], "paste.pad.coverage");
+        assert_eq!(high["subject"]["number"], "1");
+        assert_eq!(high["measured"], json!({"value":expected,"unit":"ppm"}));
+        assert_eq!(high["limit"], json!({"value":800_000,"unit":"ppm","comparator":"max"}));
+    }
+}
+
+#[test]
+fn paste_coverage_skips_unmeasurable_rotated_polygon_without_aborting_report() {
+    use crate::board::padstack::PadStack;
+
+    let mut fixture = fixture();
+    let mut doc: Value = serde_json::from_str(&fixture.documents[&fixture.footprint_path]).unwrap();
+    doc["format"] = json!(CURRENT_FORMAT);
+    let mut rotated = land("1", 0, (2_000_000, 2_000_000), PadShape::Rectangle, None);
+    let collapsed = OffsetLand {
+        geometry: LandGeometry {
+            width_nm: 1_000_000,
+            height_nm: 500_000,
+            rotation: 45,
+            shape: PadShape::Polygon {
+                points: vec![
+                    Point { x_nm: 1, y_nm: 0 },
+                    Point { x_nm: 2, y_nm: 0 },
+                    Point { x_nm: 500_000, y_nm: 500_000 },
+                    Point { x_nm: -500_000, y_nm: 500_000 },
+                ]
+                .into(),
+                stroke_nm: 0,
+            },
+            corner_radius_nm: 0,
+        },
+        offset: Point { x_nm: 0, y_nm: 0 },
+    };
+    rotated.pad_stack = Some(Box::new(PadStack { mounting_paste: Some(LayerFeature::Shape { land: collapsed }), ..PadStack::default() }));
+    let repeated_small = land("1", 3_000_000, (200_000, 200_000), PadShape::Rectangle, None);
+    let mut omitted = land("2", 6_000_000, (2_000_000, 2_000_000), PadShape::Rectangle, None);
+    omitted.pad_stack = Some(Box::new(PadStack { mounting_paste: Some(LayerFeature::Omitted), ..PadStack::default() }));
+    doc["pads"] = json!([rotated, repeated_small, omitted]);
+    let docs = edited(&fixture, |_| doc.to_string());
+    let report = fixture.session.execute(CHECK, &json!({"documents":docs})).unwrap();
+    assert_eq!(report["totals"]["pad.number.repeated"], 1);
+    assert_eq!(report["totals"]["pad.paste.area_ratio"], 1);
+    assert_eq!(report["totals"]["paste.pad.coverage"], 0, "the two large copper lands tie");
+    doc["pads"][0]["width_nm"] = json!(4_000_000);
+    let docs = edited(&fixture, |_| doc.to_string());
+    let report = fixture.session.execute(CHECK, &json!({"documents":docs})).unwrap();
+    assert_eq!(report["totals"]["paste.pad.coverage"], 0, "unmeasurable winner must not promote the runner-up");
+    let explicit = json!({"exposed_pads":{(fixture.footprint.id.clone()):["2"]}});
+    let report = fixture.session.execute(CHECK, &json!({"documents":docs,"paste":explicit})).unwrap();
+    let findings = report["findings"].as_array().unwrap();
+    let coverage = findings.iter().find(|finding| finding["rule"] == "paste.pad.coverage").unwrap();
+    assert_eq!(coverage["subject"]["number"], "2");
+    assert_eq!(coverage["measured"], json!({"value":0,"unit":"ppm"}));
 }
 
 const NPTH_FORMAT: &str = "pcbcraft-footprint/4";
@@ -2330,7 +2778,7 @@ fn drawn(pads: &[RectPad], holes: &[CircularNpth]) -> crate::authoring::Session 
 }
 
 /// Measured value of every finding with `rule`, by subject pad number or hole index.
-fn measured(report: &Report, rule: RuleId) -> Vec<(String, i64)> {
+fn measured(report: &Report, rule: RuleId) -> Vec<(String, i128)> {
     report
         .findings()
         .iter()
@@ -2398,7 +2846,7 @@ fn ring_of_forty_microns_and_area_ratio_of_one_half_are_flagged_with_values() {
 #[test]
 fn geometry_limits_are_exact_at_the_boundary() {
     let rounded = |pad: RectPad| RectPad { corner_radius_nm: 75_000, ..pad };
-    let cases: [(RectPad, Option<(RuleId, i64)>); 10] = [
+    let cases: [(RectPad, Option<(RuleId, i128)>); 10] = [
         (land("4", 3_000_000, (1_100_000, 1_100_000), PadShape::Circle, Some(1_000_000)), None),
         (land("5", 5_000_000, (1_099_999, 1_099_999), PadShape::Circle, Some(1_000_000)), Some((RuleId::PadAnnularRingPlated, 49_999))),
         (land("6", 7_000_000, (1_500_000, 1_099_999), PadShape::Oval, Some(1_000_000)), Some((RuleId::PadAnnularRingPlated, 49_999))),
@@ -2412,10 +2860,10 @@ fn geometry_limits_are_exact_at_the_boundary() {
     ];
     let pads: Vec<RectPad> = cases.iter().map(|(pad, _)| pad.clone()).collect();
     let report = check(&Capture::from_item(&drawn(&pads, &[]).snapshot()).unwrap());
-    let mut expected: Vec<(RuleId, String, i64)> =
+    let mut expected: Vec<(RuleId, String, i128)> =
         cases.iter().filter_map(|(pad, finding)| finding.map(|(rule, value)| (rule, pad.number.clone(), value))).collect();
     expected.sort();
-    let flagged: Vec<(RuleId, String, i64)> = report
+    let flagged: Vec<(RuleId, String, i128)> = report
         .findings()
         .iter()
         .map(|finding| match &finding.subject {
@@ -2489,7 +2937,12 @@ fn circular_openings_use_native_odd_rectangle_edges() {
         let hole = npth(surface.center, diameter);
         let item = drawn(&[plated(diameter), surface.clone()], &[hole]).snapshot();
         let report = check(&Capture::from_item(&item).unwrap());
-        let results: Vec<_> = report.findings().iter().map(|finding| (finding.rule, finding.measured.value)).collect();
+        let results: Vec<_> = report
+            .findings()
+            .iter()
+            .filter(|finding| matches!(finding.rule, RuleId::PadAnnularRingPlated | RuleId::HoleAnnularRingNonPlated))
+            .map(|finding| (finding.rule, finding.measured.value))
+            .collect();
         let expected: Vec<_> = expected
             .into_iter()
             .flat_map(|(plated, npth)| [(RuleId::PadAnnularRingPlated, plated), (RuleId::HoleAnnularRingNonPlated, npth)])
@@ -3934,7 +4387,9 @@ fn translated_silk_arc_preserves_circle_endpoint_and_concentric_oval_endcap_cont
     let mut oval = land("1", 19_500_000, (2_900_000, 1_900_000), PadShape::Oval, None);
     oval.center.y_nm = 20_000_000;
     // The circle is closest at 45 degrees; the right oval cap is equally close throughout.
-    for (pad, radius) in [(circle, 700_000), (oval, 1_000_000)] {
+    for (mut pad, radius) in [(circle, 700_000), (oval, 1_000_000)] {
+        // Keep paste in the coverage band without moving the copper edge under test.
+        pad.process = Some(Process { paste_margin_nm: Some(-150_000), ..Default::default() });
         item.objects.insert(1, Primitive::Pad { pad });
         for (start, sweep) in [(0, 45), (45, -45)] {
             item.objects.insert(3, silk(radius, start, sweep, 100_000));
@@ -4107,7 +4562,9 @@ fn multi_shape_seam_and_circular_contact_keep_exact_zero_margin() {
     // radius 1_000_000 - pad radius 950_000 - half-stroke 50_000 = 0 nm (clean) vs -1 nm.
     let mut silk_item = Item::new(Kind::Footprint).unwrap();
     silk_item.objects.clear();
-    silk_item.objects.insert(1, Primitive::Pad { pad: land("1", 0, (1_900_000, 1_900_000), PadShape::Circle, None) });
+    let mut circle = land("1", 0, (1_900_000, 1_900_000), PadShape::Circle, None);
+    circle.process = Some(Process { paste_margin_nm: Some(-150_000), ..Default::default() });
+    silk_item.objects.insert(1, Primitive::Pad { pad: circle });
     silk_item.objects.insert(2, rect_courtyard(0, 4_000_000, 4_000_000, 0));
     let silk_arc = Geometry::Arc { center: origin, radius_nm: 1_000_000, start_degrees: 4, sweep_degrees: 90 };
     silk_item.objects.insert(3, artwork(GraphicPurpose::Silkscreen, silk_arc.clone(), 100_000));
@@ -5029,7 +5486,7 @@ fn polygon_compound_chamfered_and_trapezoid_pads_use_native_geometry_for_courtya
 
     // Stroked convex diamond polygon: vertices at ±600 um + 100 um half-stroke = ±700 um extent,
     // even though width_nm/height_nm are 400 um.
-    let stroked_poly = land(
+    let mut stroked_poly = land(
         "1",
         0,
         (400_000, 400_000),
@@ -5045,6 +5502,8 @@ fn polygon_compound_chamfered_and_trapezoid_pads_use_native_geometry_for_courtya
         },
         None,
     );
+    // The copper includes the stroke; the paste uses just the diamond (~66% coverage).
+    stroked_poly.process = Some(Process { paste_margin_nm: Some(-100_000), ..Default::default() });
     let mut poly_cy_fit = build(stroked_poly.clone(), safe_pad2.clone());
     poly_cy_fit.objects.insert(4, rect_cy(Point { x_nm: 0, y_nm: 0 }, 1_400_000, 1_400_000));
     assert!(check(&Capture::from_item(&poly_cy_fit).unwrap()).is_clean());
@@ -5199,7 +5658,8 @@ fn polygon_compound_chamfered_and_trapezoid_pads_use_native_geometry_for_courtya
 
     // 4. Trapezoid: 1.0 x 1.0 mm with delta_nm = [400_000, 0] widens left edge to y in [-700, +700] um
     //    and narrows right edge to y in [-300, +300] um.
-    let trap_pad = land("1", 0, (1_000_000, 1_000_000), PadShape::Trapezoid { delta_nm: [400_000, 0], offset_nm: 0 }, None);
+    let mut trap_pad = land("1", 0, (1_000_000, 1_000_000), PadShape::Trapezoid { delta_nm: [400_000, 0], offset_nm: 0 }, None);
+    trap_pad.process = Some(Process { paste_margin_nm: Some(-100_000), ..Default::default() });
     let mut trap_protrudes = build(trap_pad.clone(), safe_pad2.clone());
     trap_protrudes.objects.insert(4, rect_cy(Point { x_nm: 0, y_nm: 0 }, 1_200_000, 1_000_000));
     let report = check(&Capture::from_item(&trap_protrudes).unwrap());
@@ -5420,7 +5880,7 @@ fn outside_boundary_touching_polygon_and_analytic_pads_fail_courtyard_enclosure(
         for multi in [false, true] {
             let report = check(&Capture::from_item(&build(outside.clone(), multi)).unwrap());
             assert_eq!(rules(&report), [RuleId::FootprintCourtyardEnclosure], "{label} outside multi={multi}");
-            assert_eq!(report.findings()[0].measured.value, expected_margin, "{label} outside multi={multi}");
+            assert_eq!(report.findings()[0].measured.value, i128::from(expected_margin), "{label} outside multi={multi}");
             assert_eq!(report.findings()[0].occurrences, [PadOccurrenceRef { index: 1, ordinal: 1 }]);
         }
 
@@ -5725,4 +6185,76 @@ fn stacked_contact_groups_by_name_and_electrical_type() {
     let options = Options { severity: BTreeMap::from([("symbol.contact.mixed".to_owned(), Severity::Error)]), ..Options::default() };
     let raised = check_with(&capture, &options, RULES).unwrap();
     assert_eq!((raised.counts().error, raised.blocks_publish(), raised.capture_digest()), (1, true, capture.digest()));
+}
+
+/// Noted `.pcrelease.json` symbol, footprint and part records unwrap to the same findings as their
+/// enclosed native documents while keeping the original path as the finding source, duplicate keys
+/// in an enclosed symbol are still rejected, and malformed release wrappers fail as `Malformed`.
+#[test]
+fn library_check_unwraps_noted_symbol_footprint_and_part_and_refuses_malformed_wrappers() {
+    use crate::library::revision_change::{Change, Reason};
+
+    let fixture = fixture();
+    let stacked = stack_pins(&fixture.documents, "4", "3", &[]);
+    let symbol_text = stacked.iter().find(|(path, _)| path.starts_with("symbols/")).unwrap().1.clone();
+    let footprint_text = repeat_pad(&stacked[&fixture.footprint_path], 2, 2_000_000);
+    let Record::Part(part) = fixture.part_editor.record() else { panic!("part expected") };
+    let mut saved_part = part.clone();
+    saved_part.library = LIBRARY.into();
+    let part_text = serde_json::to_string(&saved_part).unwrap();
+
+    let (sym_path, fp_path, part_path) =
+        ("symbols/sym.pcrelease.json".to_owned(), "footprints/fp.pcrelease.json".to_owned(), "parts/part.pcrelease.json".to_owned());
+    let manifest = fixture.documents["library.json"].clone();
+    let plain_docs = Documents::from([
+        ("library.json".into(), manifest.clone()),
+        (sym_path.clone(), symbol_text.clone()),
+        (fp_path.clone(), footprint_text.clone()),
+        (part_path.clone(), part_text.clone()),
+    ]);
+    let change = Change { reason: Reason::ErrorFix, note: "Fix pin labels and pad map".into() };
+    let noted_docs = Documents::from([
+        ("library.json".into(), manifest),
+        (sym_path.clone(), change.encode_record(&symbol_text).unwrap()),
+        (fp_path.clone(), change.encode_record(&footprint_text).unwrap()),
+        (part_path.clone(), change.encode_record(&part_text).unwrap()),
+    ]);
+
+    let catalog = Catalog::default();
+    let plain_report = check(&Capture::from_documents(&plain_docs, &catalog).unwrap());
+    let noted_report = check(&Capture::from_documents(&noted_docs, &catalog).unwrap());
+    assert_eq!(noted_report.findings(), plain_report.findings());
+    let found_rules = rules(&noted_report);
+    assert!(found_rules.contains(&RuleId::SymbolContactMixed), "{found_rules:?}");
+    assert!(found_rules.contains(&RuleId::PadNumberRepeated), "{found_rules:?}");
+    assert!(found_rules.contains(&RuleId::PackageTerminalUnmapped), "{found_rules:?}");
+
+    // Duplicate JSON keys inside an enclosed symbol are still caught on the unwrapped text.
+    let dup_symbol = symbol_text.replacen("\"revision\":", "\"revision\": 1, \"revision\":", 1);
+    assert_ne!(dup_symbol, symbol_text);
+    let mut dup_docs = noted_docs.clone();
+    dup_docs.insert(sym_path.clone(), change.encode_record(&dup_symbol).unwrap());
+    let err = Capture::from_documents(&dup_docs, &catalog).unwrap_err();
+    assert!(matches!(&err, CheckError::Malformed { file, reason } if file == &sym_path && reason.contains("duplicate")), "{err:?}");
+
+    // Malformed release wrappers report `CheckError::Malformed` attributed to that exact file.
+    let bad_wrapper = json!({
+        "format": "pcbcraft-library-release/1",
+        "change": {"reason": "typo", "note": "Bad reason"},
+        "native": "{}"
+    })
+    .to_string();
+    // An unrelated directory is still outside the checker, even with the release suffix.
+    let mut unrelated = noted_docs.clone();
+    unrelated.insert("categories/ignored.pcrelease.json".into(), bad_wrapper.clone());
+    assert_eq!(check(&Capture::from_documents(&unrelated, &catalog).unwrap()).findings(), plain_report.findings());
+    for path in [&sym_path, &fp_path, &part_path] {
+        let mut bad_docs = noted_docs.clone();
+        bad_docs.insert(path.clone(), bad_wrapper.clone());
+        let err = Capture::from_documents(&bad_docs, &catalog).unwrap_err();
+        assert!(
+            matches!(&err, CheckError::Malformed { file, reason } if file == path && reason.contains("release change reason")),
+            "{path}: {err:?}"
+        );
+    }
 }

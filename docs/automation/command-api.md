@@ -66,7 +66,7 @@ one round trip) when inspecting multiple commands, or `describe_command` for an
 individual command's full descriptor. Builds from before the `detail` option was added reject that
 argument, so omit it when requesting full descriptors from those builds. A
 second text part reads
-`{"command_api_version": 4, "catalog_revision": "<64 hex digits>", "capabilities": ["command_api", "error_codes", "version_check", "deprecation_warnings"]}`,
+`{"command_api_version": 5, "catalog_revision": "<64 hex digits>", "capabilities": ["command_api", "error_codes", "version_check", "deprecation_warnings"]}`,
 plus `scope` in a headless session. The result's `structuredContent` holds the
 same fields and the listed commands under `commands`, so a client that reads
 only `structuredContent` gets the same list as the first text part. Both lists
@@ -157,8 +157,11 @@ Without references or unevaluated keywords, the rules are:
   or `uniqueItems` dropped, `additionalProperties`, `items` or `propertyNames`
   loosened, `anyOf` alternatives appended, an `anyOf` added where one
   alternative is only a `required` list of names the old schema already
-  required (every old call matches it), a `$defs` or `definitions` entry
-  added, `examples` changed, or an equal-length `prefixItems` child loosened;
+  required (every old call matches it), `dependentRequired` added or extended
+  on a closed object while keeping existing entries unchanged and triggering
+  only on parameter names absent from the old schema's `properties`, a `$defs`
+  or `definitions` entry added, `examples` changed, or an equal-length
+  `prefixItems` child loosened;
 - breaking otherwise: a command or parameter removed, a parameter newly
   required, enum values removed, a type narrowed or added, a bound tightened or
   added, a `pattern`, `format`, `const` or `multipleOf` added or changed, a
@@ -218,7 +221,9 @@ fields they do not know, and existing fields keep their meaning. For example,
 legs split from shoved tracks by `replacements`), and with `corner_radius_nm` also
 `reduced_corners` and, once published, `arc_ids`; `pcb.add_via` returns `via_id`, `pcb.add_zone` returns
 `zone_id` and `pcb.add_drawing` returns `drawing_id`, beside the
-`revision` it already returned; see [headless MCP](headless-mcp.md). This needs
+`revision` it already returned. The schematic commands that create a sheet, a
+hierarchical label, a text note or a symbol return its ID in the same way; see
+[headless MCP](headless-mcp.md). This needs
 no change to the snapshot or to `COMMAND_API_VERSION`.
 
 ### Stating a version
@@ -276,6 +281,13 @@ The version applies to the entire command API, so a client pinned to version 3
 can receive `version_mismatch` even on unrelated commands such as `edit.undo`.
 Refresh `list_commands`, check the schemas for the commands you use and update
 the pin to the version the editor reports.
+
+### Version 5
+
+`pcb.apply_update` now refuses selected part removals above the board's limit
+without `confirm_removals: true`. Check the [selected removal list](../pcb/single-board-update.md#confirming-removals)
+from `pcb.preview_update` before confirming. The default limit is 10; change it
+with `pcb.set_removal_limit`. Refresh discovery before updating a version pin.
 
 ### Deprecated commands and parameters
 

@@ -240,6 +240,15 @@ require mixed curve support.
 
 The report names footprints whose artwork was left out and lists omitted
 manufacturing settings.
+
+KiCad can leave out a plated pad's copper on layers where nothing connects
+(`remove_unused_layers`). PCBcraft keeps a pad's copper on every layer the pad is on, so the
+import adds it back. The report names those pads, up to 100 in one entry, and the layers.
+Check tracks that run close to those holes: the design check reports any that are now too
+close, and a track of another net that touches the added copper stops the import with the
+pad's name. A board with too much copper near those pads to work this out gets only a count of
+them, and no pad's name when the import stops.
+
 The converter preserves straight tracks, circular tracks and through vias with
 their source positions, sizes and copper layer assignments. Routed copper gets its
 net from the pads it reaches. The import checks those contacts against the KiCad
@@ -281,6 +290,14 @@ track width, via diameter and via drill become the preferred routing sizes. Size
 board's own minimums are raised to them. A clearance or size outside PCBcraft's limits is left
 out, so the class doesn't set it, and the report names it. `Default` becomes the board's default
 rules.
+
+Only a chosen `.kicad_pro` brings these classes and the board limits. A `.kicad_pcb` alone, or a
+`.kicad_sch` with a board, gets PCBcraft's default rules, so the design check can miss spacing
+that the KiCad project refuses, or report spacing that it allows. The import report says so and
+names a `.kicad_pro` of the same name next to the board. Importing that file instead brings its
+rules, together with the schematic and board of the same name, so the report advises it only
+when those are the files you chose. The project's board is the one with a lowercase `.kicad_pcb`
+extension: on Linux, `Main.KICAD_PCB` is a different file, so choosing it brings no such advice.
 
 Nets are matched by their KiCad names on the board, from the exact assignments and the
 patterns in the project file. A pattern works as a `*`/`?` wildcard, as a regular expression

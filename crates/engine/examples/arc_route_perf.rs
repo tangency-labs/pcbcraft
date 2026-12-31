@@ -109,6 +109,8 @@ fn request(mode: Mode, layer: Uuid, head: Point, target: Point, width_nm: i64) -
         mode,
         merge_same_net: false,
         fixed: Vec::new(),
+        replacements: Vec::new(),
+        via_moves: Vec::new(),
         head,
         target,
         layer,

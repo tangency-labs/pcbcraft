@@ -152,9 +152,14 @@ fn state_lookup_and_limit_failures_have_their_codes() {
     assert!(label.to_string().contains("must identify a named net label"), "{label}");
 
     let grid = crate::schematic::GRID_NM;
+    let columns = 64;
     for k in 0..net_labels::MAX_LABELS as i64 {
-        let params = json!({"name": format!("N{k}"), "style": "local", "x_nm": k * grid, "y_nm": 0, "expected_revision": session.revision()});
+        let params = json!({"name": format!("N{k}"), "style": "local", "x_nm": (k % columns) * grid, "y_nm": (k / columns) * grid,
+            "expected_revision": session.revision()});
         session.execute(net_labels::ADD, &params).unwrap();
+        if k % columns == columns - 1 {
+            session.open_snapshot(session.snapshot().unwrap());
+        }
     }
     let revision = session.revision();
     let full = session
@@ -162,7 +167,8 @@ fn state_lookup_and_limit_failures_have_their_codes() {
         .unwrap_err();
     assert_eq!(session.project().unwrap().net_labels.len(), net_labels::MAX_LABELS);
     assert_eq!(full.code(), ErrorCode::CapExceeded, "{full}");
-    assert_eq!(full.to_string(), "sheet already has 256 named labels");
+    let maximum = net_labels::MAX_LABELS;
+    assert_eq!(full.to_string(), format!("limit net_labels ({maximum}) exceeded: count {}", maximum + 1));
     assert_eq!(full.details(), json!({}));
     assert_eq!(session.revision(), revision);
 }

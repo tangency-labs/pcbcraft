@@ -209,6 +209,39 @@ fn two_layer_net_reports_two_groups_matching_direct_solves() {
     }
 }
 
+/// An inner track narrower than 0.35 of the plane spacing (100 um between planes 335 um apart)
+/// gets the estimate `pcb.calculate_impedance` gives for it.
+#[test]
+fn narrow_inner_track_matches_the_direct_solve() {
+    let mut f = four_layer_fixture();
+    let start = Point { x_nm: 40_000_000, y_nm: 40_000_000 };
+    let end = Point { x_nm: 50_000_000, y_nm: 40_000_000 };
+    add_net_via(&mut f.session, f.board, &f.net_a, start);
+    add_tracks(&mut f.session, f.board, f.l3, 100_000, &[start, end]);
+
+    let selector = json!({"frequency_hz": 1_000_000_000});
+    let reply = f.session.execute(SOLVE_ROUTED_NET, &json!({"board": f.board, "target": f.net_a, "selector": selector})).unwrap();
+    let groups = reply["routed_impedance"]["groups"].as_array().unwrap();
+    assert_eq!(groups.len(), 1);
+    assert_eq!(groups[0]["status"], "estimated");
+    let direct = f
+        .session
+        .execute(
+            CALCULATE_IMPEDANCE,
+            &json!({
+                "board": f.board,
+                "signal_layer": f.l3,
+                "reference_layers": [f.l2, f.l4],
+                "topology": "symmetric_stripline",
+                "mode": "forward",
+                "width_nm": 100_000,
+                "selector": selector,
+            }),
+        )
+        .unwrap();
+    assert_eq!(groups[0]["result"], direct["impedance"]);
+}
+
 /// Multiple straight tracks and a circular arc sharing `(layer, width_nm)` merge into one group,
 /// while a different width on the same layer forms a separate deterministically ordered group,
 /// and total length matches `pcb.measure_routes`.

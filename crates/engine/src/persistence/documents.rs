@@ -66,7 +66,13 @@ pub const MAX_STORED_BYTES: usize = MAX_DOCUMENTS_BYTES + super::assets::MAX_MOD
 
 /// The size limit of one project file: an embedded model asset, or any other document or asset.
 pub fn document_limit(path: &str) -> usize {
-    if super::assets::is_model_asset_path(path) { super::assets::MAX_MODEL_ASSET_BYTES } else { MAX_DOCUMENT_BYTES }
+    if super::assets::is_model_asset_path(path) {
+        super::assets::MAX_MODEL_ASSET_BYTES
+    } else if super::assets::is_asset_path(path) {
+        super::assets::MAX_ASSET_BYTES
+    } else {
+        MAX_DOCUMENT_BYTES
+    }
 }
 /// Adds the required authored Simulation setup document to the native project.
 pub(super) const SIMULATION_SETUP_PROJECT_FORMAT: &str = "pcbcraft-project/74";
@@ -113,6 +119,11 @@ pub const PANEL_PROJECT_FORMAT: &str = "pcbcraft-project/87";
 /// Project/87 with every one of its records optional, panel recipes included, plus required
 /// BOM-only parts on at least one component.
 pub const BOM_PARTS_PROJECT_FORMAT: &str = "pcbcraft-project/88";
+/// Project/88 with every one of its records optional, BOM-only parts included, plus the
+/// required `schematic_directives` list. Written only while the project has
+/// schematic directives, so earlier readers report a newer file instead of an unknown field,
+/// and projects without directives keep their header.
+pub(crate) const DIRECTIVES_PROJECT_FORMAT: &str = "pcbcraft-project/89";
 /// Formats after project/79. They own the `comments` folder only when their `comments` field is true.
 pub(crate) const COMMENT_FLAG_FORMATS: &[&str] = &[
     DECOUPLING_PROJECT_FORMAT,
@@ -124,6 +135,7 @@ pub(crate) const COMMENT_FLAG_FORMATS: &[&str] = &[
     SIZING_PROJECT_FORMAT,
     PANEL_PROJECT_FORMAT,
     BOM_PARTS_PROJECT_FORMAT,
+    DIRECTIVES_PROJECT_FORMAT,
 ];
 /// Project-relative file owned by an entry point with authored Simulation settings.
 pub const SIMULATION_SETUP_PATH: &str = "simulation.json";
@@ -349,7 +361,7 @@ pub(crate) const STITCH_GROUP_BOARD_FORMAT: &str = "pcbcraft-board/86";
 /// lineage, zone minimum widths, island area limits, multi-layer zones, matching groups, solder
 /// mask entries, driving relations and via stitch groups) plus relation display witnesses on
 /// slanted edges. Format 87 requires a witness on neither board axis. Reference-only dimensions
-/// on axis edges select format 96 unless another feature selects formats 83–95 or 97–101.
+/// on axis edges select format 96 unless another feature selects formats 83–95 or 97–102.
 pub(crate) const SLANTED_RELATION_BOARD_FORMAT: &str = "pcbcraft-board/87";
 /// Format 87 vocabulary with every record optional (slanted relation witnesses, via stitch groups
 /// and drawing arcs included) plus the `solder_mask` object in `rules`. Written whenever the board
@@ -389,27 +401,32 @@ pub(crate) const PAIR_MEMBER_BOARD_FORMAT: &str = "pcbcraft-board/93";
 /// Earlier formats omit the field entirely and keep their previous bytes.
 pub(crate) const READABLE_TEXT_BOARD_FORMAT: &str = "pcbcraft-board/94";
 /// Format 94 vocabulary with every record optional (readable text included) plus the `hatch`
-/// setting in a zone's options. Written for hatching unless format 97, 98, 99, 100 or 101 applies, and requires one, so a release
+/// setting in a zone's options. Written for hatching unless format 97, 98, 99, 100, 101 or 102 applies, and requires one, so a release
 /// that reads formats up to 94 reports the board as newer instead of refusing an unknown option.
 pub(crate) const HATCHED_ZONE_BOARD_FORMAT: &str = "pcbcraft-board/95";
 /// Reference-only dimensions with optional zone widths, island limits, multi-layer zones,
-/// matching groups and solder mask entries. Formats 83–95 or 97–101 still take precedence for their own
+/// matching groups and solder mask entries. Formats 83–95 or 97–102 still take precedence for their own
 /// features, including slanted witnesses, readable text and hatched zones. Driving rows use their
 /// existing formats.
 pub(crate) const RELATIONS_BOARD_FORMAT: &str = "pcbcraft-board/96";
 /// Format 97 vocabulary, all optional, plus a non-default drill or slot limit or a waiver for one.
 pub(crate) const HOLE_LIMIT_BOARD_FORMAT: &str = "pcbcraft-board/98";
 /// Format 98 vocabulary with every record optional (drill and slot limits and waivers included)
-/// plus the `span` of blind and buried vias. Written for spans unless a jumper waiver takes precedence, so
+/// plus the `span` of blind and buried vias. Written for spans unless a jumper waiver, outline tie, or non-default removal limit takes precedence, so
 /// an older release reports the board as newer instead of reading the via as one through the whole
 /// board.
 pub(crate) const VIA_SPAN_BOARD_FORMAT: &str = "pcbcraft-board/99";
 /// Format 99 records are optional. A saved jumper waiver is required, even if it is stale.
 pub(crate) const JUMPER_WAIVER_BOARD_FORMAT: &str = "pcbcraft-board/100";
+/// Format 101 vocabulary with every record optional (outline ties, jumper waivers, via spans, hole
+/// limits and waivers included) plus a non-default Update PCB `removal_limit`. Written whenever
+/// the limit differs from the default, and requires one, so a release that reads formats up to 101
+/// reports the board as newer instead of ignoring it.
+pub(crate) const REMOVAL_LIMIT_BOARD_FORMAT: &str = "pcbcraft-board/102";
 /// Keep reading reference dimensions under the headers written before format 96.
 pub(crate) const READ_EARLY_RELATION_HEADERS: bool = true;
 /// Format 95 vocabulary with every record optional (hatched zones included) plus the `waivers`
-/// list of accepted design check findings. Written for waivers unless format 98, 99, 100 or 101 applies, and requires
+/// list of accepted design check findings. Written for waivers unless format 98, 99, 100, 101 or 102 applies, and requires
 /// one, so a release that reads formats up to 96 reports the board as newer instead of refusing an
 /// unknown field.
 pub(crate) const WAIVER_BOARD_FORMAT: &str = "pcbcraft-board/97";
@@ -506,12 +523,13 @@ pub fn project_owns_variants(entry: &[u8]) -> bool {
                     | SIZING_PROJECT_FORMAT
                     | PANEL_PROJECT_FORMAT
                     | BOM_PARTS_PROJECT_FORMAT
+                    | DIRECTIVES_PROJECT_FORMAT
             ) && header.assembly_variants.is_some())
     })
 }
 
 /// Whether a project of `format` claims the Simulation setup document through its
-/// `simulation_setup` field, true when present: `/75`, `/76` and `/78` to `/88`. `/74` claims it without
+/// `simulation_setup` field, true when present: `/75`, `/76` and `/78` to `/89`. `/74` claims it without
 /// the field, and other formats cannot hold a setup.
 pub(crate) fn simulation_setup_flagged(format: &str) -> bool {
     matches!(
@@ -529,11 +547,12 @@ pub(crate) fn simulation_setup_flagged(format: &str) -> bool {
             | SIZING_PROJECT_FORMAT
             | PANEL_PROJECT_FORMAT
             | BOM_PARTS_PROJECT_FORMAT
+            | DIRECTIVES_PROJECT_FORMAT
     )
 }
 
 /// Whether this entry point claims the Simulation setup member of its folder or archive:
-/// `pcbcraft-project/74` always does, and `/75`, `/76` and `/78` to `/88` do when their
+/// `pcbcraft-project/74` always does, and `/75`, `/76` and `/78` to `/89` do when their
 /// `simulation_setup` field is true.
 pub fn project_owns_simulation_setup(entry: &[u8]) -> bool {
     #[derive(Deserialize)]
@@ -548,7 +567,7 @@ pub fn project_owns_simulation_setup(entry: &[u8]) -> bool {
 }
 
 /// Whether this entry point owns the top-level `comments` folder: `pcbcraft-project/79` always
-/// does, and `/80` to `/88` do when their `comments` field is true. In other projects that folder
+/// does, and `/80` to `/89` do when their `comments` field is true. In other projects that folder
 /// belongs to the user.
 pub fn project_owns_comments(entry: &[u8]) -> bool {
     #[derive(Deserialize)]
@@ -598,11 +617,15 @@ struct EnvelopeNeeds {
     panels: bool,
     /// Attached BOM-only parts on at least one component.
     bom_parts: bool,
+    /// Schematic routing directives.
+    schematic_directives: bool,
 }
 
 /// Select the oldest current envelope that represents all authored data.
 fn project_write_format_for(needs: &EnvelopeNeeds) -> &'static str {
-    if needs.bom_parts {
+    if needs.schematic_directives {
+        DIRECTIVES_PROJECT_FORMAT
+    } else if needs.bom_parts {
         BOM_PARTS_PROJECT_FORMAT
     } else if needs.panels {
         PANEL_PROJECT_FORMAT
@@ -686,6 +709,7 @@ fn project_write_format(project: &Project) -> &'static str {
         matching_groups: !project.schematic_matching_groups().is_empty(),
         sizing: project.net_registry.has_sizing() || project.net_classes.has_sizing(),
         bom_parts: project.components.values().any(|part| !part.bom_parts.is_empty()),
+        schematic_directives: !project.schematic_directives().is_empty(),
     })
 }
 
@@ -765,6 +789,9 @@ struct ProjectDocument {
     net_classes: Option<crate::net_classes::Catalog>,
     #[serde(default, deserialize_with = "present")]
     design_rules: Option<crate::design_rules::Record>,
+    /// Project/89, which requires it: schematic routing directives.
+    #[serde(default, deserialize_with = "present")]
+    schematic_directives: Option<Vec<crate::directives::Directive>>,
     #[serde(default, deserialize_with = "present")]
     part_groups: Option<crate::part_groups::Catalog>,
     #[serde(default, deserialize_with = "present")]
@@ -918,7 +945,8 @@ impl ProjectDocument {
             | MATCHING_PROJECT_FORMAT
             | SIZING_PROJECT_FORMAT
             | PANEL_PROJECT_FORMAT
-            | BOM_PARTS_PROJECT_FORMAT => PIN_FUNCTION_LOCK_PROJECT_FORMAT,
+            | BOM_PARTS_PROJECT_FORMAT
+            | DIRECTIVES_PROJECT_FORMAT => PIN_FUNCTION_LOCK_PROJECT_FORMAT,
             OUTPUT_RECIPE_PROJECT_FORMAT => ASSEMBLY_PROFILE_PROJECT_FORMAT,
             RECIPE_LOCK_PROJECT_FORMAT => DESIGNATOR_LOCK_PROJECT_FORMAT,
             RECIPE_PIN_FUNCTION_PROJECT_FORMAT => PIN_FUNCTION_LOCK_PROJECT_FORMAT,
@@ -1109,6 +1137,8 @@ struct BoardDocument {
     #[serde(default, deserialize_with = "present")]
     dimension_follow: Option<crate::board::relations::Follow>,
     #[serde(default, deserialize_with = "present")]
+    removal_limit: Option<u32>,
+    #[serde(default, deserialize_with = "present")]
     reference_intent: Option<crate::board::reference_intent::StoredReferenceIntent>,
     /// The sticky pad-override compatibility marker, hidden by higher headers that choose
     /// their own format number. Only the reference formats 83 and 84, the curved-drawing
@@ -1259,6 +1289,7 @@ fn decode_comments(documents: &Documents, owned: bool) -> Result<crate::review_c
 /// Project/86 makes the groups optional and requires a current or temperature-rise target on a net or net class.
 /// Project/87 makes those optional too and requires a panel recipe referencing a registered board.
 /// Project/88 makes panel recipes optional too and requires BOM-only parts on at least one component.
+/// Project/89 makes BOM-only parts optional too and requires schematic routing directives.
 /// They own the comment documents only when their `comments` field is true;
 /// false is refused, and so is the field in project/79 and earlier.
 /// Board format 24 requires explicit via intent and accepts optional extended stack fields
@@ -1270,7 +1301,7 @@ fn decode_comments(documents: &Documents, owned: bool) -> Result<crate::review_c
 /// saved before format 72 existed.
 /// Board formats 83 and 84 require nonempty reference intent and validate it against the board's
 /// copper stack and net registry. Only format 84 requires an exact lineage review; formats 84 to
-/// 95 and 97–101 permit one, and formats 85 to 95 and 97–101 accept reference intent optionally.
+/// 95 and 97–102 permit one, and formats 85 to 95 and 97–102 accept reference intent optionally.
 /// Board format 80 accepts every format 75 and 79 record (zone minimum widths, multi-layer
 /// zones, matching groups and solder mask entries each optional), and requires a driving
 /// relation. Board format 82 accepts every format 80 record with driving relations optional,
@@ -1278,26 +1309,27 @@ fn decode_comments(documents: &Documents, owned: bool) -> Result<crate::review_c
 /// zone minimum width or a driving relation. Board format 85 accepts every format 84 record with
 /// each optional and requires a circular-arc drawing edge. Board format 86 accepts every format
 /// 85 record with each optional, drawing arcs included, and requires a via stitch group, which only
-/// formats 86 to 95 and 97–101 accept; a board whose vias carry one is also refused unless it has a board
+/// formats 86 to 95 and 97–102 accept; a board whose vias carry one is also refused unless it has a board
 /// setup. Board format 87 accepts every format 86 record, each optional, and requires a relation
 /// witness on a slanted edge. Board format 88 accepts every format 87 record, each optional, and
 /// requires a solder mask rule. Format 89 accepts every format 88 record, each optional, and
 /// requires a matching-group path member. Format 90 accepts every format 89 record, each
 /// optional, and requires `dimension_follow` as `keep_layout`. Format 91 accepts every format 90
-/// record, each optional, and requires a code drawing, which only formats 91 to 95 and 97–101 accept. Format
+/// record, each optional, and requires a code drawing, which only formats 91 to 95 and 97–102 accept. Format
 /// 92 accepts every format 91 record, each optional, and requires a parallel run limit, which only
-/// formats 92 to 95 and 97–101 accept. Format 93 accepts every format 92 record, each optional, and
+/// formats 92 to 95 and 97–102 accept. Format 93 accepts every format 92 record, each optional, and
 /// requires a matching-group pair member or pair skew limit, which earlier formats refuse. Format
 /// 94 adds required non-default text readability to the optional format 93 vocabulary. Format 95
 /// accepts every format 94 record, each optional, and requires a hatched zone. Format 96 requires
 /// reference-only relations. Format 97 accepts every format 95 and 96 record, each optional, and
-/// requires a waiver. Of the later formats only 88 to 95 and 97–101 accept the solder mask rule, 89 to
-/// 95 and 97–101 path members, and 87 to 95 and 97–101 slanted witnesses. Older boards saved with
+/// requires a waiver. Of the later formats only 88 to 95 and 97–102 accept the solder mask rule, 89 to
+/// 95 and 97–102 path members, and 87 to 95 and 97–102 slanted witnesses. Older boards saved with
 /// reference dimensions since format 59 upgrade on their next save.
 /// Format 98 accepts format 97 records optionally and requires a drill limit or drill waiver.
 /// Format 99 accepts format 98 records optionally and requires a via span.
 /// Format 100 accepts those records optionally and requires a jumper waiver.
 /// Format 101 accepts format 100 records optionally and requires an outline tie.
+/// Format 102 accepts format 101 records optionally and requires a non-default removal limit.
 pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     decode_documents_with_relation_policy(documents, READ_EARLY_RELATION_HEADERS)
 }
@@ -1327,22 +1359,35 @@ pub(crate) fn decode_documents_with_relation_policy(documents: &Documents, read_
     // also checked once the registry and the class catalog are loaded.
     // Project/87 makes sizing targets optional too and requires a panel recipe referencing a registered board.
     // Project/88 makes panel recipes optional too and requires BOM-only parts on at least one component.
+    // Project/89 makes BOM-only parts optional too and requires schematic routing directives.
+    let directives_format = project.format == DIRECTIVES_PROJECT_FORMAT;
+    let directives = match (directives_format, project.schematic_directives.take()) {
+        (true, Some(list)) if !list.is_empty() => list,
+        (true, Some(_)) => return Err(format!("{ENTRY_POINT}: schematic_directives must hold at least one directive.")),
+        (false, None) => Vec::new(),
+        (required, _) => check_project_field(&project.format, "schematic_directives", required, !required).map(|()| Vec::new())?,
+    };
     let bom_parts_format = project.format == BOM_PARTS_PROJECT_FORMAT;
     match (bom_parts_format, project.components.iter().any(|part| part.bom_parts.is_some())) {
-        (false, true) => return Err(format!("{ENTRY_POINT}: BOM-only parts require {BOM_PARTS_PROJECT_FORMAT}.")),
+        (false, true) if !directives_format => {
+            return Err(format!("{ENTRY_POINT}: BOM-only parts require {BOM_PARTS_PROJECT_FORMAT} or {DIRECTIVES_PROJECT_FORMAT}."));
+        }
         (true, false) => return Err(format!("{ENTRY_POINT}: {BOM_PARTS_PROJECT_FORMAT} holds BOM-only parts, and that format requires them.")),
         _ => {}
     }
     let panel_format = project.format == PANEL_PROJECT_FORMAT;
+    let optional_panel = bom_parts_format || directives_format;
+    let optional_sizing = panel_format || optional_panel;
     let sizing_format = project.format == SIZING_PROJECT_FORMAT;
     let matching_format = project.format == MATCHING_PROJECT_FORMAT;
     let schematic_groups = project.matching_groups.take();
-    if !bom_parts_format && !panel_format && !sizing_format && matching_format != schematic_groups.is_some() {
+    let optional_groups = optional_sizing || sizing_format;
+    if !optional_groups && matching_format != schematic_groups.is_some() {
         check_project_field(&project.format, "matching_groups", matching_format, schematic_groups.is_some())?;
     }
     let class_hole_format = project.format == CLASS_HOLE_PROJECT_FORMAT;
     let requires_columns = project.format == PLACEMENT_COLUMNS_PROJECT_FORMAT;
-    let placement_format = bom_parts_format || panel_format || sizing_format || matching_format || class_hole_format || requires_columns;
+    let placement_format = optional_groups || matching_format || class_hole_format || requires_columns;
     let waiver_format = placement_format || project.format == WAIVER_PROJECT_FORMAT;
     let erc_waivers = match (waiver_format, project.erc_waivers.take()) {
         (true, None) if placement_format => Vec::new(),
@@ -1413,7 +1458,8 @@ pub(crate) fn decode_documents_with_relation_policy(documents: &Documents, read_
             | MATCHING_PROJECT_FORMAT
             | SIZING_PROJECT_FORMAT
             | PANEL_PROJECT_FORMAT
-            | BOM_PARTS_PROJECT_FORMAT,
+            | BOM_PARTS_PROJECT_FORMAT
+            | DIRECTIVES_PROJECT_FORMAT,
             Some(true),
         ) => true,
         (
@@ -1429,7 +1475,8 @@ pub(crate) fn decode_documents_with_relation_policy(documents: &Documents, read_
             | MATCHING_PROJECT_FORMAT
             | SIZING_PROJECT_FORMAT
             | PANEL_PROJECT_FORMAT
-            | BOM_PARTS_PROJECT_FORMAT,
+            | BOM_PARTS_PROJECT_FORMAT
+            | DIRECTIVES_PROJECT_FORMAT,
             Some(false),
         ) => {
             return Err(format!("{ENTRY_POINT}: simulation_setup is true or omitted."));
@@ -1458,7 +1505,7 @@ pub(crate) fn decode_documents_with_relation_policy(documents: &Documents, read_
         }
         (true, false) | (false, true) => {
             return Err(format!(
-                "{SIMULATION_SETUP_PATH} and {SIMULATION_SETUP_PROJECT_FORMAT}, or simulation_setup in {CLASS_THERMAL_PROJECT_FORMAT}, {ALTERNATES_PROJECT_FORMAT}, {PAGE_REFERENCE_PROJECT_FORMAT}, {COMMENT_PROJECT_FORMAT}, {DECOUPLING_PROJECT_FORMAT}, {RATING_PROJECT_FORMAT}, {WAIVER_PROJECT_FORMAT}, {PLACEMENT_COLUMNS_PROJECT_FORMAT}, {CLASS_HOLE_PROJECT_FORMAT}, {MATCHING_PROJECT_FORMAT}, {SIZING_PROJECT_FORMAT}, {PANEL_PROJECT_FORMAT} or {BOM_PARTS_PROJECT_FORMAT}, require each other."
+                "{SIMULATION_SETUP_PATH} and {SIMULATION_SETUP_PROJECT_FORMAT}, or simulation_setup in {CLASS_THERMAL_PROJECT_FORMAT}, {ALTERNATES_PROJECT_FORMAT}, {PAGE_REFERENCE_PROJECT_FORMAT}, {COMMENT_PROJECT_FORMAT}, {DECOUPLING_PROJECT_FORMAT}, {RATING_PROJECT_FORMAT}, {WAIVER_PROJECT_FORMAT}, {PLACEMENT_COLUMNS_PROJECT_FORMAT}, {CLASS_HOLE_PROJECT_FORMAT}, {MATCHING_PROJECT_FORMAT}, {SIZING_PROJECT_FORMAT}, {PANEL_PROJECT_FORMAT}, {BOM_PARTS_PROJECT_FORMAT} or {DIRECTIVES_PROJECT_FORMAT}, require each other."
             ));
         }
         (false, false) => Default::default(),
@@ -1546,9 +1593,9 @@ pub(crate) fn decode_documents_with_relation_policy(documents: &Documents, read_
     }
     let mut output_recipes = project.output_recipes.take().unwrap_or_default();
     let has_panel = output_recipes.iter().any(|recipe| recipe.content.panel.is_some());
-    if (panel_format && !has_panel) || (has_panel && !panel_format && !bom_parts_format) {
+    if (panel_format && !has_panel) || (has_panel && !panel_format && !optional_panel) {
         return Err(format!(
-            "{ENTRY_POINT}: panel recipes require {PANEL_PROJECT_FORMAT} or {BOM_PARTS_PROJECT_FORMAT}, and {PANEL_PROJECT_FORMAT} requires at least one panel recipe."
+            "{ENTRY_POINT}: panel recipes require {PANEL_PROJECT_FORMAT}, {BOM_PARTS_PROJECT_FORMAT} or {DIRECTIVES_PROJECT_FORMAT}, and {PANEL_PROJECT_FORMAT} requires at least one panel recipe."
         ));
     }
     let mut has_columns = false;
@@ -1920,23 +1967,21 @@ pub(crate) fn decode_documents_with_relation_policy(documents: &Documents, read_
     }
     let sizing =
         stored_registry.is_some_and(crate::nets::Registry::has_sizing) || net_classes.as_ref().is_some_and(crate::net_classes::Catalog::has_sizing);
-    if (sizing_format && !sizing) || (sizing && !sizing_format && !panel_format && !bom_parts_format) {
+    if (sizing_format && !sizing) || (sizing && !sizing_format && !optional_sizing) {
         return Err(format!(
-            "Current and temperature-rise targets require {SIZING_PROJECT_FORMAT}, {PANEL_PROJECT_FORMAT} or {BOM_PARTS_PROJECT_FORMAT}, and {SIZING_PROJECT_FORMAT} requires at least one target."
+            "Current and temperature-rise targets require {SIZING_PROJECT_FORMAT}, {PANEL_PROJECT_FORMAT}, {BOM_PARTS_PROJECT_FORMAT} or {DIRECTIVES_PROJECT_FORMAT}, and {SIZING_PROJECT_FORMAT} requires at least one target."
         ));
     }
     let class_holes = net_classes.as_ref().is_some_and(crate::net_classes::Catalog::has_hole_limits);
-    if (class_hole_format && !class_holes)
-        || (class_holes && !class_hole_format && !matching_format && !sizing_format && !panel_format && !bom_parts_format)
-    {
+    if (class_hole_format && !class_holes) || (class_holes && !class_hole_format && !matching_format && !optional_groups) {
         return Err(format!(
-            "Class drill and slot limits require {CLASS_HOLE_PROJECT_FORMAT}, {MATCHING_PROJECT_FORMAT}, {SIZING_PROJECT_FORMAT}, {PANEL_PROJECT_FORMAT} or {BOM_PARTS_PROJECT_FORMAT}, and {CLASS_HOLE_PROJECT_FORMAT} requires at least one limit."
+            "Class drill and slot limits require {CLASS_HOLE_PROJECT_FORMAT}, {MATCHING_PROJECT_FORMAT}, {SIZING_PROJECT_FORMAT}, {PANEL_PROJECT_FORMAT}, {BOM_PARTS_PROJECT_FORMAT} or {DIRECTIVES_PROJECT_FORMAT}, and {CLASS_HOLE_PROJECT_FORMAT} requires at least one limit."
         ));
     }
     let has_thermal = net_classes.as_ref().is_some_and(crate::net_classes::Catalog::has_thermal);
     if has_thermal && !class_thermal_format && !alternates_format && !open_format {
         return Err(format!(
-            "Class thermal settings require {CLASS_THERMAL_PROJECT_FORMAT}, {ALTERNATES_PROJECT_FORMAT}, {PAGE_REFERENCE_PROJECT_FORMAT}, {COMMENT_PROJECT_FORMAT}, {DECOUPLING_PROJECT_FORMAT}, {RATING_PROJECT_FORMAT}, {WAIVER_PROJECT_FORMAT}, {PLACEMENT_COLUMNS_PROJECT_FORMAT}, {CLASS_HOLE_PROJECT_FORMAT}, {MATCHING_PROJECT_FORMAT}, {SIZING_PROJECT_FORMAT}, {PANEL_PROJECT_FORMAT} or {BOM_PARTS_PROJECT_FORMAT}."
+            "Class thermal settings require {CLASS_THERMAL_PROJECT_FORMAT}, {ALTERNATES_PROJECT_FORMAT}, {PAGE_REFERENCE_PROJECT_FORMAT}, {COMMENT_PROJECT_FORMAT}, {DECOUPLING_PROJECT_FORMAT}, {RATING_PROJECT_FORMAT}, {WAIVER_PROJECT_FORMAT}, {PLACEMENT_COLUMNS_PROJECT_FORMAT}, {CLASS_HOLE_PROJECT_FORMAT}, {MATCHING_PROJECT_FORMAT}, {SIZING_PROJECT_FORMAT}, {PANEL_PROJECT_FORMAT}, {BOM_PARTS_PROJECT_FORMAT} or {DIRECTIVES_PROJECT_FORMAT}."
         ));
     }
     if class_thermal_format && !has_thermal {
@@ -2212,6 +2257,7 @@ pub(crate) fn decode_documents_with_relation_policy(documents: &Documents, read_
         net_records_proof: Default::default(),
         net_classes: Arc::default(),
         design_rules: Arc::default(),
+        schematic_directives: Arc::default(),
         parameters: Arc::default(),
         assembly_profiles: Arc::default(),
         local_library: Arc::default(),
@@ -2304,6 +2350,7 @@ pub(crate) fn decode_documents_with_relation_policy(documents: &Documents, read_
             pad_override_format: None,
             relations: None,
             dimension_follow: None,
+            removal_limit: None,
             local_nets: None,
             via_protection: None,
             zones: None,
@@ -2346,6 +2393,10 @@ pub(crate) fn decode_documents_with_relation_policy(documents: &Documents, read_
     // relations, each optional, and requires a waiver.
     // Format 98 also permits waivers and requires a drill limit or drill waiver.
     // Format 99 accepts every format 98 record, each optional, and requires a via span.
+    // Format 100 accepts every format 99 record, each optional, and requires a jumper waiver.
+    // Format 101 accepts every format 100 record, each optional, and requires an outline tie.
+    // Format 102 accepts every format 101 record, each optional, and requires a non-default
+    // removal limit, which every other format refuses.
     let curved_drawings = board.format == CURVED_DRAWING_BOARD_FORMAT;
     let stitch_group_format = board.format == STITCH_GROUP_BOARD_FORMAT;
     let slanted_format = board.format == SLANTED_RELATION_BOARD_FORMAT;
@@ -2358,33 +2409,38 @@ pub(crate) fn decode_documents_with_relation_policy(documents: &Documents, read_
     let hole_limit_format = board.format == HOLE_LIMIT_BOARD_FORMAT;
     let has_hole_limits = board.rules.as_ref().is_some_and(|rules| rules.values.has_hole_limits());
     let has_hole_waiver = board.waivers.as_deref().is_some_and(has_hole_limit_waiver);
+    let limit_format = board.format == REMOVAL_LIMIT_BOARD_FORMAT;
+    if limit_format != board.removal_limit.is_some() || board.removal_limit == Some(crate::board::update::DEFAULT_REMOVAL_LIMIT) {
+        return Err(format!("board.json: a non-default removal_limit and {REMOVAL_LIMIT_BOARD_FORMAT} require each other"));
+    }
     let tied_plane_format = board.format == TIED_PLANE_BOARD_FORMAT;
+    let supports_outline_tie = tied_plane_format || limit_format;
     let jumper_format = board.format == JUMPER_WAIVER_BOARD_FORMAT;
-    if !tied_plane_format && jumper_format != board.waivers.as_deref().is_some_and(has_jumper_waiver) {
+    if !supports_outline_tie && jumper_format != board.waivers.as_deref().is_some_and(has_jumper_waiver) {
         return Err(format!(
-            "board.json: jumper waivers require board format {JUMPER_WAIVER_BOARD_FORMAT} or {TIED_PLANE_BOARD_FORMAT}, and {JUMPER_WAIVER_BOARD_FORMAT} requires one."
+            "board.json: jumper waivers require board format {JUMPER_WAIVER_BOARD_FORMAT}, {TIED_PLANE_BOARD_FORMAT} or {REMOVAL_LIMIT_BOARD_FORMAT}, and {JUMPER_WAIVER_BOARD_FORMAT} requires one."
         ));
     }
     let span_format = board.format == VIA_SPAN_BOARD_FORMAT;
     let uses_hole_limits = has_hole_limits || has_hole_waiver;
-    if !tied_plane_format && !jumper_format && !span_format && hole_limit_format != uses_hole_limits {
+    if !supports_outline_tie && !jumper_format && !span_format && hole_limit_format != uses_hole_limits {
         return Err(format!(
-            "board.json: drill and slot limits require {HOLE_LIMIT_BOARD_FORMAT}, {VIA_SPAN_BOARD_FORMAT}, {JUMPER_WAIVER_BOARD_FORMAT} or {TIED_PLANE_BOARD_FORMAT}, and {HOLE_LIMIT_BOARD_FORMAT} requires a limit or its waiver."
+            "board.json: drill and slot limits require {HOLE_LIMIT_BOARD_FORMAT}, {VIA_SPAN_BOARD_FORMAT}, {JUMPER_WAIVER_BOARD_FORMAT}, {TIED_PLANE_BOARD_FORMAT} or {REMOVAL_LIMIT_BOARD_FORMAT}, and {HOLE_LIMIT_BOARD_FORMAT} requires a limit or its waiver."
         ));
     }
     let has_spans = board.vias.as_ref().is_some_and(|vias| vias.iter().any(|via| via.span.is_some()));
-    if !tied_plane_format && !jumper_format && span_format != has_spans {
+    if !supports_outline_tie && !jumper_format && span_format != has_spans {
         return Err(format!(
-            "board.json: blind and buried vias require board format {VIA_SPAN_BOARD_FORMAT}, {JUMPER_WAIVER_BOARD_FORMAT} or {TIED_PLANE_BOARD_FORMAT}, and {VIA_SPAN_BOARD_FORMAT} requires one."
+            "board.json: blind and buried vias require board format {VIA_SPAN_BOARD_FORMAT}, {JUMPER_WAIVER_BOARD_FORMAT}, {TIED_PLANE_BOARD_FORMAT} or {REMOVAL_LIMIT_BOARD_FORMAT}, and {VIA_SPAN_BOARD_FORMAT} requires one."
         ));
     }
     let readable_text_format = board.format == READABLE_TEXT_BOARD_FORMAT;
     let hatch_format = board.format == HATCHED_ZONE_BOARD_FORMAT;
     let waiver_format = board.format == WAIVER_BOARD_FORMAT;
-    let allows_waivers = waiver_format || hole_limit_format || span_format || jumper_format || tied_plane_format;
+    let allows_waivers = waiver_format || hole_limit_format || span_format || jumper_format || supports_outline_tie;
     if board.waivers.as_ref().map_or(waiver_format, |waivers| !allows_waivers || waivers.is_empty()) {
         return Err(format!(
-            "board.json: waivers require board format {WAIVER_BOARD_FORMAT}, {HOLE_LIMIT_BOARD_FORMAT}, {VIA_SPAN_BOARD_FORMAT}, {JUMPER_WAIVER_BOARD_FORMAT} or {TIED_PLANE_BOARD_FORMAT}, and {WAIVER_BOARD_FORMAT} requires one."
+            "board.json: waivers require board format {WAIVER_BOARD_FORMAT}, {HOLE_LIMIT_BOARD_FORMAT}, {VIA_SPAN_BOARD_FORMAT}, {JUMPER_WAIVER_BOARD_FORMAT}, {TIED_PLANE_BOARD_FORMAT} or {REMOVAL_LIMIT_BOARD_FORMAT}, and {WAIVER_BOARD_FORMAT} requires one."
         ));
     }
     let hatch_vocabulary = hatch_format || allows_waivers;
@@ -2397,7 +2453,7 @@ pub(crate) fn decode_documents_with_relation_policy(documents: &Documents, read_
                 Some(mode) => {
                     if !readable_text_vocabulary {
                         return Err(format!(
-                            "board.json: silkscreen text_readability requires board format {READABLE_TEXT_BOARD_FORMAT}, {HATCHED_ZONE_BOARD_FORMAT}, {WAIVER_BOARD_FORMAT}, {HOLE_LIMIT_BOARD_FORMAT}, {VIA_SPAN_BOARD_FORMAT}, {JUMPER_WAIVER_BOARD_FORMAT} or {TIED_PLANE_BOARD_FORMAT} and must be omitted when off"
+                            "board.json: silkscreen text_readability requires board format {READABLE_TEXT_BOARD_FORMAT}, {HATCHED_ZONE_BOARD_FORMAT}, {WAIVER_BOARD_FORMAT}, {HOLE_LIMIT_BOARD_FORMAT}, {VIA_SPAN_BOARD_FORMAT}, {JUMPER_WAIVER_BOARD_FORMAT}, {TIED_PLANE_BOARD_FORMAT} or {REMOVAL_LIMIT_BOARD_FORMAT} and must be omitted when off"
                         ));
                     }
                     if mode.is_default() {
@@ -2420,14 +2476,14 @@ pub(crate) fn decode_documents_with_relation_policy(documents: &Documents, read_
     let has_code = board.graphics.as_ref().is_some_and(|data| data.items.iter().any(|item| item.code.is_some()));
     if (code_format && !has_code) || (has_code && !code_format && !parallel_run_vocabulary) {
         return Err(format!(
-            "board.json: code drawings require board format {CODE_DRAWING_BOARD_FORMAT}, {PARALLEL_RUN_BOARD_FORMAT}, {PAIR_MEMBER_BOARD_FORMAT}, {READABLE_TEXT_BOARD_FORMAT}, {HATCHED_ZONE_BOARD_FORMAT}, {WAIVER_BOARD_FORMAT}, {HOLE_LIMIT_BOARD_FORMAT}, {VIA_SPAN_BOARD_FORMAT}, {JUMPER_WAIVER_BOARD_FORMAT} or {TIED_PLANE_BOARD_FORMAT}, and {CODE_DRAWING_BOARD_FORMAT} requires one."
+            "board.json: code drawings require board format {CODE_DRAWING_BOARD_FORMAT}, {PARALLEL_RUN_BOARD_FORMAT}, {PAIR_MEMBER_BOARD_FORMAT}, {READABLE_TEXT_BOARD_FORMAT}, {HATCHED_ZONE_BOARD_FORMAT}, {WAIVER_BOARD_FORMAT}, {HOLE_LIMIT_BOARD_FORMAT}, {VIA_SPAN_BOARD_FORMAT}, {JUMPER_WAIVER_BOARD_FORMAT}, {TIED_PLANE_BOARD_FORMAT} or {REMOVAL_LIMIT_BOARD_FORMAT}, and {CODE_DRAWING_BOARD_FORMAT} requires one."
         ));
     }
     let reference_format = board.format == REFERENCE_INTENT_BOARD_FORMAT || board.format == EXACT_REFERENCE_REVIEW_BOARD_FORMAT;
     let has_drawing_arcs = board.graphics.as_ref().is_some_and(|data| data.items.iter().any(|item| !item.arcs.is_empty()));
     if (curved_drawings && !has_drawing_arcs) || (has_drawing_arcs && !curved_vocabulary) {
         return Err(format!(
-            "board.json: curved drawings require {CURVED_DRAWING_BOARD_FORMAT}, {STITCH_GROUP_BOARD_FORMAT}, {SLANTED_RELATION_BOARD_FORMAT}, {MASK_RULE_BOARD_FORMAT}, {PATH_MEMBER_BOARD_FORMAT}, {DIMENSION_FOLLOW_BOARD_FORMAT}, {CODE_DRAWING_BOARD_FORMAT}, {PARALLEL_RUN_BOARD_FORMAT}, {PAIR_MEMBER_BOARD_FORMAT}, {READABLE_TEXT_BOARD_FORMAT}, {HATCHED_ZONE_BOARD_FORMAT}, {WAIVER_BOARD_FORMAT}, {HOLE_LIMIT_BOARD_FORMAT}, {VIA_SPAN_BOARD_FORMAT}, {JUMPER_WAIVER_BOARD_FORMAT} or {TIED_PLANE_BOARD_FORMAT}, and {CURVED_DRAWING_BOARD_FORMAT} requires at least one drawing arc"
+            "board.json: curved drawings require {CURVED_DRAWING_BOARD_FORMAT}, {STITCH_GROUP_BOARD_FORMAT}, {SLANTED_RELATION_BOARD_FORMAT}, {MASK_RULE_BOARD_FORMAT}, {PATH_MEMBER_BOARD_FORMAT}, {DIMENSION_FOLLOW_BOARD_FORMAT}, {CODE_DRAWING_BOARD_FORMAT}, {PARALLEL_RUN_BOARD_FORMAT}, {PAIR_MEMBER_BOARD_FORMAT}, {READABLE_TEXT_BOARD_FORMAT}, {HATCHED_ZONE_BOARD_FORMAT}, {WAIVER_BOARD_FORMAT}, {HOLE_LIMIT_BOARD_FORMAT}, {VIA_SPAN_BOARD_FORMAT}, {JUMPER_WAIVER_BOARD_FORMAT}, {TIED_PLANE_BOARD_FORMAT} or {REMOVAL_LIMIT_BOARD_FORMAT}, and {CURVED_DRAWING_BOARD_FORMAT} requires at least one drawing arc"
         ));
     }
     let has_stitch_groups = board.vias.as_ref().is_some_and(|vias| vias.iter().any(|via| via.stitch_group.is_some()));
@@ -2435,25 +2491,25 @@ pub(crate) fn decode_documents_with_relation_policy(documents: &Documents, read_
         || (has_stitch_groups && !stitch_group_format && !slanted_format && !mask_rule_format && !path_member_vocabulary)
     {
         return Err(format!(
-            "board.json: via stitch groups require board format {TIED_PLANE_BOARD_FORMAT}, {JUMPER_WAIVER_BOARD_FORMAT}, {VIA_SPAN_BOARD_FORMAT}, {HOLE_LIMIT_BOARD_FORMAT}, {WAIVER_BOARD_FORMAT}, {HATCHED_ZONE_BOARD_FORMAT}, {READABLE_TEXT_BOARD_FORMAT}, {PAIR_MEMBER_BOARD_FORMAT}, {PARALLEL_RUN_BOARD_FORMAT}, {CODE_DRAWING_BOARD_FORMAT}, {DIMENSION_FOLLOW_BOARD_FORMAT}, {PATH_MEMBER_BOARD_FORMAT}, {MASK_RULE_BOARD_FORMAT}, {SLANTED_RELATION_BOARD_FORMAT} or {STITCH_GROUP_BOARD_FORMAT}, which requires a via stitch group."
+            "board.json: via stitch groups require board format {REMOVAL_LIMIT_BOARD_FORMAT}, {TIED_PLANE_BOARD_FORMAT}, {JUMPER_WAIVER_BOARD_FORMAT}, {VIA_SPAN_BOARD_FORMAT}, {HOLE_LIMIT_BOARD_FORMAT}, {WAIVER_BOARD_FORMAT}, {HATCHED_ZONE_BOARD_FORMAT}, {READABLE_TEXT_BOARD_FORMAT}, {PAIR_MEMBER_BOARD_FORMAT}, {PARALLEL_RUN_BOARD_FORMAT}, {CODE_DRAWING_BOARD_FORMAT}, {DIMENSION_FOLLOW_BOARD_FORMAT}, {PATH_MEMBER_BOARD_FORMAT}, {MASK_RULE_BOARD_FORMAT}, {SLANTED_RELATION_BOARD_FORMAT} or {STITCH_GROUP_BOARD_FORMAT}, which requires a via stitch group."
         ));
     }
     let has_parallel_runs = board.rules.as_ref().is_some_and(|rules| !rules.parallel_runs.is_empty());
     if (parallel_run_format && !has_parallel_runs) || (has_parallel_runs && !parallel_run_vocabulary) {
         return Err(format!(
-            "board.json: parallel run limits require board format {PARALLEL_RUN_BOARD_FORMAT}, {PAIR_MEMBER_BOARD_FORMAT}, {READABLE_TEXT_BOARD_FORMAT}, {HATCHED_ZONE_BOARD_FORMAT}, {WAIVER_BOARD_FORMAT}, {HOLE_LIMIT_BOARD_FORMAT}, {VIA_SPAN_BOARD_FORMAT}, {JUMPER_WAIVER_BOARD_FORMAT} or {TIED_PLANE_BOARD_FORMAT}, and {PARALLEL_RUN_BOARD_FORMAT} requires one."
+            "board.json: parallel run limits require board format {PARALLEL_RUN_BOARD_FORMAT}, {PAIR_MEMBER_BOARD_FORMAT}, {READABLE_TEXT_BOARD_FORMAT}, {HATCHED_ZONE_BOARD_FORMAT}, {WAIVER_BOARD_FORMAT}, {HOLE_LIMIT_BOARD_FORMAT}, {VIA_SPAN_BOARD_FORMAT}, {JUMPER_WAIVER_BOARD_FORMAT}, {TIED_PLANE_BOARD_FORMAT} or {REMOVAL_LIMIT_BOARD_FORMAT}, and {PARALLEL_RUN_BOARD_FORMAT} requires one."
         ));
     }
     let has_mask_rule = board.rules.as_ref().is_some_and(crate::board::rules::Settings::has_mask_rule);
     if (mask_rule_format && !has_mask_rule) || (has_mask_rule && !mask_rule_format && !path_member_vocabulary) {
         return Err(format!(
-            "board.json: solder mask rules require board format {MASK_RULE_BOARD_FORMAT}, {PATH_MEMBER_BOARD_FORMAT}, {DIMENSION_FOLLOW_BOARD_FORMAT}, {CODE_DRAWING_BOARD_FORMAT}, {PARALLEL_RUN_BOARD_FORMAT}, {PAIR_MEMBER_BOARD_FORMAT}, {READABLE_TEXT_BOARD_FORMAT}, {HATCHED_ZONE_BOARD_FORMAT}, {WAIVER_BOARD_FORMAT}, {HOLE_LIMIT_BOARD_FORMAT}, {VIA_SPAN_BOARD_FORMAT}, {JUMPER_WAIVER_BOARD_FORMAT} or {TIED_PLANE_BOARD_FORMAT}, and {MASK_RULE_BOARD_FORMAT} requires one."
+            "board.json: solder mask rules require board format {MASK_RULE_BOARD_FORMAT}, {PATH_MEMBER_BOARD_FORMAT}, {DIMENSION_FOLLOW_BOARD_FORMAT}, {CODE_DRAWING_BOARD_FORMAT}, {PARALLEL_RUN_BOARD_FORMAT}, {PAIR_MEMBER_BOARD_FORMAT}, {READABLE_TEXT_BOARD_FORMAT}, {HATCHED_ZONE_BOARD_FORMAT}, {WAIVER_BOARD_FORMAT}, {HOLE_LIMIT_BOARD_FORMAT}, {VIA_SPAN_BOARD_FORMAT}, {JUMPER_WAIVER_BOARD_FORMAT}, {TIED_PLANE_BOARD_FORMAT} or {REMOVAL_LIMIT_BOARD_FORMAT}, and {MASK_RULE_BOARD_FORMAT} requires one."
         ));
     }
     let has_path_members = board.matching_groups.as_deref().is_some_and(crate::board::matching_groups::has_path_members);
     if has_path_members && !path_member_vocabulary {
         return Err(format!(
-            "board.json: matching-group path members require board format {PATH_MEMBER_BOARD_FORMAT}, {DIMENSION_FOLLOW_BOARD_FORMAT}, {CODE_DRAWING_BOARD_FORMAT}, {PARALLEL_RUN_BOARD_FORMAT}, {PAIR_MEMBER_BOARD_FORMAT}, {READABLE_TEXT_BOARD_FORMAT}, {HATCHED_ZONE_BOARD_FORMAT}, {WAIVER_BOARD_FORMAT}, {HOLE_LIMIT_BOARD_FORMAT}, {VIA_SPAN_BOARD_FORMAT}, {JUMPER_WAIVER_BOARD_FORMAT} or {TIED_PLANE_BOARD_FORMAT}."
+            "board.json: matching-group path members require board format {PATH_MEMBER_BOARD_FORMAT}, {DIMENSION_FOLLOW_BOARD_FORMAT}, {CODE_DRAWING_BOARD_FORMAT}, {PARALLEL_RUN_BOARD_FORMAT}, {PAIR_MEMBER_BOARD_FORMAT}, {READABLE_TEXT_BOARD_FORMAT}, {HATCHED_ZONE_BOARD_FORMAT}, {WAIVER_BOARD_FORMAT}, {HOLE_LIMIT_BOARD_FORMAT}, {VIA_SPAN_BOARD_FORMAT}, {JUMPER_WAIVER_BOARD_FORMAT}, {TIED_PLANE_BOARD_FORMAT} or {REMOVAL_LIMIT_BOARD_FORMAT}."
         ));
     }
     if path_member_format && !has_path_members {
@@ -2465,7 +2521,7 @@ pub(crate) fn decode_documents_with_relation_policy(documents: &Documents, read_
         || board.dimension_follow == Some(crate::board::relations::Follow::LeastMovement)
     {
         return Err(format!(
-            "board.json: dimension_follow is saved only as keep_layout and requires board format {DIMENSION_FOLLOW_BOARD_FORMAT}, {CODE_DRAWING_BOARD_FORMAT}, {PARALLEL_RUN_BOARD_FORMAT}, {PAIR_MEMBER_BOARD_FORMAT}, {READABLE_TEXT_BOARD_FORMAT}, {HATCHED_ZONE_BOARD_FORMAT}, {WAIVER_BOARD_FORMAT}, {HOLE_LIMIT_BOARD_FORMAT}, {VIA_SPAN_BOARD_FORMAT}, {JUMPER_WAIVER_BOARD_FORMAT} or {TIED_PLANE_BOARD_FORMAT}, and {DIMENSION_FOLLOW_BOARD_FORMAT} requires it."
+            "board.json: dimension_follow is saved only as keep_layout and requires board format {DIMENSION_FOLLOW_BOARD_FORMAT}, {CODE_DRAWING_BOARD_FORMAT}, {PARALLEL_RUN_BOARD_FORMAT}, {PAIR_MEMBER_BOARD_FORMAT}, {READABLE_TEXT_BOARD_FORMAT}, {HATCHED_ZONE_BOARD_FORMAT}, {WAIVER_BOARD_FORMAT}, {HOLE_LIMIT_BOARD_FORMAT}, {VIA_SPAN_BOARD_FORMAT}, {JUMPER_WAIVER_BOARD_FORMAT}, {TIED_PLANE_BOARD_FORMAT} or {REMOVAL_LIMIT_BOARD_FORMAT}, and {DIMENSION_FOLLOW_BOARD_FORMAT} requires it."
         ));
     }
     let has_pair_matching = board.matching_groups.as_deref().is_some_and(crate::board::matching_groups::has_pair_matching);
@@ -2474,7 +2530,7 @@ pub(crate) fn decode_documents_with_relation_policy(documents: &Documents, read_
     }
     if has_pair_matching && !pair_member_format && !readable_text_vocabulary {
         return Err(format!(
-            "board.json: matching-group pair members and pair skew limits require board format {PAIR_MEMBER_BOARD_FORMAT}, {READABLE_TEXT_BOARD_FORMAT}, {HATCHED_ZONE_BOARD_FORMAT}, {WAIVER_BOARD_FORMAT}, {HOLE_LIMIT_BOARD_FORMAT}, {VIA_SPAN_BOARD_FORMAT}, {JUMPER_WAIVER_BOARD_FORMAT} or {TIED_PLANE_BOARD_FORMAT}."
+            "board.json: matching-group pair members and pair skew limits require board format {PAIR_MEMBER_BOARD_FORMAT}, {READABLE_TEXT_BOARD_FORMAT}, {HATCHED_ZONE_BOARD_FORMAT}, {WAIVER_BOARD_FORMAT}, {HOLE_LIMIT_BOARD_FORMAT}, {VIA_SPAN_BOARD_FORMAT}, {JUMPER_WAIVER_BOARD_FORMAT}, {TIED_PLANE_BOARD_FORMAT} or {REMOVAL_LIMIT_BOARD_FORMAT}."
         ));
     }
     if board.setup.is_none() && has_stitch_groups {
@@ -2491,7 +2547,7 @@ pub(crate) fn decode_documents_with_relation_policy(documents: &Documents, read_
     // unconnected-island area limit; format 81 accepts the format 79 records and requires both a
     // multi-layer zone and that limit. Format 82 accepts every format 80 record with driving
     // relations optional, and requires an island area limit together with a zone minimum width
-    // or a driving relation. Formats 85 to 95 and 97–101 accept every format 75, 80 and 82 record
+    // or a driving relation. Formats 85 to 95 and 97–102 accept every format 75, 80 and 82 record
     // without requiring any of them. Format 70 and older refuse matching groups.
     let relations_format = board.format == RELATIONS_BOARD_FORMAT;
     let driving_format = board.format == DRIVING_RELATION_BOARD_FORMAT;
@@ -2507,7 +2563,7 @@ pub(crate) fn decode_documents_with_relation_policy(documents: &Documents, read_
     let solder_mask_format = board.format == SOLDER_MASK_BOARD_FORMAT;
     let matching_group_format = board.format == MATCHING_GROUP_BOARD_FORMAT;
     // Format 71 exists for matching groups and requires them; the solder-mask format 72, the
-    // reference formats 83 and 84 and formats 85 to 101 carry the group vocabulary with the
+    // reference formats 83 and 84 and formats 85 to 102 carry the group vocabulary with the
     // groups optional.
     if (matching_group_format && board.matching_groups.is_none())
         || (!matching_group_format
@@ -2518,24 +2574,24 @@ pub(crate) fn decode_documents_with_relation_policy(documents: &Documents, read_
             && board.matching_groups.is_some())
     {
         return Err(
-            "board.json: matching_groups require board format 71, 72, 73, 75, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100 or 101, and format 71 requires matching_groups"
+            "board.json: matching_groups require board format 71, 72, 73, 75, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101 or 102, and format 71 requires matching_groups"
                 .into(),
         );
     }
-    // Formats 83 and 84 require reference intent. Formats 85 to 95 and 97–101 carry those records
+    // Formats 83 and 84 require reference intent. Formats 85 to 95 and 97–102 carry those records
     // optionally, with the exact lineage itself identifying the stronger review.
     if (reference_format && board.reference_intent.is_none())
         || (!reference_format && !curved_vocabulary && board.reference_intent.is_some())
         || board.reference_intent.as_ref().is_some_and(|intent| intent.is_empty())
     {
         return Err(
-            "board.json: reference_intent requires board format 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 97, 98, 99, 100 or 101 and must be nonempty; formats 83 and 84 require it"
+            "board.json: reference_intent requires board format 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 97, 98, 99, 100, 101 or 102 and must be nonempty; formats 83 and 84 require it"
                 .into(),
         );
     }
     if let Some(marker) = board.pad_override_format {
         if !reference_format && !curved_vocabulary && !relations_format {
-            return Err("board.json: pad_override_format is a board format 83–101 record".into());
+            return Err("board.json: pad_override_format is a board format 83–102 record".into());
         }
         if !marker {
             return Err("board.json: pad_override_format must be true when present".into());
@@ -2544,20 +2600,20 @@ pub(crate) fn decode_documents_with_relation_policy(documents: &Documents, read_
     let has_exact_lineage = board.reference_intent.as_ref().is_some_and(|intent| intent.has_exact_lineage());
     if !curved_vocabulary && (board.format == EXACT_REFERENCE_REVIEW_BOARD_FORMAT) != has_exact_lineage {
         return Err(
-            "board.json: exact reference review requires board format 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 97, 98, 99, 100 or 101; format 84 requires at least one exact review"
+            "board.json: exact reference review requires board format 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 97, 98, 99, 100, 101 or 102; format 84 requires at least one exact review"
                 .into(),
         );
     }
-    // Formats 69 and 75 require a zone minimum width; formats 80 and 82 to 101 also
+    // Formats 69 and 75 require a zone minimum width; formats 80 and 82 to 102 also
     // accept one, and every other format refuses one.
     let zone_min_width_format = board.format == ZONE_MIN_WIDTH_BOARD_FORMAT || min_width_format;
     let supports_zone_min_width = zone_min_width_format || supports_relations;
     // Formats 70, 79 and 81 require a zone on several copper layers; formats 75, 80 and 82 to
-    // 101 also accept one.
+    // 102 also accept one.
     let multi_layer_zone_format =
         matching_multi_layer_format || matches!(board.format.as_str(), MULTI_LAYER_ZONE_BOARD_FORMAT | MULTI_LAYER_ISLAND_AREA_BOARD_FORMAT);
     let supports_multi_layer_zones = multi_layer_zone_format || min_width_format || supports_relations;
-    // Formats 73, 81 and 82 require a zone's unconnected-island area limit; formats 83 to 101
+    // Formats 73, 81 and 82 require a zone's unconnected-island area limit; formats 83 to 102
     // also accept one, and every other format refuses one.
     let supports_island_area = island_area_format || curved_vocabulary || reference_format || relations_format;
     let via_protection_format = board.format == VIA_PROTECTION_BOARD_FORMAT;
@@ -2617,24 +2673,24 @@ pub(crate) fn decode_documents_with_relation_policy(documents: &Documents, read_
     let current = supports_test_points || board.format == UNMARKED_BOARD_FORMAT;
     let grouped = board.format == GROUP_BOARD_FORMAT;
     if (!supports_test_points && board.test_points.is_some()) || board.test_points.as_ref().is_some_and(Vec::is_empty) {
-        return Err("board.json: test-point marks require format 43, 59–73, 75 or 79–101 and a nonempty array.".into());
+        return Err("board.json: test-point marks require format 43, 59–73, 75 or 79–102 and a nonempty array.".into());
     }
     let with_teardrops = board.format == TEARDROP_BOARD_FORMAT;
     if (!current && !grouped && with_teardrops != board.teardrops.is_some()) || board.teardrops.as_ref().is_some_and(Vec::is_empty) {
-        return Err("board.json: teardrops require board format 37, 41, 42, 43, 59–73, 75 or 79–101 and a nonempty array".into());
+        return Err("board.json: teardrops require board format 37, 41, 42, 43, 59–73, 75 or 79–102 and a nonempty array".into());
     }
     let arc_and_footprint_lock_format = board.format == ARC_LOCKED_FOOTPRINT_BOARD_FORMAT;
     let curved = board.format == ARC_BOARD_FORMAT || arc_and_footprint_lock_format;
     if (!current && !grouped && curved != board.arcs.is_some()) || board.arcs.as_ref().is_some_and(Vec::is_empty) {
         return Err(
-            "board.json: circular copper arcs require format 26, 35, 41, 42, 43, 59–73, 75 or 79–101 and a nonempty array; format 26 requires arcs, as does format 35."
+            "board.json: circular copper arcs require format 26, 35, 41, 42, 43, 59–73, 75 or 79–102 and a nonempty array; format 26 requires arcs, as does format 35."
                 .into(),
         );
     }
     let footprint_locks = board.format == LOCKED_FOOTPRINT_BOARD_FORMAT || arc_and_footprint_lock_format;
     if !current && !grouped && !with_teardrops && footprint_locks != board.footprints.iter().any(|footprint| footprint.locked) {
         return Err(
-            "board.json: active footprint locks require board format 34, 35, 37, 41, 42, 43, 59–73, 75 or 79–101; each of formats 34 and 35 requires an authored footprint lock."
+            "board.json: active footprint locks require board format 34, 35, 37, 41, 42, 43, 59–73, 75 or 79–102; each of formats 34 and 35 requires an authored footprint lock."
                 .into(),
         );
     }
@@ -2644,7 +2700,7 @@ pub(crate) fn decode_documents_with_relation_policy(documents: &Documents, read_
     let has_assigned_vias = board.vias.as_ref().is_some_and(|vias| vias.iter().any(|via| via.net_assignment.is_some()));
     if (assigned_vias && !has_assigned_vias) || (!extended_board_format && !reported && !assigned_vias && has_assigned_vias) {
         return Err(
-            "board.json: explicit via assignments require format 24, 25, 26, 34, 35, 41, 42, 43, 59–73, 75 or 79–101; format 24 requires an assignment."
+            "board.json: explicit via assignments require format 24, 25, 26, 34, 35, 41, 42, 43, 59–73, 75 or 79–102; format 24 requires an assignment."
                 .into(),
         );
     }
@@ -2654,7 +2710,7 @@ pub(crate) fn decode_documents_with_relation_policy(documents: &Documents, read_
         || (!extended_board_format && !reported && !assigned_vias && !profiled && !stacked && board.assembly_profiles.is_some())
     {
         return Err(
-            "board.json: assembly profile adoptions require format 22, 23, 24, 25, 26, 34, 35, 41, 42, 43, 59–73, 75 or 79–101. Format 22 requires at least one profile."
+            "board.json: assembly profile adoptions require format 22, 23, 24, 25, 26, 34, 35, 41, 42, 43, 59–73, 75 or 79–102. Format 22 requires at least one profile."
                 .into(),
         );
     }
@@ -2667,7 +2723,7 @@ pub(crate) fn decode_documents_with_relation_policy(documents: &Documents, read_
         || (!extended_board_format && !reported && !assigned_vias && !originated && !profiled && !stacked && board.placement_origin.is_some())
     {
         return Err(
-            "board.json: a placement origin requires format 21, 22, 23, 24, 25, 26, 34, 35, 41, 42, 43, 59–73, 75 or 79–101, and format 21 requires a placement origin."
+            "board.json: a placement origin requires format 21, 22, 23, 24, 25, 26, 34, 35, 41, 42, 43, 59–73, 75 or 79–102, and format 21 requires a placement origin."
                 .into(),
         );
     }
@@ -2680,7 +2736,7 @@ pub(crate) fn decode_documents_with_relation_policy(documents: &Documents, read_
         || board.zones.as_ref().is_some_and(|zones| zones.is_empty())
     {
         return Err(
-            "board.json: zones require format 20, 21, 22, 23, 24, 25, 26, 34, 35, 41, 42, 43, 59–73, 75 or 79–101 and a nonempty array; format 20 requires zones."
+            "board.json: zones require format 20, 21, 22, 23, 24, 25, 26, 34, 35, 41, 42, 43, 59–73, 75 or 79–102 and a nonempty array; format 20 requires zones."
                 .into(),
         );
     }
@@ -2926,7 +2982,7 @@ pub(crate) fn decode_documents_with_relation_policy(documents: &Documents, read_
         let value: serde_json::Value = serde_json::from_str(raw.get()).map_err(|error| format!("board.json: {error}"))?;
         if let Some(groups) = value["stackup"].get("layer_groups") {
             if !current {
-                return Err("board.json: the layer_groups field requires board format 41, 42, 43, 59–73, 75 or 79–101.".into());
+                return Err("board.json: the layer_groups field requires board format 41, 42, 43, 59–73, 75 or 79–102.".into());
             }
             if groups.as_array().is_some_and(Vec::is_empty) {
                 return Err("board.json: layer_groups must be omitted when empty.".into());
@@ -2935,7 +2991,8 @@ pub(crate) fn decode_documents_with_relation_policy(documents: &Documents, read_
     }
     let setup = match (board.format.as_str(), board.setup) {
         (
-            JUMPER_WAIVER_BOARD_FORMAT
+            REMOVAL_LIMIT_BOARD_FORMAT
+            | JUMPER_WAIVER_BOARD_FORMAT
             | VIA_SPAN_BOARD_FORMAT
             | HOLE_LIMIT_BOARD_FORMAT
             | DIMENSION_FOLLOW_BOARD_FORMAT
@@ -2980,7 +3037,8 @@ pub(crate) fn decode_documents_with_relation_policy(documents: &Documents, read_
             Some(value),
         ) => Some(decode_setup(&value, false)?),
         (
-            JUMPER_WAIVER_BOARD_FORMAT
+            REMOVAL_LIMIT_BOARD_FORMAT
+            | JUMPER_WAIVER_BOARD_FORMAT
             | VIA_SPAN_BOARD_FORMAT
             | HOLE_LIMIT_BOARD_FORMAT
             | DIMENSION_FOLLOW_BOARD_FORMAT
@@ -3114,15 +3172,15 @@ pub(crate) fn decode_documents_with_relation_policy(documents: &Documents, read_
             Ok::<_, String>(Arc::new(record))
         })
         .transpose()?;
-    // Format 80 requires a driving relation; formats 82 through 95 and 97–101 accept one without requiring it.
+    // Format 80 requires a driving relation; formats 82 through 95 and 97–102 accept one without requiring it.
     let has_driving = relations.as_deref().is_some_and(crate::board::relations::Relations::has_driving);
     if (driving_format && !has_driving) || (has_driving && !supports_driving) {
         return Err(
-            "board.json: driving relations require board format 80, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 97, 98, 99, 100 or 101, and format 80 requires a driving relation"
+            "board.json: driving relations require board format 80, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 97, 98, 99, 100, 101 or 102, and format 80 requires a driving relation"
                 .into(),
         );
     }
-    // Format 80 already required a driving row above. Formats 82–101 define reference rows independently of the early-header policy.
+    // Format 80 already required a driving row above. Formats 82–102 define reference rows independently of the early-header policy.
     let supports_reference_only = supports_relations || (read_early_relations && has_island_policy);
     if relations.is_some() && !has_driving && !supports_reference_only {
         if read_early_relations {
@@ -3139,26 +3197,26 @@ pub(crate) fn decode_documents_with_relation_policy(documents: &Documents, read_
     let has_slanted = relations.as_deref().is_some_and(crate::board::relations::Relations::has_slanted);
     if (slanted_format && !has_slanted) || (has_slanted && !slanted_format && !mask_rule_format && !path_member_vocabulary) {
         return Err(format!(
-            "board.json: relation witnesses on slanted edges require {SLANTED_RELATION_BOARD_FORMAT}, {MASK_RULE_BOARD_FORMAT}, {PATH_MEMBER_BOARD_FORMAT}, {DIMENSION_FOLLOW_BOARD_FORMAT}, {CODE_DRAWING_BOARD_FORMAT}, {PARALLEL_RUN_BOARD_FORMAT}, {PAIR_MEMBER_BOARD_FORMAT}, {READABLE_TEXT_BOARD_FORMAT}, {HATCHED_ZONE_BOARD_FORMAT}, {WAIVER_BOARD_FORMAT}, {HOLE_LIMIT_BOARD_FORMAT}, {VIA_SPAN_BOARD_FORMAT}, {JUMPER_WAIVER_BOARD_FORMAT} or {TIED_PLANE_BOARD_FORMAT}, and {SLANTED_RELATION_BOARD_FORMAT} requires one"
+            "board.json: relation witnesses on slanted edges require {SLANTED_RELATION_BOARD_FORMAT}, {MASK_RULE_BOARD_FORMAT}, {PATH_MEMBER_BOARD_FORMAT}, {DIMENSION_FOLLOW_BOARD_FORMAT}, {CODE_DRAWING_BOARD_FORMAT}, {PARALLEL_RUN_BOARD_FORMAT}, {PAIR_MEMBER_BOARD_FORMAT}, {READABLE_TEXT_BOARD_FORMAT}, {HATCHED_ZONE_BOARD_FORMAT}, {WAIVER_BOARD_FORMAT}, {HOLE_LIMIT_BOARD_FORMAT}, {VIA_SPAN_BOARD_FORMAT}, {JUMPER_WAIVER_BOARD_FORMAT}, {TIED_PLANE_BOARD_FORMAT} or {REMOVAL_LIMIT_BOARD_FORMAT}, and {SLANTED_RELATION_BOARD_FORMAT} requires one"
         ));
     }
     let has_groups = setup.as_ref().is_some_and(crate::board::setup::BoardSetup::requires_group_format);
     if !current && grouped != has_groups {
         return Err(
-            "board.json: named layer groups require board format 41, 42, 43, 59–73, 75 or 79–101; format 41 requires at least one group.".into()
+            "board.json: named layer groups require board format 41, 42, 43, 59–73, 75 or 79–102; format 41 requires at least one group.".into()
         );
     }
     let material_reports = setup.as_ref().is_some_and(crate::board::setup::BoardSetup::requires_report_format);
     if (reported && !material_reports) || (!extended_board_format && !reported && material_reports) {
         return Err(
-            "board.json: thermal conductivity, thermal expansion, dielectric strength and tracking reports require board format 25, 26, 34, 35, 41, 42, 43, 59–73, 75 or 79–101; format 25 requires at least one of them."
+            "board.json: thermal conductivity, thermal expansion, dielectric strength and tracking reports require board format 25, 26, 34, 35, 41, 42, 43, 59–73, 75 or 79–102; format 25 requires at least one of them."
                 .into(),
         );
     }
     let stack_fields = setup.as_ref().is_some_and(crate::board::setup::BoardSetup::requires_stack_format);
     if (stacked && !stack_fields) || (!extended_board_format && !reported && !assigned_vias && !stacked && stack_fields) {
         return Err(
-            "board.json: copper roles, base copper, copper thickness qualifiers and finished board thickness require board format 23, 24, 25, 26, 34, 35, 41, 42, 43, 59–73, 75 or 79–101; format 23 requires at least one of them."
+            "board.json: copper roles, base copper, copper thickness qualifiers and finished board thickness require board format 23, 24, 25, 26, 34, 35, 41, 42, 43, 59–73, 75 or 79–102; format 23 requires at least one of them."
                 .into(),
         );
     }
@@ -3487,6 +3545,7 @@ pub(crate) fn decode_documents_with_relation_policy(documents: &Documents, read_
     }
     Arc::make_mut(&mut project_data.board).relations = relations;
     Arc::make_mut(&mut project_data.board).dimension_follow = board.dimension_follow.unwrap_or_default();
+    Arc::make_mut(&mut project_data.board).removal_limit = board.removal_limit;
     Arc::make_mut(&mut project_data.board).setup = setup;
     Arc::make_mut(&mut project_data.board).silkscreen = silkscreen;
     Arc::make_mut(&mut project_data.board).rules = board.rules;
@@ -3575,7 +3634,7 @@ pub(crate) fn decode_documents_with_relation_policy(documents: &Documents, read_
                 supports_island_area,
                 supports_zone_min_width,
                 supports_multi_layer_zones,
-                tied_plane_format,
+                supports_outline_tie,
             )
         })
         .collect::<Result<Vec<_>, _>>()?;
@@ -3594,7 +3653,7 @@ pub(crate) fn decode_documents_with_relation_policy(documents: &Documents, read_
     let has_hatched = zones.iter().any(|zone| zone.options.hatch.is_some());
     if (hatch_format && !has_hatched) || (has_hatched && !hatch_vocabulary) {
         return Err(format!(
-            "board.json: hatched zones require board format {HATCHED_ZONE_BOARD_FORMAT}, {WAIVER_BOARD_FORMAT}, {HOLE_LIMIT_BOARD_FORMAT}, {VIA_SPAN_BOARD_FORMAT}, {JUMPER_WAIVER_BOARD_FORMAT} or {TIED_PLANE_BOARD_FORMAT}, and {HATCHED_ZONE_BOARD_FORMAT} requires one."
+            "board.json: hatched zones require board format {HATCHED_ZONE_BOARD_FORMAT}, {WAIVER_BOARD_FORMAT}, {HOLE_LIMIT_BOARD_FORMAT}, {VIA_SPAN_BOARD_FORMAT}, {JUMPER_WAIVER_BOARD_FORMAT}, {TIED_PLANE_BOARD_FORMAT} or {REMOVAL_LIMIT_BOARD_FORMAT}, and {HATCHED_ZONE_BOARD_FORMAT} requires one."
         ));
     }
     if zone_min_width_format && zones.iter().all(|zone| zone.options.min_width_nm == 0) {
@@ -3619,11 +3678,13 @@ pub(crate) fn decode_documents_with_relation_policy(documents: &Documents, read_
     crate::board::padstack::validate_board(&project_data.board).map_err(|e| format!("board.json: {e}"))?;
     crate::board::footprint_rule_area::validate_board(&project_data.board).map_err(|e| format!("board.json: {e}"))?;
     crate::board::zones::validate(project_data).map_err(|e| format!("board.json: {e}"))?;
-    if tied_plane_format {
+    if project_data.board.zones.iter().any(|zone| zone.outline_tie.is_some()) {
         crate::board::plane_zone::validate_stored_ties(project_data).map_err(|e| format!("board.json: {e}"))?;
     }
     crate::design_rules::validate(project_data, &design_rules).map_err(|error| format!("{ENTRY_POINT}: {error}"))?;
     project_data.design_rules = Arc::new(design_rules);
+    crate::directives::validate(project_data, &directives).map_err(|error| format!("{ENTRY_POINT}: {error}"))?;
+    project_data.schematic_directives = Arc::new(directives);
     if let Some(groups) = schematic_groups {
         if has_board {
             return Err(format!("{ENTRY_POINT}: matching_groups belong to the board document once the project has a board."));
@@ -3650,11 +3711,11 @@ pub(crate) fn decode_documents_with_relation_policy(documents: &Documents, read_
 /// Check the stored field's presence before decoding the shared command/model record,
 /// whose default intentionally accepts omitted options from older boards and commands.
 /// `min_unconnected_island_area_nm2` is accepted only when `supports_island_area` (format 73, 81,
-/// 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100 or 101) and a minimum width only when `supports_min_width` (format 69, 75, 80,
-/// 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100 or 101); each is omitted, never stored as 0, when disabled. A `layers` list needs
-/// board format 70, 75 or 79–101 (`supports_multi_layer`); the shared record refuses it with fewer
+/// 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101 or 102) and a minimum width only when `supports_min_width` (format 69, 75, 80,
+/// 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101 or 102); each is omitted, never stored as 0, when disabled. A `layers` list needs
+/// board format 70, 75 or 79–102 (`supports_multi_layer`); the shared record refuses it with fewer
 /// than two layers, so a one-layer zone has the single `layer` encoding only.
-/// `outline_tie` requires board format 101.
+/// `outline_tie` requires board format 101 or 102.
 fn decode_zone(
     raw: &serde_json::value::RawValue,
     has_island_policy: bool,
@@ -3688,26 +3749,26 @@ fn decode_zone(
         return Err("board.json: zone holes require board format 63 and must be omitted when empty".into());
     }
     if policy.layers.is_some() && !supports_multi_layer {
-        return Err("board.json: a zone layers list requires board format 70, 75 or 79–101".into());
+        return Err("board.json: a zone layers list requires board format 70, 75 or 79–102".into());
     }
     if policy.outline_tie.is_some() && !supports_outline_tie {
-        return Err(format!("board.json: zone outline_tie requires board format {TIED_PLANE_BOARD_FORMAT}"));
+        return Err(format!("board.json: zone outline_tie requires board format {TIED_PLANE_BOARD_FORMAT} or {REMOVAL_LIMIT_BOARD_FORMAT}"));
     }
     if has_island_policy != policy.options.remove_unconnected_islands.is_some() {
         return Err(format!(
-            "board.json: remove_unconnected_islands is required in {CURRENT_BOARD_FORMAT}–73, 75 and 79–101 zone options and forbidden in earlier formats"
+            "board.json: remove_unconnected_islands is required in {CURRENT_BOARD_FORMAT}–73, 75 and 79–102 zone options and forbidden in earlier formats"
         ));
     }
     if let Some(limit) = policy.options.min_unconnected_island_area_nm2
         && (!supports_island_area || limit == 0)
     {
         return Err(
-            "board.json: min_unconnected_island_area_nm2 requires board format 73, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100 or 101 and must be omitted when 0"
+            "board.json: min_unconnected_island_area_nm2 requires board format 73, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101 or 102 and must be omitted when 0"
                 .into(),
         );
     }
     if policy.options.min_width_nm.is_some_and(|width| !supports_min_width || width == 0) {
-        return Err("board.json: a zone minimum width requires board format 69, 75, 80 or 82–101 and must be omitted when 0".into());
+        return Err("board.json: a zone minimum width requires board format 69, 75, 80 or 82–102 and must be omitted when 0".into());
     }
     serde_json::from_str(raw.get()).map_err(|error| format!("board.json: {error}"))
 }
@@ -3772,10 +3833,7 @@ fn check_document_entry(path: &str, bytes: &[u8]) -> Result<(), String> {
     if !is_document_path(path) {
         return Err(format!("{path}: unexpected project path"));
     }
-    if bytes.len() > MAX_DOCUMENT_BYTES {
-        return Err(format!("{path}: document exceeds its size limit"));
-    }
-    Ok(())
+    crate::limits::check("document_bytes", MAX_DOCUMENT_BYTES, bytes.len()).map_err(|error| format!("{path}: {error}"))
 }
 
 /// Report required or forbidden fields using the incoming envelope, not its layout alias.
@@ -3869,7 +3927,7 @@ trait Versioned {
 }
 
 impl Versioned for ProjectDocument {
-    const NEWEST: &'static str = BOM_PARTS_PROJECT_FORMAT;
+    const NEWEST: &'static str = DIRECTIVES_PROJECT_FORMAT;
     fn format(&self) -> &str {
         &self.format
     }
@@ -3891,7 +3949,7 @@ impl Versioned for SheetDocument {
 
 impl Versioned for BoardDocument {
     // The highest board format number this reader knows; the newer-format refusal compares numbers.
-    const NEWEST: &'static str = TIED_PLANE_BOARD_FORMAT;
+    const NEWEST: &'static str = REMOVAL_LIMIT_BOARD_FORMAT;
     fn format(&self) -> &str {
         &self.format
     }
@@ -3954,6 +4012,15 @@ pub(crate) fn design_rules_entry(rules: &[Arc<crate::design_rules::Rule>]) -> Re
     Ok(format!("  \"design_rules\": {},\n", crate::design_rules::encode(rules)?))
 }
 
+/// The exact `schematic_directives` entry the native writer adds to `project.json`; empty without
+/// directives. Encoding does not check targets against the project's catalogs.
+pub(crate) fn schematic_directives_entry(directives: &[crate::directives::Directive]) -> Result<String, String> {
+    if directives.is_empty() {
+        return Ok(String::new());
+    }
+    Ok(format!("  \"schematic_directives\": {},\n", json(&directives)?))
+}
+
 /// Optional `project.json` ownership flags written when a newer format takes precedence over
 /// project/79 (`comments`) or project/74 (`simulation_setup`).
 const COMMENTS_FLAG_FIELD: &[u8] = b"  \"comments\": true,\n";
@@ -3970,7 +4037,8 @@ fn writes_comments_flag(p: &Project, has_sizing: bool, has_bom_parts: bool) -> b
             || p.net_classes.has_hole_limits()
             || !p.schematic_matching_groups().is_empty()
             || has_sizing
-            || has_bom_parts)
+            || has_bom_parts
+            || !p.schematic_directives.is_empty())
 }
 
 /// Whether `project.json` writes `"simulation_setup": true` because a newer format takes precedence over project/74.
@@ -3987,7 +4055,8 @@ fn writes_simulation_setup_flag(p: &Project, has_alternates: bool, has_sizing: b
         || p.net_classes.has_hole_limits()
         || !p.schematic_matching_groups().is_empty()
         || has_sizing
-        || has_bom_parts)
+        || has_bom_parts
+        || !p.schematic_directives.is_empty())
         && !p.simulation_setups.is_empty()
 }
 
@@ -3997,13 +4066,17 @@ fn decimal_len(value: u64) -> usize {
 }
 
 /// Exact bytes omitted from `project.json` when temporary empty-registry validation clears
-/// `design_rules`, `net_registry`, and (for schematic-only projects without a board)
-/// `board.matching_groups`: the serialized `design_rules` and schematic `matching_groups` fields
-/// plus any dependent `"comments": true`, `"simulation_setup": true`, format-header length, or
-/// adopted `numeric_id_high_water` digit-count change. The registry sizing flag can affect the header
-/// and ownership fields. Registry records are counted separately by [`omitted_instances_bytes`].
+/// `design_rules`, `schematic_directives`, `net_registry`, and (for schematic-only projects without
+/// a board) `board.matching_groups`: the serialized `design_rules`, `schematic_directives`, and
+/// schematic `matching_groups` fields plus any dependent `"comments": true`,
+/// `"simulation_setup": true`, format-header length, or adopted `numeric_id_high_water` digit-count
+/// change. The registry sizing flag and schematic directives can affect the header and ownership
+/// fields. Registry records are counted separately by [`omitted_instances_bytes`].
 pub(crate) fn omitted_entry_bytes(full_project: &Project, stripped_project: &Project) -> Result<usize, String> {
     let rule_bytes = if stripped_project.design_rules.is_empty() { design_rules_entry(&full_project.design_rules)?.len() } else { 0 };
+    let directive_bytes =
+        if stripped_project.schematic_directives.is_empty() { schematic_directives_entry(full_project.schematic_directives())?.len() } else { 0 };
+    let rule_and_directive_bytes = rule_bytes.saturating_add(directive_bytes);
     let written_high_water = |project: &Project| {
         if project.layout.is_none() || project.numeric_id_high_water.is_none() {
             project.allocation_high_water()
@@ -4019,8 +4092,8 @@ pub(crate) fn omitted_entry_bytes(full_project: &Project, stripped_project: &Pro
     let mut bytes = BoardByteCounter::default();
     if !groups.is_empty() && stripped_project.schematic_matching_groups().is_empty() {
         write_records(&mut bytes, "matching_groups", groups)?;
-    } else if full_sizing == stripped_sizing {
-        return Ok(rule_bytes.saturating_add(watermark_delta));
+    } else if full_sizing == stripped_sizing && directive_bytes == 0 {
+        return Ok(rule_and_directive_bytes.saturating_add(watermark_delta));
     }
     let format_delta = project_write_format(full_project).len().saturating_sub(project_write_format(stripped_project).len());
     let has_bom_parts = full_project.components.values().any(|part| !part.bom_parts.is_empty());
@@ -4039,7 +4112,7 @@ pub(crate) fn omitted_entry_bytes(full_project: &Project, stripped_project: &Pro
     } else {
         0
     };
-    Ok(rule_bytes
+    Ok(rule_and_directive_bytes
         .saturating_add(watermark_delta)
         .saturating_add(bytes.0)
         .saturating_add(format_delta)
@@ -4193,18 +4266,16 @@ pub(crate) fn check_omitted_document_bytes(
         let Some(document) = documents.get(path) else {
             return Ok(());
         };
-        if document.len().saturating_add(extra) > MAX_DOCUMENT_BYTES {
-            return Err(format!("{path}: document exceeds its size limit"));
-        }
+        crate::limits::check("document_bytes", MAX_DOCUMENT_BYTES, document.len().saturating_add(extra))
+            .map_err(|error| format!("{path}: {error}"))?;
         extra_total = extra_total.saturating_add(extra);
         Ok(())
     };
     check_extra(omitted_instances)?;
     check_extra(omitted_board)?;
     let entry = documents.get(ENTRY_POINT).map_or(0, Vec::len);
-    if entry.saturating_add(entry_extra) > MAX_DOCUMENT_BYTES {
-        return Err(format!("{ENTRY_POINT}: document exceeds its size limit"));
-    }
+    crate::limits::check("document_bytes", MAX_DOCUMENT_BYTES, entry.saturating_add(entry_extra))
+        .map_err(|error| format!("{ENTRY_POINT}: {error}"))?;
     let models = super::assets::model_bytes(documents.iter().map(|(path, bytes)| (path.as_str(), bytes.len())));
     let total = documents.values().map(Vec::len).sum::<usize>() - models;
     if total.saturating_add(extra_total) > MAX_DOCUMENTS_BYTES {
@@ -4718,7 +4789,7 @@ impl DocumentsEncoder {
             .iter()
             .map(|sheet| SheetReference { id: sheet.sheet_id, name: sheet.sheet_name.clone(), file: format!("sheets/{}.json", sheet.sheet_id) })
             .collect::<Vec<_>>();
-        // /75, /76 and /78 to /88 own the setup document only through this flag; /74 owns it implicitly.
+        // /75, /76 and /78 to /89 own the setup document only through this flag; /74 owns it implicitly.
         if writes_simulation_setup_flag(p, self.header.has_alternates, self.header.has_sizing, self.header.has_bom_parts) {
             self.bytes.extend_from_slice(SIMULATION_SETUP_FLAG_FIELD);
         }
@@ -4875,6 +4946,7 @@ impl DocumentsEncoder {
                     let has_profiles = !p.assembly_profiles.is_empty();
                     crate::design_rules::validate(p, &p.design_rules)?;
                     let has_rules = !p.design_rules.is_empty();
+                    crate::directives::validate(p, p.schematic_directives())?;
                     let recipes = p.output_recipes();
                     crate::board::output_recipe::validate_recipes(recipes, p.board_target().map(|target| target.board))?;
                     if p.pin_function_count() > crate::pin_functions::MAX_CHOICES {
@@ -4944,6 +5016,7 @@ impl DocumentsEncoder {
                         matching_groups: !p.schematic_matching_groups().is_empty(),
                         sizing: self.header.has_sizing,
                         bom_parts: self.header.has_bom_parts,
+                        schematic_directives: !p.schematic_directives().is_empty(),
                     });
                     for (id, bytes) in crate::review_comments::encoded(p.review_comments())? {
                         self.metered_bytes = self.metered_bytes.saturating_add(bytes.len());
@@ -4970,6 +5043,9 @@ impl DocumentsEncoder {
                     if has_rules {
                         // One rule per line in identity order, like the class catalog.
                         self.bytes.extend_from_slice(design_rules_entry(&p.design_rules)?.as_bytes());
+                    }
+                    if !p.schematic_directives().is_empty() {
+                        self.bytes.extend_from_slice(schematic_directives_entry(p.schematic_directives())?.as_bytes());
                     }
                     if has_part_groups {
                         // Same bounded one-entry-per-line layout as the net-class catalog.
@@ -5015,7 +5091,7 @@ impl DocumentsEncoder {
                     if let Some(settings) = p.page_reference_settings {
                         writeln!(self.bytes, "  \"page_references\": {},", json(&settings)?).map_err(|e| e.to_string())?;
                     }
-                    // /80 to /88 own the `comments` folder only through this flag; /79 owns it implicitly.
+                    // /80 to /89 own the `comments` folder only through this flag; /79 owns it implicitly.
                     if writes_comments_flag(p, self.header.has_sizing, self.header.has_bom_parts) {
                         self.bytes.extend_from_slice(COMMENTS_FLAG_FIELD);
                     }
@@ -5610,10 +5686,7 @@ impl DocumentsEncoder {
                 }
                 _ => return Err("document encoding is already complete".to_owned()),
             }
-            if self.bytes.len() > document_byte_limit {
-                self.size_limit_exceeded = true;
-                return Err("encoded document exceeds its size limit".to_owned());
-            }
+            self.check_document_size(document_byte_limit)?;
         }
         Ok(None)
     }
@@ -5678,10 +5751,7 @@ impl DocumentsEncoder {
     fn finish_instance_document(&mut self, tail: InstanceTail) -> Result<(), String> {
         let path = self.project.instances_document_path();
         self.bytes.extend_from_slice(instance_document_tail(path.is_some(), tail));
-        if self.bytes.len() > MAX_DOCUMENT_BYTES {
-            self.size_limit_exceeded = true;
-            return Err("Encoded instance document exceeds its size limit.".into());
-        }
+        self.check_document_size(MAX_DOCUMENT_BYTES)?;
         self.store_buffer(path.unwrap_or_else(|| ENTRY_POINT.into()));
         self.start_sheet()?;
         Ok(())
@@ -5819,13 +5889,15 @@ impl DocumentsEncoder {
         self.first = true;
     }
 
+    /// Remember a byte-limit refusal so the encoder can retry with compact memberships.
+    fn check_document_size(&mut self, maximum: usize) -> Result<(), String> {
+        crate::limits::check("document_bytes", maximum, self.bytes.len()).inspect_err(|_| self.size_limit_exceeded = true)
+    }
+
     /// Close the last array and object and retain the exact bytes under the document's path.
     fn finish_document(&mut self, path: String) -> Result<(), String> {
         self.bytes.extend_from_slice(DOCUMENT_END);
-        if self.bytes.len() > MAX_DOCUMENT_BYTES {
-            self.size_limit_exceeded = true;
-            return Err(format!("{path}: encoded document exceeds its size limit"));
-        }
+        self.check_document_size(MAX_DOCUMENT_BYTES).map_err(|error| format!("{path}: {error}"))?;
         self.store_buffer(path);
         Ok(())
     }
@@ -5876,10 +5948,9 @@ struct BoardByteCounter(usize);
 impl Write for BoardByteCounter {
     /// Refuse the first excess byte; never return a partial successful write.
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        if bytes.len() > MAX_DOCUMENT_BYTES - self.0 {
-            return Err(std::io::Error::other(format!("board document exceeds the {} MiB limit", MAX_DOCUMENT_BYTES / (1024 * 1024))));
-        }
-        self.0 += bytes.len();
+        let count = self.0 + bytes.len();
+        crate::limits::check("document_bytes", MAX_DOCUMENT_BYTES, count).map_err(std::io::Error::other)?;
+        self.0 = count;
         Ok(bytes.len())
     }
 
@@ -6461,7 +6532,8 @@ fn writes_pad_override_format_marker(board: &Board, has_stitch_groups: bool, dra
             || board.zones.iter().any(|zone| zone.outline_tie.is_some())
             || !board.waivers.is_empty()
             || board.rules.as_ref().is_some_and(|rules| rules.values.has_hole_limits())
-            || board.vias.iter().any(|via| via.span.is_some()))
+            || board.vias.iter().any(|via| via.span.is_some())
+            || board.removal_limit.is_some())
         && !placements.has_pad_overrides
 }
 
@@ -6469,8 +6541,9 @@ fn writes_pad_override_format_marker(board: &Board, has_stitch_groups: bool, dra
 /// The pad-override marker preserves the format-60 flag when a newer feature (reference intent,
 /// a drawing arc, a via stitch group, a reference-only or slanted dimension, a solder mask rule,
 /// a matching-group path member, Keep layout, a code, a parallel run limit, a matching-group pair
-/// member or pair skew limit, readable text, a hatched zone, a waiver, a drill or slot limit, a blind or buried via, or an outline tie) takes
-/// precedence and there are no remaining pad overrides to recover it from.
+/// member or pair skew limit, readable text, a hatched zone, a waiver, a drill or slot limit, a
+/// blind or buried via, an outline tie, or a non-default removal limit) takes precedence and there
+/// are no remaining pad overrides to recover it from.
 fn board_metadata_tail(bytes: &mut impl Write, project: &Project, checks: &BoardChecks) -> Result<(), String> {
     let board = &project.board;
     if writes_pad_override_format_marker(board, checks.has_stitch_groups, checks.drawing_format, checks.placement_format) {
@@ -6498,6 +6571,9 @@ fn board_metadata_tail(bytes: &mut impl Write, project: &Project, checks: &Board
     }
     if board.dimension_follow == crate::board::relations::Follow::KeepLayout {
         bytes.write_all(b"  \"dimension_follow\": \"keep_layout\",\n").map_err(|e| e.to_string())?;
+    }
+    if let Some(limit) = board.removal_limit {
+        writeln!(bytes, "  \"removal_limit\": {limit},").map_err(|e| e.to_string())?;
     }
     Ok(())
 }
@@ -6646,7 +6722,8 @@ fn has_hole_limit_waiver(waivers: &[crate::board::drc::waivers::Waiver]) -> bool
     waivers.iter().any(|w| matches!(w.kind, Kind::PlatedDrill | Kind::PlatedSlotWidth | Kind::NonPlatedDrill | Kind::NonPlatedSlotWidth))
 }
 
-/// Outline ties take precedence (format 101), followed by jumper waivers (100). Otherwise a blind or buried via needs
+/// A non-default removal limit takes precedence (format 102), followed by outline ties (101),
+/// then jumper waivers (100). Otherwise a blind or buried via needs
 /// format 99. Otherwise a non-default drill or slot limit needs format 98, as does a waiver for one. Otherwise waivers need 97 and hatching needs 95.
 /// Otherwise readable text needs format 94. Otherwise a matching-group pair
 /// member or pair skew limit needs format 93, otherwise a parallel run limit needs format 92, otherwise a code drawing needs format 91, otherwise Keep layout needs format 90, and each carries every lower record optionally. Otherwise
@@ -6693,7 +6770,9 @@ fn board_write_format(
     let has_solder_mask = board.setup.as_ref().is_some_and(crate::board::setup::BoardSetup::has_solder_mask);
     let has_groups = !board.matching_groups.is_empty();
     let has_driving = board.relations.as_deref().is_some_and(crate::board::relations::Relations::has_driving);
-    if board.zones.iter().any(|zone| zone.outline_tie.is_some()) {
+    if board.removal_limit.is_some() {
+        REMOVAL_LIMIT_BOARD_FORMAT
+    } else if board.zones.iter().any(|zone| zone.outline_tie.is_some()) {
         TIED_PLANE_BOARD_FORMAT
     } else if has_jumper_waiver(&board.waivers) {
         JUMPER_WAIVER_BOARD_FORMAT
@@ -7430,7 +7509,10 @@ mod tests {
                 assert!(too_large.step_records(1, written).unwrap().is_none());
                 return false;
             }
-            assert_eq!(too_large.step_records(1, written - 1).unwrap_err(), "encoded document exceeds its size limit");
+            assert_eq!(
+                too_large.step_records(1, written - 1).unwrap_err(),
+                format!("limit document_bytes ({}) exceeded: count {written}", written - 1)
+            );
             assert!(too_large.size_limit_exceeded);
             assert_eq!(too_large.phase, 34);
             true
@@ -7514,7 +7596,8 @@ mod tests {
         let written = reference.bytes.len();
         assert!(fits.step_records(1, written).unwrap().is_none());
         assert_eq!(fits.bytes, reference.bytes);
-        assert_eq!(too_large.step_records(1, written - 1).unwrap_err(), "encoded document exceeds its size limit");
+        let expected = format!("limit document_bytes ({}) exceeded: count {written}", written - 1);
+        assert_eq!(too_large.step_records(1, written - 1).unwrap_err(), expected);
         assert!(too_large.size_limit_exceeded);
         assert_eq!(too_large.phase, super::BOARD_RELATIONS);
         assert!(reference.step(1).unwrap().is_none());
@@ -7856,18 +7939,21 @@ mod tests {
         docs.insert(ENTRY_POINT.to_owned(), vec![b' '; MAX_DOCUMENT_BYTES]);
         docs.insert(instances_path.clone(), vec![b' '; MAX_DOCUMENT_BYTES - 8]);
         assert!(check_omitted_document_bytes(&docs, 0, Some((&instances_path, 8)), None).is_ok());
-        assert!(check_omitted_document_bytes(&docs, 0, Some((&instances_path, 9)), None).unwrap_err().contains(&instances_path));
+        let instances_err = check_omitted_document_bytes(&docs, 0, Some((&instances_path, 9)), None).unwrap_err();
+        assert!(instances_err.contains(&instances_path) && crate::limits::reports_document_overflow(&instances_err), "{instances_err}");
 
         docs.remove(&instances_path);
         docs.insert(board_path.clone(), vec![b' '; MAX_DOCUMENT_BYTES - 10]);
         assert!(check_omitted_document_bytes(&docs, 0, None, Some((&board_path, 10))).is_ok());
-        assert!(check_omitted_document_bytes(&docs, 0, None, Some((&board_path, 11))).unwrap_err().contains(&board_path));
+        let board_err = check_omitted_document_bytes(&docs, 0, None, Some((&board_path, 11))).unwrap_err();
+        assert!(board_err.contains(&board_path) && crate::limits::reports_document_overflow(&board_err), "{board_err}");
 
         // When instances are embedded in project.json (schematic-only), omitted instances bytes
         // share project.json's per-document limit with omitted entry bytes.
         docs.insert(ENTRY_POINT.to_owned(), vec![b' '; MAX_DOCUMENT_BYTES - 12]);
         assert!(check_omitted_document_bytes(&docs, 5, Some((ENTRY_POINT, 7)), None).is_ok());
-        assert!(check_omitted_document_bytes(&docs, 5, Some((ENTRY_POINT, 8)), None).unwrap_err().contains(ENTRY_POINT));
+        let entry_err = check_omitted_document_bytes(&docs, 5, Some((ENTRY_POINT, 8)), None).unwrap_err();
+        assert!(entry_err.contains(ENTRY_POINT) && crate::limits::reports_document_overflow(&entry_err), "{entry_err}");
 
         // Folder total counts omitted project.json, instances.json, and board.json bytes.
         docs.insert(ENTRY_POINT.to_owned(), vec![b' '; 10]);
@@ -8891,7 +8977,7 @@ mod tests {
         assert_eq!(header.index, 1, "exactly the first group record fit");
         let mut capped_whole = super::BoardByteCounter(super::MAX_DOCUMENT_BYTES - allowed);
         assert_eq!(board_metadata_header(&mut capped_whole, &project, super::CURRENT_BOARD_FORMAT).unwrap_err(), error);
-        assert!(error.contains(&format!("{} MiB", super::MAX_DOCUMENT_BYTES / (1024 * 1024))), "{error}");
+        assert!(crate::limits::reports_document_overflow(&error), "{error}");
     }
 
     /// In the copper job's size check (not only the Save codec), a saved baseline with many net
@@ -8965,5 +9051,42 @@ mod tests {
         // silent, so at least two units per name and three per terminal write nothing.
         assert!(silent_units >= 2 * NAMES + 3 * PARTS as usize, "{silent_units} silent units");
         assert!(baseline_units >= 3 * NAMES + 4 * PARTS as usize);
+    }
+}
+
+#[cfg(test)]
+mod byte_limit_tests {
+    use super::*;
+
+    /// Exactly the cap fits; a failed one-byte write reports the attempted count and accepts nothing.
+    #[test]
+    fn board_byte_counter_reports_the_first_excess_byte() {
+        let maximum = MAX_DOCUMENT_BYTES;
+        let mut counter = BoardByteCounter(maximum - 1);
+        assert_eq!(counter.write(b" ").unwrap(), 1);
+        assert_eq!(counter.0, maximum);
+        let error = counter.write(b" ").unwrap_err();
+        assert_eq!(error.to_string(), format!("limit document_bytes ({maximum}) exceeded: count {}", maximum + 1));
+        assert_eq!(counter.0, maximum);
+    }
+
+    /// The buffered writer counts closing bytes before retaining the finished document.
+    #[test]
+    fn document_encoder_reports_the_first_excess_byte() {
+        let mut session = crate::Session::default();
+        session.apply("project.new", &serde_json::json!({})).unwrap();
+        let mut encoder = DocumentsEncoder::new(session.snapshot().unwrap());
+        let maximum = MAX_DOCUMENT_BYTES;
+        let body = maximum - DOCUMENT_END.len();
+        encoder.bytes.resize(body, b' ');
+        encoder.finish_document(ENTRY_POINT.into()).unwrap();
+        assert_eq!(encoder.documents[ENTRY_POINT].len(), maximum);
+        assert!(!encoder.size_limit_exceeded);
+        encoder.bytes = encoder.documents.remove(ENTRY_POINT).unwrap();
+        encoder.bytes.truncate(body + 1);
+        let error = encoder.finish_document(ENTRY_POINT.into()).unwrap_err();
+        assert_eq!(error, format!("{ENTRY_POINT}: limit document_bytes ({maximum}) exceeded: count {}", maximum + 1));
+        assert!(encoder.size_limit_exceeded);
+        assert!(!encoder.documents.contains_key(ENTRY_POINT));
     }
 }
