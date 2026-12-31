@@ -1144,10 +1144,7 @@ fn narrow_pour_beside_wide_pad_never_reports_ok() {
     let wide_pad = rect(-900_000, -400_000, 100_000, 600_000);
     let wide_pad_bounds = wide_pad.bounds_nm().unwrap();
     let strip_res = super::pour_neck(&strip, 300_387, &[(wide_pad, wide_pad_bounds)]);
-    assert!(
-        !matches!(strip_res, Ok(None)),
-        "narrow strip beside wide pad must not report ok, got {strip_res:?}"
-    );
+    assert!(!matches!(strip_res, Ok(None)), "narrow strip beside wide pad must not report ok, got {strip_res:?}");
 
     // Narrow 100_000 nm ring touched by a 1.2 mm pad; required 200_000 nm.
     let outer = Regions::circle([0, 0], 600_000).unwrap();
@@ -1156,10 +1153,7 @@ fn narrow_pour_beside_wide_pad_never_reports_ok() {
     let ring_pad = rect(450_000, -600_000, 1_650_000, 600_000);
     let ring_pad_bounds = ring_pad.bounds_nm().unwrap();
     let ring_res = super::pour_neck(&ring, 200_000, &[(ring_pad, ring_pad_bounds)]);
-    assert!(
-        !matches!(ring_res, Ok(None)),
-        "narrow ring touched by wide pad must not report ok, got {ring_res:?}"
-    );
+    assert!(!matches!(ring_res, Ok(None)), "narrow ring touched by wide pad must not report ok, got {ring_res:?}");
 }
 
 /// A pour whose exact width equals an odd `required_nm` must never be falsely reported as a
