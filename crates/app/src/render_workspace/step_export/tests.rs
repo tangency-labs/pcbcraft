@@ -4,7 +4,7 @@ use pcbcraft_board_solid::assembly::AssemblyError;
 use pcbcraft_engine::{
     INITIALIZE_BOARD_SETUP, SET_BOARD_SETUP, SET_SYMBOL_FIELDS, Session,
     board::view::BoardView,
-    persistence::{decode_documents, encode_documents, is_model_asset_path},
+    persistence::{ENTRY_POINT, decode_documents, document_format, encode_documents, is_model_asset_path},
 };
 use serde_json::{Value, json};
 
@@ -228,7 +228,124 @@ fn reruns_write_identical_bytes() {
     let third = run(&session, Options::default()).unwrap();
     assert!(first.step == second.step && second.step == third.step);
     let copper = Options { include_components: false, include_copper: true, ..Options::default() };
-    assert!(run(&session, copper).unwrap().step == run(&session, copper).unwrap().step);
+    assert!(run(&session, copper.clone()).unwrap().step == run(&session, copper).unwrap().step);
+}
+
+/// Two builds of one saved board. Give the alternative resistor C1's embedded body so the
+/// STEP reader can tell from shared geometry (not just a product label) which binding won.
+#[test]
+fn variant_step_uses_fitted_parts_and_substitute_geometry() {
+    let mut session = example();
+    let single = "11110000-0000-4000-8000-000000000001";
+    let pair = "22220000-0000-4000-8000-000000000002";
+    for (id, name) in [(single, "Single"), (pair, "Pair")] {
+        apply(&mut session, "project.create_variant", json!({"variant": id, "name": name}));
+        let mut population = json!({});
+        for fp in board_view(&session).footprints() {
+            population[&fp.component] = json!(fp.reference == "R1" || (id == pair && fp.reference == "C1"));
+        }
+        apply(&mut session, "project.set_variant_population", json!({"variant": id, "population": population}));
+    }
+    let mut docs = encode_documents(session.snapshot().unwrap()).unwrap();
+    let mut alternate: Value = serde_json::from_slice(&docs["library/parts/pcbcraft-demos/resistor.r1.json"]).unwrap();
+    alternate["id"] = json!("alternate");
+    alternate["packages"]["default"]["model"]["definition"]["id"] = json!("c-0603-1608metric");
+    docs.insert("library/parts/pcbcraft-demos/alternate.r1.json".into(), serde_json::to_vec(&alternate).unwrap());
+    let path = format!("variants/{pair}.json");
+    let mut build: Value = serde_json::from_slice(&docs[&path]).unwrap();
+    build["format"] = json!("pcbcraft-variant/2");
+    build["overrides"] = json!([]);
+    build["substitutions"] = json!([{"component": "component-8", "part": {
+        "definition": {"library": "pcbcraft-demos", "id": "alternate", "revision": 1}, "package": "default"
+    }}]);
+    docs.insert(path, serde_json::to_vec(&build).unwrap());
+    session.open_snapshot(decode_documents(&docs).unwrap());
+
+    let selected = |name: &str| run(&session, Options { variant: Some(name.into()), ..Options::default() }).unwrap();
+    let one = selected("Single");
+    let two = selected("Pair");
+    assert_eq!(one.components.len(), 1);
+    assert_eq!(two.components.len(), 2);
+    assert_eq!(one.excluded.len(), 13);
+    assert_eq!(two.excluded.len(), 12);
+    assert_eq!(occurrences(&one), ["board", "R1"]);
+    let mut names = occurrences(&two);
+    names.sort();
+    assert_eq!(names, ["C1", "R1", "board"]);
+    let read = pcbcraft_geometry::read_step(&two.step).unwrap();
+    assert!(read.refused.is_empty());
+    assert_eq!(read.placements.len(), 3);
+    assert_eq!(read.bodies.len(), 2, "the board and a single shared model for C1 and alternate R1");
+    assert!(one.step == selected("Single").step);
+    assert!(two.step == selected(pair).step);
+    assert_eq!(run(&session, Options::default()).unwrap().components.len(), 14);
+}
+
+/// No Base part pins this body. The substitution edit must bring it into the Embed project,
+/// and the saved build must still export its geometry without the source library.
+#[test]
+fn variant_step_reopens_a_substitute_only_body_offline() {
+    use pcbcraft_engine::library::{parts::Reference, sources};
+    use pcbcraft_geometry::{Body, read_step, write_step};
+    use sha2::{Digest, Sha256};
+    use std::sync::Arc;
+
+    let mut session = example();
+    let variant = "11110000-0000-4000-8000-000000000001";
+    apply(&mut session, "project.create_variant", json!({"variant":variant,"name":"Tall"}));
+    let mut population = json!({});
+    for fp in board_view(&session).footprints() {
+        population[&fp.component] = json!(fp.reference == "R1");
+    }
+    apply(&mut session, "project.set_variant_population", json!({"variant":variant,"population":population}));
+    let base = run(&session, Options::default()).unwrap();
+    let body = Body::cuboid("Tall resistor", [0; 3], [1_600_000, 800_000, 3_700_000]).unwrap();
+    let expected = body.bounding_box().unwrap();
+    let bytes = write_step("Tall", &[body]).unwrap();
+    let digest = format!("{:x}", Sha256::digest(&bytes));
+    let path = format!("assets/{digest}.step");
+    let docs = encode_documents(session.snapshot().unwrap()).unwrap();
+    assert!(!docs.contains_key(&path));
+    let mut alternate: Value = serde_json::from_slice(&docs["library/parts/pcbcraft-demos/resistor.r1.json"]).unwrap();
+    alternate["id"] = json!("alternate");
+    alternate["packages"]["default"]["model"]["definition"]["id"] = json!("tall");
+    let manifest = json!({"format":"pcbcraft-library/1","id":"pcbcraft-demos","name":"Demo","license":"MIT"});
+    let model = json!({"format":"pcbcraft-model/1","library":"pcbcraft-demos","id":"tall","revision":1,
+        "name":"Tall resistor","license":"CC0-1.0","source":{"kind":"original","reference":"pcbcraft","locator":"tests"},
+        "redistribution":"allowed","geometry":{"kind":"step","sha256":digest,"size_bytes":bytes.len()}});
+    let files = [
+        ("library.json".into(), manifest.to_string()),
+        ("parts/alternate.json".into(), alternate.to_string()),
+        ("models/tall.json".into(), model.to_string()),
+    ];
+    let source = sources::NativeSource::load(&files.into()).unwrap().with_model_reader(move |_| Ok(bytes.clone()));
+    session.install_library_source("alternate", Arc::new(source)).unwrap();
+    let reference = Reference { library: "pcbcraft-demos".into(), id: "alternate".into(), revision: 1 };
+    let part_digest = sources::part_digest(session.libraries().resolve_part(&reference).unwrap());
+    let substitute = json!({"library":"pcbcraft-demos","definition":"alternate","definition_revision":1,"definition_digest":part_digest});
+    apply(&mut session, "project.set_variant_substitution", json!({"variant":variant,"component":"component-8","substitute":substitute}));
+    let mut saved = encode_documents(session.snapshot().unwrap()).unwrap();
+    assert!(saved.contains_key(&path));
+    assert_eq!(document_format(&saved[ENTRY_POINT]).as_deref(), Some("pcbcraft-project/90"));
+    let mut offline = Session::default();
+    offline.open_snapshot(decode_documents(&saved).unwrap());
+    assert_eq!(encode_documents(offline.snapshot().unwrap()).unwrap(), saved);
+    let options = Options { variant: Some("Tall".into()), ..Options::default() };
+    let output = run(&offline, options.clone()).unwrap();
+    assert_eq!(occurrences(&output), ["board", "R1"]);
+    let read = read_step(&output.step).unwrap();
+    assert!(read.refused.is_empty());
+    assert_eq!(read.placements.len(), 2);
+    let resistor = read.bodies.iter().find(|body| body.name() != "Board substrate").unwrap();
+    assert!(resistor.bounding_box().unwrap().max_deviation_nm(&expected) <= 1_000);
+    assert!(run(&offline, Options::default()).unwrap().step == base.step);
+    saved.get_mut(&path).unwrap()[0] ^= 1;
+    offline.open_snapshot(decode_documents(&saved).unwrap());
+    assert!(matches!(run(&offline, options), Err(AssemblyError::ModelIntegrity(reason)) if reason.contains(&path)));
+    apply(&mut session, "project.set_variant_substitution", json!({"variant":variant,"component":"component-8","substitute":null}));
+    assert!(session.project().unwrap().asset_payload(&path).is_none());
+    let cleared = encode_documents(session.snapshot().unwrap()).unwrap();
+    assert_eq!(document_format(&cleared[ENTRY_POINT]).as_deref(), Some("pcbcraft-project/72"));
 }
 
 /// A do-not-populate part is reported as excluded and has no occurrence; the others stay.

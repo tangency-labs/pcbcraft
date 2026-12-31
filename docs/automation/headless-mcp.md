@@ -1427,7 +1427,9 @@ On Windows, reopen the session after moving the project; export refuses a
 missing or replaced project directory.
 `include_components` (default `true`), `include_copper` (default `false`) and
 `exclude_dnp` (default `false`) choose what the file holds, and `board` names a
-board when the project has several. `origin_nm` (default `[0, 0, 0]`) gives the
+board when the project has several. Supply `variant` (exact name or UUID) for
+only that build's fitted parts and substituted models; omit it for Base. Unknown
+builds are refused by name. `origin_nm` (default `[0, 0, 0]`) gives the
 board/1 point `[x, y, z]` in nanometres that maps to STEP zero. Parts are named
 by reference designator (disambiguated as occurrence names on collisions or
 reserved names). The result lists `components` (each with its generated

@@ -114,11 +114,12 @@ const USAGE: &str = "Usage: pcbcraft-cli mcp [--read-only] [--project FILE_OR_FO
                         Copper pours are filled as in the 3D view; removed pours stay removed.
                         Use a new output path outside the input project folder, if any.
                         The default size is 800x600.
-       pcbcraft-cli export-step PROJECT OUTPUT.step [--no-components] [--copper] [--exclude-dnp] [--origin-nm X Y Z]
+       pcbcraft-cli export-step PROJECT OUTPUT.step [--variant NAME] [--no-components] [--copper] [--exclude-dnp] [--origin-nm X Y Z]
                         Write the board and each placed part's bound 3D model as one STEP assembly
                         whose parts are named by reference designator. --no-components writes the
                         board alone, --copper adds the outer copper layers, and --exclude-dnp
                         leaves out do-not-populate parts and placements waiting for removal.
+                        --variant NAME uses that build's fitted parts and substituted models.
                         With --copper, unavailable pours or via teardrops stop the export.
                         The board needs a Board Outline and a finished thickness in Board Setup. Parts
                         with unavailable models or without redistribution permission are listed.
@@ -477,6 +478,7 @@ impl CliHeadless {
                     "include_components": {"type": "boolean", "default": true, "description": "Place each footprint's bound 3D model"},
                     "include_copper": {"type": "boolean", "default": false, "description": "Add outer copper as solids on the board faces. Refuse unavailable pours or via teardrops; intentionally removed pours stay unfilled."},
                     "origin_nm": {"type":"array", "items":{"type":"integer"}, "minItems":3, "maxItems":3, "default":[0,0,0], "description":"Board/1 point [X,Y,Z] in nm mapped to STEP zero (+Y up, +Z above board)"},
+                    "variant": {"type": "string", "minLength": 1, "maxLength": 80, "description": "Assembly variant name or UUID; include only fitted parts, using substituted models. Omit for Base."},
                     "exclude_dnp": {"type": "boolean", "default": false, "description": "Leave out do-not-populate parts and placements waiting for removal"}
                 }
             }
@@ -494,8 +496,11 @@ impl CliHeadless {
             .protected
             .as_ref()
             .map_err(|error| Failure::new(ErrorCode::Unavailable, format!("Cannot verify the project folder for STEP export: {error}")))?;
-        let params =
-            picture_params(EXPORT_STEP_COMMAND, request, &["path", "board", "include_components", "include_copper", "exclude_dnp", "origin_nm"])?;
+        let params = picture_params(
+            EXPORT_STEP_COMMAND,
+            request,
+            &["path", "board", "include_components", "include_copper", "exclude_dnp", "origin_nm", "variant"],
+        )?;
         let path = params
             .get("path")
             .and_then(Value::as_str)
@@ -508,6 +513,11 @@ impl CliHeadless {
         };
         let defaults = StepOptions::default();
         let options = StepOptions {
+            variant: match params.get("variant") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(name)) if (1..=80).contains(&name.chars().count()) => Some(name.clone()),
+                _ => return Err(invalid("`variant` must be a name or UUID of 1 to 80 characters".into())),
+            },
             include_components: flag("include_components", defaults.include_components)?,
             include_copper: flag("include_copper", defaults.include_copper)?,
             exclude_dnp: flag("exclude_dnp", defaults.exclude_dnp)?,
@@ -1575,6 +1585,7 @@ fn step_options(options: &[OsString]) -> Option<StepOptions> {
             "--no-components" => chosen.include_components = false,
             "--copper" => chosen.include_copper = true,
             "--exclude-dnp" => chosen.exclude_dnp = true,
+            "--variant" => chosen.variant = Some(args.next()?.to_str()?.to_owned()),
             "--origin-nm" => {
                 for coordinate in &mut chosen.origin_nm {
                     *coordinate = args.next()?.to_str()?.parse().ok()?;
