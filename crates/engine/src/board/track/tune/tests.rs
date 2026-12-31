@@ -549,3 +549,52 @@ fn a_corner_cut_does_not_go_with_round_bumps() {
     let params = json!({"track":middle,"corners":"round","chamfer_nm":50_000,"add_length_nm":3_000_000,"amplitude_max_nm":3_000_000,"side":away});
     assert!(tune(&mut s, params).unwrap_err().contains("chamfer_nm goes with corners chamfer"));
 }
+
+/// Round bumps keep only the straight track that what joins the segment calls for: none where the
+/// route goes straight on or bends away, some where it bends toward the bumps or ends on a via, and
+/// a pitch where it doubles back beside them.
+#[test]
+fn round_bumps_start_close_to_a_harmless_end() {
+    const MM: i64 = 1_000_000;
+    let at = |x_nm: i64, y_nm: i64| Point { x_nm, y_nm };
+    // The track before a 0.15 mm wide segment from (0, 0) along +x, and whether a via is there.
+    let shortest = |before: Option<Point>, via: bool| -> i64 {
+        (24..=52)
+            .map(|step| step * 50_000)
+            .find(|&length| {
+                let (mut s, front, _) = crate::board::track::loop_tests::blank_two_layer_board();
+                let board = json!(s.project().unwrap().board_target().unwrap().board);
+                let mut add = |points: Vec<Point>| {
+                    let params = json!({"board":board,"layer":front,"width_nm":150_000,"points":points,"expected_revision":s.revision()});
+                    s.apply(crate::board::track::ADD_TRACKS, &params).unwrap();
+                };
+                add(vec![at(0, 0), at(length, 0)]);
+                if let Some(before) = before {
+                    add(vec![before, at(0, 0)]);
+                }
+                if via {
+                    s.apply(crate::board::track::ADD_VIA, &json!({"board":board,"at":at(0, 0),"expected_revision":s.revision()})).unwrap();
+                }
+                let track = view(&s).tracks().iter().find(|t| (t.start, t.end) == (at(0, 0), at(length, 0))).unwrap().id;
+                let params = json!({"track":track,"corners":"round","spacing_nm":450_000,"side":"left","amplitude_max_nm":900_000,
+                    "add_length_nm":10 * MM,"at_most":true});
+                match tune(&mut s, params) {
+                    Ok(_) => true,
+                    Err(reason) => {
+                        assert!(reason.contains("one bump needs at least"), "{length}: {reason}");
+                        false
+                    }
+                }
+            })
+            .unwrap()
+    };
+    // Left is toward negative y.
+    assert_eq!(shortest(None, false), 1_200_000);
+    assert_eq!(shortest(Some(at(-2 * MM, 0)), false), 1_200_000, "straight on");
+    assert_eq!(shortest(Some(at(-2 * MM, 2 * MM)), false), 1_200_000, "bends away");
+    let toward = shortest(Some(at(-2 * MM, -2 * MM)), false);
+    assert!((1_400_000..1_600_000).contains(&toward), "bends toward the bumps: {toward}");
+    assert_eq!(shortest(Some(at(0, -2 * MM)), false), 1_800_000, "runs beside the bump");
+    let via = shortest(None, true);
+    assert!((1_500_000..=1_800_000).contains(&via), "a via at the end: {via}");
+}

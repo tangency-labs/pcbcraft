@@ -15,6 +15,7 @@ fn spec(add_nm: i64) -> Spec {
         bump_pitch_nm: None,
         from_nm: None,
         to_nm: None,
+        leads_nm: None,
         side: Side::Left,
         layout: Layout::Spread,
         add_nm,
@@ -421,6 +422,14 @@ fn the_lowest_round_bump_is_one_pitch_high() {
     let lowest = plan(&Spec { end: end(2_400_000), add_nm: most, ..tight }).unwrap();
     assert_eq!((lowest.bumps, lowest.amplitude_nm.1), (1, 600_000));
     assert!(capacity(&Spec { end: end(2_399_000), ..tight }).unwrap_err().contains("one bump needs at least 2400000 nm"));
+    // The spacing that the refusal suggests fits.
+    let short = Spec { end: end(1_900_000), amplitude_max_nm: 1_000_000, ..tight };
+    let refused = capacity(&short).unwrap_err();
+    assert!(refused.contains("; spacing_nm 325000 nm or less fits one"), "{refused}");
+    assert!(capacity(&Spec { spacing_nm: 325_000, ..short }).is_ok());
+    // Without anything at the ends to keep clear of, two pitches of track are enough.
+    assert!(capacity(&Spec { end: end(1_200_000), leads_nm: Some((0, 0)), ..tight }).is_ok());
+    assert!(capacity(&Spec { end: end(1_199_000), leads_nm: Some((0, 0)), ..tight }).unwrap_err().contains("at least 1200000 nm"));
     assert!(plan(&Spec { amplitude_max_nm: 599_999, ..tight }).unwrap_err().contains("below the minimum amplitude 600000 nm"));
 }
 

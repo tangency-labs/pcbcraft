@@ -132,6 +132,9 @@ pub struct Spec {
     /// Distance along the segment from its start after which no bump may end; `None` is the
     /// segment's end.
     pub to_nm: Option<i64>,
+    /// Straight track kept at the segment's start and end, at most one pitch each; `None` is one
+    /// pitch at both.
+    pub leads_nm: Option<(i64, i64)>,
     pub side: Side,
     pub layout: Layout,
     /// Centerline length to add.
@@ -231,13 +234,13 @@ impl Drawn {
     }
 }
 
-/// Plan equal bumps that add `add_nm` within the amplitude limits, keeping at least one pitch
-/// of straight track at each end of the segment.
+/// Plan equal bumps that add `add_nm` within the amplitude limits, keeping `leads_nm`, or one
+/// pitch, of straight track at each end of the segment.
 ///
 /// With `from_nm` or `to_nm`, every bump lies between those distances along the segment,
-/// measured from its start; the one-pitch lead-in still applies at the segment's own ends, so
-/// the usable stretch is from the larger of `from_nm` and one pitch to the smaller of `to_nm`
-/// and the length less one pitch. A range that is negative, empty, inverted or past the
+/// measured from its start; the lead-ins still apply at the segment's own ends, so the
+/// usable stretch is from the larger of `from_nm` and the first lead-in to the smaller of `to_nm`
+/// and the length less the last one. A range that is negative, empty, inverted or past the
 /// segment's end is refused.
 ///
 /// [`Layout::Spread`] takes the most bumps the segment holds whose amplitude still reaches the
@@ -459,10 +462,11 @@ fn room(spec: &Spec) -> Result<Room, String> {
         ));
     }
     let ranged = spec.from_nm.is_some() || spec.to_nm.is_some();
-    // Bumps lie within [low, high]: the range, less one pitch of straight track at each end of
-    // the segment. Within it, n bumps need (2n - 1) leg pitches and two corner cuts.
-    let low = from.max(pitch);
-    let high = to.min(length - pitch as f64);
+    // Bumps lie within [low, high]: the range, less the straight track kept at each end of the
+    // segment. Within it, n bumps need (2n - 1) leg pitches and two corner cuts.
+    let (lead_in, lead_out) = spec.leads_nm.map_or((pitch, pitch), |(a, b)| (a.clamp(0, pitch), b.clamp(0, pitch)));
+    let low = from.max(lead_in);
+    let high = to.min(length - lead_out as f64);
     let window = high - low as f64;
     let by_length = (window - (leg_pitch + 2 * chamfer) as f64) / stride as f64 + 1.;
     let by_points = spec.max_points.saturating_sub(2) / spec.corners.points();
@@ -472,15 +476,21 @@ fn room(spec: &Spec) -> Result<Room, String> {
         let one = leg_pitch + 2 * chamfer;
         return Err(if ranged {
             format!(
-                "from_nm {from} to {to:.0} nm leaves {:.0} nm for bumps on the {length:.0} nm segment, after one pitch of straight track at each segment end; one bump needs at least {} nm",
+                "from_nm {from} to {to:.0} nm leaves {:.0} nm for bumps on the {length:.0} nm segment, after the straight track kept at the segment's ends; one bump needs at least {} nm",
                 window.max(0.),
                 one
             )
         } else {
+            // Everything scales with the pitch, and no lead-in is longer than one.
+            let fitting = (length * pitch as f64 / (one + 2 * pitch) as f64).floor() as i64 - spec.width_nm;
+            let hint = if spec.chamfer_nm.is_none() && fitting >= spec.width_nm {
+                format!("; spacing_nm {fitting} nm or less fits one")
+            } else {
+                String::new()
+            };
             format!(
-                "the segment is {:.0} nm long; one bump needs at least {} nm with one pitch of straight track at each end",
-                length,
-                one + 2 * pitch
+                "the segment is {length:.0} nm long; one bump needs at least {} nm with the straight track kept at the segment's ends{hint}",
+                one + lead_in + lead_out
             )
         });
     }

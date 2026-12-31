@@ -2724,7 +2724,7 @@ fn bounded_cooperative_yields_across_small_islands_interior_rails_and_blocked_ch
 }
 
 /// Build a blank two-layer board session and return `(session, front_layer, back_layer)`.
-fn blank_two_layer_board() -> (Session, Uuid, Uuid) {
+pub(super) fn blank_two_layer_board() -> (Session, Uuid, Uuid) {
     let mut s = Session::default();
     s.apply("project.new", &json!({"create_board": true})).unwrap();
     s.apply(crate::INITIALIZE_BOARD_SETUP, &json!({"copper_layers": 2, "expected_revision": s.revision()})).unwrap();

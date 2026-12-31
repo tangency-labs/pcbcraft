@@ -78,9 +78,8 @@ commands from the canvas.
 - `from_nm` and `to_nm` are distances along the segment, measured from its start point, that
   every bump must lie between, for example to keep a meander away from a crowded stretch.
   Omitted, they are 0 and the segment's length. They need `0 <= from_nm < to_nm <=` the
-  segment's length. The straight lead-in of one pitch at each end of the segment still
-  applies, so bumps use from the larger of `from_nm` and one pitch to the smaller of `to_nm`
-  and the length less one pitch.
+  segment's length. The straight track kept at each end of the segment (see [Geometry](#geometry)) still
+  applies, so the bumps use the part of the range that lies between those two pieces.
 - `dry_run` plans, checks and reports without editing.
 
 ## Tuning to a matching group
@@ -166,7 +165,10 @@ what four 45° cuts save over square corners. Neighbouring legs are one pitch pl
 cuts apart, centerline to centerline, where the pitch is the width plus the spacing. The
 amplitude is at least one pitch plus one corner cut. Together these keep every part of the
 meander at least the spacing, edge to edge, from any part more than two segments away along
-it. At least one pitch of straight track stays at each end of the segment, and every bump lies
+it. At least one pitch of straight track stays at each end of the segment. Round bumps keep only
+what the copper joined there calls for, at most one pitch: nothing where the route goes straight on
+or bends away from the bumps, and at a pad, a via or a bend toward the bumps enough for the nearest
+leg to stay the spacing away from it. Every bump lies
 within `from_nm` to `to_nm` when they are given.
 
 With `layout: "spread"` (the default) the command uses the most equal bumps the segment

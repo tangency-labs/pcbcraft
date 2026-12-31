@@ -274,6 +274,12 @@ fn common_refusals_say_what_to_do() {
         readable("2403124 nm falls between 1 and 2 bumps within amplitudes 1500000 to 1600000 nm; widen the amplitude range", Unit::Mm),
         "2.40 mm to add falls between 1 and 2 bumps: move further out for 1, or lower the spacing for 2"
     );
+    let short = "the segment is 1900000 nm long; one bump needs at least 2400000 nm with the straight track kept at the segment's ends";
+    assert_eq!(readable(short, Unit::Mm), "One bump needs 2.40 mm of straight track: lower the spacing or tune a longer track");
+    assert_eq!(
+        readable(&format!("{short}; spacing_nm 328000 nm or less fits one"), Unit::Mm),
+        "One bump needs 2.40 mm of straight track: set Spacing to 0.32 mm or less, or tune a longer track"
+    );
     let full = "the side-by-side stretch of the two tracks holds at most 1 bumps, which add at most 2000000 nm at amplitude_max_nm \
         1000000 nm; 3000000 nm is needed. Raise amplitude_max_nm or tune a longer side-by-side stretch";
     assert_eq!(

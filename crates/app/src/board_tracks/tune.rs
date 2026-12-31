@@ -709,8 +709,18 @@ fn lengths(text: &str, unit: Unit) -> String {
 fn advice(reason: &str, unit: Unit) -> Option<String> {
     let nm = |text: &str| text.strip_suffix(" nm").unwrap_or(text).parse::<i64>().ok().map(|nm| length(nm, unit));
     if let Some((_, rest)) = reason.split_once(" nm long; one bump needs at least ")
-        && let Some((least, _)) = rest.split_once(" nm")
+        && let Some((least, rest)) = rest.split_once(" nm")
     {
+        // Rounded down to what the field shows, so that the shown spacing fits too.
+        let step = if unit == Unit::Mil { 2_540 } else { 10_000 };
+        let spacing = rest.split_once("; spacing_nm ").and_then(|(_, tail)| tail.split_once(" nm")).and_then(|(nm, _)| nm.parse::<i64>().ok());
+        if let Some(spacing) = spacing.map(|nm| nm / step * step).filter(|nm| *nm > 0) {
+            return Some(format!(
+                "One bump needs {} of straight track: set Spacing to {} or less, or tune a longer track",
+                nm(least)?,
+                length(spacing, unit)
+            ));
+        }
         return Some(format!("One bump needs {} of straight track: lower the spacing or tune a longer track", nm(least)?));
     }
     if let Some(rest) = reason.strip_prefix("amplitude_max_nm ")

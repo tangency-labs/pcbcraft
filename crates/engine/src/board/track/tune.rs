@@ -595,6 +595,53 @@ fn contact(straight: &PadContour, other: &PadContour) -> Point {
     straight.gap_midpoint_to_arc(edge)
 }
 
+/// Straight track to keep at the start and end of `spec`'s segment so that the nearest leg of a round
+/// bump stays `spacing_nm` from what the segment joins there: at most one pitch, and nothing where
+/// the route just goes straight on or bends away from the bumps. Copper in `touching` that does not
+/// reach an end is left to the checks on the finished meander.
+fn leads(spec: &Spec, query: &clearance::ClearanceQuery, touching: &BTreeSet<usize>) -> (i64, i64) {
+    const STEPS: i64 = 20;
+    let pitch = spec.width_nm + spec.spacing_nm;
+    let radius = pitch as f64 / 2.;
+    let half = spec.width_nm as f64 / 2.;
+    let signs: &[f64] = match spec.side {
+        Side::Left => &[1.],
+        Side::Right => &[-1.],
+        Side::Both => &[1., -1.],
+    };
+    let (dx, dy) = ((spec.end.x_nm - spec.start.x_nm) as f64, (spec.end.y_nm - spec.start.y_nm) as f64);
+    let length = dx.hypot(dy).max(1.);
+    let (ux, uy) = (dx / length, dy / length);
+    let lead = |end: Point, inward: f64| {
+        // `along` runs into the segment from this end; `across` is positive on the left of the segment.
+        let place = |along: f64, across: f64| Point {
+            x_nm: end.x_nm + (along * inward * ux + across * uy).round() as i64,
+            y_nm: end.y_nm + (along * inward * uy - across * ux).round() as i64,
+        };
+        let tip = PadContour::capsule(end, end, half);
+        let near: Vec<_> = touching.iter().filter_map(|&other| query.objects().get(other)).filter(|object| object.contour.gap(&tip) <= 0.).collect();
+        let clear = |lead: i64| {
+            let along = lead as f64 + radius;
+            signs.iter().all(|sign| {
+                let leg = PadContour::capsule(place(along, sign * radius), place(along, sign * spec.amplitude_max_nm.max(pitch) as f64), half);
+                // The bump's side of this end, starting where a track straight on has its edge.
+                let reach = 4. * pitch as f64;
+                let beside = PadContour::capsule(
+                    place(-reach, sign * (reach + spec.width_nm as f64)),
+                    place(reach, sign * (reach + spec.width_nm as f64)),
+                    reach,
+                );
+                near.iter().all(|object| {
+                    let turns_in = joins_through(object) || object.contour.gap(&beside) <= 0.;
+                    !turns_in || object.contour.gap(&leg) >= spec.spacing_nm as f64
+                })
+            })
+        };
+        (0..STEPS).map(|step| pitch * step / STEPS).find(|&lead| clear(lead)).unwrap_or(pitch)
+    };
+    (lead(spec.start, 1.), lead(spec.end, -1.))
+}
+
 /// Plan one tune against the snapshot a copper job captured, on the job's worker: resolve the
 /// length to add, plan the meander and check its bumps against other copper and the board
 /// edge. Returns the replacement that applies it and the report; see
@@ -681,11 +728,19 @@ pub(crate) fn plan(source: &crate::board::work::Source, params: &Value) -> Resul
         bump_pitch_nm: params.get("bump_pitch_nm").map(|_| param(params, "bump_pitch_nm")).transpose()?,
         from_nm: params.get("from_nm").map(|_| param(params, "from_nm")).transpose()?,
         to_nm: params.get("to_nm").map(|_| param(params, "to_nm")).transpose()?,
+        leads_nm: None,
         side,
         layout,
         add_nm: add,
         max_points: MAX_PATH_POINTS,
     };
+    // Copper the segment already touches (its end pads, a via) may stay touching it.
+    let source = &query.objects()[index];
+    let touching: BTreeSet<usize> =
+        query.probe(&source.contour, &source.layers, Some(index))?.decisions.iter().filter(|d| d.touches).map(|d| d.second).collect();
+    if corners == Corners::Round {
+        spec.leads_nm = Some(leads(&spec, &query, &touching));
+    }
     if at_most {
         spec.add_nm = meander::at_most(&spec, add).map_err(CommandError::InvalidParams)?;
     }
@@ -693,10 +748,6 @@ pub(crate) fn plan(source: &crate::board::work::Source, params: &Value) -> Resul
     let plan = meander::plan(&spec).map_err(CommandError::InvalidParams)?;
     let pieces = outlines(&plan.points, &plan.arcs, track.layer, track.width_nm)?;
 
-    // Copper the segment already touches (its end pads, a via) may stay touching it.
-    let source = &query.objects()[index];
-    let touching: BTreeSet<usize> =
-        query.probe(&source.contour, &source.layers, Some(index))?.decisions.iter().filter(|d| d.touches).map(|d| d.second).collect();
     let outline = view.outline_edges();
     let baseline = query.authority().rules().values;
     if let Some(joined) = left_behind(&query, &touching, |_| false, &pieces) {

@@ -516,6 +516,7 @@ pub(crate) fn plan(source: &Source, params: &Value) -> Result<TunePlan, CommandE
         bump_pitch_nm: params.get("bump_pitch_nm").map(|_| param(params, "bump_pitch_nm")).transpose()?,
         from_nm: None,
         to_nm: None,
+        leads_nm: None,
         side,
         layout,
         add_nm: add,
