@@ -277,9 +277,11 @@ async fn plan<'a>(view: BoardView<'a>, footprint: &str) -> Result<Planned<'a>, C
                     // A via can survive pruning through contact with a retained pad yet its lock
                     // can change the junction test and prevent the pad-side track from being cut.
                     let mut arm_locks = BTreeSet::new();
-                    for &node in &unlocked_cut {
+                    for &node in &island {
                         yield_unit().await;
-                        if is_locked(node) {
+                        if is_locked(node)
+                            && (unlocked_cut.contains(&node) || (node >= via_start && protected.get(node) == Some(&false)))
+                        {
                             arm_locks.insert(node);
                         }
                     }
