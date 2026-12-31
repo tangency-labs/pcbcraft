@@ -103,6 +103,9 @@ fn validate(query: &ClearanceQuery, request: &Request, samples: &[Point], budget
     if !request.previous.is_empty() {
         return Err(CommandError::InvalidParams("A pointer trace replaces a previous route; give one or the other.".into()));
     }
+    if !request.replacements.is_empty() || !request.via_moves.is_empty() {
+        return Err(CommandError::InvalidParams("A pointer trace cannot carry prior displacements.".into()));
+    }
     if samples.len() > MAX_PATH_POINTS || samples.iter().any(|point| !crate::wire::valid_point(point)) {
         return Err(CommandError::InvalidParams("A pointer trace must contain at most 256 bounded board points.".into()));
     }

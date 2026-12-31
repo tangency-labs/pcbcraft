@@ -850,6 +850,13 @@ fn classification_cases(coverage: &mut Coverage) {
         &[
             ("net_classes.remove", Edit, json!({"class":class,"expected_revision":null})),
             ("net_classes.update", Edit, json!({"class":class,"name":"Signal","rules":{"clearance_nm":450_000},"expected_revision":null})),
+            (
+                "schematic.set_directives",
+                Edit,
+                json!({"project":target["project"],"expected_revision":null,"directives":[{
+                    "id":"00000000-0000-4000-8000-000000000042","net":target["net"],"entries":[{"kind":"class","class":class}]
+                }]}),
+            ),
             ("nets.inspect_classes", Payload("net_assignments"), json!({"target":target})),
             ("nets.set_classes", Edit, json!({"target":target,"classes":[class],"expected_revision":null})),
             ("nets.set_classes_bulk", Edit, json!({"targets":[{"target":target,"classes":[class]}],"expected_revision":null})),
@@ -1661,6 +1668,7 @@ const EXCLUSIONS: &[(&str, &[&str])] = &[
             "pcb.check_reference_copper",
             "pcb.delete_tracks",
             "pcb.escape_pads",
+            "pcb.fence_route",
             "pcb.move_tracks",
             "pcb.reshape_tracks",
             "pcb.set_arc_tracks",

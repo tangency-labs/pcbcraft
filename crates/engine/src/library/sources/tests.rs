@@ -1000,6 +1000,33 @@ fn native_validation_reports_paths_and_bounds_before_adoption() {
     assert!(NativeSource::load(&files).is_err());
 }
 
+/// A suffix alone was a legal native basename; malformed wrappers still get per-file diagnostics.
+#[test]
+fn legacy_release_suffix_does_not_hide_native_items() {
+    let mut files = documents();
+    files.remove("symbols/resistor.json");
+    files.insert("symbols/resistor.pcrelease.json".into(), SYMBOL.into());
+    files.insert(
+        "symbols/malformed.pcrelease.json".into(),
+        json!({"format":"pcbcraft-library-release/1", "change":{"reason":"other"}, "native":SYMBOL}).to_string(),
+    );
+    files.insert(
+        "symbols/unsupported.pcrelease.json".into(),
+        json!({"format":"pcbcraft-library-release/2", "change":{"reason":"other","note":"An explanation"}, "native":SYMBOL}).to_string(),
+    );
+    let mut session = Session::default();
+    let catalog = session.execute(LOAD, &json!({"source":"local","documents":files})).unwrap();
+    let local = catalog.as_array().unwrap().iter().find(|entry| entry["source"] == "local").unwrap();
+    let problems = local["problems"].as_array().unwrap();
+    assert_eq!(problems.len(), 2);
+    assert!(problems[0].as_str().unwrap().contains("symbols/malformed.pcrelease.json: missing field `note`"));
+    assert!(problems[1].as_str().unwrap().contains("symbols/unsupported.pcrelease.json: Unsupported library release record format"));
+    let rows = session.execute(SEARCH, &json!({"query":"resistor", "kind":"symbol"})).unwrap();
+    let item = rows.as_array().unwrap().iter().find(|entry| entry["source"] == "local").unwrap();
+    assert_eq!(item["file"], "symbols/resistor.pcrelease.json");
+    assert!(item.get("change").is_none());
+}
+
 /// No source ordering or filename may silently resolve conflicting content at the same revision.
 #[test]
 fn conflicts_are_quarantined_within_between_and_across_source_refreshes() {
@@ -1025,6 +1052,110 @@ fn conflicts_are_quarantined_within_between_and_across_source_refreshes() {
     catalog.install("within", Arc::new(NativeSource::load(&within).unwrap())).unwrap();
     assert!(catalog.search("", Some(Kind::Symbol)).is_empty());
     assert_eq!(catalog.search("", Some(Kind::Footprint)).len(), 1);
+}
+
+/// Duplicates in a refreshed source must not overwrite each other in the comparison index.
+#[test]
+fn duplicate_refresh_preserves_quarantine() {
+    let original = documents();
+    let mut symbol: Value = serde_json::from_str(SYMBOL).unwrap();
+    symbol["default_value"] = json!("2k");
+    let divergent = symbol.to_string();
+    let mut catalog = Catalog::default();
+    let load = |files: &Documents| Arc::new(NativeSource::load(files).unwrap());
+    let mut identical = original.clone();
+    identical.insert("symbols/another-copy.json".into(), SYMBOL.into());
+    catalog.install("local", load(&identical)).unwrap();
+    catalog.install("local", load(&original)).unwrap();
+    assert_eq!(catalog.search("", Some(Kind::Symbol)).len(), 1);
+
+    // Arrange for the conflicting copy to sort both before and after the unchanged copy.
+    for path in ["symbols/another-copy.json", "symbols/zz-copy.json"] {
+        let mut different = original.clone();
+        different.insert(path.into(), divergent.clone());
+        catalog.remove("local").unwrap();
+        // A disagreement on the first install is remembered even across a later omission.
+        catalog.install("local", load(&different)).unwrap();
+        assert!(catalog.search("", Some(Kind::Symbol)).is_empty());
+        catalog.install("local", load(&original)).unwrap();
+        assert!(catalog.search("", Some(Kind::Symbol)).is_empty());
+        assert_eq!(catalog.search("", Some(Kind::Footprint)).len(), 1);
+        catalog.remove("local").unwrap();
+        catalog.install("local", load(&original)).unwrap();
+        assert_eq!(catalog.search("", Some(Kind::Symbol)).len(), 1);
+        // A divergent copy among the incoming records also makes a sticky conflict.
+        catalog.install("local", load(&different)).unwrap();
+        assert!(catalog.observed["local"].values().any(Option::is_none));
+    }
+}
+
+/// Use the same install boundary as the desktop after loading a full source on its worker.
+#[test]
+fn catalog_refresh_visits_each_key_once_at_file_limit() {
+    let source = |count: usize| {
+        let mut files = documents();
+        files.retain(|path, _| path == "library.json");
+        let mut symbol: Value = serde_json::from_str(SYMBOL).unwrap();
+        for i in 0..count {
+            let id = format!("item-{i}");
+            files.insert(format!("symbols/{id}.json"), {
+                symbol["id"] = json!(id);
+                symbol.to_string()
+            });
+        }
+        let source = NativeSource::load(&files).unwrap();
+        assert!(source.problems().is_empty(), "{:?}", source.problems().first());
+        assert_eq!(source.items().len(), count);
+        Arc::new(source)
+    };
+    for count in [1024, MAX_FILES - 1] {
+        let next = source(count);
+        let mut session = Session::default();
+        session.install_library_source("local", next.clone()).unwrap();
+        REFRESH_KEY_VISITS.with(|visits| visits.set(0));
+        let started = std::time::Instant::now();
+        session.install_library_source("local", next.clone()).unwrap();
+        eprintln!("refresh {count} unchanged native records: {:?}", started.elapsed());
+        REFRESH_KEY_VISITS.with(|visits| assert_eq!(visits.get(), count));
+        assert!(next.items().iter().all(|item| session.libraries().item(&item.key).is_ok()));
+    }
+}
+
+/// Release wrappers must refuse unpaired UTF-16 surrogate escapes inside the enclosed native JSON,
+/// matching the offline schema checker, while accepting valid surrogate pairs.
+#[test]
+fn release_wrapper_rejects_unpaired_surrogates_inside_enclosed_native() {
+    use super::super::revision_change::{Change, Reason};
+    let change = Change { reason: Reason::Other, note: "Check enclosed surrogate escapes".into() };
+    // serde_json reports a leading surrogate at the end of a string as an unexpected end of the
+    // escape pair, and a trailing surrogate (alone or first) or a leading one followed by a
+    // non-surrogate escape as a lone leading surrogate.
+    for (escape, expected_err) in [
+        (r"\ud800", "invalid symbol JSON: unexpected end of hex escape"),
+        (r"\udc00", "invalid symbol JSON: lone leading surrogate in hex escape"),
+        (r"\udc00\ud800", "invalid symbol JSON: lone leading surrogate in hex escape"),
+        (r"\ud800\u0041", "invalid symbol JSON: lone leading surrogate in hex escape"),
+    ] {
+        let mut files = documents();
+        files.remove("symbols/resistor.json");
+        files.remove("footprints/resistor.json");
+        let native = SYMBOL.replacen(r#""name": "Resistor""#, &format!(r#""name": "Bad {escape}""#), 1);
+        assert_ne!(native, SYMBOL, "fixture must contain the replaced name");
+        files.insert("symbols/resistor.pcrelease.json".into(), change.encode_record(&native).unwrap());
+        let source = NativeSource::load(&files).unwrap();
+        assert!(source.items().is_empty(), "expected refusal for {escape}");
+        assert!(source.problems().iter().any(|problem| problem.contains(expected_err)), "expected {expected_err:?} in {:?}", source.problems());
+    }
+    let mut files = documents();
+    files.remove("symbols/resistor.json");
+    files.remove("footprints/resistor.json");
+    let native = SYMBOL.replacen(r#""name": "Resistor""#, r#""name": "Good \ud83d\ude00""#, 1);
+    assert_ne!(native, SYMBOL, "fixture must contain the replaced name");
+    files.insert("symbols/resistor.pcrelease.json".into(), change.encode_record(&native).unwrap());
+    let source = NativeSource::load(&files).unwrap();
+    assert!(source.problems().is_empty(), "{:?}", source.problems());
+    assert_eq!(source.items().len(), 1);
+    assert_eq!(source.items()[0].name, "Good 😀");
 }
 
 /// Failed/stale placements and conflicting pinned definitions leave the exact project/history intact.
@@ -1492,4 +1623,84 @@ fn a_refresh_counts_the_replacement_in_place_of_the_old_source_and_an_over_budge
     assert!(matches!(&error, CommandError::CapExceeded(message) if message.contains("total library data")), "{error}");
     assert_eq!(catalog.inspect().as_array().unwrap().iter().find(|s| s["source"] == "a").unwrap()["name"], "A");
     assert!(searchable(&catalog, "lib-a") && searchable(&catalog, "lib-b"));
+}
+
+#[test]
+fn git_history_tracks_noted_revisions_through_refresh_restore_and_note_conflict() {
+    use crate::library::revision_change::{Change, Reason};
+
+    let plain_docs = documents();
+    let native_symbol = plain_docs["symbols/resistor.json"].clone();
+    let plain_source = NativeSource::load(&plain_docs).unwrap();
+    let plain_item = plain_source.items().iter().find(|item| item.key.kind == Kind::Symbol).unwrap();
+
+    let change_a = Change { reason: Reason::ErrorFix, note: "Fix datasheet pin label".into() };
+    let mut noted_docs = plain_docs.clone();
+    noted_docs.remove("symbols/resistor.json");
+    noted_docs.insert("symbols/resistor.pcrelease.json".into(), change_a.encode_record(&native_symbol).unwrap());
+
+    let origin = |commit: &str| GitOrigin {
+        origin: "[https://example.invalid/lib.git](https://example.invalid/lib.git)".into(),
+        commit: commit.repeat(40),
+        folder: String::new(),
+        snapshot_sha256: commit.repeat(64),
+    };
+
+    // Initial noted Git install exercises extend_git_history before install, succeeds without
+    // self-conflicting, and keeps the native-only item digest unchanged for project pins.
+    let mut initial = NativeSource::load(&noted_docs).unwrap();
+    initial.set_git_origin(origin("a"));
+    let noted_item = initial.items().iter().find(|item| item.key.kind == Kind::Symbol).unwrap();
+    let noted_source_digest = noted_item.source_digest_hex();
+    assert_eq!(noted_item.digest(), plain_item.digest());
+    assert_ne!(noted_source_digest, noted_item.digest());
+    let key = noted_item.key.clone();
+    let cached_history = initial.extend_git_history(GitHistory::default()).unwrap().clone();
+    assert!(cached_history.items.iter().any(|(k, h)| k == &key && h == &noted_source_digest));
+
+    let mut session = Session::default();
+    session.install_library_source("team", Arc::new(initial)).unwrap();
+    assert!(!session.libraries().conflicting(&key));
+
+    // Unchanged refresh carries the cached history cleanly.
+    let mut refresh = NativeSource::load(&noted_docs).unwrap();
+    refresh.set_git_origin(origin("b"));
+    assert_eq!(refresh.extend_git_history(cached_history.clone()).unwrap(), &cached_history);
+    session.install_library_source("team", Arc::new(refresh)).unwrap();
+    assert!(!session.libraries().conflicting(&key));
+
+    // Offline cache restore on a fresh session validates extend_git_history and installs cleanly.
+    let mut restored = NativeSource::load(&noted_docs).unwrap();
+    restored.set_git_origin(origin("a"));
+    assert_eq!(restored.extend_git_history(cached_history.clone()).unwrap(), &cached_history);
+    let mut offline = Session::default();
+    let mut deferred = BTreeMap::from([("team".into(), Arc::new(restored))]);
+    let errors = offline.restore_git_sources(&mut deferred);
+    assert!(errors.is_empty(), "{errors:?}");
+    assert!(deferred.is_empty());
+    assert!(!offline.libraries().conflicting(&key));
+
+    // Note-only mutation at the same address is refused both when extending history and on install.
+    let change_b = Change { reason: Reason::ErrorFix, note: "Different publisher note".into() };
+    let mut mutated_docs = plain_docs.clone();
+    mutated_docs.remove("symbols/resistor.json");
+    mutated_docs.insert("symbols/resistor.pcrelease.json".into(), change_b.encode_record(&native_symbol).unwrap());
+
+    let mut mutated = NativeSource::load(&mutated_docs).unwrap();
+    mutated.set_git_origin(origin("c"));
+    let err = mutated.extend_git_history(cached_history.clone()).unwrap_err();
+    assert!(err.contains("Conflicting Git revision"), "{err}");
+
+    let mut mutated_fresh = NativeSource::load(&mutated_docs).unwrap();
+    mutated_fresh.set_git_origin(origin("c"));
+    mutated_fresh.extend_git_history(GitHistory::default()).unwrap();
+    assert!(session.libraries().sources["team"].git_dispute()(&mutated_fresh).is_some());
+    let err = session.install_library_source("team", Arc::new(mutated_fresh)).unwrap_err();
+    assert!(matches!(&err, CommandError::InvalidParams(message) if message.contains("Conflicting Git revision")), "{err}");
+
+    // Dropping the note at the same address is also refused as a note-only mutation.
+    let mut unnoted = NativeSource::load(&plain_docs).unwrap();
+    unnoted.set_git_origin(origin("d"));
+    let err = unnoted.extend_git_history(cached_history).unwrap_err();
+    assert!(err.contains("Conflicting Git revision"), "{err}");
 }
