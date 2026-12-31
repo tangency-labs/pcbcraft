@@ -584,7 +584,10 @@ impl Session {
     /// Moving or resizing a sheet symbol, or moving one of its pins, is refused when a pin would
     /// join two established nets, unless `join_nets` is true; see [`Project::review_sheet_pins`].
     /// Creating a child allocates its occurrence; reparenting retains the existing occurrence ID.
-    pub(super) fn edit_hierarchy(&mut self, id: &str, params: &Value) -> Result<(), CommandError> {
+    /// Returns the new sheet and its sheet symbol for `schematic.create_sheet` and the new label
+    /// for `schematic.add_hierarchical_label`, once the edit has committed; every other edit,
+    /// including one that changes nothing, returns `None`.
+    pub(super) fn edit_hierarchy(&mut self, id: &str, params: &Value) -> Result<Option<Created>, CommandError> {
         self.check_revision(params)?;
         let mut project = self.open_project()?.clone();
         let object = params.get("id").and_then(Value::as_str).and_then(|s| {
@@ -596,6 +599,7 @@ impl Session {
                 y_nm: params["y_nm"].as_i64().ok_or_else(|| CommandError::InvalidParams("missing y_nm".into()))?,
             })
         };
+        let mut created = None;
         match id {
             PLACE_SHEET | CREATE_CHILD => {
                 let child = if id == CREATE_CHILD {
@@ -614,6 +618,9 @@ impl Session {
                     project.resolve_sheet(params["child"].as_str())?
                 };
                 let block = SheetSymbol { id: self.next_object_id()?, child: child.sheet, at: at()?, size: None };
+                if id == CREATE_CHILD {
+                    created = Some(Created::Sheet { sheet: child.sheet, sheet_symbol: block.id });
+                }
                 Arc::make_mut(&mut project.sheet_mut().subsheets).push(block);
             }
             RESIZE_SHEET => {
@@ -629,7 +636,7 @@ impl Session {
                     .find(|b| Some(b.id) == object)
                     .ok_or_else(|| CommandError::NotFound("unknown sheet symbol on this sheet".into()))?;
                 if block.at == point && project.sheet_symbol_size(block) == size {
-                    return Ok(());
+                    return Ok(None);
                 }
                 project = project.resized_sheet_symbol(address, point, size)?;
                 project.review_sheet_pins(self.open_project()?, crate::wire::Landing::from_params(params))?;
@@ -638,7 +645,7 @@ impl Session {
                 let next = project.moved_sheet_pin(params["id"].as_str().unwrap_or_default(), params["pin"].as_str().unwrap_or_default(), at()?)?;
                 // An unchanged position shares the sheet records: no revision, no history step.
                 if Arc::ptr_eq(&next.sheets, &project.sheets) {
-                    return Ok(());
+                    return Ok(None);
                 }
                 next.review_sheet_pins(&project, crate::wire::Landing::from_params(params))?;
                 project = next;
@@ -652,7 +659,7 @@ impl Session {
                 if id == MOVE_SHEET {
                     let point = at()?;
                     if project.subsheets[index].at == point {
-                        return Ok(());
+                        return Ok(None);
                     }
                     project = project.moved_hierarchy(params["id"].as_str().unwrap_or_default(), point)?;
                     project.review_sheet_pins(self.open_project()?, crate::wire::Landing::from_params(params))?;
@@ -717,7 +724,7 @@ impl Session {
                 if let Some(index) = existing {
                     let old = &project.labels[index];
                     if *old == label {
-                        return Ok(());
+                        return Ok(None);
                     }
                     if old.name != label.name && !label.imported_aliases.is_empty() {
                         let old_name = old.name.clone();
@@ -732,6 +739,7 @@ impl Session {
                     }
                     Arc::make_mut(&mut project.sheet_mut().labels)[index] = label;
                 } else {
+                    created = Some(Created::Label(label.id));
                     Arc::make_mut(&mut project.sheet_mut().labels).push(label);
                 }
             }
@@ -759,7 +767,7 @@ impl Session {
             sheet.connectivity = Arc::default();
         }
         self.change(project)?;
-        Ok(())
+        Ok(created)
     }
 }
 

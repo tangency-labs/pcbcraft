@@ -488,11 +488,17 @@ fn board_net_query_omits_pad_contact_short_with_or_without_assigned_via() {
             )
             .unwrap();
         }
+        let intent = s.project().unwrap().accepted_net_memberships();
         for name in ["LOCAL", "OTHER"] {
             let result = s.query_board_objects(target, &format!("net = {}", json!(name))).unwrap();
             assert!(!result.objects.iter().any(|object| object.id == track), "shorted track matched {name} (remote via: {expected_via})");
+            let index = *intent.names.iter().find(|(_, net_name)| net_name.as_str() == name).unwrap().0;
+            let selection = view(&s).resolve_connectivity(crate::board::connectivity_selection::Target::Net { index }).unwrap();
+            assert!(!selection.items.tracks.contains(&track), "shorted track selected for {name} (remote via: {expected_via})");
             if expected_via && name == "LOCAL" {
-                assert!(result.objects.iter().any(|object| object.id == view(&s).vias()[0].id));
+                let via_id = view(&s).vias()[0].id;
+                assert!(result.objects.iter().any(|object| object.id == via_id));
+                assert!(selection.items.vias.contains(&via_id));
             }
         }
     }
