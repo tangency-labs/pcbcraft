@@ -510,6 +510,24 @@ impl Project {
         )
     }
 
+    /// A child port can join passing wires, while its projected parent pin
+    /// connects through an explicit wire endpoint or a coincident scalar marker.
+    fn scalar_port_connected(&self, label: &Label) -> bool {
+        let end = WireEndpoint::Label(label.id);
+        let pin = WireEndpoint::SheetPin(label.id);
+        if self.touches_scalar_contact(end, label.at)
+            || self.sheets.iter().any(|s| s.wires.iter().any(|wire| wire.endpoints.contains(&end) || wire.endpoints.contains(&pin)))
+        {
+            return true;
+        }
+        let Some(parent) = self.parent_sheet(self.sheet_target()).and_then(|target| self.for_sheet(target)) else {
+            return false;
+        };
+        parent
+            .endpoint_position(pin)
+            .is_some_and(|at| parent.wire_markers().any(|(marker, _, point, _)| point == at && !matches!(marker, WireEndpoint::Label(_))))
+    }
+
     /// Resolve all sheets through explicit parent/child pins and scoped named anchors.
     /// Hierarchical names alone do not join unrelated sheets; global/power labels do.
     pub fn electrical_connectivity(&self) -> Connectivity {
@@ -760,14 +778,7 @@ impl Session {
                 };
                 if let Some(index) = existing {
                     let old = &project.labels[index];
-                    if label.bus
-                        && !old.bus
-                        && project.sheets.iter().any(|s| {
-                            s.wires.iter().any(|wire| {
-                                wire.endpoints.contains(&WireEndpoint::Label(old.id)) || wire.endpoints.contains(&WireEndpoint::SheetPin(old.id))
-                            })
-                        })
-                    {
+                    if label.bus && !old.bus && project.scalar_port_connected(old) {
                         return Err(CommandError::InvalidParams(
                             "disconnect scalar wires on both sheets before converting this port to a bus".into(),
                         ));

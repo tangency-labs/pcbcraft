@@ -971,7 +971,12 @@ fn a_sheet_pin_outside_the_bus_is_not_a_member() {
 
 /// Place one bus port on a new child with its pin on the left edge.
 fn port_fixture(s: &mut Session, owner: SheetTarget, x: i64, title: &str, name: &str) -> (SheetTarget, Point) {
-    apply(s, hierarchy::CREATE_CHILD, json!({"sheet":owner.id(),"name":title,"x_nm":x,"y_nm":0}));
+    port_fixture_at(s, owner, x, 0, title, name)
+}
+
+/// Position a child at a chosen row so independent trunks can reach its bus pin.
+fn port_fixture_at(s: &mut Session, owner: SheetTarget, x: i64, y: i64, title: &str, name: &str) -> (SheetTarget, Point) {
+    apply(s, hierarchy::CREATE_CHILD, json!({"sheet":owner.id(),"name":title,"x_nm":x,"y_nm":y}));
     let child = s.project().unwrap().sheets().find(|sh| sh.name == title).unwrap().target;
     apply(s, hierarchy::ADD_LABEL, json!({"sheet":child.id(),"name":name,"bus":true,"direction":"input","x_nm":0,"y_nm":4*G}));
     let view = s.project().unwrap().for_sheet(owner).unwrap();
@@ -1121,5 +1126,148 @@ fn nested_bus_port_only_passes_the_declared_pair() {
         assert_eq!(inspect_sheet(&mut s, main)["groups"][0]["status"], "label_conflict");
         s.apply("edit.undo", &Value::Null).unwrap();
         verify(s.project().unwrap(), true);
+    }
+}
+
+/// A breakout ending on a scalar child pin must reach the sibling's bus member
+/// even when the parent has no ordinary D0 label to act as a contact.
+#[test]
+fn projected_scalar_member_reaches_bus_port() {
+    let (mut s, parent, child, _, _) = sheet_pin_fixture(["D0", "D1"]);
+    let (sink, pin) = port_fixture(&mut s, parent, -40 * G, "Sink", "D[0..1]");
+    let member = local_member(&mut s, sink, "D0", 20 * G);
+    let view = s.project().unwrap().for_sheet(parent).unwrap();
+    let end = view.buses()[0].ends().next().unwrap();
+    let mut points = vec![pin];
+    if pin.y_nm != end.y_nm {
+        points.push(Point { x_nm: pin.x_nm, y_nm: end.y_nm });
+    }
+    points.push(end);
+    apply(&mut s, DRAW, json!({"sheet":parent.id(),"points":points}));
+    let report = inspect_sheet(&mut s, parent);
+    assert_eq!(report["entries"][0]["status"], "connected", "{report}");
+    let project = s.project().unwrap();
+    let pins = project.for_sheet(child).unwrap();
+    let graph = project.electrical_connectivity();
+    let net = graph.net_for(member).unwrap();
+    assert!(net.contains(&pins.symbols()[0].terminals()[0]));
+    assert!(!net.contains(&pins.symbols()[1].terminals()[0]));
+}
+
+/// A scalar port at a crossing joins both wires even without an explicit endpoint.
+#[test]
+fn crossing_port_cannot_become_a_bus() {
+    let mut s = session();
+    let main = s.project().unwrap().sheet_target();
+    for (from, to) in [(point(0, 10 * G), point(20 * G, 10 * G)), (point(10 * G, 0), point(10 * G, 20 * G))] {
+        apply(&mut s, DRAW_WIRE, json!({"from":from,"to":to,"bends":[]}));
+    }
+    let mut params = json!({"sheet":main.id(),"name":"D[0..1]","direction":"input","x_nm":10*G,"y_nm":10*G});
+    apply(&mut s, hierarchy::ADD_LABEL, params.clone());
+    let before = s.snapshot().unwrap();
+    let id = before.hierarchical_labels()[0].id;
+    assert!(before.wires().iter().all(|wire| !wire.endpoints().contains(&WireEndpoint::Label(id))));
+    params["id"] = json!(format!("label-{id}"));
+    params["expected_revision"] = json!(s.revision());
+    params["bus"] = json!(true);
+    let err = s.execute(hierarchy::EDIT_LABEL, &params).unwrap_err();
+    assert!(err.to_string().contains("disconnect scalar"), "{err}");
+    assert!(std::sync::Arc::ptr_eq(&before, &s.snapshot().unwrap()));
+}
+
+/// Whole-sheet isolation must preserve the member name used by the copied child pin.
+#[test]
+fn copied_sheet_keeps_projected_bus_members_connected() {
+    for labeled in [false, true] {
+        let mut source = session();
+        let main = source.project().unwrap().sheet_target();
+        let (sink, pin) = port_fixture(&mut source, main, 20 * G, "Receiver", "D[0..1]");
+        let left = local_member(&mut source, main, "D0", 20 * G);
+        let right = local_member(&mut source, sink, "D0", 20 * G);
+        apply(&mut source, DRAW, json!({"sheet":main.id(),"points":[pin,point(pin.x_nm-10*G,pin.y_nm)]}));
+        if labeled {
+            apply(&mut source, net_labels::ADD, json!({"sheet":main.id(),"name":"D[0..1]","style":"bus","x_nm":pin.x_nm-10*G,"y_nm":pin.y_nm}));
+        }
+        assert!(source.project().unwrap().electrical_connectivity().net_for(left).unwrap().contains(&right));
+        let block = apply(&mut source, "schematic.capture_block", json!({"sheet":main.id(),"name":"Interface"}));
+        let mut target = session();
+        apply(&mut target, "schematic.insert_block", json!({"text":block["block"],"x_nm":0,"y_nm":0}));
+        let project = target.project().unwrap();
+        let pins: Vec<_> = project.all_symbols().map(|symbol| symbol.terminals()[0]).collect();
+        assert_eq!(pins.len(), 2);
+        assert!(project.electrical_connectivity().net_for(pins[0]).unwrap().contains(&pins[1]));
+    }
+}
+
+/// A scalar label directly on the projected pin makes a parent-side contact
+/// even when the child and the parent have no explicit wires.
+#[test]
+fn parent_label_blocks_scalar_port_conversion() {
+    let mut s = session();
+    let main = s.project().unwrap().sheet_target();
+    apply(&mut s, hierarchy::CREATE_CHILD, json!({"sheet":main.id(),"name":"Input","x_nm":0,"y_nm":0}));
+    let project = s.project().unwrap();
+    let child = project.child_sheet(project.sheet_symbols()[0].id).unwrap();
+    let mut params = json!({"sheet":child.id(),"name":"D[0..1]","direction":"input","x_nm":0,"y_nm":0});
+    apply(&mut s, hierarchy::ADD_LABEL, params.clone());
+    let view = s.project().unwrap().for_sheet(main).unwrap();
+    let pin = view.sheet_pins(&view.sheet_symbols()[0]).next().unwrap();
+    apply(&mut s, net_labels::ADD, json!({"sheet":main.id(),"name":"ENABLE","style":"local","x_nm":pin.at.x_nm,"y_nm":pin.at.y_nm}));
+    params["id"] = json!(format!("label-{}", pin.label.id));
+    params["bus"] = json!(true);
+    params["expected_revision"] = json!(s.revision());
+    let before = s.snapshot().unwrap();
+    let err = s.execute(hierarchy::EDIT_LABEL, &params).unwrap_err();
+    assert!(err.to_string().contains("disconnect scalar"), "{err}");
+    assert!(std::sync::Arc::ptr_eq(&before, &s.snapshot().unwrap()));
+}
+
+/// Host geometry can bridge two copied terminals even though neither end of
+/// the resulting electrical edge belongs to the host. An internal bridge is valid.
+#[test]
+fn host_trunk_must_not_short_copied_bus_ports() {
+    for internal in [false, true] {
+        let mut source = session();
+        let root = source.project().unwrap().sheet_target();
+        let mut anchors = Vec::new();
+        for (title, name, y) in [("First", "D[0..1]", 4 * G), ("Second", "D[1..0]", 24 * G)] {
+            let (child, pin) = port_fixture_at(&mut source, root, 28 * G, y - 4 * G, title, name);
+            local_member(&mut source, child, "D0", 40 * G);
+            let at = Point { x_nm: 0, y_nm: y };
+            apply(&mut source, hierarchy::ADD_LABEL, json!({"sheet":root.id(),"name":name,"bus":true,"direction":"input","x_nm":0,"y_nm":y}));
+            apply(&mut source, DRAW, json!({"sheet":root.id(),"points":[at,pin]}));
+            anchors.push(at);
+        }
+        if internal {
+            apply(&mut source, DRAW, json!({"sheet":root.id(),"points":anchors}));
+        }
+        let block = apply(&mut source, "schematic.capture_block", json!({"sheet":root.id(),"name":"Receiver"}));
+        let mut target = session();
+        let mut params = json!({"text":block["block"],"x_nm":0,"y_nm":0});
+        apply(&mut target, "schematic.insert_block", params.clone());
+        let project = target.project().unwrap();
+        let terminals: Vec<_> = project.all_symbols().map(|s| s.terminals()[0]).collect();
+        assert_eq!(terminals.len(), 2);
+        assert_eq!(project.electrical_connectivity().net_for(terminals[0]).unwrap().contains(&terminals[1]), internal);
+        let pins: Vec<_> = project.sheet_pins(&project.sheet_symbols()[0]).map(|p| p.at).collect();
+        assert_eq!(pins.len(), 2);
+        let mut host = session();
+        apply(&mut host, DRAW, json!({"points":pins}));
+        let before = host.snapshot().unwrap();
+        params["expected_revision"] = json!(host.revision());
+        for dry in [true, false] {
+            params["dry_run"] = json!(dry);
+            let result = host.execute("schematic.insert_block", &params);
+            if internal {
+                result.unwrap();
+            } else {
+                assert!(
+                    matches!(&result, Err(CommandError::InvalidParams(message)) if message.contains("merge copied electrical groups")),
+                    "expected the host short to be rejected (dry_run={dry}), got {:?}",
+                    result.map(|_| ())
+                );
+                assert!(std::sync::Arc::ptr_eq(&before, &host.snapshot().unwrap()));
+            }
+        }
     }
 }

@@ -25,6 +25,29 @@ fn qualify(path: &str, local: &str) -> String {
     }
 }
 
+/// Stop at structural braces or whitespace outside scalar text expressions.
+/// Formatting and variable references retain their complete spelling, including
+/// nested braces and any literal brackets inside them.
+fn item_token(token: &str) -> Result<(usize, bool), String> {
+    let mut depth = 0;
+    let mut brackets = false;
+    for (index, ch) in token.char_indices() {
+        match ch {
+            '{' if depth > 0 || pcbcraft_text::text_brace(token, index) => depth += 1,
+            '}' if depth > 0 => depth -= 1,
+            _ if depth > 0 => {}
+            '[' | ']' => brackets = true,
+            '{' | '}' => return Ok((index, brackets)),
+            _ if ch.is_whitespace() => return Ok((index, brackets)),
+            _ => {}
+        }
+    }
+    if depth > 0 {
+        return Err("missing closing brace in a bus member's text expression".into());
+    }
+    Ok((token.len(), brackets))
+}
+
 impl Declaration {
     /// Return all explicitly declared bus names, including qualified ranges.
     /// A plain range has no subgroups and retains its original grammar.
@@ -54,14 +77,14 @@ impl Declaration {
     /// the entire declaration and bound recursion even for untrusted input.
     fn read_item(&mut self, rest: &mut &str, path: &str, depth: usize) -> Result<(), String> {
         let token = *rest;
-        let len = token.find(|c: char| c == '{' || c == '}' || c.is_whitespace()).unwrap_or(token.len());
+        let (len, brackets) = item_token(token)?;
         let (local, tail) = token.split_at(len);
         let start = self.members.len();
         if let Some(body) = tail.strip_prefix('{') {
             if depth >= 16 {
                 return Err("a bus accepts at most 16 levels of groups".into());
             }
-            if local.contains(['[', ']']) {
+            if brackets {
                 return Err("a group prefix cannot contain brackets".into());
             }
             let qualified = qualify(path, local);
@@ -92,7 +115,7 @@ impl Declaration {
                 return Err("use a bus group such as USB{DP DM}".into());
             }
             *rest = tail;
-            if local.contains(['[', ']']) {
+            if brackets {
                 let names = vector(local)?;
                 self.members.extend(names.iter().map(|n| qualify(path, n)));
                 self.subgroups.push(Subgroup { name: qualify(path, local), range: start..self.members.len() });

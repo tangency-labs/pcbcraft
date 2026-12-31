@@ -447,6 +447,14 @@ fn copied_sheet_anchors(context: &Project, view: &Project, original: Option<&Sch
     for label in view.hierarchical_labels().iter().skip(old_labels).filter(|l| l.bus) {
         anchors.extend(crate::net_labels::bus::members(&label.name).unwrap_or_default());
     }
+    // Only copied sheet symbols expose child members to this fragment. A pre-existing
+    // destination pin must not prevent isolation of an unrelated copied local label.
+    let old_blocks = original.map_or(0, |sheet| sheet.subsheets.len());
+    for block in view.sheet_symbols().iter().skip(old_blocks) {
+        for pin in view.sheet_pins(block).filter(|pin| pin.label.bus) {
+            anchors.extend(crate::net_labels::bus::members(&pin.label.name).unwrap_or_default());
+        }
+    }
     if original.is_none() {
         for label in view.net_labels().iter().filter(|l| l.style == crate::net_labels::Style::Bus && l.name.ends_with('}')) {
             anchors.extend(crate::net_labels::bus::members(&label.name).unwrap_or_default());
@@ -946,14 +954,17 @@ impl HostContacts {
 /// Compare the remapped copy before and after geometric contact with the host. Both graphs
 /// use the final references and page bindings, including intended global and power joins.
 /// The remapper allocates every copied endpoint at or above `first_id`; the host is below it.
-fn check_placement_contacts(next: &Project, first_id: u64) -> Result<(), CommandError> {
+fn check_placement_contacts(destination: &Project, next: &Project, first_id: u64) -> Result<(), CommandError> {
     use crate::WireEndpoint::*;
     let copied = |end| match end {
         Terminal(pin) => pin.symbol >= first_id,
         Junction(id) | Label(id) | NetLabel(id) | SheetPin(id) => id >= first_id,
     };
-    let mut touches_host = false;
-    let isolated = next.topology_with_contacts(None, |a, b| {
+    // A host bus can connect two copied pins without any scalar endpoint
+    // crossing the boundary. Compare the graphs whenever this sheet has a
+    // trunk and an interface, even if the scalar filter sees no contact.
+    let mut touches_host = !destination.buses.is_empty() && next.bus_ports().next().is_some();
+    let isolated = next.topology_with_contacts(Some(destination), |a, b| {
         let crosses = copied(a) != copied(b);
         touches_host |= crosses;
         !crosses
@@ -1109,7 +1120,7 @@ impl Session {
             return Err(invalid("inserting this block would change an existing electrical name; use a literal net name"));
         }
         check_copied_groups(&source, &source_pages, &destination, &next)?;
-        check_placement_contacts(&next, first_id)?;
+        check_placement_contacts(&destination, &next, first_id)?;
         let mut next = validate_candidate(next)?;
         next.sheet_index = 0;
         let prepared = self.prepare_change(next)?;
