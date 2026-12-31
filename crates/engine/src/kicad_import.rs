@@ -21,6 +21,7 @@
 pub mod board;
 mod buses;
 mod drawings;
+mod flag_stubs;
 pub mod hierarchy;
 mod net_classes;
 mod notes;
@@ -563,10 +564,38 @@ fn import_sheet(
         return Err(Blocked::Refused(refusals, report));
     }
 
+    // Without its flag, a wire that only led to one would dangle, and its label would name nothing.
+    let entry_ends = bus_plan.entry_wire_ends();
+    let pruned = if flags.is_empty() {
+        None
+    } else {
+        let mut held: BTreeSet<Point> = entry_ends.iter().chain(&interface_pins).copied().collect();
+        held.extend(interface_labels.iter().map(|(_, at)| *at));
+        held.extend(moved.iter().flat_map(|pin| [pin.from, pin.to]));
+        for symbol in &schematic.symbols {
+            held.extend(pins_of(symbol, &pins)?.into_iter().map(|(_, at)| at));
+        }
+        let mut ends = BTreeSet::new();
+        for flag in &flags {
+            ends.extend(pins_of(flag, &pins)?.into_iter().map(|(_, at)| at));
+        }
+        flag_stubs::prune(&schematic, &segments, &ends, &held, &interface_labels)
+    };
+    // The nets are checked against the sheet as read, so leaving out a stub can never change them.
+    let (source, source_segments) = (&schematic, &segments);
+    let (schematic, segments) = match &pruned {
+        Some(pruned) => {
+            report.add("wire stubs that only led to a power flag left out", pruned.stubs);
+            report.add("labels that only named a left-out power flag's wire left out", pruned.labels);
+            (&pruned.schematic, &pruned.segments)
+        }
+        None => (&schematic, &segments),
+    };
+
     let mut builder = Builder::new(name, &converted, scope)?;
-    let placed = builder.place(&schematic, &converted, &pins, &poses, placement, &mut report, progress)?;
-    hierarchy::check_stubs(&schematic, moved, &placed, &interface_pins, &interface_labels)?;
-    builder.wire(&schematic, &segments, &placed, &converted, &pins, &bus_plan.entry_wire_ends(), &mut report, progress)?;
+    let placed = builder.place(schematic, &converted, &pins, &poses, placement, &mut report, progress)?;
+    hierarchy::check_stubs(schematic, moved, &placed, &interface_pins, &interface_labels)?;
+    builder.wire(schematic, segments, &placed, &converted, &pins, &entry_ends, &mut report, progress)?;
     progress(Progress::CheckSchematic);
     let room = crate::sheet_text::MAX_TEXTS.saturating_sub(builder.project()?.texts().len());
     builder.notes(&notes::notes(&schematic.texts, &schematic.text_boxes, room, &mut report))?;
@@ -575,23 +604,23 @@ fn import_sheet(
     builder.buses(&bus_plan, &mut report)?;
     builder.page(schematic.paper.as_ref(), &mut report)?;
     let project = builder.session.snapshot().ok_or_else(|| CommandError::InvalidParams("the imported project is missing".into()))?;
-    let project = select_functions(project, &schematic, &placed, &pins, &mut functions, &mut report);
+    let project = select_functions(project, schematic, &placed, &pins, &mut functions, &mut report);
     let groups = if hierarchical {
         let sheet = builder.project()?;
         // The expected nets come from the authored wiring, without the stubs of moved pins.
         let without_stubs;
         let authored = if moved.is_empty() {
-            &segments
+            source_segments
         } else {
-            let wires = &schematic.wires[..schematic.wires.len().saturating_sub(moved.len())];
+            let wires = &source.wires[..source.wires.len().saturating_sub(moved.len())];
             without_stubs = wiring::segments(&wires.iter().map(|w| w.points.clone()).collect::<Vec<_>>())
                 .map_err(|_| CommandError::InvalidParams("a source wire is diagonal".into()))?;
             &without_stubs
         };
-        hierarchy::source_nets(&schematic, authored, &placed, &converted, &sheet, &interface_labels, moved)?
+        hierarchy::source_nets(source, authored, &placed, &converted, &sheet, &interface_labels, moved)?
     } else {
-        check_nets(&schematic, &segments, &placed, &converted, &project)?;
-        hierarchy::source_nets(&schematic, &segments, &placed, &converted, &project, &[], &[])?
+        check_nets(source, source_segments, &placed, &converted, &project)?;
+        hierarchy::source_nets(source, source_segments, &placed, &converted, &project, &[], &[])?
     };
     Ok((Imported { project, report }, groups))
 }
