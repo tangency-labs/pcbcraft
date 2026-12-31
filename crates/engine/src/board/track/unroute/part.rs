@@ -274,12 +274,14 @@ async fn plan<'a>(view: BoardView<'a>, footprint: &str) -> Result<Planned<'a>, C
                 // multi-attachment detours are not blamed when they did not block detachment.
                 if reserve_paths(&contacts, &island, retained, &no_removals, &mut parent, &mut protected).await {
                     let mut unlocked_cut = exclusive_arms(&contacts, &lands, tracks, vias, &island, &protected, selected).await;
-                    // A via can survive pruning through contact with a retained pad yet its lock
-                    // can change the junction test and prevent the pad-side track from being cut.
+                    // Any locked track or via that is unprotected in the unlocked plan (including a
+                    // surviving pad via or a foreign stub separated by `retained_contacts`) can still
+                    // change the real plan's junction test and prevent detachment; `blocks` probes
+                    // discard the harmless ones.
                     let mut arm_locks = BTreeSet::new();
                     for &node in &island {
                         yield_unit().await;
-                        if is_locked(node) && (unlocked_cut.contains(&node) || (node >= via_start && protected.get(node) == Some(&false))) {
+                        if is_locked(node) && protected.get(node) == Some(&false) {
                             arm_locks.insert(node);
                         }
                     }
@@ -378,6 +380,30 @@ async fn plan<'a>(view: BoardView<'a>, footprint: &str) -> Result<Planned<'a>, C
                                 }
                             }
                         }
+                        // If no unprotected lock in `comp` accounted for the blockage (for instance
+                        // when a lock elsewhere in the island shifted the reserved-path root), fall
+                        // back across all locked items in the island so `lock_blocked` never omits
+                        // the blocking lock.
+                        if blockers.is_empty() {
+                            let mut fallback = BTreeSet::new();
+                            for &node in &island {
+                                yield_unit().await;
+                                if is_locked(node) {
+                                    fallback.insert(node);
+                                }
+                            }
+                            if !fallback.is_empty() && blocks(&fallback).await {
+                                let mut free = BTreeSet::new();
+                                for item in fallback {
+                                    yield_unit().await;
+                                    free.insert(item);
+                                    if blocks(&free).await {
+                                        free.remove(&item);
+                                        blockers.insert(item);
+                                    }
+                                }
+                            }
+                        }
                         for member in blockers {
                             yield_unit().await;
                             if let Some(track) = track(member) {
@@ -386,8 +412,6 @@ async fn plan<'a>(view: BoardView<'a>, footprint: &str) -> Result<Planned<'a>, C
                                 locked_vias.insert(via.id);
                             }
                         }
-                        // The real versus unlocked cut proves blockage independently of
-                        // whether a particular lock could be isolated as a witness.
                         lock_blocked.push(LockBlocked {
                             net,
                             name: net_name(net),
@@ -673,7 +697,10 @@ async fn exclusive_arms(
             boundary.remove(&node);
         }
         let needs_junction = boundary.len() > 1 || boundary.first_key_value().is_some_and(|(&node, _)| track(node).is_some());
-        if needs_junction && !one_junction(contacts, lands, tracks, vias, &boundary).await {
+        if needs_junction
+            && !one_junction(contacts, lands, tracks, vias, &boundary).await
+            && !one_pad_junction(contacts, lands, tracks, vias, &boundary).await
+        {
             continue;
         }
         let mut touches_selected = false;
@@ -702,7 +729,213 @@ async fn exclusive_arms(
             }
         }
     }
+    // When an arm's last bend lies inside a retained pad, `shares_retained_contact` stops the
+    // walk before the short pad-interior jog. Absorb such a jog into `cut` when it lies wholly
+    // inside that pad, shares a non-center vertex with a cut track, and touches no other pad,
+    // via, or kept unprotected copper.
+    if !cut.is_empty() {
+        let mut extra = Vec::new();
+        for &node in island {
+            yield_unit().await;
+            if node < pads || node >= via_start || protected.get(node) != Some(&false) || cut.contains(&node) {
+                continue;
+            }
+            let Some(jog) = track(node) else { continue };
+            let mut pad_anchor = None;
+            let mut pad_land = None;
+            let mut touches_other_copper = false;
+            let mut shared_vertices = Vec::new();
+            let mut protected_tracks = Vec::new();
+            for neighbor in contacts.contacts(node, false).await {
+                yield_unit().await;
+                if neighbor < pads {
+                    if protected.get(neighbor) != Some(&true) {
+                        touches_other_copper = true;
+                        break;
+                    }
+                    let group = contacts.pad_nodes(neighbor).min().unwrap_or(neighbor);
+                    if pad_anchor.is_some_and(|existing| existing != group) {
+                        touches_other_copper = true;
+                        break;
+                    }
+                    pad_anchor = Some(group);
+                    if contacts.contours[neighbor].covers_point(jog.start) && contacts.contours[neighbor].covers_point(jog.end) {
+                        pad_land = Some(neighbor);
+                    }
+                } else if cut.contains(&neighbor) {
+                    if let Some(arm) = track(neighbor) {
+                        for vertex in [jog.start, jog.end] {
+                            if (vertex == arm.start || vertex == arm.end) && !shared_vertices.contains(&vertex) {
+                                shared_vertices.push(vertex);
+                            }
+                        }
+                    }
+                } else if protected.get(neighbor) == Some(&true) && neighbor < via_start {
+                    protected_tracks.push(neighbor);
+                } else {
+                    touches_other_copper = true;
+                    break;
+                }
+            }
+            let Some(land) = pad_land else { continue };
+            if touches_other_copper || shared_vertices.is_empty() {
+                continue;
+            }
+            let mut kept_endpoints = Vec::new();
+            for kept_track in protected_tracks {
+                yield_unit().await;
+                if !routed_contact(&contacts.layers, &contacts.bounds, &contacts.contours, kept_track, land) {
+                    touches_other_copper = true;
+                    break;
+                }
+                if let Some(t) = track(kept_track) {
+                    kept_endpoints.push(t.start);
+                    kept_endpoints.push(t.end);
+                }
+            }
+            if !touches_other_copper
+                && shared_vertices.into_iter().any(|vertex| vertex != lands[land].center && !kept_endpoints.contains(&vertex))
+            {
+                extra.push(node);
+            }
+        }
+        for node in extra {
+            yield_unit().await;
+            cut.insert(node);
+        }
+    }
     cut
+}
+
+/// Accept a boundary anchored at one retained physical pad when every other boundary track
+/// or via also touches that pad and every arm contact with it lies within the pad's copper.
+/// Distinct pads, tracks not touching the pad, and contacts outside the pad (such as
+/// parallel overlaps or two-site detours) remain refused.
+async fn one_pad_junction(contacts: &Contacts, lands: &[Land], tracks: &[Track], vias: &[Via], boundary: &BTreeMap<usize, Vec<usize>>) -> bool {
+    let pads = lands.len();
+    let mut pad_anchor = None;
+    for (&node, hits) in boundary {
+        yield_unit().await;
+        if node < pads {
+            if hits.iter().any(|&hit| hit < pads) {
+                return false;
+            }
+            let group = contacts.pad_nodes(node).min().unwrap_or(node);
+            if pad_anchor.is_some_and(|existing| existing != group) {
+                return false;
+            }
+            pad_anchor = Some(group);
+        }
+    }
+    let Some(pad_anchor) = pad_anchor else {
+        return false;
+    };
+    let mut pad_lands = Vec::new();
+    for land in contacts.pad_nodes(pad_anchor) {
+        yield_unit().await;
+        pad_lands.push(land);
+    }
+    for (&node, hits) in boundary {
+        yield_unit().await;
+        if node < pads {
+            continue;
+        }
+        let mut touching_lands = Vec::new();
+        for &land in &pad_lands {
+            yield_unit().await;
+            if routed_contact(&contacts.layers, &contacts.bounds, &contacts.contours, node, land) {
+                touching_lands.push(land);
+            }
+        }
+        if touching_lands.is_empty() {
+            return false;
+        }
+        for &hit in hits {
+            yield_unit().await;
+            if hit < pads {
+                return false;
+            }
+            let mut covered = false;
+            for &land in &touching_lands {
+                yield_unit().await;
+                if shares_layer(contacts.layers[hit].as_ref(), contacts.layers[land].as_ref())
+                    && hit_within_pad(&contacts.contours[land], lands, tracks, vias, node, hit)
+                {
+                    covered = true;
+                    break;
+                }
+            }
+            if !covered {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn copper_capsule(lands: &[Land], tracks: &[Track], vias: &[Via], node: usize) -> Option<([Point; 2], f64)> {
+    let pads = lands.len();
+    if let Some(track) = node.checked_sub(pads).and_then(|index| tracks.get(index)) {
+        Some(([track.start, track.end], track.width_nm as f64 / 2.0))
+    } else if let Some(via) = node.checked_sub(pads + tracks.len()).and_then(|index| vias.get(index)) {
+        Some(([via.at, via.at], via.diameter_nm as f64 / 2.0))
+    } else {
+        None
+    }
+}
+
+fn closest_point_on_segment(p: (f64, f64), [a, b]: [Point; 2]) -> (f64, f64) {
+    let (ax, ay) = (a.x_nm as f64, a.y_nm as f64);
+    let (dx, dy) = ((b.x_nm - a.x_nm) as f64, (b.y_nm - a.y_nm) as f64);
+    let len2 = dx * dx + dy * dy;
+    let t = if len2 > 0.0 { (((p.0 - ax) * dx + (p.1 - ay) * dy) / len2).clamp(0.0, 1.0) } else { 0.0 };
+    (ax + t * dx, ay + t * dy)
+}
+
+fn contact_witness_point(p: (f64, f64), r_p: f64, seg_q: [Point; 2], r_q: f64) -> Point {
+    let q = closest_point_on_segment(p, seg_q);
+    let (dx, dy) = (q.0 - p.0, q.1 - p.1);
+    let dist = dx.hypot(dy);
+    let (x, y) = if dist <= 1e-9 {
+        p
+    } else {
+        let low = (dist - r_q).max(0.0);
+        let high = r_p.min(dist);
+        let frac = 0.5 * (low + high) / dist;
+        (p.0 + dx * frac, p.1 + dy * frac)
+    };
+    Point { x_nm: x.round() as i64, y_nm: y.round() as i64 }
+}
+
+fn interval_within_pad(pad_contour: &PadContour, seg_a: [Point; 2], r_a: f64, seg_b: [Point; 2], r_b: f64) -> bool {
+    let (t0, t1) = if seg_a[0] == seg_a[1] {
+        (0.0, 0.0)
+    } else {
+        crate::board::geometry::proximity_interval(seg_a, seg_b, r_a + r_b).unwrap_or_else(|| {
+            let t = crate::board::geometry::closest_station(seg_a, seg_b);
+            (t, t)
+        })
+    };
+    let sample = |t: f64| {
+        let p = (
+            seg_a[0].x_nm as f64 + t * (seg_a[1].x_nm - seg_a[0].x_nm) as f64,
+            seg_a[0].y_nm as f64 + t * (seg_a[1].y_nm - seg_a[0].y_nm) as f64,
+        );
+        contact_witness_point(p, r_a, seg_b, r_b)
+    };
+    pad_contour.covers_point(sample(t0))
+        && pad_contour.covers_point(sample(t1))
+        && (t0 == t1 || pad_contour.covers_point(sample(0.5 * (t0 + t1))))
+}
+
+fn hit_within_pad(pad_contour: &PadContour, lands: &[Land], tracks: &[Track], vias: &[Via], protected_node: usize, hit_node: usize) -> bool {
+    let (Some((seg_p, r_p)), Some((seg_h, r_h))) = (
+        copper_capsule(lands, tracks, vias, protected_node),
+        copper_capsule(lands, tracks, vias, hit_node),
+    ) else {
+        return false;
+    };
+    interval_within_pad(pad_contour, seg_h, r_h, seg_p, r_p) && interval_within_pad(pad_contour, seg_p, r_p, seg_h, r_h)
 }
 
 /// Certify every boundary edge at one centerline/center site. Adjacency alone is

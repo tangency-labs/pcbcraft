@@ -2779,3 +2779,185 @@ fn unroute_part_keeps_foreign_stub_on_off_center_pad_contact() {
         assert_eq!(view(&session).vias(), retained_vias);
     }
 }
+
+/// Locking another part's fan-out stub on an off-center pad contact neither blocks the
+/// selected arm nor produces an empty `lock_blocked` entry; a locked foreign track that
+/// genuinely overlaps the arm outside the pad still blocks and is named in `locked_tracks`.
+#[test]
+fn unroute_part_handles_locked_foreign_stub_on_off_center_pad_and_names_blocking_overlap() {
+    for arm_off_center in [true, false] {
+        let mut session = Session::default();
+        session.apply("project.new", &json!({"create_board":true})).unwrap();
+        session.apply(INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":session.revision()})).unwrap();
+        let c1 = header(&mut session, 0, -20_000_000, 0);
+        let u1 = header(&mut session, 1, 0, 0);
+        session
+            .apply(
+                CONNECT_PINS,
+                &json!({"from":{"symbol":c1.0,"terminal":"1"},"to":{"symbol":u1.0,"terminal":"1"},"expected_revision":session.revision()}),
+            )
+            .unwrap();
+        session.apply(INITIALIZE_UPDATE_BASELINE, &json!({"expected_revision":session.revision()})).unwrap();
+        let board = view(&session).target.board;
+        let front = copper_layers(&session)[0];
+        let pin = |fp: &str| view(&session).footprint(fp).unwrap().pads.into_iter().find(|p| p.number == "1").unwrap().center;
+        let (p_c1, p_u1) = (pin(&c1.1), pin(&u1.1));
+        let off = Point { x_nm: p_u1.x_nm + 200_000, y_nm: p_u1.y_nm };
+        let stub_end = Point { x_nm: p_u1.x_nm + 4_000_000, y_nm: p_u1.y_nm };
+
+        let (stub_start, arm_end) = if arm_off_center { (p_u1, off) } else { (off, p_u1) };
+        route(&mut session, front, &[stub_start, stub_end]).unwrap();
+        let stub = view(&session).tracks()[0].id;
+        session.apply(SET_COPPER_LOCKED, &json!({"board":board,"tracks":[stub],"locked":true,"expected_revision":session.revision()})).unwrap();
+        session.apply(ADD_VIA, &json!({"board":board,"at":stub_end,"expected_revision":session.revision()})).unwrap();
+        let mut expected_kept_tracks: Vec<_> = view(&session).tracks().iter().map(|t| t.id).collect();
+        expected_kept_tracks.sort_unstable();
+        let mut expected_kept_vias: Vec<_> = view(&session).vias().iter().map(|v| v.id).collect();
+        expected_kept_vias.sort_unstable();
+        let retained_tracks = view(&session).tracks().to_vec();
+        let retained_vias = view(&session).vias().to_vec();
+
+        route(&mut session, front, &[p_c1, arm_end]).unwrap();
+        let t_arm = view(&session).tracks().iter().find(|t| !retained_tracks.contains(t)).unwrap().id;
+
+        let before = encode_documents(session.snapshot().unwrap()).unwrap();
+        let mut args = json!({"board":board,"footprint":c1.1,"expected_revision":session.revision(),"dry_run":true});
+        let preview = session.execute(UNROUTE_PART, &args).unwrap();
+        assert_eq!(preview["removed_by_net"][0]["tracks"], json!([t_arm]), "arm_off_center={arm_off_center}");
+        assert_eq!(preview["removed_by_net"][0]["vias"], json!([]), "arm_off_center={arm_off_center}");
+        assert_eq!(preview["kept_by_net"][0]["tracks"], json!(expected_kept_tracks), "arm_off_center={arm_off_center}");
+        assert_eq!(preview["kept_by_net"][0]["vias"], json!(expected_kept_vias), "arm_off_center={arm_off_center}");
+        assert_eq!(preview["lock_blocked"], json!([]), "arm_off_center={arm_off_center}");
+        assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), before);
+
+        args["dry_run"] = json!(false);
+        let applied = session.execute(UNROUTE_PART, &args).unwrap();
+        assert_eq!(applied["removed_by_net"], preview["removed_by_net"]);
+        assert_eq!(applied["kept_by_net"], preview["kept_by_net"]);
+        assert_eq!(applied["lock_blocked"], json!([]));
+        assert_eq!(view(&session).tracks(), retained_tracks);
+        assert_eq!(view(&session).vias(), retained_vias);
+    }
+
+    // A locked foreign track leaving the retained pad toward C1 overlaps the arm outside the pad:
+    // unlocked it stays separated at the pad, locked it blocks detachment and must be named.
+    let source = r#"(kicad_pcb (version 20260206)
+        (net 1 "joined")
+        (footprint "Original:Test" (layer "F.Cu") (at -20 0) (property "Reference" "C1")
+            (pad "1" smd circle (at 0 0) (size 1.2 1.2) (layers "F.Cu") (net "joined")))
+        (footprint "Original:Test" (layer "F.Cu") (at 0 0) (property "Reference" "U1")
+            (pad "1" smd circle (at 0 0) (size 1.2 1.2) (layers "F.Cu") (net "joined")))
+        (segment (start 0 0) (end -4 0) (width 0.25) (layer "F.Cu") (net 1))
+        (segment (start -20 0) (end 0 0) (width 0.25) (layer "F.Cu") (net 1)))"#;
+    let project = crate::kicad_import::board::import_standalone("Standalone", source, &mut |_| None).unwrap().project;
+    let mut session = Session::default();
+    session.open_snapshot(project);
+    let board = view(&session).target.board;
+    let c1_id = view(&session).footprints().find(|p| p.reference == "C1").unwrap().id;
+    let u1_id = view(&session).footprints().find(|p| p.reference == "U1").unwrap().id;
+    let stub = view(&session).tracks().iter().find(|t| t.end.x_nm == -4_000_000 || t.start.x_nm == -4_000_000).unwrap().id;
+    let arm = view(&session).tracks().iter().find(|t| t.id != stub).unwrap().id;
+    let net = view(&session).project().board.local_nets.copper(arm).unwrap();
+    let unlocked =
+        session.execute(UNROUTE_PART, &json!({"board":board,"footprint":c1_id,"expected_revision":session.revision(),"dry_run":true})).unwrap();
+    assert_eq!(unlocked["removed_by_net"][0]["tracks"], json!([arm]));
+    assert_eq!(unlocked["kept_by_net"][0]["tracks"], json!([stub]));
+    assert_eq!(unlocked["lock_blocked"], json!([]));
+
+    session.apply(SET_COPPER_LOCKED, &json!({"board":board,"tracks":[stub],"locked":true,"expected_revision":session.revision()})).unwrap();
+    let before = encode_documents(session.snapshot().unwrap()).unwrap();
+    let mut kept = vec![stub, arm];
+    kept.sort_unstable();
+    for dry_run in [true, false] {
+        let args = json!({"board":board,"footprint":c1_id,"expected_revision":session.revision(),"dry_run":dry_run});
+        let report = session.execute(UNROUTE_PART, &args).unwrap();
+        assert_eq!(report["removed_by_net"], json!([]));
+        assert_eq!(report["kept_by_net"][0]["tracks"], json!(kept));
+        assert_eq!(
+            report["lock_blocked"],
+            json!([{"net":net,"name":"joined","pads":["1"],"locked_tracks":[stub],"locked_vias":[],"connected_pads":[{"footprint":u1_id,"pad":"1"}]}])
+        );
+        assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), before);
+    }
+}
+
+/// An exclusive arm entering a retained daisy-chained pad off-center (or bending inside
+/// that pad) is removed while the trunk to the third pad stays; an arm that contacts the
+/// trunk outside the pad remains kept.
+#[test]
+fn unroute_part_removes_off_center_arm_at_daisy_chained_pad_and_keeps_trunk() {
+    for with_bend in [false, true] {
+        let arm_segments = if with_bend {
+            r#"(segment (start 0.2 -10) (end 0.2 -0.2) (width 0.25) (layer "F.Cu") (net 1))
+               (segment (start 0.2 -0.2) (end 0 0) (width 0.25) (layer "F.Cu") (net 1))"#
+        } else {
+            r#"(segment (start 0.2 -10) (end 0.2 0) (width 0.25) (layer "F.Cu") (net 1))"#
+        };
+        let source = format!(
+            r#"(kicad_pcb (version 20260206)
+            (net 1 "joined")
+            (footprint "Original:Test" (layer "F.Cu") (at 0 0) (property "Reference" "U1")
+                (pad "1" smd circle (at 0 0) (size 1.2 1.2) (layers "F.Cu") (net "joined")))
+            (footprint "Original:Test" (layer "F.Cu") (at 10 0) (property "Reference" "U2")
+                (pad "1" smd circle (at 0 0) (size 1.2 1.2) (layers "F.Cu") (net "joined")))
+            (footprint "Original:Test" (layer "F.Cu") (at 0.2 -10) (property "Reference" "C1")
+                (pad "1" smd circle (at 0 0) (size 1.2 1.2) (layers "F.Cu") (net "joined")))
+            (segment (start 0 0) (end 10 0) (width 0.25) (layer "F.Cu") (net 1))
+            {arm_segments})"#
+        );
+        let project = crate::kicad_import::board::import_standalone("Standalone", &source, &mut |_| None).unwrap().project;
+        let mut session = Session::default();
+        session.open_snapshot(project);
+        let board = view(&session).target.board;
+        let c1_id = view(&session).footprints().find(|p| p.reference == "C1").unwrap().id;
+        let trunk = view(&session).tracks().iter().find(|t| t.start.x_nm == 0 && t.end.x_nm == 10_000_000).unwrap().clone();
+        let mut arm_ids: Vec<_> = view(&session).tracks().iter().filter(|t| t.id != trunk.id).map(|t| t.id).collect();
+        arm_ids.sort_unstable();
+        assert_eq!(arm_ids.len(), if with_bend { 2 } else { 1 });
+
+        let before = encode_documents(session.snapshot().unwrap()).unwrap();
+        let mut args = json!({"board":board,"footprint":c1_id,"expected_revision":session.revision(),"dry_run":true});
+        let preview = session.execute(UNROUTE_PART, &args).unwrap();
+        assert_eq!(preview["removed_by_net"][0]["tracks"], json!(arm_ids), "with_bend={with_bend}");
+        assert_eq!(preview["removed_by_net"][0]["vias"], json!([]), "with_bend={with_bend}");
+        assert_eq!(preview["kept_by_net"][0]["tracks"], json!([trunk.id]), "with_bend={with_bend}");
+        assert_eq!(preview["kept_by_net"][0]["vias"], json!([]), "with_bend={with_bend}");
+        assert_eq!(preview["lock_blocked"], json!([]), "with_bend={with_bend}");
+        assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), before);
+
+        args["dry_run"] = json!(false);
+        let applied = session.execute(UNROUTE_PART, &args).unwrap();
+        assert_eq!(applied["removed_by_net"], preview["removed_by_net"]);
+        assert_eq!(applied["kept_by_net"], preview["kept_by_net"]);
+        assert_eq!(applied["lock_blocked"], json!([]));
+        assert_eq!(view(&session).tracks(), vec![trunk]);
+        session.apply("edit.undo", &json!({})).unwrap();
+        assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), before);
+    }
+
+    // A detour that leaves U1.1 and rejoins the trunk outside U1.1 stays intact.
+    let source = r#"(kicad_pcb (version 20260206)
+        (net 1 "joined")
+        (footprint "Original:Test" (layer "F.Cu") (at 0 0) (property "Reference" "U1")
+            (pad "1" smd circle (at 0 0) (size 1.2 1.2) (layers "F.Cu") (net "joined")))
+        (footprint "Original:Test" (layer "F.Cu") (at 10 0) (property "Reference" "U2")
+            (pad "1" smd circle (at 0 0) (size 1.2 1.2) (layers "F.Cu") (net "joined")))
+        (footprint "Original:Test" (layer "F.Cu") (at 2 -4) (property "Reference" "C1")
+            (pad "1" smd circle (at 0 0) (size 1.2 1.2) (layers "F.Cu") (net "joined")))
+        (segment (start 0 0) (end 10 0) (width 0.25) (layer "F.Cu") (net 1))
+        (segment (start 0.2 0) (end 0.2 -4) (width 0.25) (layer "F.Cu") (net 1))
+        (segment (start 0.2 -4) (end 4 -4) (width 0.25) (layer "F.Cu") (net 1))
+        (segment (start 4 -4) (end 4 0) (width 0.25) (layer "F.Cu") (net 1)))"#;
+    let project = crate::kicad_import::board::import_standalone("Standalone", source, &mut |_| None).unwrap().project;
+    let mut session = Session::default();
+    session.open_snapshot(project);
+    let board = view(&session).target.board;
+    let c1_id = view(&session).footprints().find(|p| p.reference == "C1").unwrap().id;
+    let before = encode_documents(session.snapshot().unwrap()).unwrap();
+    let args = json!({"board":board,"footprint":c1_id,"expected_revision":session.revision(),"dry_run":false});
+    let report = session.execute(UNROUTE_PART, &args).unwrap();
+    assert_eq!(report["removed_by_net"], json!([]));
+    assert_eq!(report["kept_by_net"][0]["tracks"].as_array().unwrap().len(), 4);
+    assert_eq!(report["lock_blocked"], json!([]));
+    assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), before);
+}
