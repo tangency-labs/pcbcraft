@@ -1492,4 +1492,134 @@ mod tests {
             assert!(h.query_by_label(notice.as_str()).is_none());
         }
     }
+
+    /// Plain-text schematic paste (Paste Text, cancelled with Repeat on or off) and a failed
+    /// native schematic paste preparation that opens Paste Options both clear the owning view's
+    /// placement advisory immediately, leaving no stale advisory after Cancel.
+    #[test]
+    fn editor_placement_notice_clears_on_plain_text_and_failed_paste_preparation() {
+        let mut h = harness();
+        h.set_size(egui::vec2(1400.0, 900.0));
+        click(&mut h, "File");
+        click(&mut h, "New Project");
+        h.run();
+        let (definition, _, drawing, _) = fixture(h.state_mut());
+        let mut policy = Policy::standard();
+        for state in &mut policy.states {
+            if state.id == "obsolete" {
+                state.on_place = OnPlace::Warn;
+            }
+        }
+        let rev = h.state().session.revision();
+        h.state_mut()
+            .session
+            .execute(
+                lifecycle::ADOPT,
+                &json!({
+                    "library": drawing.address.library,
+                    "assertion": drawing.address.id,
+                    "assertion_revision": drawing.address.revision,
+                    "digest": drawing.digest().unwrap(),
+                    "policy": policy,
+                    "expected_revision": rev,
+                }),
+            )
+            .unwrap();
+        h.run();
+
+        let place_warned = |h: &mut egui_kittest::Harness<'_, PcbApp>, repeat: bool, offset_x: f32| -> (u64, String) {
+            let app = h.state_mut();
+            app.parts.set_repeat(repeat);
+            app.begin_template(Placement::new(definition.clone()));
+            h.run();
+            let point = h.get_by_label("Schematic canvas").rect().center() + egui::vec2(offset_x, 0.0);
+            click_canvas_at(h, point);
+            let app = h.state();
+            assert!(app.message.is_none());
+            assert_eq!(matches!(app.views.active.schematic.tool, Some(crate::Tool::PlaceSymbol { .. })), repeat);
+            let (revision, _, notice) = app.placement_notice.clone().expect("warned placement must set placement_notice");
+            assert_eq!(revision, app.session.revision());
+            h.get_by_label(notice.as_str());
+            (revision, notice)
+        };
+
+        // 1. Plain-text paste opens Paste Text and clears the advisory with Repeat both on and off.
+        for (repeat, offset_x) in [(true, -200.0), (false, -120.0)] {
+            let (rev, notice) = place_warned(&mut h, repeat, offset_x);
+            h.event(egui::Event::Paste("VCC\nGND".into()));
+            h.run();
+            assert!(matches!(h.state().dialog, Dialog::ExternalPasteOptions(_)));
+            assert_eq!(h.state().session.revision(), rev);
+            assert!(h.state().views.active.schematic.tool.is_none());
+            assert!(h.state().placement_notice.is_none(), "Paste Text (repeat={repeat}) must clear placement_notice");
+            assert!(h.query_by_label(notice.as_str()).is_none());
+            click(&mut h, "Cancel");
+            assert!(matches!(h.state().dialog, Dialog::None));
+            assert_eq!(h.state().session.revision(), rev);
+            assert!(h.state().placement_notice.is_none());
+            assert!(h.query_by_label(notice.as_str()).is_none());
+        }
+
+        // 2. Native paste whose preparation fails (copied sheet symbol over the 64-sheet limit)
+        //    opens Paste Options with its error and clears the advisory immediately.
+        let root = h.state().session.project().unwrap().sheet_target();
+        let rev = h.state().session.revision();
+        h.state_mut()
+            .session
+            .execute(
+                pcbcraft_engine::hierarchy::CREATE_CHILD,
+                &json!({
+                    "sheet": root.id(),
+                    "name": "Child",
+                    "x_nm": -40 * pcbcraft_engine::schematic::GRID_NM,
+                    "y_nm": -20 * pcbcraft_engine::schematic::GRID_NM,
+                    "expected_revision": rev,
+                }),
+            )
+            .unwrap();
+        let block_id = h.state().session.project().unwrap().sheet_symbols().first().expect("child sheet symbol").id;
+        let rev = h.state().session.revision();
+        let copied_subtree = h
+            .state_mut()
+            .session
+            .execute(
+                pcbcraft_engine::clipboard::COPY,
+                &json!({
+                    "sheet": root.id(),
+                    "items": pcbcraft_engine::selection::Selection::default(),
+                    "objects": [format!("sheet-symbol-{block_id}")],
+                    "expected_revision": rev,
+                }),
+            )
+            .unwrap()["clipboard"]
+            .as_str()
+            .expect("copied sheet symbol clipboard text")
+            .to_owned();
+        while h.state().session.project().unwrap().sheets().len() < pcbcraft_engine::sheets::MAX_SHEETS {
+            let count = h.state().session.project().unwrap().sheets().len();
+            let rev = h.state().session.revision();
+            h.state_mut()
+                .session
+                .execute(pcbcraft_engine::sheets::CREATE_SHEET, &json!({"name": format!("Extra {count}"), "expected_revision": rev}))
+                .unwrap();
+        }
+        h.run();
+
+        for (repeat, offset_x) in [(true, 40.0), (false, 120.0)] {
+            let (rev, notice) = place_warned(&mut h, repeat, offset_x);
+            h.event(egui::Event::Paste(copied_subtree.clone()));
+            h.run();
+            assert!(matches!(h.state().dialog, Dialog::PasteOptions(_)));
+            h.get_by_label("pasted subtree exceeds the 64-sheet limit");
+            assert_eq!(h.state().session.revision(), rev);
+            assert!(h.state().views.active.schematic.tool.is_none());
+            assert!(h.state().placement_notice.is_none(), "failed paste preparation (repeat={repeat}) must clear placement_notice");
+            assert!(h.query_by_label(notice.as_str()).is_none());
+            click(&mut h, "Cancel");
+            assert!(matches!(h.state().dialog, Dialog::None));
+            assert_eq!(h.state().session.revision(), rev);
+            assert!(h.state().placement_notice.is_none());
+            assert!(h.query_by_label(notice.as_str()).is_none());
+        }
+    }
 }

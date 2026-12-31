@@ -38,6 +38,9 @@ impl PcbApp {
         };
         let workspace = self.views.active.workspace;
         self.views.active.cancel_gesture();
+        if workspace == Workspace::Schematic {
+            self.clear_active_placement_notice();
+        }
         self.dialog = Dialog::ExternalPasteOptions(Box::new(Options {
             source,
             workspace,

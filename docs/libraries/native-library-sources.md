@@ -677,8 +677,10 @@ Ordinary canvas placement shows the same advisory in the schematic status bar
 without stopping the placement tool or replacing PCB status. It never hides an
 error or another schematic hint, except that while Repeat keeps the placement
 tool armed it replaces that tool's own placement hint: otherwise it shows beside
-the hint of an earlier selection, gives way to file operations, and clears on
-Escape, a new selection, paste, another schematic tool or the next edit. Hover
+the hint of an earlier selection, gives way to file operations, and clears when
+Escape cancels a schematic tool or clears the schematic selection (a highlighted
+net is dismissed first), on a new schematic selection, schematic paste, another
+schematic tool or the next edit. Hover
 over a truncated warning for the full
 text. The placement checks only the newly committed instance, while the findings
 list is queried on demand. A `warn` state never changes placement eligibility.
