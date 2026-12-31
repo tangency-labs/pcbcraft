@@ -127,9 +127,12 @@ Stable IDs always win. In recovery mode an accepted part whose ID is missing
 from the live project can pair with a board-eligible live part not already in
 accepted state. The designator must match exactly (including case), be unique
 on both sides and have no `?` placeholder. The pinned symbol revision must
-match and any explicitly chosen package and mapping must equal the accepted
-ones. A native Part with no selected package remains an ordinary addition
-with a missing-package blocker; recovery does not override that choice.
+match, and the accepted terminal set must equal the live symbol's pin numbers.
+If the terminals differ, even at the same symbol revision, the preview lists an
+addition and a removal instead of a relink. Any explicitly chosen package and
+mapping must equal the accepted ones. A native Part with no selected package
+remains an ordinary addition with a missing-package blocker; recovery does not
+override that choice.
 Recovery requires pinned packages and captured net display names and does not
 guess between duplicate matches. A `relinked` change gives
 `previous_part_instance` and the live `component`; its accepted metadata is
