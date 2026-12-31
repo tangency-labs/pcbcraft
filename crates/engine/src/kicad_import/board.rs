@@ -2652,6 +2652,42 @@ mod tests {
         assert_ne!(crate::fresh_id().unwrap(), crate::fresh_id().unwrap());
     }
 
+    /// KiCad's minimum silkscreen clearance becomes the board's, so the design check allows the
+    /// gaps the source board allows, 0 included (#2130). Without the setting, or with one that is
+    /// not a usable distance, the native clearance stays; the latter is reported.
+    #[test]
+    fn the_silkscreen_clearance_follows_the_project_settings() {
+        use crate::board::drc::Kind;
+        // A silkscreen mark whose ink ends 0.1 mm from the solder-mask opening of R1's first pad.
+        let pad = r#"(pad "1" smd circle (at 0 -4) (size 0.8 0.8) (layers "F.Cu"))"#;
+        assert!(ROUTED_BOARD.contains(pad));
+        let marked = r#"(pad "1" smd circle (at 0 -4) (size 0.8 0.8) (layers "F.Cu" "F.Mask") (solder_mask_margin 0))
+            (fp_poly (pts (xy 0.6 -4.2) (xy 1 -4.2) (xy 1 -3.8) (xy 0.6 -3.8)) (stroke (width 0.2) (type solid)) (fill solid) (layer "F.SilkS"))"#;
+        let board = format!(
+            r#"{} (gr_rect (start 0 0) (end 25 25) (stroke (width 0.05) (type default)) (layer "Edge.Cuts")))"#,
+            ROUTED_BOARD.replace(pad, marked).strip_suffix(')').unwrap()
+        );
+        let run = |rules: serde_json::Value| {
+            let schematic = super::super::import(SCHEMATIC, "Silk").unwrap();
+            let settings = json!({"board":{"design_settings":{"rules":rules}}});
+            let imported = import_with_settings(schematic, &board, Some(&settings)).unwrap();
+            let view = imported.project.boards().next().unwrap();
+            let report = view.check_design(view.effective_rules().values);
+            let findings = report.violations.iter().filter(|violation| violation.kind == Kind::SilkscreenClearance).count();
+            let noted = imported.report.notes().any(|(note, _)| note.contains("silkscreen clearance"));
+            (view.silkscreen(), findings > 0, noted)
+        };
+        let native = crate::board::silkscreen::Settings::default();
+        let with = |pad_clearance_nm| crate::board::silkscreen::Settings { pad_clearance_nm, ..native };
+        assert_eq!(run(json!({"min_clearance":0.2})), (native, true, false));
+        assert_eq!(run(json!({"min_silk_clearance":0.0})), (with(0), false, false));
+        assert_eq!(run(json!({"min_silk_clearance":0.05})), (with(50_000), false, false));
+        assert_eq!(run(json!({"min_silk_clearance":0.15})), (with(150_000), true, false));
+        for unusable in [json!(-0.1), json!(10.5), json!("0.1")] {
+            assert_eq!(run(json!({"min_silk_clearance":unusable})), (native, true, true));
+        }
+    }
+
     /// #1110: adding one silkscreen note to the board keeps the board ID, its saved folder, the
     /// layer, stackup and rule set IDs and the documents' paths. A changed layer stack gives
     /// the layers and stackup new IDs while the board keeps its own.
