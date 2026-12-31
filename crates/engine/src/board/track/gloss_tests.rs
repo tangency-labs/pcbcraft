@@ -1399,7 +1399,8 @@ fn branched_detour(anchor: Point, end: Point, far: Point) -> (Session, Vec<Uuid>
     (s, selected, branch)
 }
 
-/// A shortcut never encloses a branch that leaves an end of the chain and stops inside the detour.
+/// A shortcut never encloses a branch that leaves an end of the chain and stops inside the detour,
+/// not even in two steps, the first of which would run along the branch.
 #[test]
 fn gloss_does_not_enclose_a_branch_attached_to_the_chain_end() {
     let (anchor, end) = (at(0, 50 * MM), at(10 * MM, 50 * MM));
