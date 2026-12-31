@@ -793,9 +793,7 @@ async fn exclusive_arms(
                     kept_endpoints.push(t.end);
                 }
             }
-            if !touches_other_copper
-                && shared_vertices.into_iter().any(|vertex| vertex != lands[land].center && !kept_endpoints.contains(&vertex))
-            {
+            if !touches_other_copper && shared_vertices.into_iter().any(|vertex| vertex != lands[land].center && !kept_endpoints.contains(&vertex)) {
                 extra.push(node);
             }
         }
@@ -923,16 +921,14 @@ fn interval_within_pad(pad_contour: &PadContour, seg_a: [Point; 2], r_a: f64, se
         );
         contact_witness_point(p, r_a, seg_b, r_b)
     };
-    pad_contour.covers_point(sample(t0))
-        && pad_contour.covers_point(sample(t1))
-        && (t0 == t1 || pad_contour.covers_point(sample(0.5 * (t0 + t1))))
+    pad_contour.covers_point(sample(t0)) && pad_contour.covers_point(sample(t1)) && (t0 == t1 || pad_contour.covers_point(sample(0.5 * (t0 + t1))))
 }
 
 fn hit_within_pad(pad_contour: &PadContour, lands: &[Land], tracks: &[Track], vias: &[Via], protected_node: usize, hit_node: usize) -> bool {
-    let (Some((seg_p, r_p)), Some((seg_h, r_h))) = (
-        copper_capsule(lands, tracks, vias, protected_node),
-        copper_capsule(lands, tracks, vias, hit_node),
-    ) else {
+    let Some((seg_p, r_p)) = copper_capsule(lands, tracks, vias, protected_node) else {
+        return false;
+    };
+    let Some((seg_h, r_h)) = copper_capsule(lands, tracks, vias, hit_node) else {
         return false;
     };
     interval_within_pad(pad_contour, seg_h, r_h, seg_p, r_p) && interval_within_pad(pad_contour, seg_p, r_p, seg_h, r_h)

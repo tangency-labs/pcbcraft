@@ -2866,7 +2866,7 @@ fn unroute_part_handles_locked_foreign_stub_on_off_center_pad_and_names_blocking
 
     session.apply(SET_COPPER_LOCKED, &json!({"board":board,"tracks":[stub],"locked":true,"expected_revision":session.revision()})).unwrap();
     let before = encode_documents(session.snapshot().unwrap()).unwrap();
-    let mut kept = vec![stub, arm];
+    let mut kept = [stub, arm];
     kept.sort_unstable();
     for dry_run in [true, false] {
         let args = json!({"board":board,"footprint":c1_id,"expected_revision":session.revision(),"dry_run":dry_run});
@@ -2930,7 +2930,7 @@ fn unroute_part_removes_off_center_arm_at_daisy_chained_pad_and_keeps_trunk() {
         assert_eq!(applied["removed_by_net"], preview["removed_by_net"]);
         assert_eq!(applied["kept_by_net"], preview["kept_by_net"]);
         assert_eq!(applied["lock_blocked"], json!([]));
-        assert_eq!(view(&session).tracks(), vec![trunk]);
+        assert_eq!(view(&session).tracks(), [trunk]);
         session.apply("edit.undo", &json!({})).unwrap();
         assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), before);
     }
