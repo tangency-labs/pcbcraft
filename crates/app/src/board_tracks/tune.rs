@@ -346,7 +346,7 @@ impl TuneTool {
         let pointed = side(offset_nm, false);
         match self.side {
             Some(kept) if kept != pointed && offset_nm.abs() <= width_nm as f64 => kept,
-            _ => *self.side.insert(pointed),
+            _ => self.side.insert(pointed),
         }
     }
 
