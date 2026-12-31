@@ -40,5 +40,7 @@ centerline offset (`offset_nm`) and row-measured pitch (`pitch_nm`). For a diffe
 rows are placed strictly on the outward sides of the coupled legs, never between them. Every
 surviving batch is checked by the shared incremental design check (including circular copper
 and zone fill when zones are present) so placed vias never join different nets or add findings.
+A board with fewer than two copper layers, such as a
+[single-copper metal-base board](board-materials.md#single-copper-metal-base), is refused.
 Skipped sites are reported with their rule, `dry_run` previews without editing, and the whole
 fence can be removed at once with `pcb.remove_stitch_group`.

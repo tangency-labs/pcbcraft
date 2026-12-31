@@ -5,7 +5,7 @@ use crate::{
         arc::{ArcTrack, Direction, SET_ARCS},
         drc::Kind,
         fill::worker,
-        setup::LayerPurpose,
+        setup::{BaseMetal, BoardSetup, LayerPurpose},
         stitch::verify::Planner,
         teardrop::{EDIT_TEARDROPS, Length, Parameters as TeardropParameters, Record as TeardropRecord, UNSUPPORTED as TEARDROP_UNSUPPORTED},
         track::tests::view,
@@ -44,9 +44,15 @@ fn fence_fixture(copper_layers_count: u8) -> FenceFixture {
 }
 
 fn fence_fixture_with_outline(copper_layers_count: u8, points: Vec<Point>) -> FenceFixture {
+    fence_fixture_with_setup(json!({"copper_layers":copper_layers_count}), points)
+}
+
+/// The same nets, footprints and outline on the board that `setup` initializes.
+fn fence_fixture_with_setup(mut setup: Value, points: Vec<Point>) -> FenceFixture {
     let mut s = Session::default();
     s.apply("project.new", &json!({"create_board":true})).unwrap();
-    s.apply(INITIALIZE_BOARD_SETUP, &json!({"copper_layers":copper_layers_count,"expected_revision":s.revision()})).unwrap();
+    setup["expected_revision"] = json!(s.revision());
+    s.apply(INITIALIZE_BOARD_SETUP, &setup).unwrap();
     // 8 resistors (4 pairs -> 4 nets) placed along y = 20 mm.
     for i in 0..8i64 {
         let x = (-6 + i * 4) * 1_000_000;
@@ -658,6 +664,44 @@ fn teardrop_boards_refuse_fence_route() {
     assert_eq!(fx.session.snapshot().unwrap().board.teardrops.len(), 1);
     let err = fence(&mut fx.session, json!({"target": fx.gnd_target, "tracks": [leg]})).unwrap_err();
     assert!(matches!(err, CommandError::Unavailable(msg) if msg == TEARDROP_UNSUPPORTED));
+}
+
+/// A routed track and a front pour that take a fence on two copper layers are refused on a
+/// single-copper metal-base board, for apply and `dry_run`, without changing the project.
+#[test]
+fn metal_base_boards_refuse_fence_route() {
+    /// Route SIG_P down from its pad, pour GND around it, and return the leg to fence.
+    fn routed_leg(fx: &mut FenceFixture) -> Uuid {
+        let signal = view(&fx.session).footprints().nth(2).unwrap().id.clone();
+        let pad = pad_center(&fx.session, &signal, "1");
+        let corner = pt(pad.x_nm, 10_000_000);
+        add_track(&mut fx.session, fx.copper[0], pad, corner);
+        let leg = add_track(&mut fx.session, fx.copper[0], corner, pt(pad.x_nm, 7_000_000));
+        reference_plane(fx);
+        leg
+    }
+
+    let mut rigid = fence_fixture(2);
+    let leg = routed_leg(&mut rigid);
+    let placed = fence(&mut rigid.session, json!({"target": rigid.gnd_target, "tracks": [leg]})).unwrap();
+    assert_eq!(placed["fence"]["placed"], 8);
+
+    let setup = BoardSetup::new_board_draft(2).unwrap().with_metal_base(BaseMetal::Aluminium).unwrap();
+    let mut fx = fence_fixture_with_setup(json!({"copper_layers":1,"setup":setup}), rect_mm(-10, -10, 30, 30));
+    assert_eq!(fx.copper.len(), 1);
+    let leg = routed_leg(&mut fx);
+    let before = fx.session.snapshot().unwrap();
+    let state = fx.session.inspect();
+    for dry_run in [false, true] {
+        let error = fence(&mut fx.session, json!({"target": fx.gnd_target, "tracks": [leg], "dry_run": dry_run})).unwrap_err();
+        assert!(
+            matches!(&error, CommandError::InvalidParams(message) if message == "vias need at least two copper layers in the board setup"),
+            "dry_run={dry_run}: {error:?}"
+        );
+        assert!(Arc::ptr_eq(&before, &fx.session.snapshot().unwrap()));
+        assert_eq!(fx.session.inspect(), state);
+    }
+    decode_documents(&encode_documents(before).unwrap()).unwrap();
 }
 
 /// Arc-aware relation islands support both placing a fence and removing its group.

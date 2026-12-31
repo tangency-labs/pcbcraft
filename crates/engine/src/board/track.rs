@@ -365,6 +365,11 @@ pub(crate) fn validate(project: &Project, tracks: &mut [Track], vias: &mut [Via]
     Ok(())
 }
 
+/// Refuse to plan new vias on a board whose setup has fewer than two copper layers.
+pub(super) fn require_via_layers(project: &Project) -> Result<(), String> {
+    check_via_layers(true, &copper_layer_ids(project))
+}
+
 /// Check one segment of a candidate in `validate` order, recording its identity.
 fn check_track(track: &Track, copper: &BTreeSet<Uuid>, ids: &mut BTreeSet<Uuid>) -> Result<(), String> {
     track.validate()?;

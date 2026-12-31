@@ -264,6 +264,9 @@ impl Session {
 }
 
 /// Plan and incrementally DRC-verify fence vias against a captured board snapshot.
+///
+/// Boards with fewer than two copper layers, such as single-copper metal-base boards, are
+/// refused with [`CommandError::InvalidParams`] for both apply and `dry_run`.
 pub(super) async fn prepare(
     project: Arc<Project>,
     target: BoardTarget,
@@ -285,6 +288,7 @@ pub(super) async fn prepare(
     working_project.board_fill = project.board_fill.clone();
     let working_arc = Arc::new(working_project);
     let view = working_arc.board_view(target).ok_or_else(|| CommandError::NotFound("board is unavailable".into()))?;
+    super::super::track::require_via_layers(&working_arc).map_err(CommandError::InvalidParams)?;
 
     let effective = view.effective_rules();
     let values = effective.values;
