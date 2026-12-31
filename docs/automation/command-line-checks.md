@@ -43,6 +43,8 @@ default (non-strict) parameters, it checks `single_pin_net` and the other
 default rules, while opt-in `passive_only_net` findings and their waivers are
 omitted (`enabled: false`); to audit `passive_only_net` findings or waivers in
 automation, run `schematic.run_erc` with `{"strict":true}` through MCP.
+The [power budget](../schematic/power-budget-and-supply-range.md) rule warns at its
+default margin of 80%.
 
 Without either option, a project without a board is checked by ERC alone, and
 the summary says so. Asking for `--drc` on such a project fails with status 1,

@@ -38,6 +38,8 @@ for example, keeps its voltage rating waiver.
 | Net with undriven inputs, conflicting drivers, open-collector/emitter pins without a pull resistor (`missing_pull`), a single pin (`single_pin_net`), or only passive pins (`passive_only_net`) | The names of the net, and every pin on it with its electrical type |
 | Pin types or interfaces that conflict | The names of the net, and every pin and interface on it with its electrical type. A conflict with an interface covers its sheet only |
 | Voltage rating | The rating field and percentage, the rating, the limit and the applied voltage |
+| Power budget | The rail, its source and rated current, and each consumer with its load current. The warning margin is not included |
+| Supply range | The part, pin and rail, the rail voltage, and the limit it breaks (`supply_min`, `supply_max` or UVLO) |
 | Net with more than one name | Every power, global and local name on the net, and which conflicting names come from power symbols |
 | Case-only or local/global name conflict | Each participating spelling, its source, sheet and object, including placements omitted from the list |
 
@@ -48,7 +50,8 @@ Two outputs on one net are reported by both the driver rule and the pin conflict
 has its own key and needs its own waiver.
 
 Waivers for passive-only nets are checked only in strict mode. A default run leaves them
-saved and omits them from both `waived` and `stale_waivers`.
+saved and omits them from both `waived` and `stale_waivers`. In the same way, a power budget
+waiver is omitted when the run's warning margin does not report that load.
 
 A stale waiver has one of these statuses:
 
@@ -59,7 +62,8 @@ A stale waiver has one of these statuses:
 
 Parts listed as not checked for their voltage rating are not findings and cannot be waived. A part
 can also have an over-limit finding for the nets that could be compared. That finding can be
-waived, and the part stays listed as not checked for the nets that could not.
+waived, and the part stays listed as not checked for the nets that could not. Items listed as not
+checked by the power budget and supply range rules cannot be waived either.
 
 ## Commands
 
@@ -90,7 +94,7 @@ while `passive_only_net` and its waivers are opt-in and only evaluated in strict
 no-connect rule and ignores waivers, so it still reports a waived no-connect finding. Use it when a
 decision about open pins, markers and wire ends must ignore waivers. It does not run the bus,
 hierarchy, driver, pin conflict, voltage rating, capacitor polarity, net name, missing pull resistor,
-single-pin net, passive-only net or label name rules. For a count of every registered rule (including `single_pin_net` and
+single-pin net, passive-only net, label name, power budget or supply range rules. For a count of every registered rule (including `single_pin_net` and
 `passive_only_net`) that ignores waivers, run `schematic.run_erc` with `{"strict":true}` and add the entries in
 `waived` to `total_findings`, unless `waived_truncated` is true; on a default (`strict: false`) run,
 `passive_only_net` reports `enabled: false` (disabled, not zero findings) and omits its findings and waivers.

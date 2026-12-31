@@ -28,6 +28,15 @@ file format version is required):
 - Per-input `supply_min` and `supply_max` bounds come from the pinned library
   part's `terminal_ratings`.
 
+### Ground returns
+
+Give the ground net a [working voltage](../formats/electrical-intent.md) of 0 V DC to Earth.
+A ground pin on that net then does not count as a second supply rail, so a part with one
+supply pin and one ground pin has its load current and UVLO checked on its supply rail.
+Without that declaration the net is not assumed to be ground, whatever its name, and such
+parts are listed as not checked. A 0 V net with a populated source, or with an input that has
+a `supply_min` or `supply_max`, still counts as a rail.
+
 ## Rail current budget (`power_budget`)
 
 For each rail in the power tree:
@@ -41,7 +50,7 @@ For each rail in the power tree:
   - `load_sum <= margin%` of `rated_output`: passes (`total_within_budget`).
   - `margin% < load_sum <= 100%`: **warning** (default `margin` is `80%`,
     configurable via `power_budget_margin_percent` in `schematic.run_erc`,
-    `1..=100`).
+    `1..=100`, or **Power budget warning margin** in the ERC dialog).
   - `load_sum > 100%`: **error** (e.g. `0.3 A + 0.3 A` on a `0.5 A` LDO reports
     `120%` error listing both contributors).
 - **Explicit `not_checked` reporting**: missing `pcbcraft:rated-output-current`
@@ -72,6 +81,13 @@ For each populated consumer `power_in` terminal connected to a rail:
 - Both rules run as part of **Analyze → ERC** (`schematic.run_erc`) and return
   identical reports through `schematic.erc_report` over MCP.
 - Findings include navigable sheet/symbol/pin appearances and support
-  [ERC waivers](erc-waivers.md) keyed on exact circuit parameters; changing a
-  load, rating, margin, or rail voltage invalidates the waiver automatically.
+  [ERC waivers](erc-waivers.md). Changing a load current, the rated current, a rail
+  voltage or a limit makes the finding count again. The margin is not part of the
+  circuit: a waived budget finding stays waived at every margin that reports it, and
+  a run at a margin that does not report it leaves the waiver out of the report.
+- The ERC dialog keeps the margin of the report it shows when you run the check again,
+  change **Strict**, waive a finding, remove a waiver or edit the voltage rating rules.
+  **Analyze → ERC** starts again at 80%.
+- [`pcbcraft-cli check`](../automation/command-line-checks.md) uses the 80% margin. Its
+  summary prints the findings of both rules and notes how many items were not checked.
 - Protection and back-feed analysis are separate follow-up work.
