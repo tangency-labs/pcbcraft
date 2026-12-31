@@ -32,7 +32,7 @@ use crate::board::{
     clearance::{ClearanceQuery, ObjectKind, ObstacleId, Overlay},
     drc,
     footprint_rule_area::Restriction,
-    geometry::{Contour, continues_straight},
+    geometry::{Contour, continues_straight, point_distance},
     route::{Posture, elbow},
     work::{Source, yield_unit},
 };
@@ -237,21 +237,22 @@ fn segments_intersect_or_touch(a: Point, b: Point, c: Point, d: Point) -> bool {
     point_on_segment(c, a, b) || point_on_segment(d, a, b) || point_on_segment(a, c, d) || point_on_segment(b, c, d)
 }
 
-/// Where the segments `a`–`b` and `c`–`d` meet: nowhere, at one point, or at both ends of the
-/// stretch they share when they lie on one line.
-fn meeting_points(a: Point, b: Point, c: Point, d: Point) -> Vec<[f64; 2]> {
-    let exact = |point: Point| [point.x_nm as f64, point.y_nm as f64];
+/// Where round-ended copper along `a`–`b` and `c`–`d` is in contact when centerlines within
+/// `reach` of each other touch: each segment end within `reach` of the other segment, and the
+/// point where the centerlines cross. Empty when the copper is apart, because the shortest
+/// distance between segments that do not cross is always at an end of one of them.
+fn contact_points(a: Point, b: Point, c: Point, d: Point, reach: f64) -> Vec<[f64; 2]> {
+    let mut points: Vec<[f64; 2]> = [(a, c, d), (b, c, d), (c, a, b), (d, a, b)]
+        .into_iter()
+        .filter(|&(end, from, to)| point_distance(end, from, to) <= reach)
+        .map(|(end, ..)| [end.x_nm as f64, end.y_nm as f64])
+        .collect();
     let (from, to) = (cross_i128(a, b, c), cross_i128(a, b, d));
-    if from == to {
-        let on_leg = [c, d].into_iter().filter(|&point| point_on_segment(point, a, b));
-        let on_track = [a, b].into_iter().filter(|&point| point_on_segment(point, c, d));
-        return on_leg.chain(on_track).map(exact).collect();
+    if from != to && segments_intersect_or_touch(a, b, c, d) {
+        let along = from as f64 / (from - to) as f64;
+        points.push([c.x_nm as f64 + (d.x_nm - c.x_nm) as f64 * along, c.y_nm as f64 + (d.y_nm - c.y_nm) as f64 * along]);
     }
-    if !segments_intersect_or_touch(a, b, c, d) {
-        return Vec::new();
-    }
-    let along = from as f64 / (from - to) as f64;
-    vec![[c.x_nm as f64 + (d.x_nm - c.x_nm) as f64 * along, c.y_nm as f64 + (d.y_nm - c.y_nm) as f64 * along]]
+    points
 }
 
 /// Stable bottom-up merge sort yielding every `WORK_CHUNK` comparisons/writes so large
@@ -740,9 +741,10 @@ impl<'a> GlossContext<'a> {
 
     /// Whether a single posture leg `a`–`b` satisfies footprint rule areas (`Restriction::Tracks`),
     /// clearance, hole-to-copper spacing, net isolation, and board outline edge clearance against
-    /// the current overlay. Copper already connected to `chain` may touch the leg, except a track
-    /// whose centerline crosses it or runs along it away from both ends of the chain, which adds
-    /// a second contact.
+    /// the current overlay. Copper already connected to `chain` may touch the leg only at an end of
+    /// the chain, because a contact elsewhere can close a loop. A track is at an end when every
+    /// one of its [`contact_points`] with the leg is within both half widths of that end. A pad
+    /// or via is at an end when it touches the chain's copper there.
     async fn leg_clear(&self, chain: &Chain, first_src: usize, chain_island: usize, a: Point, b: Point) -> Result<bool, CommandError> {
         let (layer, half) = (chain.layer, chain.width_nm as f64 / 2.);
         if !Posture::Diagonal.allows(a, b) {
@@ -767,15 +769,17 @@ impl<'a> GlossContext<'a> {
                 ObstacleId::Added(id) => self.added_islands.get(&id).copied().unwrap_or(object.island),
             };
             if !object.mechanical && !decision.conflicting_nets && object_island == chain_island {
-                let is_track = object.kind == ObjectKind::Track || matches!(decision.obstacle, ObstacleId::Added(_));
                 let anchors = [chain.vertices[0], chain.vertices[chain.vertices.len() - 1]];
-                let away = |[x, y]: [f64; 2]| {
-                    anchors.iter().all(|anchor| (x - anchor.x_nm as f64).hypot(y - anchor.y_nm as f64) > half + object.contour.radius)
+                // An oval pad has a centerline too, but it is judged whole like other pads.
+                let is_track = object.kind == ObjectKind::Track || matches!(decision.obstacle, ObstacleId::Added(_));
+                let elsewhere = if let Some([start, end]) = object.contour.track_centerline().filter(|_| is_track) {
+                    let reach = half + object.contour.radius;
+                    let away = |[x, y]: [f64; 2]| anchors.iter().all(|anchor| (x - anchor.x_nm as f64).hypot(y - anchor.y_nm as f64) > reach);
+                    contact_points(a, b, start, end, reach).into_iter().any(away)
+                } else {
+                    decision.touches && !anchors.iter().any(|&anchor| object.contour.overlaps_segment(anchor, anchor, half))
                 };
-                if is_track
-                    && let Some([start, end]) = object.contour.track_centerline()
-                    && meeting_points(a, b, start, end).into_iter().any(away)
-                {
+                if elsewhere {
                     return Ok(false);
                 }
                 continue;

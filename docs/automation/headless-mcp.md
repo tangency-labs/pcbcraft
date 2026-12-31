@@ -336,7 +336,8 @@ result must also pass the full design check without a new finding, such as a par
 run over its limit or a thermal pad left with too few spokes, even when another finding of the
 same kind goes away; otherwise gloss is refused with the finding and makes no edits. A chain with a
 physical attachment away from its retained ends is not shortened, even when
-that attachment touches the middle of a segment. Locked tracks, differential
+that attachment touches the middle of a segment. A shortcut is also not used if it would
+touch a connected track, pad or via away from the ends of the chain. Locked tracks, differential
 pairs, length-matched nets or paths and chains with conflicting board-local nets
 (`local_nets`) are excluded and reported in `skipped`;
 an unresolvable matching-group path refuses with `unavailable` without edits.

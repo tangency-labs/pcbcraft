@@ -1434,3 +1434,39 @@ fn gloss_does_not_cross_a_branch_attached_to_the_chain_end() {
         }
     }
 }
+
+/// A shortcut never touches a connected track or via beside it, even when their centers stay
+/// outside the detour and no centerlines meet: that contact would close a loop.
+#[test]
+fn gloss_does_not_touch_connected_copper_beside_the_shortcut() {
+    let (anchor, end) = (at(0, 50 * MM), at(10 * MM, 52 * MM));
+    let along = |track: &Track, from: Point, to: Point| (track.start == from && track.end == to) || (track.start == to && track.end == from);
+    // The preferred shortcut runs from the anchor to (8, 50) and on to the end. The branch turns
+    // back toward that first leg and stops at `tip`, with or without a via there.
+    for (tip, via, clear) in [
+        (at(8 * MM, 49_900_000), false, false),
+        (at(8 * MM, 49_000_000), false, true),
+        (at(5 * MM, 49_700_000), true, false),
+        (at(5 * MM, 49_000_000), true, true),
+    ] {
+        let (mut s, selected, _) = branched_detour(anchor, end, at(0, 48 * MM));
+        let front = tests::copper_layers(&s)[0];
+        add(&mut s, front, DEFAULT_WIDTH_NM, &[at(0, 48 * MM), tip]);
+        if via {
+            let via = json!({
+                "at": tip,
+                "via_diameter_nm": DEFAULT_VIA_DIAMETER_NM,
+                "via_drill_nm": DEFAULT_VIA_DRILL_NM,
+                "expected_revision": s.revision(),
+            });
+            s.apply(ADD_VIA, &via).unwrap();
+        }
+        let report = gloss(&mut s, &selected, "strong", false);
+        assert_eq!(report["changed"], true, "the other shortcut stays available: {report}");
+        let tracks = tests::view(&s).tracks().to_vec();
+        let preferred = tracks.iter().any(|track| along(track, anchor, at(8 * MM, 50 * MM)));
+        assert_eq!(preferred, clear, "tip {tip:?}, via {via}: {tracks:?}");
+        let repeat: Vec<Uuid> = selected.into_iter().filter(|id| tracks.iter().any(|track| track.id == *id)).collect();
+        assert_eq!(gloss(&mut s, &repeat, "strong", false)["changed"], false);
+    }
+}
