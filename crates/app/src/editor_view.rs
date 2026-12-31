@@ -574,6 +574,8 @@ pub(super) struct SchematicState {
     pub(super) text_edit: Option<crate::inline_text::Edit>,
     pub(super) datasheet_requested: bool,
     pub(super) move_requested: bool,
+    /// Enter was pressed this frame while an item followed the pointer; the canvas places it.
+    pub(super) place_requested: bool,
     /// Status-bar hint after the last click or box reached only objects the filters exclude.
     pub(super) filter_hint: Option<String>,
 }
@@ -2042,6 +2044,7 @@ impl EditorView {
             || board.tracks.has_pending_edit()
             || board.dimension.first_name().is_some()
             || self.panels.iter().any(pcbcraft_chrome::workspace::panels::Panel::is_dragging)
+            || board.drc.panel.is_dragging()
             || self.library.as_ref().is_some_and(crate::library_workspace::State::is_resizing)
             || self.schematic.clipboard.active()
             || self.schematic.text_edit.is_some()
@@ -2092,6 +2095,7 @@ impl EditorView {
         self.schematic.text_edit = None;
         self.schematic.datasheet_requested = false;
         self.schematic.move_requested = false;
+        self.schematic.place_requested = false;
     }
 
     /// Invalidate captured input and stop wheel animation on focus or host transitions,
@@ -2105,12 +2109,15 @@ impl EditorView {
         for panel in &mut self.panels {
             panel.cancel_drag();
         }
+        self.board.drc.panel.cancel_drag();
         if let Some(library) = &mut self.library {
             library.cancel_resize();
         }
         // A filter, workspace or document change makes the last gesture's hint stale.
         self.schematic.filter_hint = None;
         self.board.filter_hint = None;
+        // A Draw wire press this pane has not consumed must not fire when it regains focus.
+        self.schematic.wire_draft.click_requested = None;
         self.input_epoch += 1;
     }
 

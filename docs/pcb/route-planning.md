@@ -347,8 +347,15 @@ eases the track back there. A drop with no room to move leaves the original
 copper in place.
 
 Router Settings apply to the current PCB pane. The panel can stay open while
-you work, either floating or docked on either side. Finish or cancel the active
-edit before changing its policy.
+you work, either floating or docked on either side. You can switch **Routing new
+tracks** (including **Shove through vias**) mid-route from **Router Settings** or
+the route context menu; fixed vertices, layer changes and widths stay in place
+for the remaining legs, while already-adopted shove displacements are carried
+forward (previously moved vias and their attached track chains remain frozen,
+while ordinary displaced tracks may move again if a later Shove leg meets them),
+and everything finishes together in one undo step. Finish or cancel a held drag
+or active edit before changing **Merge same-net copper** or **Dragging existing
+tracks**.
 
 - **Highlight collisions** marks existing tracks, pads and vias that block the
   proposal. Clearance warnings allow placement while the copper is still
@@ -456,9 +463,14 @@ joining different nets, moving locked copper or losing an existing connection.
 The setting is captured with the gesture and cannot change after fixing a
 vertex; it does not rewrite a saved board preference.
 
-`pcb.plan_route` accepts `mode: "shove"`, optional `merge_same_net` and bounded
-`fixed` segment/via geometry for an existing gesture prefix. The result includes
-source-addressed `replacements` and `shove` work counters. A refused shove's
+`pcb.plan_route` accepts `mode: "shove"`, optional `merge_same_net`, bounded
+`fixed` segment/via geometry for an existing gesture prefix, and optional prior
+`replacements` and `via_moves` carried from earlier legs when switching routing
+modes mid-route. Walkaround and Highlight project those prior displacements so
+subsequent legs avoid moved copper without colliding with stale positions and
+keep the displacements for final publication; Shove and Shove through vias keep
+fixed prefix copper and prior via moves in place while planning further legs.
+The result includes source-addressed `replacements` and `shove` work counters. A refused shove's
 `blocker` names the copper the user must move: an obstacle that never moves
 when the route meets one directly, or the pad, via, arc or locked track met
 while trying to displace a pushed track. When no such obstacle was met, for

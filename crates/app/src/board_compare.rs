@@ -651,6 +651,7 @@ fn data_name(data: BoardData) -> &'static str {
         BoardData::AssemblyProfiles => "assembly profiles",
         BoardData::BoardNets => "board-only nets",
         BoardData::AcceptedConnections => "connections taken from the schematic",
+        BoardData::RemovalLimit => "Update PCB removal limit",
         BoardData::PackageChoices => "package choices",
         BoardData::FootprintDefinitions => "contents of a library footprint",
         BoardData::DrawingLayers => "drawing layers",

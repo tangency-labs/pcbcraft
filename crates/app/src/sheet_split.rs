@@ -146,7 +146,8 @@ impl PcbApp {
     }
 
     /// Render the form. Cancel and closing are inert; a stale form closes without edits;
-    /// engine refusals stay on screen and the name stays editable.
+    /// engine refusals stay on screen and the name stays editable. The suggested name opens
+    /// focused and selected, so typing replaces it.
     pub(super) fn split_sheet_dialog(&mut self, ctx: &egui::Context, mut edit: Box<Edit>) {
         self.refresh_split_preview(&mut edit);
         let scope = edit.scope();
@@ -156,10 +157,14 @@ impl PcbApp {
             let field = ui.add(egui::TextEdit::singleline(&mut edit.name).desired_width(f32::INFINITY)).labelled_by(label.id);
             pcbcraft_chrome::automation::publish(ui, &field, format!("{scope}:name"));
             if !edit.focused {
-                field.request_focus();
+                pcbcraft_chrome::controls::focus_and_select_all(ui, &field, &edit.name);
                 edit.focused = true;
             }
             submit = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            // A blocked Enter on an empty name keeps typing in the field.
+            if submit && edit.name.trim().is_empty() {
+                field.request_focus();
+            }
             match &edit.preview {
                 Err(reason) if reason.is_empty() => {
                     ui.label("Type a name for the new sheet.");

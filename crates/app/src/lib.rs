@@ -111,6 +111,8 @@ mod live_control;
 mod live_editor;
 mod manufacturing;
 mod matching_group_editor;
+#[cfg(not(target_arch = "wasm32"))]
+mod menu_entry;
 mod model_frame;
 #[cfg(not(target_arch = "wasm32"))]
 mod model_preview;
@@ -143,6 +145,9 @@ mod parts_browser;
 mod path_edit;
 #[cfg(feature = "performance-harness")]
 pub mod performance;
+#[cfg(any(test, feature = "performance-harness"))]
+#[path = "performance/capacity_refusal.rs"]
+mod performance_capacity_refusal;
 mod placement_filters;
 mod power_tree;
 mod precision;
@@ -268,7 +273,8 @@ fn status_path(path: &str) -> String {
 
 /// The Help rows, in SolidCraft's order. Returns the row picked this frame.
 /// Connect AI assistants is desktop only: the browser can't host a local connection.
-fn help_menu(ui: &mut Ui) -> Option<Help> {
+/// Application Menu Entry shows only when `menu_entry` says PCBcraft runs from an AppImage.
+fn help_menu(ui: &mut Ui, menu_entry: bool) -> Option<Help> {
     let mut pick = None;
     if MenuItem::new("About PCBCraft").icon(MenuIcon::Help).show(ui) {
         pick = Some(Help::About);
@@ -285,10 +291,15 @@ fn help_menu(ui: &mut Ui) -> Option<Help> {
         if MenuItem::new("Check for Updates…").named("help:check_updates").show(ui) {
             pick = Some(Help::CheckUpdates);
         }
+        if menu_entry && MenuItem::new("Application Menu Entry…").named("help:menu_entry").show(ui) {
+            pick = Some(Help::MenuEntry);
+        }
         if MenuItem::new("Connect AI assistants…").icon(MenuIcon::Assistant).show(ui) {
             pick = Some(Help::Connect);
         }
     }
+    #[cfg(target_arch = "wasm32")]
+    let _ = menu_entry;
     pick
 }
 
@@ -311,11 +322,13 @@ fn display_version() -> String {
 
 /// Draw the same right-side utilities in every workspace. Wide windows show the version and
 /// issue-report action, and narrow windows keep the update offer accessible as an icon.
+/// `menu_entry` adds the AppImage's Application Menu Entry row to Help.
 fn utilities(
     ui: &mut Ui,
     width: f32,
     assistant: Option<(bool, pcbcraft_chrome::assistant::Status)>,
     update: Option<&str>,
+    menu_entry: bool,
     preferences_shortcut: &str,
     assistant_shortcut: &str,
 ) -> Utilities {
@@ -328,7 +341,7 @@ fn utilities(
         }
     }
     if width >= COMPACT_APP_BAR
-        && let Some(pick) = menu::help(ui, help_menu).flatten()
+        && let Some(pick) = menu::help(ui, |ui| help_menu(ui, menu_entry)).flatten()
     {
         picked.help = Some(pick);
     }
@@ -367,6 +380,8 @@ enum Help {
     CheckUpdates,
     #[cfg(not(target_arch = "wasm32"))]
     UpdateAvailable,
+    #[cfg(not(target_arch = "wasm32"))]
+    MenuEntry,
     #[cfg(not(target_arch = "wasm32"))]
     Connect,
 }
@@ -592,6 +607,9 @@ enum Dialog {
     About,
     #[cfg(not(target_arch = "wasm32"))]
     Updates,
+    /// Add, update or remove the running AppImage's application menu entry.
+    #[cfg(not(target_arch = "wasm32"))]
+    MenuEntry,
 }
 
 impl Dialog {
@@ -636,6 +654,8 @@ pub struct PcbApp {
     views: EditorViews,
     windows: EditorWindows,
     integrated_titlebar: bool,
+    /// The OS draws the window buttons over integrated title bars (macOS).
+    system_window_buttons: bool,
     #[cfg(not(target_arch = "wasm32"))]
     assistant: assistant::Assistant,
     session: Session,
@@ -719,6 +739,9 @@ pub struct PcbApp {
     bom_file: Option<assembly_export::FileJob>,
     #[cfg(not(target_arch = "wasm32"))]
     updater: desktop_update::Updater,
+    /// The running Linux AppImage's optional application menu entry.
+    #[cfg(not(target_arch = "wasm32"))]
+    menu_entry: menu_entry::MenuEntry,
     /// Whether the Home page replaces the ribbon and canvas. The project stays open behind it.
     home: bool,
     #[cfg(not(target_arch = "wasm32"))]
@@ -962,6 +985,8 @@ impl PcbApp {
             },
             #[cfg(not(target_arch = "wasm32"))]
             recovery: recovery_offer::Startup::start((!cfg!(test)).then(pcbcraft_storage::recovery::default_dir).flatten(), &cc.egui_ctx),
+            #[cfg(not(target_arch = "wasm32"))]
+            menu_entry: menu_entry::MenuEntry::detect(),
             #[cfg(target_arch = "wasm32")]
             recovery: recovery_offer::Startup::start(browser_recovery::web::store().ok(), &cc.egui_ctx),
             #[cfg(target_arch = "wasm32")]
@@ -985,8 +1010,10 @@ impl PcbApp {
     }
 
     /// Configure window controls in place, avoiding a whole-app move during desktop startup.
+    /// On macOS the system's own window buttons take the place of the bar's.
     pub fn set_integrated_titlebar(&mut self, enabled: bool) {
         self.integrated_titlebar = enabled;
+        self.system_window_buttons = enabled && cfg!(target_os = "macos");
     }
 
     /// Open `path` through the ordinary project-file worker when this window first draws,
@@ -1309,6 +1336,28 @@ impl PcbApp {
         self.message = None;
         self.views.active.schematic.wire_draft = schematic_canvas::Draft::default();
         self.views.active.schematic.tool = Some(Tool::Wire { revision: self.session.revision(), start: None });
+    }
+
+    /// Apply the Draw wire shortcut (W) to the active schematic view. With the Wire tool already
+    /// active, W keeps the route in progress and flags [`schematic_canvas::KeyClick::Wire`], so the
+    /// canvas handles it as a primary click at the pointer: it starts a wire, places a corner or ends
+    /// the wire on a target. With no tool active it arms the tool and flags
+    /// [`schematic_canvas::KeyClick::Idle`], so a hovered wire start begins the wire there. With
+    /// another tool active it replaces that tool and only arms. Outside the schematic workspace it
+    /// does nothing, so no flag waits for a later frame.
+    fn draw_wire_shortcut(&mut self) {
+        if self.views.active.workspace != Workspace::Schematic {
+            return;
+        }
+        let click = match self.views.active.schematic.tool {
+            Some(Tool::Wire { .. }) => Some(schematic_canvas::KeyClick::Wire),
+            None => Some(schematic_canvas::KeyClick::Idle),
+            Some(_) => None,
+        };
+        if click != Some(schematic_canvas::KeyClick::Wire) {
+            self.begin_wire();
+        }
+        self.views.active.schematic.wire_draft.click_requested = click;
     }
 
     /// Start a new project, first asking whether to save any unsaved changes it would replace.
@@ -1816,6 +1865,11 @@ impl PcbApp {
             #[cfg(not(target_arch = "wasm32"))]
             Help::UpdateAvailable => self.dialog = Dialog::Updates,
             #[cfg(not(target_arch = "wasm32"))]
+            Help::MenuEntry => {
+                self.menu_entry.open(false);
+                self.dialog = Dialog::MenuEntry;
+            }
+            #[cfg(not(target_arch = "wasm32"))]
             Help::Connect => self.dialog = Dialog::LocalMcp { error: None, copied: false },
         }
     }
@@ -1929,6 +1983,7 @@ impl PcbApp {
         let mut home = false;
         let assistant = self.assistant_toolbar();
         let update = self.update_version_owned();
+        let menu_entry = self.menu_entry_available();
         let preferences_shortcut = self.keymap.display_or_empty(keymap::FILE_PREFERENCES);
         let assistant_shortcut = self.keymap.display_or_empty(keymap::ASSISTANT_TOGGLE);
         let draw_views = self.view_controls();
@@ -1960,7 +2015,7 @@ impl PcbApp {
                 }
             },
             |ui| strip = draw_views(ui),
-            |ui, width| picked = utilities(ui, width, assistant, update.as_deref(), &preferences_shortcut, &assistant_shortcut),
+            |ui, width| picked = utilities(ui, width, assistant, update.as_deref(), menu_entry, &preferences_shortcut, &assistant_shortcut),
         );
         if let Some(action) = strip {
             self.strip_action(ui.ctx(), action);
@@ -1969,6 +2024,14 @@ impl PcbApp {
         if home {
             self.show_home();
         }
+    }
+
+    /// Whether Help offers the application menu entry: only a running Linux AppImage can add itself.
+    fn menu_entry_available(&self) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        return self.menu_entry.available();
+        #[cfg(target_arch = "wasm32")]
+        false
     }
 
     /// Snapshot the offer before the app bar borrows the app for its file actions.
@@ -2034,11 +2097,12 @@ impl PcbApp {
         self.open_assistant_settings_with_ctx(&egui::Context::default(), request);
     }
 
-    /// A popped-out Assistant bypasses the displaced dialog's close handler. Retire any remap
-    /// review or Detach Branch mark and repaint affected editors through the host context.
+    /// A popped-out Assistant bypasses the displaced dialog's close handler. Retire any remap or
+    /// board setup review or Detach Branch mark and repaint affected editors through the host context.
     #[cfg(not(target_arch = "wasm32"))]
     fn open_assistant_settings_with_ctx(&mut self, ctx: &egui::Context, request: assistant::SettingsRequest) {
         self.dismiss_library_pin_remap();
+        self.dismiss_board_setup();
         self.dismiss_detach_branch(ctx);
         match request {
             assistant::SettingsRequest::Settings => self.open_preferences_with(preferences::PreferencesWindow::at_ai),
@@ -2890,12 +2954,12 @@ impl PcbApp {
                         Tool::Hierarchy { .. } => dim("Hierarchical sheet or label · Esc to cancel"),
                         Tool::PlaceSymbol { definition, .. } => dim(format!("Place {} · R rotate · Esc to cancel", definition.name)),
                         Tool::Move { disconnect: true, .. } => dim("Disconnect and move symbol · R rotate · Esc cancel"),
-                        Tool::Move { pickup: true, .. } => dim("Grab symbol · R rotate · Click to place · Esc cancel"),
+                        Tool::Move { pickup: true, .. } => dim("Grab symbol · R rotate · Click or Enter to place · Esc cancel"),
                         Tool::Move { .. } => dim("Move symbol · R rotate · Esc cancel"),
-                        Tool::MoveItems { pickup: true, disconnect: true, .. } => dim("Move selection · Click to place · Esc cancel"),
-                        Tool::MoveItems { pickup: true, .. } => dim("Grab selection · Click to place · Esc cancel"),
+                        Tool::MoveItems { pickup: true, disconnect: true, .. } => dim("Move selection · Click or Enter to place · Esc cancel"),
+                        Tool::MoveItems { pickup: true, .. } => dim("Grab selection · Click or Enter to place · Esc cancel"),
                         Tool::MoveItems { .. } => dim("Grab selection · Esc to cancel"),
-                        Tool::Reshape { drag, .. } if drag.pickup => dim("Grab wire · Click to place · Esc cancel"),
+                        Tool::Reshape { drag, .. } if drag.pickup => dim("Grab wire · Click or Enter to place · Esc cancel"),
                         Tool::Reshape { .. } => dim("Reshape wire · Esc to cancel"),
                         Tool::BoxSelect { .. } => dim("Select items · Esc to cancel"),
                         Tool::Wire { start: None, .. } => dim("Wire · Click a start point"),
@@ -3046,6 +3110,11 @@ impl PcbApp {
                     {
                         self.pointer_next = Some(point);
                     }
+                    // The view sync after the shortcuts resets the draft unless a wire is being
+                    // drawn, so the placing Enter joins it here.
+                    if std::mem::take(&mut self.views.active.schematic.place_requested) {
+                        self.views.active.schematic.wire_draft.finish_requested = true;
+                    }
                     let editing = std::mem::take(&mut self.views.active.schematic.edit_requested);
                     if editing && input_enabled && self.views.active.schematic.tool.is_none() && self.views.active.filters.symbols {
                         let rect = ui.available_rect_before_wrap();
@@ -3087,7 +3156,8 @@ impl PcbApp {
                         && self.views.active.schematic.tool.is_none()
                         && (self.views.active.schematic.selection.len() > 1
                             || self.views.active.schematic.selection.single_wire().is_some()
-                            || self.views.active.schematic.selection.single_graphic().is_some())
+                            || self.views.active.schematic.selection.single_graphic().is_some()
+                            || self.views.active.schematic.selected_bus().is_some())
                     {
                         moving = false;
                         let rect = ui.available_rect_before_wrap();
@@ -3188,6 +3258,7 @@ impl PcbApp {
                             ui,
                             project,
                             &sources,
+                            &self.views.active.schematic.variant_preview,
                             self.session.revision(),
                             self.views.active.id(),
                             &mut self.views.active.camera,
@@ -3238,6 +3309,7 @@ impl PcbApp {
             })
             .inner;
         self.views.active.schematic.wire_draft.finish_requested = false;
+        self.views.active.schematic.wire_draft.click_requested = None;
         if let (Some(source), Some(click)) = (source, click) {
             self.view_click(source, click);
             if matches!(self.dialog, Dialog::Hierarchy(_) | Dialog::Sheet(_)) {
@@ -3415,7 +3487,8 @@ impl PcbApp {
             (Some(Tool::Wire { revision, start: None }), Click::WirePoint(anchor, _)) => {
                 self.views.active.schematic.tool = Some(Tool::Wire { revision, start: Some(anchor) });
             }
-            (None, Click::StartWire(anchor)) => {
+            // A click with no tool, or the Draw wire shortcut that just armed the tool over a target.
+            (None | Some(Tool::Wire { start: None, .. }), Click::StartWire(anchor)) => {
                 self.begin_wire();
                 self.views.active.schematic.tool = Some(Tool::Wire { revision: self.session.revision(), start: Some(anchor) });
             }
@@ -3670,6 +3743,7 @@ impl PcbApp {
         self.views.active.schematic.edit_requested = false;
         self.views.active.schematic.datasheet_requested = false;
         self.views.active.schematic.move_requested = false;
+        self.views.active.schematic.place_requested = false;
         self.views.active.board.move_requested = false;
         self.views.active.board.rotate_requested = 0;
         self.views.active.board.flip_requested = false;
@@ -3803,6 +3877,7 @@ impl PcbApp {
             }
         } else if !assistant_keys && !egui::Popup::is_any_open(ctx) && self.views.active.workspace == Workspace::Board {
             self.consume_inspection_edit_keys(ctx);
+            self.views.active.board.drc.shortcuts(ctx, &self.keymap);
             if self.views.active.board.drc.pending() && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
                 if self.views.active.board.drc.cancel() {
                     self.views.active.cancel_board_pending_frame();
@@ -4065,6 +4140,21 @@ impl PcbApp {
                     None => self.select(Selection::default()),
                 }
             }
+            // Enter places the item that follows the pointer. Read here, before any dialog, so the
+            // Enter that confirms a form cannot also place; repeats of a held key are dropped.
+            if self.views.active.schematic.tool.as_ref().is_some_and(Tool::places_on_click) {
+                self.views.active.schematic.place_requested = ctx.input_mut(|i| {
+                    let mut fresh = false;
+                    i.events.retain(|event| match event {
+                        egui::Event::Key { key: Key::Enter, pressed: true, repeat, modifiers, .. } if modifiers.is_none() => {
+                            fresh |= !repeat;
+                            false
+                        }
+                        _ => true,
+                    });
+                    fresh
+                });
+            }
             if let Some(Tool::Wire { start, .. }) = &mut self.views.active.schematic.tool {
                 if ctx.input_mut(|i| i.consume_key(wire_keys, Key::Space)) {
                     self.views.active.schematic.wire_draft.horizontal_first = !self.views.active.schematic.wire_draft.horizontal_first;
@@ -4124,7 +4214,7 @@ impl PcbApp {
                 self.parts.focus_search();
             }
             if self.session.available(CONNECT_PINS) && self.keymap.consume(ctx, keymap::SCHEMATIC_DRAW_WIRE) {
-                self.begin_wire();
+                self.draw_wire_shortcut();
             }
         }
         // Check Redo before Undo so a shifted Redo chord (Ctrl+Shift+Z) wins over Undo.
@@ -4463,6 +4553,16 @@ impl PcbApp {
             Dialog::Updates => {
                 if !self.updater.show(ctx) {
                     self.dialog = Dialog::Updates;
+                }
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            Dialog::MenuEntry => {
+                let (closed, offer) = self.menu_entry.show(ctx);
+                if offer == menu_entry::Offer::Stop {
+                    self.preferences.offer_appimage_menu_entry = false;
+                }
+                if !closed {
+                    self.dialog = Dialog::MenuEntry;
                 }
             }
             Dialog::About => {
@@ -4842,6 +4942,26 @@ impl PcbApp {
         self.begin_startup_live_mcp(ctx);
         self.finish_waiting(ctx);
         self.poll_startup_recovery(ctx);
+        #[cfg(not(target_arch = "wasm32"))]
+        self.offer_menu_entry();
+    }
+
+    /// Offer the AppImage's application menu entry once per run, after any recovery offer and
+    /// only when no dialog, project or library file job, or waiting edit is open.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn offer_menu_entry(&mut self) {
+        if self.recovery.settled()
+            && !self.close_allowed
+            && !self.files.busy()
+            && !self.library_sources.busy()
+            && !self.library_mutation_busy()
+            && !self.library_editors.busy()
+            && self.waiting.is_none()
+            && matches!(self.dialog, Dialog::None)
+            && self.menu_entry.take_startup_offer(self.preferences.offer_appimage_menu_entry)
+        {
+            self.dialog = Dialog::MenuEntry;
+        }
     }
 
     /// Native timers, admitted background jobs and live requests run without painting, so a
@@ -4972,6 +5092,7 @@ impl PcbApp {
         let before = self.frame_state();
         self.end_library_pin_highlight();
         self.sync_style(&ctx);
+        shell::set_system_window_buttons(&ctx, self.system_window_buttons);
         // The window showing open command search draws it in place of its ribbon control.
         pcbcraft_chrome::controls::set_command_search_window(
             &ctx,
@@ -5050,6 +5171,9 @@ impl PcbApp {
             if had_deferred && !view.board.drc.has_deferred_frame_hint() {
                 view.cancel_board_pending_frame();
             }
+        }
+        if self.views.drop_stale_report_probe(&self.session) {
+            self.repaint_editors(&ctx);
         }
         self.finish_arrangement_action(&ctx);
         self.checkpoint_arrangements();

@@ -298,6 +298,7 @@ pub(super) fn input(
     placement: Option<Placement>,
     filters: crate::selection_filters::Filters,
     keymap: &crate::keymap::Keymap,
+    place: bool,
 ) -> Option<Option<Click>> {
     if let Some(Tool::NetLabel { label, drag, .. }) = tool {
         if !enabled || ui.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::WindowFocused(false)))) {
@@ -317,7 +318,7 @@ pub(super) fn input(
             }));
         }
         if drag.is_none()
-            && response.clicked()
+            && (response.clicked() || place)
             && let Some(pose) = placement
         {
             return Some(Some(Click::NetLabelCommit(pose.apply(label))));
@@ -463,13 +464,14 @@ impl PcbApp {
         self.begin_template(crate::parts_browser::Placement::new(definition));
     }
 
-    /// Open a captured form. A new marker has ID zero until the engine allocates its identity.
+    /// Open a captured form. A new marker has ID zero until the engine allocates its identity,
+    /// and it starts with an empty name for the person to type; Place stays disabled until then.
     pub(super) fn begin_net_label(&mut self, style: Style) {
         self.select(Default::default());
         let Some(source) = self.views.active.input(&self.session) else {
             return;
         };
-        let label = Label { id: 0, name: "SIGNAL".into(), style, shape: None, at: Point { x_nm: 0, y_nm: 0 }, rotation: 0, text: None };
+        let label = Label { id: 0, name: String::new(), style, shape: None, at: Point { x_nm: 0, y_nm: 0 }, rotation: 0, text: None };
         self.net_label_action(source, label, Action::Properties);
     }
     /// Apply only view-authorized actions; property edits and previews retain the source revision.
@@ -520,16 +522,19 @@ impl PcbApp {
     }
     /// Place starts a new marker preview; Apply commits an existing marker edit once.
     /// Cancel/stale forms never publish data, and engine errors stay visible beside the fields.
+    /// With an empty name the primary action is disabled and Enter submits nothing.
     pub(super) fn net_label_dialog(&mut self, ctx: &egui::Context, mut edit: Edit) {
         edit.set_units(self.preferences.units);
         let title = if edit.label.id == 0 { "Place net label" } else { "Net label properties" };
         let mut submit = false;
-        let action = pcbcraft_chrome::catalog::property_form(
+        let named = !edit.label.name.trim().is_empty();
+        let action = pcbcraft_chrome::catalog::property_form_enabled(
             ctx,
             "net_label_properties",
             title,
             760.,
             if edit.label.id == 0 { "Place" } else { "Apply" },
+            named,
             |ui| {
                 submit |= label_fields(ui, &mut edit, true);
                 if let Some(error) = &edit.error {
@@ -544,6 +549,9 @@ impl PcbApp {
             return;
         }
         submit |= action.primary;
+        // Typing into an empty field enables the action from the next frame; this frame's
+        // Enter still needs a name.
+        submit &= !edit.label.name.trim().is_empty();
         if submit {
             if !self.views.view(edit.source.view()).is_some_and(|v| v.control_input(&self.session) == Some(edit.source)) {
                 self.message = Some("View or project changed; reopen the label action to continue.".into());
@@ -706,15 +714,22 @@ impl Edit {
 }
 
 /// Text-label properties edit name, scope and placement through the shared label command.
+/// With `focus`, the name field takes focus once with its text selected, so typing replaces
+/// it; an empty name shows a style-appropriate example as a greyed hint.
 fn label_fields(ui: &mut Ui, edit: &mut Edit, focus: bool) -> bool {
     use pcbcraft_chrome::properties as form;
     let scope = edit.scope();
-    let name = form::named_text(ui, "Net name", &mut edit.label.name, format!("{scope}:name"));
+    let hint = if edit.label.style == Style::Bus { "e.g. D[0..7]" } else { "e.g. RESET" };
+    let name = form::named_text_with_hint(ui, "Net name", &mut edit.label.name, hint, format!("{scope}:name"));
     if focus && !edit.focused {
-        name.request_focus();
+        pcbcraft_chrome::controls::focus_and_select_all(ui, &name, &edit.label.name);
         edit.focused = true;
     }
     let enter = name.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+    // A blocked Enter on an empty name keeps typing in the field.
+    if enter && edit.label.name.trim().is_empty() {
+        name.request_focus();
+    }
     let mut key = match edit.label.style {
         Style::Local => "local",
         Style::Global => "global",

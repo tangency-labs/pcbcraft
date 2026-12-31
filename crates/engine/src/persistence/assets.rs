@@ -4,7 +4,8 @@ use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, sync::Arc};
 
 pub(crate) type Payloads = BTreeMap<String, Arc<[u8]>>;
-pub(crate) const MAX_ASSET_BYTES: usize = 8 * 1024 * 1024;
+/// Maximum bytes in one non-model binary asset.
+pub const MAX_ASSET_BYTES: usize = 8 * 1024 * 1024;
 /// The largest embedded 3D model asset: the size limit of the model record itself.
 pub const MAX_MODEL_ASSET_BYTES: usize = crate::library::parts::MAX_MODEL_BYTES as usize;
 /// All embedded 3D model assets of one project together. Other assets keep their own limit.
@@ -16,7 +17,7 @@ fn is_digest(name: &str) -> bool {
 }
 
 /// A project asset: `assets/<sha256>`, or an embedded 3D model at `assets/<sha256>.step`.
-pub(super) fn is_asset_path(path: &str) -> bool {
+pub fn is_asset_path(path: &str) -> bool {
     path.strip_prefix("assets/").is_some_and(is_digest) || is_model_asset_path(path)
 }
 

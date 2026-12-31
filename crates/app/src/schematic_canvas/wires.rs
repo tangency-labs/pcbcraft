@@ -46,7 +46,24 @@ pub(crate) struct Draft {
     /// Last wire-appearance derivation, reused across camera-only repaints of the same snapshot.
     appearance_cache: RefCell<AppearanceCache>,
     pub(crate) horizontal_first: bool,
+    /// Enter was pressed this frame: finish the wire, or place the item that follows the pointer.
     pub(crate) finish_requested: bool,
+    /// Set for one frame when the Draw wire shortcut (W) was pressed, so the canvas treats it as
+    /// a primary click at the hovered pointer. `begin_wire` and the owner, after the canvas
+    /// frame, clear it.
+    pub(crate) click_requested: Option<KeyClick>,
+}
+
+/// How a Draw wire shortcut press acts on the schematic canvas during its frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum KeyClick {
+    /// W armed the Wire tool with no tool active. Over a spot where a plain click would start a
+    /// wire (pin lead, open wire end or label anchor) the wire starts there; elsewhere the tool
+    /// only stays armed.
+    Idle,
+    /// W was pressed with the Wire tool already active: it acts as a primary click at the pointer,
+    /// starting a wire, placing a corner or ending the wire on a target exactly as that click would.
+    Wire,
 }
 
 /// One view's derived wire appearances, tied to the immutable snapshot they came from. Keeping
@@ -68,6 +85,7 @@ impl Default for Draft {
             corners: Vec::new(),
             horizontal_first: true,
             finish_requested: false,
+            click_requested: None,
         }
     }
 }
@@ -843,6 +861,8 @@ pub(super) fn paint_leg_preview(painter: &Painter, rect: Rect, camera: &Camera, 
 /// Pick a connection or free point; Ctrl bypasses the placement grid. Enter/double-click finishes.
 /// An unanchored tool waits for a click; Enter only finishes a draft that already has a start.
 /// The crosshair tracks the raw pointer while a marker shows the snapped point a click would use.
+/// A Draw wire shortcut press flagged as [`KeyClick::Wire`] counts as a primary click at the
+/// hovered pointer, unless a text field owns the keyboard or the pointer is off the canvas.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn pick(
     painter: &Painter,
@@ -857,8 +877,11 @@ pub(super) fn pick(
     paper: pcbcraft_chrome::paper::Appearance,
     hatch_unconfirmed_previews: bool,
 ) -> Option<(Anchor, bool)> {
-    let clicked = response.clicked_by(PointerButton::Primary);
-    let pointer = if clicked { response.interact_pointer_pos() } else { response.hover_pos() };
+    let primary = response.clicked_by(PointerButton::Primary);
+    let pointer = if primary { response.interact_pointer_pos() } else { response.hover_pos() };
+    // W while wiring is a click at the hovered pointer, routed through the same decisions below.
+    let keyed = draft.click_requested == Some(KeyClick::Wire) && !painter.ctx().egui_wants_keyboard_input() && pointer.is_some();
+    let clicked = primary || keyed;
     let target = preview(painter, rect, project, camera, start, draft, pointer, auto_heal, revision, paper, hatch_unconfirmed_previews);
     if response.hovered()
         && let Some(pointer) = pointer

@@ -26,9 +26,7 @@ fn path(kind: &str, reference: &Reference) -> Result<String, String> {
 }
 /// Reject content collisions before inserting a second dependency under an existing identity.
 pub(crate) fn insert(documents: &mut Documents, path: String, bytes: Vec<u8>) -> Result<(), String> {
-    if bytes.len() > crate::persistence::MAX_DOCUMENT_BYTES {
-        return Err("Pinned dependency exceeds its native document limit.".into());
-    }
+    crate::limits::check("document_bytes", crate::persistence::MAX_DOCUMENT_BYTES, bytes.len()).map_err(|error| format!("{path}: {error}"))?;
     match documents.entry(path) {
         std::collections::btree_map::Entry::Occupied(existing) if existing.get() != &bytes => {
             return Err(format!("Conflicting pinned definition {}.", existing.key()));

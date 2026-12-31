@@ -644,7 +644,11 @@ fn saved_recipe_origin_check_and_refusals() {
     assert_eq!(recipe_manifest.origin_record, Some(OriginRecord::board_origin()));
     let netlist = OriginRecord { units: Some(Units::TenThousandthInch), ..OriginRecord::board_origin() };
     assert_eq!(recipe_manifest.test_netlist_origin, Some(netlist));
-    assert_eq!(recipe_zip, s.export_fabrication_archive(&json!({"recipe": RECIPE})).unwrap());
+    // Separate exports can have different Gerber creation times. Compare the physical frame here.
+    let repeated = s.export_fabrication_archive(&json!({"recipe": RECIPE})).unwrap();
+    let manifest = crate::board::fabrication::read_manifest_from_zip(repeated.bytes()).unwrap();
+    assert_eq!(manifest.origin_record, recipe_manifest.origin_record);
+    assert_eq!(manifest.test_netlist_origin, recipe_manifest.test_netlist_origin);
     let check_zip = |s: &mut Session, bytes: &[u8]| {
         let package = base64::engine::general_purpose::STANDARD.encode(bytes);
         s.execute(CHECK_OUTPUT_ORIGINS, &json!({"package":package})).unwrap()["origin_check"].clone()

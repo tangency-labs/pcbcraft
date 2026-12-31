@@ -1205,7 +1205,13 @@ fn accepting_already_loaded_providers_refreshes_open_parts_catalog() {
     {
         let app = h.state_mut();
         run_fetch(&mut app.library_sources, &app.session, false);
+        // Accepting a verified snapshot ends an earlier failed read, as other successful loads do.
+        let installed = app.session.libraries().source_generation("parts").unwrap();
+        app.library_sources.kept.insert("parts".into(), installed);
+        app.library_sources.statuses.insert("parts".into(), format!("Read failed{KEPT_LAST_LOADED}"));
         app.library_sources.accept_part(&mut app.session).unwrap();
+        assert!(!app.library_sources.kept_last_loaded(app.session.libraries(), "parts"));
+        assert_eq!(app.library_sources.statuses["parts"], "Available");
     }
     assert!(!Arc::ptr_eq(&before_identity, &h.state().session.libraries().cache_identity()));
     assert_ne!(h.state().session.libraries().generation(), before_generation);

@@ -363,6 +363,7 @@ pub(crate) fn place_reviewable_symbol(app: &mut PcbApp, renamed: bool) -> (Strin
             Action, Item as Draft, Kind as DraftKind, Primitive, Session as Editor,
             publishing::{new_library, prepare},
         },
+        library::revision_change::{Change, Reason},
         library_graphics::{Fill, Geometry, Graphic},
         schematic::Point,
     };
@@ -377,7 +378,9 @@ pub(crate) fn place_reviewable_symbol(app: &mut PcbApp, renamed: bool) -> (Strin
         let mut next = editor.snapshot().as_ref().clone();
         next.name = "GUI renamed symbol".into();
         let later = prepare(Arc::new(next), &manifest, 1, Some(1), false).unwrap();
-        documents.extend(later.documents().clone());
+        let (path, native) = later.documents().iter().next().unwrap();
+        let change = Change { reason: Reason::ErrorFix, note: "Correct the shared symbol title".into() };
+        documents.insert(format!("{}.pcrelease.json", path.strip_suffix(".json").unwrap()), change.encode_record(native).unwrap());
     }
     documents.insert("library.json".into(), manifest);
     app.session.install_library_source("review-demo", Arc::new(sources::NativeSource::load(&documents).unwrap())).unwrap();
@@ -424,6 +427,8 @@ fn adoption_fixture() -> Harness<'static, PcbApp> {
     click(&mut h, &label);
     click(&mut h, "Preview selected updates");
     wait_for_adoption_ui(&mut h, "Review selected updates");
+    h.get_by_label("Publisher note r2 — Error fix");
+    h.get_by_label("Correct the shared symbol title");
     assert!(Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
     h
 }
@@ -462,7 +467,14 @@ fn adoption_preview_shows_the_exact_changes_before_apply() {
     click(&mut h, &label);
     click(&mut h, "Preview selected updates");
     wait_for_adoption_ui(&mut h, "Review selected updates");
-    h.get_by_label(&format!("name: {name} → GUI renamed symbol"));
+    h.get_by_label("Field");
+    h.get_by_label("Before");
+    h.get_by_label("After");
+    let field_rect = h.get_by_label("name").rect();
+    let before_rect = h.get_by_label(&name).rect();
+    let after_rect = h.get_by_label("GUI renamed symbol").rect();
+    assert!((field_rect.top() - before_rect.top()).abs() < 2.0 && (before_rect.top() - after_rect.top()).abs() < 2.0);
+    assert!(field_rect.right() < before_rect.left() && before_rect.right() < after_rect.left());
     h.get_by_label("Drawing changed; pins and connection points stay the same.");
     assert!(!h.get_by_label("Apply reviewed updates").accesskit_node().is_disabled());
     assert!(Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
@@ -487,7 +499,11 @@ fn adoption_review_names_the_package_of_a_changed_model() {
     );
     h.run();
     h.get_by_label("U1: demo/part r1 → r2");
-    h.get_by_label("3D model, package qfn48: none → demo/qfn48 r1");
+    let field = h.get_by_label("3D model, package qfn48").rect();
+    let before = h.get_by_label("none").rect();
+    let after = h.get_by_label("demo/qfn48 r1").rect();
+    assert!((field.top() - before.top()).abs() < 2.0 && (before.top() - after.top()).abs() < 2.0);
+    assert!(field.right() < before.left() && before.right() < after.left());
 }
 
 /// A source with no newer revision gives an explicit empty state and no reviewable rows.
@@ -565,6 +581,11 @@ fn delete_library_is_disabled_when_a_writable_folder_fails_to_load() {
     assert!(h.get_by_label(reason).accesskit_node().is_disabled());
     assert!(!h.get_by_label("Relocate library").accesskit_node().is_disabled());
     assert!(!h.get_by_label("Remove library registration").accesskit_node().is_disabled());
+    // The folder returns: the next Refresh reads it and Delete library is offered again.
+    std::fs::rename(root.path().join("moved"), &folder).unwrap();
+    click(&mut h, "Refresh library");
+    settle(&mut h);
+    assert!(!h.get_by_label("Delete library folder").accesskit_node().is_disabled());
 }
 
 /// A disabled Sources tool names why, after its own name, in its tooltip and accessible
@@ -2303,6 +2324,415 @@ fn adoption_review_virtualizes_large_candidate_and_change_lists() {
     wait_for_adoption_ui(&mut h, "Review selected updates");
     let visible_labels = h.query_all_by_role(Role::Label).count();
     assert!(visible_labels > 0 && visible_labels < 256, "expected virtualized change rows (< 256 labels), rendered {visible_labels}");
+    assert!(crate::tests::fully_visible(&h, "Apply reviewed updates"), "Apply reviewed updates must remain inside the viewport");
+}
+
+/// Paginated change rows with long wrapped notes scroll inside a bounded viewport at 1280 × 800
+/// so Back/Reload stay fixed in the header, Apply/Undo stay fixed in the footer, content has
+/// consistent margins, and field changes align in Field / Before / After columns under the note.
+#[test]
+fn adoption_review_scrolls_long_notes_without_clipping_action_buttons() {
+    use pcbcraft_engine::{
+        authoring::{
+            Item as Draft, Kind as DraftKind,
+            publishing::{new_library, prepare},
+        },
+        library::revision_change::{Change, Reason},
+    };
+
+    let mut h = fixture(1280.);
+    h.set_size(egui::vec2(1280., 800.));
+    let manifest = new_library("review-scroll", "Review scroll", "MIT OR Apache-2.0").unwrap();
+    let first = prepare(Arc::new(Draft::new(DraftKind::Symbol).unwrap()), &manifest, 0, None, false).unwrap();
+    let mut documents = first.documents().clone();
+    let mut next = first.item().as_ref().clone();
+    next.name = "GUI renamed symbol".into();
+    let later = prepare(Arc::new(next), &manifest, 1, Some(1), false).unwrap();
+    let (path, native) = later.documents().iter().next().unwrap();
+    let long_note = format!("Release detail {}", "wrapped change note ".repeat(45).trim_end());
+    let change = Change { reason: Reason::ErrorFix, note: long_note };
+    documents.insert(format!("{}.pcrelease.json", path.strip_suffix(".json").unwrap()), change.encode_record(native).unwrap());
+    documents.insert("library.json".into(), manifest);
+    {
+        let app = h.state_mut();
+        app.session.install_library_source("review-scroll", Arc::new(sources::NativeSource::load(&documents).unwrap())).unwrap();
+        let item = first.item();
+        let symbol = app.session.libraries().symbol(&item.library, &item.id, item.revision).unwrap();
+        let digest = sources::symbol_digest(&symbol).unwrap();
+        for i in 0..10_i64 {
+            app.session
+                .apply(
+                    pcbcraft_engine::PLACE_SYMBOL,
+                    &json!({"library":symbol.library,"definition":symbol.id,
+                        "definition_revision":symbol.revision(),"definition_digest":digest,
+                        "x_nm":i * 10_000_000,"y_nm":0,"expected_revision":app.session.revision()}),
+                )
+                .unwrap();
+        }
+    }
+    h.run();
+
+    let pane_clip = |h: &Harness<'_, PcbApp>| {
+        let anchor = h.get_by_label("Back to Parts Library").rect().center();
+        let clip = h
+            .output()
+            .shapes
+            .iter()
+            .rev()
+            .find_map(|s| match &s.shape {
+                egui::Shape::Rect(r)
+                    if r.fill == pcbcraft_chrome::Tokens::get().canvas && r.rect.contains(anchor) && s.clip_rect.contains(anchor) =>
+                {
+                    Some(s.clip_rect)
+                }
+                _ => None,
+            })
+            .expect("adoption pane background paints with the pane clip rect");
+        assert!(clip.bottom() < 800.0, "expected pane clip rect above the status bar, got {clip:?}");
+        clip
+    };
+    let top_reason_rect = |h: &Harness<'_, PcbApp>| {
+        h.query_all_by_label("Publisher note r2 — Error fix")
+            .map(|n| n.rect())
+            .min_by(|a, b| a.top().total_cmp(&b.top()))
+            .expect("at least one change reason label is rendered")
+    };
+
+    let before = h.state().session.snapshot().unwrap();
+    click(&mut h, "Review library updates");
+    wait_for_adoption_ui(&mut h, "Available library revisions");
+    h.state_mut().views.active.library.as_mut().unwrap().adoption.as_mut().unwrap().select_all_for_test();
+    h.run();
+    click(&mut h, "Preview selected updates");
+    wait_for_adoption_ui(&mut h, "Review selected updates");
+    assert!(Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
+    h.get_by_label("Change page 1 of 2");
+
+    let preview_clip = pane_clip(&h);
+    let back = h.get_by_label("Back to Parts Library").rect();
+    let reload = h.get_by_label("Reload available revisions").rect();
+    assert!((back.center().y - reload.center().y).abs() < 2.0, "Back and Reload must stay grouped on one header row");
+    let apply = h.get_by_label("Apply reviewed updates").rect();
+    assert!(preview_clip.contains_rect(apply), "Apply reviewed updates clipped outside pane: apply={apply:?}, clip={preview_clip:?}");
+    assert!(crate::tests::fully_visible(&h, "Apply reviewed updates"));
+    assert!(apply.top() > back.bottom(), "Apply button must sit in the footer below the header");
+
+    let preview_row_before = top_reason_rect(&h);
+    assert!(
+        preview_row_before.left() >= preview_clip.left() + 16.0,
+        "content must keep consistent left margin: row={preview_row_before:?}, clip={preview_clip:?}"
+    );
+    assert!(preview_clip.contains_rect(preview_row_before), "first preview change row should start inside pane clip");
+    let note_label = format!("Release detail {}", "wrapped change note ".repeat(45).trim_end());
+    let note_rect =
+        h.query_all_by_label(&note_label).map(|n| n.rect()).min_by(|a, b| a.top().total_cmp(&b.top())).expect("wrapped publisher note is rendered");
+    assert!(note_rect.height() > 24.0, "long publisher note should wrap across multiple lines: {note_rect:?}");
+    assert!(note_rect.right() <= preview_clip.right() - 16.0, "wrapped note must keep right margin: {note_rect:?}, clip={preview_clip:?}");
+    let field_col = h.query_all_by_label("Field").map(|n| n.rect()).min_by(|a, b| a.top().total_cmp(&b.top())).unwrap();
+    let before_col = h.query_all_by_label("Before").map(|n| n.rect()).min_by(|a, b| a.top().total_cmp(&b.top())).unwrap();
+    let after_col = h.query_all_by_label("After").map(|n| n.rect()).min_by(|a, b| a.top().total_cmp(&b.top())).unwrap();
+    assert!(field_col.top() >= note_rect.bottom(), "field columns must sit underneath the publisher note");
+    assert!(field_col.right() < before_col.left() && before_col.right() < after_col.left(), "Field/Before/After columns must be side by side");
+
+    h.hover_at(preview_row_before.center());
+    h.run();
+    h.event(egui::Event::MouseWheel {
+        source: egui::MouseWheelSource::Unknown,
+        phase: egui::TouchPhase::Move,
+        unit: egui::MouseWheelUnit::Point,
+        delta: egui::vec2(0.0, -160.0),
+        modifiers: egui::Modifiers::NONE,
+    });
+    h.run();
+    let preview_row_after = top_reason_rect(&h);
+    assert!(
+        preview_row_after.top() < preview_row_before.top() - 20.0,
+        "preview change rows should scroll inside bounded viewport: before={preview_row_before:?}, after={preview_row_after:?}"
+    );
+    assert_eq!(h.get_by_label("Back to Parts Library").rect(), back, "scrolling preview must not shift header Back button");
+    assert_eq!(h.get_by_label("Reload available revisions").rect(), reload, "scrolling preview must not shift header Reload button");
+    assert_eq!(h.get_by_label("Apply reviewed updates").rect(), apply, "scrolling preview changes must not shift Apply button");
+
+    crate::tests::same_frame_click(&mut h, apply.center());
+    wait_for_adoption_ui(&mut h, "Library revisions adopted");
+    assert_eq!(h.state().session.project().unwrap().components().count(), 10);
+    assert!(h.state().session.project().unwrap().components().all(|c| c.definition.revision() == 2));
+    h.get_by_label("Change page 1 of 2");
+
+    let result_clip = pane_clip(&h);
+    let undo = h.get_by_label("Undo adoption").rect();
+    assert!(result_clip.contains_rect(undo), "Undo adoption clipped outside pane: undo={undo:?}, clip={result_clip:?}");
+    assert!(crate::tests::fully_visible(&h, "Undo adoption"));
+    assert!(undo.top() > back.bottom(), "Undo button must sit in the footer below the header");
+
+    let result_row_before = top_reason_rect(&h);
+    assert!(result_row_before.left() >= result_clip.left() + 16.0, "result content must keep consistent left margin");
+    assert!(result_clip.contains_rect(result_row_before), "first result change row should start inside pane clip");
+    let result_note_rect = h
+        .query_all_by_label(&note_label)
+        .map(|n| n.rect())
+        .min_by(|a, b| a.top().total_cmp(&b.top()))
+        .expect("result wrapped publisher note is rendered");
+    assert!(result_note_rect.height() > 24.0, "result publisher note should wrap across multiple lines: {result_note_rect:?}");
+    assert!(result_note_rect.right() <= result_clip.right() - 16.0, "result note must keep right margin");
+    let result_field_col = h.query_all_by_label("Field").map(|n| n.rect()).min_by(|a, b| a.top().total_cmp(&b.top())).unwrap();
+    let result_before_col = h.query_all_by_label("Before").map(|n| n.rect()).min_by(|a, b| a.top().total_cmp(&b.top())).unwrap();
+    let result_after_col = h.query_all_by_label("After").map(|n| n.rect()).min_by(|a, b| a.top().total_cmp(&b.top())).unwrap();
+    assert!(result_field_col.top() >= result_note_rect.bottom(), "result field columns must sit underneath the publisher note");
+    assert!(result_field_col.right() < result_before_col.left() && result_before_col.right() < result_after_col.left());
+    h.hover_at(result_row_before.center());
+    h.run();
+    h.event(egui::Event::MouseWheel {
+        source: egui::MouseWheelSource::Unknown,
+        phase: egui::TouchPhase::Move,
+        unit: egui::MouseWheelUnit::Point,
+        delta: egui::vec2(0.0, -160.0),
+        modifiers: egui::Modifiers::NONE,
+    });
+    h.run();
+    let result_row_after = top_reason_rect(&h);
+    assert!(
+        result_row_after.top() < result_row_before.top() - 20.0,
+        "result change rows should scroll inside bounded viewport: before={result_row_before:?}, after={result_row_after:?}"
+    );
+    assert_eq!(h.get_by_label("Back to Parts Library").rect(), back, "scrolling result must not shift header Back button");
+    assert_eq!(h.get_by_label("Reload available revisions").rect(), reload, "scrolling result must not shift header Reload button");
+    assert_eq!(h.get_by_label("Undo adoption").rect(), undo, "scrolling result changes must not shift Undo button");
+
+    crate::tests::same_frame_click(&mut h, undo.center());
+    h.get_by_label("Review library updates");
+    assert!(h.query_by_label("Library revisions adopted").is_none());
+    assert!(Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
+}
+
+/// In a 25% top/bottom split pane at 1280 × 800, the outer review body scrolls so publisher
+/// notes, aligned Field / Before / After values, and refusal text (including its publisher note)
+/// below the selection controls remain reachable without resizing while header and footer stay fixed.
+#[test]
+fn adoption_review_in_short_split_pane_scrolls_to_notes_fields_and_refusal() {
+    use pcbcraft_engine::{
+        authoring::{
+            Item as Draft, Kind as DraftKind,
+            publishing::{new_library, prepare},
+        },
+        library::revision_change::{Change, Reason},
+    };
+
+    let mut h = fixture(1280.);
+    h.set_size(egui::vec2(1280., 800.));
+    let manifest = new_library("short-split", "Short split", "MIT OR Apache-2.0").unwrap();
+    let first = prepare(Arc::new(Draft::new(DraftKind::Symbol).unwrap()), &manifest, 0, None, false).unwrap();
+    let mut documents = first.documents().clone();
+    let mut next = first.item().as_ref().clone();
+    next.name = "Short split renamed symbol".into();
+    let later = prepare(Arc::new(next), &manifest, 1, Some(1), false).unwrap();
+    let (path, native) = later.documents().iter().next().unwrap();
+    let long_note = format!("Short pane note {}", "wrapped detail ".repeat(20).trim_end());
+    let change = Change { reason: Reason::ErrorFix, note: long_note.clone() };
+    documents.insert(format!("{}.pcrelease.json", path.strip_suffix(".json").unwrap()), change.encode_record(native).unwrap());
+
+    // Add a second symbol whose r2 changes reference_prefix so Preview returns a real refusal
+    // carrying its publisher note beside the refusal reason.
+    let mut incompatible_draft = Draft::new(DraftKind::Symbol).unwrap();
+    incompatible_draft.name = "Short split incompatible symbol".into();
+    incompatible_draft.reference_prefix = "J".into();
+    let bad_first = prepare(Arc::new(incompatible_draft), &manifest, 0, None, false).unwrap();
+    documents.extend(bad_first.documents().clone());
+    let mut bad_next = bad_first.item().as_ref().clone();
+    bad_next.reference_prefix = "K".into();
+    let bad_later = prepare(Arc::new(bad_next), &manifest, 1, Some(1), false).unwrap();
+    let (bad_path, bad_native) = bad_later.documents().iter().next().unwrap();
+    let refusal_note = "Refusal note for incompatible prefix change";
+    let bad_change = Change { reason: Reason::Specification, note: refusal_note.into() };
+    documents.insert(format!("{}.pcrelease.json", bad_path.strip_suffix(".json").unwrap()), bad_change.encode_record(bad_native).unwrap());
+    documents.insert("library.json".into(), manifest);
+    {
+        let app = h.state_mut();
+        app.session.install_library_source("short-split", Arc::new(sources::NativeSource::load(&documents).unwrap())).unwrap();
+        let item = first.item();
+        let symbol = app.session.libraries().symbol(&item.library, &item.id, item.revision).unwrap();
+        let digest = sources::symbol_digest(&symbol).unwrap();
+        for i in 0..10_i64 {
+            app.session
+                .apply(
+                    pcbcraft_engine::PLACE_SYMBOL,
+                    &json!({"library":symbol.library,"definition":symbol.id,
+                        "definition_revision":symbol.revision(),"definition_digest":digest,
+                        "x_nm":i * 10_000_000,"y_nm":0,"expected_revision":app.session.revision()}),
+                )
+                .unwrap();
+        }
+        let bad_item = bad_first.item();
+        let bad_symbol = app.session.libraries().symbol(&bad_item.library, &bad_item.id, bad_item.revision).unwrap();
+        let bad_digest = sources::symbol_digest(&bad_symbol).unwrap();
+        app.session
+            .apply(
+                pcbcraft_engine::PLACE_SYMBOL,
+                &json!({"library":bad_symbol.library,"definition":bad_symbol.id,
+                    "definition_revision":bad_symbol.revision(),"definition_digest":bad_digest,
+                    "x_nm":100_000_000,"y_nm":0,"expected_revision":app.session.revision()}),
+            )
+            .unwrap();
+    }
+    h.run();
+
+    click(&mut h, "Review library updates");
+    wait_for_adoption_ui(&mut h, "Available library revisions");
+    h.state_mut().views.active.library.as_mut().unwrap().adoption.as_mut().unwrap().select_matching_for_test("U");
+    h.run();
+    click(&mut h, "Preview selected updates");
+    wait_for_adoption_ui(&mut h, "Review selected updates");
+
+    // Shrink the open ten-update preview to a 25% top/bottom split at 1280 × 800.
+    let ctx = h.ctx.clone();
+    let lib_view = h.state().views.active.id();
+    h.state_mut().run_window_command(&ctx, "view.open_beside", &json!({"view": lib_view.0, "side": "bottom"})).unwrap();
+    h.state_mut().finish_view_actions(&ctx);
+    let other = h.state().views.hosts[&h.state().views.main].layout.views().into_iter().find(|id| *id != lib_view).unwrap();
+    h.state_mut().run_window_command(&ctx, "app.set_workspace", &json!({"view": other.0, "workspace": "schematic"})).unwrap();
+    h.state_mut().finish_view_actions(&ctx);
+    h.state_mut().activate_editor(&ctx, lib_view);
+    h.run();
+    let divider = h.get_by_label("Resize editor panes").rect().center();
+    h.drag_at(divider);
+    h.run();
+    h.hover_at(divider + egui::vec2(0.0, -300.0));
+    h.run();
+    h.drop_at(divider + egui::vec2(0.0, -300.0));
+    h.run();
+
+    let pane_rect = h.state().views.hosts[&h.state().views.main].rects.iter().find(|(id, _)| *id == lib_view).unwrap().1;
+    assert!(pane_rect.height() <= 170.0, "expected 25% top/bottom split pane <= 170 pt tall, got {pane_rect:?}");
+
+    let back = h.get_by_label("Back to Parts Library").rect();
+    let reload = h.get_by_label("Reload available revisions").rect();
+    let apply = h.get_by_label("Apply reviewed updates").rect();
+    assert!(pane_rect.contains_rect(back) && pane_rect.contains_rect(reload), "header actions must stay inside short split pane");
+    assert!(pane_rect.contains_rect(apply), "footer Apply must stay inside short split pane");
+    let body_top = back.bottom() + 4.0;
+    let body_bottom = apply.top() - 4.0;
+    assert!(body_bottom > body_top + 20.0, "short split pane should keep a usable body band: top={body_top}, bottom={body_bottom}");
+
+    let scroll_body = |h: &mut Harness<'_, PcbApp>, point: egui::Pos2, delta_y: f32| {
+        h.hover_at(point);
+        h.run();
+        h.event(egui::Event::MouseWheel {
+            source: egui::MouseWheelSource::Unknown,
+            phase: egui::TouchPhase::Move,
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::vec2(0.0, delta_y),
+            modifiers: egui::Modifiers::NONE,
+        });
+        h.run();
+    };
+
+    // Scroll down without resizing until the publisher note and changed field value enter the visible band.
+    let preview_center = egui::pos2(pane_rect.center().x, (body_top + body_bottom) * 0.5);
+    let mut reached_note = false;
+    let mut reached_field = false;
+    for _ in 0..48 {
+        if let Some(r) = h.query_all_by_label(&long_note).map(|n| n.rect()).min_by(|a, b| a.top().total_cmp(&b.top()))
+            && r.bottom() > body_top
+            && r.top() < body_bottom
+        {
+            assert!(r.left() >= pane_rect.left() + 16.0 && r.right() <= pane_rect.right() - 16.0, "note margins broken: {r:?}");
+            reached_note = true;
+        }
+        if let Some(r) = h.query_all_by_label("Short split renamed symbol").map(|n| n.rect()).min_by(|a, b| a.top().total_cmp(&b.top()))
+            && r.bottom() > body_top
+            && r.top() < body_bottom
+        {
+            assert!(r.left() >= pane_rect.left() + 16.0 && r.right() <= pane_rect.right() - 16.0, "field margins broken: {r:?}");
+            reached_field = true;
+        }
+        if reached_note && reached_field {
+            break;
+        }
+        scroll_body(&mut h, preview_center, -40.0);
+    }
+    assert!(reached_note, "scrolling short split pane must bring publisher note into view without resizing");
+    assert!(reached_field, "scrolling short split pane must bring field values into view without resizing");
+    assert_eq!(h.get_by_label("Back to Parts Library").rect(), back, "header Back must stay fixed while body scrolls");
+    assert_eq!(h.get_by_label("Reload available revisions").rect(), reload, "header Reload must stay fixed while body scrolls");
+    assert_eq!(h.get_by_label("Apply reviewed updates").rect(), apply, "footer Apply must stay fixed while body scrolls");
+
+    // Trigger a real refusal in the same 25% split pane without resizing, then scroll to reach it.
+    h.state_mut().views.active.library.as_mut().unwrap().adoption.as_mut().unwrap().select_matching_for_test("J");
+    h.run();
+    let refusal_body_bottom = pane_rect.bottom();
+    let refusal_center = egui::pos2(pane_rect.center().x, (body_top + refusal_body_bottom) * 0.5);
+    let mut preview_button = None;
+    for _ in 0..32 {
+        let rect = h.get_by_label("Preview selected updates").rect();
+        if rect.top() >= body_top && rect.bottom() <= refusal_body_bottom {
+            preview_button = Some(rect);
+            break;
+        }
+        scroll_body(&mut h, refusal_center, if rect.top() < body_top { 40.0 } else { -40.0 });
+    }
+    let preview_button = preview_button.expect("Preview selected updates must remain reachable by scrolling in the short split pane");
+    crate::tests::same_frame_click(&mut h, preview_button.center());
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while std::time::Instant::now() < deadline {
+        h.run();
+        if h.state().views.active.library.as_ref().and_then(|l| l.adoption.as_ref()).is_some_and(|a| a.refusal_for_test().is_some()) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    let refusal_text =
+        h.state().views.active.library.as_ref().and_then(|l| l.adoption.as_ref()).and_then(|a| a.refusal_for_test()).unwrap().to_owned();
+    assert!(refusal_text.contains("changes the reference prefix"), "expected incompatible prefix refusal, got {refusal_text}");
+    assert!(refusal_text.contains(refusal_note), "refusal must retain publisher note, got {refusal_text}");
+
+    let mut reached_refusal = false;
+    for _ in 0..48 {
+        if h.query_all_by_label(&refusal_text).map(|n| n.rect()).any(|r| {
+            r.bottom() > body_top && r.top() < refusal_body_bottom && r.left() >= pane_rect.left() + 16.0 && r.right() <= pane_rect.right() - 16.0
+        }) {
+            reached_refusal = true;
+            break;
+        }
+        scroll_body(&mut h, refusal_center, -40.0);
+    }
+    assert!(reached_refusal, "scrolling short split pane must bring refusal text into view without resizing");
+    assert_eq!(h.get_by_label("Back to Parts Library").rect(), back, "header Back must stay fixed while scrolling refusal");
+}
+
+/// Clicking Back to Parts Library finishes the click frame cleanly without falling through
+/// into an exhausted rect, requests an immediate repaint, and restores the Parts Library
+/// browser in the full pane on the next frame.
+#[test]
+fn adoption_review_back_closes_review_and_restores_parts_library_browser() {
+    let mut h = adoption_fixture();
+    h.state_mut().message = Some("Pending adoption notice".into());
+    h.run();
+
+    let pos = h.get_by_label("Back to Parts Library").rect().center();
+    h.hover_at(pos);
+    h.run();
+    let button = |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+    h.input_mut().events.extend([button(true), button(false)]);
+    h.step();
+
+    assert!(h.state().views.active.library.as_ref().unwrap().adoption.is_none(), "Back must close the adoption review");
+    assert_eq!(h.state().message, None, "Back must clear the adoption notice");
+    assert!(
+        h.query_by_label("Native Parts Demo").is_none(),
+        "Back must not fall through to render the Parts Library browser into the exhausted pane rect on the same frame"
+    );
+    assert_eq!(
+        h.output().viewport_output[&egui::ViewportId::ROOT].repaint_delay,
+        std::time::Duration::ZERO,
+        "Back must request an immediate repaint so the Parts Library browser appears on the next frame"
+    );
+
+    h.run();
+    assert!(h.query_by_label("Back to Parts Library").is_none());
+    assert!(h.query_by_label("Review selected updates").is_none());
+    assert!(crate::tests::fully_visible(&h, "Review library updates"), "Parts Library browser must render cleanly in the pane");
+    let source = h.get_by_label("Native Parts Demo").rect();
+    assert!(source.is_positive() && source.height() > 0.0, "Parts Library tree must render with positive bounds: {source:?}");
 }
 
 /// Library notices sit in the painted status bar at the bottom of the window, not in the
@@ -3044,6 +3474,62 @@ fn waited_refresh_counts_come_from_its_own_read() {
     let reply = replies.try_recv().unwrap();
     assert_eq!(reply["result"]["library_source"]["state"], "available", "{reply}");
     assert_eq!(reply["result"]["library_source"]["footprints"], before - 1, "{reply}");
+}
+
+/// A waited refresh of a folder that no longer loads reports that read's own failure while the
+/// library last loaded stays in use, and a waited retry after the folder returns reports the
+/// reloaded library and ends the failed read.
+#[test]
+#[allow(clippy::unwrap_used)]
+fn waited_refresh_failure_keeps_the_last_loaded_library_until_a_retry_succeeds() {
+    use std::time::{Duration, Instant};
+    const NOTE: &str = "Showing the library as last loaded. Refresh to try again.";
+    let ctx = egui::Context::default();
+    let (mut app, temp, source) = app_with_registered_shelf(&ctx);
+    let row = |app: &PcbApp| app.session.libraries().inspect().as_array().unwrap().iter().find(|s| s["source"] == source).cloned().unwrap();
+    let loaded = row(&app);
+    let refresh = |app: &mut PcbApp| {
+        let body = json!({"method":"engine.execute","params":{"command":"app.library_source",
+            "params":{"action":"refresh","source":source,"wait":true},"inspect":false}});
+        let (replies, _cancel) = app.begin_test_live_request(&ctx, body);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Ok(reply) = replies.try_recv() {
+                return reply;
+            }
+            assert!(Instant::now() < deadline, "the waited refresh never replied");
+            app.poll_remote_library_waits(&ctx);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    };
+
+    // The folder stops loading as a library: the reply is this read's failure, with the note.
+    let manifest = temp.path().join("shelf/library.json");
+    let aside = temp.path().join("library.json.aside");
+    std::fs::rename(&manifest, &aside).unwrap();
+    let reply = refresh(&mut app);
+    assert_eq!(reply["code"], "unavailable", "{reply}");
+    let error = reply["error"].as_str().unwrap_or_default();
+    assert!(error.contains("did not reload") && error.ends_with(NOTE), "{reply}");
+    assert!(app.session.libraries().has_available_source(&source), "the library last loaded stays in use");
+    assert_eq!(row(&app), loaded);
+    assert!(app.library_sources.kept_last_loaded(app.session.libraries(), &source));
+    let followed = crate::window_commands::inspect_editor(&app)["library_sources"]["sources"][source.as_str()].clone();
+    assert!(followed.as_str().is_some_and(|status| status.ends_with(NOTE)), "{followed}");
+
+    // The folder returns with one footprint fewer: the retry reports the folder as it is now, not
+    // the library that was kept, and nothing of the failure stays.
+    let removed = std::fs::read_dir(temp.path().join("shelf/footprints")).unwrap().next().unwrap().unwrap().path();
+    std::fs::remove_file(&removed).unwrap();
+    std::fs::rename(&aside, &manifest).unwrap();
+    let reply = refresh(&mut app);
+    let reloaded = &reply["result"]["library_source"];
+    let footprints = loaded["footprints"].as_u64().unwrap() - 1;
+    assert_eq!(reloaded["state"], "available", "{reply}");
+    assert_eq!(reloaded["footprints"], footprints, "{reply}");
+    assert_eq!(row(&app)["footprints"], footprints);
+    assert_eq!(app.library_sources.statuses[&source], "Available");
+    assert!(!app.library_sources.kept_last_loaded(app.session.libraries(), &source));
 }
 
 /// With no project open, a refresh of a registered local folder can be followed in

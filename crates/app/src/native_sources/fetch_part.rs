@@ -186,10 +186,10 @@ impl Sources {
         }
         let key = preview.parts().get(part).ok_or("Choose a fetched part")?.clone();
         session.accept_part_fetch(preview, &key)?;
-        for id in &self.fetch.chosen {
-            self.deferred.remove(id);
-            self.pending.retain(|r| &r.source != id);
-            self.statuses.insert(id.clone(), "Available".into());
+        for id in self.fetch.chosen.clone() {
+            self.deferred.remove(&id);
+            self.pending.retain(|r| r.source != id);
+            self.set_available(&id);
         }
         self.fetch.message = format!("{}/{} r{} available in Parts Catalog", key.library, key.id, key.revision);
         Ok(())
