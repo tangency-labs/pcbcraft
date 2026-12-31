@@ -2077,7 +2077,9 @@ fn native_source_search_and_placement_share_the_mcp_session() {
         }}),
     );
     assert_ne!(placed["isError"], true, "{placed}");
-    let placed = body(&placed);
+    let mut placed = body(&placed);
+    let symbol = placed.as_object_mut().unwrap().remove("symbol_id").unwrap();
+    assert_eq!(placed["project"]["sheets"][0]["schematic"]["symbols"][0]["id"], symbol);
     assert_ne!(call(&mut s, "execute", json!({"command":"library.remove_source","params":{"source":"workshop-source"}}))["isError"], true);
     assert_eq!(body(&call(&mut s, "inspect_project", json!({}))), placed);
 }
@@ -3550,6 +3552,129 @@ fn zone_and_drawing_creation_return_ids_live_and_headless() {
         }
         let undone = call("project.inspect", json!({}));
         assert!(ids(&undone, "zones").is_empty() && ids(&undone, "drawings").is_empty(), "{undone}");
+    }
+}
+
+/// `schematic.create_sheet` returns `sheet_id` and `sheet_symbol_id`, and
+/// `schematic.add_hierarchical_label`, `schematic.place_text` and `schematic.place_symbol` return
+/// `label_id`, `text_id` and `symbol_id`, through both the live editor and headless MCP, with or
+/// without inspection. The IDs name the objects that inspection shows and address them in the
+/// next command; a later reply does not repeat them. `schematic.place_resistor` and the text and
+/// label edits that share those handlers gain no ID.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn schematic_creation_returns_ids_live_and_headless() {
+    use crate::{
+        Backend, Failure,
+        live::{Editor, call_editor},
+    };
+    use pcbcraft_engine::{DELETE_SYMBOL, hierarchy, sheet_text};
+
+    struct OpenEditor(Session);
+    impl Editor for OpenEditor {
+        fn session(&mut self) -> &mut Session {
+            &mut self.0
+        }
+        fn refusal(&self, _command: &str) -> Option<String> {
+            None
+        }
+        fn window_commands(&self) -> Vec<Value> {
+            Vec::new()
+        }
+        fn inspect(&self) -> Value {
+            Value::Null
+        }
+        fn run_window_command(&mut self, _id: &str, _params: &Value) -> Result<(), Failure> {
+            Err("not a window command".into())
+        }
+    }
+
+    let mut setup = Session::default();
+    setup.apply("project.new", &json!({})).unwrap();
+    let snapshot = setup.snapshot().unwrap();
+    let mut headless = Headless::with_project(snapshot.clone());
+    let mut live = OpenEditor(Session::default());
+    live.0.open_snapshot(snapshot);
+    /// One MCP backend: a method and its params in, the successful result out.
+    type Call<'a> = &'a mut dyn FnMut(&str, Value) -> Value;
+    let backends: [Call; 2] = [&mut |method, params| headless.call(method, params).unwrap(), &mut |method, params| {
+        call_editor(&mut live, &json!({"method":method,"params":params})).unwrap()
+    }];
+    for call in backends {
+        let root = call("project.inspect", json!({}))["project"]["sheets"][0]["id"].clone();
+        let mut execute = |command: &str, mut params: Value, inspect: bool| {
+            params["expected_revision"] = call("project.inspect", json!({}))["revision"].clone();
+            let reply = call("engine.execute", json!({"command":command,"params":params,"inspect":inspect}));
+            (reply, call("project.inspect", json!({})))
+        };
+        // The fields a reply adds beyond a plain inspection, after checking that it reports the
+        // same revision. An inspected reply carries every inspection field as well.
+        let added = |reply: &Value, inspection: &Value| -> Vec<String> {
+            assert_eq!(reply["revision"], inspection["revision"]);
+            let mut keys: Vec<String> = reply.as_object().unwrap().keys().filter(|key| inspection.get(key.as_str()).is_none()).cloned().collect();
+            keys.sort();
+            keys
+        };
+        let sheet_of = |inspection: &Value, id: &Value| -> Value {
+            inspection["project"]["sheets"].as_array().unwrap().iter().find(|sheet| sheet["id"] == *id).unwrap()["schematic"].clone()
+        };
+        let item = |schematic: &Value, key: &str, id: &Value| -> Value {
+            schematic[key].as_array().into_iter().flatten().find(|item| item["id"] == *id).cloned().unwrap_or(Value::Null)
+        };
+        for inspect in [false, true] {
+            let name = format!("Child {inspect}");
+            let (sheet, after) = execute(hierarchy::CREATE_CHILD, json!({"sheet":root,"name":name,"x_nm":0,"y_nm":0}), inspect);
+            assert_eq!(added(&sheet, &after), ["sheet_id", "sheet_symbol_id"], "create_sheet, inspect: {inspect}");
+            let block = item(&sheet_of(&after, &root), "sheet_symbols", &sheet["sheet_symbol_id"]);
+            assert_eq!(block["child"], sheet["sheet_id"], "inspect: {inspect}");
+            // The child of the earlier pass still exists, so the name tells this pass's pair from it.
+            let created = after["project"]["sheets"].as_array().unwrap().iter().find(|record| record["id"] == sheet["sheet_id"]).unwrap();
+            assert_eq!((&created["name"], &block["name"]), (&json!(name), &json!(name)), "inspect: {inspect}");
+
+            let (label, after) =
+                execute(hierarchy::ADD_LABEL, json!({"sheet":sheet["sheet_id"],"name":"IN","direction":"input","x_nm":0,"y_nm":0}), inspect);
+            assert_eq!(added(&label, &after), ["label_id"], "add_hierarchical_label, inspect: {inspect}");
+            assert_eq!(item(&sheet_of(&after, &sheet["sheet_id"]), "hierarchical_labels", &label["label_id"])["name"], "IN", "inspect: {inspect}");
+
+            let (text, after) = execute(sheet_text::ADD, json!({"sheet":root,"text":"hello","x_nm":0,"y_nm":50_000_000}), inspect);
+            assert_eq!(added(&text, &after), ["text_id"], "place_text, inspect: {inspect}");
+            assert_eq!(item(&sheet_of(&after, &root), "texts", &text["text_id"])["text"], "hello", "inspect: {inspect}");
+
+            let at = json!({"sheet":root,"definition":"resistor","x_nm":50_800_000,"y_nm":50_800_000});
+            let (symbol, after) = execute(PLACE_SYMBOL, at, inspect);
+            assert_eq!(added(&symbol, &after), ["symbol_id"], "place_symbol, inspect: {inspect}");
+            assert_eq!(item(&sheet_of(&after, &root), "symbols", &symbol["symbol_id"])["kind"], "resistor", "inspect: {inspect}");
+
+            // A resistor placement and edits through the same handlers keep their earlier replies.
+            for (command, params) in [
+                (PLACE_RESISTOR, json!({"sheet":root,"x_nm":76_200_000,"y_nm":50_800_000})),
+                (sheet_text::SET, json!({"sheet":root,"id":text["text_id"],"text":"edited","x_nm":0,"y_nm":50_000_000})),
+                (
+                    hierarchy::EDIT_LABEL,
+                    json!({"sheet":sheet["sheet_id"],"id":label["label_id"],"name":"OUT","direction":"output","x_nm":0,"y_nm":0}),
+                ),
+            ] {
+                let (reply, after) = execute(command, params, inspect);
+                assert!(added(&reply, &after).is_empty(), "{command}, inspect: {inspect}");
+            }
+            // The IDs address the objects in the next command, and a later reply does not repeat them.
+            let mut after = after;
+            for (command, params) in [
+                (hierarchy::MOVE_SHEET, json!({"sheet":root,"id":sheet["sheet_symbol_id"],"x_nm":25_400_000,"y_nm":0})),
+                (hierarchy::DELETE_LABEL, json!({"sheet":sheet["sheet_id"],"id":label["label_id"]})),
+                (sheet_text::DELETE, json!({"sheet":root,"id":text["text_id"]})),
+                (DELETE_SYMBOL, json!({"sheet":root,"symbol":symbol["symbol_id"]})),
+            ] {
+                let (reply, inspection) = execute(command, params, inspect);
+                assert!(added(&reply, &inspection).is_empty(), "{command}, inspect: {inspect}");
+                after = inspection;
+            }
+            let parent = sheet_of(&after, &root);
+            assert_eq!(item(&parent, "sheet_symbols", &sheet["sheet_symbol_id"])["at"], json!({"x_nm":25_400_000,"y_nm":0}));
+            assert_eq!(item(&sheet_of(&after, &sheet["sheet_id"]), "hierarchical_labels", &label["label_id"]), Value::Null);
+            assert_eq!(item(&parent, "texts", &text["text_id"]), Value::Null);
+            assert_eq!(item(&parent, "symbols", &symbol["symbol_id"]), Value::Null);
+        }
     }
 }
 

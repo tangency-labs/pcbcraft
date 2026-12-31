@@ -4898,6 +4898,29 @@ export interface CommandSignatures {
     });
     "expected_revision"?: number;
   }): unknown;
+  "pcb.resolve_connectivity"(options: {
+    "board"?: string;
+    "expected_revision"?: number;
+    "target": ({
+      "footprint"?: never;
+      "id"?: never;
+      "index": number;
+      "kind": "net";
+      "pad"?: never;
+    } | {
+      "footprint": string;
+      "id"?: never;
+      "index"?: never;
+      "kind": "pad";
+      "pad": string;
+    } | {
+      "footprint"?: never;
+      "id": string;
+      "index"?: never;
+      "kind": "copper";
+      "pad"?: never;
+    });
+  }): unknown;
   "pcb.retrace_tracks"(options: ({
     "all_routes"?: boolean;
     "board": string;
@@ -8422,6 +8445,31 @@ export interface CommandSignatures {
       "symbols": Array<string>;
       "wires": Array<string>;
     };
+    "view": number;
+  }): unknown;
+  /** Window command. */
+  "view.select_connectivity"(options: {
+    "expected_revision": number;
+    "history_root_revision": number;
+    "target": ({
+      "footprint"?: never;
+      "id"?: never;
+      "index": number;
+      "kind": "net";
+      "pad"?: never;
+    } | {
+      "footprint": string;
+      "id"?: never;
+      "index"?: never;
+      "kind": "pad";
+      "pad": string;
+    } | {
+      "footprint"?: never;
+      "id": string;
+      "index"?: never;
+      "kind": "copper";
+      "pad"?: never;
+    });
     "view": number;
   }): unknown;
   /** Window command. */

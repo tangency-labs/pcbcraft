@@ -1354,8 +1354,8 @@ removes local appearance and position overrides. A footprint body's **Edit
 silkscreen text** button opens these controls even when its text is hidden.
 To author the default for future placements, edit the definition's reference
 offset in the Footprint Editor. **Layout → Modify → Tidy Reference Text** moves
-the selected footprints' default references that cover pads, other references
-or the board edge to the first clear side of the footprint, in one undo step;
+the selected footprints' default references that cover pads, open vias, other
+references or the board edge to the first clear side of the footprint, in one undo step;
 see [Tidy reference text](pcb/tidy-reference-text.md). With two or more footprints
 selected, **Properties** offers their shared reference text settings (visibility,
 font, height, stroke width, rotation and alignment) with **Mixed** values and
@@ -1815,10 +1815,26 @@ your browser for the saved ZIP.
 To trace a whole net across schematic and PCB panes, press **Backtick** over a
 schematic wire or a visible PCB pad, track or via. In the schematic's **Net Inspector**,
 click the net name to highlight it. The schematic highlights its wires, labels and
-pins, while visible pads and routed copper on the PCB brighten in their layer colors.
+pins, while visible pads, routed copper, zone outlines and pours on the PCB brighten in their layer colors.
 With **Follow selection** enabled, the receiving pane brings an off-screen
 net into view in the chosen direction. Zoom, keyboard focus and edit selection
 stay with their panes. **Highlight only** leaves both cameras in place.
+
+To select rather than just highlight, right-click a pad, track, arc, via or zone
+edge in PCB Layout and choose **Select Connected Copper**. Like **U**, this follows
+one physically connected copper island—including copper joined through ready zone
+pours—so disconnected runs on the same net stay unselected until connected. If a
+zone's fill is split into multiple disconnected islands, **Select Connected Copper**
+on its edge refuses without changing the selection; pick a pad or route on one island,
+or highlight the net and choose **Select Whole Net**. With a net highlighted,
+right-click empty canvas and choose **Select Whole Net** to select every pad, routed run
+and zone (including unfilled zones) on that net. Either action replaces the pane's
+selection across visible layers and inspects reached pads without selecting their entire
+footprints. An isolated pad selects just that pad. Selection alone never edits the board.
+Enable **Pads** and show the pads' copper layers when the selection includes pads. If a
+target is hidden or filtered, or the selection has more than 256 pads, the previous
+selection stays in place. For larger sets, use `pcb.resolve_connectivity` to list the
+full set. Check selected zones before deleting.
 
 To see where the route changes layers, open the
 [3D Net Inspector](pcb/board-3d-view.md#net-inspector-and-opacity).

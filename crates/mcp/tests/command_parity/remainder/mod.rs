@@ -115,26 +115,41 @@ fn execute(pair: &mut Pair, command: &str, [headless, live]: [&Value; 2]) -> [Va
 }
 
 /// Require an observable one-revision edit, identical inspected state, and one-step Undo.
+/// Report fields that a command adds to its reply must be present, and an ID field must name
+/// the object in the inspected state; they are removed before the replies are compared.
 fn check_edit(pair: &mut Pair, before: &Value, command: &str, [mut a, mut b]: [Value; 2], normalize: impl Fn(&Value, &Value) -> Value) -> Value {
     let (headless, live) = pair.call("project.inspect", json!({}));
-    let report = match command {
-        "pcb.create_board" => Some("next"),
-        "schematic.draw_wire" => Some("wire_changes"),
-        "schematic.place_part" => Some("placed_part"),
-        "pcb.add_zone" => Some("zone_id"),
-        "pcb.apply_update" => Some("board_update_result"),
-        _ => None,
+    let report: &[&str] = match command {
+        "pcb.create_board" => &["next"],
+        "schematic.draw_wire" => &["wire_changes"],
+        "schematic.place_part" => &["placed_part"],
+        "pcb.add_zone" => &["zone_id"],
+        "pcb.apply_update" => &["board_update_result"],
+        "schematic.create_sheet" => &["sheet_id", "sheet_symbol_id"],
+        "schematic.add_hierarchical_label" => &["label_id"],
+        _ => &[],
     };
-    if let Some(field) = report {
-        assert!(!a[field].is_null(), "headless {command} omitted {field}");
+    if !report.is_empty() {
+        for field in report {
+            assert!(!a[*field].is_null(), "headless {command} omitted {field}");
+        }
         assert_eq!(normalize(before, &a), normalize(before, &b), "reply after {command}");
         for reply in [&mut a, &mut b] {
-            if field == "zone_id" {
-                assert_eq!(reply[field], reply["project"]["boards"][0]["zones"][0]["id"]);
-            } else if field == "board_update_result" {
-                assert_eq!(reply[field], json!({"complete":true,"remaining_changes":0}));
+            for &field in report {
+                let sheets = &reply["project"]["sheets"];
+                let expected = match field {
+                    "zone_id" => Some(reply["project"]["boards"][0]["zones"][0]["id"].clone()),
+                    "board_update_result" => Some(json!({"complete":true,"remaining_changes":0})),
+                    "sheet_id" => Some(sheets[1]["id"].clone()),
+                    "sheet_symbol_id" => Some(sheets[0]["schematic"]["sheet_symbols"][0]["id"].clone()),
+                    "label_id" => Some(sheets[1]["schematic"]["hierarchical_labels"][0]["id"].clone()),
+                    _ => None,
+                };
+                if let Some(expected) = expected {
+                    assert_eq!(reply[field], expected, "{command} {field}");
+                }
+                reply.as_object_mut().unwrap().remove(field);
             }
-            reply.as_object_mut().unwrap().remove(field);
         }
     }
     assert_eq!(a, headless.unwrap(), "headless reply after {command}");
