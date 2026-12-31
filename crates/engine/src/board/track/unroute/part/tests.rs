@@ -2426,3 +2426,179 @@ fn unroute_part_one_junction_respects_via_span_on_four_layer_bypass() {
         }
     }
 }
+
+/// Another part's fan-out stub (with or without an automatic via) at a retained pad centre,
+/// and a third routed pad on the same net, stay untouched and are listed in `kept_by_net`.
+#[test]
+fn unroute_part_keeps_other_part_fanout_and_stub_at_retained_pad() {
+    for (with_via, with_third_pad) in [(true, false), (false, false), (true, true)] {
+        let mut session = Session::default();
+        session.apply("project.new", &json!({"create_board":true})).unwrap();
+        session.apply(INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":session.revision()})).unwrap();
+        let c1 = header(&mut session, 0, -20_000_000, 0);
+        let u1 = header(&mut session, 1, 0, 0);
+        let u2 = header(&mut session, 2, 20_000_000, 0);
+        session
+            .apply(
+                CONNECT_PINS,
+                &json!({"from":{"symbol":c1.0,"terminal":"1"},"to":{"symbol":u1.0,"terminal":"1"},"expected_revision":session.revision()}),
+            )
+            .unwrap();
+        if with_third_pad {
+            session
+                .apply(
+                    CONNECT_PINS,
+                    &json!({"from":{"symbol":u1.0,"terminal":"1"},"to":{"symbol":u2.0,"terminal":"1"},"expected_revision":session.revision()}),
+                )
+                .unwrap();
+        }
+        session.apply(INITIALIZE_UPDATE_BASELINE, &json!({"expected_revision":session.revision()})).unwrap();
+        let board = view(&session).target.board;
+        let front = copper_layers(&session)[0];
+        let pin = |fp: &str| view(&session).footprint(fp).unwrap().pads.into_iter().find(|p| p.number == "1").unwrap().center;
+        let (p_c1, p_u1, p_u2) = (pin(&c1.1), pin(&u1.1), pin(&u2.1));
+        let via_pt = Point { x_nm: p_u1.x_nm, y_nm: p_u1.y_nm - 3_000_000 };
+
+        // U1's own fan-out stub (and optional automatic via) plus optional route to U2.
+        route(&mut session, front, &[p_u1, via_pt]).unwrap();
+        if with_via {
+            session.apply(ADD_VIA, &json!({"board":board,"at":via_pt,"expected_revision":session.revision()})).unwrap();
+        }
+        if with_third_pad {
+            route(&mut session, front, &[p_u1, p_u2]).unwrap();
+        }
+        let mut expected_kept_tracks: Vec<_> = view(&session).tracks().iter().map(|t| t.id).collect();
+        expected_kept_tracks.sort_unstable();
+        let mut expected_kept_vias: Vec<_> = view(&session).vias().iter().map(|v| v.id).collect();
+        expected_kept_vias.sort_unstable();
+        let retained_tracks = view(&session).tracks().to_vec();
+        let retained_vias = view(&session).vias().to_vec();
+
+        // C1's arm to U1's pad centre.
+        route(&mut session, front, &[p_c1, p_u1]).unwrap();
+        let t1 = view(&session).tracks().iter().find(|t| !retained_tracks.contains(t)).unwrap().id;
+
+        let before = encode_documents(session.snapshot().unwrap()).unwrap();
+        let mut args = json!({"board":board,"footprint":c1.1,"expected_revision":session.revision(),"dry_run":true});
+        let preview = session.execute(UNROUTE_PART, &args).unwrap();
+        assert_eq!(preview["removed_by_net"].as_array().unwrap().len(), 1);
+        assert_eq!(preview["removed_by_net"][0]["tracks"], json!([t1]));
+        assert_eq!(preview["removed_by_net"][0]["vias"], json!([]));
+        assert_eq!(preview["kept_by_net"].as_array().unwrap().len(), 1);
+        assert_eq!(preview["kept_by_net"][0]["tracks"], json!(expected_kept_tracks));
+        assert_eq!(preview["kept_by_net"][0]["vias"], json!(expected_kept_vias));
+        assert_eq!(preview["lock_blocked"], json!([]));
+        assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), before);
+
+        args["dry_run"] = json!(false);
+        let applied = session.execute(UNROUTE_PART, &args).unwrap();
+        assert_eq!(applied["removed_by_net"], preview["removed_by_net"]);
+        assert_eq!(applied["kept_by_net"], preview["kept_by_net"]);
+        assert_eq!(applied["lock_blocked"], preview["lock_blocked"]);
+        assert_eq!(view(&session).tracks(), retained_tracks);
+        assert_eq!(view(&session).vias(), retained_vias);
+    }
+}
+
+/// A foreign stub and automatic via leaving a retained trunk tee stay untouched when
+/// the selected part's arm at the same tee is unrouted.
+#[test]
+fn unroute_part_keeps_foreign_stub_at_trunk_tee() {
+    let mut session = Session::default();
+    session.apply("project.new", &json!({"create_board":true})).unwrap();
+    session.apply(INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":session.revision()})).unwrap();
+    let a = header(&mut session, 0, -20_000_000, 0);
+    let b = header(&mut session, 1, 20_000_000, 0);
+    let c1 = header(&mut session, 2, 0, -20_000_000);
+    for other in [&b.0, &c1.0] {
+        session
+            .apply(
+                CONNECT_PINS,
+                &json!({"from":{"symbol":a.0,"terminal":"1"},"to":{"symbol":other,"terminal":"1"},"expected_revision":session.revision()}),
+            )
+            .unwrap();
+    }
+    session.apply(INITIALIZE_UPDATE_BASELINE, &json!({"expected_revision":session.revision()})).unwrap();
+    let board = view(&session).target.board;
+    let front = copper_layers(&session)[0];
+    let pin = |fp: &str| view(&session).footprint(fp).unwrap().pads.into_iter().find(|p| p.number == "1").unwrap().center;
+    let (p_a, p_b, p_c1) = (pin(&a.1), pin(&b.1), pin(&c1.1));
+    let tee = Point { x_nm: p_c1.x_nm, y_nm: p_a.y_nm };
+    let stub_end = Point { x_nm: tee.x_nm, y_nm: tee.y_nm + 4_000_000 };
+
+    route(&mut session, front, &[p_a, p_b]).unwrap();
+    route(&mut session, front, &[tee, stub_end]).unwrap();
+    session.apply(ADD_VIA, &json!({"board":board,"at":stub_end,"expected_revision":session.revision()})).unwrap();
+    let mut expected_kept_tracks: Vec<_> = view(&session).tracks().iter().map(|t| t.id).collect();
+    expected_kept_tracks.sort_unstable();
+    let mut expected_kept_vias: Vec<_> = view(&session).vias().iter().map(|v| v.id).collect();
+    expected_kept_vias.sort_unstable();
+    let retained_tracks = view(&session).tracks().to_vec();
+    let retained_vias = view(&session).vias().to_vec();
+
+    route(&mut session, front, &[p_c1, tee]).unwrap();
+    let t1 = view(&session).tracks().iter().find(|t| !retained_tracks.contains(t)).unwrap().id;
+
+    let before = encode_documents(session.snapshot().unwrap()).unwrap();
+    let mut args = json!({"board":board,"footprint":c1.1,"expected_revision":session.revision(),"dry_run":true});
+    let preview = session.execute(UNROUTE_PART, &args).unwrap();
+    assert_eq!(preview["removed_by_net"][0]["tracks"], json!([t1]));
+    assert_eq!(preview["removed_by_net"][0]["vias"], json!([]));
+    assert_eq!(preview["kept_by_net"][0]["tracks"], json!(expected_kept_tracks));
+    assert_eq!(preview["kept_by_net"][0]["vias"], json!(expected_kept_vias));
+    assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), before);
+
+    args["dry_run"] = json!(false);
+    let applied = session.execute(UNROUTE_PART, &args).unwrap();
+    assert_eq!(applied["removed_by_net"], preview["removed_by_net"]);
+    assert_eq!(applied["kept_by_net"], preview["kept_by_net"]);
+    assert_eq!(view(&session).tracks(), retained_tracks);
+    assert_eq!(view(&session).vias(), retained_vias);
+}
+
+/// When the selected part's arm taps the middle of an unlocked stub + automatic via
+/// (with no lock, assigned via, or other retained pad anchoring the stub), the whole
+/// unlocked branch attached to the retained pad is removed together.
+#[test]
+fn unroute_part_removes_mid_stub_tap_branch_together() {
+    let mut session = Session::default();
+    session.apply("project.new", &json!({"create_board":true})).unwrap();
+    session.apply(INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":session.revision()})).unwrap();
+    let c1 = header(&mut session, 0, -20_000_000, 0);
+    let u1 = header(&mut session, 1, 0, 0);
+    session
+        .apply(
+            CONNECT_PINS,
+            &json!({"from":{"symbol":c1.0,"terminal":"1"},"to":{"symbol":u1.0,"terminal":"1"},"expected_revision":session.revision()}),
+        )
+        .unwrap();
+    session.apply(INITIALIZE_UPDATE_BASELINE, &json!({"expected_revision":session.revision()})).unwrap();
+    let board = view(&session).target.board;
+    let front = copper_layers(&session)[0];
+    let pin = |fp: &str| view(&session).footprint(fp).unwrap().pads.into_iter().find(|p| p.number == "1").unwrap().center;
+    let (p_c1, p_u1) = (pin(&c1.1), pin(&u1.1));
+    let stub_end = Point { x_nm: p_u1.x_nm, y_nm: p_u1.y_nm - 6_000_000 };
+    let mid = Point { x_nm: p_u1.x_nm, y_nm: p_u1.y_nm - 3_000_000 };
+
+    route(&mut session, front, &[p_u1, stub_end]).unwrap();
+    session.apply(ADD_VIA, &json!({"board":board,"at":stub_end,"expected_revision":session.revision()})).unwrap();
+    route(&mut session, front, &[p_c1, Point { x_nm: p_c1.x_nm, y_nm: mid.y_nm }, mid]).unwrap();
+
+    let mut all_tracks: Vec<_> = view(&session).tracks().iter().map(|t| t.id).collect();
+    all_tracks.sort_unstable();
+    let mut all_vias: Vec<_> = view(&session).vias().iter().map(|v| v.id).collect();
+    all_vias.sort_unstable();
+
+    let mut args = json!({"board":board,"footprint":c1.1,"expected_revision":session.revision(),"dry_run":true});
+    let preview = session.execute(UNROUTE_PART, &args).unwrap();
+    assert_eq!(preview["removed_by_net"][0]["tracks"], json!(all_tracks));
+    assert_eq!(preview["removed_by_net"][0]["vias"], json!(all_vias));
+    assert_eq!(preview["kept_by_net"], json!([]));
+
+    args["dry_run"] = json!(false);
+    let applied = session.execute(UNROUTE_PART, &args).unwrap();
+    assert_eq!(applied["removed_by_net"], preview["removed_by_net"]);
+    assert_eq!(applied["kept_by_net"], preview["kept_by_net"]);
+    assert!(view(&session).tracks().is_empty());
+    assert!(view(&session).vias().is_empty());
+}

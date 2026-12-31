@@ -565,6 +565,28 @@ async fn exclusive_arms(
 ) -> BTreeSet<usize> {
     let pads = lands.len();
     let track = |node: usize| node.checked_sub(pads).and_then(|index| tracks.get(index));
+    let mut protected_sites = BTreeMap::<usize, Vec<(usize, Point)>>::new();
+    for &node in island {
+        yield_unit().await;
+        if protected.get(node) != Some(&true) {
+            continue;
+        }
+        for neighbor in contacts.contacts(node, false).await {
+            yield_unit().await;
+            if neighbor >= pads
+                && protected.get(neighbor) == Some(&false)
+                && let Some(site) = protected_site(lands, tracks, vias, node, neighbor)
+            {
+                protected_sites.entry(neighbor).or_default().push((node, site));
+            }
+        }
+    }
+    let shares_protected_site = |a: usize, b: usize| {
+        let (Some(sa), Some(sb)) = (protected_sites.get(&a), protected_sites.get(&b)) else {
+            return false;
+        };
+        sa.iter().any(|site| sb.contains(site))
+    };
     let mut candidates = BTreeSet::new();
     for &node in island {
         yield_unit().await;
@@ -580,6 +602,10 @@ async fn exclusive_arms(
             .walk_from(vec![root], |node, neighbor| {
                 if protected.get(neighbor) == Some(&true) {
                     boundary.entry(neighbor).or_default().push(node);
+                    return false;
+                }
+                if shares_protected_site(node, neighbor) {
+                    return false;
                 }
                 candidates.remove(&neighbor)
             })
@@ -659,14 +685,7 @@ async fn one_junction(contacts: &Contacts, lands: &[Land], tracks: &[Track], via
         boundary_layers.insert(here);
         for &hit in hits {
             yield_unit().await;
-            let at = if let Some(arm) = track(hit) {
-                trunk.and_then(|trunk| junction_site(trunk, arm)).or_else(|| center.filter(|p| *p == arm.start || *p == arm.end))
-            } else if let Some(arm) = via(hit) {
-                (center == Some(arm.at) || trunk.is_some_and(|t| on_centerline(t, arm.at))).then_some(arm.at)
-            } else {
-                None
-            };
-            let Some(at) = at else { return false };
+            let Some(at) = protected_site(lands, tracks, vias, node, hit) else { return false };
             if site.is_some_and(|site| site != at) {
                 return false;
             }
@@ -694,6 +713,21 @@ async fn one_junction(contacts: &Contacts, lands: &[Land], tracks: &[Track], via
         }
     }
     visited.into_iter().all(|seen| seen)
+}
+
+fn protected_site(lands: &[Land], tracks: &[Track], vias: &[Via], protected_node: usize, arm_node: usize) -> Option<Point> {
+    let pads = lands.len();
+    let track = |node: usize| node.checked_sub(pads).and_then(|index| tracks.get(index));
+    let via = |node: usize| node.checked_sub(pads + tracks.len()).and_then(|index| vias.get(index));
+    let trunk = track(protected_node);
+    let center = lands.get(protected_node).map(|land| land.center).or_else(|| via(protected_node).map(|via| via.at));
+    if let Some(arm) = track(arm_node) {
+        trunk.and_then(|trunk| junction_site(trunk, arm)).or_else(|| center.filter(|p| *p == arm.start || *p == arm.end))
+    } else if let Some(arm) = via(arm_node) {
+        (center == Some(arm.at) || trunk.is_some_and(|t| on_centerline(t, arm.at))).then_some(arm.at)
+    } else {
+        None
+    }
 }
 
 fn shares_junction_layer(a: Option<&[Uuid]>, b: Option<&[Uuid]>) -> bool {
