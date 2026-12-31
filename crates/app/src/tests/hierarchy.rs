@@ -1138,3 +1138,84 @@ fn r_x_and_y_turn_a_hierarchical_label_selected_alone_by_ctrl_click() {
     h.run();
     assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before, "X on the group undoes in one step");
 }
+
+/// G picks up one hierarchical label, clicked or only hovered, with its wire attached; a click
+/// places it as one undo step (#2145).
+#[test]
+fn g_picks_up_a_single_hierarchical_label_with_its_wire() {
+    use pcbcraft_engine::schematic::WireEndpoint;
+    let grid = pcbcraft_engine::schematic::GRID_NM;
+    for clicked in [true, false] {
+        let mut h = hierarchy_harness(1400.);
+        h.state_mut().browser.open = false;
+        h.state_mut().views.active.filters_open = false;
+        let revision = h.state().session.revision();
+        let label = json!({"name":"DATA","direction":"output","x_nm":0,"y_nm":0,"expected_revision":revision});
+        h.state_mut().run(engine::ADD_LABEL, &label);
+        let revision = h.state().session.revision();
+        let id = h.state().session.project().unwrap().hierarchical_labels()[0].id;
+        let wire = json!({"from":WireEndpoint::Label(id).inspect(),"to":{"x_nm":-8*grid,"y_nm":0},"bends":[],"expected_revision":revision});
+        h.state_mut().run(pcbcraft_engine::DRAW_WIRE, &wire);
+        h.run();
+        assert_eq!(h.state().message, None);
+        let before = h.state().session.snapshot().unwrap();
+        assert!(before.wires()[0].endpoints().contains(&WireEndpoint::Label(id)));
+        let text = screen(&h, Point { x_nm: 3 * grid, y_nm: 0 });
+        if clicked {
+            point_click(&mut h, text);
+            assert_eq!(h.state().views.active.schematic.selected_hierarchy, Some((crate::hierarchy::Kind::Label, id)));
+        }
+        h.hover_at(text);
+        h.run();
+        h.key_press(Key::G);
+        h.run();
+        assert!(
+            matches!(h.state().views.active.schematic.tool, Some(Tool::MoveItems { pickup: true, disconnect: false, .. })),
+            "clicked {clicked}: {:?}",
+            h.state().views.active.schematic.tool
+        );
+        let to = screen(&h, Point { x_nm: 3 * grid, y_nm: 4 * grid });
+        point_click(&mut h, to);
+        assert_eq!(h.state().message, None);
+        assert!(h.state().views.active.schematic.tool.is_none());
+        let after = h.state().session.snapshot().unwrap();
+        assert_eq!(after.hierarchical_labels()[0].at, Point { x_nm: 0, y_nm: 4 * grid });
+        assert!(after.wires().iter().any(|wire| wire.endpoints().contains(&WireEndpoint::Label(id))), "the wire stays attached");
+        h.state_mut().run("edit.undo", &Value::Null);
+        h.run();
+        assert_eq!(h.state().session.project().unwrap().hierarchical_labels()[0].at, Point { x_nm: 0, y_nm: 0 });
+    }
+}
+
+/// G picks up one sheet symbol and one selected net label the same way (#2145).
+#[test]
+fn g_picks_up_a_single_sheet_or_net_label() {
+    let grid = pcbcraft_engine::schematic::GRID_NM;
+    let mut h = movable_sheet(1400.);
+    let at = h.state().session.project().unwrap().sheet_symbols()[0].at;
+    let body = screen(&h, Point { x_nm: at.x_nm + 4 * grid, y_nm: at.y_nm + 4 * grid });
+    h.hover_at(body);
+    h.run();
+    h.key_press(Key::G);
+    h.run();
+    let to = screen(&h, Point { x_nm: at.x_nm + 4 * grid, y_nm: at.y_nm + 8 * grid });
+    point_click(&mut h, to);
+    assert_eq!(h.state().message, None);
+    assert_eq!(h.state().session.project().unwrap().sheet_symbols()[0].at, Point { y_nm: at.y_nm + 4 * grid, ..at });
+
+    let from = Point { x_nm: -12 * grid, y_nm: 0 };
+    let revision = h.state().session.revision();
+    let label = json!({"name":"SIG","style":"local","x_nm":from.x_nm,"y_nm":from.y_nm,"expected_revision":revision});
+    h.state_mut().run(pcbcraft_engine::net_labels::ADD, &label);
+    let id = h.state().session.project().unwrap().net_labels()[0].id;
+    h.state_mut().select(pcbcraft_engine::selection::Selection::one_net_label(id));
+    h.run();
+    h.hover_at(screen(&h, from));
+    h.run();
+    h.key_press(Key::G);
+    h.run();
+    let to = screen(&h, Point { y_nm: from.y_nm - 4 * grid, ..from });
+    point_click(&mut h, to);
+    assert_eq!(h.state().message, None);
+    assert_eq!(h.state().session.project().unwrap().net_labels()[0].at, Point { y_nm: from.y_nm - 4 * grid, ..from });
+}

@@ -1529,10 +1529,11 @@ pub(crate) fn show(
         && keymap.consume(ui.ctx(), crate::keymap::SCHEMATIC_GRAB)
         && let Some(pointer) = response.hover_pos()
     {
-        // A lone sheet, hierarchical label or sheet pin from the selection moves through the
-        // same group command.
+        // A lone sheet, net label, hierarchical label or sheet pin from the selection moves
+        // through the same group command.
         if selected.len() > 1
             || !selected.sheets.is_empty()
+            || !selected.net_labels.is_empty()
             || !selected.hierarchical_labels.is_empty()
             || !selected.sheet_pins.is_empty()
             || grabs_alone(selected, filters)
