@@ -564,3 +564,155 @@ fn circular_prefix_does_not_authorize_mid_sweep_rejoins() {
         }
     }
 }
+
+#[test]
+fn fractional_drawing_radius_is_not_displayed_as_the_allowed_minimum() {
+    let mut s = crate::Session::default();
+    s.apply("project.new", &json!({"create_board":true})).unwrap();
+    s.apply(crate::INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":s.revision()})).unwrap();
+    let view = s.project().unwrap().boards().next().unwrap();
+    let target = view.target;
+    let silk = view.layers().into_iter().find(|l| l.purpose == super::super::setup::LayerPurpose::Silkscreen).unwrap().id;
+    s.apply(
+        super::super::drawing::ADD_DRAWING,
+        &json!({
+            "board":target.board, "layer":silk, "closed":true, "stroke_nm":100_000,
+            "points":[point(-399_999,-894),point(399_999,894)],
+            "arcs":[{"edge":0,"center":point(0,0),"direction":"clockwise"},{"edge":1,"center":point(0,0),"direction":"clockwise"}],
+            "expected_revision":s.revision()
+        }),
+    )
+    .unwrap();
+    let circle = circles(s.project().unwrap().board_view(target).unwrap()).remove(0);
+    let spec = Spec {
+        from: point(200_000, 0),
+        to: point(-200_000, 0),
+        clearance_nm: 0,
+        inside: true,
+        clockwise: true,
+        layer: Uuid::nil(),
+        width_nm: 400_000,
+    };
+    let error = pointer_pickup(&circle, &spec, spec.to).unwrap_err();
+    let radius = circle.radius_nm - 200_000.;
+    assert!((199_999.99..200_000.).contains(&radius));
+    assert!(error.to_string().contains(&format!("centerline radius {radius} nm")), "{error}");
+    assert!(error.to_string().contains("at least 200000 nm"), "{error}");
+}
+
+/// An inside guide offset whose centerline radius drops below half the track width returns
+/// a blocked refusal naming width, radius and minimum radius across command and pointer paths.
+#[test]
+fn circular_guide_blocks_radius_smaller_than_half_width() {
+    let mut s = fixture::session().unwrap();
+    let view = s.project().unwrap().boards().next().unwrap();
+    let board = view.target.board;
+    let graphic = circles(view).into_iter().find(|c| !c.physical_hole).unwrap();
+    let layer = view
+        .layers()
+        .into_iter()
+        .find(|l| l.purpose == super::super::setup::LayerPurpose::Copper && l.side == Some(super::super::setup::Side::Front))
+        .unwrap()
+        .id;
+    let before = encode_documents(s.snapshot().unwrap()).unwrap();
+    let revision = s.revision();
+    // Graphic radius is 3_000_000 nm: inside with width=400_000 and clearance=2_650_000 gives radius=150_000 (< 200_000).
+    let tight_clearance = (graphic.radius_nm as i64) - 200_000 - 150_000;
+    for dry_run in [true, false] {
+        for clockwise in [None, Some(true), Some(false)] {
+            let mut req = json!({
+                "board": board,
+                "expected_revision": revision,
+                "guide": graphic.address,
+                "layer": layer,
+                "from": point(30 * MM, 20 * MM),
+                "to": point(40 * MM, 20 * MM),
+                "clearance_nm": tight_clearance,
+                "width_nm": 400_000,
+                "inside": true,
+                "dry_run": dry_run,
+            });
+            if let Some(cw) = clockwise {
+                req["clockwise"] = json!(cw);
+            }
+            let error = s.execute(ROUTE_GUIDE, &req).unwrap_err();
+            assert_eq!(error.code(), crate::error_codes::ErrorCode::InvalidParams);
+            assert!(matches!(error, CommandError::RadiusTooSmall { .. }), "{error:?}");
+            let message = error.to_string();
+            assert!(message.contains("blocked"), "{message}");
+            assert!(message.contains("400000"), "{message}");
+            assert!(message.contains("150000"), "{message}");
+            assert!(message.contains("200000"), "{message}");
+            assert_eq!(
+                error.details(),
+                json!({
+                    "reason": "radius_too_small",
+                    "width_nm": 400_000,
+                    "radius_nm": 150_000,
+                    "min_radius_nm": 200_000,
+                })
+            );
+            assert_eq!(s.revision(), revision);
+            assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), before);
+        }
+    }
+    // Pointer pickup, pointer endpoint and plan_pointer enforce the exact same refusal.
+    let tight_spec = Spec {
+        from: point(30 * MM, 20 * MM),
+        to: point(40 * MM, 20 * MM),
+        clearance_nm: tight_clearance,
+        inside: true,
+        clockwise: true,
+        layer,
+        width_nm: 400_000,
+    };
+    for error in [
+        pointer_pickup(&graphic, &tight_spec, point(40 * MM, 20 * MM)).unwrap_err(),
+        pointer_endpoint(&graphic, &tight_spec, point(40 * MM, 20 * MM)).unwrap_err(),
+        plan_pointer(&graphic, &tight_spec, point(40 * MM, 20 * MM), true).unwrap_err(),
+    ] {
+        assert!(matches!(error, CommandError::RadiusTooSmall { .. }), "{error:?}");
+        assert_eq!(error.details()["reason"], json!("radius_too_small"));
+    }
+    // Odd width (250_001 nm): centerline radius 124_999.5 nm is blocked; 125_000.5 nm succeeds.
+    let odd_blocked = Spec {
+        from: point(30 * MM, 20 * MM),
+        to: point(40 * MM, 20 * MM),
+        clearance_nm: (graphic.radius_nm as i64) - 250_000,
+        inside: true,
+        clockwise: true,
+        layer,
+        width_nm: 250_001,
+    };
+    let odd_error = plan(&graphic, &odd_blocked).unwrap_err();
+    assert!(matches!(odd_error, CommandError::RadiusTooSmall { .. }), "{odd_error:?}");
+    assert_eq!(odd_error.details()["width_nm"], json!(250_001));
+    assert_eq!(odd_error.details()["radius_nm"], json!(124_999.5));
+    assert_eq!(odd_error.details()["min_radius_nm"], json!(125_000.5));
+    // One nanometre of clearance moves the nominal centerline by one nanometre.
+    // Keep endpoints within native tolerance even for the half-nanometre cases.
+    for width_nm in [400_000, 250_001] {
+        for delta in [-1, 0, 1] {
+            let r = width_nm / 2 + delta;
+            let spec = Spec {
+                from: point(graphic.center.x_nm + r, graphic.center.y_nm),
+                to: point(graphic.center.x_nm - r, graphic.center.y_nm),
+                clearance_nm: graphic.radius_nm as i64 - width_nm - delta,
+                width_nm,
+                ..tight_spec
+            };
+            let pickup = pointer_pickup(&graphic, &spec, spec.from);
+            let result = plan(&graphic, &spec);
+            if delta < 0 {
+                let error = result.unwrap_err();
+                assert!(matches!(error, CommandError::RadiusTooSmall { .. }));
+                assert_eq!(pickup.unwrap_err().details(), error.details());
+                assert_eq!(error.details()["radius_nm"].as_f64(), Some(width_nm as f64 / 2. - 1.));
+            } else {
+                pickup.unwrap();
+                let arc = result.unwrap().arc;
+                assert_eq!((arc.start, arc.end), (spec.from, spec.to));
+            }
+        }
+    }
+}

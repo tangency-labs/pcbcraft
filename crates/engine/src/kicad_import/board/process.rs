@@ -52,6 +52,11 @@ impl Clearances {
         self.mask_nm != 0
     }
 
+    /// Signed mask margin added to each side of the written pad size; negative values shrink it.
+    pub(super) fn mask_margin_nm(self) -> i64 {
+        self.mask_nm
+    }
+
     /// Flag omitted clearances only where the source pad actually has a process layer.
     pub(super) fn affects(self, layers: &[String]) -> bool {
         (self.mask_nm != 0 && layers.iter().any(|layer| layer.ends_with(".Mask")))

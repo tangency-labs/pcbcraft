@@ -209,12 +209,12 @@ class PagesGateTests(unittest.TestCase):
         source = DESKTOP_PREVIEW.read_text(encoding="utf-8")
         self.assertIn("  workflow_dispatch:\n  workflow_call:", source)
         package = jobs(DESKTOP_PREVIEW)["package"]
-        self.assertIn("runs-on: ${{ github.repository == 'tangency-labs/pcbcraft' && matrix.runner || matrix.hosted }}", package)
+        self.assertIn("runs-on: ${{ github.repository == 'tangency-labs/pcbcraft' && matrix.runner ||", package)
         self.assertEqual(dict(re.findall(r"^          - platform: (\S+)\n            runner: (\S+)$",
                                          package, re.MULTILINE)), {
             "linux-x86_64": "blacksmith-8vcpu-ubuntu-2204",
             "windows-x64": "blacksmith-8vcpu-windows-2025",
-            "macos-aarch64": "blacksmith-6vcpu-macos-15",
+            "macos-universal": "blacksmith-6vcpu-macos-15",
         })
 
     def revision_check(self, *, latest="42\tv0.1.1", tagged="a" * 40, failed="", release_id="42"):

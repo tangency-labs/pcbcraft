@@ -32,7 +32,7 @@ mod drill_chart;
 mod file_attributes;
 pub mod ipc2581;
 mod object_attributes;
-mod opening_area;
+pub(crate) mod opening_area;
 mod opening_report;
 mod outline_view;
 mod plot;
@@ -110,6 +110,8 @@ pub struct Output {
 /// and the drill census when drill files were generated.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Fabrication {
+    /// Spacing results for an optional repeated-board recipe.
+    pub panel_findings: Vec<String>,
     /// The origin every coordinate in these files is measured from.
     pub origin: Resolved,
     /// The files in a fixed order with unique portable names.
@@ -142,6 +144,28 @@ impl Artifact {
     }
 }
 
+/// The assembly build an export is for, and what it leaves out besides the X3 assembly layers.
+#[derive(Clone, Copy, Default)]
+struct Build<'a> {
+    /// The named variant; `None` is Base.
+    variant: Option<&'a Variant>,
+    /// Leave parts this build does not fit out of the paste layers.
+    skip_unfitted_paste: bool,
+}
+
+impl<'a> Build<'a> {
+    /// Read the optional `variant` and `skip_unfitted_paste` of an export request.
+    fn requested(project: &'a crate::Project, params: &Value) -> Result<Self, CommandError> {
+        Ok(Self { variant: project.selected_variant(params)?, skip_unfitted_paste: params["skip_unfitted_paste"].as_bool() == Some(true) })
+    }
+
+    /// Record this build in a package manifest. Base with full paste leaves it unchanged.
+    fn record(self, manifest: &mut Manifest) {
+        manifest.variant = self.variant.map(|build| build.id);
+        manifest.skip_unfitted_paste = self.skip_unfitted_paste;
+    }
+}
+
 /// Integrity records for the generated files, not the ZIP itself or the design state.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub struct Manifest {
@@ -153,6 +177,9 @@ pub struct Manifest {
     /// Named build selected for this export. Base retains the legacy manifest.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub variant: Option<Uuid>,
+    /// The paste layers leave out the parts that build does not fit.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub skip_unfitted_paste: bool,
     /// Canonical coordinate origin for the package except the optional test netlist.
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "super::origin::read_record")]
     pub origin_record: Option<OriginRecord>,
@@ -189,6 +216,7 @@ impl Manifest {
             generator_version: env!("CARGO_PKG_VERSION").into(),
             selected_outputs,
             variant: None,
+            skip_unfitted_paste: false,
             origin_record: None,
             test_netlist_origin: None,
             files: outputs.iter().map(|output| Artifact::new(output.name.clone(), output.contents.as_bytes())).collect(),
@@ -232,6 +260,43 @@ struct Captured {
     fabrication: Fabrication,
     manifest: Manifest,
     archive: Option<Archive>,
+}
+
+/// The values `format` accepts on `pcb.export_fabrication` and `pcb.export_assembly`.
+pub(crate) const ARCHIVE_FORMATS: [&str; 1] = ["zip"];
+
+/// The largest archive a `format: "zip"` reply returns, before base64. It is the size the
+/// commands that read a manufacturing `package` accept, so a headless session can pass a
+/// returned archive back to them (a live request is held to its smaller first frame), and its
+/// base64 text fits the live editor's reply frame, so both hosts refuse at the same size.
+pub const MAX_ARCHIVE_REPLY_BYTES: usize = review::connectivity::MAX_TRANSPORT_BYTES;
+
+/// True when the caller asked for the export as one archive with `format: "zip"`. Command
+/// validation has already refused every other `format` value.
+pub(crate) fn wants_archive(params: &Value) -> bool {
+    params.get("format").is_some()
+}
+
+/// Build the `format: "zip"` reply for `archive`: `file` holds the suggested `name`, the
+/// `base64` encoding, the archive `contents`, and the `size_bytes` and lowercase `sha256` of
+/// the decoded archive. An archive over `max_bytes` is refused as `cap_exceeded`, naming both
+/// sizes, and nothing is returned.
+pub(crate) fn archive_reply(name: String, archive: &Archive, max_bytes: usize) -> Result<Value, CommandError> {
+    use base64::Engine as _;
+    let bytes = archive.bytes();
+    if bytes.len() > max_bytes {
+        return Err(CommandError::CapExceeded(format!(
+            "{name} is {} bytes; a ZIP reply holds at most {max_bytes} bytes. Omit `format` to get the files as text, or select fewer outputs.",
+            bytes.len()
+        )));
+    }
+    Ok(json!({"file": {
+        "name": name,
+        "encoding": "base64",
+        "contents": base64::engine::general_purpose::STANDARD.encode(bytes),
+        "size_bytes": bytes.len(),
+        "sha256": format!("{:x}", Sha256::digest(bytes)),
+    }}))
 }
 
 /// The suggested archive name, using the same portable project-name rules as its members.
@@ -338,6 +403,7 @@ impl RoundedCore {
 
 /// Accumulates Gerber drawing operations and the apertures they use.
 struct Gerber {
+    copies: Vec<super::panel::Placement>,
     apertures: BTreeMap<(Aperture, Option<ApertureFunction>), usize>,
     body: String,
     current: Option<usize>,
@@ -350,12 +416,21 @@ struct Gerber {
 impl Gerber {
     /// Start a linear plot with no selected aperture in the supplied output frame.
     fn new(frame: Frame) -> Self {
-        Self { apertures: BTreeMap::new(), body: String::new(), current: None, frame, has_arcs: false, record: None }
+        let copies = vec![Default::default()];
+        Self { copies, apertures: BTreeMap::new(), body: String::new(), current: None, frame, has_arcs: false, record: None }
     }
 
-    /// Like [`Self::new`], also keeping what is drawn when `record` is set.
-    fn recording(frame: Frame, record: bool) -> Self {
-        Self { record: record.then(plot::Record::default), ..Self::new(frame) }
+    /// Start a plot for the layout's placements, optionally recording shapes for review.
+    fn for_layout(frame: Frame, layout: &super::panel::Layout, record: bool) -> Self {
+        Self { copies: layout.copies.clone(), record: record.then(plot::Record::default), ..Self::new(frame) }
+    }
+
+    /// Replace the active copy list with one identity placement for panel-level marks.
+    fn rail_marks(&mut self, layout: &super::panel::Layout) {
+        self.copies = vec![Default::default()];
+        for &(at, diameter) in &layout.marks {
+            self.stroke(&[at], diameter, Some(ApertureFunction::Material));
+        }
     }
 
     /// Keep one drawn shape, when this plot records them.
@@ -397,13 +472,12 @@ impl Gerber {
         self.aperture(Aperture::Circle(width_nm.max(1)), function);
         let Some(first) = points.first() else { return };
         self.keep(function, |frame| plot::Ink::stroke(points, width_nm.max(1), frame));
-        if points.len() == 1 {
-            let _ = writeln!(self.body, "{}D03*", xy(self.frame, *first));
-            return;
-        }
-        let _ = writeln!(self.body, "{}D02*", xy(self.frame, *first));
-        for point in &points[1..] {
-            let _ = writeln!(self.body, "{}D01*", xy(self.frame, *point));
+        for copy in &self.copies {
+            let op = if points.len() == 1 { "D03" } else { "D02" };
+            let _ = writeln!(self.body, "{}{op}*", xy(self.frame, copy.point(*first)));
+            for point in &points[1..] {
+                let _ = writeln!(self.body, "{}D01*", xy(self.frame, copy.point(*point)));
+            }
         }
     }
 
@@ -412,8 +486,13 @@ impl Gerber {
     /// plotted segment's endpoints remain too close for stable interpolation.
     fn arc(&mut self, track: &ArcTrack) -> Result<(), String> {
         self.aperture(Aperture::Circle(track.width_nm), Some(ApertureFunction::Conductor));
-        let _ = writeln!(self.body, "{}D02*", xy(self.frame, track.start));
-        self.arc_segments(track_edge(track), track.width_nm, ApertureFunction::Conductor, format_args!("circular track {}", track.id))
+        for i in 0..self.copies.len() {
+            let copy = self.copies[i];
+            let edge = ArcEdge { start: copy.point(track.start), end: copy.point(track.end), center: copy.point(track.center), ..track_edge(track) };
+            let _ = writeln!(self.body, "{}D02*", xy(self.frame, edge.start));
+            self.arc_segments(edge, track.width_nm, ApertureFunction::Conductor, format_args!("circular track {}", track.id))?;
+        }
+        Ok(())
     }
 
     /// Continue from the current point, then restore linear interpolation for the next edge.
@@ -458,8 +537,16 @@ impl Gerber {
             return Ok(());
         }
         self.aperture(Aperture::Circle(width.max(1)), Some(function));
-        let _ = writeln!(self.body, "{}D02*", xy(self.frame, first));
         drawing.arcs.sort_unstable_by_key(|arc| arc.edge);
+        for i in 0..self.copies.len() {
+            self.stroke_curved_copy(&self.copies[i].drawing(&drawing), function, width)?;
+        }
+        Ok(())
+    }
+
+    /// Stroke a single placed drawing, preserving the arcs between its vertices.
+    fn stroke_curved_copy(&mut self, drawing: &Drawing, function: ApertureFunction, width: i64) -> Result<(), String> {
+        let _ = writeln!(self.body, "{}D02*", xy(self.frame, drawing.points[0]));
         let mut arcs = drawing.arcs.iter().peekable();
         let count = if drawing.closed { drawing.points.len() } else { drawing.points.len() - 1 };
         for edge in 0..count {
@@ -483,12 +570,14 @@ impl Gerber {
         let Some(first) = polygon.first() else { return };
         self.keep(Some(function), |frame| plot::Ink::polygon(polygon, frame));
         function.set(&mut self.body);
-        self.body.push_str("G36*\n");
-        let _ = writeln!(self.body, "{}D02*", xy(self.frame, *first));
-        for point in polygon[1..].iter().chain(std::iter::once(first)) {
-            let _ = writeln!(self.body, "{}D01*", xy(self.frame, *point));
+        for copy in &self.copies {
+            self.body.push_str("G36*\n");
+            let _ = writeln!(self.body, "{}D02*", xy(self.frame, copy.point(*first)));
+            for point in polygon[1..].iter().chain(std::iter::once(first)) {
+                let _ = writeln!(self.body, "{}D01*", xy(self.frame, copy.point(*point)));
+            }
+            self.body.push_str("G37*\n");
         }
-        self.body.push_str("G37*\n");
         self.body.push_str(DELETE_APERTURE_FUNCTION);
     }
 
@@ -601,8 +690,33 @@ impl Gerber {
     /// Select the pad's tagged aperture and flash at an absolute board point.
     fn flash(&mut self, point: Point, aperture: Aperture, function: ApertureFunction) {
         self.keep(Some(function), |frame| plot::Ink::Flash { at: frame.to_output(point), aperture: aperture.clone() });
-        self.aperture(aperture, Some(function));
-        let _ = writeln!(self.body, "{}D03*", xy(self.frame, point));
+        for i in 0..self.copies.len() {
+            let copy = self.copies[i];
+            // Macro offsets are already in Y-up Gerber axes.
+            let rotate = |(x, y): MacroPoint| {
+                let (dx, dy) = copy.vector(x, -y);
+                (dx, -dy)
+            };
+            let mut shape = aperture.clone();
+            match &mut shape {
+                Aperture::Rectangle(w, h) | Aperture::Obround(w, h) if matches!(copy.rotation, 90 | 270) => std::mem::swap(w, h),
+                Aperture::Rounded { core, .. } => {
+                    *core = match *core {
+                        RoundedCore::Dot(p) => RoundedCore::Dot(rotate(p)),
+                        RoundedCore::Line(p) => RoundedCore::Line(p.map(rotate)),
+                        RoundedCore::Quad(p) => RoundedCore::Quad(p.map(rotate)),
+                    }
+                }
+                Aperture::Polygon { vertices, .. } => {
+                    for p in vertices {
+                        *p = rotate(*p);
+                    }
+                }
+                _ => {}
+            }
+            self.aperture(shape, Some(function));
+            let _ = writeln!(self.body, "{}D03*", xy(self.frame, copy.point(point)));
+        }
     }
 
     /// Finish a layer in the existing bare-board export, which writes all layers in one frame.
@@ -1132,7 +1246,7 @@ impl BoardView<'_> {
     /// than acquiring an arbitrary or incomplete net name.
     /// Straight slots are routed in the drill file for their plating.
     pub fn fabrication(self) -> Result<Fabrication, String> {
-        self.fabrication_selection(Selection::default(), None)
+        self.fabrication_selection(Selection::default(), Build::default())
     }
 
     /// Produce exactly the selected output kinds, with a consistent coordinate frame.
@@ -1143,13 +1257,16 @@ impl BoardView<'_> {
     /// a file cannot be generated the whole set is refused and no file is returned. Reading the
     /// package back, once it is a ZIP, runs through [`review_assembly_archive`] before files are
     /// returned.
-    fn fabrication_selection(self, selection: Selection<'_>, variant: Option<&Variant>) -> Result<Fabrication, String> {
-        self.plotted_fabrication(selection, variant, None)
+    fn fabrication_selection(self, selection: Selection<'_>, build: Build<'_>) -> Result<Fabrication, String> {
+        self.plotted_fabrication(selection, build, None)
     }
 
     /// Resolve the same frame for a separate placement file without generating the Gerbers.
     pub(super) fn assembly_origin(self, content: Option<&Content>) -> Result<Resolved, String> {
         let Some(content) = content else { return self.placement_origin() };
+        if content.panel.is_some() {
+            return Err("Assembly placement is for one board. Clear the panel before exporting assembly files.".into());
+        }
         let selection = Selection::output_setup(Some(content));
         let layers = self.layers();
         Self::validate_selection(selection, &layers)?;
@@ -1173,6 +1290,9 @@ impl BoardView<'_> {
     /// has none, measured against the profile layers the recipe selects, as its Gerbers are. A
     /// recipe that selects no outline layer uses the board-wide profile.
     pub(super) fn recipe_assembly_origin(self, recipe: &Recipe) -> Result<Resolved, String> {
+        if recipe.content.panel.is_some() {
+            return Err("Assembly placement is for one board. Clear the panel before exporting assembly files.".into());
+        }
         let layers = self.layers();
         let selection = Selection(Some(ConfiguredSelection {
             content: &recipe.content,
@@ -1223,19 +1343,14 @@ impl BoardView<'_> {
 
     /// [`Self::fabrication_selection`], also adding what each Gerber layer draws to `plots`, so
     /// another format can describe the same shapes.
-    fn plotted_fabrication(
-        self,
-        selection: Selection<'_>,
-        variant: Option<&Variant>,
-        plots: Option<&mut Vec<plot::Plot>>,
-    ) -> Result<Fabrication, String> {
-        self.plotted_fabrication_with_drill_hook(selection, variant, plots, |_, _| {})
+    fn plotted_fabrication(self, selection: Selection<'_>, build: Build<'_>, plots: Option<&mut Vec<plot::Plot>>) -> Result<Fabrication, String> {
+        self.plotted_fabrication_with_drill_hook(selection, build, plots, |_, _| {})
     }
 
     /// Perturb the written drill text before it is checked and returned.
     #[cfg(test)]
     fn fabrication_with_drill_hook(self, drill_hook: impl FnOnce(&mut String, &mut Option<String>)) -> Result<Fabrication, String> {
-        self.plotted_fabrication_with_drill_hook(Selection::default(), None, None, drill_hook)
+        self.plotted_fabrication_with_drill_hook(Selection::default(), Build::default(), None, drill_hook)
     }
 
     /// Write the chosen fabrication files, recording the plots when `plots` is given. Refuses a board
@@ -1245,7 +1360,7 @@ impl BoardView<'_> {
     fn plotted_fabrication_with_drill_hook(
         self,
         selection: Selection<'_>,
-        variant: Option<&Variant>,
+        build: Build<'_>,
         mut plots: Option<&mut Vec<plot::Plot>>,
         drill_hook: impl FnOnce(&mut String, &mut Option<String>),
     ) -> Result<Fabrication, String> {
@@ -1273,15 +1388,49 @@ impl BoardView<'_> {
                 ));
             }
         }
-        let (origin, closed_outline) = self.selected_profile(selection, &layers)?;
+        let (origin, mut closed_outline) = self.selected_profile(selection, &layers)?;
+        let panel = selection.content().and_then(|content| content.panel.as_ref());
+        let layout = if let Some(panel) = panel {
+            let layout = panel.layout(self)?;
+            if layout.invalid {
+                return Err(layout.findings.join("\n"));
+            }
+            layout
+        } else {
+            super::panel::Layout { copies: vec![Default::default()], ..Default::default() }
+        };
         let frame = origin.frame();
+        if panel.is_some()
+            && let Some(profile) = &mut closed_outline
+        {
+            let originals = std::mem::take(profile);
+            for drawing in &originals {
+                for copy in &layout.copies {
+                    profile.push(copy.drawing(drawing));
+                }
+            }
+            for rail in &layout.rails {
+                profile.push(Drawing { points: rail.clone(), arcs: Vec::new(), stroke_nm: Some(OUTLINE_NM), ..originals[0].clone() });
+            }
+        }
         let outline_view = closed_outline.as_deref().map(|profile| OutlineView::new(frame, profile).ok_or(OUTLINE_REQUIRED)).transpose()?;
-        let (plated, spans, non_plated) = if selection.drill() {
+        let (mut plated, mut spans, mut non_plated) = if selection.drill() {
             let (through, spans) = self.plated_drill_files(&order)?;
             (through, spans, self.non_plated_drill_hits()?)
         } else {
             (BTreeMap::new(), BTreeMap::new(), BTreeMap::new())
         };
+        if panel.is_some() && selection.drill() {
+            for hits in plated.values_mut().chain(spans.values_mut().flat_map(BTreeMap::values_mut)).chain(non_plated.values_mut()) {
+                let original = std::mem::take(hits);
+                for copy in &layout.copies {
+                    hits.extend(original.iter().map(|pair| pair.map(|p| copy.point(p))));
+                }
+            }
+            for &(at, diameter) in &layout.holes {
+                non_plated.entry(DrillTool { diameter_nm: diameter, finished: None }).or_default().push([at; 2]);
+            }
+        }
         let frame_id = same_coordinates_id(origin);
         let base = selection.content().map_or_else(|| file_part(&self.project().name), |content| content.file_stem.clone());
         let snapshot_header = selection.snapshot_header();
@@ -1303,6 +1452,17 @@ impl BoardView<'_> {
             || layers
                 .iter()
                 .any(|layer| selection.layer(layer.id) && matches!(layer.purpose, LayerPurpose::Copper | LayerPurpose::Mask | LayerPurpose::Paste));
+        // Footprints whose part this build leaves off, when their paste is to be left out. A
+        // placement without a schematic part has no fitted choice and keeps its paste.
+        let without_paste: BTreeSet<String> = if build.skip_unfitted_paste {
+            let project = self.project();
+            let unfitted = |placed: &&super::Footprint| {
+                placed.schematic_owner().and_then(|owner| project.components.get(&owner)).is_some_and(|part| !Variant::fits(build.variant, part))
+            };
+            board.footprints().iter().filter(unfitted).map(|placed| format!("footprint-{}", placed.id)).collect()
+        } else {
+            BTreeSet::new()
+        };
         let pads: Vec<_> = if needs_pads {
             self.footprints()
                 .flat_map(|footprint| {
@@ -1310,11 +1470,12 @@ impl BoardView<'_> {
                     let unconnected: BTreeSet<_> = placement.into_iter().flat_map(|placed| &placed.unconnected_pads).map(String::as_str).collect();
                     let reference = placement.and_then(super::Footprint::schematic_owner).map(|_| footprint.reference);
                     let placed_cardinal = footprint.rotation.is_multiple_of(90);
+                    let pasted = !without_paste.contains(&footprint.id);
                     footprint.pads.into_iter().filter_map(move |pad| {
                         pad.copper?;
                         let has_pin = !unconnected.contains(pad.number.as_str());
                         let net = nets.pad_name(&footprint.id, &pad.number);
-                        Some((pad, placed_cardinal, reference.clone(), has_pin, net))
+                        Some((pad, placed_cardinal, reference.clone(), has_pin, net, pasted))
                     })
                 })
                 .collect()
@@ -1341,6 +1502,12 @@ impl BoardView<'_> {
         } else {
             Vec::new()
         };
+        let fitted_graphics: Vec<_> = if without_paste.is_empty() || process_graphics.is_empty() {
+            Vec::new()
+        } else {
+            self.footprints().filter(|footprint| !without_paste.contains(&footprint.id)).flat_map(|footprint| footprint.user_graphics).collect()
+        };
+        let paste_graphics = if without_paste.is_empty() { &process_graphics } else { &fitted_graphics };
         let arcs_by_layer = if has_copper { group_arcs_by_layer(self.arc_tracks()) } else { BTreeMap::new() };
         let mut files = Vec::new();
 
@@ -1349,9 +1516,9 @@ impl BoardView<'_> {
                 continue;
             }
             let Some(layer) = copper.iter().find(|layer| layer.id == *layer_id) else { continue };
-            let mut gerber = Gerber::recording(frame, recording);
+            let mut gerber = Gerber::for_layout(frame, &layout, recording);
             let outer = index == 0 || index + 1 == order.len();
-            for (pad, placed_cardinal, reference, has_pin, net) in &pads {
+            for (pad, placed_cardinal, reference, has_pin, net, _) in &pads {
                 let Some(land) = pad.copper_land_on(layer.id) else { continue };
                 // Plated through-hole lands keep their function on inner copper, but .P describes
                 // part pins on outer copper, not inner plated lands (§5.6.14). The pad-derived
@@ -1387,6 +1554,9 @@ impl BoardView<'_> {
                 gerber.object(routed_nets.object(via.id), |gerber| gerber.stroke(&[via.at], via.diameter_nm, Some(ApertureFunction::ViaPad)));
             }
             pours.write(&mut gerber, layer.id, nets);
+            if index == 0 {
+                gerber.rail_marks(&layout);
+            }
             let position = match (index, layer.side) {
                 (_, Some(Side::Front)) => "Top",
                 (_, Some(Side::Back)) => "Bot",
@@ -1406,7 +1576,7 @@ impl BoardView<'_> {
             if !selection.purpose(&layers, LayerPurpose::Mask, Some(surface)) {
                 continue;
             }
-            let mut gerber = Gerber::recording(frame, recording);
+            let mut gerber = Gerber::for_layout(frame, &layout, recording);
             for (pad, placed_cardinal, ..) in &pads {
                 let openings = opening_report::resolved_openings(pad, surface, layer, false)
                     .map_err(|message| format!("Cannot generate fabrication outputs: {message}."))?;
@@ -1434,6 +1604,9 @@ impl BoardView<'_> {
             }
             board_graphics(&mut gerber, self, LayerPurpose::Mask, Some(surface), selection)?;
             footprint_process_graphics(&mut gerber, &process_graphics, &layers, LayerPurpose::Mask, surface, selection);
+            if surface == Side::Front {
+                gerber.rail_marks(&layout);
+            }
             plot::keep(&mut plots, plot::Surface::Mask(surface), &mut gerber);
             files.push(Output {
                 name: format!("{base}-{label}.gbr"),
@@ -1445,8 +1618,8 @@ impl BoardView<'_> {
             if !selection.purpose(&layers, LayerPurpose::Paste, Some(surface)) {
                 continue;
             }
-            let mut gerber = Gerber::recording(frame, recording);
-            for (pad, placed_cardinal, ..) in &pads {
+            let mut gerber = Gerber::for_layout(frame, &layout, recording);
+            for (pad, placed_cardinal, ..) in pads.iter().filter(|(.., pasted)| *pasted) {
                 let openings = opening_report::resolved_openings(pad, surface, layer, true)
                     .map_err(|message| format!("Cannot generate fabrication outputs: {message}."))?;
                 for land in openings.lands() {
@@ -1454,7 +1627,7 @@ impl BoardView<'_> {
                 }
             }
             board_graphics(&mut gerber, self, LayerPurpose::Paste, Some(surface), selection)?;
-            footprint_process_graphics(&mut gerber, &process_graphics, &layers, LayerPurpose::Paste, surface, selection);
+            footprint_process_graphics(&mut gerber, paste_graphics, &layers, LayerPurpose::Paste, surface, selection);
             plot::keep(&mut plots, plot::Surface::Paste(surface), &mut gerber);
             files.push(Output {
                 name: format!("{base}-{label}.gbr"),
@@ -1467,7 +1640,7 @@ impl BoardView<'_> {
             if !selection.purpose(&layers, LayerPurpose::Adhesive, Some(side)) {
                 continue;
             }
-            let mut glue = Gerber::recording(frame, recording);
+            let mut glue = Gerber::for_layout(frame, &layout, recording);
             board_graphics(&mut glue, self, LayerPurpose::Adhesive, Some(side), selection)?;
             footprint_process_graphics(&mut glue, &process_graphics, &layers, LayerPurpose::Adhesive, side, selection);
             plot::keep(&mut plots, plot::Surface::Adhesive(side), &mut glue);
@@ -1483,7 +1656,7 @@ impl BoardView<'_> {
             if !selection.purpose(&layers, LayerPurpose::Silkscreen, Some(side)) {
                 continue;
             }
-            let mut silk = Gerber::recording(frame, recording);
+            let mut silk = Gerber::for_layout(frame, &layout, recording);
             for footprint in self.footprints() {
                 for graphic in footprint.graphics.iter().filter(|graphic| graphic.purpose == GraphicPurpose::Silkscreen && graphic.side == side) {
                     // Filled artwork is a region, like a filled board drawing, with its outline
@@ -1541,11 +1714,11 @@ impl BoardView<'_> {
                 files.push(Output { name: format!("{base}-NPTH.drl"), contents });
             }
             for (plated, suffix) in [(false, NPTH_MACHINING_SUFFIX), (true, PTH_MACHINING_SUFFIX)] {
-                if let Some(contents) = machining_schedule(frame, self.machined_recesses_for(Some(plated))) {
+                if let Some(contents) = machining_schedule(frame, self.machined_recesses_for(Some(plated)), &layout.copies) {
                     files.push(Output { name: format!("{base}{suffix}"), contents });
                 }
             }
-            if let Some(contents) = via_schedule::schedule(self, frame)? {
+            if let Some(contents) = via_schedule::schedule(self, frame, &layout.copies)? {
                 files.push(Output { name: format!("{base}{}", via_schedule::SUFFIX), contents });
             }
             Some(census)
@@ -1558,10 +1731,13 @@ impl BoardView<'_> {
         if selection.assembly_layers() {
             // Same snapshot, origin and frame identity as the files above, so one package reads
             // back registered; a refusal here discards the whole set.
-            files.extend(self.part_layers_in(origin, base, Some(&frame_id), true, snapshot_header, variant)?.files);
+            files.extend(self.part_layers_in(origin, base, Some(&frame_id), true, snapshot_header, build.variant)?.files);
+        }
+        if panel.is_some() {
+            mark_panel_copies(&mut files, frame, &layout.copies);
         }
         unique_file_names(&mut files, copper_count);
-        Ok(Fabrication { origin, files, drill_chart, outline: outline_view, drill_census })
+        Ok(Fabrication { origin, files, drill_chart, outline: outline_view, drill_census, panel_findings: layout.findings })
     }
 
     /// The plated and non-plated holes exactly as the drill files list them. Refused, as the drill
@@ -1645,6 +1821,43 @@ impl BoardView<'_> {
             }
         }
         Ok(holes)
+    }
+}
+
+/// Starts the header comment that places one copy of a panel.
+const PANEL_COPY: &str = "Panel copy ";
+
+/// The number of panel copies a Gerber or drill file places, read from the comments that
+/// [`mark_panel_copies`] puts at the start of its header. A single-board file has none.
+/// Blank lines and indentation, which an edited file may have gained, do not end the search.
+fn panel_copies(text: &str) -> usize {
+    text.lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .skip_while(|line| *line == "M48")
+        .map_while(|line| line.strip_prefix("G04 ").or_else(|| line.strip_prefix("; ")))
+        .filter(|comment| comment.starts_with(PANEL_COPY))
+        .count()
+}
+
+/// Put the same row-major placement key in every layer, including empty ones.
+/// The image of board (0, 0) and the rotation identify the whole transform even
+/// when drills are sorted by tool rather than grouped by copy.
+fn mark_panel_copies(files: &mut [Output], frame: Frame, copies: &[super::panel::Placement]) {
+    let mut gerber = String::new();
+    let mut drill = String::new();
+    for (i, copy) in copies.iter().enumerate() {
+        let origin = frame.to_output(copy.point(Point { x_nm: 0, y_nm: 0 }));
+        let label = format!("{PANEL_COPY}{} origin X{} Y{} nm clockwise {} deg", i + 1, origin.x_nm, origin.y_nm, copy.rotation);
+        let _ = writeln!(gerber, "G04 {label}*");
+        let _ = writeln!(drill, "; {label}");
+    }
+    for file in files {
+        if file.name.ends_with(".gbr") {
+            file.contents.insert_str(0, &gerber);
+        } else if file.name.ends_with(".drl") {
+            file.contents.insert_str("M48\n".len(), &drill);
+        }
     }
 }
 
@@ -1747,7 +1960,11 @@ const MACHINING_HEADER: &str =
     "pilot_x_mm,pilot_y_mm,board_face,operation,pilot_diameter_mm,opening_diameter_mm,depth_from_face_mm,included_angle_deg";
 
 /// Supplement through-drill output with stock-removal operations for the fabricator.
-fn machining_schedule(frame: Frame, recesses: impl Iterator<Item = super::post_machining::ResolvedRecess>) -> Option<String> {
+fn machining_schedule(
+    frame: Frame,
+    recesses: impl Iterator<Item = super::post_machining::ResolvedRecess>,
+    copies: &[super::panel::Placement],
+) -> Option<String> {
     use super::post_machining::Operation;
     let mut recesses: Vec<_> = recesses.collect();
     if recesses.is_empty() {
@@ -1756,22 +1973,24 @@ fn machining_schedule(frame: Frame, recesses: impl Iterator<Item = super::post_m
     recesses.sort_by_key(|r| (r.center.x_nm, r.center.y_nm, r.from_bottom, r.pilot_nm));
     let mut csv = format!("{MACHINING_HEADER}\n");
     for r in recesses {
-        let at = frame.to_output(r.center);
-        let face = if r.from_bottom { "bottom" } else { "top" };
-        let (operation, diameter, depth, angle) = match r.operation {
-            Operation::Counterbore { diameter_nm, depth_nm, .. } => ("counterbore", diameter_nm, mm(depth_nm, 6), String::new()),
-            Operation::Countersink { diameter_nm, angle_mdeg, .. } => {
-                ("countersink", diameter_nm, String::new(), mm(i64::from(angle_mdeg) * 1000, 3))
-            }
-        };
-        let _ = writeln!(
-            csv,
-            "{},{},{face},{operation},{},{},{depth},{angle}",
-            mm(at.x_nm, DRILL_COORDINATE_DECIMALS),
-            mm(at.y_nm, DRILL_COORDINATE_DECIMALS),
-            mm(r.pilot_nm, DRILL_DECIMALS),
-            mm(diameter, 6)
-        );
+        for copy in copies {
+            let at = frame.to_output(copy.point(r.center));
+            let face = if r.from_bottom { "bottom" } else { "top" };
+            let (operation, diameter, depth, angle) = match r.operation {
+                Operation::Counterbore { diameter_nm, depth_nm, .. } => ("counterbore", diameter_nm, mm(depth_nm, 6), String::new()),
+                Operation::Countersink { diameter_nm, angle_mdeg, .. } => {
+                    ("countersink", diameter_nm, String::new(), mm(i64::from(angle_mdeg) * 1000, 3))
+                }
+            };
+            let _ = writeln!(
+                csv,
+                "{},{},{face},{operation},{},{},{depth},{angle}",
+                mm(at.x_nm, DRILL_COORDINATE_DECIMALS),
+                mm(at.y_nm, DRILL_COORDINATE_DECIMALS),
+                mm(r.pilot_nm, DRILL_DECIMALS),
+                mm(diameter, 6)
+            );
+        }
     }
     Some(csv)
 }
@@ -1790,11 +2009,7 @@ fn machining_schedule(frame: Frame, recesses: impl Iterator<Item = super::post_m
 /// A tool for holes with a tolerance or press-fit also carries the Gerber `.DrillTolerance`
 /// (§5.6.11) and `.AperFunction` attributes as XNC tool attributes, cleared after the tool.
 fn drill_file(frame: Frame, same_coordinates: &str, plating: DrillPlating, [first, last]: [usize; 2], copper: usize, mut holes: DrillHits) -> String {
-    let depth = match (first == 1, last == copper) {
-        (true, true) => "PTH",
-        (false, false) => "Buried",
-        _ => "Blind",
-    };
+    let depth = depth([first, last], copper);
     let (description, kind, function) = match plating {
         DrillPlating::Plated if depth == "Blind" => ("plated blind via", "PLATED", format!("Plated,{first},{last},Blind")),
         DrillPlating::Plated if depth == "Buried" => ("plated buried via", "PLATED", format!("Plated,{first},{last},Buried")),
@@ -1845,6 +2060,16 @@ fn drill_file(frame: Frame, same_coordinates: &str, plating: DrillPlating, [firs
 /// The copper layers of `setup` in physical stack order, top first.
 fn copper_order(setup: &super::setup::BoardSetup) -> Vec<Uuid> {
     setup.stackup().strata.iter().filter_map(|stratum| if let Stratum::Copper { layer, .. } = stratum { Some(*layer) } else { None }).collect()
+}
+
+/// How a plated hole between the 1-based copper layers `first` and `last` of `copper` crosses the
+/// board: `PTH` through all of them, `Blind` from an outer layer and `Buried` between inner ones.
+fn depth([first, last]: [usize; 2], copper: usize) -> &'static str {
+    match (first == 1, last == copper) {
+        (true, true) => "PTH",
+        (false, false) => "Buried",
+        _ => "Blind",
+    }
 }
 
 /// Pack the outputs and their `manifest.json` with fixed timestamps and Unix file metadata.
@@ -1955,10 +2180,17 @@ impl Session {
     /// that archive is built and reviewed once. Interactive hosts call this from the UI, so it
     /// never pours: a pending zone fill is refused and left to the host's Pour copper job.
     pub fn export_fabrication_archive(&self, params: &Value) -> Result<Archive, CommandError> {
+        self.fabrication_archive(params, false)
+    }
+
+    /// Build the archive [`Self::export_fabrication_archive`] returns. With `pour_missing`, a
+    /// read-only session first pours a zone fill not yet calculated in memory, as the command
+    /// path does; otherwise a pending fill is refused.
+    fn fabrication_archive(&self, params: &Value, pour_missing: bool) -> Result<Archive, CommandError> {
         if let Some(recipe) = requested_recipe(params)? {
-            return self.generate_fabrication_recipe(params, recipe, false)?.into_archive().map_err(CommandError::Unavailable);
+            return self.generate_fabrication_recipe(params, recipe, pour_missing)?.into_archive().map_err(CommandError::Unavailable);
         }
-        let captured = self.fabrication(params, false)?;
+        let captured = self.fabrication(params, pour_missing)?;
         match captured.archive {
             Some(archive) => Ok(archive),
             None => {
@@ -1992,7 +2224,7 @@ impl Session {
         if capture.target() != target {
             return Err(CommandError::InvalidParams("The output recipe belongs to a different board.".into()));
         }
-        capture.generate_for_variant(project.selected_variant(params)?).map_err(CommandError::Unavailable)
+        capture.generate_for_build(Build::requested(project, params)?).map_err(CommandError::Unavailable)
     }
 
     /// An inline output configuration can select the board, but cannot override an explicit board ID.
@@ -2019,14 +2251,14 @@ impl Session {
     fn fabrication(&self, params: &Value, pour_missing: bool) -> Result<Captured, CommandError> {
         let project = self.open_project()?;
         let (view, content) = self.output_board(params)?;
-        let variant = project.selected_variant(params)?;
+        let build = Build::requested(project, params)?;
         let selection = Selection::output_setup(content.as_ref());
         if pour_missing {
             self.pour_missing_fill(view, selection)?;
         }
-        let fabrication = view.fabrication_selection(selection, variant).map_err(CommandError::Unavailable)?;
+        let fabrication = view.fabrication_selection(selection, build).map_err(CommandError::Unavailable)?;
         let mut manifest = Manifest::from_outputs(&fabrication.files, has_selection(params));
-        manifest.variant = variant.map(|build| build.id);
+        build.record(&mut manifest);
         manifest.set_fabrication_origin(fabrication.origin.record().map_err(CommandError::Unavailable)?);
         let archive = match content.as_ref().filter(|content| content.assembly_layers) {
             Some(_) => Some(review_assembly_archive(&fabrication.files, &manifest).map_err(CommandError::Unavailable)?),
@@ -2035,13 +2267,41 @@ impl Session {
         Ok(Captured { fabrication, manifest, archive })
     }
 
+    /// The name the desktop export suggests for this run's archive: the stem of the saved
+    /// recipe or inline configuration, else the project name.
+    pub fn fabrication_archive_name(&self, params: &Value) -> Result<String, CommandError> {
+        let project = self.open_project()?;
+        if let Some(recipe) = requested_recipe(params)? {
+            let saved = project.output_recipes().iter().find(|saved| saved.id == recipe);
+            return Ok(archive_name(saved.map_or(project.name.as_str(), |saved| saved.content.file_stem.as_str())));
+        }
+        let (_, content) = self.output_board(params)?;
+        Ok(archive_name(content.as_ref().map_or(project.name.as_str(), |content| content.file_stem.as_str())))
+    }
+
     /// Return file text, resolved origin, the drill chart, the drill census, the outline view and the same member
     /// records as the ZIP manifest. Saved recipe runs also return their captured run record.
+    /// With `format: "zip"`, return instead the archive [`Self::export_fabrication_archive`]
+    /// builds, as [`archive_reply`] describes it; an archive over [`MAX_ARCHIVE_REPLY_BYTES`]
+    /// is refused as `cap_exceeded`. A saved recipe's archive reply also holds `run`, the record
+    /// of the one capture that built that archive.
     pub(crate) fn fabrication_report(&self, params: &Value) -> Result<Value, CommandError> {
+        if wants_archive(params) {
+            if let Some(recipe) = requested_recipe(params)? {
+                let generated = self.generate_fabrication_recipe(params, recipe, true)?;
+                let run = json!(generated.record());
+                let archive = generated.into_archive().map_err(CommandError::Unavailable)?;
+                let mut reply = archive_reply(self.fabrication_archive_name(params)?, &archive, MAX_ARCHIVE_REPLY_BYTES)?;
+                reply["run"] = run;
+                return Ok(reply);
+            }
+            let archive = self.fabrication_archive(params, true)?;
+            return archive_reply(self.fabrication_archive_name(params)?, &archive, MAX_ARCHIVE_REPLY_BYTES);
+        }
         if let Some(recipe) = requested_recipe(params)? {
             let generated = self.generate_fabrication_recipe(params, recipe, true)?;
             let record = generated.record();
-            return Ok(json!({
+            let mut report = json!({
                 "files": generated.files(),
                 "origin": record.origin,
                 "drill_chart": generated.drill_chart(),
@@ -2049,17 +2309,25 @@ impl Session {
                 "outline": generated.outline(),
                 "manifest": record.manifest,
                 "run": record,
-            }));
+            });
+            if !generated.panel_findings.is_empty() {
+                report["panel_findings"] = json!(generated.panel_findings);
+            }
+            return Ok(report);
         }
         let Captured { fabrication, manifest, .. } = self.fabrication(params, true)?;
-        Ok(json!({
+        let mut report = json!({
             "files": fabrication.files,
             "origin": fabrication.origin,
             "drill_chart": fabrication.drill_chart,
             "drill_census": fabrication.drill_census,
             "outline": fabrication.outline,
             "manifest": manifest,
-        }))
+        });
+        if !fabrication.panel_findings.is_empty() {
+            report["panel_findings"] = json!(fabrication.panel_findings);
+        }
+        Ok(report)
     }
 
     /// In a read-only session, pour the board's zones in memory when `selection` writes copper or

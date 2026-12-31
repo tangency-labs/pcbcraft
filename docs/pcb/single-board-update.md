@@ -85,6 +85,37 @@ unknown or duplicate components refuse the whole group. The engine's disposable
 `Session::preview_footprint_placement` uses that same candidate builder without
 altering history or consuming an update preview token.
 
+## Confirming removals
+
+The board allows **10** checked part removals without confirmation by default,
+regardless of board size. Open **Removal limit** in Update PCB, enter the number
+of parts to allow and choose **Save removal limit**. This is a separate undoable
+board edit and starts a fresh review. Recheck your choices before applying.
+Zero requires confirmation for even one removal. Set 10 to restore the default.
+
+A non-default limit requires [board format 102](../formats/native-project-storage.md#removal-limit),
+even in desktop recovery snapshots or browser recovery entries taken before Save or Download.
+Before switching to an older build, recover and save unsaved work in a compatible build (on
+desktop, or copy the recovery files elsewhere; in the browser, keep a verified `.pc` download).
+**Keep for later** does not protect desktop entries from automatic cleanup, and listing browser
+recovery entries can prune unlocked entries older than 14 days or outside the newest 8.
+
+Above the limit, review each reference and part ID and check **Confirm part
+removals**, or uncheck changes until the count is at or below the limit. Changing
+the selection clears confirmation. A shared choice can remove several parts;
+blocked and unchecked choices, net changes and relinks never count. Confirmation
+does not bypass locks, blockers or relation consent.
+
+For MCP, `pcb.set_removal_limit` takes `expected_revision`, optional `board` and
+`limit` (integer 0–4294967295). `pcb.preview_update` reports `removal_safety`
+with `limit`, `accepted_parts` and `parts`. Each selected removal has its accepted
+`reference`, canonical `part_id` and `choice`. Preview exclusions are already
+omitted from this list. If you further narrow the selection on `pcb.apply_update`,
+ignore entries whose `choice` is in the additional `exclude_changes`. When the
+remaining count exceeds `limit`, Apply refuses without `confirm_removals: true`.
+Show that list to the user before requesting confirmation. `can_apply` describes
+blockers, not consent. A refusal leaves the plan available for a retry.
+
 ## Preview and Apply
 
 `pcb.preview_update` takes `board`, `expected_revision`, and optional

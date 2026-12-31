@@ -19,10 +19,18 @@ IndexedDB for repeat visits. The cache uses the embedded file's content
 hash, so a changed model gets a new mesh. Clearing site data removes the
 cache. If browser storage is unavailable, the viewer still builds meshes
 from embedded files. Up to two workers process missing meshes in parallel.
+To measure other limits on your own machine, see
+[Browser STEP import limit](../testing/performance-testing.md#browser-step-import-limit).
 
 The browser skips external links, individual files over 16 MiB and models
 exceeding the preview triangle budget. If the STEP worker fails, the bare
 board remains available.
+
+If the browser cannot create the 3D renderer, the pane shows **3D rendering is
+unavailable in this browser** and starts no preview worker. PCB Layout and the
+other workspaces keep working, and the pane tries again after the next board
+edit or visibility change. A preview worker that cannot start reports its
+reason in the pane the same way.
 
 The desktop preview and ray tracer use the same neutral-shaded component
 geometry. **Visibility filters → Components** starts enabled. Each occurrence

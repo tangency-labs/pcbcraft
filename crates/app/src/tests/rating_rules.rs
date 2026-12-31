@@ -70,6 +70,7 @@ fn a_rating_rule_is_chosen_from_the_erc_dialog() {
     let mut h = open();
     assert!(h.query_by_label_contains("not checked").is_none(), "without a rule no part is compared");
     let revision = h.state().session.revision();
+    click(&mut h, "Strict (passive-only nets)");
     click(&mut h, "Voltage ratings…");
     h.get_by_label("Capacitor · 1 part");
     let trigger = h.get_by_role_and_label(egui::accesskit::Role::ComboBox, "Rating field").rect().center();
@@ -88,6 +89,9 @@ fn a_rating_rule_is_chosen_from_the_erc_dialog() {
     // The check ran again: the capacitor's pins are open, so it is listed as not checked.
     assert!(matches!(h.state().dialog, Dialog::NoConnects(_)));
     h.run();
+    let (report, status) = h.state().session.erc_report().unwrap();
+    assert_eq!(status, pcbcraft_engine::erc::Status::Current);
+    assert!(report.strict && report.passive_only_net().unwrap().enabled);
     h.get_by_label("Voltage ratings: 0 within limit · 0 over · 1 not checked");
     h.get_by_label_contains("not checked: fewer than two pins are connected");
 

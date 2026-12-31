@@ -10,7 +10,7 @@ use pcbcraft_chrome::{MenuItem, Tokens, canvas_text, shell, theme};
 use pcbcraft_engine::{
     Project, SheetTarget,
     hierarchy::{self as engine, Direction, PinEdge},
-    schematic::{GRID_NM, PinOrientation, Point, TextAlign, WireEndpoint},
+    schematic::{GRID_NM, MirrorAxis, PinOrientation, Point, TextAlign, WireEndpoint},
 };
 use serde_json::json;
 
@@ -63,6 +63,10 @@ pub(super) enum Action {
     Edit,
     Move,
     Delete,
+    /// R: a label turns a quarter turn counterclockwise about its anchor; a sheet pin refuses.
+    Rotate,
+    /// X or Y: a label mirrors its facing; a sheet pin moves to the opposite edge.
+    Mirror(MirrorAxis),
 }
 
 /// A corner keeps the opposite edges fixed during a sheet resize.
@@ -633,6 +637,7 @@ pub(super) fn input(
     selected: Option<(Kind, u64)>,
     filters: crate::selection_filters::Filters,
     keymap: &crate::keymap::Keymap,
+    enter: bool,
 ) -> Option<Option<Click>> {
     if let Some(Tool::SheetGesture { drag, .. }) = tool {
         let lost = ui.input(|i| i.events.iter().any(|event| matches!(event, egui::Event::WindowFocused(false))));
@@ -640,7 +645,7 @@ pub(super) fn input(
             return Some(Some(Click::FinishSheetGesture(None)));
         }
         if if drag.pickup {
-            response.clicked_by(egui::PointerButton::Primary)
+            response.clicked_by(egui::PointerButton::Primary) || enter
         } else {
             ui.input(|i| i.pointer.button_released(egui::PointerButton::Primary))
         } {
@@ -676,7 +681,7 @@ pub(super) fn input(
                     (-pcbcraft_engine::schematic::MAX_CENTER_NM..=pcbcraft_engine::schematic::MAX_CENTER_NM).contains(&p.x_nm)
                         && (-pcbcraft_engine::schematic::MAX_CENTER_NM..=pcbcraft_engine::schematic::MAX_CENTER_NM).contains(&p.y_nm)
                 })
-                .filter(|_| response.clicked())
+                .filter(|_| response.clicked() || enter)
                 .map(Click::HierarchyPlace),
         );
     }
@@ -763,6 +768,9 @@ pub(super) fn input(
             |ui| {
                 let edit_key = keymap.display_or_empty(crate::keymap::SCHEMATIC_EDIT);
                 let move_key = keymap.display_or_empty(crate::keymap::SCHEMATIC_MOVE);
+                let rotate_key = keymap.display_or_empty(crate::keymap::SCHEMATIC_ROTATE);
+                let mirror_x_key = keymap.display_or_empty(crate::keymap::SCHEMATIC_MIRROR_X);
+                let mirror_y_key = keymap.display_or_empty(crate::keymap::SCHEMATIC_MIRROR_Y);
                 use pcbcraft_chrome::{menu::MenuIcon, workspace::ToolIcon};
                 let rows = match kind {
                     Kind::Sheet => vec![
@@ -774,9 +782,27 @@ pub(super) fn input(
                     Kind::Label => vec![
                         (MenuItem::new("Properties…").tool_icon(ToolIcon::Settings).shortcut(&edit_key), Action::Edit),
                         (MenuItem::new("Move").tool_icon(ToolIcon::Move).shortcut(&move_key), Action::Move),
+                        (MenuItem::new("Rotate").tool_icon(ToolIcon::Rotate).shortcut(&rotate_key), Action::Rotate),
+                        (MenuItem::new("Mirror X").tool_icon(ToolIcon::Mirror).shortcut(&mirror_x_key), Action::Mirror(MirrorAxis::Horizontal)),
+                        (MenuItem::new("Mirror Y").tool_icon(ToolIcon::Mirror).shortcut(&mirror_y_key), Action::Mirror(MirrorAxis::Vertical)),
                         (MenuItem::new("Delete Hierarchical Label").tool_icon(ToolIcon::Delete).shortcut("Del").danger(), Action::Delete),
                     ],
-                    Kind::SheetPin => vec![(MenuItem::new("Move").tool_icon(ToolIcon::Move).shortcut(&move_key), Action::Move)],
+                    // Only the mirror that moves the pin: X on a left or right edge, Y on a top or bottom one.
+                    Kind::SheetPin => {
+                        let mut rows = vec![(MenuItem::new("Move").tool_icon(ToolIcon::Move).shortcut(&move_key), Action::Move)];
+                        match sheet_pin(project, id).map(|(_, pin)| pin.edge) {
+                            Some(PinEdge::Left | PinEdge::Right) => rows.push((
+                                MenuItem::new("Mirror X").tool_icon(ToolIcon::Mirror).shortcut(&mirror_x_key),
+                                Action::Mirror(MirrorAxis::Horizontal),
+                            )),
+                            Some(PinEdge::Top | PinEdge::Bottom) => rows.push((
+                                MenuItem::new("Mirror Y").tool_icon(ToolIcon::Mirror).shortcut(&mirror_y_key),
+                                Action::Mirror(MirrorAxis::Vertical),
+                            )),
+                            None => {}
+                        }
+                        rows
+                    }
                 };
                 if let Some(action) = rows.into_iter().find_map(|(row, action)| row.show(ui).then_some(Click::HierarchyAction(kind, id, action))) {
                     return Some(action);
@@ -842,6 +868,13 @@ pub(super) fn input(
         Some(Action::Move)
     } else if keymap.consume_schematic_delete(ui.ctx()) {
         Some(Action::Delete)
+    } else if kind != Kind::Sheet && keymap.consume(ui.ctx(), crate::keymap::SCHEMATIC_ROTATE) {
+        // A sheet symbol has no R, X or Y; labels and sheet pins take them.
+        Some(Action::Rotate)
+    } else if kind != Kind::Sheet && keymap.consume(ui.ctx(), crate::keymap::SCHEMATIC_MIRROR_X) {
+        Some(Action::Mirror(MirrorAxis::Horizontal))
+    } else if kind != Kind::Sheet && keymap.consume(ui.ctx(), crate::keymap::SCHEMATIC_MIRROR_Y) {
+        Some(Action::Mirror(MirrorAxis::Vertical))
     } else {
         None
     };
@@ -895,10 +928,7 @@ impl PcbApp {
             Kind::Label => project.hierarchical_labels().iter().find(|l| l.id == id).map(|l| l.at),
             Kind::SheetPin => {
                 // A pin only moves here; its name and its removal belong to the child sheet's label.
-                if let (Action::Move, Some((block, pin))) = (action, sheet_pin(&project, id)) {
-                    let drag = Box::new(pin_gesture(&project, block, &pin, true));
-                    self.views.active.schematic.tool = Some(Tool::SheetGesture { drag, revision: source.revision });
-                }
+                self.sheet_pin_action(source, &project, id, action);
                 return;
             }
         };
@@ -930,6 +960,91 @@ impl PcbApp {
                     &json!({"id":format!("{}-{id}",if kind==Kind::Sheet{"sheet-symbol"}else{"label"}),"expected_revision":source.revision}),
                 );
             }
+            Action::Rotate | Action::Mirror(_) => {
+                if kind == Kind::Label {
+                    self.turn_hierarchical_label(source, &project, id, action);
+                }
+            }
+        }
+    }
+
+    /// Turn (R) or mirror (X/Y) the hierarchical label `id` about its wire anchor through
+    /// `schematic.edit_hierarchical_label` with a new `orientation`, as one undoable edit that
+    /// MCP can make the same way. The facing starts from the label's current one, including the
+    /// default for its direction when none is stored. Name, direction, anchor and parent pin stay.
+    /// A mirror along the facing (X on a label facing up or down, Y on one facing left or right)
+    /// changes nothing and runs no command. Other actions are ignored.
+    fn turn_hierarchical_label(&mut self, source: ViewInput, project: &Project, id: u64, action: Action) {
+        let Some(label) = project.hierarchical_labels().iter().find(|l| l.id == id) else {
+            return;
+        };
+        let facing = label.orientation();
+        let next = match action {
+            Action::Rotate => engine::turned_orientation(facing),
+            Action::Mirror(axis) => engine::mirrored_orientation(facing, axis),
+            _ => return,
+        };
+        if next == facing {
+            return;
+        }
+        self.run(
+            engine::EDIT_LABEL,
+            &json!({
+                "id":format!("label-{id}"),
+                "name":label.name,
+                "direction":label.direction,
+                "x_nm":label.at.x_nm,
+                "y_nm":label.at.y_nm,
+                "orientation":next,
+                "expected_revision":source.revision
+            }),
+        );
+    }
+
+    /// Act on the parent-side sheet pin with child label ID `id`. Move picks it up. A mirror
+    /// moves it to the opposite edge through `schematic.move_sheet_pin`, the command a drag
+    /// uses: X for a pin on the left or right edge, Y for one on the top or bottom. The other
+    /// mirror, and R, change nothing and explain how to turn the pin instead, since its facing
+    /// follows the edge it sits on. Enter, Edit and Delete belong to the child label and are
+    /// ignored here.
+    fn sheet_pin_action(&mut self, source: ViewInput, project: &Project, id: u64, action: Action) {
+        let Some((block, pin)) = sheet_pin(project, id) else {
+            return;
+        };
+        match action {
+            Action::Move => {
+                let drag = Box::new(pin_gesture(project, block, &pin, true));
+                self.views.active.schematic.tool = Some(Tool::SheetGesture { drag, revision: source.revision });
+            }
+            Action::Rotate => {
+                self.message = Some("A sheet pin faces the edge it sits on: move it to another edge to turn it.".into());
+            }
+            Action::Mirror(axis) => match project.mirrored_sheet_pin(block, id, axis) {
+                Some(at) => self.run(
+                    engine::MOVE_SHEET_PIN,
+                    &json!({
+                        "id":format!("sheet-symbol-{}", block.id),
+                        "pin":format!("label-{id}"),
+                        "x_nm":at.x_nm,
+                        "y_nm":at.y_nm,
+                        "expected_revision":source.revision
+                    }),
+                ),
+                None => {
+                    self.message = Some(
+                        match axis {
+                            MirrorAxis::Horizontal => {
+                                "Mirror X moves a sheet pin between the left and right edges; use Mirror Y on the top or bottom edge."
+                            }
+                            MirrorAxis::Vertical => {
+                                "Mirror Y moves a sheet pin between the top and bottom edges; use Mirror X on the left or right edge."
+                            }
+                        }
+                        .into(),
+                    );
+                }
+            },
+            Action::Enter | Action::Edit | Action::Delete => {}
         }
     }
 
@@ -955,7 +1070,10 @@ impl PcbApp {
     }
 
     /// Capture label properties or a new/existing child choice without mutating authored data.
-    /// New child names skip existing sheet names case-insensitively, including after deletion.
+    /// An existing label opens with its name; a new label opens with an empty name, since no
+    /// placeholder is a useful interface name. A new child sheet suggests the first unused
+    /// "Sheet N", skipping existing sheet names case-insensitively, including after deletion.
+    /// The form selects whichever name it opens with, so typing replaces it.
     fn begin_hierarchy_edit(&mut self, source: ViewInput, kind: Kind, id: Option<u64>, at: Point) {
         let Some(project) = self.views.active.snapshot(&self.session) else {
             return;
@@ -964,7 +1082,7 @@ impl PcbApp {
         let name = label.map_or_else(
             || {
                 if kind != Kind::Sheet {
-                    return "SIGNAL".into();
+                    return String::new();
                 }
                 let mut number = project.sheets().len() + 1;
                 while project.sheets().any(|sheet| sheet.name.eq_ignore_ascii_case(&format!("Sheet {number}"))) {
@@ -990,6 +1108,8 @@ impl PcbApp {
 
     /// Stale forms close without edits; validation errors remain editable. New child creation
     /// and placement commit through one engine command and therefore one project undo step.
+    /// The name field opens focused with its text selected. While a typed name is needed and
+    /// the field is empty, OK is disabled and Enter submits nothing.
     pub(super) fn hierarchy_dialog(&mut self, ctx: &egui::Context, mut edit: Edit) {
         use pcbcraft_chrome::{automation, controls};
 
@@ -999,6 +1119,8 @@ impl PcbApp {
         let scope = edit.scope();
         let mut submit = false;
         let mut cancel = false;
+        // An existing child sheet supplies its own name; otherwise the field must not be empty.
+        let named = |edit: &Edit| edit.child.is_some() || !edit.name.trim().is_empty();
         let closing =
             shell::dialog(ctx, "hierarchy_dialog", if edit.kind == Kind::Sheet { "Hierarchical Sheet" } else { "Hierarchical Label" }, |ui| {
                 if edit.kind == Kind::Sheet {
@@ -1017,13 +1139,18 @@ impl PcbApp {
                 }
                 if edit.child.is_none() {
                     let label = ui.label("Name");
-                    let field = ui.add(egui::TextEdit::singleline(&mut edit.name).desired_width(f32::INFINITY)).labelled_by(label.id);
+                    let hint = if edit.kind == Kind::Sheet { "Sheet name" } else { "Label name, e.g. ENABLE" };
+                    let field = ui.add(egui::TextEdit::singleline(&mut edit.name).desired_width(f32::INFINITY).hint_text(hint)).labelled_by(label.id);
                     automation::publish(ui, &field, format!("{scope}:name"));
                     if !edit.focused {
-                        field.request_focus();
+                        controls::focus_and_select_all(ui, &field, &edit.name);
                         edit.focused = true;
                     }
                     submit = field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                    // A blocked Enter on an empty name keeps typing in the field.
+                    if submit && edit.name.trim().is_empty() {
+                        field.request_focus();
+                    }
                 }
                 if edit.kind == Kind::Label {
                     let response = controls::Choice::from_label("Direction").selected_text(direction_name(edit.direction)).show_ui(ui, |ui| {
@@ -1038,10 +1165,11 @@ impl PcbApp {
                     ui.label(shell::error(error));
                 }
                 ui.horizontal(|ui| {
-                    submit |= controls::named_button(ui, true, "OK", format!("{scope}:ok")).clicked();
+                    submit |= controls::named_button(ui, named(&edit), "OK", format!("{scope}:ok")).clicked();
                     cancel = controls::named_button(ui, true, "Cancel", edit.dismiss_target()).clicked();
                 });
             });
+        submit &= named(&edit);
         if submit {
             if !self.views.view(edit.source.view()).is_some_and(|v| v.control_input(&self.session) == Some(edit.source)) {
                 self.message = Some("View or project changed; reopen the hierarchy action to continue.".into());

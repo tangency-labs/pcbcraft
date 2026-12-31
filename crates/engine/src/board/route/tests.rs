@@ -17,6 +17,7 @@ use crate::{
 use std::collections::BTreeSet;
 
 mod arcs;
+mod folds;
 mod trace;
 
 const WIDTH: i64 = 250_000;
@@ -172,6 +173,8 @@ fn request(s: &Session, head: Point, target: Point) -> Request {
         mode: Default::default(),
         merge_same_net: false,
         fixed: Vec::new(),
+        replacements: Vec::new(),
+        via_moves: Vec::new(),
         head,
         target,
         layer: copper_layers(s)[0],
@@ -1082,7 +1085,8 @@ fn command_segment_width_arity_matches_schema_cases() {
 /// Planner certification and a fresh revision on an ordinary raw edit are distinct.
 #[test]
 fn command_raw_mixed_width_add_is_not_a_clearance_certificate() {
-    let fixture = neck_down_board(200_000, 25_001);
+    // 4 nm beyond the 25 µm gap: past the design check's rounding slack.
+    let fixture = neck_down_board(200_000, 25_004);
     let mut s = Session::default();
     s.open_snapshot(fixture.snapshot().unwrap());
     let rev = s.revision();
@@ -1777,6 +1781,362 @@ fn named_head_blocker_is_reported_for_the_refusal() {
     }
 }
 
+/// A gesture via dropped within clearance of front copper of another net is refused the same
+/// way in every mode, naming that copper as the start blocker, even when the route continues
+/// on the back; the same via at a legal distance lets every mode reach (#1927).
+#[test]
+fn a_fixed_via_too_close_to_front_copper_blocks_every_mode_alike() {
+    let s = board();
+    let layers = copper_layers(&s);
+    let (front, back) = (layers[0], layers[1]);
+    let q = query(&s);
+    let pad_contour = q.objects().iter().find(|o| o.name == "footprint-6:1").unwrap().contour.clone();
+    let centre = pad(&s, "footprint-6", "1");
+    const VIA: i64 = 600_000;
+    // Slide a via out to the left of the pad until its copper is `gap` away from the pad's.
+    let via_at = |gap: f64| {
+        let mut x = centre.x_nm;
+        loop {
+            x -= 1_000;
+            let at = p(x, centre.y_nm);
+            if Contour::capsule(at, at, VIA as f64 / 2.).gap(&pad_contour) >= gap {
+                return at;
+            }
+        }
+    };
+    let modes = [Mode::Walkaround, Mode::Highlight, Mode::Shove, Mode::ShoveVias];
+    for (gap, legal) in [(100_000., false), (300_000., true)] {
+        let at = via_at(gap);
+        let start = p(at.x_nm - 3_000_000, at.y_nm);
+        for mode in modes {
+            let mut req = request(&s, at, p(at.x_nm, at.y_nm - 3_000_000));
+            req.mode = mode;
+            req.layer = back;
+            req.origin = Some((start, front));
+            req.fixed = vec![FixedCopper::Segment { start, end: at, layer: front, width_nm: WIDTH }, FixedCopper::Via { at, diameter_nm: VIA }];
+            let budget = mode.default_probe_budget();
+            let result = s.plan_route(&q, &req, budget, &|| false).unwrap();
+            if legal {
+                assert!(!result.start_blocked, "{mode:?} at {gap}: {result:?}");
+            } else {
+                assert!(result.start_blocked, "{mode:?} at {gap}: {result:?}");
+                assert_eq!(result.start_blocker.as_deref(), Some("footprint-6:1"), "{mode:?}");
+                assert_eq!(result.points, vec![at], "{mode:?}");
+            }
+        }
+    }
+}
+
+/// A gesture via touching a net-tie bridge it does not belong to is refused in every mode, as a
+/// leg touching it would be; the same via clear of the bridge lets every mode go on (#1927).
+#[test]
+fn a_fixed_via_touching_a_net_tie_bridge_blocks_every_mode() {
+    let mut s = crate::board::track::preparation::tests::tie_bridge_fixture();
+    outline(&mut s);
+    let layers = copper_layers(&s);
+    let (front, back) = (layers[0], layers[1]);
+    let q = query(&s);
+    let at = view(&s).footprints().next().unwrap().position;
+    const VIA: i64 = 400_000;
+    let start = p(at.x_nm, at.y_nm + 1_000_000);
+    // The bridge spans ±0.1 mm about the footprint: 0.25 mm up the via overlaps it, 0.5 mm clears it.
+    for (rise, legal) in [(250_000, false), (500_000, true)] {
+        let via = p(at.x_nm, at.y_nm + rise);
+        for mode in [Mode::Walkaround, Mode::Highlight, Mode::Shove, Mode::ShoveVias] {
+            let mut req = request(&s, via, start);
+            req.mode = mode;
+            req.layer = back;
+            req.origin = Some((start, front));
+            req.fixed = vec![FixedCopper::Segment { start, end: via, layer: front, width_nm: WIDTH }, FixedCopper::Via { at: via, diameter_nm: VIA }];
+            let result = s.plan_route(&q, &req, mode.default_probe_budget(), &|| false).unwrap();
+            assert_eq!(result.start_blocked, !legal, "{mode:?} at {rise}: {result:?}");
+            if legal {
+                assert_eq!(result.outcome, Outcome::Reached, "{mode:?} at {rise}: {result:?}");
+            } else {
+                assert_eq!(result.points, vec![via], "{mode:?}");
+            }
+        }
+    }
+}
+
+/// A gesture via near another segment of the pickup's own no-net island is legal in every mode,
+/// as it is for ordinary legs; the same gap to a separate no-net track still blocks (#1927). The
+/// walking modes refuse that via up front; the shove modes leave the unlocked track to the
+/// solver, which cannot push it clear past the pickup's track and names one of them.
+#[test]
+fn a_fixed_via_near_its_own_no_net_island_is_legal_in_every_mode() {
+    for joined in [true, false] {
+        let mut s = Session::default();
+        s.apply("project.new", &json!({"create_board":true})).unwrap();
+        add(&mut s, INITIALIZE_BOARD_SETUP, json!({"copper_layers":2}));
+        outline_square(&mut s, 0, 0, 10);
+        let layers = copper_layers(&s);
+        let (front, back) = (layers[0], layers[1]);
+        let (a, b, c, d) = (p(5_000_000, 5_000_000), p(7_000_000, 5_000_000), p(7_000_000, 5_600_000), p(5_000_000, 5_600_000));
+        if joined {
+            add(&mut s, ADD_TRACKS, json!({"layer":front,"width_nm":WIDTH,"points":[a, b, c, d]}));
+        } else {
+            add(&mut s, ADD_TRACKS, json!({"layer":front,"width_nm":WIDTH,"points":[a, b]}));
+            add(&mut s, ADD_TRACKS, json!({"layer":front,"width_nm":WIDTH,"points":[c, d]}));
+        }
+        let q = query(&s);
+        // The upper segment's copper is 0.175 mm from the via's, inside the clearance rule.
+        let upper_id = view(&s).tracks().iter().find(|t| t.start == d || t.end == d).unwrap().id.to_string();
+        let upper = q.objects().iter().find(|o| o.name == upper_id).unwrap().contour.clone();
+        assert!((174_000. ..176_000.).contains(&Contour::capsule(a, a, 300_000.).gap(&upper)));
+        for mode in [Mode::Walkaround, Mode::Highlight, Mode::Shove, Mode::ShoveVias] {
+            let mut req = request(&s, a, p(5_000_000, 2_000_000));
+            req.mode = mode;
+            req.layer = back;
+            req.origin = Some((a, front));
+            req.fixed = vec![FixedCopper::Via { at: a, diameter_nm: 600_000 }];
+            let result = s.plan_route(&q, &req, mode.default_probe_budget(), &|| false).unwrap();
+            let shoves = matches!(mode, Mode::Shove | Mode::ShoveVias);
+            assert_eq!(result.start_blocked, !joined && !shoves, "{mode:?} joined {joined}: {result:?}");
+            if joined {
+                assert_eq!(result.outcome, Outcome::Reached, "{mode:?}: {result:?}");
+            } else {
+                assert_eq!(result.points, vec![a], "{mode:?}: {result:?}");
+                if shoves {
+                    let tracks: Vec<String> = view(&s).tracks().iter().map(|track| track.id.to_string()).collect();
+                    assert!(result.blocker.as_ref().is_some_and(|blocker| tracks.contains(blocker)), "{mode:?}: {result:?}");
+                }
+            }
+        }
+    }
+}
+
+/// A gesture via touching its own pad and an unlocked track of another net leaves the track to
+/// the shove modes: the track adds no net to the via, so the pad is not taken for a short and
+/// the via is not refused up front, while Walkaround refuses it (#1927).
+#[test]
+fn a_movable_foreign_track_does_not_make_the_via_pad_a_short() {
+    let mut s = board();
+    let [front, back, ..] = copper_layers(&s)[..] else { panic!("two copper layers") };
+    let (own, other) = (pad(&s, "footprint-8", "2"), pad(&s, "footprint-8", "1"));
+    let q = query(&s);
+    let contour = |name: &str| q.objects().iter().find(|o| o.name == name).unwrap().contour.clone();
+    let (own_pad, other_pad) = (contour("footprint-8:2"), contour("footprint-8:1"));
+    let clearance = q.authority().rules().values.clearance_nm as f64;
+    // A net-1 track from the other pad runs above the own pad at the rule's clearance plus 0.05 mm.
+    let mut y = own.y_nm;
+    while Contour::capsule(p(other.x_nm, y), p(own.x_nm + 2_000_000, y), WIDTH as f64 / 2.).gap(&own_pad) < clearance + 50_000. {
+        y += 10_000;
+    }
+    add(&mut s, ADD_TRACKS, json!({"layer":front,"width_nm":WIDTH,"points":[other, p(other.x_nm, y), p(own.x_nm + 2_000_000, y)]}));
+    let q = query(&s);
+    let track = Contour::capsule(p(other.x_nm, y), p(own.x_nm + 2_000_000, y), WIDTH as f64 / 2.);
+    // A via right of the own pad's centre that reaches both the pad and the track.
+    let at = p(own.x_nm + 300_000, (own.y_nm + y) / 2);
+    let radius = (y - own.y_nm) as f64 / 2. + 50_000.;
+    let via = Contour::capsule(at, at, radius);
+    assert!(via.gap(&own_pad) < 0. && via.gap(&track) < 0., "via must touch the pad and the track");
+    assert!(via.gap(&other_pad) >= clearance, "via must clear the other pad");
+    for mode in [Mode::Walkaround, Mode::Shove, Mode::ShoveVias] {
+        let mut req = request(&s, at, p(at.x_nm, at.y_nm - 3_000_000));
+        req.mode = mode;
+        req.layer = back;
+        req.origin = Some((own, front));
+        req.fixed = vec![
+            FixedCopper::Segment { start: own, end: at, layer: front, width_nm: WIDTH },
+            FixedCopper::Via { at, diameter_nm: 2 * radius as i64 },
+        ];
+        let result = s.plan_route(&q, &req, mode.default_probe_budget(), &|| false).unwrap();
+        // Walkaround cannot move the track, so the via joining two nets is refused up front.
+        assert_eq!(result.start_blocked, mode == Mode::Walkaround, "{mode:?}: {result:?}");
+    }
+}
+
+/// A gesture that starts in free space joins a net through one of its pieces; a via of the same
+/// connected gesture may then sit within clearance of copper on that net without touching it,
+/// in every mode and whichever piece joins the net first. A piece that shares no end with the
+/// via's part of the gesture lends it no net, so the via stays refused (#1927).
+#[test]
+fn a_gesture_via_takes_the_nets_of_its_connected_gesture() {
+    let s = board();
+    let [front, back, ..] = copper_layers(&s)[..] else { panic!("two copper layers") };
+    let q = query(&s);
+    // Both pads are on net 0; the near via sits 0.1 mm right of the second, inside clearance.
+    let (pad_at, second) = (pad(&s, "footprint-8", "2"), pad(&s, "footprint-11", "2"));
+    let second_pad = q.objects().iter().find(|o| o.name == "footprint-11:2").unwrap().contour.clone();
+    const VIA: i64 = 600_000;
+    let mut x = second.x_nm;
+    let near = loop {
+        x += 1_000;
+        let at = p(x, second.y_nm);
+        if Contour::capsule(at, at, VIA as f64 / 2.).gap(&second_pad) >= 100_000. {
+            break at;
+        }
+    };
+    let short = p(pad_at.x_nm, pad_at.y_nm - 1_000_000);
+    let segment = |start, end, layer| FixedCopper::Segment { start, end, layer, width_nm: WIDTH };
+    let via = |at| FixedCopper::Via { at, diameter_nm: VIA };
+    // (case, fixed pieces, head, legal): the head is the last piece's end.
+    let below = |at: Point| p(at.x_nm, at.y_nm - 2_000_000);
+    let cases = [
+        ("joined first", vec![segment(below(pad_at), pad_at, front), via(pad_at), segment(pad_at, near, back), via(near)], near, true),
+        ("stops short", vec![segment(below(short), short, front), via(short), segment(short, near, back), via(near)], near, false),
+        ("joined last", vec![segment(below(near), near, front), via(near), segment(near, pad_at, back), via(pad_at)], pad_at, true),
+        ("joined last short", vec![segment(below(near), near, front), via(near), segment(near, short, back), via(short)], short, false),
+        ("no via between", vec![segment(below(pad_at), pad_at, front), segment(pad_at, near, back), via(near)], near, false),
+    ];
+    for (case, fixed, head, legal) in cases {
+        let start = match fixed[0] {
+            FixedCopper::Segment { start, .. } => start,
+            FixedCopper::Via { at, .. } => at,
+        };
+        for mode in [Mode::Walkaround, Mode::Highlight, Mode::Shove, Mode::ShoveVias] {
+            let mut req = request(&s, head, p(head.x_nm, head.y_nm - 3_000_000));
+            req.mode = mode;
+            req.layer = back;
+            req.origin = Some((start, front));
+            req.fixed = fixed.clone();
+            let result = s.plan_route(&q, &req, mode.default_probe_budget(), &|| false).unwrap();
+            assert_eq!(result.start_blocked, !legal, "{case} {mode:?}: {result:?}");
+            if !legal {
+                assert_eq!(result.start_blocker.as_deref(), Some("footprint-11:2"), "{case} {mode:?}");
+            }
+        }
+    }
+}
+
+/// A gesture via dropped on a net-tie member pad may overlap the tie's bridge: the pad it starts
+/// from proves the via's net is a member, as candidate validation accepts, so the walking modes
+/// reach (including when carrying an unrelated prior displacement) while a via touching only the
+/// bridge or a displaced track stays refused (#1927). The shove planner checks the via against the
+/// bridge again on its own and still refuses it, as before this check existed.
+#[test]
+fn a_fixed_via_on_a_net_tie_member_pad_may_touch_its_bridge_when_walking() {
+    let mut s = crate::board::track::preparation::tests::tie_bridge_fixture();
+    outline(&mut s);
+    let layers = copper_layers(&s);
+    let (front, back) = (layers[0], layers[1]);
+    let at = view(&s).footprints().next().unwrap().position;
+    let lead = view(&s).footprints().next().unwrap().pads.iter().find(|pad| pad.net_membership.is_some()).unwrap().center;
+    // Add an unrelated track far from the net tie so we can test projected prior displacements.
+    add(&mut s, ADD_TRACKS, json!({"layer": front, "width_nm": WIDTH, "points": [p(0, 20_000_000), p(10_000_000, 20_000_000)]}));
+    let unrelated = view(&s).tracks().iter().find(|t| t.start == p(0, 20_000_000)).unwrap().id;
+    let unrelated_repl =
+        crate::board::track::replacements::Replacement { track: unrelated, points: vec![p(0, 21_000_000), p(10_000_000, 21_000_000)] };
+    let q = query(&s);
+    const VIA: i64 = 400_000;
+    // The member pad sits 1 mm from the footprint and its bridge spans ±0.9 mm, so the via overlaps
+    // it. The fixture's definition is placed more than once, so look for this footprint's bridge.
+    let via = Contour::capsule(lead, lead, VIA as f64 / 2.);
+    assert!((0..q.objects().len()).any(|index| q.is_tie_bridge(index) && via.gap(&q.objects()[index].contour) < 0.));
+    let target = p(lead.x_nm, lead.y_nm + 3_000_000);
+    for replacements in [Vec::new(), vec![unrelated_repl.clone()]] {
+        for mode in [Mode::Walkaround, Mode::Highlight] {
+            let mut req = request(&s, lead, target);
+            req.mode = mode;
+            req.layer = back;
+            req.origin = Some((lead, front));
+            req.fixed = vec![FixedCopper::Via { at: lead, diameter_nm: VIA }];
+            req.replacements = replacements.clone();
+            let result = s.plan_route(&q, &req, mode.default_probe_budget(), &|| false).unwrap();
+            assert!(!result.start_blocked, "{mode:?} repls={}: {result:?}", replacements.len());
+            assert_eq!(result.outcome, Outcome::Reached, "{mode:?} repls={}: {result:?}", replacements.len());
+            assert_eq!(result.replacements, replacements, "{mode:?}");
+        }
+    }
+    // Add a feeder track on the member net, then displace it onto the bridge away from the pad:
+    // displaced copper must NOT authenticate a fixed via touching only the bridge and that track.
+    let feeder_end = p(lead.x_nm, lead.y_nm + 2_000_000);
+    add(&mut s, ADD_TRACKS, json!({"layer": front, "width_nm": WIDTH, "points": [lead, feeder_end]}));
+    let feeder = view(&s).tracks().iter().find(|t| t.start == lead || t.end == lead).unwrap().id;
+    let q = query(&s);
+    let bridge_via = p(at.x_nm, at.y_nm + 250_000);
+    let displaced_feeder =
+        crate::board::track::replacements::Replacement { track: feeder, points: vec![bridge_via, p(at.x_nm, at.y_nm + 2_000_000)] };
+    for mode in [Mode::Walkaround, Mode::Highlight] {
+        let mut req = request(&s, bridge_via, p(at.x_nm, at.y_nm + 3_000_000));
+        req.mode = mode;
+        req.layer = back;
+        req.origin = Some((bridge_via, front));
+        req.fixed = vec![FixedCopper::Via { at: bridge_via, diameter_nm: VIA }];
+        req.replacements = vec![displaced_feeder.clone()];
+        let result = s.plan_route(&q, &req, mode.default_probe_budget(), &|| false).unwrap();
+        assert!(result.start_blocked, "{mode:?} must reject bridge contact backed only by displaced copper: {result:?}");
+    }
+}
+
+/// Touching unassigned pads join two raw islands. Replacing the only feeder invalidates
+/// the other track's inherited net, so it can no longer authorize a fixed via at a bridge.
+#[test]
+fn a_fixed_via_on_a_net_tie_loses_proof_when_a_logical_feeder_moves() {
+    const VIA: i64 = 400_000;
+    let mut s2 = crate::board::track::preparation::tests::tie_bridge_fixture();
+    outline(&mut s2);
+    let mut project = s2.snapshot().unwrap();
+    let board = std::sync::Arc::make_mut(&mut std::sync::Arc::make_mut(&mut project).board);
+    let key = board.footprints()[0].key().unwrap();
+    let definition = std::sync::Arc::make_mut(board.definitions.get_mut(&key).unwrap());
+    let template = definition.pads[0].clone();
+    let pad_a = crate::board::definition::RectPad {
+        number: "3".into(),
+        center: p(-400_000, 1_500_000),
+        width_nm: 1_000_000,
+        height_nm: 500_000,
+        ..template.clone()
+    };
+    let pad_b =
+        crate::board::definition::RectPad { number: "4".into(), center: p(400_000, 1_500_000), width_nm: 1_000_000, height_nm: 500_000, ..template };
+    definition.pads.push(pad_a);
+    definition.pads.push(pad_b);
+    s2.open_snapshot(project);
+
+    let layers2 = copper_layers(&s2);
+    let (front2, back2) = (layers2[0], layers2[1]);
+    let fp = view(&s2).footprints().next().unwrap();
+    let at2 = fp.position;
+    let lead2 = fp.pads.iter().find(|pad| pad.net_membership.is_some()).unwrap().center;
+    let pad3 = fp.pads.iter().find(|pad| pad.number == "3").unwrap().center;
+    let pad4 = fp.pads.iter().find(|pad| pad.number == "4").unwrap().center;
+    let bridge_via2 = p(at2.x_nm, at2.y_nm + 250_000);
+
+    // feeder connects member pad -> pad on same side (raw island 1); route_a connects the
+    // touching unassigned pad on the opposite side -> bridge_via2 (raw island 2).
+    let side = if lead2.x_nm >= at2.x_nm { 1 } else { -1 };
+    let (pad_feeder, pad_route) = if (pad3.x_nm - at2.x_nm) * side > 0 { (pad3, pad4) } else { (pad4, pad3) };
+    let feeder_tap = p(pad_feeder.x_nm + side * 300_000, pad_feeder.y_nm);
+    let route_tap = p(pad_route.x_nm - side * 300_000, pad_route.y_nm);
+    add(&mut s2, ADD_TRACKS, json!({"layer": front2, "width_nm": WIDTH, "points": [lead2, feeder_tap]}));
+    add(&mut s2, ADD_TRACKS, json!({"layer": front2, "width_nm": WIDTH, "points": [route_tap, bridge_via2]}));
+    let feeder2 = view(&s2).tracks().iter().find(|t| t.start == lead2 || t.end == lead2).unwrap().id;
+    let route_a = view(&s2).tracks().iter().find(|t| t.start == route_tap || t.end == route_tap).unwrap().id;
+    let q2 = query(&s2);
+    let idx_f = q2.objects().iter().position(|o| o.name == feeder2.to_string()).unwrap();
+    let idx_a = q2.objects().iter().position(|o| o.name == route_a.to_string()).unwrap();
+    assert_ne!(q2.objects()[idx_f].island, q2.objects()[idx_a].island, "feeder and route_a must be on separate raw islands");
+    assert!(q2.tie_logical_island(idx_f).is_some());
+    assert_eq!(q2.tie_logical_island(idx_f), q2.tie_logical_island(idx_a), "touching unassigned pads must merge logical islands");
+    let via = Contour::capsule(bridge_via2, bridge_via2, VIA as f64 / 2.);
+    let hits = q2.probe(&via, &layers2, None).unwrap();
+    let contacts: Vec<_> = hits.decisions.iter().filter(|d| d.touches).collect();
+    assert_eq!(contacts.len(), 2);
+    assert!(contacts.iter().any(|d| d.second == idx_a));
+    assert!(contacts.iter().any(|d| q2.is_tie_bridge(d.second) && !d.clearance_violation));
+
+    let severed = crate::board::track::replacements::Replacement {
+        track: feeder2,
+        points: vec![p(at2.x_nm - 5_000_000, at2.y_nm + 5_000_000), p(at2.x_nm - 3_000_000, at2.y_nm + 5_000_000)],
+    };
+    for mode in [Mode::Walkaround, Mode::Highlight, Mode::Shove, Mode::ShoveVias] {
+        let mut req = request(&s2, bridge_via2, p(at2.x_nm, at2.y_nm + 3_000_000));
+        req.mode = mode;
+        req.layer = back2;
+        req.origin = Some((bridge_via2, front2));
+        req.fixed = vec![FixedCopper::Via { at: bridge_via2, diameter_nm: VIA }];
+        if !mode.shoves() {
+            let original = s2.plan_route(&q2, &req, mode.default_probe_budget(), &|| false).unwrap();
+            assert_eq!(original.outcome, Outcome::Reached, "{mode:?} before moving the feeder: {original:?}");
+        }
+        req.replacements = vec![severed.clone()];
+        let result = s2.plan_route(&q2, &req, mode.default_probe_budget(), &|| false).unwrap();
+        assert!(result.start_blocked, "{mode:?} must reject bridge contact after severing sole feeder across logical component: {result:?}");
+    }
+}
+
 /// A front-only (SMD) pad is no obstacle on back copper. A back probe over its centre meets
 /// nothing of it while a front probe touches it, and a back route runs straight under it in every
 /// mode, also when the route continues from a via it has just placed.
@@ -1850,5 +2210,55 @@ fn a_back_section_after_a_via_ignores_front_smd_pads_when_shoving() {
                 assert!(plan.replacements.is_empty() && plan.via_moves.is_empty(), "{mode:?} to {target:?} displaces nothing");
             }
         }
+    }
+}
+
+/// A route continued in free space after a fixed segment from a classed pad, with or without a
+/// via, keeps the class's preferred width; a route started in free space keeps the board's
+/// (#1958).
+#[test]
+fn a_continued_route_keeps_its_class_width() {
+    let mut s = board();
+    let layer = copper_layers(&s)[0];
+    let b = pad(&s, "footprint-8", "1");
+    let target = view(&s).net_class_target_for_copper("footprint-8:1").unwrap().unwrap();
+    add(&mut s, crate::net_classes::CREATE, json!({"name":"Continued","rules":{"min_track_width_nm":400_000,"preferred_track_width_nm":500_000}}));
+    let class = s.project().unwrap().net_classes().definitions.iter().find(|c| c.name == "Continued").unwrap().id;
+    add(&mut s, crate::nets::SET_CLASSES, json!({"target":target,"classes":[class]}));
+    let bend = p(b.x_nm, 6_000_000);
+    let segment = json!({"kind":"segment","start":b,"end":bend,"layer":layer,"width_nm":500_000});
+    let width = |s: &mut Session, fixed: Value| {
+        let params = json!({"from":bend,"to":p(-2_000_000, 6_000_000),"layer":layer,"fixed":fixed});
+        s.execute(PLAN_ROUTE, &params).unwrap()["route_plan"]["width_nm"].as_i64().unwrap()
+    };
+    assert_eq!(width(&mut s, json!([segment])), 500_000);
+    assert_eq!(width(&mut s, json!([segment, {"kind":"via","at":bend,"diameter_nm":600_000}])), 500_000);
+    assert_ne!(width(&mut s, json!([])), 500_000, "free space without a pickup uses board defaults");
+}
+
+/// A continuation prepared before its pickup's class minimum rose answers stale, not a width
+/// error, with or without class copper under the head; at the current revision the same width is
+/// refused.
+#[test]
+fn a_stale_continuation_is_stale_before_the_new_class_width_applies() {
+    let mut s = board();
+    let layer = copper_layers(&s)[0];
+    let b = pad(&s, "footprint-8", "1");
+    let target = view(&s).net_class_target_for_copper("footprint-8:1").unwrap().unwrap();
+    let bend = p(b.x_nm, 6_000_000);
+    let segment = json!({"kind":"segment","start":b,"end":bend,"layer":layer,"width_nm":250_000});
+    let started = s.revision();
+    let plan = |from: Point, revision: u64| json!({"from":from,"to":p(-2_000_000, 6_000_000),"layer":layer,"fixed":[segment],"width_nm":250_000,"expected_revision":revision});
+    assert_ne!(s.execute(PLAN_ROUTE, &plan(bend, started)).unwrap()["route_plan"]["outcome"]["kind"], "stale");
+    add(&mut s, crate::net_classes::CREATE, json!({"name":"Raised","rules":{"min_track_width_nm":400_000,"preferred_track_width_nm":500_000}}));
+    let class = s.project().unwrap().net_classes().definitions.iter().find(|c| c.name == "Raised").unwrap().id;
+    add(&mut s, crate::nets::SET_CLASSES, json!({"target":target,"classes":[class]}));
+    let current = s.revision();
+    for head in [bend, b] {
+        let reply = s.execute(PLAN_ROUTE, &plan(head, started)).unwrap();
+        assert_eq!(reply["revision"], current);
+        assert_eq!(reply["route_plan"]["outcome"]["kind"], "stale");
+        assert_eq!(reply["route_plan"]["points"], json!([]));
+        assert!(matches!(s.execute(PLAN_ROUTE, &plan(head, current)), Err(CommandError::InvalidParams(why)) if why.contains("minimum")));
     }
 }
