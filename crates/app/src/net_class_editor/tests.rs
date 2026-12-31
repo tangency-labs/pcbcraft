@@ -90,6 +90,101 @@ fn new_class_takes_the_focus_and_cancel_keeps_rules_open() {
     assert!(matches!(h.state().dialog, Dialog::None), "Escape closes the window with a draft open");
 }
 
+/// An unused class goes at once; a used one first asks where its nets go. Both are one Undo step,
+/// and a duplicate name is pointed out without blocking Save.
+#[test]
+fn classes_are_deleted_and_their_nets_moved() {
+    let mut h = harness(1200.);
+    let app = h.state_mut();
+    for x in [0, 25_400_000] {
+        app.run(pcbcraft_engine::PLACE_RESISTOR, &json!({"x_nm":x,"y_nm":0,"expected_revision":app.session.revision()}));
+    }
+    let symbols: Vec<_> = app.session.project().unwrap().symbols().iter().map(|symbol| symbol.id()).collect();
+    app.run(
+        pcbcraft_engine::CONNECT_PINS,
+        &json!({"from":{"symbol":symbols[0],"terminal":"1"},"to":{"symbol":symbols[1],"terminal":"1"},"expected_revision":app.session.revision()}),
+    );
+    app.run(net_classes::CREATE, &json!({"name":"RGMII","rules":{},"expected_revision":app.session.revision()}));
+    let project = app.session.snapshot().unwrap();
+    let first = project.net_classes().definitions[0].id;
+    let target = project.net_class_target_for_endpoint(project.sheet_target(), project.wires()[0].endpoints()[0]).unwrap().unwrap();
+    app.run(pcbcraft_engine::nets::SET_CLASSES, &json!({"target":target,"classes":[first],"expected_revision":app.session.revision()}));
+    assert!(app.message.is_none(), "{:?}", app.message);
+    app.begin_rules();
+    h.run();
+    let enabled = |h: &Harness<'_, PcbApp>, label: &str| !h.get_by_role_and_label(egui::Role::Button, label).accesskit_node().is_disabled();
+    assert!(!enabled(&h, "Delete class…"), "no class is chosen");
+
+    let note = "Another class has this name. A short ID tells them apart in lists.";
+    click(&mut h, "New class");
+    replace(&mut h, "Class name", "RGMII");
+    assert!(h.query_by_label(note).is_some());
+    assert!(enabled(&h, "Save class") && !enabled(&h, "Delete class…"));
+    click(&mut h, "Save class");
+    let class_ids = |h: &Harness<'_, PcbApp>| -> Vec<Uuid> {
+        h.state().session.project().unwrap().net_classes().definitions.iter().map(|class| class.id).collect()
+    };
+    let second = class_ids(&h).into_iter().find(|id| *id != first).unwrap();
+    click(&mut h, "Delete class…");
+    assert_eq!(class_ids(&h), [first], "an unused class is deleted without a question");
+    let Dialog::Rules(edit) = &mut h.state_mut().dialog else { panic!("rules") };
+    assert!(edit.error.is_none() && edit.selected_class.is_none());
+    edit.load_class(Some(first));
+    h.run();
+    assert!(h.query_by_label(note).is_none());
+
+    // Nothing else can take the nets over, so the class stays.
+    click(&mut h, "Delete class…");
+    assert!(h.query_by_label_contains("1 net uses this class").is_some());
+    assert!(h.query_by_role_and_label(egui::Role::Button, "Move and delete").is_none());
+    click(&mut h, "Keep class");
+    assert!(h.query_by_label_contains("1 net uses this class").is_none());
+    click(&mut h, "Close");
+
+    h.state_mut().run("edit.undo", &json!({}));
+    assert_eq!(class_ids(&h).len(), 2);
+    h.state_mut().begin_rules();
+    let Dialog::Rules(edit) = &mut h.state_mut().dialog else { panic!("rules") };
+    edit.load_class(Some(first));
+    h.run();
+    click(&mut h, "Delete class…");
+    assert!(!enabled(&h, "Move and delete"));
+    let Dialog::Rules(edit) = &mut h.state_mut().dialog else { panic!("rules") };
+    edit.removal.as_mut().unwrap().rebind = Some(second);
+    h.run();
+    let revision = h.state().session.revision();
+    click(&mut h, "Move and delete");
+    assert_eq!(h.state().session.revision(), revision + 1);
+    assert_eq!(class_ids(&h), [second]);
+    let bound = h.state().session.project().unwrap().inspect_net_classes(&target).unwrap();
+    assert_eq!(bound["resolution"]["classes"], json!([second]));
+    let Dialog::Rules(edit) = &h.state().dialog else { panic!("rules") };
+    assert_eq!(edit.selected_class, Some(second));
+    h.state_mut().run("edit.undo", &json!({}));
+    assert_eq!(class_ids(&h).len(), 2);
+}
+
+/// A class another class's clearance names cannot be deleted; the form shows why and keeps it.
+#[test]
+fn a_refused_class_deletion_is_explained_in_the_form() {
+    let mut h = harness(1200.);
+    let app = h.state_mut();
+    app.run(net_classes::CREATE, &json!({"name":"Quiet","rules":{},"expected_revision":app.session.revision()}));
+    let quiet = app.session.project().unwrap().net_classes().definitions[0].id;
+    let params = json!({"name":"Noisy","rules":{},"clearance_to":{quiet.to_string():1_000_000},"expected_revision":app.session.revision()});
+    app.run(net_classes::CREATE, &params);
+    assert!(app.message.is_none(), "{:?}", app.message);
+    let before = app.session.snapshot().unwrap();
+    app.begin_rules();
+    let Dialog::Rules(edit) = &mut app.dialog else { panic!("rules") };
+    edit.load_class(Some(quiet));
+    h.run();
+    click(&mut h, "Delete class…");
+    let Dialog::Rules(edit) = &h.state().dialog else { panic!("rules") };
+    assert!(edit.error.is_some() && edit.selected_class == Some(quiet));
+    assert!(Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
+}
+
 /// Dragging a corner grip enlarges the window, and it reopens at that size.
 #[test]
 fn rules_window_is_resized_by_its_corner_and_remembers_the_size() {

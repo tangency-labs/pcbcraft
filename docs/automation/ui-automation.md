@@ -168,7 +168,9 @@ with `connection`, `thermal_gap_nm` and `spoke_width_nm` as settings; open the
 connection value to reach `:value:thermal`, `:value:solid` and `:value:none`.
 Net and voltage choices use their
 electrical identities. Discover the exact handles with `ui.handles` after
-opening each chooser. The standalone Rules window is resized with
+opening each chooser. `net_classes:VIEW_ID:class:delete` deletes the chosen class; when
+nets use it, `class:rebind` with `class:rebind:CLASS_ID` rows, `class:delete:confirm` and
+`class:delete:cancel` appear under the same prefix. The standalone Rules window is resized with
 `dialog:rules:resize:left`, `right`, `bottom`, `bottom_left` and `bottom_right`, and
 `dialog:rules:cancel` is its Cancel button, or Close when nothing is unsaved.
 From the standalone Rules modal, `net_classes:VIEW_ID:pairs`
