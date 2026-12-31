@@ -197,3 +197,24 @@ fn connected_move_keeps_the_only_route_through_a_port() {
     assert!(matches!(s.apply(MOVE_SYMBOL, &params), Err(CommandError::InvalidParams(message)) if message.contains("wire loop")));
     assert!(Arc::ptr_eq(&both, &s.snapshot().unwrap()));
 }
+
+/// Rotating a pin onto a bus declaration makes no scalar contact. The same
+/// rotation onto an ordinary hierarchical label must still be refused.
+#[test]
+fn rotated_pin_only_contacts_scalar_ports() {
+    for bus in [false, true] {
+        let mut s = session();
+        run(&mut s, PLACE_SYMBOL, json!({"definition":"resistor","x_nm":0,"y_nm":0}));
+        let at = p(0, 4);
+        run(&mut s, crate::hierarchy::ADD_LABEL, json!({"name":"D[0..1]","direction":"input","bus":bus,"x_nm":at.x_nm,"y_nm":at.y_nm}));
+        let symbol = s.project().unwrap().symbols()[0].id();
+        let params = json!({"symbol":symbol,"expected_revision":s.revision()});
+        let result = s.apply(crate::ROTATE_SYMBOL, &params);
+        if bus {
+            result.unwrap();
+            assert!(s.project().unwrap().symbols()[0].pins().contains(&at));
+        } else {
+            assert!(matches!(result, Err(CommandError::InvalidParams(message)) if message.contains("would land on pin")));
+        }
+    }
+}

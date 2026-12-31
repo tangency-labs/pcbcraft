@@ -68,6 +68,12 @@ pub struct Label {
     pub id: u64,
     pub name: String,
     pub direction: Direction,
+    /// Opt in to carrying the named bus members instead of one scalar net.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub bus: bool,
+    /// Optional drawing text shared by a bus label and its parent pin.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bus_caption: Option<String>,
     pub at: Point,
     /// The direction the child-side glyph extends from its wire anchor.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -98,6 +104,11 @@ pub(crate) fn available_pin_slot<'a>(labels: impl Iterator<Item = &'a Label> + C
 }
 
 impl Label {
+    /// Short drawing text never changes the declaration or its member names.
+    pub fn display_name(&self) -> &str {
+        self.bus_caption.as_deref().unwrap_or(&self.name)
+    }
+
     /// The way the drawn label faces: its stored orientation, or the default for its direction.
     pub fn orientation(&self) -> schematic::PinOrientation {
         self.orientation.unwrap_or_else(|| default_orientation(self.direction))
@@ -491,11 +502,30 @@ impl Project {
     /// Bus labels are not endpoints: they name several nets, so no wire can end on one.
     pub fn hierarchy_endpoints(&self) -> impl Iterator<Item = (WireEndpoint, Point)> + '_ {
         self.net_labels.iter().filter(|label| label.style.contact()).map(|label| (WireEndpoint::NetLabel(label.id), label.at)).chain(
-            self.labels
-                .iter()
-                .map(|label| (WireEndpoint::Label(label.id), label.at))
-                .chain(self.subsheets.iter().flat_map(|block| self.sheet_pins(block).map(|pin| (WireEndpoint::SheetPin(pin.label.id), pin.at)))),
+            self.labels.iter().filter(|label| !label.bus).map(|label| (WireEndpoint::Label(label.id), label.at)).chain(
+                self.subsheets
+                    .iter()
+                    .flat_map(|block| self.sheet_pins(block).filter(|pin| !pin.label.bus).map(|pin| (WireEndpoint::SheetPin(pin.label.id), pin.at))),
+            ),
         )
+    }
+
+    /// A child port can join passing wires, while its projected parent pin
+    /// connects through an explicit wire endpoint or a coincident scalar marker.
+    fn scalar_port_connected(&self, label: &Label) -> bool {
+        let end = WireEndpoint::Label(label.id);
+        let pin = WireEndpoint::SheetPin(label.id);
+        if self.touches_scalar_contact(end, label.at)
+            || self.sheets.iter().any(|s| s.wires.iter().any(|wire| wire.endpoints.contains(&end) || wire.endpoints.contains(&pin)))
+        {
+            return true;
+        }
+        let Some(parent) = self.parent_sheet(self.sheet_target()).and_then(|target| self.for_sheet(target)) else {
+            return false;
+        };
+        parent
+            .endpoint_position(pin)
+            .is_some_and(|at| parent.wire_markers().any(|(marker, _, point, _)| point == at && !matches!(marker, WireEndpoint::Label(_))))
     }
 
     /// Resolve all sheets through explicit parent/child pins and scoped named anchors.
@@ -514,10 +544,26 @@ impl Project {
                 return Err("sheet exceeds its hierarchy interface limit".into());
             }
             let mut names = BTreeSet::new();
+            let mut drawn = BTreeSet::new();
             let mut slots = BTreeSet::new();
             for label in sheet.labels.iter() {
                 persistence::validate_id(&mut ids, label.id)?;
                 check_label_name(&label.name)?;
+                if let Some(caption) = &label.bus_caption {
+                    if !label.bus {
+                        return Err("only bus pins can have a short name".into());
+                    }
+                    check_label_name(caption)?;
+                }
+                if !drawn.insert(label.display_name()) {
+                    return Err("choose a distinct name for each visible sheet pin".into());
+                }
+                if label.bus {
+                    crate::net_labels::bus::members(&label.name)?;
+                    if !label.imported_aliases.is_empty() {
+                        return Err("a bus port cannot carry scalar aliases".into());
+                    }
+                }
                 if !wire::valid_point(&label.at)
                     || label.parent_pin.is_some_and(|pin| !(0..=2 * MAX_CENTER_NM).contains(&pin.offset_nm))
                     || label.imported_aliases.len() > crate::net_labels::MAX_LABELS
@@ -702,6 +748,13 @@ impl Session {
                         )
                     })
                     .ok_or_else(|| CommandError::CapExceeded("no free sheet pin slot".into()))?;
+                let bus = params["bus"].as_bool().unwrap_or_else(|| existing.is_some_and(|i| project.labels[i].bus));
+                let bus_caption = match params["bus_caption"].as_str() {
+                    Some("") => None,
+                    Some(caption) => Some(caption.to_owned()),
+                    None if bus => existing.and_then(|i| project.labels[i].bus_caption.clone()),
+                    None => None,
+                };
                 let label = Label {
                     id: match existing {
                         Some(index) => project.labels[index].id,
@@ -712,6 +765,8 @@ impl Session {
                     at: at()?,
                     slot,
                     parent_pin: explicit_pin,
+                    bus,
+                    bus_caption,
                     // Only a facing that differs from the direction's default is stored, as
                     // `label_pins` does, so choosing the default writes nothing to the file.
                     // Omitted, edit keeps the stored value.
@@ -723,6 +778,11 @@ impl Session {
                 };
                 if let Some(index) = existing {
                     let old = &project.labels[index];
+                    if label.bus && !old.bus && project.scalar_port_connected(old) {
+                        return Err(CommandError::InvalidParams(
+                            "disconnect scalar wires on both sheets before converting this port to a bus".into(),
+                        ));
+                    }
                     if *old == label {
                         return Ok(None);
                     }

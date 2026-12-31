@@ -237,7 +237,15 @@ impl Project {
 
         let attached = self.attached_pins(symbol);
         let mut obstacles = Obstacles::new(self);
-        let mut interfaces: BTreeSet<_> = self.hierarchical_labels().iter().map(|label| label.name.clone()).collect();
+        let mut interfaces = BTreeSet::new();
+        let mut buses = BTreeSet::new();
+        for label in self.hierarchical_labels() {
+            if label.bus {
+                buses.insert(label.name.as_str());
+            } else {
+                interfaces.insert(label.name.clone());
+            }
+        }
         let (terminals, positions) = (symbol.terminals(), symbol.pins());
         let (mut additions, mut skipped, mut seen) = (Vec::new(), Vec::new(), BTreeSet::new());
         for Pin { pin: number, name } in requested {
@@ -286,6 +294,9 @@ impl Project {
                 continue;
             }
             check(&name)?;
+            if kind == Kind::Hierarchical && buses.contains(name.as_str()) {
+                return Err(invalid(format!("pin {number}: {name} is already a bus port")));
+            }
             obstacles.paths.push(vec![from, at]);
             // The label connects whatever passes through it, so later wires keep clear of it.
             obstacles.contacts.push((WireEndpoint::Terminal(terminal), at));
@@ -331,13 +342,13 @@ impl Project {
     }
 
     /// The new names that join something: those on several of the new labels, with their pins,
-    /// and those an anchor the new labels connect to by name already has.
+    /// and those already reachable by name through scalar anchors or bus ports.
     fn joined_names(&self, kind: Kind, additions: &[Addition]) -> (BTreeMap<String, Vec<String>>, BTreeSet<String>) {
         let mut pins = BTreeMap::<String, Vec<String>>::new();
         for addition in additions {
             pins.entry(self.resolved_net_name(&addition.name).into_owned()).or_default().push(addition.terminal.number().to_owned());
         }
-        let mut taken = BTreeSet::new();
+        let mut taken = self.connected_bus_members();
         for info in self.sheets() {
             let own = info.target == self.sheet_target();
             if !own && kind != Kind::Global {
@@ -345,7 +356,7 @@ impl Project {
             }
             let Some(sheet) = self.for_sheet(info.target) else { continue };
             let labels = sheet.net_labels().iter().filter(|label| label.style.contact() && (own || label.style.global()));
-            let ports = sheet.hierarchical_labels().iter().filter(|_| own);
+            let ports = sheet.hierarchical_labels().iter().filter(|label| own && !label.bus);
             let names = labels.map(|label| label.name.as_str()).chain(ports.map(|label| label.name.as_str()));
             taken.extend(names.chain(sheet.power_terminals().map(|(_, name, _)| name)).map(|name| sheet.resolved_net_name(name).into_owned()));
         }
@@ -471,8 +482,18 @@ impl Session {
                 Kind::Hierarchical => {
                     let slot = hierarchy::available_pin_slot(project.labels.iter(), direction, false)
                         .ok_or_else(|| CommandError::CapExceeded("no free sheet pin slot".into()))?;
-                    let mut label =
-                        hierarchy::Label { id, name, direction, at, orientation: None, imported_aliases: Vec::new(), slot, parent_pin: None };
+                    let mut label = hierarchy::Label {
+                        id,
+                        name,
+                        direction,
+                        at,
+                        orientation: None,
+                        bus: false,
+                        bus_caption: None,
+                        imported_aliases: Vec::new(),
+                        slot,
+                        parent_pin: None,
+                    };
                     let wanted = orientation(rotation);
                     if label.orientation() != wanted {
                         label.orientation = Some(wanted);

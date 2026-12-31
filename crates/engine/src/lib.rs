@@ -3559,6 +3559,18 @@ const BUS_ENTRY_NEW_DIRECTION: Param = Param {
     required: false,
     summary: "Way from the bus point to the wire end; omission keeps the current one.",
 };
+const INTERFACE_BUS_CAPTION: Param = Param {
+    required: false,
+    name: "bus_caption",
+    summary: "Optional short name on a bus pin and its child label. Omit to preserve or use an empty string to show the declaration.",
+    kind: ParamKind::Text,
+};
+const INTERFACE_BUS: Param = Param {
+    required: false,
+    name: "bus",
+    summary: "Carry a vector or nested group such as USB{TX{P N} RX{P N}}. Omit to keep the current type, scalar on creation.",
+    kind: ParamKind::Flag,
+};
 const DIRECTION: Param = Param { required: true, name: "direction", summary: "Hierarchical interface direction", kind: ParamKind::Direction };
 const LABEL_ORIENTATION: Param = Param {
     required: false,
@@ -4047,7 +4059,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: net_labels::bus::INSPECT,
         title: "Inspect Bus Members",
-        summary: "List one bus label's member nets in range order on its sheet.",
+        summary: "List the bus label's member nets in written order and any declared subgroups with their qualified names.",
         params: &[
             NET_OBJECT,
             Param { name: "sheet", kind: ParamKind::SheetId, required: false, summary: "Sheet UUID; required when the project has multiple sheets." },
@@ -4093,7 +4105,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: buses::DRAW,
         title: "Draw Bus",
-        summary: "Draw a bus. Touching buses join; a bus label names one. Joins no net. Undoable.",
+        summary: "Draw a bus. End it on matching bus pins to connect the full bus or a declared subgroup by member name. Undoable.",
         params: &[BUS_POINTS, LABEL_DRY_RUN, EXPECTED_REVISION],
     },
     Command {
@@ -4129,7 +4141,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: buses::INSPECT,
         title: "Inspect Buses",
-        summary: "Inspect a sheet's buses. Lists entries, names and members, and what each entry reaches or why not.",
+        summary: "Inspect bus pins, declared subgroups and member nets on a sheet. Reports what each entry reaches and any conflicts.",
         params: &[],
     },
     Command {
@@ -4169,13 +4181,23 @@ const CATALOG: &[Command] = &[
         id: hierarchy::ADD_LABEL,
         title: "Add Hierarchical Label",
         summary: "Add a child interface label and synchronized parent pin. Undoable.",
-        params: &[INTERFACE_NAME, DIRECTION, ANCHOR_X, ANCHOR_Y, LABEL_ORIENTATION, EXPECTED_REVISION],
+        params: &[INTERFACE_NAME, DIRECTION, INTERFACE_BUS, INTERFACE_BUS_CAPTION, ANCHOR_X, ANCHOR_Y, LABEL_ORIENTATION, EXPECTED_REVISION],
     },
     Command {
         id: hierarchy::EDIT_LABEL,
         title: "Edit Hierarchical Label",
         summary: "Rename, change direction or orientation, or move a hierarchical label and its parent pin. Undoable.",
-        params: &[HIERARCHY_OBJECT, INTERFACE_NAME, DIRECTION, ANCHOR_X, ANCHOR_Y, LABEL_ORIENTATION, EXPECTED_REVISION],
+        params: &[
+            HIERARCHY_OBJECT,
+            INTERFACE_NAME,
+            DIRECTION,
+            INTERFACE_BUS,
+            INTERFACE_BUS_CAPTION,
+            ANCHOR_X,
+            ANCHOR_Y,
+            LABEL_ORIENTATION,
+            EXPECTED_REVISION,
+        ],
     },
     Command {
         id: hierarchy::DELETE_LABEL,
@@ -10232,9 +10254,19 @@ impl Project {
     }
 
     /// One `sheet_symbols` record of [`Self::inspect_schematic`], with its pins.
+    /// Scalar pins omit both bus fields. Bus pins report `bus: true` and include
+    /// `bus_caption` only when a caption is set.
     pub(crate) fn inspect_sheet_symbol(&self, block: &hierarchy::SheetSymbol) -> Value {
         let pins = self.sheet_pins(block).map(|pin| {
-            json!({"endpoint":WireEndpoint::SheetPin(pin.label.id).inspect(),"name":pin.label.name,"direction":pin.label.direction,"at":pin.at})
+            let mut item =
+                json!({"endpoint":WireEndpoint::SheetPin(pin.label.id).inspect(),"name":pin.label.name,"direction":pin.label.direction,"at":pin.at});
+            if pin.label.bus {
+                item["bus"] = json!(true);
+                if let Some(caption) = &pin.label.bus_caption {
+                    item["bus_caption"] = json!(caption);
+                }
+            }
+            item
         });
         json!({
             "id": format!("sheet-symbol-{}", block.id),
@@ -10248,8 +10280,17 @@ impl Project {
 
     /// One `hierarchical_labels` record of [`Self::inspect_schematic`]. `orientation` is the way
     /// the drawn label faces, including the direction-derived default.
+    /// Scalar labels omit both bus fields. Bus labels report `bus: true` and include
+    /// `bus_caption` only when a caption is set.
     pub(crate) fn inspect_hierarchical_label(label: &hierarchy::Label) -> Value {
-        json!({"id":format!("label-{}",label.id),"name":label.name,"direction":label.direction,"orientation":label.orientation(),"at":label.at,"endpoint":WireEndpoint::Label(label.id).inspect()})
+        let mut item = json!({"id":format!("label-{}",label.id),"name":label.name,"direction":label.direction,"orientation":label.orientation(),"at":label.at,"endpoint":WireEndpoint::Label(label.id).inspect()});
+        if label.bus {
+            item["bus"] = json!(true);
+            if let Some(caption) = &label.bus_caption {
+                item["bus_caption"] = json!(caption);
+            }
+        }
+        item
     }
 
     /// Add `effective_fields` to each symbol of this sheet's [`Self::inspect_schematic`] reply:

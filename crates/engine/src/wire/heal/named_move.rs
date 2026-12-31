@@ -226,7 +226,7 @@ impl Project {
                 if at == from || stationary.contains(&(at.x_nm, at.y_nm)) {
                     continue;
                 }
-                // Contact net labels that stay put, then hierarchical labels, which always do.
+                // Check stationary scalar labels. Bus declarations have no scalar contact.
                 let texts = self
                     .net_labels()
                     .iter()
@@ -235,6 +235,7 @@ impl Project {
                 let ports = self
                     .hierarchical_labels()
                     .iter()
+                    .filter(|label| !label.bus)
                     .map(|label| ("Hierarchical label", label.name.as_str(), label.at, WireEndpoint::Label(label.id)));
                 let landed = texts
                     .chain(ports)

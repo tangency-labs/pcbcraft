@@ -404,7 +404,11 @@ fn reserved_electrical_names(context: &Project) -> HashSet<String> {
         }
         for label in view.hierarchical_labels() {
             reserved.insert(label.name.clone());
-            reserved.insert(view.resolved_net_name(&label.name).into_owned());
+            if label.bus {
+                reserved.extend(crate::net_labels::bus::members(&label.name).unwrap_or_default());
+            } else {
+                reserved.insert(view.resolved_net_name(&label.name).into_owned());
+            }
         }
         for (_, value, _) in view.power_terminals() {
             reserved.insert(value.to_owned());
@@ -423,7 +427,8 @@ fn copied_sheet_anchors(context: &Project, view: &Project, original: Option<&Sch
     let old_net_labels = original.map_or(0, |sheet| sheet.net_labels.len());
     let old_labels = original.map_or(0, |sheet| sheet.labels.len());
     let old_symbols = original.map_or(0, |sheet| sheet.symbols.len());
-    view.net_labels()
+    let mut anchors: HashSet<String> = view
+        .net_labels()
         .get(old_net_labels..)
         .unwrap_or_default()
         .iter()
@@ -436,7 +441,25 @@ fn copied_sheet_anchors(context: &Project, view: &Project, original: Option<&Sch
             let component = context.components.get(&symbol.component)?;
             Some(view.resolved_net_name(component.value()).into_owned())
         }))
-        .collect()
+        .collect();
+    // A copied port's members retain their spelling on the new sheet. A group
+    // label can contain unrelated prefixes, so preserve those members as well.
+    for label in view.hierarchical_labels().iter().skip(old_labels).filter(|l| l.bus) {
+        anchors.extend(view.port_declaration(label).unwrap_or_default().members);
+    }
+    if original.is_none() {
+        // Only a new sheet can carry a copied trunk to a projected bus pin.
+        // A flat selection shares the host sheet and must isolate its local names.
+        for block in view.sheet_symbols() {
+            for pin in view.sheet_pins(block).filter(|pin| pin.label.bus) {
+                anchors.extend(view.port_declaration(pin.label).unwrap_or_default().members);
+            }
+        }
+        for label in view.net_labels().iter().filter(|l| l.style == crate::net_labels::Style::Bus && l.name.ends_with('}')) {
+            anchors.extend(view.bus_declaration(&label.name).unwrap_or_default().members);
+        }
+    }
+    anchors
 }
 
 /// Partition one prefix's copied vector buses into connected components that share at least one
@@ -475,7 +498,7 @@ fn partition_bus_group(
 /// and the flat page context, even if a child provided the reference assignments.
 /// An overlapping group is mixed iff some bus in it is mixed: two homogeneous buses
 /// sharing a member necessarily have the same anchor status. Decoded roots have no ports.
-fn mixed_bus_needs_child(root: &Project, destination: &Project, flat_page: Option<(usize, usize)>) -> bool {
+fn bus_needs_child(root: &Project, destination: &Project, flat_page: Option<(usize, usize)>) -> bool {
     let mut buses = root.net_labels().iter().filter(|label| label.style == crate::net_labels::Style::Bus).peekable();
     if buses.peek().is_none() {
         return false;
@@ -488,12 +511,13 @@ fn mixed_bus_needs_child(root: &Project, destination: &Project, flat_page: Optio
         .chain(root.power_terminals().map(|(_, value, _)| value))
         .map(|name| destination.resolved_net_name_on_page(name, flat_page))
         .collect();
-    !anchors.is_empty()
-        && buses.any(|bus| {
-            let members = crate::net_labels::bus::members(&bus.name).unwrap_or_default();
-            let anchored = members.iter().filter(|name| anchors.contains(name.as_str())).count();
-            anchored != 0 && anchored != members.len()
-        })
+    buses.any(|bus| {
+        let members = crate::net_labels::bus::members(&bus.name).unwrap_or_default();
+        let anchored = members.iter().filter(|name| anchors.contains(name.as_str())).count();
+        // An unanchored group cannot be isolated by renaming a vector prefix.
+        // Keep its local members in a child scope, just as for a mixed vector.
+        (bus.name.ends_with('}') || anchored != 0) && anchored != members.len()
+    })
 }
 
 /// An implicit wrapper must not reinterpret an existing or copied net. Compare against the flat
@@ -572,9 +596,9 @@ fn place_wrapped(mut fragment: Fragment, destination: &Project, at: Point, first
 }
 
 /// Decide scope with the real remapper, not a guess about which references will exist.
-/// A flat refusal is provisional only for a potentially mixed bus: a child can supply
+/// A flat refusal is provisional only for a mixed bus or group: a child can supply
 /// the same reference context without charging the parent for labels, notes or drawings.
-/// Never publish that child unless the bus is mixed in the *flat* context.
+/// Never publish that child unless the bus requires it in the *flat* context.
 fn place_block(fragment: Fragment, destination: &Project, at: Point, first_id: u64) -> Result<Project, CommandError> {
     let options = PasteOptions::default();
     let flat = if fragment.has_hierarchy() {
@@ -585,14 +609,18 @@ fn place_block(fragment: Fragment, destination: &Project, at: Point, first_id: u
     let root = &fragment.project;
     let mut next = match flat {
         Ok((candidate, _)) => {
-            if !mixed_bus_needs_child(root, &candidate, None) {
+            if !bus_needs_child(root, &candidate, None) {
                 return Ok(candidate);
             }
             place_wrapped(fragment, destination, at, first_id)?
         }
         Err(error) => {
             if !root.net_labels().iter().any(|label| label.style == crate::net_labels::Style::Bus)
-                || !(root.net_labels().iter().any(|label| label.style.global()) || root.power_terminals().next().is_some())
+                || !(root
+                    .net_labels()
+                    .iter()
+                    .any(|label| label.style.global() || (label.style == crate::net_labels::Style::Bus && label.name.ends_with('}')))
+                    || root.power_terminals().next().is_some())
             {
                 return Err(error);
             }
@@ -603,7 +631,7 @@ fn place_block(fragment: Fragment, destination: &Project, at: Point, first_id: u
             let page = (number, order.len() + root.sheets.len() - 1);
             let root = Arc::clone(root);
             let Ok(candidate) = place_wrapped(fragment, destination, at, first_id) else { return Err(error) };
-            if !mixed_bus_needs_child(&root, &candidate, Some(page)) {
+            if !bus_needs_child(&root, &candidate, Some(page)) {
                 return Err(error);
             }
             candidate
@@ -641,6 +669,7 @@ fn isolate_local_names(next: &mut Project, originals: &HashMap<Uuid, &SchematicS
         let mut bus_groups: BTreeMap<String, Vec<usize>> = BTreeMap::new();
         for (offset, label) in sheet.net_labels[old_net_labels..].iter().enumerate() {
             if label.style == crate::net_labels::Style::Bus
+                && !label.name.ends_with('}')
                 && let Some((prefix, _)) = label.name.split_once('[')
             {
                 bus_groups.entry(prefix.to_owned()).or_default().push(old_net_labels + offset);
@@ -924,14 +953,17 @@ impl HostContacts {
 /// Compare the remapped copy before and after geometric contact with the host. Both graphs
 /// use the final references and page bindings, including intended global and power joins.
 /// The remapper allocates every copied endpoint at or above `first_id`; the host is below it.
-fn check_placement_contacts(next: &Project, first_id: u64) -> Result<(), CommandError> {
+fn check_placement_contacts(destination: &Project, next: &Project, first_id: u64) -> Result<(), CommandError> {
     use crate::WireEndpoint::*;
     let copied = |end| match end {
         Terminal(pin) => pin.symbol >= first_id,
         Junction(id) | Label(id) | NetLabel(id) | SheetPin(id) => id >= first_id,
     };
-    let mut touches_host = false;
-    let isolated = next.topology_with_contacts(None, |a, b| {
+    // A host bus can connect two copied pins without any scalar endpoint
+    // crossing the boundary. Compare the graphs whenever this sheet has a
+    // trunk and an interface, even if the scalar filter sees no contact.
+    let mut touches_host = !destination.buses.is_empty() && next.bus_ports().next().is_some();
+    let isolated = next.topology_with_contacts(Some(destination), |a, b| {
         let crosses = copied(a) != copied(b);
         touches_host |= crosses;
         !crosses
@@ -1087,7 +1119,7 @@ impl Session {
             return Err(invalid("inserting this block would change an existing electrical name; use a literal net name"));
         }
         check_copied_groups(&source, &source_pages, &destination, &next)?;
-        check_placement_contacts(&next, first_id)?;
+        check_placement_contacts(&destination, &next, first_id)?;
         let mut next = validate_candidate(next)?;
         next.sheet_index = 0;
         let prepared = self.prepare_change(next)?;

@@ -244,7 +244,7 @@ const CAPTURE: &[Group] = &[
         tools: &[
             tool_hint_key(Action::Wire, "Wire", Icon::Wire, "Draw wire", keymap::SCHEMATIC_DRAW_WIRE),
             tool_hint_key(Action::NoConnect, "No connect", Icon::NoConnect, "Mark unused pins or wire ends", keymap::SCHEMATIC_NO_CONNECT),
-            tool(Action::Bus, "Bus", Icon::Bus, "Draw bus; name it with a net label whose Scope is Bus", None),
+            tool_hint_key(Action::Bus, "Bus", Icon::Bus, "Draw bus", keymap::SCHEMATIC_DRAW_BUS),
             tool(Action::BusEntry, "Bus entry", Icon::Bus, "Place bus entries; Rotate turns them, Mirror X and Y reflect them", None),
             tool(Action::Label, "Net label", Icon::NetLabel, "", Some(keymap::SCHEMATIC_ADD_LOCAL_LABEL)),
         ],

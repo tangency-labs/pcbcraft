@@ -4,12 +4,13 @@
 //! another, and a bus label (see [`crate::net_labels::bus`]) whose anchor lies on a bus names
 //! every bus joined to it. A bus entry is a 45° stub from a point on a bus to a wire end.
 //!
-//! Neither is an electrical contact. Buses and entries join no pin, wire, junction or label, so
-//! a bus never merges nets: each member keeps the same-sheet net of its name, exactly as with a
-//! bus label alone. What a drawn bus adds is a checked assignment. An entry reaches the member
-//! whose net its wire is on, and an entry whose wire has no name, a name the bus does not carry,
-//! or several members, or whose wire end touches several nets, is reported by inspection and by the electrical rules check, as are a
-//! bus without a label and a bus whose labels name different members.
+//! A trunk that ends at a hierarchical bus pin carries each named member separately
+//! across the sheet boundary. Matching port declarations can pass through a sheet
+//! without a breakout. A conflicting trunk carries no members. Entries check which
+//! member a named wire reaches, without making scalar contacts along the bus.
+//! Inspection and ERC share the declaration and entry checks.
+
+mod ports;
 
 use crate::erc::waivers::{self, Screen};
 use crate::net_labels::{Style, bus};
@@ -196,11 +197,11 @@ impl BusEntry {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BusStatus {
-    /// Every bus label on it names the same members.
+    /// Each declaration matches the full bus or a declared subgroup.
     Named,
-    /// No bus label touches it.
+    /// No bus label or port names it.
     Unnamed,
-    /// Its bus labels name different members.
+    /// Its labels or ports disagree about the members.
     LabelConflict,
 }
 
@@ -211,6 +212,9 @@ pub struct BusGroup {
     pub buses: Vec<String>,
     /// Bus label identities in ascending order.
     pub labels: Vec<String>,
+    /// Hierarchical bus labels and child pins reached at bus ends.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub ports: Vec<String>,
     /// Member names in the first label's range order; empty unless the group is named.
     pub members: Vec<String>,
     pub status: BusStatus,
@@ -426,31 +430,7 @@ impl Project {
         let touching = |at: Point| -> Vec<usize> {
             indices.iter().enumerate().filter(|(_, group)| group.iter().any(|&i| self.buses[i].contains(at))).map(|(g, _)| g).collect()
         };
-        let mut labels: Vec<Vec<&crate::net_labels::Label>> = vec![Vec::new(); indices.len()];
-        for label in self.net_labels().iter().filter(|label| label.style == Style::Bus) {
-            for group in touching(label.at) {
-                labels[group].push(label);
-            }
-        }
-        let groups: Vec<BusGroup> = indices
-            .iter()
-            .zip(&labels)
-            .map(|(group, labels)| {
-                let sets: Vec<Vec<String>> = labels.iter().filter_map(|label| bus::members(&label.name).ok()).collect();
-                let distinct: BTreeSet<BTreeSet<&String>> = sets.iter().map(|members| members.iter().collect()).collect();
-                let status = match distinct.len() {
-                    0 => BusStatus::Unnamed,
-                    1 => BusStatus::Named,
-                    _ => BusStatus::LabelConflict,
-                };
-                BusGroup {
-                    buses: group.iter().map(|&i| self.buses[i].object_id()).collect(),
-                    labels: labels.iter().map(|label| label.object_id()).collect(),
-                    members: if status == BusStatus::Named { sets.into_iter().next().unwrap_or_default() } else { Vec::new() },
-                    status,
-                }
-            })
-            .collect();
+        let groups = self.bus_declarations(&indices);
         if self.bus_entries.is_empty() {
             return Analysis { groups, entries: Vec::new() };
         }
@@ -570,7 +550,8 @@ impl Project {
             for end in bus.ends() {
                 let joined = self.buses.iter().enumerate().any(|(j, other)| j != i && other.contains(end))
                     || self.bus_entries.iter().any(|entry| entry.at == end)
-                    || self.net_labels().iter().any(|label| label.style == Style::Bus && label.at == end);
+                    || self.net_labels().iter().any(|label| label.style == Style::Bus && label.at == end)
+                    || self.is_bus_port(end);
                 if !joined {
                     dangling.push(end);
                 }
@@ -628,7 +609,7 @@ impl Project {
                 let (rule, severity, names) = match group.status {
                     BusStatus::Named => continue,
                     BusStatus::Unnamed => ("bus_unnamed", "warning", Vec::new()),
-                    BusStatus::LabelConflict => ("bus_label_conflict", "error", group.labels.clone()),
+                    BusStatus::LabelConflict => ("bus_label_conflict", "error", group.labels.iter().chain(&group.ports).cloned().collect()),
                 };
                 let Some(&first) = indices.first() else { continue };
                 let bus = &view.buses[first];
@@ -636,7 +617,14 @@ impl Project {
                 let at = bus.points.first().copied().unwrap_or(Point { x_nm: 0, y_nm: 0 });
                 let labels = || {
                     let labels = view.net_labels().iter().filter(|label| group.labels.contains(&label.object_id()));
-                    group.buses.iter().cloned().chain(labels.map(|label| label.name.clone())).collect()
+                    let ports = view.bus_ports().filter(|(port, _)| group.ports.contains(&format!("label-{}", port.id)));
+                    group
+                        .buses
+                        .iter()
+                        .cloned()
+                        .chain(labels.map(|label| label.name.clone()))
+                        .chain(ports.map(|(port, _)| port.name.clone()))
+                        .collect()
                 };
                 add(Finding { key: format!("{rule}/{object}"), rule, severity, sheet: sheet.target, object, at, names }, &labels);
             }
@@ -685,7 +673,7 @@ impl Session {
     /// Draw, reshape or delete a bus, or place, change or delete a bus entry, as one undo step.
     /// Unknown or foreign IDs, invalid geometry, full sheets, an entry whose wire end would land
     /// on a no-connect mark, and stale revisions leave the snapshot intact; an unchanged edit
-    /// records nothing. No wire, junction or net changes.
+    /// records nothing. A trunk edit can change member connectivity through sheet pins.
     pub(crate) fn edit_bus(&mut self, command: &str, params: &Value) -> Result<(), CommandError> {
         self.check_revision(params)?;
         let mut project = self.open_project()?.clone();
@@ -758,6 +746,7 @@ impl Session {
             "buses": sheet.buses().iter().map(Bus::inspect).collect::<Vec<_>>(),
             "bus_entries": sheet.bus_entries().iter().map(BusEntry::inspect).collect::<Vec<_>>(),
             "groups": analysis.groups,
+            "ports": sheet.inspected_bus_ports(),
             "entries": analysis.entries,
         }))
     }

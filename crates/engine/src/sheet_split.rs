@@ -605,6 +605,8 @@ fn split(project: &Project, plan: &Preview, anchor: Option<Point>, cursor: &mut 
             slot: free,
             parent_pin: None,
             orientation: None,
+            bus: false,
+            bus_caption: None,
             imported_aliases: Vec::new(),
         });
     }

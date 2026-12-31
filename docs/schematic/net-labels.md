@@ -119,12 +119,23 @@ loses its shape. The label form does not edit the shape yet.
 
 ## Buses
 
-A bus label names a range of signals with one label. Choose **Bus** as the
+A bus label names either a range or a group of signals. A group such as
+`USB{DP DM}` expands to `USB.DP` and `USB.DM`. With no prefix, `{CLK DATA[0..3]}`
+keeps the existing names `CLK` and `DATA0` through `DATA3`. Separate members by
+spaces. A group can contain individual names, ranges and other groups. For
+example, `USB{TX{P N} RX{P N}}` contains the pairs `USB.TX{P N}` and
+`USB.RX{P N}`. Its four nets are `USB.TX.P`, `USB.TX.N`, `USB.RX.P` and
+`USB.RX.N`. To group existing names without adding a prefix, use
+`{{USB_TXP USB_TXN} {USB_RXP USB_RXN}}`. Each brace level counts toward
+the limit of 16. The entire bus can carry up to 64 distinct signals after
+expansion. Duplicate names are rejected even if they come from different groups.
+
+For a range, choose **Bus** as the
 label's scope and write the name as `PREFIX[FIRST..LAST]`: `D[0..7]` stands for
 the members D0, D1 … D7, and `ADDR[15..0]` lists ADDR15 down to ADDR0 in that order.
 The prefix cannot contain brackets, whitespace or control characters and cannot
 end in a digit, so `A1[0..3]` is refused rather than confused with `A[10..13]`.
-Indices run from 0 to 9999 without leading zeros, and one bus holds 2 to 64
+Indices run from 0 to 9999 without leading zeros, and a range holds 2 to 64
 members. The label form explains a refused name before placement starts.
 
 Each member joins the net of the same name on the bus label's sheet: place
@@ -148,10 +159,15 @@ exists there.
 
 ### Bus wires and entries
 
-**Bus** in the Connect group draws a bus: a heavy line with horizontal and
+Press **B** on a schematic or choose **Bus** in the Connect group. The wiring
+crosshair follows the pointer. A dot marks the snapped point and a ring marks
+a bus, bus pin or bus label where the line can connect. In PCB layout **B**
+still pours copper.
+
+A bus is a heavy line with horizontal and
 vertical legs on the grid. Click a start point, then each corner; a click off
 both axes adds a horizontal-first corner. Click the last point again, press
-Enter, or click on another bus or a bus label to finish. Backspace removes the
+Enter, or click on another bus, a bus label or a bus pin to finish. Backspace removes the
 last point and Escape drops the chain, then leaves the tool. Buses join each
 other where the end of one lies on another, and a bus label whose anchor lies on
 a bus names every bus joined to it.
@@ -180,7 +196,9 @@ selection would be inserted flat, and capturing it with buses or entries is
 refused; add a hierarchical label to the selection or capture the whole sheet
 instead.
 
-A bus never merges nets and never connects to a pin, wire, junction or label.
+An ordinary wire or scalar pin touching a bus does not make a connection.
+[Bus pins](hierarchical-sheets.md#carry-a-bus-between-sheets) at trunk ends
+carry the individual member nets between sheets.
 Each entry reaches the member whose net its wire is on, so name the wire with an
 ordinary label such as D3, as for a bus label alone, or run it to a sheet pin
 named D3 on that sheet. A sheet pin supplies the member only when no label,
@@ -191,8 +209,8 @@ electrical rules check report what does not fit:
 
 | Rule | Severity | Meaning |
 |---|---|---|
-| `bus_unnamed` | warning | No bus label lies on the bus. Its entries are not checked. |
-| `bus_label_conflict` | error | Bus labels on one bus name different members. |
+| `bus_unnamed` | warning | No label or bus pin names the bus, so its entries cannot be checked. |
+| `bus_label_conflict` | error | A label or pin disagrees with the full declaration and matches no complete subgroup. |
 | `bus_entry_unlabeled` | error | The entry's wire has no name. |
 | `bus_entry_not_member` | error | The wire's name is not a member of the bus, for example after the bus label is renamed. |
 | `bus_entry_ambiguous` | error | The wire's net carries several members of the bus. |
@@ -218,8 +236,11 @@ returns the sheet's buses, entries, bus groups with their labels and members,
 and each entry's `status`, `member` and the names involved. Whole-project
 inspection lists `buses`, and `bus_entries` with each entry's status.
 
-Not yet supported: taps from one bus to another bus, buses passed through
-hierarchical labels and sheet pins, and bus groups such as `{SDA SCL}`.
+To send a subgroup to a child, use the **Bus** tool to end the trunk or a
+branch on the matching [sheet bus pin](hierarchical-sheets.md#carry-a-bus-between-sheets).
+A **Bus entry** still leads to an individual wire. For nested groups,
+`schematic.inspect_bus_members` and the ports in `schematic.inspect_buses`
+include `subgroups` with reusable names and their expanded signal lists.
 
 ## Generated names and copper labels
 

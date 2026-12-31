@@ -522,7 +522,8 @@ impl Project {
             }
             // Healing can simplify a followed route after its fixed bends were prepared.
             if let Some(port) = self.hierarchical_labels().iter().find(|port| {
-                path_contains_point(&old, port.at)
+                !port.bus
+                    && path_contains_point(&old, port.at)
                     && !path_contains_point(&path, port.at)
                     && before.hierarchical_labels().iter().any(|prior| prior.id == port.id && prior.at == port.at)
             }) {
