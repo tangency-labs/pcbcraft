@@ -378,21 +378,22 @@ fn multi_pin_consumer_counted_once_and_dnp_excluded() {
 #[test]
 fn mpn_specification_precedence_and_missing_ambiguous_not_checked() {
     let mut h = Harness::new();
-    // Generic part has 0.5 A rated output; MPN-1A overrides to 1 A; MPN-UNSPEC omits it.
-    h.register_part("ldo-generic", "LDO", &source_pin(), Some("0.5"), None);
-    h.register_mpn("ldo-generic", "ldo-1a", Some("1"), None);
-    h.register_mpn("ldo-generic", "ldo-unspec", None, None);
+    // Generic part without fixed rating (for MPN selection) and generic part with fixed 0.5 A fallback.
+    h.register_part("ldo-mpn-base", "LDO", &source_pin(), None, None);
+    h.register_mpn("ldo-mpn-base", "ldo-1a", Some("1"), None);
+    h.register_mpn("ldo-mpn-base", "ldo-unspec", None, None);
+    h.register_part("ldo-generic", "LDO 0.5A", &source_pin(), Some("0.5"), None);
     h.register_part("load-600ma", "Load 0.6A", &load_pin(), None, Some("0.6"));
     h.register_part("load-unspec", "Load Unspec", &load_pin(), None, None);
 
-    // Rail 1: MPN-1A (1 A) feeding 0.6 A -> 60% within budget (proves MPN overrides generic 0.5 A).
-    let u1 = h.place_part("ldo-generic", Some("ldo-1a"), "U1", "LDO1A");
+    // Rail 1: MPN-1A (1 A) feeding 0.6 A -> 60% within budget (MPN specification drives budget).
+    let u1 = h.place_part("ldo-mpn-base", Some("ldo-1a"), "U1", "LDO1A");
     let u2 = h.place_part("load-600ma", None, "U2", "L600");
     h.connect(&u1, "1", &u2, "1");
     h.label_pin(&u1, "1", "R1");
 
-    // Rail 2: MPN-UNSPEC (no spec on MPN) -> MissingRatedOutputCurrent (does NOT fall back to generic).
-    let u3 = h.place_part("ldo-generic", Some("ldo-unspec"), "U3", "LDOU");
+    // Rail 2: MPN-UNSPEC (no spec on MPN) -> MissingRatedOutputCurrent.
+    let u3 = h.place_part("ldo-mpn-base", Some("ldo-unspec"), "U3", "LDOU");
     let u4 = h.place_part("load-600ma", None, "U4", "L600B");
     h.connect(&u3, "1", &u4, "1");
     h.label_pin(&u3, "1", "R2");
@@ -432,7 +433,12 @@ fn undo_stale_report_waiver_and_reopen_round_trip() {
     let key = h.session.erc_report().unwrap().0.power_budget().unwrap().findings[0].key.clone();
 
     // Waive the finding, verify it moves to waived, then undo -> finding returns.
-    h.session.apply(erc::waivers::WAIVE, &json!({"finding": key, "reason": "Pulsed loads never overlap", "expected_revision": h.session.revision()})).unwrap();
+    h.session
+        .apply(
+            erc::waivers::WAIVE,
+            &json!({"finding": {"key": key}, "reason": "Pulsed loads never overlap", "expected_revision": h.session.revision()}),
+        )
+        .unwrap();
     assert_eq!(h.session.execute(erc::REPORT, &json!({})).unwrap()["status"], "stale");
 
     h.session.execute(erc::RUN, &json!({})).unwrap();

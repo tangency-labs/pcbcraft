@@ -282,7 +282,7 @@ fn supply_above_max_below_min_below_uvlo_and_inclusive_boundaries() {
         "mcu-3v3",
         "MCU 1.8..3.6V",
         &[PinSpec { number: "1", name: "VDD", electrical_type: ElectricalType::PowerIn, supply_range: Some(("1.8 V", "3.6 V")) }],
-        Some("2.0"),
+        Some("2"),
     );
 
     // 5 V rail on 3.6 V max input -> supply_above_max naming both values.
@@ -362,7 +362,12 @@ fn missing_voltage_and_missing_bounds_reported_as_not_checked_and_reopen_round_t
     h.set_net_voltage_vs_earth(net_id, "5");
     h.session.execute(erc::RUN, &json!({})).unwrap();
     let key = h.session.erc_report().unwrap().0.supply_range().unwrap().findings[0].key.clone();
-    h.session.apply(erc::waivers::WAIVE, &json!({"finding": key, "reason": "Verified tolerant", "expected_revision": h.session.revision()})).unwrap();
+    h.session
+        .apply(
+            erc::waivers::WAIVE,
+            &json!({"finding": {"key": key}, "reason": "Verified tolerant", "expected_revision": h.session.revision()}),
+        )
+        .unwrap();
     assert_eq!(h.session.execute(erc::REPORT, &json!({})).unwrap()["status"], "stale");
 
     h.session.apply("edit.undo", &json!({})).unwrap();
