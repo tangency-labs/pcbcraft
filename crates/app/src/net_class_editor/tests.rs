@@ -50,6 +50,73 @@ fn pcb_rules_entry_does_not_require_a_physical_board() {
     assert!(h.state().session.project().unwrap().board_target().is_none());
 }
 
+/// New class is ready for typing; Cancel drops only what is unsaved, and Close, the title bar's X
+/// or Escape ends the window.
+#[test]
+fn new_class_takes_the_focus_and_cancel_keeps_rules_open() {
+    let mut h = harness(1200.);
+    h.state_mut().begin_rules();
+    h.run();
+    assert!(h.query_by_role_and_label(egui::Role::Button, "Cancel").is_none(), "nothing to cancel yet");
+    click(&mut h, "New class");
+    let name = h.get_by_role_and_label(egui::Role::TextInput, "Class name");
+    assert!(name.accesskit_node().is_focused());
+    name.type_text("Draft");
+    h.run();
+    let before = h.state().session.snapshot().unwrap();
+    click(&mut h, "Cancel");
+    let Dialog::Rules(edit) = &h.state().dialog else { panic!("Cancel keeps Rules open") };
+    assert!(edit.draft.is_none());
+    assert!(Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
+
+    click(&mut h, "New class");
+    h.get_by_role_and_label(egui::Role::TextInput, "Class name").type_text("Signal");
+    h.run();
+    click(&mut h, "Save class");
+    let id = h.state().session.project().unwrap().net_classes().definitions[0].id;
+    replace(&mut h, "Class name", "Renamed");
+    click(&mut h, "Cancel");
+    let Dialog::Rules(edit) = &h.state().dialog else { panic!("Cancel keeps Rules open") };
+    assert_eq!(edit.selected_class, Some(id));
+    assert_eq!(h.get_by_role_and_label(egui::Role::TextInput, "Class name").value().as_deref(), Some("Signal"));
+    click(&mut h, "Close");
+    assert!(matches!(h.state().dialog, Dialog::None));
+
+    h.state_mut().begin_rules();
+    h.run();
+    click(&mut h, "New class");
+    h.key_press(egui::Key::Escape);
+    h.run();
+    assert!(matches!(h.state().dialog, Dialog::None), "Escape closes the window with a draft open");
+}
+
+/// Dragging a corner grip enlarges the window, and it reopens at that size.
+#[test]
+fn rules_window_is_resized_by_its_corner_and_remembers_the_size() {
+    let mut h = harness(1200.);
+    h.state_mut().begin_rules();
+    h.run();
+    let shown = |h: &Harness<'_, PcbApp>| h.get_by_role_and_label(egui::Role::Button, "Close").rect();
+    let before = shown(&h);
+    let ctx = h.ctx.clone();
+    let query = json!({"window":0,"prefix":"dialog:rules:resize:bottom_right"});
+    let handles = h.state_mut().automation_command(&ctx, "ui.handles", &query).unwrap();
+    let grip = &handles["handles"][0];
+    let from = egui::pos2(grip["x"].as_f64().unwrap() as f32, grip["y"].as_f64().unwrap() as f32);
+    let to = from + egui::vec2(90., 60.);
+    let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+    for event in [egui::Event::PointerMoved(from), button(from, true), egui::Event::PointerMoved(to), button(to, false)] {
+        h.event(event);
+        h.run();
+    }
+    let after = shown(&h);
+    assert!(after.right() > before.right() + 40. && after.bottom() > before.bottom() + 25., "{before:?} -> {after:?}");
+    click(&mut h, "Close");
+    h.state_mut().begin_rules();
+    h.run();
+    assert!((shown(&h).center() - after.center()).length() < 2., "{after:?} -> {:?}", shown(&h));
+}
+
 /// Mixed-unit GUI edits match canonical MCP updates without a board, including exact untouched
 /// values, stale MCP rejection, cancellation and native history.
 #[test]
@@ -64,8 +131,6 @@ fn class_form_controls_create_edit_cancel_and_exact_units() {
         replace(&mut h, "Class name", "Cancelled");
         click(&mut h, "Cancel");
         assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
-        h.state_mut().begin_rules();
-        h.run();
         click(&mut h, "New class");
         replace(&mut h, "Class name", "Power");
         assert_eq!(h.get_by_role_and_label(egui::Role::TextInput, "Copper clearance value").value().as_deref(), Some("Not specified"));
@@ -112,7 +177,7 @@ fn class_form_controls_create_edit_cancel_and_exact_units() {
         assert_eq!(canonical.call("project.inspect", json!({})).unwrap(), canonical_saved);
         let saved = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
         assert_eq!(encode_documents(decode_documents(&saved).unwrap()).unwrap(), saved);
-        click(&mut h, "Cancel");
+        click(&mut h, "Close");
         h.state_mut().run("edit.undo", &json!({}));
         h.run();
         assert_eq!(h.state().session.project().unwrap().net_classes().get(id).unwrap().name, "Power");
@@ -186,7 +251,7 @@ fn selected_wire_assignments_share_inspection_and_history() {
     let target = edit.target.clone().unwrap();
     let saved = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
     assert_eq!(h.state().session.project().unwrap().inspect_net_classes(&target).unwrap()["bindings"][0]["class"], json!(class));
-    click(&mut h, "Cancel");
+    click(&mut h, "Close");
     h.state_mut().run("edit.undo", &json!({}));
     h.run();
     assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
@@ -230,7 +295,7 @@ fn net_color_returns_to_pending_rules_for_the_same_persistent_net() {
     let Dialog::Rules(edit) = &h.state().dialog else { panic!("rules") };
     assert!(edit.target.is_none());
     assert!(h.query_by_label("Net color…").is_none());
-    click(&mut h, "Cancel");
+    click(&mut h, "Close");
     assert!(Arc::ptr_eq(&project, &h.state().session.snapshot().unwrap()));
 
     let app = h.state_mut();
@@ -335,7 +400,7 @@ fn two_classes_reach_pcb_update_split_and_native_reopen() {
         click(&mut h, "Save class");
         let Dialog::Rules(edit) = &h.state().dialog else { panic!("rules") };
         let id = edit.selected_class.unwrap();
-        click(&mut h, "Cancel");
+        click(&mut h, "Close");
         h.state_mut().views.active.schematic.selection.wires = BTreeSet::from([wires[index].clone()]);
         h.state_mut().begin_net_rules();
         h.run();
@@ -349,7 +414,7 @@ fn two_classes_reach_pcb_update_split_and_native_reopen() {
         let inspected = h.state().session.project().unwrap().inspect_net_classes(&target).unwrap();
         assert_eq!(inspected["resolution"]["classes"], json!([id]));
         expected.push((target, inspected));
-        click(&mut h, "Cancel");
+        click(&mut h, "Close");
     }
     // Update actual component metadata while preserving the previously accepted board.
     let app = h.state_mut();
@@ -547,7 +612,7 @@ fn working_voltage_page_authors_inspects_and_flags_review() {
     use pcbcraft_mcp::Backend;
     let shared = canonical.call("engine.execute", json!({"command":intent::INSPECT,"inspect":false,"params":{"version":1,"target":target}})).unwrap();
     assert_eq!((&shared["intent"], &shared["requirement"]), (&report["intent"], &report["requirement"]));
-    click(&mut h, "Cancel");
+    click(&mut h, "Close");
 
     let reference = h.state().session.project().unwrap().inspect_net_registry().unwrap()["nets"]
         .as_array()

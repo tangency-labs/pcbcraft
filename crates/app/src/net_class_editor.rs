@@ -152,6 +152,8 @@ pub(super) struct Edit {
     page: Page,
     selected_class: Option<Uuid>,
     draft: Option<ClassDraft>,
+    /// The new class's name field takes the focus when it is next drawn.
+    focus_name: bool,
     nets: Vec<NetChoice>,
     net_index: Option<usize>,
     net_search: String,
@@ -365,6 +367,7 @@ impl Edit {
             page,
             selected_class: None,
             draft: None,
+            focus_name: false,
             nets,
             net_index: None,
             net_search: String::new(),
@@ -485,10 +488,14 @@ impl Edit {
 
 /// Render authored and inherited values in the same aligned form cells. Disabled fields retain
 /// their source value and exact edit text, and the host owns each sparse opinion's checkbox.
-fn class_fields(ui: &mut egui::Ui, draft: &mut ClassDraft, scope: &str) {
+/// `focus_name` moves the focus to the name field once, for a class that was just started.
+fn class_fields(ui: &mut egui::Ui, draft: &mut ClassDraft, focus_name: bool, scope: &str) {
     ui.label("Class name");
     let name = controls::text(ui, &mut draft.name).accessible_name("Class name");
     automation::publish(ui, &name, format!("{scope}:name"));
+    if focus_name {
+        name.request_focus();
+    }
     for preferred in [false, true] {
         {
             let mut fields: Vec<_> = draft.fields.iter_mut().filter(|field| field.property.is_preference() == preferred).collect();
@@ -1077,7 +1084,8 @@ impl Edit {
                 if let Some(draft) = &mut edit.draft {
                     // Revert actions may appear while typing; field identity must not depend on them.
                     let key = draft.id.map_or_else(|| "new".into(), |id| id.to_string());
-                    ui.push_id("class_draft_fields", |ui| class_fields(ui, draft, &format!("{scope}:definition:{key}")));
+                    let focus_name = std::mem::take(&mut edit.focus_name);
+                    ui.push_id("class_draft_fields", |ui| class_fields(ui, draft, focus_name, &format!("{scope}:definition:{key}")));
                 }
             }
             Page::Net => {
@@ -1207,7 +1215,9 @@ impl PcbApp {
         Edit::capture(project, source, page, unit, selected)
     }
     /// Host reusable Rules content in its standalone modal. The same content and command path
-    /// are embedded in Board Setup without replacing that containing modal.
+    /// are embedded in Board Setup without replacing that containing modal. Cancel drops the
+    /// page's unsaved changes and keeps the window open; with nothing unsaved the same button
+    /// says Close and closes it, as the title bar's X and Escape always do.
     pub(super) fn rules_dialog(&mut self, ctx: &egui::Context, mut edit: Box<Edit>) {
         let Some(view) = self.views.view(edit.source.view()) else { return };
         let current = view.accepts(edit.source, &self.session);
@@ -1222,8 +1232,12 @@ impl PcbApp {
         let mut pairs = false;
         let mut matching = false;
         let has_board = edit.project.board_target().is_some();
+        let dirty = edit.changed();
+        let height = pcbcraft_chrome::Tokens::get().control_height;
+        let size = shell::DialogSize { default: egui::vec2(800., height * 20.), min: egui::vec2(480., height * 10.) };
+        let labels = (primary, if dirty { "Cancel" } else { "Close" });
         let action =
-            pcbcraft_chrome::catalog::settings_form_width(ctx, crate::dialog_target!("rules"), "Rules", 800., primary, current && valid, |ui| {
+            pcbcraft_chrome::catalog::settings_form_resizable(ctx, crate::dialog_target!("rules"), "Rules", size, labels, current && valid, |ui| {
                 ui.horizontal(|ui| {
                     let pairs_button = ui.add_enabled_ui(current && !edit.changed(), |ui| controls::button(ui, "Differential pairs…")).inner;
                     automation::publish(ui, &pairs_button, format!("net_classes:{}:pairs", edit.source.view().0));
@@ -1240,7 +1254,8 @@ impl PcbApp {
                     });
                 });
             });
-        if action.close {
+        let discard = action.dismissed && dirty;
+        if action.close && !discard {
             return;
         }
         if pairs && current && !edit.changed() {
@@ -1256,6 +1271,7 @@ impl PcbApp {
             }
         }
         if let Some(mut actions) = actions {
+            actions.discard |= discard;
             if actions.board_defaults && current {
                 self.begin_board_rules_from(edit.source);
                 return;
@@ -1307,6 +1323,7 @@ impl PcbApp {
         let mut saved = false;
         if new_class {
             edit.load_class(None);
+            edit.focus_name = true;
         } else if pick_class != edit.selected_class {
             edit.load_class(pick_class);
         }
