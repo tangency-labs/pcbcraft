@@ -213,7 +213,7 @@ fn export_step_refuses_a_board_without_an_outline() {
     assert!(!path.exists());
 }
 
-/// Accept each export option once and reject repeated flags.
+/// Accept each export option once and reject repeated flags, except `--library`, which repeats.
 #[test]
 fn export_step_flags_parse_once_each() {
     let options = |flags: &[&str]| {

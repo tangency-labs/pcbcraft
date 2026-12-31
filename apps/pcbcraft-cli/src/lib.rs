@@ -1002,7 +1002,8 @@ fn materialize_history(command: &std::ffi::OsStr, project: &std::ffi::OsStr, id:
     println!("History version written to {}", destination.display());
     Ok(())
 }
-/// Read headless options in either order, refusing duplicates and all live-only options.
+/// Read headless options in any order, refusing all live-only options. `--read-only` and
+/// `--project` may each be given once; `--library` repeats, and its folders keep their order.
 fn headless_options(mut options: &[OsString]) -> Option<(SessionScope, Option<&Path>, Vec<&Path>)> {
     let (mut scope, mut path, mut libraries) = (SessionScope::Edit, None, Vec::new());
     while let Some((flag, rest)) = options.split_first() {
@@ -1742,7 +1743,7 @@ mod tests {
     }
 
     /// A headless scope and project may be given in either order but not repeated or mixed
-    /// with live options. The default headless scope remains editable.
+    /// with live options; only `--library` repeats. The default headless scope remains editable.
     #[test]
     fn headless_options_keep_read_only_separate_from_live_connections() {
         assert_eq!(headless_options(&[]), Some((SessionScope::Edit, None, vec![])));
