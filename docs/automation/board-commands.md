@@ -808,8 +808,9 @@ limit. The placement is still made.
 
 `pcb.set_pad_properties` replaces the properties of one pad on one placed
 footprint, or resets them with `properties: null`. It is the command behind
-**Pad Properties** in PCB Layout. `properties` is the complete pad, in integer
-nanometres and whole degrees:
+**Pad Properties** in PCB Layout. `properties` is the complete pad. Lengths are
+integer nanometres and `rotation` is whole degrees. Only names ending in `_mdeg`
+are millidegrees: a slot at 90 degrees has `"rotation_mdeg": 90000`.
 
 ```json
 {
@@ -832,11 +833,18 @@ All seven properties in the example are required. `number`, `center` and
 `copper` must match the pad in the footprint definition. The remaining
 properties are optional; leave one out instead of sending null. An optional
 property that you leave out is removed from the pad, so repeat the ones to keep.
-`describe_command` lists the properties, and `$defs/pad` in the
-[footprint schema](../schemas/footprint-v26.schema.json) defines their structure.
+`process` and `finished_hole` are the exception: they come from the footprint
+definition, stay in effect when you leave them out, and can only be changed there.
 
-A refusal names all missing required properties, the property that can't be
-read, or the geometry rule the pad breaks.
+`describe_command` lists the properties. `$defs/pad` in the
+[footprint schema](../schemas/footprint-v26.schema.json) defines the structure of
+all of them except `opposite_copper`, which that format replaces with `pad_stack`.
+The command still takes it; its structure is `$defs/land` in the
+[format 14 schema](../schemas/footprint-v14.schema.json).
+
+A refusal names all missing required properties, the first property that can't be
+read, the one that differs from the footprint definition, or the geometry rule
+the pad breaks.
 
 ## Placing a footprint next to a pad
 

@@ -15187,6 +15187,12 @@ fn declared_value<'a>(command: &Command, param: &Param, given: &'a Map<String, V
     Ok(value)
 }
 
+/// Check one given parameter before its command runs.
+///
+/// # Errors
+/// Returns `InvalidParams`, normally starting with the parameter's name. Kinds with their own
+/// checker, such as pad properties, keep its detailed reason; the others give the fixed text of
+/// [`ParamKind::validate`].
 fn check_param_value(command: &Command, param: &Param, value: &Value) -> Result<(), CommandError> {
     if let (ParamKind::TrackPath, Some(points)) = (param.kind, value.as_array()) {
         board::track::validate_path_point_count(points.len()).map_err(CommandError::InvalidParams)?;

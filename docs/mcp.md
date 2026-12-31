@@ -358,7 +358,7 @@ exact-contact rules, with optional `auto_heal`. A failed field or contact check
 leaves the whole project and history unchanged. Optional `metadata` replaces the
 component's standard/custom fields and attributes. Its `fields` map uses stable IDs as
 keys, not names: `datasheet`, `description`, `manufacturer`, `manufacturer_part_number`,
-or a lowercase UUID that the client generates for a new custom field. Optional `field_layout`
+or a non-nil lowercase UUID that the client generates for a new custom field. Optional `field_layout`
 replaces only the addressed unit's text appearance. Omission preserves either
 map. Inspection publishes component metadata and each symbol's field layout;
 positions remain symbol-local nanometres. With the `inspect_project` option

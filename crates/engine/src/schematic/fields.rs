@@ -331,7 +331,7 @@ pub fn validate_layouts(layouts: &Layouts, metadata: &Metadata) -> Result<(), St
 
 /// The keys a component's `fields` map takes, for command discovery.
 pub(crate) const KEYS_DESCRIPTION: &str = "Fields by their stable ID, not by name: datasheet, description, manufacturer or manufacturer_part_number, \
-or for a custom field its UUID in lowercase with hyphens. Generate a new UUID to add a custom field and reuse its ID to change it";
+or for a custom field its non-nil UUID in lowercase with hyphens. Generate a new UUID to add a custom field and reuse its ID to change it";
 
 /// Standard identities and UUIDs cannot collide with the mandatory reference/value fields.
 fn valid_id(id: &str) -> bool {

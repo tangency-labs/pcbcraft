@@ -339,6 +339,6 @@ fn field_key_format_is_described_for_both_commands() {
         for (key, _) in STANDARD {
             assert!(described.contains(key), "{key}: {described}");
         }
-        assert!(described.contains("UUID in lowercase"), "{described}");
+        assert!(described.contains("non-nil UUID in lowercase"), "{described}");
     }
 }

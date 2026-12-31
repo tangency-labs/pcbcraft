@@ -907,8 +907,10 @@ fn a_refused_pad_names_the_problem() {
     );
     assert_eq!(refusal(json!("pad")), "`properties` must be an object with the complete pad, or null to reset it");
     let cases = [
-        (json!({"colour":"red"}), "colour"),
-        (json!({"shape":"star"}), "star"),
+        (json!({"colour":"red"}), "pad: colour: unknown field"),
+        (json!({"shape":"star"}), "pad: shape: unknown variant `star`"),
+        (json!({"width_nm":"wide"}), "pad: width_nm: invalid type"),
+        (json!({"center":{"x_nm":0}}), "pad: center: missing field `y_nm`"),
         (json!({"width_nm":0}), "from 1 to 100000000"),
         (json!({"rotation":360}), "rotation from 0 to 359"),
         (json!({"shape":"rounded_rectangle"}), "needs corner_radius_nm"),
@@ -918,6 +920,10 @@ fn a_refused_pad_names_the_problem() {
         (json!({"copper":"all_copper"}), "needs drill_nm or plated_slot"),
         (json!({"copper":"all_copper","drill_nm":90_000_000}), "enclose the hole"),
         (json!({"pad_stack":{}}), "pad_stack has an empty"),
+        (
+            json!({"pad_stack":{"mounting_mask":{"kind":"omitted"}},"machining":[{"kind":"counterbore","side":"mounting","diameter_nm":600_000,"depth_nm":100_000}]}),
+            "machining needs drill_nm",
+        ),
     ];
     for (change, expected) in cases {
         let mut properties = pad.clone();
@@ -926,6 +932,19 @@ fn a_refused_pad_names_the_problem() {
         }
         let message = refusal(properties);
         assert!(message.starts_with("`properties` must describe a") && message.contains(expected), "{change}: {message}");
+    }
+    // These describe a valid pad, but not a replacement for this one.
+    let differing = [
+        ("number", json!({"number":"2"})),
+        ("center", json!({"center":{"x_nm":default.center.x_nm + 1,"y_nm":default.center.y_nm}})),
+        ("copper", json!({"copper":"all_copper","drill_nm":300_000})),
+    ];
+    for (name, change) in differing {
+        let mut properties = pad.clone();
+        for (name, value) in change.as_object().unwrap() {
+            properties[name] = value.clone();
+        }
+        assert_eq!(refusal(properties), format!("`properties` must keep the {name} of the pad in the footprint definition"));
     }
     assert_eq!(encode_packed(session.snapshot().unwrap()).unwrap(), saved);
 }
@@ -943,6 +962,7 @@ fn the_properties_description_covers_every_pad_property() {
     for name in names {
         assert!(described.contains(name), "{name} is not described");
     }
+    assert!(described.contains("90 degrees is 90000"), "{described}");
     let (_, example) = described.split_once("Example: ").unwrap();
     assert_eq!(check_properties(&serde_json::from_str(example).unwrap()), Ok(()));
 }
