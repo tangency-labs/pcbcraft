@@ -1439,10 +1439,9 @@ fn gloss_does_not_cross_a_branch_attached_to_the_chain_end() {
 /// outside the detour and no centerlines meet: that contact would close a loop.
 #[test]
 fn gloss_does_not_touch_connected_copper_beside_the_shortcut() {
-    let (anchor, end) = (at(0, 50 * MM), at(10 * MM, 52 * MM));
-    let along = |track: &Track, from: Point, to: Point| (track.start == from && track.end == to) || (track.start == to && track.end == from);
-    // The preferred shortcut runs from the anchor to (8, 50) and on to the end. The branch turns
-    // back toward that first leg and stops at `tip`, with or without a via there.
+    let (anchor, end) = (at(0, 50 * MM), at(10 * MM, 50 * MM));
+    // The shortest route is straight from the anchor to the end, whichever way the chain is walked.
+    // The branch turns back toward it and stops at `tip`, with or without a via there.
     for (tip, via, clear) in [
         (at(8 * MM, 49_900_000), false, false),
         (at(8 * MM, 49_000_000), false, true),
@@ -1462,10 +1461,10 @@ fn gloss_does_not_touch_connected_copper_beside_the_shortcut() {
             s.apply(ADD_VIA, &via).unwrap();
         }
         let report = gloss(&mut s, &selected, "strong", false);
-        assert_eq!(report["changed"], true, "the other shortcut stays available: {report}");
+        assert_eq!(report["changed"], true, "the corners can still be cut: {report}");
         let tracks = tests::view(&s).tracks().to_vec();
-        let preferred = tracks.iter().any(|track| along(track, anchor, at(8 * MM, 50 * MM)));
-        assert_eq!(preferred, clear, "tip {tip:?}, via {via}: {tracks:?}");
+        let straight = tracks.iter().any(|track| [track.start, track.end] == [anchor, end] || [track.start, track.end] == [end, anchor]);
+        assert_eq!(straight, clear, "tip {tip:?}, via {via}: {tracks:?}");
         let repeat: Vec<Uuid> = selected.into_iter().filter(|id| tracks.iter().any(|track| track.id == *id)).collect();
         assert_eq!(gloss(&mut s, &repeat, "strong", false)["changed"], false);
     }
