@@ -4957,6 +4957,8 @@ mod tests {
             mode: Mode::Highlight,
             merge_same_net: false,
             fixed: Vec::new(),
+            replacements: Vec::new(),
+            via_moves: Vec::new(),
             head: point(8_000_000, 8_300_000),
             target: point(11_000_000, 8_300_000),
             layer: layers[0],

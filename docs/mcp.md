@@ -72,6 +72,23 @@ the same `"allowed": false` annotations and API/scope metadata, and reports
 unknown, headless-only or live-only IDs per entry (`{"id", "error"}`) without
 failing unrelated valid IDs.
 
+## Design skills
+
+PCBcraft bundles the same design guidance for the built-in Assistant and
+external agents. The server advertises the relevant skill calls at initialization and in the tool descriptions. Clients that start with `list_commands` can pass an entry from `structuredContent.skill_reference` directly to the `skill_reference` tool. The same arguments appear in the second text part for text-only clients. Call `skill_reference` with `{}` to discover the available
+skills. Request one by name, for example
+`{"skill":"pcbcraft-schematic"}`. Clients with MCP resource support can also
+read the corresponding Markdown directly.
+
+| Skill | MCP resource | When to use it |
+| --- | --- | --- |
+| [pcbcraft-schematic](../skills/pcbcraft-schematic/SKILL.md) | `pcbcraft://skills/pcbcraft-schematic` | Organize a hierarchy, draw connected sheets and check the result on paper and electrically. |
+
+Both interfaces read text embedded at build time and work without an open
+project. They accept no file paths. The server instructions direct agents to
+the relevant skill, but clients choose whether to follow it. Reading a skill
+runs no design commands and grants no editing permissions.
+
 For a new design, the MCP resource `pcbcraft://guides/schematic-to-pcb` is a short
 Markdown guide from parts to a checked board: placing parts, wiring, footprint
 assignment, board setup, the board update, placement, routing and checks. Each step
@@ -80,6 +97,8 @@ fetch their parameters: as few calls as keep each reply within the 40,000-charac
 list budget. The server instructions and the built-in Assistant instructions point
 agents to it. Its command IDs come from the engine catalog, and a test fails if one
 of them is renamed or removed.
+
+## Project compatibility
 
 Projects from the previous split layout can be copied into the current format
 with `pcbcraft-cli convert SOURCE DESTINATION` before starting MCP. A `.pc`

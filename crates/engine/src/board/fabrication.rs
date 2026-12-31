@@ -144,6 +144,28 @@ impl Artifact {
     }
 }
 
+/// The assembly build an export is for, and what it leaves out besides the X3 assembly layers.
+#[derive(Clone, Copy, Default)]
+struct Build<'a> {
+    /// The named variant; `None` is Base.
+    variant: Option<&'a Variant>,
+    /// Leave parts this build does not fit out of the paste layers.
+    skip_unfitted_paste: bool,
+}
+
+impl<'a> Build<'a> {
+    /// Read the optional `variant` and `skip_unfitted_paste` of an export request.
+    fn requested(project: &'a crate::Project, params: &Value) -> Result<Self, CommandError> {
+        Ok(Self { variant: project.selected_variant(params)?, skip_unfitted_paste: params["skip_unfitted_paste"].as_bool() == Some(true) })
+    }
+
+    /// Record this build in a package manifest. Base with full paste leaves it unchanged.
+    fn record(self, manifest: &mut Manifest) {
+        manifest.variant = self.variant.map(|build| build.id);
+        manifest.skip_unfitted_paste = self.skip_unfitted_paste;
+    }
+}
+
 /// Integrity records for the generated files, not the ZIP itself or the design state.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub struct Manifest {
@@ -155,6 +177,9 @@ pub struct Manifest {
     /// Named build selected for this export. Base retains the legacy manifest.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub variant: Option<Uuid>,
+    /// The paste layers leave out the parts that build does not fit.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub skip_unfitted_paste: bool,
     /// Canonical coordinate origin for the package except the optional test netlist.
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "super::origin::read_record")]
     pub origin_record: Option<OriginRecord>,
@@ -191,6 +216,7 @@ impl Manifest {
             generator_version: env!("CARGO_PKG_VERSION").into(),
             selected_outputs,
             variant: None,
+            skip_unfitted_paste: false,
             origin_record: None,
             test_netlist_origin: None,
             files: outputs.iter().map(|output| Artifact::new(output.name.clone(), output.contents.as_bytes())).collect(),
@@ -1220,7 +1246,7 @@ impl BoardView<'_> {
     /// than acquiring an arbitrary or incomplete net name.
     /// Straight slots are routed in the drill file for their plating.
     pub fn fabrication(self) -> Result<Fabrication, String> {
-        self.fabrication_selection(Selection::default(), None)
+        self.fabrication_selection(Selection::default(), Build::default())
     }
 
     /// Produce exactly the selected output kinds, with a consistent coordinate frame.
@@ -1231,8 +1257,8 @@ impl BoardView<'_> {
     /// a file cannot be generated the whole set is refused and no file is returned. Reading the
     /// package back, once it is a ZIP, runs through [`review_assembly_archive`] before files are
     /// returned.
-    fn fabrication_selection(self, selection: Selection<'_>, variant: Option<&Variant>) -> Result<Fabrication, String> {
-        self.plotted_fabrication(selection, variant, None)
+    fn fabrication_selection(self, selection: Selection<'_>, build: Build<'_>) -> Result<Fabrication, String> {
+        self.plotted_fabrication(selection, build, None)
     }
 
     /// Resolve the same frame for a separate placement file without generating the Gerbers.
@@ -1317,19 +1343,14 @@ impl BoardView<'_> {
 
     /// [`Self::fabrication_selection`], also adding what each Gerber layer draws to `plots`, so
     /// another format can describe the same shapes.
-    fn plotted_fabrication(
-        self,
-        selection: Selection<'_>,
-        variant: Option<&Variant>,
-        plots: Option<&mut Vec<plot::Plot>>,
-    ) -> Result<Fabrication, String> {
-        self.plotted_fabrication_with_drill_hook(selection, variant, plots, |_, _| {})
+    fn plotted_fabrication(self, selection: Selection<'_>, build: Build<'_>, plots: Option<&mut Vec<plot::Plot>>) -> Result<Fabrication, String> {
+        self.plotted_fabrication_with_drill_hook(selection, build, plots, |_, _| {})
     }
 
     /// Perturb the written drill text before it is checked and returned.
     #[cfg(test)]
     fn fabrication_with_drill_hook(self, drill_hook: impl FnOnce(&mut String, &mut Option<String>)) -> Result<Fabrication, String> {
-        self.plotted_fabrication_with_drill_hook(Selection::default(), None, None, drill_hook)
+        self.plotted_fabrication_with_drill_hook(Selection::default(), Build::default(), None, drill_hook)
     }
 
     /// Write the chosen fabrication files, recording the plots when `plots` is given. Refuses a board
@@ -1339,7 +1360,7 @@ impl BoardView<'_> {
     fn plotted_fabrication_with_drill_hook(
         self,
         selection: Selection<'_>,
-        variant: Option<&Variant>,
+        build: Build<'_>,
         mut plots: Option<&mut Vec<plot::Plot>>,
         drill_hook: impl FnOnce(&mut String, &mut Option<String>),
     ) -> Result<Fabrication, String> {
@@ -1431,6 +1452,17 @@ impl BoardView<'_> {
             || layers
                 .iter()
                 .any(|layer| selection.layer(layer.id) && matches!(layer.purpose, LayerPurpose::Copper | LayerPurpose::Mask | LayerPurpose::Paste));
+        // Footprints whose part this build leaves off, when their paste is to be left out. A
+        // placement without a schematic part has no fitted choice and keeps its paste.
+        let without_paste: BTreeSet<String> = if build.skip_unfitted_paste {
+            let project = self.project();
+            let unfitted = |placed: &&super::Footprint| {
+                placed.schematic_owner().and_then(|owner| project.components.get(&owner)).is_some_and(|part| !Variant::fits(build.variant, part))
+            };
+            board.footprints().iter().filter(unfitted).map(|placed| format!("footprint-{}", placed.id)).collect()
+        } else {
+            BTreeSet::new()
+        };
         let pads: Vec<_> = if needs_pads {
             self.footprints()
                 .flat_map(|footprint| {
@@ -1438,11 +1470,12 @@ impl BoardView<'_> {
                     let unconnected: BTreeSet<_> = placement.into_iter().flat_map(|placed| &placed.unconnected_pads).map(String::as_str).collect();
                     let reference = placement.and_then(super::Footprint::schematic_owner).map(|_| footprint.reference);
                     let placed_cardinal = footprint.rotation.is_multiple_of(90);
+                    let pasted = !without_paste.contains(&footprint.id);
                     footprint.pads.into_iter().filter_map(move |pad| {
                         pad.copper?;
                         let has_pin = !unconnected.contains(pad.number.as_str());
                         let net = nets.pad_name(&footprint.id, &pad.number);
-                        Some((pad, placed_cardinal, reference.clone(), has_pin, net))
+                        Some((pad, placed_cardinal, reference.clone(), has_pin, net, pasted))
                     })
                 })
                 .collect()
@@ -1469,6 +1502,12 @@ impl BoardView<'_> {
         } else {
             Vec::new()
         };
+        let fitted_graphics: Vec<_> = if without_paste.is_empty() || process_graphics.is_empty() {
+            Vec::new()
+        } else {
+            self.footprints().filter(|footprint| !without_paste.contains(&footprint.id)).flat_map(|footprint| footprint.user_graphics).collect()
+        };
+        let paste_graphics = if without_paste.is_empty() { &process_graphics } else { &fitted_graphics };
         let arcs_by_layer = if has_copper { group_arcs_by_layer(self.arc_tracks()) } else { BTreeMap::new() };
         let mut files = Vec::new();
 
@@ -1479,7 +1518,7 @@ impl BoardView<'_> {
             let Some(layer) = copper.iter().find(|layer| layer.id == *layer_id) else { continue };
             let mut gerber = Gerber::for_layout(frame, &layout, recording);
             let outer = index == 0 || index + 1 == order.len();
-            for (pad, placed_cardinal, reference, has_pin, net) in &pads {
+            for (pad, placed_cardinal, reference, has_pin, net, _) in &pads {
                 let Some(land) = pad.copper_land_on(layer.id) else { continue };
                 // Plated through-hole lands keep their function on inner copper, but .P describes
                 // part pins on outer copper, not inner plated lands (§5.6.14). The pad-derived
@@ -1580,7 +1619,7 @@ impl BoardView<'_> {
                 continue;
             }
             let mut gerber = Gerber::for_layout(frame, &layout, recording);
-            for (pad, placed_cardinal, ..) in &pads {
+            for (pad, placed_cardinal, ..) in pads.iter().filter(|(.., pasted)| *pasted) {
                 let openings = opening_report::resolved_openings(pad, surface, layer, true)
                     .map_err(|message| format!("Cannot generate fabrication outputs: {message}."))?;
                 for land in openings.lands() {
@@ -1588,7 +1627,7 @@ impl BoardView<'_> {
                 }
             }
             board_graphics(&mut gerber, self, LayerPurpose::Paste, Some(surface), selection)?;
-            footprint_process_graphics(&mut gerber, &process_graphics, &layers, LayerPurpose::Paste, surface, selection);
+            footprint_process_graphics(&mut gerber, paste_graphics, &layers, LayerPurpose::Paste, surface, selection);
             plot::keep(&mut plots, plot::Surface::Paste(surface), &mut gerber);
             files.push(Output {
                 name: format!("{base}-{label}.gbr"),
@@ -1692,7 +1731,7 @@ impl BoardView<'_> {
         if selection.assembly_layers() {
             // Same snapshot, origin and frame identity as the files above, so one package reads
             // back registered; a refusal here discards the whole set.
-            files.extend(self.part_layers_in(origin, base, Some(&frame_id), true, snapshot_header, variant)?.files);
+            files.extend(self.part_layers_in(origin, base, Some(&frame_id), true, snapshot_header, build.variant)?.files);
         }
         if panel.is_some() {
             mark_panel_copies(&mut files, frame, &layout.copies);
@@ -2185,7 +2224,7 @@ impl Session {
         if capture.target() != target {
             return Err(CommandError::InvalidParams("The output recipe belongs to a different board.".into()));
         }
-        capture.generate_for_variant(project.selected_variant(params)?).map_err(CommandError::Unavailable)
+        capture.generate_for_build(Build::requested(project, params)?).map_err(CommandError::Unavailable)
     }
 
     /// An inline output configuration can select the board, but cannot override an explicit board ID.
@@ -2212,14 +2251,14 @@ impl Session {
     fn fabrication(&self, params: &Value, pour_missing: bool) -> Result<Captured, CommandError> {
         let project = self.open_project()?;
         let (view, content) = self.output_board(params)?;
-        let variant = project.selected_variant(params)?;
+        let build = Build::requested(project, params)?;
         let selection = Selection::output_setup(content.as_ref());
         if pour_missing {
             self.pour_missing_fill(view, selection)?;
         }
-        let fabrication = view.fabrication_selection(selection, variant).map_err(CommandError::Unavailable)?;
+        let fabrication = view.fabrication_selection(selection, build).map_err(CommandError::Unavailable)?;
         let mut manifest = Manifest::from_outputs(&fabrication.files, has_selection(params));
-        manifest.variant = variant.map(|build| build.id);
+        build.record(&mut manifest);
         manifest.set_fabrication_origin(fabrication.origin.record().map_err(CommandError::Unavailable)?);
         let archive = match content.as_ref().filter(|content| content.assembly_layers) {
             Some(_) => Some(review_assembly_archive(&fabrication.files, &manifest).map_err(CommandError::Unavailable)?),

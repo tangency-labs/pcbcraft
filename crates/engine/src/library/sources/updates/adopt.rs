@@ -26,6 +26,27 @@ use std::{
 /// than bare checkpoint counts.
 pub const WORK_BUDGET: usize = 2_048;
 
+/// One command page across all shared histories. Even 1,024 four-byte scalars per note
+/// leave most of the 16 MiB live frame for the change rows, warnings and envelope.
+const NOTES_PER_PAGE: usize = 1_024;
+
+struct PublisherNotes {
+    histories: Vec<Value>,
+    total: usize,
+    targets: usize,
+}
+
+/// One borrowed publisher statement per distinct noted target, not per placement.
+struct TargetNote<'a> {
+    slot: usize,
+    key: &'a Key,
+    change: &'a crate::library::revision_change::Change,
+}
+
+fn note_entry(key: &Key, change: &crate::library::revision_change::Change) -> Value {
+    json!({"revision":key.revision,"reason":change.reason,"note":change.note})
+}
+
 /// A generic part keeps its exact dependency closure, and also replaces the drawing pin when its
 /// new revision names a redrawn symbol; a plain symbol replaces its drawing pin.
 enum Replacement {
@@ -86,6 +107,7 @@ pub struct AdoptionJob {
     previous_review: Option<Arc<Preview>>,
     params: Value,
     kind: JobKind,
+    note_limit: usize,
 }
 
 /// Opaque output: only the session that captured it can publish it.
@@ -166,6 +188,7 @@ impl Session {
             previous_review: self.adoption_preview.clone(),
             params,
             kind,
+            note_limit: NOTES_PER_PAGE,
         })
     }
 
@@ -258,6 +281,12 @@ impl AdoptionJob {
         }
     }
 
+    /// The in-process Updates pane pages the full review locally, without a wire reply.
+    pub fn with_full_publisher_notes(mut self) -> Self {
+        self.note_limit = usize::MAX;
+        self
+    }
+
     /// Set up a continuation without visiting any input records.
     pub fn into_preparation(self) -> AdoptionPreparation {
         let meter = WorkMeter::default();
@@ -275,6 +304,8 @@ impl AdoptionJob {
         }
     }
 
+    /// Cooperatively validate parameters, check any pending preview token for `Apply`, build the
+    /// candidate project and adoption report, and yield through `meter` between bounded work steps.
     async fn prepare(self, meter: WorkMeter) -> Result<PreparedAdoption, CommandError> {
         meter.charge(1).await;
         let id = self.command();
@@ -310,21 +341,36 @@ impl AdoptionJob {
             ids.push(id);
         }
         let generation = self.catalog.generation();
-        let reviewed = if self.kind == JobKind::Apply {
+        let offset = self.params["note_offset"].as_u64().map(|n| n as usize);
+        if self.kind == JobKind::Preview && offset.is_some() != given.contains_key("preview") {
+            return Err(CommandError::InvalidParams("Supply `note_offset` and `preview` together to continue a review.".into()));
+        }
+        let reviewed = if self.kind == JobKind::Apply || offset.is_some() {
             let preview = self.previous_review.as_ref().ok_or_else(|| stale("no review is pending in this session"))?;
             preview.check(&self.params["preview"], project, self.revision, generation, &ids)?;
             Some(preview)
         } else {
             None
         };
-        let (candidate, changes, content, refused) =
-            prepare_project(project, &self.catalog, &ids, &meter).await.map_err(CommandError::InvalidParams)?;
+        let start = offset.unwrap_or(0);
+        let end = start.saturating_add(self.note_limit);
+        let applying = self.kind == JobKind::Apply;
+        let (candidate, changes, notes, content, refused) =
+            prepare_project(project, &self.catalog, &ids, start..end, applying, &meter).await.map_err(CommandError::InvalidParams)?;
         meter.charge(1).await;
         let (token, update, revision) = if let Some(preview) = reviewed {
             if preview.content != content {
                 return Err(stale("candidate content changed after review"));
             }
-            (preview.token.clone(), Update::Edit(candidate, refused), self.revision + 1)
+            if applying {
+                (preview.token.clone(), Update::Edit(candidate, refused), self.revision + 1)
+            } else {
+                if start >= notes.total {
+                    return Err(CommandError::InvalidParams("`note_offset` is outside the reviewed publisher notes.".into()));
+                }
+                // Reuse the same review, including its identity for concurrent publication checks.
+                (preview.token.clone(), Update::Review(preview.clone()), self.revision)
+            }
         } else {
             let token = format!("{:x}", Sha256::digest(crate::fresh_id()?.as_bytes()));
             let preview =
@@ -336,9 +382,21 @@ impl AdoptionJob {
             "revision": revision,
             "catalog_generation": generation,
             "preview": token,
-            "applied": self.kind == JobKind::Apply
+            "applied": applying
         });
         report["changes"] = Value::Array(changes);
+        report["publisher_notes"] = Value::Array(notes.histories);
+        if start != 0 || end < notes.total {
+            report["note_count"] = json!(notes.total);
+            if applying {
+                report["target_note_count"] = json!(notes.targets);
+            } else {
+                report["note_offset"] = json!(start);
+                if end < notes.total {
+                    report["next_note_offset"] = json!(end);
+                }
+            }
+        }
         Ok(PreparedAdoption { job: self, update, report })
     }
 }
@@ -350,13 +408,16 @@ async fn prepare_project(
     project: &Project,
     registered: &Catalog,
     ids: &[u64],
+    note_page: std::ops::Range<usize>,
+    applying: bool,
     meter: &WorkMeter,
-) -> Result<(Arc<Project>, Vec<Value>, String, Vec<(Reference, String)>), String> {
+) -> Result<(Arc<Project>, Vec<Value>, PublisherNotes, String, Vec<(Reference, String)>), String> {
     let (inventory, overlay) = project.review_inputs(registered, meter).await?;
     let pinned_models = project.pinned_models();
     let catalog = overlay.as_ref();
     let mut replacements = BTreeMap::new();
     let mut changes = Vec::with_capacity(ids.len());
+    let mut histories = BTreeMap::new();
     let mut digest = Sha256::new();
     digest.update(b"[");
     // Many instances usually share a few pinned roots; discover and resolve each exact root once.
@@ -379,7 +440,14 @@ async fn prepare_project(
                 entry.insert(inspected)
             }
         };
-        let invalid = |reason: &str| format!("{} ({}): {reason}", instance.reference(), instance.id());
+        let invalid = |reason: &str| {
+            let message = format!("{} ({}): {reason}", instance.reference(), instance.id());
+            let Some(latest) = discovery.latest.filter(|latest| latest.revision > key.revision) else { return message };
+            let Some(change) = (!inventory.is_imported_library(&latest.library)).then(|| catalog.publisher_change(latest)).flatten() else {
+                return message;
+            };
+            format!("{message} Publisher note r{} — {}: {}", latest.revision, change.reason.label(), change.note)
+        };
         if discovery.status != "Update available" {
             return Err(invalid(
                 discovery.value["diagnostic"].as_str().or_else(|| discovery.value["status"].as_str()).unwrap_or("No update available."),
@@ -447,7 +515,10 @@ async fn prepare_project(
         };
         let drawing_changed = matches!(&replacement, Replacement::Symbol(next) | Replacement::Part(_, Some(next))
             if drawing_changed(&instance.definition, next));
-        let mut change = json!({"part_instance":instance.id(),"reference":instance.reference(),"from":key,"to":target,
+        let index = histories.len();
+        let (history, earliest) = histories.entry(target).or_insert((index, key.clone()));
+        earliest.revision = earliest.revision.min(key.revision);
+        let mut change = json!({"part_instance":instance.id(),"reference":instance.reference(),"from":key,"to":target,"history":*history,
             "digest":discovery.value["latest_digest"],"fields":fields,"drawing_changed":drawing_changed});
         if let Replacement::Part(_, Some(symbol)) = &replacement {
             // The part digest covers only the part document. Binding the redrawn symbol's content
@@ -482,6 +553,35 @@ async fn prepare_project(
         replacements.insert(id, replacement);
     }
     digest.update(b"]");
+    // Share each history across instances, including those pinned at different revisions.
+    // Only traverse loaded addresses, never the numeric gaps between revision numbers.
+    let mut notes = PublisherNotes { histories: vec![Value::Null; histories.len()], total: 0, targets: 0 };
+    let mut target_notes = Vec::new();
+    let index = catalog.registered_index.as_ref().unwrap_or(&catalog.index);
+    for (target, (slot, mut first)) in histories {
+        first.revision += 1;
+        let mut history = Vec::new();
+        if !inventory.is_imported_library(&target.library) {
+            for (key, _) in index.range(first..=target.clone()) {
+                meter.charge(1).await;
+                if let Some(change) = catalog.publisher_change(key) {
+                    meter.charge(1 + change.note.len() / 64).await;
+                    if key == target {
+                        target_notes.push(TargetNote { slot, key, change });
+                    }
+                    let entry = note_entry(key, change);
+                    // Always bind the entire history, even when only one page goes on the wire.
+                    digest.update(entry.to_string());
+                    if note_page.contains(&notes.total) {
+                        history.push(entry);
+                    }
+                    notes.total += 1;
+                }
+            }
+        }
+        notes.histories[slot] = Value::Array(history);
+        digest.update(b"]");
+    }
 
     // An adoption can only change definitions whose placements, terminal bindings and exact
     // electrical dependencies were proven equal above. No board, zone, teardrop, group, marker,
@@ -539,15 +639,67 @@ async fn prepare_project(
     // As in ordinary edits, capture provenance and embed newly pinned model bytes before
     // testing save limits. Keep any warnings private until the edit is authorized.
     meter.charge(usize::MAX).await;
-    registered.pin_git(Some(project), &mut candidate, true)?;
-    digest.update(candidate.local_library.encode()?);
+    if let Err(reason) = registered.pin_git(Some(project), &mut candidate, true) {
+        return Err(append_target_notes(reason, target_notes, note_page.len(), meter).await);
+    }
+    let encoded_local_library = match candidate.local_library.encode() {
+        Ok(bytes) => bytes,
+        Err(reason) => return Err(append_target_notes(reason, target_notes, note_page.len(), meter).await),
+    };
+    digest.update(encoded_local_library);
     let content = format!("{:x}", digest.finalize());
     meter.charge(usize::MAX).await;
     let refused = crate::part_instances::model_storage::embed_new_pins(Some(project), &mut candidate, registered);
     let candidate = Arc::new(candidate);
+    if let Err(reason) = validate_candidate(&candidate, meter).await {
+        return Err(append_target_notes(reason, target_notes, note_page.len(), meter).await);
+    }
+    // Apply spends the review token. If the full history does not fit, show the adopted
+    // revisions instead of repeating page one (which may contain only skipped revisions).
+    if applying && notes.total > note_page.end {
+        notes.targets = target_notes.len();
+        for history in &mut notes.histories {
+            meter.charge(1).await;
+            *history = Value::Array(Vec::new());
+        }
+        for target in target_notes.into_iter().take(note_page.end) {
+            meter.charge(1 + target.change.note.len() / 64).await;
+            notes.histories[target.slot] = Value::Array(vec![note_entry(target.key, target.change)]);
+        }
+    }
+    Ok((candidate, changes, notes, content, refused))
+}
+
+/// Refusals bypass the successful report's frame check. Keep the reason first and append at most
+/// one page of distinct targets, independent of the history offset. Each escaped line fits in
+/// 4,096 note bytes plus 256 bytes for two portable IDs, revision, reason and punctuation.
+/// The in-process Updates pane requests the full list instead.
+async fn append_target_notes(mut reason: String, target_notes: Vec<TargetNote<'_>>, limit: usize, meter: &WorkMeter) -> String {
+    let omitted = target_notes.len().saturating_sub(limit);
+    for TargetNote { key, change, .. } in target_notes.into_iter().take(limit) {
+        meter.charge(1 + (key.library.len() + key.id.len() + change.note.len()) / 64).await;
+        reason.push_str(&format!(
+            "\n{:?} {}/{}: Publisher note r{} — {}: {}",
+            key.kind,
+            key.library,
+            key.id,
+            key.revision,
+            change.reason.label(),
+            change.note
+        ));
+    }
+    if omitted > 0 {
+        reason.push_str(&format!("\nAdditional publisher notes omitted: {omitted}. Preview smaller selections to read them."));
+    }
+    reason
+}
+
+/// Verify the candidate project's catalog inventory and native save limits incrementally through
+/// `meter`, returning an error if the post-edit project cannot be saved.
+async fn validate_candidate(candidate: &Arc<Project>, meter: &WorkMeter) -> Result<(), String> {
     #[cfg(test)]
     meter.candidate_inventory.store(true, Ordering::Relaxed);
-    Inventory::collect_cooperative(&candidate, meter).await?;
+    Inventory::collect_cooperative(candidate, meter).await?;
     #[cfg(test)]
     meter.candidate_inventory.store(false, Ordering::Relaxed);
     // Verify native save limits (MAX_DOCUMENTS, MAX_DOCUMENT_BYTES and MAX_DOCUMENTS_BYTES)
@@ -557,10 +709,9 @@ async fn prepare_project(
         let (finished, delta_bytes) = encoder.step_metered()?;
         meter.charge(1 + delta_bytes / 64).await;
         if finished {
-            break;
+            return Ok(());
         }
     }
-    Ok((candidate, changes, content, refused))
 }
 
 /// The candidate with every model record the old part already pins. A model address names one

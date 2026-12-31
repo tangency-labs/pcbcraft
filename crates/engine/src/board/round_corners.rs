@@ -165,7 +165,27 @@ impl Radius {
     }
 }
 
-/// A sharp joint where exactly two selected straight segments of one width end on one layer.
+/// A straight chamfer segment between two non-collinear segments that one tangent arc replaces.
+#[derive(Clone, Copy, Debug)]
+struct Mitre {
+    /// Board index of the chamfer segment itself, removed when the arc replaces it.
+    track: usize,
+    /// Exact intersection of the incoming and outgoing segment lines.
+    apex: Vec2,
+    /// Joint where the incoming segment meets the mitre.
+    j1: Point,
+    /// Joint where the mitre meets the outgoing segment.
+    j2: Point,
+    /// Distance along the incoming line from `j1` to `apex`.
+    s_in: f64,
+    /// Distance along the outgoing line from `apex` to `j2`.
+    s_out: f64,
+    /// Centerline length of the mitre segment.
+    length_nm: f64,
+}
+
+/// A sharp joint where exactly two selected straight segments of one width end on one layer,
+/// or a chamfered corner whose mitre segment one tangent arc spans and replaces.
 #[derive(Clone, Debug)]
 struct Corner {
     at: Point,
@@ -185,6 +205,8 @@ struct Corner {
     /// Why this corner stays sharp. It still takes part in pair matching, so its partner on the
     /// other conductor stays sharp with it.
     skip: Option<Skip>,
+    /// Present when this corner was formed by collapsing a selected mitre segment.
+    mitre: Option<Mitre>,
 }
 
 /// Why a joint between selected segments is left as it is.
@@ -239,12 +261,36 @@ impl Corner {
             turn: if exact > 0 { 1. } else { -1. },
             net: None,
             skip: None,
+            mitre: None,
         })
     }
 
     /// The same corner travelled the other way: the segments swap roles and the turn reverses.
     fn reversed(&self) -> Self {
-        Self { incoming: self.outgoing, outgoing: self.incoming, d1: scale(self.d2, -1.), d2: scale(self.d1, -1.), turn: -self.turn, ..self.clone() }
+        Self {
+            incoming: self.outgoing,
+            outgoing: self.incoming,
+            d1: scale(self.d2, -1.),
+            d2: scale(self.d1, -1.),
+            turn: -self.turn,
+            mitre: self.mitre.map(|m| Mitre { j1: m.j2, j2: m.j1, s_in: m.s_out, s_out: m.s_in, ..m }),
+            ..self.clone()
+        }
+    }
+
+    /// Exact vertex used for tangent placement (the virtual apex for a collapsed mitre).
+    fn vertex(&self) -> Vec2 {
+        self.mitre.map_or_else(|| float(self.at), |m| m.apex)
+    }
+
+    /// Joint point on the incoming segment (`j1` for a mitre, `at` for a sharp corner).
+    fn incoming_joint(&self) -> Point {
+        self.mitre.map_or(self.at, |m| m.j1)
+    }
+
+    /// Joint point on the outgoing segment (`j2` for a mitre, `at` for a sharp corner).
+    fn outgoing_joint(&self) -> Point {
+        self.mitre.map_or(self.at, |m| m.j2)
     }
 
     /// The angle the path turns through at this corner, in radians, strictly between 0 and π.
@@ -260,7 +306,7 @@ impl Corner {
     /// The centre of a tangent arc of `radius` inside this corner.
     fn centre(&self, radius: f64) -> Vec2 {
         let tangent = radius * (self.deflection() / 2.).tan();
-        add(sub(float(self.at), scale(self.d1, tangent)), scale(self.inward(), radius))
+        add(sub(self.vertex(), scale(self.d1, tangent)), scale(self.inward(), radius))
     }
 
     /// Arc sweep direction from the incoming to the outgoing segment.
@@ -588,6 +634,257 @@ fn match_pairs(project: &Project, corners: &mut [Corner]) -> Result<Vec<Bend>, C
     Ok(bends)
 }
 
+/// Try collapsing two unskipped sharp corners sharing chamfer track `mitre_track` into one
+/// convex mitre corner when a tangent arc of `radius_nm` about their virtual apex spans the mitre.
+fn try_collapse_mitre(first: &Corner, second: &Corner, mitre_track: usize, radius_nm: f64) -> Option<Corner> {
+    if first.skip.is_some() || second.skip.is_some() || first.layer != second.layer || first.width_nm != second.width_nm || first.at == second.at {
+        return None;
+    }
+    let c1 = if first.outgoing.0 == mitre_track {
+        first.clone()
+    } else if first.incoming.0 == mitre_track {
+        first.reversed()
+    } else {
+        return None;
+    };
+    let c2 = if second.incoming.0 == mitre_track {
+        second.clone()
+    } else if second.outgoing.0 == mitre_track {
+        second.reversed()
+    } else {
+        return None;
+    };
+    if c1.incoming.0 == c2.outgoing.0 || c1.turn != c2.turn {
+        return None;
+    }
+    let denom = cross(c1.d1, c2.d2);
+    if denom * c1.turn <= 0. || denom.abs() <= PARALLEL_SINE {
+        return None;
+    }
+    let m_vec = vector(c1.at, c2.at);
+    let s_in = cross(m_vec, c2.d2) / denom;
+    let s_out = cross(c1.d1, m_vec) / denom;
+    if !s_in.is_finite() || !s_out.is_finite() || s_in <= 0. || s_out <= 0. {
+        return None;
+    }
+    let apex = add(float(c1.at), scale(c1.d1, s_in));
+    let at_point = rounded(apex);
+    if !crate::wire::valid_point(&at_point) {
+        return None;
+    }
+    let deflection = denom.abs().atan2(dot(c1.d1, c2.d2));
+    let tangent = radius_nm * (deflection / 2.).tan();
+    if tangent < s_in - MIN_REMAINING_NM || tangent < s_out - MIN_REMAINING_NM {
+        return None;
+    }
+    let mut corner = Corner {
+        at: at_point,
+        layer: c1.layer,
+        width_nm: c1.width_nm,
+        incoming: c1.incoming,
+        outgoing: c2.outgoing,
+        d1: c1.d1,
+        d2: c2.d2,
+        turn: c1.turn,
+        net: c1.net,
+        skip: None,
+        mitre: Some(Mitre { track: mitre_track, apex, j1: c1.at, j2: c2.at, s_in, s_out, length_nm: norm(m_vec) }),
+    };
+    if (corner.outgoing.1.x_nm, corner.outgoing.1.y_nm) < (corner.incoming.1.x_nm, corner.incoming.1.y_nm) {
+        corner = corner.reversed();
+    }
+    Some(corner)
+}
+
+/// Collapse selected convex mitres (A -- M -- B) into single corners when the requested tangent
+/// arc spans M. Paired conductors collapse only when both conductors of a parallel bend collapse
+/// together so pair matching and constant pitch stay intact.
+fn collapse_mitres(tracks: &[Track], corners: &mut Vec<Corner>, bends: &mut Vec<Bend>, radius: Radius) {
+    let mut pair_corner: BTreeSet<usize> = BTreeSet::new();
+    for bend in bends.iter() {
+        pair_corner.insert(bend.inner);
+        pair_corner.insert(bend.outer);
+    }
+
+    // Group unskipped non-pair corners by each track index they touch.
+    let mut by_track: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    for (index, corner) in corners.iter().enumerate() {
+        if corner.skip.is_some() || pair_corner.contains(&index) {
+            continue;
+        }
+        by_track.entry(corner.incoming.0).or_default().push(index);
+        by_track.entry(corner.outgoing.0).or_default().push(index);
+    }
+
+    let mut single_candidates: Vec<(f64, usize, usize, usize, Corner)> = Vec::new();
+    for (mitre_track, indices) in by_track {
+        if indices.len() != 2 || indices[0] == indices[1] {
+            continue;
+        }
+        let (a, b) = (indices[0], indices[1]);
+        let r = radius.for_width(corners[a].width_nm);
+        if let Some(collapsed) = try_collapse_mitre(&corners[a], &corners[b], mitre_track, r) {
+            let length = norm(vector(tracks[mitre_track].start, tracks[mitre_track].end));
+            single_candidates.push((length, mitre_track, a, b, collapsed));
+        }
+    }
+    single_candidates.sort_by(|x, y| x.0.total_cmp(&y.0).then_with(|| x.1.cmp(&y.1)));
+
+    // Also check consecutive parallel pair bends that share mitre tracks on both conductors.
+    let mut bends_by_inner_track: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    for (bend_idx, bend) in bends.iter().enumerate() {
+        let inner = &corners[bend.inner];
+        bends_by_inner_track.entry(inner.incoming.0).or_default().push(bend_idx);
+        bends_by_inner_track.entry(inner.outgoing.0).or_default().push(bend_idx);
+    }
+    struct PairMitreCandidate {
+        length: f64,
+        inner_mitre: usize,
+        outer_mitre: usize,
+        b1: usize,
+        b2: usize,
+        inner: Corner,
+        outer: Corner,
+        pitch_nm: f64,
+    }
+    struct AddedPairMitre {
+        inner: Corner,
+        outer: Corner,
+        pair: Uuid,
+        name: String,
+        pitch_nm: f64,
+        positive_outer: bool,
+    }
+    let mut pair_candidates: Vec<PairMitreCandidate> = Vec::new();
+    for (inner_mitre, list) in bends_by_inner_track {
+        if list.len() != 2 || list[0] == list[1] {
+            continue;
+        }
+        let (b1, b2) = (list[0], list[1]);
+        if bends[b1].pair != bends[b2].pair || bends[b1].positive_outer != bends[b2].positive_outer {
+            continue;
+        }
+        let (o1, o2) = (&corners[bends[b1].outer], &corners[bends[b2].outer]);
+        let outer_mitre = [o1.incoming.0, o1.outgoing.0].into_iter().find(|t| *t == o2.incoming.0 || *t == o2.outgoing.0);
+        let Some(outer_mitre) = outer_mitre else { continue };
+        let r_in = radius.for_width(corners[bends[b1].inner].width_nm);
+        let pitch = (bends[b1].pitch_nm + bends[b2].pitch_nm) / 2.;
+        let Some(c_in) = try_collapse_mitre(&corners[bends[b1].inner], &corners[bends[b2].inner], inner_mitre, r_in) else {
+            continue;
+        };
+        let Some(c_out_raw) = try_collapse_mitre(o1, o2, outer_mitre, r_in + pitch) else {
+            continue;
+        };
+        let Some((c_out, new_pitch, second_inner)) = partner(&c_in, &c_out_raw) else {
+            continue;
+        };
+        if second_inner {
+            continue;
+        }
+        let length = norm(vector(tracks[inner_mitre].start, tracks[inner_mitre].end));
+        pair_candidates.push(PairMitreCandidate { length, inner_mitre, outer_mitre, b1, b2, inner: c_in, outer: c_out, pitch_nm: new_pitch });
+    }
+    pair_candidates.sort_by(|x, y| x.length.total_cmp(&y.length).then_with(|| x.inner_mitre.cmp(&y.inner_mitre)));
+
+    let mut consumed_corners: BTreeSet<usize> = BTreeSet::new();
+    let mut mitre_tracks: BTreeSet<usize> = BTreeSet::new();
+    let mut leg_tracks: BTreeSet<usize> = BTreeSet::new();
+    let mut added_singles: Vec<Corner> = Vec::new();
+    for (_, mitre_track, a, b, collapsed) in single_candidates {
+        let (leg_a, leg_b) = (collapsed.incoming.0, collapsed.outgoing.0);
+        if consumed_corners.contains(&a)
+            || consumed_corners.contains(&b)
+            || leg_tracks.contains(&mitre_track)
+            || mitre_tracks.contains(&leg_a)
+            || mitre_tracks.contains(&leg_b)
+        {
+            continue;
+        }
+        consumed_corners.insert(a);
+        consumed_corners.insert(b);
+        mitre_tracks.insert(mitre_track);
+        leg_tracks.insert(leg_a);
+        leg_tracks.insert(leg_b);
+        added_singles.push(collapsed);
+    }
+
+    let mut consumed_bends: BTreeSet<usize> = BTreeSet::new();
+    let mut added_pairs: Vec<AddedPairMitre> = Vec::new();
+    for cand in pair_candidates {
+        let ids = [bends[cand.b1].inner, bends[cand.b2].inner, bends[cand.b1].outer, bends[cand.b2].outer];
+        let legs = [cand.inner.incoming.0, cand.inner.outgoing.0, cand.outer.incoming.0, cand.outer.outgoing.0];
+        if consumed_bends.contains(&cand.b1)
+            || consumed_bends.contains(&cand.b2)
+            || ids.iter().any(|i| consumed_corners.contains(i))
+            || leg_tracks.contains(&cand.inner_mitre)
+            || leg_tracks.contains(&cand.outer_mitre)
+            || legs.iter().any(|t| mitre_tracks.contains(t))
+        {
+            continue;
+        }
+        consumed_bends.insert(cand.b1);
+        consumed_bends.insert(cand.b2);
+        consumed_corners.extend(ids);
+        mitre_tracks.insert(cand.inner_mitre);
+        mitre_tracks.insert(cand.outer_mitre);
+        leg_tracks.extend(legs);
+        added_pairs.push(AddedPairMitre {
+            inner: cand.inner,
+            outer: cand.outer,
+            pair: bends[cand.b1].pair,
+            name: bends[cand.b1].name.clone(),
+            pitch_nm: cand.pitch_nm,
+            positive_outer: bends[cand.b1].positive_outer,
+        });
+    }
+
+    if consumed_corners.is_empty() {
+        return;
+    }
+
+    // Rebuild corners and remap bend indices deterministically.
+    let mut remap: BTreeMap<usize, usize> = BTreeMap::new();
+    let mut next_corners: Vec<Corner> = Vec::with_capacity(corners.len() - consumed_corners.len() + added_singles.len() + added_pairs.len() * 2);
+    for (old_idx, corner) in corners.drain(..).enumerate() {
+        if !consumed_corners.contains(&old_idx) {
+            remap.insert(old_idx, next_corners.len());
+            next_corners.push(corner);
+        }
+    }
+    let mut next_bends: Vec<Bend> = Vec::new();
+    for (old_bend, bend) in bends.drain(..).enumerate() {
+        if !consumed_bends.contains(&old_bend) {
+            next_bends.push(Bend { inner: remap[&bend.inner], outer: remap[&bend.outer], ..bend });
+        }
+    }
+    next_corners.extend(added_singles);
+    for added in added_pairs {
+        let inner = next_corners.len();
+        next_corners.push(added.inner);
+        let outer = next_corners.len();
+        next_corners.push(added.outer);
+        next_bends.push(Bend { pair: added.pair, name: added.name, inner, outer, pitch_nm: added.pitch_nm, positive_outer: added.positive_outer });
+    }
+
+    // Restore deterministic board order and remap bend indices to match.
+    let mut order: Vec<usize> = (0..next_corners.len()).collect();
+    order.sort_by_key(|&i| {
+        let c = &next_corners[i];
+        (c.layer, c.at.x_nm, c.at.y_nm, c.incoming.0, c.outgoing.0)
+    });
+    let mut inv = vec![0; next_corners.len()];
+    for (new_idx, &old_idx) in order.iter().enumerate() {
+        inv[old_idx] = new_idx;
+    }
+    let mut slots: Vec<Option<Corner>> = next_corners.into_iter().map(Some).collect();
+    *corners = order.into_iter().filter_map(|old_idx| slots[old_idx].take()).collect();
+    for bend in &mut next_bends {
+        bend.inner = inv[bend.inner];
+        bend.outer = inv[bend.outer];
+    }
+    *bends = next_bends;
+}
+
 /// Refuse a pair corner without a parallel partner on the other conductor.
 fn no_partner(corner: &Corner, pair: &str) -> CommandError {
     CommandError::InvalidValue {
@@ -723,7 +1020,7 @@ fn plan_kept_arc(
     keep: Keep,
     id: Uuid,
 ) -> Result<Planned, CommandError> {
-    let vertex = float(corner.at);
+    let vertex = corner.vertex();
     let back = dot(sub(centre, vertex), corner.d1);
     let ahead = dot(sub(centre, vertex), corner.d2);
     let (t_in, t_out) = (add(vertex, scale(corner.d1, back)), add(vertex, scale(corner.d2, ahead)));
@@ -761,8 +1058,18 @@ fn plan_kept_arc(
             ),
         });
     }
-    let consumed = (norm(vector(start, corner.at)), norm(vector(corner.at, end)));
-    Ok(Planned { corner: corner.clone(), radius_nm: radius, offset_nm: offset, arc, replaced_nm: consumed.0 + consumed.1, consumed })
+    let (consumed, replaced_nm) = match corner.mitre {
+        Some(mitre) => {
+            let c_in = dot(vector(start, mitre.j1), corner.d1);
+            let c_out = dot(vector(mitre.j2, end), corner.d2);
+            ((c_in.max(0.), c_out.max(0.)), (c_in + mitre.length_nm + c_out).max(0.))
+        }
+        None => {
+            let consumed = (norm(vector(start, corner.at)), norm(vector(corner.at, end)));
+            (consumed, consumed.0 + consumed.1)
+        }
+    };
+    Ok(Planned { corner: corner.clone(), radius_nm: radius, offset_nm: offset, arc, replaced_nm, consumed })
 }
 
 /// Refuse a radius below half the track width, where the inside edge of the arc would fold over.
@@ -887,6 +1194,9 @@ struct Cut {
     /// The arc's radius: the requested one plus `offset_nm`.
     radius_nm: f64,
     offset_nm: f64,
+    /// Part of `length_nm` that does not scale with the requested radius (outer pair offset minus
+    /// any mitre chamfer setback already removed before the joint).
+    fixed_nm: f64,
 }
 
 /// The refusal for a segment of `length_nm` whose corners need more than that, with the largest
@@ -894,8 +1204,8 @@ struct Cut {
 fn does_not_fit(length_nm: f64, cuts: &[Cut], requested: Radius, who: &str) -> CommandError {
     let needed: f64 = cuts.iter().map(|cut| cut.length_nm).sum();
     // Each cut grows with its arc's radius, of which only the requested part can change.
-    let fixed: f64 = cuts.iter().map(|cut| cut.length_nm * cut.offset_nm / cut.radius_nm).sum();
-    let share = (length_nm - fixed) / (needed - fixed);
+    let fixed: f64 = cuts.iter().map(|cut| cut.fixed_nm).sum();
+    let share = if (needed - fixed).abs() > 1e-6 { (length_nm - fixed) / (needed - fixed) } else { 0. };
     let asked = cuts.first().map_or(0., |cut| cut.radius_nm - cut.offset_nm);
     let (request, largest) = match requested {
         Radius::Nm(nm) => (format!("radius {nm} nm"), format!("{:.0} nm", (asked * share + 0.01).floor())),
@@ -931,7 +1241,14 @@ fn check_room(tracks: &[Vec<Track>; 2], bends: &[[Corner; 2]], radius_nm: i64, n
             let offset_nm = if (member == 1) == second_inner { 0. } else { norm(across) * half.cos() };
             let radius = radius_nm as f64 + offset_nm;
             for segment in [corner.incoming.0, corner.outgoing.0] {
-                cuts[member].entry(segment).or_default().push(Cut { at: corner.at, length_nm: radius * half.tan(), radius_nm: radius, offset_nm });
+                let cut_nm = radius * half.tan();
+                cuts[member].entry(segment).or_default().push(Cut {
+                    at: corner.at,
+                    length_nm: cut_nm,
+                    radius_nm: radius,
+                    offset_nm,
+                    fixed_nm: cut_nm * offset_nm / radius,
+                });
             }
         }
     }
@@ -972,34 +1289,71 @@ fn shorten(
     remainders: Remainders,
     name: impl Fn(&Track) -> String,
 ) -> Result<(Vec<Track>, BTreeMap<usize, f64>), CommandError> {
-    let mut ends: BTreeMap<usize, Vec<(Point, Point, f64, &Planned)>> = BTreeMap::new();
+    struct EndCut<'a> {
+        joint: Point,
+        corner_at: Point,
+        tangent: Point,
+        consumed_nm: f64,
+        fixed_nm: f64,
+        plan: &'a Planned,
+    }
+    let mut ends: BTreeMap<usize, Vec<EndCut<'_>>> = BTreeMap::new();
+    let mut mitre_dropped: BTreeSet<usize> = BTreeSet::new();
     for plan in planned {
-        ends.entry(plan.corner.incoming.0).or_default().push((plan.corner.at, plan.arc.start, plan.consumed.0, plan));
-        ends.entry(plan.corner.outgoing.0).or_default().push((plan.corner.at, plan.arc.end, plan.consumed.1, plan));
+        let tangent = plan.radius_nm * (plan.corner.deflection() / 2.).tan();
+        let (fixed_in, fixed_out) = match plan.corner.mitre {
+            Some(mitre) => {
+                mitre_dropped.insert(mitre.track);
+                (tangent * plan.offset_nm / plan.radius_nm - mitre.s_in, tangent * plan.offset_nm / plan.radius_nm - mitre.s_out)
+            }
+            None => (plan.consumed.0 * plan.offset_nm / plan.radius_nm, plan.consumed.1 * plan.offset_nm / plan.radius_nm),
+        };
+        ends.entry(plan.corner.incoming.0).or_default().push(EndCut {
+            joint: plan.corner.incoming_joint(),
+            corner_at: plan.corner.at,
+            tangent: plan.arc.start,
+            consumed_nm: plan.consumed.0,
+            fixed_nm: fixed_in,
+            plan,
+        });
+        ends.entry(plan.corner.outgoing.0).or_default().push(EndCut {
+            joint: plan.corner.outgoing_joint(),
+            corner_at: plan.corner.at,
+            tangent: plan.arc.end,
+            consumed_nm: plan.consumed.1,
+            fixed_nm: fixed_out,
+            plan,
+        });
     }
     let mut next = tracks.to_vec();
     let mut dropped = BTreeMap::new();
     for (&index, cuts) in &ends {
         let original = &tracks[index];
         let track = &mut next[index];
-        for &(vertex, tangent, _, _) in cuts {
-            if original.start == vertex {
-                track.start = tangent;
+        for cut in cuts {
+            if original.start == cut.joint {
+                track.start = cut.tangent;
             } else {
-                track.end = tangent;
+                track.end = cut.tangent;
             }
         }
         let along = dot(vector(track.start, track.end), vector(original.start, original.end));
         let rest = norm(vector(track.start, track.end));
         let meeting = match cuts.as_slice() {
-            [(.., first), (.., second)] => meeting_tolerance(norm(vector(original.start, original.end)), first.radius_nm + second.radius_nm),
+            [first, second] => meeting_tolerance(norm(vector(original.start, original.end)), first.plan.radius_nm + second.plan.radius_nm),
             _ => MIN_REMAINING_NM,
         };
         let meeting = meeting.min((original.width_nm as f64 / 4.).max(MIN_REMAINING_NM));
         if along < 0. && rest > meeting {
             let cuts: Vec<Cut> = cuts
                 .iter()
-                .map(|(at, _, cut, plan)| Cut { at: *at, length_nm: *cut, radius_nm: plan.radius_nm, offset_nm: plan.offset_nm })
+                .map(|cut| Cut {
+                    at: cut.corner_at,
+                    length_nm: cut.consumed_nm,
+                    radius_nm: cut.plan.radius_nm,
+                    offset_nm: cut.plan.offset_nm,
+                    fixed_nm: cut.fixed_nm,
+                })
                 .collect();
             return Err(does_not_fit(norm(vector(original.start, original.end)), &cuts, requested, &name(original)));
         }
@@ -1008,6 +1362,9 @@ fn shorten(
         if may_drop && rest <= meeting {
             dropped.insert(index, if along < 0. { -rest } else { rest });
         }
+    }
+    for index in mitre_dropped {
+        dropped.entry(index).or_insert(0.);
     }
     let mut index = 0..;
     next.retain(|_| index.next().is_none_or(|index| !dropped.contains_key(&index)));
@@ -1019,8 +1376,9 @@ struct Outcome {
     next: Project,
     report: Value,
     added: Vec<Uuid>,
-    /// Each new arc with the corner it rounds and the segments it joins.
-    arcs: Vec<(Uuid, Point, [Uuid; 2])>,
+    /// Each new arc with the corner it rounds and the source segments it replaces (two for a sharp
+    /// corner, three including the chamfer segment for a converted mitre).
+    arcs: Vec<(Uuid, Point, Vec<Uuid>)>,
     removed: BTreeSet<Uuid>,
 }
 
@@ -1048,7 +1406,8 @@ fn plan(project: &Project, view: BoardView<'_>, selected: &[Uuid], radius: Radiu
             corner.net = presentation.copper.tracks.get(&id).and_then(|island| presentation.net_ids.get(*island).copied().flatten());
         }
     }
-    let bends = match_pairs(project, &mut corners)?;
+    let mut bends = match_pairs(project, &mut corners)?;
+    collapse_mitres(tracks, &mut corners, &mut bends, radius);
     let skipped = skipped_joints(&corners, &rest);
     if corners.iter().all(|corner| corner.skip.is_some()) {
         let detail =
@@ -1110,8 +1469,16 @@ fn plan(project: &Project, view: BoardView<'_>, selected: &[Uuid], radius: Radiu
         board.local_nets = Arc::new(nets);
     }
     let report = report(&planned, &corners, &bends, &skipped, radius, &removed, tracks);
-    let arcs =
-        planned.iter().map(|plan| (plan.arc.id, plan.corner.at, [tracks[plan.corner.incoming.0].id, tracks[plan.corner.outgoing.0].id])).collect();
+    let arcs = planned
+        .iter()
+        .map(|plan| {
+            let mut sources = vec![tracks[plan.corner.incoming.0].id, tracks[plan.corner.outgoing.0].id];
+            if let Some(mitre) = plan.corner.mitre {
+                sources.insert(1, tracks[mitre.track].id);
+            }
+            (plan.arc.id, plan.corner.at, sources)
+        })
+        .collect();
     Ok(Outcome { next, report, added: planned.iter().map(|plan| plan.arc.id).collect(), arcs, removed })
 }
 
@@ -1134,7 +1501,7 @@ fn report(
         .iter()
         .map(|plan| {
             let length = plan.arc.length_nm().unwrap_or_default();
-            json!({
+            let mut row = json!({
                 "at": plan.corner.at,
                 "layer": plan.corner.layer,
                 "tracks": [tracks[plan.corner.incoming.0].id, tracks[plan.corner.outgoing.0].id],
@@ -1148,7 +1515,11 @@ fn report(
                 "length_nm": length,
                 "replaced_length_nm": plan.replaced_nm.round() as i64,
                 "length_change_nm": length - plan.replaced_nm.round() as i64,
-            })
+            });
+            if let Some(mitre) = plan.corner.mitre {
+                row["mitre"] = json!(tracks[mitre.track].id);
+            }
+            row
         })
         .collect();
     let mut pairs: BTreeMap<Uuid, (String, Vec<Value>, i64)> = BTreeMap::new();
@@ -1194,7 +1565,7 @@ fn object_name(name: &str) -> String {
 
 /// Refuse a new arc that enters a footprint area forbidding tracks, naming its corner. An arc on
 /// the net of a pad the area allows may enter.
-fn refuse_keepouts(after: BoardView<'_>, arcs: &[(Uuid, Point, [Uuid; 2])]) -> Result<(), CommandError> {
+fn refuse_keepouts(after: BoardView<'_>, arcs: &[(Uuid, Point, Vec<Uuid>)]) -> Result<(), CommandError> {
     let added = super::footprint_rule_area::AddedCopper::new(after);
     let refused = match added.refuse(&arcs.iter().map(|(id, _, _)| *id).collect()) {
         Err(CommandError::InvalidParams(message)) => message,
@@ -1224,7 +1595,7 @@ fn refuse_keepouts(after: BoardView<'_>, arcs: &[(Uuid, Point, [Uuid; 2])]) -> R
 fn check_candidate(
     before: BoardView<'_>,
     after: BoardView<'_>,
-    arcs: &[(Uuid, Point, [Uuid; 2])],
+    arcs: &[(Uuid, Point, Vec<Uuid>)],
     removed: &BTreeSet<Uuid>,
 ) -> Result<(), CommandError> {
     use super::clearance::BoardGeometry;
