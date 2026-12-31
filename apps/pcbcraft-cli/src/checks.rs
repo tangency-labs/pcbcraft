@@ -325,7 +325,7 @@ fn electrical(session: &mut Session) -> Result<Checked, String> {
     }
     // One finding covers a net, so the line names its names and the first anchor gives the place.
     for finding in report.multiple_net_names().into_iter().flat_map(|report| &report.findings) {
-        let what = format!("net {} carries {}", finding.net_name, finding.names.join(", "));
+        let what = format!("net {} ({}) carries {}", finding.net_name, finding.resolution, finding.names.join(", "));
         add(finding.severity, finding.rule, &what, finding.anchors.first().map(|anchor| (anchor.sheet, anchor.at)));
     }
     let ratings = report.voltage_rating();
@@ -337,6 +337,22 @@ fn electrical(session: &mut Session) -> Result<Checked, String> {
         let what = format!("net {}, {pins} without a pull resistor", finding.net_name);
         let at = finding.open_pins.iter().flat_map(|pin| &pin.appearances).next();
         add(finding.severity, finding.rule, &what, at.map(|shown| (shown.sheet, shown.at)));
+    }
+    for finding in report.single_pin_net().into_iter().flat_map(|report| &report.findings) {
+        let what = format!("net {}, only one pin", finding.net_name);
+        let at = finding.pins.iter().flat_map(|pin| &pin.appearances).next();
+        add(finding.severity, finding.rule, &what, at.map(|shown| (shown.sheet, shown.at)));
+    }
+    for finding in report.passive_only_net().into_iter().flat_map(|report| &report.findings) {
+        let pins = counted(finding.total_pins, "passive pin");
+        let what = format!("net {}, {pins} only", finding.net_name);
+        let at = finding.pins.iter().flat_map(|pin| &pin.appearances).next();
+        add(finding.severity, finding.rule, &what, at.map(|shown| (shown.sheet, shown.at)));
+    }
+    for finding in report.label_names().into_iter().flat_map(|report| &report.findings) {
+        let what = finding.names.iter().map(|name| name.name.as_str()).collect::<Vec<_>>().join(", ");
+        let at = finding.names.iter().flat_map(|name| &name.placements).next().map(|at| (at.sheet, at.at));
+        add(finding.severity, finding.rule, &what, at);
     }
     let unlisted = report.total_findings.saturating_sub(found.len());
     found.sort_by_key(|(severity, _)| *severity != "error");

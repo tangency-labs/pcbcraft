@@ -689,7 +689,7 @@ fn stored_zone_layer_lists_are_canonical() {
     }
     let min_width = decode(&multi, &multi_board, &|b: &mut Value| b["format"] = json!("pcbcraft-board/69"));
     let error = min_width.unwrap_err();
-    assert!(error.contains("layers list requires board format 70, 75 or 79–101"), "format 69 keeps one layer per zone: {error}");
+    assert!(error.contains("layers list requires board format 70, 75 or 79–102"), "format 69 keeps one layer per zone: {error}");
 }
 
 /// Whether a command's published top-level `required`, `oneOf` and `not` accept `params`.
@@ -768,6 +768,122 @@ fn zone_layer_selectors_match_the_published_schema() {
     let original = s.snapshot().unwrap();
     assert!(matches!(edit(&mut s, SET_ZONE, refused), Err(CommandError::InvalidParams(_))));
     assert!(Arc::ptr_eq(&original, &s.snapshot().unwrap()));
+}
+
+/// An outline or hole a few nanometres across is refused before it reaches the fill, where one
+/// such zone made every pour on the board unavailable (#1967). A long thin outline that encloses
+/// enough area is accepted.
+#[test]
+fn outlines_too_small_to_fill_are_refused() {
+    let p = |x_nm: i64, y_nm: i64| Point { x_nm, y_nm };
+    let tiny = [p(5_000_000, 5_000_000), p(5_000_002, 5_000_000), p(5_000_000, 5_000_002)];
+    let refusal = validate_outline(&tiny).unwrap_err();
+    assert!(refusal.contains("at least 1 µm²"), "{refusal}");
+    assert!(validate_outline(&[p(0, 0), p(999, 0), p(999, 999), p(0, 999)]).is_err());
+    assert!(validate_outline(&[p(0, 0), p(1_000, 0), p(1_000, 1_000), p(0, 1_000)]).is_ok());
+    assert!(validate_outline(&[p(0, 0), p(10_000_000, 0), p(5_000_000, 1)]).is_ok());
+    let exterior = [p(0, 0), p(20_000_000, 0), p(20_000_000, 20_000_000), p(0, 20_000_000)];
+    let hole = vec![p(5_000_000, 5_000_000), p(5_000_002, 5_000_000), p(5_000_000, 5_000_002)];
+    assert!(material(&exterior, &[hole]).unwrap_err().contains("at least 1 µm²"));
+
+    let mut s = fixture();
+    let mut params = add_params(&s);
+    params["points"] = json!(tiny);
+    let revision = s.revision();
+    let refused = edit(&mut s, ADD_ZONE, params);
+    assert!(matches!(&refused, Err(CommandError::InvalidParams(reason)) if reason.contains("1 µm²")), "{refused:?}");
+    assert_eq!(s.revision(), revision);
+}
+
+/// Draw a straight 20 mm Board Outline around [`points`], which a pour needs.
+fn outline_board(s: &mut Session) {
+    let p = s.project().unwrap();
+    let board = p.board_view(p.board_target().unwrap()).unwrap();
+    let layer = board.layers().into_iter().find(|l| l.purpose == super::super::setup::LayerPurpose::Outline).unwrap().id;
+    let [low, high] = [-5_000_000, 15_000_000];
+    let corners = [(low, low), (high, low), (high, high), (low, high)].map(|(x_nm, y_nm)| Point { x_nm, y_nm });
+    edit(s, crate::ADD_DRAWING, json!({"layer":layer,"points":corners,"closed":true})).unwrap();
+}
+
+/// A board saved before the minimum area opens with its small rings unchanged, still pours, takes
+/// other edits and can be repaired: a large keepout and a large zone each with one tiny hole. An
+/// edit that adds another small ring is refused, naming the zone.
+#[test]
+fn a_saved_board_with_tiny_holes_opens_and_can_be_repaired() {
+    let p = |x_nm: i64, y_nm: i64| Point { x_nm, y_nm };
+    let square = |x: i64, y: i64, size: i64| vec![p(x, y), p(x + size, y), p(x + size, y + size), p(x, y + size)];
+    let mut s = fixture();
+    outline_board(&mut s);
+    let params = add_params(&s);
+    edit(&mut s, ADD_ZONE, params).unwrap();
+    let mut project = s.snapshot().unwrap().as_ref().clone();
+    let tiny = square(5_000_000, 5_000_000, 500);
+    let board = Arc::make_mut(&mut project.board);
+    let layer = board.zones[0].layers[0];
+    board.zones[0].holes = vec![tiny.clone()];
+    let keepout = PourKeepout {
+        name: "Antenna".into(),
+        layers: vec![layer],
+        points: square(1_000_000, 1_000_000, 3_000_000),
+        holes: vec![square(2_000_000, 2_000_000, 500)],
+    };
+    board.pour_keepouts = vec![keepout.clone()];
+    let saved = encode_documents(Arc::new(project)).unwrap();
+
+    let opened = decode_documents(&saved).unwrap();
+    assert_eq!(encode_documents(opened.clone()).unwrap(), saved, "an unchanged save keeps every byte");
+    assert_eq!(opened.board.pour_keepouts, vec![keepout.clone()]);
+    crate::board::fill::compute(opened.boards().next().unwrap()).unwrap();
+    s.open_snapshot(opened);
+    let zone = s.project().unwrap().board.zones[0].id;
+
+    let other = add_params(&s);
+    edit(&mut s, ADD_ZONE, other).unwrap();
+    assert_eq!(s.project().unwrap().board.pour_keepouts, vec![keepout]);
+    let mut project = s.project().unwrap().clone();
+    let changed = Arc::make_mut(&mut project.board).zones.iter_mut().find(|z| z.id == zone).unwrap();
+    changed.holes = vec![square(6_000_000, 6_000_000, 500)];
+    let refused = s.change(project).unwrap_err().to_string();
+    assert!(refused.contains(&zone.to_string()) && refused.contains("at least 1 µm²"), "{refused}");
+
+    let mut project = s.project().unwrap().clone();
+    Arc::make_mut(&mut project.board).zones.iter_mut().find(|z| z.id == zone).unwrap().holes.clear();
+    s.change(project).unwrap();
+}
+
+/// A saved zone outline too small for the planar kernel no longer blocks opening the board. The
+/// pour error names the zone, and deleting it brings the other pours back.
+#[test]
+fn a_saved_tiny_zone_can_be_deleted_to_restore_the_pours() {
+    let p = |x_nm: i64, y_nm: i64| Point { x_nm, y_nm };
+    let mut s = fixture();
+    outline_board(&mut s);
+    for _ in 0..2 {
+        let params = add_params(&s);
+        edit(&mut s, ADD_ZONE, params).unwrap();
+    }
+    let mut project = s.snapshot().unwrap().as_ref().clone();
+    let tiny = &mut Arc::make_mut(&mut project.board).zones[0];
+    tiny.points = vec![p(5_000_000, 5_000_000), p(5_000_002, 5_000_000), p(5_000_000, 5_000_002)];
+    let id = tiny.id;
+    s.open_snapshot(decode_documents(&encode_documents(Arc::new(project)).unwrap()).unwrap());
+    let fill = |s: &Session| crate::board::fill::compute(s.project().unwrap().boards().next().unwrap()).map(|fill| fill.zones.len());
+    let refused = fill(&s).unwrap_err().to_string();
+    assert!(refused.contains(&id.to_string()), "{refused}");
+    edit(&mut s, DELETE_ZONES, json!({"zones":[id]})).unwrap();
+    assert_eq!(fill(&s), Ok(1));
+}
+
+/// Only holes that leave out less than the minimum are dropped: a larger invalid hole stays, so
+/// its area is refused rather than silently filled in.
+#[test]
+fn only_negligible_holes_are_dropped() {
+    let p = |x_nm: i64, y_nm: i64| Point { x_nm, y_nm };
+    let bow = vec![p(0, 0), p(2_000_000, 2_000_000), p(2_000_000, 0), p(0, 2_000_000)];
+    let kept = vec![p(0, 0), p(1_000, 0), p(1_000, 1_000), p(0, 1_000)];
+    let mut holes = vec![vec![p(0, 0), p(2, 0), p(0, 2)], bow.clone(), vec![p(0, 0), p(3, 0), p(9, 0)], kept.clone()];
+    assert_eq!(drop_negligible_holes(&mut holes), 2);
+    assert_eq!(holes, [bow, kept]);
 }
 
 #[test]

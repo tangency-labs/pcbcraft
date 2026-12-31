@@ -328,7 +328,7 @@ fn item_table(
     let mut focused = false;
     egui::ScrollArea::vertical().id_salt("library_table_vertical").auto_shrink([false, false]).show(ui, |ui| {
         kit::table_custom(ui, "library_items", &columns, "No matching items", |ui, table| {
-            table.headers_resizable(ui, widths, |_, _| false);
+            crate::automation::resizable_headers(ui, table, "library_items", widths);
             if rows.is_empty() {
                 // The kit's empty note fills the remaining width. Keep it within the snapped header width.
                 ui.set_max_width(ui.min_size().x);
@@ -1159,6 +1159,7 @@ mod tests {
         let frame = |headers: &[&str], events: Vec<egui::Event>| {
             let input = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1200.0, 600.0))), events, ..Default::default() };
             let mut output = ctx.run_ui(input, |ui| {
+                crate::automation::begin(ui.ctx(), true);
                 ui.set_width(900.0);
                 table(ui, headers, &[], |_| {});
             });
@@ -1168,11 +1169,16 @@ mod tests {
             |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
         let name = || registry::rect_of("dialog:column:library_items:Name").expect("the Name column is published").width();
 
+        let live_divider = || {
+            let targets = crate::automation::targets(&ctx);
+            targets.iter().find(|target| target.name == "dialog:column_divider:library_items:0").map(|target| target.rect.center())
+        };
+
         frame(PINS, vec![]);
         let pins_before = name();
         frame(PARTS, vec![]);
         let before = name();
-        let divider = registry::rect_of("dialog:column_divider:library_items:0").expect("the Name divider is a live target").center();
+        let divider = live_divider().expect("the Name divider is a live target");
         let end = divider + vec2(80.0, 0.0);
         frame(PARTS, vec![egui::Event::PointerMoved(divider), button(divider, true)]);
         frame(PARTS, vec![egui::Event::PointerMoved(end)]);
@@ -1185,7 +1191,7 @@ mod tests {
         assert!((name() - pins_before).abs() <= 1.0, "the pin table keeps its own Name width");
 
         frame(PARTS, vec![]);
-        let divider = registry::rect_of("dialog:column_divider:library_items:0").unwrap().center();
+        let divider = live_divider().expect("the Name divider is still a live target");
         frame(PARTS, vec![egui::Event::PointerMoved(divider), button(divider, true)]);
         frame(PARTS, vec![button(divider, false)]);
         frame(PARTS, vec![button(divider, true)]);

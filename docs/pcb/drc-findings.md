@@ -6,9 +6,15 @@ A narrow track can pass the board minimum but fail its net class. To see why, re
 `{"value":250000,"limit":400000}` mean the track needs another 150,000 nm of
 width, even if the board minimum is only 150,000 nm. No message parsing is needed.
 
-The [version 1 output schema](../schemas/drc-report-v1.schema.json) describes the
-`pcb.check_design` result (`revision` and `design_check`). Use `#/$defs/report`
-for the inner report returned by a completed check job. Both `violations[]` and
+Validate a `pcb.check_design` result (`revision` and `design_check`) against the
+[version 1 schema](../schemas/drc-report-v1.schema.json) when `severities`, `kinds`
+and `nets` were omitted. Its `counts` and `total` cover the whole board. Supplying
+any list selects the [version 2 schema](../schemas/drc-report-v2.schema.json):
+`filter` echoes the criteria, `counts` and `total` describe matches, and `overall`
+reports the board-wide counts and pass status. Send `{"kinds":[]}` to get this
+summary without restricting the results. For saved reports, use v2 when `filter`
+is present and v1 otherwise. Use the corresponding `#/$defs/report` for the inner
+report returned by a completed check job. Both `violations[]` and
 `waived[].finding` use `#/$defs/finding`. The rule identifier describes a check,
 not a finding key, object address or saved rule UUID. Display `message` as text;
 `kind`, `at` (board nanometres), `items` and optional `nets` still refer to the
@@ -88,7 +94,9 @@ and the rule metadata is neither part of `measure` nor stored in a waiver.
 
 `total` and `counts` exclude waived findings. Each page lists up to 1,000
 violations and repeats waived findings separately. To continue, pass `next` as
-`after` with the same rules and `fingerprint`.
+`after` with the same rules, filter lists and `fingerprint`. Cursors have their own
+format version independent of the report schema. An incompatible `after` returns
+`invalid_params`; restart without the old cursor or fingerprint.
 
 Compare each page's `revision` with the first page, and restart from page one
 if `revision` changes, if `stale` is true, or after any session change

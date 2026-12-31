@@ -69,6 +69,43 @@ const GRID_SNAP_PX: f32 = 8.;
 /// Minimum screen half-width used to pick a thin track or small via.
 const PICK_PX: f32 = 4.;
 
+/// Adopted displacements captured at one exact prefix geometry, effective copper dimensions, and
+/// originating shove policy `(points, changes.len(), segment_widths, via_sizes, shove_mode)`.
+#[derive(Clone, Debug)]
+struct DisplacementSnapshot {
+    points: Vec<Point>,
+    changes: usize,
+    segment_widths: Vec<i64>,
+    via_sizes: (i64, i64),
+    shove_mode: Option<Mode>,
+    replacements: Vec<Replacement>,
+    via_moves: Vec<ViaMove>,
+}
+
+impl DisplacementSnapshot {
+    /// Create the initial empty snapshot anchored at the route's origin vertex.
+    fn origin(point: Point) -> Self {
+        Self {
+            points: vec![point],
+            changes: 0,
+            segment_widths: Vec::new(),
+            via_sizes: (0, 0),
+            shove_mode: None,
+            replacements: Vec::new(),
+            via_moves: Vec::new(),
+        }
+    }
+}
+
+/// Combine two optional shove policies, preferring `ShoveVias` over `Shove`.
+fn combine_shove_mode(a: Option<Mode>, b: Option<Mode>) -> Option<Mode> {
+    match (a, b) {
+        (Some(Mode::ShoveVias), _) | (_, Some(Mode::ShoveVias)) => Some(Mode::ShoveVias),
+        (Some(Mode::Shove), _) | (_, Some(Mode::Shove)) => Some(Mode::Shove),
+        _ => None,
+    }
+}
+
 /// Electrical identity of the route in progress, used for same-net mid-segment snapping and
 /// per-net loop-removal overrides.
 #[derive(Clone, Debug, Default)]
@@ -196,11 +233,16 @@ struct FinishPolicy {
 struct Draft {
     source: ViewInput,
     mode: Mode,
-    /// Backspace edits the fixed path without adopting a displacement for it.
-    shove_prefix_dirty: bool,
+    /// When Backspace splits a multi-segment shove adoption, stores the shove mode needed to
+    /// recompute displacements before extending or finishing the shortened prefix.
+    shove_prefix_dirty: Option<Mode>,
     merge_same_net: bool,
     replacements: Vec<Replacement>,
     via_moves: Vec<ViaMove>,
+    /// Per-adoption displacement snapshots for exact Backspace rollback.
+    displacement_history: Vec<DisplacementSnapshot>,
+    /// Leading vertices protected from `slid_prefix` after a mid-route mode switch.
+    locked_prefix: usize,
     /// Existing copper that stays emphasized until the draft ends.
     contact: Option<RouteContact>,
     /// Resolved net / copper island of this route for same-net snapping and per-net loop overrides.
@@ -379,6 +421,99 @@ impl Draft {
         edit
     }
 
+    /// Record a repaired split-prefix boundary before adopting the continuation that built on it.
+    fn adopt_repaired_prefix(&mut self, prefix: DisplacementSnapshot) {
+        let shape = (prefix.points.len(), prefix.changes);
+        if self.points.starts_with(&prefix.points) && shape <= (self.points.len(), self.changes.len()) {
+            self.displacement_history.retain(|entry| (entry.points.len(), entry.changes) < shape && prefix.points.starts_with(&entry.points));
+            self.displacement_history.push(prefix);
+        }
+    }
+
+    /// Resolve the effective width of each fixed segment under the current global width.
+    fn effective_segment_widths(&self, width_nm: i64) -> Vec<i64> {
+        self.segment_widths.clone().unwrap_or_else(|| vec![width_nm; self.points.len().saturating_sub(1)])
+    }
+
+    /// Record the adopted displacements at the current prefix geometry and effective dimensions for
+    /// exact Backspace rollback, invalidating any earlier snapshot whose vertices were moved by `slid_prefix`.
+    fn adopt_displacements(&mut self, replacements: Vec<Replacement>, via_moves: Vec<ViaMove>, sizes: (i64, i64, i64)) {
+        let shape = (self.points.len(), self.changes.len());
+        self.replacements = replacements.clone();
+        self.via_moves = via_moves.clone();
+        // A head-only repair adds no new leg. Combine its prior policy with the current mode so a
+        // repair performed in Walkaround retains the prior shove authority while a stronger shove
+        // mode at the same boundary is not discarded.
+        let current_shove = self.mode.shoves().then_some(self.mode);
+        let shove_mode = self
+            .displacement_history
+            .last()
+            .filter(|entry| entry.points == self.points && entry.changes == shape.1)
+            .map_or(current_shove, |entry| combine_shove_mode(entry.shove_mode, current_shove));
+        self.shove_prefix_dirty = None;
+        self.displacement_history.retain(|entry| (entry.points.len(), entry.changes) < shape && self.points.starts_with(&entry.points));
+        self.displacement_history.push(DisplacementSnapshot {
+            points: self.points.clone(),
+            changes: shape.1,
+            segment_widths: self.effective_segment_widths(sizes.0),
+            via_sizes: (sizes.1, sizes.2),
+            shove_mode,
+            replacements,
+            via_moves,
+        });
+    }
+
+    /// Clear all adopted displacements and reset history to the origin vertex.
+    fn reset_displacements(&mut self) {
+        self.replacements.clear();
+        self.via_moves.clear();
+        self.displacement_history.clear();
+        if let Some(&origin) = self.points.first() {
+            self.displacement_history.push(DisplacementSnapshot::origin(origin));
+        }
+        self.shove_prefix_dirty = None;
+    }
+
+    /// Roll displacements back to the latest snapshot matching a prefix of the retained path
+    /// and its current effective copper dimensions. Landing on an exact adoption boundary
+    /// (matching coordinates, via count, effective fixed segment widths, and via dimensions when
+    /// fixed vias exist) restores its snapshot cleanly; splitting a multi-segment adoption or
+    /// backing up onto a slid or resized prefix uses the prior valid displacements. Keep the
+    /// policy of resized boundaries for subsequent Backspaces, not the selected continuation mode.
+    fn rollback_displacements(&mut self, sizes: (i64, i64, i64)) {
+        let shape = (self.points.len(), self.changes.len());
+        if shape.0 <= 1 {
+            self.reset_displacements();
+            return;
+        }
+        let current_widths = self.effective_segment_widths(sizes.0);
+        let mut repair = self.shove_prefix_dirty;
+        while let Some(entry) = self.displacement_history.last() {
+            if (entry.points.len(), entry.changes) <= shape && self.points.starts_with(&entry.points) {
+                if (entry.points.len(), entry.changes) == shape {
+                    // The removed step contributes no copper, even if it moved a track or via.
+                    repair = None;
+                }
+                break;
+            }
+            // Inside a split adoption the remaining legs still belong to that adoption.
+            repair = entry.shove_mode;
+            self.displacement_history.pop();
+        }
+        for entry in self.displacement_history.iter().rev() {
+            if current_widths.starts_with(&entry.segment_widths) && (entry.changes == 0 || entry.via_sizes == (sizes.1, sizes.2)) {
+                self.replacements.clone_from(&entry.replacements);
+                self.via_moves.clone_from(&entry.via_moves);
+                self.shove_prefix_dirty = repair;
+                return;
+            }
+            repair = combine_shove_mode(repair, entry.shove_mode);
+        }
+        self.replacements.clear();
+        self.via_moves.clear();
+        self.shove_prefix_dirty = repair;
+    }
+
     /// Remove a clicked vertex and its automatic split vertices as a single routing step.
     fn back_vertex(&mut self) {
         if self.narrowed_steps.last().is_some_and(|end| *end + 1 == self.points.len()) {
@@ -387,6 +522,7 @@ impl Draft {
         } else {
             self.points.pop();
         }
+        self.locked_prefix = if self.points.len() <= 1 { 0 } else { self.locked_prefix.min(self.points.len()) };
         self.pending_contact = None;
         self.pending_preserve = false;
         self.preserved_segments.retain(|i| *i + 1 < self.points.len());
@@ -547,12 +683,8 @@ pub(super) struct State {
     preview_target: Option<(Point, bool)>,
     /// The end pad's centre that the previewed free point lies level with.
     lined_up: Option<Point>,
-    /// Last hovered route preview target and whether it snapped to copper, kept across pointer
-    /// exit so clicking the status-bar Place next section button acts on that preview.
-    last_preview: Option<(Point, bool)>,
     last_preview_net: RouteNet,
     preview_next_section: bool,
-    snap: Option<LatchedSnap>,
     snap_source: Option<ViewInput>,
     retry_route: Option<Draft>,
     last_route_head: Option<(ViewInput, String, Point)>,
@@ -650,10 +782,8 @@ impl Default for State {
             drag_policy: DragPolicy::Route(Mode::Highlight),
             preview_target: None,
             lined_up: None,
-            last_preview: None,
             last_preview_net: RouteNet::default(),
             preview_next_section: false,
-            snap: None,
             snap_source: None,
             retry_route: None,
             last_route_head: None,
@@ -825,19 +955,24 @@ impl State {
         self.corners
     }
 
-    /// Change this view's routing policy before fixing vertices. Existing plans and prepared
-    /// candidates are revoked together; a fixed prefix cannot silently change policy.
+    /// Change this view's routing mode. Existing plans and prepared candidates are revoked
+    /// together; an active route keeps its fixed prefix and already-adopted displacements.
     pub(super) fn select_mode(&mut self, mode: Mode) -> bool {
-        if !self.can_change_policy() {
+        if !self.can_change_mode() {
             return false;
         }
         self.mode = mode;
         self.planning.cancel();
         self.preparation.cancel();
         if let Some(draft) = &mut self.draft {
-            draft.mode = mode;
-            draft.replacements.clear();
-            draft.via_moves.clear();
+            if draft.points.len() <= 1 {
+                draft.mode = mode;
+                draft.locked_prefix = 0;
+                draft.reset_displacements();
+            } else if draft.mode != mode {
+                draft.mode = mode;
+                draft.locked_prefix = draft.locked_prefix.max(draft.points.len());
+            }
         }
         true
     }
@@ -851,8 +986,7 @@ impl State {
         self.preparation.cancel();
         if let Some(draft) = &mut self.draft {
             draft.merge_same_net = merge;
-            draft.replacements.clear();
-            draft.via_moves.clear();
+            draft.reset_displacements();
         }
         true
     }
@@ -892,13 +1026,14 @@ impl State {
             None
         }
     }
+    /// A held gesture or latched publication keeps its captured mode; an active route prefix
+    /// may switch mode for subsequent legs while keeping its fixed copper and displacements.
+    pub(super) fn can_change_mode(&self) -> bool {
+        self.segment.is_none() && self.moving.is_none() && !self.preparation.committing() && !self.planning.committing()
+    }
     /// A held gesture, fixed prefix or latched publication keeps its captured policy.
     pub(super) fn can_change_policy(&self) -> bool {
-        self.segment.is_none()
-            && self.moving.is_none()
-            && !self.preparation.committing()
-            && !self.planning.committing()
-            && self.draft.as_ref().is_none_or(|draft| draft.points.len() <= 1)
+        self.can_change_mode() && self.draft.as_ref().is_none_or(|draft| draft.points.len() <= 1)
     }
     /// Prefer the pending gesture to live first-section key and menu previews.
     fn first_only(&self) -> bool {
@@ -974,10 +1109,27 @@ impl State {
             })
         })
     }
+    /// Re-evaluate adopted displacements when copper dimensions change mid-route so a resized
+    /// shoved prefix is repaired under its retained shove policy rather than submitted stale.
+    fn sync_draft_dimensions(&mut self) {
+        let sizes = (self.width_nm, self.via_diameter_nm, self.via_drill_nm);
+        if let Some(draft) = &mut self.draft {
+            let before_dirty = draft.shove_prefix_dirty;
+            let before_replacements = draft.replacements.clone();
+            let before_via_moves = draft.via_moves.clone();
+            draft.rollback_displacements(sizes);
+            if draft.shove_prefix_dirty != before_dirty || draft.replacements != before_replacements || draft.via_moves != before_via_moves {
+                self.planning.cancel();
+                self.preparation.cancel();
+                self.planning.clear_contacts();
+            }
+        }
+    }
     /// Retain an explicit ribbon width across pickups until board/default-rule replacement.
     pub(super) fn select_width(&mut self, width: i64) {
         self.width_nm = width;
         self.width_override = Some(width);
+        self.sync_draft_dimensions();
     }
     /// The current paired via control explicitly chooses both operands independently of width.
     pub(super) fn select_via(&mut self, diameter: i64, drill: i64) {
@@ -985,6 +1137,7 @@ impl State {
         self.via_drill_nm = drill;
         self.via_diameter_override = Some(diameter);
         self.via_drill_override = Some(drill);
+        self.sync_draft_dimensions();
     }
     /// Adopt the contacted net's defaults once at route pickup, keeping geometry/rule traversal
     /// outside pointer-motion frames. Explicit dimensions retain priority and must meet hard
@@ -1114,8 +1267,7 @@ impl State {
         self.radius.reset();
         self.radius.active = false;
         self.last_route_head = None;
-        self.snap = None;
-        self.last_preview = None;
+        self.planning.clear_contacts();
         self.next_section_hovered = false;
         self.next_section_menu_hovered = false;
         self.planning.cancel();
@@ -1179,8 +1331,7 @@ impl State {
             return escaped;
         }
         self.last_route_head = None;
-        self.snap = None;
-        self.last_preview = None;
+        self.planning.clear_contacts();
         self.next_section_hovered = false;
         self.next_section_menu_hovered = false;
         self.planning.cancel();
@@ -1211,9 +1362,8 @@ impl State {
             return None;
         }
         self.draft = None;
-        self.snap = None;
+        self.planning.clear_contacts();
         self.preview_target = None;
-        self.last_preview = None;
         self.planning.cancel();
         self.preparation.cancel();
         self.retry_route = None;
@@ -1244,6 +1394,12 @@ impl State {
     #[cfg(test)]
     pub(crate) fn fixed_route_points(&self) -> Option<&[Point]> {
         self.draft.as_ref().map(|draft| draft.points.as_slice())
+    }
+
+    /// Fixed moves only, excluding speculative repairs and pointer previews.
+    #[cfg(test)]
+    pub(crate) fn fixed_replacements(&self) -> &[Replacement] {
+        self.draft.as_ref().map_or(&[], |draft| &draft.replacements)
     }
 
     /// Whether an existing track segment is actively being shaped/dragged.
@@ -1476,7 +1632,7 @@ impl State {
             self.last_route_head = None;
         }
         if self.snap_source != source {
-            self.snap = None;
+            self.planning.snap = None;
             self.snap_source = source;
         }
     }
@@ -1497,6 +1653,22 @@ impl State {
         (snapped.point, snapped.contact)
     }
 
+    /// Return the active draft paired with its authoritative snapping displacements for the
+    /// current posture and sizes. Returns `None` when no route draft is active; returns `Some`
+    /// with `displacements: None` when a dirty split prefix is still awaiting repair so callers
+    /// suppress displaced-copper snapping instead of falling back to stale geometry.
+    fn snap_draft(&self) -> Option<SnapDraft<'_>> {
+        let draft = self.draft.as_ref()?;
+        let sizes = (self.width_nm, self.via_diameter_nm, self.via_drill_nm);
+        Some(SnapDraft { draft, displacements: self.planning.snap_displacements(draft, self.bend(), sizes) })
+    }
+
+    /// Posture and size changes can invalidate the last repair before a new request is queued.
+    fn latched_snap(&self) -> Option<&LatchedSnap> {
+        let snap = self.planning.snap.as_ref()?;
+        self.snap_draft().is_none_or(|fixed| fixed.displacements.is_some()).then_some(snap)
+    }
+
     /// Read-only contact check matching ordinary routing's magnetic latch and `route_target`,
     /// used to give configured contact gestures precedence over automatic circle pickup.
     #[allow(clippy::too_many_arguments)]
@@ -1511,14 +1683,14 @@ impl State {
         draft: &Draft,
         connectivity: Option<&Connectivity>,
     ) -> bool {
-        if let Some(latched) = &self.snap
+        if let Some(latched) = self.latched_snap()
             && latched.layer == layer
             && draft.route_net.accepts_contact(&latched.contact, connectivity)
             && camera.screen(latched.point, rect).distance(pointer) <= SNAP_PX * 1.5
         {
             return true;
         }
-        route_target(pointer, camera, rect, view, layer, snap_to_grid, false, Some(&draft.route_net), connectivity).contact.is_some()
+        route_target(pointer, camera, rect, view, layer, snap_to_grid, false, self.snap_draft(), connectivity).contact.is_some()
     }
 
     /// Retain compatible nearby point contacts on this layer; body targets slide freely.
@@ -1531,14 +1703,14 @@ impl State {
         layer: &str,
         connectivity: Option<&Connectivity>,
     ) -> SnapResult {
-        if let Some(latched) = &self.snap
+        if let Some(latched) = self.latched_snap()
             && latched.layer == layer
             && self.draft.as_ref().is_none_or(|draft| draft.route_net.accepts_contact(&latched.contact, connectivity))
             && camera.screen(latched.point, rect).distance(pointer) <= SNAP_PX * 1.5
         {
             return SnapResult { point: latched.point, contact: Some(latched.contact.clone()), mid_segment: false };
         }
-        self.snap = (!candidate.mid_segment)
+        self.planning.snap = (!candidate.mid_segment)
             .then(|| {
                 candidate.contact.as_ref().map(|contact| LatchedSnap { layer: layer.to_owned(), point: candidate.point, contact: contact.clone() })
             })
@@ -1774,6 +1946,14 @@ fn copper_contact_at(view: BoardView<'_>, layer: &str, point: Point) -> Option<R
     None
 }
 
+/// Fixed copper only. A split prefix awaiting repair has no reliable straight tracks or via
+/// centers yet, but stationary pads and arcs remain valid targets.
+#[derive(Clone, Copy)]
+struct SnapDraft<'a> {
+    draft: &'a Draft,
+    displacements: Option<(&'a [Replacement], &'a [ViaMove])>,
+}
+
 /// Resolve the click target for a route. Nearby pads and track ends on its layer and through
 /// vias keep their exact positions. A new route can start along the body of any track on the
 /// active layer, and an active route snaps mid-segment strictly onto same-net tracks so nearby
@@ -1788,9 +1968,12 @@ fn route_target(
     layer: &str,
     snap_to_grid: bool,
     starting: bool,
-    active_net: Option<&RouteNet>,
+    draft: Option<SnapDraft<'_>>,
     connectivity: Option<&Connectivity>,
 ) -> SnapResult {
+    use std::collections::BTreeMap;
+
+    let active_net = draft.map(|d| &d.draft.route_net);
     let layer = Uuid::try_parse(layer).ok();
     let free = camera.unsnapped(pointer, rect);
     let pads = view.footprints().flat_map(|footprint| {
@@ -1809,16 +1992,27 @@ fn route_target(
             })
         })
     });
-    let tracks = view.tracks().iter().filter(|track| Some(track.layer) == layer);
+    // Only adopted copper is a target. The displayed plan may include a speculative tail
+    // that moves again as the pointer moves. Keep source IDs for connectivity on every leg.
+    let resolved = draft.is_none_or(|d| d.displacements.is_some());
+    let (replacements, via_moves) = draft.and_then(|d| d.displacements).unwrap_or_default();
+    let paths: BTreeMap<_, _> = replacements.iter().map(|r| (r.track, r.points.as_slice())).collect();
+    let centers: BTreeMap<_, _> = via_moves.iter().map(|m| (m.via, m.at)).collect();
+    let tracks = view.tracks().iter().filter(|track| resolved && Some(track.layer) == layer).flat_map(|track| {
+        let points = paths.get(&track.id).copied().unwrap_or_default();
+        let original = points.is_empty().then_some(track).cloned();
+        original.into_iter().chain(points.windows(2).map(move |leg| Track { start: leg[0], end: leg[1], ..*track }))
+    });
     let arcs = view.arc_tracks().iter().filter(|arc| Some(arc.layer) == layer).flat_map(|arc| arc_snap_points(arc).map(|point| (point, arc.id)));
     let ends = tracks.clone().flat_map(|track| [(track.start, track.id), (track.end, track.id)]).chain(arcs).filter_map(|(point, id)| {
         let distance = camera.screen(point, rect).distance(pointer);
         (distance <= SNAP_PX).then_some((distance, point, RouteContact::Copper(id)))
     });
-    let vias = view.vias().iter().filter_map(|via| {
-        let distance = camera.screen(via.at, rect).distance(pointer);
+    let vias = view.vias().iter().filter(|_| resolved).filter_map(|via| {
+        let at = centers.get(&via.id).copied().unwrap_or(via.at);
+        let distance = camera.screen(at, rect).distance(pointer);
         let radius = width_px(camera, rect, via.diameter_nm) / 2.;
-        (distance <= SNAP_PX.max(radius)).then_some((if distance <= radius { 0. } else { distance }, via.at, RouteContact::Copper(via.id)))
+        (distance <= SNAP_PX.max(radius)).then_some((if distance <= radius { 0. } else { distance }, at, RouteContact::Copper(via.id)))
     });
     // Filter before ranking or latching: an ineligible endpoint must not mask a body hit.
     let eligible = pads
@@ -1861,7 +2055,7 @@ fn route_target(
             };
             Point { x_nm: track.start.x_nm, y_nm: axis_y }
         } else {
-            let (along, _) = pcbcraft_engine::board::movement::track_projection(free, track);
+            let (along, _) = pcbcraft_engine::board::movement::track_projection(free, &track);
             let at = |a: i64, b: i64| a + ((b - a) as f64 * along).round() as i64;
             Point { x_nm: at(track.start.x_nm, track.end.x_nm), y_nm: at(track.start.y_nm, track.end.y_nm) }
         };
@@ -1936,7 +2130,7 @@ fn pad_start_layer(layers: &[(String, &str, Point)], active_name: &str) -> Resul
 /// [`SNAP_PX`] of that line, so the track runs straight into the pad. Also returns that centre. Held
 /// Ctrl, a pane with snapping off and copper under the pointer leave the target as it is.
 fn draft_target(
-    draft: Option<&Draft>,
+    draft: Option<SnapDraft<'_>>,
     pointer: Pos2,
     camera: &Camera,
     rect: Rect,
@@ -1944,11 +2138,11 @@ fn draft_target(
     (layer, snap_to_grid): (&str, bool),
     connectivity: Option<&Connectivity>,
 ) -> (SnapResult, Option<Point>) {
-    let mut target = route_target(pointer, camera, rect, view, layer, snap_to_grid, draft.is_none(), draft.map(|d| &d.route_net), connectivity);
+    let mut target = route_target(pointer, camera, rect, view, layer, snap_to_grid, draft.is_none(), draft, connectivity);
     if target.contact.is_some() || !snap_to_grid || !camera.snap_enabled() {
         return (target, None);
     }
-    let Some(centre) = draft.and_then(|draft| end_pad(draft, pointer, camera, rect, view, layer)) else { return (target, None) };
+    let Some(centre) = draft.and_then(|fixed| end_pad(fixed.draft, pointer, camera, rect, view, layer)) else { return (target, None) };
     let (aligned, (level, upright)) = pair::to_middles(pointer, camera, rect, target.point, (&[], &[centre]));
     target.point = aligned;
     (target, (level || upright).then_some(centre))
@@ -2197,7 +2391,7 @@ fn route_params(draft: &Draft, sizes: (i64, i64, i64), corner_radius_nm: Option<
     if let Some(widths) = &draft.segment_widths {
         params["segment_widths_nm"] = json!(widths);
     }
-    if draft.mode != Mode::Walkaround {
+    if draft.mode != Mode::Walkaround || !draft.replacements.is_empty() || !draft.via_moves.is_empty() {
         params["replacements"] = json!(draft.replacements);
         if !draft.via_moves.is_empty() {
             params["via_moves"] = json!(draft.via_moves);
@@ -2220,6 +2414,7 @@ fn route_params(draft: &Draft, sizes: (i64, i64, i64), corner_radius_nm: Option<
 fn route_menu(ui: &mut Ui, state: &mut State, via: bool, routing: RoutingPreferences, per_net_remove_loops: bool) -> Option<RouteAction> {
     let draft = state.draft.as_ref();
     let (mode, merge_same_net) = (state.mode, state.merge_same_net);
+    let (can_change_mode, can_change_policy) = (state.can_change_mode(), state.can_change_policy());
     let (corners, corners_key, radius_keys) = (state.corners, state.corners_key.as_str(), &state.radius_keys);
     let next_section_hovered = &mut state.next_section_menu_hovered;
     let keys = egui::Modifiers { ctrl: ui.input(|input| input.modifiers.ctrl), ..egui::Modifiers::NONE };
@@ -2257,20 +2452,19 @@ fn route_menu(ui: &mut Ui, state: &mut State, via: bool, routing: RoutingPrefere
         }
     }
     menu::separator(ui);
-    let can_change = draft.is_none_or(|draft| draft.points.len() == 1);
-    if MenuItem::new("Highlight collisions").choice(mode == Mode::Highlight).enabled(can_change).show(ui) {
+    if MenuItem::new("Highlight collisions").choice(mode == Mode::Highlight).enabled(can_change_mode).show(ui) {
         return Some(RouteAction::Highlight);
     }
-    if MenuItem::new("Walk around obstacles").choice(mode == Mode::Walkaround).enabled(can_change).show(ui) {
+    if MenuItem::new("Walk around obstacles").choice(mode == Mode::Walkaround).enabled(can_change_mode).show(ui) {
         return Some(RouteAction::Walkaround);
     }
-    if MenuItem::new("Shove tracks").choice(mode == Mode::Shove).enabled(can_change).show(ui) {
+    if MenuItem::new("Shove tracks").choice(mode == Mode::Shove).enabled(can_change_mode).show(ui) {
         return Some(RouteAction::Shove);
     }
-    if MenuItem::new("Shove tracks and vias").choice(mode == Mode::ShoveVias).enabled(can_change).show(ui) {
+    if MenuItem::new("Shove tracks and vias").choice(mode == Mode::ShoveVias).enabled(can_change_mode).show(ui) {
         return Some(RouteAction::ShoveVias);
     }
-    if mode.shoves() && MenuItem::new("Merge same-net copper").toggle(merge_same_net).enabled(can_change).show(ui) {
+    if mode.shoves() && MenuItem::new("Merge same-net copper").toggle(merge_same_net).enabled(can_change_policy).show(ui) {
         return Some(RouteAction::ToggleMerge);
     }
     menu::separator(ui);
@@ -2455,8 +2649,7 @@ pub(super) fn interact(
         if !state.preparation.is_last_route_commit(source) {
             state.preparation.cancel();
         }
-        state.snap = None;
-        state.last_preview = None;
+        state.planning.clear_contacts();
         state.next_section_hovered = false;
         state.next_section_menu_hovered = false;
         state.draft = None;
@@ -2662,9 +2855,7 @@ pub(super) fn interact(
         {
             state.planning.cancel();
             state.preparation.cancel();
-            state.last_preview = None;
-            draft.replacements.clear();
-            draft.via_moves.clear();
+            state.planning.clear_contacts(); // Rollback can restore a displaced endpoint without a revision change.
             // Undo the most recent step: a via at the last vertex first, then the vertex itself.
             if draft.changes.last().is_some_and(|(at, _)| *at + 1 == draft.points.len()) {
                 draft.changes.pop();
@@ -2678,17 +2869,17 @@ pub(super) fn interact(
                 }
             }
             if let Some(draft) = &mut state.draft {
-                draft.shove_prefix_dirty = draft.mode.shoves() && draft.points.len() >= 2;
+                draft.rollback_displacements((state.width_nm, state.via_diameter_nm, state.via_drill_nm));
             }
         }
         if (next_section || action == Some(RouteAction::NextSection)) && state.draft.is_some() {
             let sizes = (state.width_nm, state.via_diameter_nm, state.via_drill_nm);
             if let Some(pointer) = pointer {
-                let (candidate, _) = draft_target(state.draft.as_ref(), pointer, camera, rect, view, (layer, snap_to_grid), connectivity);
+                let (candidate, _) = draft_target(state.snap_draft(), pointer, camera, rect, view, (layer, snap_to_grid), connectivity);
                 let snapped = state.snap_route_target(candidate, pointer, camera, rect, layer, connectivity);
                 let (at, contacted) = (snapped.point, snapped.contact.is_some());
                 state.preview_target = Some((at, contacted));
-                state.last_preview = Some((at, contacted));
+                state.planning.last_preview = Some((at, contacted));
                 let bend = state.bend();
                 if let Some(draft) = &mut state.draft {
                     state.last_preview_net = RouteNet::from_contact(snapped.contact.as_ref(), connectivity);
@@ -2706,10 +2897,10 @@ pub(super) fn interact(
                     }
                 }
             } else if let Some(draft) = &state.draft {
-                let last_preview = state.last_preview.map(|(at, contacted)| (at, contacted && routing.auto_finish_on_contact));
+                let last_preview = state.planning.last_preview.map(|(at, contacted)| (at, contacted && routing.auto_finish_on_contact));
                 if state.planning.request_next_section_on_current(draft, sizes, state.bend(), last_preview) {
                     if let Some(draft) = &mut state.draft {
-                        let (at, contacted) = state.last_preview.unwrap_or((draft.points[0], false));
+                        let (at, contacted) = state.planning.last_preview.unwrap_or((draft.points[0], false));
                         draft.stage_contact(at, contacted.then(|| state.last_preview_net.clone()), view.target, appearance, routing);
                         if finish {
                             state.planning.finish_pending_vertex(draft.finish_policy(view.target, appearance, routing, finish_remove_loops_modifier));
@@ -2728,7 +2919,7 @@ pub(super) fn interact(
             && next != draft.layer
         {
             let layer = draft.layer.clone();
-            let (candidate, _) = draft_target(state.draft.as_ref(), pointer, camera, rect, view, (&layer, snap_to_grid), connectivity);
+            let (candidate, _) = draft_target(state.snap_draft(), pointer, camera, rect, view, (&layer, snap_to_grid), connectivity);
             let snapped = state.snap_route_target(candidate, pointer, camera, rect, &layer, connectivity);
             let at = snapped.point;
             state.preview_target = Some((at, snapped.contact.is_some()));
@@ -2765,7 +2956,7 @@ pub(super) fn interact(
         {
             // The menu was opened on the canvas preview. Use the same target and
             // validation as a finishing click before adopting any displacements.
-            let (candidate, _) = draft_target(state.draft.as_ref(), pointer, camera, rect, view, (layer, snap_to_grid), connectivity);
+            let (candidate, _) = draft_target(state.snap_draft(), pointer, camera, rect, view, (layer, snap_to_grid), connectivity);
             let snapped = state.snap_route_target(candidate, pointer, camera, rect, layer, connectivity);
             let at = snapped.point;
             let remove_loops_modifier = routing.modifier_loop_removal && routing.remove_loops_modifier.matches(click_modifiers);
@@ -2790,9 +2981,11 @@ pub(super) fn interact(
 
         if finish || action == Some(RouteAction::Finish) {
             if let Some(mut draft) = state.draft.take() {
+                let sizes = (state.width_nm, state.via_diameter_nm, state.via_drill_nm);
+                draft.rollback_displacements(sizes);
                 let held = if finish { finish_remove_loops_modifier } else { routing.remove_loops_modifier.matches(click_modifiers) };
                 let remove_loops_modifier = routing.modifier_loop_removal && held;
-                if draft.shove_prefix_dirty
+                if draft.shove_prefix_dirty.is_some()
                     && let Some(&head) = draft.points.last()
                 {
                     draft.stage_policy(view.target, appearance, routing);
@@ -2801,7 +2994,7 @@ pub(super) fn interact(
                         view.target,
                         head,
                         state.bend(),
-                        (state.width_nm, state.via_diameter_nm, state.via_drill_nm),
+                        sizes,
                         Some(planning::Action::Vertex { finish: true, remove_loops_modifier }),
                     );
                     state.draft = Some(draft);
@@ -2817,7 +3010,7 @@ pub(super) fn interact(
         if action.is_some() || !place {
             return out;
         }
-        let (candidate, _) = draft_target(state.draft.as_ref(), pointer, camera, rect, view, (layer, snap_to_grid), connectivity);
+        let (candidate, _) = draft_target(state.snap_draft(), pointer, camera, rect, view, (layer, snap_to_grid), connectivity);
         let snapped = state.snap_route_target(candidate, pointer, camera, rect, layer, connectivity);
         let (at, contact) = (snapped.point, snapped.contact);
         match state.draft.take() {
@@ -2844,7 +3037,7 @@ pub(super) fn interact(
                 if shift_place {
                     state.last_preview_net = net.unwrap_or_default();
                     state.preview_target = Some((at, contact.is_some()));
-                    state.last_preview = Some((at, contact.is_some()));
+                    state.planning.last_preview = Some((at, contact.is_some()));
                     state.planning.request(
                         &draft,
                         view.target,
@@ -4094,13 +4287,13 @@ pub(super) fn prepare_preview(
         if let Some(pointer) = menu_anchor(response).or_else(|| response.hover_pos()).filter(|p| rect.contains(*p)) {
             let layer = draft.layer.clone();
             let snap_to_grid = !response.ctx.input(|input| input.modifiers.ctrl);
-            let (candidate, middle) = draft_target(state.draft.as_ref(), pointer, camera, rect, view, (&layer, snap_to_grid), connectivity);
+            let (candidate, middle) = draft_target(state.snap_draft(), pointer, camera, rect, view, (&layer, snap_to_grid), connectivity);
             let snapped = state.snap_route_target(candidate, pointer, camera, rect, &layer, connectivity);
             state.last_preview_net = RouteNet::from_contact(snapped.contact.as_ref(), connectivity);
             let at = snapped.point;
             state.preview_target = Some((at, snapped.contact.is_some()));
             state.lined_up = middle.filter(|_| snapped.contact.is_none());
-            state.last_preview = Some((at, snapped.contact.is_some()));
+            state.planning.last_preview = Some((at, snapped.contact.is_some()));
             if let Some(draft) = &state.draft {
                 state.planning.request(draft, view.target, at, state.bend(), (state.width_nm, state.via_diameter_nm, state.via_drill_nm), None);
             }
@@ -4125,7 +4318,7 @@ pub(super) fn prepare_preview(
             if let Some(widths) = draft.widths(path.len(), state.width_nm, plan.narrowed) {
                 params["segment_widths_nm"] = json!(widths);
             }
-            if draft.mode != Mode::Walkaround {
+            if draft.mode != Mode::Walkaround || !plan.replacements.is_empty() || !plan.via_moves.is_empty() {
                 params["replacements"] = json!(plan.replacements);
                 if !plan.via_moves.is_empty() {
                     params["via_moves"] = json!(plan.via_moves);
@@ -4397,7 +4590,7 @@ pub(super) fn paint_draft(
     let cursor_target = pointer.map(|pointer| {
         let (at, contacted) = state.preview_target.filter(|_| state.draft.is_some()).unwrap_or_else(|| {
             let snap_to_grid = !painter.ctx().input(|input| input.modifiers.ctrl);
-            let (candidate, _) = draft_target(state.draft.as_ref(), pointer, camera, rect, view, (&layer, snap_to_grid), connectivity);
+            let (candidate, _) = draft_target(state.snap_draft(), pointer, camera, rect, view, (&layer, snap_to_grid), connectivity);
             let snapped = state.snap_route_target(candidate, pointer, camera, rect, &layer, connectivity);
             (snapped.point, snapped.contact.is_some())
         });

@@ -496,6 +496,11 @@ impl Coverage {
             }
             match id {
                 "library.where_used" => assert_eq!(reply["instances"].as_array().map(Vec::len), Some(3)),
+                "library.prepare_category_publication" => {
+                    assert_eq!(reply["revision"], 2);
+                    assert_eq!(reply["fields"].as_array().map(Vec::len), Some(1));
+                    assert_eq!(reply["saved"], false);
+                }
                 "pcb.inspect_layer_groups" => assert_eq!(reply["layer_groups"]["outer"].as_array().map(Vec::len), Some(2)),
                 _ => {}
             }
@@ -791,6 +796,7 @@ fn rule_set_cases(coverage: &mut Coverage) {
         &s,
         &[
             ("rules.export_set", Payload("rule_set"), json!({"board":board})),
+            ("rules.export_template", Payload("template"), json!({"board":board})),
             ("rules.preview_set_import", Payload("rows"), request),
             ("rules.import_set", Edit, import),
             ("rules.diff", Payload("entries"), diff_request),
@@ -843,6 +849,13 @@ fn classification_cases(coverage: &mut Coverage) {
         &[
             ("net_classes.remove", Edit, json!({"class":class,"expected_revision":null})),
             ("net_classes.update", Edit, json!({"class":class,"name":"Signal","rules":{"clearance_nm":450_000},"expected_revision":null})),
+            (
+                "schematic.set_directives",
+                Edit,
+                json!({"project":target["project"],"expected_revision":null,"directives":[{
+                    "id":"00000000-0000-4000-8000-000000000042","net":target["net"],"entries":[{"kind":"class","class":class}]
+                }]}),
+            ),
             ("nets.inspect_classes", Payload("net_assignments"), json!({"target":target})),
             ("nets.set_classes", Edit, json!({"target":target,"classes":[class],"expected_revision":null})),
             ("nets.set_classes_bulk", Edit, json!({"targets":[{"target":target,"classes":[class]}],"expected_revision":null})),
@@ -1149,6 +1162,7 @@ fn board_cases(coverage: &mut Coverage) {
                 Payload("tune_track_length"),
                 json!({"track":track,"add_length_nm":2_000_000,"amplitude_max_nm":1_500_000,"spacing_nm":250_000,"side":"right","dry_run":true,"expected_revision":null}),
             ),
+            ("pcb.widen_necks", Payload("widen_necks"), json!({"tracks":[track],"dry_run":true,"expected_revision":null})),
         ],
     );
     let state = seed(&mut s, "pcb.add_via", json!({"board":board,"at":{"x_nm":15_000_000,"y_nm":15_000_000}}));
@@ -1198,6 +1212,11 @@ fn board_cases(coverage: &mut Coverage) {
         &s,
         &[(pcbcraft_engine::board::via_nets::INSPECT_VIA_CONTACTS, Payload("vias"), json!({"board":board,"vias":[via],"expected_revision":null}))],
     );
+    // IDF needs a recorded board thickness, so the fixture records one before the export.
+    let mut setup = state["project"]["board"]["setup"].clone();
+    setup["stackup"]["finished_thickness_nm"] = json!(1_600_000);
+    seed(&mut s, "pcb.set_board_setup", json!({"setup":setup}));
+    coverage.run(&s, &[("pcb.export_idf", Payload("idf"), json!({}))]);
 }
 
 /// Resolve a named schematic bus to its board connections and pads through both dispatchers.
@@ -1635,6 +1654,10 @@ fn pin_function_case(coverage: &mut Coverage) {
 // unavailable. Keep the reasons attached to the IDs so gaps cannot go unreported.
 const EXCLUSIONS: &[(&str, &[&str])] = &[
     (
+        "stack export requires known finished and stratum thicknesses and tolerances; covered by the stack exchange fixture",
+        &["pcb.export_stackup_ipc2581"],
+    ),
+    (
         "desktop defers these commands through the copper edit, design check or reference check workers; this harness does not compare those paths",
         &[
             "pcb.add_tracks",
@@ -1644,6 +1667,7 @@ const EXCLUSIONS: &[(&str, &[&str])] = &[
             "pcb.check_reference_copper",
             "pcb.delete_tracks",
             "pcb.escape_pads",
+            "pcb.fence_route",
             "pcb.move_tracks",
             "pcb.reshape_tracks",
             "pcb.set_arc_tracks",
@@ -1689,8 +1713,11 @@ const EXCLUSIONS: &[(&str, &[&str])] = &[
             "pcb.cancel_update",
             "pcb.preview_assembly_profile",
             "pcb.preview_board_setup",
+            "pcb.preview_stackup_ipc2581",
             "pcb.preview_plane_zone",
             "pcb.preview_update",
+            // The limit is visible in the review, not project.inspect; see removal_confirmation_matches_the_native_review.
+            "pcb.set_removal_limit",
         ],
     ),
     (
@@ -1723,6 +1750,10 @@ const EXCLUSIONS: &[(&str, &[&str])] = &[
     (
         "no board fixture with two routable nets on separate pads; crates/app/src/live_control.rs checks that bundle routes run on the copper worker",
         &["pcb.route_bundle"],
+    ),
+    (
+        "no parallel-run limit or violating pair in the board fixture; crates/mcp/src/tests.rs checks headless and live parity for dry run and apply, and headless undo",
+        &["pcb.propose_parallel_run_fix"],
     ),
     (
         "desktop defers matching-group edits to its own edit worker; this harness does not compare that path",
@@ -1869,6 +1900,7 @@ fn command_parity_catalog_and_successful_cases() {
     stitch_zones_cases(&mut coverage);
     local_footprint_cases(&mut coverage);
     local_symbol_cases(&mut coverage);
+    category_publication_case(&mut coverage);
     for id in coverage.0 {
         assert!(uncovered.remove(id), "successful case {id} is not in the catalog");
     }
@@ -2024,6 +2056,25 @@ fn circular_guide_cases(coverage: &mut Coverage) {
             "clearance_nm":500_000,"width_nm":250_000,"dry_run":true}),
             ),
         ],
+    );
+}
+
+/// Prepare the next revision of the example resistor category, adding the standard tolerance
+/// field to a destination copy that lacks it. Both dispatchers return the same documents and
+/// review without changing the project.
+fn category_publication_case(coverage: &mut Coverage) {
+    let mut session = Session::default();
+    session.execute("project.new", &json!({})).unwrap();
+    let category: Value = serde_json::from_str(include_str!("../../../examples/native-parts/categories/resistor.json")).unwrap();
+    let mut older = category.clone();
+    older["fields"].as_object_mut().unwrap().remove("pcbcraft:tolerance");
+    let documents = json!({
+        "library.json": include_str!("../../../examples/native-parts/library.json"),
+        "categories/resistor.json": serde_json::to_string_pretty(&older).unwrap(),
+    });
+    coverage.run(
+        &session,
+        &[("library.prepare_category_publication", Mode::Payload("documents"), json!({"category":category,"documents":documents,"base_revision":1}))],
     );
 }
 

@@ -1,0 +1,10 @@
+[
+  ["\"\\ud800\"", false],
+  ["\"description \\udfff continues\"", false],
+  ["\"\\udfff\\ud800\"", false],
+  ["\"\\ud800\\ud800\"", false],
+  ["\"description \\ud83d\\ude00 continues\"", true],
+  ["\"description\\u2028continues\"", false],
+  ["\"description\\u2029continues\"", false],
+  ["\"description\\u0085continues\"", false]
+]

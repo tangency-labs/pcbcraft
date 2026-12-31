@@ -375,6 +375,7 @@ fn label_tools_and_cancel_at_both_widths() {
         h.run();
         h.key_press_modifiers(Modifiers::COMMAND, Key::L);
         h.run();
+        name(&mut h, "VBUS");
         click(&mut h, "Place");
         assert!(matches!(h.state().views.active.schematic.tool,Some(Tool::NetLabel {ref label,..}) if label.style==Style::Global));
         h.key_press(Key::Escape);
@@ -390,6 +391,61 @@ fn label_tools_and_cancel_at_both_widths() {
         assert_eq!(h.state().session.revision(), revision);
         assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), original);
     }
+}
+
+/// A new label's name starts empty, with Place unavailable, so neither the button nor Enter
+/// starts a placement; typing straight away (the field has focus) names the label, and the
+/// placed label carries exactly that name (#2122).
+#[test]
+fn a_new_label_starts_without_a_name_and_takes_the_typed_one() {
+    for (modifiers, style) in [(Modifiers::NONE, Style::Local), (Modifiers::COMMAND, Style::Global)] {
+        let mut h = editor(1400.);
+        h.state_mut().parts.set_repeat(false);
+        let before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+        h.key_press_modifiers(modifiers, Key::L);
+        h.run();
+        assert_eq!(h.get_by_label("Net name").value().unwrap_or_default(), "", "{style:?}");
+        assert!(h.get_by_label("Place").accesskit_node().is_disabled(), "{style:?}");
+        click(&mut h, "Place");
+        h.key_press(Key::Enter);
+        h.run();
+        assert!(matches!(h.state().dialog, Dialog::NetLabel(_)), "{style:?}: the form stays open");
+        assert!(h.state().views.active.schematic.tool.is_none(), "{style:?}: no placement starts");
+        assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+
+        click(&mut h, "Cancel");
+        h.key_press_modifiers(modifiers, Key::L);
+        h.run();
+        h.get_by_label("Net name").type_text("I2C_SDA");
+        h.run();
+        assert!(!h.get_by_label("Place").accesskit_node().is_disabled(), "{style:?}");
+        click(&mut h, "Place");
+        let origin = at(&h, Point { x_nm: 0, y_nm: 0 });
+        click_canvas_at(&mut h, origin);
+        let project = h.state().session.project().unwrap();
+        let [label] = project.net_labels() else { panic!("{style:?}: exactly one label is placed") };
+        assert_eq!((label.name.as_str(), label.style), ("I2C_SDA", style));
+    }
+}
+
+/// Properties of an existing label open with its whole name selected, so typing replaces it.
+#[test]
+fn label_properties_select_the_current_name() {
+    let mut h = editor(1400.);
+    let revision = h.state().session.revision();
+    h.state_mut().run(engine::ADD, &json!({"name":"RESET","style":"local","x_nm":0,"y_nm":0,"expected_revision":revision}));
+    h.run();
+    let anchor = at(&h, Point { x_nm: 0, y_nm: 0 });
+    h.hover_at(anchor);
+    h.run();
+    h.key_press(Key::E);
+    h.run();
+    assert!(matches!(h.state().dialog, Dialog::NetLabel(_)));
+    h.get_by_label("Net name").type_text("NRST");
+    h.run();
+    assert_eq!(h.get_by_label("Net name").value().as_deref(), Some("NRST"));
+    click(&mut h, "Apply");
+    assert_eq!(h.state().session.project().unwrap().net_labels()[0].name, "NRST");
 }
 
 /// The live adapter discovers and executes named-anchor commands; GUI history and both

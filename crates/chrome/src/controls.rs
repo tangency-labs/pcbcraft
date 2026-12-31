@@ -37,6 +37,17 @@ pub fn text_with_hint(ui: &mut Ui, value: &mut String, hint: &str) -> Response {
     kit::text_field_reserving(ui, value, hint, 0.0).1
 }
 
+/// Give a single-line text field keyboard focus with all of `value` selected, so typing
+/// replaces a suggested or current name. Call it once, on the frame a form opens, with the
+/// field's response and its current text; an empty field simply takes focus. The selection
+/// is stored in the field's egui state and takes effect from the next frame.
+pub fn focus_and_select_all(ui: &Ui, response: &Response, value: &str) {
+    response.request_focus();
+    let mut state = egui::TextEdit::load_state(ui.ctx(), response.id).unwrap_or_default();
+    state.cursor.set_char_range(Some(egui::text::CCursorRange::select_all_str(value)));
+    state.store(ui.ctx(), response.id);
+}
+
 /// Shared section disclosure with native persisted collapse state and an indented body.
 /// `open` forces the state for a reveal; ordinary clicks toggle it without editing documents.
 /// Sibling sections must supply distinct `id` salts; each arrow inherits that identity.

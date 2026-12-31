@@ -112,7 +112,7 @@ jobs:
   linux-tests:
     needs: changes
     if: needs.changes.outputs.native == 'true'
-    runs-on: ${{ github.repository == 'tangency-labs/pcbcraft' && github.ref == 'refs/heads/release' && 'blacksmith-8vcpu-ubuntu-2404' || vars.CI_RUNNER || 'ubuntu-latest' }}
+    runs-on: ${{ github.repository == 'tangency-labs/pcbcraft' && github.ref == 'refs/heads/release' && 'blacksmith-8vcpu-ubuntu-2404' || github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && vars.CI_RUNNER_LINUX_NATIVE || vars.CI_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: ${{ needs.changes.outputs.mode == 'full' && 150 || 90 }}
     env:
       CARGO_BUILD_JOBS: ${{ github.repository == 'tangency-labs/pcbcraft' && github.ref == 'refs/heads/release' && '8' || vars.CI_BUILD_JOBS_LINUX || vars.CI_BUILD_JOBS || '4' }}
@@ -124,6 +124,14 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
+      - name: Prepare persistent Linux build directory
+        if: runner.environment == 'self-hosted' && runner.name == 'pcbcraft-linux'
+        run: |
+          python -c 'import tomllib'
+          echo "PCBCRAFT_PERSISTENT_CARGO_HOME=$HOME/.cargo" >> "$GITHUB_ENV"
+          echo "CARGO_TARGET_DIR=$HOME/pcbcraft-target" >> "$GITHUB_ENV"
+          echo "CARGO_BUILD_JOBS=3" >> "$GITHUB_ENV"
+          echo "RUST_TEST_THREADS=6" >> "$GITHUB_ENV"
       - uses: ./.github/actions/rust-build-cache
         with:
           target: native
@@ -211,26 +219,35 @@ jobs:
 
   macos-tests:
     needs: changes
-    if: needs.changes.outputs.macos == 'true'
+    if: needs.changes.outputs.macos == 'true' && (vars.CI_RUNNER_MACOS != 'pcbcraft-mac' || github.event_name == 'push' || github.event_name == 'workflow_dispatch')
     runs-on: ${{ github.repository == 'tangency-labs/pcbcraft' && github.ref == 'refs/heads/release' && 'blacksmith-6vcpu-macos-15' || vars.CI_RUNNER_MACOS || 'macos-latest' }}
     # Cold builds on the fork's standard Intel runner can exceed 150 minutes before tests start.
-    timeout-minutes: ${{ github.repository != 'tangency-labs/pcbcraft' && vars.CI_RUNNER_MACOS == 'macos-26-intel' && 300 || 150 }}
+    timeout-minutes: ${{ github.repository != 'tangency-labs/pcbcraft' && (vars.CI_RUNNER_MACOS == 'macos-26-intel' || vars.CI_RUNNER_MACOS == 'pcbcraft-mac') && 330 || 150 }}
     env:
       CARGO_BUILD_JOBS: ${{ github.repository == 'tangency-labs/pcbcraft' && github.ref == 'refs/heads/release' && '6' || vars.CI_BUILD_JOBS_MACOS || '2' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Prepare persistent Mac build directory
+        if: runner.os == 'macOS' && runner.environment == 'self-hosted'
+        shell: bash
+        run: |
+          python -c 'import tomllib'
+          echo "CARGO_TARGET_DIR=$HOME/Library/Caches/pcbcraft-actions/target" >> "$GITHUB_ENV"
       - uses: dtolnay/rust-toolchain@stable
       - uses: ./.github/actions/rust-build-cache
+        if: runner.os != 'macOS' || runner.environment != 'self-hosted'
         with:
           target: native
-      - name: Limit concurrent tests on standard Intel macOS runners
-        if: github.repository != 'tangency-labs/pcbcraft' && vars.CI_RUNNER_MACOS == 'macos-26-intel'
+      - name: Limit concurrent tests on Intel macOS runners
+        if: github.repository != 'tangency-labs/pcbcraft' && runner.arch == 'X64'
+        env:
+          MAC_TEST_THREADS: ${{ runner.environment == 'self-hosted' && vars.CI_TEST_THREADS_MACOS || '2' }}
         run: |
           # Live MCP tests use real editor deadlines. Keep the CI profile's optimization
           # and leave CPU time for the editor and its socket worker.
-          echo 'RUST_TEST_THREADS=2' >> "$GITHUB_ENV"
+          echo "RUST_TEST_THREADS=$MAC_TEST_THREADS" >> "$GITHUB_ENV"
           echo 'CARGO_PROFILE_CI_DEBUG=0' >> "$GITHUB_ENV"
       - name: Run macOS workspace tests
         run: cargo test --locked --profile ci --workspace
@@ -244,8 +261,9 @@ jobs:
     needs: changes
     if: needs.changes.outputs.wasi == 'true'
     runs-on: ${{ github.repository == 'tangency-labs/pcbcraft' && github.ref == 'refs/heads/release' && 'blacksmith-8vcpu-ubuntu-2404' || vars.CI_RUNNER || 'ubuntu-latest' }}
-    # A cold cache must build the engine and geometry test dependency graphs.
-    timeout-minutes: 40
+    # A cold build can spend 34 minutes compiling and testing the engine alone.
+    # Leave time for the separate geometry build and tests on hosted runners.
+    timeout-minutes: 65
     env:
       CARGO_BUILD_JOBS: ${{ github.repository == 'tangency-labs/pcbcraft' && github.ref == 'refs/heads/release' && '8' || vars.CI_BUILD_JOBS || '4' }}
       CARGO_TARGET_WASM32_WASIP1_RUNNER: node --no-warnings ${{ github.workspace }}/scripts/wasi-test-runner.cjs

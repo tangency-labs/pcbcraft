@@ -7,7 +7,7 @@ use crate::{
         assembly::variants::Variant,
         definition::{FootprintDefinition, GraphicPurpose, basic_components},
         view::{BoardView, rectangle_points},
-        zones::validate_outline,
+        zones::validate_simple_polygon,
     },
     library::parts::{ManufacturerPart, Package},
     library_graphics::Geometry,
@@ -71,7 +71,7 @@ impl BoardView<'_> {
             if let Some(first) = references.insert(reference, placement.id) {
                 return Err(format!("Duplicate Gerber reference {reference:?} on placements footprint-{first} and footprint-{}.", placement.id));
             }
-            if part.is_some_and(|part| !variant.map_or(!part.metadata.attributes.do_not_populate, |build| build.fitted(part))) {
+            if part.is_some_and(|part| !Variant::fits(variant, part)) {
                 continue;
             }
             let definition = project.board.definition_for(placement);
@@ -211,7 +211,7 @@ fn polygon_outline(writer: &mut Gerber, placement: &Footprint, points: &[Point],
     let rest = rest.strip_suffix(&[*first]).unwrap_or(rest);
     let relative: Vec<_> =
         std::iter::once(first).chain(rest).map(|p| Point { x_nm: p.x_nm - placement.x_nm, y_nm: p.y_nm - placement.y_nm }).collect();
-    if validate_outline(&relative).is_err() {
+    if validate_simple_polygon(&relative).is_err() {
         return;
     }
     writer.aperture(Aperture::Circle(OUTLINE_STROKE_NM), Some(function));

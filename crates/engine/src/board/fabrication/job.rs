@@ -1,5 +1,5 @@
 //! A cooperatively polled fabrication writer over one immutable project snapshot.
-use super::{Captured, CommandError, EXPORT_FABRICATION, Selection, Session, Value, output_recipe};
+use super::{Build, Captured, CommandError, EXPORT_FABRICATION, Selection, Session, Value, output_recipe};
 use crate::board::work::{Progress, Source};
 use std::{
     future::Future,
@@ -92,12 +92,12 @@ impl Session {
         let neutral = params.get("neutral_net_names").and_then(Value::as_bool) == Some(true);
         let stem = content.as_ref().map_or(snapshot.name.as_str(), |c| c.file_stem.as_str());
         let zip_name = super::wants_archive(params).then(|| super::archive_name(stem));
-        let variant_params = serde_json::json!({"variant": params["variant"]});
+        let build_params = serde_json::json!({"variant": params["variant"], "skip_unfitted_paste": params["skip_unfitted_paste"]});
         let writer = Box::pin(async move {
             let view = snapshot.board_view(target).ok_or_else(|| CommandError::Unavailable("board unavailable".into()))?;
             let selection = Selection::output_setup(content.as_ref());
-            let variant = snapshot.selected_variant(&variant_params)?;
-            let captured = Captured::inline(view, selection, variant, neutral).await?;
+            let build = Build::requested(&snapshot, &build_params)?;
+            let captured = Captured::inline(view, selection, build, neutral).await?;
             match zip_name {
                 Some(name) => super::archive_reply(name, &captured.into_archive()?, super::MAX_ARCHIVE_REPLY_BYTES),
                 None => Ok(captured.report()),

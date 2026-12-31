@@ -20,6 +20,7 @@ pub mod command_rank;
 pub mod command_search;
 pub mod decoupling;
 pub mod design_rules;
+pub mod directives;
 pub mod easyeda_export;
 pub mod easyeda_import;
 pub mod edits;
@@ -36,6 +37,7 @@ pub mod instances;
 pub mod kicad_import;
 pub mod library;
 pub mod library_graphics;
+mod limits;
 mod named_catalog;
 pub mod net_classes;
 pub mod net_labels;
@@ -90,13 +92,13 @@ pub use board::orientation::CHECK_ASSEMBLY;
 pub use board::origin::{CHECK_OUTPUT_ORIGINS, SET_PLACEMENT_ORIGIN};
 pub use board::output_recipe::SET_OUTPUT_RECIPE;
 pub use board::rules::SET_RULES;
-pub use board::stitch::{REMOVE_STITCH_GROUP, SET_VIA_STITCH_GROUP, STITCH_ZONES};
+pub use board::stitch::{FENCE_ROUTE, REMOVE_STITCH_GROUP, SET_VIA_STITCH_GROUP, STITCH_ZONES};
 pub use board::test_point_report::{EXPORT_TEST_POINT_PLOT, EXPORT_TEST_POINTS};
 pub use board::test_points::{SET_TEST_POINT, choose::CHOOSE_TEST_POINTS};
 pub use board::track::{
-    ADD_TRACKS, ADD_VIA, ADD_VIA_ARRAY, DELETE_TRACKS, ESCAPE_PADS, FANOUT_PADS, MERGE_TRACKS, MOVE_TRACKS, REPLACE_TRACK_PATH, RESHAPE_TRACKS,
-    ROUTE_BUNDLE, ROUTE_PAIR, SET_COPPER_LOCKED, SET_PROPERTY, SET_TRACK_WIDTH, SET_VIA_SIZE, SET_VIA_SPAN, STRAIGHTEN_TRACKS, TUNE_PAIR_LENGTH,
-    TUNE_TRACK_LENGTH, UNROUTE_CONNECTION,
+    ADD_TRACKS, ADD_VIA, ADD_VIA_ARRAY, DELETE_TRACKS, ESCAPE_PADS, FANOUT_PADS, MERGE_TRACKS, MOVE_TRACKS, PROPOSE_PARALLEL_RUN_FIX,
+    REPLACE_TRACK_PATH, RESHAPE_TRACKS, ROUTE_BUNDLE, ROUTE_PAIR, SET_COPPER_LOCKED, SET_PROPERTY, SET_TRACK_WIDTH, SET_VIA_SIZE, SET_VIA_SPAN,
+    STRAIGHTEN_TRACKS, TUNE_PAIR_LENGTH, TUNE_TRACK_LENGTH, UNROUTE_CONNECTION, WIDEN_NECKS,
 };
 pub use board::via_nets::SET_VIA_NET;
 pub use board::via_protection::SET_VIA_PROTECTION;
@@ -296,6 +298,12 @@ enum ParamKind {
     /// An EasyEDA `.epro2` project archive as base64, bounded like the row database text.
     EasyedaArchive,
     AltiumSchematicText,
+    /// An IPC-2581 XML document, bounded before it is parsed.
+    Ipc2581Xml,
+    /// A caller-supplied UTC timestamp in `YYYY-MM-DDTHH:MM:SSZ` format.
+    UtcTimestamp,
+    /// A bounded IPC-2581 stackup selector name.
+    StackupName,
     ClipboardUnits,
     BoardSelection,
     SchematicPasteTargets,
@@ -370,11 +378,15 @@ enum ParamKind {
     PinRemaps,
     RemapBaseRevision,
     PartDraft,
+    /// A complete `pcbcraft-category/1` record submitted for publication.
+    CategoryDraft,
     ProjectLibraryDraft,
     /// The lifecycle stage whose library check rules run.
     CheckStage,
     /// Library check severities keyed by rule ID.
     CheckSeverities,
+    /// Paste coverage band, stencil thickness, area-ratio floor and explicit exposed pads.
+    CheckPaste,
     LibraryQuery,
     LibraryKind,
     LibraryQuantity,
@@ -387,6 +399,8 @@ enum ParamKind {
     KeepConnected,
     /// Optional boolean: keep wires attached to deleted symbols, ending at the former pins.
     KeepWires,
+    /// Include passive-only nets in this ERC run.
+    StrictErc,
     Junctions,
     Name,
     /// Free text for a symbol's reference or value. Its length and characters are checked by the command.
@@ -405,6 +419,7 @@ enum ParamKind {
     CircleFootprintIds,
     PartIds,
     BoardUpdateChangeIds,
+    RemovalLimit,
     ResolveExistingFootprints,
     BoardRotation,
     PadNumber,
@@ -465,6 +480,9 @@ enum ParamKind {
     /// Board Outline tie record (`{pullback_nm}`) or `null` to break the tie.
     OutlineTie,
     ZonePoints,
+    /// A shape to cut from a zone: the simple-polygon rules of [`Self::ZonePoints`] without the
+    /// zone minimum area, since the shape itself is never stored.
+    ZoneMask,
     ZoneHoles,
     ZoneIds,
     /// One to 64 unique copper layer UUIDs of one zone.
@@ -624,6 +642,9 @@ enum ParamKind {
     CopperGap,
     /// A design-check page start in the canonical finding order, from 0.
     FindingOffset,
+    FindingSeverities,
+    FindingKinds,
+    FindingNets,
     /// Most findings one design-check page lists, from 1 to its listing cap.
     FindingLimit,
     /// An earlier design-check report's fingerprint, 32 lowercase hex digits.
@@ -644,6 +665,8 @@ enum ParamKind {
     HoleSpacing,
     SolderMask,
     ParallelRuns,
+    /// Two scoped net targets identifying a pair of nets with a parallel-run violation.
+    ParallelRunNets,
     PlacementOrigin,
     /// Distinct board layers for a DXF export; an empty list chooses none.
     DxfLayers,
@@ -728,6 +751,8 @@ enum ParamKind {
     DesignRuleQuery,
     /// A design rule UUID from inspection.
     DesignRuleId,
+    DirectiveProject,
+    SchematicDirectives,
     IntentVersion,
     IntentTarget,
     AuthoredIntent,
@@ -739,6 +764,8 @@ enum ParamKind {
     DropLimitVolt,
     /// Allowed temperature rise in exact kelvin for the track-capacity analysis.
     TemperatureKelvin,
+    /// Track capacity model and any user-supplied chart data.
+    CapacityMethod,
     /// Exact overrides of an impedance cross-section's stackup values.
     ImpedanceSection,
     /// An impedance estimate's cover: `none` or an explicit planar cover.
@@ -772,6 +799,12 @@ enum ParamKind {
     /// A stitching grid pitch in nanometers.
     StitchPitch,
     StitchZones,
+    /// Ordered unique non-nil track or circular arc UUIDs forming a fence chain.
+    FenceTracks,
+    /// Perpendicular distance from a track centerline to a fence via center, in nanometers.
+    FenceOffset,
+    /// Which side(s) of the route receive fence vias: `both`, `left` or `right`.
+    FenceSides,
     BoardId,
     SheetId,
     CopperLayers,
@@ -781,6 +814,8 @@ enum ParamKind {
     Direction,
     /// A global label's drawn signal direction, or null for the plain tag.
     LabelShape,
+    /// The way a hierarchical label's glyph extends from its wire anchor: `right`, `down`, `left` or `up`.
+    LabelOrientation,
     SheetExtent,
     /// An ISO paper size spelling, such as `a4`.
     Paper,
@@ -900,6 +935,11 @@ impl ParamKind {
                     "type":"object","properties":{"reference":pin,"twin":pin},"required":["reference","twin"],"additionalProperties":false
                 }})
             }
+            Self::Ipc2581Xml => {
+                json!({"type":"string","maxLength":board::stack_exchange::MAX_XML_BYTES,"description":"IPC-2581 XML text, at most 16 MiB when encoded as UTF-8."})
+            }
+            Self::UtcTimestamp => json!({"type":"string","pattern":"^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}Z$"}),
+            Self::StackupName => json!({"type":"string","minLength":1,"maxLength":board::stack_exchange::MAX_STACKUP_NAME_CHARS}),
             Self::ClipboardUnits => json!({"type":"string","enum":["mm","mil"]}),
             Self::BoardSelection => json!({"type":"object","properties":{
                 "footprints":{"type":"array","maxItems":4096,"uniqueItems":true,"items":ParamKind::FootprintId.schema()},
@@ -972,6 +1012,9 @@ impl ParamKind {
             Self::PartDraft => {
                 json!({"type":"object","description":"Bounded native reusable or manufacturer part draft record"})
             }
+            Self::CategoryDraft => {
+                json!({"type":"object","description":"Bounded native pcbcraft-category/1 record"})
+            }
             Self::AuthoringItem => {
                 json!({"type":"object","description":"A bounded pcbcraft-library-item authoring envelope from the editor; not a filesystem path"})
             }
@@ -1006,13 +1049,14 @@ impl ParamKind {
             Self::LibraryKind => json!({"type":"string","enum":["symbol","footprint","category","part","manufacturer_part","model"]}),
             Self::CheckStage => json!({"type":"string","enum":["edit","publish","place"]}),
             Self::CheckSeverities => library::check::severity_schema(),
+            Self::CheckPaste => library::check::paste_schema(),
             Self::LibraryQuantity => {
                 json!({"type":"string","enum":["resistance","capacitance","inductance","voltage","current","power","frequency","time","length","temperature","ratio"]})
             }
             Self::ZoneOptions => board::zones::options_schema(),
             Self::OutlinePullback => board::zones::pullback_schema(),
             Self::OutlineTie => board::zones::outline_tie_schema(),
-            Self::ZonePoints => {
+            Self::ZonePoints | Self::ZoneMask => {
                 let mut schema = board::drawing::geometry_schema(board::drawing::MAX_POINTS);
                 schema["minItems"] = json!(3);
                 schema
@@ -1192,6 +1236,7 @@ impl ParamKind {
             Self::HoleSpacing => board::rules::hole_spacing_schema(),
             Self::SolderMask => board::rules::solder_mask_schema(),
             Self::ParallelRuns => board::rules::parallel_runs_schema(),
+            Self::ParallelRunNets => json!({"type":"array","minItems":2,"maxItems":2,"items":Self::ClassTarget.schema()}),
             Self::PlacementOrigin => board::origin::schema(),
             Self::DxfLayers => {
                 json!({"type":"array","maxItems":board::setup::MAX_LAYERS,"uniqueItems":true,"items":canonical_non_nil_uuid_schema()})
@@ -1258,6 +1303,7 @@ impl ParamKind {
             Self::DropLoads => board::power::loads_schema(),
             Self::DropLimitVolt => board::power::drop_limit_schema(),
             Self::TemperatureKelvin => board::power::temperature_schema(),
+            Self::CapacityMethod => board::power::chart::schema(),
             Self::ImpedanceSection => board::impedance::section_schema(),
             Self::ImpedanceCover => board::impedance::cover_schema(),
             Self::ImpedanceTarget => board::impedance::target_schema(),
@@ -1271,6 +1317,8 @@ impl ParamKind {
             Self::ClassAssignments => nets::class_assignments_schema(),
             Self::PartGroupAssignments => part_groups::assignments_schema(),
             Self::ClassId => json!({"type":"string","format":"uuid"}),
+            Self::DirectiveProject => non_nil_uuid_schema(),
+            Self::SchematicDirectives => directives::schema(),
             Self::DesignRuleDraft => design_rules::draft_schema(),
             Self::DesignRuleQuery => design_rules::query_schema(),
             Self::DesignRuleId => json!({"type":"string","format":"uuid"}),
@@ -1279,6 +1327,11 @@ impl ParamKind {
                 json!({"type":"array","minItems":2,"maxItems":board::zones::MAX_ZONES,"uniqueItems":true,"items":non_nil_uuid_schema()})
             }
             Self::StitchPitch => json!({"type":"integer","minimum":1,"maximum":board::stitch::MAX_STITCH_PITCH_NM}),
+            Self::FenceTracks => {
+                json!({"type":"array","minItems":1,"maxItems":board::stitch::MAX_FENCE_LEGS,"uniqueItems":true,"items":non_nil_uuid_schema()})
+            }
+            Self::FenceOffset => json!({"type":"integer","minimum":1,"maximum":board::stitch::MAX_FENCE_OFFSET_NM}),
+            Self::FenceSides => json!({"type":"string","enum":["both","left","right"]}),
             Self::PairId => json!({"type":"string", "format":"uuid", "not":{"const":uuid::Uuid::nil()}, "minLength":36,"maxLength":36,
                 "pattern":"^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$"}),
             Self::PairName => nets::pair_name_schema(),
@@ -1288,6 +1341,9 @@ impl ParamKind {
             Self::HoleDrillMin => json!({"type":"integer","minimum":0,"maximum":board::rules::MAX_HOLE_DRILL_NM}),
             Self::HoleDrillMax => json!({"type":"integer","minimum":1,"maximum":board::rules::MAX_HOLE_DRILL_NM}),
             Self::CopperGap => json!({"type":"integer","minimum":1,"maximum":MAX_CENTER_NM}),
+            Self::FindingSeverities => json!({"type":"array","items":{"type":"string","enum":["error","warning"]}}),
+            Self::FindingKinds => json!({"type":"array","items":{"type":"string","enum":board::drc::FINDING_KINDS}}),
+            Self::FindingNets => json!({"type":"array","items":board::drc::net_schema()}),
             Self::FindingOffset => json!({"type":"integer","minimum":0,"maximum":board::drc::MAX_PAGE_OFFSET}),
             Self::FindingLimit => json!({"type":"integer","minimum":1,"maximum":board::drc::MAX_LISTED}),
             Self::FindingFingerprint => json!({"type":"string","pattern":"^[0-9a-f]{32}$"}),
@@ -1316,6 +1372,7 @@ impl ParamKind {
             Self::HierarchyId => json!({"type":"string", "pattern":"^(sheet-symbol|label)-[1-9][0-9]*$"}),
             Self::SheetPinId => json!({"type":"string", "pattern":"^label-[1-9][0-9]*$"}),
             Self::Direction => json!({"type":"string", "enum":hierarchy::Direction::ALL.map(hierarchy::Direction::as_str)}),
+            Self::LabelOrientation => json!({"type":"string", "enum":["right", "down", "left", "up"]}),
             Self::LabelShape => {
                 let mut shapes: Vec<Value> = hierarchy::Direction::ALL.map(|d| json!(d.as_str())).into();
                 shapes.push(Value::Null);
@@ -1344,7 +1401,7 @@ impl ParamKind {
             }
             Self::CopperLayers => json!({"type":"integer", "minimum":2,"maximum":64,"multipleOf":2}),
             Self::AutoHeal | Self::ConnectPins => json!({"type":"boolean","default":true}),
-            Self::Disconnect | Self::KeepConnected | Self::KeepWires => json!({"type":"boolean","default":false}),
+            Self::Disconnect | Self::KeepConnected | Self::KeepWires | Self::StrictErc => json!({"type":"boolean","default":false}),
             Self::Junctions => json!({"type":"array","maxItems":2,"uniqueItems":true,"items":Self::JunctionId.schema()}),
             Self::Selection => json!({"type":"object", "properties": {
                 "symbols": {"type":"array", "maxItems":MAX_SYMBOLS, "uniqueItems":true, "items":Self::SymbolId.schema()},
@@ -1409,6 +1466,7 @@ impl ParamKind {
                 json!({"type":"array","minItems":1,"maxItems":MAX_SYMBOLS,"uniqueItems":true,"items":{"type":"string","pattern":"^component-[1-9][0-9]*$"}})
             }
             Self::FootprintIds => json!({"type":"array","minItems":1,"maxItems":MAX_SYMBOLS,"uniqueItems":true,"items":Self::FootprintId.schema()}),
+            Self::RemovalLimit => json!({"type":"integer","minimum":0,"maximum":u32::MAX}),
             Self::BoardUpdateChangeIds => json!({"type":"array","uniqueItems":true,"items":{"type":"integer","minimum":1,"maximum":u32::MAX}}),
             Self::CircleFootprintIds => json!({
                 "type":"array",
@@ -1599,6 +1657,16 @@ impl ParamKind {
                 Ok(())
             }
             Self::NetlistPinMap => Err("must list 1 to 16384 {reference, twin} pin pairs with string part and terminal"),
+            Self::Ipc2581Xml if value.as_str().is_some_and(|s| s.len() <= board::stack_exchange::MAX_XML_BYTES) => Ok(()),
+            Self::Ipc2581Xml => Err("must be UTF-8 text of at most 16 MiB"),
+            Self::UtcTimestamp if value.as_str().is_some_and(board::stack_exchange::timestamp_pattern_valid) => Ok(()),
+            Self::UtcTimestamp => Err("must be a UTC timestamp in YYYY-MM-DDTHH:MM:SSZ format"),
+            Self::StackupName
+                if value.as_str().is_some_and(|s| !s.is_empty() && s.chars().count() <= board::stack_exchange::MAX_STACKUP_NAME_CHARS) =>
+            {
+                Ok(())
+            }
+            Self::StackupName => Err("must be a non-empty stackup name of at most 80 characters"),
             Self::ClipboardUnits => Err("must be mm or mil"),
             Self::BoardSelection if board::clipboard::BoardSelection::parse(value).is_some() => Ok(()),
             Self::SchematicPasteTargets
@@ -1751,6 +1819,13 @@ impl ParamKind {
                 Ok(())
             }
             Self::PartDraft => Err("must contain a bounded native part or manufacturer record"),
+            Self::CategoryDraft
+                if serde_json::to_vec(value).is_ok_and(|bytes| bytes.len() <= library::sources::MAX_FILE_BYTES)
+                    && serde_json::from_value::<library::parts::Category>(value.clone()).is_ok() =>
+            {
+                Ok(())
+            }
+            Self::CategoryDraft => Err("must contain a bounded native pcbcraft-category/1 record"),
             Self::AuthoringItem if serde_json::to_vec(value).is_ok_and(|bytes| authoring::Item::decode(&bytes).is_ok()) => Ok(()),
             Self::LibraryQuery if value.as_str().is_some_and(|s| s.len() <= 128) => Ok(()),
             Self::LibraryKind if matches!(value.as_str(), Some("symbol" | "footprint" | "category" | "part" | "manufacturer_part" | "model")) => {
@@ -1765,6 +1840,13 @@ impl ParamKind {
                 Ok(())
             }
             Self::CheckSeverities => Err("must map at most 64 rule IDs to error, warning or info"),
+            Self::CheckPaste
+                if value.is_object()
+                    && serde_json::from_value::<library::check::PasteOptions>(value.clone()).is_ok_and(|options| options.validate().is_ok()) =>
+            {
+                Ok(())
+            }
+            Self::CheckPaste => Err("must contain valid paste check thresholds and bounded exposed_pads entries"),
             Self::LibraryQuantity if serde_json::from_value::<library::parts::Quantity>(value.clone()).is_ok() => Ok(()),
             Self::LibrarySource => Err("must be a portable source or library ID"),
             Self::LibraryDocuments | Self::CheckDocuments => Err("must contain bounded native path-to-text entries"),
@@ -1900,6 +1982,23 @@ impl ParamKind {
                 });
                 valid.then_some(()).ok_or("must contain at least two distinct zones, up to 256 non-nil UUIDs")
             }
+            Self::FenceTracks => {
+                let valid = value.as_array().is_some_and(|ids| {
+                    (1..=board::stitch::MAX_FENCE_LEGS).contains(&ids.len())
+                        && ids
+                            .iter()
+                            .filter_map(|v| uuid::Uuid::parse_str(v.as_str()?).ok())
+                            .filter(|id| !id.is_nil())
+                            .collect::<std::collections::BTreeSet<_>>()
+                            .len()
+                            == ids.len()
+                });
+                valid.then_some(()).ok_or("must contain 1 to 1024 unique non-nil track or arc UUIDs")
+            }
+            Self::FenceOffset if value.as_i64().is_some_and(|n| (1..=board::stitch::MAX_FENCE_OFFSET_NM).contains(&n)) => Ok(()),
+            Self::FenceOffset => Err("must be an offset from 1 to 100000000 nanometers"),
+            Self::FenceSides if matches!(value.as_str(), Some("both" | "left" | "right")) => Ok(()),
+            Self::FenceSides => Err("must be both, left or right"),
             Self::DragMode => {
                 if matches!(value.as_str(), Some("shove" | "shove_vias" | "walkaround" | "highlight")) {
                     Ok(())
@@ -1975,9 +2074,12 @@ impl ParamKind {
             }
             Self::ZonePoints => {
                 serde_json::from_value::<Vec<schematic::Point>>(value.clone()).map_err(|_| "must contain bounded zone vertices").and_then(|points| {
-                    board::zones::validate_outline(&points).map_err(|_| "must contain 3–256 distinct vertices forming a simple bounded polygon")
+                    board::zones::validate_outline(&points).map_err(|_| "must contain 3–256 distinct vertices forming a simple bounded polygon that encloses at least 1 µm²")
                 })
             }
+            Self::ZoneMask => serde_json::from_value::<Vec<schematic::Point>>(value.clone()).map_err(|_| "must contain bounded zone vertices").and_then(|points| {
+                board::zones::validate_simple_polygon(&points).map_err(|_| "must contain 3–256 distinct vertices forming a simple bounded polygon")
+            }),
             Self::ZoneHoles => value
                 .as_array()
                 .filter(|holes| holes.len() <= board::zones::MAX_POINTS / 3)
@@ -2152,6 +2254,7 @@ impl ParamKind {
             Self::PartGroupAssignments => {
                 part_groups::parse_assignments(value).map(|_| ()).map_err(|_| "must contain 1–4096 complete part_instance/groups entries")
             }
+            Self::CapacityMethod => board::power::chart::validate(value),
             Self::ImpedanceSection => board::impedance::validate_section(value),
             Self::ImpedanceCover => board::impedance::validate_cover(value),
             Self::ImpedanceTarget => board::impedance::validate_target(value),
@@ -2184,6 +2287,8 @@ impl ParamKind {
                 .filter(|id| !id.is_nil())
                 .map(|_| ())
                 .ok_or("must identify a class by non-nil UUID"),
+            Self::DirectiveProject => serde_json::from_value::<uuid::Uuid>(value.clone()).ok().filter(|id| !id.is_nil()).map(|_| ()).ok_or("must identify the project by non-nil UUID"),
+            Self::SchematicDirectives => serde_json::from_value::<Vec<directives::Directive>>(value.clone()).ok().filter(|list| list.len() <= directives::MAX_DIRECTIVES).map(|_| ()).ok_or("must list schematic directives"),
             Self::DesignRuleDraft => design_rules::parse_draft(value).map(|_| ()).map_err(|_| "must contain a complete design rule definition"),
             Self::DesignRuleQuery => design_rules::parse_query(value).map(|_| ()).map_err(|_| "must identify a board, optional net, kind and mode"),
             Self::DesignRuleId => serde_json::from_value::<uuid::Uuid>(value.clone())
@@ -2240,6 +2345,15 @@ impl ParamKind {
             Self::RuleSet => Err("must be a rule set document"),
             Self::ParallelRuns if board::rules::parse_parallel_runs(value).is_ok() => Ok(()),
             Self::ParallelRuns => Err("must list at most 64 different limits, each with two classes (UUID or null), layers, gap_nm and length_nm"),
+            Self::ParallelRunNets => match value.as_array() {
+                Some(items) if items.len() == 2 => {
+                    for item in items {
+                        nets::ClassTarget::parse(item).map_err(|_| "each entry must be a scoped persistent net or current derived anchor")?;
+                    }
+                    Ok(())
+                }
+                _ => Err("must list exactly two scoped net targets"),
+            },
             Self::PlacementOrigin if board::origin::parse(value).is_ok() => Ok(()),
             Self::DxfLayers => {
                 let layers = value.as_array().filter(|layers| layers.len() <= board::setup::MAX_LAYERS);
@@ -2387,6 +2501,9 @@ impl ParamKind {
             Self::InstalledHeights => board::height::validate_heights(value),
             Self::CopperGap if value.as_i64().is_some_and(|n| (1..=MAX_CENTER_NM).contains(&n)) => Ok(()),
             Self::CopperGap => Err("must be a length above 0, within the board coordinate range; the tracks may not touch"),
+            Self::FindingSeverities => board::drc::parse_severities(value).map(drop),
+            Self::FindingKinds => board::drc::parse_kinds(value).map(drop),
+            Self::FindingNets => board::drc::parse_nets(value).map(drop),
             Self::FindingOffset if value.as_u64().is_some_and(|n| n <= board::drc::MAX_PAGE_OFFSET) => Ok(()),
             Self::FindingOffset => {
                 Err("must be an integer finding offset from 0 to 9000; read later findings with after set to the report's next cursor")
@@ -2396,7 +2513,7 @@ impl ParamKind {
             Self::FindingFingerprint if value.as_str().and_then(board::drc::Fingerprint::parse).is_some() => Ok(()),
             Self::FindingFingerprint => Err("must be the 32 lowercase hex digits of an earlier report's fingerprint"),
             Self::FindingCursor if value.as_str().and_then(board::drc::Cursor::parse).is_some() => Ok(()),
-            Self::FindingCursor => Err("must be the next cursor of an earlier report"),
+            Self::FindingCursor => Err("must be a compatible next cursor; restart without after"),
             Self::BoardSide if matches!(value.as_str(), Some("front" | "back")) => Ok(()),
             Self::BoardSide => Err("must be front or back"),
             Self::ViaMoves => {
@@ -2566,6 +2683,7 @@ impl ParamKind {
             }
             Self::SheetExtent if value.as_i64().is_some_and(|n| (1..=2 * MAX_CENTER_NM).contains(&n)) => Ok(()),
             Self::Direction if serde_json::from_value::<hierarchy::Direction>(value.clone()).is_ok() => Ok(()),
+            Self::LabelOrientation if serde_json::from_value::<schematic::PinOrientation>(value.clone()).is_ok() => Ok(()),
             Self::LabelShape if value.is_null() || value.as_str().and_then(net_labels::parse_shape).is_some() => Ok(()),
             Self::Paper if value.as_str().and_then(sheets::page::Paper::parse).is_some() => Ok(()),
             Self::Orientation if value.as_str().and_then(sheets::page::Orientation::parse).is_some() => Ok(()),
@@ -2596,7 +2714,9 @@ impl ParamKind {
             }
             Self::BoardSetup | Self::ReferenceIntent | Self::SilkscreenSettings if value.is_object() => Ok(()),
             Self::CopperLayers if value.as_u64().is_some_and(|n| (2..=64).contains(&n) && n.is_multiple_of(2)) => Ok(()),
-            Self::AutoHeal | Self::ConnectPins | Self::Disconnect | Self::KeepConnected | Self::KeepWires if value.is_boolean() => Ok(()),
+            Self::AutoHeal | Self::ConnectPins | Self::Disconnect | Self::KeepConnected | Self::KeepWires | Self::StrictErc if value.is_boolean() => {
+                Ok(())
+            }
             Self::Junctions
                 if value.as_array().is_some_and(|ends| {
                     ends.len() <= 2 && ends.iter().all(|end| Self::JunctionId.validate(end).is_ok()) && (ends.len() < 2 || ends[0] != ends[1])
@@ -2642,6 +2762,7 @@ impl ParamKind {
                 Ok(())
             }
             Self::PartIds if board::assignment::component_ids(value).is_some() => Ok(()),
+            Self::RemovalLimit => board::update::parse_removal_limit(value).map(|_| ()),
             Self::BoardUpdateChangeIds if board::update::parse_exclude_changes(value).is_ok() => Ok(()),
             Self::ResolveExistingFootprints if value.is_boolean() => Ok(()),
             Self::PadNumber if matches!(value.as_u64(), Some(1 | 2)) => Ok(()),
@@ -2718,6 +2839,7 @@ impl ParamKind {
             Self::SheetPinId => Err("must identify a sheet pin by its label ID"),
             Self::SheetExtent => Err("must be a positive extent within schematic bounds"),
             Self::Direction => Err("must be input, output, bidirectional, tri_state or passive"),
+            Self::LabelOrientation => Err("must be right, down, left or up"),
             Self::LabelShape => Err("must be input, output, bidirectional, tri_state, passive or null"),
             Self::Paper => Err("must be a4, a3, a2, a1 or a0"),
             Self::SheetTemplate => Err("must be {library, name, revision} or null"),
@@ -2733,7 +2855,9 @@ impl ParamKind {
             Self::NetTarget => Err("must identify a terminal, net label or hierarchical port"),
             Self::BoardSetup | Self::ReferenceIntent | Self::SilkscreenSettings => Err("must contain a settings object"),
             Self::CopperLayers => Err("must select an even copper-layer count from 2 through 64"),
-            Self::AutoHeal | Self::ConnectPins | Self::Disconnect | Self::KeepConnected | Self::KeepWires => Err("must be a boolean"),
+            Self::AutoHeal | Self::ConnectPins | Self::Disconnect | Self::KeepConnected | Self::KeepWires | Self::StrictErc => {
+                Err("must be a boolean")
+            }
             Self::Junctions => Err("must contain at most two distinct junction IDs"),
             Self::FootprintDefinition => Err("must identify an available built-in footprint"),
             Self::FootprintMapping => Err("must map terminal IDs to pad IDs of 1 to 8 letters, digits, +, - or _"),
@@ -3002,6 +3126,12 @@ impl Command {
             schema["if"] = json!({"required":["mode"]});
             schema["then"] = json!({"properties":{"tracks":{"maxItems":board::track::MAX_PATH_POINTS}}});
         }
+        if self.id == FENCE_ROUTE {
+            schema["oneOf"] = json!([
+                {"required": ["tracks"], "not": {"anyOf": [{"required": ["pair"]}, {"required": ["positive_tracks"]}, {"required": ["negative_tracks"]}]}},
+                {"required": ["pair", "positive_tracks", "negative_tracks"], "not": {"required": ["tracks"]}},
+            ]);
+        }
         if self.id == netlist::COMPARE_NETLIST {
             schema["oneOf"] = json!([{"required":["netlist"]}, {"required":["inputs"]}]);
             // A pin map compares exactly one pair and has no full report.
@@ -3023,6 +3153,10 @@ impl Command {
         if self.id == ROUTE_PAIR {
             // End pads fan out both tracks or neither.
             schema["dependentRequired"] = json!({"end_positive": ["end_negative"], "end_negative": ["end_positive"]});
+        }
+        if self.id == library::sources::PREVIEW_ADOPTION {
+            // Continuing a publisher-note review supplies both the review token and page offset, or neither.
+            schema["dependentRequired"] = json!({"note_offset": ["preview"], "preview": ["note_offset"]});
         }
         if self.id == review_comments::ADD {
             schema["not"] = review_comments::add_place_exclusion();
@@ -3060,6 +3194,13 @@ impl Command {
             ]);
             schema["if"] = at_most_guard();
             schema["then"] = json!({"required": ["add_length_nm"]});
+        }
+        if self.id == PROPOSE_PARALLEL_RUN_FIX {
+            schema["oneOf"] = json!([
+                {"required": ["nets"], "not": {"required": ["tracks"]}},
+                {"required": ["tracks"], "not": {"required": ["nets"]}}
+            ]);
+            schema["properties"]["tracks"]["minItems"] = json!(2);
         }
         schema
     }
@@ -3145,7 +3286,7 @@ pub use board::transform::array::{self as footprint_array, PLACE_FOOTPRINT_ARRAY
 pub use board::transform::circle::{self as footprint_circle, ARRANGE_ON_CIRCLE};
 pub use board::transform::{ALIGN_FOOTPRINTS, ALIGN_MODES, AlignMode, SWAP_FOOTPRINTS};
 pub use board::update::INITIALIZE_BASELINE as INITIALIZE_UPDATE_BASELINE;
-pub use board::update::{APPLY_UPDATE, CANCEL_UPDATE, PREVIEW_UPDATE};
+pub use board::update::{APPLY_UPDATE, CANCEL_UPDATE, PREVIEW_UPDATE, SET_REMOVAL_LIMIT};
 pub use library::sources::{APPLY_FOOTPRINT_REVISION, APPLY_FOOTPRINT_REVISIONS, is_footprint_revision};
 /// Set a footprint's board-local position and counterclockwise whole-degree orientation atomically.
 pub const SET_FOOTPRINT_TRANSFORM: &str = "pcb.set_footprint_transform";
@@ -3165,6 +3306,7 @@ pub const INITIALIZE_BOARD_SETUP: &str = "pcb.initialize_board_setup";
 pub const SET_BOARD_SETUP: &str = "pcb.set_board_setup";
 pub use board::setup::groups::INSPECT_LAYER_GROUPS;
 pub use board::setup::preview::{CANCEL_BOARD_SETUP_PREVIEW, PREVIEW_BOARD_SETUP};
+pub use board::stack_exchange::{EXPORT_STACKUP_IPC2581, PREVIEW_STACKUP_IPC2581};
 /// Set board-local physical silkscreen text height, stroke width and pad clearance.
 pub const SET_SILKSCREEN: &str = "pcb.set_silkscreen";
 const BOARD: Param = Param {
@@ -3416,6 +3558,12 @@ const BUS_ENTRY_NEW_DIRECTION: Param = Param {
     summary: "Way from the bus point to the wire end; omission keeps the current one.",
 };
 const DIRECTION: Param = Param { required: true, name: "direction", summary: "Hierarchical interface direction", kind: ParamKind::Direction };
+const LABEL_ORIENTATION: Param = Param {
+    required: false,
+    name: "orientation",
+    summary: "Way the label extends from its wire anchor: right, down, left or up. Omitted, add faces output and tri_state labels right and others left; edit keeps an explicitly set orientation, otherwise the facing follows the new direction",
+    kind: ParamKind::LabelOrientation,
+};
 const CLIPBOARD_OBJECTS: Param = Param {
     name: "objects",
     required: false,
@@ -3553,12 +3701,17 @@ const CATALOG: &[Command] = &[
         id: erc::RUN,
         title: "Run ERC",
         summary: "Run all electrical rules on the current revision. Keep the result as the session's ERC report. Read-only: no project edit or undo step. The first rule is the no-connect check, with its existing finding keys.",
-        params: &[],
+        params: &[Param {
+            name: "strict",
+            kind: ParamKind::StrictErc,
+            required: false,
+            summary: "Also warn about passive-only nets. Defaults to false.",
+        }],
     },
     Command {
         id: erc::REPORT,
         title: "ERC Report",
-        summary: "Read the latest ERC report. A report from an older revision is stale and returns no findings until schematic.run_erc runs again.",
+        summary: "Read the latest ERC report. A report from an older revision is stale and returns no findings, along with the previous strict mode and rerun_params, until schematic.run_erc runs again.",
         params: &[],
     },
     Command {
@@ -4014,13 +4167,13 @@ const CATALOG: &[Command] = &[
         id: hierarchy::ADD_LABEL,
         title: "Add Hierarchical Label",
         summary: "Add a child interface label and synchronized parent pin. Undoable.",
-        params: &[INTERFACE_NAME, DIRECTION, ANCHOR_X, ANCHOR_Y, EXPECTED_REVISION],
+        params: &[INTERFACE_NAME, DIRECTION, ANCHOR_X, ANCHOR_Y, LABEL_ORIENTATION, EXPECTED_REVISION],
     },
     Command {
         id: hierarchy::EDIT_LABEL,
         title: "Edit Hierarchical Label",
-        summary: "Rename, change direction or move a hierarchical label and its parent pin. Undoable.",
-        params: &[HIERARCHY_OBJECT, INTERFACE_NAME, DIRECTION, ANCHOR_X, ANCHOR_Y, EXPECTED_REVISION],
+        summary: "Rename, change direction or orientation, or move a hierarchical label and its parent pin. Undoable.",
+        params: &[HIERARCHY_OBJECT, INTERFACE_NAME, DIRECTION, ANCHOR_X, ANCHOR_Y, LABEL_ORIENTATION, EXPECTED_REVISION],
     },
     Command {
         id: hierarchy::DELETE_LABEL,
@@ -4827,6 +4980,16 @@ const CATALOG: &[Command] = &[
         ],
     },
     Command {
+        id: SET_REMOVAL_LIMIT,
+        title: "Set Board Removal Limit",
+        summary: "Set the board's removal limit for Update PCB. Confirm only when selected removals exceed this count. Set 10 to restore the default.",
+        params: &[
+            BOARD,
+            EXPECTED_REVISION,
+            Param { required: true, name: "limit", summary: "Maximum unconfirmed removals", kind: ParamKind::RemovalLimit },
+        ],
+    },
+    Command {
         id: APPLY_UPDATE,
         title: "Apply Board Update",
         summary: "Accept one current preview atomically, preserving unchanged footprint placement and optionally excluding named changes. A blocked preview is refused unless Preview or Apply supplied exclude_changes. The reply's board_update_result says whether the board is complete and how many changes remain. Stale, replaced or foreign-session tokens are refused.",
@@ -4836,6 +4999,12 @@ const CATALOG: &[Command] = &[
             UPDATE_PLAN_TOKEN,
             board::relations::commands::ACCEPT_LOSS,
             board::relations::commands::CONFIRM_REMAPS,
+            Param {
+                required: false,
+                name: "confirm_removals",
+                summary: "Confirm removals above the board limit; does not override locks",
+                kind: ParamKind::Flag,
+            },
             Param {
                 required: false,
                 name: "exclude_changes",
@@ -5240,7 +5409,7 @@ const CATALOG: &[Command] = &[
     },
     Command {
         id: SET_BOARD_SETUP,
-        title: "Set Board Setup",
+        title: "Set Board Setup (Layer Stack)",
         summary: "Validate and replace layers and physical stackup in one undo step. Populated topology changes require explicit compatible-binding consent.",
         params: &[
             BOARD,
@@ -5273,6 +5442,8 @@ const CATALOG: &[Command] = &[
             REVIEW_REFERENCE_BINDINGS,
         ],
     },
+    board::stack_exchange::COMMANDS[0],
+    board::stack_exchange::COMMANDS[1],
     Command {
         id: INSPECT_LAYER_GROUPS,
         title: "Inspect Layer Groups",
@@ -5433,6 +5604,7 @@ evaluates one width or gap trial; returns one status, the method block, the cove
     library::sources::COMMANDS[28],
     library::sources::COMMANDS[29],
     library::sources::COMMANDS[30],
+    library::sources::COMMANDS[31],
     library::sources::lifecycle::COMMANDS[0],
     library::sources::lifecycle::COMMANDS[1],
     library::sources::lifecycle::COMMANDS[2],
@@ -5560,7 +5732,7 @@ evaluates one width or gap trial; returns one status, the method block, the cove
                 name: "points",
                 required: true,
                 summary: "3–256 vertices of the shape to remove; closure is implicit",
-                kind: ParamKind::ZonePoints,
+                kind: ParamKind::ZoneMask,
             },
         ],
     },
@@ -6487,6 +6659,45 @@ evaluates one width or gap trial; returns one status, the method block, the cove
         ],
     },
     Command {
+        id: PROPOSE_PARALLEL_RUN_FIX,
+        title: "Propose Parallel Run Spacing Fix",
+        summary: "Propose or apply a geometric parallel-run spacing fix. Resolves a same-layer or neighbouring-layer parallel-run DRC violation between two nets in one undo step through pcb.replace_track_path by shifting one net's straight run outward (with 45-degree transitions) to the smallest applicable gap at which the violated saved limit(s) stop applying. Checks copper clearance, board edge clearance, footprint rule areas, contacts, and parallel-run regressions before returning. This is a geometric spacing helper and estimates no coupling or crosstalk. Requires a qualifying violation and a movable straight run with room; defaults to dry_run: true, or pass dry_run: false to apply.",
+        params: &[
+            BOARD,
+            EXPECTED_REVISION,
+            Param {
+                name: "nets",
+                required: false,
+                summary: "Two distinct scoped net targets with a parallel-run violation; give either nets or tracks",
+                kind: ParamKind::ParallelRunNets,
+            },
+            Param {
+                name: "tracks",
+                required: false,
+                summary: "Distinct track UUIDs naming copper on both nets of a parallel-run violation (such as the items from a parallel_run DRC finding); give either tracks or nets",
+                kind: ParamKind::TrackIds,
+            },
+            Param {
+                name: "layer",
+                required: false,
+                summary: "Copper layer UUID when the two nets violate parallel-run limits on more than one layer or layer pair",
+                kind: ParamKind::DrawingId,
+            },
+            Param {
+                name: "move_net",
+                required: false,
+                summary: "Scoped net target choosing which of the two nets to space outward; omitted tries both nets and picks the first with room",
+                kind: ParamKind::ClassTarget,
+            },
+            Param {
+                name: "dry_run",
+                required: false,
+                summary: "Plan, self-check and report the spacing proposal without changing the board, revision or history (default true); pass false to apply as one undo step",
+                kind: ParamKind::Flag,
+            },
+        ],
+    },
+    Command {
         id: ROUTE_PAIR,
         title: "Route Differential Pair",
         summary: "Route both tracks of a saved differential pair along one centerline in one undo step. The centerline runs at multiples of 45 degrees with turns of at most 90 degrees except for straight reversals at via pairs; the tracks are offset either side of it at width plus gap center to center, mitred at bends so the gap stays constant, and each joins its start pad (and optional end pad) in up to three 45-degree or straight segments. At each layer_changes vertex both tracks step out at 45 degrees to a through via pair placed symmetrically about the centerline, at least a via diameter plus the pair's clearance apart, and continue on the new layer. corner_radius_nm rounds those bends into concentric arcs, so the gap stays constant through them, and the steps at pads and vias into arcs of at most that radius. A segment in sideways_steps shifts the route sideways and keeps its direction, with two opposite arcs that turn less than 45 degrees when the shift is small. Refused with the board unchanged if a pad is not on its member's net, gap_nm is below the clearance between the pair's nets, a bend is too tight for the pitch or has no room for the corner radius, a layer change turns other than straight ahead or straight back, has too little room for its via pitch or goes to a layer no via spans, or any track or via would come within clearance of other copper or the board edge (the obstacle named). Reports both paths, coupled and fan-in lengths, via pairs with their span and barrel length, and each net's routed length as pcb.measure_routes measures it, skew counting via barrels; dry_run changes nothing.",
@@ -6695,6 +6906,28 @@ evaluates one width or gap trial; returns one status, the method block, the cove
                 kind: ParamKind::ClassTarget,
             },
             Param { name: "dry_run", required: false, summary: "Report the result without changing revision or history", kind: ParamKind::Flag },
+        ],
+    },
+    Command {
+        id: WIDEN_NECKS,
+        title: "Widen Necked Tracks",
+        summary: "Return straight track segments narrower than their net's preferred width to that width where the full width fits, in one undo step. Centerlines stay; wider copper keeps every clearance, the board edge and rule areas, and touches nothing new. Sections that stay narrow name the object or rule that limits them. Locked tracks, differential pairs and length-matched nets are left alone and listed in skipped. Preview with dry_run (whole board, tracks or one target net), then apply the reviewed tracks with the preview's revision; a selection that no longer fits is refused with no edit.",
+        params: &[
+            BOARD,
+            EXPECTED_REVISION,
+            Param {
+                name: "tracks",
+                required: false,
+                summary: "Unique track segment UUIDs from board inspection; required to apply. Exclusive with target",
+                kind: ParamKind::TrackIds,
+            },
+            Param {
+                name: "target",
+                required: false,
+                summary: "One scoped net whose tracks are previewed; exclusive with tracks",
+                kind: ParamKind::ClassTarget,
+            },
+            Param { name: "dry_run", required: false, summary: "Report the sections without changing revision or history", kind: ParamKind::Flag },
         ],
     },
     Command {
@@ -7052,6 +7285,21 @@ evaluates one width or gap trial; returns one status, the method block, the cove
         ],
     },
     Command {
+        id: directives::SET,
+        title: "Set Schematic Directives",
+        summary: "Replace schematic routing requests. Pass the complete list, or an empty list to clear it. Requests are not verified board rules.",
+        params: &[
+            EXPECTED_REVISION,
+            Param { name: "project", kind: ParamKind::DirectiveProject, required: true, summary: "Project UUID from inspection" },
+            Param {
+                name: "directives",
+                kind: ParamKind::SchematicDirectives,
+                required: true,
+                summary: "Requests with stable UUIDs; retain topology_changed until reviewed",
+            },
+        ],
+    },
+    Command {
         id: design_rules::CREATE,
         title: "Create Design Rule",
         summary: "Add a scoped project design rule. Assigns a fresh stable UUID in one undo step.",
@@ -7109,6 +7357,12 @@ evaluates one width or gap trial; returns one status, the method block, the cove
             BOARD,
             Param { name: "name", required: false, summary: "Name of the rule set; the project's name when omitted", kind: ParamKind::Text },
         ],
+    },
+    Command {
+        id: rule_set::EXPORT_TEMPLATE,
+        title: "Export Rule Template",
+        summary: "Export a rule template without object names or IDs. Returns pcbcraft-rule-template/1 with local slots for board, class and net references. Edits nothing.",
+        params: &[BOARD],
     },
     Command {
         id: rule_set::PREVIEW,
@@ -7393,7 +7647,7 @@ evaluates one width or gap trial; returns one status, the method block, the cove
     Command {
         id: board::power::TRACK_CAPACITY,
         title: "Analyze Track Capacity",
-        summary: "Check a net's routed tracks against a target current. Uses the published IPC-2221 relationship and the allowed temperature rise. Edits nothing. Vias, pads and zones are not checked and unknown copper thickness stays unknown.",
+        summary: "Check a net's routed tracks against a target current. Uses IPC-2221 by default or a user-supplied IPC-2152 chart at the allowed temperature rise. Edits nothing. Vias, pads and zones are not checked and unknown copper thickness stays unknown.",
         params: &[
             BOARD,
             Param {
@@ -7403,6 +7657,12 @@ evaluates one width or gap trial; returns one status, the method block, the cove
                 kind: ParamKind::ClassTarget,
             },
             Param { name: "current", required: true, summary: "Requested current the net's tracks must carry", kind: ParamKind::CurrentAmpere },
+            Param {
+                name: "method",
+                required: false,
+                summary: "Default ipc2221_v1 or ipc2152_v1 with parsed JSON chart_file contents (positive canonical decimal strings for A and K)",
+                kind: ParamKind::CapacityMethod,
+            },
             Param {
                 name: "temperature_rise",
                 required: true,
@@ -7742,6 +8002,18 @@ evaluates one width or gap trial; returns one status, the method block, the cove
                 summary: "Already fixed gesture copper. List segments in order from the pickup. Fixed vias may appear anywhere in the array.",
                 kind: ParamKind::RouteFixed,
             },
+            Param {
+                name: "replacements",
+                required: false,
+                summary: "Prior track replacements kept from earlier legs of this gesture (for example after switching routing modes)",
+                kind: ParamKind::TrackReplacements,
+            },
+            Param {
+                name: "via_moves",
+                required: false,
+                summary: "Prior through-via moves kept from earlier legs of this gesture; include their matching endpoint replacements",
+                kind: ParamKind::ViaMoves,
+            },
             Param { name: "posture", required: false, summary: "diagonal (45°, default) or orthogonal (90°)", kind: ParamKind::RoutePosture },
             Param { name: "flipped", required: false, summary: "Start with the elbow's other leg first", kind: ParamKind::Flag },
             Param {
@@ -7963,6 +8235,14 @@ evaluates one width or gap trial; returns one status, the method block, the cove
         params: &[
             BOARD,
             Param {
+                name: "severities",
+                required: false,
+                summary: "Only report these severities; empty means all",
+                kind: ParamKind::FindingSeverities,
+            },
+            Param { name: "kinds", required: false, summary: "Only report these finding kinds; empty means all", kind: ParamKind::FindingKinds },
+            Param { name: "nets", required: false, summary: "Only report these exact net names; empty means all", kind: ParamKind::FindingNets },
+            Param {
                 name: "offset",
                 required: false,
                 summary: "Findings to skip in the canonical order, 0 to 9000; defaults to 0. Use the report's next_offset to read the next page, or after for findings beyond the offset range",
@@ -8144,7 +8424,7 @@ evaluates one width or gap trial; returns one status, the method block, the cove
     Command {
         id: EXPORT_ASSEMBLY,
         title: "Generate BOM and Placement Files",
-        summary: "Generate a board's BOM and placement files. They are the per-part BOM, grouped BOM and placement CSV files from one snapshot, for Base or one assembly variant. Every part that belongs on the board is listed once, placed or not; parts the build does not fit (Base do-not-populate, or the variant's choice) are marked DNP and left out of the grouped quantities and placement file. A saved output recipe or placement_columns sets the placement column order and custom titles. Refused while Update PCB has removals, package or pad-map changes to apply, for an unknown variant or one with choices for deleted parts, and when the selected output contains duplicate references. Returns each file's name, text and a placement preview without editing the project; dry_run returns the file names, findings and placement preview without full file text. With format zip, returns instead the ZIP the desktop export saves, with its suggested name, as base64; an archive over 8 MiB is refused.",
+        summary: "Generate a board's BOM and placement files. They are the per-part BOM, grouped BOM and placement CSV files from one snapshot, for Base or one assembly variant. Every part that belongs on the board and is not excluded from the BOM is listed once in the per-part BOM, placed or not. BOM-only parts attached to a component have their own BOM rows with their quantity, even when the component is excluded from the BOM or the board, and never enter the placement file. Parts the build does not fit (Base do-not-populate, or the variant's choice), with their attached BOM-only parts, are marked DNP and left out of the grouped quantities and placement file. A saved output recipe or placement_columns sets the placement column order and custom titles. Refused while Update PCB has removals, package or pad-map changes to apply, for an unknown variant or one with choices for deleted parts, and when the selected output contains duplicate references. Returns each file's name, text and a placement preview without editing the project; dry_run returns the file names, findings and placement preview without full file text. With format zip, returns instead the ZIP the desktop export saves, with its suggested name, as base64; an archive over 8 MiB is refused.",
         params: &[
             BOARD,
             VARIANT,
@@ -8325,7 +8605,7 @@ evaluates one width or gap trial; returns one status, the method block, the cove
     Command {
         id: EXPORT_VARIANT_MATRIX,
         title: "Export Assembly Variant Matrix",
-        summary: "Export the assembly variant matrix as CSV. Variants.csv has one row per part the BOM or placement file can list (no power symbols or parts excluded from the board), in natural reference order, and columns for Base and every named assembly variant. Refuses stale variants. Edits nothing.",
+        summary: "Export the assembly variant matrix as CSV. Variants.csv has one row per part the BOM or placement file can list, including owners of attached BOM-only parts (power symbols and other parts excluded from the board without attached BOM-only parts have no row), in natural reference order, and columns for Base and every named assembly variant. Refuses stale variants. Edits nothing.",
         params: &[],
     },
     board::assembly::bom::check::COMMAND,
@@ -8337,7 +8617,7 @@ evaluates one width or gap trial; returns one status, the method block, the cove
     Command {
         id: EXPORT_FABRICATION,
         title: "Generate Fabrication Outputs",
-        summary: "Generate Gerber and drill files. Uses the supplied configuration, a saved output recipe, or defaults for Gerber X2 and Excellon, and includes any selected Gerber X3 assembly layers. A named variant selects fitted parts only for X3 and is recorded in the manifest; silkscreen and paste stay unchanged. Returns each file's name and text without editing the project. With format zip, returns instead the ZIP the desktop export saves, with its suggested name, as base64; an archive over 8 MiB is refused. In a read-only session, a copper zone fill not yet calculated is poured in memory first, as pcb.check_design does.",
+        summary: "Generate Gerber and drill files. Uses the supplied configuration, a saved output recipe, or defaults for Gerber X2 and Excellon, and includes any selected Gerber X3 assembly layers. A named variant selects fitted parts for X3 and is recorded in the manifest; silkscreen stays unchanged, and so does paste unless skip_unfitted_paste leaves out the parts the build does not fit. Returns each file's name and text without editing the project. With format zip, returns instead the ZIP the desktop export saves, with its suggested name, as base64; an archive over 8 MiB is refused. In a read-only session, a copper zone fill not yet calculated is poured in memory first, as pcb.check_design does.",
         params: &[
             BOARD,
             Param {
@@ -8351,6 +8631,12 @@ evaluates one width or gap trial; returns one status, the method block, the cove
                 required: false,
                 summary: "Assembly variant UUID from project.inspect_variants; absent or null exports Base",
                 kind: ParamKind::VariantSelection,
+            },
+            Param {
+                name: "skip_unfitted_paste",
+                required: false,
+                summary: "Leave parts the chosen variant, or Base, does not fit out of the paste layers; false by default",
+                kind: ParamKind::Flag,
             },
             Param {
                 name: "recipe",
@@ -8544,13 +8830,19 @@ evaluates one width or gap trial; returns one status, the method block, the cove
     Command {
         id: board::specctra::EXPORT_SPECCTRA_DSN,
         title: "Export Specctra DSN",
-        summary: "Generate a Specctra .dsn design of the board for an external autorouter: outline, copper layers, placed footprints with their pads, nets, default rules and net-class rules. Content the file leaves out, such as existing copper, zones and holes, is listed in findings. Edits nothing; execute returns the file's name and text.",
+        summary: "Generate a Specctra .dsn design of the board for an external autorouter: outline, copper layers, placed footprints with their pads, nets, default rules, net-class rules, and locked tracks and vias as fixed wiring. Content the file leaves out, such as unlocked copper, zones and holes, is listed in findings. Edits nothing; execute returns the file's name and text.",
         params: &[BOARD],
     },
     Command {
         id: board::easyeda_export::EXPORT_EASYEDA_PRO,
         title: "Export EasyEDA Pro board",
         summary: "Generate an EasyEDA Pro .epru row database of the board: outline, copper layers, top-side placed footprints with their pads and pad nets, tracks and vias. Content the file leaves out, such as artwork, zones and stackup thicknesses, is listed in findings; footprints or pads it cannot express exactly refuse the export. Edits nothing; execute returns the file's name and text.",
+        params: &[BOARD],
+    },
+    Command {
+        id: board::idf::EXPORT_IDF,
+        title: "Export IDF",
+        summary: "Generate IDF 3.0 board and library files for mechanical tools, in millimetres from the placement origin: outline with cutouts and thickness, drilled holes, keepouts from footprint rule areas, and each part's placement with side and rotation, outline from its courtyard and height from the courtyard's recorded height band. Parts without a recorded height are listed in findings and left out, never given an invented height. Edits nothing; execute returns both files' names and text.",
         params: &[BOARD],
     },
     Command {
@@ -8694,6 +8986,82 @@ evaluates one width or gap trial; returns one status, the method block, the cove
                 name: "group",
                 required: true,
                 summary: "Stitch group UUID chosen by the caller; use a fresh UUID for isolated removal with pcb.remove_stitch_group",
+                kind: ParamKind::StitchGroupId,
+            },
+            Param {
+                name: "via_diameter_nm",
+                required: false,
+                summary: "Via diameter; defaults to the board's preferred via diameter",
+                kind: ParamKind::ViaDiameter,
+            },
+            Param {
+                name: "via_drill_nm",
+                required: false,
+                summary: "Via drill; defaults to the board's preferred via drill",
+                kind: ParamKind::ViaDrill,
+            },
+            Param { name: "dry_run", required: false, summary: "Report the sites without changing revision or history", kind: ParamKind::Flag },
+        ],
+    },
+    Command {
+        id: FENCE_ROUTE,
+        title: "Fence Route with Vias",
+        summary: "Fence a track or differential pair with shielding vias. Places one or two rows at exact offset and pitch in one stitch group and one undo step. Sites whose via would add a design-check finding are skipped and reported with the rule; dry_run reports without editing.",
+        params: &[
+            Param { required: true, ..BOARD },
+            EXPECTED_REVISION,
+            Param {
+                name: "target",
+                required: true,
+                summary: "Active shielding net (scoped persistent net or current derived anchor) assigned to the fence vias",
+                kind: ParamKind::ClassTarget,
+            },
+            Param {
+                name: "tracks",
+                required: false,
+                summary: "Ordered track/arc UUIDs forming a single routed chain; give this or pair with positive_tracks and negative_tracks",
+                kind: ParamKind::FenceTracks,
+            },
+            Param {
+                name: "pair",
+                required: false,
+                summary: "Active differential pair UUID; give with positive_tracks and negative_tracks instead of tracks",
+                kind: ParamKind::PairId,
+            },
+            Param {
+                name: "positive_tracks",
+                required: false,
+                summary: "Ordered track/arc UUIDs on the differential pair's positive net",
+                kind: ParamKind::FenceTracks,
+            },
+            Param {
+                name: "negative_tracks",
+                required: false,
+                summary: "Ordered track/arc UUIDs on the differential pair's negative net",
+                kind: ParamKind::FenceTracks,
+            },
+            Param {
+                name: "offset_nm",
+                required: true,
+                summary: "Perpendicular distance from the track centerline to each fence via center, in nanometers",
+                kind: ParamKind::FenceOffset,
+            },
+            Param {
+                name: "pitch_nm",
+                required: true,
+                summary: "Via spacing along each fence row, larger than the via diameter",
+                kind: ParamKind::StitchPitch,
+            },
+            Param {
+                name: "sides",
+                required: false,
+                summary: "Which side(s) receive fence rows: both (default), left or right relative to traversal direction",
+                kind: ParamKind::FenceSides,
+            },
+            Param {
+                name: "group",
+                required: true,
+                summary: "Stitch group UUID chosen by the caller for the placed fence vias",
                 kind: ParamKind::StitchGroupId,
             },
             Param {
@@ -9394,6 +9762,13 @@ pub enum CommandError {
         message: String,
         choices: Vec<board::via_nets::ZoneNetChoice>,
     },
+    /// A requested circular route centerline radius is below half the track width, where the
+    /// arc's copper would overlap itself. Reported as `invalid_params` with `reason =
+    /// "radius_too_small"` and the width, radius and minimum radius in [`Self::details`].
+    RadiusTooSmall {
+        message: String,
+        details: Value,
+    },
 }
 
 impl CommandError {
@@ -9407,7 +9782,8 @@ impl CommandError {
             | Self::InvalidValue { .. }
             | Self::InvalidObjects { .. }
             | Self::JoinsNets { .. }
-            | Self::ChooseViaNet { .. } => ErrorCode::InvalidParams,
+            | Self::ChooseViaNet { .. }
+            | Self::RadiusTooSmall { .. } => ErrorCode::InvalidParams,
             Self::Unavailable(_) | Self::RelationRefused { .. } => ErrorCode::Unavailable,
             Self::StaleRevision { .. } | Self::StaleAnnotation { .. } => ErrorCode::StaleRevision,
             Self::NotFound(_) => ErrorCode::NotFound,
@@ -9436,7 +9812,7 @@ impl CommandError {
                 details.insert("reason".into(), json!(reason));
                 Value::Object(details)
             }
-            Self::JoinsNets { details, .. } => details.clone(),
+            Self::JoinsNets { details, .. } | Self::RadiusTooSmall { details, .. } => details.clone(),
             Self::ChooseViaNet { choices, .. } => json!({"reason": "choose_via_net", "choices": choices}),
             _ => json!({}),
         }
@@ -9455,7 +9831,8 @@ impl std::fmt::Display for CommandError {
             | Self::InvalidValue { message: m, .. }
             | Self::InvalidObjects { message: m, .. }
             | Self::JoinsNets { message: m, .. }
-            | Self::ChooseViaNet { message: m, .. } => f.write_str(m),
+            | Self::ChooseViaNet { message: m, .. }
+            | Self::RadiusTooSmall { message: m, .. } => f.write_str(m),
             Self::CopperCollision { .. } => f.write_str("The compound route violates copper clearance or intended net membership."),
             Self::StaleRevision { current } => write!(f, "project changed, inspect the current revision ({current}) and retry"),
             Self::RelationRefused { message, .. } => f.write_str(message),
@@ -9563,6 +9940,8 @@ pub struct Project {
     net_classes: Arc<net_classes::Catalog>,
     /// Scoped design rules in ascending identity order, owned by the project beside its classes.
     design_rules: Arc<Vec<Arc<design_rules::Rule>>>,
+    /// Project-owned schematic intent keyed by stable directive UUID.
+    schematic_directives: Arc<Vec<directives::Directive>>,
     /// The project's own parameter values, `@project.Name`; stored only from project/22.
     parameters: Arc<parameters::Parameters>,
     /// Immutable profile payloads are shared across project snapshots and history.
@@ -9861,9 +10240,10 @@ impl Project {
         })
     }
 
-    /// One `hierarchical_labels` record of [`Self::inspect_schematic`].
+    /// One `hierarchical_labels` record of [`Self::inspect_schematic`]. `orientation` is the way
+    /// the drawn label faces, including the direction-derived default.
     pub(crate) fn inspect_hierarchical_label(label: &hierarchy::Label) -> Value {
-        json!({"id":format!("label-{}",label.id),"name":label.name,"direction":label.direction,"at":label.at,"endpoint":WireEndpoint::Label(label.id).inspect()})
+        json!({"id":format!("label-{}",label.id),"name":label.name,"direction":label.direction,"orientation":label.orientation(),"at":label.at,"endpoint":WireEndpoint::Label(label.id).inspect()})
     }
 
     /// Add `effective_fields` to each symbol of this sheet's [`Self::inspect_schematic`] reply:
@@ -9915,6 +10295,11 @@ impl Project {
             }
             next.reconcile_nets(Some(self))?;
             Session::finalize_relations(Some(self), &mut next, revision, &board::relations::RelationInput::default())?.require_no_decisions()?;
+            if Session::needs_directives_size_check(Some(self), &next) {
+                let checked = Arc::new(next);
+                persistence::check_documents_size(checked.clone()).map_err(CommandError::InvalidParams)?;
+                next = Arc::unwrap_or_clone(checked);
+            }
         }
         Ok(next)
     }
@@ -10414,6 +10799,7 @@ impl Session {
             | library::sources::COMPARE_PARTS
             | library::sources::PREPARE_PART_PUBLICATION
             | library::sources::PREPARE_PUBLICATION
+            | library::sources::PREPARE_CATEGORY_PUBLICATION
             | library::sources::PREPARE_MODEL_IMPORT
             | library::sources::PREVIEW_PIN_REMAP
             | library::sources::PREVIEW_PIN_TABLE
@@ -10498,6 +10884,7 @@ impl Session {
             | net_classes::REMOVE
             | net_classes::INSPECT
             | net_classes::RESOLVE
+            | directives::SET
             | design_rules::CREATE
             | design_rules::UPDATE
             | design_rules::REMOVE
@@ -10564,6 +10951,7 @@ impl Session {
             | PREVIEW_REFERENCE_RENUMBER
             | APPLY_REFERENCE_RENAME
             | APPLY_UPDATE
+            | SET_REMOVAL_LIMIT
             | APPLY_FOOTPRINT_REVISION
             | APPLY_FOOTPRINT_REVISIONS
             | CANCEL_UPDATE
@@ -10665,6 +11053,7 @@ impl Session {
             | netlist::EXPORT_BOARD_NETLIST
             | board::specctra::EXPORT_SPECCTRA_DSN
             | board::easyeda_export::EXPORT_EASYEDA_PRO
+            | board::idf::EXPORT_IDF
             | board::fabrication::ipc2581::EXPORT_IPC2581
             | board::fabrication::review::connectivity::CHECK_CONNECTIVITY
             | CHECK_OUTPUT_ORIGINS
@@ -10675,8 +11064,10 @@ impl Session {
             | RESHAPE_TRACKS
             | REPLACE_TRACK_PATH
             | STRAIGHTEN_TRACKS
+            | WIDEN_NECKS
             | TUNE_TRACK_LENGTH
             | TUNE_PAIR_LENGTH
+            | PROPOSE_PARALLEL_RUN_FIX
             | ROUTE_PAIR
             | ROUTE_BUNDLE
             | board::radius_route::ROUTE_RADIUS
@@ -10698,6 +11089,7 @@ impl Session {
             | REMOVE_STITCH_GROUP
             | SET_VIA_PROTECTION
             | STITCH_ZONES
+            | FENCE_ROUTE
             | board::drc::waivers::WAIVE_FINDING
             | board::drc::waivers::REMOVE_WAIVER
             | DRAW_WIRE
@@ -10740,10 +11132,13 @@ impl Session {
             board::matching_groups::report::REPORT
             // A rule set belongs to one board as well.
             | rule_set::EXPORT
+            | rule_set::EXPORT_TEMPLATE
             | rule_set::PREVIEW
             | rule_set::IMPORT => self.project.as_ref().is_some_and(|p| p.board_target().is_some()),
             INITIALIZE_BOARD_SETUP => self.project.as_ref().is_some_and(|p| p.board.setup.is_none()),
-            SET_BOARD_SETUP | PREVIEW_BOARD_SETUP | INSPECT_LAYER_GROUPS => self.project.as_ref().is_some_and(|p| p.board.setup.is_some()),
+            SET_BOARD_SETUP | PREVIEW_BOARD_SETUP | INSPECT_LAYER_GROUPS | EXPORT_STACKUP_IPC2581 | PREVIEW_STACKUP_IPC2581 => {
+                self.project.as_ref().is_some_and(|p| p.board.setup.is_some())
+            }
             CANCEL_BOARD_SETUP_PREVIEW => self.board_setup_preview().is_some(),
             "edit.undo" => !self.undo.is_empty(),
             "edit.redo" => !self.redo.is_empty(),
@@ -10829,6 +11224,8 @@ impl Session {
                 "name": p.name,
                 "assembly_profiles":p.assembly_profiles(),
                 "design_rules":p.design_rules(),
+                "schematic_directives":p.schematic_directives(),
+                "directives_needing_review":p.schematic_directives().iter().filter(|d| d.needs_review(p)).map(|d| d.id).collect::<Vec<_>>(),
                 "boards": p.boards().map(|board| {
                     let routed = prepared.take_if(|(target, _)| *target == board.target).map_or_else(|| board.inspect_routed(), |(_, routed)| routed);
                     let mut value = json!({"id":board.target.board, "name":board.name(), "file":p.board_document_path(), "layers":board.layers(), "drawings":board.drawings(), "footprint_outline":board.footprint_outline().collect::<Vec<_>>(), "zones":p.inspect_zones(), "reference_intent":board.reference_intent(), "reference_bindings_needing_review":board.reference_bindings_needing_review().map(|(binding,state)| json!({"binding":binding,"state":state.as_str()})).collect::<Vec<_>>(), "pour_keepouts":board.pour_keepouts(), "tracks":routed.tracks, "arcs":routed.arcs, "teardrops":board.teardrops(), "geometry_supported":board.require_linear_copper().is_ok(), "vias":routed.vias, "via_protection":{"default":board.via_protection_default()}, "rules":{"authored":board.authored_rules(),"effective":board.effective_rules()}, "placement_origin":{"authored":board.authored_placement_origin(),"effective":board.placement_origin().ok()}, "assembly_profiles":board.assembly_profiles()});
@@ -11199,6 +11596,9 @@ impl Session {
             let setup = self.open_project()?.board_setup().ok_or_else(|| CommandError::Unavailable("initialize board setup first".into()))?;
             return Ok(json!({"revision":self.revision,"layer_groups":setup.layer_groups()}));
         }
+        if matches!(id, EXPORT_STACKUP_IPC2581 | PREVIEW_STACKUP_IPC2581) {
+            return self.stackup_exchange(id, params);
+        }
         if id == EXPORT_TEST_POINT_PLOT {
             self.validate_project_command(id, params)?;
             return self.test_point_plot(params);
@@ -11238,6 +11638,10 @@ impl Session {
         if id == board::easyeda_export::EXPORT_EASYEDA_PRO {
             self.validate_project_command(id, params)?;
             return self.easyeda_pro_report(params);
+        }
+        if id == board::idf::EXPORT_IDF {
+            self.validate_project_command(id, params)?;
+            return self.idf_report(params);
         }
         if id == board::fabrication::ipc2581::EXPORT_IPC2581 {
             self.validate_project_command(id, params)?;
@@ -11429,6 +11833,10 @@ impl Session {
             self.validate_project_command(id, params)?;
             return self.export_rule_set(params);
         }
+        if id == rule_set::EXPORT_TEMPLATE {
+            self.validate_project_command(id, params)?;
+            return self.export_rule_template(params);
+        }
         if id == rule_set::PREVIEW {
             self.validate_project_command(id, params)?;
             return self.preview_rule_set(params);
@@ -11559,6 +11967,15 @@ impl Session {
         if id == STRAIGHTEN_TRACKS {
             return self.straighten_tracks(params);
         }
+        if id == WIDEN_NECKS {
+            self.validate_project_command(id, params)?;
+            let before = self.revision;
+            let report = self.widen_necks(params)?;
+            if self.revision != before {
+                self.report_committed(id, params);
+            }
+            return Ok(report);
+        }
         if id == TUNE_TRACK_LENGTH {
             self.validate_project_command(id, params)?;
             return self.tune_track_length(params);
@@ -11566,6 +11983,10 @@ impl Session {
         if id == TUNE_PAIR_LENGTH {
             self.validate_project_command(id, params)?;
             return self.tune_pair_length(params);
+        }
+        if id == PROPOSE_PARALLEL_RUN_FIX {
+            self.validate_project_command(id, params)?;
+            return self.propose_parallel_run_fix(params);
         }
         if id == ROUTE_PAIR {
             self.validate_project_command(id, params)?;
@@ -11577,6 +11998,9 @@ impl Session {
         }
         if id == UNROUTE_CONNECTION {
             return self.unroute_connection(params);
+        }
+        if id == FENCE_ROUTE {
+            return self.fence_route(params);
         }
         if id == STITCH_ZONES {
             return self.stitch_zones(params);
@@ -12265,8 +12689,9 @@ impl Session {
     }
 
     /// Check catalog parameters, board identity and availability without generating query data
-    /// or changing the session. Layer-group inspection, output-recipe edits and reference-rename previews
-    /// read or store only metadata and identity, the assembly check does not interpret stored copper arcs or teardrops (it
+    /// or changing the session. Layer-group inspection, IPC-2581 stackup export, output-recipe edits
+    /// and reference-rename previews read or store only metadata, stackup and identity, the assembly
+    /// check does not interpret stored copper arcs or teardrops (it
     /// reads package definitions with their orientation statements, the board's silkscreen
     /// settings, and placements with their references and positions), block matching reads
     /// only accepted parts, pins, nets and baseline references, and the impedance query uses only
@@ -12277,8 +12702,8 @@ impl Session {
     /// Track merge, straightening and unroute refuse active
     /// teardrops at admission for both preview and apply. Fabrication checks its copper support in
     /// the writer because a configured run can leave copper out, and the test-point report checks
-    /// copper only when it needs to resolve a marked via. The Specctra export writes no routed
-    /// copper and reports arcs and teardrops among what it leaves out, so it runs on any board.
+    /// copper only when it needs to resolve a marked via. The Specctra export reports arcs,
+    /// teardrops and locked copper it cannot resolve among what it leaves out, so they never block it.
     /// State-specific setup diagnostics remain with handlers.
     fn validate_project_command(&self, id: &str, params: &Value) -> Result<(), CommandError> {
         let command = command(id).ok_or_else(|| CommandError::Unknown(id.to_owned()))?;
@@ -12291,6 +12716,7 @@ impl Session {
             && !matches!(
                 id,
                 INSPECT_LAYER_GROUPS
+                    | EXPORT_STACKUP_IPC2581
                     | SET_OUTPUT_RECIPE
                     | CHECK_ASSEMBLY
                     | CHECK_HEIGHTS
@@ -12305,6 +12731,7 @@ impl Session {
                     | board::fabrication::drawing::EXPORT_FABRICATION_DRAWING
                     | board::specctra::EXPORT_SPECCTRA_DSN
                     | board::easyeda_export::EXPORT_EASYEDA_PRO
+                    | board::idf::EXPORT_IDF
                     | board::fabrication::ipc2581::EXPORT_IPC2581
                     | PREVIEW_REFERENCE_RENAME
                     | PREVIEW_REFERENCE_RENUMBER
@@ -12327,6 +12754,8 @@ impl Session {
                     // Edit only the waiver list, which never changes copper, so teardrops never block them.
                     | board::drc::waivers::WAIVE_FINDING
                     | board::drc::waivers::REMOVE_WAIVER
+                    // Edits only the removal limit, which never changes copper, so teardrops never block it.
+                    | SET_REMOVAL_LIMIT
             );
         if board::arc::lacks_support(id)
             && let Some(project) = self.project().filter(|p| !p.board.arcs.is_empty())
@@ -12340,7 +12769,7 @@ impl Session {
         }
         if check_copper_geometry
             && !matches!(id, board::teardrop::EDIT_TEARDROPS | SET_RULES)
-            // Unroute and zone stitching cannot regenerate teardrops, and merge and straighten can absorb a track
+            // Unroute, zone stitching and fencing cannot regenerate teardrops, and merge and straighten can absorb a track
             // referenced by an intent without reporting its loss in preview. Refuse them before planning.
             // The plane-zone commands carry their own restriction: an exact-match confirmation
             // edits no copper and stays available, while creation refuses in its own branch.
@@ -12352,7 +12781,8 @@ impl Session {
                     | board::statistics::STATISTICS
                     | board::mass::BOARD_MASS
             )
-            && (matches!(id, MERGE_TRACKS | STRAIGHTEN_TRACKS | UNROUTE_CONNECTION | STITCH_ZONES) || !board::track::preparation::is_copper_edit(id))
+            && (matches!(id, MERGE_TRACKS | STRAIGHTEN_TRACKS | UNROUTE_CONNECTION | STITCH_ZONES | FENCE_ROUTE)
+                || !board::track::preparation::is_copper_edit(id))
             && let Some(project) = self.project().filter(|p| !p.board.teardrops.is_empty())
         {
             project.resolve_board(params.get("board").and_then(Value::as_str))?;
@@ -12369,6 +12799,7 @@ impl Session {
                 | PREVIEW_REFERENCE_RENUMBER
                 | APPLY_REFERENCE_RENAME
                 | APPLY_UPDATE
+                | SET_REMOVAL_LIMIT
                 | APPLY_FOOTPRINT_REVISION
                 | APPLY_FOOTPRINT_REVISIONS
                 | PLACE_ASSIGNED_FOOTPRINT
@@ -12389,6 +12820,8 @@ impl Session {
                 | PREVIEW_BOARD_SETUP
                 | CANCEL_BOARD_SETUP_PREVIEW
                 | INSPECT_LAYER_GROUPS
+                | EXPORT_STACKUP_IPC2581
+                | PREVIEW_STACKUP_IPC2581
                 | board::impedance::CALCULATE_IMPEDANCE
                 | SET_RULES
                 | SET_PLACEMENT_ORIGIN
@@ -12456,6 +12889,7 @@ impl Session {
                 | netlist::EXPORT_BOARD_NETLIST
                 | board::specctra::EXPORT_SPECCTRA_DSN
                 | board::easyeda_export::EXPORT_EASYEDA_PRO
+                | board::idf::EXPORT_IDF
                 | board::fabrication::ipc2581::EXPORT_IPC2581
                 | board::fabrication::review::connectivity::CHECK_CONNECTIVITY
                 | CHECK_OUTPUT_ORIGINS
@@ -12466,8 +12900,10 @@ impl Session {
                 | RESHAPE_TRACKS
                 | REPLACE_TRACK_PATH
                 | STRAIGHTEN_TRACKS
+                | WIDEN_NECKS
                 | TUNE_TRACK_LENGTH
                 | TUNE_PAIR_LENGTH
+                | PROPOSE_PARALLEL_RUN_FIX
                 | ROUTE_PAIR
                 | ROUTE_BUNDLE
                 | board::radius_route::ROUTE_RADIUS
@@ -12489,6 +12925,7 @@ impl Session {
                 | REMOVE_STITCH_GROUP
                 | SET_VIA_PROTECTION
                 | STITCH_ZONES
+                | FENCE_ROUTE
                 | board::drc::waivers::WAIVE_FINDING
                 | board::drc::waivers::REMOVE_WAIVER
         ) {
@@ -12518,6 +12955,7 @@ impl Session {
                 | board::matching_groups::INSPECT
                 | board::matching_groups::report::REPORT
                 | rule_set::EXPORT
+                | rule_set::EXPORT_TEMPLATE
                 | rule_set::PREVIEW
                 | rule_set::IMPORT
                     if self.project.is_some() =>
@@ -12552,12 +12990,14 @@ impl Session {
                 | net_classes::UPDATE
                 | net_classes::REMOVE
                 | net_classes::INSPECT
+                | directives::SET
                 | design_rules::CREATE
                 | design_rules::UPDATE
                 | design_rules::REMOVE
                 | design_rules::INSPECT
                 | design_rules::KINDS
                 | rule_set::EXPORT
+                | rule_set::EXPORT_TEMPLATE
                 | rule_set::PREVIEW
                 | rule_set::IMPORT
                 | net_classes::RESOLVE
@@ -12637,6 +13077,7 @@ impl Session {
                 | PREVIEW_REFERENCE_RENUMBER
                 | APPLY_REFERENCE_RENAME
                 | APPLY_UPDATE
+                | SET_REMOVAL_LIMIT
                 | APPLY_FOOTPRINT_REVISION
                 | APPLY_FOOTPRINT_REVISIONS
                 | CANCEL_UPDATE
@@ -12734,6 +13175,7 @@ impl Session {
                     net_records_proof: Default::default(),
                     net_classes: Arc::default(),
                     design_rules: Arc::default(),
+                    schematic_directives: Arc::default(),
                     parameters: Arc::default(),
                     assembly_profiles: Arc::default(),
                     local_library: Arc::default(),
@@ -12781,7 +13223,7 @@ impl Session {
             no_connect::CHECK | erc::REPORT | erc::power_tree::POWER_TREE | schematic::overlaps::CHECK => {
                 self.open_project()?;
             }
-            erc::RUN => self.run_erc()?,
+            erc::RUN => self.run_erc(params["strict"].as_bool().unwrap_or(false))?,
             net_classes::CREATE | net_classes::UPDATE | net_classes::REMOVE => self.edit_net_class(id, params)?,
             net_classes::INSPECT | net_classes::RESOLVE => {
                 self.net_class_query(id, params)?;
@@ -12992,6 +13434,7 @@ impl Session {
                 self.preview_reference_rename(params)?;
             }
             APPLY_UPDATE => self.apply_board_update(params)?,
+            SET_REMOVAL_LIMIT => self.set_removal_limit(params)?,
             APPLY_FOOTPRINT_REVISION => self.apply_footprint_revision(params)?,
             APPLY_FOOTPRINT_REVISIONS => self.apply_footprint_revisions(APPLY_FOOTPRINT_REVISIONS, params)?,
             CANCEL_UPDATE => self.cancel_board_update(params)?,
@@ -13022,11 +13465,15 @@ impl Session {
             INSPECT_LAYER_GROUPS => {
                 self.execute(id, params)?;
             }
+            EXPORT_STACKUP_IPC2581 | PREVIEW_STACKUP_IPC2581 => {
+                self.stackup_exchange(id, params)?;
+            }
             board::impedance::CALCULATE_IMPEDANCE => {
                 self.board_calculate_impedance(params)?;
             }
             CANCEL_BOARD_SETUP_PREVIEW => self.cancel_board_setup_preview(params)?,
             SET_RULES => self.set_rules(params)?,
+            directives::SET => self.edit_directives(params)?,
             design_rules::CREATE | design_rules::UPDATE | design_rules::REMOVE => self.edit_design_rule(id, params)?,
             design_rules::KINDS => {
                 self.open_project()?;
@@ -13036,6 +13483,9 @@ impl Session {
             }
             rule_set::EXPORT => {
                 self.export_rule_set(params)?;
+            }
+            rule_set::EXPORT_TEMPLATE => {
+                self.export_rule_template(params)?;
             }
             rule_set::PREVIEW => {
                 self.preview_rule_set(params)?;
@@ -13230,6 +13680,9 @@ impl Session {
             board::easyeda_export::EXPORT_EASYEDA_PRO => {
                 self.easyeda_pro_report(params)?;
             }
+            board::idf::EXPORT_IDF => {
+                self.idf_report(params)?;
+            }
             board::fabrication::ipc2581::EXPORT_IPC2581 => {
                 self.ipc2581_report(params)?;
             }
@@ -13257,6 +13710,9 @@ impl Session {
             }
             SET_VIA_STITCH_GROUP => self.set_via_stitch_group(params)?,
             REMOVE_STITCH_GROUP => self.remove_stitch_group(params)?,
+            FENCE_ROUTE => {
+                self.fence_route(params)?;
+            }
             STITCH_ZONES => {
                 self.stitch_zones(params)?;
             }
@@ -13275,6 +13731,9 @@ impl Session {
             STRAIGHTEN_TRACKS => {
                 self.straighten_tracks(params)?;
             }
+            WIDEN_NECKS => {
+                self.widen_necks(params)?;
+            }
             TUNE_TRACK_LENGTH => {
                 self.validate_project_command(id, params)?;
                 self.tune_track_length(params)?;
@@ -13282,6 +13741,10 @@ impl Session {
             TUNE_PAIR_LENGTH => {
                 self.validate_project_command(id, params)?;
                 self.tune_pair_length(params)?;
+            }
+            PROPOSE_PARALLEL_RUN_FIX => {
+                self.validate_project_command(id, params)?;
+                self.propose_parallel_run_fix(params)?;
             }
             ROUTE_PAIR => {
                 self.validate_project_command(id, params)?;
@@ -13328,12 +13791,12 @@ impl Session {
         self.place_symbol_from(definition, params, false)
     }
 
+    /// Place a unit from a library or catalog. New components start without BOM-only parts;
+    /// another unit of an existing component retains that component's attachments.
     fn place_symbol_from(&mut self, definition: Arc<SymbolDefinition>, params: &Value, catalog: bool) -> Result<(), CommandError> {
         self.check_revision(params)?;
         let project = self.open_project()?;
-        if project.all_symbols().count() >= MAX_SYMBOLS {
-            return Err(CommandError::CapExceeded(format!("the schematic already has {MAX_SYMBOLS} symbols")));
-        }
+        limits::check("symbols", MAX_SYMBOLS, project.all_symbols().count() + 1).map_err(CommandError::CapExceeded)?;
         // A project keeps one copy per library, ID and revision: reuse the one it already saves.
         let same = |saved: &&Arc<SymbolDefinition>| {
             (&saved.library, &saved.id, saved.revision()) == (&definition.library, &definition.id, definition.revision())
@@ -13394,6 +13857,7 @@ impl Session {
                 part: None,
                 no_connects: BTreeMap::new(),
                 alternates: Vec::new(),
+                bom_parts: Vec::new(),
             }
         };
         let component_id = component.ordinal;
@@ -13901,6 +14365,11 @@ impl Session {
             )?)?;
         }
         Self::check_snapshot_size(source.map(Arc::as_ref), &project, outer)?;
+        if Self::needs_directives_size_check(source.map(Arc::as_ref), &project) {
+            let checked = Arc::new(project);
+            persistence::check_documents_size(checked.clone()).map_err(CommandError::InvalidParams)?;
+            project = Arc::unwrap_or_clone(checked);
+        }
         Ok((project, highest))
     }
 
@@ -13923,6 +14392,16 @@ impl Session {
                 || project.board.has_test_points()
                 || !project.board.reference_intent.is_empty()
                 || relations && project.board.relations.is_some())
+    }
+
+    /// Recheck native document and folder limits when directives or their registry change.
+    /// Reconciliation can add a review flag or grow the registry after geometry preflight,
+    /// even if a previous split already flagged the directive.
+    fn needs_directives_size_check(source: Option<&Project>, project: &Project) -> bool {
+        !project.schematic_directives.is_empty()
+            && source.is_none_or(|old| {
+                !Arc::ptr_eq(&old.schematic_directives, &project.schematic_directives) || !Arc::ptr_eq(&old.net_registry, &project.net_registry)
+            })
     }
 
     /// Copper, package maps, test-point marks and (when finalized) relations can exhaust the
@@ -14051,6 +14530,7 @@ impl Session {
             board::track::protect_locked(previous, &project)?;
             if !Arc::ptr_eq(&previous.board, &project.board) {
                 board::footprint_rule_area::refuse_collapsed_placements(&previous.board, &project.board).map_err(CommandError::InvalidParams)?;
+                board::zones::refuse_small_rings(&previous.board, &project.board).map_err(CommandError::InvalidParams)?;
             }
             if !allow_regeneration
                 && !previous.board.teardrops.is_empty()
@@ -14230,16 +14710,22 @@ impl Session {
             if !native {
                 phase_timing::timed("size_check", || check_size(&project))?;
             }
+            if Self::needs_directives_size_check(self.project.as_deref(), &project) {
+                phase_timing::timed("directives_size_check", || {
+                    persistence::check_documents_size(project.clone()).map_err(CommandError::InvalidParams)
+                })?;
+            }
             None
         };
         Ok(relations::Prepared { snapshot: project, highest, digest, disclosure })
     }
 
     /// The teardrop guard rejects all other board changes, because it cannot revalidate
-    /// existing teardrop geometry. Reference intent, the dimension follow setting, DRC waivers and
-    /// parallel run limits do not affect physical copper, so compare the complete candidate with
-    /// only those fields temporarily restored to their old values. Saving a first limit also
-    /// writes board defaults; they count as unchanged while they equal the built-in ones.
+    /// existing teardrop geometry. Reference intent, the dimension follow setting, the removal
+    /// limit, DRC waivers and parallel run limits do not affect physical copper, so compare the
+    /// complete candidate with only those fields temporarily restored to their old values. Saving
+    /// a first limit also writes board defaults; they count as unchanged while they equal the
+    /// built-in ones.
     /// The comparison runs on a private copy and never disturbs the shared board.
     fn board_changed_beyond_reference_intent(before: &Arc<board::Board>, after: &Arc<board::Board>) -> bool {
         if Arc::ptr_eq(before, after) {
@@ -14247,6 +14733,7 @@ impl Session {
         }
         if before.reference_intent == after.reference_intent
             && before.dimension_follow == after.dimension_follow
+            && before.removal_limit == after.removal_limit
             && before.rules == after.rules
             && before.waivers == after.waivers
         {
@@ -14255,6 +14742,7 @@ impl Session {
         let mut candidate = (**after).clone();
         candidate.reference_intent = before.reference_intent.clone();
         candidate.dimension_follow = before.dimension_follow;
+        candidate.removal_limit = before.removal_limit;
         candidate.waivers = Arc::clone(&before.waivers);
         let copper = |rules: &Option<board::rules::Settings>| {
             let rules = rules.as_ref();
@@ -14662,6 +15150,9 @@ fn declared_value<'a>(command: &Command, param: &Param, given: &'a Map<String, V
 }
 
 fn check_param_value(command: &Command, param: &Param, value: &Value) -> Result<(), CommandError> {
+    if let (ParamKind::TrackPath, Some(points)) = (param.kind, value.as_array()) {
+        board::track::validate_path_point_count(points.len()).map_err(CommandError::InvalidParams)?;
+    }
     if let Some(message) = param.kind.footprint_size_error(value) {
         return Err(CommandError::InvalidParams(format!("`{}` {message}", param.name)));
     }

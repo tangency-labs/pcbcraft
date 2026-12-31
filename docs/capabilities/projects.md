@@ -46,6 +46,12 @@
 - Supported split document schemas remain readable under the [current project
   layout](../formats/native-project-storage.md#compatibility-and-fixtures). Each split JSON
   document can be up to 18 MiB in a project folder or `.pc` archive.
+- When a rectangular array would exceed the footprint `pads` or symbol `terminals` limit,
+  the editor reports the inclusive maximum and the requested total, including existing items.
+  Ball grids and circular pad arrays also report the full pad total. Other operations, such as
+  via arrays and wire healing, may report only the limit or the step that failed. For individual
+  JSON `document_bytes` refusals on bounded reads, the count can be the observed prefix rather
+  than the full file size. A refused edit does not publish a partial project or change its revision.
 - Explicit CLI conversion copies the previous split layout to a new folder or package without
   changing the source.
 - [stable single-use sheet occurrences](../formats/sheet-occurrence-storage.md) survive hierarchy edits,
@@ -99,7 +105,8 @@
   available.
 - Schematic and PCB inspection targets in per-window split layouts.
 - Multiple native editor windows with the integrated title bar, window dragging, maximize and
-  restore, and edge and corner resizing, including while project dialogs block editing.
+  restore, and edge and corner resizing, including while project dialogs block editing. On macOS
+  the system's own close, minimize and zoom buttons sit at the left end of the title bar.
 - Splitting inside them, tab placement/close actions, independent cameras and selections, shared
   edits/undo/save, bidirectional component counterpart highlights and [optional directed following
   across schematic sheets](../design/board-workspace-plan.md#correspondence-and-cross-probing) for PCB
@@ -126,6 +133,10 @@
   `.kicad_sch` through `project.import_kicad_schematic` in headless MCP and
   `pcbcraft-cli import-kicad`: symbols, units, pins, references, values, fields, power symbols,
   wires, labels and no-connects.
+- Headless MCP imports a KiCad project with its companions, a root schematic with its child
+  sheets or a standalone board from disk with
+  [`file.import_kicad`](../automation/headless-mcp.md#import-a-kicad-project), with the
+  conversion report in the reply.
 - The import is exact or refused with reasons (including KiCad 10 jumper pin groups and parts
   shown in another body style than the normal one), checked against the nets the file describes.
 
