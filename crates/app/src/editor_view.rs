@@ -1015,6 +1015,7 @@ pub(super) struct BoardState {
     pub(super) properties_menu: Option<(ViewInput, crate::board_canvas::PropertiesTarget)>,
     /// The track, arc, via or footprint the context menu was opened on, for Select matching.
     pub(super) matching_menu: Option<(ViewInput, String)>,
+    pub(super) connectivity_menu: Option<(ViewInput, pcbcraft_engine::board::connectivity_selection::Target)>,
     /// The net under the last right click, offered by the context menu's ratsnest rows.
     pub(super) ratsnest_menu: Option<(ViewInput, crate::board_canvas::RatsnestTarget)>,
     /// The pad or via under the last right click, for the context menu's test point rows.
@@ -1106,11 +1107,13 @@ impl BoardState {
         {
             return Ok(cache.connectivity.clone());
         }
-        let pcbcraft_engine::board::track::CopperPresentation { copper, names, net_memberships, net_ids, pad_nets, .. } =
-            board.copper_presentation(include_ids)?;
+        let presentation = board.copper_presentation(include_ids)?;
+        let zone_nets = board.zones().iter().filter_map(|zone| Some((zone.net, presentation.zone_membership(zone.net)?))).collect();
+        let pcbcraft_engine::board::track::CopperPresentation { copper, names, net_memberships, net_ids, pad_nets, .. } = presentation;
         let connectivity = Arc::new(crate::board_appearance::Connectivity {
             copper,
             nets: names,
+            zone_nets,
             net_memberships,
             net_ids,
             pad_nets,
@@ -2044,6 +2047,7 @@ impl EditorView {
             || board.tracks.has_pending_edit()
             || board.dimension.first_name().is_some()
             || self.panels.iter().any(pcbcraft_chrome::workspace::panels::Panel::is_dragging)
+            || board.drc.panel.is_dragging()
             || self.library.as_ref().is_some_and(crate::library_workspace::State::is_resizing)
             || self.schematic.clipboard.active()
             || self.schematic.text_edit.is_some()
@@ -2108,6 +2112,7 @@ impl EditorView {
         for panel in &mut self.panels {
             panel.cancel_drag();
         }
+        self.board.drc.panel.cancel_drag();
         if let Some(library) = &mut self.library {
             library.cancel_resize();
         }

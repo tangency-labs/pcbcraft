@@ -18,6 +18,7 @@ mod library_updates;
 mod pin_contacts;
 #[cfg(not(target_arch = "wasm32"))]
 mod preroute;
+mod skills;
 
 use pcbcraft_engine::{CONNECT_PINS, PLACE_RESISTOR, PLACE_SYMBOL, Session};
 use serde_json::{Value, json};
@@ -901,6 +902,44 @@ fn mcp_project_replacement_discards_previous_erc_report() {
 
     exec(&mut s, kicad_import::IMPORT, json!({"name":"Imported","text":MINIMAL_KICAD_SCH}));
     assert_eq!(exec(&mut s, erc::REPORT, json!({})), json!({"revision":s.revision(),"status":"not_run","rerun":erc::RUN}));
+}
+
+/// MCP keeps case-folded names distinct from exact local/global matches on different sheets.
+#[test]
+fn erc_label_name_findings_are_visible_without_mcp_inspection() {
+    use pcbcraft_engine::{erc, net_labels, schematic::GRID_NM, sheets::CREATE_SHEET};
+    let mut s = Session::default();
+    s.apply("project.new", &json!({})).unwrap();
+    s.apply(CREATE_SHEET, &json!({"name":"Second","expected_revision":s.revision()})).unwrap();
+    let sheets = s.project().unwrap().sheets().map(|sheet| sheet.target.id()).collect::<Vec<_>>();
+    for (sheet, name, style, x) in [(sheets[0], "É/N", "local", 0), (sheets[1], "é/n", "global", 0), (sheets[1], "É/N", "global", 10 * GRID_NM)] {
+        s.apply(net_labels::ADD, &json!({"sheet":sheet,"name":name,"style":style,"x_nm":x,"y_nm":0,"expected_revision":s.revision()})).unwrap();
+    }
+    let before = s.snapshot().unwrap();
+    let revision = s.revision();
+    let inspected = s.inspect();
+    let call = |s: &mut Session, command: &str| {
+        crate::backend::call_session(s, "engine.execute", &json!({"command":command,"params":{},"inspect":false})).unwrap()
+    };
+    let ran = call(&mut s, erc::RUN);
+    let rule = ran["erc_report"]["rules"].as_array().unwrap().iter().find(|entry| entry["rule"] == "label_names").unwrap();
+    let report = &rule["result"]["label_names"];
+    assert_eq!(report["total_findings"], 2);
+    let findings = report["findings"].as_array().unwrap();
+    assert_eq!(findings.len(), 2);
+    assert_eq!(findings[0]["key"], "case_only_names/%C3%A9%2Fn");
+    assert_eq!(findings[0]["total_names"], 2);
+    assert_eq!(findings[1]["key"], "local_global_same_name/%C3%89%2FN");
+    assert_eq!(findings[1]["total_names"], 1);
+    let placements = &findings[1]["names"][0]["placements"];
+    assert_eq!(placements[0]["source"], "local");
+    assert_eq!(placements[1]["source"], "global");
+    assert_ne!(placements[0]["sheet"], placements[1]["sheet"]);
+    assert_eq!(call(&mut s, erc::REPORT), ran);
+    assert_eq!(call(&mut s, erc::RUN), ran);
+    assert!(std::sync::Arc::ptr_eq(&before, &s.snapshot().unwrap()));
+    assert_eq!(s.revision(), revision);
+    assert_eq!(s.inspect(), inspected, "no undo step or other session-visible change");
 }
 
 /// The same public command accepts wire-end identity and returns termination findings even
@@ -2038,7 +2077,9 @@ fn native_source_search_and_placement_share_the_mcp_session() {
         }}),
     );
     assert_ne!(placed["isError"], true, "{placed}");
-    let placed = body(&placed);
+    let mut placed = body(&placed);
+    let symbol = placed.as_object_mut().unwrap().remove("symbol_id").unwrap();
+    assert_eq!(placed["project"]["sheets"][0]["schematic"]["symbols"][0]["id"], symbol);
     assert_ne!(call(&mut s, "execute", json!({"command":"library.remove_source","params":{"source":"workshop-source"}}))["isError"], true);
     assert_eq!(body(&call(&mut s, "inspect_project", json!({}))), placed);
 }
@@ -2485,7 +2526,8 @@ fn discovery_reports_the_api_version_and_catalog_revision() {
     let revision = catalog_revision(commands.as_array().unwrap());
     assert_eq!(
         about,
-        json!({"command_api_version": COMMAND_API_VERSION, "catalog_revision": revision, "capabilities": CAPABILITIES, "scope":"edit"})
+        json!({"command_api_version": COMMAND_API_VERSION, "catalog_revision": revision, "capabilities": CAPABILITIES, "scope":"edit",
+               "skill_reference": [{"skill":"pcbcraft-schematic"}]})
     );
     assert!(about["capabilities"].as_array().unwrap().contains(&json!("command_api")));
     let filtered = call(&mut s, "list_commands", json!({"filter": "undo"}));
@@ -3510,6 +3552,129 @@ fn zone_and_drawing_creation_return_ids_live_and_headless() {
         }
         let undone = call("project.inspect", json!({}));
         assert!(ids(&undone, "zones").is_empty() && ids(&undone, "drawings").is_empty(), "{undone}");
+    }
+}
+
+/// `schematic.create_sheet` returns `sheet_id` and `sheet_symbol_id`, and
+/// `schematic.add_hierarchical_label`, `schematic.place_text` and `schematic.place_symbol` return
+/// `label_id`, `text_id` and `symbol_id`, through both the live editor and headless MCP, with or
+/// without inspection. The IDs name the objects that inspection shows and address them in the
+/// next command; a later reply does not repeat them. `schematic.place_resistor` and the text and
+/// label edits that share those handlers gain no ID.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn schematic_creation_returns_ids_live_and_headless() {
+    use crate::{
+        Backend, Failure,
+        live::{Editor, call_editor},
+    };
+    use pcbcraft_engine::{DELETE_SYMBOL, hierarchy, sheet_text};
+
+    struct OpenEditor(Session);
+    impl Editor for OpenEditor {
+        fn session(&mut self) -> &mut Session {
+            &mut self.0
+        }
+        fn refusal(&self, _command: &str) -> Option<String> {
+            None
+        }
+        fn window_commands(&self) -> Vec<Value> {
+            Vec::new()
+        }
+        fn inspect(&self) -> Value {
+            Value::Null
+        }
+        fn run_window_command(&mut self, _id: &str, _params: &Value) -> Result<(), Failure> {
+            Err("not a window command".into())
+        }
+    }
+
+    let mut setup = Session::default();
+    setup.apply("project.new", &json!({})).unwrap();
+    let snapshot = setup.snapshot().unwrap();
+    let mut headless = Headless::with_project(snapshot.clone());
+    let mut live = OpenEditor(Session::default());
+    live.0.open_snapshot(snapshot);
+    /// One MCP backend: a method and its params in, the successful result out.
+    type Call<'a> = &'a mut dyn FnMut(&str, Value) -> Value;
+    let backends: [Call; 2] = [&mut |method, params| headless.call(method, params).unwrap(), &mut |method, params| {
+        call_editor(&mut live, &json!({"method":method,"params":params})).unwrap()
+    }];
+    for call in backends {
+        let root = call("project.inspect", json!({}))["project"]["sheets"][0]["id"].clone();
+        let mut execute = |command: &str, mut params: Value, inspect: bool| {
+            params["expected_revision"] = call("project.inspect", json!({}))["revision"].clone();
+            let reply = call("engine.execute", json!({"command":command,"params":params,"inspect":inspect}));
+            (reply, call("project.inspect", json!({})))
+        };
+        // The fields a reply adds beyond a plain inspection, after checking that it reports the
+        // same revision. An inspected reply carries every inspection field as well.
+        let added = |reply: &Value, inspection: &Value| -> Vec<String> {
+            assert_eq!(reply["revision"], inspection["revision"]);
+            let mut keys: Vec<String> = reply.as_object().unwrap().keys().filter(|key| inspection.get(key.as_str()).is_none()).cloned().collect();
+            keys.sort();
+            keys
+        };
+        let sheet_of = |inspection: &Value, id: &Value| -> Value {
+            inspection["project"]["sheets"].as_array().unwrap().iter().find(|sheet| sheet["id"] == *id).unwrap()["schematic"].clone()
+        };
+        let item = |schematic: &Value, key: &str, id: &Value| -> Value {
+            schematic[key].as_array().into_iter().flatten().find(|item| item["id"] == *id).cloned().unwrap_or(Value::Null)
+        };
+        for inspect in [false, true] {
+            let name = format!("Child {inspect}");
+            let (sheet, after) = execute(hierarchy::CREATE_CHILD, json!({"sheet":root,"name":name,"x_nm":0,"y_nm":0}), inspect);
+            assert_eq!(added(&sheet, &after), ["sheet_id", "sheet_symbol_id"], "create_sheet, inspect: {inspect}");
+            let block = item(&sheet_of(&after, &root), "sheet_symbols", &sheet["sheet_symbol_id"]);
+            assert_eq!(block["child"], sheet["sheet_id"], "inspect: {inspect}");
+            // The child of the earlier pass still exists, so the name tells this pass's pair from it.
+            let created = after["project"]["sheets"].as_array().unwrap().iter().find(|record| record["id"] == sheet["sheet_id"]).unwrap();
+            assert_eq!((&created["name"], &block["name"]), (&json!(name), &json!(name)), "inspect: {inspect}");
+
+            let (label, after) =
+                execute(hierarchy::ADD_LABEL, json!({"sheet":sheet["sheet_id"],"name":"IN","direction":"input","x_nm":0,"y_nm":0}), inspect);
+            assert_eq!(added(&label, &after), ["label_id"], "add_hierarchical_label, inspect: {inspect}");
+            assert_eq!(item(&sheet_of(&after, &sheet["sheet_id"]), "hierarchical_labels", &label["label_id"])["name"], "IN", "inspect: {inspect}");
+
+            let (text, after) = execute(sheet_text::ADD, json!({"sheet":root,"text":"hello","x_nm":0,"y_nm":50_000_000}), inspect);
+            assert_eq!(added(&text, &after), ["text_id"], "place_text, inspect: {inspect}");
+            assert_eq!(item(&sheet_of(&after, &root), "texts", &text["text_id"])["text"], "hello", "inspect: {inspect}");
+
+            let at = json!({"sheet":root,"definition":"resistor","x_nm":50_800_000,"y_nm":50_800_000});
+            let (symbol, after) = execute(PLACE_SYMBOL, at, inspect);
+            assert_eq!(added(&symbol, &after), ["symbol_id"], "place_symbol, inspect: {inspect}");
+            assert_eq!(item(&sheet_of(&after, &root), "symbols", &symbol["symbol_id"])["kind"], "resistor", "inspect: {inspect}");
+
+            // A resistor placement and edits through the same handlers keep their earlier replies.
+            for (command, params) in [
+                (PLACE_RESISTOR, json!({"sheet":root,"x_nm":76_200_000,"y_nm":50_800_000})),
+                (sheet_text::SET, json!({"sheet":root,"id":text["text_id"],"text":"edited","x_nm":0,"y_nm":50_000_000})),
+                (
+                    hierarchy::EDIT_LABEL,
+                    json!({"sheet":sheet["sheet_id"],"id":label["label_id"],"name":"OUT","direction":"output","x_nm":0,"y_nm":0}),
+                ),
+            ] {
+                let (reply, after) = execute(command, params, inspect);
+                assert!(added(&reply, &after).is_empty(), "{command}, inspect: {inspect}");
+            }
+            // The IDs address the objects in the next command, and a later reply does not repeat them.
+            let mut after = after;
+            for (command, params) in [
+                (hierarchy::MOVE_SHEET, json!({"sheet":root,"id":sheet["sheet_symbol_id"],"x_nm":25_400_000,"y_nm":0})),
+                (hierarchy::DELETE_LABEL, json!({"sheet":sheet["sheet_id"],"id":label["label_id"]})),
+                (sheet_text::DELETE, json!({"sheet":root,"id":text["text_id"]})),
+                (DELETE_SYMBOL, json!({"sheet":root,"symbol":symbol["symbol_id"]})),
+            ] {
+                let (reply, inspection) = execute(command, params, inspect);
+                assert!(added(&reply, &inspection).is_empty(), "{command}, inspect: {inspect}");
+                after = inspection;
+            }
+            let parent = sheet_of(&after, &root);
+            assert_eq!(item(&parent, "sheet_symbols", &sheet["sheet_symbol_id"])["at"], json!({"x_nm":25_400_000,"y_nm":0}));
+            assert_eq!(item(&sheet_of(&after, &sheet["sheet_id"]), "hierarchical_labels", &label["label_id"]), Value::Null);
+            assert_eq!(item(&parent, "texts", &text["text_id"]), Value::Null);
+            assert_eq!(item(&parent, "symbols", &symbol["symbol_id"]), Value::Null);
+        }
     }
 }
 
@@ -4778,6 +4943,53 @@ fn design_check_report_survives_suppressed_project_inspection() {
     assert_eq!(result["revision"], created["revision"]);
     assert_eq!(result["design_check"]["rules"]["clearance_nm"], 250_000);
     assert_eq!(body(&call(&mut server, "inspect_project", json!({}))), before);
+}
+
+/// Filters survive lean MCP responses, and malformed arrays fail before checking.
+/// Native jobs return the same v1 or v2 report as a blocking check.
+#[test]
+fn design_check_filters_are_available_through_mcp() {
+    let mut server = server();
+    let created = body(&call(&mut server, "execute", json!({"command":"project.new","params":{"create_board":true}})));
+    let run = |server: &mut _, params| call(server, "execute", json!({"command":pcbcraft_engine::CHECK_DESIGN,"params":params,"inspect":false}));
+    let filter = json!({"severities":["error"],"kinds":["clearance"],"nets":["N1"]});
+    let response = body(&run(&mut server, filter.clone()));
+    assert_eq!(response["revision"], created["revision"]);
+    assert_eq!(response["design_check"]["filter"], filter);
+    assert_eq!(response["design_check"]["total"], 0);
+    // An empty board has neither copper nor a drawn outline to check.
+    let unfiltered = body(&run(&mut server, json!({})));
+    assert_eq!(unfiltered["design_check"]["total"], 0);
+    assert!(unfiltered["design_check"].get("filter").is_none());
+    assert!(unfiltered["design_check"].get("overall").is_none());
+    let unrestricted = body(&run(&mut server, json!({"nets":[]})));
+    assert_eq!(response["design_check"]["overall"], unrestricted["design_check"]["overall"]);
+    #[cfg(not(target_arch = "wasm32"))]
+    for (params, expected) in [(json!({}), &unfiltered), (json!({"nets":[]}), &unrestricted), (filter, &response)] {
+        let tool = crate::design_check::METHOD;
+        let start = body(&call(&mut server, tool, json!({"action":"start","params":params})));
+        let mut done = Value::Null;
+        for _ in 0..32 {
+            done = body(&call(&mut server, tool, json!({"action":"poll","job":start["job"]})));
+            if done["state"] == "completed" {
+                break;
+            }
+        }
+        assert_eq!(done["state"], "completed");
+        assert_eq!(done["design_check"], expected["design_check"]);
+    }
+    assert_eq!(response["design_check"]["overall"]["passed"], true);
+    for params in [
+        json!({"severities":["unknown"]}),
+        json!({"severities":"warning"}),
+        json!({"kinds":["unknown"]}),
+        json!({"kinds":"short"}),
+        json!({"nets":[" "]}),
+        json!({"nets":[null]}),
+        json!({"nets":["N\n1"]}),
+    ] {
+        assert_eq!(run(&mut server, params)["isError"], true);
+    }
 }
 
 /// The read-only assembly orientation report also survives suppressed project inspection.

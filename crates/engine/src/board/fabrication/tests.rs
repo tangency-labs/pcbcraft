@@ -5311,3 +5311,88 @@ fn drill_census_counts_plated_and_non_plated_routed_slots() {
     assert!(!unclosed_slot.matched);
     assert!(unclosed_slot.parse_errors.iter().any(|error| error.contains("expected M16 and G05")));
 }
+
+/// `skip_unfitted_paste` leaves an unfitted part's pads and paste artwork out of the paste layers,
+/// exactly as if its footprint were not placed, for a variant and for Base. Every other file stays
+/// byte-identical, the manifest records the choice, and an export without it is unchanged.
+#[test]
+fn paste_can_leave_out_unfitted_parts() {
+    use crate::{
+        board::user_artwork::{Artwork, LayerRef, LocalSide, TechnicalPurpose},
+        library_graphics::{Fill, Geometry, Graphic},
+        schematic::fields::{Attributes, Metadata},
+    };
+    let p = |x_nm, y_nm| Point { x_nm, y_nm };
+    let mut s = aperture_fixture_at(
+        &std::array::from_fn::<_, 2, _>(|_| (PadShape::Circle, 800_000, 800_000, 0)),
+        30,
+        true,
+        p(0, 0),
+        p(31_000_001, -21_000_003),
+        None,
+        None,
+    );
+    add_assembly_resistor(&mut s, 10_000_000, p(7_000_000, 9_000_000), 270);
+    let optional = add_assembly_resistor(&mut s, 20_000_000, p(12_000_000, 16_000_000), 90);
+    let component = s.project().unwrap().components().last().unwrap().id();
+    // Both resistors share one package; give it a paste rectangle of its own beside the pads.
+    let mut project = s.snapshot().unwrap();
+    let board = std::sync::Arc::make_mut(&mut std::sync::Arc::make_mut(&mut project).board);
+    let key = board.footprints().last().unwrap().key().unwrap();
+    let definition = std::sync::Arc::make_mut(board.definitions.get_mut(&key).unwrap());
+    definition.format = crate::board::definition::USER_ARTWORK_FORMAT.to_owned();
+    definition.layer_artwork.push(Artwork::Shape {
+        layer: LayerRef::Technical { purpose: TechnicalPurpose::Paste, side: LocalSide::Mounting },
+        shape: Graphic { geometry: Geometry::Rectangle { min: p(-100_000, 600_000), max: p(100_000, 800_000) }, stroke_nm: 0, fill: Fill::Solid },
+    });
+    s.open_snapshot(project);
+    let variant = Uuid::from_u128(0x5a);
+    s.apply(crate::CREATE_VARIANT, &json!({"variant":variant,"name":"Lite","expected_revision":s.revision()})).unwrap();
+    s.apply(crate::SET_VARIANT_POPULATION, &json!({"variant":variant,"population":{&component:false},"expected_revision":s.revision()})).unwrap();
+
+    let paste = |files: &[Output]| files.iter().filter(|file| file.name.contains("-Paste_")).cloned().collect::<Vec<_>>();
+    let others = |files: &[Output]| files.iter().filter(|file| !file.name.contains("-Paste_")).cloned().collect::<Vec<_>>();
+    let export = |s: &Session, params: Value| s.export_fabrication(&params).unwrap();
+    let full = export(&s, json!({}));
+    for params in [json!({"variant":variant}), json!({"variant":variant,"skip_unfitted_paste":false}), json!({"skip_unfitted_paste":true})] {
+        assert_eq!(export(&s, params.clone()), full, "{params} fits every part or keeps all paste");
+    }
+    // The same board without the part's footprint is the reference for its paste.
+    let mut without = Session::default();
+    without.open_snapshot(s.snapshot().unwrap());
+    let footprint = view(&without).footprint_ids().last().unwrap();
+    without.apply(crate::DELETE_FOOTPRINTS, &json!({"footprints":[footprint],"expected_revision":without.revision()})).unwrap();
+    let expected = paste(&export(&without, json!({})));
+    let skipped = export(&s, json!({"variant":variant,"skip_unfitted_paste":true}));
+    assert_ne!(paste(&skipped), paste(&full));
+    assert_eq!(paste(&skipped), expected);
+    assert_eq!(others(&skipped), others(&full));
+
+    let request = json!({"variant":variant,"skip_unfitted_paste":true});
+    let manifest = embedded_manifest(&s.export_fabrication_archive(&request).unwrap());
+    assert_eq!((&manifest["variant"], &manifest["skip_unfitted_paste"]), (&json!(variant), &json!(true)));
+    assert!(embedded_manifest(&s.export_fabrication_archive(&json!({"variant":variant})).unwrap()).get("skip_unfitted_paste").is_none());
+    let recipe = Uuid::from_u128(123);
+    let content = full_recipe(&s, "kit");
+    s.apply(crate::board::output_recipe::SET_OUTPUT_RECIPE, &json!({"recipe":recipe,"content":content,"expected_revision":s.revision()})).unwrap();
+    let saved = json!({"recipe":recipe,"variant":variant,"skip_unfitted_paste":true});
+    assert_eq!(s.fabrication_report(&saved).unwrap()["run"]["skip_unfitted_paste"], true);
+    // A ZIP reply names the option only for a saved recipe; a direct one leaves it to the archive.
+    let zip = |mut params: Value| {
+        params["format"] = json!("zip");
+        s.fabrication_report(&params).unwrap()
+    };
+    assert_eq!(zip(request.clone()).as_object().unwrap().keys().collect::<Vec<_>>(), ["file"]);
+    let recipe_zip = zip(saved.clone());
+    assert_eq!((&recipe_zip["run"]["skip_unfitted_paste"], recipe_zip.get("manifest")), (&json!(true), None));
+    let body = |file: &Output| file.contents.split_once("%FSLAX46Y46*%").unwrap().1.to_owned();
+    let paste_bodies = |files: &[Output]| paste(files).iter().map(body).collect::<Vec<_>>();
+    assert_eq!(paste_bodies(&export(&s, saved)), paste_bodies(&skipped));
+
+    // Base follows the part's own Do not populate attribute.
+    let metadata = Metadata { attributes: Attributes { do_not_populate: true, ..Attributes::default() }, ..Metadata::default() };
+    let fields = json!({"symbol":optional,"reference":"R3","value":"R","metadata":metadata,"expected_revision":s.revision()});
+    s.apply(crate::SET_SYMBOL_FIELDS, &fields).unwrap();
+    assert_eq!(paste(&export(&s, json!({}))), paste(&full));
+    assert_eq!(paste(&export(&s, json!({"skip_unfitted_paste":true}))), expected);
+}

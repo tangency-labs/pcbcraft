@@ -1936,6 +1936,8 @@ fn shove_through_a_pour_rebuilds_its_clearance_and_keeps_the_plane_connection() 
         mode: Mode::Shove,
         merge_same_net: false,
         fixed: Vec::new(),
+        replacements: Vec::new(),
+        via_moves: Vec::new(),
     };
     let q = s.clearance_query_with_rules(target, &json!({})).unwrap();
     let plan = s.plan_route(&q, &request, Mode::Shove.default_probe_budget(), &|| false).unwrap();

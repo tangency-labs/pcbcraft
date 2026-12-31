@@ -970,7 +970,7 @@ fn erc_dialog_current_state_lists_the_session_report() {
     let check = report.no_connect().unwrap();
     assert_eq!((check.total_markers, check.total_findings), (1, 3));
     h.get_by_label(&format!(
-        "Revision {revision} · No-connect and unconnected pins · Bus names and entries · Unmatched hierarchical labels · Undriven input nets · Conflicting drivers · Pin-type and interface conflicts · Capacitor polarity · Nets with several names · Missing pull resistors · Single-pin nets"
+        "Revision {revision} · No-connect and unconnected pins · Bus names and entries · Unmatched hierarchical labels · Undriven input nets · Conflicting drivers · Pin-type and interface conflicts · Capacitor polarity · Nets with several names · Missing pull resistors · Single-pin nets · Label name conflicts"
     ));
     h.get_by_label("No-connect markers: 1 · Findings: 3");
     assert!(h.query_by_label("No problems found.").is_none());
@@ -1010,7 +1010,7 @@ fn erc_dialog_shows_current_pin_conflicts_only() {
     assert_eq!((conflicts.error_count, conflicts.warning_count), (1, 0));
     let revision = ran.revision;
     h.get_by_label(&format!(
-        "Revision {revision} · No-connect and unconnected pins · Bus names and entries · Unmatched hierarchical labels · Undriven input nets · Conflicting drivers · Pin-type and interface conflicts · Capacitor polarity · Nets with several names · Missing pull resistors · Single-pin nets"
+        "Revision {revision} · No-connect and unconnected pins · Bus names and entries · Unmatched hierarchical labels · Undriven input nets · Conflicting drivers · Pin-type and interface conflicts · Capacitor polarity · Nets with several names · Missing pull resistors · Single-pin nets · Label name conflicts"
     ));
     let label = format!("error · output:output · {}", conflicts.findings[0].net);
     h.get_by_label_contains(&label);
@@ -1488,6 +1488,265 @@ fn erc_dialog_not_run_state_offers_run_again() {
     h.run();
     assert_eq!(h.state().session.erc_report().unwrap().1, pcbcraft_engine::erc::Status::Current);
     h.get_by_label("No-connect markers: 1 · Findings: 3");
+}
+
+/// Labels CLK and clk show one label name row with the count line; Show selects the first
+/// spelling's label, and the row has no Remove marker.
+#[test]
+fn erc_dialog_lists_a_case_only_label_conflict() {
+    use pcbcraft_engine::net_labels;
+    let mut app = PcbApp::default();
+    app.parts.open = false;
+    app.properties_open = false;
+    app.run("project.new", &json!({}));
+    let target = app.session.project().unwrap().sheet_target();
+    let mut ids = Vec::new();
+    for (name, x) in [("clk", 0), ("CLK", 10 * pcbcraft_engine::schematic::GRID_NM)] {
+        app.run(
+            net_labels::ADD,
+            &json!({"sheet":target.id(),"name":name,"style":"local","x_nm":x,"y_nm":0,"expected_revision":app.session.revision()}),
+        );
+        ids.push(app.session.project().unwrap().for_sheet(target).unwrap().net_labels().last().unwrap().id);
+    }
+    let revision = app.session.revision();
+    let snapshot = app.session.snapshot().unwrap();
+    let mut h = Harness::builder().with_size(egui::vec2(1400., 900.)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    h.run();
+    open_erc(&mut h);
+    h.get_by_label("Label name conflicts: 1");
+    assert_eq!(h.state().session.erc_report().unwrap().0.multiple_net_names().unwrap().total_findings, 0);
+    assert!(h.query_by_label_contains("Names differ only in case").is_some(), "the row names the rule");
+    assert!(h.query_by_label("Remove marker").is_none());
+    click(&mut h, "Show CLK");
+    assert!(matches!(h.state().dialog, Dialog::None));
+    assert_eq!(h.state().views.active.schematic.selection.single_net_label(), Some(ids[1]), "the CLK label is selected");
+    assert_eq!(h.state().session.revision(), revision);
+    assert!(Arc::ptr_eq(&snapshot, &h.state().session.snapshot().unwrap()));
+}
+
+/// A local EN label and a global EN label on different sheets show one local/global row;
+/// Show visits the first listed placement without editing the project.
+#[test]
+fn erc_dialog_lists_a_local_global_label_conflict() {
+    use pcbcraft_engine::{net_labels, sheets::CREATE_SHEET};
+    let mut app = PcbApp::default();
+    app.parts.open = false;
+    app.properties_open = false;
+    app.run("project.new", &json!({}));
+    app.run(CREATE_SHEET, &json!({"name":"Second","expected_revision":app.session.revision()}));
+    let sheets: Vec<_> = app.session.project().unwrap().sheets().map(|sheet| sheet.target).collect();
+    app.run(
+        net_labels::ADD,
+        &json!({"sheet":sheets[0].id(),"name":"EN","style":"local","x_nm":0,"y_nm":0,"expected_revision":app.session.revision()}),
+    );
+    let local_id = app.session.project().unwrap().for_sheet(sheets[0]).unwrap().net_labels().last().unwrap().id;
+    app.run(
+        net_labels::ADD,
+        &json!({"sheet":sheets[1].id(),"name":"EN","style":"global","x_nm":0,"y_nm":0,"expected_revision":app.session.revision()}),
+    );
+    let revision = app.session.revision();
+    let snapshot = app.session.snapshot().unwrap();
+    let mut h = Harness::builder().with_size(egui::vec2(1400., 900.)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    h.run();
+    open_erc(&mut h);
+    h.get_by_label("Label name conflicts: 1");
+    assert!(h.query_by_label_contains("Same name used by local and global labels").is_some());
+    assert!(h.query_by_label("Remove marker").is_none());
+    click(&mut h, "Show EN");
+    assert!(matches!(h.state().dialog, Dialog::None));
+    assert_eq!(h.state().views.active.schematic.selection.single_net_label(), Some(local_id), "the local EN label is selected");
+    assert_eq!(h.state().session.revision(), revision);
+    assert!(Arc::ptr_eq(&snapshot, &h.state().session.snapshot().unwrap()));
+}
+
+/// A 64-spelling case-only finding with a long label name stays within the 540px dialog width,
+/// keeps single-line button height, shows the full button label on hover, preserves its
+/// revision-scoped handle, and navigates to the first placement without editing the project.
+#[test]
+fn erc_dialog_bounds_long_label_conflict_show_button() {
+    use pcbcraft_engine::{net_labels, schematic::GRID_NM};
+    const PREFIX: &str = "signal_clock_distribution_bus_channel_alpha_beta_gamma_delta_epsilon_zeta_eta_theta_iota_kappa_";
+    const TAIL: [char; 6] = ['a', 'b', 'c', 'd', 'e', 'f'];
+    let mut app = PcbApp::default();
+    app.parts.open = false;
+    app.properties_open = false;
+    app.run("project.new", &json!({}));
+    let target = app.session.project().unwrap().sheet_target();
+    let mut first_name = String::new();
+    let mut first_id = None;
+    for bits in 0u8..64 {
+        let mut name = String::from(PREFIX);
+        for (bit, ch) in TAIL.into_iter().enumerate() {
+            name.push(if (bits & (1 << bit)) != 0 { ch.to_ascii_uppercase() } else { ch });
+        }
+        let x = i64::from(bits % 16) * 4 * GRID_NM;
+        let y = i64::from(bits / 16) * 4 * GRID_NM;
+        app.run(
+            net_labels::ADD,
+            &json!({"sheet":target.id(),"name":name,"style":"local","x_nm":x,"y_nm":y,"expected_revision":app.session.revision()}),
+        );
+        assert!(app.message.is_none(), "{:?}", app.message);
+        let id = app.session.project().unwrap().for_sheet(target).unwrap().net_labels().last().unwrap().id;
+        if bits == 63 {
+            first_name = name;
+            first_id = Some(id);
+        }
+    }
+    let revision = app.session.revision();
+    let snapshot = app.session.snapshot().unwrap();
+    let mut h = Harness::builder().with_max_steps(128).with_size(egui::vec2(1400., 900.)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        h.state_mut().automation.observing = true;
+    }
+    h.run();
+    open_erc(&mut h);
+    let (report, _) = h.state().session.erc_report().unwrap();
+    let label_report = report.label_names().unwrap();
+    assert_eq!(label_report.findings.len(), 1);
+    assert_eq!(label_report.findings[0].names.len(), 64);
+    assert_eq!(label_report.findings[0].names[0].name, first_name);
+    h.get_by_label("Label name conflicts: 1");
+    let button_label = format!("Show {first_name}");
+    let button_rect = h.get_by_label(&button_label).rect();
+    assert!(button_rect.width() <= 540., "Show button must stay inside the 540px dialog: {button_rect:?}");
+    assert!(
+        button_rect.height() <= Tokens::get().control_height + 1.,
+        "Show button must stay single-line inside fixed-height scroll rows: {button_rect:?}"
+    );
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let handle = format!("erc_report:report:{revision}:label:0:show");
+        assert!(
+            pcbcraft_chrome::automation::targets(&h.ctx).iter().any(|target| target.name == handle && target.enabled),
+            "bounded Show button must keep its revision-scoped automation handle {handle}"
+        );
+    }
+    h.ctx.global_style_mut(|style| {
+        style.interaction.tooltip_delay = 0.0;
+        style.interaction.show_tooltips_only_when_still = false;
+    });
+    let painted = |h: &Harness<'_, PcbApp>, text: &str| {
+        h.output().shapes.iter().filter(|shape| matches!(&shape.shape, egui::Shape::Text(glyphs) if glyphs.galley.job.text == text)).count()
+    };
+    h.hover_at(egui::Pos2::ZERO);
+    h.run_steps(2);
+    let before_hover = painted(&h, &button_label);
+    h.hover_at(button_rect.center());
+    h.run_steps(3);
+    assert_eq!(painted(&h, &button_label), before_hover + 1, "hovering the bounded Show button displays its full tooltip");
+    h.get_by_role_and_label(egui::Role::Button, &button_label).click();
+    h.run();
+    assert!(matches!(h.state().dialog, Dialog::None));
+    assert_eq!(h.state().views.active.schematic.selection.single_net_label(), first_id);
+    assert_eq!(h.state().session.revision(), revision);
+    assert!(Arc::ptr_eq(&snapshot, &h.state().session.snapshot().unwrap()));
+}
+
+/// Waiving a shortened label-name finding still shows the omission notice even when no unwaived
+/// label-name findings remain, while a waived finding within both detail limits does not.
+#[test]
+fn erc_dialog_shows_omission_notice_for_shortened_waived_label_findings() {
+    use pcbcraft_engine::{
+        erc::{self, waivers},
+        net_labels,
+        schematic::GRID_NM,
+        sheets::CREATE_SHEET,
+    };
+
+    const NOTICE: &str = "Some label findings, names or placements are omitted.";
+    let spelling = |mask: usize| -> String { (0..7).map(|bit| if (mask & (1 << (6 - bit))) != 0 { 'a' } else { 'A' }).collect() };
+
+    // Case-only spellings: 64 retained (no notice) vs 65 (notice shown).
+    let mut app = PcbApp::default();
+    app.parts.open = false;
+    app.properties_open = false;
+    app.run("project.new", &json!({}));
+    let main = app.session.project().unwrap().sheet_target();
+    for mask in 0..64 {
+        let idx = i64::try_from(mask).unwrap();
+        let (x, y) = ((idx % 16) * 4 * GRID_NM, (idx / 16) * 4 * GRID_NM);
+        let rev = app.session.revision();
+        app.run(net_labels::ADD, &json!({"sheet":main.id(),"name":spelling(mask),"style":"local","x_nm":x,"y_nm":y,"expected_revision":rev}));
+        assert!(app.message.is_none(), "{:?}", app.message);
+    }
+    app.run(erc::RUN, &json!({}));
+    let key = app.session.erc_report().unwrap().0.label_names().unwrap().findings[0].key.clone();
+    let rev = app.session.revision();
+    app.run(waivers::WAIVE, &json!({"finding":{"key":key},"reason":"Expected spellings","expected_revision":rev}));
+    assert!(app.message.is_none(), "{:?}", app.message);
+
+    let mut h = Harness::builder().with_size(egui::vec2(1400., 900.)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    h.run();
+    open_erc(&mut h);
+    let (report, _) = h.state().session.erc_report().unwrap();
+    assert_eq!(report.label_names().unwrap().total_findings, 0);
+    assert_eq!(report.waived.len(), 1);
+    h.get_by_label("Waived: 1 · Stale waivers: 0");
+    assert!(h.query_by_label(NOTICE).is_none(), "64 waived spellings fit within the detail limit");
+
+    let rev = h.state().session.revision();
+    h.state_mut()
+        .run(net_labels::ADD, &json!({"sheet":main.id(),"name":spelling(64),"style":"local","x_nm":0,"y_nm":20 * GRID_NM,"expected_revision":rev}));
+    let rev = h.state().session.revision();
+    h.state_mut().run(waivers::WAIVE, &json!({"finding":{"key":key},"reason":"Expected spellings","expected_revision":rev}));
+    assert!(h.state().message.is_none(), "{:?}", h.state().message);
+    h.run();
+    click(&mut h, "Run again");
+    h.run();
+    let (report, _) = h.state().session.erc_report().unwrap();
+    assert_eq!(report.label_names().unwrap().total_findings, 0);
+    assert_eq!(report.waived.len(), 1);
+    let waivers::Finding::LabelNames(waived) = &report.waived[0].finding else { panic!("expected waived label finding") };
+    assert_eq!((waived.names.len(), waived.total_names), (64, 65));
+    h.get_by_label("Waived: 1 · Stale waivers: 0");
+    assert!(h.query_by_label_contains("Label name conflicts:").is_none());
+    h.get_by_label(NOTICE);
+
+    // Placements on one spelling: 16 retained (no notice) vs 17 (notice shown).
+    let mut app = PcbApp::default();
+    app.parts.open = false;
+    app.properties_open = false;
+    app.run("project.new", &json!({}));
+    app.run(CREATE_SHEET, &json!({"name":"Second","expected_revision":app.session.revision()}));
+    let sheets: Vec<_> = app.session.project().unwrap().sheets().map(|sheet| sheet.target).collect();
+    let rev = app.session.revision();
+    app.run(net_labels::ADD, &json!({"sheet":sheets[1].id(),"name":"EN","style":"global","x_nm":0,"y_nm":0,"expected_revision":rev}));
+    for idx in 0..15 {
+        let (x, rev) = (idx * 4 * GRID_NM, app.session.revision());
+        app.run(net_labels::ADD, &json!({"sheet":sheets[0].id(),"name":"EN","style":"local","x_nm":x,"y_nm":0,"expected_revision":rev}));
+    }
+    assert!(app.message.is_none(), "{:?}", app.message);
+    app.run(erc::RUN, &json!({}));
+    let key = app.session.erc_report().unwrap().0.label_names().unwrap().findings[0].key.clone();
+    let rev = app.session.revision();
+    app.run(waivers::WAIVE, &json!({"finding":{"key":key},"reason":"Expected placements","expected_revision":rev}));
+    assert!(app.message.is_none(), "{:?}", app.message);
+
+    let mut h = Harness::builder().with_size(egui::vec2(1400., 900.)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    h.run();
+    open_erc(&mut h);
+    let (report, _) = h.state().session.erc_report().unwrap();
+    assert_eq!(report.label_names().unwrap().total_findings, 0);
+    assert_eq!(report.waived.len(), 1);
+    assert!(h.query_by_label(NOTICE).is_none(), "16 waived placements fit within the detail limit");
+
+    let rev = h.state().session.revision();
+    h.state_mut()
+        .run(net_labels::ADD, &json!({"sheet":sheets[0].id(),"name":"EN","style":"local","x_nm":15 * 4 * GRID_NM,"y_nm":0,"expected_revision":rev}));
+    let rev = h.state().session.revision();
+    h.state_mut().run(waivers::WAIVE, &json!({"finding":{"key":key},"reason":"Expected placements","expected_revision":rev}));
+    assert!(h.state().message.is_none(), "{:?}", h.state().message);
+    h.run();
+    click(&mut h, "Run again");
+    h.run();
+    let (report, _) = h.state().session.erc_report().unwrap();
+    assert_eq!(report.label_names().unwrap().total_findings, 0);
+    assert_eq!(report.waived.len(), 1);
+    let waivers::Finding::LabelNames(waived) = &report.waived[0].finding else { panic!("expected waived label finding") };
+    assert_eq!((waived.names[0].placements.len(), waived.names[0].total_placements), (16, 17));
+    h.get_by_label("Waived: 1 · Stale waivers: 0");
+    h.get_by_label(NOTICE);
 }
 
 /// The ERC dialog resolves component references via a single index pass and caches the built rows

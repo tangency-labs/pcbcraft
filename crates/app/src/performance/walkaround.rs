@@ -200,6 +200,8 @@ fn requests(view: pcbcraft_engine::board::view::BoardView<'_>) -> Result<Vec<(St
                 mode: Default::default(),
                 merge_same_net: false,
                 fixed: Vec::new(),
+                replacements: Vec::new(),
+                via_moves: Vec::new(),
                 head,
                 target,
                 layer: front,

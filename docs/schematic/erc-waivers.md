@@ -39,6 +39,7 @@ for example, keeps its voltage rating waiver.
 | Pin types or interfaces that conflict | The names of the net, and every pin and interface on it with its electrical type. A conflict with an interface covers its sheet only |
 | Voltage rating | The rating field and percentage, the rating, the limit and the applied voltage |
 | Net with more than one name | Every power, global and local name on the net, and which conflicting names come from power symbols |
+| Case-only or local/global name conflict | Each participating spelling, its source, sheet and object, including placements omitted from the list |
 
 Moving or renumbering parts does not change a circuit. Waivers also work for findings that the
 report counts but does not list.
@@ -89,7 +90,7 @@ while `passive_only_net` and its waivers are opt-in and only evaluated in strict
 no-connect rule and ignores waivers, so it still reports a waived no-connect finding. Use it when a
 decision about open pins, markers and wire ends must ignore waivers. It does not run the bus,
 hierarchy, driver, pin conflict, voltage rating, capacitor polarity, net name, missing pull resistor,
-single-pin net or passive-only net rules. For a count of every registered rule (including `single_pin_net` and
+single-pin net, passive-only net or label name rules. For a count of every registered rule (including `single_pin_net` and
 `passive_only_net`) that ignores waivers, run `schematic.run_erc` with `{"strict":true}` and add the entries in
 `waived` to `total_findings`, unless `waived_truncated` is true; on a default (`strict: false`) run,
 `passive_only_net` reports `enabled: false` (disabled, not zero findings) and omits its findings and waivers.
