@@ -76,6 +76,7 @@ shared focus gates still apply.
 | X | Route tracks | Over a pad, a track or a via, the route starts there at once, as with a click; elsewhere the key only arms the tool. Active layer must be visible copper; no footprint transform in progress. Drops drawing, zone and measure tools first. This is routing, not the schematic's mirror |
 | 6 | Route differential pair | Same conditions as X. Over a pad of a saved pair, the pair starts there at once. Arms **Route › Pair**, which starts on a pad of a saved differential pair; see [Interactive pair routing](route-planning.md#interactive-pair-routing) |
 | Shift+X | Route track group | Same conditions as X. Over a pad with a net, that pad is picked at once. Arms **Route › Track group**, which routes several nets side by side; see [Interactive group routing](route-planning.md#interactive-group-routing) |
+| 7 | Tune length | Same conditions as X. Arms **Route › Tune length** on the selected straight track or, without one, on the track under the pointer; elsewhere the tool waits for a click on a track. See [Tune length tool](length-tuning.md#tune-length-tool) |
 | Ctrl+Shift+X | Place via | Board must have two copper layers and no footprint transform in progress; places vias at clicks until Esc |
 | G | Next matching group | Only while **Route › Tune length** is armed, for a track or pair in several matching groups; see [Tune length tool](length-tuning.md#tune-length-tool). Esc leaves the tool |
 | Ctrl+Shift+M (desktop) | Measure | Same transform gate; starts the distance ruler and drops other gestures. In a browser use Analyze → Measure |
@@ -145,6 +146,7 @@ it.
 | Ctrl+A | `PcbApp::shortcuts` → `select_all_board` (`board_clipboard.rs`) | `tests/board_zones.rs` exercises `select_all_board` |
 | X | `PcbApp::shortcuts` → `start_route` (`board_workspace.rs`) | `tests/board_tracks.rs` (`x_routes_between_pads_in_one_undoable_command`, `routing_requires_a_visible_copper_layer`) |
 | 6 | `PcbApp::shortcuts` → `start_route_pair` (`board_workspace.rs`); the tool is `board_tracks/pair.rs` | `tests/board_pair_route.rs` (`pair_preview_tracks_match_the_command_dry_run`, `escape_drops_the_pair_route_without_editing`) |
+| 7 | `PcbApp::shortcuts` → `start_route_tune` (`board_workspace.rs`); the tool is `board_tracks/tune.rs` | `tests/board_tune.rs` |
 | End | `PcbApp::shortcuts` → `finish_requested` → `pair::interact` | `tests/board_pair_route.rs` (`end_finishes_the_fixed_pair`) |
 | V while routing a pair | `pair::interact` → `via_pair` (`board_tracks/pair.rs`) | `tests/board_pair_route.rs` (`v_switches_the_pair_through_via_pairs_like_the_command`) |
 | O while routing a pair | `PcbApp::shortcuts` and `PairTool::toggle_offset` (`board_tracks/pair.rs`); the command's part is `pair_route/sideways.rs` | `board_tracks/course.rs` (`a_step_sideways_keeps_the_direction_of_the_route`), `pair_route/tests.rs` (`a_sideways_step_keeps_the_direction_and_the_radius`) |

@@ -1238,11 +1238,12 @@ impl State {
         self.corner_radius_editing = false;
         self.selected.clear();
     }
-    /// Ask the route, pair or track group tool that its key just armed to make its first pick at the
+    /// Ask the route, pair, track group or tune tool that its key just armed to make its first pick at the
     /// pointer, as a click there would. Over a spot without copper to start on, the tool only stays
     /// armed. Does nothing when no such tool is armed or a route is already in progress.
     pub(super) fn start_at_pointer(&mut self) {
         self.start_requested = (self.tool && self.draft.is_none()) || self.pair.tool || self.bundle.tool;
+        self.tune.pick = self.tune.tool;
     }
     /// Arm Place › Via with no authored changes; each click captures the current revision.
     pub(super) fn start_via(&mut self) {
@@ -1263,10 +1264,11 @@ impl State {
         self.bundle.start();
         self.selected.clear();
     }
-    /// Arm Route › Tune length with no target, its pointer label in `unit`.
+    /// Arm Route › Tune length on the selected tracks, if any, its pointer label in `unit`.
     pub(super) fn start_tune(&mut self, unit: units::Unit) {
         self.cancel();
-        self.tune.start(unit);
+        let selected = self.selected.iter().copied().collect();
+        self.tune.start(unit, selected);
         self.selected.clear();
     }
     /// Whether the single-track, circular, pair, group or tune tool is armed, so its canvas menu owns the right click.

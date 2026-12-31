@@ -47,6 +47,7 @@ mod board_reference_settings;
 mod board_technical_curves;
 mod board_test_points;
 mod board_track_group;
+mod board_tune;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use board_ratsnest_nets::{ratsnest_nets, two_nets as two_nets_harness};
 mod board_tracks;

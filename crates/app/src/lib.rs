@@ -3948,12 +3948,13 @@ impl PcbApp {
             }
             // The key of a route tool also starts it on the copper under the pointer. A held key
             // repeats neither.
-            let route_tools = [keymap::BOARD_ROUTE_GROUP, keymap::BOARD_ROUTE, keymap::BOARD_ROUTE_PAIR];
+            let route_tools = [keymap::BOARD_ROUTE_GROUP, keymap::BOARD_ROUTE, keymap::BOARD_ROUTE_PAIR, keymap::BOARD_TUNE_LENGTH];
             if let Some((tool, false)) = ctx.input_mut(|input| self.keymap.consume_any_with_repeat(input, &route_tools)) {
                 match tool {
                     0 => self.start_route_group(),
                     1 => self.start_route(),
-                    _ => self.start_route_pair(),
+                    2 => self.start_route_pair(),
+                    _ => self.start_route_tune(),
                 }
                 self.views.active.board.tracks.start_at_pointer();
             }

@@ -82,6 +82,8 @@ pub const BOARD_ROUTE: &str = "board.route";
 pub const BOARD_ROUTE_PAIR: &str = "board.route_pair";
 /// Start Route › Track group, which routes several nets side by side.
 pub const BOARD_ROUTE_GROUP: &str = "board.route_group";
+/// Start Route › Tune length, which adds a meander to a straight track or pair.
+pub const BOARD_TUNE_LENGTH: &str = "board.tune_length";
 pub const BOARD_VIA: &str = "board.via";
 pub const BOARD_MEASURE: &str = "board.measure";
 pub const BOARD_POUR_COPPER: &str = "board.pour_copper";
@@ -343,6 +345,7 @@ const NEWER_DEFAULTS: [(&str, Scope); 12] = [
     (BOARD_TOGGLE_LOOP_REMOVAL, Scope::Board),
     (BOARD_ROUTE_PAIR, Scope::Board),
     (BOARD_ROUTE_GROUP, Scope::Board),
+    (BOARD_TUNE_LENGTH, Scope::Board),
     (BOARD_ROUTE_OFFSET, Scope::Board),
     (BOARD_RADIUS_UP, Scope::Board),
     (BOARD_RADIUS_DOWN, Scope::Board),
@@ -402,6 +405,7 @@ pub const SHORTCUTS: &[ShortcutSpec] = &[
     spec(BOARD_ROUTE, "Board", "Route track", &["X"], Scope::Board),
     spec(BOARD_ROUTE_PAIR, "Board", "Route differential pair", &["6"], Scope::Board),
     spec(BOARD_ROUTE_GROUP, "Board", "Route track group", &["Shift+X"], Scope::Board),
+    spec(BOARD_TUNE_LENGTH, "Board", "Tune length", &["7"], Scope::Board),
     spec(BOARD_VIA, "Board", "Place via", &["Ctrl+Shift+X"], Scope::Board),
     spec(BOARD_MEASURE, "Board", "Measure distance", &["Ctrl+Shift+M"], Scope::Board),
     spec(BOARD_POUR_COPPER, "Board", "Pour copper", &["B"], Scope::Board),
