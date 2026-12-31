@@ -16,7 +16,7 @@ class PaneTests(unittest.TestCase):
         def fake_prepare(source, output):
             output.mkdir()
             (output / 'Cargo.toml').write_text(pane.probe.manifest())
-            (output / 'preparation.json').write_text(json.dumps({'adaptations': []}))
+            (output / 'preparation.json').write_text(json.dumps({'adaptations': ['Upstream runtime source and windowed examples are unchanged.']}))
             package = output / 'crates/craft-embed/src'
             package.mkdir(parents=True)
             (package / 'host.rs').write_text('    pub fn is_connected(&self) -> bool {')
@@ -38,6 +38,7 @@ class PaneTests(unittest.TestCase):
             self.assertIn('set_write_timeout', (output / 'crates/craft-embed/src/channel.rs').read_text())
             self.assertIn('child_pid', (output / 'crates/craft-embed/src/host.rs').read_text())
             record = json.loads((output / 'preparation.json').read_text())
+            self.assertFalse(any('runtime source and windowed examples are unchanged' in a for a in record['adaptations']))
             self.assertIn('pane-host/src/main.rs', record['adapted_files_sha256'])
             self.assertIn('pane-host/src/bin/pcbcraft-embed-guest.rs', record['adapted_files_sha256'])
             self.assertIn('PCBCRAFT_EMBED_GUEST', (output / 'crates/craft-embed/examples/mock-cad.rs').read_text())
@@ -46,6 +47,23 @@ class PaneTests(unittest.TestCase):
             (cache / 'generated.rs').write_text('build output, not retained source')
             self.assertNotIn('target/generated.rs', pane.source_hashes(output))
             self.assertTrue(any('Vulkan' in adaptation for adaptation in record['adaptations']))
+
+    def test_guest_build_records_app_and_uses_same_relative_cache_as_run(self):
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory).resolve()
+            (output / '.pcbcraft-pane-experiment').write_text(pane.MARKER)
+            (output / 'preparation.json').write_text('{}')
+            guest = output / 'pane-host/src/bin/pcbcraft-embed-guest.rs'
+            guest.parent.mkdir(parents=True)
+            guest.touch()
+            with mock.patch.dict(pane.os.environ, {'CARGO_TARGET_DIR': 'cache'}), mock.patch.object(pane.probe, 'run') as run:
+                for action in ['build-guest', 'run-guest']:
+                    with mock.patch('sys.argv', ['pane', action, '--output', str(output)]):
+                        pane.main()
+                self.assertEqual(run.call_args_list[0].kwargs['env']['CARGO_TARGET_DIR'], str(output / 'cache'))
+                self.assertEqual(run.call_args.kwargs['env']['PCBCRAFT_EMBED_GUEST'], str(output / 'cache/ci/pcbcraft-embed-guest'))
+            record = json.loads((output / 'preparation.json').read_text())
+            self.assertEqual(record['guest_sources_sha256']['crates/app/src/lib.rs'], pane.probe.digest(pane.ROOT / 'crates/app/src/lib.rs'))
 
     def test_unexpected_patch_anchor_refuses_to_modify_source(self):
         with tempfile.TemporaryDirectory() as directory:

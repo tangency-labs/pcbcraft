@@ -274,6 +274,26 @@ This covers marked test-point export and geometric probe access, not per-net
 coverage, copper exposure, or assembly variants. It does not generate a
 bare-board electrical netlist.
 
+## Test-point plot
+
+Run **Plot Test Points** in command search or execute `pcb.export_test_point_plot`
+with the board UUID and `purpose` (`assembly` or `fabrication`). It uses the
+[report](#test-point-csv-and-json-report) positions and default checks without
+editing the project. Mark at least one point for that purpose first. The same
+baseline and placement-origin requirements as the report apply.
+
+The vector PDF shows closed board outlines when available and a dot at each probe
+center. Only sides with marks get a page, top first. The bottom view mirrors X
+as seen from below. A `both` mark appears on both pages but is one report row.
+The pages share a scale fitted to the board and marks, not a 1:1 print scale.
+
+The reply includes `revision`, `file` (`name`, `encoding: "base64"`, `contents`),
+`sides` (`front` and/or `back`) and `points` (dot counts in page order). Save the
+decoded file as the suggested `…-test-points.pdf`. Live MCP replies are limited
+to 16 MiB, including base64 encoding and the JSON reply envelope; if a live call
+returns `cap_exceeded`, use **Plot Test Points** in the desktop editor or run
+`pcb.export_test_point_plot` in a headless session.
+
 ## Via protection
 
 Use `pcb.set_via_protection` with the board UUID, `expected_revision`, a
@@ -355,9 +375,12 @@ preserved and remain reportable.
 
 `schematic.run_erc` runs every rule in the ERC registry in a fixed order and
 keeps the result as the session's ERC report. Both ERC commands require an
-open project, take no parameters, work with `inspect:false` and do not change
+open project, work with `inspect:false` and do not change
 project data, revision or undo history. A successful run returns `revision`,
-`status` (set to `"current"`) and `erc_report`.
+`status` (set to `"current"`) and `erc_report`. Pass `{"strict":true}` to
+`schematic.run_erc` to include passive-only nets, or toggle **Strict** in the
+ERC dialog to rerun in that mode. `erc_report.strict` records the choice for
+that run only (default `false`). `schematic.erc_report` takes no parameters.
 
 The `erc_report` object contains `project`, the `revision` it ran on,
 `total_findings` and a `rules` array. [Waived findings](../schematic/erc-waivers.md)
@@ -384,14 +407,19 @@ The rules, in this order, are:
 - `undriven_input`: `result.undriven_input_check` warns once per wired or named net
   with an `input` but no `output`, `bidirectional`, `tri_state`, `open_collector`,
   `open_emitter` or `power_out` driver. The selected function determines the
-  type, falling back to the primary type. Each finding names the net and
-  lists up to 64 receiving terminals with sheet positions, `total_receivers`
-  and `receivers_truncated`. The report keeps up to 256 findings with exact
-  totals. Pins sharing a contact without a wire or name stay in the no-connect check.
+  type, falling back to the primary type. A power symbol on the net supplies its
+  inputs. So does a resistor, recognised as for `missing_pull` below and not
+  marked do-not-populate, whose other end is on a net with a driver or a power
+  symbol, such as a pull-up, pull-down or series resistor; a capacitor or a chain
+  of resistors does not. Each finding names the net and lists up to 64 receiving
+  terminals with sheet positions, `total_receivers` and `receivers_truncated`. The
+  report keeps up to 256 findings with exact totals. Pins sharing a contact without a wire or name stay in the no-connect check.
 - `multiply_driven`: `result.multiply_driven_check` checks the same six physical
   driver types against the [default conflict table](../schematic/erc-pin-conflict-table.md).
   A net gets one finding at the highest non-OK severity, with `conflicting_pairs`
   listing the type pairs. Sheet interfaces connect nets without adding drivers.
+  Power-symbol terminals name the net and do not count as drivers, even when
+  declared as `power_out`. Ordinary component `power_out` pins still count.
   Each finding lists up to 64 involved `drivers` with sheet positions,
   `total_drivers` and `drivers_truncated`. The report keeps up to 256 findings
   with exact `total_findings` and `total_errors`.
@@ -407,13 +435,76 @@ The rules, in this order, are:
   `reason`. Unchecked parts do not count as findings or as passes. A part over its
   limit with a pair of nets that could not be compared is in both lists (or in
   `waived` and `not_checked`).
+- `capacitor_polarity`: `result.capacitor_polarity` independently checks
+  [polarized capacitors](../schematic/voltage-ratings.md#capacitor-polarity).
+  A reversed part has one error with `positive` and `negative` terminal IDs,
+  net names, net UUIDs and signed decimal volts, plus navigable `appearances`.
+  `not_checked` gives reasons separately. Each list holds up to 256 entries
+  before the shared reply budget; totals count beyond the lists.
+- `multiple_net_names`: `result.multiple_net_names_check` reports once per net
+  that carries [more than one name](../schematic/net-labels.md#several-names-on-one-net).
+  Each finding has `severity` (`error` when two power symbol names meet,
+  otherwise `warning`), `net_id`, `net_name` (the resolved display name: the
+  chosen primary alias, qualified as `<path>::<primary>`—and `~<digest>` if
+  equal paths also collide—when another net in the project shares that primary
+  name), `resolution` (`"bytewise_smallest_name"`, the primary alias selection
+  rule that picks the UTF-8 bytewise smallest authored name before project-wide
+  qualification), the sorted `names` and `power_names`, and up to 64 `anchors`,
+  each with `kind` (`power`, `global_label` or `local_label`), `name`, `sheet`,
+  `object` and `at`, plus `total_anchors` and `anchors_truncated`. The report
+  keeps up to 256 findings with exact `total_findings` and `total_errors`.
+- `missing_pull`: `result.missing_pull_check` warns once per wired or named net
+  with an `open_collector` or `open_emitter` pin and no pull resistor. An
+  `output` or `power_out` pin on the net exempts it, since it drives both
+  levels; `tri_state` and `bidirectional` pins do not. A net with a declared
+  supply is held by it. A pull resistor is a part with exactly two `passive`
+  pins and positive resistor identity — either an explicit `simulation` binding
+  with `model: "resistor"`, or a bundled `resistor` / `resistor-iec` definition
+  from `basic-components` (including legacy `starter` saves) — with one pin on
+  the net and the other on a net with a declared supply. Without a simulation
+  binding, the saved definition must match the bundled revision, not just its
+  library address. Older copies can omit source attribution. An explicit
+  non-resistor model disqualifies the part. A declared supply is a power
+  symbol's terminal or a `power_out` pin, never a net or label name.
+  Non-resistive two-terminal passives (such as capacitors, inductors, diodes,
+  fuses and switches), custom symbols without a `resistor` simulation binding,
+  and passives with more than two pins (such as resistor arrays) are not
+  recognised, regardless of reference prefix or display name. Rail polarity and
+  `do_not_populate` are not checked. Each finding lists up to 64 open pins with
+  sheet positions,
+  `total_open_pins` and `open_pins_truncated`. The report keeps up to 256
+  findings with exact totals.
+- `single_pin_net`: `result.single_pin_net_check` warns when a wire or name
+  reaches just one logical component pin. Look for a stub or a misspelled
+  label. Unwired, unnamed pins stay with the no-connect check. A power symbol's
+  declared supply terminal and pins of type `no_connect` do not count as
+  physical connections.
+- `passive_only_net`: `result.passive_only_net_check` is disabled by default
+  (`enabled: false`). Strict mode warns once per wired or named net with at
+  least two pins, all passive. Such nets can be intentional, for example a
+  junction between two resistors. Both rules list up to 256 findings and 64
+  addressed `pins` per finding with `total_pins` and `pins_truncated`.
+- `label_names`: `result.label_names` reports two project-wide warnings, even
+  without a wire between the labels. `case_only_names` groups distinct local,
+  global and power names whose Unicode lowercase spellings match, such as `CLK`
+  and `clk`. `local_global_same_name` groups local and global text labels with
+  the same exact spelling, excluding power symbols. Both compare resolved names
+  and ignore bus and hierarchical labels. The `key` is the rule followed by `/`
+  and the percent-escaped lowercase or exact spelling respectively. Keys longer
+  than 256 bytes use `long/` and a fingerprint instead of the escaped spelling.
+  `findings` lists up to 256 warnings in key order, each with up to 64 `names`
+  in byte order and 16 `placements` per name (`source`, `sheet`, `object`, `at`).
+  `total_findings`, `total_names` and `total_placements` count omitted entries;
+  `truncated` flags shortened lists.
 
-Two runs on one revision return identical bytes.
+Two runs in the same mode on one revision return identical bytes.
 
 `schematic.erc_report` reads the cached report without running anything.
 Before the first run it returns `status: "not_run"`. After an edit, Undo or
-Redo it returns `status: "stale"` and `report_revision`, with no findings.
-In both cases `rerun` names the command to run next. Closing, opening,
+Redo it returns `status: "stale"`, `report_revision`, `strict` (the previous
+run's mode), and `rerun_params` (`{"strict": ...}`), with no findings.
+In both cases `rerun` names the command to run next; pass `rerun_params` on a
+stale report to repeat the previous mode. Closing, opening,
 creating or importing a project discards the previous project's report. The
 ERC dialog shows the same report and allows live MCP to read it while the
 dialog is open; edits remain blocked by the dialog.
@@ -515,10 +606,36 @@ for applying reviewed choices with `nets.set_properties`.
 part field matches a value pattern, with their complete group sets, and does not edit
 the project. See [field candidates](../formats/part-groups.md#field-candidates) for
 applying reviewed choices with `part_instances.set_groups`.
-`nets.set_classes` replaces the full class set with revision checking and promotes
-an eligible derived target in the same history step. The assignment query retains
-its payload with `inspect: false`. See the [assignment contract](../formats/net-class-assignments.md)
-for target shapes and protected removal/rebind. Removal commands for net classes
+`nets.set_classes` takes `target` and `classes`; only a real single edit can
+promote an eligible derived target. `nets.set_classes_bulk` takes
+`targets: [{target, classes}, …]` for distinct registered nets. For relative
+add/remove edits, use `nets.set_properties`, which accepts up to 64 targets and
+can promote eligible derived nets. `part_instances.set_groups` takes
+`part_instance` and `groups`; `part_instances.set_groups_bulk` takes
+`part_instances: [{part_instance, groups}, …]`. The bulk commands are additive
+to command API 4. The engine accepts arrays of 1–4096 rows; transport byte limits may
+require fewer rows. An authenticated live request must fit in 64 KiB including
+the authentication envelope, and a stdio request must fit in 16 MiB. Both limits
+exclude the line terminator. The 1,000 persistent-net engine fixture is not a
+single live request. A valid-size bulk array reports one reason and zero-based
+index per refused row, including malformed rows. A malformed envelope, stale
+revision or failure of final candidate validation is a request-level error. A
+changed, accepted request adds one Undo step; an all-unchanged request adds none.
+`dry_run: true` returns per-target `assignments` with `before` and `after` sets
+and the unchanged `revision`; net entries contain full bindings with origins.
+Assignment previews and queries retain their payload with `inspect: false`.
+Live assignment previews must fit in the editor's 16 MiB JSON reply, including
+its result envelope but excluding the line terminator. If the reply would exceed
+that limit, MCP returns a readable tool error with
+`structuredContent.error.code` set to `cap_exceeded` and the limit in
+`structuredContent.error.details.max_reply_bytes`.
+The project is unchanged; preview fewer targets per request. This reply limit
+also applies to single-target previews, but does not change engine limits,
+headless previews or how edits are applied. In the live desktop app, both bulk
+assignment commands prepare off the editor thread with cancellation points and
+recheck snapshot currency, modal guards and the final commit grant before
+publishing an effectful edit. See the [assignment contract](../formats/net-class-assignments.md) for target shapes
+and protected removal/rebind. Removal commands for net classes
 and [part groups](../formats/part-groups.md) accept `dry_run: true` to return references
 without editing, including with `inspect: false`; the current `expected_revision`
 is still required, and a supplied `rebind` must name a different existing destination.
@@ -617,6 +734,24 @@ number of dragged tracks. The list stops at 256 entries (`truncated: true` when
 more moved); read the board back for the rest. A move that drags nothing, or an
 unchanged transform that makes no edit, reports `count: 0` and an empty list.
 
+To move one part and leave its tracks as drawn, add `drag_tracks: false` to
+`pcb.set_footprint_transform`. `dragged_tracks` is then empty, and `detached_tracks`
+lists the track ends that lost a pad:
+
+```json
+{"detached_tracks": {"board": "<board uuid>", "count": 1, "truncated": false,
+  "ends": [{"track": "<track uuid>", "end": "start", "at": {"x_nm": 1000000, "y_nm": 1000000},
+            "footprint": "footprint-3", "pad": "1"}]}}
+```
+
+An end that still touches its pad after the move is not listed. The list stops at 256
+ends, with `count` and `truncated` as above. Circular tracks stay in place too, so a part
+that holds one can move this way. A move whose pads would join two nets is still refused.
+The list covers track ends only. A via under the pad, or a track that crosses it, can lose
+the pad without an entry, so also check the airwires or run `pcb.check_design`. Those in
+turn show only pads that the move disconnected, not a stub that ends at no other pad.
+Add `dry_run: true` to see the list before moving.
+
 The same result lists courtyard overlaps between the moved footprints and
 their neighbours in `courtyard_overlaps`. These are warnings: the move is still
 made. Each entry is the `courtyard_overlap` finding that `pcb.check_design`
@@ -661,8 +796,13 @@ reports) would exceed the 16 MiB live reply limit is refused with
 `cap_exceeded` before anything changes; retry it with `inspect: false`.
 Set-pitch distribution (`pitch_nm`) runs as a prepared copper edit and does not
 report its dragged tracks or courtyard overlaps yet; a set-pitch `dry_run`
-does report both. `pcb.move_items` and footprint placement commands
-(`pcb.place_footprint` and the assigned-footprint placements) report neither.
+does report both. `pcb.move_items` reports neither.
+
+Placing footprints drags no tracks, so `pcb.place_footprint`,
+`pcb.place_assigned_footprint` and `pcb.place_assigned_footprints` add only
+`courtyard_overlaps`, with or without inspection. It lists the pairs that include a
+footprint the command placed, also two of one group, in the same form and with the same
+limit. The placement is still made.
 
 ## Placing a footprint next to a pad
 
@@ -881,7 +1021,7 @@ Both preview and commit return `revision` and `outline_corners` with `drawing`,
 `arcs`, even with `inspect: false`. Arc indices address the `after` vertices.
 All corners commit in one Undo step. Overlapping trims, invalid joins and
 stale revisions leave the drawing unchanged. Rounded outlines use the existing
-arc format and export as native Gerber arcs. They still block whole-board pours.
+arc format and export as native Gerber arcs. They still block whole-board zone generation.
 
 ## Artwork import
 

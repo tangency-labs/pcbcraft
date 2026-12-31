@@ -117,7 +117,8 @@ In PCB Layout, `board_layer:VIEW_ID:LAYER_ID:activate` sets the active layer,
 Use the physical layer ID from board inspection, including when two layers
 have similar display names. The Layers card also publishes
 `board_layers:VIEW_ID:setup`, `net_names`, `net_colors`, `show_all`,
-`isolate_active`, `dim_inactive`, and `ratsnest` when accepted connectivity is available.
+`isolate_active`, `dim_inactive`, and `ratsnest` and `force_vectors` when accepted
+connectivity is available.
 Groups expose `board_layers:VIEW_ID:group:KEY`, for example `group:copper`.
 
 In Board Setup, use `board_setup:page:KEY` to open a page. Open
@@ -132,15 +133,19 @@ On Physical stackup, copper rows use
 `board_setup:stackup:copper:LAYER_ID` and dielectric rows use
 `board_setup:stackup:dielectric:STRATUM_ID`. Append `:select` to open row
 details or `:thickness` to edit the thickness. The selected row exposes
-its available detail fields. Layer memberships use
+`:tolerance` for copper or dielectric thickness tolerance. Finished board values use
+`board_setup:stackup:finished_thickness` and `board_setup:stackup:finished_tolerance`.
+Layer memberships use
 `board_setup:stackup:group:GROUP_ID:member:LAYER_ID`. Silkscreen fields use
 `board_setup:silkscreen:text_height`, `stroke_width`, and `pad_clearance`.
 
 The technical layer form uses `board_setup:new_layer:name`, `purpose`,
 `side`, and `add` under the same prefix. Open the choosers for keys such as
 `purpose:mechanical` and `side:back`. Profiles publishes
-`board_setup:profiles:name`, `import`, and `export`. These handles reach
-the profile controls in PCBcraft. The file picker belongs to the OS.
+`board_setup:profiles:name`, `import`, and `export`, plus
+`board_setup:profiles:ipc2581:name`, `import`, `export`, `discard` (while
+an IPC-2581 preview is staged) and `refresh` (when that review is stale). These handles reach the profile and IPC-2581
+controls in PCBcraft. The file picker belongs to the OS.
 
 On Materials, use `board_setup:materials:add` or choose a named starter
 family such as `board_setup:materials:starter:fr4`. Saved material actions
@@ -200,7 +205,7 @@ A net key is its saved UUID or its JSON derived target. Choose
 `button:Use net` to confirm. With no choice selected, the action is disabled.
 
 New Zone exposes `new_zone:net` with choices under `new_zone:net:NET_KEY`,
-`new_zone:rectangle`, and `button:Draw`. Selected zones use
+`new_zone:rectangle`, and `new_zone:draw`. Selected zones use
 `zone_properties:VIEW_ID:ZONE_ID:KEY`. Discover visible fields with
 `ui.handles`. Examples include `priority`, `layers`, `connection`,
 `clearance_override`, `remove_unconnected_islands`, and
@@ -277,6 +282,10 @@ after selecting the nets. Definition editors use
 `definition_properties:VIEW_ID:UNIT:OBJECT` for fields. The root
 metadata uses `definition` as the object key.
 
+In **Analyze → ERC**, `erc_report:report:REVISION:label:INDEX:show` navigates to the
+first placement of a visible, unwaived label-name warning. `INDEX` is zero-based
+within `result.label_names.findings` for that report.
+
 Review footers have `board_update:primary`, `board_update:close`,
 `annotation_review:primary`, and `annotation_review:close` targets.
 Update PCB report actions include the current report identity. Report group
@@ -304,7 +313,10 @@ mapping options use the table's zero-based source column index.
 Part documents use `part_document:DOCUMENT_ID`. Reference rows add
 `:symbol`, `:category` or `:generic_part`, then `:browse` or `:clear`.
 A package's controls use `:package:PACKAGE_ID`, with `:footprint:browse`
-and `:details`. Its 3D model row adds `:model` with `:browse`, `:clear`,
+and `:details`. Each pad's terminal menu adds `:pad:PAD`; open it to discover
+its choices as `:pad:PAD:option:KEY`, where `KEY` is the terminal ID,
+`unassigned` or `unconnected`. A menu with more than twelve choices also
+publishes its filter field as `:pad:PAD:filter`. Its 3D model row adds `:model` with `:browse`, `:clear`,
 `:no_body`, the alignment fields `:offset_x` to `:rotation_z`, `:apply`
 and `:reset`. The reference chooser publishes `part_reference_picker:search`,
 `:older`, `:primary` and `:cancel`, and each result row as
@@ -530,7 +542,9 @@ A direct live connection receives the same fields with the PNG as `png_base64`
 and its `mime_type`.
 
 Requests are refused at once for an unknown or detached window, a minimized
-window, a view that is not visible in the window or has no model canvas (Parts
+window, a view that is closed or never existed (`There is no open view N.
+Inspect the editor for the current view IDs.`, as the `view.*` commands reply),
+a view that is not visible in the window or has no model canvas (Parts
 Library browsing, a 3D render pane or a Manufacturing pane: capture the whole
 window instead), and a `max_side` out of range. Up to four screenshots can be
 in progress at once, counting pictures still being encoded for callers that have

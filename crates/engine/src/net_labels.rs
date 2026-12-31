@@ -205,9 +205,7 @@ impl Project {
     pub(crate) fn validate_net_labels(&self) -> Result<(), String> {
         let mut ids = BTreeSet::new();
         for sheet in self.sheets.iter() {
-            if sheet.net_labels.len() > MAX_LABELS {
-                return Err("sheet exceeds the named-label limit".into());
-            }
+            crate::limits::check("net_labels", MAX_LABELS, sheet.net_labels.len())?;
             for label in sheet.net_labels.iter() {
                 persistence::validate_id(&mut ids, label.id)?;
                 if label.name.is_empty()
@@ -389,10 +387,9 @@ impl Project {
             }
             let coord = (at.x_nm, at.y_nm);
             if let (Some(include), Some(routes)) = (filter.as_mut(), &routes) {
-                if !matches!(end, WireEndpoint::Label(_))
-                    && let Some(ends) = contacts.get(&coord)
-                {
-                    links.extend(ends.iter().copied().filter(|other| *other != end && include(end, *other)).map(|other| [end, other]));
+                if let Some(ends) = contacts.get(&coord) {
+                    let reached = ends.iter().copied().filter(|other| *other != end && port_contact(end, *other));
+                    links.extend(reached.filter(|other| include(end, *other)).map(|other| [end, other]));
                 }
                 for (target, path) in routes {
                     if wire::path_contains_point(path, at) && include(end, *target) {
@@ -405,8 +402,8 @@ impl Project {
                 by_yx.insert((at.y_nm, at.x_nm), end);
                 end
             });
-            // A child port contacts wires, but placing it over a bare pin or a
-            // different port does not create a new pin-to-pin connection.
+            // A child port connects the pins it sits on, as a text label does, but placing it
+            // on a different port or sheet pin does not join the two interfaces.
             if !matches!(end, WireEndpoint::Label(_)) {
                 if contacts_joined.insert(coord) {
                     unjoined.remove(&representative);
@@ -414,8 +411,13 @@ impl Project {
                         links.extend(ends.iter().copied().filter(|other| *other != end).map(|other| [end, other]));
                     }
                 }
-            } else if representative != end && !contacts_joined.contains(&coord) {
-                unjoined.entry(representative).or_default().push(end);
+            } else {
+                if let Some(ends) = contacts.get(&coord) {
+                    links.extend(ends.iter().copied().filter(|other| port_contact(end, *other)).map(|other| [end, other]));
+                }
+                if representative != end && !contacts_joined.contains(&coord) {
+                    unjoined.entry(representative).or_default().push(end);
+                }
             }
         }
         if by_xy.is_empty() {
@@ -451,6 +453,14 @@ impl Project {
         }
     }
 }
+
+/// Whether `marker` contacts `other`, an endpoint at its exact point. Text labels and power
+/// terminals contact every coincident endpoint; a hierarchical label only contacts pins, so a
+/// port placed on another port or sheet pin does not join the two interfaces.
+fn port_contact(marker: WireEndpoint, other: WireEndpoint) -> bool {
+    !matches!(marker, WireEndpoint::Label(_)) || matches!(other, WireEndpoint::Terminal(_))
+}
+
 impl Session {
     /// Validate an isolated candidate before publishing one undoable edit. Unknown/foreign
     /// IDs and stale revisions leave state intact; unchanged properties do not advance history.
@@ -479,8 +489,8 @@ impl Session {
                 project.prune_junctions();
             }
         } else {
-            if index.is_none() && project.net_labels.len() >= MAX_LABELS {
-                return Err(CommandError::CapExceeded("sheet already has 256 named labels".into()));
+            if index.is_none() {
+                crate::limits::check("net_labels", MAX_LABELS, project.net_labels.len() + 1).map_err(CommandError::CapExceeded)?;
             }
             let id = match index {
                 Some(index) => project.net_labels[index].id,

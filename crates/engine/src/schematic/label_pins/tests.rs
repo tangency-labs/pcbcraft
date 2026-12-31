@@ -294,3 +294,56 @@ fn a_nearly_full_sheet_still_tells_which_pins_are_connected() {
     let one = json!({"symbol":id,"style":"local","pins":[{"pin":"3"}]});
     assert_eq!(project.preview_pin_labels(&one).unwrap().labelled, ["3"]);
 }
+
+/// Stub-wire label additions that exceed MAX_WIRES fail atomically with the named wires limit
+/// diagnostic, while zero-length labels add no wires and still succeed.
+#[test]
+fn stub_wire_overflow_reports_named_wire_limit() {
+    let (mut s, id) = controller();
+    let mut project = s.project().unwrap().clone();
+    let mut high = project.allocation_high_water();
+    let existing = MAX_WIRES - 1;
+    let mut wires = Vec::with_capacity(existing);
+    let mut junctions = BTreeMap::new();
+    for idx in 0..existing {
+        let col = (idx as i64) % 64 + 40;
+        let row = (idx as i64) / 64 + 40;
+        high += 1;
+        let a = high;
+        junctions.insert(a, Point { x_nm: col * 6 * GRID_NM, y_nm: row * 4 * GRID_NM });
+        high += 1;
+        let b = high;
+        junctions.insert(b, Point { x_nm: (col * 6 + 2) * GRID_NM, y_nm: row * 4 * GRID_NM });
+        high += 1;
+        wires.push(Wire { ordinal: high, endpoints: [WireEndpoint::Junction(a), WireEndpoint::Junction(b)], bends: Some(Vec::new()), locked: false });
+    }
+    let sheet = project.sheet_mut();
+    sheet.wires = Arc::new(wires);
+    sheet.junctions = Arc::new(junctions);
+    sheet.connectivity = Arc::default();
+    project.named_graph = Arc::default();
+    project.numeric_id_high_water = Some(high);
+    s.open_snapshot(Arc::new(project));
+
+    let before = s.snapshot().unwrap();
+    let revision = s.revision();
+    let expected = CommandError::CapExceeded(format!("limit wires ({MAX_WIRES}) exceeded: count {}", MAX_WIRES + 1));
+    for dry_run in [true, false] {
+        let params = json!({
+            "symbol": id,
+            "style": "local",
+            "length_nm": 2 * GRID_NM,
+            "pins": [{"pin": "5"}, {"pin": "6"}],
+            "dry_run": dry_run,
+            "expected_revision": revision,
+        });
+        assert_eq!(s.execute(LABEL_PINS, &params).unwrap_err(), expected);
+        assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
+        assert_eq!(s.revision(), revision);
+    }
+
+    run(&mut s, LABEL_PINS, json!({"symbol":id,"style":"local","length_nm":0,"pins":[{"pin":"5"},{"pin":"6"}]}));
+    assert_eq!(s.project().unwrap().wires().len(), existing);
+    assert_eq!(names(&s, "5"), ["P5"]);
+    assert_eq!(names(&s, "6"), ["P6"]);
+}

@@ -14,8 +14,11 @@ use super::*;
 use crate::editor_layout::HostId;
 
 mod board_properties;
+mod browser_folds;
 mod input;
+mod net_inspector_query;
 mod pane_drag;
+mod schematic_net_folds;
 mod window_size;
 
 /// A nested Assistant viewport does not begin editor collection and must not publish its
@@ -97,6 +100,27 @@ fn detached_assistant_uses_the_host_titlebar_policy() {
             child_click_at(&mut h, &child, child_rect(&child, "Dock Assistant").center());
             h.get_by_label("Pop out Assistant");
         }
+    }
+}
+
+/// With OS window buttons, detached editors and the Assistant paint no controls of their own and
+/// keep their contents clear of the OS buttons at the narrowest width.
+#[test]
+fn detached_windows_leave_room_for_system_window_buttons() {
+    let (mut h, peers) = many_windows();
+    h.state_mut().integrated_titlebar = true;
+    h.state_mut().system_window_buttons = true;
+    h.run();
+    detach(&mut h);
+    click(&mut h, "Assistant");
+    click(&mut h, "Pop out Assistant");
+    h.run_steps(4);
+    for (id, first) in [(editor_windows::viewport(HostId(1)), "Home"), (ViewportId::from_hash_of("pcbcraft_assistant"), "Assistant")] {
+        let child = peers.borrow()[&id].clone();
+        child.borrow_mut().size = Some(vec2(320.0, 480.0));
+        h.run_steps(4);
+        assert!(!child.borrow().nodes.values().any(|node| node.label() == Some("Close window")), "{first}");
+        assert!(child_rect(&child, first).left() >= 76.0, "{first}");
     }
 }
 
@@ -2411,6 +2435,74 @@ fn review_arrangement_dialog_owner_in_parts_library() {
     assert!(peer.borrow().nodes.values().any(|n| n.role() == egui::accesskit::Role::TextInput));
 }
 
+/// A detached window's catalog keeps its own library choice. A library chosen there by hand
+/// and one sent with `window.set_catalog_collection` to that window are reported for that
+/// window only, and the main window's catalog and the shared document stay as they were. With
+/// both catalogs open on different libraries, a choice sent to one leaves the other alone.
+/// Home hides the main window's catalog only, so the detached one still takes a choice. A
+/// window whose catalog is not showing and a window that has closed are refused.
+#[test]
+fn detached_catalog_collection_command_edits_only_the_addressed_window() {
+    let (mut h, peer) = multi_window();
+    detach(&mut h);
+    let ctx = h.ctx.clone();
+    let before = h.state().session.snapshot().unwrap();
+    let collection = |h: &Harness<'_, PcbApp>, window: u64| {
+        let inspected = crate::window_commands::inspect_editor(h.state());
+        inspected["windows"].as_array().unwrap().iter().find(|entry| entry["id"] == window).unwrap()["catalog_collection"].clone()
+    };
+    let (basic, power) = (json!("library:basic-components"), json!("library:power"));
+    child_key(&mut h, &peer, Key::A, Modifiers::NONE);
+    assert_eq!((collection(&h, 1), collection(&h, 0)), (json!("all"), json!("all")), "both catalogs start on all libraries");
+    // A wide chooser lists the libraries as rows; a narrow one offers them in its Library list.
+    if !peer.borrow().nodes.values().any(|node| node.label() == Some("Basic components")) {
+        // The list shows its current choice. The child paints its options after the click settles.
+        let list = child_rect(&peer, "All libraries").center();
+        child_click_at(&mut h, &peer, list);
+        h.run();
+        h.run();
+    }
+    let row = child_rect(&peer, "Basic components").center();
+    child_click_at(&mut h, &peer, row);
+    h.run();
+    assert_eq!((collection(&h, 1), collection(&h, 0)), (basic.clone(), json!("all")), "each window reports its own chosen library");
+    h.state_mut().run_window_command(&ctx, "window.set_catalog_collection", &json!({"window":1,"collection":"library:power"})).unwrap();
+    h.run();
+    assert_eq!((collection(&h, 1), collection(&h, 0)), (power.clone(), json!("all")));
+    assert!(!h.state().parts.open, "the main window's catalog stays closed");
+
+    let refused =
+        h.state_mut().run_window_command(&ctx, "window.set_catalog_collection", &json!({"window":0,"collection":"library:power"})).unwrap_err();
+    assert!(refused.contains("Open the Parts Catalog"), "{refused}");
+
+    h.state_mut().run_window_command(&ctx, "window.set_catalog_mode", &json!({"window":0,"mode":"compact"})).unwrap();
+    h.run();
+    assert_eq!((collection(&h, 1), collection(&h, 0)), (power.clone(), json!("all")), "opening the main catalog copies no choice");
+    h.state_mut().run_window_command(&ctx, "window.set_catalog_collection", &json!({"window":0,"collection":"library:basic-components"})).unwrap();
+    h.run();
+    assert_eq!((collection(&h, 1), collection(&h, 0)), (power.clone(), basic.clone()));
+    h.state_mut().run_window_command(&ctx, "window.set_catalog_collection", &json!({"window":1,"collection":"all"})).unwrap();
+    h.run();
+    assert_eq!((collection(&h, 1), collection(&h, 0)), (json!("all"), basic.clone()), "the main catalog keeps its library");
+
+    h.state_mut().run_window_command(&ctx, "app.set_home", &json!({"shown":true})).unwrap();
+    h.run();
+    let refused = h.state_mut().run_window_command(&ctx, "window.set_catalog_collection", &json!({"window":0,"collection":"all"})).unwrap_err();
+    assert!(refused.contains("Home is showing"), "{refused}");
+    h.state_mut().run_window_command(&ctx, "window.set_catalog_collection", &json!({"window":1,"collection":"library:power"})).unwrap();
+    h.run();
+    assert_eq!((collection(&h, 1), collection(&h, 0)), (power, basic.clone()), "Home hides only the main window's catalog");
+    h.state_mut().run_window_command(&ctx, "app.set_home", &json!({"shown":false})).unwrap();
+    h.run();
+
+    h.state_mut().run_window_command(&ctx, "window.close", &json!({"window":1})).unwrap();
+    h.run();
+    let refused = h.state_mut().run_window_command(&ctx, "window.set_catalog_collection", &json!({"window":1,"collection":"all"})).unwrap_err();
+    assert!(refused.contains("There is no open window 1"), "{refused}");
+    assert_eq!(collection(&h, 0), basic);
+    assert!(Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
+}
+
 /// A detached host switches only its own catalog, preserving its query and the shared
 /// document while the main host retains its independent catalog presentation.
 #[test]
@@ -2429,6 +2521,66 @@ fn detached_catalog_switches_forms_without_moving_state_to_the_main_host() {
     child_click_at(&mut h, &peer, expand);
     assert_eq!(h.state().host_panels(HostId(1)).catalog_mode, "expanded");
     assert!(peer.borrow().nodes.values().any(|node| node.value() == Some("cap")));
+    assert!(Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
+}
+
+/// A detached window's catalog keeps its own search text. `window.set_catalog_query` addressed
+/// to that window leaves the text typing there leaves, `inspect_editor` reports each window's
+/// own text, and the main window's catalog and the shared document stay as they were. With
+/// both catalogs open on different texts, a text sent to one leaves the other's field and
+/// report alone. Home hides the main window's catalog only, so the detached one still takes a
+/// text. A window whose catalog is not showing and a window that has closed are refused.
+#[test]
+fn detached_catalog_query_command_edits_only_the_addressed_window() {
+    let (mut h, peer) = multi_window();
+    detach(&mut h);
+    let ctx = h.ctx.clone();
+    let before = h.state().session.snapshot().unwrap();
+    let query = |h: &Harness<'_, PcbApp>, window: u64| {
+        let inspected = crate::window_commands::inspect_editor(h.state());
+        inspected["windows"].as_array().unwrap().iter().find(|entry| entry["id"] == window).unwrap()["catalog_query"].clone()
+    };
+    child_key(&mut h, &peer, Key::A, Modifiers::NONE);
+    peer.borrow_mut().events.push(Event::Text("cap".into()));
+    h.run();
+    assert_eq!((query(&h, 1), query(&h, 0)), (json!("cap"), json!("")), "each window reports its own typed text");
+    h.state_mut().run_window_command(&ctx, "window.set_catalog_query", &json!({"window":1,"query":"res"})).unwrap();
+    h.run();
+    assert!(peer.borrow().nodes.values().any(|node| node.value() == Some("res")), "the detached field shows the text");
+    assert_eq!((query(&h, 1), query(&h, 0)), (json!("res"), json!("")));
+    assert!(!h.state().parts.open, "the main window's catalog stays closed");
+
+    let refused = h.state_mut().run_window_command(&ctx, "window.set_catalog_query", &json!({"window":0,"query":"led"})).unwrap_err();
+    assert!(refused.contains("Open the Parts Catalog"), "{refused}");
+
+    h.state_mut().run_window_command(&ctx, "window.set_catalog_mode", &json!({"window":0,"mode":"compact"})).unwrap();
+    h.run();
+    assert_eq!((query(&h, 1), query(&h, 0)), (json!("res"), json!("")), "opening the main catalog copies no text");
+    h.state_mut().run_window_command(&ctx, "window.set_catalog_query", &json!({"window":0,"query":"led"})).unwrap();
+    h.run();
+    assert_eq!((query(&h, 1), query(&h, 0)), (json!("res"), json!("led")));
+    h.state_mut().run_window_command(&ctx, "window.set_catalog_query", &json!({"window":1,"query":"cap"})).unwrap();
+    h.run();
+    assert_eq!(h.get_by_label("Search parts").value().as_deref(), Some("led"), "the main field keeps its text");
+    assert!(peer.borrow().nodes.values().any(|node| node.value() == Some("cap")), "the detached field shows the new text");
+    assert!(!peer.borrow().nodes.values().any(|node| node.value() == Some("led")), "the detached window shows none of the main text");
+    assert_eq!((query(&h, 1), query(&h, 0)), (json!("cap"), json!("led")));
+
+    h.state_mut().run_window_command(&ctx, "app.set_home", &json!({"shown":true})).unwrap();
+    h.run();
+    let refused = h.state_mut().run_window_command(&ctx, "window.set_catalog_query", &json!({"window":0,"query":"pin"})).unwrap_err();
+    assert!(refused.contains("Home is showing"), "{refused}");
+    h.state_mut().run_window_command(&ctx, "window.set_catalog_query", &json!({"window":1,"query":"pin"})).unwrap();
+    h.run();
+    assert_eq!((query(&h, 1), query(&h, 0)), (json!("pin"), json!("led")), "Home hides only the main window's catalog");
+    h.state_mut().run_window_command(&ctx, "app.set_home", &json!({"shown":false})).unwrap();
+    h.run();
+
+    h.state_mut().run_window_command(&ctx, "window.close", &json!({"window":1})).unwrap();
+    h.run();
+    let refused = h.state_mut().run_window_command(&ctx, "window.set_catalog_query", &json!({"window":1,"query":"led"})).unwrap_err();
+    assert!(refused.contains("There is no open window 1"), "{refused}");
+    assert_eq!(query(&h, 0), "led");
     assert!(Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
 }
 

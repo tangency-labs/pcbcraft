@@ -274,23 +274,26 @@ impl Project {
 }
 
 /// Authored schematic geometry takes a sheet target; portable text preparation is independent
-/// of any project/sheet. Logical no-connect intent, ERC, the symbol overlap check, text replacement, sheet lifecycle
+/// of any project/sheet. Logical no-connect intent, ERC, the symbol overlap check, text replacement, unit swaps, sheet lifecycle
 /// and board setup remain project operations; none depends on the current sheet projection.
 pub fn scoped_command(id: &str) -> bool {
     (id.starts_with("schematic.")
         && !matches!(
             id,
             crate::clipboard_text::LABELS
+                | crate::directives::SET
                 | crate::no_connect::SET
                 | crate::no_connect::CHECK
                 | crate::erc::RUN
                 | crate::erc::REPORT
+                | crate::erc::power_tree::POWER_TREE
                 | crate::erc::voltage_rating::SET
                 | crate::erc::voltage_rating::INSPECT
                 | crate::erc::waivers::WAIVE
                 | crate::erc::waivers::REMOVE
                 | crate::schematic::overlaps::CHECK
                 | crate::schematic::replace_text::REPLACE_TEXT
+                | crate::schematic::swap_units::SWAP_UNITS
         ))
         || id == PLACE_FOOTPRINT
 }
@@ -298,8 +301,8 @@ pub fn scoped_command(id: &str) -> bool {
 impl Session {
     /// Execute against an immutable sheet projection in an isolated transaction. A failure or
     /// no-op preserves the exact canonical snapshot and history; success commits once project-wide
-    /// and carries a drawn wire's lineage back for its reply. A dry run of a net-reporting
-    /// schematic move (see [`crate::schematic::net_changes::is_dry_run`]) prepares the candidate
+    /// and carries back, for its reply, a drawn wire's lineage and the object a creating command
+    /// made. A dry run of a net-reporting schematic move (see [`crate::schematic::net_changes::is_dry_run`]) prepares the candidate
     /// as the commit would, refusing what it would refuse, and publishes nothing.
     /// `schematic.connect_pins` and `schematic.route_wire` without `sheet` in a multi-sheet project
     /// target the sheet holding both terminals' symbols; every other command keeps [`Project::resolve_sheet`].
@@ -313,6 +316,7 @@ impl Session {
         };
         crate::phase_timing::timed("adopt", || self.change_with_relocated_anchors(project, transaction.relocated_net_anchors))?;
         self.wire_lineage = transaction.wire_lineage.take();
+        self.created = transaction.created.take();
         Ok(self.revision)
     }
 
@@ -332,9 +336,8 @@ impl Session {
             return Ok(None);
         }
         let mut project = transaction.open_project()?.clone();
-        if project.components.len() > MAX_SYMBOLS || project.sheets.iter().map(|s| s.wires.len()).sum::<usize>() > MAX_WIRES {
-            return Err(CommandError::CapExceeded("project exceeds the symbol or wire limit".into()));
-        }
+        crate::limits::check("part_instances", MAX_SYMBOLS, project.components.len()).map_err(CommandError::CapExceeded)?;
+        crate::limits::check("wires", MAX_WIRES, project.sheets.iter().map(|s| s.wires.len()).sum()).map_err(CommandError::CapExceeded)?;
         project.sheet_index = 0;
         Ok(Some((project, transaction)))
     }

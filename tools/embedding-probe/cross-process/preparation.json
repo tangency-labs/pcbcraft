@@ -27,7 +27,7 @@
   "adaptations": [
     "Standalone manifest inherits PCBcraft's existing egui/eframe/winit patches and locked registry versions.",
     "Test-only RenderState initializer supplies PCBcraft's three additional fields.",
-    "Upstream runtime source and windowed examples are unchanged.",
+    "The prepared runtime is adapted. Both windowed examples are unchanged.",
     "Isolated runner depends on the branch-local PCBcraft app; root dependency/lockfiles unchanged.",
     "Host child_pid diagnostic accessor; Unix host write timeout 200 ms.",
     "Provider GPU-copies each imported frame to an immutable host-owned texture, waits up to 2 s before another upstream poll/release, and publishes a renderer lease.",

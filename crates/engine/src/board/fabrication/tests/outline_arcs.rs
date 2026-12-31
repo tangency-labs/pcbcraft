@@ -173,7 +173,9 @@ fn rounded_rectangle_profile_reads_back_four_exact_arcs() {
     assert_eq!(exported["fabrication"]["files"], json!(shifted));
     assert_eq!(s.apply(EXPORT_FABRICATION, &addressed).unwrap(), revision);
     let capture = s.export_fabrication_archive(&addressed).unwrap();
-    assert_eq!(capture.bytes(), zip(&shifted).unwrap().as_slice());
+    let mut expected_manifest = Manifest::from_outputs(&shifted, false);
+    expected_manifest.origin_record = Some(view(&s).placement_origin().unwrap().record().unwrap());
+    assert_eq!(capture.bytes(), Archive::with_manifest(&shifted, &expected_manifest).unwrap().bytes());
     assert_eq!(exported["fabrication"]["manifest"], embedded_manifest(&capture));
     let package = review::Package::read(capture.bytes()).unwrap();
     let layer = package.layers.iter().find(|layer| layer.role == review::LayerRole::Profile).unwrap();
@@ -545,7 +547,7 @@ fn curved_open_outline_and_technical_layer_drawings_use_own_layer_and_function()
 
     // IPC-2581 consumes the same two edges, not a chord or the copper track aperture function.
     let mut plots = Vec::new();
-    view(&s).plotted_fabrication(Selection::default(), None, Some(&mut plots)).unwrap();
+    view(&s).plotted_fabrication(Selection::default(), Build::default(), Some(&mut plots)).unwrap();
     let top = plots.iter().find(|plot| plot.surface == plot::Surface::Silkscreen(Side::Front)).unwrap();
     assert_eq!(top.items.len(), 2);
     assert!(top.items.iter().all(|item| item.function == Some(ApertureFunction::Material)));
@@ -568,4 +570,35 @@ fn curved_open_outline_and_technical_layer_drawings_use_own_layer_and_function()
     )
     .unwrap();
     assert_eq!(view(&s).fabrication_outputs().unwrap(), after_silk);
+}
+
+/// A silkscreen circle, drawn as two semicircles, exports as two exact G02 arcs on its own Gerber
+/// file, and no other fabrication file changes.
+#[test]
+fn silkscreen_circle_exports_two_true_arcs() {
+    let mut s = blank_board();
+    outline(&mut s);
+    let silk = view(&s).layers().into_iter().find(|layer| layer.purpose == LayerPurpose::Silkscreen && layer.side == Some(Side::Front)).unwrap().id;
+    let before = view(&s).fabrication_outputs().unwrap();
+    let arcs = [0, 1].map(|edge| json!({"edge": edge, "center": pt_json(10_000_000, 8_000_000), "direction": "clockwise"}));
+    s.apply(
+        ADD_DRAWING,
+        &json!({
+            "layer": silk,
+            "points": [pt_json(13_000_000, 8_000_000), pt_json(7_000_000, 8_000_000)],
+            "arcs": arcs,
+            "closed": true,
+            "stroke_nm": 250_000,
+            "expected_revision": s.revision(),
+        }),
+    )
+    .unwrap();
+    let after = view(&s).fabrication_outputs().unwrap();
+    assert_eq!(before.len(), after.len());
+    let changed: Vec<_> = before.iter().zip(&after).filter(|(a, b)| a.contents != b.contents).map(|(_, b)| b.name.as_str()).collect();
+    assert_eq!(changed.len(), 1, "{changed:?}");
+    assert!(changed[0].ends_with(SILK_TOP_FILE.0));
+    let half = |start, end| ReadArc { start, end, center: pt(10_000_000, -8_000_000), clockwise: true, width: 250_000 };
+    let (right, left) = (pt(13_000_000, -8_000_000), pt(7_000_000, -8_000_000));
+    assert_eq!(read_gerber(&after, SILK_TOP_FILE).arcs, [half(right, left), half(left, right)]);
 }

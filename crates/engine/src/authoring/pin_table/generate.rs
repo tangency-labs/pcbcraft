@@ -12,12 +12,20 @@
 //! Top and bottom pin names sit inside the body rotated along their leads so long names never
 //! overlap neighbouring pins.
 //!
+//! The pin counts set the pitch, the leads and the smallest body: 10.16 mm wide and high when
+//! several sides carry pins, and only what the pins need when they all sit on one side, as on a
+//! connector or test point. The body then grows, one grid step at a time and only as far as the
+//! 12.7 mm limit allows, until every pin name fits inside it clear of the names on the other
+//! sides. Names too long for that still generate a symbol, at the size with the fewest names from
+//! different sides running into each other.
+//!
 //! The Symbol Editor's Generate symbol and the headless `library.generate_symbol_from_pin_table`
 //! command share the same action: the command returns the unsaved item and its layout.
 
 use super::{MAX_PIN_NAME_CHARS, MAX_UNITS, PinSide, PlannedPin, Preview, preview_params};
 use crate::{
     library::MAX_TERMINALS,
+    library_graphics::Geometry,
     schematic::{ElectricalType, GRID_NM, MAX_PIN_OFFSET_NM, PinAppearance, PinNumber, Point},
 };
 use serde::Serialize;
@@ -35,7 +43,8 @@ pub const MAX_PINS_PER_SIDE: usize = 17;
 pub const MAX_PINS_PER_LONE_SIDE: usize = 21;
 /// Grid steps from a unit's centre to the farthest pin position (12.7 mm).
 const REACH: i64 = MAX_PIN_OFFSET_NM / GRID_NM;
-/// Smallest body half-size in grid steps (a 10.16 mm body) when the leads leave room for it.
+/// Smallest body half-size in grid steps (a 10.16 mm body) for a unit with pins on several sides.
+/// A unit with pins on one side gets a smaller body when its pin names fit inside that.
 const MIN_HALF: i64 = 4;
 /// Pin pitch and lead length in grid steps, from the roomiest layout to the densest.
 const LAYOUTS: [(i64, i64); 3] = [(2, 2), (1, 2), (1, 1)];
@@ -46,6 +55,8 @@ const DENSE_NUMBER_HEIGHT_NM: i64 = 600_000;
 /// Body inset for top and bottom pin names so [`PinAppearance::graphics`] rotates them along
 /// their leads inside the body instead of drawing horizontal names that overlap neighbours.
 const VERTICAL_NAME_OFFSET_NM: i64 = 400_000;
+/// Space kept between the names of different sides, the same as between a name and its lead.
+const NAME_CLEARANCE_NM: i64 = 400_000;
 
 /// One pin placed by symbol generation, with its connection point and lead.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -180,7 +191,13 @@ struct Sides<'a> {
     bottom: Vec<(usize, &'a PlannedPin)>,
 }
 
-/// Place one unit's pins on the roomiest layout that fits them.
+/// Place one unit's pins on the roomiest layout that fits their counts, in a body sized for their
+/// names.
+///
+/// The body grows from the smallest one that holds the pins, at most until the connection points
+/// reach [`REACH`], and stops once every name is inside it and clear of the other sides' names.
+/// If no size achieves that, [`body_for_names`] picks the one with the fewest conflicts. Names
+/// never cause an error; only a side with too many pins does.
 fn layout_unit<'a>(unit: &str, pins: impl Iterator<Item = (usize, &'a PlannedPin)>) -> Result<GeneratedUnit, String> {
     let mut sides = Sides::default();
     for (index, pin) in pins {
@@ -193,9 +210,11 @@ fn layout_unit<'a>(unit: &str, pins: impl Iterator<Item = (usize, &'a PlannedPin
     }
     let vertical = sides.left.len().max(sides.right.len());
     let horizontal = sides.top.len().max(sides.bottom.len());
-    let (pitch, lead, half_width, half_height) = LAYOUTS
+    let occupied = [&sides.left, &sides.right, &sides.top, &sides.bottom].into_iter().filter(|side| !side.is_empty()).count();
+    let floor = if occupied > 1 { MIN_HALF } else { 1 };
+    let (pitch, lead, min_half_width, min_half_height) = LAYOUTS
         .iter()
-        .find_map(|&(pitch, lead)| fit(vertical, horizontal, pitch, lead).map(|(width, height)| (pitch, lead, width, height)))
+        .find_map(|&(pitch, lead)| fit(vertical, horizontal, pitch, lead, floor).map(|(width, height)| (pitch, lead, width, height)))
         .ok_or_else(|| capacity_message(unit, &sides))?;
 
     let grid = |steps: i64| steps.checked_mul(GRID_NM).ok_or_else(|| "Symbol generation coordinate overflow.".to_owned());
@@ -208,28 +227,31 @@ fn layout_unit<'a>(unit: &str, pins: impl Iterator<Item = (usize, &'a PlannedPin
         name_offset_nm: matches!(side, PinSide::Top | PinSide::Bottom).then_some(VERTICAL_NAME_OFFSET_NM),
         ..defaults.clone()
     };
-    let x_edge = half_width.saturating_add(lead);
-    let y_edge = half_height.saturating_add(lead);
-    let mut placed = Vec::with_capacity(sides.left.len() + sides.right.len() + sides.top.len() + sides.bottom.len());
+    let mut slots = Vec::with_capacity(sides.left.len() + sides.right.len() + sides.top.len() + sides.bottom.len());
+    let mut labels = Vec::new();
     for (group, side) in [(&sides.left, PinSide::Left), (&sides.right, PinSide::Right), (&sides.top, PinSide::Top), (&sides.bottom, PinSide::Bottom)]
     {
+        let appearance = appearance(side);
         for (&(index, pin), along) in group.iter().zip(positions(group.len(), pitch)?) {
-            let (x, y) = match side {
-                PinSide::Left => (-x_edge, along),
-                PinSide::Right => (x_edge, along),
-                PinSide::Top => (along, -y_edge),
-                PinSide::Bottom => (along, y_edge),
-            };
-            let generated = GeneratedPin {
-                number: pin.number.clone(),
-                name: pin.name.clone(),
-                electrical_type: pin.electrical_type,
-                side,
-                at: Point { x_nm: grid(x)?, y_nm: grid(y)? },
-                appearance: appearance(side),
-            };
-            placed.push((index, generated));
+            if let Some(ink) = pin.name.as_deref().and_then(|name| name_ink(&appearance, name)) {
+                labels.push(NameLabel { side, along, ink });
+            }
+            slots.push((index, pin, side, along, appearance.clone()));
         }
+    }
+    let (half_width, half_height) = body_for_names(&labels, (min_half_width, min_half_height), lead);
+    let mut placed = Vec::with_capacity(slots.len());
+    for (index, pin, side, along, appearance) in slots {
+        let (x, y) = connection(side, along, half_width, half_height, lead);
+        let generated = GeneratedPin {
+            number: pin.number.clone(),
+            name: pin.name.clone(),
+            electrical_type: pin.electrical_type,
+            side,
+            at: Point { x_nm: grid(x)?, y_nm: grid(y)? },
+            appearance,
+        };
+        placed.push((index, generated));
     }
     placed.sort_by_key(|(index, _)| *index);
     Ok(GeneratedUnit {
@@ -242,13 +264,118 @@ fn layout_unit<'a>(unit: &str, pins: impl Iterator<Item = (usize, &'a PlannedPin
     })
 }
 
-/// Body half-width and half-height in grid steps when `vertical` pins per left/right side and
-/// `horizontal` pins per top/bottom side fit at this pitch and lead length, or `None`.
+/// Grid position of a pin's connection point, `along` its side of a body with these half-sizes.
+fn connection(side: PinSide, along: i64, half_width: i64, half_height: i64, lead: i64) -> (i64, i64) {
+    match side {
+        PinSide::Left => (-half_width - lead, along),
+        PinSide::Right => (half_width + lead, along),
+        PinSide::Top => (along, -half_height - lead),
+        PinSide::Bottom => (along, half_height + lead),
+    }
+}
+
+/// An axis-aligned box in nanometres, positive Y down.
+#[derive(Clone, Copy)]
+struct Area {
+    min: Point,
+    max: Point,
+}
+
+impl Area {
+    fn shifted(self, by: Point) -> Self {
+        let shift = |p: Point| Point { x_nm: p.x_nm.saturating_add(by.x_nm), y_nm: p.y_nm.saturating_add(by.y_nm) };
+        Self { min: shift(self.min), max: shift(self.max) }
+    }
+
+    /// Whether the boxes come closer than `clearance` to each other on both axes.
+    fn crowds(&self, other: &Self, clearance: i64) -> bool {
+        self.min.x_nm < other.max.x_nm.saturating_add(clearance)
+            && other.min.x_nm < self.max.x_nm.saturating_add(clearance)
+            && self.min.y_nm < other.max.y_nm.saturating_add(clearance)
+            && other.min.y_nm < self.max.y_nm.saturating_add(clearance)
+    }
+
+    /// Whether this box lies inside a body with these half-sizes, centred on the origin.
+    fn within(&self, half_width_nm: i64, half_height_nm: i64) -> bool {
+        self.min.x_nm >= -half_width_nm && self.max.x_nm <= half_width_nm && self.min.y_nm >= -half_height_nm && self.max.y_nm <= half_height_nm
+    }
+}
+
+/// A pin name as drawn, with its pin's side and grid offset along that side.
+struct NameLabel {
+    side: PinSide,
+    along: i64,
+    /// Drawn extent relative to the pin's connection point.
+    ink: Area,
+}
+
+/// Extent of the strokes that draw `name` for a pin connected at the origin, or `None` when
+/// nothing is drawn. It measures the lettering of [`PinAppearance::graphics`] itself, so narrow
+/// and wide characters count at their real width.
+fn name_ink(appearance: &PinAppearance, name: &str) -> Option<Area> {
+    let origin = Point { x_nm: 0, y_nm: 0 };
+    let label = PinAppearance { show_number: false, ..appearance.clone() }
+        .graphics(origin, "", Some(name))
+        .into_iter()
+        .find(|graphic| matches!(graphic.geometry, Geometry::Text { .. }))?;
+    let pen = label.stroke_nm / 2;
+    label
+        .paths()
+        .into_iter()
+        .flatten()
+        .map(|p| Area { min: p, max: p })
+        .reduce(|a, b| Area {
+            min: Point { x_nm: a.min.x_nm.min(b.min.x_nm), y_nm: a.min.y_nm.min(b.min.y_nm) },
+            max: Point { x_nm: a.max.x_nm.max(b.max.x_nm), y_nm: a.max.y_nm.max(b.max.y_nm) },
+        })
+        .map(|ink| Area {
+            min: Point { x_nm: ink.min.x_nm - pen, y_nm: ink.min.y_nm - pen },
+            max: Point { x_nm: ink.max.x_nm + pen, y_nm: ink.max.y_nm + pen },
+        })
+}
+
+/// The smallest body half-width and half-height in grid steps, from `min` up to the pin limit, at
+/// which every name lies inside the body and clear of the names on the other sides.
+///
+/// When no size achieves that, the one with the fewest crowded pairs of names wins, then the one
+/// with the fewest names leaving the body, then the smallest. If some name leaves the body anyway,
+/// sizes of at least [`MIN_HALF`] go first, so an overlong name doesn't stick out of a tiny body.
+/// Between equally small bodies the wider one wins. Names on the same side are not compared,
+/// because the body size does not move them relative to each other.
+fn body_for_names(labels: &[NameLabel], min: (i64, i64), lead: i64) -> (i64, i64) {
+    let limit = REACH - lead;
+    let sizes = (min.0..=limit.max(min.0)).flat_map(|width| (min.1..=limit.max(min.1)).map(move |height| (width, height)));
+    sizes
+        .min_by_key(|&(width, height)| {
+            let areas: Vec<(PinSide, Area)> = labels
+                .iter()
+                .map(|label| {
+                    let (x, y) = connection(label.side, label.along, width, height, lead);
+                    (label.side, label.ink.shifted(Point { x_nm: x * GRID_NM, y_nm: y * GRID_NM }))
+                })
+                .collect();
+            let crowded: usize = areas
+                .iter()
+                .enumerate()
+                .map(|(index, (side, area))| {
+                    areas[index + 1..].iter().filter(|(other, neighbour)| other != side && area.crowds(neighbour, NAME_CLEARANCE_NM)).count()
+                })
+                .sum();
+            let outside = areas.iter().filter(|(_, area)| !area.within(width * GRID_NM, height * GRID_NM)).count();
+            let cramped = outside > 0 && width.min(height) < MIN_HALF;
+            (crowded, outside, cramped, width + height, height)
+        })
+        .unwrap_or(min)
+}
+
+/// Smallest body half-width and half-height in grid steps when `vertical` pins per left/right side and
+/// `horizontal` pins per top/bottom side fit at this pitch and lead length, or `None`. Neither is
+/// smaller than `floor`.
 ///
 /// Pins along a side sit at least one grid step inside the body's corners, and every connection
 /// point stays within [`REACH`] grid steps of the centre on both axes.
-fn fit(vertical: usize, horizontal: usize, pitch: i64, lead: i64) -> Option<(i64, i64)> {
-    let floor = MIN_HALF.min(REACH - lead);
+fn fit(vertical: usize, horizontal: usize, pitch: i64, lead: i64, floor: i64) -> Option<(i64, i64)> {
+    let floor = floor.min(REACH - lead);
     let vertical_extent = extent(vertical, pitch)?;
     let horizontal_extent = extent(horizontal, pitch)?;
     let half_height = vertical_extent.saturating_add(1).max(floor);

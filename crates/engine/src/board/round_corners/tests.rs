@@ -636,3 +636,227 @@ fn an_arc_into_a_track_keepout_is_refused() {
     assert!(message.contains("Fence") && message.contains("(-50000000, -30000000)"), "{message}");
     run(&mut s, ROUND_CORNERS, json!({"tracks": ids, "radius_nm": 300_000})).unwrap();
 }
+
+/// Converting 4 selected 45° mitres to 1 mm arcs produces 4 tangent arcs, removes the 4 mitre
+/// segments, introduces no new DRC finding, leaves the board untouched on dry run, and restores
+/// the exact 4 mitres in one undo step.
+#[test]
+fn four_selected_mitres_convert_to_one_mm_arcs_without_new_drc_and_undo() {
+    let mut s = routed_fixture();
+    let layer = copper_layers(&s)[0];
+    // Four mitred bends in open space: two exact 1 mm chamfers (s = 1 mm) and two shorter 0.5 mm
+    // chamfers (s = 0.5 mm) forming a continuous 4-mitre meander.
+    let meander = [
+        p(-70., -40.),
+        p(-61., -40.),
+        p(-60., -39.), // mitre 1 (s = 1 mm, apex (-60, -40))
+        p(-60., -31.),
+        p(-59., -30.), // mitre 2 (s = 1 mm, apex (-60, -30))
+        p(-50.5, -30.),
+        p(-50., -29.5), // mitre 3 (s = 0.5 mm, apex (-50, -30))
+        p(-50., -20.5),
+        p(-49.5, -20.), // mitre 4 (s = 0.5 mm, apex (-50, -20))
+        p(-40., -20.),
+    ];
+    let ids = add(&mut s, layer, &meander);
+    assert_eq!(ids.len(), 9);
+    let before = encode_documents(s.snapshot().unwrap()).unwrap();
+    let before_drc = view(&s).check_design(crate::board::drc::Rules::default()).violations.len();
+    let revision = s.revision();
+
+    // Dry run reports 4 mitre conversions and 4 removed mitre segments without changing the board.
+    let dry = run(&mut s, ROUND_CORNERS, json!({"tracks": ids, "radius_nm": MM, "dry_run": true})).unwrap();
+    let dry_report = &dry["round_track_corners"];
+    assert_eq!(dry_report["dry_run"], true);
+    assert_eq!(dry_report["added"].as_array().unwrap().len(), 0);
+    assert_eq!(dry_report["corners"].as_array().unwrap().len(), 4);
+    assert_eq!(dry_report["removed"].as_array().unwrap().len(), 4);
+    for row in dry_report["corners"].as_array().unwrap() {
+        assert_eq!(row["radius_nm"], MM);
+        assert_eq!(row["deflection_deg"], 90.0);
+        assert!(row.get("mitre").and_then(Value::as_str).is_some(), "expected mitre track id on {row}");
+    }
+    assert_eq!(s.revision(), revision);
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), before);
+
+    // Apply in one undo step.
+    let reply = run(&mut s, ROUND_CORNERS, json!({"tracks": ids, "radius_nm": MM})).unwrap();
+    let report = &reply["round_track_corners"];
+    assert_eq!(s.revision(), revision + 1);
+    assert_eq!(report["added"].as_array().unwrap().len(), 4);
+    assert_eq!(report["corners"].as_array().unwrap().len(), 4);
+    assert_eq!(report["removed"].as_array().unwrap().len(), 4);
+    assert_eq!(view(&s).arc_tracks().len(), 4);
+    for arc in view(&s).arc_tracks() {
+        arc.validate().unwrap();
+        let dx = (arc.start.x_nm - arc.center.x_nm) as f64;
+        let dy = (arc.start.y_nm - arc.center.y_nm) as f64;
+        assert!((dx.hypot(dy) - MM as f64).abs() <= 2.0, "arc radius mismatch: {arc:?}");
+    }
+    let after_drc = view(&s).check_design(crate::board::drc::Rules::default()).violations.len();
+    assert_eq!(after_drc, before_drc, "mitre conversion introduced new DRC violations");
+
+    // One undo restores the exact 4 mitres byte-identically.
+    s.apply("edit.undo", &Value::Null).unwrap();
+    assert_eq!(view(&s).arc_tracks().len(), 0);
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), before);
+}
+
+/// Mitre conversion checks clearance and fit against the actual original mitred copper (not a
+/// synthetic sharp corner), refuses all-or-nothing, skips branches/vias, does not collapse
+/// S-bends or 180° U-turns, and keeps long 45° diagonal runs as two separate 45° arcs.
+#[test]
+fn mitre_conversion_checks_clearance_fit_and_non_mitre_cases() {
+    let mut s = routed_fixture();
+    let layer = copper_layers(&s)[0];
+    // Mitre at apex (-50, -30) with chamfer from (-51, -30) to (-50, -29).
+    // Straight chamfer midpoint is (-50.5, -29.5); 1 mm arc midpoint bows outward to (-50.293, -29.707).
+    let mitre = add(&mut s, layer, &[p(-60., -30.), p(-51., -30.), p(-50., -29.), p(-50., -20.)]);
+    // Place an obstacle track outside the chamfer near the virtual apex so it clears the mitre
+    // segment cleanly (~0.386 mm copper gap > 0.20 mm clearance) but is violated by the
+    // outward-bowing 1 mm tangent arc (~0.094 mm copper gap < 0.20 mm clearance).
+    let _blocker = add(&mut s, layer, &[p(-50.05, -30.5), p(-50.05, -29.95)]);
+    let before = encode_documents(s.snapshot().unwrap()).unwrap();
+    let msg = refusal(run(&mut s, ROUND_CORNERS, json!({"tracks": mitre, "radius_nm": MM})), "corner_clearance");
+    assert!(msg.contains("(-50000000, -30000000)"), "{msg}");
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), before);
+
+    // Radius too large for the adjacent legs is refused with `radius_does_not_fit`.
+    let short_legs = add(&mut s, layer, &[p(-62., -45.), p(-61., -45.), p(-60., -44.), p(-60., -43.)]);
+    let fit_msg = refusal(run(&mut s, ROUND_CORNERS, json!({"tracks": short_legs, "radius_nm": 5 * MM})), "radius_does_not_fit");
+    assert!(fit_msg.contains("(-60000000, -45000000)"), "{fit_msg}");
+
+    // An S-bend / jog (opposite turns) is NOT a mitre: it rounds as 2 separate 45° arcs.
+    let jog = add(&mut s, layer, &[p(-70., -55.), p(-65., -55.), p(-64., -54.), p(-59., -54.)]);
+    let jog_reply = run(&mut s, ROUND_CORNERS, json!({"tracks": jog, "radius_nm": MM, "dry_run": true})).unwrap();
+    assert_eq!(jog_reply["round_track_corners"]["corners"].as_array().unwrap().len(), 2);
+    assert!(jog_reply["round_track_corners"]["corners"].as_array().unwrap().iter().all(|c| c.get("mitre").is_none()));
+
+    // A 180° U-turn is NOT a mitre: it rounds as 2 separate 90° arcs.
+    let uturn = add(&mut s, layer, &[p(-70., -65.), p(-60., -65.), p(-60., -62.), p(-70., -62.)]);
+    let uturn_reply = run(&mut s, ROUND_CORNERS, json!({"tracks": uturn, "radius_nm": MM, "dry_run": true})).unwrap();
+    assert_eq!(uturn_reply["round_track_corners"]["corners"].as_array().unwrap().len(), 2);
+    assert!(uturn_reply["round_track_corners"]["corners"].as_array().unwrap().iter().all(|c| c.get("mitre").is_none()));
+
+    // A long 45° diagonal run (s_in = s_out = 5 mm) with 1 mm radius stays 2 separate 45° arcs.
+    let long_diag = add(&mut s, layer, &[p(-80., -80.), p(-70., -80.), p(-65., -75.), p(-65., -65.)]);
+    let diag_reply = run(&mut s, ROUND_CORNERS, json!({"tracks": long_diag, "radius_nm": MM, "dry_run": true})).unwrap();
+    assert_eq!(diag_reply["round_track_corners"]["corners"].as_array().unwrap().len(), 2);
+    assert!(diag_reply["round_track_corners"]["corners"].as_array().unwrap().iter().all(|c| c.get("mitre").is_none()));
+}
+
+/// Differential-pair mitred bends collapse together into concentric tangent arcs keeping constant
+/// gap through the bend, and undo restores both conductors' mitres.
+#[test]
+fn differential_pair_mitre_converts_to_concentric_arcs() {
+    let (mut s, layer, positive, negative) = paired();
+    via(&mut s, p(-40., -20.), Some(positive));
+    via(&mut s, p(-50., -29.5), Some(negative));
+    // Constant 0.5 mm pitch along incoming, 45° mitre, and outgoing legs:
+    // outer apex (-40, -30) with chamfer 1.2 mm; inner apex (-40.5, -29.5) with chamfer
+    // 1.2 - 0.5*(sqrt(2)-1) ≈ 0.907107 mm so the diagonal gap is also 0.5 mm.
+    let shift = (500_000.0 * (std::f64::consts::SQRT_2 - 1.0)).round() as i64;
+    let outer = add(&mut s, layer, &[p(-50., -30.), p(-41.2, -30.), p(-40., -28.8), p(-40., -20.)]);
+    let inner = add(
+        &mut s,
+        layer,
+        &[
+            p(-50., -29.5),
+            Point { x_nm: -41_200_000 - shift, y_nm: -29_500_000 },
+            Point { x_nm: -40_500_000, y_nm: -28_800_000 + shift },
+            p(-40.5, -20.),
+        ],
+    );
+    let both: Vec<Uuid> = outer.iter().chain(&inner).copied().collect();
+    let before = encode_documents(s.snapshot().unwrap()).unwrap();
+
+    let reply = run(&mut s, ROUND_CORNERS, json!({"tracks": both, "radius_nm": MM})).unwrap();
+    let report = &reply["round_track_corners"];
+    assert_eq!(report["corners"].as_array().unwrap().len(), 2);
+    assert_eq!(report["removed"].as_array().unwrap().len(), 2);
+    assert_eq!(report["pairs"][0]["bends"].as_array().unwrap().len(), 1);
+    assert_eq!(report["pairs"][0]["bends"][0]["inner_radius_nm"], MM);
+    assert_eq!(report["pairs"][0]["bends"][0]["outer_radius_nm"], 1_500_000);
+    let arcs = view(&s).arc_tracks();
+    assert_eq!(arcs.len(), 2);
+    assert_eq!(arcs[0].center, arcs[1].center, "pair arcs must be concentric");
+
+    s.apply("edit.undo", &Value::Null).unwrap();
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), before);
+}
+
+/// The design check's clearance findings on the board, by message.
+fn clearance_findings(session: &Session) -> Vec<String> {
+    let report = view(session).check_design(crate::board::drc::Rules::default());
+    report.violations.iter().filter(|violation| violation.kind == crate::board::drc::Kind::Clearance).map(|v| v.message.clone()).collect()
+}
+
+/// Two nested L-shaped tracks of different nets, the inner one 0.45 mm inside the outer one at
+/// the 0.25 mm default width, so their gap is exactly the 0.2 mm clearance. The inner track ends
+/// at a via on one net; the outer one, added only `with_outer`, starts at a via on the other.
+/// Returns the copper layer and the outer track's segments.
+fn nested_corners(session: &mut Session, with_outer: bool) -> (Uuid, Vec<Uuid>) {
+    let layer = copper_layers(session)[0];
+    let (_, _, [positive, negative]) = two_nets(session);
+    via(session, p(-50., -30.), Some(positive));
+    via(session, p(-40.45, -20.), Some(negative));
+    add(session, layer, &[p(-48., -29.55), p(-40.45, -29.55), p(-40.45, -20.)]);
+    let outer = if with_outer { add(session, layer, &[p(-50., -30.), p(-40., -30.), p(-40., -24.)]) } else { Vec::new() };
+    (layer, outer)
+}
+
+/// A radius 1 nm larger than the one centred on the inner corner brings the outer corner's arc
+/// 0.4 nm inside the clearance, which the sharp corner kept; it is refused rather than accepted
+/// with a violation the design check then reports (#1870). The radius that keeps the gap exactly
+/// is accepted and passes the design check.
+#[test]
+fn a_rounded_corner_never_lands_inside_a_clearance_the_sharp_corner_kept() {
+    let mut s = routed_fixture();
+    let (_, outer) = nested_corners(&mut s, true);
+    let before = clearance_findings(&s);
+    let snapshot = s.snapshot().unwrap();
+    let message = refusal(run(&mut s, ROUND_CORNERS, json!({"tracks": outer, "radius_nm": 450_001})), "corner_clearance");
+    assert!(message.contains("(-40000000, -30000000)"), "{message}");
+    assert!(Arc::ptr_eq(&snapshot, &s.snapshot().unwrap()), "nothing is rounded");
+    run(&mut s, ROUND_CORNERS, json!({"tracks": outer, "radius_nm": 450_000})).unwrap();
+    assert_eq!(arcs(&s).len(), 1);
+    assert_eq!(clearance_findings(&s), before, "the accepted arc passes the design check");
+}
+
+/// A new route's corner radius that would land its arc 0.4 nm inside the clearance is reduced, not
+/// kept, and the route passes the design check (#1870).
+#[test]
+fn a_new_route_corner_never_lands_inside_a_clearance_the_sharp_corner_kept() {
+    let mut s = routed_fixture();
+    let (layer, _) = nested_corners(&mut s, false);
+    let before = clearance_findings(&s);
+    let points = [p(-50., -30.), p(-40., -30.), p(-40., -24.)];
+    let reply = run(&mut s, crate::ADD_TRACKS, json!({"layer": layer, "width_nm": 250_000, "points": points, "corner_radius_nm": 450_001})).unwrap();
+    let reduced = reply["reduced_corners"].as_array().unwrap();
+    assert_eq!(reduced.len(), 1, "{reply}");
+    assert!(reduced[0]["radius_nm"].as_i64().unwrap() <= 450_000, "{reply}");
+    assert_eq!(clearance_findings(&s), before, "the rounded route passes the design check");
+}
+
+/// A differential pair whose 45-degree bends keep exactly the 0.2 mm clearance between its
+/// conductors, as a pair route at that gap lays them, rounds with concentric arcs whose integer
+/// ends round away from the partner, so neither the arcs nor the diagonal legs between them come
+/// closer than the sharp pair did and the board still passes the design check (#1870).
+#[test]
+fn rounded_pair_bends_at_the_clearance_pass_the_design_check() {
+    let mut s = routed_fixture();
+    let layer = copper_layers(&s)[0];
+    let (_, _, [positive, negative]) = two_nets(&s);
+    run(&mut s, CREATE_PAIR, json!({"pair": new_pair_id().unwrap(), "name": "LVDS", "positive": positive, "negative": negative})).unwrap();
+    via(&mut s, p(-50., -30.), Some(positive));
+    via(&mut s, p(-35.45, -15.), Some(negative));
+    // The inner conductor runs 0.45 mm inside on the straight legs and 636 397 nm across the
+    // diagonal (x - y) inside, the nearest whole nanometre that keeps at least 0.45 mm there.
+    let mut ids = add(&mut s, layer, &[p(-50., -30.), p(-40., -30.), p(-35., -25.), p(-35., -18.)]);
+    ids.extend(add(&mut s, layer, &[p(-48., -29.55), p(-40.186_397, -29.55), p(-35.45, -24.813_603), p(-35.45, -15.)]));
+    let before = clearance_findings(&s);
+    let reply = run(&mut s, ROUND_CORNERS, json!({"tracks": ids, "radius_nm": MM})).unwrap();
+    assert_eq!(reply["round_track_corners"]["pairs"][0]["bends"].as_array().unwrap().len(), 2, "{reply}");
+    assert_eq!(arcs(&s).len(), 4);
+    assert_eq!(clearance_findings(&s), before, "the rounded pair passes the design check");
+}

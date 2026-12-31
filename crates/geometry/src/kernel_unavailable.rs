@@ -3,7 +3,7 @@
 
 use std::collections::BTreeSet;
 
-use crate::substrate::{BoardMesh, Recess, Region, RoundDrill, SlotDrill};
+use crate::substrate::{BoardMesh, DepthDrill, Recess, Region, RoundDrill, SlotDrill};
 use crate::{ErrorCode, GeometryError, RefusedItem, Result};
 
 /// No body can be made without a kernel.
@@ -24,7 +24,17 @@ pub(crate) fn substrate(_regions: &[Region], _drills: BTreeSet<RoundDrill>, _slo
     Err(unavailable("build board substrate"))
 }
 
+/// Planar material cannot be extruded without a kernel.
+pub(crate) fn extrude(_regions: &crate::planar::Regions, _bottom: f64, _top: f64) -> Result<KernelBody> {
+    Err(unavailable("extrude planar material"))
+}
+
 pub(crate) fn cut_recesses(body: KernelBody, _recesses: &[Recess], _thickness_nm: i64) -> Result<KernelBody> {
+    match body {}
+}
+
+/// Never called, since no [`KernelBody`] exists.
+pub(crate) fn cut_depth_drills(body: KernelBody, _holes: &[DepthDrill], _thickness_nm: i64) -> Result<KernelBody> {
     match body {}
 }
 
@@ -62,6 +72,7 @@ pub(crate) fn write_assembly(
 #[allow(dead_code)]
 pub(crate) struct Read {
     pub(crate) bodies: Vec<(String, KernelBody)>,
+    pub(crate) length_units: Vec<f64>,
     pub(crate) placements: Vec<(usize, [[f64; 4]; 4])>,
     pub(crate) refused: Vec<RefusedItem>,
 }

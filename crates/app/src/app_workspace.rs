@@ -5,7 +5,7 @@ use pcbcraft_engine::authoring::Kind;
 
 impl PcbApp {
     /// Guest navigation offers only the two project editors, including through the command.
-    fn workspace_available(&self, key: &str) -> bool {
+    pub(super) fn workspace_available(&self, key: &str) -> bool {
         #[cfg(all(feature = "experimental-host-pane", not(target_arch = "wasm32")))]
         if self.embedded_example {
             return matches!(key, "board" | "schematic");

@@ -12,7 +12,7 @@ workspace = true
 
 [features]
 experimental-host-pane = []
-performance-harness = ["dep:sha2", "dep:web-sys"]
+performance-harness = ["dep:pollster", "dep:sha2", "dep:web-sys"]
 
 [[example]]
 name = "hosted_pane"
@@ -62,6 +62,7 @@ pcbcraft-mcp = { workspace = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 pcbcraft-simulation = { path = "../simulation" }
+pollster = { version = "=0.4.0", optional = true }
 faer = { version = "=0.24.4", default-features = false, features = ["std", "sparse-linalg"] }
 semver = "=1.0.28"
 sha2 = "=0.10.9"
@@ -80,6 +81,8 @@ craft-control = { path = "../craft-control" }
 eframe = { workspace = true, features = ["wayland", "x11"] }
 rfd = "=0.17.2"
 tempfile = "=3.27.0"
+# Local clock times on Assistant messages: the standard library has no local time zone.
+chrono = { version = "=0.4.46", default-features = false, features = ["clock"] }
 pcbcraft-storage = { workspace = true }
 
 [target.'cfg(not(any(unix, target_arch = "wasm32")))'.dependencies]

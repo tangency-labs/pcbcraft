@@ -13,6 +13,7 @@ workspace = true
 [dependencies]
 pcbcraft-engine = { workspace = true }
 pcbcraft-geometry = { path = "../geometry" }
+uuid = "=1.29.0"
 
 [features]
 wasm-kernel = ["pcbcraft-geometry/wasm-kernel"]

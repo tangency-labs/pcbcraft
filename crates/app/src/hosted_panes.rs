@@ -284,6 +284,7 @@ impl Host {
             pane.rect = Rect::NOTHING;
         } else if start {
             self.next_generation = next;
+            pane.pressed.clear();
             pane.generation = generation;
             pane.phase = Phase::Starting;
             pane.texture = None;
@@ -347,6 +348,14 @@ impl Host {
         pane.rect = Rect::NOTHING;
     }
 
+    /// Only the active surface may pass a reserved host shortcut through egui focus.
+    pub(crate) fn owns_keyboard(&self, ctx: &Context) -> bool {
+        self.active
+            .as_ref()
+            .and_then(|key| self.panes.get(key))
+            .is_some_and(|pane| pane.focused && pane.widget.is_some_and(|id| ctx.memory(|memory| memory.has_focus(id))))
+    }
+
     /// Forward input before ordinary editor shortcuts can see it. Coordinates are pane-local.
     pub(crate) fn input(&mut self, ctx: &Context, enabled: bool, reserved: impl Fn(egui::Key, egui::Modifiers) -> bool) {
         let Some(pane) = self.active.as_ref().and_then(|key| self.panes.get_mut(key)) else { return };
@@ -354,11 +363,18 @@ impl Host {
         let active = enabled && pane.visible && pane.phase == Phase::Running && ctx.input(|input| input.focused);
         let uncovered = |at| pane.rect.contains(at) && pane.layer.is_none_or(|layer| ctx.layer_id_at(at) == Some(layer));
         let other_widget = ctx.memory(|memory| memory.focused().is_some_and(|id| Some(id) != pane.widget));
+        let mut events = Vec::new();
         if !active || other_widget {
             pane.focused = false;
-            pane.pressed.clear();
+            // A release outside the window may never arrive. Cancel off-surface so
+            // egui clears each held button without clicking a guest control.
+            for button in pane.pressed.drain(..) {
+                events.push(egui::Event::PointerButton { pos: egui::pos2(-1.0, -1.0), button, pressed: false, modifiers: egui::Modifiers::NONE });
+            }
+            if !events.is_empty() {
+                events.push(egui::Event::PointerGone);
+            }
         }
-        let mut events = Vec::new();
         if active {
             let origin = pane.rect.min.to_vec2();
             let pointer = ctx.input(|input| input.pointer.interact_pos());

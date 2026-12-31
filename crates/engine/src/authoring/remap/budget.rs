@@ -17,7 +17,7 @@ pub const MAX_PREVIEW_GRAPH_TEXT_BYTES: usize = 64 * 1024 * 1024;
 
 /// Count conservative graph inputs before cold preparation, including unrelated sheets. Cached
 /// access uses the same admission rule; model caches cannot change whether a review is accepted.
-pub(super) fn check_graph(project: &Project) -> Result<(), String> {
+pub(crate) fn check_graph(project: &Project) -> Result<(), String> {
     let sheet_count = project.sheets().count();
     // Each path can walk at most S parents, scanning at most S sheets and S-1 child slots
     // per hop. Also charge rebuilding the bounded occurrence projection for each sheet.

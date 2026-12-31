@@ -506,6 +506,9 @@ pub fn part_list<T>(ui: &mut Ui, items: &[T], reveal: Option<usize>, add: impl F
 /// A virtualized catalog table with caller-named flexible `(header, weight)` columns; `id`
 /// keeps each column layout's remembered widths apart. No column gets narrower than its
 /// heading: a narrow pane scrolls the table sideways instead of eliding every heading.
+/// Dragging a header divider sets that column's width and double-clicking it restores the
+/// automatic width. Widths persist across sessions per `id`, and each divider is the live MCP
+/// target `dialog:column_divider:{id}:{index}`.
 pub fn part_table<T>(
     ui: &mut Ui,
     id: &str,
@@ -516,15 +519,22 @@ pub fn part_table<T>(
 ) {
     let t = solidcraft_theme::Tokens::get();
     let font = fonts::semibold(t.font_small);
+    // Keyed by the table id alone: the comparison table's headings name the compared parts, so
+    // keying by the headings would forget its widths whenever another part is picked.
+    let widths = egui::Id::unique(("catalog_part_columns", id));
+    let dragged: Vec<Option<f32>> = ui.data_mut(|data| data.get_persisted(widths).unwrap_or_default());
     let columns: Vec<_> = headers
         .iter()
-        .map(|(header, weight)| {
+        .enumerate()
+        .map(|(index, (header, weight))| {
             let heading = ui.painter().layout_no_wrap((*header).to_owned(), font.clone(), t.form_dim).size().x.ceil();
-            kit::Column::new(header, *weight).flex().min_content_width(heading)
+            // The toolkit holds a dragged width only to its own minimum, which is narrower than most headings.
+            let dragged = dragged.get(index).copied().flatten().map(|width| width.max(heading));
+            kit::Column::new(header, *weight).flex().min_content_width(heading).manual_width(dragged)
         })
         .collect();
     kit::table_custom(ui, id, &columns, "No matching parts", |ui, table| {
-        table.headers(ui, |_, _| false);
+        crate::automation::resizable_headers(ui, table, id, widths);
         let mut scroll = egui::ScrollArea::vertical().id_salt("catalog_part_rows").auto_shrink([false, false]);
         ui.spacing_mut().scroll.floating = false;
         if let Some(index) = reveal.filter(|i| *i < items.len()) {
@@ -630,5 +640,79 @@ mod tests {
             });
         output.drop_without_applying_deltas();
         assert!(count > 10 && count < 40, "painted {count} rows");
+    }
+
+    /// Dragging a Parts Catalog header divider widens that column and the width persists, another
+    /// catalog table keeps its own widths, and a double-click restores the automatic width (#2110).
+    #[test]
+    fn dragged_catalog_column_widths_persist_per_table() {
+        use solidcraft_ui_registry as registry;
+        const COMPARE: &[(&str, f32)] = &[("Part", 2.), ("Requirement", 1.5), ("Match", 1.)];
+        let ctx = egui::Context::default();
+        let items: Vec<usize> = (0..3).collect();
+        let frame = |compare: bool, events: Vec<egui::Event>| {
+            let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(1200., 600.))), events, ..Default::default() };
+            let mut output = ctx.run_ui(input, |ui| {
+                crate::automation::begin(ui.ctx(), true);
+                ui.set_width(900.);
+                let add = |ui: &mut Ui, table: &mut kit::Table<'_>, n: &usize| {
+                    let _ = part_row(ui, table, &format!("Part {n}"), "10k", "demo", None, false);
+                };
+                if compare {
+                    part_table(ui, "catalog_compare", COMPARE, &items, None, add);
+                } else {
+                    part_list(ui, &items, None, add);
+                }
+            });
+            output.textures_delta.clear();
+        };
+        let button =
+            |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+        let width = |table: &str| registry::rect_of(&format!("dialog:column:{table}:Part")).map_or(0., |rect| rect.width());
+        let divider = || {
+            let targets = crate::automation::targets(&ctx);
+            targets.iter().find(|target| target.name == "dialog:column_divider:catalog_parts:0").map(|target| target.rect.center())
+        };
+
+        frame(true, vec![]);
+        let compare_before = width("catalog_compare");
+        frame(false, vec![]);
+        let before = width("catalog_parts");
+        let start = divider().expect("the Part divider is a live target");
+        let end = start + vec2(80., 0.);
+        frame(false, vec![egui::Event::PointerMoved(start), button(start, true)]);
+        frame(false, vec![egui::Event::PointerMoved(end)]);
+        frame(false, vec![button(end, false)]);
+        frame(false, vec![]);
+        let dragged = width("catalog_parts");
+        assert!(dragged > before + 40., "Part widened: {before} -> {dragged}");
+
+        frame(true, vec![]);
+        assert!((width("catalog_compare") - compare_before).abs() <= 1., "the comparison table keeps its own Part width");
+        frame(false, vec![]);
+        assert!((width("catalog_parts") - dragged).abs() <= 1., "the dragged width persists across frames");
+
+        let start = divider().expect("the Part divider is still a live target");
+        frame(false, vec![egui::Event::PointerMoved(start), button(start, true)]);
+        frame(false, vec![button(start, false)]);
+        frame(false, vec![button(start, true)]);
+        frame(false, vec![button(start, false)]);
+        frame(false, vec![]);
+        assert!((width("catalog_parts") - before).abs() <= 1., "double-click restores the automatic width: {before} -> {}", width("catalog_parts"));
+
+        let value = || registry::rect_of("dialog:column:catalog_parts:Default value").map_or(0., |rect| rect.width());
+        let start = crate::automation::targets(&ctx)
+            .iter()
+            .find(|target| target.name == "dialog:column_divider:catalog_parts:1")
+            .map(|target| target.rect.center())
+            .expect("the Default value divider is a live target");
+        let end = start - vec2(600., 0.);
+        frame(false, vec![egui::Event::PointerMoved(start), button(start, true)]);
+        frame(false, vec![egui::Event::PointerMoved(end)]);
+        frame(false, vec![button(end, false)]);
+        frame(false, vec![]);
+        let font = fonts::semibold(solidcraft_theme::Tokens::get().font_small);
+        let heading = ctx.fonts_mut(|fonts| fonts.layout_no_wrap("Default value".to_owned(), font, egui::Color32::WHITE).size().x);
+        assert!(heading > 40. && value() >= heading, "a dragged column keeps its heading: {} < {heading}", value());
     }
 }

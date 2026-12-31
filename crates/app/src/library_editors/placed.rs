@@ -179,6 +179,16 @@ pub(crate) fn menu_row(ui: &mut Ui, kind: Kind, refusal: Option<&str>) -> bool {
     response.on_disabled_hover_text(refusal.unwrap_or_default()).clicked()
 }
 
+/// The context-menu row that copies the placed symbol into this project for the selected part
+/// instances, beside [`menu_row`]. It opens the Symbol Editor's Apply to part instance flow.
+pub(crate) fn project_menu_row(ui: &mut Ui, refusal: Option<&str>) -> bool {
+    let response = menu::MenuItem::new("Edit Symbol in This Project…")
+        .tool_icon(pcbcraft_chrome::workspace::ToolIcon::Symbol)
+        .enabled(refusal.is_none())
+        .show_response(ui);
+    response.on_disabled_hover_text(refusal.unwrap_or_default()).clicked()
+}
+
 /// The Properties button for the same action, published as `{scope}:edit_library`. Its hover
 /// text is the refusal, or what publishing does to placed parts.
 pub(crate) fn properties_button(ui: &mut Ui, kind: Kind, scope: &str, refusal: Option<&str>) -> bool {
@@ -225,6 +235,7 @@ impl PcbApp {
 
     /// Resolve `placed` in the project snapshot shown by `view`, or explain why it is not editable.
     pub(crate) fn placed_library_item(&self, view: ViewId, placed: &Placed) -> Result<(Key, String), String> {
+        self.require_workspace("symbol_editor")?;
         let target = self.views.view(view).ok_or("Unknown view ID")?;
         let project = target.snapshot(&self.session).ok_or("Open a project first.")?;
         match placed {

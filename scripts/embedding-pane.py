@@ -35,6 +35,13 @@ def source_hashes(output):
     return {str(p.relative_to(output)): probe.digest(p) for p in sorted(paths) if p.is_file()}
 
 
+def app_hashes():
+    """Record the branch-local app inputs used by either side of the experiment."""
+    app = ROOT / 'crates/app'
+    paths = [app / 'Cargo.toml', *sorted((app / 'src').rglob('*.rs'))]
+    return {str(path.relative_to(ROOT)): probe.digest(path) for path in paths}
+
+
 def prepare(source, output):
     """Keep the original probe intact and record every experimental adaptation."""
     probe.prepare(source, output)
@@ -76,6 +83,8 @@ def prepare(source, output):
     (output / "Cargo.toml").write_text(manifest + '\n' + profiles)
     (output / ".pcbcraft-pane-experiment").write_text(MARKER + '\n')
     record = json.loads((output / 'preparation.json').read_text())
+    adaptations = record['adaptations']
+    adaptations[adaptations.index('Upstream runtime source and windowed examples are unchanged.')] = 'Only MockCAE remains unchanged among the two windowed examples. The prepared runtime and MockCAD are adapted.'
     record['adaptations'] += [
         'Isolated runner depends on the branch-local PCBcraft app; root dependency/lockfiles unchanged.',
         'Host child_pid diagnostic accessor; Unix host write timeout 200 ms.',
@@ -104,6 +113,9 @@ def main():
     if not marker.is_file() or marker.read_text().strip() != MARKER:
         parser.error('output is not a workspace prepared by this script')
     env = dict(os.environ, PCBCRAFT_SOURCE_ROOT=str(ROOT))
+    # Cargo resolves a relative target directory in the prepared workspace.
+    cache = (output / env.get('CARGO_TARGET_DIR', 'target')).resolve()
+    env['CARGO_TARGET_DIR'] = str(cache)
     if args.action in ['build', 'check']:
         shutil.copyfile(ROOT / 'tools/embedding-probe/pane-host/src/main.rs', output / 'pane-host/src/main.rs')
     if args.action == 'build':
@@ -111,7 +123,7 @@ def main():
         probe.run(['cargo', 'build', '--offline', '--locked', '--profile', 'ci', '-p', 'craft-embed', '--example', 'mock-cae'], output, timeout=600, env=env)
         record = json.loads((output / 'preparation.json').read_text())
         record['built_files_sha256'] = source_hashes(output)
-        record['host_sources_sha256'] = {str(p.relative_to(ROOT)): probe.digest(p) for p in [ROOT / 'crates/app/src/hosted_panes.rs', ROOT / 'crates/app/src/lib.rs', ROOT / 'crates/app/src/editor_workspace.rs']}
+        record['host_sources_sha256'] = app_hashes()
         (output / 'preparation.json').write_text(json.dumps(record, indent=2)+'\n')
     elif args.action == 'check':
         probe.run(['cargo', 'clippy', '--offline', '--locked', '--profile', 'ci', '-p', 'pcbcraft-embedding-pane-probe', '--', '-D', 'warnings'], output, timeout=300, env=env)
@@ -129,16 +141,15 @@ def main():
         probe.run(['cargo', 'build', '--offline', '--locked', '--profile', 'ci', '-p', 'craft-embed', '--example', 'mock-cad'], output, timeout=600, env=env)
         record = json.loads((output / 'preparation.json').read_text())
         record['built_guest_files_sha256'] = source_hashes(output)
+        record['guest_sources_sha256'] = app_hashes()
         (output / 'preparation.json').write_text(json.dumps(record, indent=2)+'\n')
     elif args.action == 'run-guest':
-        cache = Path(env.get('CARGO_TARGET_DIR', output / 'target')).resolve()
         record = json.loads((output / 'preparation.json').read_text())
         if 'built_guest_files_sha256' not in record:
             parser.error('build the guest in this prepared directory first')
         env['PCBCRAFT_EMBED_GUEST'] = str(cache / 'ci/pcbcraft-embed-guest')
         probe.run([str(cache / 'ci/examples/mock-cad')], output, timeout=None, env=env)
     else:
-        cache = Path(env.get('CARGO_TARGET_DIR', output / 'target')).resolve()
         # Only the known, prepared stand-in can be launched by this runner.
         probe.run([str(cache / 'ci/pcbcraft-embedding-pane-probe'), str(cache / 'ci/examples/mock-cae')], output, timeout=600, env=env)
 

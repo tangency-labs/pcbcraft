@@ -267,3 +267,61 @@ fn leased_frames_follow_generation_and_stop_lifetimes() {
     host.poll(&ctx);
     assert_eq!(dropped.load(Ordering::SeqCst), 2);
 }
+
+/// Focus loss cancels every owned press even when the platform never reports a release.
+#[test]
+fn focus_loss_releases_buttons_once() {
+    let (mut host, provider, ctx, key) = registered();
+    let pane = host.panes.get_mut(&key).unwrap();
+    pane.phase = Phase::Running;
+    pane.focused = true;
+    pane.pressed = vec![egui::PointerButton::Primary, egui::PointerButton::Secondary];
+    host.input(&ctx, false, |_, _| false);
+    let Request::Input { events, focused } = provider.commands.try_recv().unwrap().request else { panic!("expected focus loss") };
+    assert!(!focused);
+    assert!(matches!(
+        events.as_slice(),
+        [
+            egui::Event::PointerButton { button: egui::PointerButton::Primary, pressed: false, .. },
+            egui::Event::PointerButton { button: egui::PointerButton::Secondary, pressed: false, .. },
+            egui::Event::PointerGone
+        ]
+    ));
+    host.input(&ctx, false, |_, _| false);
+    assert!(provider.commands.try_recv().is_err());
+}
+
+/// Reserved Quit reaches the host even after the pane requests egui keyboard focus.
+#[test]
+fn surface_focus_allows_reserved_quit() {
+    let (mut host, _provider, ctx, key) = registered();
+    let pane = host.panes.get_mut(&key).unwrap();
+    pane.phase = Phase::Running;
+    pane.focused = true;
+    let widget = egui::Id::unique("test-surface");
+    pane.widget = Some(widget);
+    let mut app = crate::PcbApp::default();
+    app.hosted_panes = host;
+    let modifiers = egui::Modifiers { command: true, ctrl: !cfg!(target_os = "macos"), mac_cmd: cfg!(target_os = "macos"), ..Default::default() };
+    let event = egui::Event::Key { key: egui::Key::Q, physical_key: None, pressed: true, repeat: false, modifiers };
+    let mut output = ctx.run_ui(egui::RawInput { focused: true, events: vec![event], ..Default::default() }, |ui| {
+        ui.memory_mut(|m| m.request_focus(widget));
+        let keymap = &app.keymap;
+        app.hosted_panes.input(ui.ctx(), true, |key, mods| keymap.matches_key_event(crate::keymap::FILE_QUIT, key, mods));
+        app.shortcuts(ui.ctx(), false, app.views.active.id());
+    });
+    output.textures_delta.clear();
+    assert!(app.windows.quit_requested);
+}
+
+/// An embedded refusal must not consume one of the limited unsaved definition slots.
+#[test]
+fn embedded_authoring_refusal_leaves_no_document() {
+    let mut app = crate::PcbApp::default();
+    app.embedded_example = true;
+    let kind = pcbcraft_engine::authoring::Kind::Symbol;
+    assert!(app.fork_library_selection(kind).unwrap_err().contains("embedded"));
+    app.new_library_item(kind);
+    assert!(app.message.as_deref().unwrap().contains("embedded"));
+    assert!(!app.library_editors.has_documents());
+}

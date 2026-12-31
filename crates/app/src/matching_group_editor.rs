@@ -776,21 +776,26 @@ impl PcbApp {
         let mut actions = Actions::default();
         let action = catalog::settings_form_width(ctx, crate::dialog_target!("matching_groups"), "Matching groups", 960., "Apply", can_apply, |ui| {
             form::body(ui, |ui| {
-                if !current {
-                    ui.label(shell::error("The board changed. Discard changes or close and reopen Matching groups."));
-                }
-                if let Some(error) = &edit.error {
-                    ui.label(shell::error(error));
-                }
-                if let Some(error) = &edit.choice_error {
-                    ui.label(shell::error(format!("Choices unavailable: {error}")));
-                }
-                if preparing && current {
-                    ui.label("Checking native document capacity…");
-                }
-                if dirty && let Err(error) = &candidate {
-                    ui.label(shell::dim(error));
-                }
+                // Always one child of at least a line: a message that comes and goes while the user
+                // types neither moves the fields below nor changes their IDs, which hold the focus.
+                ui.vertical(|ui| {
+                    ui.set_min_height(ui.text_style_height(&egui::TextStyle::Body));
+                    if !current {
+                        ui.label(shell::error("The board changed. Discard changes or close and reopen Matching groups."));
+                    }
+                    if let Some(error) = &edit.error {
+                        ui.label(shell::error(error));
+                    }
+                    if let Some(error) = &edit.choice_error {
+                        ui.label(shell::error(format!("Choices unavailable: {error}")));
+                    }
+                    if preparing && current {
+                        ui.label("Checking native document capacity…");
+                    }
+                    if dirty && let Err(error) = &candidate {
+                        ui.label(shell::dim(error));
+                    }
+                });
                 let enabled = current && !preparing;
                 let to_top = std::mem::take(&mut edit.scroll_to_top);
                 columns(ui, to_top, |ui, part| match part {

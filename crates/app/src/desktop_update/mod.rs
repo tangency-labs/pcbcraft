@@ -254,6 +254,13 @@ impl Updater {
     }
 }
 
+/// The absolute path of the AppImage this process runs from, verified as for an in-place update.
+/// `None` outside an AppImage.
+#[cfg(all(target_os = "linux", not(test)))]
+pub(super) fn running_appimage() -> Option<PathBuf> {
+    appimage::Target::running().map(|target| target.path().to_owned())
+}
+
 #[cfg(target_os = "linux")]
 /// Verify and replace the image at its existing path so launchers continue to find it.
 fn install_image(release: Release, name: &str, target: appimage::Target) -> ResultMessage {
@@ -327,6 +334,20 @@ fn completed<T>(job: &mut Option<Receiver<T>>) -> Option<Option<T>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A guest can finish a manual check without opting into automatic checks.
+    #[cfg(feature = "experimental-host-pane")]
+    #[test]
+    fn embedded_tick_collects_manual_completion() {
+        let mut app = crate::PcbApp::default();
+        app.embedded_example = true;
+        let (sender, receiver) = std::sync::mpsc::channel();
+        app.updater.checking = Some(receiver);
+        sender.send(Ok(Check::NoStable)).unwrap();
+        app.update_tick(&Context::default());
+        assert!(app.updater.checking.is_none());
+        assert!(matches!(app.updater.check, Some(Ok(Check::NoStable))));
+    }
 
     /// A transient automatic check failure keeps a known offer and retries sooner.
     #[test]

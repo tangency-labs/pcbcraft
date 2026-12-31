@@ -75,8 +75,12 @@ class ProbeTests(unittest.TestCase):
             probe.run([sys.executable, "-c", parent], Path(directory), timeout=10)
             pid = int(marker.read_text())
             deadline = time.monotonic() + 3
-            while Path(f"/proc/{pid}/status").exists():
-                if "State:\tZ" in Path(f"/proc/{pid}/status").read_text():
+            while True:
+                try:
+                    status = Path(f"/proc/{pid}/status").read_text()
+                except FileNotFoundError:
+                    break
+                if "State:\tZ" in status:
                     break
                 self.assertLess(time.monotonic(), deadline, "guest survived normal host exit")
                 time.sleep(.01)
