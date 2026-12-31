@@ -657,7 +657,6 @@ async fn one_junction(contacts: &Contacts, lands: &[Land], tracks: &[Track], via
         let trunk = track(node);
         let pad = lands.get(node);
         let junction = via(node);
-        let center = pad.map(|land| land.center).or_else(|| junction.map(|via| via.at));
         let here = if pad.is_some() {
             let mut pad_layers = Vec::new();
             for other in contacts.pad_nodes(node) {
