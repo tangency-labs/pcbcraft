@@ -22,6 +22,10 @@ use uuid::Uuid;
 /// Concise hint shown when a finding has finite geometry but no uncovered canvas area to frame it.
 const NARROW_PANE_HINT: &str = "Narrow view: collapse or move panels to frame the finding.";
 
+/// Passes that keep a clicked row's button in view: the panels beside the card settle first,
+/// then the list and the card each scroll once.
+const REVEAL_BUTTON_FRAMES: u8 = 5;
+
 /// The last check this view ran, with the revision and board it describes.
 #[derive(Debug)]
 struct Ran {
@@ -240,9 +244,9 @@ pub(super) struct Drc {
     reset_scroll: bool,
     /// The selected row of the waived and stale waiver lists.
     waiver: Option<Uuid>,
-    /// Remaining frames to keep the newly selected waiver's Remove button in view while
+    /// Remaining frames to keep a clicked row's Waive or Remove waiver button in view while
     /// neighboring docked panels settle after focusing its objects.
-    reveal_waiver: u8,
+    reveal_button: u8,
     queue: jobs::Queue,
     generation: u64,
     waiting: bool,
@@ -282,7 +286,7 @@ impl Default for Drc {
             reveal: None,
             reset_scroll: false,
             waiver: None,
-            reveal_waiver: 0,
+            reveal_button: 0,
             queue: Default::default(),
             generation: 0,
             waiting: false,
@@ -688,7 +692,7 @@ impl Drc {
         self.notice = None;
         self.focus = None;
         self.waiver = None;
-        self.reveal_waiver = 0;
+        self.reveal_button = 0;
         self.clear_focus_hints();
         self.open = true;
         self.collapsed = false;
@@ -1298,7 +1302,7 @@ impl Drc {
                     let Some(index) = target else { return };
                     if let Some(row) = index.checked_sub(report.offset).and_then(|i| report.violations.get(i)) {
                         self.waiver = None;
-                        self.reveal_waiver = 0;
+                        self.reveal_button = 0;
                         scroll_to = Some(index);
                         self.reveal = Some(Reveal { index, awaiting_focus: true, scroll_inner: false, remaining: 5 });
                         action = Action::Focus { at: row.at, board: ran.source.target(), index };
@@ -1337,6 +1341,7 @@ impl Drc {
                 if !compact && group_controls(ui, report, view, &mut self.folded, &mut self.fold_controls) {
                     self.manual_fold = true;
                     self.reveal = None;
+                    self.reveal_button = 0;
                 }
                 // Manual page turns and new filters start at the first row, even after
                 // stepping backwards scrolled this page to its last finding. Size the inner
@@ -1359,6 +1364,7 @@ impl Drc {
                 let shown = list.show(ui, |ui| {
                     pcbcraft_chrome::workspace::describe_scroll_viewport(ui);
                     let mut target_row = None;
+                    let mut row_button = None;
                     // The checker orders by kind first. Advance past hidden slices too: neither
                     // automation nor a waiver may acquire a different absolute row on folding.
                     let mut start = report.offset;
@@ -1379,6 +1385,7 @@ impl Drc {
                         if heading.clicked() {
                             self.manual_fold = true;
                             self.reveal = None;
+                            self.reveal_button = 0;
                             if !self.folded.remove(&kind) {
                                 self.folded.insert(kind);
                             }
@@ -1418,26 +1425,31 @@ impl Drc {
                                 self.reveal = None;
                                 self.focus = Some(index);
                                 self.waiver = None;
-                                self.reveal_waiver = 0;
+                                self.reveal_button = REVEAL_BUTTON_FRAMES;
                                 action = Action::Focus { at: violation.at, board: ran.source.target(), index };
                             }
-                            if self.focus == Some(index)
-                                && violation.can_be_waived()
-                                && controls::named_button(ui, !self.waiting, "Waive…", format!("board_drc:{}:waive", view.0)).clicked()
-                            {
-                                action = Action::Waive { index };
+                            if self.focus == Some(index) && violation.can_be_waived() {
+                                let button = controls::named_button(ui, !self.waiting, "Waive…", format!("board_drc:{}:waive", view.0));
+                                if self.reveal_button > 0 {
+                                    button.scroll_to_me_animation(None, egui::style::ScrollAnimation::none());
+                                    row_button = Some(button.rect);
+                                }
+                                if button.clicked() {
+                                    action = Action::Waive { index };
+                                }
                             }
                         }
                     }
                     let usable = !self.waiting;
                     let before = self.waiver;
-                    let reveal = self.reveal_waiver > 0;
-                    let (picked, waiver_clicked) =
+                    let reveal = self.reveal_button > 0;
+                    let (picked, waiver_clicked, remove_button) =
                         crate::board_waivers::lists(ui, report, ran.source.target(), usable, view.0, &mut self.waiver, reveal);
+                    row_button = row_button.or(remove_button);
                     if waiver_clicked {
-                        self.reveal_waiver = 3;
-                    } else if self.reveal_waiver > 0 {
-                        self.reveal_waiver -= 1;
+                        self.reveal_button = REVEAL_BUTTON_FRAMES;
+                    } else if self.reveal_button > 0 {
+                        self.reveal_button -= 1;
                     }
                     // Selecting any waiver row, stale ones included, ends the finding's focus and its Waive… control.
                     if picked.is_some() || self.waiver != before {
@@ -1449,13 +1461,22 @@ impl Drc {
                     if let Some(picked) = picked {
                         action = picked;
                     }
-                    target_row
+                    (target_row, row_button)
                 });
+                let (target_row, row_button) = shown.inner;
+                // The list consumes its own scroll request, so bring the button's part of the
+                // list into the card's view as well.
+                if let Some(button) = row_button {
+                    if vertically_visible(button, shown.inner_rect) && !vertically_visible(button, outer_clip) {
+                        ui.scroll_to_rect_animation(button, None, egui::style::ScrollAnimation::none());
+                    }
+                    ui.ctx().request_repaint();
+                }
                 if close || !matches!(action, Action::None | Action::Focus { .. }) {
                     self.reveal = None;
                 }
                 if scroll_to.is_some() {
-                    if let Some(row_rect) = shown.inner {
+                    if let Some(row_rect) = target_row {
                         let inner_fits = shown.inner_rect.height() <= outer_clip.height() + 0.5;
                         let target = if inner_fits || !vertically_visible(row_rect, shown.inner_rect) { shown.inner_rect } else { row_rect };
                         if !vertically_visible(target, outer_clip) {
@@ -1463,7 +1484,7 @@ impl Drc {
                         }
                     }
                 } else if let Some(mut reveal) = self.reveal {
-                    if let Some(row_rect) = shown.inner {
+                    if let Some(row_rect) = target_row {
                         let inner_ok = vertically_visible(row_rect, shown.inner_rect);
                         let inner_fits = shown.inner_rect.height() <= outer_clip.height() + 0.5;
                         let outer_aligned = !inner_fits || vertically_visible(shown.inner_rect, outer_clip);
@@ -1493,6 +1514,7 @@ impl Drc {
                 if compact && group_controls(ui, report, view, &mut self.folded, &mut self.fold_controls) {
                     self.manual_fold = true;
                     self.reveal = None;
+                    self.reveal_button = 0;
                 }
                 if short {
                     details(ui);
@@ -1522,7 +1544,7 @@ impl Drc {
             }
             self.bookmark = None;
             self.restoring = false;
-            self.reveal_waiver = 0;
+            self.reveal_button = 0;
             cancel_deferred_frame |= self.deferred_frame_hint;
             cancel_deferred_frame |= self.cancel();
             self.clear_focus_hints();
