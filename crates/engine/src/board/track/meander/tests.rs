@@ -95,7 +95,7 @@ fn never_runs_closer_to_itself_than_the_spacing() {
     // The smallest amplitude the floor allows still keeps the spacing.
     let mut floor = spec(1);
     floor.amplitude_max_nm = 600_000;
-    floor.add_nm = bump_gain(600_000., 200_000.).floor() as i64;
+    floor.add_nm = Corners::Chamfer.gain(600_000., 200_000.).floor() as i64;
     let meander = plan(&floor).unwrap();
     assert_eq!(meander.amplitude_nm, (600_000, 600_000));
     assert_self_spacing(&meander.points, 400_000, 0.);
@@ -275,7 +275,7 @@ fn capacity_is_the_most_the_segment_holds_at_full_height() {
 fn at_most_takes_the_most_a_bump_count_reaches_under_the_cap() {
     let mut base = spec(0);
     (base.end.x_nm, base.spacing_nm, base.amplitude_max_nm) = (4_000_000, 100_000, 600_000);
-    let (least, one) = (bump_gain(450_000., 150_000.), bump_gain(600_000., 150_000.).floor() as i64);
+    let (least, one) = (Corners::Chamfer.gain(450_000., 150_000.), Corners::Chamfer.gain(600_000., 150_000.).floor() as i64);
     assert_eq!(at_most(&base, 900_000).unwrap(), one);
     // A cap exactly at two bumps' lowest length gets two bumps, in both layouts.
     let two = (2. * least).ceil() as i64;
@@ -319,7 +319,7 @@ fn at_most_keeps_a_count_the_planner_accepts_by_rounding() {
     let mut base = spec(0);
     (base.end.x_nm, base.width_nm, base.spacing_nm) = (30_000_000, 250_000, 750_000);
     (base.amplitude_min_nm, base.amplitude_max_nm) = (Some(1_500_000), 1_500_000);
-    let two = 2. * bump_gain(1_500_000., 500_000.);
+    let two = 2. * Corners::Chamfer.gain(1_500_000., 500_000.);
     let cap = two.floor() as i64;
     assert!(two.ceil() as i64 > cap, "the case needs a fractional two-bump length: {two}");
     for layout in [Layout::Spread, Layout::Packed] {
