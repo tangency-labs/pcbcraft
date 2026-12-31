@@ -419,6 +419,21 @@ fn long_sheet_titles_count_up_to_the_box() {
     assert_eq!(title.extent.max.y_nm, block.at.y_nm - TITLE_GAP_NM);
 }
 
+/// A long bus declaration behind a compact caption should not displace a nearby part number.
+#[test]
+fn bus_pin_field_clearance_uses_the_visible_caption() {
+    let mut s = session();
+    let name = "USB{TX{P N} RX{P N}}";
+    run(&mut s, crate::hierarchy::ADD_LABEL, json!({"name":name,"bus":true,"bus_caption":"USB3","direction":"input","x_nm":0,"y_nm":0}));
+    let project = s.project().unwrap();
+    let port = &project.hierarchical_labels()[0];
+    let scene = Scene::new(project);
+    let obstacle = scene.obstacles.iter().find(|o| o.kind == Kind::HierarchicalLabel).unwrap();
+    let expected = hierarchical_box(port, "USB3");
+    assert_eq!((obstacle.extent.min, obstacle.extent.max), (expected.min, expected.max));
+    assert_eq!(port.name, name);
+}
+
 /// The gaps of a dashed line are clear, its dashes and the discs of a dotted line are not.
 #[test]
 fn gaps_in_patterned_lines_are_clear() {

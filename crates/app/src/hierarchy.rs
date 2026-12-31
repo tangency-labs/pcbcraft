@@ -150,6 +150,8 @@ pub(super) struct Edit {
     at: Point,
     name: String,
     direction: Direction,
+    bus: bool,
+    bus_caption: String,
     child: Option<SheetTarget>,
     error: Option<String>,
     focused: bool,
@@ -239,14 +241,21 @@ pub(super) fn paint(
         for pin in project.sheet_pins(block) {
             let point = Point { x_nm: pin.at.x_nm + at.x_nm - block.at.x_nm, y_nm: pin.at.y_nm + at.y_nm - block.at.y_nm };
             let chosen = selected == Some((Kind::SheetPin, pin.label.id));
-            let (stroke, text_color) =
-                if chosen { (Stroke::new(theme::SCHEMATIC_SYMBOL_STROKE, tokens.accent), tokens.accent) } else { (stroke, tokens.text) };
+            let text_color = if chosen { tokens.accent } else { tokens.text };
+            let stroke = if pin.label.bus {
+                let ink = if chosen || selected == Some((Kind::Sheet, block.id)) { tokens.accent } else { tokens.schematic_wire };
+                Stroke::new(theme::SCHEMATIC_SYMBOL_STROKE * 3.0, ink)
+            } else if chosen {
+                Stroke::new(theme::SCHEMATIC_SYMBOL_STROKE, tokens.accent)
+            } else {
+                stroke
+            };
             let ink = pin_ink(
                 painter,
                 bounds,
                 camera.screen(point, rect),
                 pin.edge,
-                &project.resolved_sheet_pin_name(block, &pin.label.name),
+                &project.resolved_sheet_pin_name(block, pin.label.display_name()),
                 step,
                 text_color,
             );
@@ -283,7 +292,7 @@ pub(super) fn paint(
         let color = if selected == Some((Kind::Label, label.id)) { tokens.accent } else { tokens.schematic_wire };
         let hatched = hatch_unconfirmed_previews
             && (moving_this || preview_items.contains(&(Kind::Label, label.id)) || (preview_selection && selected == Some((Kind::Label, label.id))));
-        let (pos, name, orientation) = (camera.screen(at, rect), project.resolved_net_name(&label.name), label.orientation());
+        let (pos, name, orientation) = (camera.screen(at, rect), project.resolved_net_name(label.display_name()), label.orientation());
         paint_label_with_state(painter, pos, &name, label.direction, orientation, step, color, hatched);
         if let Some(references) = &references {
             let ink = label_ink(painter, pos, &name, label.direction, orientation, step, color);
@@ -345,7 +354,7 @@ pub(super) fn bounds(painter: &Painter, project: &Project, camera: &Camera, rect
         }),
         Kind::Label => project.hierarchical_labels().iter().find(|label| label.id == id).map(|label| {
             let pos = camera.screen(label.at, rect);
-            let ink = label_ink(painter, pos, &project.resolved_net_name(&label.name), label.direction, label.orientation(), shown, color);
+            let ink = label_ink(painter, pos, &project.resolved_net_name(label.display_name()), label.direction, label.orientation(), shown, color);
             let drawn = ink.text.map_or(Rect::NOTHING, |text| text.visual_bounding_rect()).union(Rect::from_points(&ink.outline));
             scaled(drawn, pos, step / shown)
         }),
@@ -355,7 +364,7 @@ pub(super) fn bounds(painter: &Painter, project: &Project, camera: &Camera, rect
                 block_rect(project, block, camera, rect),
                 camera.screen(pin.at, rect),
                 pin.edge,
-                &project.resolved_sheet_pin_name(block, &pin.label.name),
+                &project.resolved_sheet_pin_name(block, pin.label.display_name()),
                 step,
                 color,
             );
@@ -438,7 +447,7 @@ fn pin_at<'a>(
                     bounds,
                     camera.screen(pin.at, rect),
                     pin.edge,
-                    &project.resolved_sheet_pin_name(block, &pin.label.name),
+                    &project.resolved_sheet_pin_name(block, pin.label.display_name()),
                     step,
                     egui::Color32::PLACEHOLDER,
                 );
@@ -596,8 +605,15 @@ pub(super) fn hit(
     let tokens = Tokens::drawing();
     for label in project.hierarchical_labels().iter().rev().filter(|_| filters.labels) {
         let pos = camera.screen(label.at, rect);
-        let ink =
-            label_ink(&painter, pos, &project.resolved_net_name(&label.name), label.direction, label.orientation(), step, tokens.schematic_wire);
+        let ink = label_ink(
+            &painter,
+            pos,
+            &project.resolved_net_name(label.display_name()),
+            label.direction,
+            label.orientation(),
+            step,
+            tokens.schematic_wire,
+        );
         let marker = Rect::from_points(&ink.outline).expand(theme::SCHEMATIC_PIN_HIT_RADIUS);
         if marker.contains(pointer) || ink.text.is_some_and(|text| text.visual_bounding_rect().contains(pointer)) {
             return Some((Kind::Label, label.id, label.at));
@@ -1100,6 +1116,8 @@ impl PcbApp {
             at,
             name,
             direction: label.map_or(Direction::Input, |l| l.direction),
+            bus: label.is_some_and(|l| l.bus),
+            bus_caption: label.and_then(|l| l.bus_caption.clone()).unwrap_or_default(),
             child: None,
             error: None,
             focused: false,
@@ -1153,6 +1171,17 @@ impl PcbApp {
                     }
                 }
                 if edit.kind == Kind::Label {
+                    controls::named_checkbox(ui, &mut edit.bus, "Bus pin", format!("{scope}:bus")).on_hover_text(
+                        "Use a range such as D[0..7] or a group such as USB{TX{P N} RX{P N}}. A pin can also take a subgroup such as USB.TX{P N}.",
+                    );
+                    if edit.bus {
+                        let title = ui.label("Short name");
+                        let field = ui
+                            .add(egui::TextEdit::singleline(&mut edit.bus_caption).hint_text("Optional").desired_width(f32::INFINITY))
+                            .labelled_by(title.id);
+                        automation::publish(ui, &field, format!("{scope}:bus_caption"));
+                        submit |= field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                    }
                     let response = controls::Choice::from_label("Direction").selected_text(direction_name(edit.direction)).show_ui(ui, |ui| {
                         for direction in Direction::ALL {
                             let response = ui.selectable_value(&mut edit.direction, direction, direction_name(direction));
@@ -1185,6 +1214,10 @@ impl PcbApp {
             let mut params = json!({"sheet":edit.sheet.id(),"x_nm":edit.at.x_nm,"y_nm":edit.at.y_nm,"expected_revision":edit.source.revision});
             if edit.kind == Kind::Label {
                 params["direction"] = json!(edit.direction);
+                params["bus"] = json!(edit.bus);
+                if edit.bus {
+                    params["bus_caption"] = json!(edit.bus_caption);
+                }
             }
             if let Some(child) = edit.child {
                 params["child"] = json!(child.id());

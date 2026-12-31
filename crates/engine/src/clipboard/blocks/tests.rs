@@ -3287,3 +3287,15 @@ fn capture_strips_and_decode_rejects_footprint_body_model_source_paths() {
         assert_eq!(component.part.as_ref().unwrap().resolved.footprints["0603"], expected);
     }
 }
+
+/// Nested ranges do not supply a shared prefix for their sibling signals.
+/// A new child keeps these local members isolated and the names usable.
+#[test]
+fn nested_bus_insertion_preserves_members_in_child_scope() {
+    let names = ["{Q{DATA[0..3] STB} X}", "Q.DATA2", "X"];
+    let text = late_bus([(names[0], "bus"), (names[1], "local"), (names[2], "local")], 0, false);
+    let mut target = bus_context("X");
+    let after = insert_late_bus(&mut target, &text, 1);
+    let child = after.sheets.last().unwrap();
+    assert_eq!(child.net_labels.iter().map(|label| label.name.as_str()).collect::<Vec<_>>(), names);
+}

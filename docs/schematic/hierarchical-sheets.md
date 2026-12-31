@@ -11,6 +11,53 @@ Double-click inside the sheet symbol to enter its child. **Alt+Backspace** retur
 to the parent in the same pane. Browser navigation works in both schematic and
 PCB workspaces, and other panes/windows keep their own document and camera.
 
+## Carry a bus between sheets
+
+Inside each child, press **H**, place a hierarchical label and select **Bus pin**.
+Enter a range such as `D[0..7]` or a group such as `USB{DP DM}`. On the parent,
+use **Bus** to draw from one matching sheet pin to the other. A bus end must land
+on the pin. A line crossing the pin without ending there has no effect.
+
+For a compact drawing, enter a **Short name** such as `USB3` in the bus pin form.
+The editor and PDF use it on the child label and parent pin. The full declaration
+stays in the **Name** field and determines connectivity. A short name must be
+distinct on that sheet. Two pins sharing a caption across sheets still need
+compatible member names and a bus connecting them.
+
+Bus pins carry the heavy bus line into the sheet symbol. On a clear, direct
+connection between matching bus pins, a slash and number show how many signals
+the bus carries. For example, four differential pairs count as eight signals.
+The editor hides the number when you zoom out too far to read it.
+
+A child can pass the bus to another sheet by drawing a bus from its own port to
+the nested sheet pin. To use individual members, give the local wires their
+member names. For example, the two wires in `USB{DP DM}` are `USB.DP` and
+`USB.DM`. Use `{USB0_P USB0_N}` when the existing names should stay unchanged.
+For a visible breakout, draw the bus from the port and place **Bus entry** stubs
+to the named wires. A sheet that uses only one member needs only that wire.
+
+A sheet can also receive a complete subgroup. For example, give the source
+pin `USB{TX{P N} RX{P N}}` and the receiving pin `USB.TX{P N}`. Draw the bus
+between them. Only `USB.TX.P` and `USB.TX.N` cross that receiving pin. The
+same rule applies to a vector inside a group, such as `MEM.D[0..7]` within
+`MEM{D[0..7] CLK}`. Use the qualified names listed by `schematic.inspect_buses`.
+
+Members match by full name, including their index. Reversing a range does not
+swap bits. If a pin matches neither the full bus nor a complete declared
+subgroup, ERC reports a bus label conflict and the trunk carries no signals.
+Moving a bus pin leaves drawn bus geometry in place. Reconnect the bus end
+after moving the pin.
+
+For MCP, use `bus: true` with `schematic.add_hierarchical_label` or
+`schematic.edit_hierarchical_label`, then `schematic.draw_bus` with the pin positions.
+Set `bus_caption` to change the short name, leave it out to preserve it or pass
+an empty string to show the full declaration. `schematic.inspect_buses` lists
+each port, its optional caption, subgroups and the nets it reaches.
+Ordinary hierarchical labels keep their scalar meaning, including literal names
+such as `D[0..7]`. Older builds cannot read a project that has bus pins.
+
+## Single signals
+
 Inside the child, use **H** or **Sheets → Hierarchical label**, click an anchor position
 and enter a name and direction. The name starts empty; **OK** and Enter do nothing
 until you type one. The label exposes a matching pin on the parent's

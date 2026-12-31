@@ -1,6 +1,8 @@
-//! Vector bus labels: one label that names an ordered range of member nets.
+//! Vector and group bus labels name ordered lists of individual member nets.
 //!
-//! A bus name is written `PREFIX[FIRST..LAST]`, for example `D[0..7]`:
+//! A group such as `USB{DP DM}` qualifies names (`USB.DP`, `USB.DM`). A group
+//! without a prefix, such as `{CLK D[0..7]}`, preserves existing member names.
+//! An indexed range uses `PREFIX[FIRST..LAST]`, for example `D[0..7]`.
 //! - `PREFIX` has at least one character, contains no brackets, whitespace or control
 //!   characters, and does not end in a decimal digit (so `A1[0..3]` cannot be confused with
 //!   `A[10..13]`);
@@ -15,6 +17,9 @@
 //! label named `D[0..7]` still names one net with that literal name.
 use super::*;
 
+mod declaration;
+pub(crate) use declaration::Declaration;
+
 /// Read the members and their current nets for one bus label.
 pub const INSPECT: &str = "schematic.inspect_bus_members";
 
@@ -25,6 +30,11 @@ const MAX_INDEX: u32 = 9999;
 
 /// Expand a bus name into its member names in written order, or explain why it is not a bus.
 pub fn members(name: &str) -> Result<Vec<String>, String> {
+    Declaration::parse(name).map(|d| d.members)
+}
+
+/// Expand one indexed range, preserving the written order and previous grammar.
+fn vector(name: &str) -> Result<Vec<String>, String> {
     let (prefix, rest) = name.split_once('[').ok_or("a bus name has the form PREFIX[FIRST..LAST], for example D[0..7]")?;
     let range = rest.strip_suffix(']').ok_or("a bus name ends with its closing bracket, as in D[0..7]")?;
     if prefix.is_empty() {
@@ -74,19 +84,46 @@ impl Session {
         }
 
         let graph = sheet.borrowed_electrical_connectivity();
-        let resolved: Vec<_> = members(&label.name)
-            .map_err(CommandError::InvalidParams)?
-            .into_iter()
+        let declaration = sheet.bus_declaration(&label.name).map_err(CommandError::InvalidParams)?;
+        let resolved: Vec<_> = declaration
+            .members
+            .iter()
             .map(|name| {
-                let net = sheet.member_contact(&name).and_then(|end| graph.overview_net_index(end)).map(|index| graph.net_name(index));
+                let net = sheet.member_contact(name).and_then(|end| graph.overview_net_index(end)).map(|index| graph.net_name(index));
                 json!({"name":name,"net":net})
             })
             .collect();
-        Ok(json!({"revision": self.revision(), "sheet": target.id(), "id": label.object_id(), "name": label.name, "members": resolved}))
+        let mut result = json!({"revision": self.revision(), "sheet": target.id(), "id": label.object_id(), "name": label.name, "members": resolved});
+        declaration.inspect_subgroups(&mut result);
+        Ok(result)
     }
 }
 
 impl Project {
+    /// Expand the authored grammar before resolving each scalar member. A
+    /// variable value is a net name, never a second declaration to parse.
+    pub(crate) fn bus_declaration(&self, name: &str) -> Result<Declaration, String> {
+        let mut declaration = Declaration::parse(name)?;
+        for member in &mut declaration.members {
+            if let std::borrow::Cow::Owned(resolved) = self.resolved_net_name(member) {
+                *member = resolved;
+            }
+        }
+        Ok(declaration)
+    }
+
+    /// A projected port keeps the child sheet's variable bindings on both
+    /// sides of the interface, including sheet-specific title and page fields.
+    pub(crate) fn port_declaration(&self, label: &crate::hierarchy::Label) -> Result<Declaration, String> {
+        if label.name.contains("${")
+            && let Some(block) = self.sheet_symbols().iter().find(|block| self.sheet_pins(block).any(|pin| pin.label.id == label.id))
+            && let Some(child) = self.child_sheet(block.id).and_then(|target| self.for_sheet(target))
+        {
+            return child.bus_declaration(&label.name);
+        }
+        self.bus_declaration(&label.name)
+    }
+
     /// The first same-sheet anchor that gives a member name its net: an ordinary label, a
     /// hierarchical label, a power symbol, or a pin of a sheet symbol placed on this sheet.
     /// Every label or power anchor of one name on a sheet is already joined, so any of them
@@ -95,22 +132,27 @@ impl Project {
     /// consulted only when no label or power anchor has the name, and the first matching pin
     /// in sheet-symbol order is used. Returns `None` when nothing on the sheet has the name.
     pub(crate) fn member_contact(&self, name: &str) -> Option<WireEndpoint> {
+        self.member_contacts().find_map(|(candidate, end)| (candidate == name).then_some(end))
+    }
+
+    /// Enumerate scalar anchors in lookup order so the graph can index the first
+    /// match for each member once per sheet, using the same priority as inspection.
+    pub(crate) fn member_contacts(&self) -> impl Iterator<Item = (std::borrow::Cow<'_, str>, WireEndpoint)> {
         self.net_labels()
             .iter()
-            .filter(|label| label.style.contact() && self.resolved_net_name(&label.name) == name)
-            .map(|label| WireEndpoint::NetLabel(label.id))
+            .filter(|label| label.style.contact())
+            .map(|label| (self.resolved_net_name(&label.name), WireEndpoint::NetLabel(label.id)))
             .chain(
                 self.hierarchical_labels()
                     .iter()
-                    .filter(|label| self.resolved_net_name(&label.name) == name)
-                    .map(|label| WireEndpoint::Label(label.id)),
+                    .filter(|label| !label.bus)
+                    .map(|label| (self.resolved_net_name(&label.name), WireEndpoint::Label(label.id))),
             )
-            .chain(self.power_terminals().filter(|(_, value, _)| self.resolved_net_name(value) == name).map(|(end, _, _)| end))
-            .chain(self.subsheets.iter().flat_map(|block| {
+            .chain(self.power_terminals().map(|(end, value, _)| (self.resolved_net_name(value), end)))
+            .chain(self.sheet_symbols().iter().flat_map(move |block| {
                 self.sheet_pins(block)
-                    .filter(move |pin| self.resolved_sheet_pin_name(block, &pin.label.name) == name)
-                    .map(|pin| WireEndpoint::SheetPin(pin.label.id))
+                    .filter(|pin| !pin.label.bus)
+                    .map(move |pin| (self.resolved_sheet_pin_name(block, &pin.label.name), WireEndpoint::SheetPin(pin.label.id)))
             }))
-            .next()
     }
 }
