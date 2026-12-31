@@ -1119,6 +1119,7 @@ async fn one_junction(
     visited.into_iter().all(|seen| seen)
 }
 
+/// Return the sorted copper layers that the physical pad behind `node` joins at `site`.
 async fn pad_junction_layers(contacts: &Contacts, lands: &[Land], node: usize, site: Point) -> Vec<Uuid> {
     // Split projections can join off-center contacts through a surviving plated
     // hole. Don't borrow a layer just because an offset sibling has the same key.
@@ -1221,6 +1222,7 @@ fn landing_crossing(trunk: &Track, arm: &Track, land: &PadContour) -> Option<Poi
     land.covers_point(at).then_some(at)
 }
 
+/// Exact dot product of `ab` and `cd`; zero means the segments are perpendicular or one is empty.
 fn dot(a: Point, b: Point, c: Point, d: Point) -> i128 {
     i128::from(b.x_nm - a.x_nm) * i128::from(d.x_nm - c.x_nm) + i128::from(b.y_nm - a.y_nm) * i128::from(d.y_nm - c.y_nm)
 }
