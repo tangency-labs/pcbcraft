@@ -329,6 +329,10 @@ pub fn validate_layouts(layouts: &Layouts, metadata: &Metadata) -> Result<(), St
     Ok(())
 }
 
+/// The keys a component's `fields` map takes, for command discovery.
+pub(crate) const KEYS_DESCRIPTION: &str = "Fields by their stable ID, not by name: datasheet, description, manufacturer or manufacturer_part_number, \
+or for a custom field its non-nil UUID in lowercase with hyphens. Generate a new UUID to add a custom field and reuse its ID to change it";
+
 /// Standard identities and UUIDs cannot collide with the mandatory reference/value fields.
 fn valid_id(id: &str) -> bool {
     STANDARD.iter().any(|(key, _)| id == *key) || uuid::Uuid::parse_str(id).is_ok_and(|parsed| !parsed.is_nil() && parsed.to_string() == id)
@@ -344,7 +348,7 @@ pub fn metadata_schema() -> serde_json::Value {
     use serde_json::json;
     let attributes = ["do_not_populate", "exclude_from_bom", "exclude_from_board", "exclude_from_simulation", "exclude_from_position_files"];
     json!({"type":"object","additionalProperties":false,"required":["fields","attributes"],"properties":{
-        "fields":{"type":"object","maxProperties":64,"additionalProperties":{"type":"object","additionalProperties":false,
+        "fields":{"type":"object","description":KEYS_DESCRIPTION,"maxProperties":64,"additionalProperties":{"type":"object","additionalProperties":false,
             "required":["name","value"],"properties":{"name":{"type":"string","minLength":1,"maxLength":64},"value":{"type":"string","maxLength":2048}}}},
         "attributes":{"type":"object","additionalProperties":false,"required":attributes,
             "properties":attributes.into_iter().map(|key| (key,json!({"type":"boolean"}))).collect::<BTreeMap<_,_>>()}

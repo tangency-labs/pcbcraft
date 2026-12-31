@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Validate native symbol, footprint, category, part, model and lifecycle-assertion JSON against the published schemas.
+"""Validate native library JSON, including release wrappers, against the published schemas.
 
 Uses Python 3.10+ and jsonschema 4.18+. References resolve from this repository
 only. Cross-record semantic validation belongs to the engine's library resolver.
@@ -22,6 +22,10 @@ if tuple(int(part) for part in version("jsonschema").split(".")[:2]) < (4, 18):
     raise SystemExit('This checker requires jsonschema 4.18 or later.')
 
 ROOT = Path(__file__).resolve().parent.parent
+RELEASE_FORMAT_PREFIX = "pcbcraft-library-release/"
+RELEASE_FORMAT = RELEASE_FORMAT_PREFIX + "1"
+RELEASE_SCHEMA = "urn:pcbcraft:schema:library-release:1"
+RELEASE_SUFFIX = ".pcrelease.json"
 FORMATS = {
     "pcbcraft-symbol/1": "urn:pcbcraft:schema:symbol:1",
     "pcbcraft-symbol/2": "urn:pcbcraft:schema:symbol:2",
@@ -85,6 +89,18 @@ def distinct_object(pairs):
     return result
 
 
+def parse_json(text):
+    """Parse JSON while rejecting duplicate keys and unpaired UTF-16 surrogate escapes."""
+    value = json.loads(text, object_pairs_hook=distinct_object)
+    # Python's JSON reader permits lone surrogate escapes; Rust strings and the
+    # native wire contract require Unicode scalars. Valid surrogate pairs combine.
+    try:
+        json.dumps(value, ensure_ascii=False).encode("utf-8")
+    except UnicodeEncodeError as error:
+        raise ValueError("JSON text must contain only Unicode scalar values") from error
+    return value
+
+
 def read_json(path):
     """Bound regular native records to the source loader's per-file limit."""
     if path.is_symlink() or not path.is_file():
@@ -93,7 +109,7 @@ def read_json(path):
         data = source.read(1024 * 1024 + 1)
     if len(data) > 1024 * 1024:
         raise ValueError(f"{path}: native record exceeds 1 MiB")
-    return json.loads(data.decode("utf-8"), object_pairs_hook=distinct_object)
+    return parse_json(data.decode("utf-8"))
 
 
 def validators():
@@ -123,11 +139,20 @@ def validate(paths, sources):
     for path, directory in inputs:
         try:
             value = read_json(path)
-            if not isinstance(value, dict) or value.get("format") not in FORMATS:
+            outer_format = value.get("format") if isinstance(value, dict) else None
+            if isinstance(outer_format, str) and outer_format.startswith(RELEASE_FORMAT_PREFIX):
+                if directory is not None and not path.name.endswith(RELEASE_SUFFIX):
+                    raise ValueError(f"Release records require the {RELEASE_SUFFIX} suffix")
+                checks[RELEASE_SCHEMA].validate(value)
+                value = parse_json(value["native"])
+                if isinstance(value, dict) and value.get("format") == "pcbcraft-lifecycle-assertion/1":
+                    raise ValueError("Lifecycle assertions are not native release items")
+            format_tag = value.get("format") if isinstance(value, dict) else None
+            if not isinstance(format_tag, str) or format_tag not in FORMATS:
                 raise ValueError("Unsupported native record format")
-            if directory is not None and not value["format"].startswith(CHECKED_DIRECTORIES[directory]):
-                raise ValueError(f"Format {value['format']} does not belong in {directory}/")
-            checks[FORMATS[value["format"]]].validate(value)
+            if directory is not None and not format_tag.startswith(CHECKED_DIRECTORIES[directory]):
+                raise ValueError(f"Format {format_tag} does not belong in {directory}/")
+            checks[FORMATS[format_tag]].validate(value)
         except (OSError, ValueError, ValidationError) as error:
             raise ValueError(f"{path}: {error}") from error
     print(f"Validated {len(checks)} schemas and {len(inputs)} native library records offline.")

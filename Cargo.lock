@@ -4104,6 +4104,7 @@ dependencies = [
  "pcbcraft-units",
  "png 0.18.1",
  "qrcodegen",
+ "quick-xml",
  "rayon",
  "roxmltree",
  "rstar",
@@ -4113,6 +4114,7 @@ dependencies = [
  "sha2",
  "uuid",
  "web-time",
+ "xml-rs",
  "zip",
 ]
 

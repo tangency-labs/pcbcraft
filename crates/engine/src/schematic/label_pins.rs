@@ -324,8 +324,8 @@ impl Project {
             }
         }
         let wires: usize = self.sheets.iter().map(|sheet| sheet.wires.len()).sum();
-        if length_nm > 0 && wires.saturating_add(additions.len()) > MAX_WIRES {
-            return Err(CommandError::CapExceeded("the schematic wire limit has been reached".into()));
+        if length_nm > 0 {
+            crate::limits::check("wires", MAX_WIRES, wires.saturating_add(additions.len())).map_err(CommandError::CapExceeded)?;
         }
         Ok(())
     }

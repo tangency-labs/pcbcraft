@@ -1,6 +1,6 @@
 use super::*;
 use crate::{
-    ADD_DRAWING, SET_FOOTPRINT_REFERENCE_OFFSET, SET_FOOTPRINT_TRANSFORM,
+    ADD_DRAWING, ADD_VIA, SET_FOOTPRINT_REFERENCE_OFFSET, SET_FOOTPRINT_TRANSFORM, SET_VIA_PROTECTION,
     board::track::tests::{routed_fixture, view},
     persistence::encode_documents,
 };
@@ -82,6 +82,75 @@ fn crowded_neighbour_moves_the_reference_below_in_one_undo_step() {
 
     session.apply("edit.undo", &json!({})).unwrap();
     assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), before, "one Undo restores the board");
+}
+
+/// Add a 0.6 mm via centred on `at` with this protection.
+fn add_via(session: &mut Session, at: (i64, i64), protection: &str) {
+    let (x_nm, y_nm) = at;
+    let revision = session.revision();
+    let params = json!({"at":{"x_nm":x_nm,"y_nm":y_nm},"via_diameter_nm":600_000,"via_drill_nm":300_000,"expected_revision":revision});
+    session.apply(ADD_VIA, &params).unwrap();
+    let board = view(session).target.board;
+    let via = view(session).vias().iter().find(|via| via.at == Point { x_nm, y_nm }).unwrap().id;
+    let revision = session.revision();
+    session.apply(SET_VIA_PROTECTION, &json!({"board":board,"vias":[via],"protection":protection,"expected_revision":revision})).unwrap();
+}
+
+/// The items of every silkscreen clearance finding DRC has.
+fn silk_findings(session: &Session) -> Vec<serde_json::Value> {
+    let report = session.check_design(&json!({})).unwrap();
+    let findings = report["violations"].as_array().unwrap().iter();
+    findings.filter(|finding| finding["kind"] == "silkscreen_clearance").map(|finding| finding["items"].clone()).collect()
+}
+
+/// The centre of a box.
+fn center(area: Box2) -> (i64, i64) {
+    ((area[0] + area[2]) / 2, (area[1] + area[3]) / 2)
+}
+
+/// A side with an open via is not clear, so the reference goes on to the next side, where DRC
+/// has no silkscreen finding (#2119).
+#[test]
+fn an_open_via_blocks_the_side_it_is_on() {
+    let (mut session, a, _) = crowded();
+    let mut free = Session::default();
+    free.open_snapshot(session.snapshot().unwrap());
+    tidy(&mut free, &[&a], None).unwrap();
+    let below = reference_box(&free, &a);
+
+    add_via(&mut session, center(below), "open");
+    tidy(&mut session, &[&a], None).unwrap();
+    let moved = reference_box(&session, &a);
+    assert_ne!(moved, below);
+    assert!(moved[2] < 0, "the reference now sits left of the part: {moved:?}");
+    assert_eq!(silk_findings(&session), silk_findings(&free), "the via adds no finding");
+}
+
+/// A default reference that covers an open via moves off it, on either board side. A via under
+/// solder mask, or open only on the other side, leaves the reference alone, as DRC does.
+#[test]
+fn only_a_via_open_on_its_side_moves_a_reference() {
+    for bottom in [false, true] {
+        let facing = if bottom { "tented_top" } else { "tented_bottom" };
+        let away = if bottom { "tented_bottom" } else { "tented_top" };
+        for (protection, moves) in [("open", true), (facing, true), (away, false), ("tented", false), ("filled", false)] {
+            let mut session = routed_fixture();
+            let a = ids(&session)[0].clone();
+            place(&mut session, &a, 0, 20_000_000, 0);
+            if bottom {
+                let board = view(&session).target.board;
+                let params =
+                    json!({"board":board,"footprint":a,"x_nm":0,"y_nm":20_000_000,"rotation":0,"side":"back","expected_revision":session.revision()});
+                session.apply(SET_FOOTPRINT_TRANSFORM, &params).unwrap();
+            }
+            let before = reference_box(&session, &a);
+            add_via(&mut session, center(before), protection);
+            assert_eq!(!silk_findings(&session).is_empty(), moves, "{protection}, bottom {bottom}: DRC");
+            tidy(&mut session, &[&a], None).unwrap();
+            assert_eq!(reference_box(&session, &a) != before, moves, "{protection}, bottom {bottom}");
+            assert!(silk_findings(&session).is_empty(), "{protection}, bottom {bottom}: DRC afterwards");
+        }
+    }
 }
 
 /// The same board gives the same choice whatever the request order, and running it again is a no-op.

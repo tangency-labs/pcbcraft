@@ -16,11 +16,12 @@ editable instance defaults. See [bundled libraries](../libraries/builtin-symbol-
 ## Text labels
 
 **L** creates a local text label; **Ctrl+L** (⌘L on macOS) creates a global label.
-Set the name and scope, choose Place and click its electrical anchor. **Auto
+Type the name, which starts empty (**Place** stays unavailable until it has
+one), set the scope, choose Place and click its electrical anchor. **Auto
 (follow pin)** faces the preview away from a snapped pin. Choose a fixed angle
 in the form or press **R** to turn the preview and keep that angle for placement.
 Default global-label text stays upright on horizontal labels. Escape cancels
-the preview. E opens an existing label's properties.
+the preview. E opens an existing label's properties with its name selected.
 M picks up the complete label, R rotates it and Delete removes it. A held drag
 moves the complete label; cancellation leaves the document unchanged.
 
@@ -147,7 +148,12 @@ exists there.
 
 ### Bus wires and entries
 
-**Bus** in the Connect group draws a bus: a heavy line with horizontal and
+Press **B** on a schematic or choose **Bus** in the Connect group. The wiring
+crosshair follows the pointer. A dot marks the snapped point and a ring marks
+a bus or bus label where the line can connect. In PCB layout **B**
+still pours copper.
+
+A bus is a heavy line with horizontal and
 vertical legs on the grid. Click a start point, then each corner; a click off
 both axes adds a horizontal-first corner. Click the last point again, press
 Enter, or click on another bus or a bus label to finish. Backspace removes the

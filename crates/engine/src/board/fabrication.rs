@@ -31,8 +31,10 @@ mod drill_census;
 mod drill_chart;
 mod file_attributes;
 pub mod ipc2581;
+mod job;
+pub use job::FabricationExportJob;
 mod object_attributes;
-mod opening_area;
+pub(crate) mod opening_area;
 mod opening_report;
 mod outline_view;
 mod plot;
@@ -44,7 +46,7 @@ pub(super) use pours::{check_island as check_pour_island, min_width_advice};
 
 pub use self::drill_census::{DrillCensus, DrillCensusEntry};
 pub use self::drill_chart::{DrillChart, DrillChartRow};
-use self::object_attributes::{Object, RoutedNets};
+use self::object_attributes::{NetNames, Object, RoutedNets, RoutedNetsBuilder};
 pub use self::outline_view::OutlineView;
 pub use self::run::{CapturedRun, DrcFreshness, GeneratedRun, RunRecord};
 /// The current UTC time as `YYYY-MM-DDThh:mm:ssZ`, or `None` when the clock has no such time.
@@ -65,6 +67,7 @@ use super::{
     output_recipe::{self, Content, Recipe, Units},
     setup::{Layer, LayerPurpose, Side, Stratum},
     view::{BoardView, PadLand},
+    work::yield_unit,
 };
 use crate::{CommandError, Session, schematic::Point};
 use serde::{Deserialize, Serialize};
@@ -144,6 +147,28 @@ impl Artifact {
     }
 }
 
+/// The assembly build an export is for, and what it leaves out besides the X3 assembly layers.
+#[derive(Clone, Copy, Default)]
+struct Build<'a> {
+    /// The named variant; `None` is Base.
+    variant: Option<&'a Variant>,
+    /// Leave parts this build does not fit out of the paste layers.
+    skip_unfitted_paste: bool,
+}
+
+impl<'a> Build<'a> {
+    /// Read the optional `variant` and `skip_unfitted_paste` of an export request.
+    fn requested(project: &'a crate::Project, params: &Value) -> Result<Self, CommandError> {
+        Ok(Self { variant: project.selected_variant(params)?, skip_unfitted_paste: params["skip_unfitted_paste"].as_bool() == Some(true) })
+    }
+
+    /// Record this build in a package manifest. Base with full paste leaves it unchanged.
+    fn record(self, manifest: &mut Manifest) {
+        manifest.variant = self.variant.map(|build| build.id);
+        manifest.skip_unfitted_paste = self.skip_unfitted_paste;
+    }
+}
+
 /// Integrity records for the generated files, not the ZIP itself or the design state.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub struct Manifest {
@@ -152,9 +177,15 @@ pub struct Manifest {
     /// The member list was explicitly configured and may describe a partial package.
     #[serde(default, skip_serializing_if = "is_false")]
     pub selected_outputs: bool,
+    /// Nonempty Gerber net names were replaced; the mapping stays private.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub neutral_net_names: bool,
     /// Named build selected for this export. Base retains the legacy manifest.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub variant: Option<Uuid>,
+    /// The paste layers leave out the parts that build does not fit.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub skip_unfitted_paste: bool,
     /// Canonical coordinate origin for the package except the optional test netlist.
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "super::origin::read_record")]
     pub origin_record: Option<OriginRecord>,
@@ -190,7 +221,9 @@ impl Manifest {
         Self {
             generator_version: env!("CARGO_PKG_VERSION").into(),
             selected_outputs,
+            neutral_net_names: false,
             variant: None,
+            skip_unfitted_paste: false,
             origin_record: None,
             test_netlist_origin: None,
             files: outputs.iter().map(|output| Artifact::new(output.name.clone(), output.contents.as_bytes())).collect(),
@@ -820,8 +853,8 @@ fn near_full_arc_split(track: ArcEdge) -> Option<Point> {
 
 /// Whether the Gerber writer can plot this arc: both ends of every plotted sweep are at least
 /// [`MIN_ARC_CHORD_NM`] apart. Output coordinates only shift and flip board ones, so the board
-/// distances decide. Edits that create arcs use it to refuse one that would block export.
-pub(super) fn plottable_arc(track: &ArcTrack) -> bool {
+/// distances decide. Edits and imports that create arcs use it to avoid one that would block export.
+pub(crate) fn plottable_arc(track: &ArcTrack) -> bool {
     plottable_edge(track_edge(track))
 }
 
@@ -1220,7 +1253,7 @@ impl BoardView<'_> {
     /// than acquiring an arbitrary or incomplete net name.
     /// Straight slots are routed in the drill file for their plating.
     pub fn fabrication(self) -> Result<Fabrication, String> {
-        self.fabrication_selection(Selection::default(), None)
+        self.fabrication_selection(Selection::default(), Build::default())
     }
 
     /// Produce exactly the selected output kinds, with a consistent coordinate frame.
@@ -1231,8 +1264,8 @@ impl BoardView<'_> {
     /// a file cannot be generated the whole set is refused and no file is returned. Reading the
     /// package back, once it is a ZIP, runs through [`review_assembly_archive`] before files are
     /// returned.
-    fn fabrication_selection(self, selection: Selection<'_>, variant: Option<&Variant>) -> Result<Fabrication, String> {
-        self.plotted_fabrication(selection, variant, None)
+    fn fabrication_selection(self, selection: Selection<'_>, build: Build<'_>) -> Result<Fabrication, String> {
+        self.plotted_fabrication(selection, build, None)
     }
 
     /// Resolve the same frame for a separate placement file without generating the Gerbers.
@@ -1317,29 +1350,25 @@ impl BoardView<'_> {
 
     /// [`Self::fabrication_selection`], also adding what each Gerber layer draws to `plots`, so
     /// another format can describe the same shapes.
-    fn plotted_fabrication(
-        self,
-        selection: Selection<'_>,
-        variant: Option<&Variant>,
-        plots: Option<&mut Vec<plot::Plot>>,
-    ) -> Result<Fabrication, String> {
-        self.plotted_fabrication_with_drill_hook(selection, variant, plots, |_, _| {})
+    fn plotted_fabrication(self, selection: Selection<'_>, build: Build<'_>, plots: Option<&mut Vec<plot::Plot>>) -> Result<Fabrication, String> {
+        job::finish(self.write_fabrication(selection, build, false, plots, |_, _| {}))
     }
 
     /// Perturb the written drill text before it is checked and returned.
     #[cfg(test)]
     fn fabrication_with_drill_hook(self, drill_hook: impl FnOnce(&mut String, &mut Option<String>)) -> Result<Fabrication, String> {
-        self.plotted_fabrication_with_drill_hook(Selection::default(), None, None, drill_hook)
+        job::finish(self.write_fabrication(Selection::default(), Build::default(), false, None, drill_hook))
     }
 
     /// Write the chosen fabrication files, recording the plots when `plots` is given. Refuses a board
     /// with machining the files cannot describe before writing any. Blind and buried vias get a
     /// plated drill file for each pair of copper layers they run between, and copper only on the
     /// layers they reach.
-    fn plotted_fabrication_with_drill_hook(
+    async fn write_fabrication(
         self,
         selection: Selection<'_>,
-        variant: Option<&Variant>,
+        build: Build<'_>,
+        neutral_nets: bool,
         mut plots: Option<&mut Vec<plot::Plot>>,
         drill_hook: impl FnOnce(&mut String, &mut Option<String>),
     ) -> Result<Fabrication, String> {
@@ -1413,7 +1442,15 @@ impl BoardView<'_> {
         let frame_id = same_coordinates_id(origin);
         let base = selection.content().map_or_else(|| file_part(&self.project().name), |content| content.file_stem.clone());
         let snapshot_header = selection.snapshot_header();
-        let routed_nets = if has_copper { RoutedNets::new(self) } else { RoutedNets::default() };
+        let routed_nets = if has_copper {
+            let mut builder = RoutedNetsBuilder::new(self);
+            while !builder.step(256) {
+                yield_unit().await;
+            }
+            builder.finish(self)
+        } else {
+            RoutedNets::default()
+        };
         let nets = &routed_nets;
         let zone_fill = selection.0.and_then(|configured| configured.zone_fill).cloned().unwrap_or_else(|| self.capture_zone_fill());
         let pours = if has_copper {
@@ -1431,6 +1468,17 @@ impl BoardView<'_> {
             || layers
                 .iter()
                 .any(|layer| selection.layer(layer.id) && matches!(layer.purpose, LayerPurpose::Copper | LayerPurpose::Mask | LayerPurpose::Paste));
+        // Footprints whose part this build leaves off, when their paste is to be left out. A
+        // placement without a schematic part has no fitted choice and keeps its paste.
+        let without_paste: BTreeSet<String> = if build.skip_unfitted_paste {
+            let project = self.project();
+            let unfitted = |placed: &&super::Footprint| {
+                placed.schematic_owner().and_then(|owner| project.components.get(&owner)).is_some_and(|part| !Variant::fits(build.variant, part))
+            };
+            board.footprints().iter().filter(unfitted).map(|placed| format!("footprint-{}", placed.id)).collect()
+        } else {
+            BTreeSet::new()
+        };
         let pads: Vec<_> = if needs_pads {
             self.footprints()
                 .flat_map(|footprint| {
@@ -1438,11 +1486,12 @@ impl BoardView<'_> {
                     let unconnected: BTreeSet<_> = placement.into_iter().flat_map(|placed| &placed.unconnected_pads).map(String::as_str).collect();
                     let reference = placement.and_then(super::Footprint::schematic_owner).map(|_| footprint.reference);
                     let placed_cardinal = footprint.rotation.is_multiple_of(90);
+                    let pasted = !without_paste.contains(&footprint.id);
                     footprint.pads.into_iter().filter_map(move |pad| {
                         pad.copper?;
                         let has_pin = !unconnected.contains(pad.number.as_str());
                         let net = nets.pad_name(&footprint.id, &pad.number);
-                        Some((pad, placed_cardinal, reference.clone(), has_pin, net))
+                        Some((pad, placed_cardinal, reference.clone(), has_pin, net, pasted))
                     })
                 })
                 .collect()
@@ -1469,8 +1518,32 @@ impl BoardView<'_> {
         } else {
             Vec::new()
         };
+        let fitted_graphics: Vec<_> = if without_paste.is_empty() || process_graphics.is_empty() {
+            Vec::new()
+        } else {
+            self.footprints().filter(|footprint| !without_paste.contains(&footprint.id)).flat_map(|footprint| footprint.user_graphics).collect()
+        };
+        let paste_graphics = if without_paste.is_empty() { &process_graphics } else { &fitted_graphics };
         let arcs_by_layer = if has_copper { group_arcs_by_layer(self.arc_tracks()) } else { BTreeMap::new() };
         let mut files = Vec::new();
+        let net_names = if neutral_nets {
+            // Number the names of every copper object on the board, independent of the order
+            // in which layers and objects are written.
+            let pad_names = pads.iter().map(|(.., net, _)| *net);
+            let tracks = self.tracks().iter().map(|track| track.id);
+            let routed = tracks.chain(self.vias().iter().map(|via| via.id)).filter_map(|id| nets.object(id).net);
+            let zones = self.zones().iter().filter_map(|zone| nets.zone(zone.net).net);
+            let mut distinct = BTreeSet::new();
+            for name in pad_names.chain(routed).chain(zones) {
+                if !name.is_empty() && !distinct.contains(name) {
+                    distinct.insert(name.to_owned());
+                }
+                yield_unit().await;
+            }
+            NetNames::from_sorted_set(distinct)
+        } else {
+            NetNames::Design
+        };
 
         for (index, layer_id) in order.iter().enumerate() {
             if !selection.layer(*layer_id) {
@@ -1479,7 +1552,8 @@ impl BoardView<'_> {
             let Some(layer) = copper.iter().find(|layer| layer.id == *layer_id) else { continue };
             let mut gerber = Gerber::for_layout(frame, &layout, recording);
             let outer = index == 0 || index + 1 == order.len();
-            for (pad, placed_cardinal, reference, has_pin, net) in &pads {
+            for (pad, placed_cardinal, reference, has_pin, net, _) in &pads {
+                yield_unit().await;
                 let Some(land) = pad.copper_land_on(layer.id) else { continue };
                 // Plated through-hole lands keep their function on inner copper, but .P describes
                 // part pins on outer copper, not inner plated lands (§5.6.14). The pad-derived
@@ -1487,12 +1561,15 @@ impl BoardView<'_> {
                 let function = if pad.through_hole { ApertureFunction::ThroughHolePad } else { ApertureFunction::SmdPad };
                 let number = if *has_pin { pad.number.as_str() } else { "" };
                 let pin = outer.then_some(number);
-                gerber.object(Object { net: Some(net), component: reference.as_ref().map(|reference| (reference.as_ref(), pin)) }, |gerber| {
-                    if let Some(record) = &mut gerber.record {
-                        record.set_pin(number);
-                    }
-                    gerber.pad(&land, *placed_cardinal && land.cardinal, function)
-                })?;
+                gerber.object(
+                    Object { net: net_names.rename(Some(net)), component: reference.as_ref().map(|reference| (reference.as_ref(), pin)) },
+                    |gerber| {
+                        if let Some(record) = &mut gerber.record {
+                            record.set_pin(number);
+                        }
+                        gerber.pad(&land, *placed_cardinal && land.cardinal, function)
+                    },
+                )?;
             }
             for (reference, path) in etched_copper.iter().filter(|(_, path)| path.layer == *layer_id) {
                 gerber.object(Object { net: None, component: Some((reference, None)) }, |gerber| {
@@ -1502,7 +1579,8 @@ impl BoardView<'_> {
             let mut tracks: Vec<_> = self.tracks().iter().filter(|track| track.layer == layer.id).collect();
             tracks.sort_by_key(|track| (track.width_nm, track.id));
             for track in tracks {
-                gerber.object(routed_nets.object(track.id), |gerber| {
+                yield_unit().await;
+                gerber.object(net_names.object(routed_nets.object(track.id)), |gerber| {
                     gerber.stroke(&[track.start, track.end], track.width_nm, Some(ApertureFunction::Conductor));
                 });
             }
@@ -1512,9 +1590,12 @@ impl BoardView<'_> {
                 gerber.object(routed_nets.object(arc.id), |gerber| gerber.arc(arc))?;
             }
             for via in self.vias().iter().filter(|via| via.reaches(layer.id)) {
-                gerber.object(routed_nets.object(via.id), |gerber| gerber.stroke(&[via.at], via.diameter_nm, Some(ApertureFunction::ViaPad)));
+                yield_unit().await;
+                gerber.object(net_names.object(routed_nets.object(via.id)), |gerber| {
+                    gerber.stroke(&[via.at], via.diameter_nm, Some(ApertureFunction::ViaPad))
+                });
             }
-            pours.write(&mut gerber, layer.id, nets);
+            pours.write(&mut gerber, layer.id, nets, &net_names);
             if index == 0 {
                 gerber.rail_marks(&layout);
             }
@@ -1580,7 +1661,7 @@ impl BoardView<'_> {
                 continue;
             }
             let mut gerber = Gerber::for_layout(frame, &layout, recording);
-            for (pad, placed_cardinal, ..) in &pads {
+            for (pad, placed_cardinal, ..) in pads.iter().filter(|(.., pasted)| *pasted) {
                 let openings = opening_report::resolved_openings(pad, surface, layer, true)
                     .map_err(|message| format!("Cannot generate fabrication outputs: {message}."))?;
                 for land in openings.lands() {
@@ -1588,7 +1669,7 @@ impl BoardView<'_> {
                 }
             }
             board_graphics(&mut gerber, self, LayerPurpose::Paste, Some(surface), selection)?;
-            footprint_process_graphics(&mut gerber, &process_graphics, &layers, LayerPurpose::Paste, surface, selection);
+            footprint_process_graphics(&mut gerber, paste_graphics, &layers, LayerPurpose::Paste, surface, selection);
             plot::keep(&mut plots, plot::Surface::Paste(surface), &mut gerber);
             files.push(Output {
                 name: format!("{base}-{label}.gbr"),
@@ -1692,7 +1773,7 @@ impl BoardView<'_> {
         if selection.assembly_layers() {
             // Same snapshot, origin and frame identity as the files above, so one package reads
             // back registered; a refusal here discards the whole set.
-            files.extend(self.part_layers_in(origin, base, Some(&frame_id), true, snapshot_header, variant)?.files);
+            files.extend(self.part_layers_in(origin, base, Some(&frame_id), true, snapshot_header, build.variant)?.files);
         }
         if panel.is_some() {
             mark_panel_copies(&mut files, frame, &layout.copies);
@@ -2152,12 +2233,16 @@ impl Session {
             return self.generate_fabrication_recipe(params, recipe, pour_missing)?.into_archive().map_err(CommandError::Unavailable);
         }
         let captured = self.fabrication(params, pour_missing)?;
-        match captured.archive {
-            Some(archive) => Ok(archive),
-            None => {
-                zip_with_manifest(&captured.fabrication.files, &captured.manifest).map(|bytes| Archive { bytes }).map_err(CommandError::Unavailable)
-            }
-        }
+        captured.into_archive()
+    }
+
+    /// Capture and run one saved output recipe as a ZIP archive with an optional non-persisted
+    /// one-off net-name replacement for interactive Output Setup exports. Preserves the captured
+    /// recipe's snapshot headers and provenance without altering public recipe command validation.
+    pub fn export_fabrication_recipe_archive(&self, params: &Value, neutral_net_names: bool) -> Result<Archive, CommandError> {
+        let recipe =
+            requested_recipe(params)?.ok_or_else(|| CommandError::InvalidParams("recipe must identify an output recipe by non-nil UUID".into()))?;
+        self.generate_fabrication_recipe_with_neutral(params, recipe, false, neutral_net_names)?.into_archive().map_err(CommandError::Unavailable)
     }
 
     /// Capture and run one saved output recipe for the addressed board without editing or pouring
@@ -2173,6 +2258,16 @@ impl Session {
     /// read-only session, a zone fill not yet calculated is poured in memory before the capture,
     /// as [`Self::fabrication`] does for a supplied configuration.
     fn generate_fabrication_recipe(&self, params: &Value, recipe: Uuid, pour_missing: bool) -> Result<GeneratedRun, CommandError> {
+        self.generate_fabrication_recipe_with_neutral(params, recipe, pour_missing, false)
+    }
+
+    fn generate_fabrication_recipe_with_neutral(
+        &self,
+        params: &Value,
+        recipe: Uuid,
+        pour_missing: bool,
+        neutral_net_names: bool,
+    ) -> Result<GeneratedRun, CommandError> {
         let project = self.open_project()?;
         let target = project.resolve_board(params.get("board").and_then(Value::as_str))?;
         if pour_missing {
@@ -2185,7 +2280,7 @@ impl Session {
         if capture.target() != target {
             return Err(CommandError::InvalidParams("The output recipe belongs to a different board.".into()));
         }
-        capture.generate_for_variant(project.selected_variant(params)?).map_err(CommandError::Unavailable)
+        capture.generate_for_build(Build::requested(project, params)?, neutral_net_names).map_err(CommandError::Unavailable)
     }
 
     /// An inline output configuration can select the board, but cannot override an explicit board ID.
@@ -2212,20 +2307,12 @@ impl Session {
     fn fabrication(&self, params: &Value, pour_missing: bool) -> Result<Captured, CommandError> {
         let project = self.open_project()?;
         let (view, content) = self.output_board(params)?;
-        let variant = project.selected_variant(params)?;
+        let build = Build::requested(project, params)?;
         let selection = Selection::output_setup(content.as_ref());
         if pour_missing {
             self.pour_missing_fill(view, selection)?;
         }
-        let fabrication = view.fabrication_selection(selection, variant).map_err(CommandError::Unavailable)?;
-        let mut manifest = Manifest::from_outputs(&fabrication.files, has_selection(params));
-        manifest.variant = variant.map(|build| build.id);
-        manifest.set_fabrication_origin(fabrication.origin.record().map_err(CommandError::Unavailable)?);
-        let archive = match content.as_ref().filter(|content| content.assembly_layers) {
-            Some(_) => Some(review_assembly_archive(&fabrication.files, &manifest).map_err(CommandError::Unavailable)?),
-            None => None,
-        };
-        Ok(Captured { fabrication, manifest, archive })
+        job::finish(Captured::inline(view, selection, build, params["neutral_net_names"] == true))
     }
 
     /// The name the desktop export suggests for this run's archive: the stem of the saved
@@ -2276,19 +2363,7 @@ impl Session {
             }
             return Ok(report);
         }
-        let Captured { fabrication, manifest, .. } = self.fabrication(params, true)?;
-        let mut report = json!({
-            "files": fabrication.files,
-            "origin": fabrication.origin,
-            "drill_chart": fabrication.drill_chart,
-            "drill_census": fabrication.drill_census,
-            "outline": fabrication.outline,
-            "manifest": manifest,
-        });
-        if !fabrication.panel_findings.is_empty() {
-            report["panel_findings"] = json!(fabrication.panel_findings);
-        }
-        Ok(report)
+        Ok(self.fabrication(params, true)?.report())
     }
 
     /// In a read-only session, pour the board's zones in memory when `selection` writes copper or
@@ -2322,8 +2397,48 @@ impl Session {
     }
 }
 
+impl Captured {
+    /// Share the writer, manifest and assembly review between direct and deferred exports.
+    async fn inline(view: BoardView<'_>, selection: Selection<'_>, build: Build<'_>, neutral: bool) -> Result<Self, CommandError> {
+        let fabrication = view.write_fabrication(selection, build, neutral, None, |_, _| {}).await.map_err(CommandError::Unavailable)?;
+        let mut manifest = Manifest::from_outputs(&fabrication.files, selection.content().is_some());
+        build.record(&mut manifest);
+        manifest.neutral_net_names = neutral;
+        manifest.set_fabrication_origin(fabrication.origin.record().map_err(CommandError::Unavailable)?);
+        let archive = match selection.content().filter(|content| content.assembly_layers) {
+            Some(_) => Some(review_assembly_archive(&fabrication.files, &manifest).map_err(CommandError::Unavailable)?),
+            None => None,
+        };
+        Ok(Self { fabrication, manifest, archive })
+    }
+
+    fn into_archive(self) -> Result<Archive, CommandError> {
+        match self.archive {
+            Some(archive) => Ok(archive),
+            None => zip_with_manifest(&self.fabrication.files, &self.manifest).map(|bytes| Archive { bytes }).map_err(CommandError::Unavailable),
+        }
+    }
+
+    fn report(self) -> Value {
+        let Self { fabrication, manifest, .. } = self;
+        let mut report = json!({
+            "files": fabrication.files,
+            "origin": fabrication.origin,
+            "drill_chart": fabrication.drill_chart,
+            "drill_census": fabrication.drill_census,
+            "outline": fabrication.outline,
+            "manifest": manifest,
+        });
+        if !fabrication.panel_findings.is_empty() {
+            report["panel_findings"] = json!(fabrication.panel_findings);
+        }
+        report
+    }
+}
+
 /// Extract an explicit recipe ID, refusing combinations with an inline configuration.
 fn requested_recipe(params: &Value) -> Result<Option<Uuid>, CommandError> {
+    crate::check_params(crate::command(EXPORT_FABRICATION).ok_or_else(|| CommandError::Unknown(EXPORT_FABRICATION.into()))?, params)?;
     let Some(value) = params.get("recipe") else {
         return Ok(None);
     };

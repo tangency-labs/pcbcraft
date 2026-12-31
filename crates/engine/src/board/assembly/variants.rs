@@ -101,6 +101,11 @@ impl Variant {
         self.choice(part).unwrap_or(!part.metadata.attributes.do_not_populate)
     }
 
+    /// Whether `part` is fitted in `variant`, or in Base when no variant is given.
+    pub(crate) fn fits(variant: Option<&Self>, part: &PartInstance) -> bool {
+        variant.map_or(!part.metadata.attributes.do_not_populate, |build| build.fitted(part))
+    }
+
     /// Component IDs of choices, overrides and substitutions whose part no longer exists in
     /// `project`, in ordinal order.
     pub fn stale(&self, project: &Project) -> Vec<String> {
@@ -636,6 +641,23 @@ impl Project {
     /// Authored assembly variants, sorted by stable variant ID.
     pub fn assembly_variants(&self) -> &[Variant] {
         &self.assembly_variants
+    }
+
+    /// Resolve a build for export by exact name or stable ID, applying the same stale-entry
+    /// and package compatibility checks as the assembly files.
+    ///
+    /// # Errors
+    /// Returns [`CommandError::InvalidParams`] for an unknown selector and
+    /// [`CommandError::Unavailable`] for a stale or incompatible build.
+    pub fn export_variant(&self, selector: &str) -> Result<&Variant, CommandError> {
+        let unknown = || CommandError::InvalidParams(format!("Unknown assembly variant: {selector:?}"));
+        let variant = self
+            .assembly_variants()
+            .iter()
+            .find(|variant| variant.name == selector)
+            .or_else(|| self.assembly_variants().iter().find(|variant| variant.id.to_string() == selector))
+            .ok_or_else(unknown)?;
+        self.usable_variant(variant.id)
     }
 
     /// The variant `params["variant"]` selects: none for an absent or null value (Base), else

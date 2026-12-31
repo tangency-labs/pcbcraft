@@ -37,6 +37,17 @@ pub fn text_with_hint(ui: &mut Ui, value: &mut String, hint: &str) -> Response {
     kit::text_field_reserving(ui, value, hint, 0.0).1
 }
 
+/// Give a single-line text field keyboard focus with all of `value` selected, so typing
+/// replaces a suggested or current name. Call it once, on the frame a form opens, with the
+/// field's response and its current text; an empty field simply takes focus. The selection
+/// is stored in the field's egui state and takes effect from the next frame.
+pub fn focus_and_select_all(ui: &Ui, response: &Response, value: &str) {
+    response.request_focus();
+    let mut state = egui::TextEdit::load_state(ui.ctx(), response.id).unwrap_or_default();
+    state.cursor.set_char_range(Some(egui::text::CCursorRange::select_all_str(value)));
+    state.store(ui.ctx(), response.id);
+}
+
 /// Shared section disclosure with native persisted collapse state and an indented body.
 /// `open` forces the state for a reveal; ordinary clicks toggle it without editing documents.
 /// Sibling sections must supply distinct `id` salts; each arrow inherits that identity.
@@ -163,6 +174,35 @@ fn panel_disclosure_button(ui: &mut Ui, rect: egui::Rect, open: bool, accessible
     response.widget_info(|| egui::WidgetInfo::selected(egui::Role::DisclosureTriangle, ui.is_enabled(), open, accessible_label));
     ui.ctx().accesskit_node_builder(response.id, |node| node.set_expanded(open));
     response.on_hover_cursor(egui::CursorIcon::PointingHand).backing_on_hover_text(tooltip_label)
+}
+
+/// A wrapping disclosure with one keyboard stop for the whole heading. The caller owns
+/// expansion, so temporary lists need neither persisted state nor a collapsing animation.
+pub fn disclosure_heading(ui: &mut Ui, handle: String, title: &str, open: bool) -> Response {
+    let t = crate::Tokens::get();
+    let side = t.control_height;
+    let width = ui.available_width();
+    let text = ui.painter().layout(title.to_owned(), egui::TextStyle::Button.resolve(ui.style()), t.text, (width - side).max(1.));
+    let (_, rect) = ui.allocate_space(egui::vec2(width, side.max(text.size().y + 4.)));
+    let response = ui.interact(rect, ui.make_persistent_id(&handle), egui::Sense::click());
+    let expanded = open ^ response.clicked();
+    if response.hovered() {
+        kit::panel_header_hover(ui.painter(), rect);
+    }
+    if response.has_focus() {
+        ui.painter().add(kit::native_button_focus(ui, &response, rect.shrink(1.)));
+    }
+    let (arrow_x, text_x) = if crate::i18n::is_rtl() {
+        (rect.right() - side / 2., rect.right() - side - text.size().x)
+    } else {
+        (rect.left() + side / 2., rect.left() + side)
+    };
+    kit::disclosure(ui.painter(), egui::pos2(arrow_x, rect.center().y), expanded, t.text);
+    ui.painter().galley(egui::pos2(text_x, rect.center().y - text.size().y / 2.), text, t.text);
+    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::DisclosureTriangle, ui.is_enabled(), expanded, title));
+    ui.ctx().accesskit_node_builder(response.id, |node| node.set_expanded(expanded));
+    crate::automation::publish(ui, &response, handle);
+    response.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 /// Shared bounded multiline text input with an accessible label; the caller owns validation.
@@ -576,6 +616,33 @@ pub fn progress(ui: &mut Ui, key: &str, fraction: f32) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn drc_disclosure_wraps_and_reports_the_callers_expansion_state() {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        crate::install(&ctx);
+        let title = "Unrouted connections not checked · Warning · 2 on this page of 14 matches";
+        let mut id = None;
+        for open in [false, true] {
+            let mut output = ctx.run_ui(
+                egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(220., 200.))), ..Default::default() },
+                |ui| {
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        let row = disclosure_heading(ui, "test_group".into(), title, open);
+                        assert_eq!(row.id, *id.get_or_insert(row.id));
+                        assert!(row.rect.height() > crate::Tokens::get().control_height);
+                        assert!(ui.clip_rect().contains_rect(row.rect));
+                    });
+                },
+            );
+            output.textures_delta.clear();
+            let update = output.platform_output.accesskit_update.unwrap();
+            let (_, node) = update.nodes.iter().find(|(_, node)| node.label() == Some(title)).unwrap();
+            assert_eq!(node.role(), egui::Role::DisclosureTriangle);
+            assert_eq!(node.is_expanded(), Some(open));
+        }
+    }
 
     #[test]
     fn collapsing_disclosure_uses_logical_hebrew_accessible_name() {

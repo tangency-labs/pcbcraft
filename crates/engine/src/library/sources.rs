@@ -98,6 +98,9 @@ pub const COMPARE_PARTS: &str = "library.compare_parts";
 pub const PREPARE_PART_PUBLICATION: &str = "library.prepare_part_publication";
 /// Prepare drawing documents through the same durable host boundary.
 pub const PREPARE_PUBLICATION: &str = "library.prepare_publication";
+/// Validate a new category or a later category revision into immutable documents with a field
+/// review and the destination parts that pin the base revision; only a host writes them.
+pub const PREPARE_CATEGORY_PUBLICATION: &str = "library.prepare_category_publication";
 /// Validate inline STEP bytes and metadata into a model record and its asset; only a host writes them.
 pub const PREPARE_MODEL_IMPORT: &str = "library.prepare_model_import";
 /// Validate an explicit draft pin remap and inspect current placed nets without changing a project.
@@ -512,7 +515,7 @@ const SOURCE: Param = Param {
     required: true,
     kind: ParamKind::LibrarySource,
 };
-pub(crate) const COMMANDS: [Command; 31] = [
+pub(crate) const COMMANDS: [Command; 32] = [
     Command {
         id: PREVIEW_PIN_REMAP,
         title: "Preview symbol pin remap",
@@ -695,7 +698,17 @@ pub(crate) const COMMANDS: [Command; 31] = [
         id: PREVIEW_ADOPTION,
         title: "Preview library adoption",
         summary: "Review drawing, name and default-value changes for selected instances; changed connections are refused. No project edit.",
-        params: &[ADOPTION_INSTANCES, crate::EXPECTED_REVISION],
+        params: &[
+            ADOPTION_INSTANCES,
+            crate::EXPECTED_REVISION,
+            Param {
+                name: "note_offset",
+                summary: "Continue publisher notes at next_note_offset with the same preview token and selection, before applying",
+                required: false,
+                kind: ParamKind::PageOffset,
+            },
+            Param { name: "preview", summary: "Pending review token for note_offset only", required: false, kind: ParamKind::LibraryDigest },
+        ],
     },
     Command {
         id: SAVE_PROJECT_ITEM,
@@ -795,6 +808,31 @@ pub(crate) const COMMANDS: [Command; 31] = [
             },
             Param { name: "allow_older", summary: "Confirm publication without merging a newer revision", required: false, kind: ParamKind::Flag },
             Param { name: "copy", summary: "Publish a derivative under a fresh item identity", required: false, kind: ParamKind::Flag },
+        ],
+    },
+    Command {
+        id: PREPARE_CATEGORY_PUBLICATION,
+        title: "Prepare category publication",
+        summary: "Validate a new category or the next revision of one into an immutable native document, listing field changes and the destination parts that pin the base revision. No files are written and no part is rewritten.",
+        params: &[
+            Param {
+                name: "category",
+                summary: "Complete pcbcraft-category/1 record; its library is user or the destination and its revision is replaced",
+                required: true,
+                kind: ParamKind::CategoryDraft,
+            },
+            Param {
+                name: "documents",
+                summary: "Destination native documents including library.json and the base revision's dependent parts",
+                required: true,
+                kind: ParamKind::LibraryDocuments,
+            },
+            Param {
+                name: "base_revision",
+                summary: "Latest published revision this edit is based on; omit to create a new category",
+                required: false,
+                kind: ParamKind::DefinitionRevision,
+            },
         ],
     },
     Command {
@@ -980,7 +1018,7 @@ pub(crate) const COMMANDS: [Command; 31] = [
     Command {
         id: super::check::CHECK,
         title: "Check library items",
-        summary: "Report typed pad-number, package-map, annular-ring, paste area-ratio, courtyard, silkscreen and pin-1 findings for transported documents and optional drafts. No files, project edit or history step.",
+        summary: "Report typed pad-number, package-map, annular-ring, paste coverage and area-ratio, courtyard, silkscreen and pin-1 findings for transported documents and optional drafts. No files, project edit or history step.",
         params: &[
             Param {
                 name: "documents",
@@ -996,6 +1034,12 @@ pub(crate) const COMMANDS: [Command; 31] = [
                 summary: "Severity per rule ID for this run; required rules go no lower than warning",
                 required: false,
                 kind: ParamKind::CheckSeverities,
+            },
+            Param {
+                name: "paste",
+                summary: "Paste coverage band (ppm), stencil thickness (nm), minimum area ratio (per_mille) and optional explicit exposed pads",
+                required: false,
+                kind: ParamKind::CheckPaste,
             },
         ],
     },
@@ -1152,6 +1196,10 @@ pub struct Item {
     canonical: OnceLock<Value>,
     digest: OnceLock<sha2::digest::Output<Sha256>>,
     digest_hex: OnceLock<String>,
+    release: Option<(super::revision_change::Change, sha2::digest::Output<Sha256>)>,
+    /// A project's own copy of a pinned revision. It never carries a publisher note, so it
+    /// states nothing about one and is compared with source items by content alone.
+    project_copy: bool,
 }
 impl Item {
     /// Cache the canonical fingerprint as the item is parsed so catalog refreshes can compare
@@ -1167,11 +1215,24 @@ impl Item {
             canonical: OnceLock::from(canonical),
             digest: OnceLock::from(digest),
             digest_hex: OnceLock::new(),
+            release: None,
+            project_copy: false,
         }
     }
     /// Construct a project-inventory item whose canonical JSON and digest are computed on demand.
     fn lazy(key: Key, name: String, license: String, definition: Definition) -> Self {
-        Self { key, name, license, file: String::new(), definition, canonical: OnceLock::new(), digest: OnceLock::new(), digest_hex: OnceLock::new() }
+        Self {
+            key,
+            name,
+            license,
+            file: String::new(),
+            definition,
+            canonical: OnceLock::new(),
+            digest: OnceLock::new(),
+            digest_hex: OnceLock::new(),
+            release: None,
+            project_copy: true,
+        }
     }
     /// Canonical JSON representation, computed once on demand for inspection and source conflict checks.
     pub(super) fn canonical(&self) -> &Value {
@@ -1199,11 +1260,26 @@ impl Item {
             Definition::Model(_) => 1,
         }
     }
+    /// Author-supplied metadata, not checker evidence.
+    pub fn change(&self) -> Option<&super::revision_change::Change> {
+        self.release.as_ref().map(|(change, _)| change)
+    }
+    /// Compare immutable source records without changing the native digest used for placement.
+    fn source_digest(&self) -> &sha2::digest::Output<Sha256> {
+        self.release.as_ref().map_or_else(|| self.digest_bytes(), |(_, digest)| digest)
+    }
+    /// Hex form of [`Self::source_digest`] for persisted Git revision history.
+    fn source_digest_hex(&self) -> String {
+        self.release.as_ref().map_or_else(|| self.digest().to_owned(), |(_, digest)| format!("{digest:x}"))
+    }
     /// Inspect explicit identities and provenance without embedding large geometry in search results.
     pub fn inspect(&self) -> Value {
         let mut value = json!({"key":self.key,"name":self.name,"license":self.license,"file":self.file,
             "digest":self.digest(),
             "format":self.canonical()["format"]});
+        if let Some(change) = self.change() {
+            value["change"] = json!(change);
+        }
         if let Definition::Symbol(symbol) = &self.definition {
             value["units"] = json!(symbol.units.iter().map(|unit| unit.unit_id()).collect::<Vec<_>>());
             if let Some(origin) = symbol.provenance.as_ref().and_then(|provenance| provenance.origin.as_ref()) {
@@ -1412,7 +1488,7 @@ impl NativeSource {
     /// conflicting revision history of the same library. This snapshot is indexed once, so one
     /// closure can compare it with many others. Field identities are shared across libraries.
     fn git_dispute(&self) -> impl Fn(&Self) -> Option<String> + '_ {
-        let keys: BTreeMap<_, _> = self.items.iter().map(|item| (&item.key, item.digest_bytes())).collect();
+        let keys: BTreeMap<_, _> = self.items.iter().map(|item| (&item.key, item.source_digest())).collect();
         let assertions: BTreeMap<_, _> = self.assertions.iter().map(|(_, a)| (&a.address, a)).collect();
         let mut fields = BTreeMap::new();
         for category in self.items.iter().filter_map(Item::category) {
@@ -1430,7 +1506,7 @@ impl NativeSource {
                 return Some(format!("lifecycle assertion {}/{} r{}", a.address.library, a.address.id, a.address.revision));
             }
             other.items.iter().find_map(|item| {
-                if keys.get(&item.key).is_some_and(|digest| *digest != item.digest_bytes()) {
+                if keys.get(&item.key).is_some_and(|digest| *digest != item.source_digest()) {
                     return Some(item.key.describe());
                 }
                 let category = item.category()?;
@@ -1460,6 +1536,9 @@ impl NativeSource {
         Ok(&self.git_history)
     }
 
+    /// Merge previously recorded item digests with this snapshot's release-aware source digests,
+    /// refusing foreign libraries, malformed or duplicate history entries, content/note conflicts
+    /// at an existing address, and histories exceeding [`MAX_FILES`].
     fn git_item_history(&self, previous: Vec<(Key, String)>) -> Result<Vec<(Key, String)>, String> {
         if previous.len() > MAX_FILES {
             return Err("Git revision history limit reached".into());
@@ -1475,7 +1554,7 @@ impl NativeSource {
             }
         }
         for item in &self.items {
-            let digest = item.digest().to_owned();
+            let digest = item.source_digest_hex();
             if history.entry(item.key.clone()).or_insert_with(|| digest.clone()) != &digest {
                 return Err("Conflicting Git revision; publish a new revision".into());
             }
@@ -1590,10 +1669,10 @@ impl NativeSource {
         Ok(source)
     }
 
-    /// Read the identity a refused item file declares, without validating anything else.
-    /// Returns `None` when the directory is not an item kind or the JSON lacks a string `id`
-    /// and a 32-bit `revision`. The manifest library is used, as for accepted items; a file
-    /// naming another library is never keyed under it.
+    /// Read the unambiguous identity a refused item file declares, without validating anything else.
+    /// Returns `None` when the directory is not an item kind, the JSON lacks a string `id` and
+    /// 32-bit `revision`, or any identity field is duplicated. The manifest library is used, as for
+    /// accepted items; a file naming another library or non-string `library` is never keyed under it.
     fn declared_key(&self, path: &str, text: &str) -> Option<Key> {
         let kind = match path.split_once('/')?.0 {
             "symbols" => Kind::Symbol,
@@ -1604,13 +1683,11 @@ impl NativeSource {
             "models" => Kind::Model,
             _ => return None,
         };
-        let value: Value = serde_json::from_str(text).ok()?;
-        if value.get("library").is_some_and(|library| library.as_str() != Some(self.library.as_str())) {
+        let identity = super::revision_change::rejected_identity(path, text)?;
+        if identity.library.as_deref().is_some_and(|library| library != self.library) {
             return None;
         }
-        let id = value.get("id")?.as_str()?.to_owned();
-        let revision = u32::try_from(value.get("revision")?.as_u64()?).ok()?;
-        Some(Key { library: self.library.clone(), kind, id, revision })
+        Some(Key { library: self.library.clone(), kind, id: identity.id, revision: identity.revision })
     }
 
     /// The file diagnostic of a refused item file that declared exactly `key`, if any.
@@ -1647,6 +1724,8 @@ impl NativeSource {
 
     /// Parse an individual native item and bind its identity to the manifest, never its filename.
     fn parse_item(&self, file: &str, text: &str) -> Result<Item, String> {
+        let decoded = super::revision_change::decode_source_record(file, text)?;
+        let text = decoded.as_ref().map_or(text, |(_, native)| native.as_str());
         let (definition, key, name, license, canonical) = if file.starts_with("symbols/") {
             let mut symbol = parse_symbol(text)?;
             symbol.library = self.library.clone();
@@ -1696,7 +1775,15 @@ impl NativeSource {
             let canonical = serde_json::to_value(category.as_ref()).map_err(|e| e.to_string())?;
             (Definition::Category(category.clone()), key, category.name.clone(), category.license.clone(), canonical)
         };
-        Ok(Item::new(key, name, license, file.into(), definition, canonical))
+        let mut item = Item::new(key, name, license, file.into(), definition, canonical);
+        if let Some((change, _)) = decoded {
+            let mut hash = Sha256::new();
+            hash.update(b"library-release\0");
+            hash.update(item.digest_bytes());
+            hash.update(serde_json::to_vec(&change).map_err(|e| e.to_string())?);
+            item.release = Some((change, hash.finalize()));
+        }
+        Ok(item)
     }
 }
 
@@ -1784,6 +1871,9 @@ pub fn check_documents(documents: &Documents) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(test)]
+thread_local! { static REFRESH_KEY_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+
 /// The canonical fingerprint first seen at an address, or `None` once it has conflicted.
 type RevisionHistory = BTreeMap<Key, Option<sha2::digest::Output<Sha256>>>;
 
@@ -1792,6 +1882,8 @@ type RevisionHistory = BTreeMap<Key, Option<sha2::digest::Output<Sha256>>>;
 pub struct Catalog {
     generation: u64,
     sources: BTreeMap<String, Arc<NativeSource>>,
+    /// Catalog generation at the last successful install of each external source.
+    installed_at: BTreeMap<String, u64>,
     /// Trusted delivery origin, assigned only by the embedded-source adapter.
     builtin: BTreeSet<String>,
     unavailable: BTreeSet<String>,
@@ -2300,6 +2392,11 @@ impl Catalog {
     pub fn has_available_source(&self, id: &str) -> bool {
         self.sources.contains_key(id) && self.source_available(id)
     }
+    /// Generation that installed this available external entry. Reloading even identical
+    /// documents replaces it, while changes to other sources leave it unchanged.
+    pub fn source_generation(&self, id: &str) -> Option<u64> {
+        self.installed_at.get(id).copied().filter(|_| self.source_available(id))
+    }
     /// Resolve the latest unambiguous native symbol through the same index as an exact revision.
     pub fn latest_symbol(&self, library: &str, id: &str) -> Option<Arc<SymbolDefinition>> {
         self.sources
@@ -2383,6 +2480,10 @@ impl Catalog {
         Ok(())
     }
 
+    /// Validate a staged Git source against peer registrations before accepting it: reject
+    /// conflicting Git revision histories, item content or release-metadata conflicts across
+    /// non-project sources, conflicting category field types, unresolvable parts or manufacturer
+    /// records, and conflicting lifecycle assertions.
     fn validate_git(&self, source: &NativeSource) -> Result<(), CommandError> {
         // A revision can move between folders after the first folder has already dropped it.
         for (peer_id, peer) in &self.sources {
@@ -2397,8 +2498,13 @@ impl Catalog {
         }
         for item in &source.items {
             if self.conflicting(&item.key) {
-                let holder = self
-                    .git_holder(source, |peer| peer.items.iter().any(|other| other.key == item.key && other.digest_bytes() != item.digest_bytes()));
+                let holder = self.git_holder(source, |peer| {
+                    peer.items.iter().any(|other| {
+                        other.key == item.key
+                            && (other.digest_bytes() != item.digest_bytes()
+                                || (!other.project_copy && !item.project_copy && other.source_digest() != item.source_digest()))
+                    })
+                });
                 let holder =
                     holder.or_else(|| self.observed.iter().find(|(_, history)| matches!(history.get(&item.key), Some(None))).map(|(id, _)| id));
                 return Err(CommandError::InvalidParams(format!("Conflicting Git revision {}{}", item.key.describe(), in_source(holder))));
@@ -2442,6 +2548,9 @@ impl Catalog {
         self.sources.iter().find(|(_, peer)| !std::ptr::eq(source, peer.as_ref()) && holds(peer)).map(|(id, _)| id)
     }
 
+    /// Validate the writable ID, byte budget and Git and session histories before installation.
+    /// Compare release-aware digests, retain revision history and quarantined conflicts, then
+    /// mark the source available and record its installation generation for refresh checks.
     fn install_inner(&mut self, id: &str, source: Arc<NativeSource>) -> Result<(), CommandError> {
         self.check_writable(id).map_err(CommandError::InvalidParams)?;
         if !crate::board::definition::valid_id(id) {
@@ -2480,7 +2589,9 @@ impl Catalog {
             }
         }
         for item in &source.items {
-            let item_digest = *item.digest_bytes();
+            let item_digest = *item.source_digest();
+            #[cfg(test)]
+            REFRESH_KEY_VISITS.with(|visits| visits.set(visits.get() + 1));
             observed
                 .entry(item.key.clone())
                 .and_modify(|digest| {
@@ -2534,6 +2645,7 @@ impl Catalog {
         self.unavailable.remove(id);
         self.rebuild_conflicts();
         self.generation = self.generation.wrapping_add(1);
+        self.installed_at.insert(id.into(), self.generation);
         Ok(())
     }
     /// Whether installing `bytes` of native documents as source `id` stays within
@@ -2564,6 +2676,7 @@ impl Catalog {
         if self.sources.remove(id).is_none() {
             return Err("Unknown native source ID".into());
         }
+        self.installed_at.remove(id);
         self.observed.remove(id);
         self.changed_assertions.remove(id);
         self.seen_assertions.remove(id);
@@ -2584,13 +2697,16 @@ impl Catalog {
     /// source change. Drop all cached dependency outcomes so missing/conflicting peers can recover.
     fn rebuild_conflicts(&mut self) {
         self.rebuild_assertions();
-        let mut known: BTreeMap<&Key, &Value> = BTreeMap::new();
+        // Content must agree everywhere. Publisher notes must agree only between real source
+        // records: a project copy carries no note, so it matches any note on identical content.
+        let mut content = BTreeMap::new();
+        let mut published = BTreeMap::new();
         let mut conflicts: BTreeSet<_> =
             self.observed.values().flat_map(|history| history.iter()).filter(|(_, digest)| digest.is_none()).map(|(key, _)| key.clone()).collect();
         for item in self.sources.iter().filter(|(id, _)| !self.disabled_builtin.contains(*id)).flat_map(|(_, source)| &source.items) {
-            if let Some(previous) = known.insert(&item.key, item.canonical())
-                && previous != item.canonical()
-            {
+            let differs = content.insert(&item.key, item.digest_bytes()).is_some_and(|previous| previous != item.digest_bytes())
+                || (!item.project_copy && published.insert(&item.key, item.source_digest()).is_some_and(|previous| previous != item.source_digest()));
+            if differs {
                 conflicts.insert(item.key.clone());
             }
         }
@@ -2705,6 +2821,17 @@ impl Catalog {
         self.exact(&Reference { library: key.library.clone(), id: key.id.clone(), revision: key.revision }, key.kind)
     }
 
+    /// Read the publisher's note from the registered record at an exact, unambiguous address.
+    /// A project overlay also indexes the project's own copies, which carry no note; whichever
+    /// source id sorts first, such a copy never stands in for the registration's note.
+    fn publisher_change(&self, key: &Key) -> Option<&super::revision_change::Change> {
+        if self.conflicts.contains(key) {
+            return None;
+        }
+        let (source, index) = self.registered_index.as_ref().unwrap_or(&self.index).get(key)?;
+        self.sources.get(source)?.items.get(*index)?.change()
+    }
+
     /// Resolve an exact unambiguous symbol for placement; a stale catalog selection fails explicitly.
     pub fn symbol(&self, library: &str, id: &str, revision: u32) -> Option<Arc<SymbolDefinition>> {
         let conflicts = &self.conflicts;
@@ -2747,11 +2874,9 @@ impl Catalog {
             && source.assertions.iter().all(|(_, assertion)| self.lifecycle_assertion(&assertion.address).is_ok_and(|existing| existing == assertion))
             && source.items.iter().all(|item| {
                 !self.conflicts.contains(&item.key)
-                    && self
-                        .sources
-                        .iter()
-                        .filter(|(id, _)| self.source_available(id))
-                        .any(|(_, existing)| existing.items.iter().any(|other| other.key == item.key && other.canonical() == item.canonical()))
+                    && self.sources.iter().filter(|(id, _)| self.source_available(id)).any(|(_, existing)| {
+                        existing.items.iter().any(|other| other.key == item.key && other.source_digest() == item.source_digest())
+                    })
             })
     }
 
@@ -3137,6 +3262,17 @@ impl Session {
                 )
                 .and_then(|prepared| prepared.in_library(&destination).map(|prepared| prepared.inspect()))
                 .map_err(fail)
+            }
+            PREPARE_CATEGORY_PUBLICATION => {
+                let fail = CommandError::InvalidParams;
+                let category: super::parts::Category = serde_json::from_value(params["category"].clone()).map_err(|e| fail(e.to_string()))?;
+                let documents: Documents = serde_json::from_value(params["documents"].clone()).map_err(|e| fail(e.to_string()))?;
+                let base = params
+                    .get("base_revision")
+                    .and_then(Value::as_u64)
+                    .map(|revision| u32::try_from(revision).map_err(|e| fail(e.to_string())))
+                    .transpose()?;
+                super::category_publication::prepare(&category, &documents, &self.libraries, base).map(|prepared| prepared.inspect()).map_err(fail)
             }
             PREPARE_MODEL_IMPORT => super::model_import::execute(params, &self.libraries).map_err(CommandError::InvalidParams),
             PREPARE_PUBLICATION => {

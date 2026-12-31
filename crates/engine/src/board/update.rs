@@ -23,13 +23,18 @@ std::thread_local! {
 
 /// Explicitly adopt current supported logical inputs before retaining physical removals.
 pub const INITIALIZE_BASELINE: &str = "pcb.initialize_update_baseline";
+/// Largest number of selected removals allowed without confirmation on an unconfigured board.
+pub const DEFAULT_REMOVAL_LIMIT: u32 = 10;
+/// Change the board's removal confirmation threshold in one undo step.
+pub const SET_REMOVAL_LIMIT: &str = "pcb.set_removal_limit";
 mod codec;
 mod commands;
 pub(crate) use codec::BaselineEncoding;
 #[cfg(test)]
 pub(crate) use commands::MAX_PREVIEW_BYTES;
-pub use commands::{APPLY_UPDATE, BoardUpdatePreview, CANCEL_UPDATE, PREVIEW_UPDATE};
-pub(crate) use commands::{CachedPlan, parse_exclude_changes};
+pub use commands::{APPLY_UPDATE, BoardUpdatePreview, CANCEL_UPDATE, PREVIEW_UPDATE, RemovalPart, RemovalSafety};
+pub(crate) use commands::{CachedPlan, parse_exclude_changes, parse_removal_limit};
+mod relink;
 mod selection;
 pub use selection::ChangeChoice;
 
@@ -729,11 +734,26 @@ pub(crate) fn capture_source(project: &Project) -> Result<SourceCapture, crate::
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ComponentChange {
-    Added { component: u64 },
-    Removed { component: u64 },
-    Definition { component: u64 },
-    Package { component: u64 },
-    Mapping { component: u64 },
+    Added {
+        component: u64,
+    },
+    Removed {
+        component: u64,
+    },
+    /// Recover correspondence without replacing the physical footprint.
+    Relinked {
+        previous_part_instance: u64,
+        component: u64,
+    },
+    Definition {
+        component: u64,
+    },
+    Package {
+        component: u64,
+    },
+    Mapping {
+        component: u64,
+    },
 }
 
 impl ComponentChange {
@@ -742,6 +762,7 @@ impl ComponentChange {
         match *self {
             Self::Added { component }
             | Self::Removed { component }
+            | Self::Relinked { component, .. }
             | Self::Definition { component }
             | Self::Package { component }
             | Self::Mapping { component } => component,
@@ -887,11 +908,24 @@ fn promotion(accepted: &NetState, from: &str, proposed: &NetState, to: &str) -> 
     })
 }
 
-/// Shared read-only reconciliation. Only Update PCB goes on to create a selectable plan.
+/// Outstanding changes use the default review, without opt-in designator recovery.
 pub(super) fn reconcile(snapshot: &Project) -> Result<(Arc<Baseline>, Baseline, Preview), crate::CommandError> {
+    let Reconciliation { accepted, proposed, changes, .. } = reconcile_with_relinks(snapshot, false)?;
+    Ok((accepted, proposed, changes))
+}
+
+struct Reconciliation {
+    accepted: Arc<Baseline>,
+    proposed: Baseline,
+    changes: Preview,
+    recovered: BTreeMap<u64, u64>,
+}
+
+/// Shared read-only reconciliation. Only Update PCB goes on to create a selectable plan.
+fn reconcile_with_relinks(snapshot: &Project, relink_by_designator: bool) -> Result<Reconciliation, crate::CommandError> {
     use crate::CommandError;
     let source = capture_source(snapshot)?;
-    let accepted = if let Some(baseline) = &snapshot.board.baseline {
+    let mut accepted = if let Some(baseline) = &snapshot.board.baseline {
         Arc::clone(baseline)
     } else if snapshot.board.footprints().is_empty() {
         let target = snapshot.board_target().ok_or_else(|| CommandError::Unavailable("no physical board is available".into()))?;
@@ -901,9 +935,18 @@ pub(super) fn reconcile(snapshot: &Project) -> Result<(Arc<Baseline>, Baseline, 
             "Initialize the existing board's accepted baseline before previewing changes; its earlier accepted history is unavailable.".into(),
         ));
     };
-    let proposed = Baseline::proposed(snapshot, &Baseline::current_choices(snapshot), source).map_err(CommandError::InvalidParams)?;
-    let changes = preview_for_board(&snapshot.board, &accepted, &proposed).map_err(CommandError::InvalidParams)?;
-    Ok((accepted, proposed, changes))
+    let mut desired = Baseline::current_choices(snapshot);
+    let recovered =
+        if relink_by_designator && !accepted.components.is_empty() { relink::pairs(snapshot, &accepted, &mut desired) } else { BTreeMap::new() };
+    let proposed = Baseline::proposed(snapshot, &desired, source).map_err(CommandError::InvalidParams)?;
+    if !recovered.is_empty() {
+        relink::remap(Arc::make_mut(&mut accepted), &recovered);
+    }
+    let mut changes = preview_for_board(&snapshot.board, &accepted, &proposed).map_err(CommandError::InvalidParams)?;
+    changes
+        .components
+        .extend(recovered.iter().map(|(&previous_part_instance, &component)| ComponentChange::Relinked { previous_part_instance, component }));
+    Ok(Reconciliation { accepted, proposed, changes, recovered })
 }
 
 /// Add placement checks to the logical review. Both the cached preview and

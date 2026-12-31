@@ -10,6 +10,7 @@ use std::fmt;
 
 use pcbcraft_chrome::shortcuts::{self, BackingTooltipExt as _};
 use pcbcraft_chrome::{Tokens, automation, settings};
+use pcbcraft_engine::schematic::QuarterTurn;
 use serde_json::{Value, json};
 
 /// Separate eframe storage key for sparse shortcut overrides, leaving `pcbcraft.preferences`
@@ -60,6 +61,8 @@ pub const VIEW_ZOOM_MODE: &str = "view.zoom_mode";
 pub const SCHEMATIC_ADD_SYMBOL: &str = "schematic.add_symbol";
 pub const SCHEMATIC_ADD_POWER: &str = "schematic.add_power";
 pub const SCHEMATIC_DRAW_WIRE: &str = "schematic.draw_wire";
+/// Shortcut action that starts the Bus tool in the schematic editor.
+pub const SCHEMATIC_DRAW_BUS: &str = "schematic.draw_bus";
 pub const SCHEMATIC_ADD_TEXT: &str = "schematic.add_text";
 pub const SCHEMATIC_ADD_LOCAL_LABEL: &str = "schematic.add_local_label";
 pub const SCHEMATIC_ADD_GLOBAL_LABEL: &str = "schematic.add_global_label";
@@ -68,6 +71,7 @@ pub const SCHEMATIC_ADD_SHEET: &str = "schematic.add_sheet";
 pub const SCHEMATIC_MOVE: &str = "schematic.move";
 pub const SCHEMATIC_GRAB: &str = "schematic.grab";
 pub const SCHEMATIC_ROTATE: &str = "schematic.rotate";
+pub const SCHEMATIC_ROTATE_CW: &str = "schematic.rotate_cw";
 pub const SCHEMATIC_MIRROR_X: &str = "schematic.mirror_x";
 pub const SCHEMATIC_MIRROR_Y: &str = "schematic.mirror_y";
 pub const SCHEMATIC_EDIT: &str = "schematic.edit";
@@ -88,6 +92,10 @@ pub const BOARD_POUR_COPPER: &str = "board.pour_copper";
 pub const BOARD_REMOVE_POURS: &str = "board.remove_pours";
 pub const BOARD_FRONT_LAYER: &str = "board.front_layer";
 pub const BOARD_BACK_LAYER: &str = "board.back_layer";
+/// Board action to select and frame the next matching DRC finding, wrapping at the end.
+pub const BOARD_NEXT_FINDING: &str = "board.next_finding";
+/// Board action to step backward through matching DRC findings, wrapping at the start.
+pub const BOARD_PREVIOUS_FINDING: &str = "board.previous_finding";
 pub const BOARD_NEXT_LAYER: &str = "board.next_layer";
 pub const BOARD_PREV_LAYER: &str = "board.prev_layer";
 pub const BOARD_MOVE: &str = "board.move";
@@ -333,7 +341,10 @@ const fn read_only(id: &'static str, section: &'static str, label: &'static str,
 /// Actions whose default shortcut came after users could save their own, with the scope it applies
 /// in. On load, a saved shortcut of another action that uses such a default keeps it, and the newer
 /// action starts unbound until the chord is free again.
-const NEWER_DEFAULTS: [(&str, Scope); 10] = [
+const NEWER_DEFAULTS: [(&str, Scope); 14] = [
+    (SCHEMATIC_DRAW_BUS, Scope::Schematic),
+    (BOARD_NEXT_FINDING, Scope::Board),
+    (BOARD_PREVIOUS_FINDING, Scope::Board),
     (BOARD_TOGGLE_LOOP_REMOVAL, Scope::Board),
     (BOARD_ROUTE_PAIR, Scope::Board),
     (BOARD_ROUTE_GROUP, Scope::Board),
@@ -344,6 +355,7 @@ const NEWER_DEFAULTS: [(&str, Scope); 10] = [
     (BOARD_GAP_DOWN, Scope::Board),
     (BOARD_ROUTE_CORNERS, Scope::Board),
     (SCHEMATIC_FIND_REPLACE, Scope::Schematic),
+    (SCHEMATIC_ROTATE_CW, Scope::Schematic),
 ];
 
 pub const SHORTCUTS: &[ShortcutSpec] = &[
@@ -377,6 +389,7 @@ pub const SHORTCUTS: &[ShortcutSpec] = &[
     spec(SCHEMATIC_ADD_SYMBOL, "Schematic", "Add symbol", &["A"], Scope::Schematic),
     spec(SCHEMATIC_ADD_POWER, "Schematic", "Place power/ground", &["P"], Scope::Schematic),
     spec(SCHEMATIC_DRAW_WIRE, "Schematic", "Draw wire", &["W"], Scope::Schematic),
+    spec(SCHEMATIC_DRAW_BUS, "Schematic", "Draw bus", &["B"], Scope::Schematic),
     spec(SCHEMATIC_ADD_TEXT, "Schematic", "Place text", &["T"], Scope::Schematic),
     spec(SCHEMATIC_ADD_LOCAL_LABEL, "Schematic", "Place local label", &["L"], Scope::Schematic),
     spec(SCHEMATIC_ADD_GLOBAL_LABEL, "Schematic", "Place global label", &["Ctrl+L"], Scope::Schematic),
@@ -385,6 +398,7 @@ pub const SHORTCUTS: &[ShortcutSpec] = &[
     spec(SCHEMATIC_MOVE, "Schematic", "Move", &["M"], Scope::Schematic),
     spec(SCHEMATIC_GRAB, "Schematic", "Grab", &["G"], Scope::Schematic),
     spec(SCHEMATIC_ROTATE, "Schematic", "Rotate", &["R"], Scope::Schematic),
+    spec(SCHEMATIC_ROTATE_CW, "Schematic", "Rotate clockwise", &["Shift+R"], Scope::Schematic),
     spec(SCHEMATIC_MIRROR_X, "Schematic", "Mirror X", &["X"], Scope::Schematic),
     spec(SCHEMATIC_MIRROR_Y, "Schematic", "Mirror Y", &["Y"], Scope::Schematic),
     spec(SCHEMATIC_EDIT, "Schematic", "Edit fields", &["E"], Scope::Schematic),
@@ -402,6 +416,9 @@ pub const SHORTCUTS: &[ShortcutSpec] = &[
     spec(BOARD_REMOVE_POURS, "Board", "Remove pours", &["Ctrl+B"], Scope::Board),
     spec(BOARD_FRONT_LAYER, "Board", "Front copper layer", &["PageUp"], Scope::Board),
     spec(BOARD_BACK_LAYER, "Board", "Back copper layer", &["PageDown"], Scope::Board),
+    // Browsers reserve F3 for Find next.
+    spec(BOARD_NEXT_FINDING, "Board", "Next finding", if cfg!(target_arch = "wasm32") { &["F8"] } else { &["F3"] }, Scope::Board),
+    spec(BOARD_PREVIOUS_FINDING, "Board", "Previous finding", if cfg!(target_arch = "wasm32") { &["Shift+F8"] } else { &["Shift+F3"] }, Scope::Board),
     spec(BOARD_NEXT_LAYER, "Board", "Next layer", &["Plus"], Scope::Board),
     spec(BOARD_PREV_LAYER, "Board", "Previous layer", &["Minus"], Scope::Board),
     spec(BOARD_MOVE, "Board", "Move", &["M"], Scope::Board),
@@ -1106,6 +1123,16 @@ impl Keymap {
     /// Consume the first pressed key event matching `id` in `ctx`.
     pub fn consume(&self, ctx: &egui::Context, id: &str) -> bool {
         ctx.input_mut(|input| self.consume_in_input(input, id))
+    }
+
+    /// Consume a pressed schematic rotate key: R turns counterclockwise and Shift+R clockwise by
+    /// default. `None` when neither was pressed.
+    pub fn consume_schematic_turn(&self, ctx: &egui::Context) -> Option<QuarterTurn> {
+        if self.consume(ctx, SCHEMATIC_ROTATE_CW) {
+            Some(QuarterTurn::Clockwise)
+        } else {
+            self.consume(ctx, SCHEMATIC_ROTATE).then_some(QuarterTurn::Counterclockwise)
+        }
     }
 
     /// Like [`Self::consume`], but while `typing` (a text editor owns the keyboard) only command
@@ -2450,6 +2477,7 @@ mod tests {
         assert!(!clash(SCHEMATIC_ADD_POWER, LIBRARY_PLACE_PIN_PAD));
         assert!(!clash(BOARD_MOVE, LIBRARY_MOVE));
         assert!(!clash(SCHEMATIC_MOVE, BOARD_MOVE));
+        assert!(!clash(SCHEMATIC_DRAW_BUS, BOARD_POUR_COPPER));
 
         // Same workspace or Everywhere clashes.
         assert!(clash(SCHEMATIC_MOVE, SCHEMATIC_ROTATE));
@@ -2520,6 +2548,17 @@ mod tests {
         assert_eq!(km.bind(BOARD_ROUTE, "J", false), Ok(()));
         km.reset_all();
         assert!(km.custom.is_empty());
+    }
+
+    #[test]
+    fn saved_board_shortcuts_take_priority_over_finding_defaults() {
+        let next = Keymap::default().keys(BOARD_NEXT_FINDING);
+        let previous = Keymap::default().keys(BOARD_PREVIOUS_FINDING);
+        let saved = Keymap::load(&json!({ BOARD_MOVE: next, BOARD_FLIP: previous }));
+        assert_eq!(saved.keys(BOARD_MOVE), next);
+        assert_eq!(saved.keys(BOARD_FLIP), previous);
+        assert!(saved.keys(BOARD_NEXT_FINDING).is_empty());
+        assert!(saved.keys(BOARD_PREVIOUS_FINDING).is_empty());
     }
 
     #[test]
@@ -2670,8 +2709,10 @@ mod tests {
         assert!(!km.matches_key_event(VIEW_GRID_FINER, egui::Key::N, shift));
         assert!(!km.matches_key_event(FILE_SAVE, egui::Key::S, ctrl_shift));
         assert!(!km.matches_key_event(EDIT_SELECT_ALL, egui::Key::A, ctrl_shift));
-        // Non-clashing workspace bindings (Board Shift+R) do not block Schematic R.
-        assert!(km.matches_key_event(SCHEMATIC_ROTATE, egui::Key::R, shift));
+        assert!(!km.matches_key_event(SCHEMATIC_ROTATE, egui::Key::R, shift));
+        assert!(km.matches_key_event(SCHEMATIC_ROTATE_CW, egui::Key::R, shift));
+        // Non-clashing workspace bindings (Board Shift+X) do not block Schematic X.
+        assert!(km.matches_key_event(SCHEMATIC_MIRROR_X, egui::Key::X, shift));
 
         // Ignoring inactive FILE_SAVE_AS preserves the Symbol/Footprint Ctrl+Shift+S Publish alias,
         // while still blocking if another active clashing action is bound to Ctrl+Shift+S.
@@ -3586,6 +3627,19 @@ mod tests {
         assert_eq!(km.bind(LIBRARY_PLACE_LINE, "Equals", false), Ok(()));
         assert_eq!(km.bind(BOARD_MEASURE, "Shift+Equals", false), Ok(()));
         assert_eq!(km.keys(BOARD_PREV_LAYER), vec!["Minus"]);
+    }
+
+    /// Existing schematic bindings win over Draw bus without disturbing board shortcuts.
+    #[test]
+    fn draw_bus_preserves_saved_b_and_respects_workspace_scope() {
+        let saved = Keymap::load(&json!({SCHEMATIC_MOVE: "B"}));
+        let loaded = Keymap::load(&saved.prefs());
+        assert_eq!(loaded.keys(SCHEMATIC_MOVE), ["B"]);
+        assert!(loaded.keys(SCHEMATIC_DRAW_BUS).is_empty());
+        assert_eq!(loaded.keys(BOARD_POUR_COPPER), ["B"]);
+        let defaults = Keymap::load(&json!({}));
+        assert_eq!(defaults.keys(SCHEMATIC_DRAW_BUS), ["B"]);
+        assert_eq!(defaults.keys(BOARD_POUR_COPPER), ["B"]);
     }
 
     /// A newly introduced default must yield to saved bindings in overlapping scopes.

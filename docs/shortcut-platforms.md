@@ -10,8 +10,8 @@ inventories for action-specific gates, gestures and prior desktop observations.
 
 The focused editor owns reused letters, not another pane. Text fields, modal UI
 and active tools can take a key first. An exact active binding takes precedence
-before extra modifiers can be ignored; for example Shift+R turns clockwise on
-PCB and in both definition editors. Project commands do not automatically apply
+before extra modifiers can be ignored; for example Shift+R turns clockwise in the
+schematic, on PCB and in both definition editors. Project commands do not automatically apply
 to library documents: Save means Publish there; New, Open, Save As, Paste Options
 and View commands are inactive there. Assistant commands require desktop Assistant.
 
@@ -84,6 +84,7 @@ and View commands are inactive there. Assistant commands require desktop Assista
 | Add symbol | A | A | text |
 | Place power/ground | P | P | text |
 | Draw wire | W | W | text |
+| Draw bus | B | B | text |
 | Place text | T | T | text |
 | Place local label | L | L | text |
 | Place global label | Ctrl+L | Cmd+L | pass · Off · address bar |
@@ -92,6 +93,7 @@ and View commands are inactive there. Assistant commands require desktop Assista
 | Move | M | M | text |
 | Grab | G | G | text |
 | Rotate | R | R | text |
+| Rotate clockwise | Shift+R | Shift+R | text |
 | Mirror X | X | X | text |
 | Mirror Y | Y | Y | text |
 | Edit fields | E | E | text |

@@ -3,7 +3,9 @@ use crate::{CONNECT_PINS, DELETE_ITEMS, DRAW_WIRE, MOVE_ITEMS, PLACE_FOOTPRINT, 
 use serde_json::json;
 
 mod disconnected;
+mod hierarchy_items;
 mod keep_wires;
+mod sheets;
 
 /// Two components with an authored wire and a footprint exercise every dependent collection.
 fn fixture() -> Session {

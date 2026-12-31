@@ -254,7 +254,7 @@ impl<'a> RouteObstacles<'a> {
         }
         let tie = &self.base.geometry.tie_clearance;
         let mut bridge_net = None;
-        if self.base.geometry.tie_probe_source
+        if self.base.geometry.has_tie_probe_source()
             && !tie.bridges.is_empty()
             && let [net] = members.as_slice()
         {
@@ -269,7 +269,7 @@ impl<'a> RouteObstacles<'a> {
                 if item.mechanical || tie.bridge_members(item).is_some() {
                     continue;
                 }
-                if !tie.proves_net(item, *net) {
+                if !self.base.geometry.tie_probe_unchanged(index) || !tie.proves_net(item, *net) {
                     valid = false;
                     break;
                 }

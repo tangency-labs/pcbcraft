@@ -1414,7 +1414,7 @@ impl Headless {
 /// Run an operation against the supplied session. Its owner controls execution policy.
 /// Window commands and editor inspection fail with a reason instead of silently succeeding,
 /// because a bare session has no window to act on. Clipboard/export queries, provisional
-/// property, annotation and pair previews, relation commands, connection unroute and the KiCad
+/// property, annotation and pair previews, relation commands, unroute commands and the KiCad
 /// import's report retain their result data even when project inspection is suppressed.
 pub(crate) fn call_session(session: &mut Session, method: &str, params: &Value) -> Result<Value, Failure> {
     serve_session(session, method, params, COMMAND_API_VERSION)
@@ -1492,9 +1492,11 @@ fn should_execute_without_inspection(id: &str, params: &Value) -> bool {
                 | pcbcraft_engine::board::route::PLAN_ROUTE
                 | pcbcraft_engine::board::route_quality::ROUTE_QUALITY
                 | pcbcraft_engine::UNROUTE_CONNECTION
+                | pcbcraft_engine::UNROUTE_PART
                 | pcbcraft_engine::ESCAPE_PADS
                 | pcbcraft_engine::FANOUT_PADS
                 | pcbcraft_engine::STITCH_ZONES
+                | pcbcraft_engine::FENCE_ROUTE
                 | pcbcraft_engine::net_classes::INSPECT
                 | pcbcraft_engine::net_classes::RESOLVE
                 | pcbcraft_engine::part_groups::INSPECT
@@ -1550,8 +1552,10 @@ fn should_execute_without_inspection(id: &str, params: &Value) -> bool {
                 | pcbcraft_engine::REPLACE_TRACK_PATH
                 | pcbcraft_engine::SET_PROPERTY
                 | pcbcraft_engine::STRAIGHTEN_TRACKS
+                | pcbcraft_engine::WIDEN_NECKS
                 | pcbcraft_engine::TUNE_TRACK_LENGTH
                 | pcbcraft_engine::TUNE_PAIR_LENGTH
+                | pcbcraft_engine::PROPOSE_PARALLEL_RUN_FIX
                 | pcbcraft_engine::ROUTE_PAIR
                 | pcbcraft_engine::ROUTE_BUNDLE
                 | pcbcraft_engine::board::radius_route::ROUTE_RADIUS
@@ -1588,6 +1592,7 @@ fn should_execute_without_inspection(id: &str, params: &Value) -> bool {
                 | pcbcraft_engine::library::sources::PARSE_QUANTITY
                 | pcbcraft_engine::library::sources::PREPARE_PART_PUBLICATION
                 | pcbcraft_engine::library::sources::PREPARE_PUBLICATION
+                | pcbcraft_engine::library::sources::PREPARE_CATEGORY_PUBLICATION
                 | pcbcraft_engine::library::sources::PREVIEW_PIN_REMAP
                 | pcbcraft_engine::library::sources::PREVIEW_PIN_TABLE
                 | pcbcraft_engine::library::sources::GENERATE_SYMBOL_FROM_PIN_TABLE

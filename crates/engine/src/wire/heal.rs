@@ -334,8 +334,9 @@ impl Edit {
     /// (a newly placed power terminal first captures its named contacts), and a two-pin part
     /// whose pins both lie on one straight run replaces that run between them, except where the run
     /// ends on a pin that `landing` leaves apart. Then moved pins
-    /// connect to the stationary pins they lie on, and moved free points attach to coincident
-    /// pins through `connect_pins`. Errors: an ambiguous contact, a
+    /// connect to the stationary pins they lie on, moved hierarchical labels and sheet pins join
+    /// the wires they land on ([`Self::connect_moved_hierarchy`]), and moved free points attach
+    /// to coincident pins through `connect_pins`. Errors: an ambiguous contact, a
     /// pin that joins two nets unless `landing` accepts it, a two-pin insertion that crosses a branch or meets overlapping wires, and any refusal of
     /// the capture, cut, merge or pin-connection steps.
     ///
@@ -453,6 +454,7 @@ impl Edit {
         if let Some(connections) = connections {
             connections.review(landing)?;
         }
+        self.connect_moved_hierarchy(before)?;
         let moved_ends: Vec<_> = super::junction_changes(&before.junctions, &self.project.junctions)
             .into_iter()
             .filter(|(id, _)| !self.held.contains(id))
@@ -490,9 +492,7 @@ impl Edit {
     /// Store the zero-length wire of [`Self::link_pins`] between pins known to be on different nets.
     fn push_link(&mut self, a: WireEndpoint, b: WireEndpoint, at: Point) -> Result<(), CommandError> {
         self.attachments.check(at)?;
-        if self.project.wires.len() >= MAX_WIRES {
-            return Err(CommandError::CapExceeded("the schematic wire limit has been reached".into()));
-        }
+        crate::limits::check("wires", MAX_WIRES, self.project.wires.len() + 1).map_err(CommandError::CapExceeded)?;
         let ordinal = self.id()?;
         Arc::make_mut(&mut self.project.sheet_mut().wires).push(Wire { ordinal, endpoints: [a.min(b), a.max(b)], bends: None, locked: false });
         Ok(())
@@ -886,9 +886,7 @@ impl Edit {
     /// Allocate one authored drawing route within the wire limit and prefer that gesture
     /// over older branch-free alternatives during local normalization.
     fn push_wire(&mut self, endpoints: [WireEndpoint; 2], path: &[Point]) -> Result<(), CommandError> {
-        if self.project.wires.len() >= MAX_WIRES {
-            return Err(CommandError::CapExceeded("the schematic wire limit has been reached".into()));
-        }
+        crate::limits::check("wires", MAX_WIRES, self.project.wires.len() + 1).map_err(CommandError::CapExceeded)?;
         let ordinal = self.id()?;
         let bends = super::interior(path)?;
         Arc::make_mut(&mut self.project.sheet_mut().wires).push(Wire { ordinal, endpoints, bends: Some(bends), locked: false });
@@ -916,9 +914,7 @@ impl Edit {
             None if path.first() == Some(&at) => return Ok(wire.endpoints[0]),
             None => return Ok(wire.endpoints[1]),
         };
-        if self.project.wires.len() >= MAX_WIRES {
-            return Err(CommandError::CapExceeded("the schematic wire limit has been reached".into()));
-        }
+        crate::limits::check("wires", MAX_WIRES, self.project.wires.len() + 1).map_err(CommandError::CapExceeded)?;
         let node = self.free(at)?;
         let ordinal = self.id()?;
         let wires = Arc::make_mut(&mut self.project.sheet_mut().wires);
@@ -1523,6 +1519,7 @@ impl Project {
         if before.symbols.iter().flat_map(|s| s.terminals()).eq(next.symbols.iter().flat_map(|s| s.terminals()))
             && before.wires.iter().map(|w| (w.ordinal, w.endpoints)).eq(next.wires.iter().map(|w| (w.ordinal, w.endpoints)))
             && !moved_route_meets_marker(before, &next, &touched)
+            && marker_contacts(before) == marker_contacts(&next)
         {
             next.sheet_mut().connectivity = before.connectivity.clone();
         }
@@ -1646,6 +1643,25 @@ impl crate::Session {
 
 #[cfg(test)]
 mod tests;
+
+/// Every pair of a wire marker, such as a net label, and a pin, sheet pin, label or other marker
+/// at the same point. These contacts join nets without a wire, so an edit that changes them
+/// needs a new graph even when every wire keeps its ends. Empty without markers.
+fn marker_contacts(project: &Project) -> BTreeSet<(WireEndpoint, WireEndpoint)> {
+    let mut markers: BTreeMap<(i64, i64), Vec<WireEndpoint>> = BTreeMap::new();
+    for (end, _, at, _) in project.wire_markers() {
+        markers.entry((at.x_nm, at.y_nm)).or_default().push(end);
+    }
+    if markers.is_empty() {
+        return BTreeSet::new();
+    }
+    let others = project.named_contact_endpoints().chain(project.wire_markers().map(|(end, _, at, _)| (end, at)));
+    others
+        .filter_map(|(end, at)| markers.get(&(at.x_nm, at.y_nm)).map(|here| (end, here)))
+        .flat_map(|(end, here)| here.iter().map(move |marker| (*marker, end)))
+        .filter(|(marker, end)| marker != end)
+        .collect()
+}
 
 /// Whether a `touched` wire, by ordinal, whose route `next` changed passes a wire marker, such
 /// as a net label, before or after the edit. A marker joins a route wherever the route lies, not

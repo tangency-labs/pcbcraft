@@ -29,8 +29,9 @@
 - a component table (Capture → Modify → Edit Component Fields) with one row per physical component,
   display-only filter and column sort, and a grouped field or footprint edit that is previewed
   before it is applied as one undo step; agents read the same rows with `part.inspect_fields`.
-- mirror a multi-item selection (symbols, wires, net labels, buses and bus entries) as one undoable edit about the
-  selection center, snapped so pins stay on the grid.
+- rotate a quarter turn or mirror a multi-item selection (symbols, wires, net labels, buses, bus
+  entries, hierarchical labels and sheet pins) as one undoable edit about the selection center,
+  snapped so pins stay on the grid; labels turn their facing and sheet pins stay on their outline.
 - Independently drag reference/value/custom text with per-unit visibility, name display, physical
   size/alignment/rotation, offsets and automatic-layout reset.
 - Local/global net labels with automatic orientation away from snapped pins and upright default
@@ -77,7 +78,8 @@
   chooser for hidden symbols; agents read the same groups with
   [`schematic.check_overlaps`](../automation/board-commands.md#overlapping-symbols).
 - Directional boxes, modifier selection, Ctrl/Cmd+A Select All on the current sheet respecting
-  Selection filters, and group move/delete for components, wires and named-net anchors.
+  Selection filters, and group move/delete for components, wires, named-net anchors,
+  hierarchical sheet symbols with their pins, hierarchical labels and sheet pins.
 - System clipboard copy/cut/paste and duplicate across panes/windows/instances, pinned native
   definitions and package intent, rotation, reference/net-name options and one-step undo.
 - Explicit plain-text conversion to local/global net-label groups.
@@ -254,6 +256,11 @@ reports each conflicting type
 pair, including sheet-local interface conflicts, with navigable endpoints. ERC compares
 [part voltage ratings](../schematic/voltage-ratings.md) with declared net voltages. `schematic.waive_erc_finding` accepts
 [one finding with a reason](../schematic/erc-waivers.md) until what that finding depends on changes.
+ERC also warns about local, global and power-symbol names differing only in case, and the same
+exact name used by local and global labels (`label_names`; bus and hierarchical labels are
+excluded). It can also flag a global label used only once: choose Warning or Error for **Lone
+global label** in the ERC dialog and run again, or set the run's severity through MCP (default
+Ignore). **Show** navigates to the first listed placement.
 The read-only [power tree](../schematic/power-tree.md) (**Analyze → Power Tree**, `schematic.power_tree`)
 follows supplies through converters to loads and shows voltage rating findings beside the parts.
 Independent parent sheet-pin mismatch checks, missing power drivers,
