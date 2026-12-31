@@ -84,6 +84,7 @@ and View commands are inactive there. Assistant commands require desktop Assista
 | Add symbol | A | A | text |
 | Place power/ground | P | P | text |
 | Draw wire | W | W | text |
+| Draw bus | B | B | text |
 | Place text | T | T | text |
 | Place local label | L | L | text |
 | Place global label | Ctrl+L | Cmd+L | pass · Off · address bar |
