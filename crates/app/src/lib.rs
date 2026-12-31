@@ -669,6 +669,8 @@ pub struct PcbApp {
     #[cfg(not(target_arch = "wasm32"))]
     remote_check: live_control::RemoteCheck,
     #[cfg(not(target_arch = "wasm32"))]
+    remote_fabrication: live_control::RemoteFabrication,
+    #[cfg(not(target_arch = "wasm32"))]
     remote_copper: live_control::RemoteCopper,
     #[cfg(not(target_arch = "wasm32"))]
     remote_pair: live_control::RemotePair,
@@ -4795,6 +4797,10 @@ impl PcbApp {
             self.start_remote_check(ctx, request, false);
             return;
         }
+        if self.defer_fabrication(request.body()) {
+            self.start_remote_fabrication(ctx, request, false);
+            return;
+        }
         if self.defer_copper(request.body()) {
             self.start_remote_copper(ctx, request, false);
             return;
@@ -4978,6 +4984,7 @@ impl PcbApp {
         self.discard_stale_package_replacement();
         self.autosave_tick(ctx, now);
         self.poll_remote_check(ctx);
+        self.poll_remote_fabrication(ctx);
         self.poll_remote_copper(ctx);
         self.poll_remote_pair(ctx);
         self.poll_remote_adoption(ctx);
@@ -5116,6 +5123,7 @@ impl PcbApp {
             self.offer_package_replacement();
             self.library_checks.poll(&self.session.libraries().cache_identity());
             self.poll_remote_check(&ctx);
+            self.poll_remote_fabrication(&ctx);
             self.poll_remote_copper(&ctx);
             self.poll_remote_pair(&ctx);
             self.poll_remote_adoption(&ctx);

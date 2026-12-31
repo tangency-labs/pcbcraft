@@ -16548,6 +16548,25 @@
     "pcb.export_fabrication": {
       "params": {
         "additionalProperties": false,
+        "allOf": [
+          {
+            "if": {
+              "properties": {
+                "neutral_net_names": {
+                  "const": true
+                }
+              },
+              "required": [
+                "neutral_net_names"
+              ]
+            },
+            "then": {
+              "properties": {
+                "recipe": false
+              }
+            }
+          }
+        ],
         "if": {
           "required": [
             "recipe"
@@ -16971,6 +16990,9 @@
               "zip"
             ],
             "type": "string"
+          },
+          "neutral_net_names": {
+            "type": "boolean"
           },
           "recipe": {
             "format": "uuid",

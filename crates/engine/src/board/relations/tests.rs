@@ -2234,6 +2234,14 @@ fn a_eco_compat_exact_base_command_contracts() {
                 let params = now["params"].as_object_mut().unwrap();
                 assert_eq!(params.remove("if"), Some(json!({"required": ["recipe"]})));
                 assert_eq!(params.remove("then"), Some(json!({"properties": {"configuration": {"type": "null"}}})));
+                assert_eq!(
+                    params.remove("allOf"),
+                    Some(json!([{
+                        "if": {"properties": {"neutral_net_names": {"const": true}}, "required": ["neutral_net_names"]},
+                        "then": {"properties": {"recipe": false}}
+                    }]))
+                );
+                assert!(params["properties"].as_object_mut().unwrap().remove("neutral_net_names").is_some());
             }
             // The saved export settings take the same optional test netlist switch (#1425).
             crate::SET_OUTPUT_RECIPE => {

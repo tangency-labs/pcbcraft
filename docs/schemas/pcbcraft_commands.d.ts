@@ -3223,6 +3223,7 @@ export interface CommandSignatures {
       "gerber_layers"?: Array<string>;
     })));
     "format"?: "zip";
+    "neutral_net_names"?: boolean;
     "recipe"?: string;
     "skip_unfitted_paste"?: boolean;
     "variant"?: (null | string);

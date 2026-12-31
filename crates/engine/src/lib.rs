@@ -3035,6 +3035,10 @@ impl Command {
             schema["dependentRequired"] = json!({"positive_suffix":["negative_suffix"], "negative_suffix":["positive_suffix"]});
         }
         if self.id == EXPORT_FABRICATION {
+            schema["allOf"] = json!([{
+                "if": {"properties": {"neutral_net_names": {"const": true}}, "required": ["neutral_net_names"]},
+                "then": {"properties": {"recipe": false}}
+            }]);
             schema["if"] = json!({"required": ["recipe"]});
             schema["then"] = json!({"properties": {"configuration": {"type": "null"}}});
         }
@@ -8656,6 +8660,12 @@ evaluates one width or gap trial; returns one status, the method block, the cove
                 required: false,
                 summary: "Optional saved output recipe UUID for a captured run (cannot be combined with configuration)",
                 kind: ParamKind::OutputRecipeId,
+            },
+            Param {
+                name: "neutral_net_names",
+                required: false,
+                summary: "Replace nonempty copper net names with neutral numbers; not supported with a saved recipe",
+                kind: ParamKind::Flag,
             },
             Param {
                 name: "format",
@@ -15165,6 +15175,9 @@ fn check_params(command: &Command, params: &Value) -> Result<(), CommandError> {
         if let Some(value) = declared_value(command, param, given)? {
             check_param_value(command, param, value)?;
         }
+    }
+    if command.id == EXPORT_FABRICATION && given.get("recipe").is_some() && given.get("neutral_net_names").and_then(Value::as_bool) == Some(true) {
+        return Err(CommandError::InvalidParams("neutral_net_names is not supported when running a saved output recipe".into()));
     }
     Ok(())
 }
