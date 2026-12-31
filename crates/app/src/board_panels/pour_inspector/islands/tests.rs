@@ -2288,3 +2288,33 @@ fn floating_split_warning_legend_stays_clear_of_focused_small_patch_normal_and_m
     native_cam.set_uncovered(narrow_canvas, narrow_clear);
     assert!(native_cam.frame_bounds(egui::Rect::from_center_size(egui::pos2(0.0, 0.0), egui::vec2(16.0, 16.0))));
 }
+
+/// 18. A pour island jump keeps the camera when the layout changes later, although an earlier
+///     DRC finding still has focus. Focusing a finding again lets DRC follow the layout.
+#[test]
+fn island_jump_keeps_the_camera_from_an_earlier_finding_when_the_layout_changes() {
+    let (mut h, _, _, _) = mixed_multilayer_board();
+    let target = h.state().session.project().unwrap().board_target().unwrap();
+    run_drc_to_completion(&mut h);
+    let at = h.state().views.active.board.drc.report().unwrap().violations[0].at;
+    h.state_mut().focus_drc_finding(at, target, 0);
+    h.run();
+    assert_eq!(h.state().views.active.board.drc.focused(), Some(0));
+    assert!(h.state().views.active.board.drc.follows_layout());
+
+    let entry = h.state().views.active.board.pour_inspector.island_entries()[0].clone();
+    assert!(h.state_mut().focus_pour_island(entry.target.clone(), true));
+    h.run();
+    assert_island_projected_outside_cards(&h, &entry);
+    let framed = h.state().views.active.camera.saved_state();
+
+    let size = h.ctx.content_rect().size();
+    h.set_size(size + egui::vec2(240.0, 0.0));
+    h.run();
+    assert_eq!(h.state().views.active.board.drc.focused(), Some(0), "the finding keeps its focus");
+    assert_eq!(h.state().views.active.camera.saved_state(), framed, "a wider window must not pull the view back to the finding");
+    assert_eq!(h.state().views.active.board.pour_inspector.focused_island.as_ref(), Some(&entry.target));
+
+    h.state_mut().focus_drc_finding(at, target, 0);
+    assert!(h.state().views.active.board.drc.follows_layout());
+}
