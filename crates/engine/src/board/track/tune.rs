@@ -738,6 +738,15 @@ fn check_clear(placed: &Placed<'_>, plan: &meander::Meander) -> Result<(), Comma
     Ok(())
 }
 
+/// The shape of the bumps, chamfered when not given. Refuses `chamfer_nm` beside round ones.
+pub(super) fn corners(params: &Value) -> Result<Corners, CommandError> {
+    let corners: Corners = params.get("corners").map(|_| param(params, "corners")).transpose()?.unwrap_or_default();
+    if corners == Corners::Round && params.get("chamfer_nm").is_some_and(|cut| !cut.is_null()) {
+        return Err(CommandError::InvalidParams("chamfer_nm goes with corners chamfer; round bumps take their radius from the spacing".into()));
+    }
+    Ok(corners)
+}
+
 /// The `near_nm` that the `fit` layout puts its bumps closest to. Refuses it with another layout, and
 /// `at_most` with `fit`, which looks for the height that reaches a given length.
 pub(super) fn fit_near(params: &Value, at_most: bool) -> Result<Option<i64>, CommandError> {
@@ -823,10 +832,7 @@ pub(crate) fn plan(source: &crate::board::work::Source, params: &Value) -> Resul
     };
     let side: Side = params.get("side").map(|_| param(params, "side")).transpose()?.unwrap_or_default();
     let layout: Layout = params.get("layout").map(|_| param(params, "layout")).transpose()?.unwrap_or_default();
-    let corners: Corners = params.get("corners").map(|_| param(params, "corners")).transpose()?.unwrap_or_default();
-    if corners == Corners::Round && present("chamfer_nm") {
-        return Err(CommandError::InvalidParams("chamfer_nm goes with corners chamfer; round bumps take their radius from the spacing".into()));
-    }
+    let corners = corners(params)?;
     let mut spec = Spec {
         start: track.start,
         end: track.end,

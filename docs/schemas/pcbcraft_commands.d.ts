@@ -6084,6 +6084,7 @@ export interface CommandSignatures {
     "board"?: string;
     "bump_pitch_nm"?: number;
     "chamfer_nm"?: number;
+    "corners"?: ("chamfer" | "round");
     "dry_run"?: boolean;
     "expected_revision": number;
     "group"?: string;

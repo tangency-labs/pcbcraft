@@ -61,8 +61,8 @@ commands from the canvas.
   is a common rule of thumb against that, not a guarantee; check critical nets with a field
   solver or simulation. An explicit `spacing_nm` always wins.
 - `corners` is `chamfer` (default) for rectangular bumps with 45° corners, or `round` for bumps
-  that end in half circles; see [Geometry](#geometry). The canvas tool uses `round` for a
-  single track.
+  that end in half circles; see [Geometry](#geometry). The canvas tool uses `round`, or `chamfer`
+  on a board with teardrops.
 - `chamfer_nm`, with `corners: "chamfer"` only, is the length of each 45° corner cut along the two legs it joins, from 1 nm to
   half of width plus spacing. Omitted, it is half.
 - `bump_pitch_nm` is the distance from one bump to the next along the segment. With it the bumps
@@ -293,9 +293,10 @@ tracks are replaced in one undo step and keep the pair's gap through every bump.
   - `group` with `member`: the pair's own `{"kind": "pair", "pair": <uuid>}` member of that
     group, tuned to the group's target with the same checks and refusals as
     [a net or path member](#tuning-to-a-matching-group).
-- `amplitude_max_nm`, `amplitude_min_nm`, `at_most`, `chamfer_nm`, `layout` and `near_nm` work as for one
+- `amplitude_max_nm`, `amplitude_min_nm`, `at_most`, `corners`, `chamfer_nm`, `layout` and `near_nm` work as for one
   track, on the pair's centerline and its side-by-side stretch. The pair counts as one track as wide as its copper, two widths plus the
-  gap, so the minimum amplitude is that width plus the spacing plus one corner cut.
+  gap, so the minimum amplitude of chamfered bumps is that width plus the spacing plus one corner cut,
+  and the half circle of a round bump is that width plus the spacing across, on the centerline.
 - `spacing_nm` is the edge-to-edge gap between neighbouring legs of the meander, from the outer
   track of one leg to the outer track of the next, which are always tracks of the same net.
   Omitted, it is the larger, over the pair's two nets, of the clearance rule between the net and
@@ -306,7 +307,9 @@ tracks are replaced in one undo step and keep the pair's gap through every bump.
 
 The meander is planned on the centerline between the two tracks. Each track follows it at half
 the pitch to its side, with every corner at the mitre point of its two offset lines, so the
-inner and the outer track of each 45° corner stay exactly one pitch apart. Offset vertices
+inner and the outer track of each 45° corner stay exactly one pitch apart. With `corners: "round"`
+both tracks follow the centerline's arcs around the same centers, one with a larger and one with a
+smaller radius; the inner radius is half the track width plus half the spacing. Offset vertices
 round to whole nanometres away from the centerline. Where rounding at other angles would still
 tilt a segment toward the other track, the negative track moves out a whole nanometre at a time,
 so the two tracks are never closer, centre to centre, than the original tracks' distance rounded
@@ -322,10 +325,10 @@ the overlap is wrong; a side-by-side stretch too short for one bump is named as 
 and prefixed by the track it would reach from.
 
 The reply carries `revision` and `tune_pair_length`: `pair`, `name`, `layer`, `width_nm`,
-`gap_nm`, `side`, `layout`, `bumps`, `amplitude_nm`, `pitch_nm`, `bump_pitch_nm`, `chamfer_nm`, `spacing_nm`,
+`gap_nm`, `side`, `layout`, `bumps`, `amplitude_nm`, `pitch_nm`, `bump_pitch_nm`, `corners`, `chamfer_nm` or `radius_nm` (the centerline's), `spacing_nm`,
 `spacing_from`, the meandered `run` on the centerline (`start`, `end`, `length_nm`),
 `requested_added_nm`, `added_nm` (the mean of both tracks) and `error_nm`, `positive` and
-`negative` with each `track`, its `added_nm` and its new path as `points`, `skew_added_nm` (positive minus negative), and
+`negative` with each `track`, its `added_nm` and its new path as `points` and `arcs`, `skew_added_nm` (positive minus negative), and
 `length` for a target or group: `scope` (`pair` or `group_member`), the mean's `before_nm`,
 `target_nm`, `after_nm` and `error_nm`, each side's `before_nm` and `after_nm`, and `skew_nm`
 `before` and `after`, with `matching_group` for a group. The mean's `after_nm` is the mean of
@@ -400,7 +403,7 @@ tool and its options are live MCP targets: `toolbar:Route:menu:Tune length`,
 
 ## Not yet
 
-Half circles in a differential pair's meander. Tuning several
+Tuning several
 segments at once, skew tuning within a pair, editing or removing a meander afterwards, and
 crosstalk rules between a meander and other signals are later slices. Matching a signal path by
 delay, including package pin delays, rather than by length is also later work.

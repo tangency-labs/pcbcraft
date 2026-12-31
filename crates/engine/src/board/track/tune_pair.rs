@@ -7,7 +7,10 @@
 //! meander keep the spacing between the pair's outer edges. Each track then follows that
 //! centerline at half the pitch to its side, with its corners at the mitre points
 //! ([`super::pair_route::geometry::mitres`]), so it stays exactly one half pitch from every
-//! centerline segment and the gap holds through inner and outer corners alike.
+//! centerline segment and the gap holds through inner and outer corners alike. With round bumps
+//! each track follows the centerline's arcs with arcs around the same centers, half the pitch
+//! larger or smaller. The inner radius is half the track width plus half the spacing, so it never
+//! vanishes.
 //!
 //! A bump turns left as often as right, so an offset track gains exactly the centerline's
 //! added length: the outer track of one corner is the inner track of its partner corner. The
@@ -22,12 +25,13 @@
 //! projection onto the track's own line, or by the track's own end when that lies within
 //! [`SNAP_NM`], so a path joins its unchanged ends without a short kink. This is plain plane
 //! geometry; no other tool's code is used.
-use super::meander::{self, Corners, Layout, Side, Spec};
+use super::meander::{self, Corners, Layout, Meander, PathArc, Side, Spec};
 use super::pair_route::geometry;
 use super::tune::{self as single, TunePlan};
 use super::*;
 use crate::{
     board::{
+        arc::Direction,
         clearance,
         matching_groups::{self, Member},
         power::voltage_drop::graph::BoardCopper,
@@ -301,6 +305,46 @@ fn away_from(value: f64, from: f64) -> i64 {
 /// offset position.
 type OffsetVertex = ((f64, f64), (f64, f64));
 
+/// A track's new path: its vertices, and the pieces of it that are arcs.
+struct LanePath {
+    points: Vec<Point>,
+    arcs: Vec<PathArc>,
+}
+
+impl LanePath {
+    /// The path's centerline length in nanometres.
+    fn length(&self) -> f64 {
+        meander::path_length(&self.points, &self.arcs)
+    }
+}
+
+/// The left unit normal of a round meander's centerline at each vertex, which every arc there meets
+/// at a right angle. A vertex between two straight pieces takes the normal of the first.
+fn round_normals(plan: &Meander) -> Vec<geometry::Vector> {
+    let mut sums = vec![(0., 0.); plan.points.len()];
+    for arc in &plan.arcs {
+        // The center of a counterclockwise arc lies to the left of its path.
+        let turn = if arc.direction == Direction::Counterclockwise { -1. } else { 1. };
+        for vertex in [arc.segment, arc.segment + 1] {
+            let (x, y) = geometry::direction(arc.center, plan.points[vertex]);
+            sums[vertex].0 += turn * x;
+            sums[vertex].1 += turn * y;
+        }
+    }
+    let last = plan.points.len() - 1;
+    (0..=last)
+        .map(|vertex| {
+            let (x, y): geometry::Vector = sums[vertex];
+            let length = x.hypot(y);
+            if length > 0. {
+                return (x / length, y / length);
+            }
+            let from = vertex.saturating_sub(1);
+            geometry::left_normal(geometry::direction(plan.points[from], plan.points[from + 1]))
+        })
+        .collect()
+}
+
 /// The new path of one track: from its own end before the run, through `offset` (the meandered
 /// centerline's vertices offset to this track's side, in the positive track's direction), to its
 /// own end after the run, in the track's own start-to-end order. Every vertex is rounded away
@@ -308,8 +352,10 @@ type OffsetVertex = ((f64, f64), (f64, f64));
 /// run's straight lead-in and lead-out, so each is replaced by its projection onto the track's
 /// own line, or by the track's own end when the projection lies within [`SNAP_NM`] of it: the
 /// path then starts and ends exactly at the track's ends and leaves them along the track's own
-/// line, without a short odd-angle segment.
-fn lane_path(track: &Track, run: &Run, offset: &[OffsetVertex]) -> Vec<Point> {
+/// line, without a short odd-angle segment. `arcs` are the centerline's curved pieces, by their
+/// place in `offset`, with their centers on the board; the track's arcs go around the same centers.
+/// Fails when an arc does not fit the nanometre grid.
+fn lane_path(track: &Track, run: &Run, offset: &[OffsetVertex], arcs: &[PathArc]) -> Result<LanePath, String> {
     let along_track = geometry::direction(track.start, track.end);
     let forward = geometry::dot(along_track, run.direction) >= 0.;
     let (low, high) = if forward { (track.start, track.end) } else { (track.end, track.start) };
@@ -320,26 +366,54 @@ fn lane_path(track: &Track, run: &Run, offset: &[OffsetVertex]) -> Vec<Point> {
         let on_line = round((centre, (sx + along * along_track.0, sy + along * along_track.1)));
         if geometry::distance(on_line, own) <= SNAP_NM { own } else { on_line }
     };
-    let mut points = Vec::with_capacity(offset.len() + 2);
-    points.push(low);
-    if let [first, inner @ .., last] = offset {
-        points.push(end(*first, low));
-        points.extend(inner.iter().copied().map(round));
-        points.push(end(*last, high));
+    let mut points: Vec<Point> = Vec::with_capacity(offset.len() + 2);
+    // For each vertex, the curved piece that leaves it.
+    let mut leaving: Vec<Option<&PathArc>> = Vec::with_capacity(offset.len() + 2);
+    // A piece without length is dropped with the arc it had.
+    let mut add = |point: Point, arc| {
+        if points.last() == Some(&point) {
+            leaving.pop();
+        } else {
+            points.push(point);
+        }
+        leaving.push(arc);
+    };
+    let curved: BTreeMap<usize, &PathArc> = arcs.iter().map(|arc| (arc.segment, arc)).collect();
+    add(low, None);
+    for (vertex, &at) in offset.iter().enumerate() {
+        let point = if vertex == 0 {
+            end(at, low)
+        } else if vertex + 1 == offset.len() {
+            end(at, high)
+        } else {
+            round(at)
+        };
+        add(point, curved.get(&vertex).copied());
     }
-    points.push(high);
-    points.dedup();
+    add(high, None);
+    let mut placed = Vec::with_capacity(arcs.len());
+    for (segment, pair) in points.windows(2).enumerate() {
+        if let Some(arc) = leaving[segment] {
+            placed.push(PathArc { segment, center: meander::grid_center(pair[0], pair[1], arc.center)?, direction: arc.direction });
+        }
+    }
     if !forward {
         points.reverse();
+        placed.reverse();
+        for arc in &mut placed {
+            *arc = PathArc { segment: points.len() - 2 - arc.segment, center: arc.center, direction: arc.direction.flipped() };
+        }
     }
-    points
+    Ok(LanePath { points, arcs: placed })
 }
 
-/// The shortest centre-to-centre distance between any segment of `a` and any segment of `b`.
-fn closest_approach(a: &[Point], b: &[Point]) -> f64 {
-    let line = |pair: &[Point]| PadContour::capsule(pair[0], pair[1], 0.);
-    let others: Vec<PadContour> = b.windows(2).map(line).collect();
-    a.windows(2).map(line).flat_map(|segment| others.iter().map(move |other| segment.gap(other))).fold(f64::INFINITY, f64::min)
+/// The shortest centre-to-centre distance between any piece of `a` and any piece of `b`, two tracks
+/// on `layer`. Fails for an arc that does not resolve.
+fn closest_approach(a: &LanePath, b: &LanePath, layer: Uuid) -> Result<f64, CommandError> {
+    let [ours, others] = [a, b].map(|path| single::outlines(&path.points, &path.arcs, layer, MIN_WIDTH_NM));
+    let (ours, others) = (ours?, others?);
+    let gap = ours.iter().flat_map(|piece| others.iter().map(move |other| piece.gap(other))).fold(f64::INFINITY, f64::min);
+    Ok(gap + MIN_WIDTH_NM as f64)
 }
 
 /// Refuse a new track path whose bumps come within clearance of another net's copper, within
@@ -353,7 +427,7 @@ fn check_lane(
     view: BoardView<'_>,
     query: &clearance::ClearanceQuery,
     lane: &Lane,
-    points: &[Point],
+    path: &LanePath,
     pair_indexes: [usize; 2],
     spacing_nm: i64,
 ) -> Result<(), CommandError> {
@@ -363,21 +437,24 @@ fn check_lane(
         query.probe(&source.contour, &source.layers, Some(lane.index))?.decisions.iter().filter(|d| d.touches).map(|d| d.second).collect();
     let outline = view.outline_edges();
     let baseline = query.authority().rules().values;
-    if let Some(joined) =
-        single::left_behind(query, &touching, |index| pair_indexes.contains(&index), &single::outlines(points, &[], track.layer, track.width_nm)?)
-    {
+    let pieces = single::outlines(&path.points, &path.arcs, track.layer, track.width_nm)?;
+    if let Some(joined) = single::left_behind(query, &touching, |index| pair_indexes.contains(&index), &pieces) {
         return Err(CommandError::InvalidParams(format!(
             "{} joins the {} track partway along, and its meander would lift the track off it; change side or tune another run",
             single::describe(view, &query.objects()[joined]),
             lane.role
         )));
     }
-    for pair in points.windows(2).filter(|pair| !single::on_line(track.start, track.end, pair)) {
-        let contour = PadContour::capsule(pair[0], pair[1], track.width_nm as f64 / 2.);
+    // An arc is never the track's own copper, even where both its ends are on the line.
+    let bumps = pieces
+        .iter()
+        .zip(path.points.windows(2))
+        .filter(|(piece, pair)| piece.arc_geometry().is_some() || !single::on_line(track.start, track.end, pair));
+    for (contour, _) in bumps {
         // Both original tracks leave the candidate set before contacted memberships are
         // combined, so a bump crossing the other side's old track does not merge its net into
         // the probe and report a short against copper that stays.
-        let probe = query.probe_membership_excluding(&contour, &[track.layer], &lane.nets, |index| pair_indexes.contains(&index))?;
+        let probe = query.probe_membership_excluding(contour, &[track.layer], &lane.nets, |index| pair_indexes.contains(&index))?;
         // The edge clearance is the net class's when it has one, as in DRC.
         let edge_clearance = probe.probe_rules.as_ref().map_or(baseline, |applied| applied.hard_values(baseline)).edge_clearance_nm;
         if let Some(decision) = single::blocking(query, &probe.decisions, &lane.nets) {
@@ -403,7 +480,7 @@ fn check_lane(
             if decision.touches
                 && touching.contains(&decision.second)
                 && !single::joins_through(object)
-                && single::meets_elsewhere(&source.contour, &contour, object, track.width_nm)
+                && single::meets_elsewhere(&source.contour, contour, object, track.width_nm)
             {
                 return Err(CommandError::InvalidParams(format!(
                     "the {} track's meander would touch {} away from where the track joins it, making a second route; lower amplitude_max_nm, change side or tune another run",
@@ -412,7 +489,7 @@ fn check_lane(
                 )));
             }
         }
-        for other in query.candidates_within(&contour, &[track.layer], spacing_nm as f64)? {
+        for other in query.candidates_within(contour, &[track.layer], spacing_nm as f64)? {
             let object = &query.objects()[other];
             if pair_indexes.contains(&other) || touching.contains(&other) || lane.nets.len() != 1 || object.intended_nets != lane.nets {
                 continue;
@@ -426,7 +503,7 @@ fn check_lane(
                 )));
             }
         }
-        if !outline.allows_copper(&contour, edge_clearance) {
+        if !outline.allows_copper(contour, edge_clearance) {
             return Err(CommandError::InvalidParams(format!(
                 "the {} track's meander would leave the board or come within the {edge_clearance} nm edge clearance",
                 lane.role
@@ -501,6 +578,7 @@ pub(crate) fn plan(source: &Source, params: &Value) -> Result<TunePlan, CommandE
     };
     let side: Side = params.get("side").map(|_| param(params, "side")).transpose()?.unwrap_or_default();
     let layout: Layout = params.get("layout").map(|_| param(params, "layout")).transpose()?.unwrap_or_default();
+    let corners = single::corners(params)?;
     // The centerline is planned in a local frame: x along the positive track from the run's
     // start, y across it with y growing to the right, as the meander planner draws a segment from
     // the origin along +x.
@@ -510,7 +588,7 @@ pub(crate) fn plan(source: &Source, params: &Value) -> Result<TunePlan, CommandE
         end: Point { x_nm: run_nm, y_nm: 0 },
         width_nm: width_nm + pitch_nm.round() as i64,
         spacing_nm: spacing,
-        corners: Corners::Chamfer,
+        corners,
         chamfer_nm: params.get("chamfer_nm").map(|_| param(params, "chamfer_nm")).transpose()?,
         amplitude_min_nm: params.get("amplitude_min_nm").map(|_| param(params, "amplitude_min_nm")).transpose()?,
         amplitude_max_nm: param(params, "amplitude_max_nm")?,
@@ -553,17 +631,22 @@ pub(crate) fn plan(source: &Source, params: &Value) -> Result<TunePlan, CommandE
     // One height: its centerline meander and both tracks' new paths, checked.
     let attempt = |spec: &Spec| -> Result<_, CommandError> {
         let plan = meander::plan(spec).map_err(stretch)?;
-        let mitres = geometry::mitres(&plan.points);
+        let round = corners == Corners::Round;
+        let mitres = if round { round_normals(&plan) } else { geometry::mitres(&plan.points) };
+        // The inner track of a round bump always keeps a radius.
+        let bends = |left: f64| if round { Ok(()) } else { geometry::check_bends(&plan.points, &mitres, left, 2.) };
         for left in [pitch_nm / 2., -pitch_nm / 2.] {
-            geometry::check_bends(&plan.points, &mitres, left, 2.).map_err(|tight| {
+            bends(left).map_err(|tight| {
                 CommandError::InvalidParams(format!(
                     "the corner cut is too small for the pair: the inner track would vanish at meander segment {} ({} nm, needs {} nm); raise chamfer_nm or leave it unset",
                     tight.segment, tight.length_nm, tight.needed_nm
                 ))
             })?;
         }
-        // Each vertex moves to the mitre point `left` to the left of the centerline; `lane_path`
-        // rounds it away from the centerline vertex.
+        let arcs: Vec<PathArc> =
+            plan.arcs.iter().map(|arc| PathArc { center: to_board(arc.center.x_nm as f64, arc.center.y_nm as f64), ..*arc }).collect();
+        // Each vertex moves `left` to the left of the centerline, to the mitre point or along the
+        // arcs' radius; `lane_path` rounds it away from the centerline vertex.
         let offset = |left: f64| -> Vec<OffsetVertex> {
             plan.points
                 .iter()
@@ -579,28 +662,32 @@ pub(crate) fn plan(source: &Source, params: &Value) -> Result<TunePlan, CommandE
         // Rounding can tilt a segment of either track toward the other by a fraction of a
         // nanometre, so the negative track moves out a whole nanometre at a time until the two new
         // paths are nowhere closer than the original tracks, rounded down to a whole nanometre.
-        let positive_path = lane_path(&lanes[0].track, &run, &offset(-run.offset_nm / 2.));
+        let path = |lane: &Lane, left: f64| lane_path(&lane.track, &run, &offset(left), &arcs).map_err(CommandError::InvalidParams);
+        let positive_path = path(&lanes[0], -run.offset_nm / 2.)?;
         let floor_nm = run.least_pitch_nm.floor();
         let mut negative_path = None;
         for widened in 0..=MAX_WIDENING_NM {
             let left = run.offset_nm / 2. + run.offset_nm.signum() * widened as f64;
-            if geometry::check_bends(&plan.points, &mitres, left, 2.).is_err() {
+            if bends(left).is_err() {
                 break;
             }
-            let path = lane_path(&lanes[1].track, &run, &offset(left));
-            if closest_approach(&positive_path, &path) >= floor_nm - 1e-6 {
+            let path = path(&lanes[1], left)?;
+            if closest_approach(&positive_path, &path, lanes[0].track.layer)? >= floor_nm - 1e-6 {
                 negative_path = Some(path);
                 break;
             }
         }
         let negative_path = negative_path.ok_or_else(|| {
             CommandError::InvalidParams(format!(
-                "rounding the meander to whole nanometres would bring the two tracks closer than their {floor_nm:.0} nm centre-to-centre distance; change amplitude_max_nm, chamfer_nm or the spacing"
+                "rounding the meander to whole nanometres would bring the two tracks closer than their {floor_nm:.0} nm centre-to-centre distance; change amplitude_max_nm, the corners or the spacing"
             ))
         })?;
         let paths = [positive_path, negative_path];
-        if let Some(path) = paths.iter().find(|path| path.len() > MAX_PATH_POINTS) {
-            return Err(CommandError::InvalidParams(format!("the meander needs {} path points; a path holds at most {MAX_PATH_POINTS}", path.len())));
+        if let Some(path) = paths.iter().find(|path| path.points.len() > MAX_PATH_POINTS) {
+            return Err(CommandError::InvalidParams(format!(
+                "the meander needs {} path points; a path holds at most {MAX_PATH_POINTS}",
+                path.points.len()
+            )));
         }
         let pair_indexes = [lanes[0].index, lanes[1].index];
         for (lane, path) in lanes.iter().zip(&paths) {
@@ -616,8 +703,9 @@ pub(crate) fn plan(source: &Source, params: &Value) -> Result<TunePlan, CommandE
     drop(query);
 
     let dry_run = params["dry_run"].as_bool() == Some(true);
+    let side_run = |i: usize| json!({"tracks": [tracks[i]], "points": paths[i].points, "arcs": paths[i].arcs});
     let mut replace = json!({
-        "runs": [{"tracks": [tracks[0]], "points": paths[0]}, {"tracks": [tracks[1]], "points": paths[1]}],
+        "runs": [side_run(0), side_run(1)],
         "dry_run": dry_run,
     });
     for key in ["board", "expected_revision"] {
@@ -625,7 +713,7 @@ pub(crate) fn plan(source: &Source, params: &Value) -> Result<TunePlan, CommandE
             replace[key] = value.clone();
         }
     }
-    let added: [f64; 2] = [0, 1].map(|i| meander::polyline_length(&paths[i]) - geometry::distance(lanes[i].track.start, lanes[i].track.end));
+    let added: [f64; 2] = [0, 1].map(|i| paths[i].length() - geometry::distance(lanes[i].track.start, lanes[i].track.end));
     let mean_added = (added[0] + added[1]) / 2.;
     let length = baseline.map(|baseline| {
         let after = |before: Option<i64>, added: f64| before.map(|before| (before as f64 + added).round() as i64);
@@ -648,7 +736,7 @@ pub(crate) fn plan(source: &Source, params: &Value) -> Result<TunePlan, CommandE
         length
     });
     // Each side's new path, so a live preview can draw exactly what the replacement places.
-    let side_report = |i: usize| json!({"track": tracks[i], "added_nm": added[i].round() as i64, "points": paths[i]});
+    let side_report = |i: usize| json!({"track": tracks[i], "added_nm": added[i].round() as i64, "points": paths[i].points, "arcs": paths[i].arcs});
     let report = json!({
         "dry_run": dry_run,
         "pair": pair.id,
@@ -662,7 +750,9 @@ pub(crate) fn plan(source: &Source, params: &Value) -> Result<TunePlan, CommandE
         "amplitude_nm": {"min": plan.amplitude_nm.0, "max": plan.amplitude_nm.1},
         "pitch_nm": plan.pitch_nm,
         "bump_pitch_nm": plan.bump_pitch_nm,
-        "chamfer_nm": plan.chamfer_nm,
+        "corners": corners,
+        "chamfer_nm": (corners == Corners::Chamfer).then_some(plan.chamfer_nm),
+        "radius_nm": (corners == Corners::Round).then_some(plan.chamfer_nm),
         "spacing_nm": spacing,
         "spacing_from": spacing_from,
         "run": {"start": to_board(0., 0.), "end": to_board(run_nm as f64, 0.), "length_nm": run_nm},

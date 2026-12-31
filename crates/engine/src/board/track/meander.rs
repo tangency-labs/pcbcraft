@@ -231,6 +231,20 @@ pub fn path_length(points: &[Point], arcs: &[PathArc]) -> f64 {
     polyline_length(points) + curved.sum::<f64>()
 }
 
+/// The grid point close to `ideal` from which `from` and `to`, the ends of an arc, are most nearly
+/// equally far. Fails when no arc around such a point joins both ends.
+pub(super) fn grid_center(from: Point, to: Point, ideal: Point) -> Result<Point, String> {
+    let distance = |a: Point, b: Point| ((a.x_nm - b.x_nm) as f64).hypot((a.y_nm - b.y_nm) as f64);
+    (-2..=2)
+        .flat_map(|dx| (-2..=2).map(move |dy| Point { x_nm: ideal.x_nm + dx, y_nm: ideal.y_nm + dy }))
+        .filter(|&center| validate_arc_geometry(center, from, to).is_ok())
+        .min_by(|&a, &b| {
+            let miss = |center| (distance(center, from) - distance(center, to)).abs() + distance(center, ideal) / 4.;
+            miss(a).total_cmp(&miss(b))
+        })
+        .ok_or_else(|| "a half circle of the meander does not fit the nanometre grid; use a larger spacing".to_owned())
+}
+
 /// A path being drawn in whole nanometres. An arc that ends where the next begins, around the
 /// same center in the same direction, is one arc.
 struct Drawn {
@@ -259,15 +273,7 @@ impl Drawn {
             self.arcs.pop();
         }
         let Some(&from) = self.points.last() else { return Err("the meander has no start".into()) };
-        let distance = |a: Point, b: Point| ((a.x_nm - b.x_nm) as f64).hypot((a.y_nm - b.y_nm) as f64);
-        let center = (-2..=2)
-            .flat_map(|dx| (-2..=2).map(move |dy| Point { x_nm: ideal.x_nm + dx, y_nm: ideal.y_nm + dy }))
-            .filter(|&center| validate_arc_geometry(center, from, to).is_ok())
-            .min_by(|&a, &b| {
-                let miss = |center| (distance(center, from) - distance(center, to)).abs() + distance(center, ideal) / 4.;
-                miss(a).total_cmp(&miss(b))
-            })
-            .ok_or("a half circle of the meander does not fit the nanometre grid; use a larger spacing")?;
+        let center = grid_center(from, to, ideal)?;
         self.arcs.push(PathArc { segment: self.points.len() - 1, center, direction });
         self.points.push(to);
         self.around = Some(around);

@@ -294,9 +294,7 @@ impl TuneTool {
         let report = &report[if command == TUNE_PAIR_LENGTH { "tune_pair_length" } else { "tune_track_length" }];
         let paths: Vec<Vec<Point>> = match &target.copper {
             Copper::Track(_) => vec![drawn_path(report)],
-            Copper::Pair { .. } => {
-                ["positive", "negative"].iter().map(|role| serde_json::from_value(report[*role]["points"].clone()).unwrap_or_default()).collect()
-            }
+            Copper::Pair { .. } => ["positive", "negative"].iter().map(|role| drawn_path(&report[*role])).collect(),
         };
         let width_nm = target.copper.tracks().first().map_or(0, |track| track.width_nm);
         let group = chosen(&target.groups, self.choice).map(|group| group.name.as_str());
@@ -670,13 +668,14 @@ fn drawn_path(report: &Value) -> Vec<Point> {
     path
 }
 
-/// The command and the copper part of its parameters for `copper`. A single track gets half-circle
-/// bumps when `round`; a pair's tracks keep 45-degree corners.
+/// The command and the copper part of its parameters for `copper`, with half-circle bumps when
+/// `round` and 45-degree corners otherwise.
 fn command_for(copper: &Copper, round: bool) -> (&'static str, Value) {
+    let corners = if round { "round" } else { "chamfer" };
     match copper {
-        Copper::Track(track) => (TUNE_TRACK_LENGTH, json!({"track": track.id, "corners": if round { "round" } else { "chamfer" }})),
+        Copper::Track(track) => (TUNE_TRACK_LENGTH, json!({"track": track.id, "corners": corners})),
         Copper::Pair { pair, positive, negative } => {
-            (TUNE_PAIR_LENGTH, json!({"pair": pair, "positive_track": positive.id, "negative_track": negative.id}))
+            (TUNE_PAIR_LENGTH, json!({"pair": pair, "positive_track": positive.id, "negative_track": negative.id, "corners": corners}))
         }
     }
 }

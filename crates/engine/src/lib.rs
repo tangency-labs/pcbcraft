@@ -6648,7 +6648,7 @@ evaluates one width or gap trial; returns one status, the method block, the cove
             Param {
                 name: "amplitude_min_nm",
                 required: false,
-                summary: "Smallest bump height; omitted, and never less than, the pair's copper width (two widths plus the gap) plus spacing plus one corner cut",
+                summary: "Smallest bump height; with chamfered corners it is, omitted or at least, the pair's copper width (two widths plus the gap) plus spacing plus one corner cut. Round bumps go down to 10000; omitted, they are that width plus spacing high where that fits and lower where it does not",
                 kind: ParamKind::RuleLength,
             },
             Param {
@@ -6656,6 +6656,12 @@ evaluates one width or gap trial; returns one status, the method block, the cove
                 required: false,
                 summary: "Edge-to-edge gap between neighbouring legs of the meander, outer track to outer track; omitted uses the larger, over the pair's two nets, of the clearance rule between the net and itself and three track widths",
                 kind: ParamKind::RuleLength,
+            },
+            Param {
+                name: "corners",
+                required: false,
+                summary: "chamfer (default): rectangular bumps with 45-degree corners; round: every bump ends in half circles around one center, the centerline's as wide as the pair's copper width plus spacing",
+                kind: ParamKind::MeanderCorners,
             },
             Param {
                 name: "chamfer_nm",
