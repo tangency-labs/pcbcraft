@@ -2,7 +2,7 @@
 //! verified handle, so replacing a board parent with a symlink cannot redirect a write.
 
 #[cfg(unix)]
-use rustix::fs::{AtFlags, Mode, OFlags};
+use rustix::fs::{AtFlags, FileType, Mode, OFlags};
 #[cfg(not(unix))]
 use std::fs;
 #[cfg(any(not(unix), test))]
@@ -238,6 +238,22 @@ impl Directory {
             count(entry?.file_name().to_str())?;
         }
         Ok(names)
+    }
+
+    /// Whether the entry `name` is itself a directory. Links are never followed, so a link to a
+    /// directory is not one, and an entry that has disappeared is not one either.
+    pub(super) fn is_directory(&self, name: &str) -> io::Result<bool> {
+        component(name)?;
+        #[cfg(unix)]
+        let directory = rustix::fs::statat(self.file.as_ref(), name, AtFlags::SYMLINK_NOFOLLOW)
+            .map(|stat| FileType::from_raw_mode(stat.st_mode) == FileType::Directory)
+            .map_err(io::Error::from);
+        #[cfg(not(unix))]
+        let directory = fs::symlink_metadata(self.path.join(name)).map(|metadata| metadata.is_dir());
+        match directory {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+            directory => directory,
+        }
     }
 
     /// Create one directory entry through this parent. Returns `true` only when this call made

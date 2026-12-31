@@ -322,12 +322,13 @@ fn read_selected(root: &crate::bound::Directory) -> Result<Documents, String> {
             }
         }
     }
-    // Read only the direct variant documents, as the folder reader does: subfolders and user
-    // files in `variants/` are skipped, and the decoder reports any registered one that is missing.
+    // Read only the direct variant documents, as the folder reader does: subfolders, whatever their
+    // name, and user files in `variants/` are skipped, and the decoder reports any registered one
+    // that is missing. A link is not a subfolder, so reading a linked document still fails.
     if owns_variants && let Some(variants) = root.child("variants", false).map_err(error)? {
         for name in variants.names(&mut remaining_entries).map_err(error)? {
             let relative = format!("variants/{name}");
-            if is_document_path(&relative) {
+            if is_document_path(&relative) && !variants.is_directory(&name).map_err(error)? {
                 append_selected(
                     variants.read(&name, remaining_bytes.min(MAX_DOCUMENT_BYTES)).map_err(error)?,
                     relative,
@@ -341,7 +342,7 @@ fn read_selected(root: &crate::bound::Directory) -> Result<Documents, String> {
     if owns_comments && let Some(comments) = root.child("comments", false).map_err(error)? {
         for name in comments.names(&mut remaining_entries).map_err(error)? {
             let relative = format!("comments/{name}");
-            if is_document_path(&relative) {
+            if is_document_path(&relative) && !comments.is_directory(&name).map_err(error)? {
                 append_selected(
                     comments.read(&name, remaining_bytes.min(MAX_DOCUMENT_BYTES)).map_err(error)?,
                     relative,

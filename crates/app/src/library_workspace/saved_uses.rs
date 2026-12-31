@@ -97,6 +97,16 @@ impl SavedUses {
         Self(Some(Search::Complete(Ok(Arc::new(report)))))
     }
 
+    /// A running search without its thread, and a probe that reads the progress slot as the
+    /// worker does: `None` once no pane owns the search, which is how the worker sees cancellation.
+    #[cfg(test)]
+    pub(super) fn pending(done: usize, total: usize) -> (Self, impl Fn() -> Option<(usize, usize)>) {
+        let slot = Arc::new(Worker { done: done.into(), total: total.into(), ..Worker::default() });
+        let weak = Arc::downgrade(&slot);
+        let progress = move || weak.upgrade().map(|slot| (slot.done.load(Ordering::Relaxed), slot.total.load(Ordering::Relaxed)));
+        (Self(Some(Search::Pending(slot))), progress)
+    }
+
     pub(super) fn scope_label<'a>(&self, scope: &'a Scope, live: bool) -> &'a str {
         if self.0.is_some() && !scope.last_search.is_empty() {
             &scope.last_search

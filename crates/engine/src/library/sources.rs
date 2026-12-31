@@ -67,8 +67,9 @@ pub const APPLY_ADOPTION: &str = "library.apply_adoption";
 const ADOPTION_INSTANCES: Param =
     Param { name: "instances", summary: "Unique part instance IDs from available revisions", required: true, kind: ParamKind::PartIds };
 
-/// List actual uses of one exact native item revision in the open project or, through native
-/// hosts, in explicitly selected saved projects.
+/// List actual uses of one native item in the open project or, through native hosts, in
+/// explicitly selected saved projects. Only the exact given revision matches by default;
+/// `all_revisions: true` also matches every other revision of the same item.
 pub const WHERE_USED: &str = "library.where_used";
 /// Read-only pad geometry and endpoint preview for one placed part instance.
 pub const PREVIEW_FOOTPRINT_REVISION: &str = "library.preview_footprint_revision";

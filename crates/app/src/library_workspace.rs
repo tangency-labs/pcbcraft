@@ -1251,12 +1251,16 @@ impl PcbApp {
             return Err("Choose a preview before changing its camera".into());
         }
         let pane = self.views.view_mut(view).ok_or("Library pane is unavailable")?;
-        // Validation uses a navigation clone, whose model runtime is deliberately empty for
-        // independent pane forks. A commit within this pane must keep its unchanged runtime.
-        if let Some(previous) = pane.library.as_mut()
-            && state.model_selection() == previous.model_selection()
-        {
-            state.model_preview = std::mem::take(&mut previous.model_preview);
+        // Validation uses a navigation clone, whose model runtime and running saved-project
+        // search are deliberately empty for independent pane forks. A commit within this pane
+        // must keep each one that still describes the same selection.
+        if let Some(previous) = pane.library.as_mut() {
+            if state.model_selection() == previous.model_selection() {
+                state.model_preview = std::mem::take(&mut previous.model_preview);
+            }
+            if state.preview_key == previous.preview_key && state.all_revisions == previous.all_revisions {
+                state.saved_where_used = std::mem::take(&mut previous.saved_where_used);
+            }
         }
         pane.library = Some(state);
         self.repaint_editors(ctx);

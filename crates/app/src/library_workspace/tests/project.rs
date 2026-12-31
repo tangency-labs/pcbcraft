@@ -247,6 +247,37 @@ fn saved_where_used_is_available_without_an_open_project() {
     assert!(h.state().session.project().is_none());
 }
 
+/// A browse command that keeps the selected item keeps this pane's running saved search and its
+/// progress. A copied pane never owns that search, and selecting another item cancels it.
+#[test]
+fn same_pane_navigation_keeps_a_running_saved_search() {
+    let mut app = PcbApp::default();
+    let source = pcbcraft_storage::library::load(std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples/native-parts"))).unwrap();
+    app.session.install_library_source("example-parts", Arc::new(source)).unwrap();
+    let ctx = egui::Context::default();
+    app.run_window_command(&ctx, "app.set_workspace", &json!({"workspace":"library"})).unwrap();
+    let view = app.views.active.id().0;
+    app.run_window_command(&ctx, "app.library_browse", &json!({"view":view,"source":"example-parts","type":1,"item":"resistor"})).unwrap();
+    let (search, progress) = saved_uses::SavedUses::pending(2, 5);
+    app.views.active.library.as_mut().unwrap().saved_where_used = search;
+
+    for request in [
+        json!({"view":view,"preview_width":500}),
+        json!({"view":view,"query":"res"}),
+        json!({"view":view,"source":"example-parts","type":1,"item":"resistor"}),
+    ] {
+        app.run_window_command(&ctx, "app.library_browse", &request).unwrap();
+        assert_eq!(progress(), Some((2, 5)), "{request}");
+    }
+    assert!(app.run_window_command(&ctx, "app.library_browse", &json!({"view":view,"preview_width":1})).is_err());
+    assert_eq!(progress(), Some((2, 5)), "a refused request changes nothing");
+
+    let fork = app.views.active.library.clone().unwrap();
+    app.run_window_command(&ctx, "app.library_browse", &json!({"view":view,"source":"example-parts","type":1,"item":"connector"})).unwrap();
+    assert_eq!(progress(), None, "neither the copied pane nor the new selection keeps the search");
+    assert_eq!(fork.selected.as_ref().unwrap().id, "resistor");
+}
+
 /// In a narrow Preview-only workspace with expanded Where Used, two items sharing display name,
 /// library, ID and revision remain distinguishable by kind in the persistent identity header.
 #[test]

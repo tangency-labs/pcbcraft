@@ -609,6 +609,10 @@ fn saved_where_used_searches_split_folder_with_assembly_variant() {
     fs::write(folder.join("variants/notes.txt"), b"unrelated user notes").unwrap();
     fs::create_dir_all(folder.join("variants/boards")).unwrap();
     fs::write(folder.join("variants/boards/outline.json"), b"not a variant document").unwrap();
+    // A subfolder is skipped even when its name looks like a variant document.
+    let lookalike = folder.join("variants/00000000-0000-0000-0000-000000000070.json");
+    fs::create_dir(&lookalike).unwrap();
+    fs::write(lookalike.join("notes.txt"), b"unrelated user notes").unwrap();
 
     let path = folder.clone().into_os_string().into_string().unwrap();
     let report = search(Query::new(key(), vec![path.clone()]).unwrap(), || false).unwrap();
@@ -619,13 +623,30 @@ fn saved_where_used_searches_split_folder_with_assembly_variant() {
         report.inputs[0].outcome
     );
 
+    // Neither an absent registered document nor a subfolder in its place counts as present.
     fs::remove_file(folder.join(&variant_path)).unwrap();
-    let report = search(Query::new(key(), vec![path]).unwrap(), || false).unwrap();
-    assert!(
-        matches!(&report.inputs[0].outcome, Outcome::Unreadable { reason } if reason.contains("missing assembly variant document")),
-        "{:?}",
-        report.inputs[0].outcome
-    );
+    for replaced_by_folder in [false, true] {
+        if replaced_by_folder {
+            fs::create_dir(folder.join(&variant_path)).unwrap();
+        }
+        let report = search(Query::new(key(), vec![path.clone()]).unwrap(), || false).unwrap();
+        assert!(
+            matches!(&report.inputs[0].outcome, Outcome::Unreadable { reason } if reason.contains("missing assembly variant document")),
+            "{:?}",
+            report.inputs[0].outcome
+        );
+    }
+
+    #[cfg(unix)]
+    {
+        // A link to a folder is refused, not skipped as if it were a subfolder.
+        fs::remove_dir(folder.join(&variant_path)).unwrap();
+        fs::write(folder.join(&variant_path), &docs[&variant_path]).unwrap();
+        fs::remove_dir_all(&lookalike).unwrap();
+        std::os::unix::fs::symlink(folder.join("variants/boards"), &lookalike).unwrap();
+        let report = search(Query::new(key(), vec![path]).unwrap(), || false).unwrap();
+        assert!(matches!(&report.inputs[0].outcome, Outcome::Unreadable { .. }), "{:?}", report.inputs[0].outcome);
+    }
 }
 
 /// Saved where-used must never run edit-time semantic migration (such as converting retired power
@@ -740,6 +761,8 @@ fn saved_where_used_validates_owned_review_comments_in_split_folders() {
     fs::write(owned_dir.join("comments/notes.txt"), b"unrelated user notes").unwrap();
     fs::create_dir_all(owned_dir.join("comments/extra")).unwrap();
     fs::write(owned_dir.join("comments/extra/sub.json"), b"not a comment document").unwrap();
+    // A subfolder is skipped even when its name looks like a comment document.
+    fs::create_dir(owned_dir.join("comments/00000000-0000-0000-0000-000000000070.json")).unwrap();
 
     let owned_path = owned_dir.clone().into_os_string().into_string().unwrap();
     let unused_key = Key { kind: Kind::Symbol, library: "power".into(), id: "vcc".into(), revision: 1 };

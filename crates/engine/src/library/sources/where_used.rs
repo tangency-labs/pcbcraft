@@ -134,8 +134,15 @@ fn inspect(project: &Project, catalog: &Catalog, revision: u64, key: &Key, all_r
     })
 }
 
-/// Walk components once and physical placements once, matching exact addresses before
-/// merging by component ordinal. Do not resolve geometry, pad mappings or net snapshots.
+/// List the instances in `project` that use `key`, walking components once and physical
+/// placements once. With `all_revisions` false, only the exact address matches, including its
+/// revision. With `all_revisions` true, every revision of the same kind, library and ID matches,
+/// and each row reports the revision it uses in `definition_revision`.
+///
+/// Footprint assignments and placements merge by component ordinal and revision, so a component
+/// assigned one matching revision while its placement keeps another gives two rows. Other kinds
+/// give one row per component, and each matching board-only footprint has its own row. Geometry,
+/// pad mappings and net snapshots are not resolved.
 pub fn instances(project: &Project, key: &Key, all_revisions: bool) -> Vec<Instance> {
     let matching = |library: &str, id: &str, revision: u32| {
         (library == key.library && id == key.id && (all_revisions || revision == key.revision)).then_some(revision)
