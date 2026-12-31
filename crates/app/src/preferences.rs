@@ -2361,7 +2361,8 @@ pub(crate) fn navigation_shortcut_rows(
         "Mouse wheel".to_owned()
     };
     let mut zoom_keys = if navigation.middle_drag_zoom { format!("{zoom_wheel} or middle-button drag") } else { zoom_wheel };
-    if trackpad {
+    // A pinch zooms whether or not a two-finger scroll pans, so it follows detection alone.
+    if trackpad_detection_available {
         zoom_keys = format!("{zoom_keys} or pinch");
     }
     rows.push(("Zoom", zoom_keys));
