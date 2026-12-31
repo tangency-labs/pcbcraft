@@ -797,6 +797,15 @@ fn rule_set_cases(coverage: &mut Coverage) {
     let mut import = request.clone();
     import["acceptance"] = review["acceptance"].clone();
     import["expected_revision"] = Value::Null;
+    let original_csv = s.execute("rules.export_csv", &json!({"board":board})).unwrap()["csv"].as_str().unwrap().to_owned();
+    let mut csv_doc = pcbcraft_engine::rule_set::RuleCsvDocument::decode(original_csv.as_bytes()).unwrap();
+    csv_doc.rule_set.board.as_mut().unwrap().values.clearance_nm = values["clearance_nm"].as_i64().unwrap() + 50_000;
+    csv_doc.rule_set.net_classes.as_mut().unwrap()[0].name = "Main power".into();
+    let csv_request = json!({"board":board,"csv":csv_doc.encode().unwrap()});
+    let csv_review = reviewer.execute("rules.preview_csv_import", &csv_request).unwrap();
+    let mut csv_import = csv_request.clone();
+    csv_import["acceptance"] = csv_review["acceptance"].clone();
+    csv_import["expected_revision"] = Value::Null;
     coverage.run(
         &s,
         &[
@@ -805,6 +814,9 @@ fn rule_set_cases(coverage: &mut Coverage) {
             ("rules.preview_set_import", Payload("rows"), request),
             ("rules.import_set", Edit, import),
             ("rules.diff", Payload("entries"), diff_request),
+            ("rules.export_csv", Payload("csv"), json!({"board":board})),
+            ("rules.preview_csv_import", Payload("rows"), csv_request),
+            ("rules.import_csv", Edit, csv_import),
         ],
     );
 }

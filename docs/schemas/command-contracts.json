@@ -37265,6 +37265,22 @@
         "type": "object"
       }
     },
+    "rules.export_csv": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "board": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          }
+        },
+        "required": [],
+        "type": "object"
+      }
+    },
     "rules.export_set": {
       "params": {
         "additionalProperties": false,
@@ -37291,6 +37307,41 @@
           }
         },
         "required": [],
+        "type": "object"
+      }
+    },
+    "rules.import_csv": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "acceptance": {
+            "pattern": "^[0-9a-f]{64}$",
+            "type": "string"
+          },
+          "apply_looser_limits": {
+            "type": "boolean"
+          },
+          "board": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "csv": {
+            "maxLength": 1048576,
+            "type": "string"
+          },
+          "expected_revision": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "remove_missing": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "expected_revision",
+          "csv",
+          "acceptance"
+        ],
         "type": "object"
       }
     },
@@ -37403,6 +37454,31 @@
         "additionalProperties": false,
         "properties": {},
         "required": [],
+        "type": "object"
+      }
+    },
+    "rules.preview_csv_import": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "apply_looser_limits": {
+            "type": "boolean"
+          },
+          "board": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "csv": {
+            "maxLength": 1048576,
+            "type": "string"
+          },
+          "remove_missing": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "csv"
+        ],
         "type": "object"
       }
     },

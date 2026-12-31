@@ -6524,12 +6524,24 @@ export interface CommandSignatures {
       "source_board": unknown;
     }>;
   }): unknown;
+  "rules.export_csv"(options: {
+    "board"?: string;
+    "name"?: string;
+  }): unknown;
   "rules.export_set"(options: {
     "board"?: string;
     "name"?: string;
   }): unknown;
   "rules.export_template"(options: {
     "board"?: string;
+  }): unknown;
+  "rules.import_csv"(options: {
+    "acceptance": string;
+    "apply_looser_limits"?: boolean;
+    "board"?: string;
+    "csv": string;
+    "expected_revision": number;
+    "remove_missing"?: boolean;
   }): unknown;
   "rules.import_set"(options: {
     "acceptance": string;
@@ -6553,6 +6565,12 @@ export interface CommandSignatures {
     };
   }): unknown;
   "rules.kinds"(options: Record<string, never>): unknown;
+  "rules.preview_csv_import"(options: {
+    "apply_looser_limits"?: boolean;
+    "board"?: string;
+    "csv": string;
+    "remove_missing"?: boolean;
+  }): unknown;
   "rules.preview_set_import"(options: {
     "apply_looser_limits"?: boolean;
     "board"?: string;

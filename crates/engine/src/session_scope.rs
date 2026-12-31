@@ -172,6 +172,8 @@ pub fn is_read_command(id: &str) -> bool {
             | crate::rule_set::EXPORT_TEMPLATE
             | crate::rule_set::PREVIEW
             | crate::rule_set::DIFF
+            | crate::rule_set::EXPORT_CSV
+            | crate::rule_set::PREVIEW_CSV
             | net_classes::RESOLVE
             | nets::INSPECT_CLASSES
             | nets::FIND_CLASS_CANDIDATES
