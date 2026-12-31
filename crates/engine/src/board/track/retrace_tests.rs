@@ -1970,8 +1970,8 @@ fn retrace_reports_zone_neck_and_thermal_limits_and_continues_with_the_others() 
 fn retrace_reports_a_thermal_finding_that_would_replace_another() {
     let (mut s, b, front, ..) = zone_bridge_fixture(400_000);
     let [(starved, a), (pad, at)] = thermal_pads(&mut s, front);
-    let wide = beside(&mut s, b, front, 800_000, a, -750_000);
-    let near = beside(&mut s, b, front, 200_000, at, -650_000);
+    let wide = beside(&mut s, b, front, 800_000, a, -900_000);
+    let near = beside(&mut s, b, front, 200_000, at, -800_000);
     let short_of_spokes = |s: &Session| -> Vec<String> {
         crate::board::fill::compute(view(s)).unwrap().problems.iter().flat_map(|problem| problem.items.clone()).collect()
     };
