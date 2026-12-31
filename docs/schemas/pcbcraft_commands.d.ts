@@ -4972,19 +4972,69 @@ export interface CommandSignatures {
     "all_routes"?: never;
     "target"?: never;
     "targets"?: never;
-    "tracks": unknown;
+    "tracks": Array<string>;
   } | {
     "all_routes"?: never;
-    "target": unknown;
+    "target": ({
+      "anchor"?: never;
+      "kind": "persistent";
+      "net": string;
+      "project": string;
+      "scope": {
+        "id": string;
+        "kind": ("schematic" | "board");
+      };
+    } | {
+      "anchor": {
+        "kind": ("label" | "port" | "terminal");
+        "object": number;
+        "occurrence": string;
+        "project": string;
+        "scope": {
+          "id": string;
+          "kind": ("board" | "schematic");
+        };
+        "terminal": string;
+      };
+      "kind": "derived";
+      "net"?: never;
+      "project"?: never;
+      "scope"?: never;
+    });
     "targets"?: never;
     "tracks"?: never;
   } | {
     "all_routes"?: never;
     "target"?: never;
-    "targets": unknown;
+    "targets": Array<({
+      "anchor"?: never;
+      "kind": "persistent";
+      "net": string;
+      "project": string;
+      "scope": {
+        "id": string;
+        "kind": ("schematic" | "board");
+      };
+    } | {
+      "anchor": {
+        "kind": ("label" | "port" | "terminal");
+        "object": number;
+        "occurrence": string;
+        "project": string;
+        "scope": {
+          "id": string;
+          "kind": ("board" | "schematic");
+        };
+        "terminal": string;
+      };
+      "kind": "derived";
+      "net"?: never;
+      "project"?: never;
+      "scope"?: never;
+    })>;
     "tracks"?: never;
   } | {
-    "all_routes": unknown;
+    "all_routes": boolean;
     "target"?: never;
     "targets"?: never;
     "tracks"?: never;
