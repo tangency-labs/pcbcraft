@@ -318,6 +318,13 @@ A class clearance below the board default can't loosen it, so those nets keep th
 and the report names the class. Differential-pair and microvia sizes are left out. A net
 with a single pad and no name can't hold a class and is counted in the report.
 
+### Silkscreen clearance
+
+Choosing a `.kicad_pro` also carries the board's minimum silkscreen clearance into the board's
+silkscreen settings, so the design check measures silkscreen to pads and solder-mask openings
+against the source board's limit, 0 included. A project file without the setting keeps
+PCBcraft's 0.25 mm. A value that isn't a distance from 0 to 10 mm is left out and reported.
+
 ### Project library
 
 **Project → KiCad import** groups symbols, footprints, generic parts,
