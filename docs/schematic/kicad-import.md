@@ -426,6 +426,13 @@ keeps its fill without the outline. Successful repairs and unsupported contours
 appear in the import report, which names the footprint for polygons that came
 from one.
 
+Lines, arcs, rectangles and circles drawn on the board's silkscreen import as
+board drawings with their face, position, stroke and fill. An arc stays an exact
+arc when a circle with a whole-nanometre centre fits it, as nearly all do. Other
+arcs and filled circles become short straight pieces within 10 µm. Dashed or hatched styles,
+rounded rectangle corners, curves, and shapes past the board drawing limits are
+left out. The import report counts both by kind.
+
 Standalone regular stroke text on either silkscreen face imports as editable
 board text, preserving its anchor, rotation, size, justification, and mirror
 setting. When board editing is enabled, select a label in PCB Layout to edit
