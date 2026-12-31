@@ -316,6 +316,7 @@ fn shorted_copper_keeps_each_pads_net_for_airwires_and_rows() {
         copper: accepted.copper.clone(),
         names_pending: accepted.names_pending,
         nets: accepted.nets.clone(),
+        zone_nets: accepted.zone_nets.clone(),
         net_ids: vec![None; accepted.net_ids.len()],
         net_memberships: vec![None; accepted.net_memberships.len()],
         pad_nets: accepted.pad_nets.clone(),

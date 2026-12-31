@@ -21,6 +21,7 @@ pub mod class_thermal;
 pub mod clearance;
 pub mod clipboard;
 pub mod compound_pad;
+pub mod connectivity_selection;
 pub mod correspondence;
 mod cutouts;
 pub mod definition;

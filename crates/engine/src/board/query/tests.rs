@@ -281,6 +281,21 @@ fn query_by_net_and_layer_includes_native_arcs_and_matches_hand_filter() {
     assert_eq!(copper_nets.get(&front_other_arc).map(String::as_str), Some("OTHER"));
     assert!(!copper_nets.contains_key(&front_isolated_arc));
 
+    use crate::board::connectivity_selection::Target;
+    let selection = board.resolve_connectivity(Target::Copper { id: front_accepted_arc }).unwrap();
+    assert_eq!(selection.items.arcs, BTreeSet::from([front_accepted_arc, back_accepted_arc]));
+    assert_eq!(selection.items.tracks.len(), 2);
+    assert_eq!(selection.items.vias.len(), 1);
+    assert!(selection.pads.is_empty(), "disconnected pads on the same net stay out of a copper pick");
+    let isolated = board.resolve_connectivity(Target::Copper { id: front_isolated_arc }).unwrap();
+    assert_eq!(isolated.membership, None);
+    assert!(isolated.pads.is_empty());
+    assert_eq!(isolated.items.arcs, BTreeSet::from([front_isolated_arc]));
+    assert!(isolated.items.tracks.is_empty() && isolated.items.vias.is_empty() && isolated.items.zones.is_empty());
+    let whole_net = board.resolve_connectivity(Target::Net { index: selection.membership.unwrap() }).unwrap();
+    assert_eq!(whole_net.items, selection.items);
+    assert_eq!(whole_net.pads.len(), 3, "an explicit net target includes disconnected pads on the net");
+
     for (layer_id, expected_arc) in [(front, front_accepted_arc), (back, back_accepted_arc)] {
         let name = board.layers().into_iter().find(|layer| layer.id == layer_id).unwrap().name;
         let expected: BTreeSet<_> = board
@@ -753,4 +768,83 @@ fn net_rows_are_identical_before_and_after_a_fill_completes() {
     assert_eq!(rows(&session), before);
     assert!(census.is_current(&session));
     assert_eq!(session.snapshot_census(board).unwrap().census, census.census);
+}
+
+/// Teardrops block the whole board: command dispatch and the direct session handler must
+/// both refuse copper, assigned pads and unassigned pads, including the isolated-pad shortcut.
+#[test]
+fn connectivity_selection_refuses_a_board_with_teardrops() {
+    use crate::CommandError;
+    use crate::board::teardrop::{Length, Parameters, Record};
+
+    let mut session = fixture();
+    let board = view(&session);
+    let board_id = board.target.board;
+    let via = board.vias()[0].id;
+    let track = board.tracks()[0].id;
+    let assigned_pad = board
+        .footprints()
+        .find_map(|fp| fp.pads.iter().find(|pad| pad.net_membership.is_some()).map(|pad| (fp.id.clone(), pad.number.clone())))
+        .unwrap();
+    let unassigned_pad = board
+        .footprints()
+        .find_map(|fp| fp.pads.iter().find(|pad| pad.net_membership.is_none()).map(|pad| (fp.id.clone(), pad.number.clone())))
+        .unwrap();
+    let mut project = (*session.snapshot().unwrap()).clone();
+    std::sync::Arc::make_mut(&mut project.board).teardrops.push(Record {
+        id: Uuid::from_u128(0x7ea2),
+        via,
+        track,
+        parameters: Parameters { length: Length::Percent(20), max_length_nm: None, width_pct: 80, max_width_nm: None },
+    });
+    session.open_snapshot(std::sync::Arc::new(project));
+    let targets = [
+        json!({"kind":"copper","id":track}),
+        json!({"kind":"pad","footprint":assigned_pad.0,"pad":assigned_pad.1}),
+        json!({"kind":"pad","footprint":unassigned_pad.0,"pad":unassigned_pad.1}),
+    ];
+    for target in targets {
+        let params = json!({"board":board_id,"target":target});
+        let via_execute = session.execute(crate::board::connectivity_selection::RESOLVE, &params);
+        assert!(
+            matches!(&via_execute, Err(CommandError::Unavailable(reason)) if reason == crate::board::teardrop::UNSUPPORTED),
+            "execute({target}): {via_execute:?}"
+        );
+        let direct = session.connectivity_selection(&params);
+        assert!(
+            matches!(&direct, Err(CommandError::Unavailable(reason)) if reason == crate::board::teardrop::UNSUPPORTED),
+            "direct({target}): {direct:?}"
+        );
+    }
+}
+
+/// An isolated unassigned pad returns `membership: None`, whereas routing it to a uniquely
+/// assigned pad gives the shared island's membership even when targeting the unassigned pad.
+#[test]
+fn connectivity_selection_reports_island_membership_for_unassigned_pad_touching_assigned_island() {
+    use crate::board::connectivity_selection::Target;
+
+    let mut session = fixture();
+    let front = copper_layers(&session)[0];
+    let (unassigned_fp, unassigned_pad, unassigned_at, assigned_at, assigned_membership) = {
+        let board = view(&session);
+        let (ufp, up, uat) = board
+            .footprints()
+            .find_map(|fp| fp.pads.iter().find(|pad| pad.net_membership.is_none()).map(|pad| (fp.id.clone(), pad.number.clone(), pad.center)))
+            .unwrap();
+        let (aat, amem) = board.footprints().find_map(|fp| fp.pads.iter().find_map(|pad| pad.net_membership.map(|m| (pad.center, m)))).unwrap();
+        (ufp, up, uat, aat, amem)
+    };
+    let target = Target::Pad { footprint: unassigned_fp, pad: unassigned_pad };
+
+    let isolated = view(&session).resolve_connectivity(target.clone()).unwrap();
+    assert_eq!(isolated.membership, None);
+    assert_eq!(isolated.pads.len(), 1);
+    assert!(isolated.items.is_empty());
+
+    route(&mut session, front, &[unassigned_at, assigned_at]).unwrap();
+    let joined = view(&session).resolve_connectivity(target).unwrap();
+    assert_eq!(joined.membership, Some(assigned_membership));
+    assert!(joined.pads.len() >= 2);
+    assert!(!joined.items.tracks.is_empty());
 }

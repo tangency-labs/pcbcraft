@@ -1161,6 +1161,16 @@ If a save changes resolved electrical names, inspect again before detaching.
 `schematic.place_symbol` also accepts an optional `rotation` of 0, 90, 180 or 270
 counterclockwise degrees, defaulting to 0.
 
+`schematic.create_sheet`, `schematic.add_hierarchical_label`, `schematic.place_text`
+and `schematic.place_symbol` name the object that they create beside `revision`,
+with or without `inspect: false`. Use the ID in the next command without searching
+an inspection. `schematic.create_sheet` adds two IDs. `sheet_id` is the UUID of the
+new sheet, which other commands take as `sheet`. `sheet_symbol_id` is the
+`sheet-symbol-N` ID of the sheet symbol that places the new sheet on its parent.
+The other three commands add `label_id`, `text_id` and `symbol_id`. These IDs have
+the `label-N`, `text-N` and `symbol-N` forms that inspection and the editing commands
+use. A refused edit returns its error and creates nothing.
+
 `schematic.move_items` and `schematic.delete_items` perform the same atomic group
 edits as the editor. Both accept `items: {"symbols": ["symbol-2"], "wires": []}`
 and `expected_revision`; moving also takes `dx_nm` and `dy_nm`. Optional
