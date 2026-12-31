@@ -144,7 +144,14 @@ class RuleSetSchemaTests(unittest.TestCase):
             self.assertEqual(defs["net_class"]["properties"][field], net_class[field])
         for field in ("kind", "priority", "enabled"):
             self.assertEqual(defs["scoped_rule"]["properties"][field], rule["properties"][field])
-        self.assertEqual(defs["scoped_rule"]["allOf"], rule["allOf"])
+        # The ranges come first. The command's other conditions need `values` or `scope.class_pair`,
+        # which the portable schema refuses.
+        ranges = defs["scoped_rule"]["allOf"]
+        self.assertEqual(ranges, rule["allOf"][:len(ranges)])
+        self.assertEqual(
+            [condition["if"] for condition in rule["allOf"][len(ranges):]],
+            [{"required": ["values"]}, {"required": ["scope"], "properties": {"scope": {"required": ["class_pair"]}}}],
+        )
         # Portable rules have an ID and an inline value. Only the project command
         # can reference a named set or define its dimensions.
         portable = set(defs["scoped_rule"]["properties"])
