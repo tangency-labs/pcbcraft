@@ -273,7 +273,7 @@ fn same_pane_navigation_keeps_a_running_saved_search() {
     assert_eq!(progress(), Some((2, 5)), "a refused request changes nothing");
 
     let fork = app.views.active.library.clone().unwrap();
-    app.run_window_command(&ctx, "app.library_browse", &json!({"view":view,"source":"example-parts","type":1,"item":"connector"})).unwrap();
+    app.run_window_command(&ctx, "app.library_browse", &json!({"view":view,"source":"example-parts","type":1,"item":"connector-4"})).unwrap();
     assert_eq!(progress(), None, "neither the copied pane nor the new selection keeps the search");
     assert_eq!(fork.selected.as_ref().unwrap().id, "resistor");
 }
