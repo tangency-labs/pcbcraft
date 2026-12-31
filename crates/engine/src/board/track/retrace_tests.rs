@@ -1666,6 +1666,61 @@ fn retrace_exact_recovers_compensated_growth_across_dual_zone_necks() {
     }
 }
 
+/// The zone check first holds `grow`, because the compensating shrink comes later in physical
+/// order. `grow` needs `x` to shrink, `x` needs `y` to grow, `y` needs `z` to shrink and `z` needs
+/// `grow`: once the zone stop is gone, none of the four fits alone, but all fit together. They must
+/// reach the rule width on the first apply, so that a second run finds nothing.
+#[test]
+fn retrace_recovers_dependent_cycle_after_zone_stop_disappears() {
+    use crate::board::geometry::Contour;
+    let (mut s, b, front, _, vias) = zone_bridge_fixture(700_000);
+    let zone = view(&s).zones()[0].id;
+    let grow = add(&mut s, b, front, 200_000, &[(10_000_000, 35_000_000), (10_000_000, 39_950_000)])[0];
+    let shrink = add(&mut s, b, front, 1_400_000, &[(10_000_000, 45_000_000), (10_000_000, 41_250_000)])[0];
+    let blocked = add(&mut s, b, front, 200_000, &[(15_000_000, 35_000_000), (15_000_000, 39_950_000)])[0];
+    add(&mut s, b, front, 1_400_000, &[(15_000_000, 45_000_000), (15_000_000, 41_250_000)]);
+    let x = add(&mut s, b, front, 1_200_000, &[(6_000_000, 35_500_000), (9_000_000, 35_500_000)])[0];
+    let y = add(&mut s, b, front, 200_000, &[(7_000_000, 36_100_000), (7_000_000, 38_000_000)])[0];
+    let z = add(&mut s, b, front, 1_200_000, &[(8_000_000, 37_500_000), (9_400_000, 37_500_000)])[0];
+    let copper = |t: Track| Contour::capsule(t.start, t.end, t.width_nm as f64 / 2.);
+    let touch = |s: &Session, a: Uuid, b: Uuid| copper(track(s, a)).touches(&copper(track(s, b)));
+    let joined = |s: &Session| {
+        let fill = crate::board::fill::compute(view(s)).unwrap();
+        fill.copper.vias[&vias[0]] == fill.copper.vias[&vias[1]]
+    };
+    let connected = |s: &Session| touch(s, x, y) && touch(s, z, grow) && joined(s);
+    assert!(connected(&s));
+    assert!(!touch(&with_width(&s, x, 700_000), x, y) && !touch(&with_width(&s, z, 700_000), z, grow));
+    let before = view(&s).tracks().to_vec();
+    let drc = counts(&mut s, b);
+    let cycle = [grow, shrink, x, y, z];
+    for largest_fit in [false, true] {
+        for ids in [[grow, shrink, blocked, x, y, z], [z, y, x, blocked, shrink, grow]] {
+            let params = json!({"board":b,"tracks":ids,"match_preferred":true,"largest_fit":largest_fit});
+            let history = (s.revision(), s.undo.len());
+            let shown = preview(&mut s, &params);
+            for id in cycle {
+                assert_eq!(segment(&shown, id)["old_width_nm"], before.iter().find(|t| t.id == id).unwrap().width_nm, "{shown}");
+                assert_eq!(segment(&shown, id)["new_width_nm"], 700_000, "{shown}");
+                assert_eq!(segment(&shown, id)["stop"]["reason"], "last_step", "{shown}");
+            }
+            assert_eq!(segment(&shown, blocked)["stop"], json!({"reason":"zone_connectivity","blocker":zone}), "{shown}");
+            if !largest_fit {
+                assert_eq!(shown["changes"].as_object().unwrap().len(), cycle.len(), "{shown}");
+            }
+            assert_eq!((s.revision(), s.undo.len()), history);
+            assert_eq!(apply(&mut s, &params, &shown["changes"]).unwrap(), shown);
+            assert_eq!((s.revision(), s.undo.len()), (history.0 + 1, history.1 + 1));
+            assert!(cycle.iter().all(|&id| track(&s, id).width_nm == 700_000));
+            assert!(connected(&s));
+            assert_eq!(counts(&mut s, b), drc);
+            assert_eq!(preview(&mut s, &params)["changes"], json!({}));
+            s.apply("edit.undo", &json!({})).unwrap();
+            assert_eq!(view(&s).tracks(), before);
+        }
+    }
+}
+
 /// The branch can shrink only when the compensated growth comes back. Its endpoint is
 /// 0.60 mm from the trunk: the contact spans 0.70 mm before and after, but just 0.45 mm
 /// while the growth is held by a prefix check that omitted the compensating shrink.
