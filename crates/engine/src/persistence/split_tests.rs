@@ -748,8 +748,8 @@ fn panel_recipe_signals_a_newer_project_to_a_reader_up_to_86() {
 }
 
 /// A project with sizing targets stays readable in project/86, advances to project/87 when a
-/// panel recipe is added, round-trips both through save and reopen, and returns to project/86
-/// when the panel recipe is removed.
+/// panel recipe is added and project/89 with directives. Reopen and clear each addition to
+/// recover the preceding format and bytes.
 #[test]
 fn project_with_sizing_target_and_panel_round_trips_and_keeps_format_86_readable() {
     use super::documents::{SIZING_PROJECT_FORMAT, refuse_newer_format};
@@ -813,6 +813,24 @@ fn project_with_sizing_target_and_panel_round_trips_and_keeps_format_86_readable
         v["output_recipes"][0]["content"].as_object_mut().unwrap().remove("panel");
     });
     assert!(decode_documents(&missing_panel).unwrap_err().contains("panel recipes require pcbcraft-project/87"));
+
+    let project = s.project().unwrap();
+    let id = project.id();
+    let directive = crate::directives::Directive {
+        id: Uuid::from_u128(0x88),
+        net: project.net_registry.records[0].id,
+        entries: vec![crate::directives::Entry::Class { class: project.net_classes().definitions[0].id }],
+        topology_changed: false,
+    };
+    s.set_schematic_directives(id, s.revision(), vec![directive]).unwrap();
+    let with_directives = documents(&s);
+    assert_eq!(document_format(&with_directives[ENTRY_POINT]).as_deref(), Some("pcbcraft-project/89"));
+    let reopened = decode_documents(&with_directives).unwrap();
+    assert_eq!(reopened.output_recipes(), s.project().unwrap().output_recipes());
+    assert_eq!(reopened.schematic_directives(), s.project().unwrap().schematic_directives());
+    assert_eq!(encode_documents(reopened).unwrap(), with_directives);
+    s.set_schematic_directives(id, s.revision(), vec![]).unwrap();
+    assert_eq!(documents(&s), combined);
 
     apply(&mut s, crate::SET_OUTPUT_RECIPE, json!({"recipe":recipe,"content":Value::Null}));
     let without_panel = documents(&s);
@@ -1026,6 +1044,34 @@ fn a_format_86_project_with_a_sizing_target_is_refused_by_a_format_85_reader() {
     assert_eq!(refused, newer(ENTRY_POINT, "pcbcraft-project/86", "pcbcraft-project/85"));
 }
 
+/// Readers up to project/86, project/87 or project/88 identify a saved directive as requiring a newer build.
+#[test]
+fn schematic_directives_signal_a_newer_project_to_readers_up_to_88() {
+    use super::documents::{BOM_PARTS_PROJECT_FORMAT, PANEL_PROJECT_FORMAT, SIZING_PROJECT_FORMAT, refuse_newer_format};
+    use crate::{
+        directives::{Directive, Entry},
+        net_classes::Property,
+    };
+    let mut s = Session::default();
+    s.apply("project.new", &json!({})).unwrap();
+    apply(&mut s, crate::net_labels::ADD, json!({"name":"CLK","style":"local","x_nm":0,"y_nm":0}));
+    let project = s.project().unwrap();
+    let net = project.net_registry.records[0].id;
+    let directive = Directive {
+        id: Uuid::from_u128(1),
+        net,
+        topology_changed: false,
+        entries: vec![Entry::Rule { property: Property::ClearanceNm, value_nm: 150_000, priority: 1 }],
+    };
+    s.set_schematic_directives(project.id(), s.revision(), vec![directive]).unwrap();
+    let format = document_format(&documents(&s)[ENTRY_POINT]).unwrap();
+    assert_eq!(format, "pcbcraft-project/89");
+    for newest in [SIZING_PROJECT_FORMAT, PANEL_PROJECT_FORMAT, BOM_PARTS_PROJECT_FORMAT] {
+        let refused = refuse_newer_format(ENTRY_POINT, &format, newest).unwrap_err();
+        assert_eq!(refused, newer(ENTRY_POINT, "pcbcraft-project/89", newest));
+    }
+}
+
 /// Each versioned document saved by a newer release is refused as newer before any field or
 /// cross-document check, through full decoding and the entry-point path helpers alike. The input
 /// is the production encoder's output with only the format number raised.
@@ -1040,7 +1086,7 @@ fn newer_document_formats_are_refused_as_newer() {
     apply(&mut s, PLACE_FOOTPRINT, json!({"symbol":symbol,"definition":"resistor-0402","mapping":{"1":"1","2":"2"},"x_nm":0,"y_nm":0}));
     let saved = documents(&s);
     let newest = |path: &str| match path {
-        ENTRY_POINT => super::documents::BOM_PARTS_PROJECT_FORMAT,
+        ENTRY_POINT => super::documents::DIRECTIVES_PROJECT_FORMAT,
         path if path.ends_with("/instances.json") => CURRENT_INSTANCES_FORMAT,
         path if path.ends_with("/board.json") => super::documents::REMOVAL_LIMIT_BOARD_FORMAT,
         path if path.starts_with("sheets/") => super::documents::DRAWING_LOCK_SHEET_FORMAT,

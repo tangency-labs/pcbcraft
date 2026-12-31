@@ -268,11 +268,13 @@ fn saved_net_name_offset_turns_with_contact() {
 fn hierarchy_labels_point_to_their_contacts() {
     let (mut session, target) = fixture();
     let (x, y) = (80 * GRID_NM, 40 * GRID_NM);
-    let labels = [("INPUT_PORT", "input", y, -1.), ("OUTPUT_PORT", "output", y + 4 * GRID_NM, 1.)];
+    let labels = [("INPUT_PORT", "input", y, -1.), ("OUTPUT_PORT", "output", y + 4 * GRID_NM, 1.), ("LEFT_OUTPUT", "output", y + 8 * GRID_NM, -1.)];
     for (name, direction, y, _) in labels {
         apply(&mut session, crate::hierarchy::ADD_LABEL, json!({"sheet":target.id(),"name":name,"direction":direction,"x_nm":x,"y_nm":y}));
     }
-    let bytes = export(session.project().unwrap(), target).unwrap();
+    let mut project = session.project().unwrap().for_sheet(target).unwrap();
+    std::sync::Arc::make_mut(&mut project.sheet_mut().labels)[2].orientation = Some(crate::schematic::PinOrientation::Left);
+    let bytes = export(&project, target).unwrap();
     let objects = objects(&bytes);
     let runs = runs(&objects, 3);
     let contact_x = x as f64 * PT_PER_NM;

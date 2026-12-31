@@ -484,6 +484,18 @@ The rules, in this order, are:
   least two pins, all passive. Such nets can be intentional, for example a
   junction between two resistors. Both rules list up to 256 findings and 64
   addressed `pins` per finding with `total_pins` and `pins_truncated`.
+- `label_names`: `result.label_names` reports two project-wide warnings, even
+  without a wire between the labels. `case_only_names` groups distinct local,
+  global and power names whose Unicode lowercase spellings match, such as `CLK`
+  and `clk`. `local_global_same_name` groups local and global text labels with
+  the same exact spelling, excluding power symbols. Both compare resolved names
+  and ignore bus and hierarchical labels. The `key` is the rule followed by `/`
+  and the percent-escaped lowercase or exact spelling respectively. Keys longer
+  than 256 bytes use `long/` and a fingerprint instead of the escaped spelling.
+  `findings` lists up to 256 warnings in key order, each with up to 64 `names`
+  in byte order and 16 `placements` per name (`source`, `sheet`, `object`, `at`).
+  `total_findings`, `total_names` and `total_placements` count omitted entries;
+  `truncated` flags shortened lists.
 
 Two runs in the same mode on one revision return identical bytes.
 

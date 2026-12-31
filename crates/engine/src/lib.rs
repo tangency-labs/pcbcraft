@@ -20,6 +20,7 @@ pub mod command_rank;
 pub mod command_search;
 pub mod decoupling;
 pub mod design_rules;
+pub mod directives;
 pub mod easyeda_export;
 pub mod easyeda_import;
 pub mod edits;
@@ -91,7 +92,7 @@ pub use board::orientation::CHECK_ASSEMBLY;
 pub use board::origin::{CHECK_OUTPUT_ORIGINS, SET_PLACEMENT_ORIGIN};
 pub use board::output_recipe::SET_OUTPUT_RECIPE;
 pub use board::rules::SET_RULES;
-pub use board::stitch::{REMOVE_STITCH_GROUP, SET_VIA_STITCH_GROUP, STITCH_ZONES};
+pub use board::stitch::{FENCE_ROUTE, REMOVE_STITCH_GROUP, SET_VIA_STITCH_GROUP, STITCH_ZONES};
 pub use board::test_point_report::{EXPORT_TEST_POINT_PLOT, EXPORT_TEST_POINTS};
 pub use board::test_points::{SET_TEST_POINT, choose::CHOOSE_TEST_POINTS};
 pub use board::track::{
@@ -641,6 +642,9 @@ enum ParamKind {
     CopperGap,
     /// A design-check page start in the canonical finding order, from 0.
     FindingOffset,
+    FindingSeverities,
+    FindingKinds,
+    FindingNets,
     /// Most findings one design-check page lists, from 1 to its listing cap.
     FindingLimit,
     /// An earlier design-check report's fingerprint, 32 lowercase hex digits.
@@ -747,6 +751,8 @@ enum ParamKind {
     DesignRuleQuery,
     /// A design rule UUID from inspection.
     DesignRuleId,
+    DirectiveProject,
+    SchematicDirectives,
     IntentVersion,
     IntentTarget,
     AuthoredIntent,
@@ -793,6 +799,12 @@ enum ParamKind {
     /// A stitching grid pitch in nanometers.
     StitchPitch,
     StitchZones,
+    /// Ordered unique non-nil track or circular arc UUIDs forming a fence chain.
+    FenceTracks,
+    /// Perpendicular distance from a track centerline to a fence via center, in nanometers.
+    FenceOffset,
+    /// Which side(s) of the route receive fence vias: `both`, `left` or `right`.
+    FenceSides,
     BoardId,
     SheetId,
     CopperLayers,
@@ -1305,6 +1317,8 @@ impl ParamKind {
             Self::ClassAssignments => nets::class_assignments_schema(),
             Self::PartGroupAssignments => part_groups::assignments_schema(),
             Self::ClassId => json!({"type":"string","format":"uuid"}),
+            Self::DirectiveProject => non_nil_uuid_schema(),
+            Self::SchematicDirectives => directives::schema(),
             Self::DesignRuleDraft => design_rules::draft_schema(),
             Self::DesignRuleQuery => design_rules::query_schema(),
             Self::DesignRuleId => json!({"type":"string","format":"uuid"}),
@@ -1313,6 +1327,11 @@ impl ParamKind {
                 json!({"type":"array","minItems":2,"maxItems":board::zones::MAX_ZONES,"uniqueItems":true,"items":non_nil_uuid_schema()})
             }
             Self::StitchPitch => json!({"type":"integer","minimum":1,"maximum":board::stitch::MAX_STITCH_PITCH_NM}),
+            Self::FenceTracks => {
+                json!({"type":"array","minItems":1,"maxItems":board::stitch::MAX_FENCE_LEGS,"uniqueItems":true,"items":non_nil_uuid_schema()})
+            }
+            Self::FenceOffset => json!({"type":"integer","minimum":1,"maximum":board::stitch::MAX_FENCE_OFFSET_NM}),
+            Self::FenceSides => json!({"type":"string","enum":["both","left","right"]}),
             Self::PairId => json!({"type":"string", "format":"uuid", "not":{"const":uuid::Uuid::nil()}, "minLength":36,"maxLength":36,
                 "pattern":"^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$"}),
             Self::PairName => nets::pair_name_schema(),
@@ -1322,6 +1341,9 @@ impl ParamKind {
             Self::HoleDrillMin => json!({"type":"integer","minimum":0,"maximum":board::rules::MAX_HOLE_DRILL_NM}),
             Self::HoleDrillMax => json!({"type":"integer","minimum":1,"maximum":board::rules::MAX_HOLE_DRILL_NM}),
             Self::CopperGap => json!({"type":"integer","minimum":1,"maximum":MAX_CENTER_NM}),
+            Self::FindingSeverities => json!({"type":"array","items":{"type":"string","enum":["error","warning"]}}),
+            Self::FindingKinds => json!({"type":"array","items":{"type":"string","enum":board::drc::FINDING_KINDS}}),
+            Self::FindingNets => json!({"type":"array","items":board::drc::net_schema()}),
             Self::FindingOffset => json!({"type":"integer","minimum":0,"maximum":board::drc::MAX_PAGE_OFFSET}),
             Self::FindingLimit => json!({"type":"integer","minimum":1,"maximum":board::drc::MAX_LISTED}),
             Self::FindingFingerprint => json!({"type":"string","pattern":"^[0-9a-f]{32}$"}),
@@ -1960,6 +1982,23 @@ impl ParamKind {
                 });
                 valid.then_some(()).ok_or("must contain at least two distinct zones, up to 256 non-nil UUIDs")
             }
+            Self::FenceTracks => {
+                let valid = value.as_array().is_some_and(|ids| {
+                    (1..=board::stitch::MAX_FENCE_LEGS).contains(&ids.len())
+                        && ids
+                            .iter()
+                            .filter_map(|v| uuid::Uuid::parse_str(v.as_str()?).ok())
+                            .filter(|id| !id.is_nil())
+                            .collect::<std::collections::BTreeSet<_>>()
+                            .len()
+                            == ids.len()
+                });
+                valid.then_some(()).ok_or("must contain 1 to 1024 unique non-nil track or arc UUIDs")
+            }
+            Self::FenceOffset if value.as_i64().is_some_and(|n| (1..=board::stitch::MAX_FENCE_OFFSET_NM).contains(&n)) => Ok(()),
+            Self::FenceOffset => Err("must be an offset from 1 to 100000000 nanometers"),
+            Self::FenceSides if matches!(value.as_str(), Some("both" | "left" | "right")) => Ok(()),
+            Self::FenceSides => Err("must be both, left or right"),
             Self::DragMode => {
                 if matches!(value.as_str(), Some("shove" | "shove_vias" | "walkaround" | "highlight")) {
                     Ok(())
@@ -2248,6 +2287,8 @@ impl ParamKind {
                 .filter(|id| !id.is_nil())
                 .map(|_| ())
                 .ok_or("must identify a class by non-nil UUID"),
+            Self::DirectiveProject => serde_json::from_value::<uuid::Uuid>(value.clone()).ok().filter(|id| !id.is_nil()).map(|_| ()).ok_or("must identify the project by non-nil UUID"),
+            Self::SchematicDirectives => serde_json::from_value::<Vec<directives::Directive>>(value.clone()).ok().filter(|list| list.len() <= directives::MAX_DIRECTIVES).map(|_| ()).ok_or("must list schematic directives"),
             Self::DesignRuleDraft => design_rules::parse_draft(value).map(|_| ()).map_err(|_| "must contain a complete design rule definition"),
             Self::DesignRuleQuery => design_rules::parse_query(value).map(|_| ()).map_err(|_| "must identify a board, optional net, kind and mode"),
             Self::DesignRuleId => serde_json::from_value::<uuid::Uuid>(value.clone())
@@ -2460,6 +2501,9 @@ impl ParamKind {
             Self::InstalledHeights => board::height::validate_heights(value),
             Self::CopperGap if value.as_i64().is_some_and(|n| (1..=MAX_CENTER_NM).contains(&n)) => Ok(()),
             Self::CopperGap => Err("must be a length above 0, within the board coordinate range; the tracks may not touch"),
+            Self::FindingSeverities => board::drc::parse_severities(value).map(drop),
+            Self::FindingKinds => board::drc::parse_kinds(value).map(drop),
+            Self::FindingNets => board::drc::parse_nets(value).map(drop),
             Self::FindingOffset if value.as_u64().is_some_and(|n| n <= board::drc::MAX_PAGE_OFFSET) => Ok(()),
             Self::FindingOffset => {
                 Err("must be an integer finding offset from 0 to 9000; read later findings with after set to the report's next cursor")
@@ -2469,7 +2513,7 @@ impl ParamKind {
             Self::FindingFingerprint if value.as_str().and_then(board::drc::Fingerprint::parse).is_some() => Ok(()),
             Self::FindingFingerprint => Err("must be the 32 lowercase hex digits of an earlier report's fingerprint"),
             Self::FindingCursor if value.as_str().and_then(board::drc::Cursor::parse).is_some() => Ok(()),
-            Self::FindingCursor => Err("must be the next cursor of an earlier report"),
+            Self::FindingCursor => Err("must be a compatible next cursor; restart without after"),
             Self::BoardSide if matches!(value.as_str(), Some("front" | "back")) => Ok(()),
             Self::BoardSide => Err("must be front or back"),
             Self::ViaMoves => {
@@ -3078,6 +3122,12 @@ impl Command {
             schema["if"] = json!({"required":["mode"]});
             schema["then"] = json!({"properties":{"tracks":{"maxItems":board::track::MAX_PATH_POINTS}}});
         }
+        if self.id == FENCE_ROUTE {
+            schema["oneOf"] = json!([
+                {"required": ["tracks"], "not": {"anyOf": [{"required": ["pair"]}, {"required": ["positive_tracks"]}, {"required": ["negative_tracks"]}]}},
+                {"required": ["pair", "positive_tracks", "negative_tracks"], "not": {"required": ["tracks"]}},
+            ]);
+        }
         if self.id == netlist::COMPARE_NETLIST {
             schema["oneOf"] = json!([{"required":["netlist"]}, {"required":["inputs"]}]);
             // A pin map compares exactly one pair and has no full report.
@@ -3099,6 +3149,10 @@ impl Command {
         if self.id == ROUTE_PAIR {
             // End pads fan out both tracks or neither.
             schema["dependentRequired"] = json!({"end_positive": ["end_negative"], "end_negative": ["end_positive"]});
+        }
+        if self.id == library::sources::PREVIEW_ADOPTION {
+            // Continuing a publisher-note review supplies both the review token and page offset, or neither.
+            schema["dependentRequired"] = json!({"note_offset": ["preview"], "preview": ["note_offset"]});
         }
         if self.id == review_comments::ADD {
             schema["not"] = review_comments::add_place_exclusion();
@@ -7227,6 +7281,21 @@ evaluates one width or gap trial; returns one status, the method block, the cove
         ],
     },
     Command {
+        id: directives::SET,
+        title: "Set Schematic Directives",
+        summary: "Replace schematic routing requests. Pass the complete list, or an empty list to clear it. Requests are not verified board rules.",
+        params: &[
+            EXPECTED_REVISION,
+            Param { name: "project", kind: ParamKind::DirectiveProject, required: true, summary: "Project UUID from inspection" },
+            Param {
+                name: "directives",
+                kind: ParamKind::SchematicDirectives,
+                required: true,
+                summary: "Requests with stable UUIDs; retain topology_changed until reviewed",
+            },
+        ],
+    },
+    Command {
         id: design_rules::CREATE,
         title: "Create Design Rule",
         summary: "Add a scoped project design rule. Assigns a fresh stable UUID in one undo step.",
@@ -7929,6 +7998,18 @@ evaluates one width or gap trial; returns one status, the method block, the cove
                 summary: "Already fixed gesture copper. List segments in order from the pickup. Fixed vias may appear anywhere in the array.",
                 kind: ParamKind::RouteFixed,
             },
+            Param {
+                name: "replacements",
+                required: false,
+                summary: "Prior track replacements kept from earlier legs of this gesture (for example after switching routing modes)",
+                kind: ParamKind::TrackReplacements,
+            },
+            Param {
+                name: "via_moves",
+                required: false,
+                summary: "Prior through-via moves kept from earlier legs of this gesture; include their matching endpoint replacements",
+                kind: ParamKind::ViaMoves,
+            },
             Param { name: "posture", required: false, summary: "diagonal (45°, default) or orthogonal (90°)", kind: ParamKind::RoutePosture },
             Param { name: "flipped", required: false, summary: "Start with the elbow's other leg first", kind: ParamKind::Flag },
             Param {
@@ -8149,6 +8230,14 @@ evaluates one width or gap trial; returns one status, the method block, the cove
         summary: "Check PCB design rules. Checks include clearance, track width, annular ring, optional hole spacing, solder mask slivers and parallel run limits, unrouted connections, outline, and courtyards. Edits nothing; execute returns the report, counting every finding and listing one page of the canonical finding order.",
         params: &[
             BOARD,
+            Param {
+                name: "severities",
+                required: false,
+                summary: "Only report these severities; empty means all",
+                kind: ParamKind::FindingSeverities,
+            },
+            Param { name: "kinds", required: false, summary: "Only report these finding kinds; empty means all", kind: ParamKind::FindingKinds },
+            Param { name: "nets", required: false, summary: "Only report these exact net names; empty means all", kind: ParamKind::FindingNets },
             Param {
                 name: "offset",
                 required: false,
@@ -8524,7 +8613,7 @@ evaluates one width or gap trial; returns one status, the method block, the cove
     Command {
         id: EXPORT_FABRICATION,
         title: "Generate Fabrication Outputs",
-        summary: "Generate Gerber and drill files. Uses the supplied configuration, a saved output recipe, or defaults for Gerber X2 and Excellon, and includes any selected Gerber X3 assembly layers. A named variant selects fitted parts only for X3 and is recorded in the manifest; silkscreen and paste stay unchanged. Returns each file's name and text without editing the project. With format zip, returns instead the ZIP the desktop export saves, with its suggested name, as base64; an archive over 8 MiB is refused. In a read-only session, a copper zone fill not yet calculated is poured in memory first, as pcb.check_design does.",
+        summary: "Generate Gerber and drill files. Uses the supplied configuration, a saved output recipe, or defaults for Gerber X2 and Excellon, and includes any selected Gerber X3 assembly layers. A named variant selects fitted parts for X3 and is recorded in the manifest; silkscreen stays unchanged, and so does paste unless skip_unfitted_paste leaves out the parts the build does not fit. Returns each file's name and text without editing the project. With format zip, returns instead the ZIP the desktop export saves, with its suggested name, as base64; an archive over 8 MiB is refused. In a read-only session, a copper zone fill not yet calculated is poured in memory first, as pcb.check_design does.",
         params: &[
             BOARD,
             Param {
@@ -8538,6 +8627,12 @@ evaluates one width or gap trial; returns one status, the method block, the cove
                 required: false,
                 summary: "Assembly variant UUID from project.inspect_variants; absent or null exports Base",
                 kind: ParamKind::VariantSelection,
+            },
+            Param {
+                name: "skip_unfitted_paste",
+                required: false,
+                summary: "Leave parts the chosen variant, or Base, does not fit out of the paste layers; false by default",
+                kind: ParamKind::Flag,
             },
             Param {
                 name: "recipe",
@@ -8881,6 +8976,82 @@ evaluates one width or gap trial; returns one status, the method block, the cove
                 name: "group",
                 required: true,
                 summary: "Stitch group UUID chosen by the caller; use a fresh UUID for isolated removal with pcb.remove_stitch_group",
+                kind: ParamKind::StitchGroupId,
+            },
+            Param {
+                name: "via_diameter_nm",
+                required: false,
+                summary: "Via diameter; defaults to the board's preferred via diameter",
+                kind: ParamKind::ViaDiameter,
+            },
+            Param {
+                name: "via_drill_nm",
+                required: false,
+                summary: "Via drill; defaults to the board's preferred via drill",
+                kind: ParamKind::ViaDrill,
+            },
+            Param { name: "dry_run", required: false, summary: "Report the sites without changing revision or history", kind: ParamKind::Flag },
+        ],
+    },
+    Command {
+        id: FENCE_ROUTE,
+        title: "Fence Route with Vias",
+        summary: "Fence a track or differential pair with shielding vias. Places one or two rows at exact offset and pitch in one stitch group and one undo step. Sites whose via would add a design-check finding are skipped and reported with the rule; dry_run reports without editing.",
+        params: &[
+            Param { required: true, ..BOARD },
+            EXPECTED_REVISION,
+            Param {
+                name: "target",
+                required: true,
+                summary: "Active shielding net (scoped persistent net or current derived anchor) assigned to the fence vias",
+                kind: ParamKind::ClassTarget,
+            },
+            Param {
+                name: "tracks",
+                required: false,
+                summary: "Ordered track/arc UUIDs forming a single routed chain; give this or pair with positive_tracks and negative_tracks",
+                kind: ParamKind::FenceTracks,
+            },
+            Param {
+                name: "pair",
+                required: false,
+                summary: "Active differential pair UUID; give with positive_tracks and negative_tracks instead of tracks",
+                kind: ParamKind::PairId,
+            },
+            Param {
+                name: "positive_tracks",
+                required: false,
+                summary: "Ordered track/arc UUIDs on the differential pair's positive net",
+                kind: ParamKind::FenceTracks,
+            },
+            Param {
+                name: "negative_tracks",
+                required: false,
+                summary: "Ordered track/arc UUIDs on the differential pair's negative net",
+                kind: ParamKind::FenceTracks,
+            },
+            Param {
+                name: "offset_nm",
+                required: true,
+                summary: "Perpendicular distance from the track centerline to each fence via center, in nanometers",
+                kind: ParamKind::FenceOffset,
+            },
+            Param {
+                name: "pitch_nm",
+                required: true,
+                summary: "Via spacing along each fence row, larger than the via diameter",
+                kind: ParamKind::StitchPitch,
+            },
+            Param {
+                name: "sides",
+                required: false,
+                summary: "Which side(s) receive fence rows: both (default), left or right relative to traversal direction",
+                kind: ParamKind::FenceSides,
+            },
+            Param {
+                name: "group",
+                required: true,
+                summary: "Stitch group UUID chosen by the caller for the placed fence vias",
                 kind: ParamKind::StitchGroupId,
             },
             Param {
@@ -9770,6 +9941,8 @@ pub struct Project {
     net_classes: Arc<net_classes::Catalog>,
     /// Scoped design rules in ascending identity order, owned by the project beside its classes.
     design_rules: Arc<Vec<Arc<design_rules::Rule>>>,
+    /// Project-owned schematic intent keyed by stable directive UUID.
+    schematic_directives: Arc<Vec<directives::Directive>>,
     /// The project's own parameter values, `@project.Name`; stored only from project/22.
     parameters: Arc<parameters::Parameters>,
     /// Immutable profile payloads are shared across project snapshots and history.
@@ -10123,6 +10296,11 @@ impl Project {
             }
             next.reconcile_nets(Some(self))?;
             Session::finalize_relations(Some(self), &mut next, revision, &board::relations::RelationInput::default())?.require_no_decisions()?;
+            if Session::needs_directives_size_check(Some(self), &next) {
+                let checked = Arc::new(next);
+                persistence::check_documents_size(checked.clone()).map_err(CommandError::InvalidParams)?;
+                next = Arc::unwrap_or_clone(checked);
+            }
         }
         Ok(next)
     }
@@ -10707,6 +10885,7 @@ impl Session {
             | net_classes::REMOVE
             | net_classes::INSPECT
             | net_classes::RESOLVE
+            | directives::SET
             | design_rules::CREATE
             | design_rules::UPDATE
             | design_rules::REMOVE
@@ -10912,6 +11091,7 @@ impl Session {
             | REMOVE_STITCH_GROUP
             | SET_VIA_PROTECTION
             | STITCH_ZONES
+            | FENCE_ROUTE
             | board::drc::waivers::WAIVE_FINDING
             | board::drc::waivers::REMOVE_WAIVER
             | DRAW_WIRE
@@ -11046,6 +11226,8 @@ impl Session {
                 "name": p.name,
                 "assembly_profiles":p.assembly_profiles(),
                 "design_rules":p.design_rules(),
+                "schematic_directives":p.schematic_directives(),
+                "directives_needing_review":p.schematic_directives().iter().filter(|d| d.needs_review(p)).map(|d| d.id).collect::<Vec<_>>(),
                 "boards": p.boards().map(|board| {
                     let routed = prepared.take_if(|(target, _)| *target == board.target).map_or_else(|| board.inspect_routed(), |(_, routed)| routed);
                     let mut value = json!({"id":board.target.board, "name":board.name(), "file":p.board_document_path(), "layers":board.layers(), "drawings":board.drawings(), "footprint_outline":board.footprint_outline().collect::<Vec<_>>(), "zones":p.inspect_zones(), "reference_intent":board.reference_intent(), "reference_bindings_needing_review":board.reference_bindings_needing_review().map(|(binding,state)| json!({"binding":binding,"state":state.as_str()})).collect::<Vec<_>>(), "pour_keepouts":board.pour_keepouts(), "tracks":routed.tracks, "arcs":routed.arcs, "teardrops":board.teardrops(), "geometry_supported":board.require_linear_copper().is_ok(), "vias":routed.vias, "via_protection":{"default":board.via_protection_default()}, "rules":{"authored":board.authored_rules(),"effective":board.effective_rules()}, "placement_origin":{"authored":board.authored_placement_origin(),"effective":board.placement_origin().ok()}, "assembly_profiles":board.assembly_profiles()});
@@ -11822,6 +12004,9 @@ impl Session {
         if id == UNROUTE_PART {
             return self.unroute_part(params);
         }
+        if id == FENCE_ROUTE {
+            return self.fence_route(params);
+        }
         if id == STITCH_ZONES {
             return self.stitch_zones(params);
         }
@@ -12589,7 +12774,7 @@ impl Session {
         }
         if check_copper_geometry
             && !matches!(id, board::teardrop::EDIT_TEARDROPS | SET_RULES)
-            // Unroute and zone stitching cannot regenerate teardrops, and merge and straighten can absorb a track
+            // Unroute, zone stitching and fencing cannot regenerate teardrops, and merge and straighten can absorb a track
             // referenced by an intent without reporting its loss in preview. Refuse them before planning.
             // The plane-zone commands carry their own restriction: an exact-match confirmation
             // edits no copper and stays available, while creation refuses in its own branch.
@@ -12601,7 +12786,7 @@ impl Session {
                     | board::statistics::STATISTICS
                     | board::mass::BOARD_MASS
             )
-            && (matches!(id, MERGE_TRACKS | STRAIGHTEN_TRACKS | UNROUTE_CONNECTION | UNROUTE_PART | STITCH_ZONES)
+            && (matches!(id, MERGE_TRACKS | STRAIGHTEN_TRACKS | UNROUTE_CONNECTION | UNROUTE_PART | STITCH_ZONES | FENCE_ROUTE)
                 || !board::track::preparation::is_copper_edit(id))
             && let Some(project) = self.project().filter(|p| !p.board.teardrops.is_empty())
         {
@@ -12746,6 +12931,7 @@ impl Session {
                 | REMOVE_STITCH_GROUP
                 | SET_VIA_PROTECTION
                 | STITCH_ZONES
+                | FENCE_ROUTE
                 | board::drc::waivers::WAIVE_FINDING
                 | board::drc::waivers::REMOVE_WAIVER
         ) {
@@ -12810,6 +12996,7 @@ impl Session {
                 | net_classes::UPDATE
                 | net_classes::REMOVE
                 | net_classes::INSPECT
+                | directives::SET
                 | design_rules::CREATE
                 | design_rules::UPDATE
                 | design_rules::REMOVE
@@ -12994,6 +13181,7 @@ impl Session {
                     net_records_proof: Default::default(),
                     net_classes: Arc::default(),
                     design_rules: Arc::default(),
+                    schematic_directives: Arc::default(),
                     parameters: Arc::default(),
                     assembly_profiles: Arc::default(),
                     local_library: Arc::default(),
@@ -13291,6 +13479,7 @@ impl Session {
             }
             CANCEL_BOARD_SETUP_PREVIEW => self.cancel_board_setup_preview(params)?,
             SET_RULES => self.set_rules(params)?,
+            directives::SET => self.edit_directives(params)?,
             design_rules::CREATE | design_rules::UPDATE | design_rules::REMOVE => self.edit_design_rule(id, params)?,
             design_rules::KINDS => {
                 self.open_project()?;
@@ -13527,6 +13716,9 @@ impl Session {
             }
             SET_VIA_STITCH_GROUP => self.set_via_stitch_group(params)?,
             REMOVE_STITCH_GROUP => self.remove_stitch_group(params)?,
+            FENCE_ROUTE => {
+                self.fence_route(params)?;
+            }
             STITCH_ZONES => {
                 self.stitch_zones(params)?;
             }
@@ -14182,6 +14374,11 @@ impl Session {
             )?)?;
         }
         Self::check_snapshot_size(source.map(Arc::as_ref), &project, outer)?;
+        if Self::needs_directives_size_check(source.map(Arc::as_ref), &project) {
+            let checked = Arc::new(project);
+            persistence::check_documents_size(checked.clone()).map_err(CommandError::InvalidParams)?;
+            project = Arc::unwrap_or_clone(checked);
+        }
         Ok((project, highest))
     }
 
@@ -14204,6 +14401,16 @@ impl Session {
                 || project.board.has_test_points()
                 || !project.board.reference_intent.is_empty()
                 || relations && project.board.relations.is_some())
+    }
+
+    /// Recheck native document and folder limits when directives or their registry change.
+    /// Reconciliation can add a review flag or grow the registry after geometry preflight,
+    /// even if a previous split already flagged the directive.
+    fn needs_directives_size_check(source: Option<&Project>, project: &Project) -> bool {
+        !project.schematic_directives.is_empty()
+            && source.is_none_or(|old| {
+                !Arc::ptr_eq(&old.schematic_directives, &project.schematic_directives) || !Arc::ptr_eq(&old.net_registry, &project.net_registry)
+            })
     }
 
     /// Copper, package maps, test-point marks and (when finalized) relations can exhaust the
@@ -14511,6 +14718,11 @@ impl Session {
         } else {
             if !native {
                 phase_timing::timed("size_check", || check_size(&project))?;
+            }
+            if Self::needs_directives_size_check(self.project.as_deref(), &project) {
+                phase_timing::timed("directives_size_check", || {
+                    persistence::check_documents_size(project.clone()).map_err(CommandError::InvalidParams)
+                })?;
             }
             None
         };
