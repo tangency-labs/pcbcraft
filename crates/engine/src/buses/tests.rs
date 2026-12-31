@@ -247,9 +247,10 @@ fn bus_width_conflict_names_both_labels_and_widths() {
     assert_eq!(finding.message.as_deref(), Some("Bus labels D[0..7] (8 members) and D[0..15] (16 members) have different widths"));
 
     let erc = erc::run(s.project().unwrap(), s.revision());
-    let mut job = s.prepare_erc(&json!({})).unwrap();
-    while !job.step(1) {}
-    assert_eq!(serde_json::to_vec(&job.take_report().unwrap()).unwrap(), serde_json::to_vec(&erc).unwrap());
+    assert_eq!(
+        erc.bus().unwrap().findings[0].message.as_deref(),
+        Some("Bus labels D[0..7] (8 members) and D[0..15] (16 members) have different widths")
+    );
     let ran = s.execute(erc::RUN, &json!({})).unwrap();
     assert_eq!(
         ran["erc_report"]["rules"][1]["result"]["bus_check"]["findings"][0]["message"],
@@ -310,14 +311,13 @@ fn unnamed_bus_is_one_warning() {
             "pin_conflict",
             "voltage_rating",
             "capacitor_polarity",
-            "no_connect_pin_connected",
-            "net_names",
-            "label_names"
+            "multiple_net_names",
+            "missing_pull",
+            "single_pin_net",
+            "passive_only_net",
+            "label_names",
         ]
     );
-    let mut job = s.prepare_erc(&json!({})).unwrap();
-    while !job.step(1) {}
-    assert_eq!(serde_json::to_vec(&job.take_report().unwrap()).unwrap(), serde_json::to_vec(&erc).unwrap());
 }
 
 /// Entries off the bus, on two unjoined buses, with nothing at the wire end, on an unnamed
@@ -632,141 +632,6 @@ fn pdf_draws_buses_and_entries() {
     assert_eq!(after, plain + 2);
 }
 
-/// Cooperative `ErcJob` evaluates buses and bus entries without triggering a synchronous
-/// `borrowed_electrical_connectivity()` build on a cold snapshot, matches `erc::run`
-/// byte-for-byte across all bus and entry finding kinds, and retires incrementally on `discard`.
-#[test]
-fn cooperative_erc_job_checks_buses_without_warming_named_graph_and_matches_sync() {
-    let (mut s, _, _) = fixture();
-    let sheet = s.project().unwrap().sheet_target().id();
-    // Add an unnamed bus, a conflicting-label bus, and entries covering off_bus, several_buses,
-    // unconnected, unlabeled, not_member, ambiguous, and several_nets.
-    apply(&mut s, DRAW, json!({"points":[point(0, 30 * G), point(20 * G, 30 * G)]}));
-    apply(&mut s, net_labels::ADD, json!({"sheet":sheet,"name":"A[0..1]","style":"bus","x_nm":0,"y_nm":30 * G}));
-    apply(&mut s, net_labels::ADD, json!({"sheet":sheet,"name":"B[0..1]","style":"bus","x_nm":20 * G,"y_nm":30 * G}));
-    // Off bus.
-    apply(&mut s, PLACE_ENTRY, json!({"x_nm":0,"y_nm":-40 * G,"direction":"up_right"}));
-    // Up-right entries on the main rail end two grid units above it.
-    let entry = |s: &mut Session, x: i64| {
-        apply(s, PLACE_ENTRY, json!({"x_nm":x * G,"y_nm":-20 * G,"direction":"up_right"}));
-        s.project().unwrap().bus_entries().last().unwrap().wire_end()
-    };
-    entry(&mut s, 10);
-    let end = entry(&mut s, 16);
-    apply(&mut s, DRAW_WIRE, json!({"from":point(end.x_nm,end.y_nm),"to":point(end.x_nm,end.y_nm-6*G),"bends":[]}));
-    let end = entry(&mut s, 24);
-    let aliases: Vec<_> = (0..96).map(|i| format!("OTHER{i:02}")).collect();
-    for name in &aliases {
-        apply(&mut s, net_labels::ADD, json!({"name":name,"style":"local","x_nm":end.x_nm,"y_nm":end.y_nm}));
-    }
-    let end = entry(&mut s, 30);
-    for name in ["D0", "D1"] {
-        apply(&mut s, net_labels::ADD, json!({"name":name,"style":"local","x_nm":end.x_nm,"y_nm":end.y_nm}));
-    }
-    apply(&mut s, DRAW, json!({"points":[point(36 * G, -26 * G), point(36 * G, -14 * G)]}));
-    entry(&mut s, 36);
-    // Two distinct nets cross at the wire end without a junction.
-    let end = entry(&mut s, 50);
-    let (x, y) = (end.x_nm, end.y_nm);
-    apply(&mut s, DRAW_WIRE, json!({"from":point(x-4*G,y),"to":point(x+4*G,y),"bends":[],"auto_heal":false}));
-    apply(&mut s, net_labels::ADD, json!({"name":"D2","style":"local","x_nm":x-4*G,"y_nm":y}));
-    apply(&mut s, DRAW_WIRE, json!({"from":point(x,y-6*G),"to":point(x,y+G),"bends":[],"auto_heal":false}));
-    apply(&mut s, net_labels::ADD, json!({"name":"X","style":"local","x_nm":x,"y_nm":y-6*G}));
-    let expected = s.project().unwrap().check_buses(&mut crate::erc::waivers::Screen::default());
-    let names = |rule| &expected.findings.iter().find(|f| f.rule == rule).unwrap_or_else(|| panic!("missing {rule}: {expected:?}")).names;
-    for rule in ["bus_unnamed", "bus_entry_off_bus", "bus_entry_several_buses", "bus_entry_unconnected", "bus_entry_unlabeled"] {
-        assert!(names(rule).is_empty(), "{rule}");
-    }
-    assert_eq!(names("bus_label_conflict").len(), 2);
-    assert_eq!(names("bus_entry_not_member"), &aliases);
-    assert_eq!(names("bus_entry_ambiguous"), &["D0", "D1"]);
-    assert_eq!(names("bus_entry_several_nets"), &["D2", "X"]);
-
-    // Reopen as a cold snapshot so the named connectivity graph cache is empty.
-    let encoded = persistence::encode_documents(s.snapshot().unwrap()).unwrap();
-    let mut cold_project = persistence::decode_documents(&encoded).unwrap();
-    std::sync::Arc::make_mut(&mut cold_project).named_graph = std::sync::Arc::default();
-    assert!(cold_project.named_graph.get().is_none(), "cold snapshot starts with empty named_graph");
-    let mut cold = Session::default();
-    cold.open_snapshot(cold_project);
-
-    // Step cooperative ERC one unit at a time and confirm every step stays bounded to at most one
-    // observed record and never warms the synchronous connectivity cache.
-    let mut job = cold.prepare_erc(&json!({})).unwrap();
-    let mut steps = 0usize;
-    loop {
-        erc::reset_observed();
-        let done = job.step(1);
-        assert!(erc::observed_count() <= 1, "one cooperative bus ERC step observed {} records", erc::observed_count());
-        assert!(
-            cold.project().unwrap().named_graph.get().is_none(),
-            "cooperative ErcJob must not trigger synchronous borrowed_electrical_connectivity()"
-        );
-        if done {
-            break;
-        }
-        steps += 1;
-    }
-    assert!(steps > 1, "cooperative bus ERC must yield across bounded slices");
-    assert!(cold.project().unwrap().named_graph.get().is_none(), "cooperative ErcJob must leave snapshot.named_graph untouched");
-    let cooperative = job.take_report().unwrap();
-
-    // Mid-run discard on a fresh cold snapshot retires incrementally and never warms the cache.
-    let mut cold_discard_project = persistence::decode_documents(&encoded).unwrap();
-    std::sync::Arc::make_mut(&mut cold_discard_project).named_graph = std::sync::Arc::default();
-    let mut cold_discard = Session::default();
-    cold_discard.open_snapshot(cold_discard_project);
-    let mut discarded = cold_discard.prepare_erc(&json!({})).unwrap();
-    while discarded.progress().stage != erc::BUS.title {
-        erc::reset_observed();
-        assert!(!discarded.step(1));
-        assert!(erc::observed_count() <= 1);
-    }
-    assert!(!discarded.step(16));
-    assert_eq!(discarded.progress().stage, erc::BUS.title);
-    discarded.discard();
-    let mut retire_steps = 0usize;
-    loop {
-        erc::reset_observed();
-        let done = discarded.step(1);
-        assert!(erc::observed_count() <= 1, "one bus retirement step observed {} records", erc::observed_count());
-        if done {
-            break;
-        }
-        retire_steps += 1;
-    }
-    assert!(retire_steps > 0, "discarded job must retire its built state cooperatively");
-    assert!(discarded.take_report().is_none());
-    assert!(cold_discard.project().unwrap().named_graph.get().is_none());
-
-    // Compare against synchronous `erc::run` for byte-identical parity and error-count parity.
-    let sync = erc::run(cold.project().unwrap(), cold.revision());
-    assert_eq!(sync.bus().unwrap().total_findings, expected.total_findings);
-    let name_count = expected.findings.iter().map(|f| f.names.len()).sum::<usize>();
-    for stage in [erc::HIERARCHY_PAIRING.title, "Releasing check indexes"] {
-        let mut late = cold_discard.prepare_erc(&json!({})).unwrap();
-        while late.progress().stage != stage {
-            assert!(!late.step(1));
-        }
-        late.discard();
-        erc::RELEASED_BUS_NAMES.set(0);
-        loop {
-            let before = erc::RELEASED_BUS_NAMES.get();
-            let done = late.step(1);
-            assert!(erc::RELEASED_BUS_NAMES.get() - before <= 1);
-            if done {
-                break;
-            }
-        }
-        assert_eq!(erc::RELEASED_BUS_NAMES.get(), name_count, "discard at {stage}");
-        assert!(late.take_report().is_none());
-    }
-    assert!(sync.bus().unwrap().total_errors > 0, "expected bus error findings to be counted");
-    assert_eq!(cooperative.bus().unwrap().total_errors, sync.bus().unwrap().total_errors);
-    assert_eq!(cooperative.total_errors(), sync.total_errors());
-    assert_eq!(serde_json::to_vec(&cooperative).unwrap(), serde_json::to_vec(&sync).unwrap());
-}
-
 /// A bus finding is waived with its sheet. A new label on the bus changes what the entry misses.
 #[test]
 fn a_waived_bus_finding_names_its_sheet() {
@@ -828,6 +693,253 @@ fn an_off_bus_entry_waiver_follows_its_wire_names() {
     assert_eq!(stale(&s), (1, vec![]));
     apply(&mut s, net_labels::SET, json!({"id":label,"name":"OTHER","style":"local","x_nm":at.x_nm,"y_nm":at.y_nm}));
     assert_eq!(stale(&s), (0, vec![crate::erc::waivers::Stale::Changed]));
+}
+
+/// Every object on the fixture sheet, as Select All builds the shared selection (#1901).
+fn everything(s: &Session) -> crate::selection::Selection {
+    let p = s.project().unwrap();
+    crate::selection::Selection {
+        symbols: p.symbols().iter().map(|symbol| symbol.id()).collect(),
+        wires: p.wires().iter().map(|wire| wire.id()).collect(),
+        net_labels: p.net_labels().iter().map(|label| label.object_id()).collect(),
+        buses: p.buses().iter().map(Bus::object_id).collect(),
+        bus_entries: p.bus_entries().iter().map(BusEntry::object_id).collect(),
+        ..Default::default()
+    }
+}
+
+/// Moving everything takes buses and entries along with the wires and labels (#1901): the bus
+/// keeps its label, so its group stays named, and every entry stays on its wire. One undo step
+/// restores the sheet.
+#[test]
+fn moving_everything_takes_buses_and_entries_along() {
+    let (mut s, _, _) = fixture();
+    let before = s.snapshot().unwrap();
+    let (items, revision) = (everything(&s), s.revision());
+    apply(&mut s, crate::MOVE_ITEMS, json!({"items":items,"dx_nm":10 * G,"dy_nm":0}));
+    assert_eq!(s.revision(), revision + 1);
+    let p = s.snapshot().unwrap();
+    let shifted = |at: Point| Point { x_nm: at.x_nm + 10 * G, ..at };
+    for (old, new) in before.buses().iter().zip(p.buses()) {
+        assert_eq!((new.id, new.points.clone()), (old.id, old.points.iter().copied().map(shifted).collect::<Vec<_>>()));
+    }
+    for (old, new) in before.bus_entries().iter().zip(p.bus_entries()) {
+        assert_eq!((new.id, new.at, new.direction), (old.id, shifted(old.at), old.direction));
+    }
+    assert_eq!(inspect(&mut s)["groups"][0]["status"], "named");
+    assert!(statuses(&mut s).iter().all(|status| status == "connected"));
+    s.apply("edit.undo", &Value::Null).unwrap();
+    assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
+}
+
+/// A bus moved on its own carries nothing else: its label and entries stay, and an entry moved
+/// onto a no-connect mark is refused as Set Bus Entry refuses it.
+#[test]
+fn a_moved_bus_or_entry_moves_rigidly_and_alone() {
+    let (mut s, label, entries) = fixture();
+    let before = s.snapshot().unwrap();
+    let bus = before.buses()[0].object_id();
+    apply(&mut s, crate::MOVE_ITEMS, json!({"items":{"buses":[bus]},"dx_nm":0,"dy_nm":-4 * G}));
+    let p = s.snapshot().unwrap();
+    assert_eq!(p.buses()[0].points, before.buses()[0].points.iter().map(|at| Point { y_nm: at.y_nm - 4 * G, ..*at }).collect::<Vec<_>>());
+    assert_eq!((p.bus_entries(), p.net_labels()), (before.bus_entries(), before.net_labels()));
+    assert!(p.net_labels().iter().any(|l| l.object_id() == label));
+    s.apply("edit.undo", &Value::Null).unwrap();
+    apply(&mut s, DRAW_WIRE, json!({"from":point(200 * G, -60 * G),"to":point(200 * G, -66 * G),"bends":[]}));
+    let mark = Point { x_nm: 200 * G, y_nm: -60 * G };
+    let target = s.project().unwrap().wire_end_targets().find(|(_, at)| *at == mark).unwrap().0;
+    apply(&mut s, no_connect::SET, json!({"target":target,"marked":true}));
+    let marked = s.snapshot().unwrap();
+    let end = before.bus_entries()[0].wire_end();
+    let params =
+        json!({"items":{"bus_entries":[entries[0]]},"dx_nm":mark.x_nm - end.x_nm,"dy_nm":mark.y_nm - end.y_nm,"expected_revision":s.revision()});
+    let error = s.execute(crate::MOVE_ITEMS, &params).unwrap_err();
+    assert!(error.to_string().contains(no_connect::WIRE_BLOCKED), "{error}");
+    assert!(Arc::ptr_eq(&marked, &s.snapshot().unwrap()));
+}
+
+/// A selected entry may move or mirror onto the place a selected marked wire end leaves: the
+/// no-connect check sees the mark where the group puts it, not where it started.
+#[test]
+fn an_entry_may_take_the_place_of_a_mark_that_moves_with_it() {
+    let mut s = session();
+    apply(&mut s, PLACE_ENTRY, json!({"x_nm":0,"y_nm":0,"direction":"up_left"}));
+    let entry = s.project().unwrap().bus_entries()[0].clone();
+    let end = entry.wire_end();
+    // Ten grid steps right of the entry's wire end: a Move by that much, or a horizontal Mirror
+    // about the group's center, puts the entry's wire end where this mark starts.
+    let mark = Point { x_nm: end.x_nm + 10 * G, y_nm: end.y_nm };
+    apply(&mut s, DRAW_WIRE, json!({"from":point(mark.x_nm, mark.y_nm),"to":point(mark.x_nm, mark.y_nm - 6 * G),"bends":[]}));
+    let target = s.project().unwrap().wire_end_targets().find(|(_, at)| *at == mark).unwrap().0;
+    apply(&mut s, no_connect::SET, json!({"target":target,"marked":true}));
+    let wire = s.project().unwrap().wires()[0].id();
+    let items = json!({"wires":[wire],"bus_entries":[entry.object_id()],"no_connects":[target]});
+    let marks = |s: &Session| s.project().unwrap().no_connect_appearances().map(|(_, at)| at).collect::<Vec<_>>();
+    apply(&mut s, crate::MOVE_ITEMS, json!({"items":items.clone(),"dx_nm":10 * G,"dy_nm":0}));
+    assert_eq!(s.project().unwrap().bus_entries()[0].wire_end(), mark);
+    assert_eq!(marks(&s), [Point { x_nm: mark.x_nm + 10 * G, ..mark }]);
+    s.apply("edit.undo", &Value::Null).unwrap();
+    apply(&mut s, crate::MIRROR_ITEMS, json!({"items":items,"axis":"horizontal"}));
+    assert_eq!(s.project().unwrap().bus_entries()[0].wire_end(), mark);
+    assert_eq!(marks(&s), [end]);
+}
+
+/// A mark that already sits on an entry's wire end, as a saved sheet may hold, does not block a
+/// group edit that carries both along; only a conflict the edit introduces is refused.
+#[test]
+fn an_existing_entry_mark_conflict_moves_with_the_group() {
+    let mut s = session();
+    apply(&mut s, PLACE_ENTRY, json!({"x_nm":0,"y_nm":0,"direction":"up_left"}));
+    let entry = s.project().unwrap().bus_entries()[0].clone();
+    let end = entry.wire_end();
+    let start = Point { x_nm: end.x_nm + 10 * G, y_nm: end.y_nm };
+    apply(&mut s, DRAW_WIRE, json!({"from":point(start.x_nm, start.y_nm),"to":point(start.x_nm, start.y_nm - 6 * G),"bends":[]}));
+    let target = s.project().unwrap().wire_end_targets().find(|(_, at)| *at == start).unwrap().0;
+    apply(&mut s, no_connect::SET, json!({"target":target,"marked":true}));
+    let wire = s.project().unwrap().wires()[0].id();
+    // Moving the wire and its mark alone puts the marked end on the entry's wire end.
+    apply(&mut s, crate::MOVE_ITEMS, json!({"items":{"wires":[wire.clone()],"no_connects":[target.clone()]},"dx_nm":-10 * G,"dy_nm":0}));
+    assert!(s.project().unwrap().no_connect_appearances().any(|(_, at)| at == end));
+
+    let items = json!({"wires":[wire],"bus_entries":[entry.object_id()],"no_connects":[target]});
+    apply(&mut s, crate::MOVE_ITEMS, json!({"items":items.clone(),"dx_nm":0,"dy_nm":4 * G}));
+    let moved = Point { x_nm: end.x_nm, y_nm: end.y_nm + 4 * G };
+    assert_eq!(s.project().unwrap().bus_entries()[0].wire_end(), moved);
+    assert!(s.project().unwrap().no_connect_appearances().any(|(_, at)| at == moved));
+}
+
+/// An entry cut together with a mark that overlaps its wire end pastes with that overlap kept:
+/// only marks already in the destination refuse a pasted entry.
+#[test]
+fn an_entry_and_its_overlapping_mark_paste_together() {
+    let mut s = session();
+    apply(&mut s, PLACE_ENTRY, json!({"x_nm":0,"y_nm":0,"direction":"up_left"}));
+    let entry = s.project().unwrap().bus_entries()[0].clone();
+    let end = entry.wire_end();
+    let start = Point { x_nm: end.x_nm + 10 * G, y_nm: end.y_nm };
+    apply(&mut s, DRAW_WIRE, json!({"from":point(start.x_nm, start.y_nm),"to":point(start.x_nm, start.y_nm - 6 * G),"bends":[]}));
+    let target = s.project().unwrap().wire_end_targets().find(|(_, at)| *at == start).unwrap().0;
+    apply(&mut s, no_connect::SET, json!({"target":target,"marked":true}));
+    let wire = s.project().unwrap().wires()[0].id();
+    apply(&mut s, crate::MOVE_ITEMS, json!({"items":{"symbols":[],"wires":[wire.clone()],"no_connects":[target.clone()]},"dx_nm":-10 * G,"dy_nm":0}));
+    let items = json!({"symbols":[],"wires":[wire],"bus_entries":[entry.object_id()],"no_connects":[target]});
+    let cut = apply(&mut s, crate::clipboard::CUT, json!({"items":items}));
+    let text = cut["clipboard"].as_str().unwrap().to_owned();
+    assert!(s.project().unwrap().bus_entries().is_empty());
+    apply(&mut s, crate::clipboard::PASTE, json!({"text":text,"x_nm":40 * G,"y_nm":40 * G}));
+    let project = s.project().unwrap();
+    let landed = project.bus_entries()[0].wire_end();
+    assert!(project.no_connect_appearances().any(|(_, at)| at == landed), "the mark came along");
+}
+
+/// Deleting everything leaves no bus or entry behind (#1901), in one undo step.
+#[test]
+fn deleting_everything_removes_buses_and_entries() {
+    let (mut s, _, _) = fixture();
+    let before = s.snapshot().unwrap();
+    let items = everything(&s);
+    apply(&mut s, crate::DELETE_ITEMS, json!({"items":items}));
+    let p = s.project().unwrap();
+    assert!(p.buses().is_empty() && p.bus_entries().is_empty() && p.wires().is_empty() && p.net_labels().is_empty());
+    s.apply("edit.undo", &Value::Null).unwrap();
+    assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
+}
+
+/// Mirroring a selection reflects its buses and entries with it, each entry flipping its
+/// direction, so the entries stay on the bus and on their wires.
+#[test]
+fn mirroring_everything_reflects_buses_and_entries() {
+    let (mut s, _, _) = fixture();
+    let before = s.snapshot().unwrap();
+    let items = everything(&s);
+    apply(&mut s, crate::MIRROR_ITEMS, json!({"items":items,"axis":"horizontal"}));
+    let p = s.snapshot().unwrap();
+    let (old, new) = (&before.buses()[0].points, &p.buses()[0].points);
+    let sum = old[0].x_nm + new[0].x_nm;
+    assert!(old.iter().zip(new).all(|(a, b)| a.x_nm + b.x_nm == sum && a.y_nm == b.y_nm), "{old:?} {new:?}");
+    assert!(p.bus_entries().iter().all(|entry| entry.direction == Direction::DownLeft));
+    assert_eq!(inspect(&mut s)["groups"][0]["status"], "named");
+    assert!(statuses(&mut s).iter().all(|status| status == "connected"));
+    s.apply("edit.undo", &Value::Null).unwrap();
+    assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
+}
+
+/// Copy and paste carry selected buses and entries, turned with the paste and selected after
+/// it, and Cut removes them.
+#[test]
+fn copy_paste_and_cut_carry_buses_and_entries() {
+    let (mut s, _, entries) = fixture();
+    let bus = s.project().unwrap().buses()[0].object_id();
+    let items = json!({"symbols":[],"wires":[],"buses":[bus],"bus_entries":[entries[0]]});
+    let copied = apply(&mut s, crate::clipboard::COPY, json!({"items":items.clone()}));
+    let text = copied["clipboard"].as_str().unwrap().to_owned();
+    apply(&mut s, crate::clipboard::PASTE, json!({"text":text,"x_nm":0,"y_nm":40 * G,"rotation":90}));
+    let p = s.snapshot().unwrap();
+    assert_eq!((p.buses().len(), p.bus_entries().len()), (2, 5));
+    let (pasted, entry) = (&p.buses()[1], &p.bus_entries()[4]);
+    assert!(pasted.points.iter().all(|at| at.x_nm == 0), "a quarter turn makes the bus vertical: {:?}", pasted.points);
+    assert_eq!(pasted.points[0], Point { x_nm: 0, y_nm: 40 * G });
+    assert_eq!(entry.direction, Direction::DownRight.rotated());
+    assert!(pasted.contains(entry.at));
+    apply(&mut s, crate::clipboard::CUT, json!({"items":items}));
+    let p = s.project().unwrap();
+    assert_eq!((p.buses().len(), p.bus_entries().len()), (1, 4));
+    assert!(p.buses().iter().all(|b| b.object_id() != bus) && p.bus_entries().iter().all(|e| e.object_id() != entries[0]));
+}
+
+/// A pasted entry whose wire end would land on a no-connect mark is refused, as Place Bus
+/// Entry refuses it: the paste command leaves the sheet unchanged and the paste preview reports
+/// the refusal at that position, while other positions still paste.
+#[test]
+fn pasting_an_entry_onto_a_no_connect_mark_is_refused() {
+    let mut s = session();
+    apply(&mut s, PLACE_ENTRY, json!({"x_nm":0,"y_nm":0,"direction":"up_right"}));
+    let entry = s.project().unwrap().bus_entries()[0].clone();
+    let copied = apply(&mut s, crate::clipboard::COPY, json!({"items":{"symbols":[],"wires":[],"bus_entries":[entry.object_id()]}}));
+    let text = copied["clipboard"].as_str().unwrap().to_owned();
+    apply(&mut s, DRAW_WIRE, json!({"from":point(6 * G, -2 * G),"to":point(6 * G, -8 * G),"bends":[]}));
+    let mark = Point { x_nm: 6 * G, y_nm: -2 * G };
+    let target = s.project().unwrap().wire_end_targets().find(|(_, at)| *at == mark).unwrap().0;
+    apply(&mut s, no_connect::SET, json!({"target":target,"marked":true}));
+    let marked = s.snapshot().unwrap();
+    // The fragment anchors on the entry, so pasting here puts its wire end on the mark.
+    let (dx, dy) = (entry.wire_end().x_nm - entry.at.x_nm, entry.wire_end().y_nm - entry.at.y_nm);
+    let blocked = Point { x_nm: mark.x_nm - dx, y_nm: mark.y_nm - dy };
+    let params = json!({"text":text,"x_nm":blocked.x_nm,"y_nm":blocked.y_nm,"expected_revision":s.revision()});
+    let error = s.execute(crate::clipboard::PASTE, &params).unwrap_err();
+    assert!(error.to_string().contains(no_connect::WIRE_BLOCKED), "{error}");
+    assert!(Arc::ptr_eq(&marked, &s.snapshot().unwrap()));
+    let fragment = crate::clipboard::Fragment::from_text(&text).unwrap();
+    let project = s.project().unwrap();
+    let preview = fragment.preview(project, project.allocation_high_water() + 1, &Default::default()).unwrap();
+    let error = preview.at(blocked, 0).unwrap_err();
+    assert!(error.to_string().contains(no_connect::WIRE_BLOCKED), "{error}");
+    assert!(preview.at(Point { x_nm: blocked.x_nm, y_nm: blocked.y_nm - 10 * G }, 0).is_ok());
+    apply(&mut s, crate::clipboard::PASTE, json!({"text":text,"x_nm":blocked.x_nm,"y_nm":blocked.y_nm - 10 * G}));
+    assert_eq!(s.project().unwrap().bus_entries().len(), 2);
+}
+
+/// Splitting everything onto a new sheet takes the bus, its entries and its label along (#1901):
+/// the preview lists them, the parent keeps none and the bus stays named on the child.
+#[test]
+fn split_sheet_moves_buses_and_entries_to_the_child() {
+    let (mut s, _, entries) = fixture();
+    let items = everything(&s);
+    let preview = apply(&mut s, crate::sheet_split::PREVIEW, json!({"items":items.clone(),"name":"Data"}));
+    let listed: BTreeSet<_> =
+        preview["split_preview"]["bus_entries"].as_array().unwrap().iter().filter_map(Value::as_str).map(str::to_owned).collect();
+    assert_eq!(listed, entries.into_iter().collect::<BTreeSet<_>>());
+    assert_eq!(preview["split_preview"]["buses"].as_array().map(Vec::len), Some(1));
+    apply(&mut s, crate::sheet_split::SPLIT, json!({"items":items,"name":"Data"}));
+    let p = s.project().unwrap();
+    assert!(p.buses().is_empty() && p.bus_entries().is_empty());
+    let child = p.sheets().last().unwrap().target;
+    let reply = s.execute(INSPECT, &json!({"sheet":child.id()})).unwrap();
+    assert_eq!((reply["buses"].as_array().map(Vec::len), reply["bus_entries"].as_array().map(Vec::len)), (Some(1), Some(4)));
+    assert_eq!(reply["groups"][0]["status"], "named");
+    assert!(reply["entries"].as_array().unwrap().iter().all(|entry| entry["status"] == "connected"));
+    s.apply("edit.undo", &Value::Null).unwrap();
+    assert_eq!(s.project().unwrap().bus_entries().len(), 4);
 }
 
 /// A parent sheet whose sheet symbol shows pins `names[0]` and `names[1]`: each is a child

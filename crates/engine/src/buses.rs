@@ -245,7 +245,7 @@ pub enum EntryStatus {
 impl EntryStatus {
     /// The check finding for this status, if it is one. Bus-level problems are reported once
     /// for the bus, not again for each of its entries.
-    pub(crate) fn finding(self) -> Option<(&'static str, &'static str)> {
+    fn finding(self) -> Option<(&'static str, &'static str)> {
         match self {
             Self::Connected | Self::BusUnnamed | Self::BusConflict => None,
             Self::OffBus => Some(("bus_entry_off_bus", "error")),
@@ -292,7 +292,7 @@ pub struct Analysis {
 
 /// One recorded bus-range member set (`[lo..=hi]`) with its authored label and width.
 #[derive(Clone, Debug)]
-pub(crate) struct LabelRange {
+struct LabelRange {
     bounds: (u32, u32),
     label: String,
     width: usize,
@@ -301,7 +301,7 @@ pub(crate) struct LabelRange {
 /// Tracks whether the conflicting bus labels on one bus group are exactly two member sets of
 /// the same bus name with different widths, in bounded O(1) memory per group.
 #[derive(Clone, Debug, Default)]
-pub(crate) enum WidthConflict {
+enum WidthConflict {
     #[default]
     Empty,
     /// Every label recorded so far shares `prefix` and `first.bounds`.
@@ -316,7 +316,7 @@ pub(crate) enum WidthConflict {
 
 impl WidthConflict {
     /// Fold one touching bus label name into the conflict state in label-ID order.
-    pub(crate) fn record(&mut self, name: &str) {
+    fn record(&mut self, name: &str) {
         let Ok(spec) = bus::parse(name) else {
             *self = Self::Other;
             return;
@@ -345,7 +345,7 @@ impl WidthConflict {
     }
 
     /// Plain-language width-mismatch message, or `None` for any other conflict kind.
-    pub(crate) fn into_message(self) -> Option<String> {
+    fn into_message(self) -> Option<String> {
         match self {
             Self::DifferentWidths { first, second, .. } => Some(format!(
                 "Bus labels {} ({} members) and {} ({} members) have different widths",

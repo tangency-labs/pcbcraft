@@ -46,7 +46,15 @@ it starts a wire even with a symbol selected. Plain **Delete** and
 popup or card drag, closes the parts chooser or releases its search focus,
 cancels the active tool, and finally clears the selection. Pressing it
 repeatedly walks down that list. On the **Home** screen it returns to the open
-project.
+project. While Pan, Orbit or Zoom Mode is on, the first **Esc** only turns that
+mode off.
+
+**Pan Mode**, **Orbit Mode** and **Zoom Mode** (`View` section of the Shortcuts
+page, also in Command Search) have no default keys. Once bound, pressing the key
+with the pointer over a canvas or its navigation bar turns the mode on; plain
+pointer motion with no button held then pans, orbits (3D Render only) or zooms
+(vertical motion, following Preferences → Navigation) until the same key or
+**Esc** turns it off. Another mode's key switches modes directly.
 
 ## Application and edit keys
 
@@ -89,7 +97,7 @@ focus — still apply.
 | --- | --- | --- |
 | A | Add symbol | Focuses the parts search (`parts.focus_search`); the catalog offers symbols to place |
 | P | Place power/ground | Focuses the power-symbol collection of the parts panel (`parts.focus_power`) — a different target from A |
-| W | Draw wire | `begin_wire` resets the draft and replaces any active tool; click to place vertices |
+| W | Draw wire | With no active tool: arms the Wire tool, and with the pointer where a click would start a wire (pin lead, open wire end or label anchor) starts the wire there. While drawing wires, W acts as a left click at the pointer: it starts a wire, places a corner, or ends the wire on a target (pin, wire, label), and after a wire ends it starts the next one. With another tool active, `begin_wire` replaces that tool and arms drawing |
 | T | Place text | `begin_text` clears the selection and opens the Place text form; **Place** then follows the pointer and a click places the note. See [text notes](sheet-text.md) |
 | L | Place local label | `begin_net_label` clears the selection and tool, then opens the net-label form for a wire-local name |
 | Ctrl+L (desktop) | Place global label | In a browser use L and set Scope to Global; Ctrl/Cmd+L belongs to the address bar |
@@ -143,7 +151,7 @@ listed beside it.
 | Grid (N, Shift+N) | `PcbApp::shortcuts` → `cycle_grid` | `tests/grid_spacing.rs` (`grid_keys_step_through_the_presets`) |
 | Units (Ctrl+U) | `PcbApp::shortcuts` → `preferences.units.toggled` | `tests/display_units.rs` |
 | A, P | `PcbApp::shortcuts` → `parts.focus_search` / `parts.focus_power` (`parts_browser.rs`) | — |
-| W | `PcbApp::shortcuts` → `begin_wire` (replaces the tool) | `tests/tool_modes.rs` (`wire_mode_stays_armed_for_independent_routes_until_cancelled`) |
+| W | `PcbApp::shortcuts` → `draw_wire_shortcut`: from idle `begin_wire` and `Draft::click_requested = KeyClick::Idle` (`schematic_canvas.rs` → `Click::StartWire` over a click-to-wire target); with the Wire tool active no draft reset, `KeyClick::Wire`, which `wires::pick` treats as a primary click at the hovered pointer (`Click::WirePoint`); another tool is replaced by `begin_wire` | `tests/tool_modes.rs` (`wire_mode_stays_armed_for_independent_routes_until_cancelled`, `w_over_a_pin_starts_the_wire_there_and_elsewhere_only_arms`, `w_draws_a_whole_route_like_clicks_and_starts_the_next_one`) |
 | L, Ctrl+L | `PcbApp::shortcuts` → `begin_net_label` (`net_labels.rs`) | `tests/net_labels.rs` |
 | H, S | `PcbApp::shortcuts` → `begin_hierarchy` (`hierarchy.rs`) | `tests/hierarchy.rs` |
 | M | `PcbApp::shortcuts` → `schematic.move_requested`, applied in the canvas block as `Click::MoveItems`/`SymbolAction::DisconnectMove`; labels and sheets route through `net_labels.rs`/`hierarchy.rs` `Action::Move` | `tests/selection_move.rs` (`group_m_…`, `selected_wire_m_…`) |
@@ -155,6 +163,7 @@ listed beside it.
 | Q | `schematic_canvas.rs` → `Click::BeginNoConnect`/`NoConnect` | `tests/no_connect.rs` |
 | Delete/Backspace | `Keymap::consume_schematic_delete` guards selection, bus, net label, text and hierarchy deletion | `clipboard/tests.rs` (recorded shortcuts and unbound deletion) |
 | Esc layers | `workspace_panels.rs` `take_panel_escape` → `parts_browser.rs` `take_escape` → `PcbApp::shortcuts` tool cancel → `select` clear | `tests/selection_move.rs` (`group_m_cancels_on_escape_…`) |
+| Pan/Orbit/Zoom Mode | `PcbApp::nav_mode_shortcuts` → `NavToggleState` ([nav_mode.rs](../../crates/app/src/nav_mode.rs)), applied by `Camera::interact` and the 3D Render `navigate` | `tests/nav_modes.rs` |
 | Alt+Backspace | `PcbApp::shortcuts` → `leave_sheet` (`hierarchy.rs`) | `tests/hierarchy.rs` |
 | Wire Space/Backspace/Enter | `PcbApp::shortcuts` toggles `wire_draft.horizontal_first` for Space, calls `Draft::back` for Backspace, and sets `finish_requested` for Enter; [schematic_canvas/wires.rs](../../crates/app/src/schematic_canvas/wires.rs) `pick` consumes the finish request using the pointer's in-canvas target | `tests/tool_modes.rs` (Enter finish, right-click cancel) |
 | Ctrl grid bypass | `schematic_canvas/wires.rs` `preview` reads `input.modifiers.ctrl` | — |

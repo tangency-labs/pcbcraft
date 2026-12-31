@@ -74,16 +74,6 @@ impl Terminal {
         Some(Self { symbol, number: PinNumber::new(number)? })
     }
 
-    /// Build a terminal from an already-validated pin number without rescanning its unit definition.
-    pub(crate) fn from_pin_number(symbol: u64, number: PinNumber) -> Self {
-        Self { symbol, number }
-    }
-
-    /// Rebuild a validated terminal address from its symbol ID and already-validated pin number.
-    pub(crate) fn with_number(symbol: u64, number: PinNumber) -> Self {
-        Self { symbol, number }
-    }
-
     /// Publish the terminal reference in the same shape that the command accepts.
     pub fn inspect(self) -> Value {
         json!({"symbol": symbol_id(self.symbol), "terminal": self.number.as_str()})
@@ -230,6 +220,16 @@ impl Connectivity {
     /// persistent electrical net identity, and can change after wiring edits.
     pub fn net_index_for(&self, terminal: Terminal) -> Option<usize> {
         self.by_terminal.get(&terminal).copied()
+    }
+
+    /// The row index of the net holding a wire endpoint, as [`Self::net_index_for`] does for a
+    /// terminal.
+    pub(crate) fn net_index_of(&self, end: WireEndpoint) -> Option<usize> {
+        match end {
+            WireEndpoint::Terminal(terminal) => self.net_index_for(terminal),
+            WireEndpoint::Junction(id) => self.junctions.iter().position(|junctions| junctions.contains(&id)),
+            other => self.interfaces.iter().position(|interfaces| interfaces.contains(&other)),
+        }
     }
 
     /// Find the connected group for a terminal without walking the schematic.

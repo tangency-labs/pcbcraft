@@ -29,7 +29,8 @@ cannot be authored through the catalogue or passed to `rules.create`.
   `maximum` input bounds and a `role` of minimum, maximum or preference.
   It describes scoped rules, not the source of a resolved value. Existing net
   classes and board defaults still have their own commands.
-- `electrical_intent` includes working voltage on a net or net class.
+- `electrical_intent` includes working voltage, maximum continuous current and
+  allowed temperature rise on a net or net class.
   Impedance, length and delay targets are reserved.
 - `matching_group` points to [board matching groups](../formats/matching-groups.md)
   for length tolerance and intra-pair skew. These limits are not pair-class defaults.
@@ -105,6 +106,45 @@ are unresolved too, but a preference outside a hard limit leaves the hard
 limit in force. An unresolved dimension has a null `winner` and retains its
 `level`. With no match, both are null and both lists are empty.
 
+## Current-based minimum width
+
+```json
+{"command":"rules.inspect","params":{"resolve":{"board":"<board UUID>",
+ "net":"<active net UUID>","layer":"<copper layer UUID>","kind":"min_track_width_nm","mode":"full"}}}
+```
+
+`winner` and `level` still describe the saved rule. Use `value_nm` for the
+resolved minimum: the larger of that winner and the calculated floor, or the
+only available bound. If a saved preference falls below this floor, the
+minimum-width query reports the conflict and lists the preference as a
+contributor even when there is no saved minimum. The floor stays in force.
+The `derived` report is null without a current or rise
+target. A [net declaration](../formats/electrical-intent.md) of either input
+takes precedence over class targets. Otherwise, classes that declare either
+input must agree on both. Values from different owners are never combined.
+
+For example, `derived.current_a` and `derived.rise_k` are exact decimal strings.
+`source` names the net or classes. `layer`, `copper_class`, `thickness_nm`,
+`thickness_basis` and `thickness_source` identify the stack inputs. Prefer
+finished copper (including plating); if absent, use only explicitly stated
+base foil thickness (`stated_base`), not weight or assumed plating. Nominal
+values are estimates, not guaranteed minima. `method` and `constants` identify
+IPC-2221A Figure 6-4: solve `A = (I / (k × ΔT^0.44))^(1/0.725)` in square
+mils with `k` = 0.048 for outer or 0.024 for inner copper. Divide by thickness
+in mils and round up to whole nanometres for `derived.value_nm`.
+
+For 3 A and a 10 K rise on outer copper, the required area is about 74.2
+square mils. With 35 µm stated base foil the estimate is 1.367 mm. For a
+fictional stack with 46 µm minimum finished copper, the estimate is
+1.040 mm (40.95 mil).
+
+A computed estimate has `status: unverified`; it does not prove ampacity,
+thermal performance, IPC-2152 compliance or isolation. `needs_review` (a split),
+`conflicting_classes`, `incomplete_intent`, `layer_required`, `unknown_thickness`
+or `out_of_range` leaves the resolved value null even with a saved winner.
+A supplied layer must be copper on this board and is valid only for minimum
+track width on an active net. The calculation does not edit the saved rules.
+
 ## Commands
 
 Edits name boards only in a scope. Each edit
@@ -132,8 +172,9 @@ To turn off live checking only, update the rule with `"enabled":{"live":false,"f
 
 ### Reusing rules on another project
 
-`rules.export_set` returns the design rules with the board rules and net classes as one file, and
-`rules.import_set` applies such a file to another project. See [Rule sets](../formats/rule-sets.md).
+`rules.export_set` returns the design rules with the board rules and net classes as one file,
+`rules.import_set` applies such a file to another project, and `rules.diff` compares two rule set
+files. See [Rule sets](../formats/rule-sets.md).
 
 ### Removing a class that a rule names
 

@@ -34,21 +34,6 @@ fn many_nets(count: usize) -> Project {
 fn many_nets_keep_exact_counts_and_the_first_rows() {
     let project = many_nets(1024);
     let report = erc::run(&project, 1);
-    let mut project = project;
-    project.named_graph = Arc::default();
-    let source =
-        erc::ErcSource { snapshot: Arc::new(project), session: Arc::new(()), severities: erc::Severities::default(), opening: 0, revision: 1 };
-    let mut job = erc::ErcJob::new(source.clone());
-    loop {
-        erc::batch::OBSERVED.set(0);
-        let done = job.step(1);
-        assert!(erc::batch::OBSERVED.get() <= 1);
-        assert!(source.snapshot.named_graph.get().is_none());
-        if done {
-            break;
-        }
-    }
-    assert_eq!(serde_json::to_vec(&job.take_report().unwrap()).unwrap(), serde_json::to_vec(&report).unwrap());
     let inputs = report.undriven_input().unwrap();
     let outputs = report.multiply_driven().unwrap();
     assert_eq!((report.total_findings, report.total_errors()), (1536, 1024));

@@ -1,13 +1,13 @@
 use super::*;
 use crate::{
     PLACE_RESISTOR, PLACE_SYMBOL, Session, SheetTarget,
-    erc::{self, ErcJob, RUN, batch},
+    erc::{self, RUN},
     net_labels::ADD,
     schematic::GRID_NM as G,
     sheets::CREATE_SHEET,
 };
 use serde_json::{Value, json};
-use std::sync::{Arc, atomic::AtomicBool};
+use std::sync::Arc;
 
 /// Exercise catalog validation and revision checks for every fixture edit.
 fn apply(s: &mut Session, command: &str, mut params: Value) {
@@ -40,16 +40,14 @@ fn names(finding: &Finding) -> Vec<&str> {
     finding.names.iter().map(|name| name.name.as_str()).collect()
 }
 
-/// Assert batched `ErcJob` matches synchronous `erc::run` byte-for-byte.
-fn assert_batched_parity(s: &Session, budget: usize) {
-    let mut job = s.prepare_erc(&json!({})).unwrap();
-    while !job.step(budget) {}
-    let batched = job.take_report().unwrap();
-    let sync = erc::run(s.project().unwrap(), s.revision());
-    assert_eq!(serde_json::to_vec(&batched).unwrap(), serde_json::to_vec(&sync).unwrap());
+/// With no waivers and within the frame budget, the registry agrees with the direct check.
+fn assert_registry_parity(s: &Session) {
+    let project = s.project().unwrap();
+    let report = erc::run(project, s.revision());
+    assert_eq!(serde_json::to_vec(report.label_names().unwrap()).unwrap(), serde_json::to_vec(&project.check_label_names()).unwrap());
 }
 
-/// Both runners compare resolved spellings, including parameters shared across sheets.
+/// Compare resolved spellings, including parameters shared across sheets.
 #[test]
 fn label_conflicts_use_resolved_parameter_values() {
     let (mut s, main, second) = session();
@@ -61,12 +59,12 @@ fn label_conflicts_use_resolved_parameter_values() {
     assert_eq!(report.total_findings, 2);
     assert_eq!(names(&report.findings[0]), ["CLK", "clk"]);
     assert_eq!(names(&report.findings[1]), ["CLK"]);
-    assert_batched_parity(&s, 1);
+    assert_registry_parity(&s);
 }
 
 /// The done test: labels CLK and clk give one case-only warning; a local EN and a global EN
 /// on different sheets give one local/global warning. Each lists both labels and their sheets,
-/// and batched `ErcJob` matches `erc::run` byte-for-byte (including single-name local/global).
+/// and the registry agrees with the direct check (including single-name local/global).
 #[test]
 fn case_only_and_local_global_names_give_one_warning_each() {
     let (mut s, main, _) = session();
@@ -78,7 +76,7 @@ fn case_only_and_local_global_names_give_one_warning_each() {
     assert_eq!((case.rule, case.severity, case.key.as_str()), (CASE_ONLY, "warning", "case_only_names/clk"));
     assert_eq!(names(case), ["CLK", "clk"]);
     assert_eq!(case.names.iter().map(|name| name.placements[0].object.as_str()).collect::<Vec<_>>(), [upper.as_str(), lower.as_str()]);
-    assert_batched_parity(&s, 8);
+    assert_registry_parity(&s);
 
     let (mut s, main, second) = session();
     let local = label(&mut s, main, "EN", "local", 0);
@@ -91,7 +89,7 @@ fn case_only_and_local_global_names_give_one_warning_each() {
     let placed = both.names[0].placements.iter().map(|at| (at.source, at.sheet, at.object.as_str())).collect::<Vec<_>>();
     assert_eq!(placed, [(Source::Local, main, local.as_str()), (Source::Global, second, global.as_str())]);
     assert!(!report.truncated);
-    assert_batched_parity(&s, 8);
+    assert_registry_parity(&s);
 }
 
 /// Repeated exact names, names that differ by more than case, and bus labels are not reported.
@@ -109,7 +107,7 @@ fn matching_different_and_bus_names_are_not_reported() {
     let report = s.project().unwrap().check_label_names();
     assert_eq!(report.total_findings, 0);
     assert!(report.findings.is_empty());
-    assert_batched_parity(&s, 8);
+    assert_registry_parity(&s);
 }
 
 /// Three spellings of one name are one case-only finding listing all three, and a power
@@ -144,7 +142,7 @@ fn every_spelling_and_power_names_join_one_case_only_finding() {
     assert_eq!(gnd.names[0].placements[0].source, Source::Local);
     assert_eq!(power.source, Source::Power);
     assert_eq!(power.at, at);
-    assert_batched_parity(&s, 8);
+    assert_registry_parity(&s);
 
     label(&mut s, second, "GND", "global", 0);
     let report = s.project().unwrap().check_label_names();
@@ -155,7 +153,7 @@ fn every_spelling_and_power_names_join_one_case_only_finding() {
     let lg = &report.findings[2].names[0];
     assert_eq!(lg.total_placements, 2);
     assert_eq!(lg.placements.iter().map(|p| p.source).collect::<Vec<_>>(), [Source::Local, Source::Global]);
-    assert_batched_parity(&s, 8);
+    assert_registry_parity(&s);
 }
 
 /// One local/global finding per name, however many sheets use it: two local EN labels on
@@ -172,7 +170,7 @@ fn one_local_global_finding_per_name_across_sheets() {
     assert_eq!(placements.total_placements, 3);
     let sources = placements.placements.iter().map(|at| at.source).collect::<Vec<_>>();
     assert_eq!(sources, [Source::Local, Source::Local, Source::Global]);
-    assert_batched_parity(&s, 8);
+    assert_registry_parity(&s);
 }
 
 /// The report retains sixteen placements at the boundary, then reports a precise omitted count.
@@ -188,13 +186,14 @@ fn erc_reports_the_placement_limit_and_preserves_total() {
             label(&mut s, main, "EN", "local", 150 * G);
         }
         let ran = s.execute(RUN, &json!({})).unwrap();
-        let report = &ran["erc_report"]["rules"][10]["result"]["label_names"];
+        let rules = ran["erc_report"]["rules"].as_array().unwrap();
+        let report = &rules.iter().find(|rule| rule["rule"] == erc::LABEL_NAMES.id).unwrap()["result"]["label_names"];
         assert_eq!(report["truncated"], total > 16);
         assert_eq!(report["total_findings"], 1);
         let usage = &report["findings"][0]["names"][0];
         assert_eq!(usage["total_placements"], total);
         assert_eq!(usage["placements"].as_array().unwrap().len(), 16);
-        assert_batched_parity(&s, 8);
+        assert_registry_parity(&s);
     }
 }
 
@@ -219,14 +218,13 @@ fn erc_reports_the_spelling_limit_and_preserves_total() {
         assert_eq!(finding.names.len(), MAX_NAMES);
         assert_eq!(finding.names.first().unwrap().name, spelling(0));
         assert_eq!(finding.names.last().unwrap().name, spelling(MAX_NAMES - 1));
-        assert_batched_parity(&s, 16);
+        assert_registry_parity(&s);
     }
 }
 
-/// The report keeps the first 256 findings in key order, marks truncation at 257, and bounds
-/// detail construction in `ErcJob` to the 256 retained findings.
+/// The report keeps the first 256 findings in key order and marks truncation at 257.
 #[test]
-fn erc_reports_the_finding_limit_and_bounds_batched_details() {
+fn erc_reports_the_finding_limit_and_keeps_the_first_keys() {
     let build = |total: usize| {
         let mut s = Session::default();
         s.apply("project.new", &json!({})).unwrap();
@@ -256,86 +254,36 @@ fn erc_reports_the_finding_limit_and_bounds_batched_details() {
         assert_eq!(report.findings[MAX_FINDINGS - 1].key, format!("local_global_same_name/N{:03}", MAX_FINDINGS - 1));
     }
 
-    let s = build(300);
-    // All 300 lone-label errors sort after the local/global warnings, outside the retained prefix.
-    let params = json!({"severities":{"lone_global_label":"error"}});
-    let mut raised = s.prepare_erc(&params).unwrap();
-    while !raised.step(256) {}
-    assert_eq!(raised.label_details_built(), MAX_FINDINGS);
-    let result = raised.take_report().unwrap();
-    let labels = result.label_names().unwrap();
-    assert_eq!((labels.total_findings, labels.total_errors, labels.findings.len()), (600, 300, MAX_FINDINGS));
-    let expected = erc::run_with(s.project().unwrap(), s.revision(), result.severities);
-    assert_eq!(serde_json::to_vec(&result).unwrap(), serde_json::to_vec(&expected).unwrap());
-
-    let mut job = s.prepare_erc(&json!({})).unwrap();
-    while !job.step(256) {}
-    assert_eq!(job.label_details_built(), MAX_FINDINGS, "discarded label conflicts must not build detail payloads");
-    let batched = job.take_report().unwrap();
-    let sync = erc::run(s.project().unwrap(), s.revision());
-    assert_eq!(serde_json::to_vec(&batched).unwrap(), serde_json::to_vec(&sync).unwrap());
+    let mut s = build(MAX_FINDINGS + 1);
+    apply(&mut s, waivers::WAIVE, json!({"finding":{"key":"local_global_same_name/N256"},"reason":"Different scopes intended"}));
+    let report = erc::run(s.project().unwrap(), s.revision());
+    assert_eq!(report.waived.len(), 1);
+    let labels = report.label_names().unwrap();
+    assert_eq!(labels.total_findings, MAX_FINDINGS);
+    assert!(!labels.truncated);
 }
 
-/// Cooperative `ErcJob` evaluates `label_names` in bounded one-record steps on a cold snapshot
-/// without populating `named_graph`, retires partial working indexes incrementally on mid-run
-/// discard, and returns no report on cooperative cancellation.
+/// A long escaped key can be waived. A new spelling changes the waiver, even though the
+/// lowercased name is unchanged.
 #[test]
-fn batched_label_names_honors_one_record_steps_cold_snapshot_and_mid_run_discard() {
+fn long_label_waiver_tracks_participants() {
     let (mut s, main, second) = session();
-    label(&mut s, main, "CLK", "local", 0);
-    label(&mut s, main, "clk", "local", 10 * G);
-    label(&mut s, main, "EN", "local", 20 * G);
-    label(&mut s, second, "EN", "global", 0);
-
-    let mut source = s.prepare_erc(&json!({})).unwrap().source().clone();
-    Arc::make_mut(&mut source.snapshot).named_graph = Arc::default();
-    let mut job = ErcJob::new(source.clone());
-    let mut steps = 0usize;
-    loop {
-        batch::OBSERVED.set(0);
-        let done = job.step(1);
-        let observed = batch::OBSERVED.get();
-        assert!(observed <= 1, "one step consumed {observed} records during label_names evaluation");
-        assert!(source.snapshot.named_graph.get().is_none(), "cooperative ErcJob must not populate snapshot.named_graph");
-        steps += 1;
-        if done {
-            break;
-        }
-    }
-    assert!(steps > 10);
-    let batched = job.take_report().unwrap();
-    let sync = erc::run(s.project().unwrap(), s.revision());
-    assert_eq!(serde_json::to_vec(&batched).unwrap(), serde_json::to_vec(&sync).unwrap());
-    let labels = batched.label_names().unwrap();
-    assert_eq!(labels.total_findings, 2);
-    assert_eq!(labels.findings.iter().map(|f| f.key.as_str()).collect::<Vec<_>>(), ["case_only_names/clk", "local_global_same_name/EN"]);
-
-    // Mid-run discard inside label_names retires partial indexes incrementally in bounded steps.
-    let mut partial = ErcJob::new(source);
-    while partial.progress().stage != erc::LABEL_NAMES.title {
-        assert!(!partial.step(1));
-    }
-    assert_eq!(partial.progress().stage, erc::LABEL_NAMES.title);
-    assert!(!partial.step(6));
-    partial.discard();
-    let mut retired = 0usize;
-    loop {
-        batch::OBSERVED.set(0);
-        let done = partial.step(1);
-        assert!(batch::OBSERVED.get() <= 1, "retirement must stay bounded per step");
-        retired += batch::OBSERVED.get();
-        if done {
-            break;
-        }
-    }
-    assert!(retired > 0, "discarded label_names job retired partial indexes incrementally");
-    assert!(partial.take_report().is_none());
-
-    let cancelled = s.prepare_erc(&json!({})).unwrap().run_cancellable(&AtomicBool::new(true));
-    assert!(cancelled.is_none());
+    let suffix = "é".repeat(48);
+    label(&mut s, main, &format!("En{suffix}"), "local", 0);
+    label(&mut s, second, &format!("EN{suffix}"), "global", 0);
+    let key = s.project().unwrap().check_label_names().findings[0].key.clone();
+    assert!(key.starts_with("case_only_names/long/"));
+    apply(&mut s, waivers::WAIVE, json!({"finding":{"key":key},"reason":"Distinct nets"}));
+    let report = erc::run(s.project().unwrap(), s.revision());
+    assert_eq!(report.label_names().unwrap().total_findings, 0);
+    assert_eq!(report.waived.len(), 1);
+    label(&mut s, main, &format!("en{suffix}"), "local", 10 * G);
+    let report = erc::run(s.project().unwrap(), s.revision());
+    assert_eq!(report.label_names().unwrap().total_findings, 1);
+    assert_eq!(report.stale_waivers[0].status, waivers::Stale::Changed);
 }
 
-/// The ERC run carries the rule fourth, with the same findings as the direct check, and a run
+/// The ERC run carries the same findings as the direct check, and a run
 /// edits nothing: the revision and every net's names stay as they were.
 #[test]
 fn the_erc_run_reports_label_names_without_editing() {
@@ -352,191 +300,16 @@ fn the_erc_run_reports_label_names_without_editing() {
     let before_nets = nets(&s);
     let ran = s.execute(RUN, &json!({})).unwrap();
     let rules = ran["erc_report"]["rules"].as_array().unwrap();
-    assert_eq!(rules[10]["rule"], erc::LABEL_NAMES.id);
-    assert_eq!(rules[10]["title"], "Label name conflicts");
-    assert_eq!(rules[10]["total_findings"], 1);
-    assert_eq!(rules[10]["result"]["label_names"], serde_json::to_value(s.project().unwrap().check_label_names()).unwrap());
-    assert_eq!(rules[10]["result"]["label_names"]["findings"][0]["rule"], CASE_ONLY);
+    let rule = rules.iter().find(|rule| rule["rule"] == erc::LABEL_NAMES.id).unwrap();
+    assert_eq!(rule["title"], "Label name conflicts");
+    assert_eq!(rule["total_findings"], 1);
+    assert_eq!(rule["result"]["label_names"], serde_json::to_value(s.project().unwrap().check_label_names()).unwrap());
+    assert_eq!(rule["result"]["label_names"]["findings"][0]["rule"], CASE_ONLY);
     assert_eq!(s.erc_report().unwrap().0.label_names().unwrap().total_findings, 1);
     assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
     assert_eq!(s.revision(), revision);
     assert_eq!(s.inspect(), inspected);
     assert_eq!(nets(&s), before_nets);
-}
-
-/// The done test: a single global label gives no finding by default; with its severity set to
-/// warning through `schematic.run_erc`, one finding naming the label's id, and the report says
-/// which severities it used.
-#[test]
-fn a_single_global_label_is_ignored_by_default_and_reported_when_raised() {
-    let (mut s, _, second) = session();
-    let id = label(&mut s, second, "SPARE", "global", 0);
-    assert_eq!(s.project().unwrap().check_label_names().total_findings, 0);
-    let ran = s.execute(RUN, &json!({})).unwrap();
-    assert_eq!(ran["erc_report"]["rules"][10]["total_findings"], 0);
-    assert_eq!(ran["erc_report"]["severities"], json!({"lone_global_label":"ignore"}));
-
-    let ran = s.execute(RUN, &json!({"severities":{"lone_global_label":"warning"}})).unwrap();
-    assert_eq!(ran["erc_report"]["severities"], json!({"lone_global_label":"warning"}));
-    let (report, _) = s.erc_report().unwrap();
-    let labels = report.label_names().unwrap();
-    assert_eq!(labels.total_findings, 1);
-    let lone = &labels.findings[0];
-    assert_eq!((lone.rule, lone.severity, lone.key.as_str()), (LONE_GLOBAL, "warning", "lone_global_label/SPARE"));
-    assert_eq!(
-        lone.names[0].placements.iter().map(|at| (at.source, at.sheet, at.object.as_str())).collect::<Vec<_>>(),
-        [(Source::Global, second, id.as_str())]
-    );
-    assert_eq!(report.total_findings, 1);
-
-    let params = json!({"severities":{"lone_global_label":"error"}});
-    let error = s.execute(RUN, &params).unwrap();
-    let mut job = s.prepare_erc(&params).unwrap();
-    while !job.step(1) {}
-    let batched = job.take_report().unwrap();
-    assert_eq!(batched.total_errors(), 1);
-    assert_eq!(batched.current_reply(), error);
-    assert_eq!(error["erc_report"]["rules"][10]["result"]["label_names"]["findings"][0]["severity"], "error");
-    for severities in [json!({}), json!({"lone_global_label":"ignore"})] {
-        let ignored = s.execute(RUN, &json!({"severities":severities})).unwrap();
-        assert_eq!(ignored["erc_report"]["severities"]["lone_global_label"], "ignore");
-        assert_eq!(ignored["erc_report"]["rules"][10]["total_findings"], 0);
-    }
-}
-
-/// Global uses match exact spellings across sheets, or on one sheet. A power use is a partner,
-/// not a candidate; a local use or a differently cased global spelling is not a partner.
-#[test]
-fn only_a_global_name_used_once_is_lone() {
-    let (mut s, main, second) = session();
-    label(&mut s, main, "BUS_A", "global", 0);
-    label(&mut s, second, "BUS_A", "global", 0);
-    label(&mut s, main, "ONLY_LOCAL", "local", 10 * G);
-    label(&mut s, main, "VCC", "global", 20 * G);
-    let definition = s.libraries().latest_symbol("power", "vcc").unwrap();
-    let digest = crate::library::sources::symbol_digest(&definition).unwrap();
-    apply(
-        &mut s,
-        PLACE_SYMBOL,
-        json!({"sheet":second.id(),"library":"power","definition":"vcc","definition_revision":definition.revision(),"definition_digest":digest,"x_nm":30 * G,"y_nm":0}),
-    );
-    label(&mut s, main, "SAME_SHEET", "global", 40 * G);
-    label(&mut s, main, "SAME_SHEET", "global", 50 * G);
-    label(&mut s, main, "Exact", "local", 60 * G);
-    let mixed = label(&mut s, second, "Exact", "global", 60 * G);
-    label(&mut s, second, "exact", "global", 70 * G);
-    let definition = s.libraries().latest_symbol("power", "gnd").unwrap();
-    let digest = crate::library::sources::symbol_digest(&definition).unwrap();
-    apply(
-        &mut s,
-        PLACE_SYMBOL,
-        json!({"sheet":second.id(),"library":"power","definition":"gnd","definition_revision":definition.revision(),"definition_digest":digest,"x_nm":80 * G,"y_nm":0}),
-    );
-    let ran = s.execute(RUN, &json!({"severities":{"lone_global_label":"warning"}})).unwrap();
-    let findings = ran["erc_report"]["rules"][10]["result"]["label_names"]["findings"].as_array().unwrap();
-    let keys = findings.iter().map(|finding| finding["key"].as_str().unwrap()).collect::<Vec<_>>();
-    assert_eq!(keys, ["case_only_names/exact", "local_global_same_name/Exact", "lone_global_label/Exact", "lone_global_label/exact"]);
-    let at = findings[2]["names"][0]["placements"].as_array().unwrap();
-    assert_eq!(at.len(), 1, "the same-name local placement is not a global use");
-    assert_eq!(at[0]["object"], mixed);
-}
-
-/// Compare the entire report: shared name indexes must also agree on bus contacts and drivers.
-fn check_global_uses(s: &Session) -> erc::Report {
-    let mut job = s.prepare_erc(&json!({"severities":{"lone_global_label":"warning"}})).unwrap();
-    loop {
-        erc::reset_observed();
-        let done = job.step(1);
-        assert!(erc::observed_count() <= 1);
-        if done {
-            break;
-        }
-    }
-    let report = job.take_report().unwrap();
-    let expected = erc::run_with(s.project().unwrap(), s.revision(), report.severities);
-    assert_eq!(json!(report), json!(expected));
-    report
-}
-
-/// A hierarchical pin can identify a bus member without becoming another global use.
-#[test]
-fn global_uses_exclude_sheet_pins_even_when_they_name_bus_members() {
-    use crate::{buses, hierarchy};
-    let (mut s, parent, child) = session();
-    apply(&mut s, hierarchy::PLACE_SHEET, json!({"sheet":parent.id(),"child":child.id(),"x_nm":0,"y_nm":0}));
-    apply(&mut s, hierarchy::ADD_LABEL, json!({"sheet":child.id(),"name":"D0","direction":"input","x_nm":0,"y_nm":0}));
-    label(&mut s, child, "D0", "global", 10 * G);
-    let p = s.project().unwrap().for_sheet(parent).unwrap();
-    let at = p.sheet_pins(&p.subsheets[0]).next().unwrap().at;
-    let x = at.x_nm - 2 * G;
-    let y = at.y_nm + 2 * G;
-    let points = json!([{"x_nm":x,"y_nm":y-4*G},{"x_nm":x,"y_nm":y+4*G}]);
-    apply(&mut s, buses::DRAW, json!({"sheet":parent.id(),"points":points}));
-    label_at(&mut s, parent, "D[0..1]", "bus", x, y - 4 * G);
-    apply(&mut s, buses::PLACE_ENTRY, json!({"sheet":parent.id(),"x_nm":x,"y_nm":y,"direction":"up_right"}));
-    let report = check_global_uses(&s);
-    assert_eq!(report.bus().unwrap().total_findings, 0);
-    assert_eq!(report.label_names().unwrap().findings[0].key, "lone_global_label/D0");
-}
-
-/// A power symbol is a global use even if its terminal type would normally compete as a driver.
-#[test]
-fn global_uses_include_power_names_without_counting_them_as_competing_drivers() {
-    use crate::library::{bundled_documents, sources};
-    let (mut s, main, second) = session();
-    let (_, docs) = bundled_documents().find(|(id, _)| *id == "power").unwrap();
-    let mut symbol: Value = serde_json::from_str(&docs["symbols/gnd.json"]).unwrap();
-    symbol["terminals"][0]["electrical_type"] = json!("power_out");
-    let mut manifest: Value = serde_json::from_str(&docs["library.json"]).unwrap();
-    manifest["id"] = json!("rails");
-    let documents = json!({"library.json":manifest.to_string(),"symbols/gnd.json":symbol.to_string()});
-    s.execute(sources::LOAD, &json!({"source":"custom","documents":documents})).unwrap();
-    let definition = s.libraries().latest_symbol("rails", "gnd").unwrap();
-    let digest = sources::symbol_digest(&definition).unwrap();
-    label(&mut s, main, "RETURN", "global", 0);
-    for x in [0, 20 * G] {
-        apply(
-            &mut s,
-            PLACE_SYMBOL,
-            json!({"sheet":second.id(),"library":"rails","definition":"gnd","definition_revision":definition.revision(),
-                "definition_digest":digest,"value":"RETURN","x_nm":x,"y_nm":0}),
-        );
-    }
-    let report = check_global_uses(&s);
-    assert_eq!(report.label_names().unwrap().total_findings, 0);
-    assert_eq!(report.multiply_driven().unwrap().total_findings, 0);
-}
-
-/// The parameter is checked before the run: unknown rules and severities are refused, and a
-/// refused call keeps the previous report.
-#[test]
-fn unknown_severities_are_refused() {
-    let (mut s, main, _) = session();
-    label(&mut s, main, "SPARE", "global", 0);
-    s.execute(RUN, &json!({})).unwrap();
-    let kept = s.erc_report().unwrap().0;
-    let snapshot = s.snapshot().unwrap();
-    let revision = s.revision();
-    let inspected = s.inspect();
-    for bad in [
-        json!({"lone_global_label":"loud"}),
-        json!({"lone_global_label":{"error":null}}),
-        json!({"lone_global_label":null}),
-        json!({"case_only_names":"error"}),
-        json!(["warning"]),
-        json!(null),
-    ] {
-        let params = json!({"severities":bad});
-        let expected = "`severities` must map lone_global_label to ignore, warning or error";
-        let error = s.execute(RUN, &params).unwrap_err();
-        assert!(matches!(&error, crate::CommandError::InvalidParams(message) if message == expected), "{bad}: {error}");
-        let prep_error = s.prepare_erc(&params).err().expect("prepare_erc must refuse invalid severities");
-        assert!(matches!(&prep_error, crate::CommandError::InvalidParams(message) if message == expected), "{bad}: {prep_error}");
-        assert!(std::sync::Arc::ptr_eq(&kept, &s.erc_report().unwrap().0));
-        assert!(std::sync::Arc::ptr_eq(&snapshot, &s.snapshot().unwrap()));
-        assert_eq!(s.revision(), revision);
-        assert_eq!(s.inspect(), inspected, "Undo and Redo status remain unchanged");
-    }
 }
 
 /// Hierarchical interface labels do not participate in either `case_only_names` or
@@ -556,11 +329,10 @@ fn hierarchical_interface_labels_do_not_participate() {
     let report = s.project().unwrap().check_label_names();
     assert_eq!(report.total_findings, 0);
     assert!(report.findings.is_empty());
-    assert_batched_parity(&s, 8);
+    assert_registry_parity(&s);
 }
 
-/// `label_names` tracks edits, stale `REPORT` status, undo/redo transitions, and native document
-/// save/reopen identically across synchronous and cooperative ERC runs.
+/// `label_names` tracks edits, stale `REPORT` status, undo/redo transitions and native document reopen.
 #[test]
 fn label_names_follow_edits_stale_status_undo_redo_and_document_reopen() {
     fn rerun(s: &mut Session, expected_keys: &[&str]) -> Vec<u8> {
@@ -571,7 +343,7 @@ fn label_names_follow_edits_stale_status_undo_redo_and_document_reopen() {
         let labels = report.label_names().unwrap();
         let keys: Vec<&str> = labels.findings.iter().map(|finding| finding.key.as_str()).collect();
         assert_eq!(keys, expected_keys);
-        assert_batched_parity(s, 8);
+        assert_registry_parity(s);
         serde_json::to_vec(labels).unwrap()
     }
 
@@ -605,4 +377,160 @@ fn label_names_follow_edits_stale_status_undo_redo_and_document_reopen() {
     assert_eq!(s.erc_report().unwrap().1, erc::Status::Stale);
     assert_eq!(s.execute(erc::REPORT, &json!({})).unwrap()["status"], "stale");
     rerun(&mut s, &["local_global_same_name/EN"]);
+}
+
+/// A single global label gives no finding by default; with its severity set to warning or error
+/// through `schematic.run_erc`, one finding names the label's id, `total_errors` tracks errors,
+/// and the report records which severities it used.
+#[test]
+fn a_single_global_label_is_ignored_by_default_and_reported_when_raised() {
+    let (mut s, _, second) = session();
+    let id = label(&mut s, second, "SPARE", "global", 0);
+    assert_eq!(s.project().unwrap().check_label_names().total_findings, 0);
+    let ran = s.execute(RUN, &json!({})).unwrap();
+    fn label_rule(ran: &Value) -> &Value {
+        ran["erc_report"]["rules"].as_array().unwrap().iter().find(|rule| rule["rule"] == erc::LABEL_NAMES.id).unwrap()
+    }
+    assert_eq!(label_rule(&ran)["total_findings"], 0);
+    assert_eq!(ran["erc_report"]["severities"], json!({"lone_global_label":"ignore"}));
+
+    let ran = s.execute(RUN, &json!({"severities":{"lone_global_label":"warning"}})).unwrap();
+    assert_eq!(ran["erc_report"]["severities"], json!({"lone_global_label":"warning"}));
+    let (report, _) = s.erc_report().unwrap();
+    let labels = report.label_names().unwrap();
+    assert_eq!((labels.total_findings, labels.total_errors), (1, 0));
+    let lone = &labels.findings[0];
+    assert_eq!((lone.rule, lone.severity, lone.key.as_str()), (LONE_GLOBAL, "warning", "lone_global_label/SPARE"));
+    assert_eq!(
+        lone.names[0].placements.iter().map(|at| (at.source, at.sheet, at.object.as_str())).collect::<Vec<_>>(),
+        [(Source::Global, second, id.as_str())]
+    );
+    assert_eq!(report.total_findings, 1);
+    assert_eq!(report.total_errors(), 0);
+
+    let error = s.execute(RUN, &json!({"severities":{"lone_global_label":"error"}})).unwrap();
+    assert_eq!(label_rule(&error)["result"]["label_names"]["findings"][0]["severity"], "error");
+    assert_eq!(s.erc_report().unwrap().0.label_names().unwrap().total_errors, 1);
+    assert_eq!(s.erc_report().unwrap().0.total_errors(), 1);
+
+    for severities in [json!({}), json!({"lone_global_label":"ignore"})] {
+        let ignored = s.execute(RUN, &json!({"severities":severities})).unwrap();
+        assert_eq!(ignored["erc_report"]["severities"]["lone_global_label"], "ignore");
+        assert_eq!(label_rule(&ignored)["total_findings"], 0);
+    }
+}
+
+/// Global uses match exact spellings across sheets, or on one sheet. A power use is a partner,
+/// not a candidate; a local use or a differently cased global spelling is not a partner.
+#[test]
+fn only_a_global_name_used_once_is_lone() {
+    let (mut s, main, second) = session();
+    label(&mut s, main, "BUS_A", "global", 0);
+    label(&mut s, second, "BUS_A", "global", 0);
+    label(&mut s, main, "ONLY_LOCAL", "local", 10 * G);
+    label(&mut s, main, "VCC", "global", 20 * G);
+    let definition = s.libraries().latest_symbol("power", "vcc").unwrap();
+    let digest = crate::library::sources::symbol_digest(&definition).unwrap();
+    apply(
+        &mut s,
+        PLACE_SYMBOL,
+        json!({"sheet":second.id(),"library":"power","definition":"vcc","definition_revision":definition.revision(),"definition_digest":digest,"x_nm":30 * G,"y_nm":0}),
+    );
+    label(&mut s, main, "SAME_SHEET", "global", 40 * G);
+    label(&mut s, main, "SAME_SHEET", "global", 50 * G);
+    label(&mut s, main, "Exact", "local", 60 * G);
+    let mixed = label(&mut s, second, "Exact", "global", 60 * G);
+    label(&mut s, second, "exact", "global", 70 * G);
+    let definition = s.libraries().latest_symbol("power", "gnd").unwrap();
+    let digest = crate::library::sources::symbol_digest(&definition).unwrap();
+    apply(
+        &mut s,
+        PLACE_SYMBOL,
+        json!({"sheet":second.id(),"library":"power","definition":"gnd","definition_revision":definition.revision(),"definition_digest":digest,"x_nm":80 * G,"y_nm":0}),
+    );
+    let ran = s.execute(RUN, &json!({"severities":{"lone_global_label":"warning"}})).unwrap();
+    let rule = ran["erc_report"]["rules"].as_array().unwrap().iter().find(|r| r["rule"] == erc::LABEL_NAMES.id).unwrap();
+    let findings = rule["result"]["label_names"]["findings"].as_array().unwrap();
+    let keys = findings.iter().map(|finding| finding["key"].as_str().unwrap()).collect::<Vec<_>>();
+    assert_eq!(keys, ["case_only_names/exact", "local_global_same_name/Exact", "lone_global_label/Exact", "lone_global_label/exact"]);
+    let at = findings[2]["names"][0]["placements"].as_array().unwrap();
+    assert_eq!(at.len(), 1, "the same-name local placement is not a global use");
+    assert_eq!(at[0]["object"], mixed);
+}
+
+/// The parameter is checked before the run: unknown rules and non-string or invalid severities
+/// are refused, and a refused call keeps the previous report.
+#[test]
+fn unknown_severities_are_refused() {
+    let (mut s, main, _) = session();
+    label(&mut s, main, "SPARE", "global", 0);
+    s.execute(RUN, &json!({})).unwrap();
+    let kept = s.erc_report().unwrap().0;
+    let snapshot = s.snapshot().unwrap();
+    let revision = s.revision();
+    let inspected = s.inspect();
+    for bad in [
+        json!({"lone_global_label":"loud"}),
+        json!({"lone_global_label":{"error":null}}),
+        json!({"lone_global_label":null}),
+        json!({"case_only_names":"error"}),
+        json!(["warning"]),
+        json!(null),
+    ] {
+        let params = json!({"severities":bad});
+        let expected = "`severities` must map lone_global_label to ignore, warning or error";
+        let error = s.execute(RUN, &params).unwrap_err();
+        assert!(matches!(&error, crate::CommandError::InvalidParams(message) if message == expected), "{bad}: {error}");
+        assert!(std::sync::Arc::ptr_eq(&kept, &s.erc_report().unwrap().0));
+        assert!(std::sync::Arc::ptr_eq(&snapshot, &s.snapshot().unwrap()));
+        assert_eq!(s.revision(), revision);
+        assert_eq!(s.inspect(), inspected, "Undo and Redo status remain unchanged");
+    }
+}
+
+/// A waived lone global label is omitted from both `waived` and `stale_waivers` on default
+/// (`ignore`) runs, applies when `lone_global_label` is raised to warning or error, and stale
+/// ERC reports preserve both `strict` and `severities` in `rerun_params`.
+#[test]
+fn lone_global_label_waiver_and_stale_rerun_preserve_severity() {
+    let (mut s, main, second) = session();
+    label(&mut s, second, "SPARE", "global", 0);
+    let ran = s.execute(RUN, &json!({"strict": true, "severities": {"lone_global_label": "error"}})).unwrap();
+    assert_eq!(ran["erc_report"]["strict"], true);
+    assert_eq!(ran["erc_report"]["severities"], json!({"lone_global_label": "error"}));
+    let report_rev = s.revision();
+
+    apply(&mut s, waivers::WAIVE, json!({"finding": {"key": "lone_global_label/SPARE"}, "reason": "Reserved test point"}));
+    let stale = s.execute(erc::REPORT, &json!({})).unwrap();
+    assert_eq!(
+        stale,
+        json!({
+            "revision": s.revision(),
+            "status": "stale",
+            "report_revision": report_rev,
+            "strict": true,
+            "severities": {"lone_global_label": "error"},
+            "rerun": RUN,
+            "rerun_params": {"strict": true, "severities": {"lone_global_label": "error"}},
+        })
+    );
+
+    let default_report = erc::run(s.project().unwrap(), s.revision());
+    assert!(default_report.waived.is_empty());
+    assert!(default_report.stale_waivers.is_empty());
+
+    let rerun = s.execute(stale["rerun"].as_str().unwrap(), &stale["rerun_params"]).unwrap();
+    assert_eq!(rerun["status"], "current");
+    assert_eq!(rerun["erc_report"]["strict"], true);
+    assert_eq!(rerun["erc_report"]["severities"], json!({"lone_global_label": "error"}));
+    let (after, _) = s.erc_report().unwrap();
+    assert_eq!(after.label_names().unwrap().total_findings, 0);
+    assert_eq!(after.waived.len(), 1);
+    assert!(after.stale_waivers.is_empty());
+
+    label(&mut s, main, "SPARE", "global", 0);
+    let partner_report = erc::run_with(s.project().unwrap(), s.revision(), false, erc::Severities { lone_global_label: erc::Severity::Warning });
+    assert!(partner_report.waived.is_empty());
+    assert_eq!(partner_report.stale_waivers.len(), 1);
+    assert_eq!(partner_report.stale_waivers[0].status, waivers::Stale::NotFound);
 }

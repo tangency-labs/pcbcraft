@@ -139,12 +139,23 @@ impl Project {
             .map(|(&id, &at)| (WireTarget { junction: format!("junction-{id}") }, at))
     }
 
-    /// Authored markers on this sheet, including conflicts after an end acquires another edge.
+    /// Whether a marked end is connected anyway, the condition ERC reports as
+    /// `no_connect_not_dangling` and the canvas paints as a conflict: another wire shares the
+    /// end, or a label, power port, sheet pin or bus entry wire end sits exactly on it.
+    /// `degree` and `named` come from [`Self::wire_end_degrees`] and
+    /// [`Self::wire_named_contacts`] for the same sheet.
+    fn marked_wire_end_conflicts(degree: &BTreeMap<u64, usize>, named: &BTreeSet<(i64, i64)>, id: u64, at: Point) -> bool {
+        degree.get(&id) != Some(&1) || named.contains(&(at.x_nm, at.y_nm))
+    }
+
+    /// Authored markers on this sheet with the same conflict decision ERC reports, so a mark that
+    /// gained another wire or an exact named contact is flagged. Waivers do not affect it.
     pub fn wire_end_marks(&self) -> impl Iterator<Item = (WireTarget, Point, bool)> + '_ {
-        let degree = if self.no_connect_ends.is_empty() { BTreeMap::new() } else { self.wire_end_degrees() };
+        let (degree, named) =
+            if self.no_connect_ends.is_empty() { (BTreeMap::new(), BTreeSet::new()) } else { (self.wire_end_degrees(), self.wire_named_contacts()) };
         self.no_connect_ends.iter().filter_map(move |&id| {
             let at = *self.junctions.get(&id)?;
-            Some((WireTarget { junction: format!("junction-{id}") }, at, degree.get(&id) != Some(&1) || self.on_bus_entry(at)))
+            Some((WireTarget { junction: format!("junction-{id}") }, at, Self::marked_wire_end_conflicts(&degree, &named, id, at)))
         })
     }
 
@@ -203,7 +214,9 @@ impl Project {
     }
 
     /// Report each unmarked free end separately. Marking an end suppresses only that warning;
-    /// actual pin connectivity and other ERC/DRC rules remain authoritative.
+    /// actual pin connectivity and other ERC/DRC rules remain authoritative. A marked end that
+    /// another wire, an exact named contact or a bus entry connects is a `no_connect_not_dangling`
+    /// conflict.
     /// Findings `screen` covers are left out.
     pub(super) fn check_wire_no_connects(&self, report: &mut Report, screen: &mut Screen) {
         let graph = self.borrowed_electrical_connectivity();
@@ -233,8 +246,11 @@ impl Project {
                 let Some(wire) = owners.get(&id) else { continue };
                 let target = WireTarget { junction: format!("junction-{id}") };
                 let appearance = WireAppearance { sheet, wire: wire.clone(), at };
-                // A bus entry connects the end it touches, so a mark there conflicts.
-                let rule = if marked { (!free || view.on_bus_entry(at)).then_some("no_connect_not_dangling") } else { Some("dangling_wire") };
+                let rule = if marked {
+                    Self::marked_wire_end_conflicts(&degree, &named, id, at).then_some("no_connect_not_dangling")
+                } else {
+                    Some("dangling_wire")
+                };
                 if marked {
                     report.total_markers += 1;
                     if report.markers.len() + report.wire_markers.len() < MAX_FINDINGS {
@@ -261,32 +277,6 @@ impl Project {
                         report.wire_findings.push(finding);
                     }
                 }
-            }
-        }
-    }
-}
-
-impl Report {
-    pub(crate) fn wire_end(&mut self, id: u64, marked: bool, free: bool, appearance: WireAppearance) {
-        let target = WireTarget { junction: format!("junction-{id}") };
-        let rule = if marked { (!free).then_some("no_connect_not_dangling") } else { Some("dangling_wire") };
-        if marked {
-            self.total_markers += 1;
-            if self.markers.len() + self.wire_markers.len() < MAX_FINDINGS {
-                self.wire_markers.push(WireMarker { target: target.clone(), appearance: appearance.clone(), issues: rule.into_iter().collect() });
-            }
-        }
-        if let Some(rule) = rule {
-            self.total_findings += 1;
-            self.total_errors += usize::from(marked);
-            if self.findings.len() + self.wire_findings.len() < MAX_FINDINGS {
-                self.wire_findings.push(WireFinding {
-                    key: format!("{rule}/{}", target.junction),
-                    rule,
-                    severity: if marked { "error" } else { "warning" },
-                    target,
-                    appearance,
-                });
             }
         }
     }

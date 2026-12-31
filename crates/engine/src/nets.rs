@@ -15,9 +15,8 @@ pub(crate) use classes::target_schema as class_target_schema;
 pub use classes::{BoundResolution, ClassBinding, ClassTarget, INSPECT_CLASSES, NetAddress, SET_CLASSES, SET_CLASSES_BULK};
 pub mod display;
 mod graph;
-pub(crate) use graph::Network;
 pub mod intent;
-pub(crate) mod numbering;
+mod numbering;
 mod overview;
 mod pair_commands;
 mod pair_proposal;
@@ -38,6 +37,7 @@ pub(crate) use successors::NetNames;
 mod validation;
 pub(crate) use anchor::schema as anchor_schema;
 pub use anchor::{Anchor, AnchorKind, Scope, ScopeKind};
+pub(crate) use commands::promotion_project;
 pub use commands::{PROMOTE, RESOLVE_AMBIGUITY};
 pub use properties::{MAX_PROPERTY_TARGETS, PropertyValues, SET_PROPERTIES};
 pub(crate) use properties::{property_changes_schema, property_targets_schema, validate_property_changes, validate_property_targets};
@@ -163,6 +163,11 @@ impl Registry {
     /// Whether any record carries authored values; older project headers refuse them.
     pub(crate) fn has_authored_intent(&self) -> bool {
         self.records.iter().any(|record| !record.authored_intent.is_empty())
+    }
+
+    /// Whether any record carries a current or temperature-rise target, which needs a newer project header.
+    pub(crate) fn has_sizing(&self) -> bool {
+        self.records.iter().any(|record| record.authored_intent.has_sizing())
     }
 
     /// Numbered identities select the newer native envelope; old unnumbered files stay exact.

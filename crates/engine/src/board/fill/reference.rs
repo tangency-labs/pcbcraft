@@ -24,7 +24,15 @@ pub(crate) fn compare(view: BoardView<'_>, reference: BTreeMap<Uuid, Regions>) -
     if conductors + extra_copper > 1024 {
         return Err("routed and footprint copper exceeds the import verification budget".into());
     }
-    let mut source = Fill { board: view.target, zones: Vec::new(), problems: Vec::new(), copper, members, island_components: Vec::new() };
+    let mut source = Fill {
+        board: view.target,
+        zones: Vec::new(),
+        problems: Vec::new(),
+        copper,
+        members,
+        island_components: Vec::new(),
+        connectivity: Vec::new(),
+    };
     let native = compute(view)?;
     let mut contours = BTreeMap::new();
     let mut changed_zones = BTreeSet::new();
@@ -75,7 +83,16 @@ pub(crate) fn compare(view: BoardView<'_>, reference: BTreeMap<Uuid, Regions>) -
         if signature(&islands) != signature(&expected.islands) {
             changed_zones.insert(zone.id);
         }
-        source.zones.push(ZoneFill { id: zone.id, net: zone.net, layer, islands, dropped: 0, removed: Vec::new(), clearance_nm: 0 });
+        source.zones.push(ZoneFill {
+            id: zone.id,
+            net: zone.net,
+            layer,
+            islands,
+            dropped: 0,
+            removed: Vec::new(),
+            clearance_nm: 0,
+            edge_clearance_nm: 0,
+        });
     }
     join_contacts(&geometry.members, |node| geometry.items[node].island, &mut source, None)?;
     Ok(Comparison { changed_zones, copper_matches: !touches_bridge && source.copper == native.copper })

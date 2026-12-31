@@ -21,7 +21,7 @@ pub const CHECK: &str = "schematic.check_no_connects";
 pub const WIRE_BLOCKED: &str = "Remove the no-connect marker before connecting a wire.";
 /// Bound persisted intent and detailed query allocation independently of total pin count.
 pub const MAX_MARKERS: usize = 4096;
-pub(crate) const MAX_FINDINGS: usize = 256;
+const MAX_FINDINGS: usize = 256;
 mod wire_ends;
 pub use wire_ends::{Attachment, WireAppearance, WireAttachments, WireFinding, WireMarker, WireTarget};
 
@@ -141,6 +141,24 @@ fn finding_key(rule: &str, target: &Target) -> String {
     format!("{rule}/{}/{}", target.part, target.terminal)
 }
 
+/// Move accepted open-pin findings of `part` with their drawn pins when `pins` renumbers them.
+/// The recorded circuit stays, so a waiver counts as stale if the new pin has another name or
+/// type. The list keeps its finding order.
+pub(crate) fn follow_open_pins(accepted: &mut Arc<Vec<waivers::Waiver>>, part: &str, pins: &BTreeMap<String, String>) {
+    let key = |terminal: &str| finding_key("unconnected_pin", &Target { part: part.to_owned(), terminal: terminal.to_owned() });
+    let keys: BTreeMap<_, _> = pins.iter().map(|(from, to)| (key(from), key(to))).collect();
+    if !accepted.iter().any(|waiver| waiver.finding.sheet.is_none() && keys.contains_key(&waiver.finding.key)) {
+        return;
+    }
+    let accepted = Arc::make_mut(accepted);
+    for waiver in accepted.iter_mut().filter(|waiver| waiver.finding.sheet.is_none()) {
+        if let Some(to) = keys.get(&waiver.finding.key) {
+            waiver.finding.key.clone_from(to);
+        }
+    }
+    accepted.sort_by(|a, b| a.finding.cmp(&b.finding));
+}
+
 /// Describe one rule's finding on one terminal.
 fn finding(rule: &'static str, target: &Target, appearances: Vec<Appearance>) -> Finding {
     Finding { key: finding_key(rule, target), rule, severity: severity(rule), target: target.clone(), appearances }
@@ -149,138 +167,6 @@ fn finding(rule: &'static str, target: &Target, appearances: Vec<Appearance>) ->
 /// The identical terminal-intent rule used by transactions and the folder writer.
 pub(crate) fn valid_terminal_markers(part: &crate::schematic::PartInstance) -> bool {
     part.no_connects.len() <= MAX_TERMINALS && part.no_connects.keys().all(|token| PinNumber::new(token).is_some())
-}
-
-/// Indexed placed appearances and electrical status for one logical `(component, pin)` terminal.
-struct PinEntry {
-    /// First placed appearance: `(symbol_ordinal, pin_index_in_unit)`.
-    first: (u64, usize),
-    /// Additional placed appearances when the same pin appears on multiple units.
-    extra: Vec<(u64, usize)>,
-    /// Connected to any net (wire, stub, label or direct pin contact).
-    connected_any: bool,
-    /// Connected to a net carrying at least one wire or non-empty net name.
-    connected_wire_or_named: bool,
-}
-
-/// Snapshot-wide symbol locations and single-pass pin connectivity shared by ERC rules.
-#[derive(Default)]
-pub(crate) struct PinConnectivity {
-    locations: BTreeMap<u64, (usize, usize)>,
-    wired_nets: BTreeSet<usize>,
-    pins: BTreeMap<(u64, PinNumber), PinEntry>,
-}
-
-impl PinConnectivity {
-    /// Prepare sheet/symbol lookup and wired-net membership without indexing unit pins yet.
-    pub(crate) fn prepare(project: &Project) -> Self {
-        let graph = project.borrowed_electrical_connectivity();
-        let wired_nets = project
-            .sheets
-            .iter()
-            .flat_map(|sheet| sheet.wires.iter())
-            .flat_map(|wire| wire.terminals())
-            .filter_map(|terminal| graph.net_index_for(terminal))
-            .collect();
-        let mut locations = BTreeMap::new();
-        for (sheet_idx, sheet) in project.sheets.iter().enumerate() {
-            for (symbol_idx, symbol) in sheet.symbols.iter().enumerate() {
-                locations.insert(symbol.ordinal, (sheet_idx, symbol_idx));
-            }
-        }
-        Self { locations, wired_nets, pins: BTreeMap::new() }
-    }
-
-    /// Index one placed unit's pins in a single linear pass, returning the pins visited.
-    /// Callers enumerate `project.units` in stable `(component, unit_id)` order so multi-unit
-    /// appearances stay deterministic without rescanning unit definitions per pin.
-    pub(crate) fn index_unit(&mut self, project: &Project, component: u64, unit_id: &str, symbol_ordinal: u64) -> usize {
-        let Some(part) = project.components.get(&component) else { return 0 };
-        let Some(unit_def) = part.definition.unit(unit_id) else { return 0 };
-        let graph = project.borrowed_electrical_connectivity();
-        let mut visited = 0;
-        for (pin_idx, pin) in unit_def.pins().iter().enumerate() {
-            visited += 1;
-            let Some(number) = PinNumber::new(&pin.number) else { continue };
-            let terminal = Terminal::from_pin_number(symbol_ordinal, number);
-            let net = graph.net_index_for(terminal);
-            let connected_any = net.is_some();
-            let connected_wire_or_named = net.is_some_and(|n| self.wired_nets.contains(&n) || !graph.net_names(n).is_empty());
-            self.locate_pin(component, number, symbol_ordinal, pin_idx, connected_any, connected_wire_or_named);
-        }
-        visited
-    }
-
-    pub(crate) fn locate(&mut self, symbol: u64, sheet: usize, index: usize) {
-        self.locations.insert(symbol, (sheet, index));
-    }
-
-    pub(crate) fn locate_pin(&mut self, component: u64, number: PinNumber, symbol: u64, index: usize, any: bool, wired: bool) {
-        match self.pins.entry((component, number)) {
-            std::collections::btree_map::Entry::Vacant(slot) => {
-                slot.insert(PinEntry { first: (symbol, index), extra: Vec::new(), connected_any: any, connected_wire_or_named: wired });
-            }
-            std::collections::btree_map::Entry::Occupied(mut slot) => {
-                let entry = slot.get_mut();
-                if entry.first.0 != symbol && entry.extra.last().is_none_or(|&(s, _)| s != symbol) {
-                    entry.extra.push((symbol, index));
-                }
-                entry.connected_any |= any;
-                entry.connected_wire_or_named |= wired;
-            }
-        }
-    }
-
-    /// Collect placed symbol locations and wired groups in a single pass over placed units.
-    pub(crate) fn collect(project: &Project) -> Self {
-        let mut connectivity = Self::prepare(project);
-        for ((component, unit_id), &symbol_ordinal) in project.units.iter() {
-            connectivity.index_unit(project, *component, unit_id, symbol_ordinal);
-        }
-        connectivity
-    }
-
-    /// Release one placement or pin entry after the last resumable rule has consumed it.
-    pub(crate) fn retire_one(&mut self) -> bool {
-        self.pins.pop_first().is_some() || self.locations.pop_first().is_some()
-    }
-
-    /// Resolve a placed symbol without searching its sheet.
-    pub(crate) fn location(&self, symbol: u64) -> Option<(usize, usize)> {
-        self.locations.get(&symbol).copied()
-    }
-
-    /// Whether this logical part terminal has at least one placed appearance in the schematic.
-    pub(crate) fn placed(&self, component: u64, token: &str) -> bool {
-        PinNumber::new(token).is_some_and(|number| self.pins.contains_key(&(component, number)))
-    }
-
-    /// Resolve every placed appearance of one logical part terminal in stable unit-ID order.
-    pub(crate) fn appearances(&self, project: &Project, component: u64, token: &str) -> Vec<Appearance> {
-        let Some(number) = PinNumber::new(token) else { return Vec::new() };
-        let Some(entry) = self.pins.get(&(component, number)) else { return Vec::new() };
-        std::iter::once(entry.first)
-            .chain(entry.extra.iter().copied())
-            .filter_map(|(symbol_ordinal, pin_idx)| {
-                let &(sheet_idx, symbol_idx) = self.locations.get(&symbol_ordinal)?;
-                let sheet = project.sheets.get(sheet_idx)?;
-                let symbol = sheet.symbols.get(symbol_idx)?;
-                let pin = symbol.unit_definition().pins().get(pin_idx)?;
-                let (x, y) = crate::schematic::place(pin.offset.x_nm, pin.offset.y_nm, symbol.turns(), symbol.is_mirrored());
-                let at = Point { x_nm: symbol.position.x_nm + x, y_nm: symbol.position.y_nm + y };
-                Some(Appearance { sheet: SheetTarget { project: project.id(), sheet: sheet.sheet_id }, symbol: symbol.id(), at })
-            })
-            .collect()
-    }
-
-    /// Keep the focused check's wire-or-named-contact semantics. The connected-pin rule
-    /// additionally counts contact with a different logical terminal, not another bare
-    /// appearance of this terminal on a different unit.
-    pub(crate) fn connected(&self, component: u64, token: &str, include_pin_contact: bool) -> bool {
-        PinNumber::new(token)
-            .and_then(|number| self.pins.get(&(component, number)))
-            .is_some_and(|entry| if include_pin_contact { entry.connected_any } else { entry.connected_wire_or_named })
-    }
 }
 
 impl Project {
@@ -329,74 +215,6 @@ impl Project {
     pub(crate) fn wired_nets(&self, graph: &crate::schematic::Connectivity) -> BTreeSet<usize> {
         let wires = self.sheets.iter().flat_map(|sheet| sheet.wires.iter());
         wires.flat_map(|wire| wire.terminals()).filter_map(|terminal| graph.net_index_for(terminal)).collect()
-    }
-
-    /// Create an empty focused report stamped with this project and revision.
-    pub(crate) fn empty_no_connect_report(&self, revision: u64) -> Report {
-        Report {
-            project: self.id(),
-            revision,
-            markers: Vec::new(),
-            total_markers: 0,
-            findings: Vec::new(),
-            total_findings: 0,
-            total_errors: 0,
-            truncated: false,
-            wire_markers: Vec::new(),
-            wire_findings: Vec::new(),
-        }
-    }
-
-    pub(crate) fn check_marker(
-        &self,
-        part: &crate::PartInstance,
-        connectivity: &PinConnectivity,
-        report: &mut Report,
-        token: &str,
-        expected: ElectricalType,
-        pin: Option<&crate::schematic::PinDefinition>,
-    ) {
-        let target = Target { part: part.id(), terminal: token.to_owned() };
-        let positions = connectivity.appearances(self, part.ordinal, token);
-        let pin_choices = self.pin_functions.owner(part.ordinal);
-        let mut issues = Vec::new();
-        if pin.is_none() || positions.is_empty() {
-            issues.push("no_connect_missing_target");
-        }
-        if pin.is_some_and(|pin| crate::pin_functions::effective(pin_choices, pin).1 != expected) {
-            issues.push("no_connect_incompatible_terminal");
-        }
-        if connectivity.connected(part.ordinal, token, false) {
-            issues.push("no_connect_connected");
-        }
-        for &rule in &issues {
-            report.finding(rule, &target, positions.clone());
-        }
-        report.total_markers += 1;
-        if report.markers.len() < MAX_FINDINGS {
-            report.markers.push(Marker { target, electrical_type: expected, appearances: positions, issues });
-        }
-    }
-
-    pub(crate) fn check_unmarked_pin(
-        &self,
-        part: &crate::PartInstance,
-        connectivity: &PinConnectivity,
-        report: &mut Report,
-        pin: &crate::schematic::PinDefinition,
-    ) {
-        if !part.no_connects.contains_key(&pin.number)
-            && self.effective_pin(part, pin).1 != ElectricalType::NoConnect
-            && connectivity.placed(part.ordinal, &pin.number)
-            && !connectivity.connected(part.ordinal, &pin.number, false)
-        {
-            if report.findings.len() < MAX_FINDINGS {
-                let target = Target { part: part.id(), terminal: pin.number.clone() };
-                report.finding("unconnected_pin", &target, connectivity.appearances(self, part.ordinal, &pin.number));
-            } else {
-                report.total_findings += 1;
-            }
-        }
     }
 
     /// Check current connectivity without modifying graph caches' semantic contents or authored

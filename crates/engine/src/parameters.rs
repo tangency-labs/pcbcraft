@@ -402,12 +402,6 @@ pub struct Row {
     pub source: Source,
 }
 
-#[cfg(test)]
-thread_local! {
-    pub(crate) static PAGE_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    pub(crate) static REFERENCE_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
 /// Which list a `parameter.set` or `parameter.list` addresses.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Target {
@@ -453,8 +447,6 @@ impl Project {
     /// Sheets in Browser order: each root sheet in project order, followed depth first by the
     /// sheets placed on it. Page numbers count in this order.
     pub fn page_order(&self) -> Vec<SheetTarget> {
-        #[cfg(test)]
-        PAGE_BUILDS.set(PAGE_BUILDS.get() + 1);
         let mut order = Vec::with_capacity(self.sheets.len());
         let visit = |root: SheetTarget, order: &mut Vec<SheetTarget>| {
             let mut stack = vec![root];
@@ -607,11 +599,7 @@ impl Project {
     /// Cross-references require a unique matching designator; no first-match guess is made.
     fn variable_value(&self, sheet: Option<SheetTarget>, component: Option<u64>, name: &str) -> Option<String> {
         if let Some((reference, field)) = name.split_once(':') {
-            let mut parts = self.components.values().filter(|part| {
-                #[cfg(test)]
-                REFERENCE_SCANS.set(REFERENCE_SCANS.get() + 1);
-                part.reference() == reference
-            });
+            let mut parts = self.components.values().filter(|part| part.reference() == reference);
             let part = parts.next()?;
             return parts.next().is_none().then(|| component_variable(part, field)).flatten();
         }
@@ -637,33 +625,13 @@ impl Project {
     /// Resolve frame text for an output occurrence, using its one-based page number and the
     /// output page count instead of the editor's Browser order.
     pub(crate) fn resolve_text_for_output_page(&self, sheet: SheetTarget, text: &str, page: usize, pages: usize) -> Resolved {
-        self.resolve_page_text(sheet, text, page, pages, |name| self.variable_value(Some(sheet), None, name))
-    }
-
-    /// Use the same recursive resolver and page overrides with an indexed component lookup.
-    pub(crate) fn resolve_indexed_text(
-        &self,
-        sheet: SheetTarget,
-        text: &str,
-        page: usize,
-        references: &BTreeMap<&str, Option<&crate::schematic::PartInstance>>,
-    ) -> Resolved {
-        self.resolve_page_text(sheet, text, page, self.sheets.len(), |name| {
-            if let Some((reference, field)) = name.split_once(':') {
-                return component_variable(references.get(reference).copied().flatten()?, field);
-            }
-            self.variable_value(Some(sheet), None, name)
-        })
-    }
-
-    fn resolve_page_text(&self, sheet: SheetTarget, text: &str, page: usize, pages: usize, variable: impl Fn(&str) -> Option<String>) -> Resolved {
         Self::resolve_text_with(text, &|scope, name| match scope {
             Some(Scope::Instance) if name.eq_ignore_ascii_case("Page") => Some(page.to_string()),
             Some(Scope::Instance) if name.eq_ignore_ascii_case("Pages") => Some(pages.to_string()),
             None if name == "#" => Some(page.to_string()),
             None if name == "##" => Some(pages.to_string()),
             Some(scope) => self.parameter_value(scope, Some(sheet), name),
-            None => variable(name),
+            None => self.variable_value(Some(sheet), None, name),
         })
     }
 

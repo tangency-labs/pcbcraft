@@ -201,7 +201,7 @@ A net key is its saved UUID or its JSON derived target. Choose
 `button:Use net` to confirm. With no choice selected, the action is disabled.
 
 New Zone exposes `new_zone:net` with choices under `new_zone:net:NET_KEY`,
-`new_zone:rectangle`, and `button:Draw`. Selected zones use
+`new_zone:rectangle`, and `new_zone:draw`. Selected zones use
 `zone_properties:VIEW_ID:ZONE_ID:KEY`. Discover visible fields with
 `ui.handles`. Examples include `priority`, `layers`, `connection`,
 `clearance_override`, `remove_unconnected_islands`, and
@@ -278,22 +278,20 @@ after selecting the nets. Definition editors use
 `definition_properties:VIEW_ID:UNIT:OBJECT` for fields. The root
 metadata uses `definition` as the object key.
 
+In **Analyze → ERC**, `erc_report:report:REVISION:label:INDEX:show` navigates to the
+first placement of a visible, unwaived label-name finding. `INDEX` is zero-based
+within `result.label_names.findings` for that report. `erc_report:lone_global_label`
+selects the lone global label severity for the next run through
+`erc_report:lone_global_label:ignore`, `erc_report:lone_global_label:warning`, or
+`erc_report:lone_global_label:error`; the choice applies on `erc_report:run_again`.
+
 Review footers have `board_update:primary`, `board_update:close`,
 `annotation_review:primary`, and `annotation_review:close` targets.
 Update PCB report actions include the current report identity. Report group
 headings use `REPORT:group:errors`, `:warnings`, `:changes` and `:details`.
 Rows use `REPORT:row:INDEX:choice`, `REPORT:row:INDEX:probe` and
 `REPORT:row:INDEX:action`. The `REPORT:copy` target copies all groups.
-The
-Electrical rules check dialog opens from `toolbar:Electrical:ERC` on the
-Analyze tab and exposes `erc_report:run_again` (or `erc_report:cancel`
-while a check is running), `dialog:no_connect_check:close`, and
-revision-scoped row targets `erc_report:report:REVISION:row:INDEX:show`
-and `erc_report:report:REVISION:row:INDEX:remove`, plus label-name row targets
-`erc_report:report:REVISION:label:INDEX:show`. The `erc_report:lone_global_label`
-selector picks the lone global label severity for the next run through
-`erc_report:lone_global_label:ignore`, `erc_report:lone_global_label:warning`, or
-`erc_report:lone_global_label:error`; the choice applies on Run again. Output Setup
+Output Setup
 recipe fields and actions use `output_setup:VIEW_ID:BOARD_ID:RECIPE_ID`,
 with `new` for the unsaved recipe.
 Footprint assignment exposes `footprint_assignment:assign`,
@@ -540,7 +538,9 @@ A direct live connection receives the same fields with the PNG as `png_base64`
 and its `mime_type`.
 
 Requests are refused at once for an unknown or detached window, a minimized
-window, a view that is not visible in the window or has no model canvas (Parts
+window, a view that is closed or never existed (`There is no open view N.
+Inspect the editor for the current view IDs.`, as the `view.*` commands reply),
+a view that is not visible in the window or has no model canvas (Parts
 Library browsing, a 3D render pane or a Manufacturing pane: capture the whole
 window instead), and a `max_side` out of range. Up to four screenshots can be
 in progress at once, counting pictures still being encoded for callers that have
