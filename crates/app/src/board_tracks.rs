@@ -733,6 +733,8 @@ pub(super) struct State {
     contact: Option<pcbcraft_engine::board::movement::ContactPreview>,
     /// D over a segment: drag it with its attached neighbors stretching.
     pub(super) drag_segment_requested: bool,
+    /// The key that armed the current route tool also asked for its first pick.
+    start_requested: bool,
     segment: Option<SegmentDrag>,
     /// Paths submitted by a segment drag, painted until the engine applies them.
     committed_paths: Vec<Replacement>,
@@ -820,6 +822,7 @@ impl Default for State {
             moving: None,
             contact: None,
             drag_segment_requested: false,
+            start_requested: false,
             segment: None,
             committed_paths: Vec::new(),
             committed_move: None,
@@ -876,6 +879,8 @@ pub(super) struct KeyRequests {
     move_copper: bool,
     select_connected: bool,
     drag_segment: bool,
+    /// Make the armed route tool's first pick at the pointer.
+    start: bool,
 }
 
 impl State {
@@ -894,6 +899,7 @@ impl State {
             move_copper: std::mem::take(&mut self.move_requested),
             select_connected: std::mem::take(&mut self.connected_requested),
             drag_segment: std::mem::take(&mut self.drag_segment_requested),
+            start: std::mem::take(&mut self.start_requested),
         }
     }
 
@@ -1231,6 +1237,12 @@ impl State {
         self.tool = true;
         self.corner_radius_editing = false;
         self.selected.clear();
+    }
+    /// Ask the route, pair or track group tool that its key just armed to make its first pick at the
+    /// pointer, as a click there would. Over a spot without copper to start on, the tool only stays
+    /// armed. Does nothing when no such tool is armed or a route is already in progress.
+    pub(super) fn start_at_pointer(&mut self) {
+        self.start_requested = (self.tool && self.draft.is_none()) || self.pair.tool || self.bundle.tool;
     }
     /// Arm Place › Via with no authored changes; each click captures the current revision.
     pub(super) fn start_via(&mut self) {
@@ -2673,6 +2685,7 @@ pub(super) fn interact(
         move_copper,
         select_connected,
         drag_segment,
+        start,
     } = state.take_key_requests();
     if state.preparation.committing() || state.planning.committing() {
         let modifiers = primary_release_modifiers(ui);
@@ -2821,8 +2834,10 @@ pub(super) fn interact(
         }
         // Routing owns this gesture, so a release that exceeded the generic click tolerance
         // still fixes a vertex. Other canvas tools retain their ordinary drag behavior.
-        let place = response.clicked() || response.drag_stopped_by(PointerButton::Primary);
-        let released = ((place && action.is_none()) || action == Some(RouteAction::Finish))
+        let clicked = response.clicked() || response.drag_stopped_by(PointerButton::Primary);
+        let key_start = start && !clicked && action.is_none() && state.draft.is_none();
+        let place = clicked || key_start;
+        let released = ((clicked && action.is_none()) || action == Some(RouteAction::Finish))
             .then(|| {
                 ui.input(|input| {
                     input.events.iter().rev().find_map(|event| match event {
@@ -2834,7 +2849,7 @@ pub(super) fn interact(
             .flatten();
         let pointer = if matches!(action, Some(RouteAction::Via | RouteAction::Finish | RouteAction::NextSection)) {
             anchor
-        } else if place {
+        } else if clicked {
             released.map(|(pos, _)| pos).or_else(|| response.interact_pointer_pos())
         } else {
             response.hover_pos()
@@ -3018,6 +3033,10 @@ pub(super) fn interact(
                 // A click on a pad with copper only on another layer starts there and makes
                 // that layer active, the way a via does mid-route.
                 let pad_start = if contact.is_none() { other_layer_pad_start(pointer, camera, rect, view, layer, hidden) } else { Ok(None) };
+                // Unlike a click, the tool's key never starts at a free point.
+                if key_start && contact.is_none() && matches!(pad_start, Ok(None)) {
+                    return out;
+                }
                 let started = pad_start.and_then(|switched| {
                     let switch = switched.as_ref().map(|(start, ..)| start.clone());
                     let (start, at, contact) = switched.map_or_else(|| (layer.to_owned(), at, contact), |(start, at, pad)| (start, at, Some(pad)));
@@ -3031,6 +3050,9 @@ pub(super) fn interact(
                     Err(error) => out.error = Some(error),
                 }
             }
+            // A click on the point where the route just started adds nothing, such as one made out of
+            // habit after the key already started it.
+            Some(draft) if draft.points == [at] && !response.double_clicked() => state.draft = Some(draft),
             Some(mut draft) => {
                 let net = contact.as_ref().map(|c| RouteNet::from_contact(Some(c), connectivity));
                 draft.stage_contact(at, net.clone(), view.target, appearance, routing);

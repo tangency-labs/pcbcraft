@@ -3946,14 +3946,16 @@ impl PcbApp {
             if self.views.active.board.tracks.tune.tool && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::G)) {
                 self.views.active.board.tracks.tune.next_group();
             }
-            if self.keymap.consume(ctx, keymap::BOARD_ROUTE_GROUP) {
-                self.start_route_group();
-            }
-            if self.keymap.consume(ctx, keymap::BOARD_ROUTE) {
-                self.start_route();
-            }
-            if self.keymap.consume(ctx, keymap::BOARD_ROUTE_PAIR) {
-                self.start_route_pair();
+            // The key of a route tool also starts it on the copper under the pointer. A held key
+            // repeats neither.
+            let route_tools = [keymap::BOARD_ROUTE_GROUP, keymap::BOARD_ROUTE, keymap::BOARD_ROUTE_PAIR];
+            if let Some((tool, false)) = ctx.input_mut(|input| self.keymap.consume_any_with_repeat(input, &route_tools)) {
+                match tool {
+                    0 => self.start_route_group(),
+                    1 => self.start_route(),
+                    _ => self.start_route_pair(),
+                }
+                self.views.active.board.tracks.start_at_pointer();
             }
             if !self.views.active.board.editing_footprint() {
                 let remove = self.keymap.consume(ctx, keymap::BOARD_REMOVE_POURS);

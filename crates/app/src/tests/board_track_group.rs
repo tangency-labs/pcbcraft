@@ -30,6 +30,20 @@ fn armed_on<'a>(pair: bool) -> Harness<'a, PcbApp> {
     h
 }
 
+/// Shift+X over a pad picks it without a click.
+#[test]
+fn shift_x_over_a_pad_picks_it() {
+    let mut h = pair_board(false);
+    let left = footprint_at(&h, 0);
+    let pad = pad_center(&h, &left, "1");
+    let pos = at(&h, pad);
+    h.hover_at(pos);
+    h.run();
+    h.key_press_modifiers(Modifiers::SHIFT, Key::X);
+    h.run();
+    assert_eq!((group(&h).progress(), h.state().message.as_ref()), ((1, false), None));
+}
+
 /// Pick both pads of the left part.
 fn pick_left(h: &mut Harness<'_, PcbApp>) {
     let left = footprint_at(h, 0);

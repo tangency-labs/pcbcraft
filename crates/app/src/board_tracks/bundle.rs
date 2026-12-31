@@ -1251,6 +1251,18 @@ pub(super) fn interact(
     }
     // The tool owns this gesture, so a release beyond the click tolerance still places.
     let place = action.is_none() && (response.clicked() || response.drag_stopped_by(PointerButton::Primary));
+    // The tool's key picks the first pad under the pointer; away from any pad it only arms the tool.
+    if keys.start
+        && action.is_none()
+        && !place
+        && state.bundle.draft.is_none()
+        && let Some(pointer) = response.hover_pos().filter(|at| rect.contains(*at))
+        && let Some(hit) = Uuid::parse_str(layer).ok().and_then(|layer_id| pad_at(pointer, camera, rect, view, layer_id))
+    {
+        out.error = pick(state, view, source, layer, hit).err();
+        out.advanced = out.error.is_none();
+        return out;
+    }
     if !place {
         return out;
     }

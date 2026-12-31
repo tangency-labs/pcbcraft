@@ -200,6 +200,23 @@ fn start_pair_at(h: &mut Harness<'_, PcbApp>, origin: Point) {
     assert_eq!(h.state().views.active.board.tracks.pair.fixed_centerline(), Some([origin].as_slice()));
 }
 
+/// 6 over a pad of a saved pair starts that pair without a click; elsewhere it only arms the tool.
+#[test]
+fn six_over_a_pair_pad_starts_the_pair() {
+    let mut h = pair_board(true);
+    let left = footprint_at(&h, 0);
+    let pad = pad_center(&h, &left, "2");
+    for (point, started) in [(p(0, -5_080_000), false), (pad, true)] {
+        let pos = at(&h, point);
+        h.hover_at(pos);
+        h.run();
+        h.key_press(Key::Num6);
+        h.run();
+        let pair = &h.state().views.active.board.tracks.pair;
+        assert_eq!((pair.tool, pair.fixed_centerline().is_some(), h.state().message.as_ref()), (true, started, None));
+    }
+}
+
 /// Where the pair joins above the left part, then on up, across and down into the right part.
 const VERTICES: [(i64, i64); 3] = [(0, -1_270_000), (0, -2_540_000), (PITCH, -2_540_000)];
 
