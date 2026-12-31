@@ -16,7 +16,8 @@
 //! the signed DC potentials of polarized capacitor terminals ([`capacitor_polarity`]).
 //! The ninth reports nets that carry more than one authored name ([`multiple_net_names::check`]).
 //! The tenth checks open-collector or open-emitter nets without a pull resistor ([`missing_pull::check`]).
-//! Finally, [`net_population`] checks single-pin and optionally passive-only nets.
+//! The eleventh and twelfth rules ([`net_population`]) check single-pin and optionally passive-only nets.
+//! The thirteenth checks case differences and local/global name reuse ([`Project::check_label_names`]).
 //! A run leaves out findings that a waiver of the project accepts and lists them apart ([`waivers`]);
 //! `schematic.check_no_connects` ignores waivers and still reports them.
 
@@ -30,6 +31,7 @@ mod budget;
 pub mod capacitor_polarity;
 pub mod conflict_table;
 pub mod hierarchy_pairing;
+pub mod label_names;
 pub mod missing_pull;
 pub mod multiple_net_names;
 pub mod multiply_driven;
@@ -116,6 +118,9 @@ pub const PASSIVE_ONLY_NET: Rule = Rule {
     },
 };
 
+/// Warn about look-alike spellings and local/global label reuse.
+pub const LABEL_NAMES: Rule = Rule { id: "label_names", title: "Label name conflicts", evaluate: label_names_rule };
+
 /// The registry, in evaluation and report order. Later rules append here.
 static RULES: &[Rule] = &[
     NO_CONNECT,
@@ -130,6 +135,7 @@ static RULES: &[Rule] = &[
     MISSING_PULL,
     SINGLE_PIN_NET,
     PASSIVE_ONLY_NET,
+    LABEL_NAMES,
 ];
 
 /// Every registered rule, in the order a run evaluates and reports them.
@@ -186,6 +192,11 @@ fn missing_pull_rule(project: &Project, revision: u64, _: bool, screen: &mut Scr
     RuleResult::MissingPullCheck(missing_pull::screen(project, revision, screen))
 }
 
+/// Compare resolved label spellings across sheets.
+fn label_names_rule(project: &Project, _revision: u64, _: bool, screen: &mut Screen) -> RuleResult {
+    RuleResult::LabelNames(label_names::evaluate(project, screen))
+}
+
 /// The output of one rule, in that rule's existing result shape.
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -214,6 +225,8 @@ pub enum RuleResult {
     SinglePinNetCheck(net_population::Report),
     /// Passive-only nets in strict mode.
     PassiveOnlyNetCheck(net_population::Report),
+    /// Names that differ only in case or occur as both local and global labels.
+    LabelNames(label_names::Report),
 }
 
 impl RuleResult {
@@ -231,6 +244,7 @@ impl RuleResult {
             Self::MultipleNetNamesCheck(report) => report.total_findings,
             Self::MissingPullCheck(report) => report.total_findings,
             Self::SinglePinNetCheck(report) | Self::PassiveOnlyNetCheck(report) => report.total_findings,
+            Self::LabelNames(report) => report.total_findings,
         }
     }
 
@@ -247,7 +261,7 @@ impl RuleResult {
             Self::VoltageRating(report) => report.total_errors,
             Self::CapacitorPolarity(report) => report.total_findings,
             Self::MultipleNetNamesCheck(report) => report.total_errors,
-            Self::MissingPullCheck(_) | Self::SinglePinNetCheck(_) | Self::PassiveOnlyNetCheck(_) => 0,
+            Self::MissingPullCheck(_) | Self::SinglePinNetCheck(_) | Self::PassiveOnlyNetCheck(_) | Self::LabelNames(_) => 0,
         }
     }
 
@@ -265,6 +279,7 @@ impl RuleResult {
             Self::MultipleNetNamesCheck(report) => report.truncated,
             Self::MissingPullCheck(report) => report.truncated,
             Self::SinglePinNetCheck(report) | Self::PassiveOnlyNetCheck(report) => report.truncated,
+            Self::LabelNames(report) => report.truncated,
         }
     }
 
@@ -328,6 +343,14 @@ impl RuleResult {
     pub fn voltage_rating(&self) -> Option<&voltage_rating::Report> {
         match self {
             Self::VoltageRating(report) => Some(report),
+            _ => None,
+        }
+    }
+
+    /// This result as the label-name report, when it is that rule's result.
+    pub fn label_names(&self) -> Option<&label_names::Report> {
+        match self {
+            Self::LabelNames(report) => Some(report),
             _ => None,
         }
     }
@@ -440,6 +463,11 @@ impl Report {
     /// The voltage rating rule's report, which the schematic findings list navigates.
     pub fn voltage_rating(&self) -> Option<&voltage_rating::Report> {
         self.rules.iter().find_map(|run| run.result.voltage_rating())
+    }
+
+    /// The label-name rule's report, if present in this run.
+    pub fn label_names(&self) -> Option<&label_names::Report> {
+        self.rules.iter().find_map(|run| run.result.label_names())
     }
 
     /// The multiple-net-names rule's report, which the schematic findings list navigates.

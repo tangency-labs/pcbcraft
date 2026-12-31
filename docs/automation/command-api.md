@@ -157,8 +157,11 @@ Without references or unevaluated keywords, the rules are:
   or `uniqueItems` dropped, `additionalProperties`, `items` or `propertyNames`
   loosened, `anyOf` alternatives appended, an `anyOf` added where one
   alternative is only a `required` list of names the old schema already
-  required (every old call matches it), a `$defs` or `definitions` entry
-  added, `examples` changed, or an equal-length `prefixItems` child loosened;
+  required (every old call matches it), `dependentRequired` added or extended
+  on a closed object while keeping existing entries unchanged and triggering
+  only on parameter names absent from the old schema's `properties`, a `$defs`
+  or `definitions` entry added, `examples` changed, or an equal-length
+  `prefixItems` child loosened;
 - breaking otherwise: a command or parameter removed, a parameter newly
   required, enum values removed, a type narrowed or added, a bound tightened or
   added, a `pattern`, `format`, `const` or `multipleOf` added or changed, a
@@ -218,7 +221,9 @@ fields they do not know, and existing fields keep their meaning. For example,
 legs split from shoved tracks by `replacements`), and with `corner_radius_nm` also
 `reduced_corners` and, once published, `arc_ids`; `pcb.add_via` returns `via_id`, `pcb.add_zone` returns
 `zone_id` and `pcb.add_drawing` returns `drawing_id`, beside the
-`revision` it already returned; see [headless MCP](headless-mcp.md). This needs
+`revision` it already returned. The schematic commands that create a sheet, a
+hierarchical label, a text note or a symbol return its ID in the same way; see
+[headless MCP](headless-mcp.md). This needs
 no change to the snapshot or to `COMMAND_API_VERSION`.
 
 ### Stating a version

@@ -27,7 +27,7 @@ pub(crate) use documents::{
     PAD_OVERRIDE_BOARD_FORMAT, POUR_KEEPOUT_BOARD_FORMAT, READ_EARLY_RELATION_HEADERS, READABLE_TEXT_BOARD_FORMAT, RELATIONS_BOARD_FORMAT,
     STITCH_GROUP_BOARD_FORMAT, TIED_PLANE_BOARD_FORMAT, VIA_PROTECTION_BOARD_FORMAT, WINDOWED_PASTE_BOARD_FORMAT, ZONE_HOLES_BOARD_FORMAT,
     ZONE_MIN_WIDTH_BOARD_FORMAT, check_omitted_entry_bytes, decode_documents_with_relation_policy, design_rules_entry, historical_documents,
-    take_board_record_writes,
+    schematic_directives_entry, take_board_record_writes,
 };
 pub(crate) use documents::{
     BoardSizeCheck, COMMENT_FLAG_FORMATS, PairDocumentBudget, PairDocumentProbe, RouteBudget, RouteProbe, UNUSED_DOCUMENT, check_board_document_size,
@@ -667,6 +667,7 @@ impl Encoder {
             || !project.board.vias.is_empty()
             || project.board.rules.is_some()
             || !project.design_rules.is_empty()
+            || !project.schematic_directives.is_empty()
             || project.board.placement_origin.is_some()
             || !project.board.assembly_profiles.is_empty()
             || !project.assembly_profiles.is_empty()
@@ -1254,6 +1255,7 @@ fn validate_with_hierarchy(
         net_records_proof: Default::default(),
         net_classes: Arc::default(),
         design_rules: Arc::default(),
+        schematic_directives: Arc::default(),
         parameters: Arc::default(),
         assembly_profiles: Arc::default(),
         local_library: Arc::default(),
