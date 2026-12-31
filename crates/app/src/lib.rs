@@ -2218,13 +2218,14 @@ impl PcbApp {
     /// corner radius while the track tool is armed and the via net while the via tool is. While
     /// Route › Pair or Track group is armed it is the layer and that tool's width, gap and corner
     /// radius, plus a group's gap within pairs and its wide gap while it has such nets. While
-    /// Route › Tune length is armed it is the layer and the meander's spacing and bump sides.
+    /// Route › Tune length is armed it is the layer, the bump sides and four narrow lengths, which take
+    /// the room of three fields.
     fn pinned_board_fields(&self) -> usize {
         let tracks = &self.views.active.board.tracks;
         if tracks.bundle.tool {
             4 + usize::from(tracks.bundle.has_pairs()) + usize::from(tracks.bundle.has_wide())
         } else if tracks.tune.tool {
-            3
+            5
         } else if tracks.pair.tool {
             4
         } else {

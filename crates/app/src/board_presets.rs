@@ -466,8 +466,9 @@ impl PcbApp {
             if !field.editing {
                 field.text.clone_from(&shown);
             }
-            let response =
-                workspace::ribbon_field(ui, title, compact, |ui| pcbcraft_chrome::rule_form::length_field(ui, &mut field.text, enabled, name));
+            let response = workspace::ribbon_field_with_extra_width(ui, title, compact, workspace::NARROW_FIELD, |ui| {
+                pcbcraft_chrome::rule_form::length_field(ui, &mut field.text, enabled, name)
+            });
             automation::publish(ui, &response, format!("routing_size:{}:{key}", view.0));
             if response.gained_focus() {
                 (field.editing, field.edited) = (true, false);

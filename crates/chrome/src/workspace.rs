@@ -1373,9 +1373,13 @@ pub fn ribbon_field(ui: &mut Ui, title: &str, compact: bool, add: impl FnOnce(&m
     ribbon_field_with_extra_width(ui, title, compact, 0.0, add)
 }
 
+/// The `extra_controls` of [`ribbon_field_with_extra_width`] for a field that holds one short length.
+pub const NARROW_FIELD: f32 = -2.5;
+
 /// A [`ribbon_field`] widened by `extra_controls` control heights, for a field whose control
 /// shares its slot with a companion button or shows long names, such as the active layer
-/// picker beside its **Color…** button. Negative values are treated as zero.
+/// picker beside its **Color…** button. A negative value narrows the field, to no less than
+/// [`NARROW_FIELD`], for a short length among many fields.
 pub fn ribbon_field_with_extra_width(
     ui: &mut Ui,
     title: &str,
@@ -1384,7 +1388,7 @@ pub fn ribbon_field_with_extra_width(
     add: impl FnOnce(&mut Ui) -> Response,
 ) -> Response {
     let t = Tokens::get();
-    let width = t.control_height * (if compact { 5.5 } else { 6.0 } + extra_controls.max(0.0));
+    let width = t.control_height * (if compact { 5.5 } else { 6.0 } + extra_controls.max(NARROW_FIELD));
     let height =
         if compact { t.control_height + t.font_small + t.space_8 } else { RIBBON_TOOL_HEIGHT + RIBBON_CAPTION_GAP + t.font_small + t.space_4 };
     let (rect, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
