@@ -163,8 +163,7 @@ fn compare(project: &Path, rules: &Path, output: Option<&Path>, format: ImportFo
             let template = read_template(rules).map_err(|error| format!("could not read {}: {error}", rules.display()))?;
             params["template"] = serde_json::to_value(template).map_err(|error| error.to_string())?;
             if let Some(bindings_path) = bindings {
-                let decoded =
-                    read_bindings(&bindings_path).map_err(|error| format!("could not read {}: {error}", bindings_path.display()))?;
+                let decoded = read_bindings(&bindings_path).map_err(|error| format!("could not read {}: {error}", bindings_path.display()))?;
                 params["bindings"] = serde_json::to_value(decoded).map_err(|error| error.to_string())?;
             }
             (PREVIEW_TEMPLATE, APPLY_TEMPLATE)
@@ -296,12 +295,7 @@ fn describe(review: &Value) -> String {
     }
     let mapping = &review["mapping"];
     if mapping["boards"].is_array() {
-        for (label, key) in [
-            ("board", "boards"),
-            ("net class", "net_classes"),
-            ("net", "nets"),
-            ("design rule", "scoped_rules"),
-        ] {
+        for (label, key) in [("board", "boards"), ("net class", "net_classes"), ("net", "nets"), ("design rule", "scoped_rules")] {
             for entry in mapping[key].as_array().into_iter().flatten() {
                 let slot = entry["slot"].as_u64().unwrap_or_default();
                 let by = entry["by"].as_str().unwrap_or_default();

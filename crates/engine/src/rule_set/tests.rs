@@ -1903,12 +1903,7 @@ fn template_apply_by_reference_previews_diff_applies_in_one_undo_and_is_idempote
     assert!(signal_diff["after"]["id"].is_null());
 
     // Apply in one Undo step.
-    edit(
-        &mut dst,
-        APPLY_TEMPLATE,
-        json!({"template":template,"bindings":bindings,"acceptance":preview["acceptance"]}),
-    )
-    .unwrap();
+    edit(&mut dst, APPLY_TEMPLATE, json!({"template":template,"bindings":bindings,"acceptance":preview["acceptance"]})).unwrap();
     assert_eq!(dst.revision(), before_rev + 1);
 
     // Existing class preserved its display name and authored electrical intent while adopting template rules.
@@ -1955,12 +1950,7 @@ fn template_apply_by_reference_previews_diff_applies_in_one_undo_and_is_idempote
     assert_eq!(noop_preview["rows"], json!([]));
     assert_eq!(noop_preview["diff"]["entries"], json!([]));
     assert_eq!(noop_preview["diff"]["summary"], json!({"added":0,"changed":0,"removed":0}));
-    edit(
-        &mut dst,
-        APPLY_TEMPLATE,
-        json!({"template":template,"bindings":idempotent_bindings,"acceptance":noop_preview["acceptance"]}),
-    )
-    .unwrap();
+    edit(&mut dst, APPLY_TEMPLATE, json!({"template":template,"bindings":idempotent_bindings,"acceptance":noop_preview["acceptance"]})).unwrap();
     assert_eq!(dst.revision(), rev_after_apply);
     assert!(Arc::ptr_eq(&dst.snapshot().unwrap(), &after_apply));
 
@@ -2001,9 +1991,8 @@ fn template_apply_keeps_tighter_limits_and_handles_remove_missing_without_name_p
     });
 
     // Without apply_looser_limits, tighter board/class/rule limits are kept.
-    let review = dst
-        .execute(PREVIEW_TEMPLATE, &json!({"template":template,"bindings":bindings,"remove_missing":true,"apply_looser_limits":false}))
-        .unwrap();
+    let review =
+        dst.execute(PREVIEW_TEMPLATE, &json!({"template":template,"bindings":bindings,"remove_missing":true,"apply_looser_limits":false})).unwrap();
     assert!(review["acceptance"].is_string(), "{review}");
     let kept = rows(&review, "kept");
     assert!(kept.iter().any(|(field, before, after)| field == "clearance_nm" && before == 300_000 && after == 300_000), "{review}");
@@ -2016,9 +2005,8 @@ fn template_apply_keeps_tighter_limits_and_handles_remove_missing_without_name_p
     assert!(entries.iter().any(|e| e["change"] == "added" && e["id"].is_null() && e["slot"] == 1 && e["name"] == "Unused"));
 
     // With apply_looser_limits + remove_missing, board/class loosen and the missing limiting rule is removed.
-    let looser = dst
-        .execute(PREVIEW_TEMPLATE, &json!({"template":template,"bindings":bindings,"remove_missing":true,"apply_looser_limits":true}))
-        .unwrap();
+    let looser =
+        dst.execute(PREVIEW_TEMPLATE, &json!({"template":template,"bindings":bindings,"remove_missing":true,"apply_looser_limits":true})).unwrap();
     assert!(looser["acceptance"].is_string(), "{looser}");
     assert_eq!(looser["diff"]["summary"], json!({"added":1,"changed":2,"removed":2}), "{looser}");
     edit(
@@ -2097,14 +2085,7 @@ fn template_apply_refuses_invalid_bindings_unresolved_slots_bad_acceptance_and_r
     assert!(msgs.iter().any(|m| m.contains("net class slot 2")), "{msgs:?}");
     assert!(msgs.iter().any(|m| m.contains("missing or inactive")), "{msgs:?}");
     assert!(msgs.iter().any(|m| m.contains("design rule")), "{msgs:?}");
-    assert!(
-        edit(
-            &mut dst,
-            APPLY_TEMPLATE,
-            json!({"template":template,"bindings":bad_bindings,"acceptance":"0".repeat(64)})
-        )
-        .is_err()
-    );
+    assert!(edit(&mut dst, APPLY_TEMPLATE, json!({"template":template,"bindings":bad_bindings,"acceptance":"0".repeat(64)})).is_err());
 
     // 3. Removing an in-use class is refused in `errors`.
     let empty_template = json!({"format":TEMPLATE_FORMAT,"net_classes":[],"scoped_rules":[]});
@@ -2120,9 +2101,7 @@ fn template_apply_refuses_invalid_bindings_unresolved_slots_bad_acceptance_and_r
         "net_classes": [{ "rules": { "min_track_width_nm": 150_000, "preferred_track_width_nm": 200_000 } }],
         "scoped_rules": []
     });
-    let clash = dst
-        .execute(PREVIEW_TEMPLATE, &json!({"template":clash_template,"bindings":{"net_classes":{"0":tight_width}}}))
-        .unwrap();
+    let clash = dst.execute(PREVIEW_TEMPLATE, &json!({"template":clash_template,"bindings":{"net_classes":{"0":tight_width}}})).unwrap();
     assert!(clash["acceptance"].is_null(), "{clash}");
     assert!(!clash["errors"].as_array().unwrap().is_empty(), "{clash}");
 
@@ -2138,22 +2117,8 @@ fn template_apply_refuses_invalid_bindings_unresolved_slots_bad_acceptance_and_r
     let set_review = dst.execute(PREVIEW, &json!({"document":exported_dst})).unwrap();
     let set_acceptance = set_review["acceptance"].as_str().unwrap().to_owned();
     assert_ne!(acceptance, set_acceptance);
-    assert!(
-        edit(
-            &mut dst,
-            APPLY_TEMPLATE,
-            json!({"template":template,"bindings":good_bindings,"acceptance":set_acceptance})
-        )
-        .is_err()
-    );
-    assert!(
-        edit(
-            &mut dst,
-            APPLY_TEMPLATE,
-            json!({"template":template,"bindings":good_bindings,"acceptance":"a".repeat(64)})
-        )
-        .is_err()
-    );
+    assert!(edit(&mut dst, APPLY_TEMPLATE, json!({"template":template,"bindings":good_bindings,"acceptance":set_acceptance})).is_err());
+    assert!(edit(&mut dst, APPLY_TEMPLATE, json!({"template":template,"bindings":good_bindings,"acceptance":"a".repeat(64)})).is_err());
     assert!(
         dst.apply(
             APPLY_TEMPLATE,

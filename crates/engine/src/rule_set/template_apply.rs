@@ -8,8 +8,7 @@
 //! their display names and authored electrical intent.
 
 use super::{
-    BoardRules, ClassRules, DiffChange, DiffSummary, FieldDiff, MAX_BYTES, MAX_RULES, RuleTemplate, ScopedRule, TEMPLATE_FORMAT,
-    check_json_shape,
+    BoardRules, ClassRules, DiffChange, DiffSummary, FieldDiff, MAX_BYTES, MAX_RULES, RuleTemplate, ScopedRule, TEMPLATE_FORMAT, check_json_shape,
     diff::diff_by_id,
     merge::{self, Change, Recorder, Row, Section},
     plan::{Next, Options, merge_classes, merge_rules},
@@ -889,10 +888,7 @@ fn sanitize_value(value: Value, labels: &BTreeMap<String, String>, strip_record_
             let mut out = Map::with_capacity(map.len());
             for (key, val) in map {
                 let clean_key = labels.get(&key).cloned().unwrap_or(key);
-                let clean_val = if strip_record_id
-                    && clean_key == "id"
-                    && val.as_str().is_some_and(|text| labels.contains_key(text))
-                {
+                let clean_val = if strip_record_id && clean_key == "id" && val.as_str().is_some_and(|text| labels.contains_key(text)) {
                     Value::Null
                 } else {
                     sanitize_value(val, labels, false)
@@ -1021,18 +1017,9 @@ fn plan_template_inner(
     let resolved = resolve_slots(project, target, template, bindings, ids, is_preview);
 
     let board = template.board.as_ref().map(|board| translate_board(board, &resolved));
-    let classes: Vec<ClassRules> = template
-        .net_classes
-        .iter()
-        .enumerate()
-        .filter_map(|(slot, class)| translate_class(slot, class, &resolved))
-        .collect();
-    let rules: Vec<ScopedRule> = template
-        .scoped_rules
-        .iter()
-        .enumerate()
-        .filter_map(|(slot, rule)| translate_rule(slot, rule, &resolved))
-        .collect();
+    let classes: Vec<ClassRules> =
+        template.net_classes.iter().enumerate().filter_map(|(slot, class)| translate_class(slot, class, &resolved)).collect();
+    let rules: Vec<ScopedRule> = template.scoped_rules.iter().enumerate().filter_map(|(slot, rule)| translate_rule(slot, rule, &resolved)).collect();
 
     let mut raw_rows = Vec::new();
     let mut errors = Vec::new();
