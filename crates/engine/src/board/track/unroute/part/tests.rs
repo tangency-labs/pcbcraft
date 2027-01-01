@@ -2599,6 +2599,10 @@ fn unroute_part_removes_unlocked_arm_from_selected_pad_on_retained_trunk() {
     check_trunk_exit("0.2", true);
 }
 
+/// Check arm removal from `U1` pad `1` on a retained horizontal trunk at Y offset `y` (mm).
+/// When `split` is true, breaks the outgoing arm into a reversed pad-interior segment plus an
+/// exterior segment to confirm the junction site stays fixed; expects the arm removed, the trunk
+/// kept, and `lock_blocked` empty.
 fn check_trunk_exit(y: &str, split: bool) {
     // Reversing a segment with both endpoints inside the land must not move the junction.
     let exit = if split { "0.5" } else { y };
@@ -2690,6 +2694,10 @@ fn unroute_part_keeps_two_site_bypass_between_selected_pads_on_retained_trunk() 
     assert_eq!(session.revision(), rev);
 }
 
+/// Verify that an unlocked `F.Cu` continuation past a dual-layer locked THT pad on `U1` is
+/// removed across centered, shared-endpoint, and disjoint off-center contacts, for both unified
+/// and split-land pad stacks, while both locked incoming tracks stay and only pad `1` is
+/// reported in `lock_blocked`.
 #[test]
 fn unroute_part_removes_unlocked_continuation_past_dual_layer_locked_tht_pad() {
     check_dual_layer_continuation("10", "10", false);
@@ -2699,6 +2707,11 @@ fn unroute_part_removes_unlocked_continuation_past_dual_layer_locked_tht_pad() {
     }
 }
 
+/// Check dual-layer locked continuation handling on `U1` pad `1`, where both locked incoming
+/// tracks end at X coordinate `site` (mm) and the unlocked `F.Cu` outgoing arm starts at `exit`
+/// (mm). When `split` is true, overrides the opposite-layer land so `split_lands` emits two
+/// projections sharing the plated drill; expects the arm removed, both locked tracks kept, and
+/// `lock_blocked` scoped to pad `1`.
 fn check_dual_layer_continuation(site: &str, exit: &str, split: bool) {
     let source = format!(
         r#"(kicad_pcb (version 20260206)
@@ -3073,10 +3086,18 @@ fn unroute_part_removes_continuation_at_off_center_locked_via() {
     check_off_center_continuation("9.6", "10", true);
 }
 
+/// Delegate to `check_pad_exit` for a horizontal continuation to `U1` pad `2` at `(20, 0)` mm,
+/// with locked incoming track ending at `locked_end`, unlocked arm starting at `arm_start`, and
+/// an optional locked via at `locked_end` when `with_via` is true.
 fn check_off_center_continuation(locked_end: &str, arm_start: &str, with_via: bool) {
     check_pad_exit(locked_end, arm_start, with_via, 20, 0);
 }
 
+/// Check continuation removal from `U1` pad `1` to pad `2` at `(x, y)` mm when a locked incoming
+/// track ends at X coordinate `locked_end` (mm) and the unlocked outgoing track starts at
+/// `arm_start` (mm). When `with_via` is true, also places and locks a via at the locked track's
+/// end; expects the outgoing arm removed, locked copper retained, and `lock_blocked` scoped to
+/// pad `1`.
 fn check_pad_exit(locked_end: &str, arm_start: &str, with_via: bool, x: i32, y: i32) {
     let dx = x - 10;
     let source = format!(
@@ -3142,6 +3163,9 @@ fn check_pad_exit(locked_end: &str, arm_start: &str, with_via: bool, x: i32, y: 
     assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), before);
 }
 
+/// Verify that an unlocked arm meeting locked copper at a single interior site inside `U1` pad
+/// `1` is removed across combinations of locked track, locked via, and segment orientations,
+/// while the locked copper stays and `lock_blocked` reports pad `1`.
 #[test]
 fn unroute_part_removes_arm_from_interior_junction_inside_selected_pad() {
     for (reverse_arm, reverse_trunk) in [(false, false), (true, false), (false, true)] {
@@ -3153,6 +3177,11 @@ fn unroute_part_removes_arm_from_interior_junction_inside_selected_pad() {
     }
 }
 
+/// Check removal of an unlocked outgoing arm from `U1` pad `1` when it meets locked copper at
+/// `(10, 0.2)` mm inside the pad. `with_track` and `with_via` select which locked items sit at
+/// that site, while `reverse_arm` and `reverse_trunk` flip the respective segment endpoint
+/// orders; expects the outgoing arm removed, locked copper retained, and `lock_blocked` scoped
+/// to pad `1` (listing `R1` in `connected_pads` only when `with_track` is true).
 fn check_interior_pad_junction(with_track: bool, with_via: bool, reverse_arm: bool, reverse_trunk: bool) {
     let incoming = if !with_track {
         ""
@@ -3239,6 +3268,9 @@ fn check_interior_pad_junction(with_track: bool, with_via: bool, reverse_arm: bo
     assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), before);
 }
 
+/// Verify that an unlocked arm crossing an off-center retained trunk inside `U1` pad `1` is
+/// removed for both segment endpoint orientations while the shared trunk stays and
+/// `lock_blocked` remains empty.
 #[test]
 fn unroute_part_removes_arm_crossing_through_trunk_inside_selected_pad() {
     for reverse_arm in [false, true] {
@@ -3365,6 +3397,179 @@ fn unroute_part_transverse_helpers_reject_overlaps_and_outside_crossings() {
     assert_eq!(landing_crossing(&through, &arm, &land), Some(pt(10_000_000, 200_000)));
     let outside = seg(pt(0, 2_000_000), pt(20_000_000, 2_000_000));
     assert_eq!(landing_crossing(&outside, &arm, &land), None);
+}
+
+/// Verify that an automatic unlocked via attached to a surviving selected-pad landing stays even
+/// when it does not touch the locked track directly, while the outgoing unlocked track and an
+/// automatic via on a non-landing selected pad are removed.
+#[test]
+fn unroute_part_preserves_automatic_via_on_surviving_landing() {
+    let source = r#"(kicad_pcb (version 20260206)
+        (net 1 "joined")
+        (footprint "Original:Test" (layer "F.Cu") (at 0 0) (property "Reference" "R1")
+            (pad "1" smd circle (at 0 0) (size 1.2 1.2) (layers "F.Cu") (net "joined")))
+        (footprint "Original:Test" (layer "F.Cu") (at 10 0) (property "Reference" "U1")
+            (pad "1" smd circle (at 0 0) (size 1.2 1.2) (layers "F.Cu") (net "joined"))
+            (pad "2" smd circle (at 10 0) (size 1.2 1.2) (layers "F.Cu") (net "joined")))
+        (segment (start 0 0) (end 9.6 0) (width 0.25) (layer "F.Cu") (net 1))
+        (segment (start 10.4 0) (end 20 0) (width 0.25) (layer "F.Cu") (net 1)))"#;
+    let mut session = import_standalone_session(source);
+    let board = view(&session);
+    let target = board.target.board;
+    let r1 = board.footprints().find(|part| part.reference == "R1").unwrap().id;
+    let u1 = board.footprints().find(|part| part.reference == "U1").unwrap().id;
+    let locked_track = board.tracks().iter().find(|t| t.start.x_nm == 0).unwrap().id;
+    let unlocked_track = board.tracks().iter().find(|t| t.id != locked_track).unwrap().id;
+    let net = board.project().board.local_nets.copper(locked_track).unwrap();
+    let add_landing_via = json!({
+        "board": target,
+        "at": Point { x_nm: 10_400_000, y_nm: 0 },
+        "via_diameter_nm": 600_000,
+        "via_drill_nm": 300_000,
+        "expected_revision": session.revision(),
+    });
+    session.apply(ADD_VIA, &add_landing_via).unwrap();
+    let landing_via = view(&session).vias()[0].id;
+    let add_detached_via = json!({
+        "board": target,
+        "at": Point { x_nm: 20_000_000, y_nm: 0 },
+        "via_diameter_nm": 600_000,
+        "via_drill_nm": 300_000,
+        "expected_revision": session.revision(),
+    });
+    session.apply(ADD_VIA, &add_detached_via).unwrap();
+    let detached_via = view(&session).vias().iter().find(|v| v.id != landing_via).unwrap().id;
+    let lock = json!({"board": target, "tracks": [locked_track], "locked": true, "expected_revision": session.revision()});
+    session.apply(SET_COPPER_LOCKED, &lock).unwrap();
+
+    let before = encode_documents(session.snapshot().unwrap()).unwrap();
+    let rev = session.revision();
+    let mut args = json!({"board": target, "footprint": u1, "expected_revision": rev, "dry_run": true});
+    let preview = session.execute(UNROUTE_PART, &args).unwrap();
+    assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), before);
+    assert_eq!(session.revision(), rev);
+    assert_eq!(preview["removed_by_net"], json!([{"net": net, "name": "joined", "tracks": [unlocked_track], "vias": [detached_via]}]));
+    assert_eq!(preview["kept_by_net"], json!([{"net": net, "name": "joined", "tracks": [locked_track], "vias": [landing_via]}]));
+    assert_eq!(
+        preview["lock_blocked"],
+        json!([{
+            "net": net,
+            "name": "joined",
+            "pads": ["1"],
+            "locked_tracks": [locked_track],
+            "locked_vias": [],
+            "connected_pads": [{"footprint": r1, "pad": "1"}],
+        }])
+    );
+
+    args["dry_run"] = json!(false);
+    let applied = session.execute(UNROUTE_PART, &args).unwrap();
+    assert_eq!(applied["removed_by_net"], preview["removed_by_net"]);
+    assert_eq!(applied["kept_by_net"], preview["kept_by_net"]);
+    assert_eq!(applied["lock_blocked"], preview["lock_blocked"]);
+    assert_eq!(view(&session).tracks().iter().map(|t| t.id).collect::<Vec<_>>(), vec![locked_track]);
+    assert_eq!(view(&session).vias().iter().map(|v| v.id).collect::<Vec<_>>(), vec![landing_via]);
+    session.apply("edit.undo", &Value::Null).unwrap();
+    assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), before);
+}
+
+/// Verify that landing-attached via retention also applies in the unlocked and trial
+/// lock-comparison plans. Tests three topologies with an automatic via straddling `U1` pads `1`
+/// and `2` while pad `2` feeds an unlocked track to pad `3`: a direct lock on pad `1` (blocks
+/// pads `1` and `2`), a shared trunk across pad `1` with a locked segment (keeps the via even
+/// without locks so `lock_blocked` is empty), and a remote locked stub keeping the path through
+/// pad `1` (resolved by the blocker trial probe to report pads `1` and `2`).
+#[test]
+fn unroute_part_preserves_landing_via_in_lock_comparison_plans() {
+    for mode in 0..3 {
+        let extra_pad = if mode == 1 {
+            r#"(footprint "Original:Test" (layer "F.Cu") (at 9.6 10) (property "Reference" "R2")
+                (pad "1" smd circle (at 0 0) (size 1.2 1.2) (layers "F.Cu") (net "joined")))"#
+        } else {
+            ""
+        };
+        let extra_tracks = if mode == 0 {
+            ""
+        } else if mode == 1 {
+            r#"(segment (start 9.6 0) (end 9.6 10) (width 0.25) (layer "F.Cu") (net 1))"#
+        } else {
+            r#"(segment (start 9.6 0) (end 9.6 10) (width 0.25) (layer "F.Cu") (net 1))
+            (segment (start 9.6 10) (end 9.6 15) (width 0.25) (layer "F.Cu") (net 1))"#
+        };
+        let source = format!(
+            r#"(kicad_pcb (version 20260206)
+            (net 1 "joined")
+            (footprint "Original:Test" (layer "F.Cu") (at 0 0) (property "Reference" "R1")
+                (pad "1" smd circle (at 0 0) (size 1.2 1.2) (layers "F.Cu") (net "joined")))
+            {extra_pad}
+            (footprint "Original:Test" (layer "F.Cu") (at 10 0) (property "Reference" "U1")
+                (pad "1" smd circle (at 0 0) (size 1.2 1.2) (layers "F.Cu") (net "joined"))
+                (pad "2" smd circle (at 1.5 0) (size 1.2 1.2) (layers "F.Cu") (net "joined"))
+                (pad "3" smd circle (at 10 0) (size 1.2 1.2) (layers "F.Cu") (net "joined")))
+            (segment (start 0 0) (end 9.6 0) (width 0.25) (layer "F.Cu") (net 1))
+            {extra_tracks}
+            (segment (start 11.5 0) (end 20 0) (width 0.25) (layer "F.Cu") (net 1)))"#
+        );
+        let mut session = import_standalone_session(&source);
+        let board = view(&session);
+        let target = board.target.board;
+        let r1 = board.footprints().find(|part| part.reference == "R1").unwrap().id;
+        let u1 = board.footprints().find(|part| part.reference == "U1").unwrap().id;
+        let outgoing_track = board.tracks().iter().find(|t| t.end.x_nm == 20_000_000).unwrap().id;
+        let locked_track = if mode == 2 {
+            board.tracks().iter().find(|t| t.end.y_nm == 15_000_000).unwrap().id
+        } else {
+            board.tracks().iter().find(|t| t.start.x_nm == 0).unwrap().id
+        };
+        let mut kept_tracks: Vec<_> = board.tracks().iter().filter(|t| t.id != outgoing_track).map(|t| t.id).collect();
+        kept_tracks.sort_unstable();
+        let net = board.project().board.local_nets.copper(outgoing_track).unwrap();
+        let add_via = json!({
+            "board": target,
+            "at": Point { x_nm: 10_750_000, y_nm: 0 },
+            "via_diameter_nm": 600_000,
+            "via_drill_nm": 300_000,
+            "expected_revision": session.revision(),
+        });
+        session.apply(ADD_VIA, &add_via).unwrap();
+        let landing_via = view(&session).vias()[0].id;
+        let lock = json!({"board": target, "tracks": [locked_track], "locked": true, "expected_revision": session.revision()});
+        session.apply(SET_COPPER_LOCKED, &lock).unwrap();
+
+        let before = encode_documents(session.snapshot().unwrap()).unwrap();
+        let rev = session.revision();
+        let mut args = json!({"board": target, "footprint": u1, "expected_revision": rev, "dry_run": true});
+        let preview = session.execute(UNROUTE_PART, &args).unwrap();
+        assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), before);
+        assert_eq!(session.revision(), rev);
+        assert_eq!(preview["removed_by_net"], json!([{"net": net, "name": "joined", "tracks": [outgoing_track], "vias": []}]));
+        assert_eq!(preview["kept_by_net"], json!([{"net": net, "name": "joined", "tracks": kept_tracks, "vias": [landing_via]}]));
+        let expected_blocked = if mode == 1 {
+            json!([])
+        } else {
+            json!([{
+                "net": net,
+                "name": "joined",
+                "pads": ["1", "2"],
+                "locked_tracks": [locked_track],
+                "locked_vias": [],
+                "connected_pads": [{"footprint": r1, "pad": "1"}],
+            }])
+        };
+        assert_eq!(preview["lock_blocked"], expected_blocked, "mode={mode}");
+
+        args["dry_run"] = json!(false);
+        let applied = session.execute(UNROUTE_PART, &args).unwrap();
+        assert_eq!(applied["removed_by_net"], preview["removed_by_net"]);
+        assert_eq!(applied["kept_by_net"], preview["kept_by_net"]);
+        assert_eq!(applied["lock_blocked"], preview["lock_blocked"]);
+        let mut remaining_tracks: Vec<_> = view(&session).tracks().iter().map(|t| t.id).collect();
+        remaining_tracks.sort_unstable();
+        assert_eq!(remaining_tracks, kept_tracks, "mode={mode}");
+        assert_eq!(view(&session).vias().iter().map(|v| v.id).collect::<Vec<_>>(), vec![landing_via], "mode={mode}");
+        session.apply("edit.undo", &Value::Null).unwrap();
+        assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), before);
+    }
 }
 
 /// Another part's fan-out stub (with or without an automatic via) at a retained pad centre,

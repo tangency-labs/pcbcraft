@@ -230,8 +230,8 @@ async fn plan<'a>(view: BoardView<'a>, footprint: &str) -> Result<Planned<'a>, C
         if !reserve_paths(&contacts, &island, anchor, &no_removals, &mut parent, &mut protected).await {
             continue;
         }
-        let mut cut = exclusive_arms(&contacts, &lands, tracks, vias, &island, &protected, selected).await;
-        prune_surviving_vias(&contacts, &island, &protected, via_start, selected, &mut cut).await;
+        let (mut cut, landings) = exclusive_arms(&contacts, &lands, tracks, vias, &island, &protected, selected).await;
+        prune_surviving_vias(&contacts, &island, &protected, &landings, via_start, selected, &mut cut).await;
         for &removed in &cut {
             yield_unit().await;
             if let Some(slot) = in_cut.get_mut(removed) {
@@ -276,7 +276,7 @@ async fn plan<'a>(view: BoardView<'a>, footprint: &str) -> Result<Planned<'a>, C
                 // Compare against the cut with locks ignored so locks on shared trunks or
                 // multi-attachment detours are not blamed when they did not block detachment.
                 if reserve_paths(&contacts, &island, retained, &no_removals, &mut parent, &mut protected).await {
-                    let mut unlocked_cut = exclusive_arms(&contacts, &lands, tracks, vias, &island, &protected, selected).await;
+                    let (mut unlocked_cut, unlocked_landings) = exclusive_arms(&contacts, &lands, tracks, vias, &island, &protected, selected).await;
                     // Any locked track or via that is unprotected in the unlocked plan (including a
                     // surviving pad via or a foreign stub separated by `retained_contacts`) can still
                     // change the real plan's junction test and prevent detachment; `blocks` probes
@@ -288,7 +288,7 @@ async fn plan<'a>(view: BoardView<'a>, footprint: &str) -> Result<Planned<'a>, C
                             arm_locks.insert(node);
                         }
                     }
-                    prune_surviving_vias(&contacts, &island, &protected, via_start, selected, &mut unlocked_cut).await;
+                    prune_surviving_vias(&contacts, &island, &protected, &unlocked_landings, via_start, selected, &mut unlocked_cut).await;
                     for comp in locked_comps {
                         let mut comp_pads = BTreeSet::new();
                         let mut locked_tracks = BTreeSet::new();
@@ -336,8 +336,8 @@ async fn plan<'a>(view: BoardView<'a>, footprint: &str) -> Result<Planned<'a>, C
                             if !reserve_paths(&contacts, &island, keep, &no_removals, &mut parent, &mut protected).await {
                                 return false;
                             }
-                            let mut trial = exclusive_arms(&contacts, &lands, tracks, vias, &island, &protected, selected).await;
-                            prune_surviving_vias(&contacts, &island, &protected, via_start, selected, &mut trial).await;
+                            let (mut trial, trial_landings) = exclusive_arms(&contacts, &lands, tracks, vias, &island, &protected, selected).await;
+                            prune_surviving_vias(&contacts, &island, &protected, &trial_landings, via_start, selected, &mut trial).await;
                             detached_pads(&contacts, &detached, pads, selected, &trial).await.len() < detached.len()
                         };
                         if !remaining.is_empty() && blocks(&remaining).await {
@@ -497,12 +497,14 @@ async fn finalize_groups(report: BTreeMap<usize, NetCopper>) -> Vec<NetCopper> {
     groups
 }
 
-/// Automatic vias on an arm can still be attached to copper that stays, even
-/// indirectly through another via. Only delete vias that lose those contacts.
+/// Automatic vias on an arm can still be attached to copper that stays, including
+/// surviving selected-pad landings or another retained via. Only delete vias that
+/// lose those contacts.
 async fn prune_surviving_vias(
     contacts: &Contacts,
     island: &[usize],
     protected: &[bool],
+    landings: &BTreeSet<usize>,
     via_start: usize,
     selected: impl Fn(usize) -> bool,
     cut: &mut BTreeSet<usize>,
@@ -510,7 +512,7 @@ async fn prune_surviving_vias(
     let mut survivors = Vec::new();
     for &node in island {
         yield_unit().await;
-        if !cut.contains(&node) && (protected.get(node) == Some(&true) || !selected(node)) {
+        if !cut.contains(&node) && (protected.get(node) == Some(&true) || landings.contains(&node) || !selected(node)) {
             survivors.push(node);
         }
     }
@@ -595,8 +597,9 @@ enum RetainedContact {
 /// Preserve a component that may bypass retained copper, including any spur. Count
 /// physical junctions, not graph vertices: multiple copper items can meet at one site.
 /// `protected` must hold the paths `reserve_paths` marked for this island, whose pads must not
-/// overlap. Returned nodes are unprotected tracks and vias; the caller still has to restore
-/// automatic vias that touch surviving copper with `prune_surviving_vias`.
+/// overlap. Returns `(cut, landings)`: unprotected tracks and vias to remove together with the
+/// selected-pad projections touching surviving copper; the caller still has to restore
+/// automatic vias that touch surviving copper or landings with `prune_surviving_vias`.
 async fn exclusive_arms(
     contacts: &Contacts,
     lands: &[Land],
@@ -605,7 +608,7 @@ async fn exclusive_arms(
     island: &[usize],
     protected: &[bool],
     selected: impl Fn(usize) -> bool,
-) -> BTreeSet<usize> {
+) -> (BTreeSet<usize>, BTreeSet<usize>) {
     let pads = lands.len();
     let via_start = pads + tracks.len();
     let track = |node: usize| node.checked_sub(pads).and_then(|index| tracks.get(index));
@@ -843,7 +846,7 @@ async fn exclusive_arms(
             cut.insert(node);
         }
     }
-    cut
+    (cut, landings)
 }
 
 /// Accept a boundary anchored at one retained physical pad when every other boundary track
