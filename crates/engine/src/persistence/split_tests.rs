@@ -1568,10 +1568,10 @@ fn newer_document_formats_are_refused_as_newer() {
     apply(&mut s, PLACE_FOOTPRINT, json!({"symbol":symbol,"definition":"resistor-0402","mapping":{"1":"1","2":"2"},"x_nm":0,"y_nm":0}));
     let saved = documents(&s);
     let newest = |path: &str| match path {
-        ENTRY_POINT => VARIANT_MODEL_STORAGE_PROJECT_FORMAT,
+        ENTRY_POINT => super::documents::CLEARANCE_PROJECT_FORMAT,
         path if path.ends_with("/instances.json") => CURRENT_INSTANCES_FORMAT,
         path if path.ends_with("/board.json") => super::documents::REMOVAL_LIMIT_BOARD_FORMAT,
-        path if path.starts_with("sheets/") => super::documents::DRAWING_LOCK_SHEET_FORMAT,
+        path if path.starts_with("sheets/") => super::documents::JUSTIFIED_SHEET_FORMAT,
         path if path.starts_with("library/symbols/") => crate::library::SYMBOL_FORMAT_V13,
         path if path.starts_with("library/footprints/") => *crate::board::definition::FORMATS.last().unwrap(),
         path => panic!("unexpected versioned document {path}"),
@@ -3119,4 +3119,20 @@ fn simulation_setup_documents_reject_ambiguous_or_unknown_fields() {
         let error = decode_documents(&documents).unwrap_err();
         assert!(error.contains("unknown field"), "{error}");
     }
+}
+
+/// A project-wide clearance must retain embedded models owned only by an assembly variant.
+#[test]
+fn project_clearance_preserves_variant_only_models() {
+    let (mut s, path, _, _) = embedded_substitution();
+    let original = documents(&s);
+    apply(&mut s, crate::net_labels::SET_CLEARANCE, json!({"distance_nm":254000}));
+    let saved = documents(&s);
+    assert_eq!(document_format(&saved[ENTRY_POINT]).as_deref(), Some("pcbcraft-project/92"));
+    let reopened = decode_documents(&saved).unwrap();
+    assert_eq!(reopened.net_label_clearance_nm(), 254000);
+    assert_eq!(reopened.asset_payload(&path), Some(original[&path].as_slice()));
+    assert_eq!(encode_documents(reopened).unwrap(), saved);
+    apply(&mut s, crate::net_labels::SET_CLEARANCE, json!({"distance_nm":508000}));
+    assert_eq!(documents(&s), original);
 }

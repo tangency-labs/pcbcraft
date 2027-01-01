@@ -5,6 +5,11 @@ use serde_json::{Value, json};
 use super::*;
 use crate::{DRAW_WIRE, PLACE_SYMBOL, Session, net_labels, wire::path_contains_point};
 
+/// Evaluate fixture labels with the default project clearance.
+fn default_label_box(label: &Label) -> Option<Obstacle> {
+    label_box(label, net_labels::DEFAULT_CLEARANCE_NM)
+}
+
 /// Build a model point in schematic grid units.
 fn p(x: i64, y: i64) -> Point {
     Point { x_nm: x * GRID_NM, y_nm: y * GRID_NM }
@@ -199,21 +204,21 @@ fn invalid_cleanups_change_nothing() {
 #[test]
 fn label_boxes_follow_style_and_rotation() {
     let label = |style, rotation| Label { id: 1, name: "ABCDE".into(), style, shape: None, at: p(10, 10), rotation, text: None };
-    let flag = label_box(&label(Style::Global, 0)).unwrap();
+    let flag = default_label_box(&label(Style::Global, 0)).unwrap();
     assert_eq!((flag.low.x_nm, flag.high.x_nm), (p(10, 0).x_nm, p(10, 0).x_nm + GRID_NM * 44 / 10));
     assert!(flag.blocks(p(12, 8), p(12, 12)) && !flag.blocks(p(9, 8), p(9, 12)) && !flag.blocks(p(10, 8), p(10, 12)));
-    let turned = label_box(&label(Style::Global, 90)).unwrap();
+    let turned = default_label_box(&label(Style::Global, 90)).unwrap();
     assert!(turned.blocks(p(8, 8), p(12, 8)) && !turned.blocks(p(8, 12), p(12, 12)));
-    let name = label_box(&label(Style::Local, 180)).unwrap();
+    let name = default_label_box(&label(Style::Local, 180)).unwrap();
     assert!(name.blocks(p(8, 10), p(8, 12)) && !name.blocks(p(11, 10), p(11, 12)) && !name.blocks(p(0, 10), p(20, 10)));
-    let bus = label_box(&label(Style::Bus, 0)).unwrap();
+    let bus = default_label_box(&label(Style::Bus, 0)).unwrap();
     assert!(bus.blocks(p(11, 8), p(11, 12)) && bus.blocks(p(8, 10), p(14, 10)) && bus.blocks(p(8, 9), p(14, 9)));
     assert!(!bus.blocks(p(8, 8), p(14, 8)) && !bus.blocks(p(8, 11), p(14, 11)) && !bus.blocks(p(10, 8), p(10, 12)));
-    let bus_90 = label_box(&label(Style::Bus, 90)).unwrap();
+    let bus_90 = default_label_box(&label(Style::Bus, 90)).unwrap();
     assert!(bus_90.blocks(p(8, 9), p(12, 9)) && !bus_90.blocks(p(8, 11), p(12, 11)));
-    let bus_180 = label_box(&label(Style::Bus, 180)).unwrap();
+    let bus_180 = default_label_box(&label(Style::Bus, 180)).unwrap();
     assert!(bus_180.blocks(p(8, 8), p(8, 12)) && !bus_180.blocks(p(11, 8), p(11, 12)) && !bus_180.blocks(p(6, 9), p(12, 9)));
-    let bus_270 = label_box(&label(Style::Bus, 270)).unwrap();
+    let bus_270 = default_label_box(&label(Style::Bus, 270)).unwrap();
     assert!(bus_270.blocks(p(8, 11), p(12, 11)) && !bus_270.blocks(p(8, 9), p(12, 9)));
 }
 
@@ -231,13 +236,14 @@ fn an_authored_name_widens_its_label_box_around_the_text_anchor() {
         rotation: 0,
         text: height_nm.map(|height_nm| crate::schematic::fields::Layout { height_nm, ..Default::default() }),
     };
-    let flag = label_box(&label(Style::Global, None)).unwrap();
-    assert_eq!(label_box(&label(Style::Global, Some(GRID_NM / 2))).unwrap(), flag);
-    let large = label_box(&label(Style::Global, Some(GRID_NM * 3))).unwrap();
+    let flag = default_label_box(&label(Style::Global, None)).unwrap();
+    assert_eq!(default_label_box(&label(Style::Global, Some(GRID_NM / 2))).unwrap(), flag);
+    let large = default_label_box(&label(Style::Global, Some(GRID_NM * 3))).unwrap();
     assert!(large.high.x_nm > flag.high.x_nm && large.blocks(p(8, 11), p(20, 11)));
     assert!(large.blocks(p(9, 8), p(9, 12)) && !flag.blocks(p(9, 8), p(9, 12)));
     // A local name with authored text is centred too, where the default one reads away.
-    let (plain, centred) = (label_box(&label(Style::Local, None)).unwrap(), label_box(&label(Style::Local, Some(GRID_NM * 2))).unwrap());
+    let (plain, centred) =
+        (default_label_box(&label(Style::Local, None)).unwrap(), default_label_box(&label(Style::Local, Some(GRID_NM * 2))).unwrap());
     assert!(centred.blocks(p(8, 7), p(8, 11)) && !plain.blocks(p(8, 7), p(8, 11)) && plain.blocks(p(12, 7), p(12, 11)));
 }
 
@@ -277,9 +283,9 @@ fn a_hidden_name_is_no_obstacle() {
         rotation: 0,
         text: Some(crate::schematic::fields::Layout { visible: false, height_nm: GRID_NM * 3, ..Default::default() }),
     };
-    assert_eq!(label_box(&label(Style::Local)), None);
-    assert_eq!(label_box(&label(Style::Global)), label_box(&Label { text: None, ..label(Style::Global) }));
-    let bus_stub = label_box(&label(Style::Bus)).unwrap();
+    assert_eq!(default_label_box(&label(Style::Local)), None);
+    assert_eq!(default_label_box(&label(Style::Global)), default_label_box(&Label { text: None, ..label(Style::Global) }));
+    let bus_stub = default_label_box(&label(Style::Bus)).unwrap();
     assert!(bus_stub.blocks(p(11, 8), p(11, 12)) && bus_stub.blocks(p(8, 10), p(14, 10)));
     assert!(!bus_stub.blocks(p(8, 9), p(14, 9)) && !bus_stub.blocks(p(13, 8), p(13, 12)));
 }
@@ -464,4 +470,28 @@ fn wires_left_through_a_body_or_over_a_pin_are_listed() {
     assert_eq!(applied["wire_cleanup"]["obstructed"], report["obstructed"]);
     let compact = s.execute_without_inspection(CLEAN_UP, &json!({"items":items,"expected_revision":revision})).unwrap();
     assert_eq!(compact, json!({"revision":revision,"wire_cleanup":{"obstructed":report["obstructed"],"skipped_locked_wires":[]}}));
+}
+
+/// Neither planner follows a legacy displacement. A justified name turns with the contact.
+#[test]
+fn label_clearance_ignores_old_offsets_and_turns_with_justification() {
+    use crate::schematic::fields::{Layout, VerticalAlign};
+    let mut label = Label {
+        id: 1,
+        name: "ABCDE".into(),
+        style: Style::Local,
+        shape: None,
+        at: p(0, 0),
+        rotation: 90,
+        text: Some(Layout { align: TextAlign::Start, ..Default::default() }),
+    };
+    let before = label_extents(&label, net_labels::DEFAULT_CLEARANCE_NM).next().unwrap();
+    label.text.as_mut().unwrap().offset = Some(p(50, 50));
+    assert_eq!(label_extents(&label, net_labels::DEFAULT_CLEARANCE_NM).next().unwrap(), before);
+    label.text.as_mut().unwrap().vertical_align = Some(VerticalAlign::Bottom);
+    let area = default_label_box(&label).unwrap();
+    let wider = label_box(&label, 20).unwrap();
+    assert_eq!(wider.high, Point { x_nm: -GRID_NM / 5, y_nm: -GRID_NM / 5 });
+    assert_eq!(area.high, Point { x_nm: -GRID_NM / 10, y_nm: -GRID_NM / 10 });
+    assert_eq!(label_extents(&label, net_labels::DEFAULT_CLEARANCE_NM).next().unwrap(), [area.low, area.high]);
 }

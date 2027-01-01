@@ -509,6 +509,8 @@ enum ParamKind {
     PageOffset,
     /// Records per page of a paged reply.
     PageLimit,
+    /// Physical gap in nanometres.
+    NetLabelClearance,
     /// Places listed at one label by page references.
     PageReferenceLimit,
     /// How `schematic.export_pdf` colours the page.
@@ -1001,7 +1003,11 @@ impl ParamKind {
             Self::ReferenceSettings => board::reference::bulk::Settings::schema(),
             Self::ReferenceResets => board::reference::bulk::Settings::reset_schema(),
             Self::FieldLayouts => schematic::fields::layouts_schema(),
-            Self::TextLayout => schematic::fields::layouts_schema()["additionalProperties"].clone(),
+            Self::TextLayout => {
+                let mut schema = schematic::fields::layouts_schema()["additionalProperties"].clone();
+                schema["properties"]["vertical_align"] = serde_json::json!({"type":"string","enum":["top","center","bottom"]});
+                schema
+            }
             Self::DefinitionRevision => json!({"type":"integer","minimum":1,"maximum":u32::MAX}),
             Self::LibraryDigest => json!({"type":"string","pattern":"^[0-9a-f]{64}$"}),
             Self::LibrarySource => json!({"type":"string","minLength":1,"maxLength":64}),
@@ -1097,6 +1103,7 @@ impl ParamKind {
             Self::PageOffset => json!({"type":"integer","minimum":0,"maximum":u32::MAX}),
             Self::PageLimit => json!({"type":"integer","minimum":1,"maximum":board::region::MAX_LIMIT}),
             Self::PrintStyle => json!({"type":"string","enum":schematic_pdf::PrintStyle::ALL.map(|(_, name)| name)}),
+            Self::NetLabelClearance => json!({"type":"integer","enum":net_labels::CLEARANCE_CHOICES_NM}),
             Self::PageReferenceLimit => json!({"type":"integer","minimum":page_references::LIMITS.start(),"maximum":page_references::LIMITS.end()}),
             Self::PageBytes => json!({"type":"integer","minimum":board::region::MIN_MAX_BYTES,"maximum":board::region::MAX_MAX_BYTES}),
             Self::ZoneIds => {
@@ -1725,13 +1732,7 @@ impl ParamKind {
             Self::CreateBoard => Err("must be a boolean"),
             Self::TextLayout => serde_json::from_value::<schematic::fields::Layout>(value.clone())
                 .ok()
-                .filter(|layout| {
-                    schematic::fields::validate_layouts(
-                        &std::collections::BTreeMap::from([("value".into(), layout.clone())]),
-                        &schematic::fields::Metadata::default(),
-                    )
-                    .is_ok()
-                })
+                .filter(|layout| layout.validate_geometry().is_ok())
                 .map(|_| ())
                 .ok_or("must contain a valid text appearance"),
             Self::UnconnectedPads
@@ -2199,6 +2200,8 @@ impl ParamKind {
             Self::FillRegion => board::fill::inspect::parse_region(value).map(|_| ()),
             Self::FillPointLimit if value.as_u64().is_some_and(|n| (1..=board::fill::inspect::MAX_POINTS as u64).contains(&n)) => Ok(()),
             Self::FillPointLimit => Err("must be a whole number of boundary vertices from 1 to 65536"),
+            Self::NetLabelClearance if value.as_i64().is_some_and(|n| net_labels::CLEARANCE_CHOICES_NM.contains(&n)) => Ok(()),
+            Self::NetLabelClearance => Err("must be a multiple of 5 from 0 to 25"),
             Self::PageReferenceLimit if value.as_u64().and_then(|n| u8::try_from(n).ok()).is_some_and(|n| page_references::LIMITS.contains(&n)) => Ok(()),
             Self::PageReferenceLimit => Err("must be a whole number from 1 to 20"),
             Self::PrintStyle if value.as_str().and_then(schematic_pdf::PrintStyle::parse).is_some() => Ok(()),
@@ -8677,6 +8680,20 @@ evaluates one width or gap trial; returns one status, the method block, the cove
         ],
     },
     Command {
+        id: net_labels::SET_CLEARANCE,
+        title: "Set Net Label Clearance",
+        summary: "Set the gap between justified net names and their contacts on every sheet, including PDF output. One undo step.",
+        params: &[
+            EXPECTED_REVISION,
+            Param {
+                name: "distance_nm",
+                required: true,
+                summary: "Physical gap between the name and contact in nanometres. Choose 0 to 635000 in 63500 nm steps. Default: 508000 (20 mil).",
+                kind: ParamKind::NetLabelClearance,
+            },
+        ],
+    },
+    Command {
         id: page_references::SET,
         title: "Set Page References",
         summary: "Show or hide page references beside global labels, hierarchical labels and sheet pins, on screen and in the schematic PDF. A global label lists the pages, with their frame zones, of the labels and power symbols of the same name on other sheets; a hierarchical label and its sheet pin list each other. The text is read from the current sheets and is never stored. One undo step.",
@@ -10024,6 +10041,8 @@ pub struct Project {
     erc_waivers: Arc<Vec<erc::waivers::Waiver>>,
     /// Derived index of each placed component unit to its symbol ID.
     units: Arc<BTreeMap<(u64, String), u64>>,
+    /// Non-default gap for justified net names across the project.
+    net_label_clearance_nm: Option<i64>,
     /// Whether labels show the other pages of their signals; none while they do not.
     page_reference_settings: Option<page_references::Settings>,
     /// The page references last read, shared by snapshots and checked against their records.
@@ -11029,6 +11048,7 @@ impl Session {
             | nets::intent::SET
             | nets::intent::INSPECT
             | nets::SHEET_OVERVIEW
+            | net_labels::SET_CLEARANCE
             | page_references::SET
             | page_references::LIST
             | schematic_pdf::EXPORT_PDF
@@ -11390,6 +11410,7 @@ impl Session {
             });
             if !p.net_classes.definitions.is_empty() { inspected["net_classes"] = json!(p.net_classes()); }
             if !p.model_storage.is_default() { inspected["model_storage"] = p.model_storage.inspect(); }
+            inspected["net_label_clearance_nm"] = json!(p.net_label_clearance_nm());
             if let Some(settings) = p.page_reference_settings { inspected["page_references"] = json!(settings); }
             if !p.decoupling.is_empty() { inspected["decoupling"] = json!(p.decoupling()); }
             if !p.rating_rules.is_empty() { inspected["rating_rules"] = json!(p.rating_rules); }
@@ -13194,6 +13215,7 @@ impl Session {
                 | nets::intent::SET
                 | nets::intent::INSPECT
                 | nets::SHEET_OVERVIEW
+                | net_labels::SET_CLEARANCE
                 | page_references::SET
                 | page_references::LIST
                 | schematic_pdf::EXPORT_PDF
@@ -13339,6 +13361,7 @@ impl Session {
                     rating_rules: Arc::default(),
                     erc_waivers: Arc::default(),
                     units: Arc::default(),
+                    net_label_clearance_nm: None,
                     page_reference_settings: None,
                     page_references: Arc::default(),
                     schematic_packages: Arc::default(),
@@ -13427,6 +13450,7 @@ impl Session {
             net_labels::bus::INSPECT => {
                 self.inspect_bus_members(params)?;
             }
+            net_labels::SET_CLEARANCE => self.set_net_label_clearance(params)?,
             page_references::SET => self.set_page_references(params)?,
             page_references::LIST => {
                 self.page_references_query(params)?;

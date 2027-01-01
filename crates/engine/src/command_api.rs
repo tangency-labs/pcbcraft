@@ -23,7 +23,7 @@ use sha2::{Digest, Sha256};
 /// change breaks existing callers; backward-compatible catalog additions change
 /// [`catalog_revision`] instead, and the version never falls.
 /// Version 5 requires explicit confirmation above the board removal limit.
-pub const COMMAND_API_VERSION: u32 = 5;
+pub const COMMAND_API_VERSION: u32 = 6;
 
 /// The optional protocol features this build offers, so a client can check before relying on
 /// one. Features are only ever appended.

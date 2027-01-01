@@ -340,7 +340,7 @@ impl<'a> Scene<'a> {
         for label in sheet.net_labels() {
             let mut shown = label.clone();
             shown.name = sheet.resolved_net_name(&label.name).into_owned();
-            for [min, max] in crate::wire::cleanup::label_extents(&shown) {
+            for [min, max] in crate::wire::cleanup::label_extents(&shown, sheet.net_label_clearance_nm()) {
                 scene.add(Kind::NetLabel, &label.object_id().into(), Extent { min, max }, None, None);
             }
         }

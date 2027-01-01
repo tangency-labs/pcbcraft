@@ -129,6 +129,10 @@ pub(crate) const DIRECTIVES_PROJECT_FORMAT: &str = "pcbcraft-project/89";
 /// is carried, so earlier readers report a newer file instead of silently dropping those bytes on
 /// save, and projects without substitution-only embedded assets keep their header.
 pub const VARIANT_MODEL_STORAGE_PROJECT_FORMAT: &str = "pcbcraft-project/90";
+/// Project/91 with an explicitly stored non-default clearance in the earlier percentage unit.
+pub(crate) const PERCENT_CLEARANCE_PROJECT_FORMAT: &str = "pcbcraft-project/91";
+/// Project/92 with a non-default physical label clearance and all earlier records.
+pub(crate) const CLEARANCE_PROJECT_FORMAT: &str = "pcbcraft-project/92";
 /// Formats after project/79. They own the `comments` folder only when their `comments` field is true.
 pub(crate) const COMMENT_FLAG_FORMATS: &[&str] = &[
     DECOUPLING_PROJECT_FORMAT,
@@ -142,6 +146,8 @@ pub(crate) const COMMENT_FLAG_FORMATS: &[&str] = &[
     BOM_PARTS_PROJECT_FORMAT,
     DIRECTIVES_PROJECT_FORMAT,
     VARIANT_MODEL_STORAGE_PROJECT_FORMAT,
+    PERCENT_CLEARANCE_PROJECT_FORMAT,
+    CLEARANCE_PROJECT_FORMAT,
 ];
 /// Project-relative file owned by an entry point with authored Simulation settings.
 pub const SIMULATION_SETUP_PATH: &str = "simulation.json";
@@ -229,6 +235,8 @@ pub(super) const DRAWING_BUS_SHEET_FORMAT: &str = "pcbcraft-sheet/19";
 /// only one of them keeps format 18, 19, 12, 16 or 17 and its bytes; builds that know only those
 /// refuse the combination by version.
 pub(super) const DRAWING_LOCK_SHEET_FORMAT: &str = "pcbcraft-sheet/20";
+/// Explicit net-name justification. All other optional sheet records can coexist with it.
+pub(super) const JUSTIFIED_SHEET_FORMAT: &str = "pcbcraft-sheet/21";
 /// Sheet format 14: format 11 plus text notes with line breaks. Written only when a sheet has
 /// a multi-line note and no locked wire, bus record or drawing, so sheets with single-line notes
 /// keep their format 10 or 11 bytes and stay readable by builds that know only those; older
@@ -492,6 +500,7 @@ pub fn has_current_write_formats(documents: &Documents, snapshot: &Project) -> b
                 !sheet.graphics.is_empty(),
                 has_bus_records(sheet),
                 sheet.wires.iter().any(|wire| wire.locked),
+                &sheet.net_labels,
             );
             has_format(&format!("sheets/{}.json", sheet.sheet_id), format)
         })
@@ -531,6 +540,8 @@ pub fn project_owns_variants(entry: &[u8]) -> bool {
                     | BOM_PARTS_PROJECT_FORMAT
                     | DIRECTIVES_PROJECT_FORMAT
                     | VARIANT_MODEL_STORAGE_PROJECT_FORMAT
+                    | PERCENT_CLEARANCE_PROJECT_FORMAT
+                    | CLEARANCE_PROJECT_FORMAT
             ) && header.assembly_variants.is_some())
     })
 }
@@ -556,6 +567,8 @@ pub(crate) fn simulation_setup_flagged(format: &str) -> bool {
             | BOM_PARTS_PROJECT_FORMAT
             | DIRECTIVES_PROJECT_FORMAT
             | VARIANT_MODEL_STORAGE_PROJECT_FORMAT
+            | PERCENT_CLEARANCE_PROJECT_FORMAT
+            | CLEARANCE_PROJECT_FORMAT
     )
 }
 
@@ -626,6 +639,7 @@ struct EnvelopeNeeds {
     /// Attached BOM-only parts on at least one component.
     bom_parts: bool,
     /// Schematic routing directives.
+    label_clearance: bool,
     schematic_directives: bool,
     /// Embedded STEP model assets retained solely by assembly-variant substitutions.
     variant_model_storage: bool,
@@ -633,7 +647,9 @@ struct EnvelopeNeeds {
 
 /// Select the oldest current envelope that represents all authored data.
 fn project_write_format_for(needs: &EnvelopeNeeds) -> &'static str {
-    if needs.variant_model_storage {
+    if needs.label_clearance {
+        CLEARANCE_PROJECT_FORMAT
+    } else if needs.variant_model_storage {
         VARIANT_MODEL_STORAGE_PROJECT_FORMAT
     } else if needs.schematic_directives {
         DIRECTIVES_PROJECT_FORMAT
@@ -721,6 +737,7 @@ fn project_write_format(project: &Project) -> &'static str {
         matching_groups: !project.schematic_matching_groups().is_empty(),
         sizing: project.net_registry.has_sizing() || project.net_classes.has_sizing(),
         bom_parts: project.components.values().any(|part| !part.bom_parts.is_empty()),
+        label_clearance: project.net_label_clearance_nm.is_some(),
         schematic_directives: !project.schematic_directives().is_empty(),
         variant_model_storage: project.has_substitute_embedded_assets(),
     })
@@ -736,7 +753,8 @@ fn variant_path(id: Uuid) -> String {
     format!("variants/{id}.json")
 }
 
-/// Select the sheet writer generation that expresses the sheet: format 20 when the sheet has a
+/// Format 21 takes precedence when any net name has explicit vertical justification.
+/// Otherwise select format 20 when the sheet has a
 /// drawing and a locked wire, else format 19 when it has a drawing and a bus or bus entry, else
 /// format 18 for drawings alone, else format 17 when it has a bus or bus entry and a locked
 /// wire, else format 15 when it has a bus or bus entry (formats 15, 17, 18, 19 and 20 also carry
@@ -750,8 +768,11 @@ fn sheet_write_format(
     has_drawing: bool,
     has_bus_records: bool,
     has_locked_wire: bool,
+    names: &[crate::net_labels::Label],
 ) -> &'static str {
-    if has_drawing && has_locked_wire {
+    if names.iter().any(|name| name.name_anchor().is_some()) {
+        JUSTIFIED_SHEET_FORMAT
+    } else if has_drawing && has_locked_wire {
         DRAWING_LOCK_SHEET_FORMAT
     } else if has_drawing && has_bus_records {
         DRAWING_BUS_SHEET_FORMAT
@@ -774,12 +795,12 @@ fn sheet_write_format(
     }
 }
 
-/// Whether a sheet holds a bus or a bus entry, which only sheet formats 15, 17, 19 and 20 may carry.
+/// Whether a sheet holds a bus or a bus entry, allowed in sheet formats 15, 17 and 19–21.
 fn has_bus_records(sheet: &crate::sheets::SchematicSheet) -> bool {
     !sheet.buses.is_empty() || !sheet.bus_entries.is_empty()
 }
 
-/// Whether any note holds a line break, which only sheet formats 14 to 20 may carry.
+/// Whether any note holds a line break, allowed in sheet formats 14 to 21.
 fn has_multiline_note(texts: &[crate::sheet_text::Text]) -> bool {
     texts.iter().any(|text| text.text.contains('\n'))
 }
@@ -827,6 +848,12 @@ struct ProjectDocument {
     assembly_variants: Option<Vec<Uuid>>,
     #[serde(default, deserialize_with = "present")]
     model_storage: Option<crate::part_instances::model_storage::Stored>,
+    /// Project/92 stores the shared non-default physical gap once.
+    #[serde(default, deserialize_with = "present")]
+    net_label_clearance_nm: Option<i64>,
+    /// Read the project/91 percentage field and convert it to a physical gap.
+    #[serde(default, deserialize_with = "present")]
+    net_label_clearance_percent: Option<u8>,
     /// Project/78, which requires it, and later: how page references are shown.
     #[serde(default, deserialize_with = "present")]
     page_references: Option<crate::page_references::Settings>,
@@ -960,7 +987,9 @@ impl ProjectDocument {
             | PANEL_PROJECT_FORMAT
             | BOM_PARTS_PROJECT_FORMAT
             | DIRECTIVES_PROJECT_FORMAT
-            | VARIANT_MODEL_STORAGE_PROJECT_FORMAT => PIN_FUNCTION_LOCK_PROJECT_FORMAT,
+            | VARIANT_MODEL_STORAGE_PROJECT_FORMAT
+            | PERCENT_CLEARANCE_PROJECT_FORMAT
+            | CLEARANCE_PROJECT_FORMAT => PIN_FUNCTION_LOCK_PROJECT_FORMAT,
             OUTPUT_RECIPE_PROJECT_FORMAT => ASSEMBLY_PROFILE_PROJECT_FORMAT,
             RECIPE_LOCK_PROJECT_FORMAT => DESIGNATOR_LOCK_PROJECT_FORMAT,
             RECIPE_PIN_FUNCTION_PROJECT_FORMAT => PIN_FUNCTION_LOCK_PROJECT_FORMAT,
@@ -1377,7 +1406,26 @@ pub(crate) fn decode_documents_with_relation_policy(documents: &Documents, read_
     // Project/89 makes BOM-only parts optional too and requires schematic routing directives.
     // Project/90 makes directives optional too and adopts embedded model assets pinned only by
     // assembly-variant substitutions, which is checked once the parts are loaded.
-    let variant_model_storage_format = project.format == VARIANT_MODEL_STORAGE_PROJECT_FORMAT;
+    let clearance_format = project.format == CLEARANCE_PROJECT_FORMAT;
+    let percent_clearance_format = project.format == PERCENT_CLEARANCE_PROJECT_FORMAT;
+    let embedded_model_storage_format = project.format == VARIANT_MODEL_STORAGE_PROJECT_FORMAT;
+    if project.net_label_clearance_nm.is_some() && project.net_label_clearance_percent.is_some() {
+        return Err(format!("{ENTRY_POINT}: net label clearance cannot be stored as both a distance and a percentage."));
+    }
+    let label_clearance = project
+        .net_label_clearance_nm
+        .or_else(|| project.net_label_clearance_percent.map(|percent| crate::schematic::GRID_NM * i64::from(percent) / 100));
+    if (!percent_clearance_format && clearance_format != project.net_label_clearance_nm.is_some())
+        || (!percent_clearance_format && project.net_label_clearance_percent.is_some())
+        || (percent_clearance_format && label_clearance.is_none())
+        || label_clearance
+            .is_some_and(|value| value == crate::net_labels::DEFAULT_CLEARANCE_NM || !crate::net_labels::CLEARANCE_CHOICES_NM.contains(&value))
+    {
+        return Err(format!(
+            "{ENTRY_POINT}: project/92 requires non-default net_label_clearance_nm; project/91 requires its prior percentage field."
+        ));
+    }
+    let variant_model_storage_format = clearance_format || percent_clearance_format || project.format == VARIANT_MODEL_STORAGE_PROJECT_FORMAT;
     let directives_format = project.format == DIRECTIVES_PROJECT_FORMAT;
     let optional_bom_parts = directives_format || variant_model_storage_format;
     let directives = match (optional_bom_parts, project.schematic_directives.take()) {
@@ -1482,7 +1530,9 @@ pub(crate) fn decode_documents_with_relation_policy(documents: &Documents, read_
             | PANEL_PROJECT_FORMAT
             | BOM_PARTS_PROJECT_FORMAT
             | DIRECTIVES_PROJECT_FORMAT
-            | VARIANT_MODEL_STORAGE_PROJECT_FORMAT,
+            | VARIANT_MODEL_STORAGE_PROJECT_FORMAT
+            | PERCENT_CLEARANCE_PROJECT_FORMAT
+            | CLEARANCE_PROJECT_FORMAT,
             Some(true),
         ) => true,
         (
@@ -1500,7 +1550,9 @@ pub(crate) fn decode_documents_with_relation_policy(documents: &Documents, read_
             | PANEL_PROJECT_FORMAT
             | BOM_PARTS_PROJECT_FORMAT
             | DIRECTIVES_PROJECT_FORMAT
-            | VARIANT_MODEL_STORAGE_PROJECT_FORMAT,
+            | VARIANT_MODEL_STORAGE_PROJECT_FORMAT
+            | PERCENT_CLEARANCE_PROJECT_FORMAT
+            | CLEARANCE_PROJECT_FORMAT,
             Some(false),
         ) => {
             return Err(format!("{ENTRY_POINT}: simulation_setup is true or omitted."));
@@ -2035,6 +2087,10 @@ pub(crate) fn decode_documents_with_relation_policy(documents: &Documents, read_
         if sheet.format == UNASSIGNED_SHEET_FORMAT {
             return Err(format!("{}: sheet format 13 is not a PCBCraft sheet format; drawings use sheet format 18, 19 or 20", reference.file));
         }
+        let justified = sheet.format == JUSTIFIED_SHEET_FORMAT;
+        if justified != sheet.net_labels.as_deref().is_some_and(|names| names.iter().any(|name| name.name_anchor().is_some())) {
+            return Err(format!("{}: sheet format 21 and explicit net label justification require each other", reference.file));
+        }
         let explicit_pins = sheet.format == SHEET_PIN_FORMAT;
         let drawing_lock_format = sheet.format == DRAWING_LOCK_SHEET_FORMAT;
         let drawing_bus_format = sheet.format == DRAWING_BUS_SHEET_FORMAT;
@@ -2044,7 +2100,7 @@ pub(crate) fn decode_documents_with_relation_policy(documents: &Documents, read_
         let locks = drawing_lock_format || combined || locked_buses || sheet.format == LOCKED_WIRE_SHEET_FORMAT;
         // Formats 15, 17 and 19 require a bus record; format 20 carries them optionally.
         let bus_required = drawing_bus_format || locked_buses || sheet.format == BUS_SHEET_FORMAT;
-        let bus_allowed = bus_required || drawing_lock_format;
+        let bus_allowed = justified || bus_required || drawing_lock_format;
         // Formats 14 and 16 require a multi-line note; formats 15 and 17 to 20 allow one.
         let multiline = combined || sheet.format == MULTILINE_SHEET_FORMAT;
         let multiline_allowed = multiline || drawing_format || bus_allowed;
@@ -2055,7 +2111,7 @@ pub(crate) fn decode_documents_with_relation_policy(documents: &Documents, read_
         // 19 and 20 require one beside a bus record or a locked wire, every other format refuses
         // drawings, and no list is written empty. Checked before the pin rule so a sheet
         // labelled with an older format reports the missing format.
-        if drawing_format != sheet.graphics.as_ref().is_some_and(|graphics| !graphics.is_empty())
+        if (!justified && drawing_format != sheet.graphics.as_ref().is_some_and(|graphics| !graphics.is_empty()))
             || sheet.graphics.as_ref().is_some_and(Vec::is_empty)
         {
             return Err(format!(
@@ -2099,7 +2155,7 @@ pub(crate) fn decode_documents_with_relation_policy(documents: &Documents, read_
         // unknown field: format 12, format 16 beside a multi-line note, format 17 beside bus
         // records or format 20 beside a drawing. Each requires at least one lock; formats 14, 15,
         // 18 and 19 refuse one.
-        if locks != sheet.wires.iter().any(|wire| wire.locked) {
+        if !justified && locks != sheet.wires.iter().any(|wire| wire.locked) {
             return Err(format!(
                 "{}: wire locks require sheet format 12 (or 16 with a multi-line note, 17 with a bus or bus entry, or 20 with a drawing), and formats 12, 16, 17 and 20 require a locked wire",
                 reference.file
@@ -2125,7 +2181,8 @@ pub(crate) fn decode_documents_with_relation_policy(documents: &Documents, read_
                 | LOCKED_MULTILINE_SHEET_FORMAT
                 | LOCKED_BUS_SHEET_FORMAT
                 | DRAWING_BUS_SHEET_FORMAT
-                | DRAWING_LOCK_SHEET_FORMAT,
+                | DRAWING_LOCK_SHEET_FORMAT
+                | JUSTIFIED_SHEET_FORMAT,
                 true,
                 true,
                 true,
@@ -2259,6 +2316,7 @@ pub(crate) fn decode_documents_with_relation_policy(documents: &Documents, read_
         components: Arc::default(),
         pin_functions: Arc::default(),
         units: Arc::default(),
+        net_label_clearance_nm: None,
         page_reference_settings: None,
         decoupling: Arc::default(),
         rating_rules: Arc::default(),
@@ -3435,7 +3493,7 @@ pub(crate) fn decode_documents_with_relation_policy(documents: &Documents, read_
     };
     // Missing or unreadable model records are recoverable. Their package bindings survive even
     // when the lost record was the only reason for the newer envelope.
-    if variant_model_storage_format && substitute_only.is_empty() && !substitute_parts.any(missing_embed_record) {
+    if embedded_model_storage_format && substitute_only.is_empty() && !substitute_parts.any(missing_embed_record) {
         return Err(format!("{ENTRY_POINT}: {VARIANT_MODEL_STORAGE_PROJECT_FORMAT} requires an embedded model pinned only by an assembly variant."));
     }
     embedded.extend(substitute_only.iter().cloned());
@@ -3496,6 +3554,7 @@ pub(crate) fn decode_documents_with_relation_policy(documents: &Documents, read_
     project_data.simulation_setups = Arc::new(simulation_setups);
     project_data.review_comments = Arc::new(review_comments);
     project_data.owns_comments = owns_comments;
+    project_data.net_label_clearance_nm = label_clearance;
     project_data.page_reference_settings = page_references;
     // A tie goes with its capacitor, so one without it is damaged. Its part may be gone: the
     // design check reports that. A gone part was allocated once, so its number is at or below the
@@ -3980,7 +4039,7 @@ trait Versioned {
 }
 
 impl Versioned for ProjectDocument {
-    const NEWEST: &'static str = VARIANT_MODEL_STORAGE_PROJECT_FORMAT;
+    const NEWEST: &'static str = CLEARANCE_PROJECT_FORMAT;
     fn format(&self) -> &str {
         &self.format
     }
@@ -3994,7 +4053,7 @@ impl Versioned for InstancesDocument {
 }
 
 impl Versioned for SheetDocument {
-    const NEWEST: &'static str = DRAWING_LOCK_SHEET_FORMAT;
+    const NEWEST: &'static str = JUSTIFIED_SHEET_FORMAT;
     fn format(&self) -> &str {
         &self.format
     }
@@ -4092,6 +4151,7 @@ fn writes_comments_flag(p: &Project, has_sizing: bool, has_bom_parts: bool, has_
             || has_sizing
             || has_bom_parts
             || !p.schematic_directives.is_empty()
+            || p.net_label_clearance_nm.is_some()
             || has_variant_model_storage)
 }
 
@@ -4111,6 +4171,7 @@ fn writes_simulation_setup_flag(p: &Project, has_alternates: bool, has_sizing: b
         || has_sizing
         || has_bom_parts
         || !p.schematic_directives.is_empty()
+        || p.net_label_clearance_nm.is_some()
         || has_variant_model_storage)
         && !p.simulation_setups.is_empty()
 }
@@ -4847,7 +4908,7 @@ impl DocumentsEncoder {
             .iter()
             .map(|sheet| SheetReference { id: sheet.sheet_id, name: sheet.sheet_name.clone(), file: format!("sheets/{}.json", sheet.sheet_id) })
             .collect::<Vec<_>>();
-        // /75, /76 and /78 to /90 own the setup document only through this flag; /74 owns it implicitly.
+        // /75, /76 and /78 to /92 own the setup document only through this flag; /74 owns it implicitly.
         if writes_simulation_setup_flag(
             p,
             self.header.has_alternates,
@@ -5081,6 +5142,7 @@ impl DocumentsEncoder {
                         matching_groups: !p.schematic_matching_groups().is_empty(),
                         sizing: self.header.has_sizing,
                         bom_parts: self.header.has_bom_parts,
+                        label_clearance: p.net_label_clearance_nm.is_some(),
                         schematic_directives: !p.schematic_directives().is_empty(),
                         variant_model_storage: self.header.has_variant_model_storage,
                     });
@@ -5154,10 +5216,13 @@ impl DocumentsEncoder {
                     if !p.model_storage.is_default() {
                         writeln!(self.bytes, "  \"model_storage\": {},", p.model_storage.encode()?).map_err(|e| e.to_string())?;
                     }
+                    if let Some(distance_nm) = p.net_label_clearance_nm {
+                        writeln!(self.bytes, "  \"net_label_clearance_nm\": {distance_nm},").map_err(|e| e.to_string())?;
+                    }
                     if let Some(settings) = p.page_reference_settings {
                         writeln!(self.bytes, "  \"page_references\": {},", json(&settings)?).map_err(|e| e.to_string())?;
                     }
-                    // /80 to /90 own the `comments` folder only through this flag; /79 owns it implicitly.
+                    // /80 to /92 own the `comments` folder only through this flag; /79 owns it implicitly.
                     if writes_comments_flag(p, self.header.has_sizing, self.header.has_bom_parts, self.header.has_variant_model_storage) {
                         self.bytes.extend_from_slice(COMMENTS_FLAG_FIELD);
                     }
@@ -5877,6 +5942,7 @@ impl DocumentsEncoder {
             !sheet.graphics.is_empty(),
             has_bus_records(sheet),
             sheet.wires.iter().any(|wire| wire.locked),
+            &sheet.net_labels,
         );
         sheet_header(&mut self.bytes, sheet, format)?;
         self.phase = 12;

@@ -345,6 +345,58 @@ impl Drawing {
         Ok((self.pdf.text_width(pt(height), text)? / PT_PER_NM).ceil() as i64)
     }
 
+    /// Keep the selected edge clear of the contact even for descenders and overbars.
+    /// Measure before the label rotation, including the stroke on formatted paths.
+    fn label_shift(
+        &mut self,
+        layout: &Layout,
+        row: crate::schematic::fields::VerticalAlign,
+        text: &str,
+        gap_nm: i64,
+    ) -> Result<(i64, i64), PdfError> {
+        let height = layout.height_nm;
+        use crate::schematic::fields::VerticalAlign;
+        let (mut top, mut bottom) = pdf::Page::font_vertical_bounds(height)?;
+        let x = if pcbcraft_text::has_markup(text) {
+            let graphic = Graphic {
+                geometry: Geometry::Text {
+                    at: Point { x_nm: 0, y_nm: 0 },
+                    text: text.into(),
+                    height_nm: height,
+                    rotation: 0,
+                    align: TextAlign::Start,
+                },
+                stroke_nm: (height / 8).max(1),
+                fill: Fill::None,
+            };
+            let radius = graphic.stroke_nm / 2;
+            for point in graphic.paths().into_iter().flatten() {
+                top = top.min(point.y_nm - radius);
+                bottom = bottom.max(point.y_nm + radius);
+            }
+            // Formatted paths are already justified on their stroke centres.
+            match layout.align {
+                TextAlign::Start => radius,
+                TextAlign::Middle => 0,
+                TextAlign::End => -radius,
+            }
+        } else {
+            self.pdf.ink_shift(height, layout.align, text)?
+        };
+        let gap = gap_nm;
+        let x = x + match layout.align {
+            TextAlign::Start => gap,
+            TextAlign::Middle => 0,
+            TextAlign::End => -gap,
+        };
+        let y = match row {
+            VerticalAlign::Top => gap - top,
+            VerticalAlign::Center => -(top + bottom) / 2,
+            VerticalAlign::Bottom => -gap - bottom,
+        };
+        Ok((x, y))
+    }
+
     /// Anchor text at mid height with a counter-clockwise page angle. Formatted text uses
     /// proportional strokes and a separate searchable layer.
     fn text(&mut self, at: Point, height: i64, degrees: u16, align: TextAlign, text: &str) -> Result<(), PdfError> {
@@ -769,7 +821,13 @@ fn draw_labels(sheet: &Project, page: &mut Drawing, nav: Option<(&navigation::Na
             pose(LABEL_NM / 3, -layout.height_nm)
         };
         if layout.visible {
-            let at = layout.offset.map_or(at, |offset| pose(offset.x_nm, offset.y_nm));
+            if let Some(row) = label.name_anchor() {
+                let degrees = label.name_rotation_at(label.rotation);
+                let (dx, dy) = page.label_shift(layout, row, &shown, sheet.net_label_clearance_nm())?;
+                let (dx, dy) = place(dx, dy, (degrees / 90) as u8, false);
+                page.text(add(label.at, dx, dy), layout.height_nm, degrees, layout.align, &shown)?;
+                continue;
+            }
             let (degrees, align) = if label.text.is_some() {
                 (layout.rotation, layout.align)
             } else {

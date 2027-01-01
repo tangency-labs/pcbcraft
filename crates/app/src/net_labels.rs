@@ -8,7 +8,10 @@ use pcbcraft_chrome::{MenuItem, Tokens, net_label as chrome, shell};
 use pcbcraft_engine::{
     Project, SheetTarget,
     net_labels::{self as engine, Label, Style},
-    schematic::{Point, QuarterTurn, TextAlign, WireEndpoint},
+    schematic::{
+        Point, QuarterTurn, TextAlign, WireEndpoint,
+        fields::{Layout, VerticalAlign},
+    },
 };
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
@@ -34,6 +37,7 @@ pub(super) struct Edit {
     focused: bool,
     x: String,
     y: String,
+    anchor: Option<egui::Align2>,
     units: pcbcraft_chrome::units::Unit,
     /// The net's class names, read once per draft because that builds the net graph. The outer
     /// `None` is not read yet; the inner one is a label without a supported net.
@@ -51,7 +55,7 @@ impl Edit {
         let x = pcbcraft_chrome::units::edit_label(label.at.x_nm, units);
         let y = pcbcraft_chrome::units::edit_label(label.at.y_nm, units);
         let orient_to_pin = label.id == 0;
-        Self { source, sheet, label, orient_to_pin, error: None, focused: false, x, y, units, classes: None }
+        Self { source, sheet, label, orient_to_pin, error: None, focused: false, x, y, anchor: None, units, classes: None }
     }
 
     /// Parse both axes and text together so invalid appearance cannot partially rename a net.
@@ -61,36 +65,41 @@ impl Edit {
             x_nm: pcbcraft_chrome::units::parse_length(&self.x, self.units).map_err(|e| format!("X: {e}"))?,
             y_nm: pcbcraft_chrome::units::parse_length(&self.y, self.units).map_err(|e| format!("Y: {e}"))?,
         };
+        // Preserve legacy data until the user chooses a justification.
+        if let Some(choice) = self.anchor.or_else(|| (label.id == 0 && !label.style.global()).then_some(chrome::DEFAULT_ANCHOR)) {
+            let layout = label.text.get_or_insert_with(Layout::default);
+            layout.align = match choice.x() {
+                egui::Align::Min => TextAlign::Start,
+                egui::Align::Center => TextAlign::Middle,
+                egui::Align::Max => TextAlign::End,
+            };
+            layout.vertical_align = Some(match choice.y() {
+                egui::Align::Min => VerticalAlign::Top,
+                egui::Align::Center => VerticalAlign::Center,
+                egui::Align::Max => VerticalAlign::Bottom,
+            });
+            layout.offset = None;
+            layout.rotation = 0;
+        }
         Ok(label)
     }
 }
 
 /// Map physical name appearance into chrome without importing engine types into the UI crate.
-pub(crate) fn visual_text(label: &Label, step: f32) -> Option<chrome::Text> {
-    visual_text_at(label, step, label.rotation)
+pub(crate) fn visual_text(label: &Label, step: f32, clearance_nm: i64) -> Option<chrome::Text> {
+    visual_text_at(label, step, label.rotation, clearance_nm)
 }
 
-/// Use the same placement angle for a custom name offset and its preview glyph.
-fn visual_text_at(label: &Label, step: f32, rotation: u16) -> Option<chrome::Text> {
+/// Use the same placement angle for justified names and their preview glyphs.
+fn visual_text_at(label: &Label, step: f32, rotation: u16, clearance_nm: i64) -> Option<chrome::Text> {
     let text = label.text.as_ref()?;
-    let offset = text.offset.map(|p| {
-        let v = egui::vec2(p.x_nm as f32, p.y_nm as f32) * (step / pcbcraft_engine::schematic::GRID_NM as f32);
-        match rotation {
-            90 => egui::vec2(v.y, -v.x),
-            180 => -v,
-            270 => egui::vec2(-v.y, v.x),
-            _ => v,
-        }
-    });
+    let anchor = anchor(label);
     Some(chrome::Text {
-        offset,
+        clearance: step * clearance_nm as f32 / pcbcraft_engine::schematic::GRID_NM as f32,
         height: step * text.height_nm as f32 / pcbcraft_engine::schematic::GRID_NM as f32,
-        rotation: text.rotation,
-        align: match text.align {
-            pcbcraft_engine::schematic::TextAlign::Start => egui::Align::Min,
-            pcbcraft_engine::schematic::TextAlign::Middle => egui::Align::Center,
-            pcbcraft_engine::schematic::TextAlign::End => egui::Align::Max,
-        },
+        rotation: label.name_rotation_at(rotation),
+        align: anchor.x(),
+        vertical_align: text.vertical_align.map(|_| anchor.y()),
         visible: text.visible,
         show_name: text.show_name,
     })
@@ -104,9 +113,12 @@ pub(super) struct Placement {
 }
 
 impl Placement {
-    /// Put the label at the displayed pose without changing its name or text layout.
+    /// Commit the same absolute lettering angle shown by the placement preview.
     fn apply(self, label: &Label) -> Label {
-        Label { at: self.at, rotation: self.rotation, ..label.clone() }
+        let mut placed = label.clone();
+        placed.at = self.at;
+        set_rotation(&mut placed, self.rotation);
+        placed
     }
 }
 
@@ -136,7 +148,7 @@ pub(super) fn bounds(project: &Project, painter: &egui::Painter, camera: &Camera
         visual(label),
         label.rotation,
         camera.unit_step(),
-        visual_text(label, camera.unit_step()).as_ref(),
+        visual_text(label, camera.unit_step(), project.net_label_clearance_nm()).as_ref(),
     )
 }
 
@@ -199,7 +211,7 @@ pub(super) fn hovered(project: &Project, camera: &Camera, ctx: &egui::Context, a
             visual(label),
             label.rotation,
             camera.unit_step(),
-            visual_text(label, camera.unit_step()).as_ref(),
+            visual_text(label, camera.unit_step(), project.net_label_clearance_nm()).as_ref(),
         )
         .contains(at)
     })
@@ -239,11 +251,11 @@ pub(super) fn paint(
     };
     for label in project.net_labels().iter().filter(|label| moving.is_none_or(|m| m.id != label.id)) {
         refer(label, camera.screen(label.at, rect), label.rotation);
-        let mut appearance = visual_text(label, camera.unit_step());
+        let mut appearance = visual_text(label, camera.unit_step(), project.net_label_clearance_nm());
         if matches!(editing,Some(crate::inline_text::Target::NetName(id)) if *id==label.id) {
             let hidden = label.text.clone().unwrap_or_default();
             let hidden_label = Label { text: Some(pcbcraft_engine::schematic::fields::Layout { visible: false, ..hidden }), ..label.clone() };
-            appearance = visual_text(&hidden_label, camera.unit_step());
+            appearance = visual_text(&hidden_label, camera.unit_step(), project.net_label_clearance_nm());
         }
         let is_selected = selected.net_labels.contains(&label.object_id());
         chrome::paint_with_text_state(
@@ -278,7 +290,7 @@ pub(super) fn paint(
             camera.unit_step(),
             Tokens::drawing().accent,
             attached.contains(&label.id),
-            visual_text_at(label, camera.unit_step(), rotation).as_ref(),
+            visual_text_at(label, camera.unit_step(), rotation, project.net_label_clearance_nm()).as_ref(),
             pcbcraft_chrome::preview_style::PreviewState::commit(hatch_unconfirmed_previews),
         );
     }
@@ -495,7 +507,8 @@ impl PcbApp {
                 self.views.active.schematic.tool = Some(Tool::NetLabel { label, revision: source.revision, drag: None, orient_to_pin: false });
             }
             Action::Rotate(turn) => {
-                label.rotation = turn.degrees(label.rotation);
+                let rotation = turn.degrees(label.rotation);
+                set_rotation(&mut label, rotation);
                 self.commit_net_label(source, label);
             }
             Action::Delete => self.run(engine::DELETE, &json!({"id":label.object_id(),"expected_revision":source.revision})),
@@ -509,7 +522,7 @@ impl PcbApp {
         let orient_to_pin = matches!(&self.views.active.schematic.tool, Some(Tool::NetLabel { orient_to_pin: true, .. }));
         let mut next = label.clone();
         if orient_to_pin {
-            next.rotation = 0;
+            set_rotation(&mut next, 0);
         }
         let mut params = json!({"name":label.name,"style":label.style,"x_nm":label.at.x_nm,"y_nm":label.at.y_nm,"rotation":label.rotation,"expected_revision":source.revision});
         if let Some(text) = &label.text {
@@ -725,6 +738,36 @@ impl Edit {
     }
 }
 
+/// An explicit turn opts an automatic local or bus name into grid placement.
+pub(super) fn set_rotation(label: &mut Label, rotation: u16) {
+    if label.rotation == rotation {
+        return;
+    }
+    if label.id != 0 && label.text.is_none() && !label.style.global() {
+        label.text = Some(Layout { vertical_align: Some(VerticalAlign::Bottom), align: TextAlign::Start, ..Layout::default() });
+    }
+    label.rotation = rotation;
+}
+
+/// Show legacy automatic placement until a grid point is chosen.
+fn anchor(label: &Label) -> egui::Align2 {
+    use egui::{Align, Align2};
+    let Some(layout) = &label.text else {
+        return if label.style.global() { Align2::CENTER_CENTER } else { chrome::DEFAULT_ANCHOR };
+    };
+    let x = match layout.align {
+        TextAlign::Start => Align::Min,
+        TextAlign::Middle => Align::Center,
+        TextAlign::End => Align::Max,
+    };
+    let y = match layout.vertical_align.unwrap_or(if label.style.global() { VerticalAlign::Center } else { VerticalAlign::Bottom }) {
+        VerticalAlign::Top => Align::Min,
+        VerticalAlign::Center => Align::Center,
+        VerticalAlign::Bottom => Align::Max,
+    };
+    Align2([x, y])
+}
+
 /// Text-label properties edit name, scope and placement through the shared label command.
 /// With `focus`, the name field takes focus once with its text selected, so typing replaces
 /// it; an empty name shows a style-appropriate example as a greyed hint.
@@ -772,9 +815,15 @@ fn label_fields(ui: &mut Ui, edit: &mut Edit, focus: bool) -> bool {
             &format!("{scope}:rotation"),
         );
         edit.orient_to_pin = rotation == "auto";
-        edit.label.rotation = rotation.parse().unwrap_or(0);
+        set_rotation(&mut edit.label, rotation.parse().unwrap_or(0));
     } else {
-        form::named_rotation(ui, &mut edit.label.rotation, &format!("{scope}:rotation"));
+        let mut rotation = edit.label.rotation;
+        form::named_rotation(ui, &mut rotation, &format!("{scope}:rotation"));
+        set_rotation(&mut edit.label, rotation);
+    }
+    let current = edit.anchor.unwrap_or_else(|| anchor(&edit.label));
+    if let Some(choice) = form::text_anchor(ui, current, &format!("{scope}:anchor")) {
+        edit.anchor = Some(choice);
     }
     let position_enter = if edit.label.id != 0 {
         let x = form::named_text(ui, "X", &mut edit.x, format!("{scope}:x"));

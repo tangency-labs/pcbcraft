@@ -1,5 +1,5 @@
 {
-  "command_api_version": 5,
+  "command_api_version": 6,
   "commands": {
     "annotate.apply": {
       "params": {
@@ -36693,6 +36693,38 @@
         "type": "object"
       }
     },
+    "project.set_net_label_clearance": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "expected_revision": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "distance_nm": {
+            "enum": [
+              0,
+              63500,
+              127000,
+              190500,
+              254000,
+              317500,
+              381000,
+              444500,
+              508000,
+              571500,
+              635000
+            ],
+            "type": "integer"
+          }
+        },
+        "required": [
+          "expected_revision",
+          "distance_nm"
+        ],
+        "type": "object"
+      }
+    },
     "project.set_page_references": {
       "params": {
         "additionalProperties": false,
@@ -41698,6 +41730,14 @@
               "show_name": {
                 "type": "boolean"
               },
+              "vertical_align": {
+                "enum": [
+                  "top",
+                  "center",
+                  "bottom"
+                ],
+                "type": "string"
+              },
               "visible": {
                 "type": "boolean"
               }
@@ -43929,6 +43969,14 @@
               },
               "show_name": {
                 "type": "boolean"
+              },
+              "vertical_align": {
+                "enum": [
+                  "top",
+                  "center",
+                  "bottom"
+                ],
+                "type": "string"
               },
               "visible": {
                 "type": "boolean"

@@ -83,6 +83,22 @@ pub(crate) fn stroke_glyph(c: char) -> Option<StrokeGlyph> {
     Some(StrokeGlyph { cap_height: font.cap_height, advance: glyph.advance, paths: &glyph.paths })
 }
 
+/// Lowest and highest stroke centres in cap heights, measured once across the
+/// bundled face and its supplemental omega. Y increases above the baseline.
+pub(crate) fn stroke_vertical_limits() -> Option<(f64, f64)> {
+    static LIMITS: OnceLock<Option<(f64, f64)>> = OnceLock::new();
+    *LIMITS.get_or_init(|| {
+        let font = font()?;
+        let (low, high) = font
+            .glyphs
+            .values()
+            .chain(std::iter::once(omega_glyph()))
+            .flat_map(|glyph| glyph.paths.iter().flatten())
+            .fold((0_f64, 0_f64), |(lo, hi), p| (lo.min(p[1]), hi.max(p[1])));
+        Some((low / font.cap_height, high / font.cap_height))
+    })
+}
+
 /// Whether the regular face draws `c` itself rather than the question mark that stands in for a
 /// missing character; false when the bundled font is unusable.
 pub(crate) fn has_stroke_glyph(c: char) -> bool {

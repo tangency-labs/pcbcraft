@@ -3468,7 +3468,7 @@ impl PcbApp {
             (Some(Tool::NetLabel { .. }), Click::NetLabelCommit(label)) => self.commit_net_label(source, label),
             (Some(Tool::NetLabel { .. }), Click::NetLabelCancel) => self.views.active.schematic.tool = None,
             (Some(Tool::NetLabel { mut label, revision, drag, .. }), Click::NetLabelRotate(rotation, turn)) => {
-                label.rotation = turn.degrees(rotation);
+                net_labels::set_rotation(&mut label, turn.degrees(rotation));
                 self.views.active.schematic.tool = Some(Tool::NetLabel { label, revision, drag, orient_to_pin: false });
             }
             (None, Click::NetLabelDrag(label, offset)) => {

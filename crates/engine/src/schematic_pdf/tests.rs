@@ -243,9 +243,9 @@ fn zero_area_turned_body_uses_centered_field_fallback() {
     assert_eq!(body_extent(&symbol, &[]), None);
 }
 
-/// A saved net-name offset follows the contact's quarter-turn without turning the text itself.
+/// Legacy offsets are accepted but placement uses the rotated default spot.
 #[test]
-fn saved_net_name_offset_turns_with_contact() {
+fn legacy_net_name_offset_is_ignored() {
     let (mut session, target) = fixture();
     let (x, y) = (80 * GRID_NM, 40 * GRID_NM);
     let text = Layout { offset: Some(Point { x_nm: GRID_NM, y_nm: 0 }), align: TextAlign::Start, ..Layout::default() };
@@ -259,7 +259,8 @@ fn saved_net_name_offset_turns_with_contact() {
     let (_, [tx, ty]) = runs.iter().find(|(name, _)| name == "TURNED_NET").unwrap();
     let contact_x = x as f64 * PT_PER_NM;
     let contact_y = (210_000_000 - y) as f64 * PT_PER_NM;
-    let rise = (GRID_NM as f64 - text.height_nm as f64 / 2.) * PT_PER_NM;
+    let contact_x = contact_x - text.height_nm as f64 * PT_PER_NM;
+    let rise = ((LABEL_NM / 3) as f64 - text.height_nm as f64 / 2.) * PT_PER_NM;
     assert!((tx - contact_x).abs() < 0.00001 && (ty - contact_y - rise).abs() < 0.00001, "unexpected text position: {tx}, {ty}");
 }
 
@@ -703,6 +704,34 @@ fn selected_alternate_pin_function_appears_in_exported_pdf() {
     assert!(!after_text.contains("GPIO"), "overridden primary pin label remained in PDF: {after_text}");
 }
 
+/// Capitals and descenders share a baseline that clears the deepest glyph in the face.
+#[test]
+fn bottom_label_clears_printed_descenders() {
+    let (mut session, target) = fixture();
+    let y = 40 * GRID_NM;
+    let text = Layout { vertical_align: Some(crate::schematic::fields::VerticalAlign::Bottom), align: TextAlign::Start, ..Layout::default() };
+    for (name, x) in [("g", 80), ("G", 90), ("Ģ", 100)] {
+        apply(&mut session, crate::net_labels::ADD, json!({"sheet":target.id(),"name":name,"style":"local","x_nm":x*GRID_NM,"y_nm":y,"text":text}));
+    }
+    let bytes = export(session.project().unwrap(), target).unwrap();
+    let runs = text_runs(&objects(&bytes), 3);
+    let baseline = |name: &str| runs.iter().find(|(s, _)| s == name).unwrap().1[5];
+    let anchor_y = pt(210_000_000 - y);
+    assert_eq!(baseline("g"), baseline("G"));
+    assert_eq!(baseline("Ģ"), baseline("G"));
+    // The bundled face descends 240 units per 680 cap units. The PDF uses
+    // a 930-unit centreline scale and a 35-unit stroke radius in a 1000-unit em.
+    let descent = (240.0_f64 / 680.0 * 930.0 + 35.0).ceil() / 1000.;
+    assert!((baseline("G") - anchor_y - pt(GRID_NM) * (descent + 0.1)).abs() < 1e-4);
+    apply(&mut session, crate::net_labels::SET_CLEARANCE, json!({"percent":20}));
+    let wider = export(session.project().unwrap(), target).unwrap();
+    let shifted = text_runs(&objects(&wider), 3);
+    let position = |list: &[(String, [f64; 6])]| list.iter().find(|(name, _)| name == "G").unwrap().1;
+    for axis in [4, 5] {
+        assert!((position(&shifted)[axis] - position(&runs)[axis] - pt(GRID_NM) / 10.).abs() < 1e-4);
+    }
+}
+
 /// A local net label with a saved 180-degree Start-aligned text appearance preserves that exact
 /// rotation and anchor in the PDF content stream instead of flipping upright to 0 degrees and End.
 #[test]
@@ -723,8 +752,8 @@ fn saved_net_label_text_keeps_180_rotation_and_start_alignment() {
         (a + 1.).abs() < 1e-5 && b.abs() < 1e-5 && c.abs() < 1e-5 && (d + 1.).abs() < 1e-5,
         "expected 180-degree text matrix (-1 0 0 -1), got [{a}, {b}, {c}, {d}]"
     );
-    let anchor_x = (x + offset.x_nm) as f64 * PT_PER_NM;
-    let anchor_y = (210_000_000 - (y + offset.y_nm)) as f64 * PT_PER_NM;
+    let anchor_x = (x + LABEL_NM / 3) as f64 * PT_PER_NM;
+    let anchor_y = (210_000_000 - (y - text.height_nm)) as f64 * PT_PER_NM;
     let expected_ty = anchor_y + text.height_nm as f64 * PT_PER_NM / 2.;
     assert!(
         (tx - anchor_x).abs() < 1e-4 && (ty - expected_ty).abs() < 1e-4,

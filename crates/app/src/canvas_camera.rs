@@ -1236,16 +1236,31 @@ fn moved_names(project: &Project) -> Vec<[Point; 2]> {
     }
     let labels = project.net_labels().iter().filter_map(|label| {
         let text = label.text.as_ref().filter(|text| text.visible)?;
-        let Point { x_nm, y_nm } = text.offset?;
-        let offset = match label.rotation {
-            90 => Point { x_nm: y_nm, y_nm: -x_nm },
-            180 => Point { x_nm: -x_nm, y_nm: -y_nm },
-            270 => Point { x_nm: -y_nm, y_nm: x_nm },
-            _ => Point { x_nm, y_nm },
+        // The fit estimate uses the same contact, angle and gap as the editor.
+        // Ignore saved legacy displacements even when they lie far outside the page.
+        use pcbcraft_engine::schematic::{TextAlign, fields::VerticalAlign, place};
+        let angle = label.name_rotation_at(label.rotation);
+        let (x_nm, y_nm) = if let Some(row) = text.vertical_align {
+            let gap = project.net_label_clearance_nm();
+            let x = match text.align {
+                TextAlign::Start => gap,
+                TextAlign::Middle => 0,
+                TextAlign::End => -gap,
+            };
+            let y = match row {
+                VerticalAlign::Top => gap + text.height_nm / 2,
+                VerticalAlign::Center => 0,
+                VerticalAlign::Bottom => -gap - text.height_nm / 2,
+            };
+            place(x, y, (angle / 90) as u8, false)
+        } else if label.style.global() {
+            (0, 0)
+        } else {
+            place(GRID_NM * 4 / 10, -GRID_NM, (label.rotation / 90) as u8, false)
         };
         let shown = project.resolved_net_name(&label.name);
         let name = if text.show_name { format!("Net name: {shown}") } else { shown.to_string() };
-        Some(moved(label.at, offset, name, text.rotation, text.height_nm, text.align))
+        Some(moved(label.at, Point { x_nm, y_nm }, name, angle, text.height_nm, text.align))
     });
     let placed = |symbol: &&pcbcraft_engine::schematic::SymbolPlacement| symbol.field_layout.values().any(|layout| layout.offset.is_some());
     let fields = project.symbols().iter().filter(placed).flat_map(|symbol| {

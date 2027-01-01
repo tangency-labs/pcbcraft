@@ -22,7 +22,67 @@ one), set the scope, choose Place and click its electrical anchor. **Auto
 in the form or press **R** to turn the preview and keep that angle for placement.
 Default global-label text stays upright on horizontal labels. Escape cancels
 the preview. E opens an existing label's properties with its name selected.
-M picks up the complete label, R rotates it and Delete removes it. A held drag
+Choose a square in the **Anchor** grid to position the text relative to the electrical
+contact. For example, bottom left places the text above and to the right of the contact.
+New local and bus labels start at bottom left. Global labels default to text
+inside the tag. Choosing a grid point positions the name from the contact, so
+it can extend outside the tag. The contact, attached wires and tag stay put.
+
+![Properties for LABEL_B with the bottom-right anchor selected](../book/images/net-labels/Properties.png)
+
+With nothing selected, open **Properties → Net labels (project) → Text clearance**.
+Choose a physical gap from 0 to 0.635 mm in 0.0635 mm steps. The default is
+0.508 mm (20 mil), matching the main-branch contact spacing.
+One change applies to every sheet, [PDF export](../manufacturing/schematic-pdf.md)
+and [wire cleanup](wire-cleanup.md). Undo restores the previous value.
+The gap applies on each non-centred axis of a grid-aligned label. Existing
+automatic placement stays the same. Saving a non-default value requires
+[project/92](../formats/native-project-storage.md#current-sheet-records).
+
+Older projects open without conversion. Automatic local and bus labels retain
+their original horizontal lettering. At 0° the text box starts 20 mil to the
+right of the contact and its centre sits 50 mil above it. This displacement
+turns with the label. At 180° the right edge replaces the left. Choosing a
+grid point or rotating an automatic local or bus label switches it to grid
+placement. Old manual offsets still load but no longer move the text.
+Saving a sheet with a grid selection requires a reader that understands
+[sheet/21](../formats/native-project-storage.md#current-sheet-records).
+
+Open the [parallel wire example](../../examples/net-label-anchors.pc).
+Zoom in on the horizontal wires on the left or the vertical wires on the right.
+Each group has three wires spaced **0.1″ (100 mil or 2.54 mm)** apart.
+The example uses a **0.508 mm (20 mil)** clearance, matching the main-branch
+contact spacing.
+The **Old default** row repeats the original automatic placement for comparison.
+The next three rows correspond to the nine buttons in the Anchor picker.
+
+The demo places each label contact where the text will fit between the wire
+ends. Changing the anchor in Properties keeps the electrical contact fixed.
+
+On horizontal wires, **Left** uses the left endpoint, **Center** the midpoint
+and **Right** the right endpoint. Compare **CS**, **SCLK** and **ENABLE**
+along the bottom row to see the first letters, midpoints and last letters line up.
+In the middle row the wire can run through the text. Press **E** over a name
+and choose the bottom square in the same column to clear the line.
+
+![Three parallel horizontal wires for each of the nine anchors](../book/images/net-labels/Horizontal.png)
+
+At 90°, the text reads from bottom to top. **Left** starts at the bottom,
+**Center** uses the midpoint and **Right** ends at the top. The old default
+keeps the letters horizontal, so adjacent names can overlap.
+
+![Three parallel vertical wires for each of the nine anchors](../book/images/net-labels/Vertical.png)
+
+The **Bus labels** group below the vertical examples uses the same 0.508 mm gap
+and 100 mil pitch. Each name ends by the slash on its bus. The thicker stroke
+leaves less visible space between the name and the edge of the line.
+
+![Three horizontal and three vertical buses with end-aligned names](../book/images/net-labels/Buses.png)
+
+M picks up the complete label and Delete removes it. Hover or select the label
+and press **R** to turn it 90° counterclockwise around its electrical contact.
+Local and bus names turn with the label. An anchor chosen in the grid stays on
+the same edge or corner of the lettering as it turns. A held drag
 moves the complete label; cancellation leaves the document unchanged.
 
 [![Place net label form with Net name, Scope, Rotation, and Place controls.](../book/images/label-form.png)](../book/images/label-form.png)
@@ -294,13 +354,25 @@ for power definitions. Optional `value` overrides the initial Value. Standard
 component field, movement, deletion and history commands apply to these instances.
 The definition's `behavior` explicitly identifies the globally named terminal.
 
+`project.set_net_label_clearance` takes `distance_nm` (0 to 635000 in 63500 nm
+steps) and `expected_revision`. Inspect
+`project.net_label_clearance_nm` for the effective gap in nanometres, including
+the default.
+
 `schematic.place_net_label` creates text labels with `name`, `style` (`local`,
 `global` or `bus`), `x_nm`, `y_nm`, optional quarter-turn `rotation`, optional `text`,
 optional [`shape`](#global-label-shapes) and `expected_revision`. `schematic.set_net_label` accepts the same properties plus
 `id`; `keep_connected: true` retains physical contacts when moving. The GUI uses
 connected movement. Optional `auto_heal` controls route cleanup and defaults on.
-The `text` layout uses the existing visibility, offset, size, alignment and angle
-vocabulary; omitting it preserves an existing appearance. `schematic.delete_net_label`
+In `text`, pair `align` (`start`, `middle`, `end`) with `vertical_align`
+(`top`, `center`, `bottom`) for grid placement. For example, bottom right
+uses `"align":"end","vertical_align":"bottom","offset":null`. Set text
+`rotation` to zero to follow the label. Without `vertical_align`, the text
+angle is absolute and placement is automatic. The reader retains legacy
+`offset` values but ignores them for placement. Choosing a grid point in
+Properties clears the old offset. Omitting `text` preserves existing appearance.
+
+`schematic.delete_net_label`
 removes the label and directly attached wires in one undoable transaction.
 Each of the three accepts `dry_run: true`: the edit is validated, nothing changes,
 and the reply lists every native document the edit would change, before and after,

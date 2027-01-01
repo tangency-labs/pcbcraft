@@ -82,6 +82,13 @@ reader needs no installed font for this text. Pages with the same glyph-code
 assignment reuse a subset. Characters the face cannot draw appear as `?` while
 retaining their original search text.
 
+For [anchored net labels](../schematic/net-labels.md#text-labels), the PDF uses
+the printed left and right stroke edges and reserves space for the tallest and
+deepest glyphs in the font. Each non-centred axis uses the project’s
+text clearance, which defaults to 10% of text height. Labels with the same height and row share a
+baseline even when only one name contains a descender such as **g**. An overbar
+or script extending beyond the font bounds can require extra clearance.
+
 A title-block value too wide for its cell in this face, such as a long sheet
 name, prints smaller, down to 60 % of the template's size (at least 1 mm). Past
 that it is cut short and ends with `…`. A value on several lines is measured
