@@ -128,7 +128,8 @@ const USAGE: &str = "Usage: pcbcraft-cli mcp [--read-only] [--project FILE_OR_FO
                         with unavailable models or without redistribution permission are listed.
                         Models come from the project, the bundled libraries and each native library
                         folder named with --library; libraries added in the desktop app are not read.
-                        A model size or hash mismatch stops export. Choose a new path outside the project.
+                        A size or hash mismatch in a model the project carries stops export; one in a library
+                        folder leaves its parts out and lists them. Choose a new path outside the project.
                         On Unix keep the output directory and its ancestors stable: concurrent moves
                         can leave output inside a split project on success or failure.
        pcbcraft-cli check PROJECT [--erc] [--drc] [--fail-on error|warning|none] [--json FILE]
@@ -482,7 +483,7 @@ impl CliHeadless {
         json!({
             "id": EXPORT_STEP_COMMAND,
             "title": "Export STEP Assembly",
-            "summary": "Write the board solid and each placed footprint's bound 3D model as one AP242 STEP assembly at a new absolute path, as File › Export STEP… does. Component occurrences are named by reference designator (disambiguated when shared or reserved; returned in `components[].reference`); the board is `board`. The board needs a Board Outline and a declared finished thickness. Models come from the project, the bundled libraries and the library folders the session was started with (`--library`). Missing or unreadable models are listed in `unbound`; models without redistribution permission and parts left out by the options are listed in `excluded`. A selected model's size or hash mismatch stops export. Identical inputs including available models give identical bytes. Edit scope only. Creates a new file and checks it is outside the split project. On Unix keep the output directory and its ancestors stable: concurrent moves can leave output inside the project on success or failure. For split projects the reply names the resolved destination.",
+            "summary": "Write the board solid and each placed footprint's bound 3D model as one AP242 STEP assembly at a new absolute path, as File › Export STEP… does. Component occurrences are named by reference designator (disambiguated when shared or reserved; returned in `components[].reference`); the board is `board`. The board needs a Board Outline and a declared finished thickness. Models come from the project, the bundled libraries and the library folders the session was started with (`--library`). Missing or unreadable models are listed in `unbound`; models without redistribution permission and parts left out by the options are listed in `excluded`. A size or hash mismatch in a model the project carries stops export; one in a library folder leaves its parts in `unbound`. Identical inputs including available models give identical bytes. Edit scope only. Creates a new file and checks it is outside the split project. On Unix keep the output directory and its ancestors stable: concurrent moves can leave output inside the project on success or failure. For split projects the reply names the resolved destination.",
             "params": {
                 "type": "object",
                 "additionalProperties": false,

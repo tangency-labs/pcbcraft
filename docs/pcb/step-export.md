@@ -86,9 +86,10 @@ unbound, with the reason.
 Only models whose records explicitly allow redistribution can be included.
 The export lists other placements as `redistribution_not_allowed` or
 `redistribution_unknown`. Readable imported STEP bodies without a permission record
-fall into the latter group, even if they appear in the preview. If a selected
-model's bytes differ in size or hash from its record, the export stops without
-writing an assembly. Board-only export does not check component bytes.
+fall into the latter group, even if they appear in the preview. If the bytes of a
+model the project carries differ in size or hash from its record, the export stops
+without writing an assembly. A model file in a library folder that differs leaves
+its parts unbound instead. Board-only export does not check component bytes.
 
 An unbound part never fails the export, and a model with a refused solid is
 left out whole rather than written in part. If a visible imported STEP body
