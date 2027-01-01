@@ -1577,6 +1577,9 @@ or press **Enter** to finish at the last clicked vertex.
 
 Near the horizontal or vertical line through the centre of the nearest visible pad the route can end
 on, the pointer moves onto that line and the line is shown dashed, so the last run enters the pad straight.
+Near a pad turned at an angle, such as on a part placed at 45°, the lines along and across that pad
+work the same way, and so do those of the turned pad a route started on until its first point is placed.
+Where a line of each crosses near the pointer, the pointer moves to the crossing.
 This works for a route started on a pad. Hold **Ctrl**, or turn **Snap to grid**
 off, to place a point freely.
 
