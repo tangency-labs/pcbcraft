@@ -336,3 +336,85 @@ fn arrows_leave_the_selection_alone_during_a_duplicate_preview() {
     assert!(std::sync::Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
     assert!(h.state().views.active.schematic.clipboard.active());
 }
+
+/// Hold `key` for one press and one repeat, then release it.
+fn hold(h: &mut Harness<'_, PcbApp>, key: Key) {
+    for _ in 0..2 {
+        h.key_down(key);
+        h.run();
+    }
+    h.key_up(key);
+    h.run();
+}
+
+/// A clicked sheet symbol moves with its pins and a clicked sheet pin slides along its edge, each
+/// with the wire still attached and a held key as one undo step. An arrow straight away from the edge
+/// leaves the pin where it is, and a snap spacing finer than the drawing unit still moves it.
+#[test]
+fn arrows_nudge_a_clicked_sheet_and_a_clicked_sheet_pin() {
+    use crate::hierarchy::Kind;
+    use hierarchy::{movable_sheet, wired_sheet_pin};
+    for fine in [false, true] {
+        let mut h = movable_sheet(1400.);
+        let pin = wired_sheet_pin(&mut h);
+        let end = pcbcraft_engine::schematic::WireEndpoint::SheetPin(pin);
+        if fine {
+            assert!(h.state_mut().views.active.camera.set_snap_nm(GRID_NM / 2));
+        }
+        let step = h.state().views.active.camera.snap_nm();
+        let sheet = h.state().session.project().unwrap().sheet_symbols()[0].id;
+        let place = |h: &Harness<'_, PcbApp>| {
+            let project = h.state().session.project().unwrap();
+            (project.sheet_symbols()[0].at, project.endpoint_position(end).unwrap())
+        };
+        let before = h.state().session.snapshot().unwrap();
+        let (at, pin_at) = place(&h);
+        let ends = wire_ends(&h);
+        assert!(ends[0].contains(&end));
+        for (kind, id, key, moved) in [
+            (Kind::Sheet, sheet, Key::ArrowLeft, (shifted(at, -2 * step, 0), shifted(pin_at, -2 * step, 0))),
+            (Kind::SheetPin, pin, Key::ArrowDown, (at, shifted(pin_at, 0, 2 * GRID_NM))),
+            (Kind::SheetPin, pin, Key::ArrowUp, (at, shifted(pin_at, 0, -2 * GRID_NM))),
+            (Kind::SheetPin, pin, Key::ArrowRight, (at, pin_at)),
+        ] {
+            let case = format!("{} {key:?}, fine {fine}", kind.name());
+            h.state_mut().select(Selection::default());
+            h.state_mut().views.active.schematic.selected_hierarchy = Some((kind, id));
+            hover_canvas(&mut h);
+            hold(&mut h, key);
+            assert_eq!(h.state().message, None, "{case}");
+            assert_eq!(place(&h), moved, "{case}");
+            assert_eq!(wire_ends(&h), ends, "{case}: the wire stays attached");
+            assert_eq!(h.state().views.active.schematic.selected_hierarchy, Some((kind, id)), "{case}: it stays selected");
+            if moved != (at, pin_at) {
+                h.state_mut().run("edit.undo", &json!({}));
+                h.run();
+            }
+            assert_same_content(&before, &h.state().session.snapshot().unwrap());
+        }
+    }
+}
+
+/// A clicked hierarchical label moves with the arrows, and not while the Selection filters leave
+/// labels out.
+#[test]
+fn arrows_nudge_a_clicked_hierarchical_label() {
+    use crate::hierarchy::Kind;
+    let mut h = empty_editor();
+    let step = h.state().views.active.camera.snap_nm();
+    let revision = h.state().session.revision();
+    h.state_mut().run(engine_hierarchy::ADD_LABEL, &json!({"name":"DATA","direction":"input","x_nm":0,"y_nm":0,"expected_revision":revision}));
+    h.run();
+    let place = |h: &Harness<'_, PcbApp>| h.state().session.project().unwrap().hierarchical_labels()[0].at;
+    let (at, id) = (place(&h), h.state().session.project().unwrap().hierarchical_labels()[0].id);
+    h.state_mut().views.active.schematic.selected_hierarchy = Some((Kind::Label, id));
+    hover_canvas(&mut h);
+    hold(&mut h, Key::ArrowRight);
+    assert_eq!((h.state().message.as_ref(), place(&h)), (None, shifted(at, 2 * step, 0)));
+    h.state_mut().run("edit.undo", &json!({}));
+    h.run();
+    assert_eq!(place(&h), at, "a held key is one undo step");
+    h.state_mut().views.active.filters.labels = false;
+    hold(&mut h, Key::ArrowRight);
+    assert_eq!(place(&h), at);
+}
