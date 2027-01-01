@@ -1408,6 +1408,7 @@ pub(crate) fn decode_documents_with_relation_policy(documents: &Documents, read_
     // assembly-variant substitutions, which is checked once the parts are loaded.
     let clearance_format = project.format == CLEARANCE_PROJECT_FORMAT;
     let percent_clearance_format = project.format == PERCENT_CLEARANCE_PROJECT_FORMAT;
+    let embedded_model_storage_format = project.format == VARIANT_MODEL_STORAGE_PROJECT_FORMAT;
     if project.net_label_clearance_nm.is_some() && project.net_label_clearance_percent.is_some() {
         return Err(format!("{ENTRY_POINT}: net label clearance cannot be stored as both a distance and a percentage."));
     }
@@ -3491,7 +3492,7 @@ pub(crate) fn decode_documents_with_relation_policy(documents: &Documents, read_
     };
     // Missing or unreadable model records are recoverable. Their package bindings survive even
     // when the lost record was the only reason for the newer envelope.
-    if !clearance_format && variant_model_storage_format && substitute_only.is_empty() && !substitute_parts.any(missing_embed_record) {
+    if embedded_model_storage_format && substitute_only.is_empty() && !substitute_parts.any(missing_embed_record) {
         return Err(format!("{ENTRY_POINT}: {VARIANT_MODEL_STORAGE_PROJECT_FORMAT} requires an embedded model pinned only by an assembly variant."));
     }
     embedded.extend(substitute_only.iter().cloned());
