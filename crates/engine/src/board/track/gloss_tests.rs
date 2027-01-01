@@ -1637,6 +1637,68 @@ fn gloss_keeps_the_gap_inside_an_elbow_over_a_wide_track() {
     }
 }
 
+/// A non-incident elbow leg must not add a separate copper contact with a wide track that
+/// only touches the other end of the chain. Lowering the wide track by 20 µm leaves the
+/// original end attached and clears the horizontal leg so the short elbow is accepted.
+#[test]
+fn gloss_keeps_a_non_incident_elbow_leg_off_an_end_attached_wide_track() {
+    let (b, a) = (at(10 * MM, 50_164_000), at(0, 50 * MM));
+    let corner = at(164_000, b.y_nm);
+    let second_contact = at(500_000, 50_042_000);
+    for reverse in [false, true] {
+        for (drop_nm, clear) in [(0, false), (20_000, true)] {
+            let mut s = tests::routed_fixture();
+            set_clearance(&mut s, 20_000);
+            let layer = tests::copper_layers(&s)[0];
+            let mut project = s.project().unwrap().clone();
+            let tracks = &mut std::sync::Arc::make_mut(&mut project.board).tracks;
+            // IDs 1, 2, 3 follow B -> (10, 60) -> (0, 60) -> A when `reverse` is false.
+            let mut path = [b, at(10 * MM, 60 * MM), at(0, 60 * MM), a];
+            if reverse {
+                path.reverse();
+            }
+            let selected = [1, 2, 3].map(Uuid::from_u128);
+            for (id, leg) in selected.into_iter().zip(path.windows(2)) {
+                tracks.push(Track { id, layer, width_nm: DEFAULT_WIDTH_NM, start: leg[0], end: leg[1], locked: false });
+            }
+            let wide = Track {
+                id: Uuid::from_u128(4),
+                layer,
+                width_nm: 2_250_000,
+                start: at(500_000, 46_920_000 - drop_nm),
+                end: at(500_000, 48_920_000 - drop_nm),
+                locked: false,
+            };
+            tracks.push(wide.clone());
+            s.open_snapshot(std::sync::Arc::new(project));
+            // Both placements stay attached to A and clear of B.
+            assert!(segment_distance(a, a, wide.start, wide.end) < 1_250_000.);
+            assert!(segment_distance(b, b, wide.start, wide.end) > 1_250_000.);
+
+            let preview = gloss(&mut s, &selected, "strong", true);
+            let report = gloss(&mut s, &selected, "strong", false);
+            assert_eq!(preview["after"], report["after"]);
+            assert_eq!(preview["length_after_nm"], report["length_after_nm"]);
+            assert_eq!(report["length_after_nm"] == 10_067_931, clear, "reverse={reverse}, drop={drop_nm}: {report}");
+
+            let after = tests::view(&s).tracks().to_vec();
+            assert!(after.contains(&wide));
+            let own: Vec<&Track> = after.iter().filter(|track| selected.contains(&track.id)).collect();
+            assert_eq!(own.iter().any(|track| track.start == corner || track.end == corner), clear, "{after:?}");
+            for track in &own {
+                if track.start != a && track.end != a {
+                    assert!(segment_distance(wide.start, wide.end, track.start, track.end) > 1_250_000., "{track:?}");
+                }
+                if !clear {
+                    assert!(segment_distance(second_contact, second_contact, track.start, track.end) > 125_000., "{track:?}");
+                }
+            }
+            let surviving: Vec<Uuid> = own.iter().map(|track| track.id).collect();
+            assert_eq!(gloss(&mut s, &surviving, "strong", false)["changed"], false);
+        }
+    }
+}
+
 /// The diagonal meets a horizontal trunk at the start or a vertical one at the end.
 /// Its 45° copper overlap at the joint is not a second contact, split trunk or not.
 #[test]

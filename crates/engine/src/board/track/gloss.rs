@@ -245,42 +245,106 @@ enum LegFit {
     Blocked,
 }
 
-/// Both projections of a continuous contact must belong to the same retained end. Two
-/// overlapping distance allowances do not mean that the original copper contacts overlap.
-/// The probe already found contact, so an indeterminate interval cannot authorize a shortcut.
-fn contact_at_one_end(leg: [Point; 2], track: [Point; 2], reach: f64, leg_radius: f64, ends: &[Point]) -> LegFit {
-    let Some(leg_span) = proximity_interval(leg, track, reach) else { return LegFit::Blocked };
-    let Some(track_span) = proximity_interval(track, leg, reach) else { return LegFit::Blocked };
-    for &end in ends {
-        // Every point of shared copper is within one leg radius of leg_span. Keep that
-        // whole envelope strictly on one side of the ends' bisector: otherwise the inside
-        // of an elbow can bridge the contacts even when its vertex clears the track.
-        if let Some(&other) = ends.iter().find(|&&point| point != end) {
-            // `side` is signed distance to the bisector times twice the end separation.
-            let side = leg.map(|p| (dot_i128(end, other, other) - 2 * dot_i128(end, other, p)) as f64);
-            let margin = 2. * seg_len(end, other) * (leg_radius + LENGTH_EPS_NM);
-            if [leg_span.0, leg_span.1].iter().any(|&t| (1. - t) * side[0] + t * side[1] <= margin) {
-                continue;
+/// Position of one candidate leg inside the proposed polyline `verts[..i] ++ cand ++ verts[j + 1..]`.
+struct LegContext<'a> {
+    verts: &'a [Point],
+    i: usize,
+    j: usize,
+    cand: &'a [Point],
+    leg_index: usize,
+}
+
+impl<'a> LegContext<'a> {
+    /// Intermediate vertices between the chain's start and this leg's start (`cand` then `verts`).
+    fn to_start(&self) -> (&'a [Point], &'a [Point]) {
+        (&self.cand[1..self.leg_index + 1], &self.verts[1..self.i + 1])
+    }
+
+    /// Intermediate vertices between this leg's end and the chain's end (`cand` then `verts`).
+    fn to_end(&self) -> (&'a [Point], &'a [Point]) {
+        (&self.cand[self.leg_index + 1..self.cand.len() - 1], &self.verts[self.j..self.verts.len() - 1])
+    }
+}
+
+/// Whether the `leg_radius` copper envelope of `leg_span` on `leg` stays strictly on
+/// `end`'s side of the perpendicular bisector between `end` and `other`.
+fn span_stays_on_end_side(leg: [Point; 2], leg_span: (f64, f64), leg_radius: f64, end: Point, other: Point) -> bool {
+    // `side` is signed distance to the bisector times twice the end separation.
+    let side = leg.map(|p| (dot_i128(end, other, other) - 2 * dot_i128(end, other, p)) as f64);
+    let margin = 2. * seg_len(end, other) * (leg_radius + LENGTH_EPS_NM);
+    [leg_span.0, leg_span.1].iter().all(|&t| (1. - t) * side[0] + t * side[1] > margin)
+}
+
+/// Whether every vertex cap in `first`, followed by `second` (reversed when `reverse` is set
+/// so vertices closer to the candidate leg fail first), touches `contour` within `half`,
+/// yielding every `WORK_CHUNK` checks.
+async fn caps_touch_async(contour: &Contour, half: f64, first: &[Point], second: &[Point], reverse: bool, steps: &mut usize) -> bool {
+    for &point in first {
+        *steps = steps.saturating_add(1);
+        if (*steps).is_multiple_of(WORK_CHUNK) {
+            yield_unit().await;
+        }
+        if !contour.overlaps_segment(point, point, half) {
+            return false;
+        }
+    }
+    if reverse {
+        for &point in second.iter().rev() {
+            *steps = steps.saturating_add(1);
+            if (*steps).is_multiple_of(WORK_CHUNK) {
+                yield_unit().await;
+            }
+            if !contour.overlaps_segment(point, point, half) {
+                return false;
             }
         }
-        let fits = |radius: f64| {
-            let covered =
-                |line, (lo, hi)| proximity_interval(line, [end, end], radius + LENGTH_EPS_NM).is_some_and(|(start, stop)| start <= lo && stop >= hi);
-            covered(leg, leg_span) && covered(track, track_span)
-        };
-        if fits(reach) {
-            return LegFit::Clear;
+    } else {
+        for &point in second {
+            *steps = steps.saturating_add(1);
+            if (*steps).is_multiple_of(WORK_CHUNK) {
+                yield_unit().await;
+            }
+            if !contour.overlaps_segment(point, point, half) {
+                return false;
+            }
         }
-        // At a 45° junction the copper extends reach / sin(45°) along both lines. Only
-        // grant that extra room at a shared centerline joint, not for a nearby pass
-        // or a shallower angle (including a short collinear overlap).
-        let away = |[a, b]: [Point; 2]| if a == end { b } else { a };
-        let joint = leg.contains(&end)
-            && point_on_segment(end, track[0], track[1])
-            && cross_i128(end, away(leg), away(track)).abs() >= dot_i128(end, away(leg), away(track)).abs();
-        if joint && fits(reach * std::f64::consts::SQRT_2) {
-            return LegFit::ExtendedJoint;
-        }
+    }
+    true
+}
+
+/// Both projections of a continuous contact must fit the retained `end` that the leg reaches
+/// through touching vertex caps. When `other` is `Some`, the track also touches the other
+/// distinct chain end, so the contact envelope must stay strictly on `end`'s side of their
+/// bisector to keep separate end contacts from bridging across an elbow or gap. The probe
+/// already found contact, so an indeterminate interval cannot authorize a shortcut.
+fn contact_at_one_end(leg: [Point; 2], track: [Point; 2], reach: f64, leg_radius: f64, end: Point, other: Option<Point>) -> LegFit {
+    let Some(leg_span) = proximity_interval(leg, track, reach) else { return LegFit::Blocked };
+    let Some(track_span) = proximity_interval(track, leg, reach) else { return LegFit::Blocked };
+    // Every point of shared copper is within one leg radius of leg_span. Keep that
+    // whole envelope strictly on one side of the ends' bisector: otherwise the inside
+    // of an elbow can bridge the contacts even when its vertex clears the track.
+    if let Some(other) = other
+        && !span_stays_on_end_side(leg, leg_span, leg_radius, end, other)
+    {
+        return LegFit::Blocked;
+    }
+    let fits = |radius: f64| {
+        let covered =
+            |line, (lo, hi)| proximity_interval(line, [end, end], radius + LENGTH_EPS_NM).is_some_and(|(start, stop)| start <= lo && stop >= hi);
+        covered(leg, leg_span) && covered(track, track_span)
+    };
+    if fits(reach) {
+        return LegFit::Clear;
+    }
+    // At a 45° junction the copper extends reach / sin(45°) along both lines. Only
+    // grant that extra room at a shared centerline joint, not for a nearby pass
+    // or a shallower angle (including a short collinear overlap).
+    let away = |[a, b]: [Point; 2]| if a == end { b } else { a };
+    let joint = leg.contains(&end)
+        && point_on_segment(end, track[0], track[1])
+        && cross_i128(end, away(leg), away(track)).abs() >= dot_i128(end, away(leg), away(track)).abs();
+    if joint && fits(reach * std::f64::consts::SQRT_2) {
+        return LegFit::ExtendedJoint;
     }
     LegFit::Blocked
 }
@@ -769,12 +833,17 @@ impl<'a> GlossContext<'a> {
         true
     }
 
-    /// Whether a single posture leg `a`–`b` satisfies footprint rule areas (`Restriction::Tracks`),
-    /// clearance, hole-to-copper spacing, net isolation, and board outline edge clearance against
-    /// the current overlay. Copper already connected to `chain` may touch the leg only if it also
-    /// touches an end of the chain, because any other contact can close a loop. For a track, check
-    /// both centerlines' full contact spans against only the ends that the track itself touches.
-    async fn leg_clear(&self, chain: &Chain, first_src: usize, chain_island: usize, a: Point, b: Point) -> Result<LegFit, CommandError> {
+    /// Whether one candidate leg in `context` satisfies footprint rule areas
+    /// (`Restriction::Tracks`), clearance, hole-to-copper spacing, net isolation, and board
+    /// outline edge clearance against the current overlay. Copper already connected to `chain`
+    /// may touch the leg only when a continuous sequence of touching shared vertex caps connects
+    /// the leg back to a retained chain end, because an isolated pass can close a loop. For a
+    /// track, check both centerlines' full contact spans against that connected end, and when
+    /// the track touches both distinct ends keep both the leg and any touching retained leg on
+    /// the opposite side strictly on their own sides of the ends' bisector.
+    async fn leg_clear(&self, chain: &Chain, first_src: usize, chain_island: usize, context: LegContext<'_>) -> Result<LegFit, CommandError> {
+        let a = context.cand[context.leg_index];
+        let b = context.cand[context.leg_index + 1];
         let (layer, half) = (chain.layer, chain.width_nm as f64 / 2.);
         if !Posture::Diagonal.allows(a, b) {
             return Ok(LegFit::Blocked);
@@ -787,7 +856,11 @@ impl<'a> GlossContext<'a> {
         if self.drills.as_ref().is_some_and(|drills| drills.blocking_hole(self.query, first_src, &contour, &[layer]).is_some()) {
             return Ok(LegFit::Blocked);
         }
+        let verts = context.verts;
+        let start = verts[0];
+        let end = verts[verts.len() - 1];
         let mut fit = LegFit::Clear;
+        let mut check_steps = 0usize;
         let results = self.overlay.probe(&contour, &[layer], Some(ObstacleId::Added(OVERLAY_ANCHOR_ID)))?;
         for (index, decision) in results.decisions.iter().enumerate() {
             if index > 0 && index.is_multiple_of(WORK_CHUNK) {
@@ -802,19 +875,48 @@ impl<'a> GlossContext<'a> {
                 if !decision.touches {
                     continue;
                 }
-                let mut ends = vec![chain.vertices[0], chain.vertices[chain.vertices.len() - 1]];
-                ends.retain(|&end| object.contour.overlaps_segment(end, end, half));
-                if ends.is_empty() {
+                let start_touches = object.contour.overlaps_segment(start, start, half);
+                let end_touches = if end == start { start_touches } else { object.contour.overlaps_segment(end, end, half) };
+                if !start_touches && !end_touches {
+                    return Ok(LegFit::Blocked);
+                }
+                let (c_start, v_start) = context.to_start();
+                let start_connected = start_touches && caps_touch_async(&object.contour, half, c_start, v_start, true, &mut check_steps).await;
+                let (c_end, v_end) = context.to_end();
+                let end_connected = end_touches && caps_touch_async(&object.contour, half, c_end, v_end, false, &mut check_steps).await;
+                if !start_connected && !end_connected {
                     return Ok(LegFit::Blocked);
                 }
                 // An oval pad has a centerline too, but it is judged whole like other pads.
                 let is_track = object.kind == ObjectKind::Track || matches!(decision.obstacle, ObstacleId::Added(_));
                 if let Some(track) = object.contour.track_centerline().filter(|_| is_track) {
-                    let reach = half + object.contour.radius;
-                    fit = fit.max(contact_at_one_end([a, b], track, reach, half, &ends));
-                    if fit == LegFit::Blocked {
-                        return Ok(fit);
+                    // Reaching both distinct chain ends through touching caps bridges their contacts.
+                    if start != end && start_connected && end_connected {
+                        return Ok(LegFit::Blocked);
                     }
+                    let assigned_end = if start_connected { start } else { end };
+                    let other = (start != end && start_touches && end_touches).then_some(if assigned_end == start { end } else { start });
+                    let reach = half + object.contour.radius;
+                    let leg_fit = contact_at_one_end([a, b], track, reach, half, assigned_end, other);
+                    if leg_fit == LegFit::Blocked {
+                        return Ok(LegFit::Blocked);
+                    }
+                    if let Some(other) = other {
+                        let other_side = if assigned_end == end { &verts[..=context.i] } else { &verts[context.j..] };
+                        for retained in other_side.windows(2) {
+                            check_steps = check_steps.saturating_add(1);
+                            if check_steps.is_multiple_of(WORK_CHUNK) {
+                                yield_unit().await;
+                            }
+                            if contour.overlaps_segment(retained[0], retained[1], half)
+                                && let Some(ret_span) = proximity_interval([retained[0], retained[1]], track, reach + LENGTH_EPS_NM)
+                                && !span_stays_on_end_side([retained[0], retained[1]], ret_span, half, other, assigned_end)
+                            {
+                                return Ok(LegFit::Blocked);
+                            }
+                        }
+                    }
+                    fit = fit.max(leg_fit);
                 }
                 continue;
             }
@@ -991,9 +1093,10 @@ impl<'a> GlossContext<'a> {
                             continue;
                         }
                         let mut fit = LegFit::Clear;
-                        for leg in cand.windows(2) {
+                        for leg_index in 0..cand.len().saturating_sub(1) {
                             yield_unit().await;
-                            match self.leg_clear(chain, first_src, chain_island, leg[0], leg[1]).await {
+                            let context = LegContext { verts: &verts, i, j, cand: &cand, leg_index };
+                            match self.leg_clear(chain, first_src, chain_island, context).await {
                                 Ok(result) => fit = fit.max(result),
                                 Err(err) => {
                                     gloss_result = Err(err);
