@@ -1099,6 +1099,85 @@ fn legs_touching_through_their_width_keep_the_copper_between_them() {
     assert_eq!(path["object_total"], 7, "every drawn track is on the path");
 }
 
+/// Two rounded corners with a straight shorter than the track width between them are measured
+/// along the drawn copper. The arcs overlap through their width across that straight, which is no
+/// shortcut, since it already joins them.
+#[test]
+fn arcs_touching_through_their_width_keep_the_straight_between_them() {
+    const RADIUS: i64 = 300_000;
+    for straight in [20_000, 120_000, 180_000, 220_000] {
+        let mut session = routed_fixture();
+        let layer = copper_layers(&session)[0];
+        let (_, pads, target) = net_pads(&session);
+        let (from, to) = (pads[0].1.clone(), pads[2].1.clone());
+        let (a, b) = (center(&session, &from), center(&session, &to));
+        let low = a.y_nm - 3_000_000;
+        let (left, right) = (a.x_nm + (b.x_nm - a.x_nm) / 3, a.x_nm + 2 * (b.x_nm - a.x_nm) / 3);
+        let top = low - 2 * RADIUS - straight;
+        let points = [
+            a,
+            Point { x_nm: a.x_nm, y_nm: low },
+            Point { x_nm: left, y_nm: low },
+            Point { x_nm: left, y_nm: top },
+            Point { x_nm: right, y_nm: top },
+            Point { x_nm: right, y_nm: low },
+            Point { x_nm: b.x_nm, y_nm: low },
+            b,
+        ];
+        let params = json!({"layer":layer,"points":points,"width_nm":200_000,"corner_radius_nm":RADIUS,"expected_revision":session.revision()});
+        session.apply(ADD_TRACKS, &params).unwrap();
+        assert_eq!(view(&session).arc_tracks().len(), 6);
+        let reply = measure(&mut session, &target, Some((&from, &to))).unwrap();
+        let (path, totals) = (&reply["route_length"]["path"], &reply["route_length"]["totals"]);
+        assert_eq!(path["status"], "measured", "{straight}: {}", path["reasons"]);
+        assert!((nm(&path["length_nm"]) - nm(&totals["length_nm"])).abs() <= 1, "{straight}: {path} against {totals}");
+    }
+}
+
+/// Two arcs whose centrelines meet away from the second one's ends join there: where they cross,
+/// or where one ends on the other's side. Copper that also links their far ends doesn't hide the
+/// crossing, so the longer way round is never reported as the length.
+#[test]
+fn arcs_join_where_their_centrelines_meet() {
+    use crate::board::arc::{ArcTrack, Direction, SET_ARCS};
+    for (ends_on_side, linked, swapped) in
+        [(false, false, false), (false, false, true), (false, true, false), (false, true, true), (true, false, false), (true, false, true)]
+    {
+        let case = format!("ends on side {ends_on_side}, linked {linked}, swapped {swapped}");
+        let mut session = routed_fixture();
+        let board = view(&session).target.board;
+        let layer = copper_layers(&session)[0];
+        let (_, pads, target) = net_pads(&session);
+        let (from, to) = (pads[0].1.clone(), pads[2].1.clone());
+        let (a, b) = (center(&session, &from), center(&session, &to));
+        let span = b.x_nm - a.x_nm;
+        // Two semicircles, one from each pad, that cross once halfway between the pads.
+        let radius = span * 3 / 5;
+        let at = |x_nm: i64| Point { x_nm, y_nm: a.y_nm };
+        let half = span as f64 / 2.;
+        let rise = ((radius as f64).powi(2) - (radius as f64 - half).powi(2)).sqrt().round() as i64;
+        let meet = Point { x_nm: a.x_nm + span / 2, y_nm: a.y_nm - rise };
+        let (first_end, second_start) = (at(a.x_nm + 2 * radius), at(b.x_nm - 2 * radius));
+        let id = |second: bool| uuid::Uuid::from_u128(0x726c656e_0000_4000_8000_000000000010 + u128::from(second != swapped));
+        let arc = |id, center, start, end| ArcTrack { id, layer, width_nm: 200_000, center, start, end, direction: Direction::Clockwise };
+        let arcs = [
+            arc(id(false), at(a.x_nm + radius), a, first_end),
+            arc(id(true), at(b.x_nm - radius), if ends_on_side { meet } else { second_start }, b),
+        ];
+        session.apply(SET_ARCS, &json!({"board":board,"arcs":arcs,"expected_revision":session.revision()})).unwrap();
+        if linked {
+            let below = a.y_nm + 3_000_000;
+            let around = [first_end, Point { x_nm: first_end.x_nm, y_nm: below }, Point { x_nm: second_start.x_nm, y_nm: below }, second_start];
+            route(&mut session, layer, &around);
+        }
+        let reply = measure(&mut session, &target, Some((&from, &to))).unwrap();
+        let path = &reply["route_length"]["path"];
+        let through = 2. * radius as f64 * ((radius as f64 - half) / radius as f64).acos();
+        assert_eq!(path["status"], "measured", "{case}: {path}");
+        assert!((nm(&path["length_nm"]) as f64 - through).abs() <= 5., "{case}: {path} against {through}");
+    }
+}
+
 /// A route whose two tips both reach another route's side through their width gives two
 /// competing connections. Both join, so the path is `ambiguous` whatever the item order,
 /// rather than measured through whichever contact came first.

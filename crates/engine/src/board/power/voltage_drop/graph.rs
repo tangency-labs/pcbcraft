@@ -1359,7 +1359,7 @@ pub(crate) fn topology_in(
     Ok(Topology { builder, edges, tracks: member_tracks, vias: member_vias, capped: false, zone_touched, stackup })
 }
 
-/// Join the straight track pairs that touch only through their width, for the route
+/// Join the pairs of tracks and arcs that touch only through their width, for the route
 /// measurements, but only those not yet connected some other way. Two pieces of one route
 /// whose copper overlaps across a short leg, corner cut or jog are already connected along
 /// the route's centreline: joining them as well would turn the copper between the two
@@ -1398,11 +1398,15 @@ fn join_width_contacts(
             reach[b] = a;
         }
     }
-    // A straight track's start node: every member track's ends were allocated up front.
+    // The start node of a straight track or arc: every member's ends were allocated up front.
     let start_node = |builder: &Builder, index: usize| -> Option<usize> {
         let id = geometry.items[index].name.parse::<Uuid>().ok()?;
-        let track = tracks.get(&id)?;
-        builder.nodes.get(&NodeKey::Point { layer: track.layer, x: track.start.x_nm, y: track.start.y_nm }).copied()
+        let (layer, start) = match (tracks.get(&id), arcs.get(&id)) {
+            (Some(track), _) => (track.layer, track.start),
+            (_, Some(arc)) => (arc.layer, arc.start),
+            _ => return None,
+        };
+        builder.nodes.get(&NodeKey::Point { layer, x: start.x_nm, y: start.y_nm }).copied()
     };
     // Each track or arc's own copper joins its ends and every split on it.
     let mut own: Vec<(usize, usize)> = Vec::new();
@@ -1542,34 +1546,9 @@ fn junction(
     // Two same-net arcs can share an endpoint and cross again inside both sweeps:
     // that second junction makes the span between them parallel copper the tree
     // must refuse. Arcs overlapping along one circle are refused in `join_pair`.
-    if let Some(other_arc) = other.contour.arc_geometry() {
-        let (ox, oy) = other_arc.center();
-        let (dx, dy) = (ox - cx, oy - cy);
-        let distance = dx.hypot(dy);
-        let (r1, r2) = (arc.radius(), other_arc.radius());
-        if distance > 0. && (r1 - r2).abs() < distance && distance < r1 + r2 {
-            let a = (distance * distance - r2 * r2 + r1 * r1) / (2. * distance);
-            let height_squared = r1 * r1 - a * a;
-            if height_squared >= 0. {
-                let height = height_squared.sqrt();
-                let (ux, uy) = (dx / distance, dy / distance);
-                let mut shared_points: Vec<(f64, f64)> = Vec::new();
-                for sign in [1., -1.] {
-                    let (px, py) = (cx + a * ux - sign * height * uy, cy + a * uy + sign * height * ux);
-                    let angle = (py - cy).atan2(px - cx);
-                    let other_angle = (py - oy).atan2(px - ox);
-                    if arc.contains_angle(angle) && other_arc.contains_angle(other_angle) {
-                        shared_points.push((px, py));
-                    }
-                }
-                if shared_points.len() == 2
-                    && (shared_points[0].0 - shared_points[1].0).hypot(shared_points[0].1 - shared_points[1].1) > CENTERLINE_MEET_NM
-                {
-                    let shared = left.contour.gap_midpoint(&right.contour);
-                    return ((shared, shared), 0., true);
-                }
-            }
-        }
+    if other.contour.arc_geometry().is_some_and(|other_arc| arcs_form_loop(arc, other_arc)) {
+        let shared = left.contour.gap_midpoint(&right.contour);
+        return ((shared, shared), 0., true);
     }
     let identity = other.name.parse::<Uuid>().ok();
     let witnesses: Vec<(f64, f64)> = match other.kind {
@@ -1626,11 +1605,118 @@ fn junction(
             best = Some(Witness { gap, projected, point: (wx, wy) });
         }
     }
+    // Ends that meet decide first: near a smooth joint the circles cross at a poorly
+    // defined point. Otherwise two arcs may still meet away from the other arc's ends.
+    if best.as_ref().is_some_and(|best| best.gap > CENTERLINE_MEET_NM)
+        && let Some((px, py)) = other.contour.arc_geometry().and_then(|other_arc| arcs_meet(arc, other_arc))
+    {
+        let meet = Point { x_nm: px.round() as i64, y_nm: py.round() as i64 };
+        return ((meet, meet), 0., false);
+    }
     let Witness { gap, projected, point } = best.unwrap_or(Witness { gap: 0., projected: (cx, cy), point: (cx, cy) });
     let ((px, py), (wx, wy)) = (projected, point);
     let arc_point = Point { x_nm: px.round() as i64, y_nm: py.round() as i64 };
     let witness = Point { x_nm: wx.round() as i64, y_nm: wy.round() as i64 };
     if left_arc.is_some() { ((arc_point, witness), gap, false) } else { ((witness, arc_point), gap, false) }
+}
+
+/// Whether `point` lies on the arc within [`CENTERLINE_MEET_NM`].
+fn on_arc(arc: &ArcGeometry, (px, py): (f64, f64)) -> bool {
+    let (cx, cy) = arc.center();
+    ((px - cx).hypot(py - cy) - arc.radius()).abs() <= CENTERLINE_MEET_NM && arc.contains_angle((py - cy).atan2(px - cx))
+}
+
+/// The points inside both sweeps where the circles of two arcs cross.
+fn arc_crossings(first: &ArcGeometry, second: &ArcGeometry) -> Vec<(f64, f64)> {
+    let ((cx, cy), (ox, oy)) = (first.center(), second.center());
+    let (dx, dy) = (ox - cx, oy - cy);
+    let distance = dx.hypot(dy);
+    let (r1, r2) = (first.radius(), second.radius());
+    if distance <= 0. || (r1 - r2).abs() >= distance || distance >= r1 + r2 {
+        return Vec::new();
+    }
+    let along = (distance * distance - r2 * r2 + r1 * r1) / (2. * distance);
+    let height = (r1 * r1 - along * along).max(0.).sqrt();
+    let (ux, uy) = (dx / distance, dy / distance);
+    [1., -1.]
+        .map(|sign| (cx + along * ux - sign * height * uy, cy + along * uy + sign * height * ux))
+        .into_iter()
+        .filter(|&(px, py)| first.contains_angle((py - cy).atan2(px - cx)) && second.contains_angle((py - oy).atan2(px - ox)))
+        .collect()
+}
+
+/// Whether two arcs meet at two separate places, which makes the copper between them parallel: they
+/// cross twice, or an end of one lies on the other and they meet again elsewhere. Where they join
+/// smoothly the circles can also cross some way from the shared end, but the arcs stay within
+/// [`CENTERLINE_MEET_NM`] of each other in between, so that is one place.
+fn arcs_form_loop(first: &ArcGeometry, second: &ArcGeometry) -> bool {
+    let apart = |a: (f64, f64), b: (f64, f64)| (a.0 - b.0).hypot(a.1 - b.1) > CENTERLINE_MEET_NM;
+    let mut contacts = arc_crossings(first, second);
+    if let [a, b] = contacts[..]
+        && apart(a, b)
+    {
+        return true;
+    }
+    for (arc, other) in [(first, second), (second, first)] {
+        let ends = [arc.start_point(), arc.end_point()].map(|end| (end.x_nm as f64, end.y_nm as f64));
+        contacts.extend(ends.into_iter().filter(|&end| on_arc(other, end)));
+    }
+    let (cx, cy) = first.center();
+    let sign = if first.direction() == Direction::Clockwise { 1. } else { -1. };
+    // How far along the first arc a contact lies, as an angle from its start. One a rounding before
+    // the start would otherwise come out as nearly a whole turn.
+    let turned = |(px, py): (f64, f64)| {
+        let turned = (sign * ((py - cy).atan2(px - cx) - first.start_angle())).rem_euclid(std::f64::consts::TAU);
+        if turned > (first.sweep() + std::f64::consts::TAU) / 2. { 0. } else { turned.min(first.sweep()) }
+    };
+    let (ox, oy) = second.center();
+    contacts.iter().enumerate().any(|(index, &a)| {
+        contacts[index + 1..].iter().any(|&b| {
+            let (px, py) = first.point_at_angle(first.start_angle() + sign * (turned(a) + turned(b)) / 2.);
+            apart(a, b) && ((px - ox).hypot(py - oy) - second.radius()).abs() > CENTERLINE_MEET_NM
+        })
+    })
+}
+
+/// Where the centrelines of two arcs meet: an end of `first` on `second`'s side, a crossing, or
+/// a point where they touch without crossing. `None` when they only come near each other. Two
+/// separate crossings are refused by [`junction`] before this is asked.
+fn arcs_meet(first: &ArcGeometry, second: &ArcGeometry) -> Option<(f64, f64)> {
+    let ends = [first.start_point(), first.end_point()].map(|end| (end.x_nm as f64, end.y_nm as f64));
+    if let Some(end) = ends.into_iter().find(|&end| on_arc(second, end)) {
+        return Some(end);
+    }
+    let ((ax, ay), (bx, by)) = (first.center(), second.center());
+    let (dx, dy) = (bx - ax, by - ay);
+    let distance = dx.hypot(dy);
+    if distance == 0. {
+        return None;
+    }
+    let (r1, r2) = (first.radius(), second.radius());
+    let (ux, uy) = (dx / distance, dy / distance);
+    // How far apart the circles are, side by side or one inside the other; negative where they cross.
+    let (beside, inside) = (distance - (r1 + r2), (r1 - r2).abs() - distance);
+    let apart = beside.max(inside);
+    if apart > CENTERLINE_MEET_NM {
+        return None;
+    }
+    if apart > 0. {
+        // They just fail to touch: halfway between the two nearest points, on the line of centers.
+        let along = if beside > 0. {
+            r1 + beside / 2.
+        } else if r1 > r2 {
+            (r1 + distance + r2) / 2.
+        } else {
+            (distance - r2 - r1) / 2.
+        };
+        return Some((ax + along * ux, ay + along * uy)).filter(|&point| on_arc(first, point) && on_arc(second, point));
+    }
+    let along = (distance * distance - r2 * r2 + r1 * r1) / (2. * distance);
+    let height = (r1 * r1 - along * along).max(0.).sqrt();
+    [height, -height]
+        .into_iter()
+        .map(|height| (ax + along * ux - height * uy, ay + along * uy + height * ux))
+        .find(|&point| on_arc(first, point) && on_arc(second, point))
 }
 
 /// Clamp an angle into the arc's swept range, keeping the nearer end.
@@ -1773,12 +1859,9 @@ fn join_pair(
             return Ok(());
         }
     }
-    // Two straight tracks touching only through their width wait until every centreline
+    // Two tracks or arcs touching only through their width wait until every centreline
     // contact is known; see [`join_width_contacts`].
-    if builder.defer_width
-        && witness_gap > CENTERLINE_MEET_NM
-        && [left, right].iter().all(|item| item.kind == ObjectKind::Track && item.contour.arc_geometry().is_none())
-    {
+    if builder.defer_width && witness_gap > CENTERLINE_MEET_NM && [left, right].iter().all(|item| item.kind == ObjectKind::Track) {
         builder.width_contacts.push((a, b));
         return Ok(());
     }
@@ -1949,9 +2032,70 @@ fn stackup_distance(strata: &[Option<i64>], stratum_layers: &[Option<Uuid>], a: 
 
 #[cfg(test)]
 mod tests {
-    use super::{CopperShape, MAX_NET_COPPER, PieceCopper, nearest_to_centre, stackup_distance};
-    use crate::schematic::Point;
+    use super::{CopperShape, MAX_NET_COPPER, PieceCopper, arcs_form_loop, arcs_meet, nearest_to_centre, stackup_distance};
+    use crate::{
+        board::arc::{Direction, geometry::ArcGeometry},
+        schematic::Point,
+    };
     use uuid::Uuid;
+
+    /// The right half of a circle around `center_x_nm`, or the left half when `left`, from its top to
+    /// its bottom.
+    fn half(center_x_nm: i64, radius: i64, left: bool) -> ArcGeometry {
+        let at = |y_nm| Point { x_nm: center_x_nm, y_nm };
+        let direction = if left { Direction::Counterclockwise } else { Direction::Clockwise };
+        ArcGeometry::from_stroke(at(0), at(-radius), at(radius), direction, 200_000).unwrap()
+    }
+
+    /// Two half circles that come close without crossing meet up to the tolerance of 25 nm and not
+    /// beyond it, side by side or one inside the other.
+    #[test]
+    fn arcs_that_just_miss_meet_only_within_the_tolerance() {
+        for (gap, meets) in [(0, true), (1, true), (24, true), (26, false), (40, false), (400, false)] {
+            let beside = [half(0, 300_000, false), half(600_000 + gap, 300_000, true)];
+            let inside = [half(0, 300_000, false), half(200_000 - gap, 100_000, false)];
+            let barely_inside = [half(0, 300_000, false), half(100, 299_900 - gap, false)];
+            for (case, [first, second], x) in
+                [("beside", &beside, 300_000.), ("inside", &inside, 300_000.), ("barely inside", &barely_inside, 300_000.)]
+            {
+                for (first, second) in [(first, second), (second, first)] {
+                    let met = arcs_meet(first, second);
+                    assert_eq!(met.is_some(), meets, "{case}, {gap} nm apart: {met:?}");
+                    assert!(met.is_none_or(|(px, py)| (px - x).hypot(py) <= 25.), "{case}, {gap} nm apart: {met:?}");
+                }
+            }
+        }
+    }
+
+    /// An arc that ends on another and also crosses it elsewhere meets it twice, also when the end is a
+    /// few nanometres off the other's circle. A smooth joint is one place, though its circles can cross
+    /// again some micrometres along, and so is a joint where the arcs turn away from each other.
+    #[test]
+    fn arcs_that_meet_at_an_end_and_again_form_a_loop() {
+        let point = |(x_nm, y_nm): (i64, i64)| Point { x_nm, y_nm };
+        let arc = |center, start, end, direction| ArcGeometry::from_stroke(point(center), point(start), point(end), direction, 200_000).unwrap();
+        let clockwise = Direction::Clockwise;
+        let round = arc((1_200_000, 0), (2_200_000, 0), (1_200_000, -1_000_000), clockwise);
+        for (start, end, twice) in [
+            ((600_008, -799_994), (-1_000_000, 0), true),
+            ((600_000, -800_000), (-1_000_000, 0), true),
+            // It stops before the second crossing.
+            ((600_008, -799_994), (1_000_000, 0), false),
+        ] {
+            let first = arc((0, 0), start, end, clockwise);
+            assert_eq!((arcs_form_loop(&first, &round), arcs_form_loop(&round, &first)), (twice, twice), "{start:?} to {end:?}");
+        }
+        // Two corners of different radius that go on into each other at (0, -300000), one a few
+        // nanometres off, turning the same way and then opposite ways.
+        let before = arc((0, 0), (-300_000, 0), (0, -300_000), clockwise);
+        for off in [-5, 0, 5] {
+            let same = arc((0, 200_000 + off), (0, -300_000 + off), (500_000, 200_000 + off), clockwise);
+            let opposite = arc((0, -800_000 + off), (0, -300_000 + off), (500_000, -800_000 + off), Direction::Counterclockwise);
+            for after in [same, opposite] {
+                assert!(!arcs_form_loop(&before, &after) && !arcs_form_loop(&after, &before), "{off} nm off");
+            }
+        }
+    }
 
     /// Two ends equally far from the centre resolve to the lower coordinates, whichever end the
     /// track starts from, so the join cannot depend on how the copper was drawn or split.
