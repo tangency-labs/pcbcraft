@@ -1470,6 +1470,24 @@ fn gloss_does_not_touch_connected_copper_beside_the_shortcut() {
     }
 }
 
+/// The horizontal-first elbow would overlap the returning branch tip by 0.15 mm
+/// without a centerline crossing. The other elbow is just as short and clears it.
+#[test]
+fn gloss_avoids_a_returning_branch_tip_at_the_elbow() {
+    let (start, end) = (at(0, 50 * MM), at(10 * MM, 52 * MM));
+    let (turn, tip) = (at(0, 48 * MM), at(8 * MM, 49_900_000));
+    let (mut s, selected, _) = branched_detour(start, end, turn);
+    let front = tests::copper_layers(&s)[0];
+    add(&mut s, front, DEFAULT_WIDTH_NM, &[turn, tip]);
+    let preview = gloss(&mut s, &selected, "strong", true);
+    let report = gloss(&mut s, &selected, "strong", false);
+    assert_eq!(preview["after"], report["after"]);
+    assert_eq!(report["length_after_nm"], 10_828_427);
+    for track in tests::view(&s).tracks().iter().filter(|t| selected.contains(&t.id)) {
+        assert!(segment_distance(turn, tip, track.start, track.end) > DEFAULT_WIDTH_NM as f64, "{track:?}");
+    }
+}
+
 /// A shortcut whose corner is close to a chain end never touches a connected track that passes
 /// just clear of that end.
 #[test]
@@ -1563,6 +1581,58 @@ fn gloss_keeps_the_gap_between_two_end_contacts() {
             assert_eq!(preview["length_after_nm"], report["length_after_nm"]);
             assert_eq!(report["length_after_nm"] == span, offset.is_none(), "{span}, {offset:?}: {report}");
             assert_eq!(retained(&s), before);
+        }
+    }
+}
+
+/// Both legs clear the wide track at the elbow vertex, but the copper inside the
+/// bend can still join their two end contacts. Moving the track down 65 µm leaves
+/// both ends connected and opens a gap between the contacts on the short elbow.
+#[test]
+fn gloss_keeps_the_gap_inside_an_elbow_over_a_wide_track() {
+    let (a, b) = (at(0, 50 * MM), at(384_000, 50_160_000));
+    let corner = at(160_000, b.y_nm);
+    let bridge = at(211_000, 50_038_000);
+    for reverse in [false, true] {
+        for (drop_nm, clear) in [(0, false), (65_000, true)] {
+            let mut s = tests::routed_fixture();
+            set_clearance(&mut s, 20_000);
+            let layer = tests::copper_layers(&s)[0];
+            let mut project = s.project().unwrap().clone();
+            let tracks = &mut std::sync::Arc::make_mut(&mut project.board).tracks;
+            // The lowest UUID starts the walk, so exercise both directions deterministically.
+            let mut path = [a, at(0, 60 * MM), at(b.x_nm, 60 * MM), b];
+            if reverse {
+                path.reverse();
+            }
+            let selected = [1, 2, 3].map(Uuid::from_u128);
+            for (id, leg) in selected.into_iter().zip(path.windows(2)) {
+                tracks.push(Track { id, layer, width_nm: DEFAULT_WIDTH_NM, start: leg[0], end: leg[1], locked: false });
+            }
+            let wide = Track {
+                id: Uuid::from_u128(4),
+                layer,
+                width_nm: 2_250_000,
+                start: at(-1_950_000, 47_920_000 - drop_nm),
+                end: at(2_850_000, 49_920_000 - drop_nm),
+                locked: false,
+            };
+            tracks.push(wide.clone());
+            s.open_snapshot(std::sync::Arc::new(project));
+            let preview = gloss(&mut s, &selected, "strong", true);
+            let report = gloss(&mut s, &selected, "strong", false);
+            assert_eq!(preview["after"], report["after"]);
+            assert_eq!(preview["length_after_nm"], report["length_after_nm"]);
+            assert_eq!(report["length_after_nm"] == 450_274, clear, "reverse={reverse}: {report}");
+            let after = tests::view(&s).tracks().to_vec();
+            assert!(after.contains(&wide));
+            let own = after.iter().filter(|track| selected.contains(&track.id));
+            assert_eq!(own.clone().any(|track| track.start == corner || track.end == corner), clear, "{after:?}");
+            if !clear {
+                for track in own {
+                    assert!(segment_distance(bridge, bridge, track.start, track.end) > 125_000., "{track:?}");
+                }
+            }
         }
     }
 }

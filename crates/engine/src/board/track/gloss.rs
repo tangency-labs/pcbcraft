@@ -248,15 +248,18 @@ enum LegFit {
 /// Both projections of a continuous contact must belong to the same retained end. Two
 /// overlapping distance allowances do not mean that the original copper contacts overlap.
 /// The probe already found contact, so an indeterminate interval cannot authorize a shortcut.
-fn contact_at_one_end(leg: [Point; 2], track: [Point; 2], reach: f64, ends: &[Point]) -> LegFit {
+fn contact_at_one_end(leg: [Point; 2], track: [Point; 2], reach: f64, leg_radius: f64, ends: &[Point]) -> LegFit {
     let Some(leg_span) = proximity_interval(leg, track, reach) else { return LegFit::Blocked };
     let Some(track_span) = proximity_interval(track, leg, reach) else { return LegFit::Blocked };
     for &end in ends {
-        // If the track touches both ends, keep the leg contact strictly on this end's side
-        // of their bisector. Even two short legs must not join the contacts at an elbow.
+        // Every point of shared copper is within one leg radius of leg_span. Keep that
+        // whole envelope strictly on one side of the ends' bisector: otherwise the inside
+        // of an elbow can bridge the contacts even when its vertex clears the track.
         if let Some(&other) = ends.iter().find(|&&point| point != end) {
+            // `side` is signed distance to the bisector times twice the end separation.
             let side = leg.map(|p| (dot_i128(end, other, other) - 2 * dot_i128(end, other, p)) as f64);
-            if [leg_span.0, leg_span.1].iter().any(|&t| (1. - t) * side[0] + t * side[1] <= 0.) {
+            let margin = 2. * seg_len(end, other) * (leg_radius + LENGTH_EPS_NM);
+            if [leg_span.0, leg_span.1].iter().any(|&t| (1. - t) * side[0] + t * side[1] <= margin) {
                 continue;
             }
         }
@@ -808,7 +811,7 @@ impl<'a> GlossContext<'a> {
                 let is_track = object.kind == ObjectKind::Track || matches!(decision.obstacle, ObstacleId::Added(_));
                 if let Some(track) = object.contour.track_centerline().filter(|_| is_track) {
                     let reach = half + object.contour.radius;
-                    fit = fit.max(contact_at_one_end([a, b], track, reach, &ends));
+                    fit = fit.max(contact_at_one_end([a, b], track, reach, half, &ends));
                     if fit == LegFit::Blocked {
                         return Ok(fit);
                     }
