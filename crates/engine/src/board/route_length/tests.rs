@@ -608,8 +608,12 @@ fn parallel_routes_are_ambiguous() {
     assert!(path.get("length_nm").is_none());
     let fault = &path["fault"];
     assert_eq!(fault["kind"], "parallel");
-    assert_eq!(fault["points"].as_array().unwrap().len(), 2, "the second route meets the first at two points: {fault}");
-    assert_eq!(fault["objects"].as_array().unwrap().len(), 5, "the longer route is the extra copper: {fault}");
+    // The second route crosses the first one's bottom leg, so the first loop runs from the pad to there.
+    let crossing = Point { x_nm: a.x_nm + 1_000_000, y_nm: a.y_nm - 3_000_000 };
+    let mut points: Vec<Point> = serde_json::from_value(fault["points"].clone()).unwrap();
+    points.sort_by_key(|point| (point.x_nm, point.y_nm));
+    assert_eq!(points, [a, crossing], "{fault}");
+    assert_eq!(fault["objects"].as_array().unwrap().len(), 2, "one side of that loop is the extra copper: {fault}");
 }
 
 /// Pads joined only through a filled pour have no routed length: ambiguous.
