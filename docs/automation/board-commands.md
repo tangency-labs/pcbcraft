@@ -384,7 +384,9 @@ optional `severities` object, for example
 `{"severities":{"lone_global_label":"warning"}}`. The rule accepts `ignore`
 (default), `warning` or `error`. Leaving out the object or its rule uses the
 default; unknown rule names or values are rejected without replacing the
-previous report. `schematic.erc_report` takes no parameters.
+previous report. `power_budget_margin_percent` (an integer from 1 to 100,
+default 80) sets when `power_budget` warns; the ERC dialog has the same
+setting. `schematic.erc_report` takes no parameters.
 
 The `erc_report` object contains `project`, the `revision` it ran on, `strict`,
 `severities` (including defaults), `total_findings` and a `rules` array. [Waived findings](../schematic/erc-waivers.md)
@@ -504,17 +506,30 @@ The rules, in this order, are:
   `names` in byte order and 16 `placements` per name (`source`, `sheet`,
   `object`, `at`). `total_findings`, `total_errors`, `total_names` and
   `total_placements` count omitted entries; `truncated` flags shortened lists.
+- `power_budget`: `result.power_budget` compares the stated load currents on each rail
+  with the [rated output current](../schematic/power-budget-and-supply-range.md) of
+  its one source. A sum above the rating is an error; a sum above `margin_percent` of
+  it is a warning. Each finding has `rated_output_amps`, `load_sum_amps`, `percent`
+  and its `contributors`. `total_within_budget` counts the rails that pass.
+- `supply_range`: `result.supply_range` compares the declared DC voltage of a rail with
+  the `supply_min`, `supply_max` and UVLO of each consumer input. Findings are
+  `supply_above_max`, `supply_below_min` and `supply_below_uvlo` errors with the rail
+  voltage and `bound_volts`. `total_within_range` counts the inputs that pass.
+  Both rules list what they could not compare in `not_checked`, each with a `reason`;
+  these entries are neither findings nor passes. Each list holds up to 256 entries
+  before the shared reply budget; totals count beyond the lists.
 
-Two runs on one revision in the same mode and with equal severities return
+Two runs on one revision with the same options and equal severities return
 identical bytes.
 
 `schematic.erc_report` reads the cached report without running anything.
 Before the first run it returns `status: "not_run"`. After an edit, Undo or
 Redo it returns `status: "stale"`, `report_revision`, `strict` and `severities`
 (the previous run's mode and severities), and `rerun_params`
-(`{"strict": ..., "severities": ...}`), with no findings. In both cases `rerun`
-names the command to run next; pass `rerun_params` on a stale report to repeat
-the previous mode and severities. Closing, opening,
+(`{"strict": ..., "severities": ...}`, plus `power_budget_margin_percent` when
+it was not 80), with no findings. In both cases `rerun` names the command to
+run next; pass `rerun_params` on a stale report to repeat the previous options.
+Closing, opening,
 creating or importing a project discards the previous project's report. The
 ERC dialog shows the same report and allows live MCP to read it while the
 dialog is open; edits remain blocked by the dialog.

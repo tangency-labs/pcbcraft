@@ -354,10 +354,23 @@ fn electrical(session: &mut Session) -> Result<Checked, String> {
         let at = finding.names.iter().flat_map(|name| &name.placements).next().map(|at| (at.sheet, at.at));
         add(finding.severity, finding.rule, &what, at);
     }
+    let budgets = report.power_budget();
+    for finding in budgets.into_iter().flat_map(|report| &report.findings) {
+        add(finding.severity, finding.rule, &finding.message, finding.appearances.first().map(|shown| (shown.sheet, shown.at)));
+    }
+    let ranges = report.supply_range();
+    for finding in ranges.into_iter().flat_map(|report| &report.findings) {
+        add(finding.severity, finding.rule, &finding.message, finding.appearances.first().map(|shown| (shown.sheet, shown.at)));
+    }
     let unlisted = report.total_findings.saturating_sub(found.len());
     found.sort_by_key(|(severity, _)| *severity != "error");
     let unchecked = ratings.map_or(0, |report| report.total_not_checked);
-    let notes = [(report.waived.len(), "finding", " waived"), (unchecked, "part", " not checked for voltage rating")];
+    let notes = [
+        (report.waived.len(), "finding", " waived"),
+        (unchecked, "part", " not checked for voltage rating"),
+        (budgets.map_or(0, |report| report.total_not_checked), "item", " not checked for power budget"),
+        (ranges.map_or(0, |report| report.total_not_checked), "item", " not checked for supply range"),
+    ];
     let mut notes: Vec<_> =
         notes.into_iter().filter(|(count, ..)| *count > 0).map(|(count, noun, rest)| format!("{}{rest}", counted(count, noun))).collect();
     if let Some(report) = polarity.filter(|r| r.total_not_checked > 0) {

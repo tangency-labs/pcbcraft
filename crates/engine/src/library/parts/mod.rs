@@ -33,6 +33,7 @@ pub use package::{
 pub use quantity::{Quantity, decimal, display_quantity};
 pub use reference::Reference;
 pub use supply_range::SupplyRange;
+pub(crate) use supply_range::compare_decimal;
 pub use value::Value;
 /// Historical reusable part format with optional drawings.
 pub const PART_FORMAT: &str = "pcbcraft-part/2";

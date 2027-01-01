@@ -37,6 +37,8 @@ pub(super) struct Inspection {
     pub(super) source: ViewInput,
     next_lone_label: Option<erc::Severity>,
     cached: Option<CachedRows>,
+    /// A warning margin still being dragged; the check runs again when it settles.
+    margin_draft: Option<u8>,
     #[cfg(test)]
     pub(super) row_builds: usize,
 }
@@ -69,6 +71,7 @@ impl Inspection {
             source,
             next_lone_label: None,
             cached: None,
+            margin_draft: None,
             #[cfg(test)]
             row_builds: 0,
         }
@@ -77,6 +80,38 @@ impl Inspection {
     #[cfg(test)]
     pub(super) fn has_cached_rows(&self) -> bool {
         self.cached.is_some()
+    }
+}
+
+/// The options of one ERC run. Reruns from the ERC dialog and its forms repeat the shown report's.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct RunOptions {
+    pub(super) strict: bool,
+    pub(super) lone_global_label: erc::Severity,
+    /// Power budgets warn above this percentage of the rated output current.
+    pub(super) margin_percent: u8,
+}
+
+impl Default for RunOptions {
+    fn default() -> Self {
+        Self { strict: false, lone_global_label: erc::Severity::Ignore, margin_percent: erc::power_budget::DEFAULT_MARGIN_PERCENT }
+    }
+}
+
+impl From<&erc::Report> for RunOptions {
+    fn from(report: &erc::Report) -> Self {
+        Self { strict: report.strict, lone_global_label: report.severities.lone_global_label, margin_percent: report.power_budget_margin_percent() }
+    }
+}
+
+impl RunOptions {
+    /// The parameters of `schematic.run_erc`.
+    fn params(self) -> serde_json::Value {
+        json!({
+            "strict": self.strict,
+            "severities": {"lone_global_label": self.lone_global_label},
+            "power_budget_margin_percent": self.margin_percent,
+        })
     }
 }
 
@@ -386,6 +421,10 @@ fn rule_label(rule: &str) -> &'static str {
         erc::missing_pull::RULE_ID => "Open-collector/emitter net has no pull resistor",
         "single_pin_net" => "Net has only one pin",
         "passive_only_net" => "Net has only passive pins",
+        erc::power_budget::RULE_ID => "Rail current budget exceeded",
+        erc::supply_range::SUPPLY_ABOVE_MAX => "Rail voltage above supply_max",
+        erc::supply_range::SUPPLY_BELOW_MIN => "Rail voltage below supply_min",
+        erc::supply_range::SUPPLY_BELOW_UVLO => "Rail voltage below UVLO",
         "bus_unnamed" => "Bus has no label",
         "bus_label_conflict" => "Bus labels name different members",
         "bus_entry_unlabeled" => "Wire at the bus entry has no name",
@@ -527,6 +566,14 @@ impl<'a> Rows<'a> {
                 let positions = finding.pins.iter().flat_map(|pin| &pin.appearances).map(Navigation::from).collect();
                 row(label, summary, positions, finding.rule)
             }
+            Finding::PowerBudget(finding) => {
+                let positions = finding.appearances.iter().map(Navigation::from).collect();
+                row(finding.source_reference.clone(), finding.message.clone(), positions, finding.rule)
+            }
+            Finding::SupplyRange(finding) => {
+                let positions = finding.appearances.iter().map(Navigation::from).collect();
+                row(finding.consumer.reference.clone(), finding.message.clone(), positions, finding.rule)
+            }
         }
     }
 
@@ -624,6 +671,28 @@ impl<'a> Rows<'a> {
                 waiver: None,
             }));
         }
+        if let Some(budget) = report.power_budget() {
+            rows.extend(budget.findings.iter().map(|found| self.open(&found.key, None, &Finding::PowerBudget(found.clone()))));
+            rows.extend(budget.not_checked.iter().map(|item| Row {
+                target: None,
+                label: item.reference.clone().or_else(|| item.rail_name.clone()).unwrap_or_default(),
+                summary: item.message.clone(),
+                positions: item.appearances.iter().map(Navigation::from).collect(),
+                issue: None,
+                waiver: None,
+            }));
+        }
+        if let Some(range) = report.supply_range() {
+            rows.extend(range.findings.iter().map(|found| self.open(&found.key, None, &Finding::SupplyRange(found.clone()))));
+            rows.extend(range.not_checked.iter().map(|item| Row {
+                target: None,
+                label: item.reference.clone().or_else(|| item.rail_name.clone()).unwrap_or_default(),
+                summary: item.message.clone(),
+                positions: item.appearances.iter().map(Navigation::from).collect(),
+                issue: None,
+                waiver: None,
+            }));
+        }
         rows.extend(report.waived.iter().map(|waived| self.waived(waived)));
         rows.extend(report.stale_waivers.iter().map(|stale| self.stale(stale)));
         rows
@@ -669,12 +738,12 @@ impl PcbApp {
     /// project data, history or revision; MCP's `schematic.erc_report` then returns the same report.
     pub(super) fn run_erc(&mut self) {
         let Some(source) = self.views.active.input(&self.session) else { return };
-        self.run_erc_with(source, false, erc::Severity::Ignore);
+        self.run_erc_with(source, RunOptions::default());
     }
 
-    /// Run ERC with the requested strict-mode setting and lone-label severity, and show its report.
-    pub(super) fn run_erc_with(&mut self, source: ViewInput, strict: bool, severity: erc::Severity) {
-        self.run(erc::RUN, &json!({"strict": strict, "severities": {"lone_global_label": severity}}));
+    /// Run ERC with the requested options and show its report.
+    pub(super) fn run_erc_with(&mut self, source: ViewInput, options: RunOptions) {
+        self.run(erc::RUN, &options.params());
         if self.message.is_none() {
             self.dialog = Dialog::NoConnects(Box::new(Inspection::new(source)));
         }
@@ -706,6 +775,12 @@ impl PcbApp {
         let pairing = current_report.and_then(|report| report.hierarchy_pairing());
         let conflicts = current_report.and_then(|report| report.pin_conflict());
         let polarity = current_report.and_then(|report| report.capacitor_polarity());
+        let power_budget = current_report
+            .and_then(|report| report.power_budget())
+            .filter(|report| report.total_within_budget + report.total_findings + report.total_not_checked > 0);
+        let supply_range = current_report
+            .and_then(|report| report.supply_range())
+            .filter(|report| report.total_within_range + report.total_findings + report.total_not_checked > 0);
         // Without a part to compare, the dialog does not claim that ratings were checked.
         let ratings = current_report
             .and_then(|report| report.voltage_rating())
@@ -737,7 +812,10 @@ impl PcbApp {
             }
         };
         let (mut navigate, mut remove, mut close, mut rerun, mut ratings_form) = (None::<Navigation>, None::<Attachment>, false, false, false);
-        let mut strict = ran.as_ref().is_some_and(|(report, _)| report.strict);
+        let mut options = ran.as_ref().map(|(report, _)| RunOptions::from(&**report)).unwrap_or_default();
+        let ran_margin = options.margin_percent;
+        options.margin_percent = inspection.margin_draft.unwrap_or(ran_margin);
+        let mut dragging = false;
         let mut waive = None::<erc_waivers::Draft>;
         let mut unwaive = None::<FindingId>;
         let closing = shell::dialog_width(ctx, "erc_report", "Electrical rules check", 540., |ui| {
@@ -749,6 +827,8 @@ impl PcbApp {
                         .filter(|rule| match &rule.result {
                             erc::RuleResult::VoltageRating(_) => ratings.is_some(),
                             erc::RuleResult::PassiveOnlyNetCheck(report) => report.enabled,
+                            erc::RuleResult::PowerBudget(_) => power_budget.is_some(),
+                            erc::RuleResult::SupplyRange(_) => supply_range.is_some(),
                             _ => true,
                         })
                         .map(|rule| rule.title)
@@ -787,13 +867,29 @@ impl PcbApp {
                             report.not_checked.len()
                         ));
                     }
+                    let unchecked_budget = power_budget.map_or(0, |report| report.total_not_checked);
+                    if let Some(report) = power_budget {
+                        ui.label(format!(
+                            "Power budgets ({}% margin): {} within budget · {} over · {unchecked_budget} not checked",
+                            report.margin_percent, report.total_within_budget, report.total_findings
+                        ));
+                    }
+                    let unchecked_range = supply_range.map_or(0, |report| report.total_not_checked);
+                    if let Some(report) = supply_range {
+                        ui.label(format!(
+                            "Supply ranges: {} within range · {} out of range · {unchecked_range} not checked",
+                            report.total_within_range, report.total_findings
+                        ));
+                    }
                     // Accepted findings and waivers that no longer apply are not "no problems".
                     let (waived, stale) = (ran.waived.len(), ran.stale_waivers.len());
                     if waived + stale > 0 {
                         let shortened = if ran.waived_truncated { " (list shortened)" } else { "" };
                         ui.label(format!("Waived: {waived}{shortened} · Stale waivers: {stale}"));
                     }
-                    if ran.total_findings + total_markers + not_checked + unchecked_polarity + waived + stale == 0 {
+                    if ran.total_findings + total_markers + not_checked + unchecked_polarity + unchecked_budget + unchecked_range + waived + stale
+                        == 0
+                    {
                         ui.label("No problems found.");
                     }
                 }
@@ -824,7 +920,9 @@ impl PcbApp {
                     + ratings.map_or(0, |report| report.findings.len())
                     + ran.missing_pull().map_or(0, |report| report.findings.len())
                     + ran.single_pin_net().map_or(0, |report| report.findings.len())
-                    + ran.passive_only_net().map_or(0, |report| report.findings.len());
+                    + ran.passive_only_net().map_or(0, |report| report.findings.len())
+                    + ran.power_budget().map_or(0, |report| report.findings.len())
+                    + ran.supply_range().map_or(0, |report| report.findings.len());
                 ui.label(format!("Showing {shown_markers} marker records and {shown_findings} findings."));
                 // Unchecked parts are not findings, so their own list says when it is cut short.
                 if let Some(ratings) = ratings.filter(|report| report.not_checked.len() < report.total_not_checked) {
@@ -890,18 +988,36 @@ impl PcbApp {
                 ui.label(shell::dim("Run again to apply the selected severity."));
             }
             ui.horizontal(|ui| {
+                ui.add_enabled_ui(input.is_some(), |ui| {
+                    let label = ui.label("Power budget warning margin");
+                    let field = egui::DragValue::new(&mut options.margin_percent).range(1..=100).suffix("%").update_while_editing(false);
+                    let response = ui
+                        .add(field)
+                        .labelled_by(label.id)
+                        .on_hover_text("Warn when the loads on a rail draw more than this share of its source's rated output current.");
+                    automation::publish(ui, &response, crate::dialog_target!("no_connect_check", "margin"));
+                    dragging = response.dragged();
+                });
+            });
+            ui.horizontal(|ui| {
                 rerun = controls::named_button(ui, input.is_some(), "Run again", "erc_report:run_again").clicked();
-                rerun |= ui.add_enabled_ui(input.is_some(), |ui| controls::checkbox(ui, &mut strict, "Strict (passive-only nets)").changed()).inner;
+                rerun |= ui
+                    .add_enabled_ui(input.is_some(), |ui| controls::checkbox(ui, &mut options.strict, "Strict (passive-only nets)").changed())
+                    .inner;
                 ratings_form =
                     controls::named_button(ui, input.is_some(), "Voltage ratings…", crate::dialog_target!("no_connect_check", "voltage_ratings"))
                         .clicked();
                 close = controls::named_button(ui, true, "Close", crate::dialog_target!("no_connect_check", "close")).clicked();
             });
         });
+        inspection.margin_draft = (dragging && options.margin_percent != ran_margin).then_some(options.margin_percent);
         inspection.next_lone_label = (next_lone_label != used_lone_label).then_some(next_lone_label);
+        rerun |= !dragging && options.margin_percent != ran_margin;
         if rerun && input.is_some() {
-            self.run(erc::RUN, &json!({"strict": strict, "severities": {"lone_global_label": next_lone_label}}));
+            options.lone_global_label = next_lone_label;
+            inspection.margin_draft = None;
             inspection.next_lone_label = None;
+            self.run(erc::RUN, &options.params());
             self.dialog = Dialog::NoConnects(inspection);
             return;
         }
@@ -913,7 +1029,7 @@ impl PcbApp {
         if let Some(finding) = unwaive {
             self.run(REMOVE, &json!({"finding":finding,"expected_revision":self.session.revision()}));
             if self.message.is_none() {
-                self.run(erc::RUN, &json!({"strict": strict, "severities": {"lone_global_label": used_lone_label}}));
+                self.run(erc::RUN, &options.params());
             }
             self.dialog = Dialog::NoConnects(inspection);
             return;

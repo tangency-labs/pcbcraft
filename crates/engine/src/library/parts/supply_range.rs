@@ -67,7 +67,7 @@ fn voltage<'a>(terminal: &str, field: &str, bound: &'a Value) -> Result<&'a str,
 
 /// Compare canonical decimals without scaling or rounding. Whole digits have no leading
 /// zeroes; canonical fractional tails have no trailing zeroes, so prefix order is numeric.
-fn compare_decimal(a: &str, b: &str) -> Ordering {
+pub(crate) fn compare_decimal(a: &str, b: &str) -> Ordering {
     let magnitude = |a: &str, b: &str| {
         let (a_whole, a_fraction) = a.split_once('.').unwrap_or((a, ""));
         let (b_whole, b_fraction) = b.split_once('.').unwrap_or((b, ""));

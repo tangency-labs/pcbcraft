@@ -67,13 +67,16 @@ Voltages are the [working voltages](../formats/electrical-intent.md) declared on
 net classes. **Reference nets** lists the nets those voltages are measured against, and
 **Missing or unresolved evidence** says what the tree could not work out.
 
-The tree does not calculate current or power budgets, and it does not check supply input
-ranges, protection or back-feeding.
+The tree itself does not calculate current or power budgets or check supply input
+ranges (see [Power rail current budget and supply range](power-budget-and-supply-range.md)
+for the ERC rules), and protection and back-feed analysis are separate work.
 
 ## JSON
 
 **Copy JSON** copies the report. `schematic.power_tree` returns the same report as
 `power_tree` over MCP, for the open project and without parameters. Repeated calls on
 one revision return identical bytes. `roots` holds the hierarchy; `rails`, `sources`,
-`converters` and `loads` list each item once. `voltage_warnings` holds up to 256 rating
+`converters` and `loads` list each item once. In `reference_nets` as in `rails`,
+`voltage_status` distinguishes `declared`, `missing` and `conflicting_classes` even
+when `voltage` is null. `voltage_warnings` holds up to 256 rating
 findings, each with its `component`, and `summary.voltage_warnings` is the exact total.

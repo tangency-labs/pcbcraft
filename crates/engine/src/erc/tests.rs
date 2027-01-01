@@ -33,6 +33,8 @@ fn registry_order_is_fixed_and_runs_follow_it() {
             "single_pin_net",
             "passive_only_net",
             "label_names",
+            "power_budget",
+            "supply_range",
         ]
     );
     assert_eq!(rules()[0].title, "No-connect and unconnected pins");

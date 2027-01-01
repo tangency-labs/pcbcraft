@@ -70,6 +70,8 @@ fn a_rating_rule_is_chosen_from_the_erc_dialog() {
     let mut h = open();
     assert!(h.query_by_label_contains("not checked").is_none(), "without a rule no part is compared");
     let revision = h.state().session.revision();
+    h.state_mut().run(pcbcraft_engine::erc::RUN, &json!({"power_budget_margin_percent":70}));
+    h.run();
     click(&mut h, "Strict (passive-only nets)");
     click(&mut h, "Voltage ratings…");
     h.get_by_label("Capacitor · 1 part");
@@ -92,6 +94,7 @@ fn a_rating_rule_is_chosen_from_the_erc_dialog() {
     let (report, status) = h.state().session.erc_report().unwrap();
     assert_eq!(status, pcbcraft_engine::erc::Status::Current);
     assert!(report.strict && report.passive_only_net().unwrap().enabled);
+    assert_eq!(report.power_budget().unwrap().margin_percent, 70, "OK keeps the margin of the shown report");
     h.get_by_label("Voltage ratings: 0 within limit · 0 over · 1 not checked");
     h.get_by_label_contains("not checked: fewer than two pins are connected");
 

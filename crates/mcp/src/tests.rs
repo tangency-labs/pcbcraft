@@ -887,6 +887,28 @@ fn power_tree_command_returns_deterministic_read_only_json_through_mcp() {
             "voltage_warnings": 0
         })
     );
+
+    // The same circuit through the two supply rules: a run takes the margin, the kept report
+    // repeats it byte for byte, and a stale one names it for the rerun.
+    use pcbcraft_engine::erc;
+    let exec = |s: &mut Session, command: &str, params: Value| {
+        crate::backend::call_session(s, "engine.execute", &json!({"command": command, "params": params, "inspect": false})).unwrap()
+    };
+    let ran = exec(&mut s, erc::RUN, json!({"power_budget_margin_percent": 75}));
+    assert_eq!(exec(&mut s, erc::REPORT, json!({})), ran);
+    assert_eq!(s.revision(), revision);
+    let result = |id: &str| ran["erc_report"]["rules"].as_array().unwrap().iter().find(|rule| rule["rule"] == id).unwrap()["result"][id].clone();
+    let budget = result("power_budget");
+    assert_eq!((&budget["margin_percent"], &budget["total_not_checked"]), (&json!(75), &json!(2)));
+    assert_eq!(budget["not_checked"][0]["reason"], "missing_rated_output_current");
+    let ranges = result("supply_range");
+    assert_eq!((&ranges["total_within_range"], &ranges["total_findings"], &ranges["total_not_checked"]), (&json!(2), &json!(0), &json!(0)));
+    s.apply("edit.undo", &json!({})).unwrap();
+    let stale = exec(&mut s, erc::REPORT, json!({}));
+    assert_eq!(
+        (&stale["status"], &stale["rerun_params"]),
+        (&json!("stale"), &json!({"strict": false, "severities": {"lone_global_label": "ignore"}, "power_budget_margin_percent": 75}))
+    );
 }
 
 /// Replacing the open project over MCP via `project.new` or `project.import_kicad_schematic`

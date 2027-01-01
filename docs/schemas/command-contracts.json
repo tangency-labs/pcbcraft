@@ -43158,6 +43158,12 @@
       "params": {
         "additionalProperties": false,
         "properties": {
+          "power_budget_margin_percent": {
+            "default": 80,
+            "maximum": 100,
+            "minimum": 1,
+            "type": "integer"
+          },
           "severities": {
             "additionalProperties": false,
             "properties": {

@@ -7716,6 +7716,7 @@ export interface CommandSignatures {
     };
   }): unknown;
   "schematic.run_erc"(options: {
+    "power_budget_margin_percent"?: number;
     "severities"?: {
       "lone_global_label"?: ("ignore" | "warning" | "error");
     };

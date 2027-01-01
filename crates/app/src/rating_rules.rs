@@ -2,13 +2,14 @@
 //! much of it may be used. It opens from the ERC dialog and returns there. The engine stores and
 //! checks the rules; this form only edits the list.
 
-use crate::{Dialog, PcbApp, editor_view::ViewInput, no_connect::Inspection};
+use crate::{
+    Dialog, PcbApp,
+    editor_view::ViewInput,
+    no_connect::{Inspection, RunOptions},
+};
 use egui::Ui;
 use pcbcraft_chrome::{automation, controls, properties, shell};
-use pcbcraft_engine::erc::{
-    Severity,
-    voltage_rating::{Category, Rule, SET},
-};
+use pcbcraft_engine::erc::voltage_rating::{Category, Rule, SET};
 use serde_json::{Value, json};
 
 /// Shown once the project changed under the form.
@@ -29,9 +30,8 @@ struct Row {
 pub(super) struct Edit {
     /// The sheet view that opened the form.
     source: ViewInput,
-    /// Keep the opening check's mode and lone-label severity when OK refreshes the report.
-    strict: bool,
-    lone_global_label: Severity,
+    /// Keep the opening check's options when OK refreshes the report.
+    options: RunOptions,
     /// The revision the categories were read at.
     revision: u64,
     rows: Vec<Row>,
@@ -78,11 +78,9 @@ impl PcbApp {
             Row { category, field, percent: rule.map_or(100, |rule| rule.percent).to_string() }
         };
         let rows = categories.into_iter().map(row).collect();
-        let strict = self.session.erc_report().is_some_and(|(report, _)| report.strict);
-        let lone_global_label = self.session.erc_report().map_or(Severity::Ignore, |(report, _)| report.severities.lone_global_label);
+        let options = self.session.erc_report().map(|(report, _)| RunOptions::from(&*report)).unwrap_or_default();
         self.message = None;
-        self.dialog =
-            Dialog::RatingRules(Box::new(Edit { source, strict, lone_global_label, revision: self.session.revision(), rows, kept, refused: None }));
+        self.dialog = Dialog::RatingRules(Box::new(Edit { source, options, revision: self.session.revision(), rows, kept, refused: None }));
     }
 
     /// Render the form. OK stores the list through the shared engine command, when it changed, and
@@ -118,7 +116,7 @@ impl PcbApp {
         {
             match self.run_project_command(SET, &json!({"rules":rules,"expected_revision":edit.revision}), None) {
                 None => {
-                    self.run_erc_with(edit.source, edit.strict, edit.lone_global_label);
+                    self.run_erc_with(edit.source, edit.options);
                     return;
                 }
                 Some(error) => {

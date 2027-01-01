@@ -405,6 +405,8 @@ enum ParamKind {
     KeepWires,
     /// Include passive-only nets in this ERC run.
     StrictErc,
+    /// Power-budget warning threshold percentage (1..=100, default 80).
+    PowerBudgetMarginPercent,
     Junctions,
     Name,
     /// Free text for a symbol's reference or value. Its length and characters are checked by the command.
@@ -1420,6 +1422,7 @@ impl ParamKind {
             Self::CopperLayers => json!({"type":"integer", "minimum":2,"maximum":64,"multipleOf":2}),
             Self::AutoHeal | Self::ConnectPins => json!({"type":"boolean","default":true}),
             Self::Disconnect | Self::KeepConnected | Self::KeepWires | Self::StrictErc => json!({"type":"boolean","default":false}),
+            Self::PowerBudgetMarginPercent => json!({"type":"integer","minimum":1,"maximum":100,"default":erc::power_budget::DEFAULT_MARGIN_PERCENT}),
             Self::Junctions => json!({"type":"array","maxItems":2,"uniqueItems":true,"items":Self::JunctionId.schema()}),
             Self::Selection => json!({"type":"object", "properties": {
                 "symbols": {"type":"array", "maxItems":MAX_SYMBOLS, "uniqueItems":true, "items":Self::SymbolId.schema()},
@@ -2744,6 +2747,7 @@ impl ParamKind {
             Self::AutoHeal | Self::ConnectPins | Self::Disconnect | Self::KeepConnected | Self::KeepWires | Self::StrictErc if value.is_boolean() => {
                 Ok(())
             }
+            Self::PowerBudgetMarginPercent if value.as_u64().is_some_and(|n| (1..=100).contains(&n)) => Ok(()),
             Self::Junctions
                 if value.as_array().is_some_and(|ends| {
                     ends.len() <= 2 && ends.iter().all(|end| Self::JunctionId.validate(end).is_ok()) && (ends.len() < 2 || ends[0] != ends[1])
@@ -2887,6 +2891,7 @@ impl ParamKind {
             Self::AutoHeal | Self::ConnectPins | Self::Disconnect | Self::KeepConnected | Self::KeepWires | Self::StrictErc => {
                 Err("must be a boolean")
             }
+            Self::PowerBudgetMarginPercent => Err("must be an integer percentage from 1 through 100"),
             Self::Junctions => Err("must contain at most two distinct junction IDs"),
             Self::FootprintDefinition => Err("must identify an available built-in footprint"),
             Self::FootprintMapping => Err("must map terminal IDs to pad IDs of 1 to 8 letters, digits, +, - or _"),
@@ -3745,6 +3750,12 @@ const CATALOG: &[Command] = &[
                 required: false,
                 kind: ParamKind::ErcSeverities,
                 summary: "Severity per configurable rule: lone_global_label is ignore (default), warning or error",
+            },
+            Param {
+                name: "power_budget_margin_percent",
+                kind: ParamKind::PowerBudgetMarginPercent,
+                required: false,
+                summary: "Warning threshold percentage (1–100) for rail current budgets. Defaults to 80.",
             },
         ],
     },
