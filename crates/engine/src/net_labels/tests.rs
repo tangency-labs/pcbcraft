@@ -578,8 +578,13 @@ fn clearance_is_project_wide_and_default_is_omitted() {
     legacy_entry.as_object_mut().unwrap().remove("net_label_clearance_nm");
     legacy_entry["net_label_clearance_percent"] = json!(20);
     legacy.insert(persistence::ENTRY_POINT.into(), serde_json::to_vec(&legacy_entry).unwrap());
-    assert_eq!(persistence::decode_documents(&legacy).unwrap().net_label_clearance_nm(), 254_000);
-    for bad in [json!(127000), json!(1), json!(null)] {
+    let migrated = persistence::decode_documents(&legacy).unwrap();
+    assert_eq!(migrated.net_label_clearance_nm(), 254_000);
+    let migrated = persistence::encode_documents(migrated).unwrap();
+    let migrated_entry: Value = serde_json::from_slice(&migrated[persistence::ENTRY_POINT]).unwrap();
+    assert_eq!(migrated_entry["format"], "pcbcraft-project/92");
+    assert_eq!(migrated_entry["net_label_clearance_nm"], 254_000);
+    for bad in [json!(508000), json!(1), json!(null)] {
         entry["net_label_clearance_nm"] = bad;
         docs.insert(persistence::ENTRY_POINT.into(), serde_json::to_vec(&entry).unwrap());
         assert!(persistence::decode_documents(&docs).is_err());

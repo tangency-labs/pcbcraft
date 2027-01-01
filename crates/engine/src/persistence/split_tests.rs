@@ -3133,6 +3133,6 @@ fn project_clearance_preserves_variant_only_models() {
     assert_eq!(reopened.net_label_clearance_nm(), 254000);
     assert_eq!(reopened.asset_payload(&path), Some(original[&path].as_slice()));
     assert_eq!(encode_documents(reopened).unwrap(), saved);
-    apply(&mut s, crate::net_labels::SET_CLEARANCE, json!({"distance_nm":127000}));
+    apply(&mut s, crate::net_labels::SET_CLEARANCE, json!({"distance_nm":508000}));
     assert_eq!(documents(&s), original);
 }
