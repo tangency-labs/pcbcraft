@@ -568,7 +568,7 @@ impl PcbApp {
             let deferred_finish = tracks.planning.deferred_finish();
             if let Some(result) = tracks.planning.poll(&self.session, source, layer.as_deref(), sizes, validation) {
                 match result {
-                    Ok(planning::Adoption { points, narrowed, replacements, via_moves, action }) => {
+                    Ok(planning::Adoption { points, narrowed, replacements, via_moves, action, repaired_prefix }) => {
                         if let Some(mut draft) = tracks.draft.take().filter(|draft| Some(draft.source) == source) {
                             let circle_entry = matches!(action, planning::Action::CircleEntry { .. });
                             let original = circle_entry.then(|| draft.clone());
@@ -576,13 +576,20 @@ impl PcbApp {
                             let preserved = draft.preserved_segments.len();
                             let (remove_loops, remove_vias) = draft.pending_cleanup(&points, action.cleanup_held(), deferred_finish);
                             let preserve = draft.adopt_path(points, sizes.0, narrowed);
-                            draft.replacements = replacements;
-                            draft.via_moves = via_moves;
-                            draft.shove_prefix_dirty = false;
-                            tracks.last_preview = None;
+                            // Backspace from the new leg must return to the repaired head, not the
+                            // older snapshot preceding the split. Neither step publishes separately.
+                            if let Some(prefix) = repaired_prefix {
+                                draft.adopt_repaired_prefix(prefix);
+                            }
+                            // Adoption can move a latched endpoint without changing the board revision.
+                            if draft.replacements != replacements || draft.via_moves != via_moves {
+                                tracks.planning.snap = None;
+                            }
+                            tracks.planning.last_preview = None;
                             self.message = None;
                             match action {
                                 planning::Action::Vertex { finish: true, .. } | planning::Action::CircleEntry { .. } => {
+                                    draft.adopt_displacements(replacements, via_moves, sizes);
                                     let landing = draft.points.last().copied();
                                     let remove_loops_modifier = action.cleanup_held();
                                     // A later Finish must see the same disabled crossings as if the click
@@ -619,7 +626,10 @@ impl PcbApp {
                                         tracks.radius.placed(source, landing);
                                     }
                                 }
-                                planning::Action::Vertex { finish: false, .. } | planning::Action::NextSection { .. } => tracks.draft = Some(draft),
+                                planning::Action::Vertex { finish: false, .. } | planning::Action::NextSection { .. } => {
+                                    draft.adopt_displacements(replacements, via_moves, sizes);
+                                    tracks.draft = Some(draft);
+                                }
                                 planning::Action::Via(next) => {
                                     let index = draft.points.len() - 1;
                                     if index > 0 && !view.board.hidden_layers.contains(&next) && !draft.changes.iter().any(|(at, _)| *at == index) {
@@ -628,6 +638,7 @@ impl PcbApp {
                                         draft.layer = next.clone();
                                         view.board.active_layer = Some(next);
                                     }
+                                    draft.adopt_displacements(replacements, via_moves, sizes);
                                     tracks.draft = Some(draft);
                                 }
                             }
@@ -675,16 +686,17 @@ impl PcbApp {
                     if Some(input) != source {
                         return Err("route input changed before publication".into());
                     }
-                    let report = edit.loop_removal().cloned();
+                    let loop_report = edit.loop_removal().cloned();
+                    let pair_report = (command == pcbcraft_engine::board::track::ROUTE_PAIR).then(|| edit.report().cloned()).flatten();
                     let last =
                         self.session.commit_canvas_edit(edit, self.preferences.routing.post_placement_loop_removal).map_err(|e| e.to_string())?;
-                    Ok((command, report, last))
+                    Ok((command, self.session.revision(), pair_report, loop_report, last))
                 });
                 tracks.committed = None;
                 tracks.committed_paths.clear();
                 tracks.committed_move = None;
                 match result {
-                    Ok((command, report, last)) => {
+                    Ok((command, revision, pair_report, loop_report, last)) => {
                         if let Some(mut current) = source {
                             current.revision = self.session.revision();
                             let landing = route
@@ -707,7 +719,8 @@ impl PcbApp {
                         }
                         tracks.retry_route = None;
                         // A published pair or group route ends its draft; a refused one keeps it below.
-                        tracks.pair.published();
+                        let pair_report = pair_report.as_ref().and_then(|report| target.map(|board| (board, revision, report)));
+                        tracks.pair.published(pair_report);
                         tracks.bundle.published();
                         tracks.tune.published();
                         self.message = None;
@@ -715,10 +728,10 @@ impl PcbApp {
                         // with different via settings, but never carry it across edits or boards.
                         tracks.last_route = last.or_else(|| tracks.last_route.take().filter(|r| r.matches(target, self.session.revision())));
                         if matches!(command, pcbcraft_engine::ADD_TRACKS | pcbcraft_engine::RESHAPE_TRACKS) {
-                            self.loop_notice = report.as_ref().and_then(loop_preservation_notice);
+                            self.loop_notice = loop_report.as_ref().and_then(loop_preservation_notice);
                         } else if command == "last route" {
-                            self.loop_notice = report.as_ref().and_then(loop_preservation_notice).or_else(|| {
-                                let report = report.as_ref().filter(|r| !r.changed())?;
+                            self.loop_notice = loop_report.as_ref().and_then(loop_preservation_notice).or_else(|| {
+                                let report = loop_report.as_ref().filter(|r| !r.changed())?;
                                 Some(if report.kept_vias.is_empty() {
                                     "No redundant loop found on the last route.".into()
                                 } else {
@@ -730,6 +743,7 @@ impl PcbApp {
                     }
                     Err(error) => {
                         if let Some(draft) = tracks.retry_route.take().filter(|d| Some(d.source) == source) {
+                            tracks.planning.snap = None;
                             tracks.draft = Some(draft);
                         }
                         if pair_commit {

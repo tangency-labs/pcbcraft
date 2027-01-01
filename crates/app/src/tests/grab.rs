@@ -466,3 +466,129 @@ fn right_click(h: &mut Harness<'_, PcbApp>, at: egui::Pos2) {
         h.run();
     }
 }
+
+/// Shift+R turns clockwise where R turns counterclockwise: a hovered symbol as one undo step, a
+/// picked-up symbol's preview, and a multi-item selection about its center.
+#[test]
+fn shift_r_turns_symbols_previews_and_groups_clockwise() {
+    let mut h = wired_editor();
+    let before = h.state().session.snapshot().unwrap();
+    let revision = h.state().session.revision();
+    let turns = before.symbols()[0].turns();
+    let from = screen(&h, before.symbols()[0].position);
+    h.hover_at(from);
+    h.run();
+    h.key_press_modifiers(Modifiers::SHIFT, Key::R);
+    h.run();
+    assert_eq!(h.state().message, None);
+    assert_eq!(h.state().session.revision(), revision + 1);
+    assert_eq!(h.state().session.project().unwrap().symbols()[0].turns(), (turns + 3) % 4);
+    h.key_press(Key::R);
+    h.run();
+    assert_eq!(h.state().session.project().unwrap().symbols()[0].turns(), turns, "R turns it back");
+
+    h.key_press(Key::G);
+    h.run();
+    h.key_press_modifiers(Modifiers::SHIFT, Key::R);
+    h.run();
+    assert!(matches!(&h.state().views.active.schematic.tool, Some(Tool::Move { turns: 3, .. })));
+    h.key_press(Key::Escape);
+    h.run();
+
+    h.state_mut().select_all_schematic();
+    h.run();
+    let poses = |h: &Harness<'_, PcbApp>| {
+        h.state().session.project().unwrap().symbols().iter().map(|symbol| (symbol.position, symbol.turns())).collect::<Vec<_>>()
+    };
+    let start = poses(&h);
+    assert!(start.len() > 1);
+    let revision = h.state().session.revision();
+    h.key_press_modifiers(Modifiers::SHIFT, Key::R);
+    h.run();
+    assert_eq!((h.state().message.clone(), h.state().session.revision()), (None, revision + 1));
+    assert!(poses(&h).iter().zip(&start).all(|(after, before)| after.1 == (before.1 + 3) % 4));
+    h.key_press(Key::R);
+    h.run();
+    assert_eq!(poses(&h), start, "R undoes the clockwise turn");
+}
+
+/// A symbol whose following wire would run through another net's label stays where it is, and
+/// the click or the release that ends the move shows the engine's reason.
+#[test]
+fn a_refused_symbol_move_shows_its_reason() {
+    for held in [false, true] {
+        let mut h = wired_editor();
+        let project = h.state().session.snapshot().unwrap();
+        let (symbol, origin) = (project.symbols()[0].id(), project.symbols()[0].position);
+        let from = project.endpoint_position(project.wires()[0].endpoints()[0]).unwrap();
+        // Below the wire and just past its first pin, where moving that symbol down puts the wire.
+        let label = Point { x_nm: from.x_nm + 2 * GRID_NM, y_nm: from.y_nm + 8 * GRID_NM };
+        let revision = h.state().session.revision();
+        h.state_mut().run(
+            pcbcraft_engine::net_labels::ADD,
+            &json!({"name":"OTHER","style":"global","x_nm":label.x_nm,"y_nm":label.y_nm,"expected_revision":revision}),
+        );
+        h.run();
+        assert_eq!(h.state().message, None);
+        let before = h.state().session.snapshot().unwrap();
+        let (start, to) = (screen(&h, origin), screen(&h, Point { y_nm: origin.y_nm + 8 * GRID_NM, ..origin }));
+        let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+        h.state_mut().select(Selection::one_symbol(symbol));
+        h.hover_at(start);
+        h.run();
+        if held {
+            h.event(button(start, true));
+            h.step();
+        } else {
+            h.key_press(Key::G);
+            h.run();
+        }
+        for step in 1..=4 {
+            h.event(egui::Event::PointerMoved(start + (to - start) * step as f32 / 4.));
+            h.step();
+        }
+        assert!(matches!(h.state().views.active.schematic.tool, Some(Tool::Move { .. })), "held {held}");
+        if !held {
+            h.event(button(to, true));
+            h.step();
+        }
+        h.event(button(to, false));
+        h.run();
+        assert!(Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()), "held {held}: nothing moved");
+        let message = format!("{:?}", h.state().message);
+        assert!(message.contains("would run through"), "held {held}: {message}");
+        assert!(h.state().views.active.schematic.tool.is_none());
+    }
+}
+
+/// A symbol placed past the sheet bounds, where no preview is drawn, is refused with a reason too.
+#[test]
+fn a_symbol_move_past_the_sheet_bounds_shows_its_reason() {
+    let mut h = editor();
+    let edge = pcbcraft_engine::schematic::MAX_CENTER_NM / GRID_NM * GRID_NM;
+    let origin = Point { x_nm: edge - 2 * GRID_NM, y_nm: 0 };
+    let revision = h.state().session.revision();
+    h.state_mut()
+        .run(pcbcraft_engine::PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":origin.x_nm,"y_nm":origin.y_nm,"expected_revision":revision}));
+    assert_eq!(h.state().message, None);
+    h.state_mut().views.active.camera.center_on(origin);
+    h.run();
+    let before = h.state().session.snapshot().unwrap();
+    h.state_mut().select(Selection::one_symbol(before.symbols()[0].id()));
+    h.hover_at(screen(&h, origin));
+    h.run();
+    h.key_press(Key::G);
+    h.run();
+    let to = screen(&h, Point { x_nm: edge + 6 * GRID_NM, y_nm: 0 });
+    h.hover_at(to);
+    h.run();
+    for pressed in [true, false] {
+        h.event(egui::Event::PointerButton { pos: to, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE });
+        h.step();
+    }
+    h.run();
+    assert!(Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
+    let message = format!("{:?}", h.state().message);
+    assert!(message.contains("within the schematic bounds"), "{message}");
+    assert!(h.state().views.active.schematic.tool.is_none());
+}

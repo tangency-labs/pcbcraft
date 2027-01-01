@@ -29,6 +29,7 @@ mod reference_images;
 mod routing;
 mod silkscreen;
 mod stackup;
+mod unused_lands;
 mod zones;
 
 const ZERO: Point = Point { x_nm: 0, y_nm: 0 };
@@ -283,6 +284,57 @@ fn resolve_models(
     models
 }
 
+/// Decide whether a round non-plated hole needs the dropped-mask-opening note.
+///
+/// The source opening is the pad's written outline grown by the signed resolved mask margin. It
+/// needs a note only when that opening does not fit inside the drill circle; see
+/// [`mask_opening_fits_round_hole`] for how each pad shape is measured. When the copper path has
+/// already reported the dropped margin, the note is kept only if the written pad alone does not fit
+/// either, so the same margin is not named twice.
+fn round_hole_mask_note_needed(pad: &source::Pad, drill_nm: i64, mask_margin_nm: i64, margin_reported: bool) -> bool {
+    let opening_wider = !mask_opening_fits_round_hole(pad, drill_nm, mask_margin_nm);
+    let pad_wider = !mask_opening_fits_round_hole(pad, drill_nm, 0);
+    opening_wider && (!margin_reported || pad_wider)
+}
+
+/// Whether the pad's outline, grown by `margin_nm` on every side, lies inside a centred round
+/// drill of `drill_nm`.
+///
+/// A margin that closes the opening on either axis fits. A circle fits when its grown diameter
+/// does not exceed the drill and an oval when its grown length does not. Rectangles and rounded
+/// rectangles fit when the farthest point of a grown corner, its corner circle's centre distance
+/// plus its radius, is within the drill radius; the corner radius is the shorter side times the
+/// written rounding ratio, grown by the margin and never negative. Chamfered and trapezoid pads are
+/// measured by their bounding box, a trapezoid's widened by its written delta. Custom outlines and
+/// other altered pads can reach past their anchor size and are never assumed to fit. A rounded
+/// rectangle without a readable ratio is measured as a plain rectangle. Half a nanometre absorbs
+/// floating-point rounding at the exact boundary.
+fn mask_opening_fits_round_hole(pad: &source::Pad, drill_nm: i64, margin_nm: i64) -> bool {
+    let unmeasured = pad.shape == "custom" || pad.custom.is_some() || (pad.altered_shape && pad.straight_corners.is_none());
+    if unmeasured {
+        return false;
+    }
+    let extra_nm = match pad.straight_corners {
+        Some(source::StraightCorners::Trapezoid { delta_nm: [dx, dy] }) => dx.saturating_abs().max(dy.saturating_abs()) as f64,
+        _ => 0.,
+    };
+    let margin = margin_nm as f64;
+    let [width, height] = pad.size_nm.map(|size| size as f64 + extra_nm + 2. * margin);
+    if width <= 0. || height <= 0. {
+        return true;
+    }
+    let shorter = width.min(height);
+    let written_radius = |ratio: f64| (pad.size_nm[0].min(pad.size_nm[1]) as f64 * ratio.clamp(0., 0.5) + margin).clamp(0., shorter / 2.);
+    let corner_radius = match (pad.shape.as_str(), pad.straight_corners) {
+        (_, Some(_)) => 0.,
+        ("circle" | "oval", None) => shorter / 2.,
+        ("roundrect", None) => pad.roundrect_ratio.filter(|ratio| ratio.is_finite()).map_or(0., written_radius),
+        _ => 0.,
+    };
+    let centre = (width / 2. - corner_radius).hypot(height / 2. - corner_radius);
+    centre + corner_radius <= drill_nm as f64 / 2. + 0.5
+}
+
 /// Convert geometry once in any [`Pairing`]. Only paired imports consult schematic terminals;
 /// with [`Pairing::PartsUnknown`] every footprint is checked as if board-only, except that a
 /// pad's net and a footprint's ownership aren't compared with any part, and the checks that need
@@ -306,7 +358,8 @@ fn resolve_models(
 /// IDs also follow the layer stack ([`setup_seed`]); records without a KiCad UUID follow their
 /// kind and content ([`record_ids::RecordIds`]); saved nets follow their own pad; and the
 /// footprint library pin follows the converted definitions and model bytes ([`pin_definitions`]).
-/// Any other ID falls back to a stream seeded by the whole source.
+/// Net class IDs follow the project ID and the class name. Any other ID falls back to a stream
+/// seeded by the whole source.
 /// `resolve_model` is called once per distinct path, in source order.
 ///
 /// A footprint's printed silkscreen reference keeps its source position on the board. A visible
@@ -570,6 +623,9 @@ fn convert(
                     if non_plated_slot && clearances.has_mask_margin() && pad.layers.iter().any(|layer| layer.ends_with(".Mask")) {
                         return Err(pad_error("a solder-mask margin on a non-plated slot cannot be preserved"));
                     }
+                    let masked = pad.layers.iter().any(|layer| layer.ends_with(".Mask"));
+                    // Copper pads report a dropped mask margin below; the round-hole note must not repeat it.
+                    let mask_margin_reported = (pad.kind == PadKind::NonPlated || pad.padstack.is_some()) && masked && clearances.has_mask_margin();
                     if pad.kind == PadKind::NonPlated || pad.padstack.is_some() {
                         if clearances.affects(&pad.layers) {
                             let reference: String = footprint.reference.chars().take(64).collect();
@@ -615,6 +671,21 @@ fn convert(
                         } else {
                             if !machining.is_empty() {
                                 imported.report.note("post-machined non-plated holes retained; clearance and fabrication require machining support");
+                            }
+                            // A round hole keeps no mask opening of its own, so one wider than the
+                            // drill would be printed over without notice.
+                            let mask_margin_nm = process::Clearances::resolve(
+                                source.version,
+                                source.process_clearances,
+                                footprint.process_clearances,
+                                pad.process_clearances,
+                            )
+                            .mask_margin_nm();
+                            if masked && round_hole_mask_note_needed(pad, drill.size_nm[0], mask_margin_nm, mask_margin_reported) {
+                                imported.report.note(&format!(
+                                    "footprint {:?}, pad record {}: mask opening wider than its round non-plated hole was left out",
+                                    footprint.reference, pad.record
+                                ));
                             }
                             definition.non_plated_holes.push(CircularNpth {
                                 center: anchor,
@@ -1027,8 +1098,18 @@ fn convert(
     }
     record(
         &mut refusals,
-        silkscreen::import(&mut project, &source.silk_polygons, &footprint_silk, &source.silk_text, &mut record_ids, &mut imported.report),
+        silkscreen::import(
+            &mut project,
+            &source.silk_polygons,
+            &footprint_silk,
+            &source.silk_text,
+            &source.silk_shapes,
+            &mut record_ids,
+            &mut imported.report,
+        ),
     )?;
+    let added = unused_lands::AddedLands::find(&source.footprints, &source.routes, &source.net_names, &copper);
+    added.report(&copper, &mut imported.report);
     let routed = routing::import(
         &mut project,
         &copper,
@@ -1039,6 +1120,7 @@ fn convert(
         &mut imported.report,
         &mut refusals,
         source.refused_routes,
+        &added,
         &mut record_ids,
         progress,
     );
@@ -1052,6 +1134,20 @@ fn convert(
             0
         }
     };
+    // Before the zones, whose refill is compared with KiCad's and keeps each class's clearance.
+    if let Some(settings) = settings
+        && refusals.is_empty()
+        && !parts_unknown
+    {
+        let nets: BTreeMap<_, _> = source_nets
+            .iter()
+            .filter_map(|(net, terminals)| match net {
+                SourceNet::Name(name) => Some((*name, terminal_anchor(&project, terminals.first()?)?)),
+                SourceNet::Code(_) => None,
+            })
+            .collect();
+        super::net_classes::import(&mut project, settings, Some(&nets), &mut imported.report)?;
+    }
     if standalone {
         imported.report.add("standalone copper zones left out; tracks, arcs, vias and pad assignments retained", source.zones.len());
     } else if refusals.is_empty() && !parts_unknown {
@@ -1363,11 +1459,13 @@ fn convert_footprint_keepouts(
             reject(report, "unknown or non-copper layer");
             continue;
         };
+        let mut holes = source.holes.iter().map(|ring| ring.iter().copied().map(at).collect()).collect();
+        zones::note_negligible_holes(&source.label, &mut holes, report);
         let area = RuleArea {
             id: format!("rule-area-{}", index + 1),
             name: source.name.clone(),
             boundary: source.points.iter().copied().map(at).collect(),
-            holes: source.holes.iter().map(|ring| ring.iter().copied().map(at).collect()).collect(),
+            holes,
             layers: layers.into_iter().collect(),
             disallow: [
                 source.pours.then_some(Restriction::Pours),
@@ -2562,6 +2660,43 @@ mod tests {
         assert_ne!(crate::fresh_id().unwrap(), crate::fresh_id().unwrap());
     }
 
+    /// KiCad's minimum silkscreen clearance becomes the board's, so the design check allows the
+    /// gaps the source board allows, 0 included (#2130). Without the setting, or with one that is
+    /// not a usable distance, the native clearance stays; the latter is reported.
+    #[test]
+    fn the_silkscreen_clearance_follows_the_project_settings() {
+        use crate::board::drc::Kind;
+        // A silkscreen mark whose ink ends 0.1 mm from the solder-mask opening of R1's first pad.
+        let pad = r#"(pad "1" smd circle (at 0 -4) (size 0.8 0.8) (layers "F.Cu"))"#;
+        assert!(ROUTED_BOARD.contains(pad));
+        let marked = r#"(pad "1" smd circle (at 0 -4) (size 0.8 0.8) (layers "F.Cu" "F.Mask") (solder_mask_margin 0))
+            (fp_poly (pts (xy 0.6 -4.2) (xy 1 -4.2) (xy 1 -3.8) (xy 0.6 -3.8)) (stroke (width 0.2) (type solid)) (fill solid) (layer "F.SilkS"))"#;
+        let board = format!(
+            r#"{} (gr_rect (start 0 0) (end 25 25) (stroke (width 0.05) (type default)) (layer "Edge.Cuts")))"#,
+            ROUTED_BOARD.replace(pad, marked).strip_suffix(')').unwrap()
+        );
+        let run = |rules: serde_json::Value| {
+            let schematic = super::super::import(SCHEMATIC, "Silk").unwrap();
+            let settings = json!({"board":{"design_settings":{"rules":rules}}});
+            let imported = import_with_settings(schematic, &board, Some(&settings)).unwrap();
+            let view = imported.project.boards().next().unwrap();
+            let report = view.check_design(view.effective_rules().values);
+            let findings = report.violations.iter().filter(|violation| violation.kind == Kind::SilkscreenClearance).count();
+            let noted = imported.report.notes().any(|(note, _)| note.contains("silkscreen clearance"));
+            (view.silkscreen(), findings > 0, noted)
+        };
+        let native = crate::board::silkscreen::Settings::default();
+        let with = |pad_clearance_nm| crate::board::silkscreen::Settings { pad_clearance_nm, ..native };
+        assert_eq!(run(json!({"min_clearance":0.2})), (native, true, false));
+        assert_eq!(run(json!({"min_silk_clearance":0.0})), (with(0), false, false));
+        assert_eq!(run(json!({"min_silk_clearance":0.05})), (with(50_000), false, false));
+        assert_eq!(run(json!({"min_silk_clearance":0.15})), (with(150_000), true, false));
+        assert_eq!(run(json!({"min_silk_clearance":10})), (with(10_000_000), true, false));
+        for unusable in [json!(-0.1), json!(-0.0000001), json!(10.5), json!(10.0000001), json!("0.1")] {
+            assert_eq!(run(json!({"min_silk_clearance":unusable})), (native, true, true));
+        }
+    }
+
     /// #1110: adding one silkscreen note to the board keeps the board ID, its saved folder, the
     /// layer, stackup and rule set IDs and the documents' paths. A changed layer stack gives
     /// the layers and stackup new IDs while the board keeps its own.
@@ -3152,6 +3287,101 @@ mod tests {
         assert_eq!(line("B", Side::Front).points[0].x_nm, 8_219_888);
         assert_eq!(line("C", Side::Back).points[0].x_nm, 15_804_972);
         assert_eq!(line("D", Side::Back).points[0].x_nm, 14_195_028);
+    }
+
+    /// Lines, arcs, rectangles and circles on the board's silkscreen become drawings on their
+    /// face that plot, save and reopen (#2191). Arcs and circles stay exact where the native
+    /// drawing can hold them; the rest is chorded, and what can't be held is reported by kind.
+    #[test]
+    fn board_silkscreen_shapes_become_drawings() {
+        use crate::board::{
+            arc::Direction,
+            drawing::{Drawing, MAX_ITEMS},
+            setup::{LayerPurpose, Side},
+        };
+        use crate::persistence::{decode_packed, encode_packed};
+        let read = |shapes: &str| {
+            let source = format!(
+                r#"(kicad_pcb (version 20260206) (layers (0 "F.Cu" signal) (31 "B.Cu" signal))
+                (gr_rect (start 0 0) (end 30 30) (stroke (width 0.05) (type default)) (layer "Edge.Cuts")) {shapes})"#
+            );
+            import(super::super::import(SCHEMATIC, "Shapes").unwrap(), &source).unwrap()
+        };
+        let mm = |x: i64, y: i64| Point { x_nm: x * 1_000_000, y_nm: y * 1_000_000 };
+        let silk = |project: &crate::Project, side: Side| -> Vec<Drawing> {
+            let view = project.boards().next().unwrap();
+            let layers = view.layers();
+            let layer = layers.iter().find(|layer| layer.purpose == LayerPurpose::Silkscreen && layer.side == Some(side)).unwrap().id;
+            view.drawings().into_iter().filter(|drawing| drawing.layer == layer).collect()
+        };
+        let stroke = "(stroke (width 0.2) (type solid))";
+        let imported = read(&format!(
+            r#"(gr_line (start 10 5) (end 10 7) {stroke} (layer "F.SilkS"))
+            (gr_arc (start 10 10) (mid 11 9) (end 12 10) {stroke} (layer "F.SilkS"))
+            (gr_circle (center 20 20) (end 22 20) {stroke} (layer "F.SilkS"))
+            (gr_rect (start 3 3) (end 5 6) {stroke} (layer "B.SilkS"))
+            (gr_circle (center 20 10) (end 21 10) (stroke (width 0) (type solid)) (fill yes) (layer "B.SilkS"))
+            (gr_arc (start 0.62 0.19) (mid 0.81 0.55) (end 0.49 0.51) {stroke} (layer "B.SilkS"))
+            (gr_line (start 4 4) (end 4 4) {stroke} (layer "F.SilkS"))"#
+        ));
+        let front = silk(&imported.project, Side::Front);
+        // Drawings have no promised order, so each is found by its shape.
+        assert_eq!(front.len(), 3, "{front:?}");
+        let with_arcs = |count: usize| front.iter().find(|drawing| drawing.arcs.len() == count).unwrap();
+        let (line, arc, circle) = (with_arcs(0), with_arcs(1), with_arcs(2));
+        assert_eq!((&line.points[..], line.closed, line.stroke_nm), (&[mm(10, 5), mm(10, 7)][..], false, Some(200_000)));
+        assert_eq!((&arc.points[..], arc.closed), (&[mm(10, 10), mm(12, 10)][..], false));
+        assert_eq!((arc.arcs.len(), arc.arcs[0].center, arc.arcs[0].direction), (1, mm(11, 10), Direction::Clockwise));
+        assert_eq!((&circle.points[..], circle.closed), (&[mm(22, 20), mm(18, 20)][..], true));
+        assert!(circle.arcs.len() == 2 && circle.arcs.iter().all(|half| half.center == mm(20, 20)));
+        let back = silk(&imported.project, Side::Back);
+        assert_eq!(back.len(), 3, "{back:?}");
+        let shaped = |closed: bool, filled: bool| back.iter().find(|drawing| (drawing.closed, drawing.filled) == (closed, filled)).unwrap();
+        let (rectangle, disc, chorded) = (shaped(true, false), shaped(true, true), shaped(false, false));
+        assert_eq!((&rectangle.points[..], rectangle.closed), (&[mm(3, 3), mm(5, 3), mm(5, 6), mm(3, 6)][..], true));
+        assert_eq!((disc.stroke_nm, disc.arcs.len()), (None, 0));
+        // No whole-nanometre centre holds this arc's three points within 1 nm.
+        assert!(chorded.arcs.is_empty() && chorded.points.len() > 2);
+        assert_eq!(
+            (chorded.points[0], *chorded.points.last().unwrap()),
+            (Point { x_nm: 620_000, y_nm: 190_000 }, Point { x_nm: 490_000, y_nm: 510_000 })
+        );
+        let count = |imported: &Imported, note: &str| imported.report.notes().find(|(found, _)| *found == note).map_or(0, |(_, count)| count);
+        assert_eq!(count(&imported, "board silkscreen circle converted to chords within 10 µm"), 1);
+        assert_eq!(count(&imported, "board silkscreen arc converted to chords within 10 µm"), 1);
+        assert_eq!(count(&imported, "board silkscreen line left out because its size, position or stroke is outside native limits"), 1);
+
+        let view = imported.project.boards().next().unwrap();
+        let fabricated = view.fabrication().unwrap();
+        let top = &fabricated.files.iter().find(|file| file.name.ends_with("Silkscreen_Top.gbr")).unwrap().contents;
+        for point in [mm(10, 5), mm(10, 7)] {
+            let point = fabricated.origin.frame().to_output(point);
+            assert!(top.contains(&format!("X{}Y{}D0", point.x_nm, point.y_nm)), "{point:?}");
+        }
+        let archive = encode_packed(imported.project.clone()).unwrap();
+        let reopened = decode_packed(&archive).unwrap().project;
+        assert_eq!((&silk(&reopened, Side::Front), &silk(&reopened, Side::Back)), (&front, &back));
+
+        // Curves too small to plot as arcs are chorded, so they can't block the fabrication files.
+        let tiny = read(&format!(
+            r#"(gr_circle (center 5 5) (end 5.0005 5) {stroke} (layer "F.SilkS"))
+            (gr_arc (start 8 8) (mid 8.0005 7.9995) (end 8.001 8) {stroke} (layer "F.SilkS"))
+            (gr_circle (center 12 5) (end 12.001 5) {stroke} (layer "F.SilkS"))"#
+        ));
+        let drawings = silk(&tiny.project, Side::Front);
+        assert_eq!(drawings.iter().map(|drawing| drawing.arcs.len()).sum::<usize>(), 2, "{drawings:?}");
+        assert_eq!(drawings.len(), 3);
+        assert!(tiny.project.boards().next().unwrap().fabrication().is_ok());
+
+        // A board with more shapes than native drawings still imports, its text included.
+        let lines: String =
+            (0..MAX_ITEMS).map(|i| format!(r#"(gr_line (start 1 {0}) (end 2 {0}) {stroke} (layer "F.SilkS"))"#, i as f64 / 20. + 1.)).collect();
+        let full = read(&format!(r#"{lines}(gr_text "OK" (at 10 10) (layer "F.SilkS") (effects (font (size 1 1))))"#));
+        let drawings = full.project.boards().next().unwrap().drawings();
+        assert_eq!(drawings.len(), MAX_ITEMS);
+        assert!(drawings.iter().any(|drawing| drawing.text.is_some()));
+        // The outline and the text take two places.
+        assert_eq!(count(&full, "board silkscreen line left out because the board drawing limit was reached"), 2);
     }
 
     /// A final line outside native bounds must not leave a misleading partial label.
@@ -4709,6 +4939,37 @@ mod tests {
         assert!(!partial.report.notes().any(|(note, _)| note.contains("native refill matches")));
     }
 
+    /// A negligible hole in a source keepout, board-level or in a footprint, is filled in with a
+    /// note, so the protected area is imported whole; a real hole beside it is kept.
+    #[test]
+    fn imported_keepouts_survive_a_negligible_hole() {
+        for tiny in ["(xy 15 5) (xy 15.0005 5) (xy 15.0005 5.0005) (xy 15 5.0005)", "(xy 15 5) (xy 15.000002 5) (xy 15 5.000002)"] {
+            let rules = "(keepout (tracks allowed) (vias allowed) (pads allowed) (copperpour not_allowed) (footprints allowed))";
+            let rings = format!(
+                "(polygon (pts (xy 14 4) (xy 20 4) (xy 20 11) (xy 14 11))) (polygon (pts {tiny})) (polygon (pts (xy 17 8) (xy 18 8) (xy 18 9) (xy 17 9)))"
+            );
+            let source = format!(
+                r#"{}{OUTLINE}
+                (zone (net 0) (layer "F.Cu") (name "Board area") {rules} {rings})
+                (footprint "Original:RuleArea" (layer "F.Cu") (at 12 12) (attr board_only) (property "Reference" "H1")
+                  (zone (net 0) (layer "F.Cu") (name "Part area") {rules} {rings})))"#,
+                ROUTED_BOARD.strip_suffix(')').unwrap()
+            );
+            let imported = import(super::super::import(SCHEMATIC, "Negligible hole").unwrap(), &source).unwrap();
+            let notes: Vec<_> = imported.report.notes().map(|(note, _)| note.to_owned()).collect();
+            for name in ["\"Board area\"", "\"H1\" rule area 1"] {
+                assert!(notes.iter().any(|note| note.contains(name) && note.contains("a hole smaller than 1 µm² was filled in")), "{notes:?}");
+                assert!(!notes.iter().any(|note| note.contains(name) && note.contains("keepout left out")), "{notes:?}");
+            }
+            let bytes = crate::persistence::encode_packed(imported.project).unwrap();
+            let project = crate::persistence::decode_packed(&bytes).unwrap().project;
+            let [keepout] = project.boards().next().unwrap().pour_keepouts() else { panic!("expected the board keepout") };
+            assert_eq!((keepout.points.len(), keepout.holes.len()), (4, 1));
+            let area = project.board.definitions.values().find_map(|definition| definition.rule_areas.first()).unwrap();
+            assert_eq!((area.boundary.len(), area.holes.len()), (4, 1));
+        }
+    }
+
     #[test]
     fn footprint_rule_area_keeps_its_opening_and_moves_with_the_footprint() {
         use crate::board::padstack::CopperSelector;
@@ -4836,6 +5097,8 @@ mod tests {
             mode: Mode::Highlight,
             merge_same_net: false,
             fixed: Vec::new(),
+            replacements: Vec::new(),
+            via_moves: Vec::new(),
             head: point(8_000_000, 8_300_000),
             target: point(11_000_000, 8_300_000),
             layer: layers[0],
@@ -5070,6 +5333,72 @@ mod tests {
             (pad "" smd circle (at 0 0) (size 1 1) (layers "F.Cu" "F.Mask")))
         (footprint "Original:Logo" (attr board_only) (layer "B.Cu") (at 35 25) (property "Reference" "LOGO1")
             (fp_line (start 0 0) (end 1 2) (stroke (width 0.12) (type solid)) (layer "B.SilkS"))))"#;
+
+    /// A round non-plated hole keeps no mask opening of its own: an opening wider than the drill
+    /// is named in the report, while one the drill removes anyway is not.
+    #[test]
+    fn a_mask_opening_wider_than_a_round_hole_is_reported() {
+        let note = |source: &str| {
+            let imported = import(super::super::import(MECHANICAL_SCHEMATIC, "Mounting").unwrap(), source).unwrap();
+            imported.report.notes().any(|(note, _)| note.contains("mask opening wider than its round non-plated hole"))
+        };
+        assert!(!note(MECHANICAL_BOARD));
+        assert!(note(&MECHANICAL_BOARD.replace("(size 2 2) (drill 2)", "(size 3 3) (drill 2)")));
+        assert!(!note(&MECHANICAL_BOARD.replace("(size 2 2) (drill 2) (layers \"*.Cu\" \"*.Mask\")", "(size 3 3) (drill 2) (layers \"*.Cu\")")));
+    }
+
+    /// Count the wider-mask and dropped-clearance notes after replacing the mounting hole's pad
+    /// size, drill and layers.
+    fn round_hole_mask_notes(hole: &str) -> (usize, usize) {
+        let source = MECHANICAL_BOARD.replace("(size 2 2) (drill 2) (layers \"*.Cu\" \"*.Mask\")", hole);
+        let imported = import(super::super::import(MECHANICAL_SCHEMATIC, "Mounting").unwrap(), &source).unwrap();
+        let count = |text: &str| imported.report.notes().filter(|(note, _)| note.contains(text)).count();
+        (count("mask opening wider than its round non-plated hole"), count("mask or paste clearance on a non-plated hole left out"))
+    }
+
+    /// Without copper, a positive pad mask margin still widens the dropped opening past the drill.
+    #[test]
+    fn a_copperless_round_hole_with_a_positive_mask_margin_is_reported() {
+        assert_eq!(round_hole_mask_notes("(size 2 2) (drill 2) (layers \"*.Mask\") (solder_mask_margin 0.1)"), (1, 0));
+        assert_eq!(round_hole_mask_notes("(size 2 2) (drill 2) (layers \"*.Mask\")"), (0, 0));
+    }
+
+    /// A negative mask margin that shrinks a wider pad back to the drill leaves nothing to report.
+    #[test]
+    fn a_negative_mask_margin_that_shrinks_the_opening_to_the_drill_is_not_reported() {
+        assert_eq!(round_hole_mask_notes("(size 3 3) (drill 2) (layers \"*.Mask\") (solder_mask_margin -0.5)"), (0, 0));
+        assert_eq!(round_hole_mask_notes("(size 3 3) (drill 2) (layers \"*.Cu\" \"*.Mask\") (solder_mask_margin -0.5)"), (0, 1));
+    }
+
+    /// With copper, the clearance note already names a dropped margin, so it is not repeated.
+    #[test]
+    fn a_copper_round_hole_reports_its_dropped_mask_margin_once() {
+        assert_eq!(round_hole_mask_notes("(size 2 2) (drill 2) (layers \"*.Cu\" \"*.Mask\") (solder_mask_margin 0.1)"), (0, 1));
+        assert_eq!(round_hole_mask_notes("(size 3 3) (drill 2) (layers \"*.Cu\" \"*.Mask\") (solder_mask_margin 0.1)"), (1, 1));
+    }
+
+    /// Count the wider-mask notes after replacing the mounting hole's shape, size, drill and layers.
+    fn shaped_round_hole_mask_notes(hole: &str) -> usize {
+        let source = MECHANICAL_BOARD.replace("circle (at -2 1 90) (size 2 2) (drill 2) (layers \"*.Cu\" \"*.Mask\")", hole);
+        let imported = import(super::super::import(MECHANICAL_SCHEMATIC, "Mounting").unwrap(), &source).unwrap();
+        imported.report.notes().filter(|(note, _)| note.contains("mask opening wider than its round non-plated hole")).count()
+    }
+
+    /// A square opening as wide as the drill reaches past it at the corners, while a circle does not.
+    #[test]
+    fn a_rectangular_mask_opening_as_wide_as_a_round_hole_is_reported() {
+        assert_eq!(shaped_round_hole_mask_notes("rect (at -2 1 90) (size 2 2) (drill 2) (layers \"*.Cu\" \"*.Mask\")"), 1);
+        assert_eq!(shaped_round_hole_mask_notes("circle (at -2 1 90) (size 2 2) (drill 2) (layers \"*.Cu\" \"*.Mask\")"), 0);
+    }
+
+    /// Corner rounding that keeps the opening inside the drill leaves nothing to report, though the
+    /// same square with sharp corners would reach past it.
+    #[test]
+    fn a_rounded_rectangle_mask_opening_inside_a_round_hole_is_not_reported() {
+        let rounded = "roundrect (at -2 1 90) (size 1.6 1.6) (drill 2) (roundrect_rratio 0.25) (layers \"*.Cu\" \"*.Mask\")";
+        assert_eq!(shaped_round_hole_mask_notes(rounded), 0);
+        assert_eq!(shaped_round_hole_mask_notes("rect (at -2 1 90) (size 1.6 1.6) (drill 2) (layers \"*.Cu\" \"*.Mask\")"), 1);
+    }
 
     /// Preserve two independent user layers, private text, solid fills and an ordinary footprint arc.
     #[test]

@@ -226,6 +226,7 @@ fn describe(dialog: &Dialog) -> Option<Description> {
         Dialog::WireCleanup(edit) => ("wire_cleanup", Some("Clean Up Wires"), owned(edit.dismiss_target())),
         Dialog::ReplaceText(edit) => ("replace_text", Some("Find and Replace"), owned(edit.dismiss_target())),
         Dialog::LabelPins(edit) => ("label_pins", Some("Label Pins"), owned(edit.dismiss_target())),
+        Dialog::UnitSwap(edit) => ("unit_swap", Some("Swap Unit"), owned(edit.dismiss_target())),
         Dialog::NetLabel(_) => ("net_label", None, fixed("net_label_properties:cancel")),
         Dialog::Text(_) => ("text", None, fixed("sheet_text_properties:cancel")),
         Dialog::Footprint(_) => ("footprint_assignment", Some("Assign Footprint"), fixed("footprint_assignment:close")),
@@ -310,6 +311,8 @@ fn describe(dialog: &Dialog) -> Option<Description> {
         Dialog::Agent { .. } => ("agent", None, fixed(dialog_target!("agent", "cancel"))),
         #[cfg(not(target_arch = "wasm32"))]
         Dialog::Updates => ("updates", Some(crate::desktop_update::TITLE), fixed(crate::desktop_update::CLOSE)),
+        #[cfg(not(target_arch = "wasm32"))]
+        Dialog::MenuEntry => ("menu_entry", Some(crate::menu_entry::TITLE), fixed(crate::menu_entry::CLOSE)),
         Dialog::About => ("about", Some("About PCBCraft"), fixed(dialog_target!("about", "close"))),
     })
 }
@@ -447,7 +450,8 @@ mod tests {
             | Dialog::AddConnection(_)
             | Dialog::ArchiveFolder { .. }
             | Dialog::LocalMcp { .. }
-            | Dialog::Updates => Checked::Constructed,
+            | Dialog::Updates
+            | Dialog::MenuEntry => Checked::Constructed,
             Dialog::Preferences(_)
             | Dialog::ComponentTable(_)
             | Dialog::Variants(_)
@@ -483,6 +487,7 @@ mod tests {
             | Dialog::ReplaceText(_)
             | Dialog::DetachBranch(_)
             | Dialog::LabelPins(_)
+            | Dialog::UnitSwap(_)
             | Dialog::Footprint(_)
             | Dialog::BoardColor(_)
             | Dialog::Zone(_)
@@ -550,6 +555,8 @@ mod tests {
             Dialog::LibraryReplace(crate::library_editors::placed::Replacement::for_test()),
         ];
         dialogs.push(Dialog::Updates);
+        #[cfg(not(target_arch = "wasm32"))]
+        dialogs.push(Dialog::MenuEntry);
         #[cfg(not(target_arch = "wasm32"))]
         dialogs.extend([
             Dialog::KiCadImport(crate::kicad_import_ui::Status::Failed("Unreadable file".into())),

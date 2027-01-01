@@ -1,4 +1,4 @@
-//! Move default footprint references clear of pads, other references and the board edge.
+//! Move default footprint references clear of pads, open vias, other references and the board edge.
 //!
 //! `pcb.tidy_footprint_references` is an explicit, undoable edit. It never runs during placement,
 //! so opening or saving an existing project keeps every reference where it was. For each addressed
@@ -34,14 +34,16 @@ impl Side {
     const ORDER: [Self; 4] = [Self::Above, Self::Below, Self::Left, Self::Right];
 }
 
-/// One copper land or printed reference that a reference must not cover.
+/// One pad, open via or printed reference that a reference must not cover.
 struct Obstacle {
     /// The placement the obstacle belongs to, so a footprint's own reference is not an obstacle.
-    footprint: String,
+    /// `None` for a via.
+    footprint: Option<String>,
     /// Front (`false`) or back (`true`) side; `None` for a through-hole land on both sides.
     bottom: Option<bool>,
     area: Box2,
-    pad: bool,
+    /// A pad or via, which a reference keeps the silkscreen clearance from; otherwise a reference.
+    land: bool,
 }
 
 /// Whether two boxes share interior area. Touching edges do not count.
@@ -88,6 +90,18 @@ fn body(footprint: &FootprintView<'_>) -> Box2 {
 /// The copper extent of every land of one pad across all layers; a center-only marker has none.
 fn pad_area(pad: &super::super::view::PadView) -> Option<Box2> {
     bound(pad.copper_lands().flat_map(|land| land.bounds_points())).or_else(|| bound(pad.copper.into_iter().flatten()))
+}
+
+/// The vias left open in the solder mask, one obstacle for each face where DRC and fabrication
+/// see the opening. A via under solder mask on a face doesn't keep references away from it.
+fn open_vias(board: super::super::view::BoardView<'_>) -> impl Iterator<Item = Obstacle> + '_ {
+    board.vias().iter().flat_map(move |via| {
+        [false, true].into_iter().filter_map(move |bottom| {
+            let open = board.via_on_face(via, bottom) && board.via_protection(via).is_some_and(|protection| protection.opens_mask(bottom));
+            let area = inflate([via.at.x_nm, via.at.y_nm, via.at.x_nm, via.at.y_nm], (via.diameter_nm + 1) / 2);
+            open.then_some(Obstacle { footprint: None, bottom: Some(bottom), area, land: true })
+        })
+    })
 }
 
 /// Undo the footprint's rotation and side mirroring for a board-space displacement, giving the
@@ -144,8 +158,9 @@ struct Scene {
 
 impl Scene {
     /// Whether a reference of `footprint` on the given side may occupy `area`: inside the board
-    /// outline (not in a concave notch or cutout) without crossing it, at least `gap` from every same-side or through-hole land
-    /// (including the footprint's own), and not covering another same-side reference.
+    /// outline (not in a concave notch or cutout) without crossing it, at least `gap` from every
+    /// same-side or through-hole pad (including the footprint's own) and every via open on that
+    /// side, and not covering another same-side reference.
     fn clear(&self, footprint: &str, bottom: bool, area: Box2) -> bool {
         if let Some(edge) = self.edge_bounds
             && (area[0] < edge[0] || area[1] < edge[1] || area[2] > edge[2] || area[3] > edge[3])
@@ -164,15 +179,15 @@ impl Scene {
         }
         !self.obstacles.iter().any(|obstacle| {
             obstacle.bottom.is_none_or(|side| side == bottom)
-                && (obstacle.pad || obstacle.footprint != footprint)
-                && overlaps(area, if obstacle.pad { inflate(obstacle.area, self.gap) } else { obstacle.area })
+                && (obstacle.land || obstacle.footprint.as_deref() != Some(footprint))
+                && overlaps(area, if obstacle.land { inflate(obstacle.area, self.gap) } else { obstacle.area })
         })
     }
 }
 
 impl Session {
-    /// Re-place default references of `footprints` clear of pads, other references and the board
-    /// edge, publishing the result as one undo step. See [`tidied`] for the selection rules. An
+    /// Re-place default references of `footprints` clear of pads, open vias, other references and the
+    /// board edge, publishing the result as one undo step. See [`tidied`] for the selection rules. An
     /// accepted request that moves nothing creates no undo step.
     pub(crate) fn tidy_footprint_references(&mut self, params: &Value) -> Result<(), CommandError> {
         self.check_revision(params)?;
@@ -223,13 +238,15 @@ fn tidied(
         for pad in &view.pads {
             if let Some(area) = pad_area(pad) {
                 let bottom = (!pad.through_hole).then_some(view.bottom);
-                scene.obstacles.push(Obstacle { footprint: view.id.clone(), bottom, area, pad: true });
+                scene.obstacles.push(Obstacle { footprint: Some(view.id.clone()), bottom, area, land: true });
             }
         }
         if let Some(area) = ink(view.graphics.iter().filter(|graphic| graphic.reference)) {
-            scene.obstacles.push(Obstacle { footprint: view.id.clone(), bottom: Some(view.bottom), area, pad: false });
+            scene.obstacles.push(Obstacle { footprint: Some(view.id.clone()), bottom: Some(view.bottom), area, land: false });
         }
     }
+
+    scene.obstacles.extend(open_vias(board));
 
     let mut next = project.clone();
     let mut changed = false;
@@ -263,7 +280,7 @@ fn tidied(
         if !placements[index].valid() {
             return Err(CommandError::InvalidParams("footprint reference offset is outside the local coordinate range".into()));
         }
-        for obstacle in scene.obstacles.iter_mut().filter(|obstacle| !obstacle.pad && obstacle.footprint == view.id) {
+        for obstacle in scene.obstacles.iter_mut().filter(|obstacle| !obstacle.land && obstacle.footprint.as_deref() == Some(view.id.as_str())) {
             obstacle.area = area;
         }
         changed = true;

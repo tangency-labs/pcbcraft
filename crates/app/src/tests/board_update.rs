@@ -1274,3 +1274,377 @@ fn selective_apply_long_checkbox_row_wraps_and_toggles() {
     h.get_by_label(&long_label);
     assert!(h.query_by_label(short_label).is_none());
 }
+
+/// A collapsed limit draft explains why Apply is disabled. Use the same named controls as live MCP.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn removal_limit_draft_stays_visible_until_saved() {
+    use super::assembly_export::live_click;
+
+    let mut h = fixture(true);
+    edit(&mut h, pcbcraft_engine::INITIALIZE_UPDATE_BASELINE, json!({}));
+    let symbol = h.state().session.project().unwrap().symbols()[0].id();
+    edit(&mut h, pcbcraft_engine::DELETE_SYMBOL, json!({"symbol":symbol}));
+    let ctx = h.ctx.clone();
+    h.state_mut().live_control = Some(crate::live_control::LiveControl::start(&ctx).unwrap());
+    h.state_mut().automation.observing = true;
+    open(&mut h);
+    assert!(!h.get_by_label("Update PCB").accesskit_node().is_disabled());
+    let toggle = "board_update:removal_limit";
+    live_click(&mut h, toggle);
+    live_click(&mut h, "board_update:limit_value");
+    h.key_press_modifiers(Modifiers::COMMAND, Key::A);
+    h.run();
+    h.event(egui::Event::Text("20".into()));
+    h.run();
+    live_click(&mut h, toggle);
+    let warning = "Unsaved limit. Open Removal limit to save a new value or re-enter 10.";
+    h.get_by_label(warning);
+    assert!(h.query_by_label("Save removal limit").is_none());
+    assert!(h.get_by_label("Update PCB").accesskit_node().is_disabled());
+    assert_eq!(h.state().session.cached_board_update().unwrap().removal_safety.limit, 10);
+    live_click(&mut h, toggle);
+    live_click(&mut h, "board_update:save_limit");
+    assert_eq!(h.state().session.cached_board_update().unwrap().removal_safety.limit, 20);
+    assert!(h.query_by_label(warning).is_none());
+    assert!(!h.get_by_label("Update PCB").accesskit_node().is_disabled());
+}
+
+/// Require explicit confirmation in a short host and clear it after changing checked rows.
+#[test]
+fn over_limit_removals_require_fresh_dialog_confirmation() {
+    let mut h = fixture(true);
+    let session = &mut h.state_mut().session;
+    let package = session.project().unwrap().footprint_catalog().into_iter().find(|pkg| pkg.id == "resistor-0402").unwrap();
+    for index in 1..12 {
+        session.apply(pcbcraft_engine::PLACE_RESISTOR, &json!({"x_nm":index * 10_000_000,"y_nm":0,"expected_revision":session.revision()})).unwrap();
+        let component = session.project().unwrap().components().last().unwrap().id();
+        session
+            .apply(
+                ASSIGN_FOOTPRINT,
+                &json!({"component":component,"library":package.library,"definition":package.id,
+            "definition_revision":package.revision,"mapping":{"1":"1","2":"2"},"expected_revision":session.revision()}),
+            )
+            .unwrap();
+    }
+    session.apply(pcbcraft_engine::INITIALIZE_UPDATE_BASELINE, &json!({"expected_revision":session.revision()})).unwrap();
+    let symbols: Vec<_> = session.project().unwrap().symbols().iter().take(11).map(|symbol| symbol.id()).collect();
+    for symbol in symbols {
+        session.apply(pcbcraft_engine::DELETE_SYMBOL, &json!({"symbol":symbol,"expected_revision":session.revision()})).unwrap();
+    }
+    let before = session.snapshot().unwrap();
+    let revision = session.revision();
+    h.set_size(egui::vec2(620.0, 650.0));
+    h.run();
+    open(&mut h);
+    let expected = h
+        .state()
+        .session
+        .cached_board_update()
+        .unwrap()
+        .removal_safety
+        .parts
+        .iter()
+        .map(|part| format!("{} ({})", part.reference, part.part_id))
+        .collect::<Vec<_>>();
+    assert_eq!(expected.len(), 11);
+    h.get_by_label(&expected[0]);
+    let confirm = "Confirm part removals";
+    let first = "Remove footprint R1: basic-components / resistor-0402 · r4.";
+    let primary = "Update PCB";
+    h.get_by_label("This update would remove 11 of 12 accepted parts (limit 10). Uncheck removals or confirm to continue.");
+    assert!(h.get_by_label(primary).accesskit_node().is_disabled());
+    h.key_press(Key::Enter);
+    h.run();
+    assert!(Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
+
+    click(&mut h, confirm);
+    h.run();
+    assert!(!h.get_by_label(primary).accesskit_node().is_disabled());
+    click(&mut h, first);
+    h.run();
+    assert!(h.query_by_label(confirm).is_none());
+    assert!(!h.get_by_label(primary).accesskit_node().is_disabled());
+    click(&mut h, first);
+    h.run();
+    assert!(h.get_by_label(primary).accesskit_node().is_disabled());
+    assert_eq!(h.state().session.revision(), revision);
+
+    click(&mut h, confirm);
+    assert!(!h.get_by_label(primary).accesskit_node().is_disabled());
+    h.get_by_label(confirm).focus();
+    h.run();
+    h.key_press(Key::Space);
+    h.run();
+    assert!(h.get_by_label(primary).accesskit_node().is_disabled());
+    h.key_press(Key::Space);
+    h.run();
+    assert!(!h.get_by_label(primary).accesskit_node().is_disabled());
+    click(&mut h, "Place new footprints after updating");
+    click(&mut h, primary);
+    assert_eq!(h.state().session.revision(), revision + 1);
+    assert_eq!(h.state().session.project().unwrap().footprint_assignments().len(), 1);
+}
+
+/// Toggle recovery in a short real dialog, reveal the prior PCB footprint beside the live symbol,
+/// review its selectable row and Apply once.
+#[test]
+fn relink_by_designator_is_an_opt_in_review_in_the_dialog() {
+    let mut h = fixture(true);
+    place_first(&mut h, 3_000_000, 4_000_000);
+    edit(&mut h, pcbcraft_engine::INITIALIZE_UPDATE_BASELINE, json!({}));
+    let board = h.state().session.project().unwrap().board_target().unwrap();
+    let footprint = h.state().session.project().unwrap().board_view(board).unwrap().footprint_ids().next().unwrap();
+    let old = h.state().session.project().unwrap().symbols()[0].id();
+    edit(&mut h, pcbcraft_engine::DELETE_SYMBOL, json!({"symbol":old}));
+    edit(&mut h, pcbcraft_engine::PLACE_RESISTOR, json!({"x_nm":0,"y_nm":0}));
+    let symbol = h.state().session.project().unwrap().symbols()[0].id();
+    edit(&mut h, pcbcraft_engine::SET_SYMBOL_FIELDS, json!({"symbol":symbol,"reference":"R1","value":"1k"}));
+    let (schematic, pcb) = {
+        let app = h.state_mut();
+        let schematic = app.views.active.id();
+        let pcb = app.views.open_beside(schematic).unwrap();
+        app.views.switch_workspace(pcb, Workspace::Board, &app.session);
+        (schematic, pcb)
+    };
+    h.set_size(egui::vec2(1150.0, 570.0));
+    h.run();
+    let before = h.state().session.revision();
+    let snapshot = h.state().session.snapshot().unwrap();
+    open(&mut h);
+    let ordinary = h.state().session.cached_board_update().unwrap().plan_token;
+    click(&mut h, "Relink by designator");
+    let relink_plan = h.state().session.cached_board_update().unwrap().plan_token;
+    assert_ne!(relink_plan, ordinary);
+    assert_eq!(h.state().session.revision(), before);
+    let row = "Relink footprint for R1: basic-components / resistor-0402 · r4.";
+    click(&mut h, "Reveal affected parts");
+    h.get_by_label_contains("PCB  X 3.00  Y 4.00 mm");
+    assert!(h.query_by_label_contains("Not placed on PCB").is_none());
+    {
+        let app = h.state();
+        assert_eq!(app.views.board_highlight_for(pcb, &app.session), [footprint.clone()].into());
+        assert_eq!(app.views.highlight_for(schematic, &app.session).single_symbol(), Some(symbol.as_str()));
+        assert!(app.views.view(pcb).unwrap().board.selection.is_empty());
+        assert!(app.views.view(schematic).unwrap().schematic.selection.is_empty());
+        assert_eq!(app.session.cached_board_update().unwrap().plan_token, relink_plan);
+        assert_eq!(app.session.revision(), before);
+        assert!(Arc::ptr_eq(&snapshot, &app.session.snapshot().unwrap()));
+    }
+    click(&mut h, row);
+    assert!(h.get_by_label("Update PCB").accesskit_node().is_disabled());
+    click(&mut h, row);
+    click(&mut h, "Place new footprints after updating");
+    click(&mut h, "Update PCB");
+    assert_eq!(h.state().session.revision(), before + 1);
+    assert_eq!(h.state().session.project().unwrap().boards().next().unwrap().footprints().count(), 1);
+    // After Apply, Reveal resolves the actual current placement under the new part ID.
+    click(&mut h, row);
+    h.get_by_label_contains("PCB  X 3.00  Y 4.00 mm");
+    let app = h.state();
+    assert_eq!(app.views.board_highlight_for(pcb, &app.session), [footprint].into());
+    assert_eq!(app.views.highlight_for(schematic, &app.session).single_symbol(), Some(symbol.as_str()));
+}
+
+/// Relink Reveal covers placed, unplaced, detail and net rows before Apply, and current state after Apply.
+#[test]
+fn relink_reveal_resolves_placed_unplaced_detail_and_net_rows() {
+    let mut h = fixture(true);
+    add_assigned_resistor(&mut h);
+    place_first(&mut h, 3_000_000, 4_000_000);
+    edit(&mut h, pcbcraft_engine::INITIALIZE_UPDATE_BASELINE, json!({}));
+    let board = h.state().session.project().unwrap().board_target().unwrap();
+    let footprint = h.state().session.project().unwrap().board_view(board).unwrap().footprint_ids().next().unwrap();
+    let old: Vec<_> = h.state().session.project().unwrap().symbols().iter().map(|s| s.id()).collect();
+    for id in old {
+        edit(&mut h, pcbcraft_engine::DELETE_SYMBOL, json!({"symbol":id}));
+    }
+    edit(&mut h, pcbcraft_engine::PLACE_RESISTOR, json!({"x_nm":0,"y_nm":0}));
+    let r1 = h.state().session.project().unwrap().symbols().last().unwrap().id();
+    edit(&mut h, pcbcraft_engine::SET_SYMBOL_FIELDS, json!({"symbol":r1,"reference":"R1","value":"1k"}));
+    edit(&mut h, pcbcraft_engine::PLACE_RESISTOR, json!({"x_nm":20_000_000,"y_nm":0}));
+    let r2 = h.state().session.project().unwrap().symbols().last().unwrap().id();
+    edit(&mut h, pcbcraft_engine::SET_SYMBOL_FIELDS, json!({"symbol":r2,"reference":"R2","value":"1k"}));
+    edit(&mut h, pcbcraft_engine::CONNECT_PINS, json!({"from":{"symbol":r1,"terminal":"1"},"to":{"symbol":r2,"terminal":"1"}}));
+    let (schematic, pcb) = {
+        let app = h.state_mut();
+        let schematic = app.views.active.id();
+        let pcb = app.views.open_beside(schematic).unwrap();
+        app.views.switch_workspace(pcb, Workspace::Board, &app.session);
+        (schematic, pcb)
+    };
+    h.run();
+    let before = h.state().session.revision();
+    let snapshot = h.state().session.snapshot().unwrap();
+    open(&mut h);
+    click(&mut h, "Relink by designator");
+    let relink_plan = h.state().session.cached_board_update().unwrap().plan_token;
+    let r1_row = "Relink footprint for R1: basic-components / resistor-0402 · r4.";
+    let r2_row = "Relink footprint for R2: basic-components / resistor-0603 · r4.";
+    let r1_detail = "Previous footprint for R1: basic-components / resistor-0402 · r4. Previous mapping: Pin 1 → pad 1, Pin 2 → pad 2.";
+    let net_row = {
+        let preview = h.state().session.cached_board_update().unwrap();
+        let net = &preview.changes.added_nets[0];
+        let name = net.display_name.as_deref().unwrap_or("Unresolved net");
+        let terminals = net
+            .terminals
+            .iter()
+            .map(|terminal| format!("{}.{}", preview.component(terminal.component).unwrap().reference, terminal.terminal))
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!("Update connections — {name}: {terminals}.")
+    };
+    let reveal_for = |h: &mut Harness<'_, PcbApp>, label: &str| {
+        let row_y = h.get_by_label(label).rect().center().y;
+        h.query_all_by_label("Reveal affected parts")
+            .find(|node| (node.rect().center().y - row_y).abs() < 4.0)
+            .expect("reveal button beside row")
+            .click();
+        h.run();
+    };
+
+    // Unplaced relink keeps Not placed on PCB with no PCB footprint highlight.
+    reveal_for(&mut h, r2_row);
+    h.get_by_label_contains("Not placed on PCB");
+    assert!(h.query_by_label_contains("PCB  X 3.00  Y 4.00 mm").is_none());
+    {
+        let app = h.state();
+        assert!(app.views.board_highlight_for(pcb, &app.session).is_empty());
+        assert_eq!(app.views.highlight_for(schematic, &app.session).single_symbol(), Some(r2.as_str()));
+        assert_eq!(app.session.cached_board_update().unwrap().plan_token, relink_plan);
+    }
+
+    // Detail row on the placed relink resolves its prior physical placement.
+    click(&mut h, r1_detail);
+    h.get_by_label_contains("PCB  X 3.00  Y 4.00 mm");
+    assert!(h.query_by_label_contains("Not placed on PCB").is_none());
+    {
+        let app = h.state();
+        assert_eq!(app.views.board_highlight_for(pcb, &app.session), [footprint.clone()].into());
+        assert_eq!(app.views.highlight_for(schematic, &app.session).single_symbol(), Some(r1.as_str()));
+    }
+
+    // Net row referencing both placed and unplaced relinks reveals both sides accurately.
+    reveal_for(&mut h, &net_row);
+    h.get_by_label_contains("PCB  X 3.00  Y 4.00 mm");
+    h.get_by_label_contains("Not placed on PCB");
+    {
+        let app = h.state();
+        assert_eq!(app.views.board_highlight_for(pcb, &app.session), [footprint.clone()].into());
+        assert_eq!(app.views.highlight_for(schematic, &app.session).symbols, [r1.clone(), r2.clone()].into());
+        assert_eq!(app.session.cached_board_update().unwrap().plan_token, relink_plan);
+        assert_eq!(app.session.revision(), before);
+        assert!(Arc::ptr_eq(&snapshot, &app.session.snapshot().unwrap()));
+    }
+
+    // Apply and verify post-Apply Reveal uses actual current placements.
+    click(&mut h, "Place new footprints after updating");
+    click(&mut h, "Update PCB");
+    assert_eq!(h.state().session.revision(), before + 1);
+    click(&mut h, r1_row);
+    h.get_by_label_contains("PCB  X 3.00  Y 4.00 mm");
+    assert_eq!(h.state().views.board_highlight_for(pcb, &h.state().session), [footprint].into());
+    assert_eq!(h.state().views.highlight_for(schematic, &h.state().session).single_symbol(), Some(r1.as_str()));
+    click(&mut h, r2_row);
+    h.get_by_label_contains("Not placed on PCB");
+    assert!(h.state().views.board_highlight_for(pcb, &h.state().session).is_empty());
+    assert_eq!(h.state().views.highlight_for(schematic, &h.state().session).single_symbol(), Some(r2.as_str()));
+}
+
+/// After a partial Apply, a skipped relink still reveals the footprint held by its prior part ID,
+/// while an accepted one reveals its footprint through the new ID.
+#[test]
+fn relink_reveal_after_partial_apply_locates_skipped_footprints() {
+    for blocked in [false, true] {
+        let mut h = fixture(true);
+        add_assigned_resistor(&mut h);
+        place_first(&mut h, 3_000_000, 4_000_000);
+        let second = h.state().session.project().unwrap().components().last().unwrap().id();
+        edit(&mut h, PLACE_ASSIGNED_FOOTPRINT, json!({"component":second,"x_nm":20_000_000,"y_nm":4_000_000}));
+        edit(&mut h, pcbcraft_engine::INITIALIZE_UPDATE_BASELINE, json!({}));
+        let board = h.state().session.project().unwrap().board_target().unwrap();
+        let footprint_at = |h: &Harness<'_, PcbApp>, x_nm: i64| {
+            let view = h.state().session.project().unwrap().board_view(board).unwrap();
+            view.footprint_ids().find(|id| view.footprint_anchor(id).is_some_and(|at| at.x_nm == x_nm)).unwrap()
+        };
+        let [first_footprint, second_footprint] = [3_000_000, 20_000_000].map(|x| footprint_at(&h, x));
+        let old: Vec<_> = h.state().session.project().unwrap().symbols().iter().map(|s| s.id()).collect();
+        for id in old {
+            edit(&mut h, pcbcraft_engine::DELETE_SYMBOL, json!({"symbol":id}));
+        }
+        let place = |h: &mut Harness<'_, PcbApp>, reference: &str, x_nm: i64, y_nm: i64| {
+            edit(h, pcbcraft_engine::PLACE_RESISTOR, json!({"x_nm":x_nm,"y_nm":y_nm}));
+            let symbol = h.state().session.project().unwrap().symbols().last().unwrap().id();
+            edit(h, pcbcraft_engine::SET_SYMBOL_FIELDS, json!({"symbol":symbol,"reference":reference,"value":"1k"}));
+            symbol
+        };
+        let r1 = place(&mut h, "R1", 0, 0);
+        let r2 = place(&mut h, "R2", 0, 40_000_000);
+        // A connection to a part without a footprint blocks R1's relink with it.
+        let r3 = blocked.then(|| {
+            let r3 = place(&mut h, "R3", 20_000_000, 0);
+            edit(&mut h, pcbcraft_engine::CONNECT_PINS, json!({"from":{"symbol":r1,"terminal":"1"},"to":{"symbol":r3,"terminal":"1"}}));
+            r3
+        });
+        let (schematic, pcb) = {
+            let app = h.state_mut();
+            let schematic = app.views.active.id();
+            let pcb = app.views.open_beside(schematic).unwrap();
+            app.views.switch_workspace(pcb, Workspace::Board, &app.session);
+            (schematic, pcb)
+        };
+        h.run();
+        open(&mut h);
+        click(&mut h, "Relink by designator");
+        let r1_row = "Relink footprint for R1: basic-components / resistor-0402 · r4.";
+        let r2_row = "Relink footprint for R2: basic-components / resistor-0603 · r4.";
+        let net_row = {
+            let preview = h.state().session.cached_board_update().unwrap();
+            let choice = |reference: &str| {
+                let row = preview.changes.components.iter().position(|change| preview.component(change.component()).unwrap().reference == reference);
+                preview.change_choices[row.unwrap()]
+            };
+            assert_eq!(choice("R1").blocked_by.is_some(), blocked);
+            assert!(choice("R2").blocked_by.is_none());
+            assert_ne!(choice("R1").id, choice("R2").id);
+            blocked.then(|| {
+                let net = preview.changes.added_nets.iter().find(|net| net.terminals.len() == 2).unwrap();
+                format!("Update connections — {}: R1.1, R3.1.", net.display_name.as_deref().unwrap())
+            })
+        };
+        if !blocked {
+            click(&mut h, r1_row);
+        }
+        click(&mut h, "Place new footprints after updating");
+        let before = h.state().session.revision();
+        click(&mut h, "Update PCB");
+        assert_eq!(h.state().session.revision(), before + 1);
+        h.get_by_label("PCB updated.");
+        assert_eq!([3_000_000, 20_000_000].map(|x| footprint_at(&h, x)), [first_footprint.clone(), second_footprint.clone()]);
+
+        // The skipped action and detail rows pair the live symbol with its retained footprint.
+        for label in [r1_row, "Previous footprint for R1: basic-components / resistor-0402 · r4. Previous mapping: Pin 1 → pad 1, Pin 2 → pad 2."]
+        {
+            click(&mut h, label);
+            h.get_by_label_contains("PCB  X 3.00  Y 4.00 mm");
+            assert!(h.query_by_label_contains("Not placed on PCB").is_none());
+            let app = h.state();
+            assert_eq!(app.views.board_highlight_for(pcb, &app.session), [first_footprint.clone()].into());
+            assert_eq!(app.views.highlight_for(schematic, &app.session).single_symbol(), Some(r1.as_str()));
+        }
+        // A skipped connection resolves each end separately.
+        if let (Some(net_row), Some(r3)) = (net_row, r3) {
+            click(&mut h, &net_row);
+            h.get_by_label_contains("PCB  X 3.00  Y 4.00 mm");
+            h.get_by_label_contains("Not placed on PCB");
+            let app = h.state();
+            assert_eq!(app.views.board_highlight_for(pcb, &app.session), [first_footprint].into());
+            assert_eq!(app.views.highlight_for(schematic, &app.session).symbols, [r1, r3].into());
+        }
+        click(&mut h, r2_row);
+        h.get_by_label_contains("PCB  X 20.00  Y 4.00 mm");
+        let app = h.state();
+        assert_eq!(app.views.board_highlight_for(pcb, &app.session), [second_footprint].into());
+        assert_eq!(app.views.highlight_for(schematic, &app.session).single_symbol(), Some(r2.as_str()));
+    }
+}

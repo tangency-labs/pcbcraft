@@ -224,6 +224,7 @@ fn block_scope(fragment: &mut Fragment) -> Result<(), CommandError> {
     check_block_assets(fragment)?;
     let project = Arc::make_mut(&mut fragment.project);
     project.design_rules = Arc::default();
+    project.schematic_directives = Arc::default();
     project.net_classes = Arc::default();
     project.parameters = Arc::default();
     project.assembly_profiles = Arc::default();
@@ -241,7 +242,8 @@ fn block_scope(fragment: &mut Fragment) -> Result<(), CommandError> {
 }
 
 /// Capture the selected content or an entire closed sheet subtree without a board owner.
-/// Reject partial packages rather than duplicating a subset of their placed units.
+/// Reject partial packages rather than duplicating a subset of their placed units, and a
+/// selection holding buses or bus entries that would stay on the block's flat root.
 fn capture(project: &Project, params: &Value) -> Result<CapturedBlock, CommandError> {
     let mut fragment = if let Some(items) = params.get("items") {
         let items = Selection::parse(items).ok_or_else(|| invalid("invalid block selection"))?;
@@ -269,6 +271,9 @@ fn capture(project: &Project, params: &Value) -> Result<CapturedBlock, CommandEr
     let wrapped = params.get("items").is_none() || !fragment.project.labels.is_empty();
     if wrapped {
         wrap(&mut fragment)?;
+    } else if !fragment.project.buses.is_empty() || !fragment.project.bus_entries.is_empty() {
+        // An unwrapped block's root is pasted flat, and a stored root may not hold bus drawings.
+        return Err(invalid("A block captured from a selection cannot hold buses or bus entries; capture the whole sheet instead"));
     }
     let source_pages = check_capture_groups(project, &fragment.project, wrapped)?;
     Ok(CapturedBlock { fragment, source_pages })
@@ -334,6 +339,7 @@ impl BlockDocument {
             || !root.assembly_profiles.is_empty()
             || !root.assembly_variants.is_empty()
             || !root.design_rules().is_empty()
+            || !root.schematic_directives().is_empty()
             || !root.net_classes.definitions.is_empty()
             || !root.parameters.is_empty()
             || !root.lifecycle.is_empty()

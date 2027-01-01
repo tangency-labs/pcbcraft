@@ -213,7 +213,7 @@ impl PcbApp {
         let view = &self.views.active;
         let only = !view.inspection.is_empty()
             && match view.workspace {
-                Workspace::Schematic => view.schematic.tool.is_none() && view.schematic.selection.is_empty() && view.schematic.selected_bus.is_none(),
+                Workspace::Schematic => view.schematic.tool.is_none() && view.schematic.selection.is_empty(),
                 Workspace::Board => {
                     !crate::board_clipboard::busy(&view.board)
                         && view.board.selection.is_empty()
@@ -232,6 +232,7 @@ impl PcbApp {
                     crate::keymap::SCHEMATIC_MOVE,
                     crate::keymap::SCHEMATIC_GRAB,
                     crate::keymap::SCHEMATIC_ROTATE,
+                    crate::keymap::SCHEMATIC_ROTATE_CW,
                     crate::keymap::SCHEMATIC_EDIT,
                     crate::keymap::SCHEMATIC_MIRROR_X,
                     crate::keymap::SCHEMATIC_MIRROR_Y,

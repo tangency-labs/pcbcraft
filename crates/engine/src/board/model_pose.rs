@@ -216,14 +216,19 @@ pub(crate) enum SelectedFootprintModel<'a> {
 }
 
 /// Select the model binding(s) for `footprint` using the shared renderer precedence without
-/// reading STEP geometry or touching disk.
+/// reading STEP geometry or touching disk. When `variant` is supplied, its pinned component
+/// substitution replaces Base for that component without mutating board placement data.
 pub(crate) fn select_footprint_model<'a>(
     project: &'a Project,
     footprint: &Footprint,
     catalog: Option<&Catalog>,
     include_imported: bool,
+    variant: Option<&super::assembly::variants::Variant>,
 ) -> SelectedFootprintModel<'a> {
-    let part = footprint.schematic_owner().and_then(|id| project.components.get(&id)).and_then(|c| c.part.as_ref());
+    let part = footprint
+        .schematic_owner()
+        .and_then(|id| project.components.get(&id))
+        .and_then(|component| variant.and_then(|build| build.substitutions.get(&component.ordinal)).or(component.part.as_ref()));
     let package = part.and_then(|p| p.resolved.definition.packages.get(p.package.as_deref()?));
 
     match package.and_then(|pkg| pkg.model.as_ref()) {
@@ -501,7 +506,7 @@ pub(crate) fn resolve_footprint_model(project: &Project, footprint: &Footprint, 
         None => (None, Some("declare the finished board thickness in Board Setup to compute the bottom-side world pose".into())),
     };
 
-    match select_footprint_model(project, footprint, catalog, true) {
+    match select_footprint_model(project, footprint, catalog, true, None) {
         SelectedFootprintModel::NoBody => base(ModelBindingStatus::NoBody),
         SelectedFootprintModel::Unbound => base(ModelBindingStatus::Unbound),
         SelectedFootprintModel::RecordMissing { definition, mode, alignment, reason } => {

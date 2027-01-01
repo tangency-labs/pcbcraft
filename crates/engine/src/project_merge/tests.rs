@@ -788,6 +788,133 @@ fn assembly_variants_of_both_copies_are_kept() {
     assert_eq!(variants, [(first, "Lite"), (second, "Full")]);
 }
 
+/// Package the substitute's STEP body independently on a board-only footprint or a local item.
+fn package_substitute(project: &mut Project, path: &str, index: u64, local: bool) {
+    use crate::{
+        board::{Footprint, definition, footprint_assets::Storage, footprint_assets::default_step},
+        library::sources::inventory::LocalLibrary,
+        schematic::Point,
+    };
+    let mut definition = (*definition::basic_components("resistor-0402").unwrap()).clone();
+    definition.format = definition::CURRENT_FORMAT.into();
+    definition.library = "kicad-import".into();
+    definition.id = format!("shared-{index}");
+    let model = project.substitute_model_records().next().unwrap();
+    default_step::replace(&mut definition.assets, &mut definition.imported_body_models, Some((model, None))).unwrap();
+    definition.assets[0].storage = Storage::Packaged;
+    definition.assets[0].path = path.into();
+    if local {
+        let key = json!({"library":definition.library,"kind":"footprint","id":definition.id,"revision":definition.revision});
+        let items = json!({"format":"pcbcraft-project-library/1","items":[{"key":key,"body":definition}]});
+        project.local_library = Arc::new(LocalLibrary::decode(items.to_string().as_bytes()).unwrap());
+    } else {
+        let id = project.allocation_high_water() + 1;
+        let footprint = Footprint {
+            board_reference: Some(format!("H{index}")),
+            definition: definition.id.clone(),
+            definition_revision: definition.revision,
+            library: Some(definition.library.clone()),
+            mapping: Some(BTreeMap::new()),
+            unconnected_pads: vec!["1".into(), "2".into()],
+            ..Footprint::new(id, 0, 0, Point { x_nm: index as i64 * 5_000_000, y_nm: 0 })
+        };
+        project.numeric_id_high_water = Some(id);
+        let board = Arc::make_mut(&mut project.board);
+        board.definitions.insert(definition.key(), Arc::new(definition));
+        board.append_saved(footprint).unwrap();
+    }
+}
+
+/// Neither edit alone changes project.json. Together they leave only a variant pin, so a
+/// merge must take the same format and retain the same bytes as removing both owners at once.
+#[test]
+fn removing_packaged_owners_upgrades_variant_storage() {
+    for local in [false, true] {
+        let (session, path, _, _) = crate::persistence::embedded_substitution();
+        let mut start = session.snapshot().unwrap();
+        package_substitute(Arc::make_mut(&mut start), &path, 1, false);
+        package_substitute(Arc::make_mut(&mut start), &path, 2, local);
+        let ids: Vec<_> = start.boards().next().unwrap().footprints().map(|fp| fp.id).collect();
+        let base = encode_documents(start).unwrap();
+        assert_eq!(parse(&base).unwrap()[ENTRY_POINT]["format"], "pcbcraft-project/72");
+        let first = edited(&base, |s| apply(s, crate::DELETE_FOOTPRINTS, json!({"footprints":[ids[0]]})));
+        let second = if local {
+            let mut copy = base.clone();
+            copy.remove("library/project-items.json").unwrap();
+            save(&open(&copy))
+        } else {
+            edited(&base, |s| apply(s, crate::DELETE_FOOTPRINTS, json!({"footprints":[ids[1]]})))
+        };
+        assert_eq!(first[ENTRY_POINT], second[ENTRY_POINT]);
+        assert_eq!(parse(&first).unwrap()[ENTRY_POINT]["format"], "pcbcraft-project/72");
+        let expected = edited(&second, |s| apply(s, crate::DELETE_FOOTPRINTS, json!({"footprints":[ids[0]]})));
+        assert_eq!(parse(&expected).unwrap()[ENTRY_POINT]["format"], "pcbcraft-project/90");
+        for (ours, theirs) in [(&first, &second), (&second, &first)] {
+            let merged = merge(&base, ours, theirs, None).unwrap().documents;
+            assert_eq!(merged, expected);
+            let reopened = decode_documents(&merged).unwrap();
+            assert_eq!(reopened.asset_payload(&path), Some(base[&path].as_slice()));
+            assert_eq!(encode_documents(reopened).unwrap(), merged);
+        }
+    }
+}
+
+/// Each copy still pins the substitute part, model and STEP bytes, but their merge does not.
+#[test]
+fn clearing_the_last_substitutions_steps_variant_storage_back() {
+    let (session, path, component, first) = crate::persistence::embedded_substitution();
+    let mut start = session.snapshot().unwrap();
+    let mut other = start.assembly_variants()[0].clone();
+    let second = "11110000-0000-4000-8000-000000000002";
+    other.id = second.parse().unwrap();
+    other.name = "Other".into();
+    Arc::make_mut(&mut Arc::make_mut(&mut start).assembly_variants).push(other);
+    let base = encode_documents(start).unwrap();
+    let clear = |variant: &str| {
+        let params = json!({"component":component,"variant":variant,"substitute":null});
+        edited(&base, |s| apply(s, "project.set_variant_substitution", params))
+    };
+    let (left, right) = (clear(first), clear(second));
+    assert_eq!(left[ENTRY_POINT], right[ENTRY_POINT]);
+    assert_eq!(parse(&left).unwrap()[ENTRY_POINT]["format"], "pcbcraft-project/90");
+    for (ours, theirs) in [(&left, &right), (&right, &left)] {
+        let merged = merge(&base, ours, theirs, None).unwrap().documents;
+        assert_eq!(parse(&merged).unwrap()[ENTRY_POINT]["format"], "pcbcraft-project/72");
+        assert!(!merged.contains_key(&path));
+        assert!(!merged.contains_key("library/models/parts-demo/sub-body.r1.json"));
+        assert!(!merged.contains_key("library/parts/parts-demo/resistor-sub.r1.json"));
+        let reopened = decode_documents(&merged).unwrap();
+        assert_eq!(reopened.assembly_variants().len(), 2);
+        assert!(reopened.assembly_variants().iter().all(|variant| variant.substitutions.is_empty()));
+        assert_eq!(encode_documents(reopened).unwrap(), merged);
+    }
+}
+
+/// A substitute's embedded model from one copy and BOM-only parts from the other need
+/// `pcbcraft-project/90` together, whichever copy is ours.
+#[test]
+fn variant_storage_merges_with_bom_only_parts() {
+    let (session, path, component, variant) = crate::persistence::embedded_substitution();
+    let substituted = save(&session);
+    let base = edited(&substituted, |s| {
+        apply(s, "project.set_variant_substitution", json!({"component":component,"variant":variant,"substitute":null}));
+    });
+    let attach = |documents: &Documents| {
+        let edits = json!({"edits":[{"component":component,"bom_parts":[{"value":"M3 screw","quantity":2}]}]});
+        edited(documents, |s| apply(s, crate::part_instances::SET_FIELDS, edits))
+    };
+    let hardware = attach(&base);
+    let expected = attach(&substituted);
+    assert_eq!(parse(&base).unwrap()[ENTRY_POINT]["format"], "pcbcraft-project/72");
+    assert_eq!(parse(&hardware).unwrap()[ENTRY_POINT]["format"], "pcbcraft-project/88");
+    assert_eq!(parse(&expected).unwrap()[ENTRY_POINT]["format"], "pcbcraft-project/90");
+    for (ours, theirs) in [(&substituted, &hardware), (&hardware, &substituted)] {
+        let merged = merge(&base, ours, theirs, None).unwrap().documents;
+        assert_eq!(merged, expected);
+        assert_eq!(decode_documents(&merged).unwrap().asset_payload(&path), Some(substituted[&path].as_slice()));
+    }
+}
+
 #[test]
 fn a_first_comment_merges_with_a_first_class_drill_limit() {
     let base = base();
@@ -891,6 +1018,67 @@ fn clearing_board_net_sizing_targets_on_both_sides_steps_the_project_format_back
         assert_eq!(merged, edited(before, |session| current(session, "THIRD", two_amps.clone())));
         assert_eq!(parse(&merged).unwrap()[ENTRY_POINT]["format"], "pcbcraft-project/86");
     }
+}
+
+/// Schematic directives need `pcbcraft-project/89` in the merged project too, beside a first
+/// comment from the other copy. When each copy clears a different directive, the header steps back.
+#[test]
+fn schematic_directives_select_the_merged_project_format() {
+    use crate::{
+        directives::{Directive, Entry},
+        net_classes::Property,
+    };
+    let net_of = |session: &Session, name: &str| {
+        let project = session.project().unwrap();
+        let label = project.net_labels().iter().find(|label| label.name == name).unwrap().id;
+        project.net_registry.records.iter().find(|record| record.primary.object == label).unwrap().id
+    };
+    let set = |session: &mut Session, list: Vec<Directive>| {
+        let id = session.project().unwrap().id();
+        let rev = session.revision();
+        session.set_schematic_directives(id, rev, list).unwrap();
+    };
+    let rule = |id: u128, net: uuid::Uuid| Directive {
+        id: uuid::Uuid::from_u128(id),
+        net,
+        topology_changed: false,
+        entries: vec![Entry::Rule { property: Property::ClearanceNm, value_nm: 150_000, priority: 1 }],
+    };
+    let plain = edited(&base(), |session| {
+        for (index, name) in ["FIRST", "SECOND"].into_iter().enumerate() {
+            let y_nm = 25_400_000 * (index as i64 + 1);
+            apply(session, crate::net_labels::ADD, json!({"name":name,"style":"local","x_nm":0,"y_nm":y_nm}));
+        }
+    });
+    let (first_net, second_net) = {
+        let session = open(&plain);
+        (net_of(&session, "FIRST"), net_of(&session, "SECOND"))
+    };
+    let d1 = rule(1, first_net);
+    let d2 = rule(2, second_net);
+
+    let comments = edited(&plain, |session| {
+        comment(session, json!({"at":{"x_nm":0,"y_nm":0}}));
+    });
+    let directed = edited(&plain, |session| set(session, vec![d1.clone()]));
+    for (ours, theirs) in [(&comments, &directed), (&directed, &comments)] {
+        let merged = merge(&plain, ours, theirs, None).unwrap().documents;
+        let entry = &parse(&merged).unwrap()[ENTRY_POINT];
+        assert_eq!((&entry["format"], &entry["comments"]), (&json!("pcbcraft-project/89"), &json!(true)));
+        let session = open(&merged);
+        assert_eq!(session.project().unwrap().review_comments().len(), 1);
+        assert_eq!(session.project().unwrap().schematic_directives(), std::slice::from_ref(&d1));
+        assert_eq!(save(&session), merged);
+    }
+
+    let both = edited(&directed, |session| set(session, vec![d1.clone(), d2.clone()]));
+    let ours = edited(&both, |session| set(session, vec![d2.clone()]));
+    let theirs = edited(&both, |session| set(session, vec![d1.clone()]));
+    let merged = merge(&both, &ours, &theirs, None).unwrap().documents;
+    assert_eq!(parse(&merged).unwrap()[ENTRY_POINT]["format"], "pcbcraft-project/68");
+    assert!(parse(&merged).unwrap()[ENTRY_POINT].get("schematic_directives").is_none());
+    assert_eq!(merged, plain);
+    assert_eq!(save(&open(&merged)), merged);
 }
 
 #[test]
@@ -1159,4 +1347,32 @@ fn decoupling_ties_merge_one_by_one() {
 
     let merged = merge(&added, &edit(&added, json!({"remove":[ids[0]]})), &edit(&added, json!({"remove":[ids[1]]})), None).unwrap();
     assert!(decode_documents(&merged.documents).unwrap().decoupling().is_empty());
+}
+
+/// A non-default `removal_limit` whose value falls inside the renumbered object-ID range `(after,
+/// last]` is treated as a plain count and survives three-way merge renumbering unchanged.
+#[test]
+fn removal_limit_in_renumbered_id_range_survives_merge() {
+    let base = base();
+    let after = parse(&base).unwrap()[ENTRY_POINT]["numeric_id_high_water"].as_u64().unwrap();
+    let ours = edited(&base, |session| {
+        let symbol = resistor(session, 3);
+        rename(session, &symbol, "R50");
+        update_board(session);
+    });
+    let mut chosen = 0u32;
+    let theirs = edited(&base, |session| {
+        let symbol = resistor(session, 4);
+        rename(session, &symbol, "R60");
+        update_board(session);
+        let last = session.project().unwrap().numeric_id_high_water.unwrap();
+        let limit = (after + 1..=last).find(|&n| n != u64::from(crate::board::update::DEFAULT_REMOVAL_LIMIT)).unwrap();
+        chosen = u32::try_from(limit).unwrap();
+        apply(session, crate::SET_REMOVAL_LIMIT, json!({"limit":chosen}));
+    });
+    assert!(u64::from(chosen) > after);
+    let merged = merge(&base, &ours, &theirs, None).unwrap();
+    assert!(merged.renumbered > 0);
+    let project = decode_documents(&merged.documents).unwrap();
+    assert_eq!(project.board.removal_limit, Some(chosen));
 }

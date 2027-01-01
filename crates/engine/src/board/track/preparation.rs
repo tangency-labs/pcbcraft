@@ -33,20 +33,29 @@ pub fn is_copper_edit(command: &str) -> bool {
             | super::straighten::STRAIGHTEN_TRACKS
             | super::tune::TUNE_TRACK_LENGTH
             | super::tune_pair::TUNE_PAIR_LENGTH
+            | super::parallel_fix::PROPOSE_PARALLEL_RUN_FIX
             | super::pair_route::ROUTE_PAIR
             | super::bundle_route::ROUTE_BUNDLE
             | crate::board::radius_route::ROUTE_RADIUS
             | crate::board::circular_guide::ROUTE_GUIDE
             | SET_TRACK_WIDTH
+            | SET_PROPERTY
             | SET_VIA_SIZE
             | SET_VIA_SPAN
             | DELETE_TRACKS
             | MERGE_TRACKS
             | unroute::UNROUTE_CONNECTION
+            | unroute::part::UNROUTE_PART
             | crate::STITCH_ZONES
+            | crate::FENCE_ROUTE
             | fanout::FANOUT_PADS
             | ESCAPE_PADS
     )
+}
+
+/// Unroute commands plan cooperatively instead of through the edit candidate phases.
+fn is_unroute(command: &str) -> bool {
+    matches!(command, unroute::UNROUTE_CONNECTION | unroute::part::UNROUTE_PART)
 }
 
 /// Keep the first short refusal for later when `defer` is set (compound diagnostic mode),
@@ -402,7 +411,7 @@ struct PendingRegeneration {
     class_rules: Option<Context>,
 }
 
-/// Bounded final validation before adopting a regenerated copper edit.
+/// Bounded final validation before adopting an edit on a board with teardrops.
 enum FinalCheck {
     /// Full native board byte-limit check (includes budgeted zone validation).
     /// Box its state so the smaller zone-only check need not reserve that space.
@@ -449,10 +458,11 @@ pub struct CopperEditJob {
     relation_pad_contacts: bool,
     relation_groups: Option<Vec<Vec<usize>>>,
     unroute: Option<unroute::Planner>,
-    stitch: Option<crate::board::stitch::region::Planner>,
+    stitch: Option<crate::board::stitch::verify::Planner>,
     browser_fill: bool,
     merge: Option<merge::Planner>,
     fanout: Option<fanout::Planning>,
+    parallel_fix: Option<Box<super::parallel_fix::Planner>>,
     /// The zone fills a straightening asks the browser for while it is planned.
     host_fill: super::host_fill::HostFill,
     /// The zone fill an isolated browser worker is calculating for this edit.
@@ -507,10 +517,12 @@ pub struct CopperEditJob {
     tune: Option<(&'static str, Value)>,
 }
 
-/// A cooperative browser job runs on the editor thread. Refuse active intents before
-/// allocating work, rather than doing the final teardrop verification there in one step.
-fn check_teardrop_preparation(has_teardrops: bool, cooperative: bool) -> Result<(), CommandError> {
-    if has_teardrops && cooperative {
+// WASI uses the headless engine, not cooperative preparation on the browser frame thread.
+const COOPERATIVE_BROWSER: bool = cfg!(all(target_arch = "wasm32", target_os = "unknown"));
+
+/// Refuse jobs that could require unsupported browser teardrop regeneration before allocating work.
+fn check_teardrop_preparation(has_teardrops: bool, refuse_regeneration: bool) -> Result<(), CommandError> {
+    if has_teardrops && refuse_regeneration {
         return Err(CommandError::Unavailable("copper edits with active teardrops are not supported in the browser".into()));
     }
     Ok(())
@@ -522,11 +534,21 @@ impl Session {
     /// circular arcs is captured too: supported ordinary track/via edits and radius routes use
     /// mixed-copper validation, while operations lacking that support refuse before contact building.
     pub fn copper_preparation(&self, target: BoardTarget) -> Result<CopperPreparation, CommandError> {
+        self.capture_copper_preparation(target, COOPERATIVE_BROWSER)
+    }
+
+    /// Only a single admitted lock edit can waive the browser gate. Never expose its context
+    /// for reuse with a later geometry command through `prepare_copper_edit_with`.
+    fn copper_edit_context(&self, command: &str, params: &Value, cooperative: bool) -> Result<(&'static str, CopperPreparation), CommandError> {
+        let (command, target) = self.admit_copper_edit(command, params)?;
+        let context = self.capture_copper_preparation(target, cooperative && !property::is_lock_edit(command, params))?;
+        Ok((command, context))
+    }
+
+    fn capture_copper_preparation(&self, target: BoardTarget, refuse_regeneration: bool) -> Result<CopperPreparation, CommandError> {
         let snapshot = self.snapshot().ok_or_else(|| CommandError::Unavailable("no project is open".into()))?;
         let view = snapshot.board_view(target).ok_or_else(|| CommandError::NotFound("unknown board target".into()))?;
-        // The browser cooperatively polls on the frame thread. The WASI runner
-        // uses the headless engine and can prepare active intents like native builds.
-        check_teardrop_preparation(!view.teardrops().is_empty(), cfg!(all(target_arch = "wasm32", target_os = "unknown")))?;
+        check_teardrop_preparation(!view.teardrops().is_empty(), refuse_regeneration)?;
         let effective = view.effective_rules();
         let source = Source {
             fill_authority: snapshot.fill_authority(),
@@ -674,6 +696,7 @@ impl Session {
             browser_fill: cfg!(all(target_arch = "wasm32", target_os = "unknown")),
             merge: None,
             fanout: None,
+            parallel_fix: None,
             host_fill: Default::default(),
             fill_worker: None,
             worker_fill: None,
@@ -719,16 +742,16 @@ impl Session {
     /// may drain the job; GUI/MCP hosts can schedule the same work and defer publication.
     /// Scope and a stale `expected_revision` are checked before resolving the board.
     pub fn prepare_copper_edit(&self, command: &str, params: &Value) -> Result<CopperEditJob, CommandError> {
-        let (command, target) = self.admit_copper_edit(command, params)?;
-        Ok(Self::copper_job(self.copper_job_policy(), &self.copper_preparation(target)?, command, Arc::new(params.clone())))
+        let (command, context) = self.copper_edit_context(command, params, COOPERATIVE_BROWSER)?;
+        Ok(Self::copper_job(self.copper_job_policy(), &context, command, Arc::new(params.clone())))
     }
 
     /// Like [`Self::prepare_copper_edit`], taking ownership of `params` so large payloads such
     /// as `pcb.merge_tracks` selections move into the job without deep-cloning on the caller's
     /// thread.
     pub fn prepare_copper_edit_owned(&self, command: &str, params: Value) -> Result<CopperEditJob, CommandError> {
-        let (command, target) = self.admit_copper_edit(command, &params)?;
-        Ok(Self::copper_job(self.copper_job_policy(), &self.copper_preparation(target)?, command, Arc::new(params)))
+        let (command, context) = self.copper_edit_context(command, &params, COOPERATIVE_BROWSER)?;
+        Ok(Self::copper_job(self.copper_job_policy(), &context, command, Arc::new(params)))
     }
 
     /// Prepare a track merge with an explicit report byte budget.
@@ -837,12 +860,16 @@ impl CopperEditJob {
             self.command,
             ESCAPE_PADS
                 | REPLACE_TRACK_PATH
+                | SET_PROPERTY
                 | super::straighten::STRAIGHTEN_TRACKS
                 | super::pair_route::ROUTE_PAIR
                 | super::bundle_route::ROUTE_BUNDLE
                 | crate::board::radius_route::ROUTE_RADIUS
                 | crate::board::circular_guide::ROUTE_GUIDE
                 | crate::STITCH_ZONES
+                | crate::FENCE_ROUTE
+                | unroute::UNROUTE_CONNECTION
+                | unroute::part::UNROUTE_PART
         ) && self.params["dry_run"].as_bool() == Some(true)
     }
 
@@ -891,10 +918,50 @@ impl CopperEditJob {
         Ok(false)
     }
 
+    /// Observe the live planner in job tests without treating clearance preparation as planning.
+    #[cfg(test)]
+    pub(super) fn parallel_fix_planner(&self) -> Option<&super::parallel_fix::Planner> {
+        self.parallel_fix.as_deref()
+    }
+
+    /// Prepare the shared clearance query and advance parallel-run spacing planning within
+    /// `budget`, then continue as its path replacement.
+    fn advance_parallel_fix(&mut self, budget: usize) -> Result<bool, CommandError> {
+        if self.parallel_fix.is_none() {
+            let step_budget = budget.min(crate::board::drc::parallel::PAIR_ANALYSIS_CANCEL_BATCH);
+            let query = match self.context.replacement_source.try_lock() {
+                Ok(mut pending) => pending.step(step_budget)?,
+                Err(TryLockError::WouldBlock) => return Ok(false),
+                Err(TryLockError::Poisoned(_)) => return Err(CommandError::Unavailable("Parallel-run obstacle preparation failed.".into())),
+            };
+            let Some(query) = query else { return Ok(false) };
+            self.parallel_fix = Some(Box::new(super::parallel_fix::Planner::new(self.context.source.clone(), query, self.params.clone())));
+            return Ok(false);
+        }
+        let Some(mut planner) = self.parallel_fix.take() else {
+            return Err(CommandError::Unavailable("Missing parallel-run spacing planner.".into()));
+        };
+        match planner.step(budget, &self.canceled)? {
+            None => {
+                self.work = planner.completed();
+                self.parallel_fix = Some(planner);
+                Ok(false)
+            }
+            Some(plan) => {
+                self.command = REPLACE_TRACK_PATH;
+                self.params = Arc::new(plan.replace);
+                self.tune = Some(("propose_parallel_run_fix", plan.report));
+                self.work = 0;
+                Ok(false)
+            }
+        }
+    }
+
     /// Keep the unroute continuation private until the shared deletion checks finish.
     fn advance_unroute(&mut self, budget: usize) -> Result<bool, CommandError> {
         let source = &self.context.source;
-        let planner = self.unroute.get_or_insert_with(|| unroute::Planner::new(source.snapshot.clone(), source.target(), (*self.params).clone()));
+        let planner =
+            self.unroute.get_or_insert_with(|| unroute::Planner::new(self.command, source.snapshot.clone(), source.target(), (*self.params).clone()));
         let prepared = planner.step(budget);
         self.work = planner.completed();
         let Some(prepared) = prepared else { return Ok(false) };
@@ -1051,8 +1118,8 @@ impl CopperEditJob {
     /// several times. A board that can't be encoded for the worker, or is too large for it, is
     /// filled in a later step.
     pub fn next_browser_fill_request(&mut self) -> Option<String> {
-        if self.command == crate::STITCH_ZONES {
-            return self.stitch.as_mut().and_then(crate::board::stitch::region::Planner::next_browser_fill_request);
+        if matches!(self.command, crate::STITCH_ZONES | crate::FENCE_ROUTE) {
+            return self.stitch.as_mut().and_then(crate::board::stitch::verify::Planner::next_browser_fill_request);
         }
         let mut snapshot = self.host_fill.take_wanted()?;
         // The planned board still lists the tracks it removes in these records, which publication
@@ -1083,7 +1150,7 @@ impl CopperEditJob {
     /// # Errors
     /// A malformed, foreign or obsolete response, or no request.
     pub fn accept_browser_fill(&mut self, response: &str) -> Result<(), String> {
-        if self.command == crate::STITCH_ZONES {
+        if matches!(self.command, crate::STITCH_ZONES | crate::FENCE_ROUTE) {
             return self.stitch.as_mut().ok_or_else(|| "No isolated copper edit fill work was requested.".to_owned())?.accept_browser_fill(response);
         }
         let mut job = self.fill_worker.take().ok_or("No isolated zone fill was requested.")?;
@@ -1108,7 +1175,8 @@ impl CopperEditJob {
     }
     /// Whether this copper edit uses isolated browser fill workers before completing.
     pub fn uses_browser_fill(&self) -> bool {
-        self.browser_fill && self.command == crate::STITCH_ZONES
+        self.browser_fill
+            && (self.command == crate::STITCH_ZONES || (self.command == crate::FENCE_ROUTE && !self.context.source.snapshot.board.zones.is_empty()))
     }
     /// Report work progress without treating partial validation as a valid candidate.
     pub fn progress(&self) -> Progress {
@@ -1118,13 +1186,17 @@ impl CopperEditJob {
         if self.command == super::straighten::STRAIGHTEN_TRACKS && self.phase == 0 {
             return Progress { stage: "Straightening tracks", completed: self.work, total: self.work.saturating_add(1) };
         }
+        if self.command == super::parallel_fix::PROPOSE_PARALLEL_RUN_FIX && self.phase == 0 {
+            return Progress { stage: "Planning parallel-run spacing", completed: self.work, total: self.work.saturating_add(1) };
+        }
         if self.command == MERGE_TRACKS && self.phase == 0 {
             return Progress { stage: "Planning track merge", completed: self.work, total: self.work.saturating_add(1) };
         }
-        if self.command == crate::STITCH_ZONES && (self.phase == 0 || self.phase == PHASE_DONE) {
+        if matches!(self.command, crate::STITCH_ZONES | crate::FENCE_ROUTE) && (self.phase == 0 || self.phase == PHASE_DONE) {
             let done = self.phase == PHASE_DONE;
+            let active_stage = if self.command == crate::FENCE_ROUTE { "Planning via fence" } else { "Planning zone stitching" };
             return Progress {
-                stage: if done { "Prepared" } else { "Planning zone stitching" },
+                stage: if done { "Prepared" } else { active_stage },
                 completed: self.work,
                 total: self.work.saturating_add(usize::from(!done)),
             };
@@ -1139,10 +1211,14 @@ impl CopperEditJob {
                 total: self.work.saturating_add(1),
             };
         }
-        if self.command == unroute::UNROUTE_CONNECTION && (self.phase == 0 || self.phase == PHASE_DONE) {
+        if is_unroute(self.command) && (self.phase == 0 || self.phase == PHASE_DONE) {
             let done = self.phase == PHASE_DONE;
             return Progress {
-                stage: if done { "Prepared" } else { "Planning connection unroute" },
+                stage: match (done, self.command) {
+                    (true, _) => "Prepared",
+                    (false, unroute::part::UNROUTE_PART) => "Planning part unroute",
+                    _ => "Planning connection unroute",
+                },
                 completed: self.work,
                 total: self.work.saturating_add(usize::from(!done)),
             };
@@ -1205,6 +1281,7 @@ impl CopperEditJob {
         self.unroute = None;
         self.merge = None;
         self.fanout = None;
+        self.parallel_fix = None;
         self.fill_worker = None;
         self.worker_fill = None;
         self.escape_documents = None;
@@ -1249,6 +1326,7 @@ impl CopperEditJob {
         let done = match advanced {
             Ok(done) => done,
             Err(error) => {
+                self.parallel_fix = None;
                 self.stitch = None;
                 self.regeneration = None;
                 self.finalize = None;
@@ -1469,6 +1547,41 @@ impl CopperEditJob {
         self.work = 0;
         Ok(())
     }
+    /// Finalize relations and schedule budgeted document validation on a board with active
+    /// teardrops. Lock edits retain the original records, so the size check must validate them;
+    /// regeneration already checked every surviving intent for a geometry edit.
+    fn start_final_checks(&mut self, mut next: Project, highest: u64, class_rules: Option<Context>, regenerated: bool) -> Result<(), CommandError> {
+        let source = &self.context.source;
+        if !self.capturing_review && self.relation_stage == crate::board::relations::RelationStage::Outer {
+            let relation_groups = self.relation_groups.take();
+            let contacts = self
+                .lands
+                .as_deref()
+                .zip(relation_groups.as_deref())
+                .map(|(lands, groups)| crate::board::relations::islands::Contacts { lands, groups });
+            let previous = Some(source.snapshot.as_ref()).filter(|p| p.same_document(&next));
+            let disclosure = Session::finalize_relations_with_contacts(
+                previous,
+                &mut next,
+                (source.revision() + 1).max(highest),
+                &crate::board::relations::RelationInput::default(),
+                contacts,
+                true,
+            )?;
+            refuse_relation_loss(self.command, &disclosure)?;
+        }
+        let final_check = if Session::needs_board_size_check(Some(&source.snapshot), &next) {
+            FinalCheck::Size(Box::new(crate::persistence::BoardSizeCheck::new(!regenerated)))
+        } else {
+            let total = crate::board::zones::ZoneValidationSteps::total(&next);
+            FinalCheck::Zones { steps: crate::board::zones::ZoneValidationSteps::new(), completed: 0, total }
+        };
+        self.finalize = Some(PendingFinalize { project: next, highest, class_rules, final_check });
+        self.phase = 6;
+        self.work = 0;
+        Ok(())
+    }
+
     /// Whether this edit still needs a cleanup pass.
     fn needs_loop_removal(&self) -> bool {
         loop_flags(self.command, &self.params).0 && self.loop_removal.is_none() && !self.allows_copper_collisions()
@@ -1647,9 +1760,12 @@ impl CopperEditJob {
                 | RESHAPE_TRACKS
                 | REPLACE_TRACK_PATH
                 | SET_TRACK_WIDTH
+                | SET_PROPERTY
                 | SET_VIA_SIZE
                 | SET_VIA_SPAN
                 | super::super::via_nets::SET_VIA_NET
+                | crate::FENCE_ROUTE
+                | crate::STITCH_ZONES
                 | DELETE_TRACKS
                 | REMOVE_LOOPS
                 | super::straighten::STRAIGHTEN_TRACKS
@@ -1660,7 +1776,6 @@ impl CopperEditJob {
                 | ALIGN_FOOTPRINTS
                 | crate::board::radius_route::ROUTE_RADIUS
                 | crate::board::circular_guide::ROUTE_GUIDE
-                | crate::STITCH_ZONES
         ) {
             return Err(CommandError::Unavailable(crate::board::arc::UNSUPPORTED.into()));
         }
@@ -1817,17 +1932,14 @@ impl CopperEditJob {
     /// A contact-preserving `pcb.move_items` builds and checks its candidate in one phase-0 step
     /// through the synchronous command's `move_candidate`, then needs only relation contacts.
     fn advance(&mut self, budget: usize) -> Result<bool, CommandError> {
-        if self.command == crate::STITCH_ZONES && self.phase == 0 {
+        if matches!(self.command, crate::STITCH_ZONES | crate::FENCE_ROUTE) && self.phase == 0 {
             let source = &self.context.source;
             let canceled = self.canceled.clone();
             let planner = self.stitch.get_or_insert_with(|| {
-                crate::board::stitch::region::Planner::with_browser_isolation(
-                    source.snapshot.clone(),
-                    source.target(),
-                    self.params.clone(),
-                    canceled,
-                    self.browser_fill,
-                )
+                use crate::board::stitch::verify::Planner;
+                let plan =
+                    if self.command == crate::FENCE_ROUTE { Planner::fence_route_with_browser_isolation } else { Planner::with_browser_isolation };
+                plan(source.snapshot.clone(), source.target(), self.params.clone(), canceled, self.browser_fill)
             });
             let result = planner.step(budget);
             self.work = planner.completed();
@@ -1945,7 +2057,10 @@ impl CopperEditJob {
             self.tune = Some(("tune_pair_length", plan.report));
             return Ok(false);
         }
-        if self.command == unroute::UNROUTE_CONNECTION && self.phase == 0 {
+        if self.command == super::parallel_fix::PROPOSE_PARALLEL_RUN_FIX {
+            return self.advance_parallel_fix(budget);
+        }
+        if is_unroute(self.command) && self.phase == 0 {
             return self.advance_unroute(budget);
         }
         if matches!(self.command, MERGE_TRACKS | super::straighten::STRAIGHTEN_TRACKS) && self.phase == 0 {
@@ -2454,6 +2569,12 @@ impl CopperEditJob {
                             if self.replacement_origins.is_some() {
                                 self.replacement_geometry = Some(geometry.clone());
                             }
+                            if property::is_lock_edit(self.command, &self.params) {
+                                // Locks change no contact or taper. Keep validation and publication
+                                // on the shared path without rebuilding or dropping any intent.
+                                self.start_final_checks(next, highest, class_rules, false)?;
+                                return Ok(false);
+                            }
                             self.regeneration = Some(PendingRegeneration {
                                 state: teardrop::Regeneration::new(next, source.clone(), geometry, rules),
                                 highest,
@@ -2538,37 +2659,7 @@ impl CopperEditJob {
                 let Some(regeneration) = self.regeneration.take() else {
                     return Err(CommandError::Unavailable("teardrop regeneration state is unavailable".into()));
                 };
-                let mut next = regeneration.state.finish();
-                let source = &self.context.source;
-                if !self.capturing_review && self.relation_stage == crate::board::relations::RelationStage::Outer {
-                    let relation_groups = self.relation_groups.take();
-                    let contacts = self
-                        .lands
-                        .as_deref()
-                        .zip(relation_groups.as_deref())
-                        .map(|(lands, groups)| crate::board::relations::islands::Contacts { lands, groups });
-                    let previous = Some(source.snapshot.as_ref()).filter(|p| p.same_document(&next));
-                    let disclosure = Session::finalize_relations_with_contacts(
-                        previous,
-                        &mut next,
-                        (source.revision() + 1).max(regeneration.highest),
-                        &crate::board::relations::RelationInput::default(),
-                        contacts,
-                        true,
-                    )?;
-                    refuse_relation_loss(self.command, &disclosure)?;
-                }
-                let final_check = if Session::needs_board_size_check(Some(&source.snapshot), &next) {
-                    // Regeneration already checked every surviving teardrop invariant and derivation.
-                    FinalCheck::Size(Box::new(crate::persistence::BoardSizeCheck::new(false)))
-                } else {
-                    let total = crate::board::zones::ZoneValidationSteps::total(&next);
-                    FinalCheck::Zones { steps: crate::board::zones::ZoneValidationSteps::new(), completed: 0, total }
-                };
-                self.finalize =
-                    Some(PendingFinalize { project: next, highest: regeneration.highest, class_rules: regeneration.class_rules, final_check });
-                self.phase = 6;
-                self.work = 0;
+                self.start_final_checks(regeneration.state.finish(), regeneration.highest, regeneration.class_rules, true)?;
                 return Ok(false);
             }
             6 => {
@@ -2674,7 +2765,7 @@ fn loop_flags(command: &'static str, params: &Value) -> (bool, bool, bool) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::board::track::tests::{copper_layers, routed_fixture, view};
     use crate::persistence::encode_documents;
@@ -2692,6 +2783,41 @@ mod tests {
                 assert!(result.is_ok());
             }
         }
+    }
+
+    /// Exercise browser admission on native test hosts, including the phase transition which
+    /// keeps the teardrop intact without scheduling regeneration on the frame thread.
+    #[test]
+    fn cooperative_property_locks_skip_regeneration_but_sizes_stay_gated() {
+        let (mut s, intent) = teardrop::tests::regeneration::checked_site();
+        let revision = s.revision();
+        let before = s.snapshot().unwrap();
+        let ids = [intent.track, intent.via];
+        for (id, property, value) in [(intent.track, "width_nm", 120_000), (intent.via, "diameter_nm", 600_000), (intent.via, "drill_nm", 250_000)] {
+            let params = json!({"expected_revision":revision,"ids":[id],"property":property,"value":value});
+            assert!(matches!(s.copper_edit_context(SET_PROPERTY, &params, true), Err(CommandError::Unavailable(_))));
+            assert!(s.copper_edit_context(SET_PROPERTY, &params, false).is_ok());
+        }
+        let params = json!({"expected_revision":revision,"ids":ids,"property":"locked","value":true});
+        let (command, context) = s.copper_edit_context(SET_PROPERTY, &params, true).unwrap();
+        let make_job = || Session::copper_job(s.copper_job_policy(), &context, command, Arc::new(params.clone()));
+        let mut job = make_job();
+        let mut saw_size_check = false;
+        while !job.step(1) {
+            assert!(job.regeneration.is_none());
+            saw_size_check |= job.finalize.is_some();
+        }
+        assert!(saw_size_check);
+        let prepared = job.take_result().unwrap().unwrap();
+        let mut cancelled = make_job();
+        assert!(!cancelled.step(1));
+        cancelled.cancellation().store(true, Ordering::Release);
+        assert!(cancelled.step(1));
+        assert!(cancelled.take_result().unwrap().is_none());
+        assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
+        assert_eq!(s.commit_copper_edit(prepared).unwrap(), revision + 1);
+        assert!(view(&s).tracks()[0].locked && view(&s).vias()[0].locked);
+        assert_eq!(view(&s).teardrops(), &[teardrop::Record::from(intent)]);
     }
 
     /// A small off-board segment isolates publication and cancellation from pad geometry.
@@ -2715,7 +2841,7 @@ mod tests {
 
     /// The routed fixture with its first footprint's two pads joined by an authored net-tie
     /// bridge, and the clearance rule set to zero.
-    fn tie_bridge_fixture() -> Session {
+    pub(crate) fn tie_bridge_fixture() -> Session {
         tie_bridge_fixture_with(100_000)
     }
 
@@ -3020,7 +3146,7 @@ mod tests {
         };
         let refused = |error: CommandError| {
             let message = error.to_string();
-            let blocked = format!("blocked by CopperClearance at {other} (gap ");
+            let blocked = format!("blocked by copper_clearance at {other} (gap ");
             assert!(message.contains(&blocked) && message.ends_with("required 400000 nm)"), "{message}");
         };
         let near = toward(&s);

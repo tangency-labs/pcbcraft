@@ -256,3 +256,80 @@ fn cut_metadata_requires_an_explicit_relocation_choice() {
     assert_eq!(project.components().count(), 2);
     assert_eq!(project.parent_sheet(child), None);
 }
+
+/// Pasting two sheet symbols and nothing else selects both, so the next move or delete acts on
+/// the whole paste.
+#[test]
+fn pasting_only_sheet_symbols_selects_all_of_them() {
+    let mut h = harness();
+    h.set_size(egui::vec2(1400., 900.));
+    let app = h.state_mut();
+    app.run("project.new", &json!({"name":"Two sheets"}));
+    let root = app.session.project().unwrap().sheet_target();
+    for (name, x) in [("A", 0), ("B", 20 * GRID_NM)] {
+        let revision = app.session.revision();
+        app.run(model::CREATE_CHILD, &json!({"sheet":root.id(),"name":name,"x_nm":x,"y_nm":0,"expected_revision":revision}));
+        assert_eq!(app.message, None);
+    }
+    app.browser.open = false;
+    let sheets: std::collections::BTreeSet<_> =
+        app.session.project().unwrap().sheet_symbols().iter().map(|s| format!("sheet-symbol-{}", s.id)).collect();
+    app.select(pcbcraft_engine::selection::Selection { sheets: sheets.clone(), ..Default::default() });
+    h.run();
+    let text = copy(&mut h, false);
+    h.event(Event::Paste(text));
+    h.run();
+    place(&mut h);
+    assert_eq!(h.state().message, None);
+    assert_eq!(h.state().session.project().unwrap().sheet_symbols().len(), 4);
+    let schematic = &h.state().views.active.schematic;
+    assert_eq!((schematic.selection.len(), schematic.selection.sheets.len()), (2, 2));
+    assert!(schematic.selection.sheets.is_disjoint(&sheets));
+    assert_eq!(schematic.selected_hierarchy, None);
+}
+
+/// Pasting only hierarchical labels selects the pasted ones and not a label already there, so
+/// they can be moved at once. Label names are unique on a sheet, so the paste goes to another project.
+#[test]
+fn pasting_only_hierarchical_labels_selects_them() {
+    let project = |names: &[&str]| {
+        let mut h = harness();
+        h.set_size(egui::vec2(1400., 900.));
+        let app = h.state_mut();
+        app.run("project.new", &json!({"name":"Labels"}));
+        let root = app.session.project().unwrap().sheet_target();
+        for (index, name) in names.iter().enumerate() {
+            let params = json!({"sheet":root.id(),"name":name,"direction":"input","x_nm":0,"y_nm":index as i64*5*GRID_NM,"expected_revision":app.session.revision()});
+            app.run(model::ADD_LABEL, &params);
+            assert_eq!(app.message, None);
+        }
+        app.browser.open = false;
+        h.run();
+        h
+    };
+    let ids = |h: &Harness<'_, PcbApp>| -> std::collections::BTreeSet<_> {
+        h.state().session.project().unwrap().hierarchical_labels().iter().map(|label| format!("label-{}", label.id)).collect()
+    };
+    let mut from = project(&["A", "B"]);
+    let labels = ids(&from);
+    from.state_mut().select(pcbcraft_engine::selection::Selection { hierarchical_labels: labels, ..Default::default() });
+    from.run();
+    let text = copy(&mut from, false);
+    let mut to = project(&["C"]);
+    let before = ids(&to);
+    to.event(Event::Paste(text));
+    to.run();
+    // Labels are interfaces, so Paste Options asks about their names before the preview.
+    assert!(matches!(to.state().dialog, Dialog::PasteOptions(_)));
+    click(&mut to, "Paste");
+    assert!(to.state().views.active.schematic.clipboard.active());
+    // One label leaves the view zoomed in, so place inside what it shows, clear of that label.
+    let at = to.get_by_label("Schematic canvas").rect().center() + egui::vec2(90., 90.);
+    click_canvas_at(&mut to, at);
+    to.run();
+    assert_eq!(to.state().message, None);
+    let pasted: std::collections::BTreeSet<_> = ids(&to).difference(&before).cloned().collect();
+    assert_eq!(pasted.len(), 2);
+    let selection = &to.state().views.active.schematic.selection;
+    assert_eq!((selection.len(), &selection.hierarchical_labels), (2, &pasted));
+}

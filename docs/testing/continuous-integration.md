@@ -132,11 +132,13 @@ registry downloads and Git objects, so Cargo can fetch any new locked inputs
 from the restored snapshot. The archive unpacks into a Cargo home outside the
 checkout so Cargo resolves nested Git dependency workspaces independently.
 
-Each platform and target has a 1 GiB local sccache for libraries from the SolidCraft
-Git repository, including SolidCore. The action selects those packages from
-`Cargo.lock`. A pin change can restore the previous compiler archive for the same
-platform and toolchain. sccache matches individual compiler inputs before reuse,
-and successful main builds can publish under the new key. GitHub handles eviction
+Native Windows CI uses a 2 GiB sccache for all eligible Rust compilations.
+A change to `Cargo.lock` refreshes its archive key. Other targets using the
+shared cache action keep a 1 GiB cache for libraries from the SolidCraft Git
+repository, including SolidCore, keyed by their pinned revisions.
+When a key changes, CI can restore an older archive for the same cache version,
+platform, target and toolchain. sccache checks individual compiler inputs
+before reuse, and successful main builds can publish under the new key. GitHub handles eviction
 of older archives. Linux quick and native checks share a cache, and PRs restore
 without publishing. WASI retains its separate compiled dependency cache.
 
@@ -148,6 +150,8 @@ runners are `ubuntu-latest`, `windows-latest` and `macos-latest`.
 Custom Windows builds must be x64 MSVC executables compatible with the presenting
 `windows-latest` desktop. `CI_BUILD_JOBS` defaults to four on Linux, and
 `CI_BUILD_JOBS_WINDOWS` and `CI_BUILD_JOBS_MACOS` default to two.
+Set `CI_BUILD_JOBS_LINUX` to override `CI_BUILD_JOBS` for the native Linux test job
+without changing parallelism for WebAssembly or the web build.
 
 ## Scheduled fuzzing
 

@@ -45,6 +45,8 @@ impl AdoptionState {
     }
 }
 
+/// Load `documents` as a Git-backed source with deterministic commit/snapshot metadata,
+/// extending any prior revision history already recorded for `id`.
 pub(super) fn install_git(session: &mut Session, id: &str, documents: &Documents, commit: &str) {
     use crate::library::sources::{GitOrigin, NativeSource};
     let mut source = NativeSource::load(documents).unwrap();
@@ -54,6 +56,8 @@ pub(super) fn install_git(session: &mut Session, id: &str, documents: &Documents
         folder: String::new(),
         snapshot_sha256: commit.repeat(64),
     });
+    let previous = session.libraries().sources.get(id).map(|old| old.git_history.clone()).unwrap_or_default();
+    source.extend_git_history(previous).unwrap();
     session.install_library_source(id, Arc::new(source)).unwrap();
 }
 
@@ -470,6 +474,212 @@ fn adoption_keeps_electrical_identity_and_unchanged_board_inputs() {
     assert!(Arc::ptr_eq(&after, &session.snapshot().unwrap()));
 }
 
+/// A skipped revision remains visible even when the intervening revision has no note.
+#[test]
+fn adoption_shares_ordered_publisher_notes_and_explains_refusals() {
+    use crate::library::revision_change::{Change, Reason};
+    for refused in [false, true] {
+        let (mut session, mut documents, key) = fixture(3);
+        place(&mut session, &key);
+        place(&mut session, &key);
+        let mut native: Value = serde_json::from_str(&documents["symbols/later-r3.json"]).unwrap();
+        for revision in [4, 2] {
+            native["revision"] = json!(revision);
+            if refused && revision == 4 {
+                native["reference_prefix"] = json!("ZZ");
+            }
+            let change = Change { reason: Reason::ErrorFix, note: format!("Correction {revision}") };
+            documents.insert(format!("symbols/release-r{revision}.pcrelease.json"), change.encode_record(&native.to_string()).unwrap());
+        }
+        session.execute(REMOVE, &json!({"source":"demo"})).unwrap();
+        session.execute(LOAD, &json!({"source":"demo","documents":documents})).unwrap();
+        let before = session.snapshot().unwrap();
+        let ids: Vec<_> = before.components().map(|instance| instance.id()).collect();
+        let mut params = json!({"instances":ids,"expected_revision":session.revision()});
+        let result = session.execute(PREVIEW_ADOPTION, &params);
+        assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
+        if refused {
+            let message = result.unwrap_err().to_string();
+            assert!(message.contains("changes the reference prefix"), "{message}");
+            assert!(message.contains("Publisher note r4 — Error fix: Correction 4"), "{message}");
+            continue;
+        }
+        let preview = result.unwrap();
+        assert_eq!(preview["changes"][0]["history"], 0);
+        assert_eq!(preview["changes"][1]["history"], 0);
+        assert_eq!(
+            preview["publisher_notes"],
+            json!([[{"revision":2,"reason":"error_fix","note":"Correction 2"},{"revision":4,"reason":"error_fix","note":"Correction 4"}]])
+        );
+        params["preview"] = preview["preview"].clone();
+        let result = session.execute(APPLY_ADOPTION, &params).unwrap();
+        assert_eq!(result["publisher_notes"], preview["publisher_notes"]);
+    }
+}
+
+/// Paging is global, not per target. Combining corresponding slots must reproduce the full pane
+/// review, and neither a continuation nor a bad cursor may supersede its confirmation.
+#[test]
+fn adoption_note_pages_share_one_review_across_targets() {
+    use crate::library::revision_change::{Change, Reason};
+    let mut session = Session::default();
+    session.apply("project.new", &json!({})).unwrap();
+    for source in ["alpha", "beta"] {
+        let (mut documents, key) = symbols(2);
+        let mut native: Value = serde_json::from_str(&documents.remove("symbols/later-r2.json").unwrap()).unwrap();
+        for revision in 2..=514 {
+            native["revision"] = json!(revision);
+            let change = Change { reason: Reason::Other, note: format!("{source} r{revision}") };
+            documents.insert(format!("symbols/r{revision}.pcrelease.json"), change.encode_record(&native.to_string()).unwrap());
+        }
+        session.execute(LOAD, &json!({"source":source,"documents":documents})).unwrap();
+        place(&mut session, &key);
+    }
+    let ids: Vec<_> = session.snapshot().unwrap().components().map(|instance| instance.id()).collect();
+    let mut params = json!({"instances":ids,"expected_revision":session.revision()});
+    let job = session.prepare_library_adoption(PREVIEW_ADOPTION, params.clone()).unwrap();
+    let pane = job.with_full_publisher_notes().run(&AtomicBool::new(false)).unwrap();
+    let first = session.execute(PREVIEW_ADOPTION, &params).unwrap();
+    assert_eq!(first["note_count"], 1026);
+    assert_eq!(first["next_note_offset"], 1024);
+    let state = AdoptionState::capture(&session);
+    params["note_offset"] = first["next_note_offset"].clone();
+    assert!(session.execute(PREVIEW_ADOPTION, &params).is_err());
+    params.as_object_mut().unwrap().remove("note_offset");
+    params["preview"] = first["preview"].clone();
+    assert!(session.execute(PREVIEW_ADOPTION, &params).is_err());
+    params["note_offset"] = first["next_note_offset"].clone();
+    let last = session.execute(PREVIEW_ADOPTION, &params).unwrap();
+    assert_eq!(last["preview"], first["preview"]);
+    assert!(last.get("next_note_offset").is_none());
+    for slot in 0..2 {
+        let mut combined = first["publisher_notes"][slot].as_array().unwrap().clone();
+        combined.extend_from_slice(last["publisher_notes"][slot].as_array().unwrap());
+        assert_eq!(combined.len(), 513);
+        assert_eq!(Value::Array(combined), pane.report()["publisher_notes"][slot]);
+    }
+    // A paged Apply summarizes the adopted targets in their original slots, not page one.
+    params.as_object_mut().unwrap().remove("note_offset");
+    let apply = session.prepare_library_adoption(APPLY_ADOPTION, params.clone()).unwrap().run(&AtomicBool::new(false)).unwrap();
+    assert_eq!(apply.report()["target_note_count"], 2);
+    assert_eq!(apply.report()["note_count"], 1026);
+    for slot in 0..2 {
+        assert_eq!(apply.report()["publisher_notes"][slot], json!([pane.report()["publisher_notes"][slot][512]]));
+    }
+    params["note_offset"] = json!(1026);
+    assert!(session.execute(PREVIEW_ADOPTION, &params).unwrap_err().to_string().contains("outside"));
+    params["note_offset"] = json!(1024);
+    session.execute(REMOVE, &json!({"source":"beta"})).unwrap();
+    assert!(session.execute(PREVIEW_ADOPTION, &params).unwrap_err().to_string().contains("library sources changed"));
+    state.assert_unchanged(&session);
+}
+
+/// A change reason is read from the exact loaded revision and included in its adoption review.
+#[test]
+fn adoption_preview_reports_change_reason_from_the_exact_revision() {
+    use crate::library::revision_change::{Change, Reason};
+    let (mut session, mut documents, key) = fixture(2);
+    place(&mut session, &key);
+    let native = documents.remove("symbols/later-r2.json").unwrap();
+    let change = Change { reason: Reason::ErrorFix, note: "Correct the symbol title".into() };
+    documents.insert("symbols/later-r2.pcrelease.json".into(), change.encode_record(&native).unwrap());
+    session.execute(REMOVE, &json!({"source":"demo"})).unwrap();
+    session.execute(LOAD, &json!({"source":"demo","documents":documents})).unwrap();
+    let before = session.snapshot().unwrap();
+    let instance = before.components().next().unwrap().id();
+    let preview = session.execute(PREVIEW_ADOPTION, &json!({"instances":[instance],"expected_revision":session.revision()})).unwrap();
+    assert!(preview["changes"][0].get("change").is_none(), "{preview}");
+    assert_eq!(preview["changes"][0]["history"], 0);
+    assert_eq!(preview["publisher_notes"], json!([[{"revision": 2, "reason": change.reason, "note": change.note}]]));
+    assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
+    let mut other = documents;
+    let change = Change { reason: Reason::Customer, note: "A conflicting reason at the same pin".into() };
+    other.insert("symbols/later-r2.pcrelease.json".into(), change.encode_record(&native).unwrap());
+    session.execute(LOAD, &json!({"source":"other","documents":other})).unwrap();
+    let report = session.execute(AVAILABLE_REVISIONS, &json!({})).unwrap();
+    assert_eq!(report["instances"][0]["items"][0]["status"], "Conflict");
+}
+
+/// Replacing only a note, only a reason, or removing the wrapper under the same registration
+/// quarantines the exact candidate and refuses both a new review and a previously reviewed apply.
+/// Compare across valid omissions, an unchanged reappearance, and a per-file parse failure too.
+#[test]
+fn same_registration_metadata_refresh_refuses_adoption_without_editing() {
+    use crate::library::revision_change::{Change, Reason};
+    let original = Change { reason: Reason::ErrorFix, note: "Correct the symbol title".into() };
+    let changed_note = Change { reason: original.reason, note: "Retitle the symbol".into() };
+    let changed_reason = Change { reason: Reason::Customer, note: original.note.clone() };
+    let cases = [(Some(false), Some(changed_note.clone())), (Some(true), Some(changed_note)), (None, Some(changed_reason)), (None, None)];
+    for (malformed_gap, replaced) in cases {
+        let (mut documents, key) = symbols(2);
+        let native = documents.remove("symbols/later-r2.json").unwrap();
+        let wrapped = "symbols/later-r2.pcrelease.json";
+        documents.insert(wrapped.into(), original.encode_record(&native).unwrap());
+        let mut session = Session::default();
+        session.apply("project.new", &json!({})).unwrap();
+        session.execute(LOAD, &json!({"source":"demo","documents":documents})).unwrap();
+        place(&mut session, &key);
+        session.apply("project.rename", &json!({"name":"Pending redo"})).unwrap();
+        let redo = session.snapshot().unwrap();
+        session.apply("edit.undo", &Value::Null).unwrap();
+        let before = session.snapshot().unwrap();
+        let inspection = session.inspect();
+        let revision = session.revision();
+        let instance = before.components().next().unwrap().id();
+        let params = json!({"instances":[instance],"expected_revision":revision});
+        let expected_notes = json!([[{"revision": 2, "reason": original.reason, "note": original.note}]]);
+        let review = session.execute(PREVIEW_ADOPTION, &params).unwrap();
+        assert!(review["changes"][0].get("change").is_none(), "{review}");
+        assert_eq!(review["publisher_notes"], expected_notes);
+
+        if let Some(malformed) = malformed_gap {
+            let unchanged = documents.remove(wrapped).unwrap();
+            if malformed {
+                documents.insert(wrapped.into(), "not a native item".into());
+            }
+            session.execute(LOAD, &json!({"source":"demo","documents":documents})).unwrap();
+            assert!(
+                matches!(session.execute(PREVIEW_ADOPTION, &params), Err(CommandError::InvalidParams(message)) if message.contains("Matches source"))
+            );
+            if !malformed {
+                // Reappearance alone is allowed. Omit it again before sending divergent text.
+                documents.insert(wrapped.into(), unchanged);
+                session.execute(LOAD, &json!({"source":"demo","documents":documents})).unwrap();
+                let reopened = session.execute(PREVIEW_ADOPTION, &params).unwrap();
+                assert!(reopened["changes"][0].get("change").is_none(), "{reopened}");
+                assert_eq!(reopened["publisher_notes"], expected_notes);
+                documents.remove(wrapped);
+                session.execute(LOAD, &json!({"source":"demo","documents":documents})).unwrap();
+            }
+        }
+        documents.remove(wrapped);
+        if let Some(change) = replaced {
+            documents.insert(wrapped.into(), change.encode_record(&native).unwrap());
+        } else {
+            documents.insert("symbols/later-r2.json".into(), native);
+        }
+        session.execute(LOAD, &json!({"source":"demo","documents":documents})).unwrap();
+        let report = session.execute(AVAILABLE_REVISIONS, &json!({})).unwrap();
+        let item = &report["instances"][0]["items"][0];
+        assert_eq!(item["status"], "Conflict");
+        assert_eq!(item["latest"]["revision"], 2);
+        assert!(item["latest_digest"].is_null());
+        let mut apply = params.clone();
+        apply["preview"] = review["preview"].clone();
+        let stale = session.execute(APPLY_ADOPTION, &apply).unwrap_err();
+        assert!(stale.to_string().contains("Stale library adoption preview"), "{stale}");
+        let conflict = session.execute(PREVIEW_ADOPTION, &params).unwrap_err();
+        assert!(conflict.to_string().contains("Conflicting Symbol"), "{conflict}");
+        assert_eq!(session.revision(), revision);
+        assert_eq!(session.inspect(), inspection);
+        assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
+        session.apply("edit.redo", &Value::Null).unwrap();
+        assert!(Arc::ptr_eq(&redo, &session.snapshot().unwrap()));
+        session.apply("edit.undo", &Value::Null).unwrap();
+        assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
+    }
+}
+
 /// Missing, unavailable and older-only sources are unknown, not evidence of being current;
 /// removing a source and reopening offline cannot manufacture an update.
 #[test]
@@ -610,6 +820,59 @@ fn adoption_advances_generic_part_name_with_the_exact_same_dependencies() {
     assert!(Arc::ptr_eq(&old.definition, &new.definition));
     assert_eq!(old.value(), new.value());
     assert_eq!(new.part.as_ref().unwrap().resolved.definition.revision, 2);
+}
+
+/// Review the intervening publisher notes for a native part, then update just one of two
+/// instances. The project pins the part, not its release record, across history and offline saves.
+#[test]
+fn noted_part_history_is_reviewed_but_not_saved_with_the_selected_instance() {
+    use crate::{
+        library::revision_change::{Change, Reason},
+        library::sources::part_digest,
+        part_instances::PLACE_PART,
+    };
+
+    let (mut session, mut documents, _, mut part) = pinned_part_fixture();
+    let digest = part_digest(session.libraries().resolve_part(&part.reference()).unwrap());
+    session
+        .apply(
+            PLACE_PART,
+            &json!({
+                "library":part.library,"definition":part.id,"definition_revision":1,"definition_digest":digest,
+                "x_nm":25_400_000,"y_nm":0,"expected_revision":session.revision()
+            }),
+        )
+        .unwrap();
+    for revision in [4, 2, 3] {
+        part.revision = revision;
+        part.name = format!("New title {revision}");
+        let change = Change { reason: Reason::Customer, note: format!("Publisher request {revision}") };
+        documents.insert(format!("parts/owned-r{revision}.pcrelease.json"), change.encode_record(&part.encode().unwrap()).unwrap());
+    }
+    session.execute(LOAD, &json!({"source":"demo","documents":documents})).unwrap();
+    let before = session.snapshot().unwrap();
+    let ids: Vec<_> = before.components().map(|instance| instance.id()).collect();
+    let available = session.execute(AVAILABLE_REVISIONS, &json!({})).unwrap();
+    assert_eq!(available["outdated_instances"], json!(ids));
+    let mut params = json!({"instances":[ids[0]],"expected_revision":session.revision()});
+    let preview = session.execute(PREVIEW_ADOPTION, &params).unwrap();
+    let expected: Vec<_> = (2..=4).map(|r| json!({"revision":r,"reason":"customer","note":format!("Publisher request {r}")})).collect();
+    assert_eq!(preview["publisher_notes"], json!([expected]));
+    params["preview"] = preview["preview"].clone();
+    let applied = session.execute(APPLY_ADOPTION, &params).unwrap();
+    assert_eq!(applied["publisher_notes"], preview["publisher_notes"]);
+    let saved = encode_documents(session.snapshot().unwrap()).unwrap();
+    assert!(!saved.values().any(|bytes| String::from_utf8_lossy(bytes).contains("Publisher request")));
+    session.apply("edit.undo", &Value::Null).unwrap();
+    assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), encode_documents(before).unwrap());
+    session.apply("edit.redo", &Value::Null).unwrap();
+    assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), saved);
+    let mut offline = Session::default();
+    offline.open_snapshot(decode_documents(&saved).unwrap());
+    let reopened = offline.snapshot().unwrap();
+    let revisions: Vec<_> = reopened.components().map(|instance| instance.part.as_ref().unwrap().resolved.definition.revision).collect();
+    assert_eq!(revisions, [4, 1]);
+    assert_eq!(encode_documents(reopened).unwrap(), saved);
 }
 
 /// The example resistor with integrated pin leads, so its pins carry an appearance of their own.
@@ -1503,9 +1766,13 @@ fn append_filler_symbols(project: &mut Project, template: &crate::SymbolDefiniti
 /// (replacing the old pin) and partial adoption onto an already-pinned target succeed.
 #[test]
 fn adoption_enforces_native_document_count_limit_in_preview_and_apply() {
+    use crate::library::revision_change::{Change, Reason};
     use crate::persistence::MAX_DOCUMENTS;
 
-    let (mut session, documents, key) = fixture(2);
+    let (mut session, mut documents, key) = fixture(2);
+    let native = documents.remove("symbols/later-r2.json").unwrap();
+    let change = Change { reason: Reason::ErrorFix, note: "Correct the symbol title".into() };
+    documents.insert("symbols/later-r2.pcrelease.json".into(), change.encode_record(&native).unwrap());
     place(&mut session, &key);
     place(&mut session, &key);
     let mut project = (*session.snapshot().unwrap()).clone();
@@ -1515,6 +1782,7 @@ fn adoption_enforces_native_document_count_limit_in_preview_and_apply() {
     let padded = Arc::new(project);
     let encoded_before = encode_documents(padded.clone()).unwrap();
     assert_eq!(encoded_before.len(), MAX_DOCUMENTS);
+    let mut session = Session::default();
     session.open_snapshot(decode_documents(&encoded_before).unwrap());
     session.execute(LOAD, &json!({"source":"demo","documents":documents})).unwrap();
 
@@ -1533,6 +1801,8 @@ fn adoption_enforces_native_document_count_limit_in_preview_and_apply() {
     let error = session.execute(PREVIEW_ADOPTION, &partial).unwrap_err();
     assert!(matches!(error, CommandError::InvalidParams(_)), "{error}");
     assert!(error.to_string().contains("document count or total size limit"), "{error}");
+    let attributed = format!("Symbol {}/{}: Publisher note r2 — Error fix: Correct the symbol title", key.library, key.id);
+    assert!(error.to_string().contains(&attributed), "{error}");
     state.assert_unchanged(&session);
 
     // Full adoption replaces r1 with r2 -> stays at 4,096 documents -> Preview, Apply, Save, reopen succeed.
@@ -1574,6 +1844,56 @@ fn adoption_enforces_native_document_count_limit_in_preview_and_apply() {
     assert_eq!(saved_shared.len(), MAX_DOCUMENTS);
     let reopened_shared = decode_documents(&saved_shared).unwrap();
     assert_eq!(reopened_shared.components().filter(|c| c.definition.library == key.library && c.definition.revision() == 2).count(), 2);
+}
+
+/// Replacing the distinct fillers fits, but advancing only one of the two shared instances adds
+/// a document. The refusal must survive the live frame limit without replacing the prior review.
+#[test]
+fn adoption_bounds_distinct_target_notes_on_save_refusal() {
+    use crate::library::revision_change::{Change, Reason};
+    use crate::persistence::MAX_DOCUMENTS;
+
+    let (mut session, documents, key) = fixture(2);
+    place(&mut session, &key);
+    place(&mut session, &key);
+    let mut project = (*session.snapshot().unwrap()).clone();
+    let template = project.components.values().next().unwrap().definition.clone();
+    let count = MAX_DOCUMENTS - encode_documents(Arc::new(project.clone())).unwrap().len();
+    append_filler_symbols(&mut project, &template, count);
+    session.open_snapshot(Arc::new(project));
+
+    // Match the original symbol attribution. Each filler has a distinct, compatible r2.
+    let manifest = new_library("filler-lib", "Revision demo", "MIT OR Apache-2.0").unwrap();
+    let mut fillers = Documents::from([("library.json".into(), manifest)]);
+    let mut native: Value = serde_json::from_str(&documents["symbols/later-r2.json"]).unwrap();
+    let change = Change { reason: Reason::ObsolescenceSourcing, note: "📐".repeat(1024) };
+    for index in 0..count {
+        native["id"] = json!(format!("filler-{index}"));
+        fillers.insert(format!("symbols/filler-{index}.pcrelease.json"), change.encode_record(&native.to_string()).unwrap());
+    }
+    session.install_library_source("fillers", Arc::new(NativeSource::load(&fillers).unwrap())).unwrap();
+    let ids: Vec<_> = session.snapshot().unwrap().components().skip(1).map(|component| component.id()).collect();
+    let revision = session.revision();
+    session.execute(PREVIEW_ADOPTION, &json!({"instances":[ids[1]],"expected_revision":revision})).unwrap();
+    let state = AdoptionState::capture(&session);
+    let params = json!({"instances":ids,"expected_revision":revision});
+    let job = session.prepare_library_adoption(PREVIEW_ADOPTION, params.clone()).unwrap();
+    let full = job.with_full_publisher_notes().run(&AtomicBool::new(false)).map(|_| ()).unwrap_err().to_string();
+    assert_eq!(full.matches("Publisher note r2").count(), count);
+    assert!(full.len() > 16 << 20);
+
+    let error = session.execute(PREVIEW_ADOPTION, &params).unwrap_err();
+    let message = error.to_string();
+    assert_eq!(error.code(), crate::error_codes::ErrorCode::InvalidParams);
+    assert!(message.contains("document count or total size limit"));
+    let (shown, summary) = message.split_once("\nAdditional publisher notes omitted: ").unwrap();
+    assert!(full.starts_with(shown));
+    assert_eq!(shown.matches("Publisher note r2").count(), 1024);
+    assert!(shown.ends_with(&change.note));
+    assert!(summary.starts_with(&format!("{}.", count - 1024)));
+    let frame = json!({"error":message,"code":error.code().as_str(),"details":error.details()});
+    assert!(serde_json::to_vec(&frame).unwrap().len() < 16 << 20);
+    state.assert_unchanged(&session);
 }
 
 /// Build a valid native symbol document with `polylines` 64-point polylines, staying below the
@@ -1991,6 +2311,279 @@ fn local_edits_do_not_supply_a_removed_native_source_or_take_external_part_revis
     assert_eq!(pins.latest_key(&local, &overlay), Some(&local));
 }
 
+/// A project's own copy of a pinned revision carries no publisher note. Where the project has
+/// local library items, Updates compares its pins through a project overlay: a noted source
+/// record with the same content is not a same-address conflict, before or after adoption.
+/// Different content at that address still is.
+#[test]
+fn noted_revision_pins_match_their_source_in_a_project_overlay() {
+    use crate::library::revision_change::{Change, Reason};
+    let (mut documents, key) = symbols(3);
+    let latest = documents.remove("symbols/later-r3.json").unwrap();
+    let mut middle: Value = serde_json::from_str(&latest).unwrap();
+    middle["revision"] = json!(2);
+    let noted = |revision: u32| Change { reason: Reason::ErrorFix, note: format!("Correction {revision}") };
+    documents.insert("symbols/release-r2.pcrelease.json".into(), noted(2).encode_record(&middle.to_string()).unwrap());
+    documents.insert("symbols/later-r3.pcrelease.json".into(), noted(3).encode_record(&latest).unwrap());
+    let project = crate::kicad_import::import(
+        r#"(kicad_sch (version 20231120)
+        (lib_symbols (symbol "Test:R" (property "Reference" "R") (property "Value" "R")
+            (symbol "R_1_1" (pin passive line (at -2.54 0 0) (length 1.27) (name "~") (number "1")))))
+        (symbol (lib_id "Test:R") (at 20 20 0) (unit 1) (property "Reference" "R1")))"#,
+        "Mixed",
+    )
+    .unwrap()
+    .project;
+    let mut session = Session::default();
+    session.open_snapshot(project.clone());
+    session.execute(LOAD, &json!({"source":"demo","documents":documents})).unwrap();
+    let middle_key = Key { revision: 2, ..key.clone() };
+    let latest_key = Key { revision: 3, ..key.clone() };
+    place(&mut session, &key);
+    place(&mut session, &middle_key);
+    let imported = Inventory::from_project(&project).unwrap();
+    let symbol = &imported.entries().next().unwrap().item.key;
+    let draft =
+        crate::part_authoring::Record::new_part(Reference { library: symbol.library.clone(), id: symbol.id.clone(), revision: symbol.revision })
+            .unwrap();
+    session.save_import_item(project.id(), session.revision(), None, Kind::Part, serde_json::to_value(draft).unwrap()).unwrap();
+    // A local library item makes Updates review pins through the project overlay.
+    assert!(matches!(session.snapshot().unwrap().library_updates(session.libraries()), Ok(std::borrow::Cow::Owned(_))));
+    let statuses = |session: &mut Session| {
+        let report = session.execute(AVAILABLE_REVISIONS, &json!({})).unwrap();
+        let mut rows: Vec<_> = report["instances"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|row| row["items"].as_array().unwrap())
+            .filter(|item| item["pinned"]["library"] == key.library)
+            .map(|item| (item["pinned"]["revision"].as_u64().unwrap(), item["status"].as_str().unwrap().to_owned()))
+            .collect();
+        rows.sort();
+        rows
+    };
+    // The noted r2 pin is offered its update instead of being quarantined against its own copy.
+    assert_eq!(statuses(&mut session), [(1, "Update available".to_owned()), (2, "Update available".to_owned())]);
+    let overlay = session.snapshot().unwrap().library_updates(session.libraries()).unwrap().into_owned();
+    assert!(!overlay.conflicting(&key) && !overlay.conflicting(&middle_key) && !overlay.conflicting(&latest_key));
+
+    let snapshot = session.snapshot().unwrap();
+    let instances: Vec<_> =
+        snapshot.components().filter(|component| component.definition.library == key.library).map(|component| component.id()).collect();
+    assert_eq!(instances.len(), 2);
+    let mut params = json!({"instances":instances,"expected_revision":session.revision()});
+    let preview = session.execute(PREVIEW_ADOPTION, &params).unwrap();
+    params["preview"] = preview["preview"].clone();
+    let applied = session.execute(APPLY_ADOPTION, &params).unwrap();
+    assert_eq!(applied["publisher_notes"], preview["publisher_notes"]);
+    // After adoption the noted r3 pin matches its source, through the report and the overlay.
+    assert_eq!(statuses(&mut session), [(3, "Matches source".to_owned()), (3, "Matches source".to_owned())]);
+    let adopted = session.snapshot().unwrap();
+    let overlay = adopted.library_updates(session.libraries()).unwrap().into_owned();
+    assert!(!overlay.conflicting(&latest_key));
+    let pins = Inventory::for_browser(&adopted).unwrap();
+    assert_eq!(pins.status(pins.item(&latest_key).unwrap(), &overlay), "Matches source");
+
+    // A registration whose r3 has different content at the same address still conflicts with
+    // the project's copy, whatever its note says.
+    let mut changed: Value = serde_json::from_str(&latest).unwrap();
+    changed["reference_prefix"] = json!("ZZ");
+    let mut other_documents = documents.clone();
+    other_documents.insert("symbols/later-r3.pcrelease.json".into(), noted(3).encode_record(&changed.to_string()).unwrap());
+    let mut other = Session::default();
+    other.apply("project.new", &json!({})).unwrap();
+    other.execute(LOAD, &json!({"source":"demo","documents":other_documents})).unwrap();
+    assert!(!other.libraries().conflicting(&latest_key));
+    let overlay = adopted.library_updates(other.libraries()).unwrap().into_owned();
+    assert!(overlay.conflicting(&latest_key));
+    assert!(!overlay.conflicting(&middle_key));
+}
+
+/// In a project overlay, the project's own unnoted copy of a pinned revision may come first at
+/// its address (here "project:..." sorts before "vendor"). Notes are still read from the
+/// registration: through skipped revisions, on each row and beside a refusal.
+#[test]
+fn publisher_notes_come_from_registrations_when_project_copies_sort_first() {
+    use crate::library::revision_change::{Change, Reason};
+    let noted = |revision: u32| Change { reason: Reason::ErrorFix, note: format!("Correction {revision}") };
+    for refused in [false, true] {
+        let (mut documents, key) = symbols(3);
+        let latest = documents.remove("symbols/later-r3.json").unwrap();
+        let mut middle: Value = serde_json::from_str(&latest).unwrap();
+        middle["revision"] = json!(2);
+        let mut last: Value = serde_json::from_str(&latest).unwrap();
+        if refused {
+            last["reference_prefix"] = json!("ZZ");
+        }
+        documents.insert("symbols/release-r2.pcrelease.json".into(), noted(2).encode_record(&middle.to_string()).unwrap());
+        documents.insert("symbols/later-r3.pcrelease.json".into(), noted(3).encode_record(&last.to_string()).unwrap());
+        let project = crate::kicad_import::import(
+            r#"(kicad_sch (version 20231120)
+            (lib_symbols (symbol "Test:R" (property "Reference" "R") (property "Value" "R")
+                (symbol "R_1_1" (pin passive line (at -2.54 0 0) (length 1.27) (name "~") (number "1")))))
+            (symbol (lib_id "Test:R") (at 20 20 0) (unit 1) (property "Reference" "R1")))"#,
+            "Mixed",
+        )
+        .unwrap()
+        .project;
+        let mut session = Session::default();
+        session.open_snapshot(project.clone());
+        session.execute(LOAD, &json!({"source":"vendor","documents":documents})).unwrap();
+        let middle_key = Key { revision: 2, ..key.clone() };
+        let latest_key = Key { revision: 3, ..key.clone() };
+        // The r3 instance pins the target, so the project also holds a copy of it.
+        let placed = if refused { vec![&key, &latest_key] } else { vec![&key, &middle_key, &latest_key] };
+        for pinned in &placed {
+            place(&mut session, pinned);
+        }
+        let imported = Inventory::from_project(&project).unwrap();
+        let symbol = &imported.entries().next().unwrap().item.key;
+        let draft =
+            crate::part_authoring::Record::new_part(Reference { library: symbol.library.clone(), id: symbol.id.clone(), revision: symbol.revision })
+                .unwrap();
+        session.save_import_item(project.id(), session.revision(), None, Kind::Part, serde_json::to_value(draft).unwrap()).unwrap();
+        let overlay = session.snapshot().unwrap().library_updates(session.libraries()).unwrap().into_owned();
+        // The overlay's exact lookup reaches the project's unnoted copy, not the registration.
+        assert!(overlay.item(&latest_key).unwrap().change().is_none());
+        assert!(!overlay.conflicting(&latest_key));
+
+        let snapshot = session.snapshot().unwrap();
+        let older: Vec<_> = snapshot
+            .components()
+            .filter(|component| component.definition.library == key.library && component.definition.revision() < 3)
+            .map(|component| component.id())
+            .collect();
+        assert_eq!(older.len(), placed.len() - 1);
+        let mut params = json!({"instances":older,"expected_revision":session.revision()});
+        let result = session.execute(PREVIEW_ADOPTION, &params);
+        assert!(Arc::ptr_eq(&snapshot, &session.snapshot().unwrap()));
+        if refused {
+            let message = result.unwrap_err().to_string();
+            assert!(message.contains("changes the reference prefix"), "{message}");
+            assert!(message.contains("Publisher note r3 — Error fix: Correction 3"), "{message}");
+            continue;
+        }
+        let preview = result.unwrap();
+        assert_eq!(
+            preview["publisher_notes"],
+            json!([[{"revision":2,"reason":"error_fix","note":"Correction 2"},{"revision":3,"reason":"error_fix","note":"Correction 3"}]])
+        );
+        let rows = preview["changes"].as_array().unwrap();
+        assert_eq!(rows.len(), 2);
+        for row in rows {
+            assert_eq!(row["history"], 0);
+            assert!(row.get("change").is_none(), "{row}");
+        }
+        params["preview"] = preview["preview"].clone();
+        let applied = session.execute(APPLY_ADOPTION, &params).unwrap();
+        assert_eq!(applied["publisher_notes"], preview["publisher_notes"]);
+        assert_eq!(applied["changes"], preview["changes"]);
+    }
+}
+
+/// Project-scoped KiCad-imported revisions update only from the project's own saved copies.
+/// A colliding external `kicad-*` source with `.pcrelease.json` notes must never inject its
+/// publisher notes into an imported update's `publisher_notes` or refusal message.
+#[test]
+fn kicad_imported_updates_ignore_colliding_external_publisher_notes() {
+    use crate::library::revision_change::{Change, Reason};
+    let manifest = new_library("kicad-sym-local", "Imported from KiCad", "MIT OR Apache-2.0").unwrap();
+
+    let mut adopt_r1_draft = Draft::new(DraftKind::Symbol).unwrap();
+    adopt_r1_draft.id = "res-local".into();
+    adopt_r1_draft.name = "Local R1".into();
+    let adopt_r1 = prepare(Arc::new(adopt_r1_draft), &manifest, 0, None, false).unwrap();
+    let mut adopt_r2_draft = adopt_r1.item().as_ref().clone();
+    adopt_r2_draft.name = "Local R2".into();
+    let adopt_r2 = prepare(Arc::new(adopt_r2_draft), &manifest, 1, Some(1), false).unwrap();
+    let mut adopt_r3_draft = adopt_r2.item().as_ref().clone();
+    adopt_r3_draft.name = "Local R3".into();
+    let adopt_r3 = prepare(Arc::new(adopt_r3_draft), &manifest, 2, Some(2), false).unwrap();
+
+    let mut refuse_r1_draft = Draft::new(DraftKind::Symbol).unwrap();
+    refuse_r1_draft.id = "cap-local".into();
+    refuse_r1_draft.name = "Local C1".into();
+    let refuse_r1 = prepare(Arc::new(refuse_r1_draft), &manifest, 0, None, false).unwrap();
+    let mut refuse_r2_draft = refuse_r1.item().as_ref().clone();
+    refuse_r2_draft.reference_prefix = "ZZ".into();
+    let refuse_r2 = prepare(Arc::new(refuse_r2_draft), &manifest, 1, Some(1), false).unwrap();
+
+    let mut seed_docs = Documents::from([("library.json".into(), manifest.clone())]);
+    seed_docs.extend(adopt_r1.documents().clone());
+    seed_docs.extend(refuse_r1.documents().clone());
+
+    let wrap_note = |docs: &Documents, reason: Reason, note: &str| {
+        let (path, native) = docs.iter().next().unwrap();
+        let release_path = format!("{}.pcrelease.json", path.strip_suffix(".json").unwrap());
+        (release_path, Change { reason, note: note.into() }.encode_record(native).unwrap())
+    };
+    let mut colliding_docs = seed_docs.clone();
+    for (docs, reason, note) in [
+        (adopt_r2.documents(), Reason::ErrorFix, "External r2 note"),
+        (adopt_r3.documents(), Reason::Specification, "External r3 note"),
+        (refuse_r2.documents(), Reason::Customer, "External refused note"),
+    ] {
+        let (path, text) = wrap_note(docs, reason, note);
+        colliding_docs.insert(path, text);
+    }
+    let colliding_source = NativeSource::load(&colliding_docs).unwrap();
+
+    let mut session = Session::default();
+    session.apply("project.new", &json!({})).unwrap();
+    session.execute(LOAD, &json!({"source":"kicad-seed","documents":seed_docs})).unwrap();
+    let adopt_r1_key = Key { library: "kicad-sym-local".into(), kind: Kind::Symbol, id: "res-local".into(), revision: 1 };
+    let refuse_r1_key = Key { library: "kicad-sym-local".into(), kind: Kind::Symbol, id: "cap-local".into(), revision: 1 };
+    place(&mut session, &adopt_r1_key);
+    place(&mut session, &refuse_r1_key);
+    session.execute(REMOVE, &json!({"source":"kicad-seed"})).unwrap();
+
+    let project_id = session.project().unwrap().id();
+    let adopt_r2_key = Key { revision: 2, ..adopt_r1_key.clone() };
+    let adopt_r3_key = Key { revision: 3, ..adopt_r1_key.clone() };
+    let refuse_r2_key = Key { revision: 2, ..refuse_r1_key.clone() };
+    let canonical = |key: &Key| colliding_source.items.iter().find(|item| &item.key == key).unwrap().canonical().clone();
+    assert_eq!(
+        session.save_import_item(project_id, session.revision(), Some(&adopt_r1_key), Kind::Symbol, canonical(&adopt_r2_key)).unwrap(),
+        adopt_r2_key
+    );
+    assert_eq!(
+        session.save_import_item(project_id, session.revision(), Some(&adopt_r2_key), Kind::Symbol, canonical(&adopt_r3_key)).unwrap(),
+        adopt_r3_key
+    );
+    assert_eq!(
+        session.save_import_item(project_id, session.revision(), Some(&refuse_r1_key), Kind::Symbol, canonical(&refuse_r2_key)).unwrap(),
+        refuse_r2_key
+    );
+
+    // Load a colliding external `kicad-*` source with matching content and `.pcrelease.json` notes.
+    session.execute(LOAD, &json!({"source":"external-kicad","documents":colliding_docs})).unwrap();
+    let overlay = session.snapshot().unwrap().library_updates(session.libraries()).unwrap().into_owned();
+    assert!(!overlay.conflicting(&adopt_r2_key) && !overlay.conflicting(&adopt_r3_key) && !overlay.conflicting(&refuse_r2_key));
+    assert!(overlay.publisher_change(&adopt_r2_key).is_some());
+    assert!(overlay.publisher_change(&adopt_r3_key).is_some());
+    assert!(overlay.publisher_change(&refuse_r2_key).is_some());
+
+    let snapshot = session.snapshot().unwrap();
+    let adopt_id = snapshot.components().find(|c| c.definition.id == "res-local").unwrap().id();
+    let refuse_id = snapshot.components().find(|c| c.definition.id == "cap-local").unwrap().id();
+
+    let mut params = json!({"instances":[adopt_id],"expected_revision":session.revision()});
+    let preview = session.execute(PREVIEW_ADOPTION, &params).unwrap();
+    assert_eq!(preview["changes"][0]["to"]["revision"], 3);
+    assert!(preview["changes"][0].get("change").is_none(), "{preview}");
+    assert_eq!(preview["publisher_notes"], json!([[]]), "{preview}");
+    params["preview"] = preview["preview"].clone();
+    let applied = session.execute(APPLY_ADOPTION, &params).unwrap();
+    assert!(applied["changes"][0].get("change").is_none(), "{applied}");
+    assert_eq!(applied["publisher_notes"], json!([[]]), "{applied}");
+
+    let err = session.execute(PREVIEW_ADOPTION, &json!({"instances":[refuse_id],"expected_revision":session.revision()})).unwrap_err();
+    let message = err.to_string();
+    assert!(message.contains("changes the reference prefix"), "{message}");
+    assert!(!message.contains("Publisher note"), "{message}");
+    assert!(!message.contains("External refused note"), "{message}");
+}
+
 #[test]
 fn opening_or_creating_a_project_clears_pending_adoption_preview() {
     let (mut session, _, key) = fixture(2);
@@ -2015,6 +2608,100 @@ fn opening_or_creating_a_project_clears_pending_adoption_preview() {
     let err =
         session.execute(APPLY_ADOPTION, &json!({"instances":[id],"expected_revision":session.revision(),"preview":preview["preview"]})).unwrap_err();
     assert!(matches!(err, CommandError::InvalidParams(_)) && err.to_string().contains("no review is pending in this session"), "{err}");
+}
+
+/// Refusing an adoption because adding Git provenance exceeds `MAX_DOCUMENT_BYTES` still
+/// appends the proposed revision's publisher note and leaves the project unchanged.
+#[test]
+fn git_provenance_document_limit_refusal_keeps_publisher_note() {
+    use crate::library::revision_change::{Change, Reason};
+    use crate::persistence::MAX_DOCUMENT_BYTES;
+
+    let (mut session, mut documents, key) = fixture(2);
+    let native = documents.remove("symbols/later-r2.json").unwrap();
+    let change = Change { reason: Reason::ErrorFix, note: "Correct the symbol title".into() };
+    documents.insert("symbols/later-r2.pcrelease.json".into(), change.encode_record(&native).unwrap());
+
+    // Place two instances of r1 from a Git-backed source so r1 has a GitPin.
+    let mut r1_docs = documents.clone();
+    r1_docs.remove("symbols/later-r2.pcrelease.json");
+    install_git(&mut session, "demo", &r1_docs, "a");
+    place(&mut session, &key);
+    place(&mut session, &key);
+    assert_git_revision(&session, "symbol", 1, "a");
+
+    // Pad library/project-items.json with valid kicad-* symbol items and linked_sizes so it sits
+    // just under MAX_DOCUMENT_BYTES; adding one more GitPin for r2 will cross the per-document limit.
+    let mut encoded = encode_documents(session.snapshot().unwrap()).unwrap();
+    let mut local: Value = serde_json::from_slice(&encoded["library/project-items.json"]).unwrap();
+
+    let mut template: Value = serde_json::from_str(&native).unwrap();
+    template["library"] = json!("kicad-pad");
+    template["revision"] = json!(1);
+    let points: Vec<[i64; 2]> = (0..64).map(|i| [i * 127_000, 1_270_000]).collect();
+    let shape = json!({"type": "polyline", "points_nm": points});
+    template["units"][0]["drawing"] = Value::Array(vec![shape; 256]);
+
+    let sample_id = "pad-0000";
+    let mut sample_body = template.clone();
+    sample_body["id"] = json!(sample_id);
+    let sample_item = json!({
+        "key": {"library": "kicad-pad", "kind": "symbol", "id": sample_id, "revision": 1},
+        "body": sample_body,
+    });
+    let item_len = serde_json::to_vec(&sample_item).unwrap().len() + 1;
+    let base_len = serde_json::to_vec(&local).unwrap().len();
+    let item_count = (MAX_DOCUMENT_BYTES - 1_024 - base_len) / item_len;
+    {
+        let items = local["items"].as_array_mut().unwrap();
+        for idx in 0..item_count {
+            let mut body = template.clone();
+            let id = format!("pad-{idx:04}");
+            body["id"] = json!(id);
+            items.push(json!({
+                "key": {"library": "kicad-pad", "kind": "symbol", "id": id, "revision": 1},
+                "body": body,
+            }));
+        }
+    }
+
+    let current_len = serde_json::to_vec(&local).unwrap().len();
+    // Adding `,"linked_sizes":{...}` costs 16 bytes of wrapper plus 69 bytes per `"<64hex>":1` entry.
+    let linked_count = (MAX_DOCUMENT_BYTES - 136 - current_len) / 69;
+    {
+        let linked = local.as_object_mut().unwrap().entry("linked_sizes").or_insert_with(|| json!({})).as_object_mut().unwrap();
+        for idx in 1..=linked_count {
+            linked.insert(format!("{idx:064x}"), json!(1));
+        }
+    }
+    let padded_bytes = serde_json::to_vec(&local).unwrap();
+    assert!(padded_bytes.len() <= MAX_DOCUMENT_BYTES, "len={}", padded_bytes.len());
+    assert!(MAX_DOCUMENT_BYTES - padded_bytes.len() <= 250, "headroom={}", MAX_DOCUMENT_BYTES - padded_bytes.len());
+    encoded.insert("library/project-items.json".into(), padded_bytes);
+
+    let mut session = Session::default();
+    session.open_snapshot(decode_documents(&encoded).unwrap());
+    install_git(&mut session, "demo", &documents, "b");
+
+    let ids: Vec<_> = session
+        .snapshot()
+        .unwrap()
+        .components()
+        .filter(|component| component.definition.library == key.library)
+        .map(|component| component.id())
+        .collect();
+    assert_eq!(ids.len(), 2);
+
+    // Partial adoption keeps r1 pinned and adds a second GitPin for r2, crossing MAX_DOCUMENT_BYTES in pin_git.
+    let state = AdoptionState::capture(&session);
+    let partial = json!({"instances":[ids[0]],"expected_revision":session.revision()});
+    let error = session.execute(PREVIEW_ADOPTION, &partial).unwrap_err();
+    assert!(matches!(error, CommandError::InvalidParams(_)), "{error}");
+    let message = error.to_string();
+    assert!(message.contains("Project library exceeds the native document limit."), "{message}");
+    let attributed = format!("Symbol {}/{}: Publisher note r2 — Error fix: Correct the symbol title", key.library, key.id);
+    assert_eq!(message.matches(&attributed).count(), 1, "{message}");
+    state.assert_unchanged(&session);
 }
 
 /// A polarity-only swap on a polarized `pcbcraft-part/8` part is never treated as unchanged:

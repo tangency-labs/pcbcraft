@@ -1,6 +1,6 @@
 //! Deterministic input frames through PcbApp, with state assertions to reject missed gestures.
 use super::{Artifact, Result, fixture, timed};
-use crate::{PcbApp, editor_view::Workspace};
+use crate::{PcbApp, editor_view::Workspace, performance_capacity_refusal::is_capacity_refusal};
 use egui::{Event, Key, Modifiers, PointerButton, Pos2, RawInput, Rect, Vec2, pos2, vec2};
 use pcbcraft_engine::{
     board::{
@@ -301,11 +301,6 @@ struct Contacts {
     points: [Point; 2],
     airwires: usize,
     original_tracks: std::collections::BTreeSet<uuid::Uuid>,
-}
-
-/// Whether an engine message is the documented board track/via capacity refusal.
-fn is_capacity_refusal(message: &str) -> bool {
-    message.contains("at most") && (message.contains("track segments") || message.contains("vias"))
 }
 
 /// Shared trace driver for CPU replay and actual native/browser windows. Every input
@@ -777,7 +772,10 @@ mod tests {
         envelope.trace_id = STANDARD_TRACE_ID.into();
         envelope.trace = Step::standard();
         let err = run(&envelope, &mut BTreeMap::new()).unwrap_err();
-        assert!(err.contains("at most"), "expected capacity refusal on standard trace, got: {err}");
+        assert!(
+            err.split_once(": ").is_some_and(|(step, message)| matches!(step, "layer.down" | "layer.up") && is_capacity_refusal(message)),
+            "expected capacity refusal during the standard trace layer transition, got: {err}"
+        );
 
         let mut reference = super::super::load_artifact(&super::super::generate("reference-v1", "test").unwrap()).unwrap();
         reference.trace_id = ENVELOPE_TRACE_ID.into();

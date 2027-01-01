@@ -13,6 +13,7 @@ use pcbcraft_chrome::{
 use pcbcraft_engine::board::{
     fabrication::{archive_name, supports_gerber_layer},
     output_recipe::{self, Content, Recipe, Units},
+    panel::{Panel, PanelPreview},
     setup::{Layer, LayerPurpose, Side},
     view::BoardTarget,
 };
@@ -26,6 +27,7 @@ pub(super) struct Draft {
     board: BoardTarget,
     opening: u64,
     revision: u64,
+    panel_preview: PanelPreview,
     initialized: bool,
     layers: Vec<Layer>,
     defaults: Content,
@@ -39,6 +41,8 @@ pub(super) struct Draft {
     user_layers: Vec<Layer>,
     /// The chosen notes layer; never saved in a recipe.
     notes: Option<Uuid>,
+    /// One-off Gerber option, not part of a saved recipe.
+    neutral_net_names: bool,
     /// The project's assembly variants by name, offered as the assembly drawing's build.
     variants: Vec<(Uuid, String)>,
     /// The build to draw, `None` for Base; never saved in a recipe.
@@ -63,6 +67,7 @@ impl Draft {
     /// Load the selected recipe or the board's default selection into independent form fields.
     fn load(&mut self, recipe: Option<Uuid>) {
         self.recipe = recipe;
+        self.neutral_net_names = false;
         self.content = recipe
             .and_then(|id| self.recipes.iter().find(|entry| entry.id == id))
             .map_or_else(|| self.defaults.clone(), |entry| entry.content.clone());
@@ -196,11 +201,28 @@ fn form(ui: &mut Ui, draft: &mut Draft, idle: bool) -> Option<Printed> {
         changed |= controls::checkbox(ui, &mut draft.content.assembly_layers, "Gerber X3 assembly layers").changed();
         ui.label(shell::dim("Component outlines and pin flashes, one file per populated side"));
     });
-    ui.label(shell::dim("Gerber X2, optional X3 assembly layers and Excellon · millimeters"));
-    if !crate::IN_BROWSER {
-        ui.horizontal_wrapped(|ui| {
+    ui.horizontal_wrapped(|ui| {
+        controls::named_checkbox(ui, &mut draft.neutral_net_names, "Replace Gerber net names", format!("{scope}:neutral_net_names"))
+            .on_hover_text("For this ZIP only, generate from the displayed settings. Does not rename nets in the IPC-D-356A test netlist.");
+        ui.label(shell::dim("Gerber X2 · millimeters"));
+    });
+    if draft.neutral_net_names && draft.content.test_netlist {
+        controls::warning(ui, &format!("{scope}:neutral_test_netlist_warning"), NEUTRAL_TEST_NETLIST_WARNING);
+    }
+    let mut enabled = draft.content.panel.is_some();
+    ui.horizontal_wrapped(|ui| {
+        if controls::named_checkbox(ui, &mut enabled, "Repeat board in a panel", format!("{scope}:panel")).changed() {
+            draft.content.panel = enabled.then(|| Panel { rows: 2, columns: 2, spacing_nm: 2_000_000, ..Default::default() });
+            changed = true;
+        }
+        if !crate::IN_BROWSER {
             controls::named_checkbox(ui, &mut draft.open_in_viewer, "Open in Manufacturing after an output run", format!("{scope}:open_in_viewer"));
-        });
+        }
+    });
+    if let Some(panel) = &mut draft.content.panel {
+        let before = panel.clone();
+        panel_form(ui, panel, &scope);
+        changed |= *panel != before;
     }
     if changed {
         draft.feedback = None;
@@ -232,6 +254,71 @@ fn form(ui: &mut Ui, draft: &mut Draft, idle: bool) -> Option<Printed> {
         clicked
     });
     if fabrication.inner { Some(Printed::Fabrication) } else { generate.inner.then_some(Printed::Assembly) }
+}
+
+/// Keep the integer nanometre model exact unless a displayed millimetre value changes.
+fn distance(ui: &mut Ui, label: &str, nm: &mut i64) {
+    let label = ui.label(label);
+    let mut mm = *nm as f64 / 1e6;
+    if ui.add(egui::DragValue::new(&mut mm).speed(0.1).max_decimals(6).suffix(" mm")).labelled_by(label.id).changed() {
+        *nm = (mm * 1e6).round() as i64;
+    }
+}
+
+/// Edit the draft in place, truncating rotations to the new grid size when it fits the copy limit.
+fn panel_form(ui: &mut Ui, panel: &mut Panel, scope: &str) {
+    ui.horizontal_wrapped(|ui| {
+        let rows = ui.label("Rows");
+        ui.add(egui::DragValue::new(&mut panel.rows).range(1..=256)).labelled_by(rows.id);
+        let columns = ui.label("Columns");
+        ui.add(egui::DragValue::new(&mut panel.columns).range(1..=256)).labelled_by(columns.id);
+        distance(ui, "Gap", &mut panel.spacing_nm);
+    });
+    ui.horizontal(|ui| {
+        distance(ui, "Required routing or scoring gap", &mut panel.min_gap_nm);
+    });
+    let count = usize::from(panel.rows) * usize::from(panel.columns);
+    if count <= 256 {
+        panel.rotations.truncate(count);
+        ui.collapsing("Copy rotations (clockwise)", |ui| {
+            for i in 0..count {
+                let mut angle = panel.rotations.get(i).copied().unwrap_or_default();
+                let choices = [(0, "0", "0°"), (90, "90", "90°"), (180, "180", "180°"), (270, "270", "270°")];
+                settings::named_choice(ui, &format!("Copy {}", i + 1), &mut angle, &choices, &format!("{scope}:rotation:{i}"));
+                if angle != panel.rotations.get(i).copied().unwrap_or_default() {
+                    panel.rotations.resize(count, 0);
+                    panel.rotations[i] = angle;
+                }
+            }
+        });
+    }
+    ui.collapsing("Rails and registration", |ui| {
+        for (label, width) in ["Top", "Right", "Bottom", "Left"].into_iter().zip(&mut panel.rails_nm) {
+            ui.horizontal(|ui| distance(ui, label, width));
+        }
+        ui.label("X right, Y down from panel top left, then diameter");
+        for (title, kind, features) in [("Fiducials", "fiducial", &mut panel.fiducials), ("Tooling holes", "tooling_hole", &mut panel.tooling_holes)]
+        {
+            ui.label(title);
+            let mut index = 0;
+            features.retain_mut(|feature| {
+                let handle = format!("{scope}:{kind}:{index}:remove");
+                index += 1;
+                ui.horizontal_wrapped(|ui| {
+                    for (label, value) in ["X", "Y", "Diameter"].into_iter().zip(feature) {
+                        distance(ui, label, value);
+                    }
+                    let remove = controls::small_button(ui, "Remove");
+                    pcbcraft_chrome::automation::publish(ui, &remove, handle);
+                    !remove.clicked()
+                })
+                .inner
+            });
+            if controls::enabled_button(ui, features.len() < 256, format!("Add to {title}")).clicked() {
+                features.push([2_000_000, 2_000_000, 1_000_000]);
+            }
+        }
+    });
 }
 
 impl PcbApp {
@@ -302,6 +389,7 @@ impl PcbApp {
             gerber_layers: layers.iter().map(|layer| layer.id).collect(),
             drill: true,
             assembly_layers: false,
+            panel: None,
             test_netlist: false,
             origin: None,
             assembly_profile: None,
@@ -312,6 +400,7 @@ impl PcbApp {
             board: target,
             opening: self.session.history_root_revision(),
             revision: self.session.revision(),
+            panel_preview: PanelPreview::default(),
             initialized: board.setup().is_some(),
             layers,
             output_name: defaults.file_stem.clone(),
@@ -323,6 +412,7 @@ impl PcbApp {
             feedback: None,
             user_layers,
             notes: None,
+            neutral_net_names: false,
             variants: project.assembly_variants().iter().map(|variant| (variant.id, variant.name.clone())).collect(),
             build: None,
             open_in_viewer: self.preferences.open_manufacturing_after_export,
@@ -354,7 +444,17 @@ impl PcbApp {
             "Output Setup",
             540.0,
             &mut draft,
-            |ui, draft| drawing = form(ui, draft, idle),
+            |ui, draft| {
+                drawing = properties::label_column(ui, ui.available_width() * 0.4, |ui| form(ui, draft, idle));
+                if !stale
+                    && let Some(panel) = &draft.content.panel
+                    && let Some(board) = self.session.project().and_then(|p| p.board_view(draft.board))
+                {
+                    for finding in draft.panel_preview.messages(draft.revision, board, panel) {
+                        ui.label(finding);
+                    }
+                }
+            },
             |ui, draft| {
                 let validation = draft.validated_content();
                 let supported = draft.content.units == Units::Mm && draft.content.assembly_profile.is_none();
@@ -390,13 +490,17 @@ impl PcbApp {
                         }
                         #[cfg(not(target_arch = "wasm32"))]
                         {
-                            let (can_publish, tooltip) = folder_publish_state(
-                                board_outputs::package::FOLDER_PUBLICATION_SUPPORTED,
-                                valid,
-                                supported,
-                                self.fabrication_exports.busy() || self.files.busy(),
-                                saved_unmodified,
-                            );
+                            let (can_publish, tooltip) = if draft.neutral_net_names {
+                                (false, Some(NEUTRAL_ZIP_ONLY))
+                            } else {
+                                folder_publish_state(
+                                    board_outputs::package::FOLDER_PUBLICATION_SUPPORTED,
+                                    valid,
+                                    supported,
+                                    self.fabrication_exports.busy() || self.files.busy(),
+                                    saved_unmodified,
+                                )
+                            };
                             let mut folder = controls::form_button(ui, can_publish, "Publish as folder…", format!("{scope}:publish_folder"));
                             if let Some(tip) = tooltip {
                                 folder = folder.on_disabled_hover_text(tip);
@@ -570,11 +674,23 @@ impl PcbApp {
         }
         self.file_notice = None;
         let saved = draft.saved_recipe(content);
-        let params = match saved {
-            Some(recipe) => json!({"board": draft.board.board, "recipe": recipe}),
-            None => json!({"board": draft.board.board, "configuration": content}),
+        let archive = match saved {
+            Some(recipe) if draft.neutral_net_names => self
+                .session
+                .export_fabrication_recipe_archive(&json!({"board": draft.board.board, "recipe": recipe}), true)
+                .map_err(|error| error.to_string())?,
+            Some(recipe) => {
+                self.session.export_fabrication_archive(&json!({"board": draft.board.board, "recipe": recipe})).map_err(|error| error.to_string())?
+            }
+            None => {
+                let params = if draft.neutral_net_names {
+                    json!({"board": draft.board.board, "configuration": content, "neutral_net_names": true})
+                } else {
+                    json!({"board": draft.board.board, "configuration": content})
+                };
+                self.session.export_fabrication_archive(&params).map_err(|error| error.to_string())?
+            }
         };
-        let archive = self.session.export_fabrication_archive(&params).map_err(|error| error.to_string())?;
         let source = board_outputs::Source { board: draft.board, opening: draft.opening, kind: board_outputs::Kind::Fabrication };
         let directory = self.files.project_directory(&self.session).map(std::path::Path::to_owned);
         self.fabrication_exports.start(ctx, source, archive_name(&content.file_stem), archive, directory, draft.open_in_viewer)?;
@@ -586,7 +702,10 @@ impl PcbApp {
     /// Capture one saved, unmodified recipe run and publish it as an atomic folder through the
     /// existing single export slot. Unsaved or modified drafts are refused before capture.
     #[cfg(not(target_arch = "wasm32"))]
-    fn publish_output_folder(&mut self, ctx: &Context, draft: &Draft, content: &Content) -> Result<(), String> {
+    pub(super) fn publish_output_folder(&mut self, ctx: &Context, draft: &Draft, content: &Content) -> Result<(), String> {
+        if draft.neutral_net_names {
+            return Err(NEUTRAL_ZIP_ONLY.into());
+        }
         if !board_outputs::package::FOLDER_PUBLICATION_SUPPORTED {
             return Err(board_outputs::package::UNSUPPORTED_PLATFORM_REASON.into());
         }
@@ -627,6 +746,13 @@ impl PcbApp {
         Ok(())
     }
 }
+
+/// Shown in Output Setup when both Gerber net-name replacement and the IPC-D-356A test netlist
+/// are checked, so the user sees before generating that the test netlist keeps design net names.
+pub(crate) const NEUTRAL_TEST_NETLIST_WARNING: &str = "The test netlist in this ZIP still includes your original net names.";
+
+#[cfg(not(target_arch = "wasm32"))]
+const NEUTRAL_ZIP_ONLY: &str = "Replace Gerber net names applies to Generate ZIP only.";
 
 /// Enable "Publish as folder…" only on Linux for a valid, supported, saved and unmodified recipe
 /// while the export slot is idle. Non-Linux native targets show the stub's own refusal reason;

@@ -72,6 +72,7 @@ part that was not turned before reports `rotation` with only `after`.
 (layers and stackup), `rules`, `matching_groups`, `waivers`, `pour_keepouts`,
 `via_protection`, `silkscreen_style`, `placement_origin`, `placement_dimensions`,
 `reference_intent`, `assembly_profiles`, `board_nets`, `accepted_connections`,
+`removal_limit` (the [Update PCB limit](single-board-update.md#confirming-removals)),
 `package_choices`, `footprint_definitions`, `drawing_layers` and `board_name`. An
 empty list means that all of it is equal. A package choice that came or went with
 its part's placement is left out, as is a footprint definition that only one
@@ -151,13 +152,21 @@ allocations can hide divergence. Numbers are not permanent identities.
 Each `rows` list shows up to 64 entries with a full `total`; groups show up to
 16 terminals with a full `terminal_count`. Limits apply after comparison.
 
-## Routed length and connectivity (engine only)
+## Routed length and connectivity
 
 `board::diff::electrical::compare(before, after, board)` takes the same two
 project revisions and board address. It pairs nets by persistent net ID, not
 by name or pad overlap. When a baseline exists, accepted schematic terminal
 groups must still match current board-eligible intent. Pad-only and unknown
 baseline rows cannot establish a match. See `unmatched` for the reasons.
+
+In a headless MCP session, pass `"electrical": true` to
+[`file.compare_board`](../automation/headless-mcp.md) to include this report
+under `electrical` (off by default, so omitting it or passing `false` leaves the
+reply unchanged). It enforces the same edit-scope check and read-only copy
+access as `file.compare_board`, and reports `board`, `changes` (`net`,
+`before_length_mm`, `after_length_mm`, `length_delta_mm`, `split_islands`,
+`joined_islands`), `unmatched` and `physical_only`.
 
 For each changed net the report gives lengths in millimetres and counts
 islands that split or joined among pads present in both revisions. Pads are
