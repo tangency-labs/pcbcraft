@@ -5,9 +5,11 @@ use super::{
     footprint_rule_area::{CopperKeepouts, Restriction},
     geometry::Contour,
     pad_groups::{DirectPadTies, allows_direct_pad_tie},
-    pair_index::{PairStep, PairWalk},
+    pair_index::{PairIndex, PairStep, PairWalk},
     post_machining::NpthStack,
-    track::{Copper, Land, Via, islands, lands, lands_from_footprints, with_logical_pad_contacts},
+    track::{
+        Copper, Land, Via, islands_with_workers, lands, lands_from_footprints, with_logical_pad_contacts, with_logical_pad_contacts_with_workers,
+    },
     view::{BoardTarget, BoardView, FootprintView},
 };
 use crate::{CommandError, Project, Session, schematic::Point};
@@ -1116,6 +1118,35 @@ mod tie_clearance_tests {
 #[cfg(test)]
 thread_local! {
     pub(in crate::board) static FORBID_SYNCHRONOUS_GEOMETRY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static GEOMETRY_WORKER_REQUESTS: std::cell::RefCell<Option<Vec<usize>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Record a board-geometry worker request when `capture_geometry_worker_requests` is active on
+/// the current test thread; otherwise do nothing.
+#[cfg(test)]
+fn record_geometry_workers(workers: usize) {
+    GEOMETRY_WORKER_REQUESTS.with(|requests| {
+        if let Some(log) = requests.borrow_mut().as_mut() {
+            log.push(workers);
+        }
+    });
+}
+
+/// Run `f` while recording every board-geometry worker limit requested on the current test thread,
+/// restoring any enclosing capture log on return or panic.
+#[cfg(test)]
+pub(in crate::board) fn capture_geometry_worker_requests<R>(f: impl FnOnce() -> R) -> (R, Vec<usize>) {
+    struct Reset(Option<Vec<usize>>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            GEOMETRY_WORKER_REQUESTS.with(|requests| *requests.borrow_mut() = self.0.take());
+        }
+    }
+    let previous = GEOMETRY_WORKER_REQUESTS.with(|requests| requests.borrow_mut().replace(Vec::new()));
+    let _reset = Reset(previous);
+    let output = f();
+    let recorded = GEOMETRY_WORKER_REQUESTS.with(|requests| requests.borrow_mut().take().unwrap_or_default());
+    (output, recorded)
 }
 
 impl BoardGeometry {
@@ -1131,24 +1162,58 @@ impl BoardGeometry {
     }
     /// Resolve supported contours and the complete intended membership of every routed island.
     pub(crate) fn new(view: BoardView<'_>) -> Self {
-        Self::from_linear_lands(view, || lands(view))
+        Self::new_with_workers(view, super::parallel::default_worker_count())
+    }
+
+    /// Resolve board geometry using at most `workers` native threads (`0` requests available
+    /// cores, capped at 16; WebAssembly targets always run single-threaded).
+    pub(crate) fn new_with_workers(view: BoardView<'_>, workers: usize) -> Self {
+        Self::from_linear_lands(view, || lands(view), workers)
     }
 
     /// Keep legacy clearance islands separate from direct-pad contact traversal used for shorts.
-    fn from_linear_lands(view: BoardView<'_>, load_lands: impl FnOnce() -> Vec<Land>) -> Self {
+    fn from_linear_lands(view: BoardView<'_>, load_lands: impl FnOnce() -> Vec<Land>, workers: usize) -> Self {
         #[cfg(test)]
-        assert!(!FORBID_SYNCHRONOUS_GEOMETRY.get(), "an over-capacity command started synchronous board geometry");
+        {
+            assert!(!FORBID_SYNCHRONOUS_GEOMETRY.get(), "an over-capacity command started synchronous board geometry");
+            record_geometry_workers(workers);
+        }
         let lands = load_lands();
-        let (copper, members) = islands(&lands, view.tracks(), view.vias());
-        Self::from_islands(view, lands, copper, members)
+        let (copper, members) = islands_with_workers(&lands, view.tracks(), view.vias(), workers);
+        Self::from_islands(view, lands, copper, members, workers)
     }
 
     /// Prepare arcs once and retain the existing projection for boards containing straight copper.
     pub(super) fn try_with_arcs(view: BoardView<'_>) -> Result<Self, String> {
+        Self::try_with_arcs_with_workers(view, super::parallel::default_worker_count())
+    }
+
+    /// [`Self::try_with_arcs`] using at most `workers` native threads (`0` requests available
+    /// cores, capped at 16; WebAssembly targets always run single-threaded).
+    pub(super) fn try_with_arcs_with_workers(view: BoardView<'_>, workers: usize) -> Result<Self, String> {
         if Self::uses_linear_projection(view) {
-            return Ok(Self::new(view));
+            return Ok(Self::new_with_workers(view, workers));
         }
-        Self::try_with_physical_islands(view).map(|(geometry, _, _)| geometry)
+        Self::try_with_physical_islands_with_workers(view, workers).map(|(geometry, _, _)| geometry)
+    }
+
+    /// [`Self::try_with_arcs`] using at most `workers` native threads, also returning the routed
+    /// copper islands it resolved so a design check can reuse them for its ratsnest. Straight
+    /// copper keeps the legacy projection exactly as `new` builds it.
+    pub(super) fn try_with_arcs_and_copper_with_workers(view: BoardView<'_>, workers: usize) -> Result<(Self, Copper), String> {
+        if Self::uses_linear_projection(view) {
+            #[cfg(test)]
+            {
+                assert!(!FORBID_SYNCHRONOUS_GEOMETRY.get(), "an over-capacity command started synchronous board geometry");
+                record_geometry_workers(workers);
+            }
+            let lands = lands(view);
+            let (copper, members) = islands_with_workers(&lands, view.tracks(), view.vias(), workers);
+            let merged = with_logical_pad_contacts_with_workers(&lands, &copper, members.clone(), &DirectPadTies::capture(view), workers);
+            let geometry = Self::project_contact_refs(view, lands, &copper, &members, merged, Vec::new());
+            return Ok((geometry, copper));
+        }
+        Self::try_with_physical_islands_with_workers(view, workers).map(|(geometry, copper, _)| (geometry, copper))
     }
 
     /// Keep the legacy straight-copper island semantics, but require the same post-machining
@@ -1158,9 +1223,9 @@ impl BoardGeometry {
         let load_lands = || lands_from_footprints(view.footprints().inspect(observe));
         if Self::uses_linear_projection(view) {
             let lands = Self::load_validated_lands(view, load_lands)?;
-            return Ok(Self::from_linear_lands(view, || lands));
+            return Ok(Self::from_linear_lands(view, || lands, super::parallel::default_worker_count()));
         }
-        Self::physical_islands_from_lands(view, load_lands).map(|(geometry, _, _)| geometry)
+        Self::physical_islands_from_lands(view, load_lands, super::parallel::default_worker_count()).map(|(geometry, _, _)| geometry)
     }
 
     /// Use the original straight-copper projection unless curved copper or authored analytic pad lands require the physical path.
@@ -1172,7 +1237,18 @@ impl BoardGeometry {
     /// Return shared clearance contours plus their original routed islands for fill to merge.
     /// Copper indices address the unmerged members, while `Self::members` includes pad contacts.
     pub(super) fn try_with_physical_islands(view: BoardView<'_>) -> Result<(Self, Copper, Vec<Vec<usize>>), String> {
-        Self::physical_islands_from_lands(view, || lands(view))
+        Self::try_with_physical_islands_with_workers(view, super::parallel::default_worker_count())
+    }
+
+    /// Return shared clearance contours plus their original routed islands using at most `workers`
+    /// native threads (`0` requests available cores, capped at 16; WebAssembly runs single-threaded).
+    pub(super) fn try_with_physical_islands_with_workers(view: BoardView<'_>, workers: usize) -> Result<(Self, Copper, Vec<Vec<usize>>), String> {
+        #[cfg(test)]
+        {
+            assert!(!FORBID_SYNCHRONOUS_GEOMETRY.get(), "an over-capacity command started synchronous board geometry");
+            record_geometry_workers(workers);
+        }
+        Self::physical_islands_from_lands(view, || lands(view), workers)
     }
 
     /// Reject unsupported machining and unresolved material before proving copper contacts.
@@ -1183,14 +1259,22 @@ impl BoardGeometry {
         Ok(lands)
     }
 
-    /// Keep the checked land projection and prepared arc contours together with their physical islands.
-    fn physical_islands_from_lands(view: BoardView<'_>, load_lands: impl FnOnce() -> Vec<Land>) -> Result<(Self, Copper, Vec<Vec<usize>>), String> {
+    /// Keep the checked land projection and prepared arc contours together with their physical
+    /// islands, using at most `workers` native threads.
+    fn physical_islands_from_lands(
+        view: BoardView<'_>,
+        load_lands: impl FnOnce() -> Vec<Land>,
+        workers: usize,
+    ) -> Result<(Self, Copper, Vec<Vec<usize>>), String> {
         let lands = Self::load_validated_lands(view, load_lands)?;
         let items = super::track::CopperItems { lands: &lands, tracks: view.tracks(), vias: view.vias(), arcs: view.arc_tracks() };
         let arcs = items.arcs.iter().map(ArcGeometry::from_track).collect::<Result<Vec<_>, _>>()?;
-        let (copper, members) =
-            if arcs.is_empty() { islands(items.lands, items.tracks, items.vias) } else { super::track::islands_with_arc_geoms(items, &arcs) };
-        let merged = with_logical_pad_contacts(&lands, &copper, members.clone(), &DirectPadTies::capture(view));
+        let (copper, members) = if arcs.is_empty() {
+            islands_with_workers(items.lands, items.tracks, items.vias, workers)
+        } else {
+            super::track::islands_with_arc_geoms_with_workers(items, &arcs, workers)
+        };
+        let merged = with_logical_pad_contacts_with_workers(&lands, &copper, members.clone(), &DirectPadTies::capture(view), workers);
         let geometry = Self::project_contact_refs(view, lands, &copper, &members, merged, arcs);
         Ok((geometry, copper, members))
     }
@@ -1247,8 +1331,14 @@ impl BoardGeometry {
     }
 
     /// Complete contour/membership projection from already evaluated legacy copper islands.
-    pub(super) fn from_islands(view: BoardView<'_>, lands: Vec<Land>, copper: super::track::Copper, members: Vec<Vec<usize>>) -> Self {
-        let merged = with_logical_pad_contacts(&lands, &copper, members.clone(), &DirectPadTies::capture(view));
+    pub(super) fn from_islands(
+        view: BoardView<'_>,
+        lands: Vec<Land>,
+        copper: super::track::Copper,
+        members: Vec<Vec<usize>>,
+        workers: usize,
+    ) -> Self {
+        let merged = with_logical_pad_contacts_with_workers(&lands, &copper, members.clone(), &DirectPadTies::capture(view), workers);
         Self::from_contacts(view, lands, copper, members, merged)
     }
 
@@ -1565,6 +1655,14 @@ impl BoardGeometry {
     pub(super) fn clearance_walk(&self, clearance_nm: i64, context: Option<&super::class_rules::Context>) -> PairWalk {
         let maximum = self.local_clearance_floor(context.map_or(clearance_nm, |context| context.max_clearance(clearance_nm)));
         PairWalk::new(self.items.iter().map(|item| &item.contour), maximum)
+    }
+
+    /// Build the immutable four-axis bounds index and broad-phase clearance radius once so
+    /// parallel DRC workers can query independent source items concurrently. The radius is the
+    /// same conservative bound as [`Self::clearance_walk`], including authored local clearances.
+    pub(super) fn clearance_index(&self, clearance_nm: i64, context: Option<&super::class_rules::Context>) -> (PairIndex, f64) {
+        let maximum = self.local_clearance_floor(context.map_or(clearance_nm, |context| context.max_clearance(clearance_nm)));
+        (PairIndex::new(self.items.iter().map(|item| &item.contour)), maximum as f64)
     }
 
     /// Apply the checker’s exemptions and exact spacing predicate to one canonical pair.

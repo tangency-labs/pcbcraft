@@ -35,6 +35,7 @@ impl std::fmt::Debug for CachedRows {
 #[derive(Debug)]
 pub(super) struct Inspection {
     pub(super) source: ViewInput,
+    next_lone_label: Option<erc::Severity>,
     cached: Option<CachedRows>,
     /// A warning margin still being dragged; the check runs again when it settles.
     margin_draft: Option<u8>,
@@ -42,10 +43,33 @@ pub(super) struct Inspection {
     pub(super) row_builds: usize,
 }
 
+/// Select the severity for the next run without changing the document or the kept report.
+fn lone_label_severity_choice(ui: &mut Ui, severity: &mut erc::Severity) {
+    use erc::Severity;
+    let text = match *severity {
+        Severity::Ignore => "Ignore",
+        Severity::Warning => "Warning",
+        Severity::Error => "Error",
+    };
+    let response = controls::Choice::from_label("Lone global label").selected_text(text).show_ui(ui, |ui| {
+        for (value, label) in [(Severity::Ignore, "Ignore"), (Severity::Warning, "Warning"), (Severity::Error, "Error")] {
+            if pcbcraft_chrome::MenuItem::new(label)
+                .named(&format!("erc_report:lone_global_label:{}", value.label().unwrap_or("ignore")))
+                .choice(*severity == value)
+                .show(ui)
+            {
+                *severity = value;
+            }
+        }
+    });
+    automation::publish(ui, &response.response, "erc_report:lone_global_label");
+}
+
 impl Inspection {
     pub(super) fn new(source: ViewInput) -> Self {
         Self {
             source,
+            next_lone_label: None,
             cached: None,
             margin_draft: None,
             #[cfg(test)]
@@ -63,26 +87,31 @@ impl Inspection {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct RunOptions {
     pub(super) strict: bool,
+    pub(super) lone_global_label: erc::Severity,
     /// Power budgets warn above this percentage of the rated output current.
     pub(super) margin_percent: u8,
 }
 
 impl Default for RunOptions {
     fn default() -> Self {
-        Self { strict: false, margin_percent: erc::power_budget::DEFAULT_MARGIN_PERCENT }
+        Self { strict: false, lone_global_label: erc::Severity::Ignore, margin_percent: erc::power_budget::DEFAULT_MARGIN_PERCENT }
     }
 }
 
 impl From<&erc::Report> for RunOptions {
     fn from(report: &erc::Report) -> Self {
-        Self { strict: report.strict, margin_percent: report.power_budget_margin_percent() }
+        Self { strict: report.strict, lone_global_label: report.severities.lone_global_label, margin_percent: report.power_budget_margin_percent() }
     }
 }
 
 impl RunOptions {
     /// The parameters of `schematic.run_erc`.
     fn params(self) -> serde_json::Value {
-        json!({"strict": self.strict, "power_budget_margin_percent": self.margin_percent})
+        json!({
+            "strict": self.strict,
+            "severities": {"lone_global_label": self.lone_global_label},
+            "power_budget_margin_percent": self.margin_percent,
+        })
     }
 }
 
@@ -388,6 +417,7 @@ fn rule_label(rule: &str) -> &'static str {
         erc::multiple_net_names::RULE_ID => "Net has more than one name",
         label_names::CASE_ONLY => "Names differ only in case",
         label_names::LOCAL_GLOBAL => "Same name used by local and global labels",
+        label_names::LONE_GLOBAL => "Global label used only once",
         erc::missing_pull::RULE_ID => "Open-collector/emitter net has no pull resistor",
         "single_pin_net" => "Net has only one pin",
         "passive_only_net" => "Net has only passive pins",
@@ -515,7 +545,7 @@ impl<'a> Rows<'a> {
             }
             Finding::LabelNames(finding) => {
                 let names = finding.names.iter().map(|usage| usage.name.as_str()).collect::<Vec<_>>().join(", ");
-                let summary = format!("{names} · {} (warning)", rule_label(finding.rule));
+                let summary = format!("{names} · {} ({})", rule_label(finding.rule), finding.severity);
                 let label = finding.names.first().map(|usage| usage.name.clone()).unwrap_or_default();
                 let first = finding.names.iter().find_map(|usage| usage.placements.first());
                 row(label, summary, first.map(Navigation::from).into_iter().collect(), finding.rule)
@@ -739,6 +769,8 @@ impl PcbApp {
         let ran = self.session.erc_report();
         let current = ran.as_ref().is_some_and(|(_, status)| *status == erc::Status::Current);
         let current_report = ran.as_ref().filter(|_| current).map(|(report, _)| report);
+        let used_lone_label = ran.as_ref().map_or(erc::Severity::Ignore, |(report, _)| report.severities.lone_global_label);
+        let mut next_lone_label = inspection.next_lone_label.unwrap_or(used_lone_label);
         let no_connect = current_report.and_then(|report| report.no_connect());
         let pairing = current_report.and_then(|report| report.hierarchy_pairing());
         let conflicts = current_report.and_then(|report| report.pin_conflict());
@@ -906,7 +938,7 @@ impl PcbApp {
                     ui.horizontal(|ui| {
                         // A stale waiver has no finding to show.
                         let show = input.is_some() && !positions.is_empty();
-                        let clicked = if matches!(issue, Some(label_names::CASE_ONLY | label_names::LOCAL_GLOBAL)) {
+                        let clicked = if matches!(issue, Some(label_names::CASE_ONLY | label_names::LOCAL_GLOBAL | label_names::LONE_GLOBAL)) {
                             let text = format!("Show {label}");
                             let response = controls::bounded_button(ui, ("show_label", index), &text, 260., show)
                                 .on_hover_text(&text)
@@ -951,6 +983,10 @@ impl PcbApp {
                     });
                 }
             });
+            ui.add_enabled_ui(input.is_some(), |ui| lone_label_severity_choice(ui, &mut next_lone_label));
+            if next_lone_label != used_lone_label {
+                ui.label(shell::dim("Run again to apply the selected severity."));
+            }
             ui.horizontal(|ui| {
                 ui.add_enabled_ui(input.is_some(), |ui| {
                     let label = ui.label("Power budget warning margin");
@@ -964,10 +1000,10 @@ impl PcbApp {
                 });
             });
             ui.horizontal(|ui| {
-                ui.add_enabled_ui(input.is_some(), |ui| {
-                    rerun = controls::button(ui, "Run again").clicked();
-                    rerun |= controls::checkbox(ui, &mut options.strict, "Strict (passive-only nets)").changed();
-                });
+                rerun = controls::named_button(ui, input.is_some(), "Run again", "erc_report:run_again").clicked();
+                rerun |= ui
+                    .add_enabled_ui(input.is_some(), |ui| controls::checkbox(ui, &mut options.strict, "Strict (passive-only nets)").changed())
+                    .inner;
                 ratings_form =
                     controls::named_button(ui, input.is_some(), "Voltage ratings…", crate::dialog_target!("no_connect_check", "voltage_ratings"))
                         .clicked();
@@ -975,9 +1011,12 @@ impl PcbApp {
             });
         });
         inspection.margin_draft = (dragging && options.margin_percent != ran_margin).then_some(options.margin_percent);
+        inspection.next_lone_label = (next_lone_label != used_lone_label).then_some(next_lone_label);
         rerun |= !dragging && options.margin_percent != ran_margin;
         if rerun && input.is_some() {
+            options.lone_global_label = next_lone_label;
             inspection.margin_draft = None;
+            inspection.next_lone_label = None;
             self.run(erc::RUN, &options.params());
             self.dialog = Dialog::NoConnects(inspection);
             return;

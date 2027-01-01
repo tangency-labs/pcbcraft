@@ -1117,6 +1117,52 @@ fn a_track_lines_up_with_its_end_pad() {
     assert!(target.is_some_and(|at| at.y_nm != end.y_nm) && lined_up.is_none(), "with Snap to grid off a free point is exact");
 }
 
+/// Near a line along a pad turned by 45 degrees, a route's free point moves exactly onto it: along the
+/// start pad while only the start is placed, along the end pad, and to the crossing of a line of each.
+/// Held Ctrl leaves the point alone.
+#[test]
+fn a_track_lines_up_along_turned_pads() {
+    let mut h = routable();
+    let footprints: Vec<_> = {
+        let board = h.state().session.project().unwrap().boards().next().unwrap();
+        board.footprints().map(|footprint| (footprint.id, footprint.position)).collect()
+    };
+    // The second part sits 3 mm higher, so the start's diagonal crosses the end pad's level line in the open.
+    for (rise, (id, at)) in [0, 3_000_000].into_iter().zip(&footprints) {
+        let revision = h.state().session.revision();
+        let params = json!({"footprint":id,"x_nm":at.x_nm,"y_nm":at.y_nm - rise,"rotation":45,"side":"front","expected_revision":revision});
+        h.state_mut().run(pcbcraft_engine::SET_FOOTPRINT_TRANSFORM, &params);
+        assert_eq!(h.state().message, None);
+    }
+    h.run();
+    let line = airwires(&h)[0].clone();
+    let (start, end) =
+        if line.from.position.x_nm < line.to.position.x_nm { (line.from.position, line.to.position) } else { (line.to.position, line.from.position) };
+    h.key_press(Key::X);
+    h.run();
+    click_route(&mut h, start);
+    let hover = |h: &mut Harness<'_, PcbApp>, point: Point| {
+        let pos = at(h, point) + egui::vec2(4., 0.);
+        h.hover_at(pos);
+        h.run();
+        h.state().views.active.board.tracks.lined_up_for_test()
+    };
+    let diagonal = |from: Point, to: Point| (to.x_nm - from.x_nm).abs() == (to.y_nm - from.y_nm).abs();
+    let along_start = Point { x_nm: start.x_nm + 2_000_000, y_nm: start.y_nm - 2_000_000 };
+    let (target, lined_up) = hover(&mut h, along_start);
+    assert!(target.is_some_and(|at| at != start && diagonal(start, at)), "{target:?} from {start:?}");
+    assert_eq!(lined_up, Some(start));
+    let along_end = Point { x_nm: end.x_nm - 1_500_000, y_nm: end.y_nm + 1_500_000 };
+    let (target, lined_up) = hover(&mut h, along_end);
+    assert!(target.is_some_and(|at| diagonal(end, at)), "{target:?} to {end:?}");
+    assert_eq!(lined_up, Some(end));
+    let crossing = Point { x_nm: start.x_nm + (end.y_nm - start.y_nm).abs(), y_nm: end.y_nm };
+    assert_eq!(hover(&mut h, crossing).0, Some(crossing));
+    h.event(egui::Event::ModifiersChanged(Modifiers::CTRL));
+    let (target, lined_up) = hover(&mut h, along_start);
+    assert!(target.is_some_and(|at| !diagonal(start, at)) && lined_up.is_none());
+}
+
 /// Held Ctrl updates the preview without pointer movement, places free vertices and vias off-grid,
 /// and still attaches exactly to a nearby pad. Releasing Ctrl restores the current view grid.
 #[test]
@@ -3649,6 +3695,644 @@ fn drc_drops_displayed_and_pending_findings_after_edits() {
     assert!(h.state().views.active.board.drc.markers(board, &h.state().session).is_empty(), "closing the card clears its markers");
 }
 
+/// A heading contains the same kind label as its rows. Click the actual finding.
+fn click_drc_row(h: &mut Harness<'_, PcbApp>, kind: engine::board::drc::Kind) {
+    let row = h.state().views.active.board.drc.report().unwrap().violations.iter().find(|row| row.kind == kind).unwrap();
+    let text = format!("{} · {}", crate::board_drc::label(kind), row.message);
+    h.get_all_by_label(&text).next().unwrap().scroll_to_me();
+    h.run();
+    h.get_all_by_label(&text).next().unwrap().click();
+}
+
+#[test]
+fn drc_groups_preserve_selection_counts_and_other_views() {
+    use egui::accesskit::Role;
+    let mut h = routable();
+    h.state_mut().run_drc();
+    finish_drc(&mut h);
+    let error = "Unconnected · Error · 1 match";
+    let warning = "No outline · Warning · 1 match";
+    let row = "Unconnected · Unrouted connection";
+    let heading = h.get_by_role_and_label(Role::DisclosureTriangle, error);
+    assert!(heading.rect().top() < h.get_by_role_and_label(Role::DisclosureTriangle, warning).rect().top());
+    assert!(h.query_by_label_contains(row).is_some());
+    h.key_press(Key::F3);
+    h.run();
+    let snapshot = |h: &Harness<'_, PcbApp>| {
+        let app = h.state();
+        let board = &app.views.active.board;
+        (json!(board.drc.report().unwrap()), board.drc.focused(), board.drc.markers(board.target, &app.session), board.selection.clone())
+    };
+    let selected = snapshot(&h);
+    assert_eq!(selected.1, Some(0));
+    click(&mut h, error);
+    assert!(h.query_by_label_contains(row).is_none());
+    assert!(h.query_by_label_contains("No outline · The board").is_some());
+    assert_eq!(snapshot(&h), selected);
+    h.get_by_label(error).focus();
+    h.run();
+    assert!(h.get_by_label(error).is_focused());
+    h.key_press(Key::Space);
+    h.run();
+    assert!(h.query_by_label_contains(row).is_some());
+    h.key_press(Key::Enter);
+    h.run();
+    click(&mut h, "Collapse DRC");
+    click(&mut h, "Expand DRC");
+    assert!(h.query_by_label_contains(row).is_none());
+    assert_eq!(snapshot(&h), selected);
+    let owner = h.state().views.active.id();
+    click(&mut h, "Choose workspace");
+    click(&mut h, "Open PCB Layout beside current view");
+    let peer = h.state().views.hosts[&h.state().views.host].layout.visible_views().into_iter().find(|&id| id != owner).unwrap();
+    let ctx = h.ctx.clone();
+    h.state_mut().activate_editor(&ctx, peer);
+    h.run();
+    assert_eq!(h.state().views.active.id(), peer);
+    h.state_mut().run_drc();
+    finish_drc(&mut h);
+    assert!(h.query_by_label_contains(row).is_some());
+    h.state_mut().activate_editor(&ctx, owner);
+    h.run();
+    assert!(h.query_by_label_contains(row).is_none());
+    assert_eq!(snapshot(&h), selected);
+}
+
+#[test]
+fn drc_groups_split_pages_bulk_folds_and_bidirectional_navigation() {
+    let mut h = routable();
+    let layer = layer_named(&h, "Top");
+    for x_nm in [20_000_000, 30_000_000, 40_000_000] {
+        let points = [20_000_000, 25_000_000].map(|y_nm| Point { x_nm, y_nm });
+        let revision = h.state().session.revision();
+        h.state_mut().run(engine::ADD_TRACKS, &json!({"layer":layer,"width_nm":50_000,"points":points,"expected_revision":revision}));
+    }
+    h.run();
+    h.state_mut().views.active.board.drc.page_limit = Some(2);
+    h.state_mut().run_drc();
+    finish_drc(&mut h);
+    let first = "Track width · Error · 2 on this page of 3 matches";
+    let second = "Track width · Error · 1 on this page of 3 matches";
+    assert_eq!(h.state().views.active.board.drc.report().unwrap().total, 5);
+    assert!(h.query_by_label(first).is_some());
+    click(&mut h, "Collapse all");
+    assert_eq!(h.get_all_by_label_contains("Track width ·").count(), 1);
+    click(&mut h, "Next page");
+    finish_drc(&mut h);
+    assert!(h.query_by_label(second).is_some());
+    assert_eq!(h.get_all_by_label_contains("Track width ·").count(), 1);
+    assert!(h.query_by_label_contains("Unconnected · Unrouted connection").is_none());
+    click(&mut h, "Expand all");
+    // A disclosure on the continuation page folds the same kind back on page one,
+    // without folding the other kind here or changing the off-page bulk choice.
+    click(&mut h, second);
+    let assert_mixed = |h: &Harness<'_, PcbApp>| {
+        assert!(h.query_by_label(second).is_some());
+        assert_eq!(h.get_all_by_label_contains("Track width ·").count(), 1);
+        assert!(h.query_by_label_contains("Unconnected · Unrouted connection").is_some());
+    };
+    assert_mixed(&h);
+    click(&mut h, "Previous page");
+    finish_drc(&mut h);
+    assert!(h.query_by_label(first).is_some());
+    assert_eq!(h.get_all_by_label_contains("Track width ·").count(), 1);
+    click(&mut h, "Next page");
+    finish_drc(&mut h);
+    assert_mixed(&h);
+    click(&mut h, second);
+    click(&mut h, "Next page");
+    finish_drc(&mut h);
+    assert!(h.query_by_label_contains("No outline · The board").is_some());
+    for _ in 0..2 {
+        click(&mut h, "Previous page");
+        finish_drc(&mut h);
+    }
+    assert_eq!(h.get_all_by_label_contains("Track width ·").count(), 3);
+    h.state_mut().keymap.bind(crate::keymap::BOARD_NEXT_FINDING, "F8", true).unwrap();
+    h.state_mut().keymap.bind(crate::keymap::BOARD_PREVIOUS_FINDING, "Shift+F8", true).unwrap();
+    for keys in [false, true] {
+        for (back, indices) in [(false, [0, 1, 2, 3, 4, 0]), (true, [4, 3, 2, 1, 0, 4])] {
+            for index in indices {
+                click(&mut h, "Collapse all");
+                for row in &h.state().views.active.board.drc.report().unwrap().violations {
+                    let text = format!("{} · {}", crate::board_drc::label(row.kind), row.message);
+                    assert!(h.query_all_by_label(&text).next().is_none(), "{text} still listed before {index}: keys={keys}, back={back}");
+                }
+                if keys {
+                    h.key_press_modifiers(if back { egui::Modifiers::SHIFT } else { egui::Modifiers::NONE }, Key::F8);
+                    h.run();
+                } else {
+                    click(&mut h, if back { "Previous" } else { "Next" });
+                }
+                // A reverse wrap follows both cursors, with one completion per page.
+                for _ in 0..2 {
+                    finish_drc(&mut h);
+                }
+                // Arriving from another page selects and reveals the row after the checker's
+                // last frame. Let the dock settle before measuring the next click.
+                h.run();
+                let drc = &h.state().views.active.board.drc;
+                assert_eq!(drc.focused(), Some(index), "keys={keys}, back={back}");
+                let report = drc.report().unwrap();
+                let row = &report.violations[index - report.offset];
+                let text = format!("{} · {}", crate::board_drc::label(row.kind), row.message);
+                assert!(h.query_all_by_label(&text).next().is_some(), "missing {index}");
+                if index == 2 {
+                    assert!(h.query_by_label_contains("Unconnected · Unrouted connection").is_none());
+                }
+            }
+        }
+    }
+}
+
+/// The largest clear area extends below this short right dock. Its moving bottom edge
+/// must change the area available to Fit without undoing the user's pan or zoom.
+#[test]
+fn drc_groups_keep_the_board_camera_when_the_dock_shrinks() {
+    let mut h = routable();
+    h.set_size(egui::vec2(700., 1160.));
+    let app = h.state_mut();
+    app.browser.open = false;
+    app.views.active.board.layers_panel_hidden = true;
+    app.views.active.board.properties_panel_hidden = true;
+    app.views.active.board.drc.panel.set_position(pcbcraft_chrome::workspace::panels::Position::Right, None);
+    app.run_drc();
+    finish_drc(&mut h);
+    h.key_press(Key::F3);
+    h.run();
+    let camera = &mut h.state_mut().views.active.camera;
+    camera.zoom_step(-2);
+    camera.center_on(Point { x_nm: 60_000_000, y_nm: 60_000_000 });
+    h.run();
+    let panned = h.state().views.active.camera.saved_state();
+    let heading = "Unconnected · Error · 1 match";
+    for control in [heading, heading, "Collapse all", "Expand all"] {
+        let previous = h.state().views.active.board.drc.uncovered;
+        click(&mut h, control);
+        let view = &h.state().views.active;
+        assert_eq!(view.board.drc.focused(), Some(0));
+        assert_ne!(view.board.drc.uncovered, previous, "{control}: expected a change in clear area");
+        assert_eq!(view.camera.saved_state(), panned, "{control}");
+    }
+}
+
+/// A 60 Hz frame is shorter than either scroll animation. Start with the card at its
+/// bottom and check the complete row against both the list and the containing card.
+#[test]
+fn drc_groups_reveal_from_the_bottom_of_a_short_strip_at_60_hz() {
+    let mut h = Harness::builder()
+        .with_step_dt(1. / 60.)
+        .with_max_steps(64)
+        .with_size(egui::vec2(1400., 900.))
+        .build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), PcbApp::default());
+    h.run();
+    h.state_mut().preferences.panel_style = pcbcraft_chrome::workspace::PanelStyle::Compact;
+    h.state_mut().run("project.new", &json!({"create_board":true}));
+    let revision = h.state().session.revision();
+    h.state_mut().run(INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":revision}));
+    let layer = layer_named(&h, "Top");
+    for i in 0..6 {
+        let points = [20_000_000, 25_000_000].map(|y_nm| Point { x_nm: 10_000_000 + i * 2_000_000, y_nm });
+        let revision = h.state().session.revision();
+        h.state_mut().run(engine::ADD_TRACKS, &json!({"layer":layer,"width_nm":50_000+i*1000,"points":points,"expected_revision":revision}));
+    }
+    h.run();
+    click(&mut h, "Choose workspace");
+    click(&mut h, "PCB Layout");
+    h.set_size(egui::vec2(620., 580.));
+    h.state_mut().run_drc();
+    finish_drc(&mut h);
+    h.run();
+    let height = h.state().views.active.board.drc.canvas.height();
+    h.set_size(egui::vec2(620., 580. + 380. - height));
+    h.run();
+    let card = h.state().views.active.board.drc.rect;
+    assert!((card.height() - 228.).abs() < 2., "{card:?}");
+    let next_top = h.get_by_label("Next").rect().top();
+    click(&mut h, "Finding filters");
+    for (modifiers, index) in [(Modifiers::NONE, 0), (Modifiers::SHIFT, 6), (Modifiers::SHIFT, 5)] {
+        click(&mut h, "Collapse all");
+        h.get_by_role_and_label(egui::accesskit::Role::ComboBox, "Kind").scroll_to_me();
+        h.run();
+        assert!(h.get_by_label("Next").rect().top() < next_top - 10., "expected scrolled-down card");
+        h.key_press_modifiers(modifiers, Key::F3);
+        h.run();
+        let drc = &h.state().views.active.board.drc;
+        assert_eq!(drc.focused(), Some(index));
+        let row = &drc.report().unwrap().violations[index];
+        let text = format!("{} · {}", crate::board_drc::label(row.kind), row.message);
+        let rect = h.get_by_label(&text).rect();
+        assert!(card.contains_rect(rect), "{text}: {rect:?} outside {card:?}");
+        assert!(
+            h.output().shapes.iter().any(|shape| {
+                matches!(&shape.shape, egui::Shape::Text(label) if label.galley.text() == text && shape.clip_rect.contains_rect(rect))
+            }),
+            "{text}: {rect:?} clipped inside the list"
+        );
+    }
+}
+
+#[test]
+fn drc_groups_fit_wide_lower_and_explicit_panels() {
+    let mut h = routable();
+    h.state_mut().preferences.panel_style = pcbcraft_chrome::workspace::PanelStyle::Compact;
+    h.state_mut().preferences.panel_placement = crate::preferences::PanelPlacement::FocusedPane;
+    h.state_mut().run_drc();
+    finish_drc(&mut h);
+    let title = "Unconnected · Error · 1 match";
+    let check = |h: &mut Harness<'_, PcbApp>| {
+        let rect = h.state().views.active.board.drc.rect;
+        assert!(painted_visible_texts(h, rect).iter().any(|text| text == title));
+        click(h, "Collapse all");
+        assert!(h.query_by_label_contains("Unconnected · Unrouted connection").is_none());
+        click(h, title);
+        assert!(h.query_by_label_contains("Unconnected · Unrouted connection").is_some());
+    };
+    check(&mut h);
+    let owner = h.state().views.active.id();
+    h.state_mut().views.open_at(owner, Some(pcbcraft_chrome::editor::DockSide::Right)).unwrap();
+    h.state_mut().views.bind(owner);
+    h.set_size(egui::vec2(1160., 940.));
+    h.run();
+    h.get_by_label("Resize DRC height").focus();
+    h.run();
+    h.key_press(Key::ArrowUp);
+    h.run();
+    check(&mut h);
+    click(&mut h, "DRC position");
+    click(&mut h, "Dock right");
+    h.run();
+    check(&mut h);
+}
+
+/// Stepping or rerunning into a folded via finding in a short, narrow panel when all 64
+/// copper layers are hidden must keep the revealed row painted inside the card clip after
+/// the multi-line hidden-layer cue settles, and a subsequent manual fold must stay closed.
+#[test]
+fn drc_short_panel_keeps_revealed_row_visible_after_focus_cues_and_rerun() {
+    use pcbcraft_engine::board::setup::LayerPurpose;
+
+    let mut h = harness();
+    h.state_mut().preferences.panel_style = pcbcraft_chrome::workspace::PanelStyle::Compact;
+    h.state_mut().preferences.panel_placement = crate::preferences::PanelPlacement::FocusedPane;
+    h.state_mut().run("project.new", &json!({"create_board": true}));
+    let revision = h.state().session.revision();
+    h.state_mut().run(INITIALIZE_BOARD_SETUP, &json!({"copper_layers": 64, "expected_revision": revision}));
+    assert_eq!(h.state().message, None);
+    for i in 0..6_i64 {
+        let revision = h.state().session.revision();
+        h.state_mut().run(
+            engine::ADD_VIA,
+            &json!({
+                "at": {"x_nm": 10_000_000 + i * 2_000_000, "y_nm": 10_000_000},
+                "via_diameter_nm": 320_000 + i * 10_000,
+                "via_drill_nm": 300_000,
+                "expected_revision": revision
+            }),
+        );
+        assert_eq!(h.state().message, None);
+    }
+    click(&mut h, "Choose workspace");
+    click(&mut h, "PCB Layout");
+    h.run();
+
+    // Hide every copper layer so focusing any via produces a 64-layer wrapping cue taller
+    // than the short, narrow DRC card viewport.
+    let copper_ids: Vec<String> = {
+        let board = h.state().session.project().unwrap().boards().next().unwrap();
+        board.layers().into_iter().filter(|l| l.purpose == LayerPurpose::Copper).map(|l| l.id.to_string()).collect()
+    };
+    assert_eq!(copper_ids.len(), 64);
+    h.state_mut().views.active.board.hidden_layers.extend(copper_ids);
+
+    // Put the board view in a narrow split pane and a short window so the responsive lower
+    // strip is both narrow and short.
+    let owner = h.state().views.active.id();
+    h.state_mut().views.open_at(owner, Some(pcbcraft_chrome::editor::DockSide::Right)).unwrap();
+    h.state_mut().views.bind(owner);
+    h.set_size(egui::vec2(800., 560.));
+    h.run();
+
+    h.state_mut().run_drc();
+    finish_drc(&mut h);
+    h.run();
+    let canvas = h.state().views.active.board.drc.canvas;
+    assert!(h.state().views.active.board.drc.lower_strip(canvas).is_some(), "expected narrow lower strip: {canvas:?}");
+
+    let heading = "Annular ring · Error · 6 matches";
+    let (first_text, last_index, last_text) = {
+        let report = h.state().views.active.board.drc.report().unwrap();
+        let rings: Vec<_> = report.violations.iter().enumerate().filter(|(_, v)| v.kind == engine::board::drc::Kind::AnnularRing).collect();
+        assert_eq!(rings.len(), 6);
+        let fmt = |v: &engine::board::drc::Violation| format!("{} · {}", crate::board_drc::label(v.kind), v.message);
+        (fmt(rings[0].1), rings[5].0, fmt(rings[5].1))
+    };
+    assert_ne!(first_text, last_text);
+    assert_eq!(h.state().views.active.board.drc.focused(), None);
+
+    let fold_rings = |h: &mut Harness<'_, PcbApp>, context: &str| {
+        h.get_by_label(heading).scroll_to_me();
+        h.run();
+        let drc_rect = h.state().views.active.board.drc.rect;
+        let heading_rect = h.get_by_label(heading).rect();
+        click(h, heading);
+        assert!(
+            h.query_by_label(&first_text).is_none(),
+            "{context}: first via row still visible after folding (drc={drc_rect:?}, heading={heading_rect:?}, visible={:?})",
+            painted_visible_texts(h, drc_rect)
+        );
+        assert!(h.query_by_label(&last_text).is_none(), "{context}: last via row still visible after folding");
+    };
+    let assert_row_painted = |h: &Harness<'_, PcbApp>, expected: &str, context: &str| {
+        let drc_rect = h.state().views.active.board.drc.rect;
+        assert!(drc_rect.height() < 260. && drc_rect.width() < 420., "{context}: expected short narrow card, got {drc_rect:?}");
+        let hint_rect = h.get_by_label_contains("Finding includes objects on hidden layer(s): Top, Inner 1,").rect();
+        assert!(
+            hint_rect.height() > drc_rect.height() * 0.6,
+            "{context}: expected tall wrapping hidden-layer cue ({hint_rect:?}) relative to card ({drc_rect:?})"
+        );
+        let visible = painted_visible_texts(h, drc_rect);
+        assert!(visible.iter().any(|text| text == expected), "{context}: {expected:?} not painted inside {drc_rect:?}; visible={visible:?}");
+    };
+
+    // 1. From no focus with the group folded, step forward to the first via finding.
+    fold_rings(&mut h, "initial fold");
+    h.key_press(Key::F3);
+    h.run();
+    assert_eq!(h.state().views.active.board.drc.focused(), Some(0));
+    assert_row_painted(&h, &first_text, "step from no focus");
+
+    // 2. Step backward to No outline (clears the hidden-layer cue), fold Annular ring, then
+    //    step backward into the 6th via finding so both inner and outer scroll areas settle.
+    h.key_press_modifiers(egui::Modifiers::SHIFT, Key::F3);
+    h.run();
+    assert!(h.query_by_label_contains("hidden layer(s)").is_none());
+    fold_rings(&mut h, "fold before deep step");
+    h.key_press_modifiers(egui::Modifiers::SHIFT, Key::F3);
+    h.run();
+    assert_eq!(h.state().views.active.board.drc.focused(), Some(last_index));
+    assert_row_painted(&h, &last_text, "step backward into deep via");
+
+    // 3. A subsequent manual fold stays closed across later frames without losing focus.
+    fold_rings(&mut h, "manual fold after navigation");
+    for _ in 0..4 {
+        h.step();
+    }
+    assert_eq!(h.state().views.active.board.drc.focused(), Some(last_index));
+    assert!(h.query_by_label(&last_text).is_none(), "manual fold must stay closed after navigation");
+
+    // 4. Rerun while still folded restores the 6th via bookmark, unfolds it, and keeps the
+    //    revealed row painted inside the clip after the 64-layer cue reappears.
+    h.state_mut().run_drc();
+    finish_drc(&mut h);
+    h.run();
+    assert_eq!(h.state().views.active.board.drc.focused(), Some(last_index));
+    assert_row_painted(&h, &last_text, "rerun restoration");
+
+    // 5. Folding manually after rerun also stays closed across later frames.
+    fold_rings(&mut h, "manual fold after rerun");
+    for _ in 0..4 {
+        h.step();
+    }
+    assert_eq!(h.state().views.active.board.drc.focused(), Some(last_index));
+    assert!(h.query_by_label(&last_text).is_none(), "manual fold must stay closed after rerun");
+}
+
+/// Folding with keyboard focus on a group disclosure or bulk fold button must allow
+/// configured finding-stepping shortcuts (desktop F3/Shift+F3 and browser/remapped
+/// F8/Shift+F8) in both directions without any intervening click or focus release, while
+/// retaining Enter/Space activation and all text-entry, popup, modal, view, non-finding
+/// shortcut, and pending-work guards.
+#[test]
+fn drc_keyboard_fold_focus_allows_only_finding_shortcuts_and_keeps_guards() {
+    use egui::accesskit::Role;
+
+    let mut h = routable();
+    let layer = layer_named(&h, "Top");
+    for x_nm in [20_000_000, 30_000_000, 40_000_000] {
+        let points = [20_000_000, 25_000_000].map(|y_nm| Point { x_nm, y_nm });
+        let revision = h.state().session.revision();
+        h.state_mut().run(engine::ADD_TRACKS, &json!({"layer":layer,"width_nm":50_000,"points":points,"expected_revision":revision}));
+        assert_eq!(h.state().message, None);
+    }
+    h.run();
+    h.state_mut().views.active.board.drc.page_limit = Some(2);
+    h.state_mut().run_drc();
+    finish_drc(&mut h);
+
+    let first_heading = "Track width · Error · 2 on this page of 3 matches";
+    let row_text = |h: &Harness<'_, PcbApp>, index: usize| {
+        let report = h.state().views.active.board.drc.report().unwrap();
+        let row = &report.violations[index - report.offset];
+        format!("{} · {}", crate::board_drc::label(row.kind), row.message)
+    };
+    let row0 = row_text(&h, 0);
+
+    // 1. Focus the group disclosure with the keyboard and fold it with Space, then step
+    //    forward with F3 without any pointer click or focus release.
+    h.get_by_role_and_label(Role::DisclosureTriangle, first_heading).focus();
+    h.run();
+    assert!(h.get_by_label(first_heading).is_focused());
+    assert!(h.ctx.egui_wants_keyboard_input());
+    h.key_press(Key::Space);
+    h.run();
+    assert!(h.query_all_by_label(&row0).next().is_none(), "Space folds the focused group");
+    assert!(h.get_by_label(first_heading).is_focused());
+    assert!(h.ctx.egui_wants_keyboard_input());
+
+    h.key_press(Key::F3);
+    h.run();
+    assert_eq!(h.state().views.active.board.drc.focused(), Some(0));
+    assert_eq!(h.state().views.active.board.tracks.selected.len(), 1);
+    assert_eq!(h.query_all_by_label(&row0).count(), 2, "F3 unfolds and reveals target row");
+    assert!(h.get_by_label(first_heading).is_focused());
+
+    // 2. Enter still activates the focused disclosure to fold it again, then Shift+F3 steps
+    //    backwards (wrapping across pages) without any intervening click or focus release.
+    h.key_press(Key::Enter);
+    h.run();
+    assert!(h.query_all_by_label(&row0).next().is_none(), "Enter folds the focused group");
+    assert_eq!(h.state().views.active.board.drc.focused(), Some(0));
+    assert!(h.get_by_label(first_heading).is_focused());
+
+    h.key_press_modifiers(egui::Modifiers::SHIFT, Key::F3);
+    h.run();
+    for _ in 0..2 {
+        finish_drc(&mut h);
+    }
+    assert_eq!(h.state().views.active.board.drc.focused(), Some(4));
+    assert!(h.query_by_label_contains("No outline · The board").is_some());
+
+    // Step forward from Page 3 to wrap back to Page 1 (vanished Page-1 heading focus must not block F3).
+    h.key_press(Key::F3);
+    h.run();
+    finish_drc(&mut h);
+    assert_eq!(h.state().views.active.board.drc.focused(), Some(0));
+    assert_eq!(h.state().views.active.board.tracks.selected.len(), 1);
+    assert_eq!(h.query_all_by_label(&row0).count(), 2);
+
+    // 3. Keyboard focus on bulk Collapse all / Expand all works with remapped browser chords
+    //    (F8 / Shift+F8) in both directions across pages and wrap, without any pointer click.
+    h.state_mut().keymap.bind(crate::keymap::BOARD_NEXT_FINDING, "F8", true).unwrap();
+    h.state_mut().keymap.bind(crate::keymap::BOARD_PREVIOUS_FINDING, "Shift+F8", true).unwrap();
+    h.get_by_label("Collapse all").focus();
+    h.run();
+    assert!(h.get_by_label("Collapse all").is_focused());
+    assert!(h.ctx.egui_wants_keyboard_input());
+    for (back, expected) in [(false, [1, 2, 3, 4, 0]), (true, [4, 3, 2, 1, 0])] {
+        for index in expected {
+            // Alternate Space and Enter to fold via the still-focused Collapse all button.
+            h.key_press(if index % 2 == 0 { Key::Space } else { Key::Enter });
+            h.run();
+            assert!(h.get_by_label("Collapse all").is_focused(), "Collapse all keeps focus: back={back} index={index}");
+            assert!(h.ctx.egui_wants_keyboard_input());
+            h.key_press_modifiers(if back { egui::Modifiers::SHIFT } else { egui::Modifiers::NONE }, Key::F8);
+            h.run();
+            for _ in 0..2 {
+                finish_drc(&mut h);
+            }
+            assert_eq!(h.state().views.active.board.drc.focused(), Some(index), "back={back}");
+            let target_text = row_text(&h, index);
+            assert!(h.query_all_by_label(&target_text).next().is_some(), "missing revealed row {index}");
+        }
+    }
+
+    // Expand all focused with Space also allows immediate F8 stepping.
+    h.get_by_label("Expand all").focus();
+    h.run();
+    h.key_press(Key::Space);
+    h.run();
+    assert!(h.get_by_label("Expand all").is_focused());
+    h.key_press(Key::F8);
+    h.run();
+    assert_eq!(h.state().views.active.board.drc.focused(), Some(1));
+
+    // 4. Only configured finding commands bypass fold-control focus: unrelated board shortcuts
+    //    (Delete, Route track, Move) stay blocked while the heading owns keyboard focus.
+    h.get_by_role_and_label(Role::DisclosureTriangle, first_heading).focus();
+    h.run();
+    assert!(h.get_by_label(first_heading).is_focused());
+    let revision = h.state().session.revision();
+    assert_eq!(h.state().views.active.board.tracks.selected.len(), 1);
+    h.key_press(Key::Delete);
+    h.run();
+    assert_eq!(h.state().session.revision(), revision, "Delete must not run while a DRC heading has focus");
+    assert_eq!(h.state().views.active.board.tracks.selected.len(), 1);
+    assert!(h.get_by_label(first_heading).is_focused());
+    h.key_press(Key::X);
+    h.run();
+    assert!(!h.state().views.active.board.tracks.tool, "Route track must not start while a DRC heading has focus");
+    assert!(h.get_by_label(first_heading).is_focused());
+    h.key_press(Key::M);
+    h.run();
+    assert!(!h.state().views.active.board.move_requested, "Move must not start while a DRC heading has focus");
+    assert!(h.get_by_label(first_heading).is_focused());
+
+    // 5. Even if Next finding is rebound to Space, native Space activation wins on the focused heading.
+    h.state_mut().keymap.bind(crate::keymap::BOARD_NEXT_FINDING, "Space", true).unwrap();
+    let before_space = h.state().views.active.board.drc.focused();
+    h.key_press(Key::Space);
+    h.run();
+    assert_eq!(h.state().views.active.board.drc.focused(), before_space, "Space must toggle the disclosure, not step");
+    assert!(h.query_all_by_label(&row0).next().is_none());
+    h.state_mut().keymap.bind(crate::keymap::BOARD_NEXT_FINDING, "F8", true).unwrap();
+
+    // 6. Popup, modal/dialog, text-entry, inactive-view, and pending-work guards stay enforced.
+    let popup = egui::Id::unique("drc_fold_focus_popup_guard");
+    egui::Popup::open_id(&h.ctx, popup);
+    h.key_press(Key::F8);
+    h.run();
+    assert_eq!(h.state().views.active.board.drc.focused(), before_space, "open popup blocks F8");
+    egui::Popup::close_id(&h.ctx, popup);
+    h.run();
+
+    // Modal dialog (Waive) blocks F8 even if a DRC control was focused beforehand.
+    h.state_mut().open_waive(1);
+    h.run();
+    assert!(!matches!(h.state().dialog, Dialog::None));
+    h.key_press(Key::F8);
+    h.run();
+    assert_eq!(h.state().views.active.board.drc.focused(), before_space, "modal dialog blocks F8");
+    click(&mut h, "Cancel");
+    assert!(matches!(h.state().dialog, Dialog::None));
+
+    // Text-entry guard: Net field keeps F8 blocked.
+    h.get_by_role_and_label(Role::TextInput, "Net").focus();
+    h.run();
+    assert!(h.ctx.text_edit_focused());
+    h.key_press(Key::F8);
+    h.run();
+    assert_eq!(h.state().views.active.board.drc.focused(), before_space, "text entry blocks F8");
+
+    // Inactive view guard: a second board view cannot step via the first view's focused
+    // heading or via an inactive-view shortcut call.
+    let owner = h.state().views.active.id();
+    click(&mut h, "Choose workspace");
+    click(&mut h, "Open PCB Layout beside current view");
+    let peer = h.state().views.hosts[&h.state().views.host].layout.visible_views().into_iter().find(|&id| id != owner).unwrap();
+    let ctx = h.ctx.clone();
+    h.state_mut().activate_editor(&ctx, peer);
+    h.run();
+    h.state_mut().run_drc();
+    finish_drc(&mut h);
+    assert_eq!(h.state().views.active.board.drc.focused(), None);
+
+    h.state_mut().activate_editor(&ctx, owner);
+    h.run();
+    h.get_by_role_and_label(Role::DisclosureTriangle, first_heading).focus();
+    h.run();
+    assert!(h.get_by_label(first_heading).is_focused());
+    let owner_heading_id = ctx.memory(|memory| memory.focused()).expect("owner heading focused");
+
+    h.state_mut().activate_editor(&ctx, peer);
+    assert!(!h.state().views.active.board.drc.has_fold_control_focus(&ctx), "peer must not accept owner's focused heading");
+    ctx.run_ui(
+        egui::RawInput {
+            focused: true,
+            events: vec![egui::Event::Key { key: Key::F8, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE }],
+            ..Default::default()
+        },
+        |ui| {
+            let ctx = ui.ctx().clone();
+            ctx.memory_mut(|memory| memory.request_focus(owner_heading_id));
+            h.state_mut().shortcuts(&ctx, false, peer);
+            h.state_mut().shortcuts(&ctx, false, owner);
+        },
+    )
+    .textures_delta
+    .clear();
+    assert_eq!(h.state().views.active.board.drc.focused(), None, "peer must not step while owner's heading owns focus");
+
+    // Pending-work guard: while a DRC check is running, F8 does not step or clear
+    // restoration even with fold focus.
+    h.state_mut().activate_editor(&ctx, owner);
+    h.run();
+    h.get_by_label("Collapse all").focus();
+    h.run();
+    h.state_mut().run_drc();
+    assert!(h.state().views.active.board.drc.pending());
+    h.key_press(Key::F8);
+    h.step();
+    assert_eq!(h.state().views.active.board.drc.focused(), None, "pending DRC blocks F8");
+    finish_drc(&mut h);
+    assert_eq!(h.state().views.active.board.drc.focused(), before_space, "pending F8 must not override rerun restore");
+}
+
+#[test]
+fn drc_groups_absent_on_clean_board() {
+    let mut h = routable_connected("resistor-0402", 10_160_000, &[], 2);
+    let layer = layer_named(&h, "Board Outline");
+    let revision = h.state().session.revision();
+    let points = [(-10, -10), (30, -10), (30, 10), (-10, 10)].map(|(x, y)| Point { x_nm: x * 1_000_000, y_nm: y * 1_000_000 });
+    h.state_mut().run(engine::ADD_DRAWING, &json!({"layer":layer,"points":points,"closed":true,"expected_revision":revision}));
+    h.run();
+    h.state_mut().run_drc();
+    finish_drc(&mut h);
+    assert!(h.state().views.active.board.drc.report().unwrap().review.overall.passed);
+    assert!(h.query_by_label("0 matching of 0 total").is_some());
+    assert!(h.query_by_label("Expand all").is_none() && h.query_by_label("Collapse all").is_none());
+}
+
 /// Insert an earlier width error, then remove the selected one. A rerun must
 /// relocate by object identity before considering any replacement row.
 #[test]
@@ -3665,8 +4349,9 @@ fn drc_rerun_relocates_and_replaces_stale_selection() {
     add(&mut h, 40_000_000);
     h.state_mut().run_drc();
     finish_drc(&mut h);
-    h.get_all_by_label_contains("Track width ·").next().unwrap().click();
+    click_drc_row(&mut h, engine::board::drc::Kind::TrackWidth);
     h.run();
+    click(&mut h, "Collapse all");
     let selected = h.state().views.active.board.tracks.selected.clone();
     assert_eq!(selected.len(), 1);
     let index = h.state().views.active.board.drc.focused().unwrap();
@@ -3675,16 +4360,20 @@ fn drc_rerun_relocates_and_replaces_stale_selection() {
     h.state_mut().run_drc();
     finish_drc(&mut h);
     assert_eq!(h.state().views.active.board.drc.focused(), Some(index + 1));
+    assert_eq!(h.get_all_by_label_contains("Track width ·").count(), 3);
+    assert!(h.query_by_label_contains("Unconnected · Unrouted connection").is_none());
     assert_eq!(h.state().views.active.board.tracks.selected, selected);
     // Select the just-inserted predecessor, then undo that insertion.
     h.key_press_modifiers(egui::Modifiers::SHIFT, egui::Key::F3);
     h.run();
     assert_eq!(h.state().views.active.board.drc.focused(), Some(index));
+    click(&mut h, "Collapse all");
     h.state_mut().run("edit.undo", &json!({}));
     h.run();
     h.state_mut().run_drc();
     finish_drc(&mut h);
     assert_eq!(h.state().views.active.board.drc.focused(), Some(0));
+    assert_eq!(h.get_all_by_label_contains("Track width ·").count(), 2);
 }
 
 #[test]
@@ -3748,7 +4437,8 @@ fn drc_kind_filter_and_keyboard_step_use_the_visible_rows() {
     finish_drc(&mut h);
     let report = |h: &Harness<'_, PcbApp>| json!(h.state().views.active.board.drc.report().unwrap());
     assert_eq!(report(&h), expected);
-    assert_eq!(h.get_all_by_label_contains("Clearance · ").count(), 2);
+    assert!(h.query_by_label("Clearance · Error · 2 matches").is_some());
+    assert_eq!(h.get_all_by_label_contains("Clearance · ").filter(|n| n.accesskit_node().role() != Role::DisclosureTriangle).count(), 2);
     let board = h.state().views.active.board.target;
     for (modifiers, index) in [(egui::Modifiers::NONE, 0), (egui::Modifiers::NONE, 1), (egui::Modifiers::SHIFT, 0), (egui::Modifiers::SHIFT, 1)] {
         h.key_press_modifiers(modifiers, egui::Key::F3);
@@ -3774,6 +4464,7 @@ fn drc_kind_filter_and_keyboard_step_use_the_visible_rows() {
     assert_eq!(report(&h), expected);
     assert_eq!(h.state().views.active.board.drc.focused(), Some(0));
     assert_eq!(h.state().views.active.board.drc.rect.width(), width);
+    click(&mut h, "Collapse all");
     click(&mut h, "Collapse Properties");
     h.get_by_role_and_label(Role::TextInput, "Net").scroll_to_me();
     h.run();
@@ -3786,6 +4477,8 @@ fn drc_kind_filter_and_keyboard_step_use_the_visible_rows() {
     assert_eq!(report(&h)["total"], 0);
     assert_eq!(report(&h)["violations"], json!([]));
     assert_eq!(report(&h)["overall"], expected["overall"]);
+    assert!(h.query_by_label("Expand all").is_none() && h.query_by_label("Collapse all").is_none());
+    assert!(h.query_by_label_contains("Clearance · Error").is_none());
     assert!(h.query_by_label_contains("0 matching of").is_some());
     assert!(h.query_by_label_contains("Not passed ·").is_some());
     h.state_mut().preferences.panel_placement = crate::preferences::PanelPlacement::FocusedPane;
@@ -3815,6 +4508,7 @@ fn drc_kind_filter_and_keyboard_step_use_the_visible_rows() {
     click(&mut h, "Clear filters");
     finish_drc(&mut h);
     assert_eq!(report(&h)["total"], expected["overall"]["total"]);
+    assert_eq!(h.get_all_by_label_contains("Clearance · ").count(), 1, "the filter did not reset the fold");
     assert_eq!(h.state().session.revision(), revision);
 }
 
@@ -4623,8 +5317,10 @@ fn drc_rerun_retains_matching_group_identity_across_one_row_pages_removal_and_re
         meta
     };
 
-    // Removing the earlier group shifts Bus: B from tie 1 to tie 0; Bus: B must stay focused
-    // rather than moving to Bus: C at tie 1.
+    // Fold the continuation page. Removing the earlier group shifts Bus: B from tie 1 to
+    // tie 0; the rerun must reveal Bus: B, not the new occupant of tie 1 (Bus: C).
+    click(&mut h, "Matching group length · Error · 1 on this page of 3 matches");
+    assert_eq!(h.get_all_by_label_contains("Matching group length · ").count(), 1);
     let revision = h.state().session.revision();
     h.state_mut().run(REMOVE, &json!({"group":ids[0],"expected_revision":revision}));
     assert_eq!(h.state().message, None);
@@ -4637,6 +5333,8 @@ fn drc_rerun_retains_matching_group_identity_across_one_row_pages_removal_and_re
         assert_eq!((page.total, page.offset, drc.focused()), (2, 0, Some(0)));
         assert_eq!(page.violations[0].matching_group(), Some(selected));
         assert!(page.violations[0].message.contains("\"Bus: B\""), "{}", page.violations[0].message);
+        assert!(h.query_by_label("Matching group length · Error · 1 on this page of 2 matches").is_some());
+        assert!(h.query_by_label(&format!("Matching group length · {}", page.violations[0].message)).is_some());
     }
 
     // Renaming the surviving group without changing its UUID must also retain selection.
@@ -4722,6 +5420,9 @@ fn drc_rerun_retains_matching_group_unchecked_identity_across_removal_and_rename
     // Select Bus: B's member-level unchecked finding; remove Bus: A and rename Bus: B.
     let member_target = (ids[1], Some(first_member));
     step_to(&mut h, member_target);
+    click(&mut h, "Collapse all");
+    assert!(h.query_by_label("Matching group not checked · Warning · 1 on this page of 9 matches").is_some());
+    assert_eq!(h.get_all_by_label_contains("Matching group not checked · ").count(), 1);
     let revision = h.state().session.revision();
     h.state_mut().run(REMOVE, &json!({"group":ids[0],"expected_revision":revision}));
     assert_eq!(h.state().message, None);
@@ -4734,6 +5435,8 @@ fn drc_rerun_retains_matching_group_unchecked_identity_across_removal_and_rename
         assert_eq!(page.total, 6);
         assert_eq!(drc.focused(), Some(page.offset));
         assert_eq!(page.violations[0].matching_group(), Some(member_target));
+        assert!(h.query_by_label("Matching group not checked · Warning · 1 on this page of 6 matches").is_some());
+        assert!(h.query_by_label(&format!("Matching group not checked · {}", page.violations[0].message)).is_some());
         assert!(page.violations[0].message.contains("\"Bus: B\""), "{}", page.violations[0].message);
     }
 
@@ -5023,7 +5726,7 @@ fn drc_pad_finding_frames_only_pad_and_track_tighter_than_whole_footprint() {
     };
     let before = state(&h);
 
-    h.get_all_by_label_contains("Clearance ·").next().unwrap().click();
+    click_drc_row(&mut h, engine::board::drc::Kind::Clearance);
     h.run();
     let app = h.state();
     assert_eq!(app.views.active.board.selection, BTreeSet::from([fp_id]), "owning footprint stays selected for editing");
@@ -5084,7 +5787,7 @@ fn drc_arc_track_finding_selects_the_arc_and_frames_its_extent() {
         encode_documents(h.state().session.snapshot().unwrap()).unwrap(),
     );
 
-    h.get_all_by_label_contains("Track width ·").next().unwrap().click();
+    click_drc_row(&mut h, engine::board::drc::Kind::TrackWidth);
     h.run();
     let app = h.state();
     assert_eq!(app.views.active.board.tracks.selected, BTreeSet::from([arc.id]), "the arc is selected for editing");
@@ -5182,7 +5885,7 @@ fn drc_hidden_layer_cue_for_bottom_track_and_bottom_smd_pad() {
     // 3. Focus the Unconnected finding between the two Bottom SMD pads.
     h.state_mut().views.active.camera.center_on(Point { x_nm: -150_000_000, y_nm: -150_000_000 });
     h.run();
-    h.get_all_by_label_contains("Unconnected · Unrouted connection").next().unwrap().click();
+    click_drc_row(&mut h, engine::board::drc::Kind::Unconnected);
     h.run();
     assert!(footprints.iter().all(|(_, pos)| camera_shows(&h.state().views.active.camera, *pos)), "hidden Bottom SMD pads are framed");
     assert_eq!(h.state().views.active.board.hidden_layers, hidden_before, "pad focus never auto-unhides layers");
@@ -5226,7 +5929,7 @@ fn drc_hidden_layer_cue_refreshes_on_layer_visibility_toggle() {
     };
     let before = state(&h);
 
-    h.get_all_by_label_contains("Track width ·").next().unwrap().click();
+    click_drc_row(&mut h, engine::board::drc::Kind::TrackWidth);
     h.run();
     assert!(h.query_by_label_contains("Finding includes objects on hidden layer(s): Bottom.").is_some());
 
@@ -5285,7 +5988,7 @@ fn drc_settled_focus_stays_visible_beside_a_stationary_float_on_resize() {
     app.run_drc();
     finish_drc(&mut h);
     h.run();
-    h.get_by_label_contains("Track width · ").click();
+    click_drc_row(&mut h, engine::board::drc::Kind::TrackWidth);
     h.run();
     let canvas = h.get_by_label("PCB canvas").rect();
     let view = &h.state().views.active;
@@ -6070,7 +6773,7 @@ fn drc_bare_footprint_courtyard_overlap_shows_read_only_hidden_layer_cue() {
     };
     let before = state(&h);
 
-    h.get_all_by_label_contains("Courtyard overlap ·").next().unwrap().click();
+    click_drc_row(&mut h, engine::board::drc::Kind::CourtyardOverlap);
     h.run();
     assert!(camera_shows(&h.state().views.active.camera, Point { x_nm: 0, y_nm: 0 }), "bare footprint finding is framed");
     assert_eq!(h.state().views.active.board.hidden_layers, hidden_before, "focus never auto-unhides layers");
@@ -11685,6 +12388,44 @@ fn opposite_silk_precedes_active_track() {
     };
     let silk = order(Point { x_nm: -400_000, y_nm: 650_000 }, Point { x_nm: 400_000, y_nm: 650_000 });
     assert!(silk < order(path[0], path[1]));
+}
+
+/// A named Browser search narrows the actual placement choices without editing the design.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn render_workspace_finds_placed_components() {
+    use super::assembly_export::{command, live_click};
+    let mut h = routable_connected("resistor-0402", 10_160_000, &["1"], 4);
+    let ctx = h.ctx.clone();
+    let revision = h.state().session.revision();
+    let layout = h.state().views.active.id();
+    let board = h.state().session.project().unwrap().boards().next().unwrap();
+    let layer = board.layers().into_iter().find(|l| l.purpose == engine::board::setup::LayerPurpose::Outline).unwrap().id;
+    let fp = board.footprints().find(|f| f.reference == "R2").unwrap();
+    let id = fp.id;
+    let points = [(-5_000_000, -5_000_000), (20_000_000, -5_000_000), (20_000_000, 5_000_000), (-5_000_000, 5_000_000)]
+        .map(|(x_nm, y_nm)| Point { x_nm, y_nm });
+    h.state_mut()
+        .session
+        .apply(engine::ADD_DRAWING, &json!({"layer":layer,"points":points,"closed":true,"stroke_nm":250_000,"expected_revision":revision}))
+        .unwrap();
+    let revision = h.state().session.revision();
+    h.state_mut().place_render(&ctx, pcbcraft_chrome::workspace::Placement::Beside).unwrap();
+    h.state_mut().live_control = Some(crate::live_control::LiveControl::start(&ctx).unwrap());
+    h.state_mut().automation.observing = true;
+    crate::render_workspace::wait_for_preview(&mut h);
+    h.run_steps(3);
+    live_click(&mut h, "render:components");
+    live_click(&mut h, "field:Search 3D components");
+    h.get_by_label("Search 3D components").type_text("r2");
+    h.run();
+    let results = command(&mut h, "ui.handles", json!({"window":0,"prefix":"render:component:"})).unwrap();
+    let handle = format!("render:component:{id}");
+    assert_eq!(results["handles"].as_array().unwrap().len(), 1, "{results}");
+    assert_eq!(results["handles"][0]["name"], handle);
+    live_click(&mut h, &handle);
+    assert_eq!(h.state().views.view(layout).unwrap().board.selection, BTreeSet::from([id]));
+    assert_eq!(h.state().session.revision(), revision);
 }
 
 /// A route started in Shove mode keeps its 3 fixed segments and displaced track after switching

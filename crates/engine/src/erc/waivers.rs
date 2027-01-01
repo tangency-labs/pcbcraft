@@ -308,8 +308,9 @@ impl Session {
         }
         let margin = self.erc_report().map_or(super::power_budget::DEFAULT_MARGIN_PERCENT, |(report, _)| report.power_budget_margin_percent());
         let mut screen = Screen { probe: Some(&finding), ..Screen::default() };
+        let severities = super::Severities { lone_global_label: super::Severity::Warning };
         for rule in super::rules() {
-            rule.screened_with_margin(project, self.revision(), true, margin, &mut screen);
+            rule.screened_with_margin(project, self.revision(), true, &severities, margin, &mut screen);
         }
         let Some(circuit) = screen.circuit else {
             let hint = if finding.sheet.is_none() && finding.key.starts_with("bus_") { " A bus finding also needs its sheet." } else { "" };

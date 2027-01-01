@@ -168,7 +168,12 @@ with `connection`, `thermal_gap_nm` and `spoke_width_nm` as settings; open the
 connection value to reach `:value:thermal`, `:value:solid` and `:value:none`.
 Net and voltage choices use their
 electrical identities. Discover the exact handles with `ui.handles` after
-opening each chooser. From the standalone Rules modal, `net_classes:VIEW_ID:pairs`
+opening each chooser. `net_classes:VIEW_ID:class:delete` deletes the chosen class; when
+nets use it, `class:rebind` with `class:rebind:CLASS_ID` rows, `class:delete:confirm` and
+`class:delete:cancel` appear under the same prefix. The standalone Rules window is resized with
+`dialog:rules:resize:left`, `right`, `bottom`, `bottom_left` and `bottom_right`, and
+`dialog:rules:cancel` is its Cancel button, or Close when nothing is unsaved.
+From the standalone Rules modal, `net_classes:VIEW_ID:pairs`
 opens Differential pairs, which exposes `differential_pairs:VIEW_ID:filter`,
 `pair`, `new`, `remove`, `mark_reviewed`, `name`, `positive`, `negative`, and
 `discard`, with chooser rows keyed by pair or persistent net UUID.
@@ -283,8 +288,11 @@ after selecting the nets. Definition editors use
 metadata uses `definition` as the object key.
 
 In **Analyze → ERC**, `erc_report:report:REVISION:label:INDEX:show` navigates to the
-first placement of a visible, unwaived label-name warning. `INDEX` is zero-based
-within `result.label_names.findings` for that report.
+first placement of a visible, unwaived label-name finding. `INDEX` is zero-based
+within `result.label_names.findings` for that report. `erc_report:lone_global_label`
+selects the lone global label severity for the next run through
+`erc_report:lone_global_label:ignore`, `erc_report:lone_global_label:warning`, or
+`erc_report:lone_global_label:error`; the choice applies on `erc_report:run_again`.
 
 Review footers have `board_update:primary`, `board_update:close`,
 `annotation_review:primary`, and `annotation_review:close` targets.

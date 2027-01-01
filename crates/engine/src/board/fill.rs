@@ -500,6 +500,8 @@ struct ZoneSources<'a> {
     build_mesh: bool,
     /// Other zones keep clear of a hatched zone as a whole and never pour into its openings.
     solids: &'a Solids,
+    /// Per-zone worker budget for independent internal batches (`1` when peer zones already run in parallel).
+    workers: usize,
 }
 
 /// Generate one zone on one of its copper layers, `(zone, layer)`, against an immutable board
@@ -521,7 +523,7 @@ fn zone_fill(
     canceled: Option<&AtomicBool>,
 ) -> Result<(ZoneFill, Vec<Problem>, Vec<Regions>), String> {
     let mut problems = Vec::new();
-    let ZoneSources { objects, footprint_keepouts, pairs, zone_rules, zone_edges, solids, build_mesh } = *sources;
+    let ZoneSources { objects, footprint_keepouts, pairs, zone_rules, zone_edges, solids, build_mesh, workers } = *sources;
     let rules = view.effective_rules().values;
     let (minimum, classes) = &zone_rules[&zone.net];
     let clearance = zone.options.clearance_nm.unwrap_or_default().max(*minimum) + CLEARANCE_RESERVE_NM;
@@ -581,7 +583,7 @@ fn zone_fill(
     // Expansion is independent, but folding a plane into preceding keepouts
     // depends on the order of those keepouts.
     for group in expansions.chunks(batch::LIMIT) {
-        let expanded = batch::ordered(group, |&(id, region, margin)| {
+        let expanded = batch::ordered(group, workers, |&(id, region, margin)| {
             check_cancel(canceled)?;
             keep_away(region, margin).map_err(|e| format!("expanding zone {id} for clearance: {e}"))
         });
@@ -632,7 +634,7 @@ fn zone_fill(
     } else {
         let own: Vec<_> = objects.iter().filter(|o| o.net == Some(zone.net) && o.object.layers.contains(&layer)).map(|o| &o.object).collect();
         let rules = dead_ends::Rules { min_width_nm: zone.options.min_width_nm, own: &own };
-        let (cuts, joined) = templates::thermal_cuts(&base, cuts, &thermals, &rules, memo, canceled)?;
+        let (cuts, joined) = templates::thermal_cuts(&base, cuts, &thermals, &rules, memo, workers, canceled)?;
         // Only a removed island or the minimum-width trim can lower a count, and only they
         // need the prepared pads.
         let thermals = (zone.options.min_island_area_nm2 > 0 || zone.options.min_width_nm > 0).then_some(thermals);
@@ -737,7 +739,7 @@ fn zone_fill(
             let regions =
                 if solid.is_empty() { result.islands.iter().map(|island| &island.region).collect::<Vec<_>>() } else { solid.iter().collect() };
             let retained: Vec<_> = regions.into_iter().zip(&result.islands).map(|(region, island)| (region, island.contacts.as_slice())).collect();
-            templates::recount_retained_spokes(&thermals, &pads, &mut joined, &removed_pad_contacts, &retained, canceled)?;
+            templates::recount_retained_spokes(&thermals, &pads, &mut joined, &removed_pad_contacts, &retained, workers, canceled)?;
         }
         starved_thermals(view, (zone, layer), pads.into_iter().map(|index| &objects[index]).zip(joined.counts), &mut problems);
     }
@@ -948,7 +950,7 @@ fn starved_thermals<'a>(
 /// Compute from one immutable snapshot. The scheduled job calls this outside the UI thread;
 /// any geometric failure leaves the entire result unavailable and all authored data unchanged.
 pub fn compute(view: BoardView<'_>) -> Result<Arc<Fill>, String> {
-    compute_cancellable(view, None, &mut |_| {})
+    compute_cancellable_with_workers(view, super::parallel::default_worker_count(), None, &mut |_| {})
 }
 
 /// Whether an authored copper zone joins two routed copper islands that are otherwise physically
@@ -1018,10 +1020,24 @@ pub(in crate::board) fn compute_cancellable(
     canceled: Option<&AtomicBool>,
     report: &mut dyn FnMut(usize),
 ) -> Result<Arc<Fill>, String> {
+    compute_cancellable_with_workers(view, super::parallel::default_worker_count(), canceled, report)
+}
+
+/// [`compute_cancellable`] using at most `workers` native threads (`0` requests available
+/// cores, capped at 16; WebAssembly always runs single-threaded) for physical island
+/// contacts and independent zone fill batches.
+fn compute_cancellable_with_workers(
+    view: BoardView<'_>,
+    workers: usize,
+    canceled: Option<&AtomicBool>,
+    report: &mut dyn FnMut(usize),
+) -> Result<Arc<Fill>, String> {
     check_cancel(canceled)?;
     view.require_pad_group_drc_support()?;
     view.require_no_teardrops()?;
-    let (geometry, copper, members) = BoardGeometry::try_with_physical_islands(view)?;
+    #[cfg(test)]
+    FILL_WORKER_REQUEST.with(|last| last.set(Some(workers)));
+    let (geometry, copper, members) = BoardGeometry::try_with_physical_islands_with_workers(view, workers)?;
     let root = |node: usize| geometry.items[node].island;
     let objects = obstacles(view, &geometry)?;
     let mut fill = Fill {
@@ -1055,11 +1071,26 @@ pub(in crate::board) fn compute_cancellable(
     zones.sort_by_key(|z| (std::cmp::Reverse(z.options.priority), z.id));
     let names = crate::nets::NetNames::new(view.project());
     let mut completed = 0;
+    #[cfg(test)]
+    let caller_thread = std::thread::current().id();
+    #[cfg(test)]
+    let off_thread_zones = std::sync::atomic::AtomicUsize::new(0);
+    #[cfg(test)]
+    let mut max_zone_group = 0usize;
+    #[cfg(test)]
+    let mut max_inner_workers = 0usize;
     // Peers reserve one another's authored outlines. Only higher priorities
     // contribute finished islands. Publish a bounded batch in canonical order
     // before moving on, retaining one progress callback per authored zone.
     for priority in zones.chunk_by(|a, b| a.options.priority == b.options.priority) {
-        for group in batch::zone_groups(priority) {
+        for group in batch::zone_groups(priority, workers) {
+            let outer_workers = batch::active_workers(workers, group.len());
+            let inner_workers = if outer_workers > 1 { 1 } else { workers };
+            #[cfg(test)]
+            {
+                max_zone_group = max_zone_group.max(group.len());
+                max_inner_workers = max_inner_workers.max(inner_workers);
+            }
             // A group sees the hatched outlines of the groups before it, like their fills.
             let sources = ZoneSources {
                 objects: &objects,
@@ -1069,8 +1100,13 @@ pub(in crate::board) fn compute_cancellable(
                 zone_edges: &zone_edges,
                 solids: &solids,
                 build_mesh: true,
+                workers: inner_workers,
             };
-            let results = batch::ordered(group, |&zone| {
+            let results = batch::ordered(group, outer_workers, |&zone| {
+                #[cfg(test)]
+                if std::thread::current().id() != caller_thread {
+                    off_thread_zones.fetch_add(1, Ordering::Relaxed);
+                }
                 check_cancel(canceled)?;
                 if view.project().zone_net_state(zone.net) != "active" {
                     return Ok(None);
@@ -1134,6 +1170,10 @@ pub(in crate::board) fn compute_cancellable(
             }
         }
     }
+    #[cfg(test)]
+    FILL_BATCH_TRACE.with(|last| {
+        last.set(Some(FillBatchTrace { max_zone_group, off_thread_zones: off_thread_zones.load(Ordering::Relaxed), max_inner_workers }));
+    });
     join_contacts(&geometry.members, root, &mut fill, canceled)?;
     check_cancel(canceled)?;
     connectivity::classify(&mut fill, view, &geometry.lands, false)?;
@@ -1148,7 +1188,7 @@ pub(in crate::board) async fn compute_incremental(view: BoardView<'_>, canceled:
     check_cancel(Some(canceled))?;
     view.require_pad_group_drc_support()?;
     view.require_no_teardrops()?;
-    let (geometry, copper, members) = BoardGeometry::try_with_physical_islands(view)?;
+    let (geometry, copper, members) = BoardGeometry::try_with_physical_islands_with_workers(view, 1)?;
     let root = |node: usize| geometry.items[node].island;
     let objects = obstacles(view, &geometry)?;
     let mut fill = Fill {
@@ -1207,6 +1247,7 @@ pub(in crate::board) async fn compute_incremental(view: BoardView<'_>, canceled:
                     zone_edges: &zone_edges,
                     solids: &solids,
                     build_mesh,
+                    workers: 1,
                 };
                 let (result, problems, solid) =
                     zone_fill(view, (zone, layer), inset, &sources, &fill.zones, &memo, Some(canceled)).map_err(|err| {
@@ -1599,6 +1640,20 @@ mod class_edge_tests;
 #[cfg(test)]
 mod class_thermal_tests;
 #[cfg(test)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct FillBatchTrace {
+    max_zone_group: usize,
+    off_thread_zones: usize,
+    max_inner_workers: usize,
+}
+
+#[cfg(test)]
+thread_local! {
+    static FILL_WORKER_REQUEST: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    static FILL_BATCH_TRACE: std::cell::Cell<Option<FillBatchTrace>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
 pub(super) mod tests;
 
 /// Check the current analytic fill against diagnostic thresholds and source contours. A
@@ -1607,7 +1662,7 @@ pub(super) fn diagnostics(view: BoardView<'_>, geometry: &BoardGeometry, rules: 
     if view.zones().is_empty() {
         return Vec::new();
     }
-    diagnostics_with_fill(view, geometry, rules).1
+    diagnostics_with_fill_with_workers(view, geometry, rules, 1).1
 }
 
 /// Either dilation direction establishes the same pair clearance. Fall back
@@ -1633,10 +1688,20 @@ fn tighter_zone_violation(a: &Regions, b: &Regions, clearance_nm: i64) -> Result
 /// origin's frame; an island export would refuse becomes a [`ProblemKind::Fabrication`]
 /// finding at the offending feature or the centre of the island's bounds.
 pub(super) fn diagnostics_with_fill(view: BoardView<'_>, geometry: &BoardGeometry, rules: super::rules::Values) -> (Option<Arc<Fill>>, Vec<Problem>) {
+    diagnostics_with_fill_with_workers(view, geometry, rules, super::parallel::default_worker_count())
+}
+
+/// [`diagnostics_with_fill`] using at most `workers` native threads on a fill cache miss.
+pub(super) fn diagnostics_with_fill_with_workers(
+    view: BoardView<'_>,
+    geometry: &BoardGeometry,
+    rules: super::rules::Values,
+    workers: usize,
+) -> (Option<Arc<Fill>>, Vec<Problem>) {
     if view.zones().is_empty() {
         return (view.filled_zones().and_then(Result::ok), Vec::new());
     }
-    match view.fill_for_check() {
+    match view.fill_for_check_with_workers(workers) {
         Ok(fill) => {
             let problems = diagnostics_for_fill(view, geometry, rules, &fill);
             (Some(fill), problems)

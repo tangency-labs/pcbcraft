@@ -173,6 +173,10 @@ fn output_setup_is_shared_and_generates_only_the_saved_selection() {
     click(&mut h, "PCB Layout");
     click_ribbon(&mut h, "Configure fabrication outputs", "Board", "Output Setup");
     assert!(matches!(h.state().dialog, Dialog::OutputSetup(_)));
+    let option = "Replace Gerber net names";
+    assert_eq!(h.get_by_label(option).accesskit_node().toggled(), Some(egui::accesskit::Toggled::False));
+    click(&mut h, option);
+    assert_eq!(h.get_by_label(option).accesskit_node().toggled(), Some(egui::accesskit::Toggled::True));
     click(&mut h, "Cancel");
     assert_eq!(h.state().session.revision(), revision);
     assert!(h.state().fabrication_exports.captured.is_none());
@@ -180,6 +184,7 @@ fn output_setup_is_shared_and_generates_only_the_saved_selection() {
     click(&mut h, "Choose workspace");
     click(&mut h, "Open Manufacturing beside current view");
     click_ribbon(&mut h, "Configure fabrication outputs", "Package", "Output Setup");
+    assert_eq!(h.get_by_label(option).accesskit_node().toggled(), Some(egui::accesskit::Toggled::False));
     // Skip the only output requiring a closed board outline on this fixture.
     click(&mut h, "Clear layers");
     assert!(!h.get_by_label("Generate ZIP").accesskit_node().is_disabled(), "drill-only is a valid selection");
@@ -215,6 +220,154 @@ fn output_setup_is_shared_and_generates_only_the_saved_selection() {
     assert!(package.findings.is_empty());
     assert_eq!(h.state().session.revision(), saved_revision);
     assert!(matches!(h.state().dialog, Dialog::None));
+}
+
+/// Ticking "Replace Gerber net names" on an unmodified saved recipe preserves the captured
+/// recipe's `%TF.ProjectId` and `%TF.CreationDate` headers on copper and non-copper Gerbers,
+/// changing only `.N` object net attributes (aside from any capture timestamp tick).
+#[test]
+fn output_setup_saved_recipe_neutral_net_names_preserves_headers_and_changes_only_net_attributes() {
+    use std::io::Read as _;
+    let (mut h, _, _) = connectivity_harness();
+    click(&mut h, "Choose workspace");
+    click(&mut h, "PCB Layout");
+    click_ribbon(&mut h, "Configure fabrication outputs", "Board", "Output Setup");
+    click(&mut h, "Save recipe");
+    click(&mut h, "Cancel");
+
+    let unpack = |bytes: &[u8]| -> std::collections::BTreeMap<String, Vec<u8>> {
+        let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
+        let mut members = std::collections::BTreeMap::new();
+        for index in 0..archive.len() {
+            let mut member = archive.by_index(index).unwrap();
+            let mut contents = Vec::new();
+            member.read_to_end(&mut contents).unwrap();
+            members.insert(member.name().unwrap().into_owned(), contents);
+        }
+        members
+    };
+
+    click_ribbon(&mut h, "Configure fabrication outputs", "Board", "Output Setup");
+    h.get_by_role_and_label(egui::Role::ComboBox, "Recipe").click();
+    h.run();
+    click(&mut h, "Fabrication");
+    click(&mut h, "Generate ZIP");
+    let off_bytes = h.state().fabrication_exports.captured.as_ref().unwrap().1.bytes().to_vec();
+    h.state_mut().fabrication_exports.complete_captured(Ok(crate::board_outputs::Outcome::Cancelled)).unwrap();
+    h.run();
+
+    click_ribbon(&mut h, "Configure fabrication outputs", "Board", "Output Setup");
+    h.get_by_role_and_label(egui::Role::ComboBox, "Recipe").click();
+    h.run();
+    click(&mut h, "Fabrication");
+    click(&mut h, "Replace Gerber net names");
+    click(&mut h, "Generate ZIP");
+    let on_bytes = h.state().fabrication_exports.captured.as_ref().unwrap().1.bytes().to_vec();
+
+    let off = unpack(&off_bytes);
+    let on = unpack(&on_bytes);
+    let off_names: Vec<_> = off.keys().collect();
+    let on_names: Vec<_> = on.keys().collect();
+    assert_eq!(off_names, on_names);
+
+    let off_manifest: Value = serde_json::from_slice(&off["manifest.json"]).unwrap();
+    let on_manifest: Value = serde_json::from_slice(&on["manifest.json"]).unwrap();
+    assert!(off_manifest.get("neutral_net_names").is_none());
+    assert_eq!(on_manifest["neutral_net_names"], true);
+
+    let mut saw_copper_net_change = false;
+    let mut saw_non_copper_gerber = false;
+    for (name, off_data) in &off {
+        if name == "manifest.json" || name.ends_with(".drl") {
+            continue;
+        }
+        let off_text = std::str::from_utf8(off_data).unwrap();
+        let on_text = std::str::from_utf8(&on[name]).unwrap();
+        assert!(off_text.contains("%TF.ProjectId,"), "{name} off missing ProjectId");
+        assert!(off_text.contains("%TF.CreationDate,"), "{name} off missing CreationDate");
+        assert!(on_text.contains("%TF.ProjectId,"), "{name} on missing ProjectId");
+        assert!(on_text.contains("%TF.CreationDate,"), "{name} on missing CreationDate");
+
+        let off_lines: Vec<_> = off_text.lines().collect();
+        let on_lines: Vec<_> = on_text.lines().collect();
+        assert_eq!(off_lines.len(), on_lines.len(), "{name} line count changed");
+        let mut net_changed = false;
+        for (off_line, on_line) in off_lines.iter().zip(on_lines.iter()) {
+            if off_line == on_line {
+                continue;
+            }
+            if off_line.starts_with("%TF.CreationDate,") && on_line.starts_with("%TF.CreationDate,") {
+                continue;
+            }
+            assert!(off_line.starts_with("%TO.N,") && on_line.starts_with("%TO.N,"), "{name}: unexpected diff:\n  off: {off_line}\n  on:  {on_line}");
+            net_changed = true;
+        }
+        if net_changed {
+            saw_copper_net_change = true;
+        } else {
+            saw_non_copper_gerber = true;
+        }
+    }
+    assert!(saw_copper_net_change, "expected at least one copper Gerber with replaced .N attributes");
+    assert!(saw_non_copper_gerber, "expected at least one non-copper Gerber (mask/outline/silkscreen)");
+}
+
+/// Output Setup warns when both "Replace Gerber net names" and "IPC-D-356A test netlist" are
+/// checked, clears the warning whenever either option is unchecked or reset on recipe load, and
+/// leaves Generate ZIP enabled.
+#[test]
+fn output_setup_warns_when_neutral_net_names_and_test_netlist_are_both_checked() {
+    let mut h = board_harness();
+    let revision = h.state().session.revision();
+    h.state_mut()
+        .session
+        .apply(pcbcraft_engine::INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"resolve_existing_footprints":true,"expected_revision":revision}))
+        .unwrap();
+    let warning = crate::output_setup::NEUTRAL_TEST_NETLIST_WARNING;
+    click(&mut h, "Choose workspace");
+    click(&mut h, "PCB Layout");
+    click_ribbon(&mut h, "Configure fabrication outputs", "Board", "Output Setup");
+
+    // Neither option checked: no warning.
+    assert!(h.query_by_label(warning).is_none());
+
+    // Only "Replace Gerber net names" checked: no warning.
+    click(&mut h, "Replace Gerber net names");
+    assert!(h.query_by_label(warning).is_none());
+    click(&mut h, "Replace Gerber net names");
+
+    // Only "IPC-D-356A test netlist" checked: no warning.
+    click(&mut h, "IPC-D-356A test netlist");
+    assert!(h.query_by_label(warning).is_none());
+
+    // Both checked: warning appears while Generate ZIP stays enabled.
+    click(&mut h, "Replace Gerber net names");
+    assert!(h.query_by_label(warning).is_some());
+    assert!(!h.get_by_label("Generate ZIP").accesskit_node().is_disabled());
+
+    // Unchecking either option hides the warning immediately.
+    click(&mut h, "IPC-D-356A test netlist");
+    assert!(h.query_by_label(warning).is_none());
+    click(&mut h, "IPC-D-356A test netlist");
+    assert!(h.query_by_label(warning).is_some());
+    click(&mut h, "Replace Gerber net names");
+    assert!(h.query_by_label(warning).is_none());
+
+    // Loading a saved recipe with the test netlist enabled keeps the warning hidden until
+    // "Replace Gerber net names" is ticked again, and switching recipes clears it.
+    click(&mut h, "Save recipe");
+    click(&mut h, "Cancel");
+    click_ribbon(&mut h, "Configure fabrication outputs", "Board", "Output Setup");
+    h.get_by_role_and_label(egui::Role::ComboBox, "Recipe").click();
+    h.run();
+    click(&mut h, "Fabrication");
+    assert!(h.query_by_label(warning).is_none());
+    click(&mut h, "Replace Gerber net names");
+    assert!(h.query_by_label(warning).is_some());
+    h.get_by_role_and_label(egui::Role::ComboBox, "Recipe").click();
+    h.run();
+    click(&mut h, "New recipe");
+    assert!(h.query_by_label(warning).is_none());
 }
 
 #[test]
@@ -752,6 +905,24 @@ fn output_setup_publishes_and_replaces_fabrication_package_folder() {
 
     click(&mut h, "Save recipe");
     assert!(!h.get_by_label("Publish as folder…").accesskit_node().is_disabled(), "saved unmodified recipe enables folder publish");
+
+    // A one-off ZIP option cannot silently fall back to design names in a folder.
+    click(&mut h, "Replace Gerber net names");
+    assert!(h.get_by_label("Publish as folder…").accesskit_node().is_disabled());
+    h.get_by_label("Publish as folder…").hover();
+    h.run();
+    h.run();
+    let reason = "Replace Gerber net names applies to Generate ZIP only.";
+    assert!(h.query_by_label(reason).is_some());
+    let ctx = h.ctx.clone();
+    let app = h.state_mut();
+    let Dialog::OutputSetup(draft) = std::mem::replace(&mut app.dialog, Dialog::None) else { panic!("expected Output Setup") };
+    let content = app.session.project().unwrap().output_recipes()[0].content.clone();
+    assert_eq!(app.publish_output_folder(&ctx, &draft, &content).unwrap_err(), reason);
+    assert!(!app.fabrication_exports.busy());
+    app.dialog = Dialog::OutputSetup(draft);
+    click(&mut h, "Replace Gerber net names");
+    assert!(!h.get_by_label("Publish as folder…").accesskit_node().is_disabled());
 
     // Modifying a field disables folder publish until saved again.
     click(&mut h, "Excellon drill files");

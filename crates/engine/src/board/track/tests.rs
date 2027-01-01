@@ -112,7 +112,7 @@ fn indexed_compare_matches_mixed_copper_contact_oracle() {
     }
     let tracks = board.tracks();
     let vias = board.vias();
-    let (_, expected) = build_islands(CopperItems { lands: &lands, tracks, vias, arcs: &[] }, Some(&DirectPadTies::default())).unwrap();
+    let (_, expected) = build_islands(CopperItems { lands: &lands, tracks, vias, arcs: &[] }, Some(&DirectPadTies::default()), 1).unwrap();
     let (actual, _) = comparison_islands(&lands, tracks, vias, &DirectPadTies::default());
     assert_eq!(actual, expected);
     assert!(actual.iter().any(|nodes| nodes.contains(&0) && nodes.contains(&(lands.len() - 2))));

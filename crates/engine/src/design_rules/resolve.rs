@@ -142,8 +142,9 @@ impl Project {
     }
 
     /// Select one coherent owner's inputs. Equal class targets agree; conflicting
-    /// targets need an explicit net declaration, not an arbitrary class tie-break.
-    fn width_target(
+    /// targets need an explicit net declaration, not an arbitrary class tie-break. The
+    /// current-neck report uses the same selection, so every consumer shares one owner rule.
+    pub(crate) fn width_target(
         &self,
         record: &crate::nets::Record,
         classes: &BTreeSet<Uuid>,

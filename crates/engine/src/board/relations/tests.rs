@@ -2140,6 +2140,7 @@ fn a_eco_compat_exact_base_command_contracts() {
                 assert!(props.remove("paste").is_some());
             }
             update::PREVIEW_UPDATE => {
+                assert_eq!(props.remove("relink_by_designator"), Some(json!({"type": "boolean"})));
                 assert!(props.remove("remap_choices").is_some());
                 assert!(props.remove("exclude_changes").is_some());
             }
@@ -2161,7 +2162,7 @@ fn a_eco_compat_exact_base_command_contracts() {
                 now["params"]["required"] = json!(["netlist"]);
             }
             board::track::ADD_TRACKS => {
-                for flag in ["remove_loops", "remove_vias", "dry_run"] {
+                for flag in ["remove_loops", "remove_vias", "dry_run", "round_joints"] {
                     assert_eq!(props.remove(flag), Some(json!({"type": "boolean"})), "{flag}");
                 }
                 // The optional corner radius of a new route (#910).
@@ -2234,6 +2235,14 @@ fn a_eco_compat_exact_base_command_contracts() {
                 let params = now["params"].as_object_mut().unwrap();
                 assert_eq!(params.remove("if"), Some(json!({"required": ["recipe"]})));
                 assert_eq!(params.remove("then"), Some(json!({"properties": {"configuration": {"type": "null"}}})));
+                assert_eq!(
+                    params.remove("allOf"),
+                    Some(json!([{
+                        "if": {"properties": {"neutral_net_names": {"const": true}}, "required": ["neutral_net_names"]},
+                        "then": {"properties": {"recipe": false}}
+                    }]))
+                );
+                assert!(params["properties"].as_object_mut().unwrap().remove("neutral_net_names").is_some());
             }
             // The saved export settings take the same optional test netlist switch (#1425).
             crate::SET_OUTPUT_RECIPE => {
@@ -2319,9 +2328,13 @@ fn a_eco_compat_exact_base_command_contracts() {
                 assert_eq!(props.remove("keep_wires"), Some(json!({"type": "boolean", "default": false})), "{name}");
             }
             // Schematic moves reporting net changes (#963): optional `dry_run`, and every list of
-            // the moved `items` optional. Nothing else changes.
+            // the moved `items` optional.
             crate::MOVE_ITEMS | crate::MIRROR_ITEMS | crate::MOVE_SYMBOL | crate::ROTATE_SYMBOL | crate::MIRROR_SYMBOL => {
                 assert_eq!(props.remove("dry_run"), Some(json!({"type": "boolean"})), "{name}");
+                // Optional turn direction (#2131); omission keeps the counterclockwise turn.
+                if name == crate::ROTATE_SYMBOL {
+                    assert_eq!(props.remove("clockwise"), Some(json!({"type": "boolean"})), "{name}");
+                }
                 if let Some(items) = props.get_mut("items") {
                     let items = items.as_object_mut().unwrap();
                     assert_eq!(items.insert("required".into(), json!(["symbols", "wires"])), None, "{name}");
@@ -2426,6 +2439,10 @@ fn a_eco_compat_exact_base_command_contracts() {
             }
             // Optional label facing (#2066); omission keeps the direction's default facing.
             crate::hierarchy::ADD_LABEL | crate::hierarchy::EDIT_LABEL => {
+                // Optional route cleanup when an edit moves the label (#2123).
+                if name.as_str() == crate::hierarchy::EDIT_LABEL {
+                    assert_eq!(props.remove("auto_heal"), Some(json!({"type": "boolean", "default": true})));
+                }
                 assert_eq!(props.remove("orientation"), Some(json!({"type":"string", "enum":["right", "down", "left", "up"]})), "{name}");
             }
             // Optional DC trial supply (#1270) has the same quantity schema as the drop limit.
@@ -2438,8 +2455,10 @@ fn a_eco_compat_exact_base_command_contracts() {
     }
 }
 
-/// Drop the optional `graphics` (#46), `buses` and `bus_entries` (#1901) lists from every
-/// schematic selection schema in a contract, so selecting drawings and buses shows as no drift
+/// Drop the optional `graphics` (#46), `buses` and `bus_entries` (#1901), `sheets` (#2113) and
+/// `hierarchical_labels` and `sheet_pins` (#2123) lists from every schematic selection schema in
+/// a contract, so selecting drawings, buses, sheet symbols, hierarchical labels and sheet pins
+/// shows as no drift
 /// while any other selection change still does.
 fn without_graphics(value: &mut Value) {
     match value {
@@ -2452,6 +2471,11 @@ fn without_graphics(value: &mut Value) {
                 // Optional bus and bus entry lists of the shared selection (#1901).
                 selection.remove("buses");
                 selection.remove("bus_entries");
+                // Optional sheet symbol list of the shared selection (#2113).
+                selection.remove("sheets");
+                // Optional hierarchical label and sheet pin lists of the shared selection (#2123).
+                selection.remove("hierarchical_labels");
+                selection.remove("sheet_pins");
             }
             map.values_mut().for_each(without_graphics);
         }

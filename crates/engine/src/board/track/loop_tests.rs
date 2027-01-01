@@ -5603,6 +5603,36 @@ fn a_stub_goes_with_its_path_unless_it_is_locked() {
     }
 }
 
+/// Replacing a rounded corner takes the short straight between its arcs along, also when the new
+/// route runs over that piece. A locked piece stays, and a longer straight is an ordinary track.
+#[test]
+fn a_short_straight_between_corner_arcs_goes_under_the_new_route() {
+    let (radius, width) = (284_000, 150_000);
+    let cut = 117_637;
+    for (straight, locked) in [(34_000, false), (149_000, false), (200_000, false), (34_000, true)] {
+        let (mut s, front, _) = blank_two_layer_board();
+        // A diagonal, a short level piece, a diagonal and a level run.
+        let level = 2 * cut + straight;
+        let points = [at(0, 0), at(2 * MM, 2 * MM), at(2 * MM + level, 2 * MM), at(3 * MM + level, 3 * MM), at(6 * MM, 3 * MM)];
+        let (old_tracks, old_arcs) = add_rounded(&mut s, front, width, &points, radius);
+        let short = tests::view(&s).tracks().iter().find(|track| track.start.y_nm == 2 * MM && track.end.y_nm == 2 * MM).unwrap().id;
+        assert!(old_tracks.contains(&short));
+        if locked {
+            let params = json!({"board":board(&s),"tracks":[short],"locked":true,"expected_revision":s.revision()});
+            s.apply(SET_COPPER_LOCKED, &params).unwrap();
+        }
+        let before = encode_documents(s.snapshot().unwrap()).unwrap();
+
+        // The first diagonal continues to the level run, over the old corner.
+        let report = reroute(&mut s, front, width, &[at(MM, MM), at(3 * MM, 3 * MM), at(5 * MM, 3 * MM)], false);
+        assert_eq!(ids(&report, "removed_arcs"), sorted(old_arcs), "straight {straight}: {report}");
+        assert_eq!(all_tracks(&s).contains(&short), locked, "straight {straight}: {report}");
+        assert_eq!(all_tracks(&s).len(), if locked { 5 } else { 4 }, "two old ends and the new route remain at {straight}");
+        s.apply("edit.undo", &json!({})).unwrap();
+        assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), before);
+    }
+}
+
 /// An arc wider than the new route keeps its path and is reported with it.
 #[test]
 fn a_wider_path_with_arcs_is_kept_and_reported() {
