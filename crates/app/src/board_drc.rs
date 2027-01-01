@@ -271,8 +271,8 @@ pub(super) struct Drc {
     hidden_layers_hint: Option<String>,
     hidden_layers_synced: Option<BTreeSet<String>>,
     deferred_frame_hint: bool,
-    /// The cursor trail of the outstanding request, kept with its result when it completes.
-    requested: Vec<Cursor>,
+    /// `None` for a fresh check; navigation carries a trail, even when returning to page one.
+    requested_page: Option<Vec<Cursor>>,
 }
 
 impl Default for Drc {
@@ -319,7 +319,7 @@ impl Default for Drc {
             hidden_layers_hint: None,
             hidden_layers_synced: None,
             deferred_frame_hint: false,
-            requested: Vec::new(),
+            requested_page: None,
         }
     }
 }
@@ -608,7 +608,7 @@ impl Drc {
 
     /// Only the active board dispatches shortcuts, outside popups and text entry.
     pub(super) fn shortcuts(&mut self, ctx: &egui::Context, keymap: &crate::keymap::Keymap) {
-        if !self.open || self.collapsed || self.waiting || self.destination.is_some() {
+        if !self.open || self.collapsed || self.pending() || self.destination.is_some() {
             return;
         }
         let Some(ran) = &self.result else { return };
@@ -698,7 +698,7 @@ impl Drc {
         self.opening = session.history_root_revision();
         if self.selected.any() {
             self.begin_live_attempt(session, target);
-            self.request(session, target, Vec::new(), self.live_filter.clone())?;
+            self.request(session, target, None, self.live_filter.clone())?;
         } else {
             self.abort();
             self.clear_live_attempt();
@@ -730,7 +730,7 @@ impl Drc {
             bookmark.preferred = None;
             bookmark.fallback = None;
         }
-        self.request(session, target, Vec::new(), filter)?;
+        self.request(session, target, None, filter)?;
         self.open = true;
         self.collapsed = false;
         Ok(())
@@ -750,7 +750,7 @@ impl Drc {
             self.restoring = false;
             return Err(OUT_OF_DATE.into());
         };
-        let result = self.request(session, target, trail, ran.report.review.filter.clone());
+        let result = self.request(session, target, Some(trail), ran.report.review.filter.clone());
         if result.is_err() {
             self.destination = None;
             self.reveal = None;
@@ -759,21 +759,21 @@ impl Drc {
         result
     }
 
-    /// Queue a check of `target` listing the page after the last cursor of `trail`, replacing
-    /// any outstanding request for this view. The displayed result stays until the new one
-    /// completes.
-    fn request(&mut self, session: &pcbcraft_engine::Session, target: BoardTarget, trail: Vec<Cursor>, filter: Filter) -> Result<(), String> {
+    /// Queue a fresh check (`None`) or navigate after the last cursor in a page trail,
+    /// superseding pending work and backoff. Keep the displayed page until success.
+    fn request(&mut self, session: &pcbcraft_engine::Session, target: BoardTarget, page: Option<Vec<Cursor>>, filter: Filter) -> Result<(), String> {
         let mut params = serde_json::json!({"board":target.board,"severities":filter.severities,"kinds":filter.kinds,"nets":filter.nets});
         #[cfg(test)]
         if let Some(limit) = self.page_limit {
             params["limit"] = serde_json::json!(limit);
         }
-        if let Some(after) = trail.last() {
+        if let Some(after) = page.as_ref().and_then(|trail| trail.last()) {
             params["after"] = serde_json::to_value(after).map_err(|e| e.to_string())?;
         }
         let job = if self.live { session.live_design_check_job(&params, self.selected) } else { session.design_check_job(&params) }
             .map_err(|e| e.to_string())?;
-        self.requested = trail;
+        self.requested_page = page;
+        self.live_retry_wait = None;
         self.generation = self.generation.wrapping_add(1);
         self.queue.submit(jobs::Request { id: self.generation, job });
         self.waiting = true;
@@ -918,7 +918,7 @@ impl Drc {
                 self.opening = session.history_root_revision();
                 self.destination = None;
                 self.restoring = false;
-                if let Err(error) = self.request(session, board, Vec::new(), self.live_filter.clone()) {
+                if let Err(error) = self.request(session, board, None, self.live_filter.clone()) {
                     self.notice = Some(error);
                 }
             }
@@ -939,14 +939,15 @@ impl Drc {
         self.queue.busy() || self.live_retry_wait.is_some() || changed
     }
 
-    /// Apply a terminal completion matching the current generation. Retryable scheduling failures
-    /// during active live monitoring schedule a bounded backoff retry for the same revision; all
-    /// other failures keep the attempt marker so monitoring waits for a board or filter change.
+    /// Apply a terminal completion matching the current generation. Only fresh live checks
+    /// retry scheduling failures. A failed page turn keeps the displayed page and error so a
+    /// first-page refresh cannot replace the user's navigation.
     fn finish_completion(&mut self, session: &pcbcraft_engine::Session, target: Option<BoardTarget>, completion: jobs::Completion) {
         self.waiting = false;
         self.focus = None;
         self.clear_focus_hints();
         let destination = self.destination.take();
+        let page = self.requested_page.take();
         if Some(completion.source.target()) != target || !completion.source.is_current(session) {
             self.restoring = false;
             self.live_retry_wait = None;
@@ -978,7 +979,7 @@ impl Drc {
                         }
                     }
                     self.reset_scroll = true;
-                    let trail = std::mem::take(&mut self.requested);
+                    let trail = page.unwrap_or_default();
                     self.result = Some(Ran { generation: completion.id, source: completion.source, report, trail });
                     self.notice = None;
                 }
@@ -989,7 +990,7 @@ impl Drc {
                 }
                 Err(error) => {
                     self.restoring = false;
-                    if self.open && self.live && self.selected.any() && retryable && self.live_retries < MAX_LIVE_RETRIES {
+                    if page.is_none() && self.open && self.live && self.selected.any() && retryable && self.live_retries < MAX_LIVE_RETRIES {
                         self.live_retries += 1;
                         self.live_retry_wait = Some(1u16 << (self.live_retries - 1));
                     } else {
@@ -1486,7 +1487,7 @@ impl Drc {
                     details(ui);
                 }
                 if report.offset > 0 || report.next_offset.is_some() {
-                    let pageable = !self.waiting;
+                    let pageable = !self.pending();
                     ui.horizontal_wrapped(|ui| {
                         ui.label(page_range(report));
                         let previous = pcbcraft_chrome::controls::named_button(
@@ -1519,7 +1520,7 @@ impl Drc {
                         }
                     });
                 }
-                let enabled = !self.waiting && report.total > 0;
+                let enabled = !self.pending() && report.total > 0;
                 let mut scroll_to = None;
                 ui.horizontal_wrapped(|ui| {
                     let previous = controls::enabled_button(ui, enabled, "Previous").on_hover_text("Previous finding");
@@ -2167,7 +2168,7 @@ mod tests {
         assert_eq!(drc.markers(Some(target), &session).len(), 1);
         drc.poll(&session, Some(target));
         assert_eq!(drc.generation, generation);
-        drc.request(&session, target, Vec::new(), Filter::default()).unwrap();
+        drc.request(&session, target, None, Filter::default()).unwrap();
         let requested = drc.generation;
         view.cancel_gesture();
         let drc = &mut view.board.drc;
@@ -2222,11 +2223,83 @@ mod tests {
         assert!(drc.report().unwrap().total > 1);
     }
 
+    const CAPACITY: &str = "Snapshot worker capacity reached; retry after a running job completes";
+
+    /// Replace the current queued job with a deterministic failure from the same source.
+    fn fail_in_flight(drc: &mut Drc, session: &Session, schedule_failure: Option<jobs::ScheduleFailure>, message: &str) {
+        assert!(drc.waiting);
+        let source = drc.queue.source().unwrap().clone();
+        drc.queue.cancel();
+        while drc.queue.poll().is_some() {}
+        drc.finish_completion(
+            session,
+            Some(source.target()),
+            jobs::Completion { id: drc.generation, source, report: Err(message.into()), schedule_failure, queue_wait_ns: 0, run_ns: 0 },
+        );
+    }
+
+    /// A busy worker must not turn a failed page request into an automatic first-page refresh.
+    #[test]
+    fn live_page_failure_keeps_current_markers_and_allows_manual_retry() {
+        let mut session = Session::default();
+        session.apply("project.new", &json!({"create_board":true})).unwrap();
+        session.apply(pcbcraft_engine::INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":session.revision()})).unwrap();
+        let target = session.project().unwrap().board_target().unwrap();
+        let top = session.project().unwrap().board_view(target).unwrap().layers().into_iter().find(|layer| layer.name == "Top").unwrap().id;
+        // Four parallel tracks with a 50 µm gap give three adjacent clearance violations.
+        for row in 0..4 {
+            let y_nm = row * 250_000;
+            let points = [Point { x_nm: 0, y_nm }, Point { x_nm: 5_000_000, y_nm }];
+            session
+                .apply(pcbcraft_engine::ADD_TRACKS, &json!({"layer":top,"width_nm":200_000,"points":points,"expected_revision":session.revision()}))
+                .unwrap();
+        }
+        let mut drc = Drc { open: true, page_limit: Some(1), ..Default::default() };
+        drc.configure_live(true, LiveChecks { clearance: true, ..Default::default() });
+        let finish = |drc: &mut Drc| {
+            for _ in 0..100 {
+                if !drc.poll(&session, Some(target)) {
+                    break;
+                }
+            }
+            assert!(!drc.pending());
+        };
+        finish(&mut drc);
+        let first = drc.report().unwrap();
+        assert_eq!(first.total, 3);
+        let mut trail = vec![first.next.clone().unwrap()];
+        drc.turn_page(&session, target, trail.clone()).unwrap();
+        finish(&mut drc);
+        let second = drc.report().unwrap();
+        assert_eq!(second.offset, 1);
+        trail.push(second.next.clone().unwrap());
+        let markers = drc.markers(Some(target), &session);
+        assert_eq!(markers.len(), 1);
+
+        // Next page, then a backwards finding step to page one (an empty cursor trail).
+        for (page, destination) in [(trail.clone(), None), (Vec::new(), Some(0))] {
+            drc.destination = destination;
+            drc.turn_page(&session, target, page).unwrap();
+            let generation = drc.generation;
+            fail_in_flight(&mut drc, &session, Some(jobs::ScheduleFailure::Capacity), CAPACITY);
+            finish(&mut drc);
+            assert_eq!(drc.generation, generation);
+            assert_eq!(drc.notice.as_deref(), Some(CAPACITY));
+            assert_eq!(drc.destination, None);
+            assert_eq!(drc.report().unwrap().offset, 1);
+            assert_eq!(drc.markers(Some(target), &session), markers);
+        }
+        drc.turn_page(&session, target, trail).unwrap();
+        finish(&mut drc);
+        assert_eq!(drc.report().unwrap().offset, 2);
+        assert_eq!(drc.notice, None);
+        assert!(drc.live);
+    }
+
     /// Retryable worker-capacity failures schedule a bounded retry for the same board revision
     /// without permanently suppressing live checks; non-retryable and manual failures do not.
     #[test]
     fn live_checks_retry_bounded_after_retryable_scheduling_failure() {
-        const CAPACITY: &str = "Snapshot worker capacity reached; retry after a running job completes";
         let mut session = Session::default();
         session.apply("project.new", &json!({"create_board":true})).unwrap();
         session.apply(pcbcraft_engine::INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":session.revision()})).unwrap();
@@ -2236,18 +2309,6 @@ mod tests {
 
         let mut drc = Drc { open: true, pause_queue: true, ..Default::default() };
         drc.configure_live(true, outline);
-
-        let fail_in_flight = |drc: &mut Drc, session: &Session, schedule_failure: Option<jobs::ScheduleFailure>, message: &str| {
-            assert!(drc.waiting);
-            let source = drc.queue.source().unwrap().clone();
-            drc.queue.cancel();
-            while drc.queue.poll().is_some() {}
-            drc.finish_completion(
-                session,
-                Some(target),
-                jobs::Completion { id: drc.generation, source, report: Err(message.into()), schedule_failure, queue_wait_ns: 0, run_ns: 0 },
-            );
-        };
 
         // 1. A temporary capacity failure recovers on the same revision once capacity frees up.
         assert!(drc.poll(&session, Some(target)));
