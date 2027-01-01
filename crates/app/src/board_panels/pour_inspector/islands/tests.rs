@@ -2409,7 +2409,7 @@ fn compact_800pt_canvas_keeps_drc_off_left_docked_layers_when_pour_inspector_ope
         app.preferences.panel_style = pcbcraft_chrome::workspace::PanelStyle::Compact;
         app.browser.open = false;
         app.properties_open = true;
-        app.views.active.filters_open = false;
+        app.views.active.filters_open = true;
         app.views.active.board.layers_panel_hidden = false;
         app.views.active.board.layers_collapsed = false;
         app.views.active.board.pour_inspector.open = true;
