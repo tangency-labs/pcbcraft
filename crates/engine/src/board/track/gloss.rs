@@ -237,24 +237,33 @@ fn segments_intersect_or_touch(a: Point, b: Point, c: Point, d: Point) -> bool {
     point_on_segment(c, a, b) || point_on_segment(d, a, b) || point_on_segment(a, c, d) || point_on_segment(b, c, d)
 }
 
-/// Whether the entire span of `line` within copper reach of `other` lies at retained chain ends.
-/// The expanded capsule cuts out one interval. Trim it from either side with the at most two
-/// eligible end discs; a gap between them is forbidden even if both tips are inside. The probe
-/// already found contact, so an indeterminate interval cannot authorize the shortcut.
-fn contact_at_ends(line: [Point; 2], other: [Point; 2], reach: f64, ends: &[Point]) -> bool {
-    let Some((mut lo, mut hi)) = proximity_interval(line, other, reach) else { return false };
-    for &end in ends {
-        let Some((start, stop)) = proximity_interval(line, [end, end], reach + LENGTH_EPS_NM) else { continue };
-        if start <= lo && stop >= hi {
-            return true;
+/// Both projections of a continuous contact must belong to the same retained end. Two
+/// overlapping distance allowances do not mean that the original copper contacts overlap.
+/// The probe already found contact, so an indeterminate interval cannot authorize a shortcut.
+fn contact_at_one_end(leg: [Point; 2], track: [Point; 2], reach: f64, ends: &[Point]) -> bool {
+    let Some(leg_span) = proximity_interval(leg, track, reach) else { return false };
+    let Some(track_span) = proximity_interval(track, leg, reach) else { return false };
+    ends.iter().any(|&end| {
+        // If the track touches both ends, keep the leg contact strictly on this end's side
+        // of their bisector. Even two short legs must not join the contacts at an elbow.
+        if let Some(&other) = ends.iter().find(|&&point| point != end) {
+            let side = leg.map(|p| (dot_i128(end, other, other) - 2 * dot_i128(end, other, p)) as f64);
+            if [leg_span.0, leg_span.1].iter().any(|&t| (1. - t) * side[0] + t * side[1] <= 0.) {
+                return false;
+            }
         }
-        if start <= lo {
-            lo = lo.max(stop);
-        } else if stop >= hi {
-            hi = hi.min(start);
-        }
-    }
-    false
+        // At a 45° junction the copper extends reach / sin(45°) along both lines. Only
+        // grant that extra room at a shared centerline joint, not for a nearby pass
+        // or a shallower angle (including a short collinear overlap).
+        let away = |[a, b]: [Point; 2]| if a == end { b } else { a };
+        let joint = leg.contains(&end)
+            && point_on_segment(end, track[0], track[1])
+            && cross_i128(end, away(leg), away(track)).abs() >= dot_i128(end, away(leg), away(track)).abs();
+        let radius = if joint { reach * std::f64::consts::SQRT_2 } else { reach };
+        let covered =
+            |line, (lo, hi)| proximity_interval(line, [end, end], radius + LENGTH_EPS_NM).is_some_and(|(start, stop)| start <= lo && stop >= hi);
+        covered(leg, leg_span) && covered(track, track_span)
+    })
 }
 
 /// Stable bottom-up merge sort yielding every `WORK_CHUNK` comparisons/writes so large
@@ -782,7 +791,7 @@ impl<'a> GlossContext<'a> {
                 let is_track = object.kind == ObjectKind::Track || matches!(decision.obstacle, ObstacleId::Added(_));
                 if let Some(track) = object.contour.track_centerline().filter(|_| is_track) {
                     let reach = half + object.contour.radius;
-                    if !contact_at_ends([a, b], track, reach, &ends) || !contact_at_ends(track, [a, b], reach, &ends) {
+                    if !contact_at_one_end([a, b], track, reach, &ends) {
                         return Ok(false);
                     }
                 }

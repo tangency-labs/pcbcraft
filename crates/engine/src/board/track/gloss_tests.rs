@@ -1535,26 +1535,64 @@ fn gloss_does_not_touch_a_branch_from_one_chain_end_near_the_other() {
 /// centerlines are parallel and all four tips lie inside the two retained end contacts.
 #[test]
 fn gloss_keeps_the_gap_between_two_end_contacts() {
-    let (start, end) = (at(0, 50 * MM), at(10 * MM, 50 * MM));
-    for offset in [Some(100_000), Some(0), None] {
-        let mut s = tests::routed_fixture();
-        let front = tests::copper_layers(&s)[0];
-        add(&mut s, front, DEFAULT_WIDTH_NM, &[start, at(0, 60 * MM), at(10 * MM, 60 * MM), end]);
-        let selected = all_tracks(&s);
-        if let Some(dy) = offset {
-            let y = start.y_nm - dy;
-            add(&mut s, front, DEFAULT_WIDTH_NM, &[at(0, y), at(10 * MM, y)]);
-        } else {
-            // Separate outgoing tracks touch only at the retained ends.
-            add(&mut s, front, DEFAULT_WIDTH_NM, &[start, at(-2 * MM, 50 * MM)]);
-            add(&mut s, front, DEFAULT_WIDTH_NM, &[end, at(12 * MM, 50 * MM)]);
+    // At 0.4 mm the expanded end discs overlap. At 0.3 mm even one 45° allowance
+    // could cover the full collinear shortcut, but the original end caps are separate.
+    for span in [10 * MM, 400_000, 300_000] {
+        let (start, end) = (at(0, 50 * MM), at(span, 50 * MM));
+        for offset in [Some(100_000), Some(0), None] {
+            let mut s = tests::routed_fixture();
+            if span < MM {
+                set_clearance(&mut s, 20_000);
+            }
+            let front = tests::copper_layers(&s)[0];
+            add(&mut s, front, DEFAULT_WIDTH_NM, &[start, at(0, 60 * MM), at(span, 60 * MM), end]);
+            let selected = all_tracks(&s);
+            if let Some(dy) = offset {
+                let y = start.y_nm - dy;
+                add(&mut s, front, DEFAULT_WIDTH_NM, &[at(0, y), at(span, y)]);
+            } else {
+                // Separate outgoing tracks touch only at the retained ends.
+                add(&mut s, front, DEFAULT_WIDTH_NM, &[start, at(-2 * MM, 50 * MM)]);
+                add(&mut s, front, DEFAULT_WIDTH_NM, &[end, at(span + 2 * MM, 50 * MM)]);
+            }
+            let retained = |s: &Session| tests::view(s).tracks().iter().filter(|t| !selected.contains(&t.id)).cloned().collect::<Vec<_>>();
+            let before = retained(&s);
+            let preview = gloss(&mut s, &selected, "strong", true);
+            let report = gloss(&mut s, &selected, "strong", false);
+            assert_eq!(preview["after"], report["after"]);
+            assert_eq!(preview["length_after_nm"], report["length_after_nm"]);
+            assert_eq!(report["length_after_nm"] == span, offset.is_none(), "{span}, {offset:?}: {report}");
+            assert_eq!(retained(&s), before);
         }
-        let retained = |s: &Session| tests::view(s).tracks().iter().filter(|t| !selected.contains(&t.id)).cloned().collect::<Vec<_>>();
-        let before = retained(&s);
-        let preview = gloss(&mut s, &selected, "strong", true);
-        let report = gloss(&mut s, &selected, "strong", false);
-        assert_eq!(preview["length_after_nm"], report["length_after_nm"]);
-        assert_eq!(report["length_after_nm"] == 10 * MM, offset.is_none(), "{offset:?}: {report}");
-        assert_eq!(retained(&s), before);
+    }
+}
+
+/// The diagonal meets a horizontal trunk at the start or a vertical one at the end.
+/// Its 45° copper overlap at the joint is not a second contact, split trunk or not.
+#[test]
+fn gloss_keeps_diagonal_junctions_at_either_end() {
+    let (start, end) = (at(0, 50 * MM), at(10 * MM, 60 * MM));
+    for [a, joint, b] in [[at(-10 * MM, 50 * MM), start, at(10 * MM, 50 * MM)], [at(10 * MM, 50 * MM), end, at(10 * MM, 70 * MM)]] {
+        for split in [false, true] {
+            let mut s = tests::routed_fixture();
+            let front = tests::copper_layers(&s)[0];
+            add(&mut s, front, DEFAULT_WIDTH_NM, &[start, at(0, 60 * MM), end]);
+            let selected = all_tracks(&s);
+            if split {
+                add(&mut s, front, DEFAULT_WIDTH_NM, &[a, joint]);
+                add(&mut s, front, DEFAULT_WIDTH_NM, &[joint, b]);
+            } else {
+                add(&mut s, front, DEFAULT_WIDTH_NM, &[a, b]);
+            }
+            let retained = |s: &Session| tests::view(s).tracks().iter().filter(|t| !selected.contains(&t.id)).cloned().collect::<Vec<_>>();
+            let before = retained(&s);
+            assert_eq!(before.len(), if split { 2 } else { 1 });
+            let preview = gloss(&mut s, &selected, "strong", true);
+            let report = gloss(&mut s, &selected, "strong", false);
+            assert_eq!(preview["after"], report["after"]);
+            assert_eq!(report["length_after_nm"], 14_142_136, "{joint:?}, split={split}: {report}");
+            assert_eq!(report["corners_after"], 0);
+            assert_eq!(retained(&s), before);
+        }
     }
 }
