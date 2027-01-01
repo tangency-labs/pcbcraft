@@ -14,7 +14,7 @@ mod outline;
 mod process;
 mod routing;
 mod silkscreen;
-pub use silkscreen::{SilkPolygon, SilkText};
+pub use silkscreen::{SilkPolygon, SilkShape, SilkText};
 mod stackup;
 mod zones;
 pub use outline::Edge;
@@ -46,6 +46,8 @@ pub struct Board {
     /// Default mask and paste settings from board setup.
     pub process_clearances: ProcessClearances,
     pub silk_polygons: Vec<SilkPolygon>,
+    /// Lines, arcs, rectangles and circles drawn on the board's silkscreen, in file order.
+    pub silk_shapes: Vec<SilkShape>,
     pub silk_text: Vec<SilkText>,
     pub zones: Vec<Zone>,
     pub pour_keepouts: Vec<PourKeepout>,
@@ -267,6 +269,7 @@ pub fn read_board(text: &str) -> Result<Board, Error> {
     let mut routes = routing::Routes::default();
     let mut edges = Vec::new();
     let mut silk_polygons = Vec::new();
+    let mut silk_shapes = Vec::new();
     let mut silk_text = Vec::new();
     let mut zones = Vec::new();
     let mut pour_keepouts = Vec::new();
@@ -413,6 +416,18 @@ pub fn read_board(text: &str) -> Result<Board, Error> {
                         notes.add("board silkscreen polygon uses unsupported source geometry or style");
                     }
                 }
+                Some(kind @ ("gr_line" | "gr_arc" | "gr_rect" | "gr_circle")) => match silkscreen::shape(&item, bottom) {
+                    Some(shape) => silk_shapes.push(shape),
+                    None => {
+                        let name = match kind {
+                            "gr_line" => "line",
+                            "gr_arc" => "arc",
+                            "gr_rect" => "rectangle",
+                            _ => "circle",
+                        };
+                        notes.add(&format!("board silkscreen {name} left out: unsupported source geometry or style"));
+                    }
+                },
                 _ => notes.add("other board silkscreen graphics left out"),
             },
             _ => {}
@@ -430,6 +445,7 @@ pub fn read_board(text: &str) -> Result<Board, Error> {
         stackup: stack,
         process_clearances,
         silk_polygons,
+        silk_shapes,
         silk_text,
         zones,
         pour_keepouts,

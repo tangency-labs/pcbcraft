@@ -354,6 +354,12 @@ impl Applied {
         Self { open: view.project().board.waivers.iter().map(|waiver| (waiver.clone(), None)).collect(), waived: Vec::new() }
     }
 
+    /// Whether any open waiver targets one of `kinds`. When false, a parallel phase that emits
+    /// only those kinds cannot match or mark any waiver stale.
+    pub(super) fn has_any(&self, kinds: &[Kind]) -> bool {
+        self.open.iter().any(|(waiver, _)| kinds.contains(&waiver.kind))
+    }
+
     /// Take the finding when a waiver covers it, else return it to be counted. A waiver about
     /// the same objects that does not cover it remembers why. Of several covering waivers the
     /// one that accepted the smallest miss is used, so a more lenient one stays for a worse

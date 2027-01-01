@@ -643,6 +643,23 @@ impl Project {
         &self.assembly_variants
     }
 
+    /// Resolve a build for export by exact name or stable ID, applying the same stale-entry
+    /// and package compatibility checks as the assembly files.
+    ///
+    /// # Errors
+    /// Returns [`CommandError::InvalidParams`] for an unknown selector and
+    /// [`CommandError::Unavailable`] for a stale or incompatible build.
+    pub fn export_variant(&self, selector: &str) -> Result<&Variant, CommandError> {
+        let unknown = || CommandError::InvalidParams(format!("Unknown assembly variant: {selector:?}"));
+        let variant = self
+            .assembly_variants()
+            .iter()
+            .find(|variant| variant.name == selector)
+            .or_else(|| self.assembly_variants().iter().find(|variant| variant.id.to_string() == selector))
+            .ok_or_else(unknown)?;
+        self.usable_variant(variant.id)
+    }
+
     /// The variant `params["variant"]` selects: none for an absent or null value (Base), else
     /// the one [`Self::usable_variant`] returns.
     pub(crate) fn selected_variant(&self, params: &Value) -> Result<Option<&Variant>, CommandError> {

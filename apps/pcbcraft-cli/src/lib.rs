@@ -114,11 +114,12 @@ const USAGE: &str = "Usage: pcbcraft-cli mcp [--read-only] [--project FILE_OR_FO
                         Copper pours are filled as in the 3D view; removed pours stay removed.
                         Use a new output path outside the input project folder, if any.
                         The default size is 800x600.
-       pcbcraft-cli export-step PROJECT OUTPUT.step [--no-components] [--copper] [--exclude-dnp] [--origin-nm X Y Z]
+       pcbcraft-cli export-step PROJECT OUTPUT.step [--variant NAME] [--no-components] [--copper] [--exclude-dnp] [--origin-nm X Y Z]
                         Write the board and each placed part's bound 3D model as one STEP assembly
                         whose parts are named by reference designator. --no-components writes the
                         board alone, --copper adds the outer copper layers, and --exclude-dnp
                         leaves out do-not-populate parts and placements waiting for removal.
+                        --variant NAME uses that build's fitted parts and substituted models.
                         With --copper, unavailable pours or via teardrops stop the export.
                         The board needs a Board Outline and a finished thickness in Board Setup. Parts
                         with unavailable models or without redistribution permission are listed.
@@ -141,20 +142,23 @@ const USAGE: &str = "Usage: pcbcraft-cli mcp [--read-only] [--project FILE_OR_FO
                         package OURS to replace it. When both copies changed the same thing, the
                         conflicts are listed, nothing is written and the exit status is 3; --ours or
                         --theirs takes that side's version instead.
-       pcbcraft-cli rules export PROJECT OUTPUT.json [--template]
+       pcbcraft-cli rules export PROJECT OUTPUT [--template|--csv]
                         Write the board rules, net classes and design rules of a project to a new
-                        file. Use --template for local slots instead of object names and IDs.
+                        file. Use --template for local slots instead of object names and IDs, or
+                        --csv for versioned CSV including active class memberships.
                         The project is never changed.
-       pcbcraft-cli rules preview PROJECT RULES.json [--remove-missing] [--looser]
-                        List what importing the rules would change. Exits with 3 when the import
-                        would be refused, after listing why. The project is never changed.
-       pcbcraft-cli rules import PROJECT RULES.json OUTPUT [--remove-missing] [--looser]
+       pcbcraft-cli rules preview PROJECT RULES [--csv] [--remove-missing] [--looser]
+                        List what importing the rules would change. Add --csv for a versioned rules
+                        CSV file. Exits with 3 when the import would be refused, after listing why.
+                        The project is never changed.
+       pcbcraft-cli rules import PROJECT RULES OUTPUT [--csv] [--remove-missing] [--looser]
                         Write a copy of the project with the rules to OUTPUT, a new folder or .pc
-                        package, and list what changed. A refused import writes nothing and exits
-                        with 3. --remove-missing also removes net classes and design rules the file
-                        does not have. --looser applies limits looser than the project's, which are
-                        kept otherwise, and lets --remove-missing remove design rules that limit
-                        something.
+                        package, and list what changed. Add --csv for a versioned rules CSV file
+                        (which can also update active class memberships). A refused import writes
+                        nothing and exits with 3. --remove-missing also removes net classes, design
+                        rules and class memberships the file does not have. --looser applies limits
+                        looser than the project's, which are kept otherwise, and lets
+                        --remove-missing remove limiting design rules and class memberships.
        pcbcraft-cli rules diff BEFORE.json AFTER.json [--json]
                         Compare two rule set files and list each changed rule once. Neither file is
                         changed. --json prints the structured diff as JSON.
@@ -477,6 +481,7 @@ impl CliHeadless {
                     "include_components": {"type": "boolean", "default": true, "description": "Place each footprint's bound 3D model"},
                     "include_copper": {"type": "boolean", "default": false, "description": "Add outer copper as solids on the board faces. Refuse unavailable pours or via teardrops; intentionally removed pours stay unfilled."},
                     "origin_nm": {"type":"array", "items":{"type":"integer"}, "minItems":3, "maxItems":3, "default":[0,0,0], "description":"Board/1 point [X,Y,Z] in nm mapped to STEP zero (+Y up, +Z above board)"},
+                    "variant": {"type": "string", "minLength": 1, "maxLength": 80, "description": "Assembly variant name or UUID; include only fitted parts, using substituted models. Omit for Base."},
                     "exclude_dnp": {"type": "boolean", "default": false, "description": "Leave out do-not-populate parts and placements waiting for removal"}
                 }
             }
@@ -494,8 +499,11 @@ impl CliHeadless {
             .protected
             .as_ref()
             .map_err(|error| Failure::new(ErrorCode::Unavailable, format!("Cannot verify the project folder for STEP export: {error}")))?;
-        let params =
-            picture_params(EXPORT_STEP_COMMAND, request, &["path", "board", "include_components", "include_copper", "exclude_dnp", "origin_nm"])?;
+        let params = picture_params(
+            EXPORT_STEP_COMMAND,
+            request,
+            &["path", "board", "include_components", "include_copper", "exclude_dnp", "origin_nm", "variant"],
+        )?;
         let path = params
             .get("path")
             .and_then(Value::as_str)
@@ -508,6 +516,11 @@ impl CliHeadless {
         };
         let defaults = StepOptions::default();
         let options = StepOptions {
+            variant: match params.get("variant") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(name)) if (1..=80).contains(&name.chars().count()) => Some(name.clone()),
+                _ => return Err(invalid("`variant` must be a name or UUID of 1 to 80 characters".into())),
+            },
             include_components: flag("include_components", defaults.include_components)?,
             include_copper: flag("include_copper", defaults.include_copper)?,
             exclude_dnp: flag("exclude_dnp", defaults.exclude_dnp)?,
@@ -1575,6 +1588,7 @@ fn step_options(options: &[OsString]) -> Option<StepOptions> {
             "--no-components" => chosen.include_components = false,
             "--copper" => chosen.include_copper = true,
             "--exclude-dnp" => chosen.exclude_dnp = true,
+            "--variant" => chosen.variant = Some(args.next()?.to_str()?.to_owned()),
             "--origin-nm" => {
                 for coordinate in &mut chosen.origin_nm {
                     *coordinate = args.next()?.to_str()?.parse().ok()?;
