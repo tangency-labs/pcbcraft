@@ -183,7 +183,6 @@ fn each_raised_minimum_is_reported_once_with_the_source_of_its_rule() {
     super::finding_tests::validate_report(&report);
     assert_eq!(report["counts"]["rule_below_profile"], 5, "{report}");
 
-    let entry = |entry: capability::Limit| serde_json::to_value(entry).unwrap().as_str().unwrap().to_owned();
     let expected = [
         ("clearance_nm", 100_000, Source::Request, 150_000, capability::Limit::CopperSpacing),
         ("min_track_width_nm", builtin.min_track_width_nm, Source::Builtin, 180_000, capability::Limit::TraceWidth),
@@ -201,24 +200,20 @@ fn each_raised_minimum_is_reported_once_with_the_source_of_its_rule() {
         entry: limit,
     });
     assert_eq!(report["below_profile"], json!(expected));
-    let messages: Vec<String> = rule_findings(&report).iter().map(|finding| finding["message"].as_str().unwrap().to_owned()).collect();
-    assert_eq!(messages.len(), 5);
     for below in &expected {
         assert_eq!(report["sources"][&below.field]["kind"], "fabrication_profile");
-        let label = if below.rule_source == Source::Request { "Requested rule" } else { "Built-in rule" };
-        let message = format!(
-            "{label} {} for {} is below the profile minimum {} ({})",
-            mm(below.rule_nm as f64),
-            below.entry.label().to_lowercase(),
-            mm(below.profile_nm as f64),
-            entry(below.entry)
-        );
-        assert!(messages.contains(&message), "{message} in {messages:?}");
     }
-    let requested = "Requested rule 0.100 mm for copper clearance is below the profile minimum 0.150 mm (copper.min_copper_spacing_nm)";
-    let built_in = "Built-in rule 0.150 mm for minimum track width is below the profile minimum 0.180 mm (copper.min_trace_width_nm)";
-    assert!(messages.iter().any(|message| message == requested), "{messages:?}");
-    assert!(messages.iter().any(|message| message == built_in), "{messages:?}");
+    let messages: Vec<_> = rule_findings(&report).into_iter().map(|finding| finding["message"].as_str().unwrap()).collect();
+    assert_eq!(
+        messages,
+        [
+            "Requested rule 0.100 mm for copper clearance is below the profile minimum 0.150 mm (copper.min_copper_spacing_nm)",
+            "Built-in rule 0.150 mm for minimum track width is below the profile minimum 0.180 mm (copper.min_trace_width_nm)",
+            "Built-in rule 0.300 mm for copper to board edge is below the profile minimum 0.400 mm (copper.copper_to_edge_clearance_nm)",
+            "Built-in rule 0.050001 mm for minimum via diameter is below the profile minimum 0.600 mm (holes.min_via_land_diameter_nm)",
+            "Built-in rule 0.100 mm for minimum annular ring is below the profile minimum 0.120 mm (holes.min_annular_ring_nm)",
+        ]
+    );
     assert_eq!(job_report(&s, &params), report);
 }
 
