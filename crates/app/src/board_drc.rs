@@ -261,8 +261,6 @@ pub(super) struct Drc {
     requested: Vec<Cursor>,
     /// Opt-in supplemental Pour island warnings section inside the DRC card (off by default).
     pub(super) show_pour_island_warnings: bool,
-    /// Height the supplemental section wanted when last shown, reserved below the finding list.
-    pour_section_height: f32,
     /// Whether the supplemental section was on when last shown, and the island it had selected.
     /// A change scrolls its rows into view, since a short card has them below the fold.
     pour_rows_seen: (bool, Option<crate::board_panels::pour_inspector::IslandTarget>),
@@ -311,7 +309,6 @@ impl Default for Drc {
             deferred_frame_hint: false,
             requested: Vec::new(),
             show_pour_island_warnings: false,
-            pour_section_height: 44.,
             pour_rows_seen: (false, None),
             reveal_pour_rows: 0,
             island_framed: false,
@@ -1392,6 +1389,138 @@ impl Drc {
                     self.reveal = None;
                     self.reveal_waiver = 0;
                 }
+                // Optional supplemental Pour island warnings section (off by default).
+                // Placed before the findings list so the opt-in toggle stays reachable without
+                // shrinking the findings list floor below what finding/waiver controls need.
+                // Never alters native DRC report schema, counts, pass status, waivers or cursors.
+                let toggle = pcbcraft_chrome::controls::checkbox(ui, &mut self.show_pour_island_warnings, "Pour island warnings (supplemental)");
+                automation::publish(ui, &toggle, format!("board_drc:{}:pour_islands:toggle", view.0));
+                let opted_in = self.show_pour_island_warnings && !self.pour_rows_seen.0;
+                if opted_in || (pour_islands.focused.is_some() && pour_islands.focused != self.pour_rows_seen.1.as_ref()) {
+                    self.reveal = None;
+                    self.reveal_waiver = 0;
+                    self.reveal_pour_rows = 4;
+                }
+                if self.pour_rows_seen.0 != self.show_pour_island_warnings || pour_islands.focused != self.pour_rows_seen.1.as_ref() {
+                    self.pour_rows_seen = (self.show_pour_island_warnings, pour_islands.focused.cloned());
+                }
+                if self.show_pour_island_warnings {
+                    ui.label(shell::dim("Supplemental review from current fill — not a DRC violation."));
+                    let authority_matches = pour_islands.authority.is_some_and(|auth| {
+                        auth.opening == session.history_root_revision()
+                            && auth.revision == ran.source.revision()
+                            && ran.source.matches_fill(&auth.identity)
+                    });
+                    if !pour_islands.has_zones {
+                        ui.label(shell::dim("No copper pours on this board."));
+                    } else {
+                        match &pour_islands.fill_state {
+                            crate::board_panels::pour_inspector::FillState::Unfilled => {
+                                ui.label(shell::dim("Copper pours are removed — fill status unknown."));
+                            }
+                            crate::board_panels::pour_inspector::FillState::Pending => {
+                                ui.label(shell::dim("Copper fill pending — island warnings unavailable."));
+                            }
+                            crate::board_panels::pour_inspector::FillState::Unavailable(_) => {
+                                ui.label(shell::dim("Copper fill unavailable — island warnings unavailable."));
+                            }
+                            crate::board_panels::pour_inspector::FillState::Ready if !authority_matches => {
+                                ui.label(shell::dim(
+                                    "Fill authority does not match this DRC check. Run DRC again to review current island warnings.",
+                                ));
+                            }
+                            crate::board_panels::pour_inspector::FillState::Ready => {
+                                let flagged = pour_islands.counts.flagged();
+                                let incomplete = pour_islands.incomplete_zones.len();
+                                match (flagged, incomplete) {
+                                    (0, 0) => {
+                                        ui.label("0 pour island warnings (supplemental).");
+                                    }
+                                    (n, 0) => {
+                                        ui.label(format!(
+                                            "{n} pour island warning{} (supplemental): {}",
+                                            if n == 1 { "" } else { "s" },
+                                            pour_islands.counts.summary_parts()
+                                        ));
+                                    }
+                                    (0, inc) => {
+                                        let noun = if inc == 1 { "pour is" } else { "pours are" };
+                                        ui.label(shell::error(format!(
+                                            "Pour island review incomplete (supplemental): {inc} {noun} unavailable — cannot confirm zero islands."
+                                        )));
+                                    }
+                                    (n, inc) => {
+                                        let noun = if inc == 1 { "pour" } else { "pours" };
+                                        ui.label(format!(
+                                            "{n} pour island warning{} (supplemental, partial): {} · {inc} {noun} unavailable.",
+                                            if n == 1 { "" } else { "s" },
+                                            pour_islands.counts.summary_parts()
+                                        ));
+                                    }
+                                }
+                                if incomplete > 0
+                                    && let Some(first) = pour_islands.incomplete_zones.first()
+                                {
+                                    let more = if incomplete > 1 { format!(" (+{} more)", incomplete - 1) } else { String::new() };
+                                    ui.label(shell::dim(format!("Unavailable fill — {}: {}{more}", first.net, first.message)));
+                                }
+                                if pour_islands.counts.indirect_connected > 0 {
+                                    ui.label(shell::dim(format!(
+                                        "{} additional retained {} connected indirectly (not flagged).",
+                                        pour_islands.counts.indirect_connected,
+                                        if pour_islands.counts.indirect_connected == 1 { "patch is" } else { "patches are" }
+                                    )));
+                                }
+                                if !pour_islands.entries.is_empty() {
+                                    let count = pour_islands.entries.len() as f32;
+                                    let wanted = (count * 24. + (count - 1.) * ui.spacing().item_spacing.y).min(144.);
+                                    // Keep two rows usable on a short card, which scrolls as a whole.
+                                    let left = max_body - (ui.next_widget_position().y - body_top);
+                                    let height = left.clamp(wanted.min(56.), wanted);
+                                    let shown = egui::ScrollArea::vertical()
+                                        .id_salt(("board_drc_pour_islands", view.0))
+                                        .max_height(height)
+                                        .min_scrolled_height(height)
+                                        .auto_shrink([false, true])
+                                        .show_rows(ui, 24.0, pour_islands.entries.len(), |ui, range| {
+                                            for idx in range {
+                                                let entry = &pour_islands.entries[idx];
+                                                let selected = pour_islands.focused == Some(&entry.target);
+                                                let row_text = entry.drc_row_text(unit);
+                                                ui.push_id(("drc_pour_island", view.0, pour_islands.review_epoch, idx), |ui| {
+                                                    let row = ui.add_sized(
+                                                        [ui.available_width().max(1.0), 24.0],
+                                                        egui::Button::selectable(selected, row_text).truncate(),
+                                                    );
+                                                    row.widget_info(|| {
+                                                        egui::WidgetInfo::selected(
+                                                            egui::Role::Button,
+                                                            ui.is_enabled(),
+                                                            selected,
+                                                            entry.accessible_label(unit),
+                                                        )
+                                                    });
+                                                    automation::publish(ui, &row, format!("board_drc:{}:pour_island:{idx}", view.0));
+                                                    if row.clicked() {
+                                                        self.reveal = None;
+                                                        self.reveal_waiver = 0;
+                                                        action = Action::FocusPourIsland(entry.target.clone());
+                                                    }
+                                                });
+                                            }
+                                        });
+                                    if self.reveal_pour_rows > 0 {
+                                        self.reveal_pour_rows -= 1;
+                                        ui.scroll_to_rect_animation(shown.inner_rect, None, egui::style::ScrollAnimation::none());
+                                        ui.ctx().request_repaint();
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    ui.separator();
+                }
+
                 // Manual page turns and new filters start at the first row, even after
                 // stepping backwards scrolled this page to its last finding. Size the inner
                 // scroll area from the card's maximum body height, not its drawn height, which
@@ -1399,9 +1528,8 @@ impl Drc {
                 let outer_clip = ui.clip_rect();
                 let controls_height = (ui.next_widget_position().y - body_top).max(0.);
                 let viewport_cap = if outer_clip.height() > 0. { outer_clip.height().min(max_body) } else { max_body };
-                let floor = if self.show_pour_island_warnings { 56.0_f32 } else { 96.0_f32 }.min(viewport_cap);
-                // Leave room for the supplemental section below, so its toggle and rows stay in view.
-                let list_height = (max_body - controls_height - 4. - self.pour_section_height).max(floor).min(viewport_cap);
+                let floor = 96.0_f32.min(viewport_cap);
+                let list_height = (max_body - controls_height - 4.).max(floor).min(viewport_cap);
                 let mut list = egui::ScrollArea::vertical()
                     .id_salt("board_drc_list")
                     .min_scrolled_height(list_height)
@@ -1575,147 +1703,6 @@ impl Drc {
                     self.reveal_pour_rows = 0;
                 }
 
-                let section_top = ui.next_widget_position().y;
-                // Height the warning rows want beyond what this pass could give them.
-                let mut rows_short = 0.;
-                // Optional supplemental Pour island warnings section (off by default).
-                // Never alters native DRC report schema, counts, pass status, waivers or cursors.
-                ui.add_space(4.0);
-                ui.separator();
-                let toggle = pcbcraft_chrome::controls::checkbox(ui, &mut self.show_pour_island_warnings, "Pour island warnings (supplemental)");
-                automation::publish(ui, &toggle, format!("board_drc:{}:pour_islands:toggle", view.0));
-                let opted_in = self.show_pour_island_warnings && !self.pour_rows_seen.0;
-                if opted_in || (pour_islands.focused.is_some() && pour_islands.focused != self.pour_rows_seen.1.as_ref()) {
-                    self.reveal = None;
-                    self.reveal_waiver = 0;
-                    self.reveal_pour_rows = 4;
-                }
-                if self.pour_rows_seen.0 != self.show_pour_island_warnings || pour_islands.focused != self.pour_rows_seen.1.as_ref() {
-                    self.pour_rows_seen = (self.show_pour_island_warnings, pour_islands.focused.cloned());
-                }
-                if self.show_pour_island_warnings {
-                    ui.label(shell::dim("Supplemental review from current fill — not a DRC violation."));
-                    let authority_matches = pour_islands.authority.is_some_and(|auth| {
-                        auth.opening == session.history_root_revision()
-                            && auth.revision == ran.source.revision()
-                            && ran.source.matches_fill(&auth.identity)
-                    });
-                    if !pour_islands.has_zones {
-                        ui.label(shell::dim("No copper pours on this board."));
-                    } else {
-                        match &pour_islands.fill_state {
-                            crate::board_panels::pour_inspector::FillState::Unfilled => {
-                                ui.label(shell::dim("Copper pours are removed — fill status unknown."));
-                            }
-                            crate::board_panels::pour_inspector::FillState::Pending => {
-                                ui.label(shell::dim("Copper fill pending — island warnings unavailable."));
-                            }
-                            crate::board_panels::pour_inspector::FillState::Unavailable(_) => {
-                                ui.label(shell::dim("Copper fill unavailable — island warnings unavailable."));
-                            }
-                            crate::board_panels::pour_inspector::FillState::Ready if !authority_matches => {
-                                ui.label(shell::dim(
-                                    "Fill authority does not match this DRC check. Run DRC again to review current island warnings.",
-                                ));
-                            }
-                            crate::board_panels::pour_inspector::FillState::Ready => {
-                                let flagged = pour_islands.counts.flagged();
-                                let incomplete = pour_islands.incomplete_zones.len();
-                                match (flagged, incomplete) {
-                                    (0, 0) => {
-                                        ui.label("0 pour island warnings (supplemental).");
-                                    }
-                                    (n, 0) => {
-                                        ui.label(format!(
-                                            "{n} pour island warning{} (supplemental): {}",
-                                            if n == 1 { "" } else { "s" },
-                                            pour_islands.counts.summary_parts()
-                                        ));
-                                    }
-                                    (0, inc) => {
-                                        let noun = if inc == 1 { "pour is" } else { "pours are" };
-                                        ui.label(shell::error(format!(
-                                            "Pour island review incomplete (supplemental): {inc} {noun} unavailable — cannot confirm zero islands."
-                                        )));
-                                    }
-                                    (n, inc) => {
-                                        let noun = if inc == 1 { "pour" } else { "pours" };
-                                        ui.label(format!(
-                                            "{n} pour island warning{} (supplemental, partial): {} · {inc} {noun} unavailable.",
-                                            if n == 1 { "" } else { "s" },
-                                            pour_islands.counts.summary_parts()
-                                        ));
-                                    }
-                                }
-                                if incomplete > 0
-                                    && let Some(first) = pour_islands.incomplete_zones.first()
-                                {
-                                    let more = if incomplete > 1 { format!(" (+{} more)", incomplete - 1) } else { String::new() };
-                                    ui.label(shell::dim(format!("Unavailable fill — {}: {}{more}", first.net, first.message)));
-                                }
-                                if pour_islands.counts.indirect_connected > 0 {
-                                    ui.label(shell::dim(format!(
-                                        "{} additional retained {} connected indirectly (not flagged).",
-                                        pour_islands.counts.indirect_connected,
-                                        if pour_islands.counts.indirect_connected == 1 { "patch is" } else { "patches are" }
-                                    )));
-                                }
-                                if !pour_islands.entries.is_empty() {
-                                    let count = pour_islands.entries.len() as f32;
-                                    let wanted = (count * 24. + (count - 1.) * ui.spacing().item_spacing.y).min(144.);
-                                    // Keep two rows usable on a short card, which scrolls as a whole.
-                                    let left = max_body - (ui.next_widget_position().y - body_top);
-                                    let height = left.clamp(wanted.min(56.), wanted);
-                                    let shown = egui::ScrollArea::vertical()
-                                        .id_salt(("board_drc_pour_islands", view.0))
-                                        .max_height(height)
-                                        .min_scrolled_height(height)
-                                        .auto_shrink([false, true])
-                                        .show_rows(ui, 24.0, pour_islands.entries.len(), |ui, range| {
-                                            for idx in range {
-                                                let entry = &pour_islands.entries[idx];
-                                                let selected = pour_islands.focused == Some(&entry.target);
-                                                let row_text = entry.drc_row_text(unit);
-                                                ui.push_id(("drc_pour_island", view.0, pour_islands.review_epoch, idx), |ui| {
-                                                    let row = ui.add_sized(
-                                                        [ui.available_width().max(1.0), 24.0],
-                                                        egui::Button::selectable(selected, row_text).truncate(),
-                                                    );
-                                                    row.widget_info(|| {
-                                                        egui::WidgetInfo::selected(
-                                                            egui::Role::Button,
-                                                            ui.is_enabled(),
-                                                            selected,
-                                                            entry.accessible_label(unit),
-                                                        )
-                                                    });
-                                                    automation::publish(ui, &row, format!("board_drc:{}:pour_island:{idx}", view.0));
-                                                    if row.clicked() {
-                                                        self.reveal = None;
-                                                        self.reveal_waiver = 0;
-                                                        action = Action::FocusPourIsland(entry.target.clone());
-                                                    }
-                                                });
-                                            }
-                                        });
-                                    rows_short = (wanted - shown.inner_rect.height()).max(0.);
-                                    if self.reveal_pour_rows > 0 {
-                                        self.reveal_pour_rows -= 1;
-                                        ui.scroll_to_rect_animation(shown.inner_rect, None, egui::style::ScrollAnimation::none());
-                                        ui.ctx().request_repaint();
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                // Reserve the wanted height, not the clipped one: otherwise the findings list keeps
-                // the space and the warning rows never get it back.
-                let section_height = (ui.next_widget_position().y - section_top + rows_short).max(0.);
-                if (self.pour_section_height - section_height).abs() > 0.5 {
-                    self.pour_section_height = section_height;
-                    ui.ctx().request_repaint();
-                }
                 if short {
                     details(ui);
                     if self.filter_section(ui, &header, view) {
