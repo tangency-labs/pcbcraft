@@ -78,6 +78,297 @@ fn board_text_is_selectable_and_editable_in_properties() {
     assert_eq!(after[0].text.as_ref().unwrap().content, "Rev 2");
 }
 
+/// A circle has no guide, but replacing its second arc with a diameter makes index 1 the default.
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+#[test]
+fn board_edge_route_defaults_to_the_straight_diameter() {
+    use pcbcraft_engine::board::setup::LayerPurpose;
+    let mut h = board();
+    let revision = h.state().session.revision();
+    h.state_mut().run(pcbcraft_engine::INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":revision}));
+    h.run();
+    let layers = h.state().session.project().unwrap().boards().next().unwrap().layers();
+    let edge = layers.iter().find(|l| l.purpose == LayerPurpose::Outline).unwrap().id;
+    let copper = layers.iter().find(|l| l.purpose == LayerPurpose::Copper).unwrap().id;
+    let points = [Point { x_nm: 20_000_000, y_nm: 0 }, Point { x_nm: 0, y_nm: 0 }];
+    let arc = |edge: usize| json!({"edge":edge,"center":{"x_nm":10_000_000,"y_nm":0},"direction":"clockwise"});
+    let revision = h.state().session.revision();
+    h.state_mut().run(ADD_DRAWING, &json!({"layer":edge,"closed":true,"points":points,"arcs":[arc(0),arc(1)],"expected_revision":revision}));
+    h.state_mut().views.active.board.active_layer = Some(copper.to_string());
+    h.run();
+    let drawing = drawings(&h)[0].id;
+    h.state_mut().begin_board_edge_route();
+    assert!(!matches!(h.state().dialog, crate::Dialog::BoardEdgeRoute(_)));
+    assert!(h.state().message.as_deref().unwrap().contains("straight edge"));
+    let revision = h.state().session.revision();
+    h.state_mut()
+        .run(pcbcraft_engine::SET_DRAWING, &json!({"drawing":drawing,"closed":true,"points":points,"arcs":[arc(0)],"expected_revision":revision}));
+    h.run();
+    h.state_mut().begin_board_edge_route();
+    h.run();
+    h.get_by_label("Authored edge: (0, 0) → (20000000, 0) nm");
+    click(&mut h, "Preview edge route");
+    for _ in 0..60 {
+        if h.query_by_label("Preview gap: 500000.000 nm").is_some() {
+            break;
+        }
+        h.step();
+    }
+    h.get_by_label("Preview gap: 500000.000 nm");
+}
+
+/// The dialog reports only completed clearance checks and places the displayed track atomically.
+#[test]
+fn straight_board_edge_tool_previews_cancels_and_places_one_track() {
+    use pcbcraft_engine::board::setup::{LayerPurpose, Side};
+    let mut h = board();
+    let revision = h.state().session.revision();
+    h.state_mut().run(pcbcraft_engine::INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":revision}));
+    h.run();
+    let b = h.state().session.project().unwrap().boards().next().unwrap();
+    let layers = b.layers();
+    let edge = layers.iter().find(|l| l.purpose == LayerPurpose::Outline).unwrap().id;
+    let front = layers.iter().find(|l| l.purpose == LayerPurpose::Copper && l.side == Some(Side::Front)).unwrap().id;
+    let p = |x_nm, y_nm| Point { x_nm, y_nm };
+    let revision = h.state().session.revision();
+    h.state_mut().run(
+        ADD_DRAWING,
+        &json!({"layer":edge,"closed":true,
+        "points":[p(0,0),p(20_000_000,0),p(20_000_000,20_000_000),p(0,20_000_000)],"expected_revision":revision}),
+    );
+    h.state_mut().views.active.board.active_layer = Some(front.to_string());
+    h.run();
+    let revision = h.state().session.revision();
+    let before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+    h.state_mut().begin_board_edge_route();
+    if cfg!(all(target_arch = "wasm32", target_os = "unknown")) {
+        assert!(!matches!(h.state().dialog, crate::Dialog::BoardEdgeRoute(_)));
+        assert!(h.state().message.as_deref().is_some_and(|message| message.contains("unavailable in the browser")));
+        assert_eq!(h.state().session.revision(), revision);
+        return;
+    }
+    h.run();
+    click(&mut h, "Preview edge route");
+    for _ in 0..60 {
+        if h.query_by_label("Preview gap: 500000.000 nm").is_some() {
+            break;
+        }
+        h.step();
+    }
+    h.run();
+    h.get_by_label("Preview gap: 500000.000 nm");
+    assert_eq!(h.state().session.revision(), revision);
+    click(&mut h, "Cancel");
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+    h.state_mut().begin_board_edge_route();
+    h.run();
+    click(&mut h, "Preview edge route");
+    for _ in 0..60 {
+        if h.query_by_label("Preview gap: 500000.000 nm").is_some() {
+            break;
+        }
+        h.step();
+    }
+    h.run();
+    click(&mut h, "Place edge route");
+    for _ in 0..60 {
+        if h.state().session.revision() != revision {
+            break;
+        }
+        h.step();
+    }
+    h.run();
+    let b = h.state().session.project().unwrap().boards().next().unwrap();
+    let track = &b.tracks()[0];
+    let center_y = 500_000 + (track.width_nm + 1) / 2;
+    assert_eq!((track.start, track.end), (p(2_000_000, center_y), p(18_000_000, center_y)));
+    h.state_mut().run("edit.undo", &json!({}));
+    h.run();
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+}
+
+/// Mirroring the board into bottom view flips screen X without flipping authored edge side,
+/// board-space endpoints, or the active back-copper destination layer.
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+#[test]
+fn straight_board_edge_tool_places_same_authored_offset_in_mirrored_bottom_view() {
+    use pcbcraft_engine::board::setup::{LayerPurpose, Side};
+    let p = |x_nm, y_nm| Point { x_nm, y_nm };
+    let mut results = Vec::new();
+    for mirrored in [false, true] {
+        let mut h = board();
+        let revision = h.state().session.revision();
+        h.state_mut().run(pcbcraft_engine::INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":revision}));
+        h.run();
+        let b = h.state().session.project().unwrap().boards().next().unwrap();
+        let layers = b.layers();
+        let edge = layers.iter().find(|l| l.purpose == LayerPurpose::Outline).unwrap().id;
+        let back = layers.iter().find(|l| l.purpose == LayerPurpose::Copper && l.side == Some(Side::Back)).unwrap().id;
+        let revision = h.state().session.revision();
+        // Edge 0 runs downward along x = 20 mm; its authored Right normal points inward (-X),
+        // which maps left on screen unmirrored and right on screen in mirrored bottom view.
+        h.state_mut().run(
+            ADD_DRAWING,
+            &json!({"layer":edge,"closed":true,
+            "points":[p(20_000_000,0),p(20_000_000,20_000_000),p(0,20_000_000),p(0,0)],"expected_revision":revision}),
+        );
+        h.state_mut().views.active.board.active_layer = Some(back.to_string());
+        h.run();
+        if mirrored {
+            click(&mut h, "View");
+            click(&mut h, "View the board from below");
+            assert!(h.state().views.active.camera.mirrored());
+            assert!(h.query_by_label_contains("Bottom view").is_some());
+            assert!(at(&h, 19_400_000, 2_000_000).x > at(&h, 20_000_000, 2_000_000).x);
+        } else {
+            assert!(!h.state().views.active.camera.mirrored());
+            assert!(at(&h, 19_400_000, 2_000_000).x < at(&h, 20_000_000, 2_000_000).x);
+        }
+        let revision = h.state().session.revision();
+        let before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+        h.state_mut().begin_board_edge_route();
+        h.run();
+        h.get_by_label("Authored edge: (20000000, 0) → (20000000, 20000000) nm");
+        click(&mut h, "Preview edge route");
+        for _ in 0..60 {
+            if h.query_by_label("Preview gap: 500000.000 nm").is_some() {
+                break;
+            }
+            h.step();
+        }
+        h.run();
+        h.get_by_label("Preview gap: 500000.000 nm");
+        assert_eq!(h.state().session.revision(), revision);
+        click(&mut h, "Place edge route");
+        for _ in 0..60 {
+            if h.state().session.revision() != revision {
+                break;
+            }
+            h.step();
+        }
+        h.run();
+        let b = h.state().session.project().unwrap().boards().next().unwrap();
+        assert_eq!(b.tracks().len(), 1);
+        let track = &b.tracks()[0];
+        let center_x = 20_000_000 - (500_000 + (track.width_nm + 1) / 2);
+        assert_eq!(track.layer, back);
+        assert_eq!((track.start, track.end), (p(center_x, 2_000_000), p(center_x, 18_000_000)));
+        assert_eq!(20_000_000 - track.start.x_nm - track.width_nm / 2, 500_000);
+        let report = b.check_design(b.effective_rules().values);
+        assert!(report.violations.iter().all(|v| !v.items.contains(&track.id.to_string())), "{:?}", report.violations);
+        results.push((track.start, track.end, track.width_nm, track.layer == back));
+        h.state_mut().run("edit.undo", &json!({}));
+        h.run();
+        assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+    }
+    assert_eq!(results[0], results[1]);
+}
+
+/// Editing an input while a preview is in flight cancels the stale job and repaints out of the
+/// busy state without waiting for another input event.
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+#[test]
+fn editing_board_edge_route_mid_preview_clears_busy_state_without_extra_input() {
+    use pcbcraft_engine::board::setup::{LayerPurpose, Side};
+    let mut h = board();
+    let revision = h.state().session.revision();
+    h.state_mut().run(pcbcraft_engine::INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":revision}));
+    h.run();
+    let b = h.state().session.project().unwrap().boards().next().unwrap();
+    let layers = b.layers();
+    let edge = layers.iter().find(|l| l.purpose == LayerPurpose::Outline).unwrap().id;
+    let front = layers.iter().find(|l| l.purpose == LayerPurpose::Copper && l.side == Some(Side::Front)).unwrap().id;
+    let p = |x_nm, y_nm| Point { x_nm, y_nm };
+    let revision = h.state().session.revision();
+    h.state_mut().run(
+        ADD_DRAWING,
+        &json!({"layer":edge,"closed":true,
+        "points":[p(0,0),p(20_000_000,0),p(20_000_000,20_000_000),p(0,20_000_000)],"expected_revision":revision}),
+    );
+    h.state_mut().views.active.board.active_layer = Some(front.to_string());
+    h.run();
+    let revision = h.state().session.revision();
+    let before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+    h.state_mut().begin_board_edge_route();
+    h.run();
+    click(&mut h, "Preview edge route");
+    h.get_by_label("Checking copper clearance…");
+    assert!(h.get_by_label("Preview edge route").accesskit_node().is_disabled());
+    let left = h.get_by_label("Left").rect().center();
+    h.event(egui::Event::PointerMoved(left));
+    for pressed in [true, false] {
+        h.event(egui::Event::PointerButton { pos: left, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE });
+    }
+    h.step();
+    assert!(h.output().viewport_output[&egui::ViewportId::ROOT].repaint_delay.is_zero());
+    h.run();
+    assert_eq!(h.get_by_label("Left").accesskit_node().toggled(), Some(egui::accesskit::Toggled::True));
+    assert!(h.query_by_label("Checking copper clearance…").is_none());
+    assert!(!h.get_by_label("Preview edge route").accesskit_node().is_disabled());
+    assert!(h.get_by_label("Place edge route").accesskit_node().is_disabled());
+    assert_eq!(h.state().session.revision(), revision);
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+    click(&mut h, "Right");
+    click(&mut h, "Preview edge route");
+    for _ in 0..60 {
+        if h.query_by_label("Preview gap: 500000.000 nm").is_some() {
+            break;
+        }
+        h.step();
+    }
+    h.get_by_label("Preview gap: 500000.000 nm");
+    assert!(!h.get_by_label("Place edge route").accesskit_node().is_disabled());
+    assert_eq!(h.state().session.revision(), revision);
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+}
+
+/// Route › Follow Board Edge stays disabled while the radius-track tool is active so opening the
+/// dialog cannot silently discard an unfinished radius pick, and re-enables once the tool cancels.
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+#[test]
+fn follow_board_edge_is_disabled_while_radius_tool_is_active() {
+    use pcbcraft_engine::board::setup::{LayerPurpose, Side};
+    let mut h = board();
+    let revision = h.state().session.revision();
+    h.state_mut().run(pcbcraft_engine::INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":revision}));
+    h.run();
+    let front = h
+        .state()
+        .session
+        .project()
+        .unwrap()
+        .boards()
+        .next()
+        .unwrap()
+        .layers()
+        .into_iter()
+        .find(|l| l.purpose == LayerPurpose::Copper && l.side == Some(Side::Front))
+        .unwrap()
+        .id;
+    h.state_mut().views.active.board.active_layer = Some(front.to_string());
+    h.run();
+
+    click(&mut h, "Route menu");
+    assert!(!h.get_by_label("Follow Board Edge").accesskit_node().is_disabled());
+    h.key_press(Key::Escape);
+    h.run();
+
+    h.state_mut().start_radius_route();
+    h.run();
+    assert!(h.state().views.active.board.tracks.radius.active);
+    assert!(h.state().views.active.board.tracks.route_tool_armed());
+    click(&mut h, "Route menu");
+    assert!(h.get_by_label("Follow Board Edge").accesskit_node().is_disabled());
+    h.key_press(Key::Escape);
+    h.run();
+
+    h.state_mut().views.active.board.tracks.cancel();
+    h.run();
+    assert!(!h.state().views.active.board.tracks.route_tool_armed());
+    click(&mut h, "Route menu");
+    assert!(!h.get_by_label("Follow Board Edge").accesskit_node().is_disabled());
+}
+
 /// The Layout action edits through the selected graphics and shared board transaction.
 /// A partial selection reports its gap without changing the board; Undo restores exact bytes.
 #[test]

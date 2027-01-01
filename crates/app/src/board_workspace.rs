@@ -633,6 +633,21 @@ impl PcbApp {
                 menu_check: None,
             },
             RibbonTool {
+                icon: ToolIcon::Track,
+                label: "Follow Board Edge",
+                description: pcbcraft_engine::board::route::EDGE_ROUTE_UNAVAILABLE
+                    .unwrap_or("Preview and place a straight track parallel to one closed Board Outline edge"),
+                shortcut: "",
+                enabled: pcbcraft_engine::board::route::EDGE_ROUTE_UNAVAILABLE.is_none()
+                    && enabled
+                    && self.can_route()
+                    && !editing
+                    && !self.views.active.board.tracks.committing()
+                    && !self.views.active.board.tracks.route_tool_armed(),
+                active: false,
+                menu_check: None,
+            },
+            RibbonTool {
                 icon: ToolIcon::Tune,
                 label: "Tune length",
                 description: "Lengthen a straight track or differential pair with a meander",
@@ -656,7 +671,8 @@ impl PcbApp {
             Some(4) => self.start_radius_route(),
             Some(5) => self.start_route_pair(),
             Some(6) => self.start_route_group(),
-            Some(7) => self.start_route_tune(),
+            Some(7) => self.begin_board_edge_route(),
+            Some(8) => self.start_route_tune(),
             _ => {}
         }
     }

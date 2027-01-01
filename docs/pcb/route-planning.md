@@ -158,6 +158,62 @@ the revision, history and saved bytes do not change.
 The command is in the engine catalog, so headless MCP discovers it. The live
 editor forwards engine commands to its session like other read-only queries.
 
+## Follow a straight board edge
+
+Follow Board Edge is available in the desktop editor and through the native headless
+command. The browser (WebAssembly) build does not offer preview or placement for
+this tool: its copper validation requires an isolated worker. Ordinary board
+routing is unchanged.
+
+On a visible copper layer in the desktop editor, open **Route → Follow Board Edge**. Choose a closed Board
+Outline and one straight edge. The zero-based edge index is its start vertex; the
+last index addresses the closing edge. On mixed outlines the dialog defaults to the
+first straight edge without renumbering vertices. For example, a semicircle’s
+straight diameter is eligible, but an arc cannot be followed as a chord. Outlines
+made entirely of arcs are omitted. The dialog lists the edge’s authored endpoints.
+Set the start and end along that edge (in thousandths, rounded to the nearest
+whole nanometre on each axis), the width, the side and the copper-to-edge gap. Left and right are
+as seen looking along the edge in its stored vertex order from the top view (with y growing down),
+independent of start/end order or a flipped view: a segment from (0, 0) to (10 mm, 0) runs left to
+right across the screen, so `left` is above it (toward negative y) and `right` is below it (toward
+positive y).
+Preview shows the exact centerline before placement. Cancel leaves no copper behind.
+
+The command `pcb.plan_edge_route` takes a current `board` UUID and
+`expected_revision`, the outline `drawing` UUID and `edge_index`, distinct on-edge
+`from` and `to` points, `side` (`left` or `right`), a copper `layer` UUID,
+`width_nm` and `offset_nm`. Supply `board` even for a single-board project. The edge
+index must be an integer from 0 through 255 that identifies an existing edge;
+JSON numbers `0` and `0.0` both select the first edge. Width, gap, extent coordinates and
+revision likewise accept integer-valued JSON numbers, not numeric strings or fractional values.
+At or above 2^53 (9,007,199,254,740,992), send the revision as an integer token without a
+decimal point or exponent. Decimal and exponent forms in that range are refused even when
+their parsed value matches the current revision, because neighboring integers can round to it.
+For example, a 200,000 nm wide track at a 500,000 nm
+copper gap follows a horizontal edge with its centerline 600,000 nm away. For
+non-cardinal edges or odd widths the common translation rounds outward to whole
+nanometres; `achieved_offset_nm` is the conservative distance to the selected
+edge’s supporting line at the closer endpoint, excluding half the track width.
+Each integer extent must project inside the segment and its one-nanometre grid cell
+must intersect the line. The two projections must differ: distinct grid cells at
+the same position along the edge do not define a route. This allows inset routes even when a diagonal edge has no
+interior integer lattice point. Both extents receive the same outward translation.
+
+A blocked stroke gives an error and no placement; the tool does not silently move,
+shorten or reroute it. The compound copper validator checks clearance to existing
+copper and the **entire** physical outline at the effective rules, including the
+other edges near a corner. A too-small gap, wrong side, unsupported layer, moved
+source or stale revision can refuse the placement. For placed layer-specific
+plated pads and placed pad overrides, validation checks the resolved copper
+contour on each copper layer. Preview and Place schedule clearance checks; editing
+the draft or canceling it discards pending work. Submit `edge_route_plan.placement`
+unchanged to `pcb.add_tracks`; it contains the exact width and points, captured
+revision, empty replacements to request full validation, and `endpoint_contacts: true`
+so genuine copper contact at either endpoint on the addressed layer is validated
+symmetrically without loosening mid-span clearance or ordinary compound routing. Placement uses one
+normal undo step and the existing native track format. Open and non-outline
+graphics, curved edges and joining several edges are outside this straight-edge tool.
+
 ## Trace mode
 
 In trace mode the route follows the path a pointer traced instead of the shortest

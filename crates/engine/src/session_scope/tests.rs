@@ -454,6 +454,9 @@ fn catalog_reads_succeed_and_authoring_commands_are_refused() {
                 continue;
             }
             board::route::PLAN_ROUTE => json!({"from":{"x_nm":0,"y_nm":0},"to":{"x_nm":1_000_000,"y_nm":0},"layer":layer}),
+            board::route::PLAN_EDGE_ROUTE => json!({"board":board,"expected_revision":revision,"drawing":drawing,"edge_index":0,
+                "from":{"x_nm":0,"y_nm":-20_000_000},"to":{"x_nm":1_000_000,"y_nm":-20_000_000},"side":"right",
+                "layer":layer,"width_nm":200_000,"offset_nm":500_000}),
             board::route_quality::ROUTE_QUALITY => json!({"limit":10}),
             // A read with a figure or a reason in every field, checked in board::statistics::tests.
             board::statistics::STATISTICS => json!({"board":board}),
@@ -684,6 +687,14 @@ fn catalog_reads_succeed_and_authoring_commands_are_refused() {
                 continue;
             }
         };
+        if id == board::route::PLAN_EDGE_ROUTE
+            && let Some(reason) = board::route::EDGE_ROUTE_UNAVAILABLE
+        {
+            for result in [control.execute(id, &params), reader.execute(id, &params)] {
+                assert!(matches!(result, Err(CommandError::Unavailable(message)) if message == reason));
+            }
+            continue;
+        }
         let mut expected = control.execute(id, &params).unwrap_or_else(|error| panic!("control {id}: {error}"));
         let mut actual = reader.execute(id, &params).unwrap_or_else(|error| panic!("reader {id}: {error}"));
         if id == annotation::PREVIEW {

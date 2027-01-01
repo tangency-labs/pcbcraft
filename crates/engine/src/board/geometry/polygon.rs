@@ -123,7 +123,7 @@ fn between(p: Point, a: Point, b: Point) -> bool {
 }
 
 /// Closed segment contact includes nonadjacent vertices and collinear overlap.
-fn intersect(a: Point, b: Point, c: Point, d: Point) -> bool {
+pub(super) fn intersect(a: Point, b: Point, c: Point, d: Point) -> bool {
     let (ab_c, ab_d) = (cross(a, b, c), cross(a, b, d));
     let (cd_a, cd_b) = (cross(c, d, a), cross(c, d, b));
     ab_c.signum() * ab_d.signum() < 0 && cd_a.signum() * cd_b.signum() < 0

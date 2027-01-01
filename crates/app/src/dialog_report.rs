@@ -241,6 +241,7 @@ fn describe(dialog: &Dialog) -> Option<Description> {
         Dialog::Waive(_) => ("waive_finding", Some("Waive Finding"), fixed(dialog_target!("waive_finding", "cancel"))),
         Dialog::DetachBranch(_) => ("detach_junction_branch", Some("Detach Branch"), fixed("detach_junction_branch:cancel")),
         Dialog::RoutingSize(edit) => ("routing_size", None, owned(edit.dismiss_target())),
+        Dialog::BoardEdgeRoute(_) => ("board_edge_route", Some("Route Along Board Edge"), fixed(dialog_target!("board_edge_route", "cancel"))),
         Dialog::ViewPreset(edit) => ("view_preset", None, owned(edit.dismiss_target())),
         #[cfg(not(target_arch = "wasm32"))]
         Dialog::Template(_) => ("project_template", Some("New from Template"), fixed(crate::project_template::DISMISS)),
@@ -494,6 +495,7 @@ mod tests {
             | Dialog::CopperPour(_)
             | Dialog::ViaNet(_)
             | Dialog::RoutingSize(_)
+            | Dialog::BoardEdgeRoute(_)
             | Dialog::Waive(_)
             | Dialog::ViewPreset(_)
             | Dialog::Versions(_)

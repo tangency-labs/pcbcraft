@@ -1466,6 +1466,75 @@ fn class_routing_queries_and_commits_have_live_headless_parity() {
     );
 }
 
+/// A straight physical edge proposal and its placement use one authoritative engine on
+/// both backends, including stale result refusal after the first placement.
+#[test]
+fn straight_edge_route_has_live_headless_parity() {
+    check_edge_route_parity(false);
+    check_edge_route_parity(true);
+}
+
+/// Verify live and headless MCP parity for `pcb.plan_edge_route` and `pcb.add_tracks`:
+/// `semicircle = true` builds a two-vertex semicircular outline with an arc on edge `0` and
+/// selects its closing straight diameter (`edge_index = 1`); `semicircle = false` builds a
+/// four-vertex square outline and selects edge `0`.
+fn check_edge_route_parity(semicircle: bool) {
+    use pcbcraft_engine::{
+        ADD_DRAWING, ADD_TRACKS, INITIALIZE_BOARD_SETUP,
+        board::{
+            route::PLAN_EDGE_ROUTE,
+            setup::{LayerPurpose, Side},
+        },
+    };
+    let mut setup = Session::default();
+    apply(&mut setup, "project.new", json!({"create_board":true}));
+    apply(&mut setup, INITIALIZE_BOARD_SETUP, json!({"copper_layers":2}));
+    let board = setup.project().unwrap().board_target().unwrap();
+    let layer_catalog = setup.project().unwrap().board_view(board).unwrap().layers();
+    let edge = layer_catalog.iter().find(|l| l.purpose == LayerPurpose::Outline).unwrap().id;
+    let copper = layer_catalog.iter().find(|l| l.purpose == LayerPurpose::Copper && l.side == Some(Side::Front)).unwrap().id;
+    let p = |x_nm: i64, y_nm: i64| json!({"x_nm":x_nm,"y_nm":y_nm});
+    let outline = if semicircle {
+        json!({"layer":edge,"closed":true,"points":[p(20_000_000,0),p(0,0)],
+            "arcs":[{"edge":0,"center":p(10_000_000,0),"direction":"clockwise"}]})
+    } else {
+        json!({"layer":edge,"closed":true,"points":[p(0,0),p(20_000_000,0),p(20_000_000,20_000_000),p(0,20_000_000)]})
+    };
+    apply(&mut setup, ADD_DRAWING, outline);
+    let project = setup.snapshot().unwrap();
+    let drawing = project.board_view(board).unwrap().drawings()[0].id;
+    let mut headless = Headless::with_project(project.clone());
+    let mut session = Session::default();
+    session.open_snapshot(project);
+    let mut live = OpenEditor { session, blocked: false };
+    let params = json!({"command":PLAN_EDGE_ROUTE,"inspect":false,"params":{"board":board.board,"drawing":drawing,"edge_index":usize::from(semicircle),
+        "from":p(2_000_000,0),"to":p(12_000_000,0),"side":"right","layer":copper,"width_nm":200_000,"offset_nm":500_000,
+        "expected_revision":live.session.revision()}});
+    let before = live.session.snapshot().unwrap();
+    let revision = live.session.revision();
+    live.blocked = true;
+    assert!(call_editor(&mut live, &json!({"method":"engine.execute","params":params})).is_err());
+    assert_eq!(live.session.revision(), revision);
+    assert!(std::sync::Arc::ptr_eq(&before, &live.session.snapshot().unwrap()));
+    live.blocked = false;
+    let plan = call_editor(&mut live, &json!({"method":"engine.execute","params":params})).unwrap();
+    assert_eq!(plan, headless.call("engine.execute", params.clone()).unwrap());
+    let placement = &plan["edge_route_plan"]["placement"];
+    assert_eq!(placement["points"], json!([p(2_000_000, 600_000), p(12_000_000, 600_000)]));
+    let edit = json!({"command":ADD_TRACKS,"inspect":false,"params":placement});
+    // Each session draws its own track ID; the replies otherwise match.
+    let mut live_reply = call_editor(&mut live, &json!({"method":"engine.execute","params":edit})).unwrap();
+    let mut headless_reply = headless.call("engine.execute", edit.clone()).unwrap();
+    for reply in [&mut live_reply, &mut headless_reply] {
+        assert_eq!(reply["track_ids"].as_array().map(Vec::len), Some(1), "{reply}");
+        reply["track_ids"] = Value::Null;
+    }
+    assert_eq!(live_reply, headless_reply);
+    assert_eq!(live.session.project().unwrap().board_view(board).unwrap().tracks().len(), 1);
+    assert!(call_editor(&mut live, &json!({"method":"engine.execute","params":edit})).is_err());
+    assert!(headless.call("engine.execute", edit).is_err());
+}
+
 /// Zone commands use the same live/headless catalog, authored transaction and stale/modal policy.
 #[test]
 fn zone_commands_share_live_and_headless_authority() {

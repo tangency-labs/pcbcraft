@@ -30,6 +30,7 @@ mod board_dimensions;
 mod board_drawing;
 mod board_drc;
 mod board_dxf;
+mod board_edge_route;
 mod board_fanout;
 mod board_fills;
 mod board_mass;
@@ -505,6 +506,8 @@ enum Dialog {
     ViaZoneNet(Box<board_net_choice::ZoneChoice>),
     /// Custom tool dimensions and optional reusable presets, independent of board setup.
     RoutingSize(board_presets::Edit),
+    /// A revision-bound preview and placement of one straight edge-parallel track.
+    BoardEdgeRoute(Box<board_edge_route::Draft>),
     /// The reason for accepting one design check finding.
     Waive(Box<board_waivers::Draft>),
     ViewPreset(board_view_presets::Edit),
@@ -1936,6 +1939,7 @@ impl PcbApp {
             #[cfg(not(target_arch = "wasm32"))]
             Dialog::StepExport(edit) => self.views.owner(edit.view),
             Dialog::BoardRenumber(edit) => self.views.owner(edit.source.view()),
+            Dialog::BoardEdgeRoute(draft) => self.views.owner(draft.source.view()),
             Dialog::StraightenTracks(edit) => self.views.owner(edit.source.view()),
             Dialog::Fanout(edit) => self.views.owner(edit.source.view()),
             Dialog::CommandSearch(search) => search.view.and_then(|view| self.views.owner(view)),
@@ -4495,6 +4499,7 @@ impl PcbApp {
             Dialog::BoardColor(edit) => self.board_color_dialog(ctx, edit),
             Dialog::BrowseRenderBoard(browse) => self.render_board_dialog(ctx, browse),
             Dialog::RoutingSize(edit) => self.routing_size_dialog(ctx, edit),
+            Dialog::BoardEdgeRoute(draft) => self.board_edge_route_dialog(ctx, draft),
             Dialog::Waive(draft) => self.waive_dialog(ctx, draft),
             Dialog::ViewPreset(edit) => self.view_preset_dialog(ctx, edit),
             #[cfg(not(target_arch = "wasm32"))]

@@ -843,6 +843,12 @@ enum ParamKind {
     ParameterValue,
     /// A route posture spelling, such as `diagonal`.
     RoutePosture,
+    OutlineEdgeIndex,
+    EdgePoint,
+    EdgeWidth,
+    EdgeOffset,
+    EdgeRevision,
+    OutlineEdgeSide,
     RouteMode,
     DragMode,
     RouteFixed,
@@ -1141,7 +1147,7 @@ impl ParamKind {
                 let Some(route) = command(ADD_TRACKS) else { return json!({"not":{}}) };
                 let mut schema = route.parameter_schema(Some("expected_revision"));
                 if let Some(properties) = schema["properties"].as_object_mut() {
-                    for name in ["board", "expected_revision", "dry_run", "remove_loops", "remove_vias", "round_joints"] {
+                    for name in ["board", "expected_revision", "dry_run", "remove_loops", "remove_vias", "round_joints", "endpoint_contacts"] {
                         properties.remove(name);
                     }
                 }
@@ -1354,7 +1360,7 @@ impl ParamKind {
             Self::PairName => nets::pair_name_schema(),
             Self::PairRevision => json!({"type":"integer", "minimum":0, "maximum":u64::MAX}),
             Self::PairSuffix => nets::pair_suffix_schema(),
-            Self::RuleLength => json!({"type":"integer","minimum":0,"maximum":MAX_CENTER_NM}),
+            Self::RuleLength | Self::EdgeOffset => json!({"type":"integer","minimum":0,"maximum":MAX_CENTER_NM}),
             Self::HoleDrillMin => json!({"type":"integer","minimum":0,"maximum":board::rules::MAX_HOLE_DRILL_NM}),
             Self::HoleDrillMax => json!({"type":"integer","minimum":1,"maximum":board::rules::MAX_HOLE_DRILL_NM}),
             Self::CopperGap => json!({"type":"integer","minimum":1,"maximum":MAX_CENTER_NM}),
@@ -1369,7 +1375,7 @@ impl ParamKind {
             Self::ViaDrill => json!({"type":"integer","minimum":board::track::MIN_VIA_DRILL_NM,"maximum":board::track::MAX_VIA_DIAMETER_NM - 1}),
             Self::ViaArrayCount => json!({"type":"integer","minimum":2,"maximum":board::track::MAX_VIAS}),
             Self::ViaArrayRadius => json!({"type":"integer","minimum":1,"maximum":MAX_CENTER_NM}),
-            Self::TrackWidth => json!({"type":"integer","minimum":board::track::MIN_WIDTH_NM,"maximum":board::track::MAX_WIDTH_NM}),
+            Self::TrackWidth | Self::EdgeWidth => json!({"type":"integer","minimum":board::track::MIN_WIDTH_NM,"maximum":board::track::MAX_WIDTH_NM}),
             Self::TrackSegmentWidths => {
                 json!({"type":"array","minItems":1,"maxItems":board::track::MAX_PATH_POINTS - 1,"items":Self::TrackWidth.schema()})
             }
@@ -1381,6 +1387,9 @@ impl ParamKind {
             Self::PropertyCap => json!({"type":"integer","minimum":0,"maximum":board::track::MAX_TRACKS}),
             Self::Closed | Self::Locked => json!({"type":"boolean"}),
             Self::RoutePosture => board::route::posture_schema(),
+            Self::EdgeRevision => json!({"type":"integer","minimum":0,"maximum":u64::MAX}),
+            Self::OutlineEdgeIndex => json!({"type":"integer","minimum":0,"maximum":board::route::MAX_EDGE_INDEX}),
+            Self::OutlineEdgeSide => json!({"type":"string","enum":board::route::EDGE_SIDES}),
             Self::DragMode => json!({"type":"string","enum":["shove","shove_vias","walkaround","highlight"]}),
             Self::RouteMode => json!({"type":"string","enum":["walkaround","shove","shove_vias","highlight"]}),
             Self::RouteFixed => board::route::fixed_schema(),
@@ -1543,7 +1552,7 @@ impl ParamKind {
             }, {"type":"object","properties":{"wire":ParamKind::WireId.schema(),"at":point_schema()},"required":["wire","at"],"additionalProperties":false}, hierarchy_endpoint_schema("label"), hierarchy_endpoint_schema("sheet_pin"), hierarchy_endpoint_schema("net_label")]})
             }
             Self::WireBends => json!({"type": "array", "maxItems": wire::MAX_BENDS, "items": point_schema()}),
-            Self::Point => point_schema(),
+            Self::Point | Self::EdgePoint => point_schema(),
             Self::DisplacementPoint => xy_schema(Self::Displacement),
             Self::Rotation => json!({"type": "integer", "enum": [0, 90, 180, 270]}),
             Self::MirrorAxis => json!({"type": "string", "enum": ["horizontal", "vertical"]}),
@@ -2044,6 +2053,16 @@ impl ParamKind {
                 }
             }
             Self::RoutePosture if value.as_str().is_some_and(|name| board::route::Posture::NAMES.contains(&name)) => Ok(()),
+            Self::EdgeRevision => {
+                board::route::edge_revision(value).map(|_| ()).ok_or("must be a nonnegative u64 revision; use an integer token at or above 2^53")
+            }
+            Self::EdgePoint => board::route::edge_point(value).map(|_| ()).ok_or("must be a point with bounded whole-nanometer coordinates"),
+            Self::EdgeOffset | Self::EdgeWidth => {
+                let kind = if matches!(self, Self::EdgeWidth) { Self::TrackWidth } else { Self::RuleLength };
+                kind.validate(&board::route::edge_length(value).map_or(Value::Null, Value::from))
+            }
+            Self::OutlineEdgeIndex if board::route::outline_edge_index(value).is_some() => Ok(()),
+            Self::OutlineEdgeSide if value.as_str().is_some_and(|side| board::route::EDGE_SIDES.contains(&side)) => Ok(()),
             Self::RouteBudget if value.as_u64().is_some_and(|n| (1..=board::route::MAX_BUDGET as u64).contains(&n)) => Ok(()),
             Self::TrackPath
                 if value
@@ -2660,7 +2679,8 @@ impl ParamKind {
             Self::OutlineCornerStyle if value.as_str().and_then(board::drawing::CornerStyle::parse).is_some() => Ok(()),
             Self::OutlineCornerStyle => Err("must be a supported corner style (chamfer, round or fillet)"),
             Self::CircularRoutePrefix => {
-                if !value.is_object() || ["board", "expected_revision", "dry_run", "remove_loops", "remove_vias", "round_joints"].iter().any(|name| value.get(name).is_some()) {
+                let forbidden = ["board", "expected_revision", "dry_run", "remove_loops", "remove_vias", "round_joints", "endpoint_contacts"];
+                if !value.is_object() || forbidden.iter().any(|name| value.get(name).is_some()) {
                     return Err("must be an ordinary route prefix scoped by the outer board and revision");
                 }
                 {
@@ -2700,6 +2720,8 @@ impl ParamKind {
             Self::ReferenceProfileId => Err("must identify a reference profile by non-nil UUID"),
             Self::Closed | Self::Locked => Err("must be a boolean"),
             Self::RoutePosture => Err("must be diagonal or orthogonal"),
+            Self::OutlineEdgeIndex => Err("must be a zero-based edge index from 0 to 255"),
+            Self::OutlineEdgeSide => Err("must be left or right"),
             Self::RouteBudget => Err("must be a probe budget from 1 to 65536"),
             Self::HierarchyId
                 if value.as_str().is_some_and(|s| {
@@ -6346,6 +6368,12 @@ evaluates one width or gap trial; returns one status, the method block, the cove
                 summary: "Preview `pcb.add_tracks` without changing revision or history; set both `dry_run` and `remove_loops` to true to preview loop removals (`dry_run: true` alone skips loop removal and reports added copper plus any teardrops dropped by regeneration)",
                 kind: ParamKind::Flag,
             },
+            Param {
+                name: "endpoint_contacts",
+                required: false,
+                summary: "Allow validated copper contact at both endpoints of one two-point straight segment with empty replacements and explicit width_nm and expected_revision, without loosening mid-span clearance",
+                kind: ParamKind::Flag,
+            },
         ],
     },
     Command {
@@ -8142,6 +8170,42 @@ evaluates one width or gap trial; returns one status, the method block, the cove
                 required: false,
                 summary: "Revision the caller planned against; a different current revision gives a stale outcome",
                 kind: ParamKind::Revision,
+            },
+        ],
+    },
+    Command {
+        id: board::route::PLAN_EDGE_ROUTE,
+        title: "Plan Route Along Board Edge",
+        summary: "Plan a straight track along a board edge. On desktop or native headless hosts, plan one straight track parallel to a closed physical board edge with a specified copper-to-edge gap, without editing. Unavailable in the browser. Place it by passing the returned placement unchanged to pcb.add_tracks.",
+        params: &[
+            Param { required: true, summary: "Required physical board UUID from inspection, even for a single-board project", ..BOARD },
+            Param {
+                kind: ParamKind::EdgeRevision,
+                summary: "Revision returned by inspect_project; at or above 2^53 use an integer token without a decimal point or exponent",
+                ..EXPECTED_REVISION
+            },
+            Param { name: "drawing", required: true, summary: "Closed Board Outline drawing UUID", kind: ParamKind::DrawingId },
+            Param {
+                name: "edge_index",
+                required: true,
+                summary: "Index of the edge's start vertex (zero based, including the closing edge)",
+                kind: ParamKind::OutlineEdgeIndex,
+            },
+            Param { name: "from", required: true, summary: "First extent on the selected edge in integer nanometres", kind: ParamKind::EdgePoint },
+            Param { name: "to", required: true, summary: "Second extent on the selected edge in integer nanometres", kind: ParamKind::EdgePoint },
+            Param {
+                name: "side",
+                required: true,
+                summary: "Side of the authored edge in top-view coordinates (y grows down): a left-to-right edge has left toward negative y and right toward positive y",
+                kind: ParamKind::OutlineEdgeSide,
+            },
+            Param { name: "layer", required: true, summary: "Copper layer UUID of the addressed board", kind: ParamKind::DrawingId },
+            Param { name: "width_nm", required: true, summary: "Track width in integer nanometres", kind: ParamKind::EdgeWidth },
+            Param {
+                name: "offset_nm",
+                required: true,
+                summary: "Minimum gap from the track copper to the selected edge in nanometres",
+                kind: ParamKind::EdgeOffset,
             },
         ],
     },
@@ -11260,6 +11324,7 @@ impl Session {
             | board::matching_groups::REMOVE
             | board::matching_groups::INSPECT
             | DELETE_ITEMS => self.project.is_some(),
+            board::route::PLAN_EDGE_ROUTE => self.project.is_some() && board::route::EDGE_ROUTE_UNAVAILABLE.is_none(),
             // Lengths are routed on a board, so a schematic-only project has no report.
             board::matching_groups::report::REPORT
             // A rule set belongs to one board as well.
@@ -11940,6 +12005,10 @@ impl Session {
         if id == board::route::PLAN_ROUTE {
             self.validate_project_command(id, params)?;
             return self.route_plan_query(params);
+        }
+        if id == board::route::PLAN_EDGE_ROUTE {
+            self.validate_project_command(id, params)?;
+            return self.edge_route_query(params);
         }
         if id == CHECK_HEIGHTS {
             self.validate_project_command(id, params)?;
@@ -13052,6 +13121,7 @@ impl Session {
                 | board::impedance::ESTIMATE_IMPEDANCE
                 | board::impedance::SOLVE_ROUTED_NET
                 | board::route::PLAN_ROUTE
+                | board::route::PLAN_EDGE_ROUTE
                 | board::route_quality::ROUTE_QUALITY
                 | EXPORT_FABRICATION
                 | EXPORT_TEST_POINT_PLOT
@@ -13125,6 +13195,7 @@ impl Session {
             );
         if !handler_checks_state && !self.available(id) {
             return Err(CommandError::Unavailable(match id {
+                board::route::PLAN_EDGE_ROUTE => board::route::EDGE_ROUTE_UNAVAILABLE.unwrap_or("`pcb.plan_edge_route` can't run now").to_owned(),
                 board::matching_groups::CREATE
                 | board::matching_groups::UPDATE
                 | board::matching_groups::REMOVE
@@ -13835,6 +13906,9 @@ impl Session {
             board::route::PLAN_ROUTE => {
                 self.route_plan_query(params)?;
             }
+            board::route::PLAN_EDGE_ROUTE => {
+                self.edge_route_query(params)?;
+            }
             CHECK_HEIGHTS => {
                 self.height_check(params)?;
             }
@@ -14483,10 +14557,29 @@ impl Session {
 
     /// Reject an edit prepared against a project state that has since changed.
     fn check_revision(&self, params: &Value) -> Result<(), CommandError> {
-        if params["expected_revision"].as_u64() != Some(self.revision) {
+        self.require_revision(params["expected_revision"].as_u64())
+    }
+
+    /// Require `expected` to be present and match `self.revision`, returning
+    /// [`CommandError::StaleRevision`] when the expected revision is missing or mismatched.
+    fn require_revision(&self, expected: Option<u64>) -> Result<(), CommandError> {
+        if expected != Some(self.revision) {
             return Err(CommandError::StaleRevision { current: self.revision });
         }
         Ok(())
+    }
+
+    /// Parse `expected_revision` from `params` according to each command's contract:
+    /// `pcb.plan_edge_route` uses [`board::route::edge_revision`] (accepting exact integer-valued
+    /// floats below `2^53` and rejecting floating-point revisions at or above `2^53`), junction
+    /// commands use [`junction_revision`], and all other commands require a JSON `u64`.
+    fn command_revision(id: &str, params: &Value) -> Option<u64> {
+        let value = params.get(EXPECTED_REVISION.name)?;
+        match id {
+            board::route::PLAN_EDGE_ROUTE => board::route::edge_revision(value),
+            INSPECT_JUNCTION | DETACH_JUNCTION_BRANCH => junction_revision(value),
+            _ => value.as_u64(),
+        }
     }
 
     /// Report a stale `expected_revision` before any other check of a command that takes one:
@@ -14498,8 +14591,7 @@ impl Session {
             return Ok(());
         }
         let takes_revision = command(id).is_some_and(|command| command.params.iter().any(|param| param.name == EXPECTED_REVISION.name));
-        let parse = if matches!(id, INSPECT_JUNCTION | DETACH_JUNCTION_BRANCH) { junction_revision } else { Value::as_u64 };
-        match params.get(EXPECTED_REVISION.name).and_then(parse) {
+        match Self::command_revision(id, params) {
             Some(expected) if takes_revision && expected != self.revision => Err(CommandError::StaleRevision { current: self.revision }),
             _ => Ok(()),
         }

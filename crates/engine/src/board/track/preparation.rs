@@ -1,5 +1,6 @@
 //! Resumable preparation of existing copper commands against one immutable board snapshot.
 use super::*;
+use crate::board::route::{EDGE_ROUTE_UNAVAILABLE, PLAN_EDGE_ROUTE, edge_proposal};
 use crate::board::transform::{ALIGN_FOOTPRINTS, alignment_candidate};
 use crate::board::{
     class_rules::{Context, NetRules},
@@ -105,10 +106,15 @@ fn relation_islands_needed(capturing_review: bool, stage: crate::board::relation
 }
 
 /// Whether to capture an immutable copper-edit job for these command parameters: the copper
-/// commands of [`is_copper_edit`], a pitch alignment, or a contact-preserving `pcb.move_items`
-/// of tracks and vias only (`board::movement::is_copper_contact_move`).
+/// commands of [`is_copper_edit`], a pitch alignment, a contact-preserving `pcb.move_items` of
+/// tracks and vias only (`board::movement::is_copper_contact_move`), or the read-only
+/// `pcb.plan_edge_route` command. Admission here routes work through the cancellable copper
+/// preparation queue and does not imply a mutating edit.
 pub fn can_prepare_copper_edit(command: &str, params: &Value) -> bool {
-    is_copper_edit(command) || is_pitch_edit(command, params) || crate::board::movement::is_copper_contact_move(command, params)
+    is_copper_edit(command)
+        || is_pitch_edit(command, params)
+        || crate::board::movement::is_copper_contact_move(command, params)
+        || command == PLAN_EDGE_ROUTE
 }
 
 #[derive(Default)]
@@ -667,13 +673,41 @@ impl Session {
     fn admit_copper_edit(&self, command: &str, params: &Value) -> Result<(&'static str, BoardTarget), CommandError> {
         self.authorize_command(command)?;
         self.refuse_stale(command, params)?;
+        if command == PLAN_EDGE_ROUTE
+            && let Some(reason) = EDGE_ROUTE_UNAVAILABLE
+        {
+            return Err(CommandError::Unavailable(reason.into()));
+        }
         if !can_prepare_copper_edit(command, params) {
             return Err(CommandError::InvalidParams("command does not prepare copper".into()));
         }
         self.validate_copper_admission(command, params)?;
-        self.check_revision(params)?;
+        self.require_revision(Self::command_revision(command, params))?;
         if command == ADD_TRACKS && params.get("segment_widths_nm").is_some() && params.get("expected_revision").is_none() {
             return Err(CommandError::InvalidParams("Segment widths require expected_revision.".into()));
+        }
+        if command == ADD_TRACKS && params.get("endpoint_contacts").and_then(Value::as_bool) == Some(true) {
+            let two_points = params.get("points").and_then(Value::as_array).is_some_and(|points| points.len() == 2);
+            let empty_replacements = params.get("replacements").and_then(Value::as_array).is_some_and(Vec::is_empty);
+            let no_via_moves = params.get("via_moves").and_then(Value::as_array).is_none_or(Vec::is_empty);
+            let no_layer_changes = params.get("layer_changes").and_then(Value::as_array).is_none_or(Vec::is_empty);
+            let no_extras = params.get("corner_radius_nm").is_none()
+                && params.get("round_joints").and_then(Value::as_bool) != Some(true)
+                && params.get("segment_widths_nm").is_none()
+                && params.get("merge_same_net").and_then(Value::as_bool) != Some(true)
+                && params.get("remove_loops").and_then(Value::as_bool) != Some(true);
+            if params.get("expected_revision").is_none()
+                || params.get("width_nm").is_none()
+                || !two_points
+                || !empty_replacements
+                || !no_via_moves
+                || !no_layer_changes
+                || !no_extras
+            {
+                let message = "Endpoint contacts require expected_revision, explicit width_nm, two points, empty replacements, \
+                    and no via moves, layer changes, rounding, segment widths, merge_same_net or remove_loops.";
+                return Err(CommandError::InvalidParams(message.into()));
+            }
         }
         if params["allow_copper_collisions"].as_bool() == Some(true) && (command != RESHAPE_TRACKS || params["mode"].as_str() != Some("highlight")) {
             return Err(CommandError::InvalidParams("Copper collision warnings require a connected Highlight collisions drag.".into()));
@@ -689,6 +723,22 @@ impl Session {
         let target = self.open_project()?.resolve_board(params.get("board").and_then(Value::as_str))?;
         let command = crate::command(command).ok_or_else(|| CommandError::Unknown(command.into()))?.id;
         Ok((command, target))
+    }
+
+    /// Synchronous headless adapter; the desktop dialog and live API schedule this same job.
+    pub(crate) fn edge_route_query(&self, params: &Value) -> Result<Value, CommandError> {
+        let mut job = self.prepare_copper_edit(PLAN_EDGE_ROUTE, params)?;
+        while !job.step(1024) {}
+        job.take_result()?.and_then(|edit| edit.report).ok_or_else(|| CommandError::Unavailable("Edge route validation did not finish.".into()))
+    }
+
+    /// Place an edge preview through normal add-tracks admission, preparing the final snapshot on the worker.
+    pub fn prepare_edge_placement(&self, placement: &Value) -> Result<CopperEditJob, CommandError> {
+        self.authorize_command(ADD_TRACKS)?;
+        if let Some(reason) = EDGE_ROUTE_UNAVAILABLE {
+            return Err(CommandError::Unavailable(reason.into()));
+        }
+        self.prepare_copper_edit(ADD_TRACKS, placement)
     }
 
     /// The session settings a copper job carries: deferred net reconciliation, the relation
@@ -1551,8 +1601,14 @@ impl CopperEditJob {
                 |disclosure| refuse_relation_loss(command, disclosure),
                 contacts,
             )?;
-            candidate = Some(Arc::new(prepared));
-            prepared_highest = Some(highest);
+            // Verify the same native edit for previews, but never export a committable
+            // candidate through a read-only command, even to the live host.
+            if self.command != PLAN_EDGE_ROUTE {
+                candidate = Some(Arc::new(prepared));
+                prepared_highest = Some(highest);
+            }
+        } else if self.command == PLAN_EDGE_ROUTE {
+            candidate = None;
         }
         if self.command == ESCAPE_PADS
             && let Some(project) = &candidate
@@ -1864,6 +1920,7 @@ impl CopperEditJob {
         if !matches!(
             self.command,
             ADD_TRACKS
+                | PLAN_EDGE_ROUTE
                 | ADD_VIA
                 | ADD_VIA_ARRAY
                 | MOVE_TRACKS
@@ -2238,6 +2295,14 @@ impl CopperEditJob {
                 self.relation_only_contacts = true;
             }
             0 => {
+                let operation = if self.command == PLAN_EDGE_ROUTE {
+                    let report = edge_proposal(&self.context.source, &self.params)?;
+                    self.params = Arc::new(report["edge_route_plan"]["placement"].clone());
+                    self.report = Some(report);
+                    ADD_TRACKS
+                } else {
+                    self.command
+                };
                 let (edit, query) = if let Some(mut pending) = self.rounding.take() {
                     let Some(query) = pending.1.step(budget)? else {
                         self.rounding = Some(pending);
@@ -2245,8 +2310,9 @@ impl CopperEditJob {
                     };
                     (pending.0, Some(query))
                 } else {
-                    if self.command == ADD_TRACKS {
-                        if self.params.get("round_joints").and_then(Value::as_bool) == Some(true)
+                    if operation == ADD_TRACKS {
+                        if self.command == ADD_TRACKS
+                            && self.params.get("round_joints").and_then(Value::as_bool) == Some(true)
                             && (self.joint_radius_nm().is_none() || !loop_flags(self.command, &self.params).0)
                         {
                             return Err(CommandError::InvalidParams("round_joints needs corner_radius_nm and remove_loops: true".into()));
@@ -2259,7 +2325,7 @@ impl CopperEditJob {
                     } else if self.command == super::bundle_route::ROUTE_BUNDLE {
                         super::bundle_route::candidate(&self.context.source, &self.params)?
                     } else {
-                        edit_candidate(&self.context.source.snapshot, self.command, &self.params, self.displacements.as_ref())?
+                        edit_candidate(&self.context.source.snapshot, operation, &self.params, self.displacements.as_ref())?
                     };
                     if self.command == ADD_TRACKS
                         && self.params.get("corner_radius_nm").and_then(Value::as_i64).is_some()
@@ -2280,13 +2346,15 @@ impl CopperEditJob {
                 self.displaced = displaced;
                 self.route = route;
                 let candidate = self.round_route(candidate, query)?;
-                self.report = report;
+                if self.command != PLAN_EDGE_ROUTE {
+                    self.report = report;
+                }
                 self.contact_check = contact_check;
                 self.replacement_origins = replacements;
                 self.first_segment_width_nm = first_segment_width_nm;
                 self.candidate = candidate.map(Arc::new);
                 if matches!(
-                    self.command,
+                    operation,
                     ADD_TRACKS | ADD_VIA | ADD_VIA_ARRAY | REPLACE_TRACK_PATH | super::pair_route::ROUTE_PAIR | super::bundle_route::ROUTE_BUNDLE
                 ) && let Some(candidate) = &self.candidate
                 {
@@ -2301,6 +2369,9 @@ impl CopperEditJob {
                     let view =
                         candidate.board_view(self.context.source.target).ok_or_else(|| CommandError::Unavailable("board unavailable".into()))?;
                     view.require_pad_group_drc_support().map_err(CommandError::Unavailable)?;
+                }
+                if self.command == PLAN_EDGE_ROUTE && (self.candidate.is_none() || self.added.is_empty()) {
+                    return Err(CommandError::InvalidParams("Edge route produced no track.".into()));
                 }
                 if self.candidate.is_none() {
                     // No-op and unchanged-copper results report no displacements, as on main.
@@ -2735,6 +2806,15 @@ impl CopperEditJob {
                     )?;
                     let validation = if self.command == crate::board::circular_guide::ROUTE_GUIDE && self.circular_prefix.is_some() {
                         validation.with_route_landing(param(&self.params, "to")?, param(&self.params, "layer")?, param(&self.params, "width_nm")?)
+                    } else if matches!(self.command, PLAN_EDGE_ROUTE | ADD_TRACKS)
+                        && self.params.get("endpoint_contacts").and_then(Value::as_bool) == Some(true)
+                    {
+                        let points: Vec<Point> = param(&self.params, "points")?;
+                        let width = self.first_segment_width_nm.ok_or_else(|| CommandError::Unavailable("Missing new route copper.".into()))?;
+                        if points.len() != 2 {
+                            return Err(CommandError::InvalidParams("Endpoint contacts require exactly two route points.".into()));
+                        }
+                        validation.with_route_landing(points[1], param(&self.params, "layer")?, width)
                     } else {
                         validation
                     };
@@ -2807,8 +2887,8 @@ impl CopperEditJob {
                 } else {
                     None
                 };
-                // A replacement dry run that passed regeneration and the final checks publishes nothing.
-                let keep = !self.is_replacement_dry_run();
+                // A replacement dry run or edge preview that passed regeneration and the final checks publishes nothing.
+                let keep = !self.is_replacement_dry_run() && self.command != PLAN_EDGE_ROUTE;
                 let project = Arc::new(finalize.project);
                 if self.command == ESCAPE_PADS {
                     self.escape_documents = Some(Box::new(crate::persistence::DocumentsEncoder::size_preflight(project.clone())));
@@ -2940,6 +3020,32 @@ pub(crate) mod tests {
         json!({"board":view(s).target.board,"layer":copper_layers(s)[0],"width_nm":250_000,
             "points":[{"x_nm":-20_000_000,"y_nm":-20_000_000},{"x_nm":-10_000_000,"y_nm":-20_000_000}],"expected_revision":s.revision()})
     }
+    /// Both edge entry points stop before creating work on the browser. Ordinary track
+    /// preparation remains available there; the native hosts still admit both edge jobs.
+    #[test]
+    fn edge_jobs_respect_host_support_without_affecting_ordinary_tracks() {
+        let mut s = routed_fixture();
+        let drawing = crate::board::drc::tests::outline_square(&mut s, -20, -20, 40);
+        let placement = params(&s);
+        let query = json!({"board":placement["board"],"expected_revision":s.revision(),"drawing":drawing,"edge_index":0,
+            "from":{"x_nm":-10000000,"y_nm":-20000000},"to":{"x_nm":0,"y_nm":-20000000},"side":"right",
+            "layer":placement["layer"],"width_nm":200000,"offset_nm":500000});
+        assert!(!Session::default().available(PLAN_EDGE_ROUTE));
+        assert_eq!(s.available(PLAN_EDGE_ROUTE), EDGE_ROUTE_UNAVAILABLE.is_none());
+        let before = s.snapshot().unwrap();
+        let history = (s.revision(), s.undo.len(), s.redo.len());
+        for job in [s.prepare_copper_edit(PLAN_EDGE_ROUTE, &query), s.prepare_edge_placement(&placement)] {
+            if cfg!(all(target_arch = "wasm32", target_os = "unknown")) {
+                assert!(matches!(job, Err(CommandError::Unavailable(message)) if message.contains("unavailable in the browser")));
+            } else {
+                assert!(job.is_ok());
+            }
+        }
+        assert!(s.prepare_copper_edit(ADD_TRACKS, &placement).is_ok());
+        assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
+        assert_eq!((s.revision(), s.undo.len(), s.redo.len()), history);
+    }
+
     /// Drain with an intentionally small budget to exercise every yield boundary.
     fn finish(mut job: CopperEditJob) -> PreparedCopperEdit {
         let mut n = 0;

@@ -4666,6 +4666,41 @@ mod copper_tests {
         assert!(!app.remote_copper.queue.busy());
     }
 
+    /// A live edge preview must enter the cancellable scheduler, never execute on admission.
+    #[test]
+    fn edge_preview_is_deferred_and_disconnect_discards_it() {
+        use pcbcraft_engine::{ADD_DRAWING, board::route::PLAN_EDGE_ROUTE};
+        let (mut app, ctx, copper) = fixture();
+        let p = |x_nm: i64, y_nm: i64| json!({"x_nm":x_nm,"y_nm":y_nm});
+        let outline =
+            app.session.project().unwrap().boards().next().unwrap().layers().into_iter().find(|l| l.purpose == LayerPurpose::Outline).unwrap().id;
+        app.session.apply(ADD_DRAWING, &json!({"layer":outline,"closed":true,"expected_revision":app.session.revision(),"points":[p(0,0),p(20_000_000,0),p(20_000_000,20_000_000),p(0,20_000_000)]})).unwrap();
+        let before = app.session.snapshot().unwrap();
+        let revision = app.session.revision();
+        let drawing = before.boards().next().unwrap().drawings()[0].id;
+        let params = json!({"board":copper["params"]["params"]["board"],"drawing":drawing,"edge_index":0,"layer":copper["params"]["params"]["layer"],
+            "width_nm":200_000,"offset_nm":500_000,"side":"right","from":p(2_000_000,0),"to":p(18_000_000,0),"expected_revision":revision});
+        let body = json!({"method":"engine.execute","params":{"command":PLAN_EDGE_ROUTE,"params":params,"inspect":false}});
+        assert!(app.defer_copper(&body));
+        let (r, reply, authority) = request(&app, body.clone());
+        app.start_remote_copper(&ctx, r, false);
+        assert!(app.remote_copper.queue.busy());
+        assert_eq!(reply.try_recv(), Err(mpsc::TryRecvError::Empty));
+        authority.cancel();
+        for _ in 0..100 {
+            app.poll_remote_copper(&ctx);
+        }
+        assert_eq!(reply.try_recv().unwrap()["code"], "cancelled");
+        let (r, reply, _) = request(&app, body);
+        app.start_remote_copper(&ctx, r, false);
+        for _ in 0..100 {
+            app.poll_remote_copper(&ctx);
+        }
+        assert_eq!(reply.try_recv().unwrap()["result"], app.session.execute(PLAN_EDGE_ROUTE, &params).unwrap());
+        assert_eq!(app.session.revision(), revision);
+        assert!(Arc::ptr_eq(&before, &app.session.snapshot().unwrap()));
+    }
+
     /// A live via array publishes all sites in one undoable revision, but a stale snapshot or
     /// canceled client cannot publish any part of the array.
     #[test]

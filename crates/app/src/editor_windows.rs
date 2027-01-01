@@ -670,6 +670,9 @@ impl PcbApp {
             Dialog::WireCleanup(edit) => {
                 self.views.bind(edit.source.view());
             }
+            Dialog::BoardEdgeRoute(draft) => {
+                self.views.bind(draft.source.view());
+            }
             Dialog::DetachBranch(edit) => {
                 self.views.bind(edit.source.view());
             }

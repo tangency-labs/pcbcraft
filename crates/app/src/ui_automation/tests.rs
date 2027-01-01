@@ -4198,6 +4198,122 @@ fn named_catalog_refuses_unavailable_parts_without_changing_history() {
     assert!(std::sync::Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
 }
 
+/// Follow Board Edge opens from the Route menu, publishes stable control handles, keeps Place
+/// disabled without a valid preview, cancels cleanly, and places one undoable track.
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+#[test]
+fn named_board_edge_route_previews_cancels_and_places_one_track() {
+    use pcbcraft_engine::{
+        ADD_DRAWING, INITIALIZE_BOARD_SETUP,
+        board::setup::{LayerPurpose, Side},
+        persistence::encode_documents,
+        schematic::Point,
+    };
+    let mut h = ready_board();
+    let revision = h.state().session.revision();
+    h.state_mut()
+        .session
+        .apply(INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"resolve_existing_footprints":true,"expected_revision":revision}))
+        .unwrap();
+    h.run();
+    let (outline_layer, front_copper) = {
+        let board = h.state().session.project().unwrap().boards().next().unwrap();
+        let layers = board.layers();
+        let outline = layers.iter().find(|l| l.purpose == LayerPurpose::Outline).unwrap().id;
+        let front = layers.iter().find(|l| l.purpose == LayerPurpose::Copper && l.side == Some(Side::Front)).unwrap().id;
+        (outline, front)
+    };
+    let p = |x_nm, y_nm| Point { x_nm, y_nm };
+    let revision = h.state().session.revision();
+    h.state_mut()
+        .session
+        .apply(
+            ADD_DRAWING,
+            &json!({"layer":outline_layer,"closed":true,
+                "points":[p(-20_000_000,-20_000_000),p(20_000_000,-20_000_000),p(20_000_000,20_000_000),p(-20_000_000,20_000_000)],
+                "expected_revision":revision}),
+        )
+        .unwrap();
+    h.state_mut().views.active.board.active_layer = Some(front_copper.to_string());
+    h.run();
+    let drawing_id = h.state().session.project().unwrap().boards().next().unwrap().drawings()[0].id;
+    let revision = h.state().session.revision();
+    let before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+
+    click_handle(&mut h, "tab:Layout");
+    click_handle(&mut h, "toolbar:Route:menu");
+    click_handle(&mut h, "toolbar:Route:menu:Follow Board Edge");
+
+    let handles = command(&mut h, "ui.handles", json!({"window":0,"prefix":"board_edge_route:"})).unwrap();
+    let names: Vec<&str> = handles["handles"].as_array().unwrap().iter().filter_map(|t| t["name"].as_str()).collect();
+    for expected in [
+        "board_edge_route:outline",
+        "board_edge_route:edge",
+        "board_edge_route:side:left",
+        "board_edge_route:side:right",
+        "board_edge_route:from",
+        "board_edge_route:to",
+        "board_edge_route:width",
+        "board_edge_route:offset",
+    ] {
+        assert!(names.contains(&expected), "missing {expected} in {names:?}");
+    }
+    assert!(command(&mut h, "ui.at", json!({"window":0,"handle":"button:Place edge route"})).unwrap_err().contains("disabled"));
+
+    click_handle(&mut h, "board_edge_route:outline");
+    click_handle(&mut h, &format!("board_edge_route:outline:{drawing_id}"));
+    click_handle(&mut h, "board_edge_route:side:left");
+    click_handle(&mut h, "button:Preview edge route");
+    for _ in 0..60 {
+        h.step();
+    }
+    h.run();
+    assert!(command(&mut h, "ui.at", json!({"window":0,"handle":"button:Place edge route"})).unwrap_err().contains("disabled"));
+    assert_eq!(h.state().session.revision(), revision);
+
+    click_handle(&mut h, "board_edge_route:side:right");
+    click_handle(&mut h, "button:Preview edge route");
+    for _ in 0..60 {
+        if h.query_by_label("Preview gap: 500000.000 nm").is_some() {
+            break;
+        }
+        h.step();
+    }
+    h.run();
+    assert!(command(&mut h, "ui.at", json!({"window":0,"handle":"button:Place edge route"})).is_ok());
+    click_handle(&mut h, "button:Cancel");
+    assert!(matches!(h.state().dialog, crate::Dialog::None));
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+
+    click_handle(&mut h, "toolbar:Route:menu");
+    click_handle(&mut h, "toolbar:Route:menu:Follow Board Edge");
+    click_handle(&mut h, "button:Preview edge route");
+    for _ in 0..60 {
+        if h.query_by_label("Preview gap: 500000.000 nm").is_some() {
+            break;
+        }
+        h.step();
+    }
+    h.run();
+    click_handle(&mut h, "button:Place edge route");
+    for _ in 0..60 {
+        if h.state().session.revision() != revision {
+            break;
+        }
+        h.step();
+    }
+    h.run();
+    assert!(matches!(h.state().dialog, crate::Dialog::None));
+    let b = h.state().session.project().unwrap().boards().next().unwrap();
+    assert_eq!(b.tracks().len(), 1);
+    let track = &b.tracks()[0];
+    let center_y = -20_000_000 + 500_000 + (track.width_nm + 1) / 2;
+    assert_eq!((track.start, track.end), (p(-16_000_000, center_y), p(16_000_000, center_y)));
+    command(&mut h, "ui.key", json!({"window":0,"key":"Z","modifiers":{"command":true}})).unwrap();
+    assert_eq!(finish(&mut h)["state"], "completed");
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+}
+
 /// Home's recovery entry and the startup recovery modal expose stable targets for listing,
 /// confirmation, discard, pagination and recovery without duplicate row handles.
 #[test]

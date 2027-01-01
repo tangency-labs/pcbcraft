@@ -1715,6 +1715,7 @@ const EXCLUSIONS: &[(&str, &[&str])] = &[
             "pcb.escape_pads",
             "pcb.fence_route",
             "pcb.move_tracks",
+            "pcb.plan_edge_route",
             "pcb.reshape_tracks",
             "pcb.set_arc_tracks",
             "pcb.set_track_width",

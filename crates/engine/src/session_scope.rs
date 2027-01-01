@@ -138,6 +138,7 @@ pub fn is_read_command(id: &str) -> bool {
             | board::impedance::ESTIMATE_IMPEDANCE
             | board::impedance::SOLVE_ROUTED_NET
             | board::route::PLAN_ROUTE
+            | board::route::PLAN_EDGE_ROUTE
             | board::route_quality::ROUTE_QUALITY
             | board::fill::INSPECT_FILL
             | CHECK_DESIGN

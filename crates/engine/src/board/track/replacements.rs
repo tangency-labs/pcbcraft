@@ -143,6 +143,7 @@ pub(super) struct Validation {
     changed: BTreeSet<Uuid>,
     origin: Option<(Point, Uuid, i64)>,
     route_landing: Option<(Point, Uuid, i64)>,
+    endpoint_contacts: bool,
     /// Request-local edge authority, resolved only when a changed contour reaches its edge check.
     outline: Option<crate::board::drc::Outline>,
     joints: BTreeSet<Uuid>,
@@ -184,7 +185,7 @@ pub(super) struct CandidateGeometry {
 }
 
 impl Validation {
-    /// The enclosing circular command owns this landing and activates per-operand source
+    /// The enclosing command owns this landing and activates per-operand source
     /// contact permissions while preserving the route's internal joints.
     pub(super) fn with_route_landing(mut self, at: Point, layer: Uuid, width: i64) -> Self {
         self.route_landing = Some((at, layer, width));
@@ -286,6 +287,7 @@ impl Validation {
             changed,
             origin,
             route_landing: None,
+            endpoint_contacts: params["endpoint_contacts"].as_bool() == Some(true),
             outline: None,
             joints,
             drag_ends,
@@ -460,9 +462,9 @@ impl Validation {
                             && object.contour.touches(&point)
                             && other.contour.touches(&point)
                     });
-                let circular_contact = self.circular_operand_contact(query, index, decision.second);
-                let unauthorized_circular_touch = circular_contact == Some(false) && decision.touches;
-                let exempt = if let Some(allowed) = circular_contact {
+                let route_contact = self.route_operand_contact(query, index, decision.second, decision.clearance_nm as f64);
+                let unauthorized_touch = route_contact == Some(false) && decision.touches;
+                let exempt = if let Some(allowed) = route_contact {
                     allowed
                 } else if retained_only {
                     needs_clearance && self.preserves_local_contact(&source, query, index, decision.second, decision.clearance_nm as f64)
@@ -470,7 +472,7 @@ impl Validation {
                     same_net || same_island || explicit_landing
                 };
                 let tie_bridge = self.final_geometry.is_tie_bridge(decision.second);
-                let violates = unauthorized_circular_touch
+                let violates = unauthorized_touch
                     || if tie_bridge {
                         // The disposable query retains original intent for displacement checks.
                         // Bridge contact instead needs the independently resolved final copper.
@@ -570,10 +572,11 @@ impl Validation {
         Ok(true)
     }
 
-    /// New circular-route copper retains class intent without inheriting permission to touch
-    /// an entire source island. Each operand must meet a picked endpoint itself. Internal
-    /// prefix/lead/arc joints keep the existing new-copper policy, including layer-change vias.
-    fn circular_operand_contact(&self, query: &ClearanceQuery, a: usize, b: usize) -> Option<bool> {
+    /// New circular-route and straight-edge copper retain class intent without inheriting
+    /// permission to touch an entire source island. Each operand must meet a picked endpoint
+    /// itself. Internal prefix/lead/arc joints keep the existing new-copper policy, including
+    /// layer-change vias.
+    fn route_operand_contact(&self, query: &ClearanceQuery, a: usize, b: usize, clearance: f64) -> Option<bool> {
         self.route_landing?;
         let (left, right) = (&query.objects()[a], &query.objects()[b]);
         let endpoints = |object: &Object| {
@@ -589,7 +592,7 @@ impl Validation {
             (Some(_), Some(_)) => None,
             (None, None) => None,
             (aa, _) => {
-                let new = if aa.is_none() { left } else { right };
+                let (new, old) = if aa.is_none() { (left, right) } else { (right, left) };
                 Some(
                     !left.mechanical
                         && !right.mechanical
@@ -601,6 +604,7 @@ impl Validation {
                                 && right.layers.contains(&layer)
                                 && left.contour.touches(&point)
                                 && right.contour.touches(&point)
+                                && (!self.endpoint_contacts || local_endpoint_contact(&new.contour, old, at, clearance))
                         }),
                 )
             }
@@ -938,6 +942,293 @@ fn within_contact(shape: &PadContour, other: &PadContour, original: &PadContour,
     let at =
         |t: f64| Point { x_nm: a.x_nm + ((b.x_nm - a.x_nm) as f64 * t).round() as i64, y_nm: a.y_nm + ((b.y_nm - a.y_nm) as f64 * t).round() as i64 };
     local_departure(shape, other, &PadContour::capsule(at(start), at(end), 0.), clearance)
+}
+
+/// True when two straight centerlines are collinear and share a positive-length span.
+fn collinear_overlap([a, b]: [Point; 2], [c, d]: [Point; 2]) -> bool {
+    let (vx, vy) = (b.x_nm as i128 - a.x_nm as i128, b.y_nm as i128 - a.y_nm as i128);
+    let len_sq = vx * vx + vy * vy;
+    if len_sq == 0 {
+        return false;
+    }
+    let cross = |p: Point| vx * (p.y_nm as i128 - a.y_nm as i128) - vy * (p.x_nm as i128 - a.x_nm as i128);
+    if cross(c) != 0 || cross(d) != 0 {
+        return false;
+    }
+    let proj = |p: Point| vx * (p.x_nm as i128 - a.x_nm as i128) + vy * (p.y_nm as i128 - a.y_nm as i128);
+    let (tc, td) = (proj(c), proj(d));
+    tc.min(td).max(0) < tc.max(td).min(len_sq)
+}
+
+/// Unclipped line-parameter roots where `a + t*d` lies within `radius` of `center`.
+fn line_disk_roots(a: (f64, f64), d: (f64, f64), len_sq: f64, center: (f64, f64), radius: f64) -> Option<(f64, f64)> {
+    let (fx, fy) = (a.0 - center.0, a.1 - center.1);
+    // A quadratic discriminant loses the small clearance margin at a distant
+    // tangency. Use the perpendicular foot and half chord, as in ArcGeometry.
+    let foot = -(fx * d.0 + fy * d.1) / len_sq;
+    let h = d.0.mul_add(foot, fx).hypot(d.1.mul_add(foot, fy));
+    if h > radius {
+        return None;
+    }
+    let half = ((radius - h) * (radius + h)).sqrt() / len_sq.sqrt();
+    Some((foot - half, foot + half))
+}
+
+/// Closed-form interval of `t in [0, 1]` where `a + t*d` lies within `radius` of `center`.
+fn segment_disk_interval(a: (f64, f64), d: (f64, f64), len_sq: f64, center: (f64, f64), radius: f64) -> Option<(f64, f64)> {
+    let (raw_lo, raw_hi) = line_disk_roots(a, d, len_sq, center, radius)?;
+    let (lo, hi) = (raw_lo.max(0.), raw_hi.min(1.));
+    (lo <= hi).then_some((lo, hi))
+}
+
+enum IntervalKind {
+    Contact,
+    ClearanceViolation,
+}
+
+/// Verify every component is attached to `t = 0` or an independently authorized
+/// `t = 1`. Clearance violations are open: two spans meeting only at a point
+/// exactly at minimum clearance are separate. Copper contact includes tangency.
+fn intervals_attached_to_endpoints(mut intervals: Vec<(f64, f64)>, end_authorized: bool, kind: IntervalKind) -> bool {
+    let overlaps = |lo, hi| match kind {
+        // Arc radii already include the physical tolerance. Slack in t would
+        // bridge a real inner-disk gap just by extending the far end of the leg.
+        IntervalKind::Contact => lo <= hi,
+        IntervalKind::ClearanceViolation => lo < hi,
+    };
+    intervals.sort_by(|x, y| x.0.total_cmp(&y.0).then_with(|| x.1.total_cmp(&y.1)));
+    let mut merged: Vec<(f64, f64)> = Vec::with_capacity(intervals.len());
+    for (lo, hi) in intervals {
+        if let Some(last) = merged.last_mut()
+            && overlaps(lo, last.1)
+        {
+            last.1 = last.1.max(hi);
+        } else {
+            merged.push((lo, hi));
+        }
+    }
+    // Intervals are clipped to the leg, so an attached component reaches its endpoint exactly.
+    merged.into_iter().all(|(lo, hi)| lo <= 0. || (end_authorized && hi >= 1.))
+}
+
+/// Return true only when `regions` is a single hole-free, provably convex
+/// line/arc loop (so any straight segment touching it at an endpoint has one
+/// connected contact and clearance-violation interval).
+fn is_convex_region(regions: &pcbcraft_geometry::planar::Regions) -> bool {
+    use pcbcraft_geometry::planar::Edge;
+    use std::f64::consts::{PI, TAU};
+
+    let Ok(boundaries) = regions.boundaries() else { return false };
+    let [boundary] = boundaries.as_slice() else { return false };
+    if !boundary.holes.is_empty() || boundary.outer.is_empty() {
+        return false;
+    }
+    let start_of = |edge: &Edge| match *edge {
+        Edge::Line { start_nm } | Edge::Arc { start_nm, .. } => start_nm,
+    };
+    let n = boundary.outer.len();
+    let mut tangents = Vec::with_capacity(n);
+    let mut total_turn = 0.0_f64;
+    for (i, edge) in boundary.outer.iter().enumerate() {
+        let next = start_of(&boundary.outer[(i + 1) % n]);
+        match *edge {
+            Edge::Line { start_nm } => {
+                let (dx, dy) = (next[0] - start_nm[0], next[1] - start_nm[1]);
+                let len = dx.hypot(dy);
+                if !len.is_finite() || len <= 0.0 {
+                    return false;
+                }
+                let t = (dx / len, dy / len);
+                tangents.push((t, t, false));
+            }
+            Edge::Arc { start_nm, center_nm, radius_nm, sweep_rad } => {
+                if !radius_nm.is_finite() || radius_nm <= 0.0 || !sweep_rad.is_finite() || sweep_rad <= 0.0 || sweep_rad > TAU + 1e-6 {
+                    return false;
+                }
+                let (rx, ry) = (start_nm[0] - center_nm[0], start_nm[1] - center_nm[1]);
+                let rlen = rx.hypot(ry);
+                if !rlen.is_finite() || rlen <= 0.0 {
+                    return false;
+                }
+                let t_in = (-ry / rlen, rx / rlen);
+                let (s, c) = sweep_rad.sin_cos();
+                let t_out = (t_in.0 * c - t_in.1 * s, t_in.0 * s + t_in.1 * c);
+                total_turn += sweep_rad;
+                tangents.push((t_in, t_out, true));
+            }
+        }
+    }
+    for i in 0..n {
+        let (_, a, a_arc) = tangents[i];
+        let (b, _, b_arc) = tangents[(i + 1) % n];
+        let cross = a.0 * b.1 - a.1 * b.0;
+        let dot = a.0 * b.0 + a.1 * b.1;
+        let turn = cross.atan2(dot);
+        if !turn.is_finite() || turn >= PI - 1e-9 {
+            return false;
+        }
+        if a_arc || b_arc {
+            if turn < -1e-9 {
+                return false;
+            }
+        } else if cross < 0.0 || turn < 0.0 {
+            return false;
+        }
+        total_turn += turn.max(0.0);
+    }
+    (total_turn - TAU).abs() <= 1e-4
+}
+
+/// Verify that an authorized straight-edge endpoint contact does not excuse a
+/// disconnected mid-span crossing of a track, concave polygon pad, or compound land.
+fn local_endpoint_contact(shape: &PadContour, old: &Object, at: Point, clearance: f64) -> bool {
+    if old.kind == ObjectKind::Track {
+        return local_track_joint(shape, &old.contour, at, clearance);
+    }
+    if old.contour.rounded_core().is_some() {
+        return true;
+    }
+    if let Some(regions) = old.contour.resolved_regions() {
+        return is_convex_region(regions);
+    }
+    if old.contour.arc_geometry().is_some() {
+        return false;
+    }
+    let Some([a, b]) = shape.track_centerline() else { return false };
+    let end = if a == at { b } else { a };
+    let end_authorized = old.contour.touches(&PadContour::capsule(end, end, 0.));
+    // Clearance can bridge a notch that physically separates two contacts.
+    // Check actual copper first, then look for any detached clearance violations.
+    let attached = |gap, kind| {
+        let intervals = old.contour.polygon_proximity_intervals([at, end], shape.radius, gap);
+        intervals_attached_to_endpoints(intervals, end_authorized, kind)
+    };
+    attached(0., IntervalKind::Contact) && (clearance == 0. || attached(clearance, IntervalKind::ClearanceViolation))
+}
+
+/// Intersect the leg with the sweep's annulus and three endpoint disks.
+/// Copper contact includes tangency; a clearance violation excludes equality,
+/// using the same numerical tolerance as `Contour::clearance_gap`.
+fn arc_proximity_attached_to_endpoints(
+    arc: &crate::board::arc::geometry::ArcGeometry,
+    at: Point,
+    end: Point,
+    track_radius: f64,
+    clearance: f64,
+    end_authorized: bool,
+) -> bool {
+    use crate::board::arc::geometry::CONTACT_TOLERANCE_NM;
+    let strict = clearance > 0.;
+    let copper = track_radius + arc.half_width();
+    let contact_radius = if strict { copper + clearance - CONTACT_TOLERANCE_NM } else { copper + CONTACT_TOLERANCE_NM };
+    let a = (at.x_nm as f64, at.y_nm as f64);
+    let d = ((end.x_nm - at.x_nm) as f64, (end.y_nm - at.y_nm) as f64);
+    let len_sq = d.0 * d.0 + d.1 * d.1;
+    if len_sq == 0. {
+        return true;
+    }
+    let mut intervals = Vec::with_capacity(10);
+    for cap in [arc.start(), arc.circular_end(), arc.end()] {
+        if let Some(span) = segment_disk_interval(a, d, len_sq, cap, contact_radius) {
+            intervals.push(span);
+        }
+    }
+    let center = arc.center();
+    let radius = arc.radius();
+    if let Some((o_lo, o_hi)) = segment_disk_interval(a, d, len_sq, center, radius + contact_radius) {
+        let mut annulus = Vec::with_capacity(2);
+        // A tangent to the inner circle separates two strict violations at
+        // equality, but does not disconnect closed copper contact.
+        if radius >= contact_radius
+            && let Some((raw_i_lo, raw_i_hi)) = line_disk_roots(a, d, len_sq, center, radius - contact_radius)
+            && (strict || raw_i_lo < raw_i_hi)
+        {
+            if o_lo <= raw_i_lo {
+                annulus.push((o_lo, o_hi.min(raw_i_lo)));
+            }
+            if raw_i_hi <= o_hi {
+                annulus.push((o_lo.max(raw_i_hi), o_hi));
+            }
+        } else {
+            annulus.push((o_lo, o_hi));
+        }
+        let end_angle = (arc.circular_end().1 - center.1).atan2(arc.circular_end().0 - center.0);
+        let mut splits = Vec::with_capacity(5);
+        for (lo, hi) in annulus {
+            splits.clear();
+            splits.push(lo);
+            splits.push(hi);
+            let tc = -((a.0 - center.0) * d.0 + (a.1 - center.1) * d.1) / len_sq;
+            if lo < tc && tc < hi {
+                splits.push(tc);
+            }
+            for angle in [arc.start_angle(), end_angle] {
+                let (nx, ny) = (-angle.sin(), angle.cos());
+                let denom = d.0 * nx + d.1 * ny;
+                if denom.abs() > 1e-12 {
+                    let t = -((a.0 - center.0) * nx + (a.1 - center.1) * ny) / denom;
+                    if lo < t && t < hi {
+                        splits.push(t);
+                    }
+                }
+            }
+            splits.sort_by(f64::total_cmp);
+            let first = intervals.len();
+            for pair in splits.windows(2) {
+                let mid = 0.5 * (pair[0] + pair[1]);
+                let (px, py) = (a.0 + mid * d.0 - center.0, a.1 + mid * d.1 - center.1);
+                if px.hypot(py) <= 1e-9 || arc.contains_angle(py.atan2(px)) {
+                    // Ray and foot splits within one annulus piece are not
+                    // clearance boundaries. Rejoin them before the strict union.
+                    if let Some(last) = intervals[first..].last_mut()
+                        && last.1 == pair[0]
+                    {
+                        last.1 = pair[1];
+                    } else {
+                        intervals.push((pair[0], pair[1]));
+                    }
+                }
+            }
+        }
+    }
+    if strict {
+        intervals.retain(|(lo, hi)| lo < hi);
+        intervals_attached_to_endpoints(intervals, end_authorized, IntervalKind::ClearanceViolation)
+    } else {
+        intervals_attached_to_endpoints(intervals, end_authorized, IntervalKind::Contact)
+    }
+}
+
+/// A legal endpoint joint must not authorize a second crossing of the same source
+/// track or collinear backtracking. Establish that actual contact stays attached
+/// to authorized endpoints, then check clearance beyond the departure envelope.
+fn local_track_joint(shape: &PadContour, other: &PadContour, at: Point, clearance: f64) -> bool {
+    let Some([a, b]) = shape.track_centerline() else { return false };
+    let Some(arc) = other.arc_geometry() else {
+        if other.track_centerline().is_some_and(|leg| collinear_overlap([a, b], leg)) {
+            return false;
+        }
+        return local_departure(shape, other, &PadContour::capsule(at, at, 0.), clearance);
+    };
+    let end = if a == at { b } else { a };
+    let end_authorized = other.touches(&PadContour::capsule(end, end, 0.));
+    // Clearance can bridge two contacts, or the arc can return within clearance
+    // without touching again. Check both before clipping either departure.
+    let attached = |gap| arc_proximity_attached_to_endpoints(arc, at, end, shape.radius, gap, end_authorized);
+    if !attached(0.) || (clearance > 0. && !attached(clearance)) {
+        return false;
+    }
+    let (dx, dy) = ((end.x_nm - at.x_nm) as f64, (end.y_nm - at.y_nm) as f64);
+    let length = dx.hypot(dy);
+    let reach = (shape.radius + other.radius + clearance) * std::f64::consts::SQRT_2;
+    // Both ends may independently land on this arc.
+    let stop = if end_authorized { length - reach } else { length };
+    if stop <= reach {
+        return true;
+    }
+    let point = |d: f64| (at.x_nm as f64 + dx * d / length, at.y_nm as f64 + dy * d / length);
+    let gap = arc.distance_to_segment_f64(point(reach), point(stop)) - shape.radius - other.radius;
+    other.clearance_gap(shape, gap, 0.) > 0. && other.clearance_gap(shape, gap, clearance) >= clearance
 }
 
 /// The clearance interval on a leg must fit inside the contact region, with

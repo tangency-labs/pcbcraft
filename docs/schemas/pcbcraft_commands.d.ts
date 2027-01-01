@@ -1957,6 +1957,7 @@ export interface CommandSignatures {
     "board"?: string;
     "corner_radius_nm"?: number;
     "dry_run"?: boolean;
+    "endpoint_contacts"?: boolean;
     "expected_revision": number;
     "layer": string;
     "layer_changes"?: Array<{
@@ -3832,6 +3833,24 @@ export interface CommandSignatures {
     "board"?: string;
     "footprints"?: Array<string>;
     "limit"?: number;
+  }): unknown;
+  "pcb.plan_edge_route"(options: {
+    "board": string;
+    "drawing": string;
+    "edge_index": number;
+    "expected_revision": number;
+    "from": {
+      "x_nm": number;
+      "y_nm": number;
+    };
+    "layer": string;
+    "offset_nm": number;
+    "side": ("left" | "right");
+    "to": {
+      "x_nm": number;
+      "y_nm": number;
+    };
+    "width_nm": number;
   }): unknown;
   "pcb.plan_route"(options: {
     "board"?: string;
