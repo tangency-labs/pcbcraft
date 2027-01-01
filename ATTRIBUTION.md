@@ -940,15 +940,19 @@ leave-wiring-in-place behavior follow the published [KiCad 9 Schematic Editor ma
 The shortcut routing and tests are original upstream code; no KiCad
 implementation source or artwork was used.
 
-## Chip land pattern presets
+## Land pattern presets
 
-`libraries/land-pattern-presets/chip.json` is original data under MIT OR Apache-2.0.
-Its dimension limits are facts read from two manufacturer documents:
+The files in `libraries/land-pattern-presets` are original data under MIT OR Apache-2.0.
+The dimension limits in `chip.json` are facts read from two manufacturer documents:
 Panasonic's *Fixed Resistors* products catalog, 2026.12 (printed page 7: ERJ2G, ERJ3G
 and ERJ6G; page 43: ERJP08), and Yageo's X5R 4 V to 50 V general purpose and high
 capacitance data sheet, V.32, September 16, 2026 (page 3, Table 1: dimension codes CB, DB,
-EA and FB). Each preset records its document, edition, page and table row. No
-manufacturer artwork or PDF, EDA library value or IPC dimension table was used; the
+EA and FB). Those in `gull-wing.json` are facts read from package drawings by Texas
+Instruments (D0008A, D0014A, DW0016A, PW0014A, PW0016A and PW0020A, in the LM358, SN74HC00,
+SN74HC595 and SN74HC245 data sheets) and onsemi (98ASB42566B issue M, 98AON34321E issue B
+and 98ASB14888C issue W). Three limits of `soic-16` are calculated from that drawing's basic
+dimensions and profile tolerances. Each preset records its document, edition, page and table
+row or drawing. No manufacturer artwork or PDF, EDA library value or IPC dimension table was used; the
 manufacturers' documents retain their own rights.
 
 ## Original starter SMD footprints and NPN symbol

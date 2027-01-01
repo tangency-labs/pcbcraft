@@ -8138,7 +8138,9 @@ fn land_pattern_footprint_generation_is_shared_by_headless_read_only_and_live_mc
         "params": {"preset": preset, "footprint": {"id": "r-0603-preset", "name": "R 0603 preset"}},
         "inspect": false
     });
-    for request in [&list, &from_preset] {
+    let mut from_gull_wing_preset = from_preset.clone();
+    from_gull_wing_preset["params"]["preset"]["id"] = json!("tssop-14");
+    for request in [&list, &from_preset, &from_gull_wing_preset] {
         let reply = call(&mut headless_server, "execute", request.clone());
         assert_ne!(reply["isError"], true, "{reply}");
         let reader_reply = call(&mut reader_server, "execute", request.clone());
