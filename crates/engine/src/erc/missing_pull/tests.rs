@@ -754,9 +754,15 @@ fn pull_resistance_range_opt_in_and_value_checks() {
     let far = pin_position(&session, None, &resistor, 1);
     place_rail(&mut session, "vcc", far, None);
 
+    let set_value = |session: &mut Session, symbol: &str, value: &str| {
+        let project = session.project().unwrap();
+        let sym = project.symbols().iter().find(|s| s.id() == symbol).unwrap();
+        let reference = project.components().find(|c| c.ordinal == sym.component).unwrap().reference().to_owned();
+        apply(session, crate::SET_SYMBOL_FIELDS, json!({"symbol": symbol, "reference": reference, "value": value}));
+    };
+
     // 47 kOhm is outside 1 kOhm to 10 kOhm.
-    let component_id = session.project().unwrap().symbols().iter().find(|s| s.id() == resistor).unwrap().component;
-    apply(&mut session, crate::SET_COMPONENT_VALUE, json!({"component": format!("component-{component_id}"), "value": "47k"}));
+    set_value(&mut session, &resistor, "47k");
     let out = current(&session);
     assert_eq!(out.findings.len(), 0);
     assert_eq!(out.range_findings.len(), 1);
@@ -782,14 +788,14 @@ fn pull_resistance_range_opt_in_and_value_checks() {
     let waived = erc::run(session.project().unwrap(), session.revision());
     assert_eq!(waived.missing_pull().unwrap().total_findings, 0);
     assert_eq!(waived.waived.len(), 1);
-    apply(&mut session, crate::SET_COMPONENT_VALUE, json!({"component": format!("component-{component_id}"), "value": "100k"}));
+    set_value(&mut session, &resistor, "100k");
     let stale = erc::run(session.project().unwrap(), session.revision());
     assert_eq!(stale.missing_pull().unwrap().range_findings.len(), 1);
     assert_eq!(stale.stale_waivers.len(), 1);
     assert_eq!(stale.stale_waivers[0].status, erc::waivers::Stale::Changed);
 
     // 4.7 kOhm is within 1 kOhm to 10 kOhm and passes.
-    apply(&mut session, crate::SET_COMPONENT_VALUE, json!({"component": format!("component-{component_id}"), "value": "4.7k"}));
+    set_value(&mut session, &resistor, "4.7k");
     let ok = current(&session);
     assert_eq!(ok.total_findings, 0);
 
@@ -798,7 +804,7 @@ fn pull_resistance_range_opt_in_and_value_checks() {
     assert_eq!(current(&session).range_findings.len(), 1);
 
     // Unparseable resistor value on a ranged pin is reported clearly.
-    apply(&mut session, crate::SET_COMPONENT_VALUE, json!({"component": format!("component-{component_id}"), "value": "TBD"}));
+    set_value(&mut session, &resistor, "TBD");
     let bad = current(&session);
     assert_eq!(bad.range_findings.len(), 1);
     assert_eq!(bad.range_findings[0].issue, RangeIssue::UnparseableValue);
@@ -812,8 +818,7 @@ fn pull_resistance_range_opt_in_and_value_checks() {
         connect(&mut s, &plain, "1", &r, "1");
         let far = pin_position(&s, None, &r, 1);
         place_rail(&mut s, "vcc", far, None);
-        let cid = s.project().unwrap().symbols().iter().find(|sym| sym.id() == r).unwrap().component;
-        apply(&mut s, crate::SET_COMPONENT_VALUE, json!({"component": format!("component-{cid}"), "value": value}));
+        set_value(&mut s, &r, value);
         assert_eq!(current(&s).total_findings, 0, "unranged pin should not warn for {value}");
     }
 }
