@@ -31,12 +31,13 @@ it can extend outside the tag. The contact, attached wires and tag stay put.
 ![Properties for LABEL_B with the bottom-right anchor selected](../book/images/net-labels/Properties.png)
 
 With nothing selected, open **Properties → Net labels (project) → Text clearance**.
-Choose 0% to 25% of the text height in 5% steps. The default is 10%.
+Choose a physical gap from 0 to 0.635 mm in 0.0635 mm steps. The default is
+0.508 mm (20 mil), matching the main-branch contact spacing.
 One change applies to every sheet, [PDF export](../manufacturing/schematic-pdf.md)
 and [wire cleanup](wire-cleanup.md). Undo restores the previous value.
 The gap applies on each non-centred axis of a grid-aligned label. Existing
 automatic placement stays the same. Saving a non-default value requires
-[project/91](../formats/native-project-storage.md#current-sheet-records).
+[project/92](../formats/native-project-storage.md#current-sheet-records).
 
 Older projects open without conversion. Automatic local and bus labels retain
 their original horizontal lettering. At 0° the text box starts 20 mil to the
@@ -50,7 +51,8 @@ Saving a sheet with a grid selection requires a reader that understands
 Open the [parallel wire example](../../examples/net-label-anchors.pc).
 Zoom in on the horizontal wires on the left or the vertical wires on the right.
 Each group has three wires spaced **0.1″ (100 mil or 2.54 mm)** apart.
-The example uses **20%** clearance to make the gap visible.
+The example uses a **0.508 mm (20 mil)** clearance, matching the main-branch
+contact spacing.
 The **Old default** row repeats the original automatic placement for comparison.
 The next three rows correspond to the nine buttons in the Anchor picker.
 
@@ -71,13 +73,7 @@ keeps the letters horizontal, so adjacent names can overlap.
 
 ![Three parallel vertical wires for each of the nine anchors](../book/images/net-labels/Vertical.png)
 
-Below the horizontal examples, **Upright** shows smaller, horizontal lettering
-beside vertical wires. The **Top**, **Middle** and **Bottom** rows use the
-upper endpoint, midpoint and lower endpoint respectively.
-
-![Upright text at the top, middle and bottom of vertical wires](../book/images/net-labels/Upright.png)
-
-The **Bus labels** group below the vertical examples uses the same 20% gap
+The **Bus labels** group below the vertical examples uses the same 0.508 mm gap
 and 100 mil pitch. Each name ends by the slash on its bus. The thicker stroke
 leaves less visible space between the name and the edge of the line.
 
@@ -358,9 +354,10 @@ for power definitions. Optional `value` overrides the initial Value. Standard
 component field, movement, deletion and history commands apply to these instances.
 The definition's `behavior` explicitly identifies the globally named terminal.
 
-`project.set_net_label_clearance` takes `percent` (0, 5, 10, 15, 20 or 25)
-and `expected_revision`. Inspect `project.net_label_clearance_percent` for the
-effective value, including the default.
+`project.set_net_label_clearance` takes `distance_nm` (0 to 635000 in 63500 nm
+steps) and `expected_revision`. Inspect
+`project.net_label_clearance_nm` for the effective gap in nanometres, including
+the default.
 
 `schematic.place_net_label` creates text labels with `name`, `style` (`local`,
 `global` or `bus`), `x_nm`, `y_nm`, optional quarter-turn `rotation`, optional `text`,

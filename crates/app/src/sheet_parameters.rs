@@ -59,8 +59,8 @@ pub(crate) enum Edit {
     Page(Action),
     /// Parameters of [`pcbcraft_engine::page_references::SET`], without the revision.
     PageReferences(serde_json::Value),
-    /// Shared percentage of text height for all sheets.
-    LabelClearance(u8),
+    /// Shared physical gap in nanometres for all sheets.
+    LabelClearance(i64),
 }
 
 impl Change {
@@ -275,10 +275,14 @@ fn reference_row(ui: &mut Ui, project: &Project, handle: &str) -> Option<serde_j
 }
 
 /// Offer the same project-wide clearance choices in every sheet view.
-fn clearance_row(ui: &mut Ui, project: &Project, handle: &str) -> Option<u8> {
-    let current = project.net_label_clearance_percent();
-    let keys = pcbcraft_engine::net_labels::CLEARANCE_CHOICES.map(|n| n.to_string());
-    let options: Vec<_> = keys.iter().map(|key| (key.as_str(), format!("{key}%"))).collect();
+fn clearance_row(ui: &mut Ui, project: &Project, handle: &str) -> Option<i64> {
+    let current = project.net_label_clearance_nm();
+    let keys = pcbcraft_engine::net_labels::CLEARANCE_CHOICES_NM.map(|n| n.to_string());
+    let options: Vec<_> = keys
+        .iter()
+        .zip(pcbcraft_engine::net_labels::CLEARANCE_CHOICES_NM)
+        .map(|(key, distance_nm)| (key.as_str(), format!("{:.4} mm", distance_nm as f64 / 1_000_000.)))
+        .collect();
     let mut picked = current.to_string();
     chrome::named_choice(ui, "Text clearance", ui.scope_id().with("net_label_clearance"), &mut picked, &options, handle);
     picked.parse().ok().filter(|value| *value != current)

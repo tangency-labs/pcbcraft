@@ -589,7 +589,7 @@ impl Encoder {
         if project.owns_comments {
             return Err("Review comments require split documents or a packed archive.".into());
         }
-        if project.net_label_clearance_percent.is_some() {
+        if project.net_label_clearance_nm.is_some() {
             return Err("Net label clearance requires split documents or a packed archive.".into());
         }
         if project.page_reference_settings.is_some() {
@@ -1238,7 +1238,7 @@ fn validate_with_hierarchy(
         components: Arc::new(components),
         pin_functions: Arc::default(),
         units: Arc::new(units),
-        net_label_clearance_percent: None,
+        net_label_clearance_nm: None,
         page_reference_settings: None,
         decoupling: Arc::default(),
         rating_rules: Arc::default(),

@@ -270,7 +270,7 @@ impl Fragment {
         fragment.simulation_setups = Arc::default();
         fragment.review_comments = Arc::default();
         fragment.owns_comments = false;
-        fragment.net_label_clearance_percent = None;
+        fragment.net_label_clearance_nm = None;
         fragment.page_reference_settings = None;
         fragment.sheets = Arc::new(sheets);
         fragment.sheet_index = 0;

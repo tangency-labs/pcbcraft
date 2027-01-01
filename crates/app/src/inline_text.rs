@@ -106,7 +106,7 @@ impl PcbApp {
                             crate::net_labels::visual(label),
                             label.rotation,
                             camera.unit_step(),
-                            crate::net_labels::visual_text(label, camera.unit_step(), project.net_label_clearance_percent()).as_ref(),
+                            crate::net_labels::visual_text(label, camera.unit_step(), project.net_label_clearance_nm()).as_ref(),
                         )
                         .map(|ink| {
                             (

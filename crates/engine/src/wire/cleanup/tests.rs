@@ -7,7 +7,7 @@ use crate::{DRAW_WIRE, PLACE_SYMBOL, Session, net_labels, wire::path_contains_po
 
 /// Evaluate fixture labels with the default project clearance.
 fn default_label_box(label: &Label) -> Option<Obstacle> {
-    label_box(label, net_labels::DEFAULT_CLEARANCE)
+    label_box(label, net_labels::DEFAULT_CLEARANCE_NM)
 }
 
 /// Build a model point in schematic grid units.
@@ -485,13 +485,13 @@ fn label_clearance_ignores_old_offsets_and_turns_with_justification() {
         rotation: 90,
         text: Some(Layout { align: TextAlign::Start, ..Default::default() }),
     };
-    let before = label_extents(&label, net_labels::DEFAULT_CLEARANCE).next().unwrap();
+    let before = label_extents(&label, net_labels::DEFAULT_CLEARANCE_NM).next().unwrap();
     label.text.as_mut().unwrap().offset = Some(p(50, 50));
-    assert_eq!(label_extents(&label, net_labels::DEFAULT_CLEARANCE).next().unwrap(), before);
+    assert_eq!(label_extents(&label, net_labels::DEFAULT_CLEARANCE_NM).next().unwrap(), before);
     label.text.as_mut().unwrap().vertical_align = Some(VerticalAlign::Bottom);
     let area = default_label_box(&label).unwrap();
     let wider = label_box(&label, 20).unwrap();
     assert_eq!(wider.high, Point { x_nm: -GRID_NM / 5, y_nm: -GRID_NM / 5 });
     assert_eq!(area.high, Point { x_nm: -GRID_NM / 10, y_nm: -GRID_NM / 10 });
-    assert_eq!(label_extents(&label, net_labels::DEFAULT_CLEARANCE).next().unwrap(), [area.low, area.high]);
+    assert_eq!(label_extents(&label, net_labels::DEFAULT_CLEARANCE_NM).next().unwrap(), [area.low, area.high]);
 }

@@ -3126,13 +3126,13 @@ fn simulation_setup_documents_reject_ambiguous_or_unknown_fields() {
 fn project_clearance_preserves_variant_only_models() {
     let (mut s, path, _, _) = embedded_substitution();
     let original = documents(&s);
-    apply(&mut s, crate::net_labels::SET_CLEARANCE, json!({"percent":20}));
+    apply(&mut s, crate::net_labels::SET_CLEARANCE, json!({"distance_nm":254000}));
     let saved = documents(&s);
-    assert_eq!(document_format(&saved[ENTRY_POINT]).as_deref(), Some("pcbcraft-project/91"));
+    assert_eq!(document_format(&saved[ENTRY_POINT]).as_deref(), Some("pcbcraft-project/92"));
     let reopened = decode_documents(&saved).unwrap();
-    assert_eq!(reopened.net_label_clearance_percent(), 20);
+    assert_eq!(reopened.net_label_clearance_nm(), 254000);
     assert_eq!(reopened.asset_payload(&path), Some(original[&path].as_slice()));
     assert_eq!(encode_documents(reopened).unwrap(), saved);
-    apply(&mut s, crate::net_labels::SET_CLEARANCE, json!({"percent":10}));
+    apply(&mut s, crate::net_labels::SET_CLEARANCE, json!({"distance_nm":127000}));
     assert_eq!(documents(&s), original);
 }

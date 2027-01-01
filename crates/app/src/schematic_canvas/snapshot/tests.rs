@@ -229,8 +229,7 @@ fn names_far_from_their_owner_are_framed() {
         let mut name = None;
         shapes(ctx.run_ui(begin(&ctx), |ui| {
             let (at, step) = (camera.screen(label.at, rect), camera.unit_step());
-            let (style, text) =
-                (crate::net_labels::visual(label), crate::net_labels::visual_text(label, step, project.net_label_clearance_percent()));
+            let (style, text) = (crate::net_labels::visual(label), crate::net_labels::visual_text(label, step, project.net_label_clearance_nm()));
             name =
                 pcbcraft_chrome::net_label::name_ink(ui.painter(), at, &project.resolved_net_name(&label.name), style, rotation, step, text.as_ref());
         }));

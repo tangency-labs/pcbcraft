@@ -303,8 +303,8 @@ fn net_label_clearance_project_property() {
     h.state_mut().live_control = Some(crate::live_control::LiveControl::start(&ctx).unwrap());
     h.state_mut().automation.observing = true;
     let revision = h.state().session.revision();
-    let clearance = |h: &Harness<'_, PcbApp>| h.state().session.project().unwrap().net_label_clearance_percent();
-    assert_eq!(clearance(&h), 10);
+    let clearance = |h: &Harness<'_, PcbApp>| h.state().session.project().unwrap().net_label_clearance_nm();
+    assert_eq!(clearance(&h), 508_000);
     h.state_mut().properties_open = true;
     h.set_size(egui::vec2(1400., 1000.));
     h.run();
@@ -314,14 +314,14 @@ fn net_label_clearance_project_property() {
     let handle = key.as_str();
     live_click(&mut h, handle);
     let result = command(&mut h, "ui.handles", json!({"window":0,"prefix":handle})).unwrap();
-    for key in ["0", "5", "10", "15", "20", "25"] {
+    for key in ["0", "63500", "127000", "190500", "254000", "317500", "381000", "444500", "508000", "571500", "635000"] {
         assert!(result["handles"].as_array().unwrap().iter().any(|item| item["name"] == format!("{handle}:{key}")), "{result}");
     }
-    live_click(&mut h, &format!("{handle}:20"));
-    assert_eq!(clearance(&h), 20);
+    live_click(&mut h, &format!("{handle}:254000"));
+    assert_eq!(clearance(&h), 254_000);
     assert_eq!(h.state().session.revision(), revision + 1);
     h.state_mut().session.apply("edit.undo", &serde_json::Value::Null).unwrap();
-    assert_eq!(clearance(&h), 10);
+    assert_eq!(clearance(&h), 508_000);
 }
 
 /// Apply stores the selected grid point without moving the contact.
@@ -395,15 +395,8 @@ fn net_label_grid_follows_rotation() {
                         text: Some(layout),
                     };
                     for height in [12., 30.] {
-                        let expected = chrome::Text {
-                            clearance_percent: 10,
-                            height,
-                            rotation,
-                            align: x,
-                            vertical_align: Some(y),
-                            visible: true,
-                            show_name: false,
-                        };
+                        let expected =
+                            chrome::Text { clearance: 12.7, height, rotation, align: x, vertical_align: Some(y), visible: true, show_name: false };
                         let actual = crate::net_labels::visual_text(&label, height, 10).unwrap();
                         let bounds = |text: &chrome::Text| {
                             chrome::name_ink(ui.painter(), at, &label.name, chrome::Style::Local, rotation, height, Some(text)).unwrap().bounds

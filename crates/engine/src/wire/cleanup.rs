@@ -180,7 +180,7 @@ fn label_glyph(label: &Label) -> Option<Obstacle> {
 /// global label without authored text, whose flag holds the name. Without authored text a local
 /// or bus name sits one grid above the label's anchor and reads horizontally away from it. A
 /// justified name uses the project clearance on both non-centred axes.
-fn label_name(label: &Label, percent: u8) -> Option<Obstacle> {
+fn label_name(label: &Label, gap_nm: i64) -> Option<Obstacle> {
     // shortcut: the name width is estimated at 0.6 of the text height per character; use real
     // metrics once the engine owns text layout.
     let wide = |height: i64, prefix: usize| (label.name.chars().count() + prefix) as i64 * height * 6 / 10;
@@ -206,7 +206,7 @@ fn label_name(label: &Label, percent: u8) -> Option<Obstacle> {
             if let Some(row) = text.vertical_align {
                 use crate::schematic::fields::VerticalAlign;
                 let height = text.height_nm;
-                let gap = height * i64::from(percent) / 100;
+                let gap = gap_nm;
                 let left = match text.align {
                     TextAlign::Start => gap,
                     TextAlign::Middle => -width / 2,
@@ -239,16 +239,16 @@ fn label_name(label: &Label, percent: u8) -> Option<Obstacle> {
 
 /// The one box a named-net label's glyph and name occupy, following the canvas layout: see
 /// [`label_glyph`] and [`label_name`]. A local label with a hidden name has no box.
-fn label_box(label: &Label, percent: u8) -> Option<Obstacle> {
-    match (label_glyph(label), label_name(label, percent)) {
+fn label_box(label: &Label, gap_nm: i64) -> Option<Obstacle> {
+    match (label_glyph(label), label_name(label, gap_nm)) {
         (Some(glyph), Some(name)) => Some(glyph.union(name)),
         (glyph, name) => glyph.or(name),
     }
 }
 
 /// Separate glyph and name boxes for planners that keep text clear of labels.
-pub(crate) fn label_extents(label: &Label, percent: u8) -> impl Iterator<Item = [Point; 2]> {
-    [label_glyph(label), label_name(label, percent)].into_iter().flatten().map(|area| [area.low, area.high])
+pub(crate) fn label_extents(label: &Label, gap_nm: i64) -> impl Iterator<Item = [Point; 2]> {
+    [label_glyph(label), label_name(label, gap_nm)].into_iter().flatten().map(|area| [area.low, area.high])
 }
 
 /// The box a symbol occupies, from its body extent and pin ends. An axis without extent, as
@@ -363,7 +363,7 @@ impl Scene {
         let drawn: Vec<Obstacle> = symbols.chain(sheets).collect();
         let firm = drawn.iter().copied().chain(project.net_labels.iter().filter_map(label_glyph)).collect();
         let obstacles =
-            drawn.into_iter().chain(project.net_labels.iter().filter_map(|label| label_box(label, project.net_label_clearance_percent()))).collect();
+            drawn.into_iter().chain(project.net_labels.iter().filter_map(|label| label_box(label, project.net_label_clearance_nm()))).collect();
         let anchors: Vec<Point> = project.wire_markers().map(|(_, _, at, _)| at).collect();
         // Named anchors are judged by `held` instead: a route through one may stay there.
         let joined: BTreeSet<(i64, i64)> = anchors.iter().map(|at| (at.x_nm, at.y_nm)).collect();

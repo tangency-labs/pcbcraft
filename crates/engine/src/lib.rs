@@ -509,7 +509,7 @@ enum ParamKind {
     PageOffset,
     /// Records per page of a paged reply.
     PageLimit,
-    /// Net name clearance as a percentage of height.
+    /// Physical gap in nanometres.
     NetLabelClearance,
     /// Places listed at one label by page references.
     PageReferenceLimit,
@@ -1103,7 +1103,7 @@ impl ParamKind {
             Self::PageOffset => json!({"type":"integer","minimum":0,"maximum":u32::MAX}),
             Self::PageLimit => json!({"type":"integer","minimum":1,"maximum":board::region::MAX_LIMIT}),
             Self::PrintStyle => json!({"type":"string","enum":schematic_pdf::PrintStyle::ALL.map(|(_, name)| name)}),
-            Self::NetLabelClearance => json!({"type":"integer","enum":net_labels::CLEARANCE_CHOICES}),
+            Self::NetLabelClearance => json!({"type":"integer","enum":net_labels::CLEARANCE_CHOICES_NM}),
             Self::PageReferenceLimit => json!({"type":"integer","minimum":page_references::LIMITS.start(),"maximum":page_references::LIMITS.end()}),
             Self::PageBytes => json!({"type":"integer","minimum":board::region::MIN_MAX_BYTES,"maximum":board::region::MAX_MAX_BYTES}),
             Self::ZoneIds => {
@@ -2200,7 +2200,7 @@ impl ParamKind {
             Self::FillRegion => board::fill::inspect::parse_region(value).map(|_| ()),
             Self::FillPointLimit if value.as_u64().is_some_and(|n| (1..=board::fill::inspect::MAX_POINTS as u64).contains(&n)) => Ok(()),
             Self::FillPointLimit => Err("must be a whole number of boundary vertices from 1 to 65536"),
-            Self::NetLabelClearance if value.as_u64().and_then(|n| u8::try_from(n).ok()).is_some_and(|n| net_labels::CLEARANCE_CHOICES.contains(&n)) => Ok(()),
+            Self::NetLabelClearance if value.as_i64().is_some_and(|n| net_labels::CLEARANCE_CHOICES_NM.contains(&n)) => Ok(()),
             Self::NetLabelClearance => Err("must be a multiple of 5 from 0 to 25"),
             Self::PageReferenceLimit if value.as_u64().and_then(|n| u8::try_from(n).ok()).is_some_and(|n| page_references::LIMITS.contains(&n)) => Ok(()),
             Self::PageReferenceLimit => Err("must be a whole number from 1 to 20"),
@@ -8686,9 +8686,9 @@ evaluates one width or gap trial; returns one status, the method block, the cove
         params: &[
             EXPECTED_REVISION,
             Param {
-                name: "percent",
+                name: "distance_nm",
                 required: true,
-                summary: "Percentage of text height, 0 to 25 in steps of 5. The default is 10.",
+                summary: "Physical gap between the name and contact in nanometres. Choose 0 to 635000 in 63500 nm steps. Default: 508000 (20 mil).",
                 kind: ParamKind::NetLabelClearance,
             },
         ],
@@ -10042,7 +10042,7 @@ pub struct Project {
     /// Derived index of each placed component unit to its symbol ID.
     units: Arc<BTreeMap<(u64, String), u64>>,
     /// Non-default gap for justified net names across the project.
-    net_label_clearance_percent: Option<u8>,
+    net_label_clearance_nm: Option<i64>,
     /// Whether labels show the other pages of their signals; none while they do not.
     page_reference_settings: Option<page_references::Settings>,
     /// The page references last read, shared by snapshots and checked against their records.
@@ -11410,7 +11410,7 @@ impl Session {
             });
             if !p.net_classes.definitions.is_empty() { inspected["net_classes"] = json!(p.net_classes()); }
             if !p.model_storage.is_default() { inspected["model_storage"] = p.model_storage.inspect(); }
-            inspected["net_label_clearance_percent"] = json!(p.net_label_clearance_percent());
+            inspected["net_label_clearance_nm"] = json!(p.net_label_clearance_nm());
             if let Some(settings) = p.page_reference_settings { inspected["page_references"] = json!(settings); }
             if !p.decoupling.is_empty() { inspected["decoupling"] = json!(p.decoupling()); }
             if !p.rating_rules.is_empty() { inspected["rating_rules"] = json!(p.rating_rules); }
@@ -13361,7 +13361,7 @@ impl Session {
                     rating_rules: Arc::default(),
                     erc_waivers: Arc::default(),
                     units: Arc::default(),
-                    net_label_clearance_percent: None,
+                    net_label_clearance_nm: None,
                     page_reference_settings: None,
                     page_references: Arc::default(),
                     schematic_packages: Arc::default(),

@@ -1241,7 +1241,7 @@ fn moved_names(project: &Project) -> Vec<[Point; 2]> {
         use pcbcraft_engine::schematic::{TextAlign, fields::VerticalAlign, place};
         let angle = label.name_rotation_at(label.rotation);
         let (x_nm, y_nm) = if let Some(row) = text.vertical_align {
-            let gap = text.height_nm * i64::from(project.net_label_clearance_percent()) / 100;
+            let gap = project.net_label_clearance_nm();
             let x = match text.align {
                 TextAlign::Start => gap,
                 TextAlign::Middle => 0,

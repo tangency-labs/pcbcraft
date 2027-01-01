@@ -352,7 +352,7 @@ impl Drawing {
         layout: &Layout,
         row: crate::schematic::fields::VerticalAlign,
         text: &str,
-        percent: u8,
+        gap_nm: i64,
     ) -> Result<(i64, i64), PdfError> {
         let height = layout.height_nm;
         use crate::schematic::fields::VerticalAlign;
@@ -383,7 +383,7 @@ impl Drawing {
         } else {
             self.pdf.ink_shift(height, layout.align, text)?
         };
-        let gap = height * i64::from(percent) / 100;
+        let gap = gap_nm;
         let x = x + match layout.align {
             TextAlign::Start => gap,
             TextAlign::Middle => 0,
@@ -823,7 +823,7 @@ fn draw_labels(sheet: &Project, page: &mut Drawing, nav: Option<(&navigation::Na
         if layout.visible {
             if let Some(row) = label.name_anchor() {
                 let degrees = label.name_rotation_at(label.rotation);
-                let (dx, dy) = page.label_shift(layout, row, &shown, sheet.net_label_clearance_percent())?;
+                let (dx, dy) = page.label_shift(layout, row, &shown, sheet.net_label_clearance_nm())?;
                 let (dx, dy) = place(dx, dy, (degrees / 90) as u8, false);
                 page.text(add(label.at, dx, dy), layout.height_nm, degrees, layout.align, &shown)?;
                 continue;

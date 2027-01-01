@@ -1,5 +1,5 @@
 // Generated from command-contracts.json by python scripts/generate_command_types.py. Do not edit.
-// Command API version 5
+// Command API version 6
 // Payload signatures only. Check list_commands for availability in this session.
 // Window commands need a live editor. Results without schemas are unknown.
 // Interfaces need no index signature; fresh literals may include extra keys.
@@ -6472,8 +6472,8 @@ export interface CommandSignatures {
     }>;
   }): unknown;
   "project.set_net_label_clearance"(options: {
+    "distance_nm": (0 | 63500 | 127000 | 190500 | 254000 | 317500 | 381000 | 444500 | 508000 | 571500 | 635000);
     "expected_revision": number;
-    "percent": (0 | 5 | 10 | 15 | 20 | 25);
   }): unknown;
   "project.set_page_references"(options: {
     "expected_revision": number;

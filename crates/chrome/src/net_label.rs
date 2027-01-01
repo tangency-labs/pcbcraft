@@ -26,8 +26,8 @@ pub enum Shape {
 /// Optional net-name appearance uses the contact as its justification point.
 #[derive(Clone, Copy)]
 pub struct Text {
-    /// Project-wide gap as a percentage of text height.
-    pub clearance_percent: u8,
+    /// Project-wide physical gap in screen points.
+    pub clearance: f32,
     pub height: f32,
     pub rotation: u16,
     pub align: egui::Align,
@@ -260,7 +260,7 @@ fn draw(
         if let Some(t) = text
             && let Some(row) = t.vertical_align
         {
-            place_name(&mut shape, label_at, Align2([t.align, row]), size * f32::from(t.clearance_percent) / 100.);
+            place_name(&mut shape, label_at, Align2([t.align, row]), t.clearance);
         }
         let name_bounds = shape.visual_bounding_rect();
         bounds = bounds.union(name_bounds);
@@ -334,21 +334,13 @@ mod tests {
         let ctx = egui::Context::default();
         let mut output = ctx.run_ui(Default::default(), |ui| {
             let at = egui::pos2(250., 200.);
-            for (height, percent) in [(12., 10), (30., 10), (30., 20), (30., 0)] {
+            for (height, gap) in [(12., 1.27), (30., 1.27), (30., 2.54), (30., 0.)] {
                 let axes = [egui::Align::Min, egui::Align::Center, egui::Align::Max];
                 for x in axes {
                     for y in axes {
-                        let text = Text {
-                            clearance_percent: percent,
-                            height,
-                            rotation: 0,
-                            align: x,
-                            vertical_align: Some(y),
-                            visible: true,
-                            show_name: false,
-                        };
+                        let text = Text { clearance: gap, height, rotation: 0, align: x, vertical_align: Some(y), visible: true, show_name: false };
                         let ink = name_ink(ui.painter(), at, "CLK", Style::Local, 0, height, Some(&text)).unwrap();
-                        let edge = Align2([x, y]).pos_in_rect(&ink.bounds.expand(height * f32::from(percent) / 100.));
+                        let edge = Align2([x, y]).pos_in_rect(&ink.bounds.expand(gap));
                         assert!(at.distance(edge) < 0.01, "{x:?} {y:?}: {edge:?}");
                     }
                 }

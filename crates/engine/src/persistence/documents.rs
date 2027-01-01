@@ -129,8 +129,10 @@ pub(crate) const DIRECTIVES_PROJECT_FORMAT: &str = "pcbcraft-project/89";
 /// is carried, so earlier readers report a newer file instead of silently dropping those bytes on
 /// save, and projects without substitution-only embedded assets keep their header.
 pub const VARIANT_MODEL_STORAGE_PROJECT_FORMAT: &str = "pcbcraft-project/90";
-/// Project/91 requires non-default label clearance and allows all earlier records.
-pub(crate) const CLEARANCE_PROJECT_FORMAT: &str = "pcbcraft-project/91";
+/// Project/91 with an explicitly stored non-default clearance in the earlier percentage unit.
+pub(crate) const PERCENT_CLEARANCE_PROJECT_FORMAT: &str = "pcbcraft-project/91";
+/// Project/92 with a non-default physical label clearance and all earlier records.
+pub(crate) const CLEARANCE_PROJECT_FORMAT: &str = "pcbcraft-project/92";
 /// Formats after project/79. They own the `comments` folder only when their `comments` field is true.
 pub(crate) const COMMENT_FLAG_FORMATS: &[&str] = &[
     DECOUPLING_PROJECT_FORMAT,
@@ -144,6 +146,7 @@ pub(crate) const COMMENT_FLAG_FORMATS: &[&str] = &[
     BOM_PARTS_PROJECT_FORMAT,
     DIRECTIVES_PROJECT_FORMAT,
     VARIANT_MODEL_STORAGE_PROJECT_FORMAT,
+    PERCENT_CLEARANCE_PROJECT_FORMAT,
     CLEARANCE_PROJECT_FORMAT,
 ];
 /// Project-relative file owned by an entry point with authored Simulation settings.
@@ -537,6 +540,7 @@ pub fn project_owns_variants(entry: &[u8]) -> bool {
                     | BOM_PARTS_PROJECT_FORMAT
                     | DIRECTIVES_PROJECT_FORMAT
                     | VARIANT_MODEL_STORAGE_PROJECT_FORMAT
+                    | PERCENT_CLEARANCE_PROJECT_FORMAT
                     | CLEARANCE_PROJECT_FORMAT
             ) && header.assembly_variants.is_some())
     })
@@ -563,6 +567,7 @@ pub(crate) fn simulation_setup_flagged(format: &str) -> bool {
             | BOM_PARTS_PROJECT_FORMAT
             | DIRECTIVES_PROJECT_FORMAT
             | VARIANT_MODEL_STORAGE_PROJECT_FORMAT
+            | PERCENT_CLEARANCE_PROJECT_FORMAT
             | CLEARANCE_PROJECT_FORMAT
     )
 }
@@ -732,7 +737,7 @@ fn project_write_format(project: &Project) -> &'static str {
         matching_groups: !project.schematic_matching_groups().is_empty(),
         sizing: project.net_registry.has_sizing() || project.net_classes.has_sizing(),
         bom_parts: project.components.values().any(|part| !part.bom_parts.is_empty()),
-        label_clearance: project.net_label_clearance_percent.is_some(),
+        label_clearance: project.net_label_clearance_nm.is_some(),
         schematic_directives: !project.schematic_directives().is_empty(),
         variant_model_storage: project.has_substitute_embedded_assets(),
     })
@@ -843,7 +848,10 @@ struct ProjectDocument {
     assembly_variants: Option<Vec<Uuid>>,
     #[serde(default, deserialize_with = "present")]
     model_storage: Option<crate::part_instances::model_storage::Stored>,
-    /// Project/91 stores the shared non-default percentage once.
+    /// Project/92 stores the shared non-default physical gap once.
+    #[serde(default, deserialize_with = "present")]
+    net_label_clearance_nm: Option<i64>,
+    /// Read the project/91 percentage field and convert it to a physical gap.
     #[serde(default, deserialize_with = "present")]
     net_label_clearance_percent: Option<u8>,
     /// Project/78, which requires it, and later: how page references are shown.
@@ -980,6 +988,7 @@ impl ProjectDocument {
             | BOM_PARTS_PROJECT_FORMAT
             | DIRECTIVES_PROJECT_FORMAT
             | VARIANT_MODEL_STORAGE_PROJECT_FORMAT
+            | PERCENT_CLEARANCE_PROJECT_FORMAT
             | CLEARANCE_PROJECT_FORMAT => PIN_FUNCTION_LOCK_PROJECT_FORMAT,
             OUTPUT_RECIPE_PROJECT_FORMAT => ASSEMBLY_PROFILE_PROJECT_FORMAT,
             RECIPE_LOCK_PROJECT_FORMAT => DESIGNATOR_LOCK_PROJECT_FORMAT,
@@ -1398,14 +1407,23 @@ pub(crate) fn decode_documents_with_relation_policy(documents: &Documents, read_
     // Project/90 makes directives optional too and adopts embedded model assets pinned only by
     // assembly-variant substitutions, which is checked once the parts are loaded.
     let clearance_format = project.format == CLEARANCE_PROJECT_FORMAT;
-    let label_clearance = project.net_label_clearance_percent;
-    if clearance_format != label_clearance.is_some()
-        || label_clearance
-            .is_some_and(|value| value == crate::net_labels::DEFAULT_CLEARANCE || !crate::net_labels::CLEARANCE_CHOICES.contains(&value))
-    {
-        return Err(format!("{ENTRY_POINT}: project/91 requires a non-default net_label_clearance_percent and older formats omit it."));
+    let percent_clearance_format = project.format == PERCENT_CLEARANCE_PROJECT_FORMAT;
+    if project.net_label_clearance_nm.is_some() && project.net_label_clearance_percent.is_some() {
+        return Err(format!("{ENTRY_POINT}: net label clearance cannot be stored as both a distance and a percentage."));
     }
-    let variant_model_storage_format = clearance_format || project.format == VARIANT_MODEL_STORAGE_PROJECT_FORMAT;
+    let label_clearance = project
+        .net_label_clearance_nm
+        .or_else(|| project.net_label_clearance_percent.map(|percent| crate::schematic::GRID_NM * i64::from(percent) / 100));
+    if clearance_format != project.net_label_clearance_nm.is_some()
+        || percent_clearance_format != project.net_label_clearance_percent.is_some()
+        || label_clearance
+            .is_some_and(|value| value == crate::net_labels::DEFAULT_CLEARANCE_NM || !crate::net_labels::CLEARANCE_CHOICES_NM.contains(&value))
+    {
+        return Err(format!(
+            "{ENTRY_POINT}: project/92 requires non-default net_label_clearance_nm; project/91 requires its prior percentage field."
+        ));
+    }
+    let variant_model_storage_format = clearance_format || percent_clearance_format || project.format == VARIANT_MODEL_STORAGE_PROJECT_FORMAT;
     let directives_format = project.format == DIRECTIVES_PROJECT_FORMAT;
     let optional_bom_parts = directives_format || variant_model_storage_format;
     let directives = match (optional_bom_parts, project.schematic_directives.take()) {
@@ -1511,6 +1529,7 @@ pub(crate) fn decode_documents_with_relation_policy(documents: &Documents, read_
             | BOM_PARTS_PROJECT_FORMAT
             | DIRECTIVES_PROJECT_FORMAT
             | VARIANT_MODEL_STORAGE_PROJECT_FORMAT
+            | PERCENT_CLEARANCE_PROJECT_FORMAT
             | CLEARANCE_PROJECT_FORMAT,
             Some(true),
         ) => true,
@@ -1530,6 +1549,7 @@ pub(crate) fn decode_documents_with_relation_policy(documents: &Documents, read_
             | BOM_PARTS_PROJECT_FORMAT
             | DIRECTIVES_PROJECT_FORMAT
             | VARIANT_MODEL_STORAGE_PROJECT_FORMAT
+            | PERCENT_CLEARANCE_PROJECT_FORMAT
             | CLEARANCE_PROJECT_FORMAT,
             Some(false),
         ) => {
@@ -2294,7 +2314,7 @@ pub(crate) fn decode_documents_with_relation_policy(documents: &Documents, read_
         components: Arc::default(),
         pin_functions: Arc::default(),
         units: Arc::default(),
-        net_label_clearance_percent: None,
+        net_label_clearance_nm: None,
         page_reference_settings: None,
         decoupling: Arc::default(),
         rating_rules: Arc::default(),
@@ -3532,7 +3552,7 @@ pub(crate) fn decode_documents_with_relation_policy(documents: &Documents, read_
     project_data.simulation_setups = Arc::new(simulation_setups);
     project_data.review_comments = Arc::new(review_comments);
     project_data.owns_comments = owns_comments;
-    project_data.net_label_clearance_percent = label_clearance;
+    project_data.net_label_clearance_nm = label_clearance;
     project_data.page_reference_settings = page_references;
     // A tie goes with its capacitor, so one without it is damaged. Its part may be gone: the
     // design check reports that. A gone part was allocated once, so its number is at or below the
@@ -4129,7 +4149,7 @@ fn writes_comments_flag(p: &Project, has_sizing: bool, has_bom_parts: bool, has_
             || has_sizing
             || has_bom_parts
             || !p.schematic_directives.is_empty()
-            || p.net_label_clearance_percent.is_some()
+            || p.net_label_clearance_nm.is_some()
             || has_variant_model_storage)
 }
 
@@ -4149,7 +4169,7 @@ fn writes_simulation_setup_flag(p: &Project, has_alternates: bool, has_sizing: b
         || has_sizing
         || has_bom_parts
         || !p.schematic_directives.is_empty()
-        || p.net_label_clearance_percent.is_some()
+        || p.net_label_clearance_nm.is_some()
         || has_variant_model_storage)
         && !p.simulation_setups.is_empty()
 }
@@ -4886,7 +4906,7 @@ impl DocumentsEncoder {
             .iter()
             .map(|sheet| SheetReference { id: sheet.sheet_id, name: sheet.sheet_name.clone(), file: format!("sheets/{}.json", sheet.sheet_id) })
             .collect::<Vec<_>>();
-        // /75, /76 and /78 to /91 own the setup document only through this flag; /74 owns it implicitly.
+        // /75, /76 and /78 to /92 own the setup document only through this flag; /74 owns it implicitly.
         if writes_simulation_setup_flag(
             p,
             self.header.has_alternates,
@@ -5120,7 +5140,7 @@ impl DocumentsEncoder {
                         matching_groups: !p.schematic_matching_groups().is_empty(),
                         sizing: self.header.has_sizing,
                         bom_parts: self.header.has_bom_parts,
-                        label_clearance: p.net_label_clearance_percent.is_some(),
+                        label_clearance: p.net_label_clearance_nm.is_some(),
                         schematic_directives: !p.schematic_directives().is_empty(),
                         variant_model_storage: self.header.has_variant_model_storage,
                     });
@@ -5194,13 +5214,13 @@ impl DocumentsEncoder {
                     if !p.model_storage.is_default() {
                         writeln!(self.bytes, "  \"model_storage\": {},", p.model_storage.encode()?).map_err(|e| e.to_string())?;
                     }
-                    if let Some(percent) = p.net_label_clearance_percent {
-                        writeln!(self.bytes, "  \"net_label_clearance_percent\": {percent},").map_err(|e| e.to_string())?;
+                    if let Some(distance_nm) = p.net_label_clearance_nm {
+                        writeln!(self.bytes, "  \"net_label_clearance_nm\": {distance_nm},").map_err(|e| e.to_string())?;
                     }
                     if let Some(settings) = p.page_reference_settings {
                         writeln!(self.bytes, "  \"page_references\": {},", json(&settings)?).map_err(|e| e.to_string())?;
                     }
-                    // /80 to /91 own the `comments` folder only through this flag; /79 owns it implicitly.
+                    // /80 to /92 own the `comments` folder only through this flag; /79 owns it implicitly.
                     if writes_comments_flag(p, self.header.has_sizing, self.header.has_bom_parts, self.header.has_variant_model_storage) {
                         self.bytes.extend_from_slice(COMMENTS_FLAG_FIELD);
                     }

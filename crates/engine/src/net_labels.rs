@@ -5,10 +5,10 @@ use std::collections::{BTreeMap, BTreeSet};
 
 /// Change the shared net name clearance on every sheet.
 pub const SET_CLEARANCE: &str = "project.set_net_label_clearance";
-/// Supported percentages of text height.
-pub const CLEARANCE_CHOICES: [u8; 6] = [0, 5, 10, 15, 20, 25];
+/// Supported label gaps in nanometres, in 2.5 mil steps up to 25 mil.
+pub const CLEARANCE_CHOICES_NM: [i64; 11] = [0, 63_500, 127_000, 190_500, 254_000, 317_500, 381_000, 444_500, 508_000, 571_500, 635_000];
 /// Default gap in projects without an explicit clearance.
-pub const DEFAULT_CLEARANCE: u8 = 10;
+pub const DEFAULT_CLEARANCE_NM: i64 = 508_000;
 
 /// Place a local, global or bus text label.
 pub const ADD: &str = "schematic.place_net_label";
@@ -87,16 +87,15 @@ impl Session {
     pub(crate) fn set_net_label_clearance(&mut self, params: &Value) -> Result<(), CommandError> {
         self.check_revision(params)?;
         let project = self.open_project()?;
-        let percent = params["percent"]
-            .as_u64()
-            .and_then(|n| u8::try_from(n).ok())
-            .filter(|n| CLEARANCE_CHOICES.contains(n))
+        let distance_nm = params["distance_nm"]
+            .as_i64()
+            .filter(|n| CLEARANCE_CHOICES_NM.contains(n))
             .ok_or_else(|| CommandError::InvalidParams("invalid net label clearance".into()))?;
-        if project.net_label_clearance_percent() == percent {
+        if project.net_label_clearance_nm() == distance_nm {
             return Ok(());
         }
         let mut candidate = project.clone();
-        if percent != DEFAULT_CLEARANCE {
+        if distance_nm != DEFAULT_CLEARANCE_NM {
             if candidate.layout.is_none() {
                 candidate = candidate.with_board_folders(".").map_err(CommandError::InvalidParams)?;
             }
@@ -104,7 +103,7 @@ impl Session {
                 candidate = candidate.with_sheet_occurrences().map_err(CommandError::InvalidParams)?;
             }
         }
-        candidate.net_label_clearance_percent = (percent != DEFAULT_CLEARANCE).then_some(percent);
+        candidate.net_label_clearance_nm = (distance_nm != DEFAULT_CLEARANCE_NM).then_some(distance_nm);
         candidate.sheet_index = 0;
         self.change(candidate)
     }
@@ -230,9 +229,9 @@ impl Project {
         })
     }
 
-    /// Effective project-wide percentage for drawing, printing and planning.
-    pub fn net_label_clearance_percent(&self) -> u8 {
-        self.net_label_clearance_percent.unwrap_or(DEFAULT_CLEARANCE)
+    /// Effective project-wide gap in nanometres for drawing, printing and planning.
+    pub fn net_label_clearance_nm(&self) -> i64 {
+        self.net_label_clearance_nm.unwrap_or(DEFAULT_CLEARANCE_NM)
     }
 
     /// Named anchors on the addressed schematic sheet.

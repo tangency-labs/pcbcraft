@@ -557,26 +557,33 @@ fn clearance_is_project_wide_and_default_is_omitted() {
     apply(&mut s, crate::sheets::CREATE_SHEET, json!({"name":"Second"}));
     let before = persistence::encode_documents(s.snapshot().unwrap()).unwrap();
     let rev = s.revision();
-    apply(&mut s, SET_CLEARANCE, json!({"percent":10}));
+    apply(&mut s, SET_CLEARANCE, json!({"distance_nm":508000}));
     assert_eq!(rev, s.revision());
-    assert!(s.apply(SET_CLEARANCE, &json!({"percent":12,"expected_revision":rev})).is_err());
-    apply(&mut s, SET_CLEARANCE, json!({"percent":20}));
-    assert!(s.apply(SET_CLEARANCE, &json!({"percent":0,"expected_revision":rev})).is_err());
+    assert!(s.apply(SET_CLEARANCE, &json!({"distance_nm":130000,"expected_revision":rev})).is_err());
+    apply(&mut s, SET_CLEARANCE, json!({"distance_nm":254000}));
+    assert!(s.apply(SET_CLEARANCE, &json!({"distance_nm":0,"expected_revision":rev})).is_err());
     let mut docs = persistence::encode_documents(s.snapshot().unwrap()).unwrap();
     let changed: Vec<_> = docs.iter().filter(|(path, bytes)| before.get(*path) != Some(bytes)).map(|(path, _)| path.as_str()).collect();
     assert_eq!(changed, [persistence::ENTRY_POINT]);
     let reopened = persistence::decode_documents(&docs).unwrap();
     assert_eq!(reopened.sheets().count(), 2);
     for sheet in reopened.sheets() {
-        assert_eq!(reopened.for_sheet(sheet.target).unwrap().net_label_clearance_percent(), 20);
+        assert_eq!(reopened.for_sheet(sheet.target).unwrap().net_label_clearance_nm(), 254000);
     }
     let mut entry: Value = serde_json::from_slice(&docs[persistence::ENTRY_POINT]).unwrap();
-    assert_eq!(entry["format"], "pcbcraft-project/91");
-    for bad in [json!(10), json!(1), json!(null)] {
-        entry["net_label_clearance_percent"] = bad;
+    assert_eq!(entry["format"], "pcbcraft-project/92");
+    let mut legacy = docs.clone();
+    let mut legacy_entry: Value = serde_json::from_slice(&legacy[persistence::ENTRY_POINT]).unwrap();
+    legacy_entry["format"] = json!("pcbcraft-project/91");
+    legacy_entry.as_object_mut().unwrap().remove("net_label_clearance_nm");
+    legacy_entry["net_label_clearance_percent"] = json!(20);
+    legacy.insert(persistence::ENTRY_POINT.into(), serde_json::to_vec(&legacy_entry).unwrap());
+    assert_eq!(persistence::decode_documents(&legacy).unwrap().net_label_clearance_nm(), 254_000);
+    for bad in [json!(127000), json!(1), json!(null)] {
+        entry["net_label_clearance_nm"] = bad;
         docs.insert(persistence::ENTRY_POINT.into(), serde_json::to_vec(&entry).unwrap());
         assert!(persistence::decode_documents(&docs).is_err());
     }
-    apply(&mut s, SET_CLEARANCE, json!({"percent":10}));
+    apply(&mut s, SET_CLEARANCE, json!({"distance_nm":508000}));
     assert_eq!(persistence::encode_documents(s.snapshot().unwrap()).unwrap(), before);
 }

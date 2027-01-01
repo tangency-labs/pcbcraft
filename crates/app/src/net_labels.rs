@@ -86,16 +86,16 @@ impl Edit {
 }
 
 /// Map physical name appearance into chrome without importing engine types into the UI crate.
-pub(crate) fn visual_text(label: &Label, step: f32, clearance_percent: u8) -> Option<chrome::Text> {
-    visual_text_at(label, step, label.rotation, clearance_percent)
+pub(crate) fn visual_text(label: &Label, step: f32, clearance_nm: i64) -> Option<chrome::Text> {
+    visual_text_at(label, step, label.rotation, clearance_nm)
 }
 
 /// Use the same placement angle for justified names and their preview glyphs.
-fn visual_text_at(label: &Label, step: f32, rotation: u16, clearance_percent: u8) -> Option<chrome::Text> {
+fn visual_text_at(label: &Label, step: f32, rotation: u16, clearance_nm: i64) -> Option<chrome::Text> {
     let text = label.text.as_ref()?;
     let anchor = anchor(label);
     Some(chrome::Text {
-        clearance_percent,
+        clearance: step * clearance_nm as f32 / pcbcraft_engine::schematic::GRID_NM as f32,
         height: step * text.height_nm as f32 / pcbcraft_engine::schematic::GRID_NM as f32,
         rotation: label.name_rotation_at(rotation),
         align: anchor.x(),
@@ -148,7 +148,7 @@ pub(super) fn bounds(project: &Project, painter: &egui::Painter, camera: &Camera
         visual(label),
         label.rotation,
         camera.unit_step(),
-        visual_text(label, camera.unit_step(), project.net_label_clearance_percent()).as_ref(),
+        visual_text(label, camera.unit_step(), project.net_label_clearance_nm()).as_ref(),
     )
 }
 
@@ -211,7 +211,7 @@ pub(super) fn hovered(project: &Project, camera: &Camera, ctx: &egui::Context, a
             visual(label),
             label.rotation,
             camera.unit_step(),
-            visual_text(label, camera.unit_step(), project.net_label_clearance_percent()).as_ref(),
+            visual_text(label, camera.unit_step(), project.net_label_clearance_nm()).as_ref(),
         )
         .contains(at)
     })
@@ -251,11 +251,11 @@ pub(super) fn paint(
     };
     for label in project.net_labels().iter().filter(|label| moving.is_none_or(|m| m.id != label.id)) {
         refer(label, camera.screen(label.at, rect), label.rotation);
-        let mut appearance = visual_text(label, camera.unit_step(), project.net_label_clearance_percent());
+        let mut appearance = visual_text(label, camera.unit_step(), project.net_label_clearance_nm());
         if matches!(editing,Some(crate::inline_text::Target::NetName(id)) if *id==label.id) {
             let hidden = label.text.clone().unwrap_or_default();
             let hidden_label = Label { text: Some(pcbcraft_engine::schematic::fields::Layout { visible: false, ..hidden }), ..label.clone() };
-            appearance = visual_text(&hidden_label, camera.unit_step(), project.net_label_clearance_percent());
+            appearance = visual_text(&hidden_label, camera.unit_step(), project.net_label_clearance_nm());
         }
         let is_selected = selected.net_labels.contains(&label.object_id());
         chrome::paint_with_text_state(
@@ -290,7 +290,7 @@ pub(super) fn paint(
             camera.unit_step(),
             Tokens::drawing().accent,
             attached.contains(&label.id),
-            visual_text_at(label, camera.unit_step(), rotation, project.net_label_clearance_percent()).as_ref(),
+            visual_text_at(label, camera.unit_step(), rotation, project.net_label_clearance_nm()).as_ref(),
             pcbcraft_chrome::preview_style::PreviewState::commit(hatch_unconfirmed_previews),
         );
     }

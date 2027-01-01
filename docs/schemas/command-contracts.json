@@ -1,5 +1,5 @@
 {
-  "command_api_version": 5,
+  "command_api_version": 6,
   "commands": {
     "annotate.apply": {
       "params": {
@@ -36701,21 +36701,26 @@
             "minimum": 0,
             "type": "integer"
           },
-          "percent": {
+          "distance_nm": {
             "enum": [
               0,
-              5,
-              10,
-              15,
-              20,
-              25
+              63500,
+              127000,
+              190500,
+              254000,
+              317500,
+              381000,
+              444500,
+              508000,
+              571500,
+              635000
             ],
             "type": "integer"
           }
         },
         "required": [
           "expected_revision",
-          "percent"
+          "distance_nm"
         ],
         "type": "object"
       }
