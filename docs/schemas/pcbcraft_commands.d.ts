@@ -1977,6 +1977,7 @@ export interface CommandSignatures {
       }>;
       "track": string;
     }>;
+    "round_joints"?: boolean;
     "segment_widths_nm"?: Array<number>;
     "via_diameter_nm"?: number;
     "via_drill_nm"?: number;
