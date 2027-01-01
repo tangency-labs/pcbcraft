@@ -2375,21 +2375,30 @@ impl PcbApp {
             let position = drc.panel.position();
             let mut drc_area = below_cards(panel_canvas, position);
             // A right-docked Pour Inspector takes its column's spare height. When that leaves too
-            // little room for DRC below it, dock DRC beside the column instead.
+            // little room for DRC below it, dock DRC beside the column instead—excluding any
+            // left-docked cards so the relocated DRC card never covers Browser or Layers controls.
             if position == Position::Right
                 && drc.lower_strip(panel_canvas).is_none()
                 && slot_panels[POURS].position() == Position::Right
                 && cards[POURS].is_positive()
                 && drc_area.height() < 220.
             {
-                let left = slot_panels
+                let gap = if compact { 0. } else { 8. };
+                let left_bound = slot_panels
+                    .iter()
+                    .zip(cards)
+                    .filter(|(panel, rect)| panel.position() == Position::Left && rect.is_positive())
+                    .map(|(_, rect)| rect.right() + gap)
+                    .fold(panel_canvas.left(), f32::max);
+                let right_bound = slot_panels
                     .iter()
                     .zip(cards)
                     .filter(|(panel, rect)| panel.position() == Position::Right && rect.is_positive())
-                    .map(|(_, rect)| rect.left())
+                    .map(|(_, rect)| rect.left() - gap)
                     .reduce(f32::min);
-                if let Some(beside) = left.map(|left| left - if compact { 0. } else { 8. }).filter(|right| right - panel_canvas.left() >= 300.) {
+                if let Some(beside) = right_bound.filter(|right| right - left_bound >= 300.) {
                     drc_area = panel_canvas;
+                    drc_area.min.x = left_bound;
                     drc_area.max.x = beside;
                 }
             }

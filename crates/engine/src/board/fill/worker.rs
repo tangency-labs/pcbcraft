@@ -25,6 +25,12 @@ struct Response {
 // Keep the source and partition together until validated. All consumers of a worker
 // response get the same checks, including callers without a live cache slot.
 impl<'de> Deserialize<'de> for Response {
+    /// Deserialize a worker response envelope and validate the fill partition on `Ok` results.
+    ///
+    /// Successful [`WireFill`] payloads are verified with [`validate_partition`] against the
+    /// envelope's `source` before returning; `Err` results bypass partition validation so worker
+    /// errors pass through unchanged. Callers must still verify that `response.source` matches the
+    /// requested source bundle.
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         #[derive(Deserialize)]
         #[serde(deny_unknown_fields)]

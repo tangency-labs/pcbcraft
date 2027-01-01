@@ -602,6 +602,32 @@ direct contact counts or mesh proximity.
   counts, pass status, filters, cursors, waivers, ordinary finding shortcuts and ratsnest
   unchanged.
 
+#### Walkthrough: review disconnected islands from DRC and Pour Inspector
+
+1. **Pour a board with retained disconnected copper**: Open a board that has a poured zone with
+   retained floating or split patches (for example, the split-pour setup in
+   [Reading the 2D copper warnings](#reading-the-2d-copper-warnings) with unconnected islands
+   retained) and choose **Layout → Board → Pour copper**.
+2. **Enable supplemental warnings in DRC**: Open **Analyze → DRC** and run a check. In the DRC
+   card, select **Pour island warnings (supplemental)** (off by default). When the DRC check
+   matches the current board, revision and fill authority, the section shows the supplemental
+   warning count and list with the label *Supplemental review from current fill — not a DRC
+   violation.*, while native DRC counts, pass status, filters, cursors, waivers and ratsnest
+   remain unchanged.
+3. **Select a patch**: Click or keyboard-activate a warning row in the DRC card to open
+   **Analyze → Pour Inspector**, expand **Island review**, and focus that patch—or open
+   **Analyze → Pour Inspector** directly, expand **Island review**, and select a row or step
+   with **Previous** / **Next** (or **Up** / **Down** while an island review control has focus).
+4. **Check inspector details and the canvas highlight**: In the Pour Inspector detail block below
+   the list, check the patch's status (**Floating**, **Split**, **Unanchored** or **Unknown**),
+   net, copper layer, pour label, exact area, verified retained-copper coordinate (or
+   **location unavailable** when no interior point can be verified), direct versus indirect
+   pad/via contacts and plain-English reason. On the canvas, confirm that the active copper layer
+   switches to the patch's layer and only that single patch is outlined with its copper-point
+   marker outside docked panels (showing a hidden-layer cue if the layer is hidden, or a
+   deferred-frame cue on narrow viewports). No board edits or selection changes are made, so you
+   can place a stitching via manually and re-pour to clear the warning.
+
 ![Pour island review in wide and narrow layouts](island-review-layouts.svg)
 
 ### Fill geometry

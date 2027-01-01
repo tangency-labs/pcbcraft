@@ -638,11 +638,20 @@ impl State {
             });
         }
 
+        let copper_layers: Vec<_> = view.layers().into_iter().filter(|layer| layer.purpose == LayerPurpose::Copper).collect();
+        let layer_colors: Vec<(Uuid, Color32)> = copper_layers.iter().map(|layer| (layer.id, appearance.color(view, layer))).collect();
+        // Personal layer-color and theme edits leave session revision and fill authority unchanged;
+        // refresh cached island presentation swatches here without disturbing fill authority.
+        if let Some(cache) = self.cache.as_mut() {
+            for entry in &mut cache.islands {
+                entry.layer_color =
+                    layer_colors.iter().find_map(|(id, color)| (*id == entry.target.key.layer).then_some(*color)).unwrap_or(Color32::GRAY);
+            }
+        }
         let cache = match self.cache.as_ref() {
             Some(cache) => cache,
             None => return FillState::Pending,
         };
-        let copper_layers: Vec<_> = view.layers().into_iter().filter(|layer| layer.purpose == LayerPurpose::Copper).collect();
         let mut rows: Vec<(usize, PourRow)> = Vec::new();
         for zone in view.zones() {
             let net = cache.net_names.get(&zone.net).cloned().unwrap_or_else(|| board_appearance::unnamed_net(zone.net));
@@ -659,7 +668,7 @@ impl State {
                         net_id: zone.net,
                         net: net.clone(),
                         layer: layer.name.clone(),
-                        layer_color: appearance.color(view, layer),
+                        layer_color: layer_colors[stack_index].1,
                         priority: zone.options.priority,
                         pieces: metrics.map(|m| m.islands),
                         coverage_percent: metrics.map(|m| m.coverage_percent),

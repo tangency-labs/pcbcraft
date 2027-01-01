@@ -56,6 +56,12 @@ impl IslandCounts {
         self.floating + self.split + self.unanchored + self.unknown
     }
 
+    /// Record one retained patch's classification into these counts.
+    ///
+    /// Increments the matching non-connected counter (`floating`, `split`, `unanchored`, or
+    /// `unknown`). For `Connected` patches, increments `indirect_connected` only when the patch
+    /// has no direct pad or via contact (`connectivity.indirect_only()`) and leaves flagged
+    /// counts unchanged.
     pub(crate) fn observe(&mut self, connectivity: IslandConnectivity) {
         match connectivity.status {
             IslandStatus::Connected => {
@@ -120,6 +126,8 @@ pub(crate) struct IslandReviewEntry {
 }
 
 impl IslandReviewEntry {
+    /// Human-readable status label (`"Floating"`, `"Split"`, `"Unanchored"`, `"Unknown"`, or
+    /// `"Connected"`) for row headers, details, and accessibility text.
     pub(crate) fn status_label(&self) -> &'static str {
         match self.connectivity.status {
             IslandStatus::Floating => "Floating",
@@ -187,10 +195,13 @@ impl IslandReviewEntry {
         }
     }
 
+    /// Format this patch's retained copper area in square millimetres for inspector and DRC rows.
     pub(crate) fn area_text(&self) -> String {
         chrome::format_area_mm2(self.area_nm2)
     }
 
+    /// Format this patch's verified retained-copper coordinate in `unit`, or return
+    /// `"location unavailable"` when no strictly interior copper point could be verified.
     pub(crate) fn location_text(&self, unit: units::Unit) -> String {
         match self.location {
             Some(point) => format!("({}, {})", units::label(point.x_nm, unit), units::label(point.y_nm, unit)),
@@ -198,6 +209,9 @@ impl IslandReviewEntry {
         }
     }
 
+    /// Build the full screen-reader label for this patch in `unit`, including status, net, layer,
+    /// pour label, area, `"at <coords>"` (or `"location unavailable"` when `location` is `None`),
+    /// contact summary, and plain-English reason.
     pub(crate) fn accessible_label(&self, unit: units::Unit) -> String {
         let location = match self.location {
             Some(_) => format!("at {}", self.location_text(unit)),
@@ -216,15 +230,21 @@ impl IslandReviewEntry {
         )
     }
 
+    /// Format the compact single-line summary shown in the DRC card's supplemental pour island
+    /// warnings list, using `unit` for the verified copper location.
     pub(crate) fn drc_row_text(&self, unit: units::Unit) -> String {
         format!("{} · {} · {} ({}) · {} · {}", self.status_label(), self.net, self.layer, self.pour_label, self.area_text(), self.location_text(unit))
     }
 }
 
+/// Format a non-negative integer count with a regular English noun, returning `"1 <noun>"` for
+/// `count == 1` and `"<count> <noun>s"` otherwise.
 fn plural(count: usize, noun: &str) -> String {
     if count == 1 { format!("1 {noun}") } else { format!("{count} {noun}s") }
 }
 
+/// Convert nanometre `[left, top, right, bottom]` bounds into a deterministic rounded
+/// `(top, left, bottom, right)` sort key for stable island ordering.
 fn bounds_sort_key(bounds: [f64; 4]) -> (i64, i64, i64, i64) {
     let [left, top, right, bottom] = bounds;
     (top.round() as i64, left.round() as i64, bottom.round() as i64, right.round() as i64)

@@ -841,6 +841,13 @@ impl Camera {
         self.queue_frame(corners, wait_layouts, Some(clearance))
     }
 
+    /// Allocate the next nonzero framing token, cancel any active zoom or pending fit request, and
+    /// replace `center_requested` with a deferred `CenterRequest::Frame` for `corners`.
+    ///
+    /// `wait_layouts` delays framing across that many `set_uncovered` passes so newly opened or
+    /// resized panels can settle first. When a screen-space `clearance` is required and no layout
+    /// wait remains (`wait_layouts == 0`), `cannot_fit` starts `true` until a subsequent
+    /// `set_uncovered` pass confirms the projected target fits; otherwise it starts `false`.
     fn queue_frame(&mut self, corners: [Point; 2], wait_layouts: u8, clearance: Option<FrameClearance>) -> u64 {
         self.next_frame_token = self.next_frame_token.wrapping_add(1);
         if self.next_frame_token == 0 {

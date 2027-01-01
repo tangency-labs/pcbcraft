@@ -2318,3 +2318,149 @@ fn island_jump_keeps_the_camera_from_an_earlier_finding_when_the_layout_changes(
     h.state_mut().focus_drc_finding(at, target, 0);
     assert!(h.state().views.active.board.drc.follows_layout());
 }
+
+/// 19. Personal layer-color edits and resets leave session revision and fill authority unchanged
+///     while immediately refreshing cached island review swatches to match the pour table.
+#[test]
+fn layer_color_edit_updates_island_swatches_without_changing_fill_authority() {
+    let (mut h, front, back, _) = mixed_multilayer_board();
+    let view = h.state().views.active.id();
+    let initial_rev = h.state().session.revision();
+    let initial_auth = h.state().views.active.board.pour_inspector.current_authority().expect("ready fill authority");
+    let initial_epoch = h.state().views.active.board.pour_inspector.review_epoch();
+
+    let front_entry = h
+        .state()
+        .views
+        .active
+        .board
+        .pour_inspector
+        .island_entries()
+        .iter()
+        .find(|entry| entry.target.key.layer == front)
+        .expect("flagged top-layer island")
+        .clone();
+    let back_color_before = h
+        .state()
+        .views
+        .active
+        .board
+        .pour_inspector
+        .island_entries()
+        .iter()
+        .find(|entry| entry.target.key.layer == back)
+        .expect("flagged bottom-layer island")
+        .layer_color;
+    let default_front_color = front_entry.layer_color;
+    assert!(h.state_mut().focus_pour_island(front_entry.target.clone(), false));
+    h.run();
+
+    let custom_rgb = [35, 180, 130];
+    let custom_color = egui::Color32::from_rgb(custom_rgb[0], custom_rgb[1], custom_rgb[2]);
+    assert_ne!(default_front_color, custom_color);
+
+    h.state_mut().set_layer_color(view, &front.to_string(), Some(custom_rgb)).unwrap();
+    h.run();
+
+    assert_eq!(h.state().session.revision(), initial_rev, "personal layer-color edits must leave session revision unchanged");
+    assert_eq!(h.state().views.active.board.pour_inspector.current_authority(), Some(initial_auth.clone()), "fill authority must stay unchanged");
+    assert_eq!(h.state().views.active.board.pour_inspector.review_epoch(), initial_epoch, "review epoch must not churn on appearance edits");
+    assert_eq!(
+        h.state().views.active.board.pour_inspector.focused_island.as_ref(),
+        Some(&front_entry.target),
+        "focused island target must remain valid"
+    );
+
+    let front_row_color =
+        h.state().views.active.board.pour_inspector.rows.iter().find(|row| row.key.layer == front).expect("top pour row").layer_color;
+    assert_eq!(front_row_color, custom_color);
+    for entry in h.state().views.active.board.pour_inspector.island_entries() {
+        if entry.target.key.layer == front {
+            assert_eq!(entry.layer_color, custom_color, "top-layer island swatch must match the custom layer color");
+        } else if entry.target.key.layer == back {
+            assert_eq!(entry.layer_color, back_color_before, "unedited bottom-layer island swatch must stay unchanged");
+        }
+    }
+
+    // Resetting the override restores the default swatch while keeping fill authority intact.
+    h.state_mut().set_layer_color(view, &front.to_string(), None).unwrap();
+    h.run();
+    assert_eq!(h.state().views.active.board.pour_inspector.current_authority(), Some(initial_auth));
+    assert_eq!(h.state().views.active.board.pour_inspector.review_epoch(), initial_epoch);
+    for entry in h.state().views.active.board.pour_inspector.island_entries() {
+        if entry.target.key.layer == front {
+            assert_eq!(entry.layer_color, default_front_color, "resetting layer color must restore default island swatch");
+        }
+    }
+}
+
+/// 20. On an 800-point compact canvas with both left-docked Layers and right-docked Pour Inspector
+///     visible, DRC relocation excludes the left column so DRC never overlaps Layers controls;
+///     on a wider canvas with room between columns, DRC relocates cleanly beside Pour Inspector.
+#[test]
+fn compact_800pt_canvas_keeps_drc_off_left_docked_layers_when_pour_inspector_open() {
+    let (mut h, _, _, _) = mixed_multilayer_board();
+    run_drc_to_completion(&mut h);
+    {
+        let app = h.state_mut();
+        app.preferences.panel_style = pcbcraft_chrome::workspace::PanelStyle::Compact;
+        app.browser.open = false;
+        app.properties_open = false;
+        app.views.active.filters_open = false;
+        app.views.active.board.layers_panel_hidden = false;
+        app.views.active.board.layers_collapsed = false;
+        app.views.active.board.pour_inspector.open = true;
+        app.views.active.board.pour_inspector.collapsed = false;
+        app.views.active.board.drc.open = true;
+        app.views.active.board.drc.collapsed = false;
+    }
+    h.set_size(egui::vec2(800.0, 680.0));
+    h.run();
+
+    let canvas = h.state().views.active.camera.painted_rect().expect("compact 800pt canvas");
+    let pours_rect = h.state().views.active.board.pour_inspector.rect;
+    let drc_rect = h.state().views.active.board.drc.rect;
+    assert!(pours_rect.is_positive(), "Pour Inspector must be visible on the right");
+    let left_cards: Vec<egui::Rect> = h
+        .state()
+        .views
+        .active
+        .canvas_cards
+        .iter()
+        .copied()
+        .filter(|card| *card != drc_rect && *card != pours_rect && card.left() <= canvas.left() + 8.0 && card.right() < pours_rect.left())
+        .collect();
+    assert!(!left_cards.is_empty(), "left-docked Layers column must be visible on 800pt compact canvas");
+    if drc_rect.is_positive() {
+        for left_card in &left_cards {
+            assert!(
+                !drc_rect.intersects(*left_card),
+                "DRC card {drc_rect:?} must not overlap left-docked card {left_card:?} on an 800pt compact canvas"
+            );
+        }
+        assert!(!drc_rect.intersects(pours_rect), "DRC card {drc_rect:?} must not overlap right-docked Pour Inspector {pours_rect:?}");
+    }
+
+    // On a wider compact canvas with >= 300 pt remaining between Layers and Pour Inspector, DRC
+    // still relocates cleanly between the two columns without overlapping either.
+    h.set_size(egui::vec2(1280.0, 680.0));
+    h.run();
+    let wide_canvas = h.state().views.active.camera.painted_rect().expect("wide compact canvas");
+    let wide_pours = h.state().views.active.board.pour_inspector.rect;
+    let wide_drc = h.state().views.active.board.drc.rect;
+    assert!(wide_drc.is_positive(), "DRC should relocate beside Pour Inspector when >= 300 pt remain between columns");
+    let wide_left_cards: Vec<egui::Rect> = h
+        .state()
+        .views
+        .active
+        .canvas_cards
+        .iter()
+        .copied()
+        .filter(|card| *card != wide_drc && *card != wide_pours && card.left() <= wide_canvas.left() + 8.0 && card.right() < wide_pours.left())
+        .collect();
+    assert!(!wide_left_cards.is_empty(), "left-docked Layers column must remain visible on 1280pt compact canvas");
+    for left_card in &wide_left_cards {
+        assert!(!wide_drc.intersects(*left_card), "relocated DRC {wide_drc:?} must stay clear of left card {left_card:?}");
+    }
+    assert!(!wide_drc.intersects(wide_pours), "relocated DRC {wide_drc:?} must stay clear of Pour Inspector {wide_pours:?}");
+}

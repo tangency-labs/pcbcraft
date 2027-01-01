@@ -702,6 +702,9 @@ mod tests {
         assert!(shapes.iter().any(|c| matches!(&c.shape, egui::Shape::Circle(circle) if circle.stroke.color == colors[1])));
     }
 
+    /// Verify `format_area_mm2` precision thresholds and confirm that `island_row` keeps its fixed
+    /// `ISLAND_ROW_HEIGHT` and clips all painted text inside row bounds across wide and narrow
+    /// panel widths.
     #[test]
     fn island_row_and_area_formatter_stay_bounded_in_wide_and_narrow_widths() {
         assert_eq!(format_area_mm2(125_400_000_000_000.0), "125.4 mm²");
