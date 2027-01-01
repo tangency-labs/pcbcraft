@@ -237,20 +237,36 @@ fn segments_intersect_or_touch(a: Point, b: Point, c: Point, d: Point) -> bool {
     point_on_segment(c, a, b) || point_on_segment(d, a, b) || point_on_segment(a, c, d) || point_on_segment(b, c, d)
 }
 
+/// Worst contact wins across obstacles and legs. Prefer a tighter joint when elbows tie.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum LegFit {
+    Clear,
+    ExtendedJoint,
+    Blocked,
+}
+
 /// Both projections of a continuous contact must belong to the same retained end. Two
 /// overlapping distance allowances do not mean that the original copper contacts overlap.
 /// The probe already found contact, so an indeterminate interval cannot authorize a shortcut.
-fn contact_at_one_end(leg: [Point; 2], track: [Point; 2], reach: f64, ends: &[Point]) -> bool {
-    let Some(leg_span) = proximity_interval(leg, track, reach) else { return false };
-    let Some(track_span) = proximity_interval(track, leg, reach) else { return false };
-    ends.iter().any(|&end| {
+fn contact_at_one_end(leg: [Point; 2], track: [Point; 2], reach: f64, ends: &[Point]) -> LegFit {
+    let Some(leg_span) = proximity_interval(leg, track, reach) else { return LegFit::Blocked };
+    let Some(track_span) = proximity_interval(track, leg, reach) else { return LegFit::Blocked };
+    for &end in ends {
         // If the track touches both ends, keep the leg contact strictly on this end's side
         // of their bisector. Even two short legs must not join the contacts at an elbow.
         if let Some(&other) = ends.iter().find(|&&point| point != end) {
             let side = leg.map(|p| (dot_i128(end, other, other) - 2 * dot_i128(end, other, p)) as f64);
             if [leg_span.0, leg_span.1].iter().any(|&t| (1. - t) * side[0] + t * side[1] <= 0.) {
-                return false;
+                continue;
             }
+        }
+        let fits = |radius: f64| {
+            let covered =
+                |line, (lo, hi)| proximity_interval(line, [end, end], radius + LENGTH_EPS_NM).is_some_and(|(start, stop)| start <= lo && stop >= hi);
+            covered(leg, leg_span) && covered(track, track_span)
+        };
+        if fits(reach) {
+            return LegFit::Clear;
         }
         // At a 45° junction the copper extends reach / sin(45°) along both lines. Only
         // grant that extra room at a shared centerline joint, not for a nearby pass
@@ -259,11 +275,11 @@ fn contact_at_one_end(leg: [Point; 2], track: [Point; 2], reach: f64, ends: &[Po
         let joint = leg.contains(&end)
             && point_on_segment(end, track[0], track[1])
             && cross_i128(end, away(leg), away(track)).abs() >= dot_i128(end, away(leg), away(track)).abs();
-        let radius = if joint { reach * std::f64::consts::SQRT_2 } else { reach };
-        let covered =
-            |line, (lo, hi)| proximity_interval(line, [end, end], radius + LENGTH_EPS_NM).is_some_and(|(start, stop)| start <= lo && stop >= hi);
-        covered(leg, leg_span) && covered(track, track_span)
-    })
+        if joint && fits(reach * std::f64::consts::SQRT_2) {
+            return LegFit::ExtendedJoint;
+        }
+    }
+    LegFit::Blocked
 }
 
 /// Stable bottom-up merge sort yielding every `WORK_CHUNK` comparisons/writes so large
@@ -755,19 +771,20 @@ impl<'a> GlossContext<'a> {
     /// the current overlay. Copper already connected to `chain` may touch the leg only if it also
     /// touches an end of the chain, because any other contact can close a loop. For a track, check
     /// both centerlines' full contact spans against only the ends that the track itself touches.
-    async fn leg_clear(&self, chain: &Chain, first_src: usize, chain_island: usize, a: Point, b: Point) -> Result<bool, CommandError> {
+    async fn leg_clear(&self, chain: &Chain, first_src: usize, chain_island: usize, a: Point, b: Point) -> Result<LegFit, CommandError> {
         let (layer, half) = (chain.layer, chain.width_nm as f64 / 2.);
         if !Posture::Diagonal.allows(a, b) {
-            return Ok(false);
+            return Ok(LegFit::Blocked);
         }
         let contour = Contour::capsule(a, b, half);
         let nets = &self.query.objects()[first_src].intended_nets;
         if self.query.authority().restricted_area(&contour, &[layer], Restriction::Tracks, nets)?.is_some() {
-            return Ok(false);
+            return Ok(LegFit::Blocked);
         }
         if self.drills.as_ref().is_some_and(|drills| drills.blocking_hole(self.query, first_src, &contour, &[layer]).is_some()) {
-            return Ok(false);
+            return Ok(LegFit::Blocked);
         }
+        let mut fit = LegFit::Clear;
         let results = self.overlay.probe(&contour, &[layer], Some(ObstacleId::Added(OVERLAY_ANCHOR_ID)))?;
         for (index, decision) in results.decisions.iter().enumerate() {
             if index > 0 && index.is_multiple_of(WORK_CHUNK) {
@@ -785,25 +802,26 @@ impl<'a> GlossContext<'a> {
                 let mut ends = vec![chain.vertices[0], chain.vertices[chain.vertices.len() - 1]];
                 ends.retain(|&end| object.contour.overlaps_segment(end, end, half));
                 if ends.is_empty() {
-                    return Ok(false);
+                    return Ok(LegFit::Blocked);
                 }
                 // An oval pad has a centerline too, but it is judged whole like other pads.
                 let is_track = object.kind == ObjectKind::Track || matches!(decision.obstacle, ObstacleId::Added(_));
                 if let Some(track) = object.contour.track_centerline().filter(|_| is_track) {
                     let reach = half + object.contour.radius;
-                    if !contact_at_one_end([a, b], track, reach, &ends) {
-                        return Ok(false);
+                    fit = fit.max(contact_at_one_end([a, b], track, reach, &ends));
+                    if fit == LegFit::Blocked {
+                        return Ok(fit);
                     }
                 }
                 continue;
             }
             if decision.conflicting_nets || decision.clearance_violation || decision.touches {
-                return Ok(false);
+                return Ok(LegFit::Blocked);
             }
         }
         let baseline = self.query.authority().rules().values;
         let rules = results.probe_rules.as_ref().map_or(baseline, |applied| applied.hard_values(baseline));
-        Ok(self.outline.allows_copper(&contour, rules.edge_clearance_nm))
+        Ok(if self.outline.allows_copper(&contour, rules.edge_clearance_nm) { fit } else { LegFit::Blocked })
     }
 
     /// Whether any external copper in the current overlay touches `chain` away from both of
@@ -954,40 +972,58 @@ impl<'a> GlossContext<'a> {
                         .collect();
                     ranked.sort_by(|left, right| left.0.total_cmp(&right.0).then(left.1.cmp(&right.1)).then(left.2.cmp(&right.2)));
 
-                    for (_, _, _, cand) in ranked {
+                    // A newly allowed acute joint should not displace an equally short,
+                    // equally continuous elbow that leaves the end with less overlap.
+                    let mut chosen = None;
+                    for (length, corners, penalty, cand) in ranked {
+                        let rank = (length, corners, penalty);
+                        if let Some((previous, _)) = &chosen
+                            && *previous != rank
+                        {
+                            break;
+                        }
                         if candidate_self_intersects_async(&verts, i, j, &cand, &mut search_steps).await
                             || !self.homotopy_clear(chain, &chain_src_set, old_slice, &cand, &mut search_steps).await
                         {
                             continue;
                         }
-                        let mut all_clear = true;
+                        let mut fit = LegFit::Clear;
                         for leg in cand.windows(2) {
                             yield_unit().await;
                             match self.leg_clear(chain, first_src, chain_island, leg[0], leg[1]).await {
-                                Ok(true) => {}
-                                Ok(false) => {
-                                    all_clear = false;
-                                    break;
-                                }
+                                Ok(result) => fit = fit.max(result),
                                 Err(err) => {
                                     gloss_result = Err(err);
                                     break 'search;
                                 }
                             }
-                        }
-                        if all_clear {
-                            if pass == MAX_CHAIN_MOVES {
-                                gloss_result = Err(CommandError::CapExceeded(format!(
-                                    "strong gloss did not converge within {MAX_CHAIN_MOVES} moves in one chain; gloss fewer tracks at a time"
-                                )));
-                                break 'search;
+                            if fit == LegFit::Blocked {
+                                break;
                             }
-                            splice_shrink_async(&mut verts, i, j, &cand).await;
-                            collapse_collinear_async(&mut verts).await;
-                            changed = true;
-                            improved = true;
+                        }
+                        match fit {
+                            LegFit::Clear => {
+                                chosen = Some((rank, cand));
+                                break;
+                            }
+                            LegFit::ExtendedJoint => {
+                                chosen.get_or_insert((rank, cand));
+                            }
+                            LegFit::Blocked => {}
+                        }
+                    }
+                    if let Some((_, cand)) = chosen {
+                        if pass == MAX_CHAIN_MOVES {
+                            gloss_result = Err(CommandError::CapExceeded(format!(
+                                "strong gloss did not converge within {MAX_CHAIN_MOVES} moves in one chain; gloss fewer tracks at a time"
+                            )));
                             break 'search;
                         }
+                        splice_shrink_async(&mut verts, i, j, &cand).await;
+                        collapse_collinear_async(&mut verts).await;
+                        changed = true;
+                        improved = true;
+                        break 'search;
                     }
                 }
             }
