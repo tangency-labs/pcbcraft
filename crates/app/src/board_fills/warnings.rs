@@ -71,13 +71,21 @@ impl Pattern {
     }
 }
 
-/// Only list warnings painted by this frame's two visible-layer passes. No input capture.
-pub(crate) fn legend(p: &Painter, rect: Rect, patterns: &std::collections::BTreeSet<Pattern>) {
+/// Only list warnings painted by this frame's two visible-layer passes. No input capture. The
+/// legend sits at the bottom left of the `uncovered` part of the canvas `rect`, where no card hides
+/// it and the breadcrumb above stays readable. Without room there, and in an offscreen picture, it
+/// sits at the top left of the canvas.
+pub(crate) fn legend(p: &Painter, rect: Rect, uncovered: Option<Rect>, patterns: &std::collections::BTreeSet<Pattern>) {
     if patterns.is_empty() {
         return;
     }
     let size = vec2(180., 8. + 22. * patterns.len() as f32);
-    let panel = Rect::from_min_size(rect.left_top() + vec2(8., 8.), size);
+    let margin = vec2(8., 8.);
+    let corner = match uncovered.filter(|free| free.width() >= size.x + 2. * margin.x && free.height() >= size.y + 2. * margin.y) {
+        Some(free) => free.left_bottom() + vec2(margin.x, -margin.y - size.y),
+        None => rect.left_top() + margin,
+    };
+    let panel = Rect::from_min_size(corner, size);
     p.rect_filled(panel, 4., Color32::from_black_alpha(220));
     for (index, pattern) in patterns.iter().enumerate() {
         let sample = Rect::from_min_size(panel.min + vec2(6., 7. + index as f32 * 22.), vec2(24., 16.));

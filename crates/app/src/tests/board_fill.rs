@@ -1048,6 +1048,50 @@ fn retained_connectivity_canvas_matches_on_native_and_worker_refill() {
     assert_eq!(shown(&h), (vec![], vec![]));
 }
 
+/// The legend names the warning patterns where no panel hides it: beside the Browser card that
+/// covers the top left of the canvas by default, and still on the canvas with the card closed.
+#[test]
+fn the_pour_warning_legend_stays_clear_of_the_panels() {
+    let mut h = board();
+    let (zone, revision) = {
+        let project = h.state().session.project().unwrap();
+        (project.board_view(project.board_target().unwrap()).unwrap().zones()[0].id, h.state().session.revision())
+    };
+    let hole =
+        |left: i64, right: i64| [[left, -6], [right, -6], [right, 8], [left, 8]].map(|[x, y]| json!({"x_nm":x * 1_000_000,"y_nm":y * 1_000_000}));
+    let points = [[-6, -7], [16, -7], [16, 9], [-6, 9]].map(|[x, y]: [i64; 2]| json!({"x_nm":x * 1_000_000,"y_nm":y * 1_000_000}));
+    h.state_mut()
+        .session
+        .apply(
+            pcbcraft_engine::board::zones::SET_ZONE,
+            &json!({"zone":zone,"points":points,"holes":[hole(2, 3), hole(6, 7)],"expected_revision":revision}),
+        )
+        .unwrap();
+    for browser in [true, false] {
+        h.state_mut().browser.open = browser;
+        h.run();
+        let canvas = h.get_by_label("PCB canvas").rect();
+        let labels: Vec<_> = h
+            .output()
+            .shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) if matches!(text.galley.text(), "Floating copper" | "Split / unanchored") => {
+                    Some(text.visual_bounding_rect())
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(labels.len(), 2, "browser {browser}");
+        let cards = &h.state().views.active.canvas_cards;
+        assert!(!browser || cards.iter().any(|card| card.contains(canvas.left_top() + egui::vec2(60., 40.))), "the Browser card is open: {cards:?}");
+        for label in labels {
+            assert!(canvas.contains_rect(label), "browser {browser}: {label:?} is on the canvas {canvas:?}");
+            assert!(cards.iter().all(|card| !card.intersects(label)), "browser {browser}: {label:?} is clear of {cards:?}");
+        }
+    }
+}
+
 /// CPU layout rendering (`pcb.render_layout`) must repeat both floating and split warning patterns
 /// even on islands several 16-pixel tiles above and left of canvas center (negative UVs).
 #[cfg(not(target_arch = "wasm32"))]
