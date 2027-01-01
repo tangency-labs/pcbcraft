@@ -129,9 +129,10 @@ pub(super) fn lists(
 }
 
 impl PcbApp {
-    /// Ask why the finding is accepted, then waive it and check again in the view that opened the
-    /// dialog, which the caller binds while the dialog draws. The reason is required. Cancel,
-    /// Escape and a click outside change nothing; a refusal stays in the dialog.
+    /// Ask why the finding is accepted, then waive it and refresh DRC in the view that opened
+    /// the dialog, which the caller binds while the dialog draws, preserving live monitoring when
+    /// active. The reason is required. Cancel, Escape and a click outside change nothing; a
+    /// refusal stays in the dialog.
     pub(super) fn waive_dialog(&mut self, ctx: &egui::Context, mut draft: Box<Draft>) {
         let (mut submit, mut cancel) = (false, false);
         let closing = shell::dialog(ctx, "waive_finding", "Waive Finding", |ui| {
@@ -163,7 +164,7 @@ impl PcbApp {
                 params["replaces"] = json!(replaced);
             }
             match self.run_project_command(WAIVE_FINDING, &params, None) {
-                None => return self.run_drc(),
+                None => return self.refresh_drc(),
                 Some(error) => draft.error = Some(error.to_string()),
             }
         }
@@ -177,11 +178,11 @@ impl PcbApp {
         }
     }
 
-    /// Remove one waiver in one Undo step and check again.
+    /// Remove one waiver in one Undo step and refresh DRC, preserving live monitoring when active.
     pub(super) fn remove_waiver(&mut self, board: BoardTarget, waiver: Uuid) {
         let params = json!({"board":board.board,"waiver":waiver,"expected_revision":self.session.revision()});
         if self.run_project_command(REMOVE_WAIVER, &params, None).is_none() {
-            self.run_drc();
+            self.refresh_drc();
         }
     }
 }

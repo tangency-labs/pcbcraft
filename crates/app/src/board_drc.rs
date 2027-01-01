@@ -26,6 +26,10 @@ const NARROW_PANE_HINT: &str = "Narrow view: collapse or move panels to frame th
 /// card and the list each scroll once.
 const REVEAL_FRAMES: u8 = 5;
 
+/// Maximum automatic retries for a live check at the same board revision after retryable
+/// worker-scheduling failures (such as temporary worker-capacity contention).
+const MAX_LIVE_RETRIES: u8 = 8;
+
 /// The last check this view ran, with the revision and board it describes.
 #[derive(Debug)]
 struct Ran {
@@ -251,11 +255,16 @@ pub(super) struct Drc {
     /// neighboring docked panels settle after focusing its objects.
     reveal_waiver: u8,
     queue: jobs::Queue,
+    #[cfg(test)]
+    pause_queue: bool,
     generation: u64,
     waiting: bool,
     live: bool,
     selected: LiveChecks,
-    attempted_live: Option<(BoardTarget, u64)>,
+    attempted_live: Option<(BoardTarget, u64, u64)>,
+    live_retries: u8,
+    /// Polls remaining before retrying the current revision after a retryable scheduling failure.
+    live_retry_wait: Option<u16>,
     /// Finding filters applied to live requests; edits to the draft wait for Apply filters.
     live_filter: Filter,
     notice: Option<String>,
@@ -296,11 +305,15 @@ impl Default for Drc {
             waiver: None,
             reveal_waiver: 0,
             queue: Default::default(),
+            #[cfg(test)]
+            pause_queue: false,
             generation: 0,
             waiting: false,
             live: false,
             selected: LiveChecks::ALL,
             attempted_live: None,
+            live_retries: 0,
+            live_retry_wait: None,
             live_filter: Filter::default(),
             notice: None,
             hidden_layers_hint: None,
@@ -637,10 +650,68 @@ impl Drc {
         self.shortcuts(ctx, keymap);
     }
 
-    /// Capture read-only checker work for the first page without preparing geometry on the
-    /// interactive path.
+    /// Identify one board state for live-check deduplication across edits and project reopens.
+    fn live_key(session: &pcbcraft_engine::Session, board: BoardTarget) -> (BoardTarget, u64, u64) {
+        (board, session.history_root_revision(), session.revision())
+    }
+
+    /// Drop live-attempt deduplication and any scheduled retry backoff.
+    fn clear_live_attempt(&mut self) {
+        self.attempted_live = None;
+        self.live_retries = 0;
+        self.live_retry_wait = None;
+    }
+
+    /// Record an attempt for the current board state, resetting retry counts when the target
+    /// board, project opening or revision changed.
+    fn begin_live_attempt(&mut self, session: &pcbcraft_engine::Session, board: BoardTarget) {
+        let key = Self::live_key(session, board);
+        if self.attempted_live != Some(key) {
+            self.live_retries = 0;
+        }
+        self.attempted_live = Some(key);
+        self.live_retry_wait = None;
+    }
+
+    /// Run a full design check from the first page without preparing geometry on the interactive
+    /// path, disabling live monitoring if it was active.
     pub(super) fn run(&mut self, session: &pcbcraft_engine::Session, target: BoardTarget) -> Result<(), String> {
         self.configure_live(false, self.selected);
+        self.start_check(session, target)
+    }
+
+    /// Refresh the DRC card after an automatic waiver edit without changing live-check mode.
+    /// Keeps live monitoring and its applied filter when enabled, or runs a full check otherwise.
+    pub(super) fn refresh(&mut self, session: &pcbcraft_engine::Session, target: BoardTarget) -> Result<(), String> {
+        if !self.live {
+            return self.start_check(session, target);
+        }
+        self.destination = None;
+        self.reveal = None;
+        self.restoring = false;
+        self.bookmark = None;
+        self.result = None;
+        if self.fold_board != Some(target) || self.opening != session.history_root_revision() {
+            self.folded.clear();
+            self.fold_board = Some(target);
+        }
+        self.opening = session.history_root_revision();
+        if self.selected.any() {
+            self.begin_live_attempt(session, target);
+            self.request(session, target, Vec::new(), self.live_filter.clone())?;
+        } else {
+            self.abort();
+            self.clear_live_attempt();
+            self.clear_focus_hints();
+        }
+        self.open = true;
+        self.collapsed = false;
+        Ok(())
+    }
+
+    /// Capture read-only full checker work for the first page without preparing geometry on the
+    /// interactive path.
+    fn start_check(&mut self, session: &pcbcraft_engine::Session, target: BoardTarget) -> Result<(), String> {
         self.destination = None;
         self.reveal = None;
         if !self.valid_net() {
@@ -726,7 +797,7 @@ impl Drc {
         }
         self.live = enabled;
         self.selected = selected;
-        self.attempted_live = None;
+        self.clear_live_attempt();
         self.result = None;
         self.notice = None;
         self.focus = None;
@@ -744,7 +815,7 @@ impl Drc {
             self.net.clear();
         }
         self.live_filter = self.criteria();
-        self.attempted_live = None;
+        self.clear_live_attempt();
     }
 
     /// Apply the drafted filters without leaving live monitoring; otherwise rerun the full check.
@@ -778,6 +849,7 @@ impl Drc {
     /// Stop pending work without disabling live checks or clearing completed markers. A live
     /// check is requested again only after the revision, the board or the selection changes.
     pub(super) fn abort(&mut self) -> bool {
+        self.live_retry_wait = None;
         if self.waiting {
             self.generation = self.generation.wrapping_add(1);
             self.waiting = false;
@@ -795,6 +867,8 @@ impl Drc {
     }
 
     /// Poll without blocking; only a current request for this view/board can publish a report.
+    /// Schedules live checks once per board state and drives bounded backoff retries after
+    /// retryable worker-scheduling failures.
     pub(super) fn poll(&mut self, session: &pcbcraft_engine::Session, target: Option<BoardTarget>) -> bool {
         let obsolete = self.result.as_ref().is_some_and(|ran| !ran.current(session, target));
         if obsolete {
@@ -812,27 +886,48 @@ impl Drc {
             self.abort();
             self.notice = Some("Board changed; check discarded".into());
         }
-        if obsolete || discard {
-            self.attempted_live = None;
+        if discard || (obsolete && !self.waiting) {
+            self.clear_live_attempt();
         }
-        if self.open
-            && self.live
-            && self.selected.any()
-            && !self.waiting
-            && let Some(board) = target
-            && self.attempted_live != Some((board, session.revision()))
-        {
-            self.attempted_live = Some((board, session.revision()));
-            if self.fold_board != Some(board) || self.opening != session.history_root_revision() {
-                self.folded.clear();
-                self.fold_board = Some(board);
+        let live_ready = self.open && self.live && self.selected.any() && !self.waiting;
+        if let Some(board) = target.filter(|_| live_ready) {
+            let key = Self::live_key(session, board);
+            let retry_due = if self.attempted_live == Some(key) {
+                match self.live_retry_wait {
+                    Some(wait) if wait > 1 => {
+                        self.live_retry_wait = Some(wait - 1);
+                        false
+                    }
+                    Some(_) => {
+                        self.live_retry_wait = None;
+                        true
+                    }
+                    None => false,
+                }
+            } else {
+                self.live_retries = 0;
+                self.live_retry_wait = None;
+                true
+            };
+            if retry_due {
+                self.attempted_live = Some(key);
+                if self.fold_board != Some(board) || self.opening != session.history_root_revision() {
+                    self.folded.clear();
+                    self.fold_board = Some(board);
+                }
+                self.opening = session.history_root_revision();
+                self.destination = None;
+                self.restoring = false;
+                if let Err(error) = self.request(session, board, Vec::new(), self.live_filter.clone()) {
+                    self.notice = Some(error);
+                }
             }
-            self.opening = session.history_root_revision();
-            self.destination = None;
-            self.restoring = false;
-            if let Err(error) = self.request(session, board, Vec::new(), self.live_filter.clone()) {
-                self.notice = Some(error);
-            }
+        } else if !self.open || !self.live || !self.selected.any() || target.is_none() {
+            self.live_retry_wait = None;
+        }
+        #[cfg(test)]
+        if self.pause_queue {
+            return self.queue.busy() || self.live_retry_wait.is_some() || obsolete || discard;
         }
         let completion = self.queue.poll();
         let changed = obsolete || discard || completion.is_some();
@@ -841,10 +936,12 @@ impl Drc {
         {
             self.finish_completion(session, target, completion);
         }
-        self.queue.busy() || changed
+        self.queue.busy() || self.live_retry_wait.is_some() || changed
     }
 
-    /// Apply a terminal completion matching the current generation.
+    /// Apply a terminal completion matching the current generation. Retryable scheduling failures
+    /// during active live monitoring schedule a bounded backoff retry for the same revision; all
+    /// other failures keep the attempt marker so monitoring waits for a board or filter change.
     fn finish_completion(&mut self, session: &pcbcraft_engine::Session, target: Option<BoardTarget>, completion: jobs::Completion) {
         self.waiting = false;
         self.focus = None;
@@ -852,14 +949,19 @@ impl Drc {
         let destination = self.destination.take();
         if Some(completion.source.target()) != target || !completion.source.is_current(session) {
             self.restoring = false;
+            self.live_retry_wait = None;
             self.notice = Some("Board changed; check discarded".into());
         } else {
+            let retryable = completion.retryable();
             match completion.report {
                 Ok(Some(report)) if report.stale == Some(true) => {
                     self.restoring = false;
+                    self.live_retry_wait = None;
                     self.notice = Some(OUT_OF_DATE.into());
                 }
                 Ok(Some(report)) => {
+                    self.live_retries = 0;
+                    self.live_retry_wait = None;
                     self.destination = destination.filter(|&index| index < report.total);
                     if self.restoring {
                         self.destination = self.bookmark.as_mut().and_then(|b| b.find(&report));
@@ -882,10 +984,17 @@ impl Drc {
                 }
                 Ok(None) => {
                     self.restoring = false;
+                    self.live_retry_wait = None;
                     self.notice = Some("Check canceled".into());
                 }
                 Err(error) => {
                     self.restoring = false;
+                    if self.open && self.live && self.selected.any() && retryable && self.live_retries < MAX_LIVE_RETRIES {
+                        self.live_retries += 1;
+                        self.live_retry_wait = Some(1u16 << (self.live_retries - 1));
+                    } else {
+                        self.live_retry_wait = None;
+                    }
                     self.notice = Some(error);
                 }
             }
@@ -1023,9 +1132,21 @@ impl Drc {
         self.result.as_ref().map(|ran| &ran.report)
     }
 
-    /// Whether Escape should cancel an outstanding check in the focused view.
+    /// Whether live monitoring is enabled on this card, for tests.
+    #[cfg(test)]
+    pub(super) fn live_enabled(&self) -> bool {
+        self.live
+    }
+
+    /// Selected live check groups on this card, for tests.
+    #[cfg(test)]
+    pub(super) fn live_selection(&self) -> LiveChecks {
+        self.selected
+    }
+
+    /// Whether Escape should cancel an outstanding check or pending live retry in the focused view.
     pub(super) fn pending(&self) -> bool {
-        self.waiting
+        self.waiting || self.live_retry_wait.is_some()
     }
 
     /// A live report covers only the selected groups, so its verdict never reads as the board's.
@@ -1278,7 +1399,7 @@ impl Drc {
                     // Share the action row with the monitor toggle, wrapping only when the controls
                     // cannot fit, so the first finding stays reachable in short panes.
                     ui.horizontal_wrapped(|ui| {
-                        if self.waiting && controls::button(ui, "Cancel check").clicked() {
+                        if self.pending() && controls::button(ui, "Cancel check").clicked() {
                             cancel_deferred_frame |= self.cancel();
                             live = self.live;
                         }
@@ -2099,6 +2220,150 @@ mod tests {
         finish(drc, &session);
         assert!(!drc.live);
         assert!(drc.report().unwrap().total > 1);
+    }
+
+    /// Retryable worker-capacity failures schedule a bounded retry for the same board revision
+    /// without permanently suppressing live checks; non-retryable and manual failures do not.
+    #[test]
+    fn live_checks_retry_bounded_after_retryable_scheduling_failure() {
+        const CAPACITY: &str = "Snapshot worker capacity reached; retry after a running job completes";
+        let mut session = Session::default();
+        session.apply("project.new", &json!({"create_board":true})).unwrap();
+        session.apply(pcbcraft_engine::INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":session.revision()})).unwrap();
+        let target = session.project().unwrap().board_target().unwrap();
+        let top = session.project().unwrap().board_view(target).unwrap().layers().into_iter().find(|layer| layer.name == "Top").unwrap().id;
+        let outline = LiveChecks { outline: true, ..Default::default() };
+
+        let mut drc = Drc::default();
+        drc.open = true;
+        drc.configure_live(true, outline);
+        drc.pause_queue = true;
+
+        let fail_in_flight = |drc: &mut Drc, session: &Session, schedule_failure: Option<jobs::ScheduleFailure>, message: &str| {
+            assert!(drc.waiting);
+            let source = drc.queue.source().unwrap().clone();
+            drc.queue.cancel();
+            while drc.queue.poll().is_some() {}
+            drc.finish_completion(
+                session,
+                Some(target),
+                jobs::Completion { id: drc.generation, source, report: Err(message.into()), schedule_failure, queue_wait_ns: 0, run_ns: 0 },
+            );
+        };
+
+        // 1. A temporary capacity failure recovers on the same revision once capacity frees up.
+        assert!(drc.poll(&session, Some(target)));
+        let first_gen = drc.generation;
+        fail_in_flight(&mut drc, &session, Some(jobs::ScheduleFailure::Capacity), CAPACITY);
+        assert!(drc.live);
+        assert!(drc.pending());
+        assert_eq!(drc.live_retries, 1);
+        assert_eq!(drc.live_retry_wait, Some(1));
+        assert_eq!(drc.notice.as_deref(), Some(CAPACITY));
+        assert!(drc.result.is_none());
+
+        drc.pause_queue = false;
+        for _ in 0..100 {
+            if !drc.poll(&session, Some(target)) {
+                break;
+            }
+        }
+        assert!(!drc.pending());
+        assert_eq!(drc.generation, first_gen.wrapping_add(1));
+        assert!(drc.result.is_some());
+        assert_eq!(drc.notice, None);
+        assert_eq!(drc.live_retries, 0);
+        assert_eq!(drc.live_retry_wait, None);
+        assert!(!drc.poll(&session, Some(target)));
+
+        // 2. Persistent capacity failures are strictly bounded by MAX_LIVE_RETRIES with backoff.
+        let points = [Point { x_nm: 0, y_nm: 0 }, Point { x_nm: 5_000_000, y_nm: 0 }];
+        session
+            .apply(pcbcraft_engine::ADD_TRACKS, &json!({"layer":top,"width_nm":50_000,"points":points,"expected_revision":session.revision()}))
+            .unwrap();
+        drc.pause_queue = true;
+        assert!(drc.poll(&session, Some(target)));
+        fail_in_flight(&mut drc, &session, Some(jobs::ScheduleFailure::Capacity), CAPACITY);
+        for retry in 1..=MAX_LIVE_RETRIES {
+            let expected_wait = 1u16 << (retry - 1);
+            assert_eq!(drc.live_retries, retry);
+            assert_eq!(drc.live_retry_wait, Some(expected_wait));
+            let before = drc.generation;
+            let mut polls = 0u16;
+            while !drc.waiting {
+                assert!(drc.poll(&session, Some(target)));
+                polls += 1;
+                assert!(polls <= expected_wait);
+            }
+            assert_eq!(polls, expected_wait);
+            assert_eq!(drc.generation, before.wrapping_add(1));
+            fail_in_flight(&mut drc, &session, Some(jobs::ScheduleFailure::Capacity), CAPACITY);
+        }
+        assert!(drc.live);
+        assert!(!drc.pending());
+        assert_eq!(drc.live_retries, MAX_LIVE_RETRIES);
+        assert_eq!(drc.live_retry_wait, None);
+        assert_eq!(drc.notice.as_deref(), Some(CAPACITY));
+        let exhausted_gen = drc.generation;
+        assert!(!drc.poll(&session, Some(target)));
+        assert_eq!(drc.generation, exhausted_gen);
+
+        // A later edit resets retry state and resumes live monitoring.
+        let points = [Point { x_nm: 0, y_nm: 1_000_000 }, Point { x_nm: 5_000_000, y_nm: 1_000_000 }];
+        session
+            .apply(pcbcraft_engine::ADD_TRACKS, &json!({"layer":top,"width_nm":50_000,"points":points,"expected_revision":session.revision()}))
+            .unwrap();
+        drc.pause_queue = false;
+        for _ in 0..100 {
+            if !drc.poll(&session, Some(target)) {
+                break;
+            }
+        }
+        assert!(!drc.pending());
+        assert_eq!(drc.live_retries, 0);
+        assert_eq!(drc.live_retry_wait, None);
+        assert_eq!(drc.markers(Some(target), &session).len(), 1);
+
+        // 3. Non-retryable failures keep the attempt marker and never auto-retry.
+        let points = [Point { x_nm: 0, y_nm: 2_000_000 }, Point { x_nm: 5_000_000, y_nm: 2_000_000 }];
+        session
+            .apply(pcbcraft_engine::ADD_TRACKS, &json!({"layer":top,"width_nm":50_000,"points":points,"expected_revision":session.revision()}))
+            .unwrap();
+        drc.pause_queue = true;
+        assert!(drc.poll(&session, Some(target)));
+        let non_retry_gen = drc.generation;
+        fail_in_flight(&mut drc, &session, None, "Snapshot worker stopped before completing");
+        assert!(!drc.pending());
+        assert_eq!(drc.live_retries, 0);
+        assert_eq!(drc.live_retry_wait, None);
+        assert_eq!(drc.notice.as_deref(), Some("Snapshot worker stopped before completing"));
+        assert!(!drc.poll(&session, Some(target)));
+        assert_eq!(drc.generation, non_retry_gen);
+
+        // 4. Canceling while waiting on a scheduled retry stops live monitoring cleanly.
+        let points = [Point { x_nm: 0, y_nm: 3_000_000 }, Point { x_nm: 5_000_000, y_nm: 3_000_000 }];
+        session
+            .apply(pcbcraft_engine::ADD_TRACKS, &json!({"layer":top,"width_nm":50_000,"points":points,"expected_revision":session.revision()}))
+            .unwrap();
+        assert!(drc.poll(&session, Some(target)));
+        fail_in_flight(&mut drc, &session, Some(jobs::ScheduleFailure::Capacity), CAPACITY);
+        assert!(drc.pending());
+        drc.cancel();
+        assert!(!drc.live);
+        assert!(!drc.pending());
+        assert_eq!(drc.live_retry_wait, None);
+        assert!(!drc.poll(&session, Some(target)));
+
+        // 5. Manual full checks do not auto-retry even on retryable scheduling failures.
+        drc.run(&session, target).unwrap();
+        let manual_gen = drc.generation;
+        fail_in_flight(&mut drc, &session, Some(jobs::ScheduleFailure::Capacity), CAPACITY);
+        assert!(!drc.live);
+        assert!(!drc.pending());
+        assert_eq!(drc.live_retry_wait, None);
+        assert_eq!(drc.notice.as_deref(), Some(CAPACITY));
+        assert!(!drc.poll(&session, Some(target)));
+        assert_eq!(drc.generation, manual_gen);
     }
 
     /// A circular track is selected like a straight one, and the Tracks filter covers both.

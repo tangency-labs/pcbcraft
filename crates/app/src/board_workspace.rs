@@ -1319,9 +1319,22 @@ impl PcbApp {
         true
     }
 
-    /// Run the design rules check for the focused board view with the default rules, opening its
-    /// results card. The check reads the current board and never edits it.
+    /// Run a full design rules check for the focused board view with the default rules, opening
+    /// its results card and disabling live monitoring if it was active. The check reads the
+    /// current board and never edits it.
     pub(super) fn run_drc(&mut self) {
+        self.dispatch_drc(false);
+    }
+
+    /// Refresh the focused board view's DRC card after an automatic waiver edit, keeping live
+    /// monitoring active when enabled and running a full check otherwise.
+    pub(super) fn refresh_drc(&mut self) {
+        self.dispatch_drc(true);
+    }
+
+    /// Run or refresh DRC for the focused board view, closing competing verification cards and
+    /// canceling any DRC-owned deferred camera frame that the new check cleared.
+    fn dispatch_drc(&mut self, preserve_live: bool) {
         #[cfg(not(target_arch = "wasm32"))]
         {
             self.views.active.board.reference_check.close();
@@ -1329,7 +1342,9 @@ impl PcbApp {
         }
         if let Some(target) = self.views.active.board.target {
             let had_deferred = self.views.active.board.drc.has_deferred_frame_hint();
-            self.message = self.views.active.board.drc.run(&self.session, target).err();
+            let drc = &mut self.views.active.board.drc;
+            let result = if preserve_live { drc.refresh(&self.session, target) } else { drc.run(&self.session, target) };
+            self.message = result.err();
             if had_deferred && !self.views.active.board.drc.has_deferred_frame_hint() {
                 self.views.active.cancel_board_pending_frame();
             }

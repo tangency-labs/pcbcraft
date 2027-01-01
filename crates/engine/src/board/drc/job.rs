@@ -55,6 +55,9 @@ pub struct LiveChecks {
 impl LiveChecks {
     pub const ALL: Self = Self { clearance: true, outline: true, courtyards: true, silkscreen: true, holes: true };
 
+    /// Parse a `live_checks` selection object, defaulting omitted check groups to `false`.
+    /// Rejects non-object values, unknown fields, invalid field types, and empty selections
+    /// where no check group is enabled.
     pub(crate) fn parse(value: &Value) -> Result<Self, &'static str> {
         const INVALID: &str = "must be an object with at least one known live check enabled";
         let checks: Self = serde_json::from_value(value.clone()).map_err(|_| INVALID)?;
