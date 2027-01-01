@@ -407,7 +407,8 @@ impl AdoptionJob {
 /// Derive an immutable replacement plan before touching even a candidate snapshot. Reject the
 /// entire batch if a selection cannot be adopted, if its final project pins disagree, or if the
 /// post-edit project would exceed native save document-count or byte limits. An instance with
-/// a footprint can gain terminals only through a selected native package's reviewed mapping.
+/// a footprint can gain terminals only through a selected native package's reviewed mapping,
+/// and only if that preserves compatible assembly substitutions.
 async fn prepare_project(
     project: &Project,
     registered: &Catalog,
@@ -653,6 +654,9 @@ async fn prepare_project(
         } else {
             Arc::make_mut(&mut candidate.schematic_packages).assignments.insert(id, assignment);
         }
+        if let Err(reason) = check_substitutions(project, &candidate, id, meter).await {
+            return Err(append_target_notes(reason, target_notes, note_page.len(), meter).await);
+        }
     }
     if !drawings.is_empty() {
         candidate.named_graph = Arc::default();
@@ -712,6 +716,34 @@ async fn prepare_project(
         }
     }
     Ok((candidate, changes, notes, content, refused))
+}
+
+/// A selected native package gaining terminals has an explicit assignment in both snapshots.
+/// Ignore substitutes already incompatible with Base, including a pending package change. A
+/// compatible substitute has exactly the old terminals, so report the missing terminal directly
+/// rather than letting a pending Update PCB mapping mask it in the candidate's package check.
+async fn check_substitutions(project: &Project, candidate: &Project, id: u64, meter: &WorkMeter) -> Result<(), String> {
+    use crate::board::assembly::variants;
+
+    let before = &project.components[&id];
+    let after = &candidate.components[&id];
+    for variant in project.assembly_variants() {
+        meter.charge(1).await;
+        let Some(substitute) = variant.substitutions.get(&id) else { continue };
+        meter.charge(before.definition.pins.len() + after.definition.pins.len()).await;
+        if variants::mismatch(project, project.package_assignments(), before, substitute).is_none()
+            && let Some(reason) = variants::terminal_mismatch(candidate, after, substitute)
+        {
+            return Err(format!(
+                "{} ({}): the update breaks the substitution in assembly variant {} ({reason}). Clear or update the substitution with {} first.",
+                before.reference(),
+                before.id(),
+                variant.name,
+                variants::SET_VARIANT_SUBSTITUTION,
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Refusals bypass the successful report's frame check. Keep the reason first and append at most

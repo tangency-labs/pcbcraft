@@ -2096,6 +2096,56 @@ fn load_mapped_revision(session: &mut Session, mut documents: Documents, mut sym
     session.execute(LOAD, &json!({"source": "part-units", "documents": documents})).unwrap();
 }
 
+/// A two-terminal substitute works without a Base manufacturer selection. Adding a terminal
+/// must not break it, but a pre-existing package mismatch is not a new adoption failure.
+#[test]
+fn adoption_refuses_only_newly_broken_assembly_substitutions() {
+    use crate::{
+        board::assembly::variants::{CREATE_VARIANT, SET_VARIANT_SUBSTITUTION},
+        library::sources::part_digest,
+        part_instances::SET_PART,
+    };
+
+    let (mut session, mut documents, symbol, part, instances) = multipackage_part_fixture(false, 2, Some("soic"));
+    let mut alternate = part.clone();
+    alternate.id = "alternate".into();
+    documents.insert("parts/alternate-r1.json".into(), alternate.encode().unwrap());
+    load_mapped_revision(&mut session, documents, symbol, part);
+    let variant = "00000000-0000-4000-8000-000000000042";
+    session.apply(CREATE_VARIANT, &json!({"variant": variant, "name": "Lite", "expected_revision": session.revision()})).unwrap();
+    let digest = part_digest(session.libraries().resolve_part(&alternate.reference()).unwrap());
+    session
+        .apply(
+            SET_VARIANT_SUBSTITUTION,
+            &json!({
+                "variant": variant, "component": instances[1], "expected_revision": session.revision(),
+                "substitute": {
+                    "library": "part-units", "definition": "alternate", "definition_revision": 1,
+                    "definition_digest": digest, "package": "soic"
+                }
+            }),
+        )
+        .unwrap();
+    let state = AdoptionState::capture(&session);
+    state.project.export_variant("Lite").unwrap();
+    let error = session.execute(PREVIEW_ADOPTION, &json!({"instances": instances, "expected_revision": session.revision()})).unwrap_err();
+    let message = error.to_string();
+    for detail in [instances[1].as_str(), "Lite", "terminal 3", SET_VARIANT_SUBSTITUTION] {
+        assert!(message.contains(detail), "{message}");
+    }
+    state.assert_unchanged(&session);
+
+    // Updating just the other instance leaves Lite usable.
+    adopt(&mut session, &instances[..1]);
+    session.project().unwrap().export_variant("Lite").unwrap();
+
+    // Switching Base to QFN makes the SOIC substitute incompatible even before adoption.
+    session.apply(SET_PART, &json!({"component": instances[1], "package": "qfn", "expected_revision": session.revision()})).unwrap();
+    assert!(session.project().unwrap().export_variant("Lite").unwrap_err().to_string().contains("package:"));
+    let changes = adopt(&mut session, &instances[1..]);
+    assert_eq!(changes[0]["added_terminals"], json!(["3"]));
+}
+
 /// On an initialized board with an accepted baseline, adopting a native part revision that adds a
 /// terminal updates desired package intent (`board.assignments`) without silently mutating the
 /// placed footprint; `pcb.preview_update` / `pcb.apply_update` then reconciles the new pin map.

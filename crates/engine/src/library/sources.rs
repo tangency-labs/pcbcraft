@@ -394,6 +394,10 @@ pub(super) async fn same_part_for_adoption_cooperative(
     same_part_with_added_terminals_cooperative(candidate, old, true, added_terminals, meter).await
 }
 
+/// Compare candidate `a` with pinned part `b`. Outside adoption the records must match exactly
+/// and `added_terminals` must be empty. Adoption reviews the revision, name, symbol and package
+/// models separately (the format may follow them). Only a nonempty `added_terminals` permits
+/// mapping changes: each package must map those terminals using previously unconnected pads.
 async fn same_part_with_added_terminals_cooperative(
     a: &PartDefinition,
     b: &PartDefinition,

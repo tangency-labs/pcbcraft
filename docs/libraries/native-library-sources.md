@@ -620,7 +620,14 @@ terminals may carry names.
 A footprint placed directly on the board counts even without a separate assignment,
 including a two-pad marker. If a native part has such a placement but no selected
 package, choose a package before adopting new terminals. The update cannot infer a
-package mapping from the placement.
+package mapping from the placement. If the native part's footprint is already placed
+but the board has no accepted baseline, open **Update PCB** and choose
+**Use current state** before previewing the new mapping. After adoption, use
+**Update PCB** again to apply the mapping to the board.
+
+If adding a terminal would break a compatible assembly variant substitution,
+Preview names the variant and the missing terminal. Clear or update that
+substitution before trying again.
 
 Generic-part updates allow a new name, a newer compatible revision of the
 part's own symbol (redrawn and/or with appended units under the rules above, with
