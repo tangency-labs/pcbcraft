@@ -495,11 +495,13 @@ fn a_mixed_selection_with_a_loose_sheet_pin_moves_together() {
     let (label_at, pin_at) = place(&h);
     for (carried, step) in [(false, GRID_NM), (true, GRID_NM / 2)] {
         for (key, way) in [(Key::ArrowDown, 1), (Key::ArrowUp, -1)] {
-            let mut items = json!({"sheet_pins": [format!("label-{pin}")], "hierarchical_labels": [format!("label-{label}")]});
-            if carried {
-                items["sheets"] = json!([format!("sheet-symbol-{sheet}")]);
-            }
-            h.state_mut().select(serde_json::from_value(items).unwrap());
+            let items = Selection {
+                sheet_pins: [format!("label-{pin}")].into(),
+                hierarchical_labels: [format!("label-{label}")].into(),
+                sheets: carried.then(|| format!("sheet-symbol-{sheet}")).into_iter().collect(),
+                ..Selection::default()
+            };
+            h.state_mut().select(items);
             hover_canvas(&mut h);
             hold(&mut h, key);
             let case = format!("{key:?}, sheet selected {carried}");
