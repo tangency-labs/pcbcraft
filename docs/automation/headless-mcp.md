@@ -209,8 +209,8 @@ with no hole-to-hole rule, `hole_to_hole` still reports drills that overlap or t
 `decoupling_unavailable` (only with [decoupling ties](../pcb/decoupling.md)), and
 `matching_group_length`, `matching_group_pair_skew` and `matching_group_unchecked` (only with
 [matching groups](../formats/matching-groups.md#design-check-findings)), and `rule_below_profile`
-(only when a `fabrication_profile` raises a board-level minimum; one finding per raised rule,
-paired with `below_profile`). A
+(one finding per [board minimum](../pcb/board-rules.md) below the supplied `fabrication_profile`,
+paired with `below_profile`, even if a request sets a stricter limit). A
 `silkscreen_unavailable` or `mask_sliver_unavailable` finding indicates that an opening could
 not be resolved or measured. An `unconnected_unavailable` finding indicates that unrouted
 connections were not checked; its message gives the reason, such as a board with footprints

@@ -1,11 +1,11 @@
 //! Rule-level findings for hard minimums that are looser than the fabrication profile a design
-//! check is given: one finding per raised rule, never one per object.
+//! check is given: one finding per looser rule, never one per object.
 use super::*;
 use crate::{
     ADD_TRACKS, SET_RULES,
     board::{
         drc::tests::outline,
-        rules::{BelowProfile, Source},
+        rules::{BelowProfile, ComparedSource as Source},
         track::tests::{copper_layers, routed_fixture, view},
     },
 };
@@ -165,7 +165,7 @@ fn an_equal_or_looser_profile_minimum_gives_no_rule_finding() {
     assert!(json!(view(&s).effective_rules()).get("below_profile").is_none());
 }
 
-/// Every minimum the profile raises gives its own finding, in schema field order, and each names
+/// Every minimum the profile raises gives its own finding, in comparison order, and each names
 /// where the looser value came from: the request or the built-in defaults of a board without
 /// saved rules.
 #[test]
@@ -220,6 +220,137 @@ fn each_raised_minimum_is_reported_once_with_the_source_of_its_rule() {
     assert!(messages.iter().any(|message| message == requested), "{messages:?}");
     assert!(messages.iter().any(|message| message == built_in), "{messages:?}");
     assert_eq!(job_report(&s, &params), report);
+}
+
+#[test]
+fn profile_messages_preserve_nanometres_in_both_values() {
+    let mut s = routed_fixture();
+    for (saved, limit, a, b) in [(200_000, 200_001, "0.200", "0.200001"), (123_450, 123_500, "0.12345", "0.1235")] {
+        save_clearance(&mut s, saved);
+        let params = json!({"fabrication_profile":spacing_profile(limit)});
+        let report = s.check_design(&params).unwrap();
+        let findings = rule_findings(&report);
+        assert_eq!(findings.len(), 1);
+        assert_eq!(
+            findings[0]["message"],
+            format!("Board rule {a} mm for copper clearance is below the profile minimum {b} mm (copper.min_copper_spacing_nm)")
+        );
+        assert_eq!(job_report(&s, &params), report);
+    }
+}
+
+/// Neither a winning request nor a winning profile changes the comparison with the saved rule.
+#[test]
+fn diagnostic_overrides_keep_the_saved_clearance_and_rule_id() {
+    let mut s = routed_fixture();
+    let rule = save_clearance(&mut s, 100_000);
+    for (requested, winner) in [(120_000, "fabrication_profile"), (150_000, "request"), (200_000, "request")] {
+        let params = json!({"clearance_nm":requested,"fabrication_profile":spacing_profile(150_000)});
+        let report = s.check_design(&params).unwrap();
+        assert_eq!(report["rules"]["clearance_nm"], requested.max(150_000));
+        assert_eq!(report["sources"]["clearance_nm"]["kind"], winner);
+        assert_eq!(
+            report["below_profile"],
+            json!([{"field":"clearance_nm","rule_nm":100_000,"rule_source":{"kind":"board","rule":rule},
+                "profile_nm":150_000,"profile":PROFILE,"revision":3,"entry":"copper.min_copper_spacing_nm"}])
+        );
+        let rows = rule_findings(&report);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            rows[0]["message"],
+            "Board rule 0.100 mm for copper clearance is below the profile minimum 0.150 mm (copper.min_copper_spacing_nm)"
+        );
+        assert_eq!(job_report(&s, &params), report);
+    }
+}
+
+/// Exercise the maximum report on an empty board. The extra comparisons do not set floors.
+#[test]
+fn twelve_looser_board_minimums_are_distinct_even_without_objects() {
+    let mut s = Session::default();
+    s.apply("project.new", &json!({"create_board":true})).unwrap();
+    s.apply(crate::INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":s.revision()})).unwrap();
+    outline(&mut s);
+    let board = view(&s).target.board;
+    let rules = Rules {
+        clearance_nm: 100_000,
+        min_via_drill_nm: 100_000,
+        min_plated_drill_nm: 100_000,
+        min_plated_slot_width_nm: 100_000,
+        min_non_plated_drill_nm: 100_000,
+        min_non_plated_slot_width_nm: 100_000,
+        ..Rules::default()
+    };
+    let mut save = crate::board::rules::set_rules_params(board, s.revision(), Some(rules));
+    save["hole_spacing"] = json!({"hole_to_hole_nm":100_000});
+    s.apply(SET_RULES, &save).unwrap();
+    let id = view(&s).authored_rules().unwrap().id;
+    let settings = json!({"text_height_nm":1_000_000,"stroke_width_nm":150_000,"pad_clearance_nm":100_000});
+    s.apply(crate::SET_SILKSCREEN, &json!({"settings":settings,"expected_revision":s.revision()})).unwrap();
+    let profile = document(json!({
+        "copper":{"min_copper_spacing_nm":150_000,"min_trace_width_nm":180_000,"copper_to_edge_clearance_nm":400_000},
+        "holes":{"min_via_land_diameter_nm":600_000,"min_annular_ring_nm":120_000,"min_finished_plated_hole_nm":160_000,
+            "min_finished_unplated_hole_nm":170_000,"min_hole_to_hole_clearance_nm":150_000},
+        "silkscreen":{"min_pad_or_mask_clearance_nm":180_000}}));
+    let mut params = json!({"board":board,"fabrication_profile":profile,"hole_to_hole_nm":200_000,"min_via_drill_nm":180_000});
+    let report = s.check_design(&params).unwrap();
+    super::finding_tests::validate_report(&report);
+    assert_eq!(report["total"], 12, "{report}");
+    assert_eq!(report["counts"]["rule_below_profile"], 12);
+    let rows = report["below_profile"].as_array().unwrap();
+    assert_eq!(rows.len(), 12);
+    let messages: BTreeSet<_> = rule_findings(&report).iter().map(|r| r["message"].as_str().unwrap()).collect();
+    assert_eq!(messages.len(), 12);
+    for (field, minimum, entry) in [
+        ("min_via_drill_nm", 160_000, "holes.min_finished_plated_hole_nm"),
+        ("min_plated_drill_nm", 160_000, "holes.min_finished_plated_hole_nm"),
+        ("min_plated_slot_width_nm", 160_000, "holes.min_finished_plated_hole_nm"),
+        ("min_non_plated_drill_nm", 170_000, "holes.min_finished_unplated_hole_nm"),
+        ("min_non_plated_slot_width_nm", 170_000, "holes.min_finished_unplated_hole_nm"),
+        ("hole_to_hole_nm", 150_000, "holes.min_hole_to_hole_clearance_nm"),
+        ("pad_clearance_nm", 180_000, "silkscreen.min_pad_or_mask_clearance_nm"),
+    ] {
+        let source = if field == "pad_clearance_nm" { json!({"kind":"silkscreen"}) } else { json!({"kind":"board","rule":id}) };
+        assert!(
+            rows.contains(&json!({"field":field,"rule_nm":100_000,"rule_source":source,"profile_nm":minimum,
+            "profile":PROFILE,"revision":3,"entry":entry})),
+            "{field}: {rows:?}"
+        );
+        assert_ne!(report["sources"][field]["kind"], "fabrication_profile");
+    }
+    assert_eq!(report["hole_spacing"]["hole_to_hole_nm"], 200_000);
+    assert_eq!(report["rules"]["min_via_drill_nm"], 180_000);
+    assert_eq!(report["rules"]["min_plated_slot_width_nm"], 100_000);
+    assert_eq!(job_report(&s, &params), report);
+    params["kinds"] = json!(["rule_below_profile"]);
+    let filtered = s.check_design(&params).unwrap();
+    super::finding_tests::validate_report(&filtered);
+    assert_eq!(filtered["below_profile"], report["below_profile"]);
+    assert_eq!(filtered["violations"], report["violations"]);
+}
+
+#[test]
+fn omitted_spacing_disabled_hole_bounds_and_tool_limits_do_not_create_comparisons() {
+    let mut s = routed_fixture();
+    save_clearance(&mut s, 100_000);
+    let baseline = s.check_design(&json!({})).unwrap();
+    let profile = document(json!({"holes":{"min_hole_to_hole_clearance_nm":150_000,"min_finished_plated_hole_nm":50_000,
+        "min_finished_unplated_hole_nm":150_000,"min_tool_drill_plated_nm":200_000,"min_tool_drill_unplated_nm":200_000}}));
+    let params = json!({"fabrication_profile":profile});
+    assert_eq!(s.check_design(&params).unwrap(), baseline);
+    assert_eq!(job_report(&s, &params), baseline);
+
+    let board = view(&s).target.board;
+    let rules = Rules { min_non_plated_drill_nm: 100_000, ..Rules::default() };
+    let mut save = crate::board::rules::set_rules_params(board, s.revision(), Some(rules));
+    save["hole_spacing"] = json!({"hole_to_hole_nm":0});
+    s.apply(SET_RULES, &save).unwrap();
+    let profile =
+        document(json!({"holes":{"min_hole_to_hole_clearance_nm":150_000,"min_tool_drill_plated_nm":200_000,"min_tool_drill_unplated_nm":200_000}}));
+    let report = s.check_design(&json!({"fabrication_profile":profile})).unwrap();
+    assert_eq!(report["below_profile"].as_array().unwrap().len(), 1);
+    assert_eq!(report["below_profile"][0]["field"], "hole_to_hole_nm");
+    assert_eq!(report["below_profile"][0]["rule_nm"], 0);
 }
 
 /// The finding is built from the recorded rule alone: a board rule is labelled as such, and the

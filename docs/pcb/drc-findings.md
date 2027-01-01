@@ -86,10 +86,11 @@ Other implicit checks have no numeric pair:
 | `decoupling_unavailable`, `rule_area`, `jumper_nets` | `decoupling_availability`, `rule_area_restriction`, `jumper_net_consistency` |
 | `matching_group_unchecked`, `rule_below_profile` | `matching_group_measurement`, `fabrication_profile_minimum` |
 
-When a `fabrication_profile` raises any board-level minimum, `design_check.below_profile`
-lists each raised minimum with its schema `field`, looser `rule_nm`, prior `rule_source`,
-stricter `profile_nm`, and the profile's `profile` UUID, `revision` and `entry`. Each entry
-also appears once as a `rule_below_profile` finding (not waivable).
+`design_check.below_profile` lists [board minimums](board-rules.md) below a supplied
+`fabrication_profile`, with the schema `field`, looser `rule_nm`, its `rule_source`, stricter
+`profile_nm`, and the profile's `profile` UUID, `revision` and `entry`. Each comparison gives
+one `rule_below_profile` finding (not waivable). It describes the rule, not which limit won
+for an object. A request that tightens a saved minimum does not hide that comparison.
 
 Pass an eligible finding back unchanged to [waive a finding](waivers.md). The
 waiver input schema is not the output schema: incomplete checks are not eligible,

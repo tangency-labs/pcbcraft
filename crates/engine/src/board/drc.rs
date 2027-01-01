@@ -380,9 +380,8 @@ pub enum Kind {
     /// One internal wire-jumper group (or connected set of overlapping jumper groups) of a placed
     /// footprint has pads on distinct intended nets, so the part itself joins those nets.
     JumperNets,
-    /// A hard minimum of the rules is looser than the fabrication profile given to the check, so
-    /// the check used the profile's value. Reported once for the rule, never once per object; the
-    /// message gives both values, and the report's `below_profile` lists them with their sources.
+    /// A minimum is looser than the fabrication profile given to the check. Reported once per
+    /// rule with both values; `below_profile` lists the comparisons with their sources.
     RuleBelowProfile,
 }
 
@@ -634,9 +633,8 @@ pub struct Report {
     pub parallel_runs: Vec<super::rules::ParallelRun>,
     /// Per-property built-in, saved board-rule or request-local provenance.
     pub sources: BTreeMap<String, super::rules::Source>,
-    /// Hard minimums the request's fabrication profile raised, each with the looser rule value,
-    /// that value's source and the profile entry used instead; omitted when the profile raised
-    /// none or no profile was given. Each one also has a `rule_below_profile` finding.
+    /// Minimums looser than the supplied profile, with both values and their sources. Omitted
+    /// without a profile or a mismatch. Each one also has a `rule_below_profile` finding.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub below_profile: Vec<super::rules::BelowProfile>,
     /// Snapshot-local copper addresses refer to deduplicated class/origin/conflict reports.
@@ -910,8 +908,8 @@ impl Findings {
     /// The page lists at most `limit` retained findings, after skipping `offset` of them in
     /// offset mode, and names the next page's offset and cursor while findings remain. A page
     /// at or past the end lists nothing and has no next page. A page that names a fingerprint
-    /// is marked stale when this check's fingerprint differs. Each minimum a fabrication profile
-    /// raised adds one rule-level finding here, so either checker reports it exactly once.
+    /// is marked stale when this check's fingerprint differs. Both checkers add one rule-level
+    /// finding per profile mismatch here, independently of object counts.
     fn finish(mut self, view: BoardView<'_>, effective: super::rules::Effective, class_rules: Option<super::class_rules::Context>) -> Report {
         for below in &effective.below_profile {
             self.push(below_profile_finding(below));
@@ -1149,27 +1147,42 @@ fn mm(nm: f64) -> String {
     format!("{:.3} mm", nm / 1_000_000.)
 }
 
+/// Preserve integer nanometres while keeping at least three millimetre decimals for readability.
+fn minimum_mm(nm: i64) -> String {
+    let mut value = format!("{}.{:06}", nm / 1_000_000, nm % 1_000_000);
+    for _ in 0..3 {
+        if !value.ends_with('0') {
+            break;
+        }
+        value.pop();
+    }
+    format!("{value} mm")
+}
+
 /// The one board-level finding for a rule minimum looser than the profile, for example "Board
 /// rule 0.080 mm for copper clearance is below the profile minimum 0.090 mm
 /// (copper.min_copper_spacing_nm)". It names no object and has no place on the board.
 fn below_profile_finding(below: &super::rules::BelowProfile) -> Violation {
-    use super::rules::Source;
+    use super::rules::ComparedSource;
     let rule = match below.rule_source {
-        Source::Builtin => "Built-in rule",
-        Source::Board { .. } => "Board rule",
-        Source::Request => "Requested rule",
-        Source::FabricationProfile { .. } => "Profile rule",
+        ComparedSource::Builtin => "Built-in rule",
+        ComparedSource::Board { .. } | ComparedSource::Silkscreen => "Board rule",
+        ComparedSource::Request => "Requested rule",
+    };
+    // Several distinct board rules share a single finished-hole entry in the profile.
+    let label = match below.field.as_str() {
+        "min_via_drill_nm" => "minimum via drill".into(),
+        "min_plated_drill_nm" => "minimum plated pad drill".into(),
+        "min_plated_slot_width_nm" => "minimum plated slot width".into(),
+        "min_non_plated_drill_nm" => "minimum non-plated drill".into(),
+        "min_non_plated_slot_width_nm" => "minimum non-plated slot width".into(),
+        _ => below.entry.label().to_lowercase(),
     };
     let entry = serde_json::to_value(below.entry).ok().and_then(|entry| entry.as_str().map(str::to_owned)).unwrap_or_default();
     Violation {
         origin: Origin::Standard,
         kind: Kind::RuleBelowProfile,
-        message: format!(
-            "{rule} {} for {} is below the profile minimum {} ({entry})",
-            mm(below.rule_nm as f64),
-            below.entry.label().to_lowercase(),
-            mm(below.profile_nm as f64)
-        ),
+        message: format!("{rule} {} for {label} is below the profile minimum {} ({entry})", minimum_mm(below.rule_nm), minimum_mm(below.profile_nm)),
         at: Point { x_nm: 0, y_nm: 0 },
         items: Vec::new(),
         clearance: None,
@@ -3374,7 +3387,8 @@ impl Session {
         let mut effective = view.resolve_rules(&overrides)?;
         if let Some(document) = params.get("fabrication_profile") {
             let profile = capability::profile(document).map_err(|error| CommandError::InvalidParams(format!("fabrication_profile: {error}")))?;
-            tighten_minimums(&mut effective, &profile);
+            effective.below_profile = profile::compare_minimums(view, &effective, &profile);
+            profile::tighten_minimums(&mut effective, &profile);
             if view.authored_rules().is_some() {
                 effective.values.validate_via_bounds().map_err(CommandError::InvalidParams)?;
             }
@@ -3438,38 +3452,7 @@ pub use job::{CheckJob, CheckProgress, CheckSource, CompletedCheck};
 
 pub mod capability;
 
-/// Apply only the profile entries that correspond to hard design-rule minimums. Each minimum
-/// the profile raises is also recorded in `below_profile` with the looser value and its source.
-fn tighten_minimums(effective: &mut super::rules::Effective, profile: &super::fabrication_profile::FabricationProfile) {
-    use capability::{Limit, Wanted};
-    let rules = &mut effective.values;
-    for (field, minimum, entry) in [
-        ("clearance_nm", &mut rules.clearance_nm, Limit::CopperSpacing),
-        ("min_track_width_nm", &mut rules.min_track_width_nm, Limit::TraceWidth),
-        ("edge_clearance_nm", &mut rules.edge_clearance_nm, Limit::CopperToEdge),
-        ("min_via_diameter_nm", &mut rules.min_via_diameter_nm, Limit::ViaLand),
-        ("min_annular_ring_nm", &mut rules.min_annular_ring_nm, Limit::AnnularRing),
-    ] {
-        if let Some(Wanted::Length(limit)) = entry.of(profile)
-            && limit > *minimum
-        {
-            let rule_source = effective.sources.get(field).cloned().unwrap_or(super::rules::Source::Builtin);
-            effective.below_profile.push(super::rules::BelowProfile {
-                field: field.into(),
-                rule_nm: *minimum,
-                rule_source,
-                profile_nm: limit,
-                profile: profile.id,
-                revision: profile.revision,
-                entry,
-            });
-            *minimum = limit;
-            effective
-                .sources
-                .insert(field.into(), super::rules::Source::FabricationProfile { profile: profile.id, revision: profile.revision, entry });
-        }
-    }
-}
+mod profile;
 
 pub mod dirty;
 pub use dirty::{ChangeKind, DirtyRegion, EditDelta, ObjectChange, RegionFootprint};

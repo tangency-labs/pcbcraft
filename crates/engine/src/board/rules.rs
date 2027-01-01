@@ -671,18 +671,28 @@ pub enum Source {
     FabricationProfile { profile: Uuid, revision: u32, entry: super::drc::capability::Limit },
 }
 
-/// A hard minimum of the resolved rules that is looser than the fabrication profile given to one
-/// design check. The check used `profile_nm` instead of `rule_nm`; the report says so once for
-/// the rule, never once for each object it measures.
+/// Origin of a minimum compared with a profile, distinct from the source used for geometry.
+/// Silkscreen settings belong to the board but do not have a board-rule UUID.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ComparedSource {
+    Builtin,
+    Board { rule: Uuid },
+    Request,
+    Silkscreen,
+}
+
+/// One minimum looser than the fabrication profile given to a design check. This comparison
+/// does not imply that the profile supplied the limit used to check objects.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct BelowProfile {
     /// The stable schema field name of the minimum, for example `clearance_nm`.
     pub field: String,
-    /// The looser value the rules resolved before the profile applied.
+    /// The board minimum, or the diagnostic value on a board without saved rules.
     pub rule_nm: i64,
-    /// Where that looser value came from: a built-in, the board's saved rule or the request.
-    pub rule_source: Source,
-    /// The profile's stricter minimum, which the check used.
+    /// Where that looser value came from.
+    pub rule_source: ComparedSource,
+    /// The profile's stricter minimum.
     pub profile_nm: i64,
     /// The profile that gave the stricter minimum.
     pub profile: Uuid,
@@ -715,8 +725,7 @@ pub struct Effective {
     /// One explicit source for each typed property, keyed by its stable schema field name. An
     /// unset hole-spacing or solder-mask rule has no source.
     pub sources: BTreeMap<String, Source>,
-    /// Hard minimums a design check's fabrication profile raised, in schema field order, each
-    /// with the looser rule value and its source; omitted when no profile raised any.
+    /// Minimums below the supplied profile, in comparison order; omitted when none are below.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub below_profile: Vec<BelowProfile>,
 }

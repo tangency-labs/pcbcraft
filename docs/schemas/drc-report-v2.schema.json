@@ -729,11 +729,28 @@
             "min_track_width_nm",
             "edge_clearance_nm",
             "min_via_diameter_nm",
-            "min_annular_ring_nm"
+            "min_annular_ring_nm",
+            "min_via_drill_nm",
+            "min_plated_drill_nm",
+            "min_plated_slot_width_nm",
+            "min_non_plated_drill_nm",
+            "min_non_plated_slot_width_nm",
+            "hole_to_hole_nm",
+            "pad_clearance_nm"
           ]
         },
         "rule_nm": {"type": "integer", "minimum": 0},
-        "rule_source": {"$ref": "#/$defs/source"},
+        "rule_source": {
+          "oneOf": [
+            {"type": "object", "properties": {"kind": {"enum": ["builtin", "request", "silkscreen"]}}, "additionalProperties": false, "required": ["kind"]},
+            {
+              "type": "object",
+              "properties": {"kind": {"const": "board"}, "rule": {"type": "string", "format": "uuid"}},
+              "additionalProperties": false,
+              "required": ["kind", "rule"]
+            }
+          ]
+        },
         "profile_nm": {"type": "integer", "minimum": 0},
         "profile": {"type": "string", "format": "uuid"},
         "revision": {"type": "integer", "minimum": 1},
@@ -743,7 +760,11 @@
             "copper.min_trace_width_nm",
             "copper.copper_to_edge_clearance_nm",
             "holes.min_via_land_diameter_nm",
-            "holes.min_annular_ring_nm"
+            "holes.min_annular_ring_nm",
+            "holes.min_finished_plated_hole_nm",
+            "holes.min_finished_unplated_hole_nm",
+            "holes.min_hole_to_hole_clearance_nm",
+            "silkscreen.min_pad_or_mask_clearance_nm"
           ]
         }
       },
@@ -777,7 +798,7 @@
         },
         "rules": {"$ref": "#/$defs/rules"},
         "sources": {"$ref": "#/$defs/sources"},
-        "below_profile": {"type": "array", "items": {"$ref": "#/$defs/below_profile"}, "minItems": 1, "maxItems": 5},
+        "below_profile": {"type": "array", "items": {"$ref": "#/$defs/below_profile"}, "minItems": 1, "maxItems": 12},
         "class_rules": {
           "type": "object",
           "properties": {"objects": {"type": "object"}, "policies": {"type": "array", "items": {"type": "object"}}},

@@ -688,7 +688,13 @@ fn fabrication_profile_raises_only_weaker_design_minimums_for_one_check() {
     while !job.step(7) {}
     assert_eq!(json!(job.take_report().unwrap()), *report);
     params["clearance_nm"] = json!(200_000);
-    assert_eq!(s.check_design(&params).unwrap()["sources"]["clearance_nm"]["kind"], "request");
+    let overridden = s.check_design(&params).unwrap();
+    assert_eq!(overridden["sources"]["clearance_nm"]["kind"], "request");
+    assert_eq!(overridden["counts"]["clearance"], 2);
+    assert_eq!(overridden["below_profile"], report["below_profile"]);
+    let mut job = s.design_check_job(&params).unwrap();
+    while !job.step(7) {}
+    assert_eq!(json!(job.take_report().unwrap()), overridden);
     params["fabrication_profile"]["revision"] = json!(0);
     assert!(matches!(s.execute(CHECK_DESIGN, &params), Err(CommandError::InvalidParams(_))));
     assert!(matches!(s.design_check_job(&params), Err(CommandError::InvalidParams(_))));
