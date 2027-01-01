@@ -2,7 +2,7 @@
 //! verified handle, so replacing a board parent with a symlink cannot redirect a write.
 
 #[cfg(unix)]
-use rustix::fs::{AtFlags, Mode, OFlags};
+use rustix::fs::{AtFlags, FileType, Mode, OFlags};
 #[cfg(not(unix))]
 use std::fs;
 #[cfg(any(not(unix), test))]
@@ -132,6 +132,12 @@ impl Directory {
             Err(io::Error::new(io::ErrorKind::Unsupported, "Stable directory identity is unavailable on this platform"))
         }
     }
+
+    /// Filesystem identity of the directory held for a saved-project read.
+    pub(super) fn filesystem_identity(&self) -> io::Result<(u64, u64)> {
+        file_filesystem_identity(&self.file)
+    }
+
     /// Refuse a moved/replaced root before passing a private recovery folder to system trash.
     /// Unix compares the captured handle's device/inode; Windows compares the volume serial
     /// number and file index of the captured handle with a fresh no-follow open of `path`.
@@ -207,6 +213,47 @@ impl Directory {
             #[cfg(windows)]
             share_write: self.share_write,
         }))
+    }
+
+    /// List a bounded set of UTF-8 entry names at this exact directory, without opening leaves.
+    /// Non-UTF-8 entries still consume the traversal budget.
+    pub(super) fn names(&self, remaining: &mut usize) -> io::Result<Vec<String>> {
+        let mut names = Vec::new();
+        let mut count = |name: Option<&str>| -> io::Result<()> {
+            if matches!(name, Some("." | "..")) {
+                return Ok(());
+            }
+            *remaining = remaining.checked_sub(1).ok_or_else(|| io::Error::other("Project has too many directory entries"))?;
+            if let Some(name) = name {
+                names.push(name.to_owned());
+            }
+            Ok(())
+        };
+        #[cfg(unix)]
+        for entry in rustix::fs::Dir::read_from(self.file.as_ref())? {
+            count(entry?.file_name().to_str().ok())?;
+        }
+        #[cfg(not(unix))]
+        for entry in fs::read_dir(&self.path)? {
+            count(entry?.file_name().to_str())?;
+        }
+        Ok(names)
+    }
+
+    /// Whether the entry `name` is itself a directory. Links are never followed, so a link to a
+    /// directory is not one, and an entry that has disappeared is not one either.
+    pub(super) fn is_directory(&self, name: &str) -> io::Result<bool> {
+        component(name)?;
+        #[cfg(unix)]
+        let directory = rustix::fs::statat(self.file.as_ref(), name, AtFlags::SYMLINK_NOFOLLOW)
+            .map(|stat| FileType::from_raw_mode(stat.st_mode) == FileType::Directory)
+            .map_err(io::Error::from);
+        #[cfg(not(unix))]
+        let directory = fs::symlink_metadata(self.path.join(name)).map(|metadata| metadata.is_dir());
+        match directory {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+            directory => directory,
+        }
     }
 
     /// Create one directory entry through this parent. Returns `true` only when this call made
@@ -883,6 +930,29 @@ pub(super) fn file_identity(file: &File) -> io::Result<String> {
     {
         let (volume, index) = windows_identity(file)?;
         Ok(format!("{volume:x}:{index:x}"))
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = file;
+        Err(io::Error::new(io::ErrorKind::Unsupported, "Stable file identity is unavailable on this platform"))
+    }
+}
+
+/// A volume/device and file ID obtained from the held file or directory, never from its name.
+pub(super) fn file_filesystem_identity(file: &File) -> io::Result<(u64, u64)> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let metadata = file.metadata()?;
+        Ok((metadata.dev(), metadata.ino()))
+    }
+    #[cfg(windows)]
+    {
+        let (volume, index) = windows_identity(file)?;
+        if index == 0 {
+            return Err(io::Error::new(io::ErrorKind::Unsupported, "The selected filesystem did not provide a file ID"));
+        }
+        Ok((volume, index))
     }
     #[cfg(not(any(unix, windows)))]
     {

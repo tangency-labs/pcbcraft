@@ -116,6 +116,11 @@ fn where_used_counts_exact_package_instances_across_parts_without_editing() {
     let latest = session.execute(WHERE_USED, &params(&Key { revision: 2, ..key.clone() })).unwrap();
     assert_eq!(latest["newest_revision"], true);
     assert_eq!(latest["instances"].as_array().unwrap().len(), 1);
+    assert_eq!(command["all_revisions"], false);
+    let mut expanded = params(&key);
+    expanded["all_revisions"] = json!(true);
+    let all = session.execute(WHERE_USED, &expanded).unwrap();
+    assert_eq!(all["instances"].as_array().unwrap().iter().map(|row| row["definition_revision"].as_u64().unwrap()).collect::<Vec<_>>(), [1, 1, 1, 2]);
     for (kind, id, count) in [(Kind::Symbol, "drawing", 5), (Kind::Part, "alpha", 2), (Kind::Symbol, "package", 0)] {
         let result = session.library_where_used(&Key { kind, id: id.into(), ..key.clone() }).unwrap();
         assert_eq!(result.instances.len(), count);
@@ -248,4 +253,23 @@ fn where_used_requires_an_open_project_and_valid_exact_address() {
     invalid = query;
     invalid["library"] = json!("not/a/library");
     assert!(matches!(session.execute(WHERE_USED, &invalid), Err(CommandError::InvalidParams(_))));
+}
+
+/// A bare engine session has no native filesystem host: an explicit saved-project list is
+/// refused as unavailable, never searched, treated as the open project or applied as an edit.
+#[test]
+fn where_used_with_project_paths_is_unavailable_in_the_engine() {
+    let mut session = Session::default();
+    session.apply("project.new", &json!({})).unwrap();
+    let before = session.inspect();
+    let snapshot = session.snapshot().unwrap();
+    let query = json!({"library":"demo","kind":"symbol","definition":"unplaced","definition_revision":1,
+        "project_paths":["/synthetic/not-read/project.pc"]});
+    let error = session.execute(WHERE_USED, &query).unwrap_err();
+    assert!(
+        matches!(&error, CommandError::Unavailable(message) if message == "Selected saved projects require a native filesystem host"),
+        "{error:?}"
+    );
+    assert_eq!(session.inspect(), before);
+    assert!(Arc::ptr_eq(&snapshot, &session.snapshot().unwrap()));
 }

@@ -5,6 +5,8 @@ use row_actions::RowAction;
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) mod checks;
 pub(super) mod project;
+#[cfg(not(target_arch = "wasm32"))]
+mod saved_uses;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests;
 use crate::{Dialog, PcbApp, ViewId};
@@ -52,6 +54,14 @@ pub(super) struct State {
     preview_width: chrome::ColumnWidth,
     preview_key: Option<Key>,
     where_used: Option<project::WhereUsedPreview>,
+    all_revisions: bool,
+    uses_expanded: bool,
+    uses_height: Option<f32>,
+    uses_filter: String,
+    #[cfg(not(target_arch = "wasm32"))]
+    search_scope: saved_uses::Scope,
+    #[cfg(not(target_arch = "wasm32"))]
+    saved_where_used: saved_uses::SavedUses,
     symbol_camera: crate::library_preview::Camera,
     footprint_camera: crate::library_preview::Camera,
     /// Parts picked with Add to comparison from an item row's context menu; two open the
@@ -143,7 +153,14 @@ impl State {
         if self.preview_key != self.selected {
             self.preview_binding = None;
             self.preview_key = self.selected.clone();
+            self.all_revisions = false;
+            self.uses_expanded = false;
+            self.uses_filter.clear();
             self.where_used = None;
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                self.saved_where_used = Default::default();
+            }
             self.symbol_camera = Default::default();
             self.footprint_camera = Default::default();
             #[cfg(not(target_arch = "wasm32"))]
@@ -1234,12 +1251,16 @@ impl PcbApp {
             return Err("Choose a preview before changing its camera".into());
         }
         let pane = self.views.view_mut(view).ok_or("Library pane is unavailable")?;
-        // Validation uses a navigation clone, whose model runtime is deliberately empty for
-        // independent pane forks. A commit within this pane must keep its unchanged runtime.
-        if let Some(previous) = pane.library.as_mut()
-            && state.model_selection() == previous.model_selection()
-        {
-            state.model_preview = std::mem::take(&mut previous.model_preview);
+        // Validation uses a navigation clone, whose model runtime and running saved-project
+        // search are deliberately empty for independent pane forks. A commit within this pane
+        // must keep each one that still describes the same selection.
+        if let Some(previous) = pane.library.as_mut() {
+            if state.model_selection() == previous.model_selection() {
+                state.model_preview = std::mem::take(&mut previous.model_preview);
+            }
+            if state.preview_key == previous.preview_key && state.all_revisions == previous.all_revisions {
+                state.saved_where_used = std::mem::take(&mut previous.saved_where_used);
+            }
         }
         pane.library = Some(state);
         self.repaint_editors(ctx);
@@ -1863,6 +1884,80 @@ impl PcbApp {
             .collect();
         revisions.sort_by_key(|key| std::cmp::Reverse(key.revision));
         revisions.dedup();
+        let imported = inventory.as_ref().and_then(|inv| inv.imported_part(&item.key));
+        let searchable = imported.is_none() && !inventory.as_ref().is_some_and(|inv| inv.grouped_definition(&item.key));
+        let height = ui.available_height();
+        if searchable {
+            ui.horizontal_wrapped(|ui| {
+                ui.strong("Where Used");
+                if controls::small_button(ui, if state.uses_expanded { "Collapse" } else { "Expand" }).clicked() {
+                    state.uses_expanded = !state.uses_expanded;
+                }
+            });
+            if state.uses_expanded {
+                let kind = kind_name(item.key.kind);
+                let identity = format!("{kind} · {} · {}/{} · r{}", item.name, item.key.library, item.key.id, item.key.revision);
+                ui.add(egui::Label::new(&identity).truncate()).on_hover_text(identity);
+                #[cfg(not(target_arch = "wasm32"))]
+                ui.label(state.saved_where_used.scope_label(&state.search_scope, self.session.project().is_some()));
+                #[cfg(target_arch = "wasm32")]
+                ui.label("Current project · Live");
+            }
+            ui.horizontal_wrapped(|ui| {
+                let previous = state.all_revisions;
+                ui.selectable_value(&mut state.all_revisions, false, "This revision");
+                ui.selectable_value(&mut state.all_revisions, true, "All revisions");
+                if previous != state.all_revisions {
+                    state.where_used = None;
+                    state.uses_filter.clear();
+                    #[cfg(not(target_arch = "wasm32"))]
+                    {
+                        state.saved_where_used = Default::default();
+                    }
+                }
+            });
+            if state.uses_expanded || !state.uses_filter.is_empty() {
+                ui.horizontal(|ui| {
+                    if controls::small_button(ui, "Clear filter").clicked() {
+                        state.uses_filter.clear();
+                    }
+                    ui.add(
+                        egui::TextEdit::singleline(&mut state.uses_filter)
+                            .hint_text("Project, board or reference")
+                            .desired_width(ui.available_width()),
+                    );
+                });
+            }
+            let available = (ui.available_height() - 14.).max(48.);
+            let limit =
+                if state.uses_expanded { state.uses_height.unwrap_or(available).clamp(48., available) } else { (height * 0.42).min(available) };
+            egui::ScrollArea::vertical().id_salt("where_used_controls").max_height(limit).auto_shrink([false, !state.uses_expanded]).show_viewport(
+                ui,
+                |ui, viewport| {
+                    self.where_used_preview(ui, state, &item.key);
+                    #[cfg(not(target_arch = "wasm32"))]
+                    saved_uses::show(ui, state, &item.key, &mut self.files.recent);
+                    // Preserve the top visible row across Expand, Collapse and divider resizes,
+                    // even when the target viewport is taller than the remaining trailing rows.
+                    if viewport.min.y > 0. {
+                        let last_page = (ui.min_size().y - 48.).max(0.);
+                        let keep = viewport.min.y.min(last_page);
+                        if keep > 0. && limit + keep > ui.min_size().y {
+                            ui.set_min_height(limit + keep);
+                        }
+                    }
+                },
+            );
+            if state.uses_expanded {
+                let (rect, drag) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 7.), egui::Sense::drag());
+                ui.painter().hline(rect.x_range(), rect.center().y, ui.visuals().widgets.active.bg_stroke);
+                if drag.dragged() {
+                    state.uses_height = Some((limit + drag.drag_delta().y).clamp(48., available));
+                }
+                drag.widget_info(|| egui::WidgetInfo::labeled(egui::Role::GenericContainer, ui.is_enabled(), "Resize Where Used height"));
+                drag.on_hover_cursor(egui::CursorIcon::ResizeVertical);
+            }
+        }
         egui::ScrollArea::vertical().id_salt("library_preview_content").auto_shrink([false, false]).show(ui, |ui| {
             chrome::title(ui, &item.name);
             ui.label(
@@ -1878,10 +1973,6 @@ impl PcbApp {
                 chrome::detail(ui, "Used by", &usage);
             } else if self.session.libraries().conflicting(&item.key) {
                 ui.label(egui::RichText::new("Quarantined: conflicting content at this revision").color(pcbcraft_chrome::Tokens::get().error));
-            }
-            let imported = inventory.as_ref().and_then(|inv| inv.imported_part(&item.key));
-            if imported.is_none() && !inventory.as_ref().is_some_and(|inv| inv.grouped_definition(&item.key)) {
-                self.where_used_preview(ui, state, &item.key);
             }
             if let Some(symbol) = item.symbol() {
                 crate::library_preview::workspace_symbol(ui, &symbol, &mut state.symbol_camera);

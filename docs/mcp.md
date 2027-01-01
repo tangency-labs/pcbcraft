@@ -4,6 +4,17 @@ PCBCraft offers an in-app Assistant and a live MCP connection on desktop.
 The CLI can also run a separate headless session. Project edits use the
 same engine commands and undo history within each session.
 
+With `library.where_used`, omit `project_paths` to query only the open project.
+Headless or opted-in external live MCP can supply `project_paths`, an explicit
+list of up to eight absolute paths to saved native projects on the host. On
+Windows, direct UNC (network share) paths are refused before any filesystem
+access. Resolving a drive-letter path may itself contact a network share. If
+its parent resolves to UNC, the project is reported unreadable without opening
+it; if resolution fails, the report gives the resolution error. Use a local
+disk for saved-project searches. The in-app Assistant cannot use that
+filesystem mode. See
+[the saved-project result and limits](libraries/native-library-sources.md#search-saved-projects).
+
 `pcb.preview_board_setup` returns the [setup change review](pcb/board-materials.md#review-a-setup-edit)
 with affected object IDs, consent/refusal and a session-local token, even with
 `inspect: false`. `pcb.set_board_setup` optionally consumes that token;
@@ -182,11 +193,13 @@ Open a project in the desktop app and choose **Help (?) → Connect AI assistant
 isn't on your PATH, set its command to the full path of the binary in
 `target/debug`. Close the setup dialog before editing. The copied configuration
 grants access to this window until you disable the connection or close the app.
+Give it only to a trusted local client: it can also request read-only where-used
+against explicit saved native project paths.
 
 The editor answers most requests within two seconds. Work it runs on a background
 worker while the window keeps responding gets up to ten minutes: `pcb.check_design`,
-prepared copper edits, `pcb.apply_footprint_revision`, `pcb.apply_footprint_revisions` and
-`schematic.complete_packages`.
+prepared copper edits, `pcb.apply_footprint_revision`, `pcb.apply_footprint_revisions`,
+`schematic.complete_packages` and saved-project `library.where_used`.
 The copied configuration passes `--wait 630`, so the client outlasts that wait. If such a job
 has not started applying its result when the wait ends, the reply is `cancelled` with the wait
 in `details.wait_s`, and nothing changed. A job that was already applying its result when the

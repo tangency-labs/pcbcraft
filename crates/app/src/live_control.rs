@@ -586,6 +586,7 @@ fn is_deferred_job(body: &Value) -> bool {
         || is_netlist_comparison(body)
         || is_adoption(body)
         || LibraryWait::requested(body).is_some()
+        || pcbcraft_mcp::is_saved_where_used(body)
 }
 
 /// A library job whose live reply waits for its background worker when sent with `wait: true`,
@@ -1371,6 +1372,38 @@ fn with_warnings(mut reply: Value, warnings: Vec<Value>) -> Value {
 }
 
 impl PcbApp {
+    /// Run opted-in local MCP's explicit filesystem query without blocking the editor, holding a
+    /// project snapshot, or joining a worker at shutdown. The peer owns its response and lease.
+    pub(super) fn start_remote_saved_where_used(&mut self, ctx: &egui::Context, request: Request) {
+        const EXPIRED: &str = "Saved-project where-used request expired or disconnected";
+        if request.expired() {
+            request.answer(Err(Failure::new(ErrorCode::Cancelled, EXPIRED)));
+            return;
+        }
+        if let Some(failure) = (LiveEditor { app: self, ctx }).refusal_failure(pcbcraft_engine::library::sources::WHERE_USED) {
+            request.answer(Err(failure));
+            return;
+        }
+        if let Err(failure) = check_deferred_version(pcbcraft_engine::library::sources::WHERE_USED, &request.body()["params"]) {
+            request.answer(Err(failure));
+            return;
+        }
+        let reply = request.reply.clone();
+        if let Err(error) = thread::Builder::new().name("pcbcraft-saved-where-used".into()).spawn(move || {
+            let answer = if request.expired() {
+                Err(Failure::new(ErrorCode::Cancelled, EXPIRED))
+            } else {
+                let answer = pcbcraft_mcp::search_saved_where_used(&request.body()["params"]["params"], || request.expired());
+                if request.expired() { Err(Failure::new(ErrorCode::Cancelled, EXPIRED)) } else { answer }
+            };
+            request.answer(answer);
+        }) {
+            let _ = reply.try_send(
+                json!({"error": format!("Could not start saved-project search: {error}"), "code": ErrorCode::Unavailable.as_str(), "details": {}}),
+            );
+        }
+    }
+
     /// Answer a dispatched request, or hold it: an accepted `ui.screenshot` until its picture is
     /// ready, and a started library job sent with `wait: true` until its worker finishes (see
     /// [`Self::poll_remote_library_waits`]). A library job that didn't start is answered at once.
@@ -2619,6 +2652,12 @@ impl PcbApp {
             let what = request.body()["params"]["command"].as_str().map_or_else(|| "the request".to_owned(), |command| format!("`{command}`"));
             request.answer(Err(Failure::new(ErrorCode::Cancelled, stopped(&what))));
         };
+        // The saved-project mode is outside this endpoint's authority in every permission mode.
+        // Reject it without offering an approval the Assistant cannot use.
+        if pcbcraft_mcp::is_saved_where_used(request.body()) {
+            self.run_chat_request(ctx, request);
+            return;
+        }
         let method = request.body()["method"].as_str().unwrap_or_default();
         let params = &request.body()["params"];
         let (method, command) = if method == pcbcraft_mcp::design_check::METHOD && params["action"] == "start" {
@@ -2658,6 +2697,15 @@ impl PcbApp {
     /// unlabelled shows its `net_names_lost` status warning, as an editor edit does.
     fn run_chat_request(&mut self, ctx: &egui::Context, request: Request) {
         if request.expired() {
+            return;
+        }
+        // This endpoint grants the built-in Assistant current-project tools, not a new native
+        // filesystem capability. A person can use the picker or an opted-in external client.
+        if pcbcraft_mcp::is_saved_where_used(request.body()) {
+            request.answer(Err(Failure::new(
+                ErrorCode::Denied,
+                "Use the desktop project picker or an explicitly enabled external MCP connection to search other saved projects",
+            )));
             return;
         }
         let Some(mut request) = self.handle_check_job(ctx, request, true) else { return };
@@ -3397,7 +3445,8 @@ mod tests {
     fn guarded_execution_is_normalized_before_editor_dispatch() -> io::Result<()> {
         let endpoint = LiveControl::start(&egui::Context::default())?;
         let timeout = IO_TIMEOUT / 2;
-        let body = json!({"method":"engine.execute_versioned", "params":{"command":"project.new", "version":1}});
+        let version = pcbcraft_engine::command_api::COMMAND_API_VERSION;
+        let body = json!({"method":"engine.execute_versioned", "params":{"command":"project.new", "version":version}});
         let _client = Connection::connect(endpoint.port, &endpoint.token, body.clone(), timeout)?;
         let request = endpoint.requests.recv_timeout(timeout).unwrap();
         assert_eq!(request.body()["method"], "engine.execute");
@@ -6090,6 +6139,172 @@ pub(crate) fn verify_envelope_v1_deferred_merge() {
 #[cfg(all(test, feature = "performance-harness", not(target_arch = "wasm32")))]
 pub(crate) fn measure_envelope_v1_native_merge() {
     copper_tests::measure_envelope_v1_native_merge();
+}
+
+#[cfg(test)]
+mod saved_where_used_tests {
+    use super::*;
+    use craft_control::loopback::Connection;
+    use pcbcraft_engine::library::sources::WHERE_USED;
+    use pcbcraft_mcp::{Backend, Headless};
+
+    /// One synthetic saved archive and one absent input, as `engine.execute` parameters.
+    fn fixture() -> (tempfile::TempDir, Value) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("synthetic.pc");
+        let mut saved = Session::default();
+        saved.apply("project.new", &json!({"name":"Saved Live Fixture"})).unwrap();
+        std::fs::write(&path, pcbcraft_engine::persistence::encode_packed(saved.snapshot().unwrap()).unwrap()).unwrap();
+        let params = json!({"command":WHERE_USED,"inspect":false,"params":{
+            "library":"demo","kind":"symbol","definition":"drawing","definition_revision":1,
+            "project_paths":[path, dir.path().join("absent.pc")]}});
+        (dir, params)
+    }
+
+    /// A request as the socket worker queues it, keeping its reply and cancellation authority.
+    fn request(params: &Value, deadline: Instant) -> (Request, Receiver<Value>, Arc<RequestAuthority>) {
+        let (reply, receive) = mpsc::sync_channel(1);
+        let authority = Arc::new(RequestAuthority::default());
+        let body = json!({"method":"engine.execute","params":params});
+        (Request { body, deadline, reply, generation: 0, authority: authority.clone(), timing: None, warnings: Vec::new() }, receive, authority)
+    }
+
+    /// The opted-in external endpoint routes saved mode from the socket worker through the
+    /// editor's production poll to the search worker. A stale pin is refused before query
+    /// validation; a current pin returns the headless report without changing the open project.
+    #[test]
+    fn external_saved_where_used_answers_the_socket_client_like_headless() {
+        let (_dir, mut params) = fixture();
+        let ctx = egui::Context::default();
+        let mut app = PcbApp { live_control: Some(LiveControl::start(&ctx).unwrap()), ..Default::default() };
+        let before = app.session.inspect();
+        let endpoint = app.live_control.as_ref().unwrap();
+        let (port, token) = (endpoint.port(), Arc::clone(&endpoint.token));
+        let mut execute = |params: &Value| {
+            let token = Arc::clone(&token);
+            let body = json!({"method":"engine.execute_versioned","params":params});
+            let client = thread::spawn(move || Connection::connect(port, &token, body, Duration::from_secs(10))?.receive(1 << 20));
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !client.is_finished() {
+                assert!(Instant::now() < deadline, "the live endpoint did not answer the saved-project query");
+                app.poll_live_control(&ctx);
+                thread::sleep(Duration::from_millis(1));
+            }
+            client.join().unwrap().unwrap().expect("the endpoint closed without an answer")
+        };
+        let version = pcbcraft_engine::command_api::COMMAND_API_VERSION;
+        let mut stale = params.clone();
+        stale["version"] = json!(version + 1);
+        stale["params"]["project_paths"] = Value::Null;
+        let refusal = execute(&stale);
+        assert_eq!(refusal["code"], ErrorCode::VersionMismatch.as_str(), "{refusal}");
+        params["version"] = json!(version);
+        let response = execute(&params);
+        let headless = Headless::default().call("engine.execute", params).unwrap();
+        assert_eq!(response, json!({"result": headless}));
+        assert_eq!(response["result"]["inputs"][0]["name"], "Saved Live Fixture");
+        assert_eq!(response["result"]["inputs"][0]["status"], "searched");
+        assert_eq!(response["result"]["inputs"][1]["status"], "unreadable");
+        assert_eq!(app.session.inspect(), before);
+        assert!(app.live_control.is_some());
+    }
+
+    /// Editor ownership refuses saved mode before any search starts, with the live refusal code.
+    #[test]
+    fn external_saved_where_used_respects_editor_refusal() {
+        let (_dir, params) = fixture();
+        let ctx = egui::Context::default();
+        let mut app = PcbApp { dialog: Dialog::About, ..Default::default() };
+        let (r, reply, _) = request(&params, Instant::now() + Duration::from_secs(10));
+        app.start_remote_saved_where_used(&ctx, r);
+        let refused = reply.try_recv().expect("the refusal is answered before any worker starts");
+        assert_eq!(refused["code"], ErrorCode::Unavailable.as_str(), "{refused}");
+        assert_eq!(refused["details"]["blocker"], "dialog", "{refused}");
+        assert_eq!(refused["details"]["dialog"]["kind"], "about", "{refused}");
+        assert_eq!(
+            refused["error"],
+            format!("The About PCBCraft dialog is open in window 0; close it (`dialog:about:close`) or finish it before running `{WHERE_USED}`")
+        );
+    }
+
+    /// An expired or disconnected saved-project query is answered with `cancelled` instead of
+    /// closing the response channel without a reply (#794).
+    #[test]
+    fn expired_or_disconnected_saved_where_used_answers_cancelled() {
+        let (_dir, params) = fixture();
+        let ctx = egui::Context::default();
+        let mut app = PcbApp::default();
+        for disconnected in [false, true] {
+            let deadline = if disconnected { Instant::now() + Duration::from_secs(10) } else { Instant::now() - Duration::from_secs(1) };
+            let (r, reply, authority) = request(&params, deadline);
+            if disconnected {
+                // What the socket worker does when the peer closes before an answer.
+                authority.cancel();
+            }
+            app.start_remote_saved_where_used(&ctx, r);
+            let answer = reply.try_recv().expect("expired or disconnected saved where-used must answer cancelled");
+            assert_eq!(answer["code"], ErrorCode::Cancelled.as_str(), "disconnected={disconnected}: {answer}");
+        }
+    }
+
+    /// Saved-project `library.where_used` uses `Waits.deferred` (not `Waits.command`) and returns
+    /// a typed `cancelled` reply with `details.wait_s` when its deferred wait expires (#794).
+    #[test]
+    fn saved_where_used_uses_deferred_wait_and_returns_typed_expiry() -> io::Result<()> {
+        let (_dir, params) = fixture();
+        let saved_body = json!({"method":"engine.execute","params":params});
+        let open_body = json!({"method":"engine.execute","params":{
+            "command":WHERE_USED,"inspect":false,"params":{"library":"demo","kind":"symbol","definition":"drawing","definition_revision":1}
+        }});
+        let waits = Waits { command: Duration::from_millis(100), deferred: Duration::from_secs(1) };
+        assert!(is_deferred_job(&saved_body));
+        assert_eq!(waits.for_request(&saved_body), waits.deferred);
+        assert!(!is_deferred_job(&open_body));
+        assert_eq!(waits.for_request(&open_body), waits.command);
+
+        let ctx = egui::Context::default();
+        let endpoint = LiveControl::start_with_waits(&ctx, waits)?;
+        let mut client = Connection::connect(endpoint.port, &endpoint.token, saved_body.clone(), Duration::from_secs(10))?;
+        let request = endpoint.requests.recv_timeout(Duration::from_secs(2)).unwrap();
+        thread::sleep(waits.command * 3);
+        assert!(!request.expired(), "saved-project where-used must outlast Waits.command");
+        let reply = client.receive(4096)?.expect("an expired saved-project where-used must get a reply");
+        assert_eq!(reply["code"], ErrorCode::Cancelled.as_str(), "{reply}");
+        assert_eq!(reply["details"]["wait_s"], 1, "{reply}");
+        assert!(reply["error"].as_str().unwrap().contains(WHERE_USED), "{reply}");
+        assert!(request.expired());
+
+        // Also exercise the editor/worker-first expiry path: answering `cancelled` right as the
+        // deadline passes upgrades to the same typed `details.wait_s` reply instead of closing empty.
+        let mut app = PcbApp::default();
+        let mut client = Connection::connect(endpoint.port, &endpoint.token, saved_body, Duration::from_secs(10))?;
+        let request = endpoint.requests.recv_timeout(Duration::from_secs(2)).unwrap();
+        thread::sleep(request.deadline.saturating_duration_since(Instant::now()));
+        while Instant::now() < request.deadline {
+            thread::yield_now();
+        }
+        app.start_remote_saved_where_used(&ctx, request);
+        let reply = client.receive(4096)?.expect("worker-observed expiry must still send a typed reply");
+        assert_eq!(reply["code"], ErrorCode::Cancelled.as_str(), "{reply}");
+        assert_eq!(reply["details"]["wait_s"], 1, "{reply}");
+        assert!(reply["error"].as_str().unwrap().contains(WHERE_USED), "{reply}");
+        Ok(())
+    }
+
+    /// The in-app Assistant endpoint denies saved mode in every permission mode, without searching.
+    #[test]
+    fn chat_endpoint_denies_saved_where_used() {
+        let (_dir, params) = fixture();
+        let ctx = egui::Context::default();
+        let mut app = PcbApp::default();
+        let before = app.session.inspect();
+        let (r, reply, _) = request(&params, Instant::now() + Duration::from_secs(10));
+        app.run_chat_request(&ctx, r);
+        let denied = reply.try_recv().expect("the chat endpoint answers at once");
+        assert_eq!(denied["code"], ErrorCode::Denied.as_str(), "{denied}");
+        assert_eq!(denied["error"], "Use the desktop project picker or an explicitly enabled external MCP connection to search other saved projects");
+        assert_eq!(app.session.inspect(), before);
+    }
 }
 
 #[cfg(all(test, any(unix, windows)))]

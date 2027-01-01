@@ -730,14 +730,18 @@ saved dependency inventory; it can include unselected package options and
 accepted history that no longer has a placement.
 
 `library.where_used` takes `library`, `kind`, `definition` and
-`definition_revision`; `kind` is `symbol`, `footprint`, `part`, `category` or
-`manufacturer_part`. This is the same read-only query in live or headless MCP,
+`definition_revision`; `kind` is `symbol`, `footprint`, `part`, `category`,
+`manufacturer_part` or `model`. This is the same read-only query in live or headless MCP,
 including with `inspect: false` and in read-only headless sessions. The item
-address includes its exact revision; a later revision is not substituted. An unused or unknown address has no
-instances. The query does not refresh sources or change project state or Undo.
+address includes its exact revision. By default only that revision matches.
+Choose **All revisions** or add `"all_revisions": true` to include older and newer
+uses of the same library, kind and definition. Each row gives its actual
+`definition_revision`. Source comparison still describes the selected revision.
+An unused or unknown item has no instances. The query does not refresh sources or change project state or Undo.
 
-`instances` has one row per matching logical instance, even when multiple units
-are placed or a footprint is both assigned and placed. Each row includes the
+`instances` has one row per matching logical instance per revision, even when multiple units
+are placed or a footprint is both assigned and placed. An old placement awaiting
+replacement and its new assignment can therefore appear under different revisions. Each row includes the
 stable `part_instance` ID, display `reference`, optional generic `part` address,
 and optional `board` with its `id`, `name`, `footprint` placement ID (or null)
 and `pending_removal` flag. For footprint queries, `assigned` distinguishes a
@@ -747,7 +751,9 @@ for a component excluded from the board. It has `board: null` unless a real
 placement of that revision is still pending removal. A retained placement keeps
 its former instance ID and reference; a boardless assignment also has
 `board: null`. Unselected package options and history with no placement do not
-count as uses.
+count as uses. For `model`, both open and saved searches count a part when its
+selected package binds the exact library model revision, even before board
+placement. An unbound package or one marked **No body** does not count.
 
 The report also returns `project`, runtime `revision`, `catalog_generation` and
 the requested `item`. `revision_info` follows [the loaded-source comparison
@@ -755,8 +761,80 @@ above](#query-available-revisions) for a project pin or exact loaded item; it is
 null when neither can be inspected. `newest_revision` is true for `Matches
 source`, false for `Update available`, and null when the loaded catalog cannot
 establish either status. This is not a compatibility or adoption decision.
-The query does not search other projects or address future model and reusable
-module records.
+
+### Search saved projects
+
+**Where used** still searches the open project. On desktop, expand **Search in**
+in Preview and choose one or more sources, then **Search saved projects**:
+
+- Choose up to eight project files (`project.json`, `.pc` or `.zip`) or project roots.
+- Include **Recent** for up to twelve successful opens or saves, not a complete inventory.
+- **Remember folders** keeps up to eight locations in desktop settings. Select them
+  again on a future visit to discover immediate child project directories and `.pc`
+  or `.zip` archives. Discovery is not recursive. It checks up to 4096 entries per
+  folder and includes up to 128 candidates total; exceeding a limit marks the
+  search incomplete. **Forget folders** removes the locations without deleting files.
+
+Use **Expand** to give Where Used the preview width and drag its lower divider
+for more room. **Collapse** returns to browsing the selected item. Filter by
+project, board or reference without repeating the scan. **Clear filter** restores
+the full list. Counts and completion describe the original scan, not the filtered
+rows. Single boards and revisions appear directly in the parent heading.
+Current project includes unsaved edits; saved results reflect files on disk.
+
+Watch progress as the background search discovers and processes inputs. Cancel
+keeps completed inputs and marks remaining work skipped; an active read may finish.
+Expand a matching project, then a board (or **Schematic only**) and revision to
+inspect references and counts. Unreadable or skipped inputs mean totals are partial.
+Only saved data is inspected, without opening projects in the editor, saving,
+migrating or changing Recent. Results are temporary.
+
+In headless or opted-in external live MCP, add `project_paths` to the same
+`library.where_used` parameters, with one to eight explicit absolute paths on
+the host that runs the query (on Windows, on a local disk). Without that field
+the command still searches only the open project. It never adds open or recent
+projects to the list, discovers projects under a parent folder, persists a
+registration, or fetches a library.
+The in-app Assistant has only current-project access for this query; use the
+human picker or a trusted external MCP client for other saved projects.
+
+The saved report has `item`, `all_revisions`, `incomplete`, `cancelled`,
+`instance_count` (total for searched projects) and an `inputs` array in
+request order. Every input echoes its `path`: `searched` entries contain the
+saved project UUID (`project`), `name`, `instance_count` and `instances` in the
+same row format as above. Their `boards` contain `revisions`, both with
+`instance_count`; revision `indices` address the project's zero-based `instances`.
+`unreadable` and `skipped` entries give a `reason` but no count;
+`duplicate` entries give the zero-based `searched_input` index and are not
+counted twice. The reader compares the filesystem IDs of the opened folders and
+archives. A folder and its `project.json` refer to one target, as do two names
+for the same archive on a volume that supports hard links and reliable file
+IDs. Distinct copies are separate even if they share a UUID. A valid project
+with zero uses is still reported as searched. Saved-mode results do not compare
+with loaded sources, which may differ from host to host.
+
+On Windows, a direct UNC (network share) path refuses the whole explicit selection
+before any filesystem access. Resolving the parent of a drive-letter path may
+itself contact a network share. If the parent resolves to UNC, that input is
+reported `unreadable` without opening the project; if resolution fails, the
+input reports the resolution error. Use a local disk for saved-project searches.
+On macOS and Linux, mounted network volumes are treated like other absolute
+paths.
+
+The reader accepts split folders with either `project.json` or the previous
+`project.pc` entry, but not both. It reads the previous layout without migrating
+it. If a Recent Projects entry still names a missing `project.pc` after migration,
+the search uses that folder's `project.json`. An explicit path must exist.
+A packed `project.pc` is read as an archive, not as a folder entry. Recent
+Projects recognizes packed files by their contents even when named `project.json`
+or `Alpha.json`. For explicit archive selections, use `.pc` or `.zip`.
+The reader uses native document and byte limits, refuses linked managed
+files, and does not create locks or recover an incomplete save. A project
+being saved can be unreadable; retry once the save finishes. Results are not an
+atomic snapshot of the set. Relative paths, parent traversal, control
+characters, paths over 4096 UTF-8 bytes and lists outside the input limit are
+refused before reads for explicit selections. A project that would take the report over 4096 matching
+instances is marked skipped rather than silently truncated; narrow the selection. If a search is already running, wait before starting another.
 
 ## Check library items
 

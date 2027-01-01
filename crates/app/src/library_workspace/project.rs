@@ -4,7 +4,7 @@ use pcbcraft_engine::{
     Project,
     library::sources::{
         inventory::{Entry, Inventory},
-        where_used::Report,
+        where_used::{Instance, Report},
     },
 };
 use std::sync::{Arc, Weak};
@@ -22,6 +22,20 @@ pub(crate) struct Cache {
 pub(super) struct WhereUsedPreview {
     version: (u64, u64),
     report: Result<Arc<Report>, String>,
+}
+
+/// Present a logical reference and its exact board/placement state in both reports.
+pub(super) fn use_label(row: &Instance) -> String {
+    let reference = row.reference.as_deref().unwrap_or(&row.part_instance);
+    let location = match &row.board {
+        Some(board) if board.pending_removal => format!("{} (pending removal)", board.name),
+        Some(board) if board.footprint.is_some() => board.name.clone(),
+        Some(board) => format!("{} (assigned, not placed)", board.name),
+        None if row.assignment_excluded => "Assigned, excluded from board".into(),
+        None if row.assigned => "Assigned, no board".into(),
+        None => "Schematic only".into(),
+    };
+    format!("{reference} · {location}")
 }
 
 impl PcbApp {
@@ -58,9 +72,12 @@ impl PcbApp {
         if state.where_used.as_ref().is_some_and(|result| result.version != version) {
             state.where_used = None;
         }
+        ui.label("Current project · Live, including unsaved changes");
         if controls::small_button(ui, "Where used").clicked() {
-            state.where_used =
-                Some(WhereUsedPreview { version, report: self.session.library_where_used(key).map(Arc::new).map_err(|error| error.to_string()) });
+            state.where_used = Some(WhereUsedPreview {
+                version,
+                report: self.session.library_item_uses(key, state.all_revisions).map(Arc::new).map_err(|error| error.to_string()),
+            });
         }
         let Some(result) = &state.where_used else { return };
         let report = match &result.report {
@@ -78,25 +95,33 @@ impl PcbApp {
         chrome::detail(ui, "Newest loaded revision", latest);
         let count = report.instances.len();
         if count == 0 {
-            ui.label("No instances use this revision");
+            ui.label(if report.all_revisions { "No instances use this item" } else { "No instances use this revision" });
         } else {
             ui.label(format!("Instances: {count}"));
+            let filter = state.uses_filter.trim().to_lowercase();
+            let project_matches = self.session.project().is_some_and(|project| project.name().to_lowercase().contains(&filter));
+            let rows: Vec<_> = report.instances.iter().filter(|row| project_matches || use_label(row).to_lowercase().contains(&filter)).collect();
             let height = ui.text_style_height(&egui::TextStyle::Body);
-            egui::ScrollArea::vertical().id_salt("library_where_used_rows").max_height(144.).show_rows(ui, height, count, |ui, range| {
-                for row in &report.instances[range] {
-                    let reference = row.reference.as_deref().unwrap_or(&row.part_instance);
-                    let location = match &row.board {
-                        Some(board) if board.pending_removal => format!("{} (pending removal)", board.name),
-                        Some(board) if board.footprint.is_some() => board.name.clone(),
-                        Some(board) => format!("{} (assigned, not placed)", board.name),
-                        None if row.assignment_excluded => "Assigned, excluded from board".into(),
-                        None if row.assigned => "Assigned, no board".into(),
-                        None => "Schematic only".into(),
-                    };
-                    let label = format!("{reference} · {location}");
-                    ui.add(egui::Label::new(&label).truncate()).on_hover_text(label);
+            // Share the preview's scroll offset with saved results. Reserve the same extent
+            // in both modes, but only build labels intersecting the outer viewport.
+            let stride = height + ui.spacing().item_spacing.y;
+            let extent = (stride * rows.len() as f32 - ui.spacing().item_spacing.y).max(0.);
+            let (_, rect) = ui.allocate_space(egui::vec2(ui.available_width(), extent));
+            let visible = rect.intersect(ui.clip_rect());
+            if visible.is_positive() {
+                let first = ((visible.top() - rect.top()) / stride).floor() as usize;
+                let end = ((visible.bottom() - rect.top()) / stride).ceil() as usize;
+                for (index, row) in rows.iter().enumerate().take(end).skip(first) {
+                    let mut label = use_label(row);
+                    if report.all_revisions {
+                        label = format!("r{} · {label}", row.definition_revision);
+                    }
+                    let origin = rect.min + egui::vec2(0., index as f32 * stride);
+                    let bounds = egui::Rect::from_min_size(origin, egui::vec2(rect.width(), height));
+                    let mut line = ui.new_child(egui::UiBuilder::new().id_salt(("live_use", index)).max_rect(bounds));
+                    line.add(egui::Label::new(&label).truncate()).on_hover_text(label);
                 }
-            });
+            }
         }
     }
 
@@ -507,5 +532,34 @@ mod filter_tests {
         assert!(state.includes_project(&key("project-abc"), &inventory));
         assert!(state.includes_project(&key("project-def"), &inventory));
         assert!(!state.includes_project(&key("workshop"), &inventory));
+    }
+
+    /// Both the open-project and saved-project previews present every placement state exactly,
+    /// including a desired package for a component excluded from the board.
+    #[test]
+    fn use_labels_distinguish_every_board_and_assignment_state() {
+        use pcbcraft_engine::library::sources::where_used::BoardUse;
+        let board = |footprint: Option<&str>, pending_removal: bool| {
+            Some(BoardUse { id: uuid::Uuid::nil(), name: "Synthetic Board".into(), footprint: footprint.map(str::to_owned), pending_removal })
+        };
+        let row = |reference: Option<&str>, assigned: bool, assignment_excluded: bool, board: Option<BoardUse>| Instance {
+            definition_revision: 1,
+            part_instance: "synthetic-instance".into(),
+            reference: reference.map(str::to_owned),
+            part: None,
+            assigned,
+            assignment_excluded,
+            board,
+        };
+        for (instance, label) in [
+            (row(Some("R1"), true, true, board(Some("fp-1"), true)), "R1 · Synthetic Board (pending removal)"),
+            (row(Some("R2"), true, false, board(Some("fp-2"), false)), "R2 · Synthetic Board"),
+            (row(Some("R3"), true, false, board(None, false)), "R3 · Synthetic Board (assigned, not placed)"),
+            (row(Some("R4"), true, true, None), "R4 · Assigned, excluded from board"),
+            (row(Some("R5"), true, false, None), "R5 · Assigned, no board"),
+            (row(None, false, false, None), "synthetic-instance · Schematic only"),
+        ] {
+            assert_eq!(use_label(&instance), label);
+        }
     }
 }

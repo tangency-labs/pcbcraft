@@ -4149,9 +4149,11 @@ dependencies = [
  "base64 0.22.1",
  "craft-control",
  "pcbcraft-engine",
+ "pcbcraft-storage",
  "serde",
  "serde_json",
  "sha2",
+ "tempfile",
 ]
 
 [[package]]

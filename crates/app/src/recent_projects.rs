@@ -9,7 +9,7 @@ use pcbcraft_storage::plain_path_if_equivalent;
 use serde::{Deserialize, Serialize};
 
 /// Match the family start page's bounded history, newest first.
-const MAX_RECENT: usize = 12;
+const MAX_RECENT: usize = pcbcraft_storage::where_used::MAX_REGISTERED_PROJECTS;
 /// Bound settings parsing independently of the project loader.
 const MAX_SETTINGS_BYTES: usize = 256 * 1024;
 
@@ -40,6 +40,7 @@ impl FirstPass {
 #[derive(Debug)]
 pub(super) struct RecentProjects {
     entries: Vec<RecentProject>,
+    search_folders: Vec<String>,
     changed: bool,
     previews: PreviewCache<PathBuf, FirstPass>,
     populated: PreviewCache<PathBuf, Thumbnail>,
@@ -48,7 +49,13 @@ pub(super) struct RecentProjects {
 impl Default for RecentProjects {
     /// History and preview storage share the same bound; preview work never owns the editor.
     fn default() -> Self {
-        Self { entries: Vec::new(), changed: false, previews: PreviewCache::new(MAX_RECENT), populated: PreviewCache::new(MAX_RECENT) }
+        Self {
+            entries: Vec::new(),
+            search_folders: Vec::new(),
+            changed: false,
+            previews: PreviewCache::new(MAX_RECENT),
+            populated: PreviewCache::new(MAX_RECENT),
+        }
     }
 }
 
@@ -81,6 +88,36 @@ impl RecentProjects {
     /// Encode history alone, leaving project files and other application settings unchanged.
     pub(super) fn to_text(&self) -> String {
         serde_json::to_string(&self.entries).unwrap_or_default()
+    }
+
+    /// Separate desktop setting: restoring locations neither opens nor selects them.
+    pub(super) fn restore_search_folders(&mut self, text: &str) {
+        if text.len() <= MAX_SETTINGS_BYTES
+            && let Ok(paths) = serde_json::from_str::<Vec<String>>(text)
+        {
+            self.remember_search_folders(&paths);
+            self.changed = false;
+        }
+    }
+
+    pub(super) fn remember_search_folders(&mut self, paths: &[String]) {
+        for path in paths.iter().rev() {
+            if pcbcraft_storage::where_used::validate_path(path).is_ok() {
+                self.search_folders.retain(|old| old != path);
+                self.search_folders.insert(0, path.clone());
+                self.search_folders.truncate(pcbcraft_engine::library::sources::where_used::MAX_PROJECT_PATHS);
+                self.changed = true;
+            }
+        }
+    }
+
+    pub(super) fn search_folders(&self) -> &[String] {
+        &self.search_folders
+    }
+
+    pub(super) fn forget_search_folders(&mut self) {
+        self.search_folders.clear();
+        self.changed = true;
     }
 
     /// Return the most recently opened or saved projects first.

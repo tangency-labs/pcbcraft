@@ -2433,6 +2433,11 @@ fn a_eco_compat_exact_base_command_contracts() {
             crate::ADD_VIA | crate::ADD_VIA_ARRAY => {
                 assert_eq!(props.remove("span"), Some(board::via_span::schema(false)), "{name}");
             }
+            // Optional saved-project paths and revision scope; omission keeps exact local lookup.
+            crate::library::sources::WHERE_USED => {
+                assert!(props.remove("project_paths").is_some());
+                assert_eq!(props.remove("all_revisions"), Some(json!({"type":"boolean"})));
+            }
             // Sheet pins that land on another net ask first, as part pins do (#1903).
             crate::hierarchy::MOVE_SHEET | crate::hierarchy::RESIZE_SHEET => {
                 assert_eq!(props.remove("join_nets"), Some(json!({"type": "boolean"})), "{name}");

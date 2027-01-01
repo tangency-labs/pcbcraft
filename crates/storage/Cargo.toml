@@ -28,5 +28,5 @@ rustix = { version = "=1.1.6", features = ["fs"] }
 
 [target.'cfg(windows)'.dependencies]
 # Already in the lockfile (via same-file). Safe wrapper for the volume serial number and file
-# index of a directory handle, so per-part deletion can detect a moved or replaced root (#707).
+# index of an open handle, used to verify moved/replaced roots (#707) and deduplicate saved projects.
 winapi-util = "=0.1.11"

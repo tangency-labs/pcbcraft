@@ -1042,6 +1042,26 @@ pub fn project_board_path(entry: &[u8]) -> Result<Option<String>, String> {
     }
 }
 
+/// Resolve only sheets named by a split project entry, rejecting duplicate and noncanonical
+/// paths before any file reader opens them. Full decoding validates the sheet contents.
+pub fn project_sheet_paths(entry: &[u8]) -> Result<Vec<String>, String> {
+    let project: ProjectDocument = read_versioned(ENTRY_POINT, entry)?;
+    if project.sheets.is_empty() || project.sheets.len() > crate::sheets::MAX_SHEETS {
+        return Err("Project has an invalid sheet count".into());
+    }
+    let mut seen = BTreeSet::new();
+    project
+        .sheets
+        .into_iter()
+        .map(|sheet| {
+            if sheet.file != format!("sheets/{}.json", sheet.id) || !seen.insert(sheet.id) {
+                return Err("Project has a duplicate or invalid sheet path".into());
+            }
+            Ok(sheet.file)
+        })
+        .collect()
+}
+
 /// Read an explicit board identity from the typed project registry without using a path as identity.
 pub fn project_registered_board_id(entry: &[u8]) -> Result<Option<Uuid>, String> {
     let project: ProjectDocument = read_versioned(ENTRY_POINT, entry)?;

@@ -208,6 +208,172 @@ fn preview_with_reader(
     readable_documents(baseline)
 }
 
+/// Read only the selected split project's registered documents and native pin namespace. This
+/// does not walk arbitrary trees, open the project for editing, or recover interrupted saves.
+pub(super) fn selected_documents(root: &crate::bound::Directory, parent: &crate::bound::Directory, path: &Path) -> Result<Documents, String> {
+    selected_with_reader(root, parent, path, read_selected)
+}
+
+/// Check the journal and existing lock around two bounded reads of the held folder. The sibling
+/// lock persists after the first save, so a save that starts and finishes between the probes
+/// leaves no trace there; comparing the raw document sets refuses such a mixed snapshot.
+fn selected_with_reader(
+    root: &crate::bound::Directory,
+    parent: &crate::bound::Directory,
+    path: &Path,
+    mut read: impl FnMut(&crate::bound::Directory) -> Result<Documents, String>,
+) -> Result<Documents, String> {
+    // The caller holds the same directory it identified for deduplication. The path is only
+    // used to derive the sibling save lock's name; it must not be reopened for documents.
+    let lock = lock_path(path)?;
+    // Do not consult sibling lock files for directories that have no project entry point.
+    selected_entry(root)?;
+    let lock_name = lock.file_name().and_then(|name| name.to_str()).ok_or("Invalid save lock name")?;
+    let probe = || -> Result<bool, String> {
+        let Some(file) = parent.open_file(lock_name).map_err(error)? else { return Ok(false) };
+        crate::try_lock_shared(&file).map_err(|e| format!("Could not read while the project is being saved: {e}"))?;
+        file.unlock().map_err(error)?;
+        Ok(true)
+    };
+    let stable = || match root.child(TRANSACTION, false).map_err(error)? {
+        None => Ok(()),
+        Some(_) => Err("Project has a pending save or requires recovery; open it separately before searching".to_owned()),
+    };
+    let had_lock = probe()?;
+    stable()?;
+    let baseline = read(root)?;
+    stable()?;
+    let changed = "Project changed while reading";
+    if read(root)? != baseline {
+        return Err(changed.into());
+    }
+    stable()?;
+    if probe()? && !had_lock {
+        return Err(changed.into());
+    }
+    normalize_entry_name(baseline)
+}
+
+/// Keep the actual entry name through both reads so even a byte-identical migration is detected.
+pub(super) fn selected_entry(root: &crate::bound::Directory) -> Result<&'static str, String> {
+    match (root.open_file(ENTRY_POINT).map_err(error)?, root.open_file("project.pc").map_err(error)?) {
+        (Some(_), None) => Ok(ENTRY_POINT),
+        (None, Some(_)) => Ok("project.pc"),
+        (Some(_), Some(_)) => Err("Project contains both project.json and project.pc; refusing an ambiguous layout.".into()),
+        (None, None) => Err("No project.json or project.pc in the selected project folder".into()),
+    }
+}
+
+/// One bounded read of the registered documents, native pin namespace and packaged assets of a held folder.
+fn read_selected(root: &crate::bound::Directory) -> Result<Documents, String> {
+    use pcbcraft_engine::persistence::{project_board_path, project_instances_path, project_sheet_paths};
+    let name = selected_entry(root)?;
+    let entry = root.read(name, MAX_DOCUMENT_BYTES).map_err(error)?.ok_or("Project entry disappeared while reading")?;
+    let paths = project_sheet_paths(&entry)?.into_iter().chain(project_board_path(&entry)?).chain(project_instances_path(&entry)?);
+    // Only a variant entry point owns `variants/`; older projects may keep unrelated data there.
+    let owns_variants = project_owns_variants(&entry);
+    let owns_comments = project_owns_comments(&entry);
+    let owns_setup = project_owns_simulation_setup(&entry);
+    let mut remaining_bytes = MAX_STORED_BYTES - entry.len();
+    let mut documents = Documents::from([(name.into(), entry)]);
+    for relative in paths {
+        read_selected_document(root, &relative, &mut documents, &mut remaining_bytes)?;
+    }
+    if owns_setup {
+        read_selected_document(root, SIMULATION_SETUP_PATH, &mut documents, &mut remaining_bytes)?;
+    }
+    let mut remaining_entries = MAX_DOCUMENTS * 2;
+    if let Some(library) = root.child("library", false).map_err(error)? {
+        for relative in ["library/project-items.json", "library/lifecycle.json"] {
+            read_selected_document(root, relative, &mut documents, &mut remaining_bytes)?;
+        }
+        for kind in ["symbols", "footprints", "parts", "categories", "manufacturer-parts", "models"] {
+            let Some(family) = library.child(kind, false).map_err(error)? else { continue };
+            for id in family.names(&mut remaining_entries).map_err(error)? {
+                let prefix = format!("library/{kind}/{id}");
+                if !is_document_path(&format!("{prefix}/probe.r1.json")) {
+                    continue;
+                }
+                let Some(group) = family.child(&id, false).map_err(error)? else { continue };
+                for name in group.names(&mut remaining_entries).map_err(error)? {
+                    let relative = format!("{prefix}/{name}");
+                    if is_document_path(&relative) {
+                        append_selected(
+                            group.read(&name, remaining_bytes.min(MAX_DOCUMENT_BYTES)).map_err(error)?,
+                            relative,
+                            &mut documents,
+                            &mut remaining_bytes,
+                        )?;
+                    }
+                }
+            }
+        }
+    }
+    if let Some(assets) = root.child("assets", false).map_err(error)? {
+        for name in assets.names(&mut remaining_entries).map_err(error)? {
+            let relative = format!("assets/{name}");
+            if is_document_path(&relative) {
+                append_selected(
+                    assets.read(&name, remaining_bytes.min(document_limit(&relative))).map_err(error)?,
+                    relative,
+                    &mut documents,
+                    &mut remaining_bytes,
+                )?;
+            }
+        }
+    }
+    // Read only the direct variant documents, as the folder reader does: subfolders, whatever their
+    // name, and user files in `variants/` are skipped, and the decoder reports any registered one
+    // that is missing. A link is not a subfolder, so reading a linked document still fails.
+    if owns_variants && let Some(variants) = root.child("variants", false).map_err(error)? {
+        for name in variants.names(&mut remaining_entries).map_err(error)? {
+            let relative = format!("variants/{name}");
+            if is_document_path(&relative) && !variants.is_directory(&name).map_err(error)? {
+                append_selected(
+                    variants.read(&name, remaining_bytes.min(MAX_DOCUMENT_BYTES)).map_err(error)?,
+                    relative,
+                    &mut documents,
+                    &mut remaining_bytes,
+                )?;
+            }
+        }
+    }
+    // Likewise read only the direct review-comment documents when the entry point owns `comments/`.
+    if owns_comments && let Some(comments) = root.child("comments", false).map_err(error)? {
+        for name in comments.names(&mut remaining_entries).map_err(error)? {
+            let relative = format!("comments/{name}");
+            if is_document_path(&relative) && !comments.is_directory(&name).map_err(error)? {
+                append_selected(
+                    comments.read(&name, remaining_bytes.min(MAX_DOCUMENT_BYTES)).map_err(error)?,
+                    relative,
+                    &mut documents,
+                    &mut remaining_bytes,
+                )?;
+            }
+        }
+    }
+    Ok(documents)
+}
+
+/// Follow only validated document paths through the captured directory and budget each read.
+fn read_selected_document(root: &crate::bound::Directory, relative: &str, documents: &mut Documents, remaining: &mut usize) -> Result<(), String> {
+    let Some(bound) = bind_document(root, relative, false)? else { return Ok(()) };
+    let bytes = bound.parent.read(&bound.name, (*remaining).min(MAX_DOCUMENT_BYTES)).map_err(error)?;
+    append_selected(bytes, relative.into(), documents, remaining)
+}
+
+/// Charge only present managed documents; the decoder diagnoses any required missing documents.
+fn append_selected(bytes: Option<Vec<u8>>, relative: String, documents: &mut Documents, remaining: &mut usize) -> Result<(), String> {
+    if let Some(bytes) = bytes {
+        if documents.len() == MAX_DOCUMENTS {
+            return Err("Project has too many documents".into());
+        }
+        *remaining -= bytes.len();
+        documents.insert(relative, bytes);
+    }
+    Ok(())
+}
+
 /// Read an old split folder for conversion without creating locks or replaying its journal.
 /// An existing lock stays shared across both reads; an introduced lock, pending recovery, mixed
 /// layout or detected source change refuses conversion without modifying the source.
@@ -591,15 +757,20 @@ fn read_documents(root: &Path, recovering: bool) -> Result<Documents, String> {
     Ok(documents)
 }
 
-/// Normalize the previous entry name and power markers in memory, retaining unaffected bytes.
-/// Callers validate the resulting split document set before adopting it.
-fn readable_documents(mut documents: Documents) -> Result<Documents, String> {
+/// Normalize only the previous entry-point name in memory without running semantic migrations.
+fn normalize_entry_name(mut documents: Documents) -> Result<Documents, String> {
     if let Some(entry) = documents.remove("project.pc")
         && documents.insert(ENTRY_POINT.into(), entry).is_some()
     {
         return Err("Project contains both project.json and project.pc.".into());
     }
-    pcbcraft_engine::persistence::migrate_power_markers(documents)
+    Ok(documents)
+}
+
+/// Normalize the previous entry name and power markers in memory, retaining unaffected bytes.
+/// Callers validate the resulting split document set before adopting it.
+fn readable_documents(documents: Documents) -> Result<Documents, String> {
+    pcbcraft_engine::persistence::migrate_power_markers(normalize_entry_name(documents)?)
 }
 
 /// Read the selected split layout using the normal file/size limits and managed-path policy.
@@ -1078,6 +1249,64 @@ mod tests {
         assert_eq!(tree(parent.path()), written);
         assert_eq!(preview(&root).unwrap(), after);
         assert!(!lock.exists());
+        assert_eq!(tree(parent.path()), written);
+    }
+
+    /// A save that starts and finishes while a selected folder is read leaves the persistent
+    /// sibling lock as it was. The where-used read must still refuse the mixed snapshot, then
+    /// read the completed save, without writing anything itself.
+    #[test]
+    fn selected_documents_refuse_a_save_completed_between_reads() {
+        let parent = tempfile::tempdir().unwrap();
+        let root = parent.path().join("project");
+        let mut session = Session::default();
+        session.apply("project.new", &json!({"name":"Before","create_board":true})).unwrap();
+        let project = session.snapshot().unwrap();
+        let board = project.board_document_path().unwrap();
+        let before = encode_documents(project).unwrap();
+        session.apply(pcbcraft_engine::INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":session.revision()})).unwrap();
+        session.apply("project.rename", &json!({"name":"After"})).unwrap();
+        let after = encode_documents(session.snapshot().unwrap()).unwrap();
+        assert_ne!(before[&board], after[&board]);
+
+        let write_fixture = |documents: &Documents| {
+            for (path, bytes) in documents {
+                let path = root.join(path);
+                fs::create_dir_all(path.parent().unwrap()).unwrap();
+                fs::write(path, bytes).unwrap();
+            }
+        };
+        write_fixture(&before);
+        // The lock an earlier save left behind: present before and after, never held here.
+        fs::write(lock_path(&root).unwrap(), b"").unwrap();
+        let held = crate::bound::Directory::open(&root).unwrap();
+        let held_parent = crate::bound::Directory::open(parent.path()).unwrap();
+        let initial = tree(parent.path());
+        let mut written = None;
+        let mut reads = 0;
+        let result = selected_with_reader(&held, &held_parent, &root, |directory| {
+            reads += 1;
+            if reads == 1 {
+                let old_entry = directory.read(ENTRY_POINT, MAX_DOCUMENT_BYTES).unwrap().unwrap();
+                assert_eq!(tree(parent.path()), initial);
+                write_fixture(&after);
+                written = Some(tree(parent.path()));
+                // Model the rest of the first read after publication, keeping the entry already read.
+                let mut mixed = read_selected(directory)?;
+                mixed.insert(ENTRY_POINT.to_owned(), old_entry);
+                assert_eq!(mixed[&board], after[&board]);
+                assert_eq!(decode_documents(&mixed).unwrap().name, "Before");
+                return Ok(mixed);
+            }
+            read_selected(directory)
+        });
+        assert_eq!(result.unwrap_err(), "Project changed while reading");
+        assert_eq!(reads, 2);
+        let written = written.unwrap();
+        assert_eq!(tree(parent.path()), written);
+        let documents = selected_documents(&held, &held_parent, &root).unwrap();
+        assert_eq!(decode_documents(&documents).unwrap().name, "After");
+        assert_eq!(documents[&board], after[&board]);
         assert_eq!(tree(parent.path()), written);
     }
 

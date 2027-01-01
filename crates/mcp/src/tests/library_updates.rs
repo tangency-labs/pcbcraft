@@ -317,6 +317,55 @@ fn footprint_revision_preview_is_discoverable_and_retained_for_both_backends() {
     assert!(Arc::ptr_eq(&snapshot, &editor.session.snapshot().unwrap()));
 }
 
+/// The live `Editor` adapter and the headless backend search only the explicit list even with
+/// inspect:false and no open project. This exercises the native encoder, shared I/O path and
+/// adapter-level refusals without an OS window; it is not the desktop endpoint's route, whose
+/// worker, refusal, expiry and Assistant denial are covered by the app's live-control tests.
+#[test]
+fn saved_where_used_adapter_matches_headless_for_explicit_inputs() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("synthetic.pc");
+    let absent = dir.path().join("absent.pc");
+    let mut fixture = Session::default();
+    fixture.apply("project.new", &json!({"name":"Saved Fixture"})).unwrap();
+    let bytes = pcbcraft_engine::persistence::encode_packed(fixture.snapshot().unwrap()).unwrap();
+    std::fs::write(&path, &bytes).unwrap();
+    let mut headless = Headless::default();
+    let mut editor = OpenEditor { session: Session::default(), blocked: false };
+    let before = editor.session.inspect();
+    let execute = |paths: Value| {
+        json!({"command":WHERE_USED,"inspect":false,"params":{
+        "library":"demo","kind":"symbol","definition":"drawing","definition_revision":1,"project_paths":paths}})
+    };
+    let mut args = execute(json!([path, absent]));
+    let version = pcbcraft_engine::command_api::COMMAND_API_VERSION;
+    let live = |editor: &mut OpenEditor, params| call_editor(editor, &json!({"method":"engine.execute","params":params}));
+    args["version"] = json!(version + 1);
+    let mismatch = live(&mut editor, args.clone()).unwrap_err();
+    assert_eq!(mismatch.code(), ErrorCode::VersionMismatch.as_str());
+    assert_eq!(headless.call("engine.execute", args.clone()).unwrap_err(), mismatch);
+    args["version"] = json!(version);
+    let report = live(&mut editor, args.clone()).unwrap();
+    assert_eq!(headless.call("engine.execute", args.clone()).unwrap(), report);
+    headless.set_timing_enabled(true);
+    assert_eq!(headless.call("engine.execute", args.clone()).unwrap(), report);
+    assert_eq!(headless.take_timing().unwrap().post_edit_inspect_ns, 0);
+    assert_eq!(report["inputs"][0]["name"], "Saved Fixture");
+    assert_eq!(report["inputs"][0]["status"], "searched");
+    assert_eq!(report["inputs"][1]["status"], "unreadable");
+    for invalid in [Value::Null, json!([]), json!(["not-an-absolute-path.pc"]), json!(vec!["path"; 9])] {
+        let args = execute(invalid);
+        let error = live(&mut editor, args.clone()).unwrap_err();
+        assert_eq!(error.code(), ErrorCode::InvalidParams.as_str());
+        assert_eq!(error, headless.call("engine.execute", args).unwrap_err());
+    }
+    editor.blocked = true;
+    assert_eq!(live(&mut editor, args).unwrap_err().code(), ErrorCode::Unavailable.as_str());
+    assert_eq!(headless.call("project.inspect", json!({})).unwrap(), before);
+    assert_eq!(editor.session.inspect(), before);
+    assert_eq!(std::fs::read(path).unwrap(), bytes);
+}
+
 /// Map-gated acceptance has the normal mutation reply, failure and undo across backends.
 #[test]
 fn footprint_revision_apply_has_live_and_headless_edit_parity() {

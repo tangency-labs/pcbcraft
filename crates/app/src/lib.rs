@@ -233,6 +233,8 @@ const PREFERENCES_KEY: &str = "pcbcraft.preferences";
 #[cfg(not(target_arch = "wasm32"))]
 const RECENT_PROJECTS_KEY: &str = "pcbcraft.recent_projects";
 #[cfg(not(target_arch = "wasm32"))]
+const SEARCH_FOLDERS_KEY: &str = "pcbcraft.where_used_folders";
+#[cfg(not(target_arch = "wasm32"))]
 const OPEN_PROJECT_DIRECTORY_KEY: &str = "pcbcraft.open_project_directory";
 #[cfg(not(target_arch = "wasm32"))]
 const TEMPLATE_DIRECTORY_KEY: &str = "pcbcraft.template_directory";
@@ -983,6 +985,9 @@ impl PcbApp {
                     cc.storage.and_then(|storage| storage.get_string(OPEN_PROJECT_DIRECTORY_KEY)),
                     cc.storage.and_then(|storage| storage.get_string(TEMPLATE_DIRECTORY_KEY)),
                 );
+                if let Some(text) = cc.storage.and_then(|storage| storage.get_string(SEARCH_FOLDERS_KEY)) {
+                    files.recent.restore_search_folders(&text);
+                }
                 files.model_directories = model_directories;
                 files
             },
@@ -4818,7 +4823,7 @@ impl PcbApp {
         let mut close = false;
         let dismissed = shell::dialog(ctx, "local_mcp", "Connect AI assistants", |ui| {
             if let Some(control) = &self.live_control {
-                ui.label("Clients with this configuration can inspect and edit this project and control its editor windows.");
+                ui.label("Clients with this configuration can inspect and edit this project, control its windows, and search saved projects at paths they supply. Share it only with trusted local clients.");
                 let disable = ui
                     .horizontal(|ui| {
                         if pcbcraft_chrome::controls::enabled_button(
@@ -4840,7 +4845,7 @@ impl PcbApp {
                     copied = false;
                 }
             } else {
-                ui.label("Let a local MCP client inspect and edit this project and control its editor windows.");
+                ui.label("Let a trusted local MCP client inspect and edit this project, control its windows, and search saved projects at paths it supplies.");
                 if pcbcraft_chrome::controls::enabled_button(ui, pcbcraft_chrome::automation::human_input(ctx), "Enable local connection").clicked()
                     && pcbcraft_chrome::automation::human_input(ctx)
                 {
@@ -4908,6 +4913,10 @@ impl PcbApp {
         let Some(mut request) = self.handle_check_job(ctx, request, false) else { return };
         if self.defer_design_check(ctx, request.body()) {
             self.start_remote_check(ctx, request, false);
+            return;
+        }
+        if pcbcraft_mcp::is_saved_where_used(request.body()) {
+            self.start_remote_saved_where_used(ctx, request);
             return;
         }
         if self.defer_fabrication(request.body()) {
@@ -5727,6 +5736,7 @@ impl eframe::App for PcbApp {
         #[cfg(not(target_arch = "wasm32"))]
         {
             storage.set_string(RECENT_PROJECTS_KEY, self.files.recent.to_text());
+            storage.set_string(SEARCH_FOLDERS_KEY, serde_json::to_string(self.files.recent.search_folders()).unwrap_or_default());
             if let Some(directory) = self.files.open_picker_directory.as_deref().and_then(std::path::Path::to_str) {
                 storage.set_string(OPEN_PROJECT_DIRECTORY_KEY, directory.to_owned());
             }

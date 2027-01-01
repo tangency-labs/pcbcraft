@@ -318,9 +318,13 @@ see [check library items](../libraries/native-library-sources.md#check-library-i
 
 Parts Library Preview and `library.where_used` list actual instances of an exact
 native item revision in the open project, separating footprint assignments from
-physical placements and showing whether a newer loaded revision exists. See
-[where-used](../libraries/native-library-sources.md#find-where-a-revision-is-used) for the
-read-only result and its limits.
+physical placements and showing whether a newer loaded revision exists. The
+desktop Preview can also search selected projects, Recent or remembered folders
+in the background, with cancellation and counts by project, board and revision.
+Native external/headless MCP accepts explicit saved project paths. Both interfaces
+can include all revisions of the selected item.
+See [where-used](../libraries/native-library-sources.md#find-where-a-revision-is-used) for the
+read-only results and limits.
 
 `library.read_symbol` returns one symbol definition's pins (number, name,
 electrical type, position, orientation and length), drawings and default field

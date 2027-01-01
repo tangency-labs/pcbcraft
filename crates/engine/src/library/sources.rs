@@ -67,7 +67,9 @@ pub const APPLY_ADOPTION: &str = "library.apply_adoption";
 const ADOPTION_INSTANCES: Param =
     Param { name: "instances", summary: "Unique part instance IDs from available revisions", required: true, kind: ParamKind::PartIds };
 
-/// List the current project's actual uses of one exact native item revision.
+/// List actual uses of one native item in the open project or, through native hosts, in
+/// explicitly selected saved projects. Only the exact given revision matches by default;
+/// `all_revisions: true` also matches every other revision of the same item.
 pub const WHERE_USED: &str = "library.where_used";
 /// Read-only pad geometry and endpoint preview for one placed part instance.
 pub const PREVIEW_FOOTPRINT_REVISION: &str = "library.preview_footprint_revision";
@@ -1007,12 +1009,19 @@ pub(crate) const COMMANDS: [Command; 32] = [
     Command {
         id: WHERE_USED,
         title: "Find library item uses",
-        summary: "List instances of one exact native item revision in the open project without editing it.",
+        summary: "List uses of one or all revisions of an item in the open project or selected saved projects (native MCP).",
         params: &[
             Param { name: "library", summary: "Exact library identity", required: true, kind: ParamKind::LibrarySource },
             Param { name: "kind", summary: "Native item kind", required: true, kind: ParamKind::LibraryKind },
             Param { name: "definition", summary: "Exact item identity", required: true, kind: ParamKind::LibrarySource },
             Param { name: "definition_revision", summary: "Exact item revision", required: true, kind: ParamKind::DefinitionRevision },
+            Param { name: "all_revisions", summary: "Include other revisions of this item (default false)", required: false, kind: ParamKind::Flag },
+            Param {
+                name: "project_paths",
+                summary: "Native host only: explicit absolute saved project files or folders; omission searches only the open project",
+                required: false,
+                kind: ParamKind::SelectedProjectPaths,
+            },
         ],
     },
     Command {
@@ -3335,14 +3344,11 @@ impl Session {
                 Ok(json!({"revision":self.revision(),"key":key}))
             }
             WHERE_USED => {
-                let kind = serde_json::from_value(params["kind"].clone()).map_err(|error| CommandError::InvalidParams(error.to_string()))?;
-                let key = Key {
-                    library: params["library"].as_str().unwrap_or_default().into(),
-                    kind,
-                    id: params["definition"].as_str().unwrap_or_default().into(),
-                    revision: params["definition_revision"].as_u64().and_then(|revision| u32::try_from(revision).ok()).unwrap_or_default(),
-                };
-                serde_json::to_value(self.library_where_used(&key)?).map_err(|error| CommandError::InvalidParams(error.to_string()))
+                if params.get("project_paths").is_some() {
+                    return Err(CommandError::Unavailable("Selected saved projects require a native filesystem host".into()));
+                }
+                serde_json::to_value(self.library_item_uses(&where_used::key_from_params(params)?, params["all_revisions"] == true)?)
+                    .map_err(|error| CommandError::InvalidParams(error.to_string()))
             }
             PREVIEW_FOOTPRINT_REVISION => {
                 let project = self.project.as_ref().ok_or_else(|| CommandError::Unavailable("no project is open".into()))?;

@@ -21,6 +21,8 @@ sha2 = "=0.10.9"
 # Native headless MCP serves `engine.execute_batch` through the shared plugin-host transaction
 # adapter (no Wasmtime); the browser build omits it.
 pcbcraft-engine = { workspace = true, features = ["plugin-host"] }
+pcbcraft-storage = { workspace = true }
 
 [dev-dependencies]
 base64 = "=0.22.1"
+tempfile = "=3.27.0"

@@ -87,9 +87,18 @@ fn where_used_preview_is_read_only_and_does_not_show_stale_rows() {
     h.state_mut().run_window_command(&ctx, "app.library_browse", &json!({"view":view.0,"scope":"project","type":1,"item":"resistor"})).unwrap();
     h.run();
     assert!(h.query_all_by_label("Instances: 1").next().is_none());
+    h.get_by_label("Search in");
+    h.get_by_label("All revisions");
     click(&mut h, "Where used");
     h.get_by_label("Instances: 1");
     h.get_by_label("R1 · Schematic only");
+    let selected = h.state().views.active.library.as_ref().unwrap().selected.clone();
+    click(&mut h, "Expand");
+    h.get_by_label("Clear filter");
+    h.get_by_label("R1 · Schematic only");
+    click(&mut h, "Collapse");
+    h.get_by_label("R1 · Schematic only");
+    assert_eq!(h.state().views.active.library.as_ref().unwrap().selected, selected);
     assert_eq!(h.state().session.inspect(), before);
     assert!(Arc::ptr_eq(&snapshot, &h.state().session.snapshot().unwrap()));
     place(h.state_mut());
@@ -97,6 +106,222 @@ fn where_used_preview_is_read_only_and_does_not_show_stale_rows() {
     assert!(h.query_all_by_label("Instances: 1").next().is_none());
     click(&mut h, "Where used");
     h.get_by_label("Instances: 2");
+}
+
+/// Live rows and the saved report below them keep their place relative to the viewport,
+/// even if the expanded pane could fit the entire live list without scrolling.
+#[test]
+fn where_used_keeps_scrolled_rows_across_expand_and_collapse() {
+    use pcbcraft_storage::where_used::{Input, Outcome, Report};
+    let mut h = fixture(1800.);
+    for _ in 0..24 {
+        place(h.state_mut());
+    }
+    let ctx = h.ctx.clone();
+    let view = h.state().views.active.id();
+    h.state_mut().run_window_command(&ctx, "app.library_browse", &json!({"view":view.0,"scope":"project","type":1,"item":"resistor"})).unwrap();
+    h.run();
+    click(&mut h, "Where used");
+    // Keep the filter bar as a fixed landmark immediately above both viewport sizes.
+    h.state_mut().views.active.library.as_mut().unwrap().uses_filter = "r".into();
+    h.run();
+    h.get_by_label("Search in").scroll_to_me();
+    h.run();
+    let offset = |h: &Harness<'_, PcbApp>, label: &str| h.get_by_label(label).rect().top() - h.get_by_label("Clear filter").rect().bottom();
+    let live = (1..=24).map(|i| format!("R{i} · Schematic only")).find(|label| h.query_by_label(label).is_some() && offset(&h, label) >= 0.).unwrap();
+    assert_ne!(live, "R1 · Schematic only");
+    let before = offset(&h, &live);
+    for action in ["Expand", "Collapse"] {
+        click(&mut h, action);
+        assert!((offset(&h, &live) - before).abs() < 2., "{action}: {live}");
+    }
+
+    let inputs = (0..24)
+        .map(|i| Input {
+            path: format!("/saved/{i}.pc"),
+            outcome: Outcome::Searched {
+                project: i.to_string(),
+                name: format!("Controller {i}"),
+                instance_count: 0,
+                boards: vec![],
+                instances: vec![],
+            },
+        })
+        .collect();
+    let item = Key { kind: Kind::Part, library: "parts-demo".into(), id: "resistor".into(), revision: 1 };
+    h.state_mut().views.active.library.as_mut().unwrap().saved_where_used =
+        saved_uses::SavedUses::from_report(Report { item, all_revisions: false, incomplete: false, cancelled: false, instance_count: 0, inputs });
+    h.run();
+    let saved = "Controller 23 · 0 instances";
+    h.get_by_label(saved).scroll_to_me();
+    h.run();
+    let before = offset(&h, saved);
+    assert!((0.0..400.).contains(&before));
+    for action in ["Expand", "Collapse"] {
+        click(&mut h, action);
+        assert!((offset(&h, saved) - before).abs() < 2., "{action}: {saved}");
+    }
+}
+
+/// Starting expanded, dragging shorter than compact height, scrolling to the last page,
+/// then collapsing and expanding again keeps the top visible row at the same offset.
+#[test]
+fn where_used_keeps_last_page_after_dragging_expanded_below_compact() {
+    use pcbcraft_storage::where_used::{Input, Outcome, Report};
+    let mut h = fixture(1800.);
+    for _ in 0..24 {
+        place(h.state_mut());
+    }
+    let ctx = h.ctx.clone();
+    let view = h.state().views.active.id();
+    h.state_mut().run_window_command(&ctx, "app.library_browse", &json!({"view":view.0,"scope":"project","type":1,"item":"resistor"})).unwrap();
+    h.run();
+    click(&mut h, "Where used");
+    let inputs = (0..24)
+        .map(|i| Input {
+            path: format!("/saved/{i}.pc"),
+            outcome: Outcome::Searched {
+                project: i.to_string(),
+                name: format!("Controller {i}"),
+                instance_count: 0,
+                boards: vec![],
+                instances: vec![],
+            },
+        })
+        .collect();
+    let item = Key { kind: Kind::Part, library: "parts-demo".into(), id: "resistor".into(), revision: 1 };
+    let state = h.state_mut().views.active.library.as_mut().unwrap();
+    state.uses_filter = "r".into();
+    state.saved_where_used =
+        saved_uses::SavedUses::from_report(Report { item, all_revisions: false, incomplete: false, cancelled: false, instance_count: 0, inputs });
+    h.run();
+    click(&mut h, "Expand");
+    let top = h.get_by_label("Clear filter").rect().bottom();
+    let divider = h.get_by_label("Resize Where Used height").rect();
+    let target = egui::pos2(divider.center().x, top + 100.);
+    h.drag_at(divider.center());
+    h.run();
+    h.hover_at(target);
+    h.run();
+    h.drop_at(target);
+    h.run();
+    let dragged_height = h.state().views.active.library.as_ref().unwrap().uses_height.unwrap();
+    assert!(dragged_height < 160., "dragged_height={dragged_height}");
+    let last = "Controller 23 · 0 instances";
+    h.get_by_label(last).scroll_to_me();
+    h.run();
+    let offset = |h: &Harness<'_, PcbApp>, label: &str| h.get_by_label(label).rect().top() - h.get_by_label("Clear filter").rect().bottom();
+    let top_row =
+        (0..24).map(|i| format!("Controller {i} · 0 instances")).find(|label| h.query_by_label(label).is_some() && offset(&h, label) >= 0.).unwrap();
+    assert_ne!(top_row, "Controller 0 · 0 instances");
+    let before_top = offset(&h, &top_row);
+    let before_last = offset(&h, last);
+    assert!((0.0..160.).contains(&before_last), "before_last={before_last}");
+    for action in ["Collapse", "Expand"] {
+        click(&mut h, action);
+        h.run();
+        assert!((offset(&h, &top_row) - before_top).abs() < 2., "{action}: {top_row} before={before_top} after={}", offset(&h, &top_row));
+        assert!((offset(&h, last) - before_last).abs() < 2., "{action}: {last} before={before_last} after={}", offset(&h, last));
+    }
+    assert_eq!(h.state().views.active.library.as_ref().unwrap().uses_height, Some(dragged_height));
+}
+
+/// A source selection does not require inventing a live project to reach saved searches.
+#[test]
+fn saved_where_used_is_available_without_an_open_project() {
+    let mut app = PcbApp::default();
+    let source = pcbcraft_storage::library::load(std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples/native-parts"))).unwrap();
+    app.session.install_library_source("example-parts", Arc::new(source)).unwrap();
+    let ctx = egui::Context::default();
+    app.run_window_command(&ctx, "app.set_workspace", &json!({"workspace":"library"})).unwrap();
+    let view = app.views.active.id();
+    app.run_window_command(&ctx, "app.library_browse", &json!({"view":view.0,"scope":"sources","source":"example-parts","type":1,"item":"resistor"}))
+        .unwrap();
+    let mut h = Harness::builder().with_max_steps(64).with_size(egui::vec2(1800., 950.)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    h.run();
+    click(&mut h, "Expand");
+    h.get_by_label("No open project · Search in saved files");
+    click(&mut h, "Search in");
+    h.get_by_label("Search saved projects");
+    h.get_by_label("Recent (up to 12)");
+    assert!(h.state().session.project().is_none());
+}
+
+/// A browse command that keeps the selected item keeps this pane's running saved search and its
+/// progress. A copied pane never owns that search, and selecting another item cancels it.
+#[test]
+fn same_pane_navigation_keeps_a_running_saved_search() {
+    let mut app = PcbApp::default();
+    let source = pcbcraft_storage::library::load(std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples/native-parts"))).unwrap();
+    app.session.install_library_source("example-parts", Arc::new(source)).unwrap();
+    let ctx = egui::Context::default();
+    app.run_window_command(&ctx, "app.set_workspace", &json!({"workspace":"library"})).unwrap();
+    let view = app.views.active.id().0;
+    app.run_window_command(&ctx, "app.library_browse", &json!({"view":view,"source":"example-parts","type":1,"item":"resistor"})).unwrap();
+    let (search, progress) = saved_uses::SavedUses::pending(2, 5);
+    app.views.active.library.as_mut().unwrap().saved_where_used = search;
+
+    for request in [
+        json!({"view":view,"preview_width":500}),
+        json!({"view":view,"query":"res"}),
+        json!({"view":view,"source":"example-parts","type":1,"item":"resistor"}),
+    ] {
+        app.run_window_command(&ctx, "app.library_browse", &request).unwrap();
+        assert_eq!(progress(), Some((2, 5)), "{request}");
+    }
+    assert!(app.run_window_command(&ctx, "app.library_browse", &json!({"view":view,"preview_width":1})).is_err());
+    assert_eq!(progress(), Some((2, 5)), "a refused request changes nothing");
+
+    let fork = app.views.active.library.clone().unwrap();
+    app.run_window_command(&ctx, "app.library_browse", &json!({"view":view,"source":"example-parts","type":1,"item":"connector-4"})).unwrap();
+    assert_eq!(progress(), None, "neither the copied pane nor the new selection keeps the search");
+    assert_eq!(fork.selected.as_ref().unwrap().id, "resistor");
+}
+
+/// In a narrow Preview-only workspace with expanded Where Used, two items sharing display name,
+/// library, ID and revision remain distinguishable by kind in the persistent identity header.
+#[test]
+fn expanded_where_used_distinguishes_same_address_items_by_kind_in_narrow_preview() {
+    let mut symbol: Value = serde_json::from_str(include_str!("../../../../../examples/native-parts/symbols/resistor.json")).unwrap();
+    symbol["id"] = json!("shared-item");
+    symbol["name"] = json!("Shared Item");
+    symbol["revision"] = json!(1);
+    let mut footprint: Value = serde_json::from_str(include_str!("../../../../../examples/native-parts/footprints/resistor-0603.json")).unwrap();
+    footprint["id"] = json!("shared-item");
+    footprint["name"] = json!("Shared Item");
+    footprint["revision"] = json!(1);
+    let documents = std::collections::BTreeMap::from([
+        ("library.json".into(), include_str!("../../../../../examples/native-parts/library.json").into()),
+        ("categories/resistor.json".into(), include_str!("../../../../../examples/native-parts/categories/resistor.json").into()),
+        ("symbols/shared-item.json".into(), symbol.to_string()),
+        ("footprints/shared-item.json".into(), footprint.to_string()),
+    ]);
+    let mut app = PcbApp::default();
+    app.run("project.new", &json!({}));
+    app.session.install_library_source("shared-kind", Arc::new(sources::NativeSource::load(&documents).unwrap())).unwrap();
+    let ctx = egui::Context::default();
+    app.run_window_command(&ctx, "app.set_workspace", &json!({"workspace":"library"})).unwrap();
+    let view = app.views.active.id().0;
+    app.run_window_command(&ctx, "app.library_browse", &json!({"view":view,"scope":"sources","source":"shared-kind","type":1,"item":"shared-item"}))
+        .unwrap();
+    let mut h = Harness::builder().with_max_steps(64).with_size(egui::vec2(620., 600.)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    h.run();
+    click(&mut h, "Preview");
+    click(&mut h, "Expand");
+    let symbol_identity = "Symbol · Shared Item · parts-demo/shared-item · r1";
+    let footprint_identity = "Footprint · Shared Item · parts-demo/shared-item · r1";
+    h.get_by_label(symbol_identity);
+    assert!(h.query_by_label(footprint_identity).is_none());
+
+    let ctx = h.ctx.clone();
+    h.state_mut()
+        .run_window_command(&ctx, "app.library_browse", &json!({"view":view,"scope":"sources","source":"shared-kind","type":2,"item":"shared-item"}))
+        .unwrap();
+    h.run();
+    click(&mut h, "Expand");
+    assert!(h.state().views.active.library.as_ref().unwrap().uses_expanded);
+    h.get_by_label(footprint_identity);
+    assert!(h.query_by_label(symbol_identity).is_none());
 }
 
 /// A category is an ordinary All-items row in both source and pinned Project browsing.
