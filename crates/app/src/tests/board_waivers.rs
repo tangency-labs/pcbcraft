@@ -7,6 +7,7 @@ fn finish(h: &mut Harness<'_, PcbApp>) {
     for _ in 0..1000 {
         h.step();
         if !h.state().views.active.board.drc.pending() {
+            h.step();
             h.run();
             return;
         }
