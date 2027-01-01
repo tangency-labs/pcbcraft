@@ -323,3 +323,29 @@ fn a_record_used_both_ways_is_checked_once() {
     assert!(job.step());
     assert_eq!(job.take_report().unwrap().counts, BTreeMap::from([(crate::board::model_states::State::Bound, 2)]));
 }
+
+/// A model that no library supplies is explained by the library it belongs to, never by the
+/// bundled one or another folder, which were never expected to hold it (#2268).
+#[test]
+fn a_missing_model_is_explained_by_its_own_library() {
+    fn reason(session: &mut Session) -> String {
+        let reply = session.execute(INSPECT_MODEL_STATES, &json!({})).unwrap();
+        let row = &reply["model_states"]["footprints"][0];
+        assert_eq!(row["state"], "geometry_unavailable");
+        row["reason"].as_str().unwrap().to_owned()
+    }
+    let parts = [Part { id: "box", model: bound("box-body") }];
+    let mut session = board(&parts, &[("box-body", BOX, "allowed")], library(&[]), Arc::default());
+    let other = json!({"format":"pcbcraft-library/1","id":"other","name":"Other","license":"MIT"}).to_string();
+    let other = NativeSource::load(&[("library.json".into(), other)].into()).unwrap().with_model_reader(|_| Err("the folder is empty".into()));
+    session.install_library_source("other", Arc::new(other)).unwrap();
+    assert_eq!(reason(&mut session), "parts-demo: not in this library");
+
+    // JSON documents alone, as `library.load_source` installs them, carry no model files.
+    let bare = NativeSource::load(&documents()).unwrap();
+    session.install_library_source("native-parts", Arc::new(bare)).unwrap();
+    assert_eq!(reason(&mut session), "library parts-demo is loaded without its 3D model files");
+
+    session.execute(sources::REMOVE, &json!({"source":"native-parts"})).unwrap();
+    assert_eq!(reason(&mut session), "library parts-demo is not available");
+}
