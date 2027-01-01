@@ -470,6 +470,47 @@ fn arrows_nudge_a_clicked_sheet_and_a_clicked_sheet_pin() {
     }
 }
 
+/// With a snap spacing finer than the drawing unit, a label selected with a loose sheet pin takes the
+/// pin's whole steps, so the two stay together both ways. With the sheet selected too, the pin is
+/// carried and the group keeps the fine step.
+#[test]
+fn a_mixed_selection_with_a_loose_sheet_pin_moves_together() {
+    use hierarchy::{movable_sheet, wired_sheet_pin};
+    let mut h = movable_sheet(1400.);
+    let pin = wired_sheet_pin(&mut h);
+    let end = pcbcraft_engine::schematic::WireEndpoint::SheetPin(pin);
+    let revision = h.state().session.revision();
+    h.state_mut()
+        .run(engine_hierarchy::ADD_LABEL, &json!({"name":"DATA","direction":"input","x_nm":0,"y_nm":-8 * GRID_NM,"expected_revision":revision}));
+    assert!(h.state_mut().views.active.camera.set_snap_nm(GRID_NM / 2));
+    h.run();
+    let place = |h: &Harness<'_, PcbApp>| {
+        let project = h.state().session.project().unwrap();
+        (project.hierarchical_labels()[0].at, project.endpoint_position(end).unwrap())
+    };
+    let (sheet, label) = {
+        let project = h.state().session.project().unwrap();
+        (project.sheet_symbols()[0].id, project.hierarchical_labels()[0].id)
+    };
+    let (label_at, pin_at) = place(&h);
+    for (carried, step) in [(false, GRID_NM), (true, GRID_NM / 2)] {
+        for (key, way) in [(Key::ArrowDown, 1), (Key::ArrowUp, -1)] {
+            let mut items = json!({"sheet_pins": [format!("label-{pin}")], "hierarchical_labels": [format!("label-{label}")]});
+            if carried {
+                items["sheets"] = json!([format!("sheet-symbol-{sheet}")]);
+            }
+            h.state_mut().select(serde_json::from_value(items).unwrap());
+            hover_canvas(&mut h);
+            hold(&mut h, key);
+            let case = format!("{key:?}, sheet selected {carried}");
+            assert_eq!(h.state().message, None, "{case}");
+            assert_eq!(place(&h), (shifted(label_at, 0, 2 * way * step), shifted(pin_at, 0, 2 * way * step)), "{case}");
+            h.state_mut().run("edit.undo", &json!({}));
+            h.run();
+        }
+    }
+}
+
 /// A clicked hierarchical label moves with the arrows, and not while the Selection filters leave
 /// labels out.
 #[test]

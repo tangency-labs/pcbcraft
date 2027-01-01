@@ -104,7 +104,8 @@ impl PcbApp {
     /// A press while a mouse button is down, or with a selection the category filters only
     /// partly allow, does nothing, as M declines then. A clicked sheet symbol, hierarchical label or
     /// sheet pin moves as it does in a group: a sheet takes its pins along, and a pin slides along
-    /// the outline of its sheet, by whole drawing units also when the snap spacing is finer.
+    /// the outline of its sheet, by whole drawing units also when the snap spacing is finer. Whatever
+    /// is selected with such a pin takes the same steps.
     fn idle_schematic_nudge(&mut self, ui: &Ui, grid: i64) {
         let view = &self.views.active;
         let items = if view.schematic.selected_leg.is_some() || ui.input(|i| i.pointer.any_down() || i.pointer.any_released()) {
@@ -113,9 +114,11 @@ impl PcbApp {
             let clicked = view.schematic.selected_hierarchy.map(|(kind, id)| kind.selection(id));
             Some(clicked.unwrap_or_else(|| view.schematic.selection.clone())).filter(|items| !items.is_empty())
         };
-        let only_pins = items.as_ref().is_some_and(|items| *items == Selection { sheet_pins: items.sheet_pins.clone(), ..Selection::default() });
-        let grid = if only_pins { grid.max(1).saturating_add(GRID_NM - 1) / GRID_NM * GRID_NM } else { grid };
         let snapshot = view.snapshot(&self.session);
+        // A pin without its sheet takes whole drawing units only, so everything selected with it does
+        // too; otherwise each press would move the pin and the rest by different distances.
+        let slides = items.as_ref().zip(snapshot.as_deref()).is_some_and(|(items, project)| !items.loose_sheet_pins(project).is_empty());
+        let grid = if slides { grid.max(1).saturating_add(GRID_NM - 1) / GRID_NM * GRID_NM } else { grid };
         let allowed = items.filter(|items| {
             let mut kept = items.clone();
             view.filters.retain(&mut kept, snapshot.as_deref());

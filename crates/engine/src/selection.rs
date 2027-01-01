@@ -134,7 +134,7 @@ impl Selection {
 
     /// Selected sheet pins whose sheet symbol is not selected, by child label ID: the pins that
     /// move along their outline on their own. Pins of selected sheet symbols move with them.
-    pub(crate) fn loose_sheet_pins(&self, project: &Project) -> BTreeSet<u64> {
+    pub fn loose_sheet_pins(&self, project: &Project) -> BTreeSet<u64> {
         if self.sheet_pins.is_empty() {
             return BTreeSet::new();
         }
