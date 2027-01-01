@@ -17,6 +17,13 @@ class authors that value. Inputs accept the shared length syntax, including expl
 the selected display unit rounds the text. **Save class** creates or updates one
 stable class identity in one undoable transaction.
 
+**Delete class…** removes the chosen class. An unused class is deleted at once. For a class
+that nets use, choose another class under **Move them to…** and then **Move and delete**, or
+**Keep class**. Nets that used the class in retained history count too. Either way it is one
+Undo step. The class stays, with the reason shown, while a class-to-class clearance or a
+[design rule](design-rules.md) names it. Two classes may share a name; a note under
+**Class name** points that out.
+
 Routing, zone refill, clearance queries and DRC honor
 [class-to-class copper spacing](../formats/net-classes.md#class-to-class-clearance)
 set with `clearance_to`. A 6 mm minimum between A and B works in both directions
