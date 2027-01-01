@@ -153,8 +153,10 @@ fn arrows_in_a_focused_text_field_move_nothing() {
     let origin = first_symbol(&h);
     let symbol = h.state().session.project().unwrap().symbols()[0].id();
     h.state_mut().select(Selection::one_symbol(symbol));
-    h.state_mut().parts.open = true;
+    let ctx = h.ctx.clone();
+    h.state_mut().parts.set_compact(&ctx, true);
     h.run();
+    assert!(!h.state().parts.is_modal(), "the compact chooser leaves the canvas enabled");
     h.get_by_label("Search parts").focus();
     h.run();
     hover_canvas(&mut h);
@@ -166,6 +168,13 @@ fn arrows_in_a_focused_text_field_move_nothing() {
     assert_eq!(h.state().session.revision(), revision, "a focused text field keeps the arrows");
     assert_eq!(first_symbol(&h), origin);
     assert_eq!(h.state().message, None);
+    let focused = h.ctx.memory(|memory| memory.focused()).unwrap();
+    h.ctx.memory_mut(|memory| memory.surrender_focus(focused));
+    h.run();
+    h.key_press(Key::ArrowRight);
+    h.run();
+    let step = h.state().views.active.camera.snap_nm();
+    assert_eq!(first_symbol(&h), shifted(origin, step, 0), "without the focus the same arrow moves the selection");
 }
 
 /// During M, Left shifts the picked-up symbol one grid step; the pointer can still move it,
@@ -231,6 +240,72 @@ fn an_arrow_in_the_frame_of_m_shifts_the_pickup() {
                 assert_eq!(first_symbol(&h), shifted(under_pointer, step, 0), "the arrow shifted the symbol from the pointer");
             }
         }
+    }
+}
+
+/// Press `key` and Right in one frame.
+fn press_with_right(h: &mut Harness<'_, PcbApp>, key: Key) {
+    for (key, pressed) in [(key, true), (Key::ArrowRight, true), (key, false), (Key::ArrowRight, false)] {
+        h.input_mut().events.push(egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE });
+    }
+    h.run();
+}
+
+/// G and an arrow in one frame shift the picked-up symbol or group, so Escape leaves the project
+/// as it was and Enter places it one step on.
+#[test]
+fn an_arrow_in_the_frame_of_g_shifts_the_pickup() {
+    for group in [false, true] {
+        let mut h = wired_editor();
+        let step = h.state().views.active.camera.snap_nm();
+        let origin = first_symbol(&h);
+        if group {
+            h.state_mut().select_all_schematic();
+        } else {
+            let symbol = h.state().session.project().unwrap().symbols()[0].id();
+            h.state_mut().select(Selection::one_symbol(symbol));
+        }
+        h.hover_at(screen(&h, origin));
+        h.run();
+        let revision = h.state().session.revision();
+        for cancel in [true, false] {
+            press_with_right(&mut h, Key::G);
+            assert!(h.state().views.active.schematic.tool.is_some(), "group {group}");
+            assert_eq!((h.state().session.revision(), first_symbol(&h)), (revision, origin), "group {group}: only the preview moves");
+            h.key_press(if cancel { Key::Escape } else { Key::Enter });
+            h.run();
+            assert_eq!(h.state().message, None, "group {group}");
+            let expected = if cancel { (revision, origin) } else { (revision + 1, shifted(origin, step, 0)) };
+            assert_eq!((h.state().session.revision(), first_symbol(&h)), expected, "group {group}");
+        }
+    }
+}
+
+/// M or G over a selected hierarchical or net label with an arrow in the same frame moves only
+/// the preview; Escape leaves the label in place.
+#[test]
+fn an_arrow_in_the_frame_of_a_label_pickup_moves_only_the_preview() {
+    for (net, key) in [(false, Key::M), (false, Key::G), (true, Key::M), (true, Key::G)] {
+        let case = format!("net label {net}, {key:?}");
+        let mut h = empty_editor();
+        let revision = h.state().session.revision();
+        let (command, params) = if net {
+            (net_labels::ADD, json!({"name":"SIG","style":"local","x_nm":0,"y_nm":0,"expected_revision":revision}))
+        } else {
+            (engine_hierarchy::ADD_LABEL, json!({"name":"DATA","direction":"input","x_nm":0,"y_nm":0,"expected_revision":revision}))
+        };
+        h.state_mut().run(command, &params);
+        h.run();
+        let over = if net { screen(&h, grid(0, 0)) + egui::vec2(10., 0.) } else { screen(&h, grid(-2, 0)) };
+        point_click(&mut h, over);
+        let before = h.state().session.snapshot().unwrap();
+        press_with_right(&mut h, key);
+        assert!(h.state().views.active.schematic.tool.is_some(), "{case}");
+        assert!(std::sync::Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()), "{case}: only the preview moves");
+        h.key_press(Key::Escape);
+        h.run();
+        assert!(h.state().views.active.schematic.tool.is_none(), "{case}");
+        assert!(std::sync::Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()), "{case}");
     }
 }
 

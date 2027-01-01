@@ -323,7 +323,7 @@ impl Selection {
             }
             next.validate_hierarchy().map_err(CommandError::InvalidParams)?;
         }
-        self.place_sheet_pins(project, &mut next, map, repose.verb())?;
+        self.place_sheet_pins(project, &mut next, |block, from| Ok(project.sheet_pin_target(block, map(from)?)), repose.verb())?;
         self.map_buses(&mut next, map, |direction| repose.bus(direction))?;
         let junctions = self.route_junctions(&base);
         for (id, point) in Arc::make_mut(&mut next.sheet_mut().junctions) {

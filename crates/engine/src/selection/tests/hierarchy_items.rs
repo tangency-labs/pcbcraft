@@ -131,6 +131,30 @@ fn a_sheet_pin_projects_onto_the_nearest_outline_point() {
     assert_eq!(f.pin(), Point { x_nm: 15 * G, y_nm: 0 });
 }
 
+/// A pin on a sheet half a grid step off the grid keeps that offset: it slides by whole grid
+/// steps both ways and stays when moved straight away from its edge. A pin that jumps to an
+/// edge across its own goes to the grid.
+#[test]
+fn a_sheet_pin_off_the_grid_slides_by_whole_steps() {
+    let mut f = fixture();
+    let sheet = Selection { sheets: [f.block.clone()].into(), ..Selection::default() };
+    f.move_parent(&sheet, 0, G / 2).unwrap();
+    let from = f.pin();
+    assert_eq!(from, Point { x_nm: 16 * G, y_nm: 4 * G + G / 2 });
+    let revision = f.s.revision();
+    f.move_parent(&f.pin_items(false), 5 * G, 0).unwrap();
+    assert_eq!((f.s.revision(), f.pin()), (revision, from));
+    for (dx, dy, to) in [
+        (0, G, Point { x_nm: from.x_nm, y_nm: from.y_nm + G }),
+        (0, -G, Point { x_nm: from.x_nm, y_nm: from.y_nm - G }),
+        (0, -10 * G, Point { x_nm: 15 * G, y_nm: G / 2 }),
+    ] {
+        f.move_parent(&f.pin_items(false), dx, dy).unwrap();
+        assert_eq!(f.pin(), to, "{dx} {dy}");
+        f.s.apply("edit.undo", &Value::Null).unwrap();
+    }
+}
+
 /// A pin that would land on another pin of its sheet symbol refuses the whole group move.
 #[test]
 fn a_sheet_pin_landing_on_another_pin_refuses_the_move() {

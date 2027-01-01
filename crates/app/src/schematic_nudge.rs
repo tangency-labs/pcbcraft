@@ -2,8 +2,8 @@
 //! press, as if the pointer had moved; an idle selection moves through `schematic.move_items`,
 //! the command a group move commits, with one undo step per held key (#2135, after the board's
 //! nudges in `board_nudge`).
-use crate::{PcbApp, editor_view::ViewInput};
-use egui::{Event, Key, Modifiers, Ui};
+use crate::{PcbApp, editor_view::ViewInput, keymap, schematic_canvas::Tool};
+use egui::{Event, Key, Modifiers, Rect, Ui};
 use pcbcraft_engine::{
     MOVE_ITEMS,
     board::movement::NudgeBurst,
@@ -38,7 +38,17 @@ fn has_arrows(ui: &Ui) -> bool {
 }
 
 impl PcbApp {
-    /// Apply arrow presses on the active schematic canvas while it has the pointer and no widget
+    /// Whether an item may be picked up later in this frame: no tool holds one yet, and Move was
+    /// requested or a Move or Grab key still waits for the canvas. Arrows of this frame then
+    /// belong to that pickup, not to the idle selection.
+    pub(super) fn schematic_pickup_pending(&self, ui: &Ui) -> bool {
+        let schematic = &self.views.active.schematic;
+        matches!(schematic.tool, None | Some(Tool::Wire { start: None, .. }))
+            && (schematic.move_requested
+                || ui.input(|input| [keymap::SCHEMATIC_MOVE, keymap::SCHEMATIC_GRAB].iter().any(|id| self.keymap.matches(id, input))))
+    }
+
+    /// Apply arrow presses on the active schematic canvas, drawn in `rect`, while it has the pointer and no widget
     /// wants keyboard input. A move or drag in progress (see `Tool::nudge`) takes every press,
     /// repeats included, and keeps the travel until a click places it or Escape cancels it.
     /// Without a tool, the selection moves through `schematic.move_items` with its contacts kept,
@@ -46,8 +56,7 @@ impl PcbApp {
     /// and ends the burst. Successive repeats of the held key extend one undo step. Other tools,
     /// a paste or duplicate preview, a selected wire segment and an empty selection leave the arrows
     /// alone. Releases always pass through.
-    pub(super) fn schematic_nudge(&mut self, ui: &Ui, input_enabled: bool) {
-        let rect = ui.available_rect_before_wrap();
+    pub(super) fn schematic_nudge(&mut self, ui: &Ui, rect: Rect, input_enabled: bool) {
         let eligible = input_enabled
             && ui.rect_contains_pointer(rect)
             && !ui.ctx().egui_wants_keyboard_input()
