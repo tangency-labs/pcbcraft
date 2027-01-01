@@ -38,9 +38,9 @@ The import needs the desktop app and a writable folder library to import into.
 5. Choose the library under **Into**. Imported symbols take its license, shown
    beside it, so pick a library whose license fits the KiCad library's.
 6. Check the **Status** column, then click **Import**. The line below the table
-   counts the symbols being written. Hundreds of large ones can take a minute or
-   more, and closing the window doesn't stop them. The window stays open;
-   **Show in Parts Library** goes to the first imported symbol.
+   counts the symbols being written, and closing the window doesn't stop them.
+   The window stays open; **Show in Parts Library** goes to the first imported
+   symbol.
 
 ![The Import from KiCad window with a library open, three symbols selected and the preview of one of them.](../book/images/import-from-kicad.png)
 
@@ -57,6 +57,13 @@ preview, without writing anything:
 For a symbol that differs, **KiCad | In library** shows either version, and
 **Import as a copy** imports it under another ID. The library's own symbol is
 never changed.
+
+A PCBcraft library holds at most 32 MiB and 8,192 files. When the new symbols among
+those selected don't fit any more, the line below the table says how much they
+take and how much is left, and **Import** stays off. Select fewer, or make
+another library: symbols of large microcontrollers can take tens of kilobytes
+each, so a library per KiCad library works best. All of KiCad's
+`MCU_ST_STM32H7` takes 38.6 MiB and needs two.
 
 The **Can't import** filter lists the symbols that are known not to import: those
 the library can't be read for, and those a selection or preview has refused so
@@ -238,6 +245,11 @@ Each imported symbol is an ordinary native symbol in format
 `Device.kicad_sym:R`. The path is never stored. Like every native symbol, it
 takes the destination library's license, so choose a destination whose license
 fits the KiCad library's.
+
+The new symbols must fit into the destination together, which holds at most
+32 MiB and 8,192 files. Otherwise the whole import is refused, as is a dry run,
+with what they take and what is left. The destination is read once and stays
+locked until the import ends, so another publication into it is refused meanwhile.
 
 An existing symbol never gets a new revision from an import, so changes made to
 it after an earlier import are kept. Two symbols count as the same when only

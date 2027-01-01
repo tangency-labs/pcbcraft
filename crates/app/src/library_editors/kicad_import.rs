@@ -101,11 +101,14 @@ struct Destination {
 
 impl Destination {
     /// What importing `choices` would do, in their order. Call from a worker.
-    fn check(&self, opened: &Opened, choices: &[Choice]) -> Result<Vec<Status>, String> {
+    fn check(&self, opened: &Opened, choices: &[Choice]) -> Result<Checked, String> {
         let loaded = self.loaded.get_or_init(|| open_destination(Path::new(&self.target.path), &self.target.library));
         let (source, manifest) = loaded.as_ref().map_err(Clone::clone)?;
         let outcomes = publication::prepare(&opened.library, &opened.file_name, choices, source, &self.remembered, manifest)?;
-        Ok(outcomes.iter().map(|(_, outcome)| Status::read(&outcome.inspect())).collect())
+        Ok(Checked {
+            statuses: outcomes.iter().map(|(_, outcome)| Status::read(&outcome.inspect())).collect(),
+            overflow: publication::check_size(source, outcomes.iter().map(|(_, outcome)| outcome)).err(),
+        })
     }
 }
 
@@ -117,6 +120,15 @@ pub(crate) fn open_destination(folder: &Path, library: &str) -> Result<(NativeSo
         return Err("Destination library changed; refresh before importing.".into());
     }
     Ok((pcbcraft_storage::library::load(folder)?, manifest))
+}
+
+/// What a check found out about the chosen symbols.
+#[derive(Debug, Default)]
+struct Checked {
+    /// What importing each comes to, in their order.
+    statuses: Vec<Status>,
+    /// Why the new ones together don't fit into the destination, if so.
+    overflow: Option<String>,
 }
 
 /// What importing a symbol comes to or came to.
@@ -330,9 +342,11 @@ pub(crate) struct State {
     destination: Option<Arc<Destination>>,
     /// The chosen destination's source ID; empty while there is no writable library.
     into: String,
-    selection: Check<Result<Vec<Status>, String>>,
+    selection: Check<Result<Checked, String>>,
     /// The selection's statuses, from its last check.
     statuses: BTreeMap<usize, Status>,
+    /// Why that selection doesn't fit into the destination, if so; it can't be imported then.
+    overflow: Option<String>,
     previewing: Check<Previewed>,
     preview: Option<Preview>,
     /// Statuses found for symbols that needn't be chosen any more.
@@ -556,9 +570,10 @@ impl State {
         self.selection.answered.as_ref() == Some(&self.question(self.selected.iter().copied().collect()))
     }
 
-    /// The chosen symbols an import would write; empty while the selection is being checked.
+    /// The chosen symbols an import would write; empty while the selection is being checked and
+    /// when they don't fit into the destination.
     fn importable(&self) -> Vec<Choice> {
-        if !self.checked() {
+        if !self.checked() || self.overflow.is_some() {
             return Vec::new();
         }
         let new = self.selected.iter().copied().filter(|position| self.statuses.get(position) == Some(&Status::New)).collect();
@@ -578,6 +593,7 @@ impl State {
         }
         self.destination = target.map(|target| Arc::new(Destination { remembered: remembered(&target), target, loaded: OnceLock::new() }));
         self.statuses.clear();
+        self.overflow = None;
         self.known.clear();
         self.check_error = None;
         self.selection.answered = None;
@@ -606,6 +622,7 @@ impl State {
         if question.choices.is_empty() || question.target.is_none() {
             self.selection.answered = Some(question);
             self.statuses.clear();
+            self.overflow = None;
         } else if let Some(destination) = self.destination.clone() {
             let opened = opened.clone();
             failed = self.selection.ask(ctx, question, move |question| destination.check(&opened, &question.choices)).err();
@@ -616,7 +633,9 @@ impl State {
             let asked = self.previewing.ask(ctx, question, move |question| {
                 let converted = opened.library.convert(current).map(Box::new);
                 let status = destination.map(|destination| {
-                    destination.check(&opened, &question.choices).and_then(|statuses| statuses.into_iter().next().ok_or("nothing was checked".into()))
+                    destination
+                        .check(&opened, &question.choices)
+                        .and_then(|checked| checked.statuses.into_iter().next().ok_or("nothing was checked".into()))
                 });
                 (converted, status)
             });
@@ -634,8 +653,9 @@ impl State {
             return;
         }
         match result {
-            Finished::Done(Ok(statuses)) => {
+            Finished::Done(Ok(Checked { statuses, overflow })) => {
                 self.check_error = None;
+                self.overflow = overflow;
                 self.statuses = question.positions.iter().copied().zip(statuses).collect();
                 for (position, status) in &self.statuses {
                     // A refusal can come from another chosen symbol, and a copy's status from its ID.
@@ -662,6 +682,7 @@ impl State {
     /// Forget what is known of the chosen symbols and read the destination again for the next check.
     fn read_destination_again(&mut self) {
         self.statuses.clear();
+        self.overflow = None;
         self.selection.answered = None;
         if let Some(destination) = &self.destination {
             let (target, remembered) = (destination.target.clone(), destination.remembered.clone());

@@ -11,7 +11,7 @@ use super::KicadSymbolLibrary;
 use crate::authoring::publishing::Publication;
 use crate::board::definition::{Source, valid_id};
 use crate::library::parts::Reference;
-use crate::library::sources::{Documents, Kind, NativeSource};
+use crate::library::sources::{Documents, Kind, MAX_FILES, MAX_SOURCE_BYTES, NativeSource};
 use crate::library::{self, file_names};
 use crate::schematic::SymbolDefinition;
 use serde::Deserialize;
@@ -175,6 +175,43 @@ pub fn prepare(
             (choice.name.clone(), outcome)
         })
         .collect())
+}
+
+/// Whether the new symbols among `outcomes` fit into `destination` together, beside what it
+/// holds. A caller checks this before it publishes the first one; otherwise the import would
+/// stop fitting partway.
+///
+/// # Errors
+/// When they exceed [`MAX_SOURCE_BYTES`] or [`MAX_FILES`], with what they take and what is left.
+pub fn check_size<'a>(destination: &NativeSource, outcomes: impl IntoIterator<Item = &'a Outcome>) -> Result<(), String> {
+    let (mut files, mut bytes) = (0, 0);
+    for outcome in outcomes {
+        if let Outcome::New(prepared) = outcome {
+            files += prepared.documents.len();
+            bytes += prepared.documents.values().map(String::len).sum::<usize>();
+        }
+    }
+    fits(destination.size(), (files, bytes), (MAX_FILES, MAX_SOURCE_BYTES))
+}
+
+/// Whether `new` fits beside `used` within `limit`, each a number of files and of bytes.
+/// Nothing new always fits, also into a library that is full.
+fn fits(used: (usize, usize), new: (usize, usize), limit: (usize, usize)) -> Result<(), String> {
+    const ADVICE: &str = "Choose fewer symbols or another library.";
+    let symbols = if new.0 == 1 { "The new symbol takes" } else { "The new symbols take" };
+    // Tenths of a MiB, rounded so that what is needed never reads as what is left.
+    let (needed, left) = (new.1.saturating_mul(10).div_ceil(1 << 20), limit.1.saturating_sub(used.1) * 10 / (1 << 20));
+    let mib = |tenths: usize| format!("{}.{} MiB", tenths / 10, tenths % 10);
+    if new.1 > limit.1 {
+        return Err(format!("{symbols} {}, but a library holds at most {} MiB. Choose fewer symbols.", mib(needed), limit.1 >> 20));
+    }
+    if new.0 > 0 && used.1 + new.1 > limit.1 {
+        return Err(format!("{symbols} {}, but this library has {} left of {} MiB. {ADVICE}", mib(needed), mib(left), limit.1 >> 20));
+    }
+    if new.0 > 0 && used.0 + new.0 > limit.0 {
+        return Err(format!("{symbols} {} files, but this library has room for {} of {}. {ADVICE}", new.0, limit.0.saturating_sub(used.0), limit.0));
+    }
+    Ok(())
 }
 
 /// What the choices judged so far have taken.

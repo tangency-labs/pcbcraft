@@ -174,6 +174,95 @@ fn raced_revision_and_replaced_manifest_preserve_draft_and_original() {
     assert_eq!(session.snapshot().library, "user");
 }
 
+/// A new symbol for the library `manifest`, named `name`.
+fn symbol(manifest: &str, name: &str) -> pcbcraft_engine::authoring::publishing::Prepared {
+    let mut item = Item::new(EditorKind::Symbol).unwrap();
+    item.id = name.into();
+    item.name = name.into();
+    prepare(Arc::new(item), manifest, 0, None, false).unwrap()
+}
+
+/// A batch keeps the library locked, publishes record after record and leaves it as single
+/// publications do; a record it refuses doesn't stop the next one.
+#[test]
+fn a_batch_publishes_many_records_into_one_locked_library() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("library");
+    let manifest = new_library("workshop", "Workshop", "MIT OR Apache-2.0").unwrap();
+    create(&root, &manifest).unwrap();
+    let [first, second, third, other] = ["one", "two", "three", "four"].map(|name| symbol(&manifest, name));
+    publish(&root, &first).unwrap();
+    let mut batch = Batch::open(&root, &manifest).unwrap();
+    // Both the library as read and what this batch wrote count.
+    assert!(matches!(batch.publish(&first), Err(Failure::BeforeWrite(_))));
+    batch.publish(&second).unwrap();
+    assert!(matches!(batch.publish(&second), Err(Failure::BeforeWrite(_))));
+    assert!(matches!(publish(&root, &other), Err(Failure::BeforeWrite(error)) if error.contains("Another publisher")));
+    assert!(Batch::open(&root, &manifest).is_err());
+    batch.publish(&third).unwrap();
+    drop(batch);
+    publish(&root, &other).unwrap();
+    let loaded = super::super::load(&root).unwrap();
+    assert!(loaded.problems().is_empty());
+    assert_eq!(loaded.items().len(), 4);
+    for prepared in [&first, &second, &third, &other] {
+        confirm(&root, prepared).unwrap();
+    }
+}
+
+/// The manifest on disk is compared before every record, and a file another program put where
+/// a record goes is never replaced.
+#[test]
+fn a_batch_notices_changes_on_disk() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("library");
+    let manifest = new_library("workshop", "Workshop", "MIT OR Apache-2.0").unwrap();
+    create(&root, &manifest).unwrap();
+    let [first, second, third] = ["one", "two", "three"].map(|name| symbol(&manifest, name));
+    let mut batch = Batch::open(&root, &manifest).unwrap();
+    batch.publish(&first).unwrap();
+    let raced = root.join(second.documents().keys().next().unwrap());
+    std::fs::write(&raced, "someone else's").unwrap();
+    assert!(matches!(batch.publish(&second), Err(Failure::BeforeWrite(_))));
+    assert_eq!(std::fs::read_to_string(&raced).unwrap(), "someone else's");
+    // Free again: the refused record isn't taken for one in the library.
+    std::fs::remove_file(&raced).unwrap();
+    batch.publish(&second).unwrap();
+    std::fs::write(root.join("library.json"), new_library("other", "Other", "MIT OR Apache-2.0").unwrap()).unwrap();
+    assert!(matches!(batch.publish(&third), Err(Failure::BeforeWrite(error)) if error == CHANGED));
+    assert!(!root.join(third.documents().keys().next().unwrap()).exists());
+    let foreign = symbol(&new_library("other", "Other", "MIT OR Apache-2.0").unwrap(), "four");
+    assert!(matches!(batch.publish(&foreign), Err(Failure::BeforeWrite(error)) if error == CHANGED));
+}
+
+/// A record that would take the library over its size limit is refused before anything is
+/// written, and a smaller one still fits afterwards.
+#[test]
+fn a_batch_keeps_the_size_limit() {
+    use pcbcraft_engine::library::sources::MAX_SOURCE_BYTES;
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("library");
+    let manifest = new_library("workshop", "Workshop", "MIT OR Apache-2.0").unwrap();
+    create(&root, &manifest).unwrap();
+    let [small, large] = ["a", "a-symbol-with-a-much-longer-name"].map(|name| symbol(&manifest, name));
+    let bytes = |prepared: &pcbcraft_engine::authoring::publishing::Prepared| prepared.documents().values().map(String::len).sum::<usize>();
+    assert!(bytes(&small) < bytes(&large));
+    let mut batch = Batch::open(&root, &manifest).unwrap();
+    // Fill the batch's view of the library until exactly the small record fits.
+    let mut fill = MAX_SOURCE_BYTES - manifest.len() - bytes(&small);
+    for index in 0.. {
+        let size = fill.min(MAX_FILE_BYTES);
+        batch.documents.insert(format!("symbols/fill-{index}.json"), "x".repeat(size));
+        fill -= size;
+        if fill == 0 {
+            break;
+        }
+    }
+    assert!(matches!(batch.publish(&large), Err(Failure::BeforeWrite(error)) if error.contains("32 MiB")));
+    assert!(!root.join(large.documents().keys().next().unwrap()).exists());
+    batch.publish(&small).unwrap();
+}
+
 /// A crash before final publication leaves only an ignored root stage, and retry uses another stage.
 #[test]
 fn interrupted_stage_does_not_poison_source_or_prevent_retry() {
@@ -302,7 +391,7 @@ fn model_import(root: &std::path::Path, manifest: &str) -> pcbcraft_engine::libr
 fn model_import_writes_the_asset_then_the_record() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("library");
-    let manifest = new_library("workshop", "Workshop", "MIT").unwrap();
+    let manifest = new_library("workshop", "Workshop", "MIT OR Apache-2.0").unwrap();
     create(&root, &manifest).unwrap();
     let prepared = model_import(&root, &manifest);
     publish(&root, &prepared).unwrap();
@@ -326,7 +415,7 @@ fn an_existing_asset_is_reused_only_when_identical() {
     for identical in [true, false] {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("library");
-        let manifest = new_library("workshop", "Workshop", "MIT").unwrap();
+        let manifest = new_library("workshop", "Workshop", "MIT OR Apache-2.0").unwrap();
         create(&root, &manifest).unwrap();
         let prepared = model_import(&root, &manifest);
         let (asset, bytes) = prepared.asset().unwrap();
@@ -352,7 +441,7 @@ fn an_existing_asset_is_reused_only_when_identical() {
 fn a_published_model_record_is_not_written_again() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("library");
-    let manifest = new_library("workshop", "Workshop", "MIT").unwrap();
+    let manifest = new_library("workshop", "Workshop", "MIT OR Apache-2.0").unwrap();
     create(&root, &manifest).unwrap();
     let prepared = model_import(&root, &manifest);
     let record = root.join(prepared.documents().keys().next().unwrap());
@@ -369,7 +458,7 @@ fn a_published_model_record_is_not_written_again() {
 fn recovery_after_the_asset_and_before_the_record_publishes_the_record() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("library");
-    let manifest = new_library("workshop", "Workshop", "MIT").unwrap();
+    let manifest = new_library("workshop", "Workshop", "MIT OR Apache-2.0").unwrap();
     create(&root, &manifest).unwrap();
     let prepared = model_import(&root, &manifest);
     let (asset, bytes) = prepared.asset().unwrap();
@@ -391,7 +480,7 @@ fn recovery_after_the_asset_and_before_the_record_publishes_the_record() {
 fn recovery_reports_unknown_presence_as_possibly_published() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("library");
-    let manifest = new_library("workshop", "Workshop", "MIT").unwrap();
+    let manifest = new_library("workshop", "Workshop", "MIT OR Apache-2.0").unwrap();
     create(&root, &manifest).unwrap();
     let prepared = model_import(&root, &manifest);
     assert!(matches!(recover(&temp.path().join("gone"), &prepared), Err(Failure::Published(_))));
@@ -407,7 +496,7 @@ fn a_linked_asset_directory_is_refused() {
     let root = temp.path().join("library");
     let outside = temp.path().join("outside");
     std::fs::create_dir(&outside).unwrap();
-    let manifest = new_library("workshop", "Workshop", "MIT").unwrap();
+    let manifest = new_library("workshop", "Workshop", "MIT OR Apache-2.0").unwrap();
     create(&root, &manifest).unwrap();
     let prepared = model_import(&root, &manifest);
     std::fs::create_dir(root.join("models")).unwrap();

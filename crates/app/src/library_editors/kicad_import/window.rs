@@ -583,7 +583,9 @@ fn footer_line(ui: &mut Ui, state: &State, unconfirmed: bool, progress: Option<&
         {
             asked.reveal = true;
         }
-        let (text, error) = match (state.error.as_ref().or(state.check_error.as_ref()), unconfirmed) {
+        // Said of a selection that is checked and in sight.
+        let overflow = state.overflow.as_ref().filter(|_| !unconfirmed && progress.is_none() && !state.browsing && state.checked());
+        let (text, error) = match (state.error.as_ref().or(state.check_error.as_ref()).or(overflow), unconfirmed) {
             (Some(error), _) => (error.clone(), true),
             (None, true) => ("An earlier library change isn't confirmed. Verify it before importing.".into(), true),
             (None, false) if let Some(progress) = progress => (progress.to_owned(), false),

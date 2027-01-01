@@ -4,9 +4,9 @@ use crate::bound::Directory;
 mod tests;
 use pcbcraft_engine::{
     authoring::publishing::Publication,
-    library::sources::{MAX_FILE_BYTES, NativeSource},
+    library::sources::{Documents, Kind, MAX_FILE_BYTES, NativeSource},
 };
-use std::{fs::File, io::Write, path::Path};
+use std::{collections::BTreeMap, fs::File, io::Write, path::Path};
 
 /// Disk publication is distinct from subsequent catalog refresh. Once a final record is visible,
 /// a sync failure is reported as uncertain and callers must refresh rather than publish again.
@@ -101,45 +101,108 @@ pub fn recover(root: &Path, prepared: &impl Publication) -> Result<(), Failure> 
 /// Validate the destination again, then stage, sync and expose exactly one complete native record,
 /// after its optional asset. Existing revisions, assets and unrelated files are never replaced,
 /// including raced-in destinations; a failure after the asset leaves the record unpublished.
+/// A caller with many records for one library publishes them through one [`Batch`].
 pub fn publish(root: &Path, prepared: &impl Publication) -> Result<(), Failure> {
+    Batch::open(root, prepared.manifest()).map_err(Failure::BeforeWrite)?.publish(prepared)
+}
+
+/// Publishes any number of records into one library, holding its publication lock and its
+/// documents as read once. Other cooperating publishers are refused until it is dropped. Each
+/// record is checked against those documents and the ones published before it. What another
+/// program writes into the folder meanwhile isn't read, but never replaced either.
+pub struct Batch {
+    root: std::path::PathBuf,
+    directory: Directory,
+    /// The expected manifest, which the one on disk must still match before every write.
+    manifest: String,
+    library: String,
+    documents: Documents,
+    /// The highest revision of each item in `documents`.
+    latest: BTreeMap<(Kind, String), u32>,
+    _lock: Lock,
+}
+
+impl Batch {
+    /// Lock the writable library at `root` and read it. Refuses a library whose manifest isn't
+    /// `manifest`, that has diagnostics, or that another publisher is using. Call from a worker.
+    pub fn open(root: &Path, manifest: &str) -> Result<Self, String> {
+        if !super::writable(root) {
+            return Err("Choose a writable native library folder.".into());
+        }
+        let directory = Directory::open(root).map_err(|e| e.to_string())?;
+        let lock = directory.lock_file(".library-publish.pcbcraft-lock").map_err(|e| e.to_string())?;
+        crate::try_lock(&lock).map_err(|e| format!("Another publisher is using this library: {e}"))?;
+        let lock = Lock(lock);
+        check_manifest(&directory, manifest)?;
+        let (documents, problems) = super::read_documents(root)?;
+        let disk = NativeSource::load(&documents)?;
+        if !disk.problems().is_empty() || !problems.is_empty() {
+            return Err(DIAGNOSTICS.into());
+        }
+        let mut latest = BTreeMap::new();
+        for item in disk.items() {
+            let revision = latest.entry((item.key.kind, item.key.id.clone())).or_insert(0);
+            *revision = item.key.revision.max(*revision);
+        }
+        let library = disk.library().to_owned();
+        Ok(Self { root: root.to_path_buf(), directory, manifest: manifest.to_owned(), library, documents, latest, _lock: lock })
+    }
+
+    /// Publish one record as [`publish`] does. After [`Failure::BeforeWrite`] the batch can go
+    /// on with another record; after [`Failure::Published`] drop it and verify that record.
+    pub fn publish(&mut self, prepared: &impl Publication) -> Result<(), Failure> {
+        let before = |e: String| Failure::BeforeWrite(e);
+        if prepared.manifest() != self.manifest {
+            return Err(before(CHANGED.into()));
+        }
+        check_manifest(&self.directory, &self.manifest).map_err(before)?;
+        let reference = prepared.reference();
+        if self.library != reference.library {
+            return Err(before(DIAGNOSTICS.into()));
+        }
+        let item = (prepared.kind(), reference.id);
+        if self.latest.get(&item).is_some_and(|latest| *latest > prepared.latest()) {
+            return Err(before("A later revision appeared on disk; refresh and review the publication warning before retrying.".into()));
+        }
+        let (path, text) = prepared.documents().iter().next().ok_or_else(|| before("No prepared document.".into()))?;
+        if self.documents.contains_key(path) {
+            return Err(before("Revision destination already exists; refresh before retrying.".into()));
+        }
+        self.documents.extend(prepared.documents().clone());
+        let written = pcbcraft_engine::library::sources::check_documents(&self.documents)
+            .map_err(before)
+            .and_then(|()| write_record(&self.root, &self.directory, prepared, path, text));
+        match &written {
+            // Not in the library, so it mustn't count against the next record.
+            Err(Failure::BeforeWrite(_)) => self.documents.retain(|path, _| !prepared.documents().contains_key(path)),
+            _ => {
+                self.latest.insert(item, reference.revision);
+            }
+        }
+        written
+    }
+}
+
+const DIAGNOSTICS: &str = "Resolve the destination library's diagnostics before publishing.";
+const CHANGED: &str = "Destination library changed; refresh before publishing.";
+
+/// Refuse a library whose manifest on disk isn't exactly `expected`.
+fn check_manifest(directory: &Directory, expected: &str) -> Result<(), String> {
+    let manifest = directory.read("library.json", MAX_FILE_BYTES).map_err(|e| e.to_string())?.ok_or("Destination manifest disappeared.")?;
+    if manifest != expected.as_bytes() {
+        return Err(CHANGED.into());
+    }
+    Ok(())
+}
+
+/// Write a checked record's optional asset and then its document at `path`, durably.
+fn write_record(root: &Path, directory: &Directory, prepared: &impl Publication, path: &str, text: &str) -> Result<(), Failure> {
     let before = |e: String| Failure::BeforeWrite(e);
-    if !super::writable(root) {
-        return Err(before("Choose a writable native library folder.".into()));
-    }
-    let directory = Directory::open(root).map_err(|e| before(e.to_string()))?;
-    let lock = directory.lock_file(".library-publish.pcbcraft-lock").map_err(|e| before(e.to_string()))?;
-    crate::try_lock(&lock).map_err(|e| before(format!("Another publisher is using this library: {e}")))?;
-    let _lock = Lock(lock);
-    let manifest = directory
-        .read("library.json", MAX_FILE_BYTES)
-        .map_err(|e| before(e.to_string()))?
-        .ok_or_else(|| before("Destination manifest disappeared.".into()))?;
-    if manifest != prepared.manifest().as_bytes() {
-        return Err(before("Destination library changed; refresh before publishing.".into()));
-    }
-    let (mut documents, problems) = super::read_documents(root).map_err(before)?;
-    let disk = NativeSource::load(&documents).map_err(before)?;
-    let reference = prepared.reference();
-    if disk.library() != reference.library || !disk.problems().is_empty() || !problems.is_empty() {
-        return Err(before("Resolve the destination library's diagnostics before publishing.".into()));
-    }
-    let kind = prepared.kind();
-    let latest =
-        disk.items().iter().filter(|item| item.key.kind == kind && item.key.id == reference.id).map(|item| item.key.revision).max().unwrap_or(0);
-    if latest > prepared.latest() {
-        return Err(before("A later revision appeared on disk; refresh and review the publication warning before retrying.".into()));
-    }
-    let (path, text) = prepared.documents().iter().next().ok_or_else(|| before("No prepared document.".into()))?;
-    if documents.contains_key(path) {
-        return Err(before("Revision destination already exists; refresh before retrying.".into()));
-    }
-    documents.extend(prepared.documents().clone());
-    pcbcraft_engine::library::sources::check_documents(&documents).map_err(before)?;
     if let Some((asset, bytes)) = prepared.asset() {
-        write_asset(&directory, asset, bytes).map_err(before)?;
+        write_asset(directory, asset, bytes).map_err(before)?;
     }
-    let (target, name) = parent(&directory, path, true).map_err(before)?.ok_or_else(|| before("Missing item directory.".into()))?;
-    let cleanup = write_new(&directory, &target, name, text.as_bytes()).map_err(before)?;
+    let (target, name) = parent(directory, path, true).map_err(before)?.ok_or_else(|| before("Missing item directory.".into()))?;
+    let cleanup = write_new(directory, &target, name, text.as_bytes()).map_err(before)?;
     target.sync().and_then(|_| directory.sync()).map_err(|e| Failure::Published(e.to_string()))?;
     if let Err(error) = cleanup {
         // The complete final file and directory are durable, so report this separately from save failure.

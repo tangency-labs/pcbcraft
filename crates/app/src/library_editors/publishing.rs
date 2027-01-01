@@ -286,6 +286,16 @@ pub(crate) struct Publisher {
     pub(crate) model_outcome: Option<(u64, Result<Value, String>)>,
 }
 impl Publisher {
+    /// Stand in for a KiCad import that is writing `request`'s symbol and doesn't end: its
+    /// capture waits for the next frame. Dropping the result is a worker that died meanwhile.
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(super) fn hold_kicad_import(&mut self, request: Request) -> impl Sized + use<> {
+        let (send, receive) = mpsc::sync_channel(1);
+        assert!(send.send(Event::Prepared(request)).is_ok());
+        self.pending = Some(receive);
+        send
+    }
+
     /// Live inspection exposes retry ownership and portable addresses, never host filesystem paths.
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn inspect(&self) -> Value {
@@ -950,6 +960,7 @@ impl PcbApp {
             let opened = open()?;
             let (destination, manifest) = kicad_import::open_destination(std::path::Path::new(&target.path), &target.library)?;
             let outcomes = publication::prepare(&opened.library, &opened.file_name, &choices, &destination, &remembered, &manifest)?;
+            publication::check_size(&destination, outcomes.iter().map(|(_, outcome)| outcome))?;
             drop((opened, destination));
             Ok(publish_kicad_symbols(target, outcomes, send))
         })?;
@@ -1678,8 +1689,10 @@ fn collection_id(name: &str) -> String {
 }
 
 /// Publish the new symbols of a prepared KiCad import into `target`, one after the other, and
-/// summarize every chosen symbol. Each symbol's capture reaches the UI before it is written, so
-/// a stopped worker leaves it verifiable. A symbol whose write fails before it is visible is
+/// summarize every chosen symbol. They share one
+/// [`Batch`](pcbcraft_storage::library::publishing::Batch), so the library is read once and stays
+/// locked meanwhile. Each symbol's capture reaches the UI before it is written, so a stopped
+/// worker leaves it verifiable. A symbol whose write fails before it is visible is
 /// `not_written` and the next one is tried; one that may be visible without durable
 /// confirmation is `unconfirmed` and ends the import, leaving the rest `not_attempted`. A dry
 /// run writes nothing and reports the new symbols as `new`.
@@ -1690,7 +1703,9 @@ fn publish_kicad_symbols(
     send: &mpsc::SyncSender<Event>,
 ) -> Completion {
     use pcbcraft_engine::kicad_import::symbol_library::import::publication::Outcome;
-    use pcbcraft_storage::library::publishing::{Failure, publish};
+    use pcbcraft_storage::library::publishing::{Batch, Failure};
+    // Opened for the first new symbol; a library that can't be opened then refuses them all.
+    let mut batch = None;
     let (mut symbols, mut written, mut unconfirmed, mut stopped) = (Vec::new(), false, None, false);
     for (name, outcome) in outcomes {
         let mut entry = outcome.inspect();
@@ -1709,7 +1724,12 @@ fn publish_kicad_symbols(
             if stopped {
                 entry["status"] = json!("not_attempted");
             } else {
-                match publish(std::path::Path::new(&target.path), &request.prepared) {
+                let opened = batch.get_or_insert_with(|| Batch::open(std::path::Path::new(&target.path), request.prepared.manifest()));
+                let result = match opened {
+                    Ok(batch) => batch.publish(&request.prepared),
+                    Err(error) => Err(Failure::BeforeWrite(error.clone())),
+                };
+                match result {
                     Ok(()) => {
                         entry["status"] = json!("imported");
                         written = true;
@@ -1729,6 +1749,8 @@ fn publish_kicad_symbols(
         }
         symbols.push(entry);
     }
+    // Release the library before it is read again and before an unconfirmed symbol is verified.
+    drop(batch);
     let refresh = written.then(|| reload_library(&target.path, &target.library));
     Completion::KicadImported { target, symbols, refresh, unconfirmed }
 }

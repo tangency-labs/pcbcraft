@@ -117,6 +117,39 @@ fn an_unreadable_symbol_cannot_be_chosen() {
     assert_eq!(names(&state), ["ORPHAN"]);
 }
 
+/// A check's answer with `statuses`, all of which fit into the destination.
+fn checked(statuses: impl Into<Vec<Status>>) -> Checked {
+    Checked { statuses: statuses.into(), overflow: None }
+}
+
+/// A selection that doesn't fit into the destination can't be imported; another selection or
+/// destination is judged anew.
+#[test]
+fn a_selection_that_does_not_fit_is_not_importable() {
+    let mut state = opened(KICAD_SYMBOLS);
+    let (first, second) = (position(&state, "R_TEST"), position(&state, "R_TEST_1K"));
+    let target = |source: &str| Target { source: source.into(), path: "nowhere".into(), library: source.into(), generation: Some(1) };
+    state.target(Some(target("a")), |_| BTreeMap::new());
+    let answer = |state: &mut State, positions: Vec<usize>, overflow: Option<String>| {
+        let (send, receive) = mpsc::sync_channel(1);
+        send.send(Ok(Checked { statuses: vec![Status::New; positions.len()], overflow })).unwrap();
+        state.selection.pending = Some((state.question(positions), receive));
+        state.take_selection();
+    };
+    state.choose(first, true).unwrap();
+    state.choose(second, true).unwrap();
+    answer(&mut state, vec![first, second], Some("too large".into()));
+    assert!(state.checked() && state.importable().is_empty());
+    assert_eq!(state.status(first), Some(Status::New), "the symbols themselves are fine");
+    state.choose(second, false).unwrap();
+    assert!(!state.checked(), "the smaller selection is checked");
+    answer(&mut state, vec![first], None);
+    assert_eq!(state.importable().len(), 1);
+    answer(&mut state, vec![first], Some("too large".into()));
+    state.target(Some(target("b")), |_| BTreeMap::new());
+    assert_eq!(state.overflow, None);
+}
+
 /// A check's answer is dropped when the selection changed while it ran, and the open question is
 /// asked again; an answer never makes a symbol importable that it wasn't asked about.
 #[test]
@@ -126,14 +159,14 @@ fn a_stale_check_is_discarded() {
     state.choose(first, true).unwrap();
     let asked = state.question(vec![first]);
     let (send, receive) = mpsc::sync_channel(1);
-    send.send(Ok(vec![Status::New])).unwrap();
+    send.send(Ok(checked([Status::New]))).unwrap();
     state.selection.pending = Some((asked, receive));
     state.choose(second, true).unwrap();
     state.take_selection();
     assert!(state.statuses.is_empty() && !state.checked() && state.importable().is_empty());
 
     let (send, receive) = mpsc::sync_channel(1);
-    send.send(Ok(vec![Status::New, Status::Differs])).unwrap();
+    send.send(Ok(checked([Status::New, Status::Differs]))).unwrap();
     state.selection.pending = Some((state.question(vec![first, second]), receive));
     state.take_selection();
     assert!(state.checked());
@@ -141,7 +174,7 @@ fn a_stale_check_is_discarded() {
 
     // A worker that dies leaves an error and isn't asked the same thing forever.
     state.choose(second, false).unwrap();
-    let (send, receive) = mpsc::sync_channel::<Result<Vec<Status>, String>>(1);
+    let (send, receive) = mpsc::sync_channel::<Result<Checked, String>>(1);
     drop(send);
     state.selection.pending = Some((state.question(vec![first]), receive));
     state.take_selection();
@@ -617,29 +650,38 @@ fn a_running_deletion_blocks_the_import() {
     drop(deletion);
 }
 
-/// The symbol being written is kept for recovery meanwhile; that isn't reported as a problem.
+/// The symbol being written is kept for recovery meanwhile; that isn't reported as a problem
+/// until the import has ended without confirming it.
 #[test]
 fn a_running_import_shows_its_progress() {
+    use crate::library_editors::publishing::{Capture, Request};
     use egui_kittest::kittest::Queryable;
     let (mut app, temp) = fixture();
     app.open_kicad_import(&egui::Context::default(), Some(file(temp.path()))).unwrap();
     let mut h = harness(app, egui::vec2(1500., 900.));
     settle(&mut h);
-    click(&mut h, "kicad_symbol_import:choose:R_TEST");
-    settle(&mut h);
-    let mut recovering = false;
-    let mut watch = |h: &Harness<'_, PcbApp>| {
-        recovering |= h.state().library_editors.publisher.recovery.is_some();
-        assert!(h.query_by_label_contains("isn't confirmed").is_none());
-    };
-    click_watching(&mut h, "kicad_symbol_import:primary", &mut watch);
-    let deadline = Instant::now() + LIMIT;
-    while state(&h).importing.is_some() {
-        assert!(Instant::now() < deadline, "the import didn't end");
+    let (destination, opened) = (state(&h).destination.clone().unwrap(), state(&h).opened.clone().unwrap());
+    let target = &destination.target;
+    let (source, manifest) = open_destination(Path::new(&target.path), &target.library).unwrap();
+    let choices = [Choice { name: "R_TEST".into(), copy_as: None }];
+    let outcomes = publication::prepare(&opened.library, &opened.file_name, &choices, &source, &BTreeMap::new(), &manifest).unwrap();
+    let publication::Outcome::New(prepared) = outcomes[0].1.clone() else { panic!("not new: {outcomes:?}") };
+    let (source, path, generation) = (target.source.clone(), target.path.clone(), target.generation.unwrap());
+    let request = Request { document: 0, source: source.clone(), path, generation, prepared: Capture::KicadSymbol(prepared) };
+    let publisher = &mut h.state_mut().library_editors.publisher;
+    let (job, writing) = (publisher.kicad_job, publisher.hold_kicad_import(request));
+    let Dialog::KicadSymbolImport(state) = &mut h.state_mut().dialog else { panic!("the window is closed") };
+    state.importing = Some(Import { job, source, count: 3, verifying: false });
+    for _ in 0..3 {
         h.step();
-        watch(&h);
     }
-    assert!(recovering, "the import was seen while it wrote");
+    assert!(h.state().library_editors.publisher.recovery.is_some(), "the symbol is kept while it is written");
+    assert!(h.query_by_label_contains("Importing symbol 1 of 3").is_some());
+    assert!(h.query_by_label_contains("isn't confirmed").is_none());
+    drop(writing);
+    wait(&mut h, "the end of the import", |app| window(app).is_some_and(|state| state.importing.is_none()));
+    assert!(self::state(&h).error.is_some() && h.query_by_label_contains("Importing symbol").is_none());
+
     let import = |verifying| Import { job: 1, source: "a".into(), count: 3, verifying };
     assert_eq!(import(false).progress(0), "Preparing the import…");
     assert_eq!(import(false).progress(2), "Importing symbol 2 of 3…");
