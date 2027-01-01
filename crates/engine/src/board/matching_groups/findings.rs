@@ -217,7 +217,7 @@ fn signed_mm(nm: i64) -> String {
 
 /// How a finding names one member: a net by its board name, a pair by its name, a path by its
 /// end pads; a member without a name falls back to its UUID.
-fn member_label(member: &Member, length: Option<&MemberLength>) -> String {
+pub(crate) fn member_label(member: &Member, length: Option<&MemberLength>) -> String {
     match member {
         Member::Net { net } => match length.and_then(|length| length.name.as_deref()) {
             Some(name) => format!("net {name}"),
