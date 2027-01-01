@@ -25,6 +25,7 @@ use crate::{
     schematic::Point,
 };
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 
 /// Which side of the segment the bumps rise on, looking along the segment from its start point
 /// to its end point as drawn on screen, board seen from the top, with `y` growing down.
@@ -305,34 +306,38 @@ pub fn plan(spec: &Spec) -> Result<Meander, String> {
     if spec.add_nm <= 0 {
         return Err(format!("the length to add must be positive; it is {} nm", spec.add_nm));
     }
-    let Room { pitch, chamfer, min, least, length, ranged, low, high, window, fit, point_limited, .. } = room(spec)?;
+    let room = room(spec)?;
+    let Room { pitch, chamfer, min, least, length, ranged, low, high, window, fit, point_limited } = room;
     let (dx, dy) = ((spec.end.x_nm - spec.start.x_nm) as f64, (spec.end.y_nm - spec.start.y_nm) as f64);
     let (add, loss) = (spec.add_nm as f64, spec.corners.loss(chamfer as f64));
-    let most = spec.corners.gain(spec.amplitude_max_nm as f64, chamfer as f64);
+    let highest = |n: usize| room.highest(spec, n);
+    let most = |n: usize| room.most(spec, n);
     let too_much = || {
-        if point_limited {
+        let (bumps, held) = room.best(spec);
+        let (place, height) = (if ranged { "range" } else { "segment" }, highest(bumps));
+        if height < spec.amplitude_max_nm {
             return format!(
-                "the path point limit allows at most {fit} bumps, which add at most {:.0} nm at amplitude_max_nm {} nm; {} nm is needed. Raise amplitude_max_nm or spread the length over more segments",
-                fit as f64 * most,
-                spec.amplitude_max_nm,
+                "the {place} holds at most {held:.0} nm, with {bumps} bumps {height} nm high; {} nm is needed. Lower the spacing or tune a longer {place}",
                 spec.add_nm
             );
         }
+        if point_limited && bumps == fit {
+            return format!(
+                "the path point limit allows at most {bumps} bumps, which add at most {held:.0} nm at amplitude_max_nm {} nm; {} nm is needed. Raise amplitude_max_nm or spread the length over more segments",
+                spec.amplitude_max_nm, spec.add_nm
+            );
+        }
         format!(
-            "the {} holds at most {fit} bumps, which add at most {:.0} nm at amplitude_max_nm {} nm; {} nm is needed. Raise amplitude_max_nm or tune a longer {}",
-            if ranged { "range" } else { "segment" },
-            fit as f64 * most,
-            spec.amplitude_max_nm,
-            spec.add_nm,
-            if ranged { "range" } else { "segment" }
+            "the {place} holds at most {bumps} bumps, which add at most {held:.0} nm at amplitude_max_nm {} nm; {} nm is needed. Raise amplitude_max_nm or tune a longer {place}",
+            spec.amplitude_max_nm, spec.add_nm
         )
     };
     // The summed bump heights that add exactly `add` with `n` bumps.
     let total = |n: usize| {
         // Low waves gain little per height, so the whole nanometre that a capacity drops would cost
         // several of height.
-        if spec.corners == Corners::Round && (n as f64 * most - add).abs() < 1. {
-            return n as i64 * spec.amplitude_max_nm;
+        if spec.corners == Corners::Round && (most(n) - add).abs() < 1. {
+            return n as i64 * highest(n);
         }
         let each = spec.corners.amplitude_for(add / n as f64, chamfer as f64);
         if spec.corners.turn(each, chamfer as f64).is_some() {
@@ -342,27 +347,23 @@ pub fn plan(spec: &Spec) -> Result<Meander, String> {
         }
     };
     let bumps = match spec.layout {
-        Layout::Packed | Layout::Fit => {
-            // A nanometre of slack keeps float rounding from asking for one more bump than needed.
-            let bumps = ((add - 1.) / most).ceil().max(1.) as usize;
-            if bumps > fit {
-                return Err(too_much());
-            }
-            bumps
-        }
+        // A nanometre of slack keeps float rounding from asking for one more bump than needed.
+        Layout::Packed | Layout::Fit => (1..=fit).find(|&n| add - 1. <= most(n)).ok_or_else(too_much)?,
         Layout::Spread => {
-            let most_bumps = (1..=fit).rev().find(|&n| total(n) / n as i64 >= min);
-            let within = |n: usize| total(n) <= n as i64 * spec.amplitude_max_nm;
-            match most_bumps {
-                Some(n) if within(n) => n,
-                // Round bumps may be lower than `min`: the fewest that stay below the largest height.
-                _ => (1..=fit).find(|&n| within(n) && total(n) / n as i64 >= least).or(most_bumps).unwrap_or(1),
-            }
+            let within = |n: usize| total(n) <= n as i64 * highest(n);
+            let high = |n: &usize| total(*n) / *n as i64 >= min;
+            // Round bumps may be lower than `min`: the fewest that stay below the largest height.
+            (1..=fit)
+                .rev()
+                .find(|n| high(n) && within(*n))
+                .or_else(|| (1..=fit).find(|&n| within(n) && total(n) / n as i64 >= least))
+                .or_else(|| (1..=fit).rev().find(high))
+                .unwrap_or(1)
         }
     };
     let mut total = total(bumps);
     if spec.layout != Layout::Spread {
-        total = total.min(bumps as i64 * spec.amplitude_max_nm);
+        total = total.min(bumps as i64 * highest(bumps));
     }
     let (base, extra) = (total / bumps as i64, (total % bumps as i64) as usize);
     let top = base + i64::from(extra > 0);
@@ -380,8 +381,8 @@ pub fn plan(spec: &Spec) -> Result<Meander, String> {
             )
         });
     }
-    if top > spec.amplitude_max_nm {
-        return Err(if bumps == fit {
+    if top > highest(bumps) {
+        return Err(if add > room.best(spec).1 {
             too_much()
         } else {
             format!(
@@ -468,6 +469,7 @@ pub fn plan(spec: &Spec) -> Result<Meander, String> {
 }
 
 /// The room one meander has on its segment, after the spacing and range checks.
+#[derive(Clone, Copy)]
 struct Room {
     /// Width plus spacing, centerline to centerline.
     pitch: i64,
@@ -485,11 +487,47 @@ struct Room {
     low: i64,
     high: f64,
     window: f64,
-    /// The most bumps the window and the point limit hold; at least one.
+    /// The most bumps the window and the point limit hold at any allowed height; at least one.
     fit: usize,
     /// Whether the point limit sets `fit`, alone or tied with the window, so a longer segment
     /// would not hold more bumps.
     point_limited: bool,
+}
+
+impl Room {
+    /// The largest height within `spec`'s limits at which `bumps` bumps fit, for a count from 1 to
+    /// [`Self::fit`]. Round bumps lower than their half circle take less track, so more of them fit
+    /// the lower they are; every other bump takes the same track at any height.
+    fn highest(&self, spec: &Spec, bumps: usize) -> i64 {
+        let (bumps, window) = (bumps as i64, self.window.floor() as i64);
+        // The most track one corner may take.
+        let reach = match spec.bump_pitch_nm {
+            Some(stride) => (window - (bumps - 1) * stride) / 4,
+            None => window / (4 * bumps),
+        };
+        if spec.corners != Corners::Round || spec.corners.reach(spec.amplitude_max_nm, self.chamfer) <= reach {
+            return spec.amplitude_max_nm;
+        }
+        // The height whose arcs take just that much, less what rounding adds.
+        let radius = self.chamfer as f64;
+        let height = 2. * radius * (1. - (1. - (reach as f64 / radius).powi(2)).max(0.).sqrt());
+        let mut height = (height.floor() as i64).clamp(self.least, spec.amplitude_max_nm);
+        while height > self.least && spec.corners.reach(height, self.chamfer) > reach {
+            height -= 1;
+        }
+        height
+    }
+
+    /// The most length `bumps` bumps add, each as high as [`Self::highest`] allows.
+    fn most(&self, spec: &Spec, bumps: usize) -> f64 {
+        bumps as f64 * spec.corners.gain(self.highest(spec, bumps) as f64, self.chamfer as f64)
+    }
+
+    /// The bump count that adds the most length, and that length. Fewer, higher round bumps can add
+    /// more than the most bumps that fit.
+    fn best(&self, spec: &Spec) -> (usize, f64) {
+        (1..=self.fit).map(|bumps| (bumps, self.most(spec, bumps))).max_by(|a, b| a.1.total_cmp(&b.1)).unwrap_or((1, 0.))
+    }
 }
 
 /// Centerline distance between neighbouring legs, one pitch plus two corner cuts or a round bump's
@@ -511,9 +549,8 @@ fn room(spec: &Spec) -> Result<Room, String> {
     if !round && spec.chamfer_nm.is_some_and(|c| c < 1 || c > pitch / 2) {
         return Err(format!("chamfer_nm must be from 1 to half the pitch (width plus spacing), {} nm", pitch / 2));
     }
-    // The highest bump allowed takes the most track.
-    let reach = spec.corners.reach(spec.amplitude_max_nm, chamfer);
-    let (leg_pitch, stride) = strides(spec, pitch, reach);
+    // The highest bump allowed takes the most track, which a requested bump pitch must leave room for.
+    let (leg_pitch, stride) = strides(spec, pitch, spec.corners.reach(spec.amplitude_max_nm, chamfer));
     let floor = if round { MIN_ROUND_HEIGHT_NM } else { pitch + chamfer };
     if stride < 2 * leg_pitch {
         return Err(format!("bump_pitch_nm must be at least {} nm at this width and spacing; lower the spacing for a smaller one", 2 * leg_pitch));
@@ -544,6 +581,9 @@ fn room(spec: &Spec) -> Result<Room, String> {
     let low = from.max(lead_in);
     let high = to.min(length - lead_out as f64);
     let window = high - low as f64;
+    // The lowest bump allowed takes the least track.
+    let reach = spec.corners.reach(least, chamfer);
+    let (leg_pitch, stride) = strides(spec, pitch, reach);
     let one = leg_pitch + 2 * reach;
     let by_length = (window - one as f64) / stride as f64 + 1.;
     let by_points = spec.max_points.saturating_sub(2) / spec.corners.points();
@@ -592,7 +632,7 @@ fn fit_candidates(spec: &Spec, leads: impl Fn(&Spec) -> Option<(i64, i64)>) -> V
         }
         let packed = Spec { amplitude_max_nm: height.min(spec.amplitude_max_nm), ..packed };
         let packed = Spec { leads_nm: leads(&packed), ..packed };
-        let holds = room(&packed).is_ok_and(|room| room.fit >= bumps);
+        let holds = room(&packed).is_ok_and(|room| room.fit >= bumps && room.highest(&packed, bumps) == packed.amplitude_max_nm);
         holds.then_some(((packed, bumps), height as f64 >= 2. * cut))
     });
     let (full, low): (Vec<_>, Vec<_>) = candidates.partition(|(_, full)| *full);
@@ -653,8 +693,9 @@ pub(super) fn fitting<T, E>(
 }
 
 /// The most centerline length, rounded down to the nanometre, that the segment of `spec` holds
-/// within `amplitude_max_nm`: as many bumps as fit, each `amplitude_max_nm` high. Planning
-/// `spec` with this as `add_nm` succeeds in either layout, with every bump at the full height.
+/// within `amplitude_max_nm`: as many bumps as fit, each `amplitude_max_nm` high, or for round bumps
+/// more and lower ones where those add more. Planning `spec` with this as `add_nm` succeeds in
+/// either layout.
 /// Refuses as [`plan`] does when the spacing, corner cut, amplitude limits or range are wrong or
 /// the segment holds no bump; `add_nm` is not looked at.
 pub fn capacity(spec: &Spec) -> Result<i64, String> {
@@ -662,12 +703,12 @@ pub fn capacity(spec: &Spec) -> Result<i64, String> {
         return Err("the track width must be positive and the spacing at least zero".into());
     }
     let room = room(spec)?;
-    Ok((room.fit as f64 * spec.corners.gain(spec.amplitude_max_nm as f64, room.chamfer as f64)).floor() as i64)
+    Ok(room.best(spec).1.floor() as i64)
 }
 
 /// The most centerline length, at most `cap`, that some count of bumps on the segment of
 /// `spec` adds within its amplitude limits. `n` bumps reach from `n` bumps of the minimum
-/// amplitude to `n` of `amplitude_max_nm`, so a cap between two counts gets the top of the
+/// amplitude to `n` of the largest height at which they fit, so a cap between two counts gets the top of the
 /// lower one; whether a count reaches the cap is decided by [`plan`] in `spec`'s layout, at most
 /// once per count, and only a plan with that many bumps counts. A cap no count reaches comes back unchanged, so that [`plan`] refuses it with
 /// its reason. Refuses as [`capacity`] does; `add_nm` is not looked at.
@@ -676,17 +717,14 @@ pub fn at_most(spec: &Spec, cap: i64) -> Result<i64, String> {
         return Err("the track width must be positive and the spacing at least zero".into());
     }
     let room = room(spec)?;
-    let most = spec.corners.gain(spec.amplitude_max_nm as f64, room.chamfer as f64);
-    // From the most bumps down, the cap or that count's full-height length, whichever is smaller,
-    // and the first of these that `plan` accepts with that many bumps: eligibility then follows
+    // Each count adds the cap or the most it can, whichever is smaller. From the largest of these
+    // down, the first that `plan` accepts with a count that can add it: eligibility then follows
     // the planner's own rounding of bump heights, in either layout. Requiring the count keeps one
     // rounding rule: a cap the planner takes by rounding a lower count's top up is not returned
     // above that count's floored top, so a larger cap never gets less.
-    Ok((1..=room.fit)
-        .rev()
-        .map(|n| (n, cap.min((n as f64 * most).floor() as i64)))
-        .find(|&(n, add)| plan(&Spec { add_nm: add, ..*spec }).is_ok_and(|meander| meander.bumps == n))
-        .map_or(cap, |(_, add)| add))
+    let reached = |bumps: usize| cap.min(room.most(spec, bumps).floor() as i64);
+    let adds: BTreeSet<i64> = (1..=room.fit).map(reached).collect();
+    Ok(adds.into_iter().rev().find(|&add| plan(&Spec { add_nm: add, ..*spec }).is_ok_and(|meander| reached(meander.bumps) == add)).unwrap_or(cap))
 }
 
 #[cfg(test)]

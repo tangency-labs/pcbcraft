@@ -363,6 +363,48 @@ fn a_bump_crossing_a_joined_arc_away_from_its_joint_is_refused() {
     tune(&mut s, clear).unwrap();
 }
 
+/// A spur that leaves the segment where a round bump rises and meets the same arc again farther
+/// round would short part of the meander, so it is refused, although the two also meet at the joint. A
+/// shorter spur that only meets the arc at the joint is fine.
+#[test]
+fn a_round_bump_meeting_a_joined_spur_twice_is_refused() {
+    const WIDTH: i64 = 150_000;
+    const RADIUS: i64 = 6 * WIDTH;
+    for (share, twice) in [(1., true), (0.5, false)] {
+        let mut s = routed_fixture();
+        let (_, pads, _) = net_pads(&s);
+        let (a, b) = (pads[0].2, pads[1].2);
+        let y_nm = a.y_nm.max(b.y_nm) + 2_000_000;
+        let (low_a, low_b) = (Point { x_nm: a.x_nm, y_nm }, Point { x_nm: b.x_nm, y_nm });
+        let (layer, direction) = (copper_layers(&s)[0], (b.x_nm - a.x_nm).signum());
+        let from = ((b.x_nm - a.x_nm).abs() - 4 * RADIUS) / 2;
+        // The arc turns a quarter circle away from the segment; the spur is a chord of its first 75 degrees.
+        let turned = 75_f64.to_radians();
+        let joint = Point { x_nm: low_a.x_nm + direction * from, y_nm };
+        let tip = Point {
+            x_nm: joint.x_nm + direction * (share * RADIUS as f64 * turned.sin()).round() as i64,
+            y_nm: y_nm + (share * RADIUS as f64 * (1. - turned.cos())).round() as i64,
+        };
+        for points in [vec![a, low_a, low_b, b], vec![joint, tip]] {
+            let params = json!({"layer":layer,"points":points,"width_nm":WIDTH,"expected_revision":s.revision()});
+            s.execute(ADD_TRACKS, &params).unwrap();
+        }
+        let middle = view(&s).tracks().iter().find(|t| (t.start, t.end) == (low_a, low_b)).unwrap().id;
+        let before = encode_documents(s.snapshot().unwrap()).unwrap();
+        let request = json!({"track":middle,"add_length_nm":50_000_000,"at_most":true,"amplitude_max_nm":2 * RADIUS,"corners":"round",
+            "layout":"packed","side":if direction > 0 { "right" } else { "left" },"spacing_nm":2 * RADIUS - WIDTH,
+            "from_nm":from,"to_nm":from + 4 * RADIUS,"dry_run":true});
+        let reply = tune(&mut s, request);
+        if twice {
+            let error = reply.unwrap_err();
+            assert!(error.contains("away from where the segment joins it"), "{error}");
+        } else {
+            reply.unwrap();
+        }
+        assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), before);
+    }
+}
+
 /// A contact with a circular track is measured on the arc, so it moves along the arc with the
 /// track that meets it. The segment meets a quarter circle at its start; a bump leg 2 mm along
 /// crosses the arc there, well away from that joint, which the plain gap midpoint (the arc's

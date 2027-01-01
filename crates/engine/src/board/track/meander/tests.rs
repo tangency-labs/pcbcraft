@@ -423,6 +423,10 @@ fn a_half_circle_bump_is_one_pitch_high() {
     let most = capacity(&Spec { end: end(2_400_000), ..tight }).unwrap();
     let lowest = plan(&Spec { end: end(2_400_000), add_nm: most, ..tight }).unwrap();
     assert_eq!((lowest.bumps, lowest.amplitude_nm.1), (1, 600_000));
+    // A nanometre less track holds a slightly lower one, or none when that height is required.
+    let less = capacity(&Spec { end: end(2_399_000), ..tight }).unwrap();
+    assert!(less < most && less > most * 9 / 10, "{less} against {most}");
+    let tight = Spec { amplitude_min_nm: Some(600_000), ..tight };
     assert!(capacity(&Spec { end: end(2_399_000), ..tight }).unwrap_err().contains("one bump needs at least 2400000 nm"));
     // The spacing that the refusal suggests fits.
     let short = Spec { end: end(1_900_000), amplitude_max_nm: 1_000_000, ..tight };
@@ -446,7 +450,8 @@ fn low_round_bumps_are_waves_of_the_same_radius() {
                 for layout in [Layout::Spread, Layout::Packed] {
                     let plan = plan(&Spec { add_nm: most, layout, ..base }).unwrap();
                     let case = format!("{x_nm} {spacing_nm} {height} {layout:?}");
-                    assert_eq!(plan.amplitude_nm.1, height, "{case}");
+                    // More bumps a little lower can add more than the most that fit at the full height.
+                    assert!(plan.amplitude_nm.1 <= height && plan.amplitude_nm.1 > height * 4 / 5, "{case}: {:?}", plan.amplitude_nm);
                     assert!((plan.added_nm - most as f64).abs() <= 2. * plan.bumps as f64, "{case}: {} for {most}", plan.added_nm);
                     let (first, second) = (plan.arcs[0], plan.arcs[1]);
                     let radius = |arc: &PathArc| {
@@ -483,6 +488,43 @@ fn low_waves_reach_every_length_between_bump_counts() {
             assert!(plan.amplitude_nm.1 <= 300_000, "{layout:?} {wanted}: {plan:?}");
             assert!((plan.added_nm - wanted as f64).abs() <= 2. * plan.bumps as f64, "{layout:?}: {} for {wanted}", plan.added_nm);
         }
+    }
+}
+
+/// How many round bumps fit is judged at the height they get, not at the largest allowed: a low wave
+/// takes less track, and raising only the largest height never takes a length away.
+#[test]
+fn lower_waves_fit_where_the_largest_height_does_not() {
+    let tight = Spec { width_nm: 150_000, spacing_nm: 450_000, ..round(1) };
+    let end = |x_nm| Point { x_nm, y_nm: 0 };
+    let two = Spec { end: end(3_580_000), amplitude_max_nm: 600_000, add_nm: 850_000, ..tight };
+    assert_eq!(at_most(&two, 850_000).unwrap(), 850_000);
+    assert!(capacity(&two).unwrap() >= 850_000);
+    for layout in [Layout::Spread, Layout::Packed] {
+        let plan = plan(&Spec { layout, ..two }).unwrap();
+        assert_eq!(plan.bumps, 2, "{layout:?}");
+        assert!((plan.added_nm - 850_000.).abs() < 5., "{layout:?}: {plan:?}");
+    }
+    for (x_nm, add_nm) in [(1_900_000, 30_000), (2_100_000, 50_000)] {
+        let mut most = 0;
+        for amplitude_max_nm in [100_000, 130_000, 160_000, 300_000, 600_000, 1_000_000, 20_000_000] {
+            let case = format!("{x_nm} nm, at most {amplitude_max_nm} nm high");
+            let spec = Spec { end: end(x_nm), amplitude_max_nm, add_nm, ..tight };
+            let held = capacity(&spec).unwrap();
+            assert!(held >= most, "{case}: {held} after {most}");
+            most = held;
+            assert_eq!(at_most(&spec, add_nm).unwrap(), add_nm.min(held), "{case}");
+            if held < add_nm {
+                continue;
+            }
+            for layout in [Layout::Spread, Layout::Packed] {
+                let low = plan(&Spec { layout, ..spec }).unwrap();
+                assert!((low.added_nm - add_nm as f64).abs() < 5., "{case}, {layout:?}: {low:?}");
+            }
+            let fitted = fitting(&spec, None, |_| None, plan).unwrap();
+            assert!((fitted.added_nm - add_nm as f64).abs() < 5., "{case}: {fitted:?}");
+        }
+        assert!(most >= add_nm);
     }
 }
 

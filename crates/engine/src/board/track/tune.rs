@@ -558,15 +558,17 @@ pub(super) fn left_behind(
 /// one track width of it is the same junction, as a spur at a bump's base is.
 pub(super) fn meets_elsewhere(segment: &PadContour, bump: &PadContour, object: &clearance::Object, width_nm: i64) -> bool {
     let joint = contact(segment, &object.contour);
-    let contact = bump_contact(bump, &object.contour, width_nm);
-    ((contact.x_nm - joint.x_nm) as f64).hypot((contact.y_nm - joint.y_nm) as f64) > width_nm as f64
+    let away = |at: &Point| ((at.x_nm - joint.x_nm) as f64).hypot((at.y_nm - joint.y_nm) as f64) > width_nm as f64;
+    bump_contacts(bump, &object.contour, width_nm).iter().any(|stretch| stretch.iter().all(away))
 }
 
-/// Where a bump's piece meets or comes nearest to `other`, as [`contact`]. A half circle is
-/// measured on short chords along it, so the point moves with the contact.
-fn bump_contact(bump: &PadContour, other: &PadContour, width_nm: i64) -> Point {
+/// Where a bump's piece meets `other`, as [`contact`], one list for each unbroken stretch of the
+/// piece that touches it, or the one point where they come nearest when none does. An arc is
+/// measured on short chords along it, so the points move with the contact, and copper it meets at
+/// its base and again farther round gives two stretches.
+fn bump_contacts(bump: &PadContour, other: &PadContour, width_nm: i64) -> Vec<Vec<Point>> {
     const CHORDS: usize = 16;
-    let Some(arc) = bump.arc_geometry() else { return contact(bump, other) };
+    let Some(arc) = bump.arc_geometry() else { return vec![vec![contact(bump, other)]] };
     let step = arc.sweep() / CHORDS as f64 * if arc.direction() == crate::board::arc::Direction::Clockwise { 1. } else { -1. };
     let ((cx, cy), start) = (arc.center(), arc.start_point());
     let from = (start.y_nm as f64 - cy).atan2(start.x_nm as f64 - cx);
@@ -574,10 +576,21 @@ fn bump_contact(bump: &PadContour, other: &PadContour, width_nm: i64) -> Point {
         let angle = from + step * index as f64;
         Point { x_nm: (cx + arc.radius() * angle.cos()).round() as i64, y_nm: (cy + arc.radius() * angle.sin()).round() as i64 }
     };
-    (0..CHORDS)
-        .map(|index| PadContour::capsule(at(index), at(index + 1), width_nm as f64 / 2.))
-        .min_by(|a, b| a.gap(other).total_cmp(&b.gap(other)))
-        .map_or(start, |chord| contact(&chord, other))
+    // A chord runs this far inside its arc, so it is that much wider, to touch all that the arc does.
+    let inside = arc.radius() * (1. - (step / 2.).cos());
+    let chords: Vec<(f64, Point)> = (0..CHORDS)
+        .map(|index| PadContour::capsule(at(index), at(index + 1), width_nm as f64 / 2. + inside))
+        .map(|chord| (chord.gap(other), contact(&chord, other)))
+        .collect();
+    let stretches: Vec<Vec<Point>> = chords
+        .chunk_by(|a, b| (a.0 <= 0.) == (b.0 <= 0.))
+        .filter(|stretch| stretch[0].0 <= 0.)
+        .map(|stretch| stretch.iter().map(|(_, at)| *at).collect())
+        .collect();
+    if stretches.is_empty() {
+        return chords.iter().min_by(|a, b| a.0.total_cmp(&b.0)).map(|(_, at)| vec![*at]).into_iter().collect();
+    }
+    stretches
 }
 
 /// Where a straight track contour meets or comes nearest to `other`. A circular track is measured

@@ -611,7 +611,7 @@ fn pair_target(
 /// is the group's target and the command finds a height within the options' limits that fits
 /// (`layout: "fit"`) at `near_nm` along the track, or as close to it as there is room. Without one, the pointer's distance is the
 /// height, within the same limits, and the meander adds as much as the segment holds at it: `None`
-/// while the pointer is closer than one height step.
+/// while the pointer is closer than one height step and no smallest height is chosen.
 pub(crate) fn request(
     target_copper: &Value,
     member: Option<&Value>,
@@ -623,9 +623,10 @@ pub(crate) fn request(
 ) -> Option<Value> {
     let limit = options.max_height_nm.unwrap_or(i64::MAX);
     let height = if group.is_some() && member.is_some() {
-        limit.min(FIT_LIMIT_NM.max(options.min_height_nm.unwrap_or(0)))
+        options.max_height_nm.unwrap_or(FIT_LIMIT_NM.max(options.min_height_nm.unwrap_or(0)))
     } else {
-        height_nm(offset_nm)?.max(options.min_height_nm.unwrap_or(0)).min(limit)
+        // With a smallest height of its own, a pointer on the track asks for that one.
+        height_nm(offset_nm).or(options.min_height_nm)?.max(options.min_height_nm.unwrap_or(0)).min(limit)
     };
     let mut params = target_copper.clone();
     params["board"] = json!(board);
