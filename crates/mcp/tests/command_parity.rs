@@ -692,14 +692,19 @@ fn schematic_cases(coverage: &mut Coverage) {
             ("schematic.replace_text", Payload("text_replacement"), json!({"find":"N","replace":"M","dry_run":true,"expected_revision":null})),
             ("schematic.place_graphic", Edit, json!({"shape":rectangle,"style":"dashed","expected_revision":null})),
             ("schematic.place_resistor", Edit, json!({"x_nm":-25_400_000,"y_nm":0,"expected_revision":null})),
-            ("schematic.place_symbol", Edit, json!({"definition":"resistor","x_nm":-25_400_000,"y_nm":0,"expected_revision":null})),
+            (
+                "schematic.place_symbol",
+                EditWith(&["symbol_id"]),
+                json!({"definition":"resistor","x_nm":-25_400_000,"y_nm":0,"expected_revision":null}),
+            ),
             ("schematic.power_tree", Read, json!({})),
             (
                 "schematic.prepare_text_paste",
                 PreparedClipboard { board: false },
                 json!({"style":"local","text":"A\nB","spacing_nm":2_540_000,"expected_revision":null}),
             ),
-            ("schematic.rotate_symbol", EditWith(&["net_changes"]), json!({"symbol":a,"expected_revision":null})),
+            ("schematic.rotate_items", EditWith(&["net_changes"]), json!({"items":symbols,"expected_revision":null})),
+            ("schematic.rotate_symbol", EditWith(&["net_changes"]), json!({"symbol":a,"clockwise":true,"expected_revision":null})),
             (
                 "schematic.set_bus",
                 Edit,
@@ -792,6 +797,15 @@ fn rule_set_cases(coverage: &mut Coverage) {
     let mut import = request.clone();
     import["acceptance"] = review["acceptance"].clone();
     import["expected_revision"] = Value::Null;
+    let original_csv = s.execute("rules.export_csv", &json!({"board":board})).unwrap()["csv"].as_str().unwrap().to_owned();
+    let mut csv_doc = pcbcraft_engine::rule_set::RuleCsvDocument::decode(original_csv.as_bytes()).unwrap();
+    csv_doc.rule_set.board.as_mut().unwrap().values.clearance_nm = values["clearance_nm"].as_i64().unwrap() + 50_000;
+    csv_doc.rule_set.net_classes.as_mut().unwrap()[0].name = "Main power".into();
+    let csv_request = json!({"board":board,"csv":csv_doc.encode().unwrap()});
+    let csv_review = reviewer.execute("rules.preview_csv_import", &csv_request).unwrap();
+    let mut csv_import = csv_request.clone();
+    csv_import["acceptance"] = csv_review["acceptance"].clone();
+    csv_import["expected_revision"] = Value::Null;
     coverage.run(
         &s,
         &[
@@ -800,6 +814,9 @@ fn rule_set_cases(coverage: &mut Coverage) {
             ("rules.preview_set_import", Payload("rows"), request),
             ("rules.import_set", Edit, import),
             ("rules.diff", Payload("entries"), diff_request),
+            ("rules.export_csv", Payload("csv"), json!({"board":board})),
+            ("rules.preview_csv_import", Payload("rows"), csv_request),
+            ("rules.import_csv", Edit, csv_import),
         ],
     );
 }
@@ -1199,6 +1216,8 @@ fn board_cases(coverage: &mut Coverage) {
     seed(&mut s, "schematic.connect_pins", json!({"from":terminal(0, "1"),"to":terminal(1, "1")}));
     seed(&mut s, "schematic.connect_pins", json!({"from":terminal(1, "2"),"to":terminal(2, "1")}));
     let pad = |index: usize| json!({"footprint":parts[index].1,"pad":"1"});
+    coverage
+        .run(&s, &[("pcb.resolve_connectivity", Payload("pads"), json!({"board":board,"target":{"kind":"pad","footprint":parts[0].1,"pad":"1"}}))]);
     coverage.run(&s, &[("pcb.inspect_pad_openings", Payload("openings"), json!({"target":pad(0),"side":"front"}))]);
     let series = parts[1].1.clone();
     coverage.run(&s, &[("pcb.measure_signal_path", Payload("signal_path"), json!({"from":pad(0),"to":pad(2),"through":[series]}))]);
@@ -1217,6 +1236,33 @@ fn board_cases(coverage: &mut Coverage) {
     setup["stackup"]["finished_thickness_nm"] = json!(1_600_000);
     seed(&mut s, "pcb.set_board_setup", json!({"setup":setup}));
     coverage.run(&s, &[("pcb.export_idf", Payload("idf"), json!({}))]);
+    let (p0, p1) = {
+        let project = s.project().unwrap();
+        let view = project.board_view(project.board_target().unwrap()).unwrap();
+        let pad_center = |id: &Value| {
+            let id = id.as_str().unwrap();
+            view.footprint(id).unwrap().pads.into_iter().find(|pad| pad.number == "1").unwrap().center
+        };
+        (pad_center(&parts[0].1), pad_center(&parts[1].1))
+    };
+    seed(
+        &mut s,
+        "pcb.add_tracks",
+        json!({
+            "board": board,
+            "layer": copper,
+            "points": [
+                {"x_nm": p0.x_nm, "y_nm": p0.y_nm},
+                {"x_nm": p0.x_nm, "y_nm": 11_000_000},
+                {"x_nm": p1.x_nm, "y_nm": 11_000_000},
+                {"x_nm": p1.x_nm, "y_nm": p1.y_nm},
+            ],
+        }),
+    );
+    coverage.run(
+        &s,
+        &[("pcb.unroute_part", Payload("removed_by_net"), json!({"board":board,"footprint":parts[0].1,"dry_run":true,"expected_revision":null}))],
+    );
 }
 
 /// Resolve a named schematic bus to its board connections and pads through both dispatchers.
@@ -1810,6 +1856,7 @@ const EXCLUSIONS: &[(&str, &[&str])] = &[
             "nets.update_pair",
             "part.inspect_fields",
             "pcb.add_relation",
+            "pcb.analyze_current_necks",
             "pcb.analyze_track_capacity",
             "pcb.analyze_voltage_drop",
             "pcb.apply_footprint_revision",

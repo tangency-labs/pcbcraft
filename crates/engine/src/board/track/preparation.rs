@@ -45,11 +45,17 @@ pub fn is_copper_edit(command: &str) -> bool {
             | DELETE_TRACKS
             | MERGE_TRACKS
             | unroute::UNROUTE_CONNECTION
+            | unroute::part::UNROUTE_PART
             | crate::STITCH_ZONES
             | crate::FENCE_ROUTE
             | fanout::FANOUT_PADS
             | ESCAPE_PADS
     )
+}
+
+/// Unroute commands plan cooperatively instead of through the edit candidate phases.
+fn is_unroute(command: &str) -> bool {
+    matches!(command, unroute::UNROUTE_CONNECTION | unroute::part::UNROUTE_PART)
 }
 
 /// Keep the first short refusal for later when `defer` is set (compound diagnostic mode),
@@ -212,6 +218,18 @@ impl LoopRemovalPreview {
     }
 }
 
+/// How the joints between a new route and the tracks it continues are rounded, for drawing the
+/// route before it is placed.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct JointPreview {
+    /// The arc at each rounded joint with the route vertex it replaces, 0 or the last one. An arc
+    /// runs in the direction of the route.
+    pub arcs: Vec<(usize, ArcTrack)>,
+    /// The remaining ends of the board's tracks that the arcs shorten. A track that loop removal
+    /// splits is not here; its shortened part is in [`LoopRemovalPreview::split_tails`].
+    pub shortened: BTreeMap<Uuid, (Point, Point)>,
+}
+
 /// Compute the complement removed span(s) of a straight track `orig` after keeping `kept_legs`.
 fn split_removed_spans(orig: &Track, kept_legs: &[(Point, Point)]) -> Vec<RemovedSegment> {
     let dx = (orig.end.x_nm - orig.start.x_nm) as f64;
@@ -344,6 +362,32 @@ impl PreparedCopperEdit {
     /// Preview geometry of old segments (including cut portions of split tracks) and vias that
     /// committing this prepared edit would remove. Returns `None` when nothing would be removed.
     pub fn loop_removal_preview(&self) -> Option<LoopRemovalPreview> {
+        self.removals_preview()
+    }
+
+    /// The rounded joints of a prepared `pcb.add_tracks` with `round_joints`, or `None` when it
+    /// rounds none.
+    pub fn joint_preview(&self) -> Option<JointPreview> {
+        let joints = &self.created.as_ref()?.corners.as_ref()?.joints;
+        if joints.is_empty() {
+            return None;
+        }
+        let before = self.source.snapshot.board_view(self.source.target)?;
+        let after = self.candidate.as_ref()?.board_view(self.source.target)?;
+        let mut preview = JointPreview::default();
+        for (vertex, arc, track) in joints {
+            preview.arcs.extend(after.arc_tracks().iter().find(|found| found.id == *arc).map(|found| (*vertex, found.clone())));
+            if before.tracks().iter().any(|old| old.id == *track)
+                && let Some(kept) = after.tracks().iter().find(|kept| kept.id == *track)
+            {
+                preview.shortened.insert(*track, (kept.start, kept.end));
+            }
+        }
+        Some(preview)
+    }
+
+    /// Collect [`Self::loop_removal_preview`] from the report and the prepared board.
+    fn removals_preview(&self) -> Option<LoopRemovalPreview> {
         let report = self.loop_removal.as_ref()?;
         if report.removed_tracks.is_empty() && report.removed_arcs.is_empty() && report.removed_vias.is_empty() {
             return None;
@@ -468,6 +512,8 @@ pub struct CopperEditJob {
     created: Option<CreatedCopper>,
     /// Keep the sharp edit while the browser projects its contacts in bounded batches.
     rounding: Option<Box<(CandidateEdit, crate::board::clearance::preparation::Preparation)>>,
+    /// The board after loop removal, while its copper is prepared for rounding the route's joints.
+    joining: Option<Box<(Arc<Project>, LoopRemovalReport, crate::board::clearance::preparation::Preparation)>>,
     work: usize,
     result: Option<Result<PreparedCopperEdit, CommandError>>,
     class_islands: Option<(Copper, Vec<Vec<usize>>)>,
@@ -698,6 +744,7 @@ impl Session {
             report: None,
             created: None,
             rounding: None,
+            joining: None,
             work: 0,
             result: None,
             class_islands: None,
@@ -862,6 +909,8 @@ impl CopperEditJob {
                 | crate::board::circular_guide::ROUTE_GUIDE
                 | crate::STITCH_ZONES
                 | crate::FENCE_ROUTE
+                | unroute::UNROUTE_CONNECTION
+                | unroute::part::UNROUTE_PART
         ) && self.params["dry_run"].as_bool() == Some(true)
     }
 
@@ -952,7 +1001,8 @@ impl CopperEditJob {
     /// Keep the unroute continuation private until the shared deletion checks finish.
     fn advance_unroute(&mut self, budget: usize) -> Result<bool, CommandError> {
         let source = &self.context.source;
-        let planner = self.unroute.get_or_insert_with(|| unroute::Planner::new(source.snapshot.clone(), source.target(), (*self.params).clone()));
+        let planner =
+            self.unroute.get_or_insert_with(|| unroute::Planner::new(self.command, source.snapshot.clone(), source.target(), (*self.params).clone()));
         let prepared = planner.step(budget);
         self.work = planner.completed();
         let Some(prepared) = prepared else { return Ok(false) };
@@ -1202,10 +1252,14 @@ impl CopperEditJob {
                 total: self.work.saturating_add(1),
             };
         }
-        if self.command == unroute::UNROUTE_CONNECTION && (self.phase == 0 || self.phase == PHASE_DONE) {
+        if is_unroute(self.command) && (self.phase == 0 || self.phase == PHASE_DONE) {
             let done = self.phase == PHASE_DONE;
             return Progress {
-                stage: if done { "Prepared" } else { "Planning connection unroute" },
+                stage: match (done, self.command) {
+                    (true, _) => "Prepared",
+                    (false, unroute::part::UNROUTE_PART) => "Planning part unroute",
+                    _ => "Planning connection unroute",
+                },
                 completed: self.work,
                 total: self.work.saturating_add(usize::from(!done)),
             };
@@ -1617,6 +1671,16 @@ impl CopperEditJob {
     }
     /// Advance loop removal in bounded units; dropping the job cancels unfinished work cleanly.
     fn advance_loop_removal(&mut self, budget: usize) -> Result<bool, CommandError> {
+        if let Some(mut pending) = self.joining.take() {
+            let Some(query) = pending.2.step(budget)? else {
+                self.joining = Some(pending);
+                return Ok(false);
+            };
+            let (candidate, mut report, _) = *pending;
+            let rounded = self.round_joints(&candidate, &mut report, &query)?;
+            let changed = rounded.is_some();
+            return self.settle_loop_removal(rounded.map_or(candidate, Arc::new), report, changed);
+        }
         let Some(planner) = &mut self.loop_planner else {
             self.finish_prepared()?;
             return Ok(true);
@@ -1634,12 +1698,71 @@ impl CopperEditJob {
             self.finish_prepared()?;
             return Ok(true);
         }
-        if report.changed() {
+        if let (Some(radius_nm), Some(created)) = (self.joint_radius_nm(), &self.created)
+            && round_corners::route::has_joint(&candidate, &created.tracks, &self.displaced, radius_nm)
+        {
+            let mut source = self.context.source.clone();
+            source.snapshot = candidate.clone();
+            self.joining = Some(Box::new((candidate, report, crate::board::clearance::preparation::Preparation::new(source))));
+            return Ok(false);
+        }
+        let changed = report.changed();
+        self.settle_loop_removal(candidate, report, changed)
+    }
+
+    /// The radius for the joints of a new route, when the command asks to round them.
+    fn joint_radius_nm(&self) -> Option<i64> {
+        (self.command == ADD_TRACKS && self.params.get("round_joints").and_then(Value::as_bool) == Some(true))
+            .then(|| self.params.get("corner_radius_nm").and_then(Value::as_i64))
+            .flatten()
+    }
+
+    /// Round the joints of the new route on the board that loop removal left, and add the arcs to
+    /// the route's copper and to `report`. Returns `None` when every joint stays as it is.
+    fn round_joints(
+        &mut self,
+        candidate: &Project,
+        report: &mut LoopRemovalReport,
+        query: &Arc<crate::board::clearance::ClearanceQuery>,
+    ) -> Result<Option<Project>, CommandError> {
+        let last_vertex = self.params["points"].as_array().map_or(0, |points| points.len().saturating_sub(1));
+        let (Some(radius_nm), Some(created)) = (self.joint_radius_nm(), self.created.as_mut()) else { return Ok(None) };
+        let corners = created.corners.get_or_insert_with(Default::default);
+        let rounded = round_corners::route::round_joints(
+            &self.context.source,
+            candidate,
+            &created.tracks,
+            &self.displaced,
+            (radius_nm, last_vertex),
+            query,
+            corners,
+        )?;
+        for &(vertex, arc, _) in &corners.joints {
+            self.added.insert(arc);
+            self.route.insert(arc, ("vertex", vertex));
+            report.added_tracks.push(arc);
+        }
+        created.tracks.retain(|id| !corners.removed.contains(id));
+        report.added_tracks.retain(|id| !corners.removed.contains(id));
+        report.added_tracks.sort_unstable();
+        for id in &corners.removed {
+            self.added.remove(id);
+            self.route.remove(id);
+        }
+        Ok(rounded)
+    }
+
+    /// Take over the board after loop removal and joint rounding. `changed` tells that copper
+    /// other than the validated route changed, so contacts computed before it no longer hold.
+    fn settle_loop_removal(&mut self, candidate: Arc<Project>, report: LoopRemovalReport, changed: bool) -> Result<bool, CommandError> {
+        // Rounded joints leave the report without a removal, and a removal can leave them sharp.
+        let changed = changed || report.changed();
+        if changed {
             self.relation_groups = None;
             self.via_inspection = None;
         }
-        let needs_revalidation = !candidate.board.teardrops.is_empty()
-            || (report.changed() && (has_placed_net_ties(&candidate) || self.needs_relation_islands(&candidate)));
+        let needs_revalidation =
+            !candidate.board.teardrops.is_empty() || (changed && (has_placed_net_ties(&candidate) || self.needs_relation_islands(&candidate)));
         let needs_via_inspection = self.inspect_vias && self.via_inspection.is_none();
         if (needs_revalidation || needs_via_inspection)
             && let Some(lands) = &self.lands
@@ -2047,7 +2170,7 @@ impl CopperEditJob {
         if self.command == super::parallel_fix::PROPOSE_PARALLEL_RUN_FIX {
             return self.advance_parallel_fix(budget);
         }
-        if self.command == unroute::UNROUTE_CONNECTION && self.phase == 0 {
+        if is_unroute(self.command) && self.phase == 0 {
             return self.advance_unroute(budget);
         }
         if matches!(self.command, MERGE_TRACKS | super::straighten::STRAIGHTEN_TRACKS) && self.phase == 0 {
@@ -2123,6 +2246,11 @@ impl CopperEditJob {
                     (pending.0, Some(query))
                 } else {
                     if self.command == ADD_TRACKS {
+                        if self.params.get("round_joints").and_then(Value::as_bool) == Some(true)
+                            && (self.joint_radius_nm().is_none() || !loop_flags(self.command, &self.params).0)
+                        {
+                            return Err(CommandError::InvalidParams("round_joints needs corner_radius_nm and remove_loops: true".into()));
+                        }
                         self.displacements = replacements::Changes::from_params(&self.params)?;
                     }
                     // A pair or bundle route plans and builds its candidate here, on the worker, from the snapshot.

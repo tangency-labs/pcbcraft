@@ -971,3 +971,55 @@ fn check_embedded_colors(id: &str) {
         assert!(mesh.scene.palette.entries().contains(&[r, g, b, 255]));
     }
 }
+
+/// With components hidden, an SCL pad on Sensor Node resolves the same board net as Net Inspector.
+#[test]
+fn exposed_sensor_pad_probes_scl() {
+    use solidcraft_viewport::vec::Vec3Ops;
+    let project = crate::example_projects::find("sensor-node").unwrap().decode().unwrap();
+    let board = project.boards().next().unwrap();
+    let pad = board
+        .footprints()
+        .filter(|fp| !fp.bottom)
+        .flat_map(|fp| fp.pads)
+        .find(|pad| !pad.through_hole && pad.net_membership.and_then(|id| board.net_membership_name(id)).as_deref() == Some("SCL"))
+        .expect("Sensor Node has a top-side pad on SCL");
+    let net = pad.net_membership.unwrap();
+    let stock = Bounds { min: Vec3::new(-100., -100., -0.8), max: Vec3::new(100., 100., 0.8) };
+    let origin = Vec3::new(pad.center.x_nm as f64 * 1e-6, -(pad.center.y_nm as f64) * 1e-6, 50.);
+    let ids = board.footprint_ids().collect();
+    for pass in [pick::CopperPass::Raster, pick::CopperPass::Traced] {
+        let faces = pick::pad_faces(board, &stock, pass, u128::MAX, Visibility::ALL, &Default::default(), &ids);
+        let hit = pick::nearest(origin, -Vec3::Z, None, &faces, Some(&stock), &Default::default());
+        assert_eq!(hit.and_then(|(_, membership)| membership), Some(net));
+    }
+
+    // Aim just inside the raster land at an oblique angle. At the lower traced
+    // surface the ray has already passed the edge, so a stale pass misses SCL.
+    let pixels = egui::vec2(900., 600.);
+    let mut camera = Camera { distance: 50., ..Camera::default() };
+    let pose = raytrace::Pose::for_viewport(camera, pixels);
+    let texture = Context::default().load_texture("trace", egui::ColorImage::filled([1, 1], egui::Color32::BLACK), Default::default());
+    let trace = LiveTrace { submitted: Some(pose), texture: Some(texture), ..Default::default() };
+    let (previous, _) = trace.presentation(pose, false);
+    camera.zoom_at(0.9, None);
+    let (current, texture) = trace.presentation(raytrace::Pose::for_viewport(camera, pixels), false);
+    assert!(texture.is_none());
+    let faces = |pass| pick::pad_faces(board, &stock, pass, u128::MAX, Visibility::ALL, &Default::default(), &ids);
+    let raster = faces(pick::CopperPass::Raster);
+    let corners = raster
+        .iter()
+        .find(|face| {
+            let center = (face.corners[0] + face.corners[2]) * 0.5;
+            (center.x - origin.x).abs() < 1e-5 && (center.y - origin.y).abs() < 1e-5
+        })
+        .unwrap()
+        .corners;
+    let edge = (corners[0] + corners[1]) * 0.5;
+    let outward = (corners[1] - corners[2]).normalized().unwrap();
+    let direction = (outward - Vec3::Z).normalized().unwrap();
+    let start = edge - outward * 0.015 - direction * 10.;
+    let probe = |pass| pick::nearest(start, direction, None, &faces(pass), Some(&stock), &Default::default()).and_then(|(_, net)| net);
+    assert_ne!(probe(previous), Some(net));
+    assert_eq!(probe(current), Some(net));
+}

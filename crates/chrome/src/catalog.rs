@@ -17,6 +17,9 @@ pub struct FormAction {
     pub secondary: bool,
     pub libraries: bool,
     pub compact: bool,
+    /// The settings form's dismiss button was pressed, rather than its close button or Escape.
+    /// `close` is set too, so a host that only closes can ignore it.
+    pub dismissed: bool,
 }
 
 /// Open the expanded Parts Catalog at 70% of the viewport with a remembered resize corner. Dock switches
@@ -147,7 +150,7 @@ pub fn property_form_enabled(
             },
             |_| {},
         );
-        publish_form_actions(ui, primary, enabled);
+        publish_form_actions(ui, primary, "Cancel", enabled);
         publish_scoped_actions(ui, scope, enabled);
         result
     });
@@ -255,6 +258,42 @@ pub fn settings_form_width(
     enabled: bool,
     add: impl FnOnce(&mut Ui),
 ) -> FormAction {
+    settings_form_sized(ctx, scope, title, width, None, (primary, "Cancel"), enabled, add)
+}
+
+/// The settings form for a page the user may want larger or smaller: dragging its left, right or
+/// bottom edge or a bottom corner resizes it within `size.min` and the window, and it reopens at
+/// that size for the rest of the session. The grips are the live targets `{scope}:resize:left`,
+/// `:right`, `:bottom`, `:bottom_left` and `:bottom_right`.
+///
+/// `labels` names the primary button and the one that dismisses the form. A form that stays open
+/// after Apply can so say Close while nothing is left to cancel; the button keeps its
+/// `{scope}:cancel` target whatever it is called.
+pub fn settings_form_resizable(
+    ctx: &egui::Context,
+    scope: &str,
+    title: &str,
+    size: crate::shell::DialogSize,
+    labels: (&str, &str),
+    enabled: bool,
+    add: impl FnOnce(&mut Ui),
+) -> FormAction {
+    settings_form_sized(ctx, scope, title, size.default.x, Some(size), labels, enabled, add)
+}
+
+/// Draw the settings form at `width` and its usual height or, with `resize`, at the body size its
+/// user chose, which [`crate::shell::resized_body`] keeps within the limits and the window.
+#[allow(clippy::too_many_arguments)]
+fn settings_form_sized(
+    ctx: &egui::Context,
+    scope: &str,
+    title: &str,
+    width: f32,
+    resize: Option<crate::shell::DialogSize>,
+    (primary, dismiss): (&str, &str),
+    enabled: bool,
+    add: impl FnOnce(&mut Ui),
+) -> FormAction {
     let t = Tokens::get();
     let id = settings_form_id(scope);
     // The backing Area positions using its previous size. Schedule one settling frame when
@@ -272,34 +311,45 @@ pub fn settings_form_width(
     }
     let frame = kit::navigation_popup_frame().inner_margin(0);
     let mut closed = false;
-    let modal = crate::movable_modal::show(ctx, id, frame, |ui| {
-        let width = width.max(0.).min((ctx.content_rect().width() - 2.0 * t.space_16).max(0.0));
+    let grips = resize.map(|_| format!("{scope}:resize"));
+    let modal = crate::movable_modal::show_resizable(ctx, id, frame, grips.as_deref(), |ui, growth| {
+        let room = vec2(
+            ctx.content_rect().width() - 2.0 * t.space_16,
+            ctx.content_rect().height() - kit::header_height() - t.form_footer_height - t.space_24 * 2.0,
+        )
+        .max(egui::Vec2::ZERO);
+        let resized = resize.map(|limits| crate::shell::resized_body(ui, limits, growth, room));
+        let width = resized.map_or(width.min(room.x), |body| body.x);
         ui.set_width(width);
         let field_style = ui.style().clone();
         kit::scope(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
             kit::panel::header(ui, "settings", title, || closed = true);
-            let height =
-                (ctx.content_rect().height() - kit::header_height() - t.form_footer_height - t.space_24 * 2.0).clamp(0.0, t.control_height * 20.0);
+            let height = resized.map_or(room.y.min(t.control_height * 20.0), |body| body.y);
             let (body, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
             let mut content = ui.new_child(UiBuilder::new().id_salt("setup_body").max_rect(body));
             content.set_clip_rect(ui.clip_rect().intersect(body));
             content.set_style(field_style);
             add(&mut content);
             ui.ctx().input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
-            let action = kit::footer(ui, primary, "Cancel", enabled, kit::Footer::default());
-            publish_form_actions(ui, primary, enabled);
+            let action = kit::footer(ui, primary, dismiss, enabled, kit::Footer::default());
+            publish_form_actions(ui, primary, dismiss, enabled);
             publish_scoped_actions(ui, scope, enabled);
             action
         })
     });
     let cancelled = modal.inner == kit::Action::Cancel && !ctx.input(|input| input.key_pressed(egui::Key::Escape));
-    FormAction { close: closed || cancelled || modal.should_close(), primary: modal.inner == kit::Action::Ok, ..Default::default() }
+    FormAction {
+        close: closed || cancelled || modal.should_close(),
+        primary: modal.inner == kit::Action::Ok,
+        dismissed: cancelled,
+        ..Default::default()
+    }
 }
 
 /// Name the buttons sized and drawn by the shared form footer.
-fn publish_form_actions(ui: &Ui, primary: &str, enabled: bool) {
-    for (label, slot, enabled) in [(primary, "dialog:ok", enabled), ("Cancel", "dialog:cancel", true)] {
+fn publish_form_actions(ui: &Ui, primary: &str, dismiss: &str, enabled: bool) {
+    for (label, slot, enabled) in [(primary, "dialog:ok", enabled), (dismiss, "dialog:cancel", true)] {
         if let Some(rect) = solidcraft_ui_registry::rect_of(slot) {
             crate::automation::region(ui, format!("button:{label}"), rect, enabled);
         }

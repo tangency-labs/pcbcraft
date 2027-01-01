@@ -1,7 +1,7 @@
 use super::*;
 use crate::authoring::{
     Action, EXACT_SYMBOL_FORMAT, Item, Kind, MULTI_UNIT_FORMAT, PIN_FUNCTION_FORMAT, Primitive, SHARED_CONTACT_FORMAT, Session as Editor,
-    pin_table::{Delimiter, preview},
+    pin_table::{Delimiter, estimate_unit_body_nm, preview},
 };
 use std::collections::BTreeMap;
 
@@ -677,7 +677,7 @@ fn body_grows_until_pin_names_of_different_sides_are_clear() {
         ("facing names", [&["CHIP_SELECT", "CLOCK_IN"], &["INTERRUPT_N", "DATA_READY"], &[], &[]], 2, (16, 8)),
         ("names in the corners", [&["IN1", "IN2"], &["OUT1", "OUT2", "OUT3"], &["VDD", "VDDIO"], &["GND"]], 2, (10, 8)),
         ("top against bottom", [&[], &[], &["SUPPLY_MAIN"], &["GROUND_MAIN"]], 2, (8, 16)),
-        ("one side alone", [&["OSCILLATOR_INPUT"], &[], &[], &[]], 2, (12, 8)),
+        ("one side alone", [&["OSCILLATOR_INPUT"], &[], &[], &[]], 2, (12, 2)),
         ("narrow letters", [&["IIIIIIIIIIII"], &["IIIIIIIIIIII"], &[], &[]], 2, (8, 8)),
         ("dense sides", [&twelve, &twelve, &[], &[]], 1, (14, 14)),
     ];
@@ -725,6 +725,36 @@ fn names_too_long_for_the_largest_body_still_generate() {
     let mixed = named_unit([&[&long, "CHIP_SELECT"], &[&long, "INTERRUPT_N"], &[], &[]]);
     assert_eq!(body_size(&mixed), (16, 8));
     assert!(mixed.pins.iter().all(|pin| pin.at.x_nm.abs() <= MAX_PIN_OFFSET_NM));
+}
+
+/// A unit with pins on one side is only as large as its pins and names need, whichever side that
+/// is; a second occupied side brings back the 10.16 mm minimum. The preview estimates follow the
+/// same distinction. An overlong name keeps the 10.16 mm body it would stick out of anyway.
+#[test]
+fn pins_on_one_side_get_a_body_of_their_own_size() {
+    let long = "W".repeat(MAX_PIN_NAME_CHARS);
+    /// Label, names per side and expected body size in grid steps.
+    type Case<'a> = (&'a str, [&'a [&'a str]; 4], (i64, i64));
+    let cases: [Case<'_>; 9] = [
+        ("one pin on the left", [&["GND"], &[], &[], &[]], (4, 2)),
+        ("one pin on the right", [&[], &["GND"], &[], &[]], (4, 2)),
+        ("one pin on top", [&[], &[], &["GND"], &[]], (2, 4)),
+        ("one pin below", [&[], &[], &[], &["GND"]], (2, 4)),
+        ("two pins", [&["1", "2"], &[], &[], &[]], (2, 4)),
+        ("three pins", [&["1", "2", "3"], &[], &[], &[]], (2, 6)),
+        ("eight pins", [&["1", "2", "3", "4", "5", "6", "7", "8"], &[], &[], &[]], (2, 16)),
+        ("one pin on each of two sides", [&["1"], &["2"], &[], &[]], (8, 8)),
+        ("overlong name", [&[&long], &[], &[], &[]], (8, 8)),
+    ];
+    let sizes: Vec<_> = cases.iter().map(|(label, names, expected)| (*label, body_size(&named_unit(*names)), *expected)).collect();
+    assert!(sizes.iter().all(|(_, actual, expected)| actual == expected), "{sizes:?}");
+
+    let mut pins = planned("Number,Name,Type,Side\n1,GND,passive,left\n");
+    pins[0].name = None;
+    assert_eq!(body_size(&layout_units(&pins).unwrap()[0]), (2, 2));
+
+    assert_eq!(estimate_unit_body_nm(1, 0, 0, 0), (2 * GRID_NM, 4 * GRID_NM));
+    assert_eq!(estimate_unit_body_nm(1, 1, 0, 0), (8 * GRID_NM, 8 * GRID_NM));
 }
 
 /// Pins without names take no room, so they leave the smallest body unchanged.

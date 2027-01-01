@@ -321,6 +321,12 @@ pub(super) fn ribbon_enabled(harness: &mut Harness<'_, PcbApp>, description: &st
         .enabled
 }
 
+/// Close a settings form with its footer button, which shares its name with the title bar's X.
+pub(super) fn click_footer_close(harness: &mut Harness<'_, PcbApp>) {
+    harness.get_all_by_role_and_label(egui::Role::Button, "Close").last().unwrap().click();
+    harness.run();
+}
+
 /// Select an actual ribbon tab when a Browser row has the same visible label.
 pub(super) fn click_tab(harness: &mut Harness<'_, PcbApp>, label: &str) {
     harness.get_by_role_and_label(egui::Role::Tab, label).click();

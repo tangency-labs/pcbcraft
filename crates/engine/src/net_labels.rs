@@ -276,7 +276,7 @@ impl Project {
     }
 
     /// Endpoints an ordinary named marker can join by exact coincidence on this sheet.
-    fn named_contact_endpoints(&self) -> impl Iterator<Item = (WireEndpoint, Point)> + '_ {
+    pub(crate) fn named_contact_endpoints(&self) -> impl Iterator<Item = (WireEndpoint, Point)> + '_ {
         self.symbols()
             .iter()
             .flat_map(|symbol| symbol.terminals().into_iter().map(WireEndpoint::Terminal).zip(symbol.pins()))

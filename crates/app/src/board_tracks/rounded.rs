@@ -4,7 +4,7 @@
 
 use pcbcraft_engine::{
     board::{
-        arc::geometry::ArcGeometry,
+        arc::{ArcTrack, geometry::ArcGeometry},
         round_corners::route::{RoutePreview, preview},
         track::Track,
     },
@@ -28,6 +28,17 @@ pub(super) struct RoundedPath {
 }
 
 impl RoundedPath {
+    /// Draw the rounded joints with the tracks that the route continues, each arc at its vertex and
+    /// in the direction of the route.
+    pub(super) fn with_joints(mut self, joints: &[(usize, ArcTrack)], tolerance_nm: f64) -> Self {
+        for (vertex, arc) in joints {
+            if let (Some(points), Ok(arc)) = (self.vertices.get_mut(*vertex), ArcGeometry::from_track(arc)) {
+                *points = arc.display_points(tolerance_nm);
+            }
+        }
+        self
+    }
+
     /// Round `points` with `radius_nm`. `layers` and `widths` give each segment's layer and
     /// width; `known` are the corners that the latest answer gave a smaller radius.
     pub(super) fn new(
@@ -75,7 +86,10 @@ impl RoundedPath {
             }
             // The next segment's arc replaces this end when it goes on in the same line.
             if let Some((_, line)) = lines.last_mut() {
-                line.push(self.vertices[index + 1][0]);
+                let next = &self.vertices[index + 1];
+                // No segment follows the last vertex, so an arc there belongs to this line.
+                let last = index + 2 == self.vertices.len();
+                line.extend(if last { next.as_slice() } else { &next[..1] });
             }
         }
         lines
@@ -107,5 +121,22 @@ mod tests {
         assert_eq!(rest[1].1, [p(10, 10), p(20, 10)], "a via keeps the corner");
         let sharp = RoundedPath::new(&points, &["top"; 3], |_| 250_000, 2 * MM, &[(1, 0), (2, 0)], 100.);
         assert_eq!(sharp.lines(0..3)[0].1.iter().filter(|at| **at == p(10, 0)).count(), 2);
+    }
+
+    /// An arc at a joint takes the place of the route's first or last point, in route direction.
+    #[test]
+    fn joints_replace_the_ends_of_the_path() {
+        // The route runs from (0, 0) to (10, 0). It continues a track from above and ends on one
+        // that goes down.
+        let ends = [p(0, -10), p(0, 0), p(10, 0), p(10, 10)];
+        let joined = RoundedPath::new(&ends, &["top"; 3], |_| 250_000, 2 * MM, &[], 100.);
+        let layer = Uuid::from_u128(1);
+        let track = |start, end| Track { id: Uuid::nil(), locked: false, layer, width_nm: 250_000, start, end };
+        let segments: Vec<Track> = ends.windows(2).map(|pair| track(pair[0], pair[1])).collect();
+        let arcs: Vec<_> = preview(&segments, 2 * MM, &[]).arcs.into_iter().map(|(vertex, arc)| (vertex - 1, arc)).collect();
+        let path = RoundedPath::new(&ends[1..3], &["top"], |_| 250_000, 2 * MM, &[], 100.).with_joints(&arcs, 100.);
+        let line = path.lines(0..1).remove(0).1;
+        assert_eq!((line.first(), line.last()), (Some(&p(0, -2)), Some(&p(10, 2))));
+        assert_eq!(line, [joined.vertices[1].clone(), joined.vertices[2].clone()].concat());
     }
 }

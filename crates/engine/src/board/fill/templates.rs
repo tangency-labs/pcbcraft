@@ -383,6 +383,7 @@ pub(super) fn thermal_cuts(
     pads: &[Thermal],
     rules: &dead_ends::Rules<'_>,
     memo: &Memo,
+    workers: usize,
     canceled: Option<&AtomicBool>,
 ) -> Result<(Cuts, Joined), String> {
     let (foreign, placements): (Vec<_>, Vec<_>) =
@@ -410,7 +411,7 @@ pub(super) fn thermal_cuts(
     }
     let shapes = foreign.shapes.iter().chain(cuts.iter().flatten()).cloned().collect();
     let all = Cuts::new(shapes);
-    let dead = dead_ends::find(stock, &all, foreign.shapes.len(), pads, rules, canceled)?;
+    let dead = dead_ends::find(stock, &all, foreign.shapes.len(), pads, rules, workers, canceled)?;
     if dead.is_empty() {
         return Ok((all, Joined { counts: spokes, dead: vec![[false; 4]; pads.len()] }));
     }
@@ -472,12 +473,13 @@ pub(super) fn recount_retained_spokes(
     joined: &mut Joined,
     removed: &BTreeSet<usize>,
     retained: &[(&Regions, &[usize])],
+    workers: usize,
     canceled: Option<&AtomicBool>,
 ) -> Result<(), String> {
     let gaps = std::sync::OnceLock::new();
     let pending: Vec<_> =
         thermals.iter().zip(pad_indices).enumerate().filter(|(i, (_, index))| joined.counts[*i] != 0 && removed.contains(index)).collect();
-    let results = batch::ordered(&pending, |&(i, (thermal, index))| {
+    let results = batch::ordered(&pending, workers, |&(i, (thermal, index))| {
         check_cancel(canceled)?;
         let islands: Vec<_> = retained.iter().filter(|(_, contacts)| contacts.contains(index)).map(|(region, _)| *region).collect();
         if islands.is_empty() {
@@ -562,7 +564,7 @@ mod tests {
             let (width, gap, margin) = (260_001, 300_000, 120_002);
             let keepouts = tracks.iter().map(|track| Keepout::physical(track, margin, &memo).unwrap()).collect();
             let thermals: Vec<_> = pads.iter().map(|pad| Thermal::new(pad, width, gap, 0, &memo).unwrap()).collect();
-            let (found, counts) = thermal_cuts(&stock, keepouts, &thermals, &PLAIN, &memo, None).unwrap();
+            let (found, counts) = thermal_cuts(&stock, keepouts, &thermals, &PLAIN, &memo, 1, None).unwrap();
             let counts = counts.counts;
             let actual = found.subtract(stock.clone(), None).unwrap();
 
@@ -572,7 +574,7 @@ mod tests {
             let group: Vec<_> = thermals.iter().collect();
             let (drawn, _) = absolute_gaps(&stock, &foreign, &group, |_, _| true, None).unwrap();
             let all = Cuts::new(foreign.shapes.iter().chain(&drawn).cloned().collect());
-            let dead = dead_ends::find(&stock, &all, foreign.shapes.len(), &thermals, &PLAIN, None).unwrap();
+            let dead = dead_ends::find(&stock, &all, foreign.shapes.len(), &thermals, &PLAIN, 1, None).unwrap();
             assert_eq!(dead.len(), if moved == 0 { 2 } else { 1 });
             let drawn = |pad, direction| !dead.iter().any(|end| (end.pad, end.direction) == (pad, direction));
             let (mut expected_cuts, expected_counts) = absolute_gaps(&stock, &foreign, &group, drawn, None).unwrap();
@@ -619,7 +621,7 @@ mod tests {
         let local = || {
             let keepouts = contours.iter().map(|contour| Keepout::physical(contour, 0, &memo).unwrap()).collect();
             let thermal = Thermal::new(&pad, width, gap, angle_mdeg, &memo).unwrap();
-            thermal_cuts(&stock, keepouts, &[thermal], &PLAIN, &memo, None).unwrap().1.counts
+            thermal_cuts(&stock, keepouts, &[thermal], &PLAIN, &memo, 1, None).unwrap().1.counts
         };
         let first = local();
         assert_eq!(memo.profiles().thermals.len(), 1, "the local path must have been used");
@@ -662,7 +664,7 @@ mod tests {
         let stock = Regions::polygon(&[[0, 0], [10_000_000, 0], [10_000_000, 6_000_000], [0, 6_000_000]]).unwrap();
         let memo = Memo::default();
         let thermals: Vec<_> = pads.iter().map(|(pad, angle)| Thermal::new(pad, 300_000, 500_000, *angle, &memo).unwrap()).collect();
-        let (found, counts) = thermal_cuts(&stock, Vec::new(), &thermals, &PLAIN, &memo, None).unwrap();
+        let (found, counts) = thermal_cuts(&stock, Vec::new(), &thermals, &PLAIN, &memo, 1, None).unwrap();
         let counts = counts.counts;
         assert_eq!(memo.profiles().thermals.len(), 1, "one neighborhood, through the local path");
         let actual = found.subtract(stock.clone(), None).unwrap();
@@ -775,7 +777,7 @@ mod tests {
         let pad = rectangle([5_800_000, 5_000_000], [800_000, 800_000]);
         let thermals = [Thermal::new(&pad, width, gap, angle_mdeg, &memo).unwrap()];
         let rules = dead_ends::Rules { min_width_nm, own };
-        let (cuts, joined) = thermal_cuts(&stock, foreign, &thermals, &rules, &memo, None).unwrap();
+        let (cuts, joined) = thermal_cuts(&stock, foreign, &thermals, &rules, &memo, 1, None).unwrap();
         let (copper, _) = open_to_width(&cuts.subtract(stock, None).unwrap(), min_width_nm, None).unwrap();
         (thermals, copper, joined)
     }
@@ -791,7 +793,7 @@ mod tests {
     fn trimmed(gap: i64, width: i64, angle_mdeg: u32, min_width_nm: i64, foreign: &[Contour], own: &[&Object]) -> (Vec<Regions>, usize) {
         let (thermals, copper, mut joined) = poured(gap, width, angle_mdeg, min_width_nm, clearances(foreign), own);
         let retained: Vec<_> = copper.iter().map(|region| (region, [0].as_slice())).collect();
-        recount_retained_spokes(&thermals, &[0], &mut joined, &BTreeSet::from([0]), &retained, None).unwrap();
+        recount_retained_spokes(&thermals, &[0], &mut joined, &BTreeSet::from([0]), &retained, 1, None).unwrap();
         (copper, joined.counts[0])
     }
 
@@ -893,7 +895,7 @@ mod tests {
         let west: Vec<_> = copper.iter().map(|region| clip(region, &west, Operation::Intersection).unwrap()).collect();
         assert!(holds(&west, [5_300_000, 5_200_000]), "the stub is still there");
         let retained: Vec<_> = west.iter().map(|region| (region, [0].as_slice())).collect();
-        recount_retained_spokes(&thermals, &[0], &mut joined, &BTreeSet::from([0]), &retained, None).unwrap();
+        recount_retained_spokes(&thermals, &[0], &mut joined, &BTreeSet::from([0]), &retained, 1, None).unwrap();
         assert_eq!(joined.counts, [0]);
     }
 
@@ -939,7 +941,7 @@ mod tests {
         let rules = dead_ends::Rules { min_width_nm: 250_000, own: &own };
         for (track_x, joins) in [(6_750_000, false), (8_500_000, true)] {
             let track = Contour::capsule(point(track_x, 2_000_000), point(track_x, 8_000_000), 100_000.);
-            let (_, joined) = thermal_cuts(&stock, clearances(&[track]), &thermals, &rules, &memo, None).unwrap();
+            let (_, joined) = thermal_cuts(&stock, clearances(&[track]), &thermals, &rules, &memo, 1, None).unwrap();
             assert_eq!(joined.counts, [2 + usize::from(joins), 2 + usize::from(joins)], "track at {track_x}");
         }
     }
@@ -962,7 +964,7 @@ mod tests {
         {
             let thermals = [Thermal::new(&pad, 1_000_000, 1_000_000, 0, &memo).unwrap()];
             let rules = dead_ends::Rules { min_width_nm: 250_000, own: &own };
-            let (cuts, joined) = thermal_cuts(stock, Vec::new(), &thermals, &rules, &memo, None).unwrap();
+            let (cuts, joined) = thermal_cuts(stock, Vec::new(), &thermals, &rules, &memo, 1, None).unwrap();
             let copper = cuts.subtract(stock.clone(), None).unwrap();
             assert_eq!(copper.contains([5_200_000, 5_200_000]).unwrap(), Some(kept), "other copper joined: {kept}");
             assert_eq!(joined.counts, [0], "other copper joined: {kept}");
@@ -979,7 +981,7 @@ mod tests {
             for edge in [5_210_000, 5_220_000, 5_600_000] {
                 let stock = Regions::polygon(&[[0, 0], [edge, 0], [edge, 10_000_000], [0, 10_000_000]]).unwrap();
                 let thermals = [Thermal::new(&pad, 1_000_000, 100_000, angle_mdeg, &memo).unwrap()];
-                let (_, joined) = thermal_cuts(&stock, Vec::new(), &thermals, &PLAIN, &memo, None).unwrap();
+                let (_, joined) = thermal_cuts(&stock, Vec::new(), &thermals, &PLAIN, &memo, 1, None).unwrap();
                 assert_eq!(joined.counts, [4], "edge at {edge}, spokes turned by {angle_mdeg}");
             }
         }
@@ -994,7 +996,7 @@ mod tests {
             let stock = Regions::polygon(&[[edge, 0], [10_000_000, 0], [10_000_000, 10_000_000], [edge, 10_000_000]]).unwrap();
             let thermals = [Thermal::new(&pad, 500_000, 500_000, 0, &memo).unwrap()];
             let rules = dead_ends::Rules { min_width_nm: 250_000, own: &[] };
-            let (cuts, joined) = thermal_cuts(&stock, Vec::new(), &thermals, &rules, &memo, None).unwrap();
+            let (cuts, joined) = thermal_cuts(&stock, Vec::new(), &thermals, &rules, &memo, 1, None).unwrap();
             let copper = cuts.subtract(stock, None).unwrap();
             assert_eq!(copper.contains([4_400_000, 5_000_000]).unwrap(), Some(joins), "edge at {edge}");
             assert_eq!(joined.counts, [3 + usize::from(joins)], "edge at {edge}");
@@ -1015,7 +1017,7 @@ mod tests {
         // direction, but count the two retained pieces of the east direction only once.
         let retained = [(&east, [7].as_slice()), (&second_east, [7].as_slice())];
         let mut joined = Joined { counts: vec![2], dead: vec![[false; 4]] };
-        recount_retained_spokes(&[thermal], &[7], &mut joined, &BTreeSet::from([7]), &retained, None).unwrap();
+        recount_retained_spokes(&[thermal], &[7], &mut joined, &BTreeSet::from([7]), &retained, 1, None).unwrap();
         assert_eq!(joined.counts, [1]);
     }
 }

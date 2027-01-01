@@ -25,6 +25,8 @@ pub enum Section {
     NetClasses,
     /// Scoped design rules.
     ScopedRules,
+    /// Active net-to-class memberships.
+    ClassMemberships,
 }
 
 /// What an import does to a record or to one of its fields.

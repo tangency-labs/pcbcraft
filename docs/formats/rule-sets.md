@@ -26,11 +26,15 @@ pcbcraft-cli rules export source.pc rules.json
 pcbcraft-cli rules preview target.pc rules.json
 pcbcraft-cli rules import target.pc rules.json target-with-rules.pc
 pcbcraft-cli rules diff before.json after.json [--json]
+pcbcraft-cli rules export source.pc rules.csv --csv
+pcbcraft-cli rules preview target.pc rules.csv --csv [--remove-missing] [--looser]
+pcbcraft-cli rules import target.pc rules.csv target-with-rules.pc --csv [--remove-missing] [--looser]
 ```
 
 `import` writes a new project and never changes the one it reads. `preview` and `import` list every
 difference, and exit with 3 when the import is refused. Add `--remove-missing` or `--looser` for the
-options below (`remove_missing` and `apply_looser_limits`). `diff` compares two rule set files
+options below (`remove_missing` and `apply_looser_limits`), and `--csv` for the versioned CSV
+format below. `diff` compares two rule set files
 without opening a project and lists each changed rule once; add `--json` for the structured output.
 
 Through MCP, as one Undo step in the open project:
@@ -97,6 +101,67 @@ on the exported board and in the second class. Removing any of those terms would
 The [template schema](../schemas/rule-template-v1.schema.json) uses the dimension definitions in
 [the rule set schema](../schemas/rule-set.schema.json); register both by `$id`. The engine's
 `RuleTemplate::decode` also checks slot references, value ranges and the 1 MiB size limit.
+
+## CSV export and import (rules and class membership)
+
+To edit or exchange a board's rules alongside its active net-class memberships in spreadsheet or
+tabular tooling, use the versioned CSV format `pcbcraft-rules-csv/1`:
+
+```sh
+pcbcraft-cli rules export source.pc rules.csv --csv
+pcbcraft-cli rules preview target.pc rules.csv --csv
+pcbcraft-cli rules import target.pc rules.csv target-with-rules.pc --csv
+```
+
+Over MCP:
+
+1. Run `rules.export_csv` to get `csv` (`pcbcraft-rules-csv/1` UTF-8 text).
+2. Run `rules.preview_csv_import` with `csv` (and optional `remove_missing` /
+   `apply_looser_limits`). Nothing changes yet; unresolved net or class references are listed under
+   `unresolved` and set `acceptance` to null.
+3. Run `rules.import_csv` with the same `csv`, options, `expected_revision` and `acceptance` to
+   apply all rule and class-membership changes in one Undo step.
+
+The CSV uses RFC 4180 quoting, CRLF line endings (both LF and CRLF, with optional UTF-8 BOM, are
+accepted on import), CWE-1236 formula guarding on text cells (losslessly reversed on import), and
+a 1 MiB size limit. All lengths are integer nanometres using the exact same field names and
+validators as the JSON rule set.
+
+Fixed 12-column header:
+
+`record_type,id,name,field,value,length_nm,priority,enabled_live,enabled_full,scope_boards,scope_net_classes,scope_nets`
+
+| `record_type` | Columns used | Meaning |
+| --- | --- | --- |
+| `meta` | `id`, `name`, `field="format"`, `value="pcbcraft-rules-csv/1"` | Required version header, `source_board` UUID and rule-set name |
+| `meta` | `field="sections"`, `value` (`;`-separated subset of `board;net_classes;scoped_rules;class_memberships`) | Optional explicit list of present sections (allows empty sections with `remove_missing`) |
+| `board_value` | `field`, `value` | One board default dimension (all 11 base fields required when `board` is present; non-default drill/slot limits included) |
+| `board_hole_spacing` | `field`, `value` | Optional `hole_to_hole_nm` or `hole_to_copper_nm` |
+| `board_solder_mask` | `field`, `value` | Optional `min_mask_sliver_nm` |
+| `board_parallel_run` | `field` (`same`\|`neighboring`), `value` (`gap_nm`), `length_nm`, `scope_net_classes` (`<class_a>;<class_b>`, `*` for any net) | Board parallel-run limit |
+| `net_class` | `id`, `name` | Declares a net class (even when it has no dimension overrides) |
+| `net_class_rule` | `id`, `field`, `value` | One dimensional property on a declared class |
+| `net_class_clearance` | `id`, `field` (other class UUID), `value` | Pairwise minimum clearance to another class |
+| `net_class_thermal` | `id`, `field` (`connection`\|`thermal_gap_nm`\|`spoke_width_nm`), `value` | Class thermal setting |
+| `scoped_rule` | `id`, `name`, `field` (`kind`), `value` (`value_nm`), `priority`, `enabled_live`, `enabled_full`, `scope_boards`, `scope_net_classes`, `scope_nets` | One scoped design rule (`;`-separated UUID lists in scope columns) |
+| `class_membership` | `id` (active net UUID), `value` (class UUID) | Assigns an active persistent net to a net class |
+
+Class-membership import rules:
+
+- Net IDs are persistent active net UUIDs and are never matched by display name; missing or
+  inactive destination nets are listed under `unresolved` (`section: "class_memberships"`) and
+  stop the import.
+- Class IDs follow the same ID-or-unique-name matching as rule sets.
+- Omitting the `class_memberships` section leaves existing memberships untouched.
+- Without `remove_missing`, existing memberships stay and CSV entries are added while preserving
+  inherited binding origins. With `remove_missing`, removing a membership from a class that
+  enforces hard limits (directly, via a pairwise clearance in either direction, via an active
+  limiting scoped rule, or via a parallel-run limit) is listed as `kept` unless
+  `apply_looser_limits` is also set.
+- Fabrication profiles, stackups, and electrical intent remain outside the CSV: fabrication
+  profiles and stackups are never modified by import, surviving classes and nets retain their
+  authored electrical intent, and removing a class with `remove_missing` also removes its
+  class-level intent.
 
 ## The file
 
@@ -227,7 +292,8 @@ and what uses it. Parallel run limits do not depend on this option.
 
 ## Commands
 
-`rules.export_set`, `rules.export_template`, `rules.preview_set_import` and `rules.import_set` take an optional `board`, and
+`rules.export_set`, `rules.export_template`, `rules.preview_set_import`, `rules.import_set`,
+`rules.export_csv`, `rules.preview_csv_import` and `rules.import_csv` take an optional `board`, and
 need a project with a board. `rules.diff` compares two documents directly and needs no open project.
 
 | Command | Parameters | Returns |
@@ -237,8 +303,11 @@ need a project with a board. `rules.diff` compares two documents directly and ne
 | `rules.preview_set_import` | `document`, `remove_missing`, `apply_looser_limits` | The preview below. Edits nothing |
 | `rules.import_set` | The same, with `acceptance` and `expected_revision` | The project, as other edits do |
 | `rules.diff` | `before` and `after` documents | `revision`, `mapping`, `entries` (each changed rule once, with `fields`) and `summary` (`added`, `changed`, `removed`) |
+| `rules.export_csv` | `name`, the project's name when omitted | `revision` and `csv` (`pcbcraft-rules-csv/1`) |
+| `rules.preview_csv_import` | `csv`, `remove_missing`, `apply_looser_limits` | The preview below (including `class_memberships` rows). Edits nothing |
+| `rules.import_csv` | The same, with `acceptance` and `expected_revision` | The project, as other edits do |
 
-Read-only sessions can export, preview and diff.
+Read-only sessions can export and preview JSON and CSV, and diff JSON rule sets.
 
 | Field of the preview | Meaning |
 | --- | --- |

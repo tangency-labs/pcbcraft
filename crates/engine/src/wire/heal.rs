@@ -334,8 +334,9 @@ impl Edit {
     /// (a newly placed power terminal first captures its named contacts), and a two-pin part
     /// whose pins both lie on one straight run replaces that run between them, except where the run
     /// ends on a pin that `landing` leaves apart. Then moved pins
-    /// connect to the stationary pins they lie on, and moved free points attach to coincident
-    /// pins through `connect_pins`. Errors: an ambiguous contact, a
+    /// connect to the stationary pins they lie on, moved hierarchical labels and sheet pins join
+    /// the wires they land on ([`Self::connect_moved_hierarchy`]), and moved free points attach
+    /// to coincident pins through `connect_pins`. Errors: an ambiguous contact, a
     /// pin that joins two nets unless `landing` accepts it, a two-pin insertion that crosses a branch or meets overlapping wires, and any refusal of
     /// the capture, cut, merge or pin-connection steps.
     ///
@@ -427,7 +428,7 @@ impl Edit {
                             if let (Some(net), WireEndpoint::Terminal(pin)) = (net, *pin) {
                                 known.connect(net, pin, *at);
                             }
-                            self.merge(end, *pin)?;
+                            self.attach(end, *pin, *at)?;
                         }
                     }
                     query.invalidate();
@@ -441,7 +442,7 @@ impl Edit {
                         connections.get_or_insert_with(|| Connections::new(&self.project, before)).connect(net, pin, point);
                     }
                     let other = self.resolve(anchor)?;
-                    self.merge(other, pin)?;
+                    self.attach(other, pin, point)?;
                     query.invalidate();
                     mutated = true;
                 }
@@ -453,6 +454,7 @@ impl Edit {
         if let Some(connections) = connections {
             connections.review(landing)?;
         }
+        self.connect_moved_hierarchy(before)?;
         let moved_ends: Vec<_> = super::junction_changes(&before.junctions, &self.project.junctions)
             .into_iter()
             .filter(|(id, _)| !self.held.contains(id))
@@ -925,6 +927,13 @@ impl Edit {
             self.preferred.insert(ordinal);
         }
         Ok(node)
+    }
+
+    /// Connect `pin` to the wire end `end` that it meets at `at`. A net label or hierarchical label
+    /// there already connects the pin by touching it, so the wire keeps that end. Any other end
+    /// is merged, which refuses a second fixed identity: a sheet pin does not connect by touch.
+    fn attach(&mut self, end: WireEndpoint, pin: WireEndpoint, at: Point) -> Result<(), CommandError> {
+        if matches!(end, WireEndpoint::NetLabel(_) | WireEndpoint::Label(_)) { self.attachments.check(at) } else { self.merge(end, pin).map(|_| ()) }
     }
 
     /// Merge coincident identities, retaining a pin over a junction and otherwise the older
@@ -1517,6 +1526,7 @@ impl Project {
         if before.symbols.iter().flat_map(|s| s.terminals()).eq(next.symbols.iter().flat_map(|s| s.terminals()))
             && before.wires.iter().map(|w| (w.ordinal, w.endpoints)).eq(next.wires.iter().map(|w| (w.ordinal, w.endpoints)))
             && !moved_route_meets_marker(before, &next, &touched)
+            && marker_contacts(before) == marker_contacts(&next)
         {
             next.sheet_mut().connectivity = before.connectivity.clone();
         }
@@ -1604,7 +1614,8 @@ impl Project {
         }
         let mut edit = Edit::new(self, revision);
         edit.pose_symbol(index, to, rotation, mirrored)?;
-        edit.project = edit.project.kept_anchor_routes(self)?;
+        edit.project = edit.project.carried_labels(self)?.kept_anchor_routes(self)?;
+        edit.keep_label_contacts(self, auto_heal)?;
         // Only a new orientation can swap pins along their wires, so a plain drag skips this pass.
         // It runs before healing, which would merge collinear runs and hide the overlap.
         if turned {
@@ -1618,6 +1629,7 @@ impl Project {
         };
         let moved = posed.healed(self, revision, healing)?;
         moved.check_followed_wires(self, &BTreeSet::new(), healing.landing)?;
+        moved.review_carried_labels(self, &BTreeSet::new(), healing.landing)?;
         Ok(moved)
     }
 }
@@ -1640,6 +1652,25 @@ impl crate::Session {
 
 #[cfg(test)]
 mod tests;
+
+/// Every pair of a wire marker, such as a net label, and a pin, sheet pin, label or other marker
+/// at the same point. These contacts join nets without a wire, so an edit that changes them
+/// needs a new graph even when every wire keeps its ends. Empty without markers.
+fn marker_contacts(project: &Project) -> BTreeSet<(WireEndpoint, WireEndpoint)> {
+    let mut markers: BTreeMap<(i64, i64), Vec<WireEndpoint>> = BTreeMap::new();
+    for (end, _, at, _) in project.wire_markers() {
+        markers.entry((at.x_nm, at.y_nm)).or_default().push(end);
+    }
+    if markers.is_empty() {
+        return BTreeSet::new();
+    }
+    let others = project.named_contact_endpoints().chain(project.wire_markers().map(|(end, _, at, _)| (end, at)));
+    others
+        .filter_map(|(end, at)| markers.get(&(at.x_nm, at.y_nm)).map(|here| (end, here)))
+        .flat_map(|(end, here)| here.iter().map(move |marker| (*marker, end)))
+        .filter(|(marker, end)| marker != end)
+        .collect()
+}
 
 /// Whether a `touched` wire, by ordinal, whose route `next` changed passes a wire marker, such
 /// as a net label, before or after the edit. A marker joins a route wherever the route lies, not

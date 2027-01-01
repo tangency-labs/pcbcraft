@@ -2,7 +2,7 @@
 
 A footprint's default reference sits above its pads and silkscreen outline in
 the footprint's own frame. After a part is rotated or placed in a dense row, that
-spot can land on a neighbour's pads or another reference. **Tidy Reference
+spot can land on a neighbour's pads, an open via or another reference. **Tidy Reference
 Text** moves such references to a clear side of their footprint in one undo
 step.
 
@@ -19,12 +19,18 @@ list. Each selected footprint is handled in turn:
 
 A position is clear when the text's inked box keeps the silkscreen pad
 clearance from every pad on its side of the board, including through-hole pads
-and the footprint's own pads, does not overlap another reference on that side,
+and the footprint's own pads, and from every via that is open in the solder mask
+on that side, does not overlap another reference on that side,
 and lies inside the board outline without crossing it. The outline is the
 one DRC and fabrication use, so concave notches, drawn cut-outs and cut-outs
 that footprints carry count as off the board. Open outline paths block a
 position that crosses them but never decide which side is inside. A board
 without an outline has no edge to check.
+
+Vias under solder mask don't block a position, and DRC has no finding for them
+either. That includes vias with no [protection](via-protection.md) set, neither
+on the via nor as the board default. Run the command again after opening vias
+that references sit on.
 
 The chosen position is saved as the footprint's reference offset, the same
 value that dragging the reference or `pcb.set_footprint_reference_offset`
