@@ -78,6 +78,23 @@ fn a_click_picks_the_target_and_it_stays() {
     assert_eq!(h.state().session.revision(), revision);
 }
 
+/// A click picks the track it was released on, also when the pointer has moved onto another track
+/// before the frame is drawn.
+#[test]
+fn a_click_picks_where_it_was_released() {
+    let (mut h, near, far) = two_tracks();
+    hover(&mut h, p(4_000_000, 1_000_000));
+    h.key_press(Key::Num7);
+    h.run_steps(4);
+    let (pos, next) = (at(&h, p(4_000_000, 0)), at(&h, p(4_000_000, 2_000_000)));
+    h.hover_at(pos);
+    h.run_steps(4);
+    let button = |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+    h.input_mut().events.extend([button(true), button(false), egui::Event::PointerMoved(next)]);
+    h.run_steps(4);
+    assert_eq!(on(&h).0, [near], "not {far}");
+}
+
 /// 7 over a track makes it the target at once.
 #[test]
 fn seven_over_a_track_picks_it() {
