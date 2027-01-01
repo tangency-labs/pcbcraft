@@ -32,7 +32,7 @@ use crate::board::{
     clearance::{ClearanceQuery, ObjectKind, ObstacleId, Overlay},
     drc,
     footprint_rule_area::Restriction,
-    geometry::{Contour, continues_straight, point_distance},
+    geometry::{Contour, continues_straight, proximity_interval},
     route::{Posture, elbow},
     work::{Source, yield_unit},
 };
@@ -237,22 +237,24 @@ fn segments_intersect_or_touch(a: Point, b: Point, c: Point, d: Point) -> bool {
     point_on_segment(c, a, b) || point_on_segment(d, a, b) || point_on_segment(a, c, d) || point_on_segment(b, c, d)
 }
 
-/// Where round-ended copper along `a`–`b` and `c`–`d` is in contact when centerlines within
-/// `reach` of each other touch: each segment end within `reach` of the other segment, and the
-/// point where the centerlines cross. Empty when the copper is apart, because the shortest
-/// distance between segments that do not cross is always at an end of one of them.
-fn contact_points(a: Point, b: Point, c: Point, d: Point, reach: f64) -> Vec<[f64; 2]> {
-    let mut points: Vec<[f64; 2]> = [(a, c, d), (b, c, d), (c, a, b), (d, a, b)]
-        .into_iter()
-        .filter(|&(end, from, to)| point_distance(end, from, to) <= reach)
-        .map(|(end, ..)| [end.x_nm as f64, end.y_nm as f64])
-        .collect();
-    let (from, to) = (cross_i128(a, b, c), cross_i128(a, b, d));
-    if from != to && segments_intersect_or_touch(a, b, c, d) {
-        let along = from as f64 / (from - to) as f64;
-        points.push([c.x_nm as f64 + (d.x_nm - c.x_nm) as f64 * along, c.y_nm as f64 + (d.y_nm - c.y_nm) as f64 * along]);
+/// Whether the entire span of `line` within copper reach of `other` lies at retained chain ends.
+/// The expanded capsule cuts out one interval. Trim it from either side with the at most two
+/// eligible end discs; a gap between them is forbidden even if both tips are inside. The probe
+/// already found contact, so an indeterminate interval cannot authorize the shortcut.
+fn contact_at_ends(line: [Point; 2], other: [Point; 2], reach: f64, ends: &[Point]) -> bool {
+    let Some((mut lo, mut hi)) = proximity_interval(line, other, reach) else { return false };
+    for &end in ends {
+        let Some((start, stop)) = proximity_interval(line, [end, end], reach + LENGTH_EPS_NM) else { continue };
+        if start <= lo && stop >= hi {
+            return true;
+        }
+        if start <= lo {
+            lo = lo.max(stop);
+        } else if stop >= hi {
+            hi = hi.min(start);
+        }
     }
-    points
+    false
 }
 
 /// Stable bottom-up merge sort yielding every `WORK_CHUNK` comparisons/writes so large
@@ -742,9 +744,8 @@ impl<'a> GlossContext<'a> {
     /// Whether a single posture leg `a`–`b` satisfies footprint rule areas (`Restriction::Tracks`),
     /// clearance, hole-to-copper spacing, net isolation, and board outline edge clearance against
     /// the current overlay. Copper already connected to `chain` may touch the leg only if it also
-    /// touches an end of the chain, because any other contact can close a loop. For a track, every
-    /// one of its [`contact_points`] with the leg must also be within both half widths of an end
-    /// that the track itself touches. Being near an end that the track misses is not enough.
+    /// touches an end of the chain, because any other contact can close a loop. For a track, check
+    /// both centerlines' full contact spans against only the ends that the track itself touches.
     async fn leg_clear(&self, chain: &Chain, first_src: usize, chain_island: usize, a: Point, b: Point) -> Result<bool, CommandError> {
         let (layer, half) = (chain.layer, chain.width_nm as f64 / 2.);
         if !Posture::Diagonal.allows(a, b) {
@@ -779,10 +780,9 @@ impl<'a> GlossContext<'a> {
                 }
                 // An oval pad has a centerline too, but it is judged whole like other pads.
                 let is_track = object.kind == ObjectKind::Track || matches!(decision.obstacle, ObstacleId::Added(_));
-                if let Some([start, end]) = object.contour.track_centerline().filter(|_| is_track) {
+                if let Some(track) = object.contour.track_centerline().filter(|_| is_track) {
                     let reach = half + object.contour.radius;
-                    let away = |[x, y]: [f64; 2]| ends.iter().all(|end| (x - end.x_nm as f64).hypot(y - end.y_nm as f64) > reach);
-                    if contact_points(a, b, start, end, reach).into_iter().any(away) {
+                    if !contact_at_ends([a, b], track, reach, &ends) || !contact_at_ends(track, [a, b], reach, &ends) {
                         return Ok(false);
                     }
                 }

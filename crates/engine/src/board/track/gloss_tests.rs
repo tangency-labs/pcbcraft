@@ -1511,19 +1511,50 @@ fn gloss_does_not_touch_a_connected_track_that_passes_a_chain_end() {
 #[test]
 fn gloss_does_not_touch_a_branch_from_one_chain_end_near_the_other() {
     let (start, end) = (at(0, 50 * MM + 150_000), at(10 * MM, 50 * MM));
-    let mut s = tests::routed_fixture();
-    set_clearance(&mut s, 20_000);
-    let front = tests::copper_layers(&s)[0];
-    add(&mut s, front, DEFAULT_WIDTH_NM, &[start, at(0, 40 * MM), at(10 * MM, 40 * MM), end]);
-    let selected = all_tracks(&s);
-    // This branch passes `end` at 0.3 mm. The elbow corner near `end` would come within 0.15 mm.
-    add(&mut s, front, DEFAULT_WIDTH_NM, &[start, at(20 * MM, 50 * MM + 450_000)]);
-    let branch = all_tracks(&s).into_iter().find(|id| !selected.contains(id)).unwrap();
+    // The shallow branch passes `end` at 0.3 mm and the corner near `end` at 0.15 mm. Even the
+    // elbow near `start` would overlap it for more than 6 mm along y = 50 mm. The steep branch
+    // leaves the same start elbow clear beyond the retained end contact.
+    for (tip, allow_start) in [(at(20 * MM, 50 * MM + 450_000), false), (at(20 * MM, 90 * MM + 150_000), true)] {
+        let mut s = tests::routed_fixture();
+        set_clearance(&mut s, 20_000);
+        let front = tests::copper_layers(&s)[0];
+        add(&mut s, front, DEFAULT_WIDTH_NM, &[start, at(0, 40 * MM), at(10 * MM, 40 * MM), end]);
+        let selected = all_tracks(&s);
+        add(&mut s, front, DEFAULT_WIDTH_NM, &[start, tip]);
+        let branch = all_tracks(&s).into_iter().find(|id| !selected.contains(id)).unwrap();
 
-    gloss(&mut s, &selected, "strong", false);
-    let tracks = tests::view(&s).tracks().to_vec();
-    let has_corner = |corner: Point| tracks.iter().any(|track| track.id != branch && (track.start == corner || track.end == corner));
-    assert!(!has_corner(at(10 * MM - 150_000, 50 * MM + 150_000)), "{tracks:?}");
-    // The elbow with its corner at the end the branch starts from stays allowed.
-    assert!(has_corner(at(150_000, 50 * MM)), "{tracks:?}");
+        gloss(&mut s, &selected, "strong", false);
+        let tracks = tests::view(&s).tracks().to_vec();
+        let has_corner = |corner: Point| tracks.iter().any(|track| track.id != branch && (track.start == corner || track.end == corner));
+        assert!(!has_corner(at(10 * MM - 150_000, 50 * MM + 150_000)), "{tracks:?}");
+        assert_eq!(has_corner(at(150_000, 50 * MM)), allow_start, "{tracks:?}");
+    }
+}
+
+/// A track spanning both chain ends must not be covered by the shortcut, even when the
+/// centerlines are parallel and all four tips lie inside the two retained end contacts.
+#[test]
+fn gloss_keeps_the_gap_between_two_end_contacts() {
+    let (start, end) = (at(0, 50 * MM), at(10 * MM, 50 * MM));
+    for offset in [Some(100_000), Some(0), None] {
+        let mut s = tests::routed_fixture();
+        let front = tests::copper_layers(&s)[0];
+        add(&mut s, front, DEFAULT_WIDTH_NM, &[start, at(0, 60 * MM), at(10 * MM, 60 * MM), end]);
+        let selected = all_tracks(&s);
+        if let Some(dy) = offset {
+            let y = start.y_nm - dy;
+            add(&mut s, front, DEFAULT_WIDTH_NM, &[at(0, y), at(10 * MM, y)]);
+        } else {
+            // Separate outgoing tracks touch only at the retained ends.
+            add(&mut s, front, DEFAULT_WIDTH_NM, &[start, at(-2 * MM, 50 * MM)]);
+            add(&mut s, front, DEFAULT_WIDTH_NM, &[end, at(12 * MM, 50 * MM)]);
+        }
+        let retained = |s: &Session| tests::view(s).tracks().iter().filter(|t| !selected.contains(&t.id)).cloned().collect::<Vec<_>>();
+        let before = retained(&s);
+        let preview = gloss(&mut s, &selected, "strong", true);
+        let report = gloss(&mut s, &selected, "strong", false);
+        assert_eq!(preview["length_after_nm"], report["length_after_nm"]);
+        assert_eq!(report["length_after_nm"] == 10 * MM, offset.is_none(), "{offset:?}: {report}");
+        assert_eq!(retained(&s), before);
+    }
 }
