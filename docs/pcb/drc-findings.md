@@ -84,7 +84,12 @@ Other implicit checks have no numeric pair:
 | `no_outline`, `ambiguous_outline`, `outside_board`, `courtyard_overlap` | `outline_presence`, `outline_nesting`, `board_containment`, `courtyard_separation` |
 | `silkscreen_unavailable`, `solder_mask_bridge`, `mask_sliver_unavailable` | `silkscreen_availability`, `mask_net_separation`, `sliver_availability` |
 | `decoupling_unavailable`, `rule_area`, `jumper_nets` | `decoupling_availability`, `rule_area_restriction`, `jumper_net_consistency` |
-| `matching_group_unchecked` | `matching_group_measurement` |
+| `matching_group_unchecked`, `rule_below_profile` | `matching_group_measurement`, `fabrication_profile_minimum` |
+
+When a `fabrication_profile` raises any board-level minimum, `design_check.below_profile`
+lists each raised minimum with its schema `field`, looser `rule_nm`, prior `rule_source`,
+stricter `profile_nm`, and the profile's `profile` UUID, `revision` and `entry`. Each entry
+also appears once as a `rule_below_profile` finding (not waivable).
 
 Pass an eligible finding back unchanged to [waive a finding](waivers.md). The
 waiver input schema is not the output schema: incomplete checks are not eligible,

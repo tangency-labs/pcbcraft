@@ -12714,7 +12714,8 @@
                 "matching_group_pair_skew",
                 "matching_group_unchecked",
                 "rule_area",
-                "jumper_nets"
+                "jumper_nets",
+                "rule_below_profile"
               ],
               "type": "string"
             },

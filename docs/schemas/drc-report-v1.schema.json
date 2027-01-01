@@ -108,7 +108,8 @@
         "decoupling_distance",
         "matching_group_length",
         "matching_group_pair_skew",
-        "matching_group_unchecked"
+        "matching_group_unchecked",
+        "rule_below_profile"
       ]
     },
     "finding": {
@@ -542,6 +543,15 @@
             "measure": false,
             "rule_index": false
           }
+        },
+        {
+          "properties": {
+            "kind": {"const": "rule_below_profile"},
+            "rule_id": {"const": "fabrication_profile_minimum"},
+            "rule_source": {"const": "implicit"},
+            "measure": false,
+            "rule_index": false
+          }
         }
       ]
     },
@@ -710,11 +720,42 @@
       "additionalProperties": false,
       "required": ["classes", "layers", "gap_nm", "length_nm"]
     },
+    "below_profile": {
+      "type": "object",
+      "properties": {
+        "field": {
+          "enum": [
+            "clearance_nm",
+            "min_track_width_nm",
+            "edge_clearance_nm",
+            "min_via_diameter_nm",
+            "min_annular_ring_nm"
+          ]
+        },
+        "rule_nm": {"type": "integer", "minimum": 0},
+        "rule_source": {"$ref": "#/$defs/source"},
+        "profile_nm": {"type": "integer", "minimum": 0},
+        "profile": {"type": "string", "format": "uuid"},
+        "revision": {"type": "integer", "minimum": 1},
+        "entry": {
+          "enum": [
+            "copper.min_copper_spacing_nm",
+            "copper.min_trace_width_nm",
+            "copper.copper_to_edge_clearance_nm",
+            "holes.min_via_land_diameter_nm",
+            "holes.min_annular_ring_nm"
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": ["field", "rule_nm", "rule_source", "profile_nm", "profile", "revision", "entry"]
+    },
     "report": {
       "type": "object",
       "properties": {
         "rules": {"$ref": "#/$defs/rules"},
         "sources": {"$ref": "#/$defs/sources"},
+        "below_profile": {"type": "array", "items": {"$ref": "#/$defs/below_profile"}, "minItems": 1, "maxItems": 5},
         "class_rules": {
           "type": "object",
           "properties": {"objects": {"type": "object"}, "policies": {"type": "array", "items": {"type": "object"}}},
@@ -778,7 +819,8 @@
             "decoupling_distance": {"type": "integer", "minimum": 0},
             "matching_group_length": {"type": "integer", "minimum": 0},
             "matching_group_pair_skew": {"type": "integer", "minimum": 0},
-            "matching_group_unchecked": {"type": "integer", "minimum": 0}
+            "matching_group_unchecked": {"type": "integer", "minimum": 0},
+            "rule_below_profile": {"type": "integer", "minimum": 0}
           },
           "additionalProperties": false
         },

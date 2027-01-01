@@ -245,6 +245,17 @@ for that check only. The stricter value wins. For each minimum the profile raise
 gives the profile ID, revision and entry. Nothing is saved. To check the profile alone,
 without the board rules, use [`pcb.check_capability`](../manufacturing/fabrication-profile-check.md).
 
+Each minimum the profile raises is also reported once as a `rule_below_profile` finding,
+however many objects the stricter value catches, for example "Board rule 0.080 mm for copper
+clearance is below the profile minimum 0.090 mm (copper.min_copper_spacing_nm)". The finding
+names no object and has no place on the board. The message says whether the looser value is a
+built-in default, the board's saved rule or a value given in the same request. The report's
+`below_profile` list gives the same rules as data: `field`, `rule_nm`, `rule_source`,
+`profile_nm`, `profile`, `revision` and `entry`. Objects are still reported against the stricter
+value. A profile minimum equal to or looser than the rule adds nothing, and a check without a
+profile reports as before. Net-class minimums are not compared with the profile. The GUI check
+does not pass a profile yet, so these findings come from `pcb.check_design` only.
+
 Omitting dimensions from `pcb.add_tracks` or `pcb.add_via` uses the corresponding
 board preferences, including layer-change vias, unless the starting contact has
 applicable class preferences. The GUI initializes its sizes from those same

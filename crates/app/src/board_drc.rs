@@ -105,7 +105,8 @@ impl Identity {
             | Kind::UnconnectedUnavailable
             | Kind::SilkscreenUnavailable
             | Kind::MaskSliverUnavailable
-            | Kind::DecouplingUnavailable => Some(row.message.clone()),
+            | Kind::DecouplingUnavailable
+            | Kind::RuleBelowProfile => Some(row.message.clone()),
             Kind::AnnularRing => row.message.split_once(" annular ring").map(|(subject, _)| subject.to_owned()),
             _ => None,
         };
@@ -390,6 +391,7 @@ pub(super) fn label(kind: Kind) -> &'static str {
         Kind::MatchingGroupUnchecked => "Matching group not checked",
         Kind::RuleArea => "Rule area",
         Kind::JumperNets => "Jumper joins nets",
+        Kind::RuleBelowProfile => "Rule looser than profile",
     }
 }
 
@@ -1990,6 +1992,7 @@ mod tests {
         assert_eq!(label(Kind::PlatedSlotWidth), "Plated slot width");
         assert_eq!(label(Kind::NonPlatedDrill), "Non-plated drill");
         assert_eq!(label(Kind::NonPlatedSlotWidth), "Non-plated slot width");
+        assert_eq!(label(Kind::RuleBelowProfile), "Rule looser than profile");
     }
 
     /// Check the label, focus pad addresses and marker before and after baseline initialization.
