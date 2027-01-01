@@ -24,10 +24,9 @@ fn node_points(topology: &mut Topology, edges: &[PathEdge]) -> BTreeMap<usize, V
     for &(from, to, original) in edges {
         let Some((raw_from, raw_to)) = topology.edges.get(original).map(|edge| (edge.from, edge.to)) else { continue };
         for (node, raw) in [(from, raw_from), (to, raw_to)] {
-            if !points.contains_key(&node) {
-                let at = junctions.get(&topology.junction(raw)).map(|at| at.iter().map(|(_, point)| *point).collect()).unwrap_or_default();
-                points.insert(node, at);
-            }
+            points
+                .entry(node)
+                .or_insert_with(|| junctions.get(&topology.junction(raw)).map(|at| at.iter().map(|(_, point)| *point).collect()).unwrap_or_default());
         }
     }
     points
