@@ -130,7 +130,7 @@ fn ball_grid_array_at_the_pad_and_terminal_limits_places_saves_and_reopens() {
     assert_eq!(baseline.components.values().map(|component| component.terminals.len()).sum::<usize>(), MAX_TERMINALS);
     let board = project.board_view(project.board_target().unwrap()).unwrap();
     let view = board.footprints().next().unwrap();
-    let inspect = project.board.footprints()[0].inspect(&project);
+    let inspect = project.board.footprints()[0].inspect_with_catalog(&project, None);
     let pins = inspect["pins"].as_array().unwrap();
     let accepted_nets = baseline.terminal_net_index();
     assert_eq!(view.pads.len(), MAX_PADS);

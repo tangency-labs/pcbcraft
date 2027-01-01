@@ -648,6 +648,29 @@ fn schematic_cases(coverage: &mut Coverage) {
             ("library.review_package_map", Payload("packages"), json!({"record":review_part,"package":"0402"})),
             ("library.search", Read, json!({"kind":"symbol","query":"resistor"})),
             (
+                "model.align_auto",
+                Read,
+                json!({
+                    "model_bounds":{"min_nm":{"x_nm":-1_000_000,"y_nm":-500_000,"z_nm":200_000},"max_nm":{"x_nm":1_000_000,"y_nm":500_000,"z_nm":1_200_000}},
+                    "footprint_bounds":{"min_x_nm":-1_000_000,"max_x_nm":1_000_000,"min_y_nm":-500_000,"max_y_nm":500_000},
+                    "dry_run":true
+                }),
+            ),
+            (
+                "model.align_face",
+                Read,
+                json!({"point_nm":{"x_nm":0,"y_nm":0,"z_nm":500_000},"normal":[0.0,0.0,-1.0],"dry_run":true}),
+            ),
+            (
+                "model.align_two_points",
+                Read,
+                json!({
+                    "model_points":[{"x_nm":0,"y_nm":0,"z_nm":0},{"x_nm":1_000_000,"y_nm":0,"z_nm":0}],
+                    "target_points":[{"x_nm":0,"y_nm":0,"z_nm":0},{"x_nm":0,"y_nm":1_000_000,"z_nm":0}],
+                    "dry_run":true
+                }),
+            ),
+            (
                 "net_classes.create",
                 Allocate(&[&["/project/net_classes/definitions/0/id"]]),
                 json!({"name":"Logic","rules":{"clearance_nm":450_000},"expected_revision":null}),

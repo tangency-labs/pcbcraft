@@ -800,6 +800,30 @@ fn component_pose_composes_in_the_documented_order() {
     let quarter = component_pose(at, 270, false, 1_000_000, &Transform::IDENTITY);
     assert_eq!(quarter.axes, [[0.0, -1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]]);
     assert_eq!(quarter.translation_nm, [5_000_000, -2_000_000, 0]);
+
+    // Required Scope 114 fixture: offset (1, 2, 0.5) mm + 90 deg Z on bottom at (10, 10) mm
+    // rotated 180 deg, verified within 1 nm with and without Y-up + origin_offset SourceFrame.
+    let alignment = pcbcraft_engine::library::parts::Alignment {
+        offset: Some(pcbcraft_engine::library::parts::PointNm { x_nm: 1_000_000, y_nm: 2_000_000, z_nm: 500_000 }),
+        rotation_mdeg: Some(pcbcraft_engine::library::parts::RotationMdeg { x: 0, y: 0, z: 90_000 }),
+    };
+    let bottom_at = Point { x_nm: 10_000_000, y_nm: 10_000_000 };
+    let local = pcbcraft_engine::board::model_pose::model_to_footprint_transform(Some(&alignment), None);
+    let composed = component_pose(bottom_at, 180, true, 1_600_000, &local);
+    assert_near(
+        &composed,
+        &Transform { axes: [[0.0, -1.0, 0.0], [-1.0, 0.0, 0.0], [0.0, 0.0, -1.0]], translation_nm: [11_000_000, -12_000_000, -2_100_000] },
+    );
+    let sf = pcbcraft_engine::library::parts::SourceFrame {
+        up_axis: Some(pcbcraft_engine::library::parts::UpAxis::Y),
+        origin_offset: Some(pcbcraft_engine::library::parts::PointNm { x_nm: 100_000, y_nm: -200_000, z_nm: -350_000 }),
+    };
+    let local = pcbcraft_engine::board::model_pose::model_to_footprint_transform(Some(&alignment), Some(&sf));
+    let composed_sf = component_pose(bottom_at, 180, true, 1_600_000, &local);
+    assert_near(
+        &composed_sf,
+        &Transform { axes: [[0.0, -1.0, 0.0], [0.0, 0.0, -1.0], [1.0, 0.0, 0.0]], translation_nm: [11_200_000, -12_100_000, -1_750_000] },
+    );
 }
 
 /// Display preserves the round void on both caps and in the artwork clipping region.

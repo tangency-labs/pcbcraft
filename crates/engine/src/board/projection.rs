@@ -45,8 +45,8 @@ impl BoardProjection {
 
 /// Inspect the placed footprints of the project's sole physical board in document order.
 /// Both board views use these records, so they are identical wherever both appear.
-pub(crate) fn placed_footprints(project: &Project) -> Vec<Value> {
-    project.board.footprints().iter().map(|footprint| footprint.inspect(project)).collect()
+pub(crate) fn placed_footprints(project: &Project, catalog: &crate::library::sources::Catalog) -> Vec<Value> {
+    project.board.footprints().iter().map(|footprint| footprint.inspect_with_catalog(project, Some(catalog))).collect()
 }
 
 #[cfg(test)]

@@ -361,6 +361,7 @@ impl PcbApp {
         let mut outline_corners_pick: Option<crate::board_outline_corners::OpenRequest> = None;
         let mut decoupling_edit: Option<serde_json::Value> = None;
         let (properties, collapse, close) = if !state.properties_panel_hidden {
+            let catalog = self.session.libraries();
             self.views.active.panels[crate::workspace_panels::PROPERTIES].show_dismissible(
                 ui,
                 host.with("properties"),
@@ -623,6 +624,13 @@ impl PcbApp {
                             mark_property_edit(ui);
                         }
                         decoupling_edit = outcome.edit;
+                        // Keep editable constraints above the variable-length, read-only model report.
+                        if let Some(model) = target.footprint_model(&footprint.id, Some(catalog)) {
+                            let handle = format!("footprint_transform:{}:{}", view_id.0, footprint.id);
+                            egui::Grid::new("footprint_model").num_columns(2).show(ui, |ui| {
+                                properties::footprint_model_rows(ui, &model, model.world_pose.as_ref(), unit, &handle);
+                            });
+                        }
                     }
                     if selected.is_empty()
                         && let Some(via) = properties::sole_via(target, &state.tracks.selected)

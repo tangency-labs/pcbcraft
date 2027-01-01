@@ -81,8 +81,16 @@ impl LiveEditor<'_> {
         if let Some(reason) = app.library_sources.command_refusal(command) {
             return Some((reason.into(), None));
         }
-        // Footprint apply is a PCB command, not a member of the `library.*` family.
-        if is_footprint_revision(command) && (app.library_sources.mutating() || app.library_sources.installing()) {
+        // Footprint apply and 3D model alignment read library sources outside the `library.*` family.
+        if (is_footprint_revision(command)
+            || matches!(
+                command,
+                pcbcraft_engine::library::model_align::ALIGN_FACE
+                    | pcbcraft_engine::library::model_align::ALIGN_TWO_POINTS
+                    | pcbcraft_engine::library::model_align::ALIGN_AUTO
+            ))
+            && (app.library_sources.mutating() || app.library_sources.installing())
+        {
             return Some(("Finish the current library folder operation before changing its sources or editors".into(), None));
         }
         if app.library_editors.publisher.busy()

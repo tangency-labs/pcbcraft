@@ -44,19 +44,32 @@ struct Cursor {
     routed_sha256: Option<[u8; 32]>,
 }
 
+/// Compare library catalog snapshots by pointer identity rather than inner `()` value.
+#[derive(Clone, Debug)]
+struct CatalogIdentity(Arc<()>);
+
+impl PartialEq for CatalogIdentity {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for CatalogIdentity {}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct SummaryKey {
     opening: Uuid,
     revision: u64,
     update_plan_token: Option<Uuid>,
     ready_fill: Option<crate::board::fill::SlotStamp>,
+    catalog_identity: CatalogIdentity,
     can_undo: bool,
     can_redo: bool,
 }
 
 /// One disposable serialized project summary for paged `kind: "summary"` reads.
 /// Never retained by authored history snapshots; rebuilt when the opening, revision,
-/// ready zone fill, board-update preview or undo/redo availability changes.
+/// ready zone fill, board-update preview, library catalog or undo/redo availability changes.
 #[derive(Debug)]
 pub(crate) struct CachedSummary {
     key: SummaryKey,
@@ -164,7 +177,7 @@ impl Session {
     }
 
     /// Return the cached compact JSON bytes and SHA-256 of [`Self::inspect`] for the current
-    /// opening, revision, ready fill, board-update preview and undo/redo availability.
+    /// opening, revision, ready fill, board-update preview, library catalog and undo/redo availability.
     fn cached_summary(&self, opening: Uuid) -> Result<(Arc<[u8]>, [u8; 32]), CommandError> {
         use crate::board::fill::FillObservation;
 
@@ -180,6 +193,7 @@ impl Session {
             opening,
             revision: self.revision(),
             update_plan_token: self.board_update_plan_token(),
+            catalog_identity: CatalogIdentity(self.libraries.cache_identity()),
             can_undo: !self.undo.is_empty(),
             can_redo: !self.redo.is_empty(),
         };
@@ -461,5 +475,107 @@ mod tests {
         let size = json!(value.to_string()).to_string().len() - 2;
         assert_eq!(escaped_size(&value, size), Some(size));
         assert_eq!(escaped_size(&value, size - 1), None);
+    }
+
+    /// Changing library sources updates linked footprint model metadata at fixed revision,
+    /// so the summary cache must rebuild when the library catalog identity changes.
+    #[test]
+    fn summary_cache_invalidates_when_library_catalog_changes() -> Result<(), CommandError> {
+        use crate::{
+            board::footprint_assets::default_step,
+            library::{
+                parts::Reference,
+                sources::{Documents, Key, Kind as SourceKind, NativeSource},
+            },
+        };
+
+        let mut session = Session::default();
+        session.apply("project.new", &json!({"name": "Catalog summary", "create_board": true}))?;
+        let mut docs: Documents = [
+            ("library.json", include_str!("../../../examples/native-parts/library.json")),
+            ("symbols/resistor.json", include_str!("../../../examples/native-parts/symbols/resistor.json")),
+            ("footprints/resistor-0603.json", include_str!("../../../examples/native-parts/footprints/resistor-0603.json")),
+            ("categories/resistor.json", include_str!("../../../examples/native-parts/categories/resistor.json")),
+            ("parts/resistor.json", include_str!("../../../examples/native-parts/parts/resistor.json")),
+            ("manufacturer-parts/test-resistor.json", include_str!("../../../examples/native-parts/manufacturer-parts/test-resistor-100m.json")),
+        ]
+        .into_iter()
+        .map(|(p, t)| (p.into(), t.into()))
+        .collect();
+        let step = include_bytes!("../../geometry/tests/fixtures/step/box.step");
+        let sha = format!("{:x}", Sha256::digest(step));
+        docs.insert(
+            "models/resistor-box.json".into(),
+            json!({
+                "format": "pcbcraft-model/1",
+                "library": "parts-demo",
+                "id": "resistor-box",
+                "revision": 1,
+                "name": "Resistor Box",
+                "license": "CC0-1.0",
+                "source": {"kind": "original", "reference": "pcbcraft", "locator": "tests"},
+                "redistribution": "allowed",
+                "geometry": {"kind": "step", "sha256": sha, "size_bytes": step.len()}
+            })
+            .to_string(),
+        );
+        let source = Arc::new(NativeSource::load(&docs).unwrap());
+        session.install_library_source("native-parts", Arc::clone(&source))?;
+
+        let reference = Reference { library: "parts-demo".into(), id: "resistor".into(), revision: 1 };
+        let digest = crate::library::sources::part_digest(session.libraries.resolve_part(&reference).unwrap());
+        let rev = session.revision();
+        session.apply(
+            crate::part_instances::PLACE_PART,
+            &json!({
+                "library": "parts-demo",
+                "definition": "resistor",
+                "definition_revision": 1,
+                "package": "0603",
+                "definition_digest": digest,
+                "x_nm": 0,
+                "y_nm": 0,
+                "expected_revision": rev
+            }),
+        )?;
+        let comp = session.project().unwrap().components.values().next().unwrap().id();
+        let rev = session.revision();
+        session.apply(crate::PLACE_ASSIGNED_FOOTPRINT, &json!({"component": comp, "x_nm": 0, "y_nm": 0, "expected_revision": rev}))?;
+
+        // Attach a linked footprint default STEP record from the external source.
+        let model_key = Key { library: "parts-demo".into(), kind: SourceKind::Model, id: "resistor-box".into(), revision: 1 };
+        let record = session.libraries.item(&model_key).unwrap().model().unwrap();
+        let mut candidate = session.project().unwrap().clone();
+        let fp_key = candidate.board.footprints()[0].key().unwrap();
+        let mut fp_def = (**candidate.board.definitions.get(&fp_key).unwrap()).clone();
+        default_step::replace(&mut fp_def.assets, &mut fp_def.imported_body_models, Some((&record, None))).unwrap();
+        Arc::make_mut(&mut candidate.board).definitions.insert(fp_key, Arc::new(fp_def));
+        session.change(candidate)?;
+
+        let rev_before = session.revision();
+        let opening = session.inspection_opening.get_or_init(crate::fresh_id).clone()?;
+        let (bytes_resolved, sha_resolved) = session.cached_summary(opening)?;
+        let parsed_resolved: Value = serde_json::from_slice(&bytes_resolved).unwrap();
+        assert_eq!(parsed_resolved["project"]["board"]["footprints"][0]["model"]["binding"], "resolved");
+        assert_eq!(bytes_resolved.as_ref(), session.inspect().to_string().as_bytes());
+
+        // Removing the external source keeps revision unchanged but changes linked model metadata.
+        session.execute(crate::library::sources::REMOVE, &json!({"source": "native-parts"}))?;
+        assert_eq!(session.revision(), rev_before);
+        let (bytes_missing, sha_missing) = session.cached_summary(opening)?;
+        assert!(!Arc::ptr_eq(&bytes_resolved, &bytes_missing));
+        assert_ne!(sha_resolved, sha_missing);
+        let parsed_missing: Value = serde_json::from_slice(&bytes_missing).unwrap();
+        assert_eq!(parsed_missing["project"]["board"]["footprints"][0]["model"]["binding"], "record_missing");
+        assert_eq!(bytes_missing.as_ref(), session.inspect().to_string().as_bytes());
+
+        // Re-installing the source restores `resolved` without advancing revision.
+        session.install_library_source("native-parts", source)?;
+        assert_eq!(session.revision(), rev_before);
+        let (bytes_restored, sha_restored) = session.cached_summary(opening)?;
+        assert!(!Arc::ptr_eq(&bytes_missing, &bytes_restored));
+        assert_eq!(sha_restored, sha_resolved);
+        assert_eq!(bytes_restored.as_ref(), session.inspect().to_string().as_bytes());
+        Ok(())
     }
 }

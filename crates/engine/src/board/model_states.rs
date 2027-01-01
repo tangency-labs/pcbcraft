@@ -8,11 +8,12 @@
 //! STEP reader happen in [`Job::step`], one model per step, so a host runs them off the editor
 //! thread. The STEP verdict depends only on the exact bytes, so it is cached by SHA-256 for the
 //! session; library bytes are looked up again on every check, since installed libraries change.
+use super::model_pose::{PayloadFault, SelectedFootprintModel, embedded_payload, select_footprint_model};
 use super::work::{Progress, Source};
 use crate::{
     Command, CommandError, Param, Project, Session,
     library::{
-        parts::{Alignment, ModelBinding, ModelRecord, Redistribution, Reference, SourceFrame},
+        parts::{Alignment, ModelRecord, Redistribution, Reference, SourceFrame},
         sources::{Catalog, ModelAssetError},
     },
     part_instances::model_storage::ModelMode,
@@ -255,36 +256,6 @@ fn one_per_record(reads: Reads) -> Vec<PlacedModel> {
 }
 
 impl Project {
-    /// Group visible footprint bodies by digest while retaining each independent transform.
-    /// A native binding or explicitly selected library default takes precedence.
-    fn place_imported(&self, fp: &super::definition::FootprintDefinition, placement: ModelPlacement, reads: &mut Reads, row: &mut Row) {
-        for body in &fp.imported_body_models {
-            use super::footprint_assets::{MediaType, Storage};
-            if body.visible == Some(false) || body.opacity_ppm == Some(0) {
-                continue;
-            }
-            let Some(asset) = fp.assets.iter().find(|a| a.media_type == MediaType::Step && body.asset.as_ref() == Some(&a.id)) else { continue };
-            let embedded = asset.storage == Storage::Packaged;
-            let Some(bytes) = (if embedded { self.asset_payloads.get(&asset.path) } else { self.linked_steps.get(&asset.sha256) }) else {
-                // Keep readable siblings for previews, but mark the footprint incomplete for export.
-                row.state = State::GeometryUnavailable;
-                let source = if embedded { "embedded" } else { "linked" };
-                row.reason.get_or_insert_with(|| format!("{source} STEP body unavailable"));
-                continue;
-            };
-            let record = imported_record(asset, bytes.len() as u64);
-            row.mode = Some(if embedded { ModelMode::Embed } else { ModelMode::Link });
-            let group = reads.entry((DEFAULT, ModelGroupKey::new(&record, embedded))).or_insert_with(|| PlacedModel {
-                record: Arc::new(record),
-                bytes: if embedded { Bytes::Embedded(bytes.clone()) } else { Bytes::Linked(bytes.clone()) },
-                placements: Vec::new(),
-            });
-            let rotation_mdeg = body.rotation_mdeg.map(|r| crate::library::parts::RotationMdeg { x: r.x, y: r.y, z: r.z });
-            let alignment = Some(Alignment { offset: body.offset, rotation_mdeg });
-            group.placements.push(ModelPlacement { alignment, kicad_rotation: true, scale_ppm: body.scale_ppm, ..placement });
-        }
-    }
-
     /// External geometry verified for this session is never part of the saved archive.
     pub fn linked_step_bytes(&self, record: &ModelRecord) -> Option<Arc<[u8]>> {
         self.linked_steps.get(&record.geometry.sha256).filter(|bytes| bytes.len() as u64 == record.geometry.size_bytes).cloned()
@@ -352,7 +323,6 @@ impl Project {
             let owner = footprint.schematic_owner();
             // A footprint whose component was deleted keeps its owner and accepted reference
             // while it waits for a reviewed update; with no live component it is unbound.
-            let component = owner.and_then(|owner| self.components.get(&owner));
             let mut row = Row {
                 footprint: format!("footprint-{}", footprint.id),
                 component: owner.map(|owner| format!("component-{owner}")),
@@ -362,9 +332,6 @@ impl Project {
                 mode: None,
                 reason: None,
             };
-            let part =
-                component.and_then(|component| variant.and_then(|build| build.substitutions.get(&component.ordinal)).or(component.part.as_ref()));
-            let package = part.and_then(|part| part.resolved.definition.packages.get(part.package.as_ref()?));
             let placement = ModelPlacement {
                 row: rows.len(),
                 footprint: footprint.id,
@@ -375,49 +342,53 @@ impl Project {
                 scale_ppm: None,
                 kicad_rotation: false,
             };
-            let (record, alignment, embedded, rank) = match package.and_then(|p| p.model.as_ref()) {
-                Some(ModelBinding::NoBody {}) => {
+            let (record, alignment, embedded, rank) = match select_footprint_model(self, footprint, catalog, include_packaged, variant) {
+                SelectedFootprintModel::NoBody => {
                     row.state = State::NoBody;
                     rows.push(row);
                     continue;
                 }
-                Some(ModelBinding::Library { definition: model, alignment }) => {
-                    row.model = Some(model.clone());
-                    let Some(record) = part.and_then(|p| p.resolved.models.get(model)) else {
-                        row.state = State::RecordMissing;
-                        row.reason = Some("the project does not pin this model record".into());
-                        rows.push(row);
-                        continue;
-                    };
-                    let embedded = self.model_storage.mode(model) == ModelMode::Embed && record.redistribution == Redistribution::Allowed;
-                    (record.clone(), *alignment, embedded, ASSIGNED)
+                SelectedFootprintModel::Unbound => {
+                    rows.push(row);
+                    continue;
                 }
-                None => {
-                    let Some(fp) = footprint.key().and_then(|k| self.board.definitions.get(&k)) else {
-                        rows.push(row);
-                        continue;
-                    };
-                    let link = super::footprint_assets::default_step::read(&fp.assets, &fp.imported_body_models);
-                    if include_packaged && link.is_none() {
-                        self.place_imported(fp, placement, &mut reads, &mut row);
+                SelectedFootprintModel::RecordMissing { definition, mode, reason, .. } => {
+                    if catalog.is_none() && mode == Some(ModelMode::Link) {
                         rows.push(row);
                         continue;
                     }
-                    let (Some(link), Some(catalog)) = (link, catalog) else {
-                        rows.push(row);
-                        continue;
-                    };
-                    row.model = Some(link.model.clone());
-                    row.mode = Some(ModelMode::Link);
-                    match link.resolve(catalog) {
-                        Ok(record) => (record, link.alignment, false, DEFAULT),
-                        Err(reason) => {
-                            row.state = State::RecordMissing;
-                            row.reason = Some(reason);
-                            rows.push(row);
-                            continue;
-                        }
+                    row.model = Some(definition);
+                    row.mode = mode;
+                    row.state = State::RecordMissing;
+                    row.reason = Some(reason);
+                    rows.push(row);
+                    continue;
+                }
+                SelectedFootprintModel::Imported { bodies, unavailable_reason } => {
+                    for item in bodies {
+                        row.mode = Some(if item.embedded { ModelMode::Embed } else { ModelMode::Link });
+                        let group = reads.entry((DEFAULT, ModelGroupKey::new(&item.record, item.embedded))).or_insert_with(|| PlacedModel {
+                            record: item.record.clone(),
+                            bytes: if item.embedded { Bytes::Embedded(item.bytes.clone()) } else { Bytes::Linked(item.bytes.clone()) },
+                            placements: Vec::new(),
+                        });
+                        group.placements.push(ModelPlacement {
+                            alignment: item.alignment,
+                            kicad_rotation: true,
+                            scale_ppm: item.body.scale_ppm,
+                            ..placement
+                        });
                     }
+                    if let Some(reason) = unavailable_reason {
+                        row.state = State::GeometryUnavailable;
+                        row.reason = Some(reason);
+                    }
+                    rows.push(row);
+                    continue;
+                }
+                SelectedFootprintModel::Native { definition, record, alignment, embedded, assigned } => {
+                    row.model = Some(definition);
+                    (record, alignment, embedded, if assigned { ASSIGNED } else { DEFAULT })
                 }
             };
             row.mode = Some(if embedded { ModelMode::Embed } else { ModelMode::Link });
@@ -430,24 +401,14 @@ impl Project {
                 group.placements.push(ModelPlacement { alignment, ..placement });
             };
             if embedded {
-                let path = assets::model_asset_path(&record.geometry.sha256);
-                match self.asset_payloads.get(&path) {
-                    Some(bytes) if bytes.len() as u64 == record.geometry.size_bytes => {
-                        place(Bytes::Embedded(bytes.clone()));
-                    }
-                    // Another record with the same SHA-256 adopted these bytes; their size
-                    // differs from this record's, so only this record reports a mismatch.
-                    Some(bytes) => {
-                        row.state = State::HashMismatch;
-                        row.reason = Some(format!("{path} has {} bytes; the record says {}", bytes.len(), record.geometry.size_bytes));
-                    }
-                    None if self.rejected_model_assets.contains(&path) => {
-                        row.state = State::HashMismatch;
-                        row.reason = Some(format!("{path} differs from the record"));
-                    }
-                    None => {
-                        row.state = State::GeometryUnavailable;
-                        row.reason = Some(format!("the project does not carry {path}"));
+                match embedded_payload(self, &record) {
+                    Ok(bytes) => place(Bytes::Embedded(bytes.clone())),
+                    Err((fault, reason)) => {
+                        row.state = match fault {
+                            PayloadFault::GeometryUnavailable => State::GeometryUnavailable,
+                            PayloadFault::HashMismatch => State::HashMismatch,
+                        };
+                        row.reason = Some(reason);
                     }
                 }
             } else {

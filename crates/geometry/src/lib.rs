@@ -191,6 +191,42 @@ impl Transform {
         Transform { axes: Transform::IDENTITY.axes, translation_nm: offset_nm }
     }
 
+    /// `self · inner`: apply `inner` first, then `self`. The translation is rounded once to the
+    /// nearest nanometre.
+    pub fn compose(&self, inner: &Transform) -> Transform {
+        let axes = inner.axes.map(|v| self.apply_vector(v));
+        let moved = self.apply_vector(inner.translation_nm.map(|v| v as f64));
+        let mut translation_nm = [0; 3];
+        for ((t, m), o) in translation_nm.iter_mut().zip(moved).zip(self.translation_nm) {
+            *t = (m.round() as i64).saturating_add(o);
+        }
+        Transform { axes, translation_nm }
+    }
+
+    /// Transform a direction or vector `v` by this transform's linear part (`axes`).
+    pub fn apply_vector(&self, v: [f64; 3]) -> [f64; 3] {
+        let [x, y, z] = self.axes;
+        [0, 1, 2].map(|i| v[0] * x[i] + v[1] * y[i] + v[2] * z[i])
+    }
+
+    /// Transform a nanometre point `p` into the destination frame, rounding once to the nearest nm.
+    pub fn apply_point_nm(&self, point_nm: [i64; 3]) -> [i64; 3] {
+        let moved = self.apply_vector(point_nm.map(|v| v as f64));
+        let mut out = [0; 3];
+        for ((dst, m), o) in out.iter_mut().zip(moved).zip(self.translation_nm) {
+            *dst = (m.round() as i64).saturating_add(o);
+        }
+        out
+    }
+
+    /// Standard 4×4 column-vector homogeneous matrix in millimetres (`p' = M · p`), as used by
+    /// `docs/design/3d-model-records.md` and `board/1`.
+    pub fn matrix_4x4_mm(&self) -> [[f64; 4]; 4] {
+        let [x, y, z] = self.axes;
+        let t = self.translation_nm.map(|v| v as f64 * 1e-6);
+        [[x[0], y[0], z[0], t[0]], [x[1], y[1], z[1], t[1]], [x[2], y[2], z[2], t[2]], [0.0, 0.0, 0.0, 1.0]]
+    }
+
     /// The kernel's affine matrix in millimetres: rows 0 to 2 the axes, row 3 the translation,
     /// the fourth column `(0, 0, 0, 1)`.
     ///

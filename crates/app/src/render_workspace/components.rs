@@ -324,7 +324,7 @@ pub(super) fn corners(bounds: &Bounds) -> [Vec3; 8] {
 
 /// The reader has applied the source frame. Apply T · Rz · side · alignment
 /// in board/1 millimetres, then recenter exactly as for the substrate.
-fn pose(p: ModelPlacement, thickness: i64, center: Vec3) -> impl Fn(Vec3) -> Vec3 {
+pub(super) fn pose(p: ModelPlacement, thickness: i64, center: Vec3) -> impl Fn(Vec3) -> Vec3 {
     let mut alignment = crate::model_frame::alignment_transform(p.alignment);
     if p.kicad_rotation {
         // KiCad's Rz(-z) · Ry(-y) · Rx(-x) is the transpose of the native

@@ -188,7 +188,7 @@ fn excluded_desired_choices_survive_review_roundtrip_reset_and_unexclude() {
             .unwrap()
             .pending_removal
     );
-    assert_eq!(session.project().unwrap().board.footprints()[0].inspect(session.project().unwrap())["pending_removal"], true);
+    assert_eq!(session.project().unwrap().board.footprints()[0].inspect_with_catalog(session.project().unwrap(), None)["pending_removal"], true);
     assert_eq!(session.inspect()["project"]["board"]["pending_removals"], json!([format!("component-{id}")]));
     session.apply("edit.undo", &json!({})).unwrap();
     assert!(session.project().unwrap().component_is_board_eligible(id));

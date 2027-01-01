@@ -484,7 +484,7 @@ fn inspection_reports_displayed_primary_value_beside_stored_value() {
     assert_eq!((&inspected["symbols"][0]["value"], &inspected["symbols"][0]["display_value"]), (&json!("4700 Ohm"), &json!("4.7 kΩ")));
     let part = project.components().next().unwrap().inspect();
     assert_eq!((&part["value"], &part["display_value"]), (&json!("4700 Ohm"), &json!("4.7 kΩ")));
-    assert_eq!(project.board.footprints()[0].inspect(project)["display_value"], "4.7 kΩ");
+    assert_eq!(project.board.footprints()[0].inspect_with_catalog(project, None)["display_value"], "4.7 kΩ");
 }
 
 /// Every mapped land participates in accepted copper connectivity, including a terminal with no wire.
@@ -526,7 +526,7 @@ fn multipad_and_nc_packages_are_versioned_and_preserved_offline() {
         .collect::<std::collections::BTreeSet<_>>();
     assert_eq!(pads, std::collections::BTreeSet::from(["1".to_owned(), "3".to_owned()]));
     assert!(ratsnest.missing.is_empty());
-    let inspection = project.board.footprints()[0].inspect(&project);
+    let inspection = project.board.footprints()[0].inspect_with_catalog(&project, None);
     assert_eq!(inspection["pins"].as_array().unwrap().len(), 4);
     let nc = inspection["pins"].as_array().unwrap().iter().find(|pad| pad["unconnected"] == true).unwrap();
     assert!(nc["terminal"].is_null());

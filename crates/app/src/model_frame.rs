@@ -2,19 +2,8 @@
 use pcbcraft_engine::library::parts::{ModelRecord, UpAxis};
 use solidcore_record::Vec3;
 
-/// Use exactly the board viewer's local axes for the package editor.
-pub(crate) fn alignment_transform(alignment: Option<pcbcraft_engine::library::parts::Alignment>) -> pcbcraft_geometry::Transform {
-    let translation_nm = alignment.and_then(|a| a.offset).map_or([0; 3], |o| [o.x_nm, o.y_nm, o.z_nm]);
-    let rotation = alignment.and_then(|a| a.rotation_mdeg).unwrap_or_default();
-    let [(sx, cx), (sy, cy), (sz, cz)] = [rotation.x, rotation.y, rotation.z].map(|v| (f64::from(v) * 0.001).to_radians().sin_cos());
-    // Columns of Rx · Ry · Rz, the images of the model's basis vectors.
-    let axes = [
-        [cy * cz, cx * sz + sx * sy * cz, sx * sz - cx * sy * cz],
-        [-cy * sz, cx * cz - sx * sy * sz, sx * cz + cx * sy * sz],
-        [sy, -sx * cy, cx * cy],
-    ];
-    pcbcraft_geometry::Transform { axes, translation_nm }
-}
+/// Share local axes with footprint inspection and the package editor.
+pub(crate) use pcbcraft_engine::board::model_pose::alignment_transform;
 
 /// Apply F = T(offset) · Rx(+90°) for Y-up records, then convert nm to renderer millimetres.
 pub(crate) fn point([x, y, z]: [i64; 3], record: &ModelRecord) -> Vec3 {

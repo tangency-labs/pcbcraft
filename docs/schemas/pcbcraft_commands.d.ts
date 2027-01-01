@@ -1243,6 +1243,123 @@ export interface CommandSignatures {
       "length_nm": number;
     });
   }): unknown;
+  "model.align_auto"(options: {
+    "board"?: string;
+    "dry_run"?: boolean;
+    "expected_revision"?: number;
+    "footprint"?: string;
+    "footprint_bounds"?: {
+      "max_x_nm": number;
+      "max_y_nm": number;
+      "min_x_nm": number;
+      "min_y_nm": number;
+    };
+    "footprint_pin1_nm"?: {
+      "x_nm": number;
+      "y_nm": number;
+    };
+    "model"?: {
+      "id": string;
+      "library": string;
+      "revision": number;
+    };
+    "model_bounds"?: {
+      "max_nm": {
+        "x_nm": number;
+        "y_nm": number;
+        "z_nm": number;
+      };
+      "min_nm": {
+        "x_nm": number;
+        "y_nm": number;
+        "z_nm": number;
+      };
+    };
+    "model_pin1_nm"?: {
+      "x_nm": number;
+      "y_nm": number;
+      "z_nm": number;
+    };
+    "source_frame"?: {
+      "origin_offset"?: {
+        "x_nm": number;
+        "y_nm": number;
+        "z_nm": number;
+      };
+      "up_axis"?: "y";
+    };
+    "target_z_nm"?: number;
+  }): unknown;
+  "model.align_face"(options: {
+    "board"?: string;
+    "dry_run"?: boolean;
+    "expected_revision"?: number;
+    "face"?: (("model_min_z" | "model_max_z") | {
+      "pick": Array<number>;
+    });
+    "footprint"?: string;
+    "in_plane_rotation_mdeg"?: number;
+    "model_bounds"?: {
+      "max_nm": {
+        "x_nm": number;
+        "y_nm": number;
+        "z_nm": number;
+      };
+      "min_nm": {
+        "x_nm": number;
+        "y_nm": number;
+        "z_nm": number;
+      };
+    };
+    "normal"?: Array<number>;
+    "point_nm"?: {
+      "x_nm": number;
+      "y_nm": number;
+      "z_nm": number;
+    };
+    "source_frame"?: {
+      "origin_offset"?: {
+        "x_nm": number;
+        "y_nm": number;
+        "z_nm": number;
+      };
+      "up_axis"?: "y";
+    };
+    "target_normal"?: Array<number>;
+    "target_point_nm"?: {
+      "x_nm": number;
+      "y_nm": number;
+      "z_nm": number;
+    };
+    "target_z_nm"?: number;
+  }): unknown;
+  "model.align_two_points"(options: {
+    "anchor"?: ("midpoint" | "first");
+    "board"?: string;
+    "dry_run"?: boolean;
+    "expected_revision"?: number;
+    "footprint"?: string;
+    "model_points": Array<{
+      "x_nm": number;
+      "y_nm": number;
+      "z_nm": number;
+    }>;
+    "pads"?: Array<string>;
+    "source_frame"?: {
+      "origin_offset"?: {
+        "x_nm": number;
+        "y_nm": number;
+        "z_nm": number;
+      };
+      "up_axis"?: "y";
+    };
+    "target_points"?: Array<{
+      "x_nm": number;
+      "y_nm": number;
+      "z_nm": number;
+    }>;
+    "tolerance_nm"?: number;
+  }): unknown;
   "net_classes.create"(options: {
     "clearance_to"?: Record<string, number>;
     "expected_revision": number;

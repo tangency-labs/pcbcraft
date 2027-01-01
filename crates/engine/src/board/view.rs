@@ -1019,6 +1019,17 @@ impl<'a> BoardView<'a> {
         })
     }
 
+    /// Resolve one placed footprint's 3D model metadata and composed world pose without reading STEP bytes.
+    pub fn footprint_model(
+        self,
+        footprint_id: &str,
+        catalog: Option<&crate::library::sources::Catalog>,
+    ) -> Option<super::model_pose::ResolvedFootprintModel> {
+        let numeric = footprint_id.strip_prefix("footprint-")?.parse::<u64>().ok()?;
+        let footprint = self.project.board.footprints().iter().find(|f| f.id == numeric)?;
+        Some(super::model_pose::resolve_footprint_model(self.project, footprint, catalog))
+    }
+
     /// Inspect the same names used by physical pads and copper, with aliases and typed
     /// membership kept separate from presentation. Accepted history never follows pending edits.
     pub fn inspect_netlist(self) -> serde_json::Value {

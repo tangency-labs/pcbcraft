@@ -144,6 +144,30 @@ impl Work for pcbcraft_engine::board::model_states::Job {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+impl Work for pcbcraft_engine::library::model_align::Job {
+    type Output = Result<serde_json::Value, pcbcraft_engine::CommandError>;
+    type Source = pcbcraft_engine::library::model_align::Source;
+
+    fn source(&self) -> &Self::Source {
+        self.source()
+    }
+    fn progress(&self) -> CheckProgress {
+        self.progress()
+    }
+    /// Run STEP reading, hashing, parsing and draft calculation off the editor thread.
+    fn step(&mut self, _budget: usize) -> bool {
+        self.step()
+    }
+    /// Keep engine refusals in the completed output, distinct from worker failures.
+    fn take_output(&mut self) -> Result<Option<Self::Output>, String> {
+        Ok(self.take_result())
+    }
+    fn cancellation(&self) -> Option<std::sync::Arc<std::sync::atomic::AtomicBool>> {
+        Some(self.cancellation())
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 impl Work for pcbcraft_engine::board::impedance::RoutedImpedanceJob {
     type Output = pcbcraft_engine::board::impedance::RoutedImpedanceReport;
     type Source = CheckSource;
@@ -166,7 +190,6 @@ impl Work for pcbcraft_engine::board::impedance::RoutedImpedanceJob {
         Some(self.cancellation())
     }
 }
-
 impl Work for CheckJob {
     type Output = Report;
     type Source = CheckSource;

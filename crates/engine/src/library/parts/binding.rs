@@ -64,6 +64,18 @@ impl RotationMdeg {
         let [x, y, z] = [x, y, z].map(|radians| (radians.to_degrees() * 1000.0).round() as i64).map(|v| v.rem_euclid(360_000) as u32);
         Self { x, y, z }
     }
+
+    /// Rotation matrix `R(x, y, z) = Rx(x) · Ry(y) · Rz(z)` (intrinsic X, then Y, then Z;
+    /// column vectors = images of unit X, Y, Z).
+    pub fn to_axes(&self) -> [[f64; 3]; 3] {
+        let (sx, cx) = sin_cos_mdeg(self.x % FULL_TURN_MDEG);
+        let (sy, cy) = sin_cos_mdeg(self.y % FULL_TURN_MDEG);
+        let (sz, cz) = sin_cos_mdeg(self.z % FULL_TURN_MDEG);
+        let rx = pcbcraft_geometry::Transform { axes: [[1.0, 0.0, 0.0], [0.0, cx, sx], [0.0, -sx, cx]], translation_nm: [0; 3] };
+        let ry = pcbcraft_geometry::Transform { axes: [[cy, 0.0, -sy], [0.0, 1.0, 0.0], [sy, 0.0, cy]], translation_nm: [0; 3] };
+        let rz = pcbcraft_geometry::Transform { axes: [[cz, sz, 0.0], [-sz, cz, 0.0], [0.0, 0.0, 1.0]], translation_nm: [0; 3] };
+        rx.compose(&ry.compose(&rz)).axes
+    }
 }
 
 /// Sine and cosine of an angle in millidegrees, exact for quarter turns.
@@ -110,6 +122,14 @@ impl ModelBinding {
 }
 
 impl Alignment {
+    /// Convert this binding alignment into `A = T(offset) · R(rotation_mdeg)` in the footprint's
+    /// model frame.
+    pub fn to_transform(&self) -> pcbcraft_geometry::Transform {
+        let axes = self.rotation_mdeg.map_or(pcbcraft_geometry::Transform::IDENTITY.axes, |r| r.to_axes());
+        let translation_nm = self.offset.map_or([0; 3], |o| [o.x_nm, o.y_nm, o.z_nm]);
+        pcbcraft_geometry::Transform { axes, translation_nm }
+    }
+
     /// Build the canonical alignment from editor values: zero parts are omitted, and an alignment
     /// with neither part is `None`. Out-of-range values are refused, never clamped.
     pub fn new(offset: PointNm, rotation_mdeg: RotationMdeg) -> Result<Option<Self>, String> {

@@ -10,8 +10,8 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
+pub use pcbcraft_engine::board::model_pose::component_pose;
 use pcbcraft_engine::board::view::{BoardTarget, BoardView};
-use pcbcraft_engine::schematic::Point;
 use pcbcraft_geometry::{AssemblyPart, Body, GeometryError, Occurrence, Transform, write_step_assembly};
 
 use crate::BoardSolid;
@@ -271,48 +271,8 @@ pub fn occurrence_names<'a, 'b>(footprints: impl IntoIterator<Item = (&'a str, &
         .collect()
 }
 
-/// The pose of a model in the board/1 frame for a footprint at board `position`, turned
-/// `rotation` whole degrees counterclockwise as seen from the top, on the bottom side when
-/// `bottom`, on a board `thickness_nm` thick:
-///
-/// ```text
-/// P = T(x, −y, 0) · Rz(r) · S · A
-/// S = I                         on the top side
-/// S = T(0, 0, −t) · Ry(180°)    on the bottom side
-/// ```
-///
-/// `A` is `alignment`. A bottom part is turned over about Y, never mirrored, because the 2D
-/// bottom placement mirrors local X before the rotation. Quarter turns are exact.
-pub fn component_pose(position: Point, rotation: u16, bottom: bool, thickness_nm: i64, alignment: &Transform) -> Transform {
-    let (sin, cos) = match rotation % 360 {
-        0 => (0.0, 1.0),
-        90 => (1.0, 0.0),
-        180 => (0.0, -1.0),
-        270 => (-1.0, 0.0),
-        r => f64::from(r).to_radians().sin_cos(),
-    };
-    let turn =
-        Transform { axes: [[cos, sin, 0.0], [-sin, cos, 0.0], [0.0, 0.0, 1.0]], translation_nm: [position.x_nm, position.y_nm.saturating_neg(), 0] };
-    let side = if bottom {
-        Transform { axes: [[-1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, -1.0]], translation_nm: [0, 0, thickness_nm.saturating_neg()] }
-    } else {
-        Transform::IDENTITY
-    };
-    compose(&compose(&turn, &side), alignment)
-}
-
 /// `outer · inner`: `inner` first, then `outer`. The translation is rounded once to the nearest
 /// nanometre.
 pub fn compose(outer: &Transform, inner: &Transform) -> Transform {
-    let apply = |v: [f64; 3]| -> [f64; 3] {
-        let [x, y, z] = outer.axes;
-        [0, 1, 2].map(|i| v[0] * x[i] + v[1] * y[i] + v[2] * z[i])
-    };
-    let axes = inner.axes.map(apply);
-    let moved = apply(inner.translation_nm.map(|v| v as f64));
-    let mut translation_nm = [0; 3];
-    for ((t, m), o) in translation_nm.iter_mut().zip(moved).zip(outer.translation_nm) {
-        *t = (m.round() as i64).saturating_add(o);
-    }
-    Transform { axes, translation_nm }
+    outer.compose(inner)
 }

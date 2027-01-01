@@ -624,3 +624,172 @@ pub(crate) fn discard_zone_length(ui: &Ui, field: (&str, &str)) {
     let id = ui.scope_id().with(field);
     ui.data_mut(|data| data.remove::<LengthDraft>(id));
 }
+
+/// Format a 3D transform's composed origin (in display units) and X/Z basis axes.
+pub(crate) fn format_model_transform(tf: &pcbcraft_geometry::Transform, unit: units::Unit) -> String {
+    let [tx, ty, tz] = tf.translation_nm;
+    let [ax, _, az] = tf.axes;
+    let axis = |v: [f64; 3]| format!("({:.3}, {:.3}, {:.3})", clean_zero(v[0]), clean_zero(v[1]), clean_zero(v[2]));
+    format!("({}, {}, {}) · X {} · Z {}", units::label(tx, unit), units::label(ty, unit), units::label(tz, unit), axis(ax), axis(az))
+}
+
+/// Display axis components with magnitude below `1e-9` as positive zero.
+fn clean_zero(v: f64) -> f64 {
+    if v.abs() < 1e-9 { 0.0 } else { v }
+}
+
+/// Format a model record's `source_frame` metadata in display units.
+pub(crate) fn format_source_frame(sf: &pcbcraft_engine::library::parts::SourceFrame, unit: units::Unit) -> String {
+    let mut parts = Vec::new();
+    if sf.up_axis == Some(pcbcraft_engine::library::parts::UpAxis::Y) {
+        parts.push("Y-up".to_owned());
+    }
+    if let Some(o) = sf.origin_offset {
+        parts.push(format!("origin ({}, {}, {})", units::label(o.x_nm, unit), units::label(o.y_nm, unit), units::label(o.z_nm, unit)));
+    }
+    parts.join(", ")
+}
+
+/// Format a package binding's `alignment` metadata in display units and degrees.
+pub(crate) fn format_alignment(alignment: &pcbcraft_engine::library::parts::Alignment, unit: units::Unit) -> String {
+    let mut parts = Vec::new();
+    if let Some(o) = alignment.offset {
+        parts.push(format!("offset ({}, {}, {})", units::label(o.x_nm, unit), units::label(o.y_nm, unit), units::label(o.z_nm, unit)));
+    }
+    if let Some(r) = alignment.rotation_mdeg {
+        let deg = |mdeg: u32| {
+            let v = f64::from(mdeg) / 1000.0;
+            if mdeg.is_multiple_of(1000) { format!("{v:.0}°") } else { format!("{v:.3}°") }
+        };
+        parts.push(format!("rot ({}, {}, {})", deg(r.x), deg(r.y), deg(r.z)));
+    }
+    parts.join(", ")
+}
+
+/// Format an imported STEP body's per-axis `scale_ppm` as unitless factors.
+pub(crate) fn format_scale_ppm(scale: pcbcraft_engine::board::footprint_assets::Axes) -> String {
+    let factor = |v: u32| format!("{:.3}", f64::from(v) * 1e-6);
+    format!("({}, {}, {})", factor(scale.x), factor(scale.y), factor(scale.z))
+}
+
+/// Show `Embed` as “Embedded” and `Link` as “Linked” in Properties.
+fn storage_label(storage: pcbcraft_engine::part_instances::model_storage::ModelMode) -> &'static str {
+    match storage {
+        pcbcraft_engine::part_instances::model_storage::ModelMode::Embed => "Embedded",
+        pcbcraft_engine::part_instances::model_storage::ModelMode::Link => "Linked",
+    }
+}
+
+/// Use the trimmed source filename or, if missing or blank, the record name and
+/// library/id with revision. Append the storage label when requested.
+fn body_display_name(body: &pcbcraft_engine::board::model_pose::ResolvedModelBody, include_storage: bool) -> String {
+    let base = if let Some(path) = body.source_path.as_deref() {
+        let leaf = path.rsplit(['/', '\\']).next().unwrap_or(path).trim();
+        if !leaf.is_empty() {
+            leaf.to_owned()
+        } else {
+            format!("{} ({}/{} r{})", body.record.name, body.definition.library, body.definition.id, body.definition.revision)
+        }
+    } else {
+        format!("{} ({}/{} r{})", body.record.name, body.definition.library, body.definition.id, body.definition.revision)
+    };
+    if include_storage { format!("{base} ({})", storage_label(body.storage)) } else { base }
+}
+
+/// Display resolved 3D model metadata, source frame, alignment and composed world pose inside
+/// a 2-column Properties grid, publishing automation handles for inspection.
+pub(crate) fn footprint_model_rows(
+    ui: &mut Ui,
+    model: &pcbcraft_engine::board::model_pose::ResolvedFootprintModel,
+    world_pose: Option<&pcbcraft_geometry::Transform>,
+    unit: units::Unit,
+    handle: &str,
+) {
+    if model.bodies.len() > 1 {
+        property(ui, "3D models", &format!("{} bodies", model.bodies.len()));
+
+        ui.label("Model binding");
+        let binding_label = ui.label(model.status.label());
+        automation::publish(ui, &binding_label, format!("{handle}:model_binding"));
+        ui.end_row();
+
+        if let Some(storage) = model.storage {
+            property(ui, "Model storage", storage_label(storage));
+        }
+
+        if let Some(note) = &model.pose_unavailable_reason {
+            ui.label("3D world pose");
+            let pose_label = ui.label(note.as_str());
+            automation::publish(ui, &pose_label, format!("{handle}:model_world_pose"));
+            ui.end_row();
+        }
+
+        let show_per_body_storage = model.storage.is_none();
+        for (index, body) in model.bodies.iter().enumerate() {
+            let n = index + 1;
+            property(ui, &format!("Body {n}"), &body_display_name(body, show_per_body_storage));
+            if let Some(alignment) = &body.alignment {
+                property(ui, &format!("Body {n} alignment"), &format_alignment(alignment, unit));
+            }
+            if let Some(scale) = body.scale_ppm {
+                property(ui, &format!("Body {n} scale"), &format_scale_ppm(scale));
+            }
+            if let Some(pose) = &body.world_pose {
+                ui.label(format!("Body {n} world pose"));
+                let pose_label = ui.label(format_model_transform(pose, unit));
+                automation::publish(ui, &pose_label, format!("{handle}:model_world_pose:{index}"));
+                ui.end_row();
+            }
+        }
+        if let Some(reason) = &model.reason {
+            property(ui, "Model note", reason);
+        }
+        return;
+    }
+
+    if let Some(body) = model.bodies.first().filter(|b| b.kicad_rotation) {
+        property(ui, "3D model", &body_display_name(body, false));
+    } else if let Some(definition) = &model.definition {
+        let label = match &model.record {
+            Some(record) => format!("{} ({}/{} r{})", record.name, definition.library, definition.id, definition.revision),
+            None => format!("{}/{} r{}", definition.library, definition.id, definition.revision),
+        };
+        property(ui, "3D model", &label);
+    } else {
+        property(ui, "3D model", "None");
+    }
+
+    ui.label("Model binding");
+    let binding_label = ui.label(model.status.label());
+    automation::publish(ui, &binding_label, format!("{handle}:model_binding"));
+    ui.end_row();
+
+    if let Some(storage) = model.storage {
+        property(ui, "Model storage", storage_label(storage));
+    }
+    if let Some(sf) = &model.source_frame {
+        property(ui, "Source frame", &format_source_frame(sf, unit));
+    }
+    if let Some(alignment) = &model.alignment {
+        property(ui, "Model alignment", &format_alignment(alignment, unit));
+    }
+    if let Some(scale) = model.bodies.first().and_then(|b| b.scale_ppm) {
+        property(ui, "Model scale", &format_scale_ppm(scale));
+    }
+
+    if let Some(world_pose) = world_pose {
+        ui.label("3D world pose");
+        let pose_label = ui.label(format_model_transform(world_pose, unit));
+        automation::publish(ui, &pose_label, format!("{handle}:model_world_pose"));
+        ui.end_row();
+    } else if let Some(note) = &model.pose_unavailable_reason {
+        ui.label("3D world pose");
+        let pose_label = ui.label(note.as_str());
+        automation::publish(ui, &pose_label, format!("{handle}:model_world_pose"));
+        ui.end_row();
+    }
+
+    if let Some(reason) = &model.reason {
+        property(ui, "Model note", reason);
+    }
+}

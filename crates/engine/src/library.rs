@@ -30,6 +30,7 @@ mod compare_tests;
 pub(crate) mod compatibility;
 pub mod file_names;
 pub mod filter;
+pub mod model_align;
 pub mod model_import;
 pub mod parts;
 pub mod revision_change;

@@ -3521,6 +3521,616 @@
         "type": "object"
       }
     },
+    "model.align_auto": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "board": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "dry_run": {
+            "type": "boolean"
+          },
+          "expected_revision": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "footprint": {
+            "pattern": "^footprint-[1-9][0-9]*$",
+            "type": "string"
+          },
+          "footprint_bounds": {
+            "additionalProperties": false,
+            "properties": {
+              "max_x_nm": {
+                "maximum": 100000000,
+                "minimum": -100000000,
+                "type": "integer"
+              },
+              "max_y_nm": {
+                "maximum": 100000000,
+                "minimum": -100000000,
+                "type": "integer"
+              },
+              "min_x_nm": {
+                "maximum": 100000000,
+                "minimum": -100000000,
+                "type": "integer"
+              },
+              "min_y_nm": {
+                "maximum": 100000000,
+                "minimum": -100000000,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "min_x_nm",
+              "max_x_nm",
+              "min_y_nm",
+              "max_y_nm"
+            ],
+            "type": "object"
+          },
+          "footprint_pin1_nm": {
+            "additionalProperties": false,
+            "properties": {
+              "x_nm": {
+                "maximum": 100000000,
+                "minimum": -100000000,
+                "type": "integer"
+              },
+              "y_nm": {
+                "maximum": 100000000,
+                "minimum": -100000000,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "x_nm",
+              "y_nm"
+            ],
+            "type": "object"
+          },
+          "model": {
+            "additionalProperties": false,
+            "properties": {
+              "id": {
+                "maxLength": 64,
+                "minLength": 1,
+                "type": "string"
+              },
+              "library": {
+                "maxLength": 64,
+                "minLength": 1,
+                "type": "string"
+              },
+              "revision": {
+                "minimum": 1,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "library",
+              "id",
+              "revision"
+            ],
+            "type": "object"
+          },
+          "model_bounds": {
+            "additionalProperties": false,
+            "properties": {
+              "max_nm": {
+                "additionalProperties": false,
+                "properties": {
+                  "x_nm": {
+                    "maximum": 100000000,
+                    "minimum": -100000000,
+                    "type": "integer"
+                  },
+                  "y_nm": {
+                    "maximum": 100000000,
+                    "minimum": -100000000,
+                    "type": "integer"
+                  },
+                  "z_nm": {
+                    "maximum": 100000000,
+                    "minimum": -100000000,
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "x_nm",
+                  "y_nm",
+                  "z_nm"
+                ],
+                "type": "object"
+              },
+              "min_nm": {
+                "additionalProperties": false,
+                "properties": {
+                  "x_nm": {
+                    "maximum": 100000000,
+                    "minimum": -100000000,
+                    "type": "integer"
+                  },
+                  "y_nm": {
+                    "maximum": 100000000,
+                    "minimum": -100000000,
+                    "type": "integer"
+                  },
+                  "z_nm": {
+                    "maximum": 100000000,
+                    "minimum": -100000000,
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "x_nm",
+                  "y_nm",
+                  "z_nm"
+                ],
+                "type": "object"
+              }
+            },
+            "required": [
+              "min_nm",
+              "max_nm"
+            ],
+            "type": "object"
+          },
+          "model_pin1_nm": {
+            "additionalProperties": false,
+            "properties": {
+              "x_nm": {
+                "maximum": 100000000,
+                "minimum": -100000000,
+                "type": "integer"
+              },
+              "y_nm": {
+                "maximum": 100000000,
+                "minimum": -100000000,
+                "type": "integer"
+              },
+              "z_nm": {
+                "maximum": 100000000,
+                "minimum": -100000000,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "x_nm",
+              "y_nm",
+              "z_nm"
+            ],
+            "type": "object"
+          },
+          "source_frame": {
+            "additionalProperties": false,
+            "properties": {
+              "origin_offset": {
+                "additionalProperties": false,
+                "properties": {
+                  "x_nm": {
+                    "maximum": 100000000,
+                    "minimum": -100000000,
+                    "type": "integer"
+                  },
+                  "y_nm": {
+                    "maximum": 100000000,
+                    "minimum": -100000000,
+                    "type": "integer"
+                  },
+                  "z_nm": {
+                    "maximum": 100000000,
+                    "minimum": -100000000,
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "x_nm",
+                  "y_nm",
+                  "z_nm"
+                ],
+                "type": "object"
+              },
+              "up_axis": {
+                "enum": [
+                  "y"
+                ],
+                "type": "string"
+              }
+            },
+            "type": "object"
+          },
+          "target_z_nm": {
+            "maximum": 100000000,
+            "minimum": -100000000,
+            "type": "integer"
+          }
+        },
+        "required": [],
+        "type": "object"
+      }
+    },
+    "model.align_face": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "board": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "dry_run": {
+            "type": "boolean"
+          },
+          "expected_revision": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "face": {
+            "oneOf": [
+              {
+                "enum": [
+                  "model_min_z",
+                  "model_max_z"
+                ],
+                "type": "string"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "pick": {
+                    "items": {
+                      "type": "number"
+                    },
+                    "maxItems": 3,
+                    "minItems": 3,
+                    "type": "array"
+                  }
+                },
+                "required": [
+                  "pick"
+                ],
+                "type": "object"
+              }
+            ]
+          },
+          "footprint": {
+            "pattern": "^footprint-[1-9][0-9]*$",
+            "type": "string"
+          },
+          "in_plane_rotation_mdeg": {
+            "maximum": 359999,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "model_bounds": {
+            "additionalProperties": false,
+            "properties": {
+              "max_nm": {
+                "additionalProperties": false,
+                "properties": {
+                  "x_nm": {
+                    "maximum": 100000000,
+                    "minimum": -100000000,
+                    "type": "integer"
+                  },
+                  "y_nm": {
+                    "maximum": 100000000,
+                    "minimum": -100000000,
+                    "type": "integer"
+                  },
+                  "z_nm": {
+                    "maximum": 100000000,
+                    "minimum": -100000000,
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "x_nm",
+                  "y_nm",
+                  "z_nm"
+                ],
+                "type": "object"
+              },
+              "min_nm": {
+                "additionalProperties": false,
+                "properties": {
+                  "x_nm": {
+                    "maximum": 100000000,
+                    "minimum": -100000000,
+                    "type": "integer"
+                  },
+                  "y_nm": {
+                    "maximum": 100000000,
+                    "minimum": -100000000,
+                    "type": "integer"
+                  },
+                  "z_nm": {
+                    "maximum": 100000000,
+                    "minimum": -100000000,
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "x_nm",
+                  "y_nm",
+                  "z_nm"
+                ],
+                "type": "object"
+              }
+            },
+            "required": [
+              "min_nm",
+              "max_nm"
+            ],
+            "type": "object"
+          },
+          "normal": {
+            "items": {
+              "type": "number"
+            },
+            "maxItems": 3,
+            "minItems": 3,
+            "type": "array"
+          },
+          "point_nm": {
+            "additionalProperties": false,
+            "properties": {
+              "x_nm": {
+                "maximum": 100000000,
+                "minimum": -100000000,
+                "type": "integer"
+              },
+              "y_nm": {
+                "maximum": 100000000,
+                "minimum": -100000000,
+                "type": "integer"
+              },
+              "z_nm": {
+                "maximum": 100000000,
+                "minimum": -100000000,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "x_nm",
+              "y_nm",
+              "z_nm"
+            ],
+            "type": "object"
+          },
+          "source_frame": {
+            "additionalProperties": false,
+            "properties": {
+              "origin_offset": {
+                "additionalProperties": false,
+                "properties": {
+                  "x_nm": {
+                    "maximum": 100000000,
+                    "minimum": -100000000,
+                    "type": "integer"
+                  },
+                  "y_nm": {
+                    "maximum": 100000000,
+                    "minimum": -100000000,
+                    "type": "integer"
+                  },
+                  "z_nm": {
+                    "maximum": 100000000,
+                    "minimum": -100000000,
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "x_nm",
+                  "y_nm",
+                  "z_nm"
+                ],
+                "type": "object"
+              },
+              "up_axis": {
+                "enum": [
+                  "y"
+                ],
+                "type": "string"
+              }
+            },
+            "type": "object"
+          },
+          "target_normal": {
+            "items": {
+              "type": "number"
+            },
+            "maxItems": 3,
+            "minItems": 3,
+            "type": "array"
+          },
+          "target_point_nm": {
+            "additionalProperties": false,
+            "properties": {
+              "x_nm": {
+                "maximum": 100000000,
+                "minimum": -100000000,
+                "type": "integer"
+              },
+              "y_nm": {
+                "maximum": 100000000,
+                "minimum": -100000000,
+                "type": "integer"
+              },
+              "z_nm": {
+                "maximum": 100000000,
+                "minimum": -100000000,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "x_nm",
+              "y_nm",
+              "z_nm"
+            ],
+            "type": "object"
+          },
+          "target_z_nm": {
+            "maximum": 100000000,
+            "minimum": -100000000,
+            "type": "integer"
+          }
+        },
+        "required": [],
+        "type": "object"
+      }
+    },
+    "model.align_two_points": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "anchor": {
+            "enum": [
+              "midpoint",
+              "first"
+            ],
+            "type": "string"
+          },
+          "board": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "dry_run": {
+            "type": "boolean"
+          },
+          "expected_revision": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "footprint": {
+            "pattern": "^footprint-[1-9][0-9]*$",
+            "type": "string"
+          },
+          "model_points": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "x_nm": {
+                  "maximum": 100000000,
+                  "minimum": -100000000,
+                  "type": "integer"
+                },
+                "y_nm": {
+                  "maximum": 100000000,
+                  "minimum": -100000000,
+                  "type": "integer"
+                },
+                "z_nm": {
+                  "maximum": 100000000,
+                  "minimum": -100000000,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "x_nm",
+                "y_nm",
+                "z_nm"
+              ],
+              "type": "object"
+            },
+            "maxItems": 2,
+            "minItems": 2,
+            "type": "array"
+          },
+          "pads": {
+            "items": {
+              "maxLength": 64,
+              "minLength": 1,
+              "type": "string"
+            },
+            "maxItems": 2,
+            "minItems": 2,
+            "type": "array"
+          },
+          "source_frame": {
+            "additionalProperties": false,
+            "properties": {
+              "origin_offset": {
+                "additionalProperties": false,
+                "properties": {
+                  "x_nm": {
+                    "maximum": 100000000,
+                    "minimum": -100000000,
+                    "type": "integer"
+                  },
+                  "y_nm": {
+                    "maximum": 100000000,
+                    "minimum": -100000000,
+                    "type": "integer"
+                  },
+                  "z_nm": {
+                    "maximum": 100000000,
+                    "minimum": -100000000,
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "x_nm",
+                  "y_nm",
+                  "z_nm"
+                ],
+                "type": "object"
+              },
+              "up_axis": {
+                "enum": [
+                  "y"
+                ],
+                "type": "string"
+              }
+            },
+            "type": "object"
+          },
+          "target_points": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "x_nm": {
+                  "maximum": 100000000,
+                  "minimum": -100000000,
+                  "type": "integer"
+                },
+                "y_nm": {
+                  "maximum": 100000000,
+                  "minimum": -100000000,
+                  "type": "integer"
+                },
+                "z_nm": {
+                  "maximum": 100000000,
+                  "minimum": -100000000,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "x_nm",
+                "y_nm",
+                "z_nm"
+              ],
+              "type": "object"
+            },
+            "maxItems": 2,
+            "minItems": 2,
+            "type": "array"
+          },
+          "tolerance_nm": {
+            "maximum": 100000000,
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "model_points"
+        ],
+        "type": "object"
+      }
+    },
     "net_classes.create": {
       "params": {
         "additionalProperties": false,
