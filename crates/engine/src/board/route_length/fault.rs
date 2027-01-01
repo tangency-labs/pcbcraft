@@ -33,7 +33,9 @@ fn node_points(topology: &mut Topology, edges: &[PathEdge]) -> BTreeMap<usize, V
 }
 
 /// The gap between the copper of two pads that no route joins: the nearest pair of copper ends,
-/// whichever layers they are on, so a missing via shows as one place. A pad without copper
+/// whichever layers they are on, so a missing via shows as one place. At least one of the two is
+/// an open end, where a single piece of copper stops away from both pads, unless neither side has
+/// one: two pieces side by side are as close at their pads as where they break off. A pad without copper
 /// counts as its centre and is listed in `pads`. `ends` names each pad with its compact node.
 pub(super) fn gap(
     view: BoardView<'_>,
@@ -44,30 +46,46 @@ pub(super) fn gap(
 ) -> Value {
     let points = node_points(topology, edges);
     let side = |start: usize| {
-        let (mut seen, mut stack, mut found) = (BTreeSet::from([start]), vec![start], Vec::new());
+        let (mut seen, mut stack, mut found, mut open) = (BTreeSet::from([start]), vec![start], Vec::new(), Vec::new());
         while let Some(node) = stack.pop() {
-            found.extend(points.get(&node).into_iter().flatten().copied());
+            let at = points.get(&node).into_iter().flatten().copied();
+            if node != start && adjacency.get(node).is_some_and(|neighbors| neighbors.len() == 1) {
+                open.extend(at.clone());
+            }
+            found.extend(at);
             for &(next, _) in adjacency.get(node).into_iter().flatten() {
                 if seen.insert(next) {
                     stack.push(next);
                 }
             }
         }
-        found
+        (found, open)
     };
     let mut sides = ends.map(|(node, _)| side(node));
-    let bare: Vec<&str> = ends.iter().zip(&sides).filter(|(_, side)| side.is_empty()).map(|((_, pad), _)| *pad).collect();
+    let bare: Vec<&str> = ends.iter().zip(&sides).filter(|(_, (side, _))| side.is_empty()).map(|((_, pad), _)| *pad).collect();
     if !bare.is_empty() {
         let centers = pad_centers(view, &bare.iter().map(|pad| (*pad).to_owned()).collect());
-        for ((_, pad), side) in ends.iter().zip(&mut sides) {
+        for ((_, pad), (side, _)) in ends.iter().zip(&mut sides) {
             if side.is_empty() {
                 side.extend(centers.get(*pad).copied());
             }
         }
     }
-    let [near, far] = sides;
-    let at: Vec<Point> = nearest(&near, far).map_or_else(Vec::new, |(a, b)| vec![a, b]);
+    let [(near, near_open), (far, far_open)] = sides;
+    let apart = |&(a, b): &(Point, Point)| distance(a, b);
+    let at: Vec<Point> = [nearest(&near_open, far.clone()), nearest(&near, far_open)]
+        .into_iter()
+        .flatten()
+        .min_by_key(apart)
+        .or_else(|| nearest(&near, far))
+        .map_or_else(Vec::new, |(a, b)| vec![a, b]);
     json!({"kind": "gap", "points": at, "pads": bare.iter().copied().map(pad_value).collect::<Vec<_>>(), "objects": []})
+}
+
+/// The squared distance between two points.
+fn distance(a: Point, b: Point) -> i128 {
+    let (dx, dy) = (i128::from(a.x_nm) - i128::from(b.x_nm), i128::from(a.y_nm) - i128::from(b.y_nm));
+    dx * dx + dy * dy
 }
 
 /// The closest pair with one point from each list; `None` when a list is empty. The second list
@@ -78,11 +96,11 @@ fn nearest(near: &[Point], mut far: Vec<Point>) -> Option<(Point, Point)> {
     for &a in near {
         let split = far.partition_point(|b| b.x_nm < a.x_nm);
         let mut look = |b: Point| {
-            let (dx, dy) = (i128::from(a.x_nm) - i128::from(b.x_nm), i128::from(a.y_nm) - i128::from(b.y_nm));
+            let dx = i128::from(a.x_nm) - i128::from(b.x_nm);
             if best.is_some_and(|(least, _, _)| dx * dx >= least) {
                 return false;
             }
-            let distance = dx * dx + dy * dy;
+            let distance = distance(a, b);
             if best.is_none_or(|(least, _, _)| distance < least) {
                 best = Some((distance, a, b));
             }

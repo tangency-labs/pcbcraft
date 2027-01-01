@@ -582,6 +582,27 @@ fn a_gap_is_given_by_its_two_nearest_ends() {
     assert_eq!((&fault["points"], &fault["pads"]), (&json!([open, other]), &json!([])), "{fault}");
 }
 
+/// Two parallel uprights are equally far apart at their pads and at their tops; the gap is at the
+/// tops, where the copper stops.
+#[test]
+fn a_gap_between_parallel_pieces_is_at_their_open_ends() {
+    let mut session = routed_fixture();
+    let layer = copper_layers(&session)[0];
+    let (_, pads, target) = net_pads(&session);
+    let (from, to) = (pads[0].1.clone(), pads[2].1.clone());
+    let mut tops = Vec::new();
+    for pad in [&from, &to] {
+        let at = center(&session, pad);
+        let top = Point { x_nm: at.x_nm, y_nm: at.y_nm + 5_000_000 };
+        let board = view(&session).target.board;
+        let params = json!({"board":board,"layer":layer,"width_nm":200_000,"points":[at, top],"expected_revision":session.revision()});
+        session.apply(crate::ADD_TRACKS, &params).unwrap();
+        tops.push(top);
+    }
+    let reply = measure(&mut session, &target, Some((&from, &to))).unwrap();
+    assert_eq!(reply["route_length"]["path"]["fault"]["points"], json!(tops), "{}", reply["route_length"]["path"]);
+}
+
 /// A second route between the same pads makes the length ambiguous.
 #[test]
 fn parallel_routes_are_ambiguous() {

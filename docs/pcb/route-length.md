@@ -78,7 +78,7 @@ A path that is not measured also says where, when that is known, in `fault`:
 
 - `kind`: `gap`, `parallel` or `zone`.
 - `points`: board positions. For a gap, the two nearest copper ends, one from each pad's
-  side (a pad without copper counts as its centre). Two equal points on different layers
+  side, at least one of them an open end when there is one (a pad without copper counts as its centre). Two equal points on different layers
   mean a missing via. For parallel copper, the points where it meets the path.
 - `objects`: the extra tracks, arcs and vias, or the ones the zone touches (up to 1000).
 - `pads`: a pad without copper at a gap, or the pads the zone touches.
