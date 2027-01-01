@@ -1098,7 +1098,15 @@ fn convert(
     }
     record(
         &mut refusals,
-        silkscreen::import(&mut project, &source.silk_polygons, &footprint_silk, &source.silk_text, &mut record_ids, &mut imported.report),
+        silkscreen::import(
+            &mut project,
+            &source.silk_polygons,
+            &footprint_silk,
+            &source.silk_text,
+            &source.silk_shapes,
+            &mut record_ids,
+            &mut imported.report,
+        ),
     )?;
     let added = unused_lands::AddedLands::find(&source.footprints, &source.routes, &source.net_names, &copper);
     added.report(&copper, &mut imported.report);
@@ -2652,6 +2660,43 @@ mod tests {
         assert_ne!(crate::fresh_id().unwrap(), crate::fresh_id().unwrap());
     }
 
+    /// KiCad's minimum silkscreen clearance becomes the board's, so the design check allows the
+    /// gaps the source board allows, 0 included (#2130). Without the setting, or with one that is
+    /// not a usable distance, the native clearance stays; the latter is reported.
+    #[test]
+    fn the_silkscreen_clearance_follows_the_project_settings() {
+        use crate::board::drc::Kind;
+        // A silkscreen mark whose ink ends 0.1 mm from the solder-mask opening of R1's first pad.
+        let pad = r#"(pad "1" smd circle (at 0 -4) (size 0.8 0.8) (layers "F.Cu"))"#;
+        assert!(ROUTED_BOARD.contains(pad));
+        let marked = r#"(pad "1" smd circle (at 0 -4) (size 0.8 0.8) (layers "F.Cu" "F.Mask") (solder_mask_margin 0))
+            (fp_poly (pts (xy 0.6 -4.2) (xy 1 -4.2) (xy 1 -3.8) (xy 0.6 -3.8)) (stroke (width 0.2) (type solid)) (fill solid) (layer "F.SilkS"))"#;
+        let board = format!(
+            r#"{} (gr_rect (start 0 0) (end 25 25) (stroke (width 0.05) (type default)) (layer "Edge.Cuts")))"#,
+            ROUTED_BOARD.replace(pad, marked).strip_suffix(')').unwrap()
+        );
+        let run = |rules: serde_json::Value| {
+            let schematic = super::super::import(SCHEMATIC, "Silk").unwrap();
+            let settings = json!({"board":{"design_settings":{"rules":rules}}});
+            let imported = import_with_settings(schematic, &board, Some(&settings)).unwrap();
+            let view = imported.project.boards().next().unwrap();
+            let report = view.check_design(view.effective_rules().values);
+            let findings = report.violations.iter().filter(|violation| violation.kind == Kind::SilkscreenClearance).count();
+            let noted = imported.report.notes().any(|(note, _)| note.contains("silkscreen clearance"));
+            (view.silkscreen(), findings > 0, noted)
+        };
+        let native = crate::board::silkscreen::Settings::default();
+        let with = |pad_clearance_nm| crate::board::silkscreen::Settings { pad_clearance_nm, ..native };
+        assert_eq!(run(json!({"min_clearance":0.2})), (native, true, false));
+        assert_eq!(run(json!({"min_silk_clearance":0.0})), (with(0), false, false));
+        assert_eq!(run(json!({"min_silk_clearance":0.05})), (with(50_000), false, false));
+        assert_eq!(run(json!({"min_silk_clearance":0.15})), (with(150_000), true, false));
+        assert_eq!(run(json!({"min_silk_clearance":10})), (with(10_000_000), true, false));
+        for unusable in [json!(-0.1), json!(-0.0000001), json!(10.5), json!(10.0000001), json!("0.1")] {
+            assert_eq!(run(json!({"min_silk_clearance":unusable})), (native, true, true));
+        }
+    }
+
     /// #1110: adding one silkscreen note to the board keeps the board ID, its saved folder, the
     /// layer, stackup and rule set IDs and the documents' paths. A changed layer stack gives
     /// the layers and stackup new IDs while the board keeps its own.
@@ -3242,6 +3287,101 @@ mod tests {
         assert_eq!(line("B", Side::Front).points[0].x_nm, 8_219_888);
         assert_eq!(line("C", Side::Back).points[0].x_nm, 15_804_972);
         assert_eq!(line("D", Side::Back).points[0].x_nm, 14_195_028);
+    }
+
+    /// Lines, arcs, rectangles and circles on the board's silkscreen become drawings on their
+    /// face that plot, save and reopen (#2191). Arcs and circles stay exact where the native
+    /// drawing can hold them; the rest is chorded, and what can't be held is reported by kind.
+    #[test]
+    fn board_silkscreen_shapes_become_drawings() {
+        use crate::board::{
+            arc::Direction,
+            drawing::{Drawing, MAX_ITEMS},
+            setup::{LayerPurpose, Side},
+        };
+        use crate::persistence::{decode_packed, encode_packed};
+        let read = |shapes: &str| {
+            let source = format!(
+                r#"(kicad_pcb (version 20260206) (layers (0 "F.Cu" signal) (31 "B.Cu" signal))
+                (gr_rect (start 0 0) (end 30 30) (stroke (width 0.05) (type default)) (layer "Edge.Cuts")) {shapes})"#
+            );
+            import(super::super::import(SCHEMATIC, "Shapes").unwrap(), &source).unwrap()
+        };
+        let mm = |x: i64, y: i64| Point { x_nm: x * 1_000_000, y_nm: y * 1_000_000 };
+        let silk = |project: &crate::Project, side: Side| -> Vec<Drawing> {
+            let view = project.boards().next().unwrap();
+            let layers = view.layers();
+            let layer = layers.iter().find(|layer| layer.purpose == LayerPurpose::Silkscreen && layer.side == Some(side)).unwrap().id;
+            view.drawings().into_iter().filter(|drawing| drawing.layer == layer).collect()
+        };
+        let stroke = "(stroke (width 0.2) (type solid))";
+        let imported = read(&format!(
+            r#"(gr_line (start 10 5) (end 10 7) {stroke} (layer "F.SilkS"))
+            (gr_arc (start 10 10) (mid 11 9) (end 12 10) {stroke} (layer "F.SilkS"))
+            (gr_circle (center 20 20) (end 22 20) {stroke} (layer "F.SilkS"))
+            (gr_rect (start 3 3) (end 5 6) {stroke} (layer "B.SilkS"))
+            (gr_circle (center 20 10) (end 21 10) (stroke (width 0) (type solid)) (fill yes) (layer "B.SilkS"))
+            (gr_arc (start 0.62 0.19) (mid 0.81 0.55) (end 0.49 0.51) {stroke} (layer "B.SilkS"))
+            (gr_line (start 4 4) (end 4 4) {stroke} (layer "F.SilkS"))"#
+        ));
+        let front = silk(&imported.project, Side::Front);
+        // Drawings have no promised order, so each is found by its shape.
+        assert_eq!(front.len(), 3, "{front:?}");
+        let with_arcs = |count: usize| front.iter().find(|drawing| drawing.arcs.len() == count).unwrap();
+        let (line, arc, circle) = (with_arcs(0), with_arcs(1), with_arcs(2));
+        assert_eq!((&line.points[..], line.closed, line.stroke_nm), (&[mm(10, 5), mm(10, 7)][..], false, Some(200_000)));
+        assert_eq!((&arc.points[..], arc.closed), (&[mm(10, 10), mm(12, 10)][..], false));
+        assert_eq!((arc.arcs.len(), arc.arcs[0].center, arc.arcs[0].direction), (1, mm(11, 10), Direction::Clockwise));
+        assert_eq!((&circle.points[..], circle.closed), (&[mm(22, 20), mm(18, 20)][..], true));
+        assert!(circle.arcs.len() == 2 && circle.arcs.iter().all(|half| half.center == mm(20, 20)));
+        let back = silk(&imported.project, Side::Back);
+        assert_eq!(back.len(), 3, "{back:?}");
+        let shaped = |closed: bool, filled: bool| back.iter().find(|drawing| (drawing.closed, drawing.filled) == (closed, filled)).unwrap();
+        let (rectangle, disc, chorded) = (shaped(true, false), shaped(true, true), shaped(false, false));
+        assert_eq!((&rectangle.points[..], rectangle.closed), (&[mm(3, 3), mm(5, 3), mm(5, 6), mm(3, 6)][..], true));
+        assert_eq!((disc.stroke_nm, disc.arcs.len()), (None, 0));
+        // No whole-nanometre centre holds this arc's three points within 1 nm.
+        assert!(chorded.arcs.is_empty() && chorded.points.len() > 2);
+        assert_eq!(
+            (chorded.points[0], *chorded.points.last().unwrap()),
+            (Point { x_nm: 620_000, y_nm: 190_000 }, Point { x_nm: 490_000, y_nm: 510_000 })
+        );
+        let count = |imported: &Imported, note: &str| imported.report.notes().find(|(found, _)| *found == note).map_or(0, |(_, count)| count);
+        assert_eq!(count(&imported, "board silkscreen circle converted to chords within 10 µm"), 1);
+        assert_eq!(count(&imported, "board silkscreen arc converted to chords within 10 µm"), 1);
+        assert_eq!(count(&imported, "board silkscreen line left out because its size, position or stroke is outside native limits"), 1);
+
+        let view = imported.project.boards().next().unwrap();
+        let fabricated = view.fabrication().unwrap();
+        let top = &fabricated.files.iter().find(|file| file.name.ends_with("Silkscreen_Top.gbr")).unwrap().contents;
+        for point in [mm(10, 5), mm(10, 7)] {
+            let point = fabricated.origin.frame().to_output(point);
+            assert!(top.contains(&format!("X{}Y{}D0", point.x_nm, point.y_nm)), "{point:?}");
+        }
+        let archive = encode_packed(imported.project.clone()).unwrap();
+        let reopened = decode_packed(&archive).unwrap().project;
+        assert_eq!((&silk(&reopened, Side::Front), &silk(&reopened, Side::Back)), (&front, &back));
+
+        // Curves too small to plot as arcs are chorded, so they can't block the fabrication files.
+        let tiny = read(&format!(
+            r#"(gr_circle (center 5 5) (end 5.0005 5) {stroke} (layer "F.SilkS"))
+            (gr_arc (start 8 8) (mid 8.0005 7.9995) (end 8.001 8) {stroke} (layer "F.SilkS"))
+            (gr_circle (center 12 5) (end 12.001 5) {stroke} (layer "F.SilkS"))"#
+        ));
+        let drawings = silk(&tiny.project, Side::Front);
+        assert_eq!(drawings.iter().map(|drawing| drawing.arcs.len()).sum::<usize>(), 2, "{drawings:?}");
+        assert_eq!(drawings.len(), 3);
+        assert!(tiny.project.boards().next().unwrap().fabrication().is_ok());
+
+        // A board with more shapes than native drawings still imports, its text included.
+        let lines: String =
+            (0..MAX_ITEMS).map(|i| format!(r#"(gr_line (start 1 {0}) (end 2 {0}) {stroke} (layer "F.SilkS"))"#, i as f64 / 20. + 1.)).collect();
+        let full = read(&format!(r#"{lines}(gr_text "OK" (at 10 10) (layer "F.SilkS") (effects (font (size 1 1))))"#));
+        let drawings = full.project.boards().next().unwrap().drawings();
+        assert_eq!(drawings.len(), MAX_ITEMS);
+        assert!(drawings.iter().any(|drawing| drawing.text.is_some()));
+        // The outline and the text take two places.
+        assert_eq!(count(&full, "board silkscreen line left out because the board drawing limit was reached"), 2);
     }
 
     /// A final line outside native bounds must not leave a misleading partial label.
@@ -4957,6 +5097,8 @@ mod tests {
             mode: Mode::Highlight,
             merge_same_net: false,
             fixed: Vec::new(),
+            replacements: Vec::new(),
+            via_moves: Vec::new(),
             head: point(8_000_000, 8_300_000),
             target: point(11_000_000, 8_300_000),
             layer: layers[0],

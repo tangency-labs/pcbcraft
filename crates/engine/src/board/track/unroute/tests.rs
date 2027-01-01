@@ -217,6 +217,9 @@ fn unroute_preparation_yields_and_preserves_report() {
         assert!(job.step(budget), "stepping a completed unroute must not restart it");
         assert_eq!(job.progress(), finished);
         let prepared = job.take_result().unwrap().unwrap();
+        assert!(prepared.dry_run());
+        assert!(!prepared.is_effectful());
+        assert!(prepared.loop_removal().is_none());
         let (unchanged, report) = session.commit_copper_edit_with_report(prepared).unwrap();
         assert_eq!(unchanged, revision);
         assert_eq!(report, Some(oracle.clone()));

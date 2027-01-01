@@ -250,6 +250,7 @@ fn unnamed_bus_is_one_warning() {
             "missing_pull",
             "single_pin_net",
             "passive_only_net",
+            "label_names",
         ]
     );
 }

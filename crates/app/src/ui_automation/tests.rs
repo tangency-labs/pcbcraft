@@ -1603,7 +1603,10 @@ fn named_input_moves_a_sheet_pin_by_its_menu_and_by_a_drag() {
     let handles = command(&mut h, "ui.handles", json!({"window":0,"prefix":scope})).unwrap();
     let handles = handles["handles"].as_array().unwrap();
     assert!(handles.iter().any(|target| target["name"] == format!("{scope}Move") && target["enabled"] == true), "{handles:?}");
-    assert!(handles.iter().all(|target| target["name"] == format!("{scope}Move")), "a sheet pin offers Move only: {handles:?}");
+    // A pin on the right edge offers Move and the mirror that moves it, X (#2124).
+    let names = [format!("{scope}Move"), format!("{scope}Mirror X")];
+    assert!(handles.iter().any(|target| target["name"] == names[1] && target["enabled"] == true), "{handles:?}");
+    assert!(handles.iter().all(|target| names.iter().any(|name| target["name"] == *name)), "a right-edge pin offers Move and Mirror X: {handles:?}");
     let revision = h.state().session.revision();
     click_handle(&mut h, &format!("{scope}Move"));
     let to = at(&mut h, 16 * G, 8 * G);
@@ -1621,6 +1624,19 @@ fn named_input_moves_a_sheet_pin_by_its_menu_and_by_a_drag() {
     assert_eq!(project.endpoint_position(end), Some(Point { x_nm: 6 * G, y_nm: 0 }));
     assert_eq!(project.sheet_symbols()[0].at, Point { x_nm: 0, y_nm: 0 }, "the sheet stays");
     assert_eq!(h.state().session.revision(), revision + 2);
+
+    // On the top edge the menu offers Mirror Y, which moves the pin to the bottom edge.
+    let stub = at(&mut h, 6 * G, G / 2);
+    command(&mut h, "ui.click", json!({"window":0,"button":"right","target":stub})).unwrap();
+    assert_eq!(finish(&mut h)["state"], "completed");
+    h.run();
+    let handles = command(&mut h, "ui.handles", json!({"window":0,"prefix":scope})).unwrap();
+    let handles = handles["handles"].as_array().unwrap();
+    assert!(handles.iter().any(|target| target["name"] == format!("{scope}Mirror Y") && target["enabled"] == true), "{handles:?}");
+    assert!(!handles.iter().any(|target| target["name"] == format!("{scope}Mirror X")), "{handles:?}");
+    click_handle(&mut h, &format!("{scope}Mirror Y"));
+    assert_eq!(h.state().session.project().unwrap().endpoint_position(end), Some(Point { x_nm: 6 * G, y_nm: 10 * G }));
+    assert_eq!(h.state().session.revision(), revision + 3);
 }
 
 /// Wait for a named click's accepted UI pass before inspecting or sending more input.
@@ -1715,7 +1731,8 @@ fn finish_card_check(h: &mut Harness<'_, PcbApp>) {
 /// with that offset, with the engine's total. Row targets use the global finding position, so
 /// `finding:1000` on the second page focuses that finding. Enter on a focused page button pages
 /// like a click. An edit removes every paging and row target and a direct page request is
-/// refused, and nothing ever edits the project.
+/// refused, and nothing ever edits the project. Collapse preserves the scrolled selection;
+/// after filtering out warnings, Shift+F3 and F3 wrap across the remaining pages.
 #[test]
 fn named_drc_pages_list_every_finding_with_global_row_targets() {
     use pcbcraft_engine::{board::drc::MAX_LISTED, schematic::Point};
@@ -1794,6 +1811,23 @@ fn named_drc_pages_list_every_finding_with_global_row_targets() {
     assert_eq!(h.state().message, None);
     assert_eq!(h.state().views.active.board.tracks.selected, tracks);
 
+    h.key_press_modifiers(egui::Modifiers::SHIFT, egui::Key::F3);
+    h.run();
+    finish_card_check(&mut h);
+    assert_eq!(listed(&h).0, 0);
+    assert!(h.query_by_label(&format!("{MAX_LISTED} of {total}")).is_some());
+    let last_row = format!("{prefix}finding:{}", MAX_LISTED - 1);
+    assert_eq!(enabled(&mut h, &last_row), Some(true));
+    click_handle(&mut h, "board_drc:collapse");
+    click_handle(&mut h, "board_drc:collapse");
+    assert_eq!(enabled(&mut h, &last_row), Some(true), "reopening preserves the scrolled page");
+    assert_eq!(h.state().views.active.board.drc.focused(), Some(MAX_LISTED - 1));
+    h.key_press(egui::Key::F3);
+    h.run();
+    finish_card_check(&mut h);
+    assert_eq!(listed(&h).0, MAX_LISTED);
+    assert_eq!(h.state().views.active.board.tracks.selected, tracks);
+
     click_handle(&mut h, &previous);
     finish_card_check(&mut h);
     assert_eq!(listed(&h), (0, total, Some(MAX_LISTED), first["violations"].clone()));
@@ -1806,6 +1840,30 @@ fn named_drc_pages_list_every_finding_with_global_row_targets() {
     finish_card_check(&mut h);
     assert_eq!(listed(&h).0, MAX_LISTED, "Enter on the focused Next page button pages");
     assert_eq!(state(&h), before, "paging and focusing edit nothing");
+
+    // Exclude the missing-outline warning. Start over at the first match, then wrap
+    // backwards and forwards across the filtered pages without using a page button.
+    h.get_by_label("Finding filters").click();
+    h.run();
+    h.get_by_label("Error").click();
+    h.run();
+    h.get_by_label("Apply filters").click();
+    h.run();
+    finish_card_check(&mut h);
+    let filtered = h.state().session.check_design(&json!({"board":board,"severities":["error"]})).unwrap();
+    let matches = filtered["total"].as_u64().unwrap() as usize;
+    assert!(matches > MAX_LISTED && matches < total);
+    assert_eq!(listed(&h), (0, matches, Some(MAX_LISTED), filtered["violations"].clone()));
+    h.key_press_modifiers(egui::Modifiers::SHIFT, egui::Key::F3);
+    h.run();
+    finish_card_check(&mut h);
+    assert_eq!(listed(&h).0, MAX_LISTED);
+    assert!(h.query_by_label(&format!("{matches} of {matches}")).is_some());
+    h.key_press(egui::Key::F3);
+    h.run();
+    finish_card_check(&mut h);
+    assert_eq!(listed(&h).0, 0);
+    assert!(h.query_by_label(&format!("1 of {matches}")).is_some());
 
     let revision = h.state().session.revision();
     let ends = [Point { x_nm: 0, y_nm: 60_000_000 }, Point { x_nm: 5_000_000, y_nm: 60_000_000 }];
@@ -5354,4 +5412,67 @@ fn routing_modifier_and_post_placement_shortcut_pickers_are_named_live_targets()
     click_handle(&mut h, "preferences:shortcuts:remove_loops_reset");
     click_handle(&mut h, "preferences:ok");
     assert_eq!(h.state().preferences.routing.post_placement_shortcut, CustomShortcut::default());
+}
+
+/// The ERC dialog's lone global label selector is a live target: named input opens it, picks a
+/// severity and reruns through `erc_report:run_again`, and the new report carries that severity
+/// and a navigable lone-label row without editing the project.
+#[test]
+fn named_erc_lone_label_severity_selector_reruns_with_the_chosen_level() {
+    use pcbcraft_engine::{erc, net_labels};
+
+    let mut h = ready();
+    let sheet = h.state().session.project().unwrap().sheet_target().id();
+    let revision = h.state().session.revision();
+    h.state_mut()
+        .session
+        .apply(
+            net_labels::ADD,
+            &json!({"sheet":sheet,"name":"SPARE","style":"global","x_nm":20_320_000,"y_nm":20_320_000,"expected_revision":revision}),
+        )
+        .unwrap();
+    h.run();
+    let rev = h.state().session.revision();
+    let snapshot = h.state().session.snapshot().unwrap();
+
+    click_handle(&mut h, "tab:Analyze");
+    click_handle(&mut h, "toolbar:Electrical:ERC");
+    assert!(matches!(h.state().dialog, crate::Dialog::NoConnects(_)));
+    let ignored = h.state().session.erc_report().unwrap().0;
+    assert_eq!(ignored.severities.lone_global_label, erc::Severity::Ignore);
+    assert!(ignored.label_names().is_none_or(|report| report.findings.is_empty()));
+    assert!(command(&mut h, "ui.at", json!({"window":0,"handle":format!("erc_report:report:{rev}:label:0:show")})).is_err());
+
+    let handles = command(&mut h, "ui.handles", json!({"window":0,"prefix":"erc_report:lone_global_label"})).unwrap();
+    assert!(
+        handles["handles"].as_array().unwrap().iter().any(|target| target["name"] == "erc_report:lone_global_label" && target["enabled"] == true),
+        "{handles}"
+    );
+    click_handle(&mut h, "erc_report:lone_global_label");
+    let choices = command(&mut h, "ui.handles", json!({"window":0,"prefix":"erc_report:lone_global_label:"})).unwrap();
+    let names: Vec<&str> = choices["handles"].as_array().unwrap().iter().filter_map(|target| target["name"].as_str()).collect();
+    for level in ["ignore", "warning", "error"] {
+        let expected = format!("erc_report:lone_global_label:{level}");
+        assert!(names.contains(&expected.as_str()), "missing {expected} in {names:?}");
+    }
+    click_handle(&mut h, "erc_report:lone_global_label:warning");
+    assert!(std::sync::Arc::ptr_eq(&ignored, &h.state().session.erc_report().unwrap().0), "choosing a level alone must not replace the report");
+
+    click_handle(&mut h, "erc_report:run_again");
+    assert!(matches!(h.state().dialog, crate::Dialog::NoConnects(_)));
+    let raised = h.state().session.erc_report().unwrap().0;
+    assert_eq!(raised.severities.lone_global_label, erc::Severity::Warning);
+    let lone = raised.label_names().unwrap();
+    assert_eq!(lone.findings.len(), 1);
+    assert_eq!(lone.findings[0].rule, erc::label_names::LONE_GLOBAL);
+    assert_eq!(lone.findings[0].severity, "warning");
+    let live_read = command(&mut h, erc::REPORT, json!({})).unwrap();
+    assert_eq!(live_read["status"], "current");
+    assert_eq!(live_read["erc_report"]["severities"]["lone_global_label"], "warning", "{live_read}");
+
+    click_handle(&mut h, &format!("erc_report:report:{rev}:label:0:show"));
+    assert!(matches!(h.state().dialog, crate::Dialog::None));
+    assert!(h.state().views.active.schematic.selection.single_net_label().is_some());
+    assert_eq!(h.state().session.revision(), rev);
+    assert!(std::sync::Arc::ptr_eq(&snapshot, &h.state().session.snapshot().unwrap()));
 }

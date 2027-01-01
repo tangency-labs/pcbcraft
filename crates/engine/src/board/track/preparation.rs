@@ -45,10 +45,17 @@ pub fn is_copper_edit(command: &str) -> bool {
             | DELETE_TRACKS
             | MERGE_TRACKS
             | unroute::UNROUTE_CONNECTION
+            | unroute::part::UNROUTE_PART
             | crate::STITCH_ZONES
+            | crate::FENCE_ROUTE
             | fanout::FANOUT_PADS
             | ESCAPE_PADS
     )
+}
+
+/// Unroute commands plan cooperatively instead of through the edit candidate phases.
+fn is_unroute(command: &str) -> bool {
+    matches!(command, unroute::UNROUTE_CONNECTION | unroute::part::UNROUTE_PART)
 }
 
 /// Keep the first short refusal for later when `defer` is set (compound diagnostic mode),
@@ -451,7 +458,7 @@ pub struct CopperEditJob {
     relation_pad_contacts: bool,
     relation_groups: Option<Vec<Vec<usize>>>,
     unroute: Option<unroute::Planner>,
-    stitch: Option<crate::board::stitch::region::Planner>,
+    stitch: Option<crate::board::stitch::verify::Planner>,
     browser_fill: bool,
     merge: Option<merge::Planner>,
     fanout: Option<fanout::Planning>,
@@ -860,6 +867,9 @@ impl CopperEditJob {
                 | crate::board::radius_route::ROUTE_RADIUS
                 | crate::board::circular_guide::ROUTE_GUIDE
                 | crate::STITCH_ZONES
+                | crate::FENCE_ROUTE
+                | unroute::UNROUTE_CONNECTION
+                | unroute::part::UNROUTE_PART
         ) && self.params["dry_run"].as_bool() == Some(true)
     }
 
@@ -950,7 +960,8 @@ impl CopperEditJob {
     /// Keep the unroute continuation private until the shared deletion checks finish.
     fn advance_unroute(&mut self, budget: usize) -> Result<bool, CommandError> {
         let source = &self.context.source;
-        let planner = self.unroute.get_or_insert_with(|| unroute::Planner::new(source.snapshot.clone(), source.target(), (*self.params).clone()));
+        let planner =
+            self.unroute.get_or_insert_with(|| unroute::Planner::new(self.command, source.snapshot.clone(), source.target(), (*self.params).clone()));
         let prepared = planner.step(budget);
         self.work = planner.completed();
         let Some(prepared) = prepared else { return Ok(false) };
@@ -1107,8 +1118,8 @@ impl CopperEditJob {
     /// several times. A board that can't be encoded for the worker, or is too large for it, is
     /// filled in a later step.
     pub fn next_browser_fill_request(&mut self) -> Option<String> {
-        if self.command == crate::STITCH_ZONES {
-            return self.stitch.as_mut().and_then(crate::board::stitch::region::Planner::next_browser_fill_request);
+        if matches!(self.command, crate::STITCH_ZONES | crate::FENCE_ROUTE) {
+            return self.stitch.as_mut().and_then(crate::board::stitch::verify::Planner::next_browser_fill_request);
         }
         let mut snapshot = self.host_fill.take_wanted()?;
         // The planned board still lists the tracks it removes in these records, which publication
@@ -1139,7 +1150,7 @@ impl CopperEditJob {
     /// # Errors
     /// A malformed, foreign or obsolete response, or no request.
     pub fn accept_browser_fill(&mut self, response: &str) -> Result<(), String> {
-        if self.command == crate::STITCH_ZONES {
+        if matches!(self.command, crate::STITCH_ZONES | crate::FENCE_ROUTE) {
             return self.stitch.as_mut().ok_or_else(|| "No isolated copper edit fill work was requested.".to_owned())?.accept_browser_fill(response);
         }
         let mut job = self.fill_worker.take().ok_or("No isolated zone fill was requested.")?;
@@ -1164,7 +1175,8 @@ impl CopperEditJob {
     }
     /// Whether this copper edit uses isolated browser fill workers before completing.
     pub fn uses_browser_fill(&self) -> bool {
-        self.browser_fill && self.command == crate::STITCH_ZONES
+        self.browser_fill
+            && (self.command == crate::STITCH_ZONES || (self.command == crate::FENCE_ROUTE && !self.context.source.snapshot.board.zones.is_empty()))
     }
     /// Report work progress without treating partial validation as a valid candidate.
     pub fn progress(&self) -> Progress {
@@ -1180,10 +1192,11 @@ impl CopperEditJob {
         if self.command == MERGE_TRACKS && self.phase == 0 {
             return Progress { stage: "Planning track merge", completed: self.work, total: self.work.saturating_add(1) };
         }
-        if self.command == crate::STITCH_ZONES && (self.phase == 0 || self.phase == PHASE_DONE) {
+        if matches!(self.command, crate::STITCH_ZONES | crate::FENCE_ROUTE) && (self.phase == 0 || self.phase == PHASE_DONE) {
             let done = self.phase == PHASE_DONE;
+            let active_stage = if self.command == crate::FENCE_ROUTE { "Planning via fence" } else { "Planning zone stitching" };
             return Progress {
-                stage: if done { "Prepared" } else { "Planning zone stitching" },
+                stage: if done { "Prepared" } else { active_stage },
                 completed: self.work,
                 total: self.work.saturating_add(usize::from(!done)),
             };
@@ -1198,10 +1211,14 @@ impl CopperEditJob {
                 total: self.work.saturating_add(1),
             };
         }
-        if self.command == unroute::UNROUTE_CONNECTION && (self.phase == 0 || self.phase == PHASE_DONE) {
+        if is_unroute(self.command) && (self.phase == 0 || self.phase == PHASE_DONE) {
             let done = self.phase == PHASE_DONE;
             return Progress {
-                stage: if done { "Prepared" } else { "Planning connection unroute" },
+                stage: match (done, self.command) {
+                    (true, _) => "Prepared",
+                    (false, unroute::part::UNROUTE_PART) => "Planning part unroute",
+                    _ => "Planning connection unroute",
+                },
                 completed: self.work,
                 total: self.work.saturating_add(usize::from(!done)),
             };
@@ -1747,6 +1764,8 @@ impl CopperEditJob {
                 | SET_VIA_SIZE
                 | SET_VIA_SPAN
                 | super::super::via_nets::SET_VIA_NET
+                | crate::FENCE_ROUTE
+                | crate::STITCH_ZONES
                 | DELETE_TRACKS
                 | REMOVE_LOOPS
                 | super::straighten::STRAIGHTEN_TRACKS
@@ -1757,7 +1776,6 @@ impl CopperEditJob {
                 | ALIGN_FOOTPRINTS
                 | crate::board::radius_route::ROUTE_RADIUS
                 | crate::board::circular_guide::ROUTE_GUIDE
-                | crate::STITCH_ZONES
         ) {
             return Err(CommandError::Unavailable(crate::board::arc::UNSUPPORTED.into()));
         }
@@ -1914,17 +1932,14 @@ impl CopperEditJob {
     /// A contact-preserving `pcb.move_items` builds and checks its candidate in one phase-0 step
     /// through the synchronous command's `move_candidate`, then needs only relation contacts.
     fn advance(&mut self, budget: usize) -> Result<bool, CommandError> {
-        if self.command == crate::STITCH_ZONES && self.phase == 0 {
+        if matches!(self.command, crate::STITCH_ZONES | crate::FENCE_ROUTE) && self.phase == 0 {
             let source = &self.context.source;
             let canceled = self.canceled.clone();
             let planner = self.stitch.get_or_insert_with(|| {
-                crate::board::stitch::region::Planner::with_browser_isolation(
-                    source.snapshot.clone(),
-                    source.target(),
-                    self.params.clone(),
-                    canceled,
-                    self.browser_fill,
-                )
+                use crate::board::stitch::verify::Planner;
+                let plan =
+                    if self.command == crate::FENCE_ROUTE { Planner::fence_route_with_browser_isolation } else { Planner::with_browser_isolation };
+                plan(source.snapshot.clone(), source.target(), self.params.clone(), canceled, self.browser_fill)
             });
             let result = planner.step(budget);
             self.work = planner.completed();
@@ -2045,7 +2060,7 @@ impl CopperEditJob {
         if self.command == super::parallel_fix::PROPOSE_PARALLEL_RUN_FIX {
             return self.advance_parallel_fix(budget);
         }
-        if self.command == unroute::UNROUTE_CONNECTION && self.phase == 0 {
+        if is_unroute(self.command) && self.phase == 0 {
             return self.advance_unroute(budget);
         }
         if matches!(self.command, MERGE_TRACKS | super::straighten::STRAIGHTEN_TRACKS) && self.phase == 0 {

@@ -6186,3 +6186,75 @@ fn stacked_contact_groups_by_name_and_electrical_type() {
     let raised = check_with(&capture, &options, RULES).unwrap();
     assert_eq!((raised.counts().error, raised.blocks_publish(), raised.capture_digest()), (1, true, capture.digest()));
 }
+
+/// Noted `.pcrelease.json` symbol, footprint and part records unwrap to the same findings as their
+/// enclosed native documents while keeping the original path as the finding source, duplicate keys
+/// in an enclosed symbol are still rejected, and malformed release wrappers fail as `Malformed`.
+#[test]
+fn library_check_unwraps_noted_symbol_footprint_and_part_and_refuses_malformed_wrappers() {
+    use crate::library::revision_change::{Change, Reason};
+
+    let fixture = fixture();
+    let stacked = stack_pins(&fixture.documents, "4", "3", &[]);
+    let symbol_text = stacked.iter().find(|(path, _)| path.starts_with("symbols/")).unwrap().1.clone();
+    let footprint_text = repeat_pad(&stacked[&fixture.footprint_path], 2, 2_000_000);
+    let Record::Part(part) = fixture.part_editor.record() else { panic!("part expected") };
+    let mut saved_part = part.clone();
+    saved_part.library = LIBRARY.into();
+    let part_text = serde_json::to_string(&saved_part).unwrap();
+
+    let (sym_path, fp_path, part_path) =
+        ("symbols/sym.pcrelease.json".to_owned(), "footprints/fp.pcrelease.json".to_owned(), "parts/part.pcrelease.json".to_owned());
+    let manifest = fixture.documents["library.json"].clone();
+    let plain_docs = Documents::from([
+        ("library.json".into(), manifest.clone()),
+        (sym_path.clone(), symbol_text.clone()),
+        (fp_path.clone(), footprint_text.clone()),
+        (part_path.clone(), part_text.clone()),
+    ]);
+    let change = Change { reason: Reason::ErrorFix, note: "Fix pin labels and pad map".into() };
+    let noted_docs = Documents::from([
+        ("library.json".into(), manifest),
+        (sym_path.clone(), change.encode_record(&symbol_text).unwrap()),
+        (fp_path.clone(), change.encode_record(&footprint_text).unwrap()),
+        (part_path.clone(), change.encode_record(&part_text).unwrap()),
+    ]);
+
+    let catalog = Catalog::default();
+    let plain_report = check(&Capture::from_documents(&plain_docs, &catalog).unwrap());
+    let noted_report = check(&Capture::from_documents(&noted_docs, &catalog).unwrap());
+    assert_eq!(noted_report.findings(), plain_report.findings());
+    let found_rules = rules(&noted_report);
+    assert!(found_rules.contains(&RuleId::SymbolContactMixed), "{found_rules:?}");
+    assert!(found_rules.contains(&RuleId::PadNumberRepeated), "{found_rules:?}");
+    assert!(found_rules.contains(&RuleId::PackageTerminalUnmapped), "{found_rules:?}");
+
+    // Duplicate JSON keys inside an enclosed symbol are still caught on the unwrapped text.
+    let dup_symbol = symbol_text.replacen("\"revision\":", "\"revision\": 1, \"revision\":", 1);
+    assert_ne!(dup_symbol, symbol_text);
+    let mut dup_docs = noted_docs.clone();
+    dup_docs.insert(sym_path.clone(), change.encode_record(&dup_symbol).unwrap());
+    let err = Capture::from_documents(&dup_docs, &catalog).unwrap_err();
+    assert!(matches!(&err, CheckError::Malformed { file, reason } if file == &sym_path && reason.contains("duplicate")), "{err:?}");
+
+    // Malformed release wrappers report `CheckError::Malformed` attributed to that exact file.
+    let bad_wrapper = json!({
+        "format": "pcbcraft-library-release/1",
+        "change": {"reason": "typo", "note": "Bad reason"},
+        "native": "{}"
+    })
+    .to_string();
+    // An unrelated directory is still outside the checker, even with the release suffix.
+    let mut unrelated = noted_docs.clone();
+    unrelated.insert("categories/ignored.pcrelease.json".into(), bad_wrapper.clone());
+    assert_eq!(check(&Capture::from_documents(&unrelated, &catalog).unwrap()).findings(), plain_report.findings());
+    for path in [&sym_path, &fp_path, &part_path] {
+        let mut bad_docs = noted_docs.clone();
+        bad_docs.insert(path.clone(), bad_wrapper.clone());
+        let err = Capture::from_documents(&bad_docs, &catalog).unwrap_err();
+        assert!(
+            matches!(&err, CheckError::Malformed { file, reason } if file == path && reason.contains("release change reason")),
+            "{path}: {err:?}"
+        );
+    }
+}

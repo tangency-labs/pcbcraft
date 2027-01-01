@@ -60,10 +60,14 @@ pub fn app_icon() -> Option<std::sync::Arc<egui::IconData>> {
 }
 
 /// Give a native editor viewport the application's integrated title bar.
+/// macOS keeps its frame and draws its own window buttons over the bar's left end.
 pub fn desktop_window_chrome(viewport: egui::ViewportBuilder) -> egui::ViewportBuilder {
     integrated_window_chrome(viewport, cfg!(target_os = "macos"))
 }
 
+/// The window settings behind [`desktop_window_chrome`]. With `macos`, the system frame and its
+/// window buttons stay, over content that reaches under a hidden title bar. Otherwise the window has
+/// no system decorations, and the integrated title bar draws its own buttons.
 fn integrated_window_chrome(viewport: egui::ViewportBuilder, macos: bool) -> egui::ViewportBuilder {
     if macos {
         // AppKit owns edge resizing. Winit cannot begin a native resize from a client gesture.
@@ -71,7 +75,7 @@ fn integrated_window_chrome(viewport: egui::ViewportBuilder, macos: bool) -> egu
             .with_decorations(true)
             .with_titlebar_shown(false)
             .with_title_shown(false)
-            .with_titlebar_buttons_shown(false)
+            .with_titlebar_buttons_shown(true)
             .with_fullsize_content_view(true)
     } else {
         viewport.with_decorations(false)
@@ -80,13 +84,13 @@ fn integrated_window_chrome(viewport: egui::ViewportBuilder, macos: bool) -> egu
 
 #[cfg(test)]
 #[test]
-fn desktop_chrome_hides_the_system_title_bar_and_retains_macos_resize() {
+fn desktop_chrome_hides_the_system_title_bar_and_keeps_macos_buttons_and_resize() {
     let viewport = egui::ViewportBuilder::default().with_title("Board");
     let mac = integrated_window_chrome(viewport.clone(), true);
     assert_eq!(mac.decorations, Some(true));
     assert_eq!(mac.titlebar_shown, Some(false));
     assert_eq!(mac.title_shown, Some(false));
-    assert_eq!(mac.titlebar_buttons_shown, Some(false));
+    assert_eq!(mac.titlebar_buttons_shown, Some(true));
     assert_eq!(mac.fullsize_content_view, Some(true));
     assert_eq!(mac.title, viewport.title);
     let client = integrated_window_chrome(viewport.clone(), false);

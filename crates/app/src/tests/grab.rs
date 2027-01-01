@@ -467,6 +467,51 @@ fn right_click(h: &mut Harness<'_, PcbApp>, at: egui::Pos2) {
     }
 }
 
+/// Shift+R turns clockwise where R turns counterclockwise: a hovered symbol as one undo step, a
+/// picked-up symbol's preview, and a multi-item selection about its center.
+#[test]
+fn shift_r_turns_symbols_previews_and_groups_clockwise() {
+    let mut h = wired_editor();
+    let before = h.state().session.snapshot().unwrap();
+    let revision = h.state().session.revision();
+    let turns = before.symbols()[0].turns();
+    let from = screen(&h, before.symbols()[0].position);
+    h.hover_at(from);
+    h.run();
+    h.key_press_modifiers(Modifiers::SHIFT, Key::R);
+    h.run();
+    assert_eq!(h.state().message, None);
+    assert_eq!(h.state().session.revision(), revision + 1);
+    assert_eq!(h.state().session.project().unwrap().symbols()[0].turns(), (turns + 3) % 4);
+    h.key_press(Key::R);
+    h.run();
+    assert_eq!(h.state().session.project().unwrap().symbols()[0].turns(), turns, "R turns it back");
+
+    h.key_press(Key::G);
+    h.run();
+    h.key_press_modifiers(Modifiers::SHIFT, Key::R);
+    h.run();
+    assert!(matches!(&h.state().views.active.schematic.tool, Some(Tool::Move { turns: 3, .. })));
+    h.key_press(Key::Escape);
+    h.run();
+
+    h.state_mut().select_all_schematic();
+    h.run();
+    let poses = |h: &Harness<'_, PcbApp>| {
+        h.state().session.project().unwrap().symbols().iter().map(|symbol| (symbol.position, symbol.turns())).collect::<Vec<_>>()
+    };
+    let start = poses(&h);
+    assert!(start.len() > 1);
+    let revision = h.state().session.revision();
+    h.key_press_modifiers(Modifiers::SHIFT, Key::R);
+    h.run();
+    assert_eq!((h.state().message.clone(), h.state().session.revision()), (None, revision + 1));
+    assert!(poses(&h).iter().zip(&start).all(|(after, before)| after.1 == (before.1 + 3) % 4));
+    h.key_press(Key::R);
+    h.run();
+    assert_eq!(poses(&h), start, "R undoes the clockwise turn");
+}
+
 /// A symbol whose following wire would run through another net's label stays where it is, and
 /// the click or the release that ends the move shows the engine's reason.
 #[test]

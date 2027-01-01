@@ -45,7 +45,9 @@ project owns review comments (`pcbcraft-project/79`), stores decoupling settings
 (`pcbcraft-project/80`), voltage rating rules (`pcbcraft-project/81`), ERC waivers
 (`pcbcraft-project/82`), custom placement columns (`pcbcraft-project/83`), class drill or slot limits
 (`pcbcraft-project/84`), matching groups without a board (`pcbcraft-project/85`), current or
-temperature-rise targets (`pcbcraft-project/86`), panel recipes (`pcbcraft-project/87`) or BOM-only parts (`pcbcraft-project/88`). In those cases the higher
+temperature-rise targets (`pcbcraft-project/86`), panel recipes (`pcbcraft-project/87`), BOM-only parts (`pcbcraft-project/88`), schematic
+routing directives (`pcbcraft-project/89`) or embedded STEP bytes retained only by variant substitutions
+(`pcbcraft-project/90`). In those cases the higher
 format stays whether references are on or off. Otherwise, turning references
 off restores the earlier format.
 See [native project storage](../formats/native-project-storage.md).

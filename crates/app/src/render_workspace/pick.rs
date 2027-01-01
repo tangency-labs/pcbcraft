@@ -93,6 +93,7 @@ pub(super) fn ray_triangle(origin: Vec3, direction: Vec3, [a, b, c]: [Vec3; 3]) 
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct PadFace {
     pub(super) footprint: u64,
+    net: Option<usize>,
     pub(super) corners: [Vec3; 4],
     shape: PadFaceShape,
 }
@@ -235,11 +236,11 @@ pub(super) fn pad_faces(
     let center = stock.center();
     let (front, back) = (stock.max.z - center.z + offset, stock.min.z - center.z - offset);
     let mut faces = Vec::new();
-    let push_face = |faces: &mut Vec<PadFace>, footprint: u64, z: f64, land: PadLand| {
+    let push_face = |faces: &mut Vec<PadFace>, footprint: u64, net: Option<usize>, z: f64, land: PadLand| {
         let depth_nm = (((stock.max.z - center.z - z) / super::copper::MM_PER_NM).round() as i64).clamp(0, thickness_nm);
         let corners = land.bounds_points().map(|p| Vec3::new(p.x_nm as f64 * 1e-6 - center.x, -(p.y_nm as f64) * 1e-6 - center.y, z));
         let shape = PadFaceShape::Land(Box::new(PadFaceLand { center, land, depth_nm, thickness_nm }));
-        faces.push(PadFace { footprint, corners, shape });
+        faces.push(PadFace { footprint, net, corners, shape });
     };
     for footprint in board.footprints_for_ids(ids) {
         #[cfg(test)]
@@ -261,19 +262,19 @@ pub(super) fn pad_faces(
                         }
                         let Some(land) = pad.copper_land_on(layer_id) else { continue };
                         let z = stock.max.z + face.z - center.z;
-                        push_face(&mut faces, number, z, land);
+                        push_face(&mut faces, number, pad.net_membership, z, land);
                     }
                 }
                 Some(CopperLayers::Unconfigured { binding }) if stack.is_empty() && painted(None) => {
                     let Some(land) = pad.default_copper_land() else { continue };
                     match binding {
                         CopperBinding::AllCopper => {
-                            push_face(&mut faces, number, front, land.clone());
-                            push_face(&mut faces, number, back, land);
+                            push_face(&mut faces, number, pad.net_membership, front, land.clone());
+                            push_face(&mut faces, number, pad.net_membership, back, land);
                         }
                         CopperBinding::ComponentSide => {
                             let z = if footprint.bottom { back } else { front };
-                            push_face(&mut faces, number, z, land);
+                            push_face(&mut faces, number, pad.net_membership, z, land);
                         }
                     }
                 }
@@ -287,6 +288,7 @@ pub(super) fn pad_faces(
 /// The footprint a ray from `origin` along the unit `direction` picks: the nearest body, or land
 /// of a part without a body, that the board does not hide. `substrate` is the board's box in
 /// the scene frame, or `None` while the substrate is hidden and hides nothing.
+#[cfg(test)]
 pub(super) fn pick(
     origin: Vec3,
     direction: Vec3,
@@ -295,12 +297,25 @@ pub(super) fn pick(
     substrate: Option<&Bounds>,
     openings: &Openings,
 ) -> Option<u64> {
-    let mut best = bodies.and_then(|bodies| bodies.pick(origin, direction));
+    nearest(origin, direction, bodies, pads, substrate, openings).map(|hit| hit.0)
+}
+
+/// Return the nearest visible placement and the exact land's membership when the
+/// ray hits copper. A nearer body or unconnected pad blocks a net behind it.
+pub(super) fn nearest(
+    origin: Vec3,
+    direction: Vec3,
+    bodies: Option<&Bodies>,
+    pads: &[PadFace],
+    substrate: Option<&Bounds>,
+    openings: &Openings,
+) -> Option<(u64, Option<usize>)> {
+    let mut best = bodies.and_then(|bodies| bodies.pick(origin, direction)).map(|(id, distance)| ((id, None), distance));
     for pad in pads {
         if let Some(distance) = pad.hit(origin, direction, openings)
             && best.is_none_or(|(_, nearest)| distance < nearest)
         {
-            best = Some((pad.footprint, distance));
+            best = Some(((pad.footprint, pad.net), distance));
         }
     }
     let entry = substrate.and_then(|bounds| ray_box(origin, direction, bounds)).map(|(near, _)| near);
@@ -420,6 +435,7 @@ mod tests {
     fn lands_pick_in_any_corner_order_and_the_board_hides_the_far_face() {
         let square = |footprint, z| PadFace {
             footprint,
+            net: Some(42),
             corners: [Vec3::new(-1., -1., z), Vec3::new(1., 1., z), Vec3::new(1., -1., z), Vec3::new(-1., 1., z)],
             shape: PadFaceShape::Quad,
         };
@@ -427,6 +443,12 @@ mod tests {
         let (top, bottom) = (square(1, 0.8), square(2, -0.8));
         let from_above = (Vec3::new(0.5, -0.5, 50.), -Vec3::Z);
         let from_below = (Vec3::new(0.5, -0.5, -50.), Vec3::Z);
+        let mut floating = top.clone();
+        floating.net = None;
+        let probe = |pads: &[PadFace]| nearest(from_above.0, from_above.1, None, pads, Some(&board), &Openings::default());
+        assert_eq!(probe(std::slice::from_ref(&top)), Some((1, Some(42))));
+        assert_eq!(probe(std::slice::from_ref(&bottom)), None);
+        assert_eq!(probe(&[bottom.clone(), floating]), Some((1, None)));
         let pick = |origin, direction, bodies: Option<&Bodies>, pads: &[PadFace], substrate: Option<&Bounds>| {
             pick(origin, direction, bodies, pads, substrate, &Openings::default())
         };

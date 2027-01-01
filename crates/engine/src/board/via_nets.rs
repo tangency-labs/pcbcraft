@@ -120,6 +120,7 @@ impl BoardView<'_> {
                     net_memberships: p.net_memberships,
                     net_ids: p.net_ids,
                     net_gaps: p.net_gaps,
+                    routed_gaps: p.routed_gaps,
                     routed_members: p.routed_members,
                     accepted_intent: p.accepted_intent,
                 };
@@ -301,7 +302,7 @@ pub(crate) struct ViaContactCache {
 /// to that same raw index only when the record's terminals resolve to it alone; unaliased
 /// records get indices past every raw net and board-local nets use a separate reserved range,
 /// so neither can match. Callers still require the accepted name to equal the display name.
-fn persistent_net_ids(project: &Project, accepted_intent: Option<&Memberships>) -> BTreeMap<usize, (Uuid, String)> {
+pub(super) fn persistent_net_ids(project: &Project, accepted_intent: Option<&Memberships>) -> BTreeMap<usize, (Uuid, String)> {
     let recomputed;
     let intent = match accepted_intent {
         Some(intent) => intent,
