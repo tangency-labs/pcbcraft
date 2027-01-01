@@ -59,6 +59,8 @@ pub(crate) enum Edit {
     Page(Action),
     /// Parameters of [`pcbcraft_engine::page_references::SET`], without the revision.
     PageReferences(serde_json::Value),
+    /// Shared percentage of text height for all sheets.
+    LabelClearance(u8),
 }
 
 impl Change {
@@ -272,6 +274,16 @@ fn reference_row(ui: &mut Ui, project: &Project, handle: &str) -> Option<serde_j
     })
 }
 
+/// Offer the same project-wide clearance choices in every sheet view.
+fn clearance_row(ui: &mut Ui, project: &Project, handle: &str) -> Option<u8> {
+    let current = project.net_label_clearance_percent();
+    let keys = pcbcraft_engine::net_labels::CLEARANCE_CHOICES.map(|n| n.to_string());
+    let options: Vec<_> = keys.iter().map(|key| (key.as_str(), format!("{key}%"))).collect();
+    let mut picked = current.to_string();
+    chrome::named_choice(ui, "Text clearance", ui.scope_id().with("net_label_clearance"), &mut picked, &options, handle);
+    picked.parse().ok().filter(|value| *value != current)
+}
+
 /// Draw the sheet heading, its paper group and the sheet and project parameter groups. Returns
 /// the edit to submit; the host runs it and reports errors. A sheet without paper (only an old
 /// format not yet adopted) omits the paper group.
@@ -294,8 +306,14 @@ pub(crate) fn show(
         chrome::group(ui, "Sheet parameters", |ui| scope_rows(ui, project, sheet, Scope::Sheet, drafts, &format!("{handle}:parameter:sheet")));
     let project_change =
         chrome::group(ui, "Project parameters", |ui| scope_rows(ui, project, sheet, Scope::Project, drafts, &format!("{handle}:parameter:project")));
+    let clearance =
+        chrome::group(ui, "Net labels (project)", |ui| clearance_row(ui, project, &format!("properties:{}:project:net_label_clearance", view.0)));
     let reference_change = chrome::group(ui, "Page references", |ui| reference_row(ui, project, &format!("{handle}:page_references")));
-    page_change.map(Edit::Page).or(sheet_change.or(project_change).map(Edit::Parameter)).or(reference_change.map(Edit::PageReferences))
+    page_change
+        .map(Edit::Page)
+        .or(sheet_change.or(project_change).map(Edit::Parameter))
+        .or(clearance.map(Edit::LabelClearance))
+        .or(reference_change.map(Edit::PageReferences))
 }
 
 #[cfg(test)]

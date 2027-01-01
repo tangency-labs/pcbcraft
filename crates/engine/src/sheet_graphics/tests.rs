@@ -356,7 +356,7 @@ fn drawings_and_multi_line_notes_save_as_sheet_format_18() {
 /// with the drawings before the bus records, and reopen to the same bytes. Removing the bus
 /// writes the sheet's sheet/18 bytes again. Sheet/15 refuses a drawing, sheet/18 a bus record,
 /// sheet/19 refuses a sheet missing either, sheet/20 refuses one without a locked wire, and
-/// sheet/21 is from a newer release.
+/// sheet/22 is from a newer release.
 #[test]
 fn drawings_beside_buses_save_as_sheet_format_19() {
     let mut s = session();
@@ -404,7 +404,7 @@ fn drawings_beside_buses_save_as_sheet_format_19() {
     assert!(refused.contains("as do formats 17 and 19"), "sheet/19 requires a bus record: {refused}");
     let refused = edit(&|v| v["format"] = json!("pcbcraft-sheet/20")).unwrap_err();
     assert!(refused.contains("wire locks require"), "sheet/20 requires a locked wire: {refused}");
-    let refused = edit(&|v| v["format"] = json!("pcbcraft-sheet/21")).unwrap_err();
+    let refused = edit(&|v| v["format"] = json!("pcbcraft-sheet/22")).unwrap_err();
     assert!(refused.contains("saved by a newer PCBCraft"), "{refused}");
 
     let bus = s.project().unwrap().for_sheet(sheet).unwrap().buses()[0].object_id();
@@ -491,7 +491,7 @@ fn drawings_beside_locked_wires_save_as_sheet_format_20() {
 /// Removing the lock writes the sheet/19 bytes of the same content, and removing the drawings
 /// instead writes the sheet/17 bytes saved before they were drawn. The reader refuses the
 /// combined sheet under every other format, sheet/20 without a drawing or a locked wire, and
-/// sheet/21 as newer.
+/// sheet/22 as newer.
 #[test]
 fn drawings_locks_buses_and_notes_reopen_byte_exact_as_sheet_format_20() {
     let mut s = session();
@@ -563,7 +563,7 @@ fn drawings_locks_buses_and_notes_reopen_byte_exact_as_sheet_format_20() {
         v.as_object_mut().unwrap().remove("graphics");
     };
     assert!(edit(&without_drawings).unwrap_err().contains("as do formats 19 and 20"), "sheet/20 requires a drawing");
-    assert!(edit(&|v| v["format"] = json!("pcbcraft-sheet/21")).unwrap_err().contains("saved by a newer PCBCraft"));
+    assert!(edit(&|v| v["format"] = json!("pcbcraft-sheet/22")).unwrap_err().contains("saved by a newer PCBCraft"));
 
     set_locked(&mut s, &wire, false);
     assert_eq!(saved(&s), unlocked, "unlocking writes sheet/19 and its earlier bytes");

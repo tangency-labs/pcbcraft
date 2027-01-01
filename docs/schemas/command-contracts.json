@@ -36693,6 +36693,33 @@
         "type": "object"
       }
     },
+    "project.set_net_label_clearance": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "expected_revision": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "percent": {
+            "enum": [
+              0,
+              5,
+              10,
+              15,
+              20,
+              25
+            ],
+            "type": "integer"
+          }
+        },
+        "required": [
+          "expected_revision",
+          "percent"
+        ],
+        "type": "object"
+      }
+    },
     "project.set_page_references": {
       "params": {
         "additionalProperties": false,
@@ -41698,6 +41725,14 @@
               "show_name": {
                 "type": "boolean"
               },
+              "vertical_align": {
+                "enum": [
+                  "top",
+                  "center",
+                  "bottom"
+                ],
+                "type": "string"
+              },
               "visible": {
                 "type": "boolean"
               }
@@ -43929,6 +43964,14 @@
               },
               "show_name": {
                 "type": "boolean"
+              },
+              "vertical_align": {
+                "enum": [
+                  "top",
+                  "center",
+                  "bottom"
+                ],
+                "type": "string"
               },
               "visible": {
                 "type": "boolean"

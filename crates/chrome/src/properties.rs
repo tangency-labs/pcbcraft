@@ -75,6 +75,33 @@ fn label_cell(ui: &mut Ui, label: &str) -> egui::Response {
     response
 }
 
+/// One mutually exclusive anchor selection. Every cell has a stable live handle and a
+/// spoken label even though the visible control is just a three-by-three group of checks.
+pub fn text_anchor(ui: &mut Ui, current: egui::Align2, handle: &str) -> Option<egui::Align2> {
+    let mut selected = None;
+    field(ui, "Anchor", |ui| {
+        let group = ui.vertical(|ui| {
+            for (y, row) in [(Align::Min, "top"), (Align::Center, "middle"), (Align::Max, "bottom")] {
+                ui.horizontal(|ui| {
+                    for (x, column) in [(Align::Min, "left"), (Align::Center, "center"), (Align::Max, "right")] {
+                        let choice = egui::Align2([x, y]);
+                        let mut checked = current == choice;
+                        let name = format!("Text anchor {row} {column}");
+                        let response = crate::controls::named_checkbox(ui, &mut checked, "", format!("{handle}:{row}:{column}"))
+                            .accessible_name(&name)
+                            .on_hover_text(name);
+                        if response.clicked() {
+                            selected = Some(choice);
+                        }
+                    }
+                });
+            }
+        });
+        crate::automation::publish(ui, &group.response, handle);
+    });
+    selected
+}
+
 /// Align a short label with a flexible field; stacked forms use the same control height.
 pub fn field<R>(ui: &mut Ui, label: &str, add: impl FnOnce(&mut Ui) -> R) -> R {
     ui.horizontal(|ui| {

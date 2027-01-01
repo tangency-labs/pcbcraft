@@ -479,6 +479,9 @@ impl PcbApp {
                 (Some(crate::sheet_parameters::Edit::Parameter(change)), Some(sheet)) => {
                     self.run(pcbcraft_engine::parameters::SET, &change.params(sheet, revision));
                 }
+                (Some(crate::sheet_parameters::Edit::LabelClearance(percent)), Some(_)) => {
+                    self.run(pcbcraft_engine::net_labels::SET_CLEARANCE, &serde_json::json!({"percent":percent,"expected_revision":revision}));
+                }
                 (Some(crate::sheet_parameters::Edit::PageReferences(mut params)), Some(_)) => {
                     params["expected_revision"] = serde_json::json!(revision);
                     self.run(pcbcraft_engine::page_references::SET, &params);

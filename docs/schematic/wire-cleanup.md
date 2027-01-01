@@ -25,6 +25,22 @@ better route, the review says so and offers no **Clean Up**. Selected
 view changed while the review was open, choose **Cancel**, then choose
 **Clean Up Wires…** again.
 
+## Try cleanup near a net label
+
+Open the [wire cleanup example](../../examples/wire-cleanup.pc) and zoom in
+near the centre of the sheet. Select the three wires and choose **Clean Up
+Wires…**. The preview drops from 12 bends to 2 and from 106.68 mm to 96.52 mm.
+**DATA** and **RESET** straighten. **CLOCK** takes a two-bend path to clear
+**ENABLE**. The small circles mark deliberately unconnected label contacts.
+
+| Before cleanup | After cleanup |
+| --- | --- |
+| ![Three wires with detours](../book/images/net-labels/New-before.png) | ![Only the route around ENABLE needs bends](../book/images/net-labels/New-after.png) |
+
+Repeat with the [grid-aligned example](../../examples/wire-cleanup-anchors.pc).
+**ENABLE** sits to the left of its contact. Cleanup uses the selected corner
+to estimate where the name sits.
+
 ## Commands
 
 | Command | Effect |
@@ -148,7 +164,10 @@ exactly what applying commits.
 
 - Cleanup only tries routes with at most two bends. A connection that needs more
   keeps its drawing.
-- Label boxes use an estimated name width and ignore an authored text offset.
+- Label boxes estimate width at 0.6 text heights per character. Grid-aligned
+  names use the [project clearance](net-labels.md#text-labels), which defaults
+  to 10% of text height. Cleanup ignores legacy offsets. Check long or unusually
+  wide names visually.
 - Hierarchical label text, symbol field text and text notes are not treated as
   obstacles.
 - The drawings in the review are left out for a sheet too large to draw; the counts

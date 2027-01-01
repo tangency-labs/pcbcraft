@@ -6471,6 +6471,10 @@ export interface CommandSignatures {
       };
     }>;
   }): unknown;
+  "project.set_net_label_clearance"(options: {
+    "expected_revision": number;
+    "percent": (0 | 5 | 10 | 15 | 20 | 25);
+  }): unknown;
   "project.set_page_references"(options: {
     "expected_revision": number;
     "limit"?: number;
@@ -7445,6 +7449,7 @@ export interface CommandSignatures {
       });
       "rotation": (0 | 90 | 180 | 270);
       "show_name": boolean;
+      "vertical_align"?: ("top" | "center" | "bottom");
       "visible": boolean;
     };
     "x_nm": number;
@@ -7838,6 +7843,7 @@ export interface CommandSignatures {
       });
       "rotation": (0 | 90 | 180 | 270);
       "show_name": boolean;
+      "vertical_align"?: ("top" | "center" | "bottom");
       "visible": boolean;
     };
     "x_nm": number;

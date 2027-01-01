@@ -82,12 +82,28 @@ pub struct Layout {
     pub show_name: bool,
     pub rotation: u16,
     pub align: TextAlign,
+    /// Net-label justification only. Symbol fields retain their original placement rules.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "explicit_vertical")]
+    pub vertical_align: Option<VerticalAlign>,
     pub height_nm: i64,
 }
 
 impl Default for Layout {
     fn default() -> Self {
-        Self { offset: None, visible: true, show_name: false, rotation: 0, align: TextAlign::Middle, height_nm: 1_270_000 }
+        Self { offset: None, visible: true, show_name: false, rotation: 0, align: TextAlign::Middle, vertical_align: None, height_nm: 1_270_000 }
+    }
+}
+
+impl Layout {
+    /// Check the physical limits shared by net labels and component fields.
+    pub(crate) fn validate_geometry(&self) -> Result<(), String> {
+        if !matches!(self.rotation, 0 | 90 | 180 | 270)
+            || !(100_000..=10_000_000).contains(&self.height_nm)
+            || self.offset.is_some_and(|p| p.x_nm.unsigned_abs() > MAX_CENTER_NM as u64 || p.y_nm.unsigned_abs() > MAX_CENTER_NM as u64)
+        {
+            return Err("field appearance has invalid rotation, height or offset".into());
+        }
+        Ok(())
     }
 }
 
@@ -130,7 +146,7 @@ fn oriented_offset(symbol: &SymbolPlacement, point: Point) -> Point {
 
 /// How field text sits on its anchor across the reading direction, before the text's own
 /// rotation. Together with [`TextAlign`] it is the text's justification.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum VerticalAlign {
     /// The text hangs below the anchor.
@@ -138,6 +154,11 @@ pub enum VerticalAlign {
     Center,
     /// The text sits on the anchor.
     Bottom,
+}
+
+/// An explicit value must name a row. Only omission selects legacy automatic alignment.
+fn explicit_vertical<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<VerticalAlign>, D::Error> {
+    VerticalAlign::deserialize(d).map(Some)
 }
 
 /// A field as it is drawn on one placed unit: the rule the schematic canvas paints with and
@@ -319,12 +340,10 @@ pub fn validate_layouts(layouts: &Layouts, metadata: &Metadata) -> Result<(), St
         if !known(id, metadata) {
             return Err(format!("appearance points to unknown field {id}"));
         }
-        if !matches!(layout.rotation, 0 | 90 | 180 | 270)
-            || !(100_000..=10_000_000).contains(&layout.height_nm)
-            || layout.offset.is_some_and(|p| p.x_nm.unsigned_abs() > MAX_CENTER_NM as u64 || p.y_nm.unsigned_abs() > MAX_CENTER_NM as u64)
-        {
-            return Err("field appearance has invalid rotation, height or offset".into());
+        if layout.vertical_align.is_some() {
+            return Err("vertical_align is only supported for net labels".into());
         }
+        layout.validate_geometry()?;
     }
     Ok(())
 }

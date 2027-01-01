@@ -23,13 +23,16 @@ pub enum Shape {
     Passive,
 }
 
-/// Optional net-name appearance uses physical screen offsets supplied by the editor.
+/// Optional net-name appearance uses the contact as its justification point.
 #[derive(Clone, Copy)]
 pub struct Text {
-    pub offset: Option<Vec2>,
+    /// Project-wide gap as a percentage of text height.
+    pub clearance_percent: u8,
     pub height: f32,
     pub rotation: u16,
     pub align: egui::Align,
+    /// An explicit row pins the visible text bounds to the electrical contact.
+    pub vertical_align: Option<egui::Align>,
     pub visible: bool,
     pub show_name: bool,
 }
@@ -45,7 +48,7 @@ struct Ink {
     name: Option<NameInk>,
 }
 
-/// Paint an upright name and quarter-turned anchor glyph. Return the complete ink/anchor
+/// Paint automatic names in their legacy positions and anchored names at the supplied angle. Return the complete ink/anchor
 /// bounds so pointer hit testing follows the actual text at every interface scale and zoom.
 /// Connected anchors omit their open-pin ring; callers resolve actual local contact.
 #[allow(clippy::too_many_arguments)]
@@ -105,7 +108,7 @@ pub fn bounds_with_text(painter: &Painter, at: Pos2, name: &str, style: Style, r
     draw(painter, at, name, style, rotation, step, Tokens::get().text, false, false, text, false).bounds
 }
 
-/// Measure only the visible net name using the exact painter layout, including manual offsets,
+/// Measure only the visible net name using the exact painter layout, including clearance,
 /// alignment and rotation. Hidden names return None and cannot acquire independent text input.
 #[allow(clippy::too_many_arguments)]
 pub fn name_ink(painter: &Painter, at: Pos2, name: &str, style: Style, rotation: u16, step: f32, text: Option<&Text>) -> Option<NameInk> {
@@ -138,6 +141,20 @@ fn tag_width(painter: &Painter, name: &str, scale: f32, color: Color32) -> f32 {
     crate::canvas_text::layout_no_wrap(painter, name.into(), FontId::proportional(Tokens::get().font_label * scale), color).size().x / scale + 14.
 }
 
+/// The unrotated corner stays attached to the contact through all four turns.
+pub const DEFAULT_ANCHOR: Align2 = Align2::LEFT_BOTTOM;
+
+/// Place the chosen point of the actual glyph bounds the configured distance
+/// away from the contact on each non-centred axis. Ignore empty, unpaintable ink.
+fn place_name(shape: &mut egui::epaint::TextShape, at: Pos2, align: Align2, gap: f32) {
+    let bounds = shape.galley.mesh_bounds;
+    if bounds.is_finite() && bounds.is_positive() {
+        let padded = bounds.expand(gap);
+        let local = align.pos_in_rect(&padded).to_vec2();
+        shape.pos = at - egui::emath::Rot2::from_angle(shape.angle) * local;
+    }
+}
+
 /// Keep text measurement and painted geometry aligned for hit testing.
 #[allow(clippy::too_many_arguments)]
 fn draw(
@@ -166,8 +183,9 @@ fn draw(
         }
         bounds = bounds.union(Rect::from_two_pos(a, b));
     };
+    let automatic = vec2(4., -10.);
     let offset = match style {
-        Style::Local => vec2(4., -10.),
+        Style::Local => automatic,
         Style::Bus => {
             // The width slash goes first: `line` borrows `bounds` until its last use.
             line(vec2(7., 4.), vec2(13., -4.));
@@ -181,7 +199,7 @@ fn draw(
                 }
             }
             bounds = bounds.union(Rect::from_two_pos(a, b).expand(heavy.width / 2.));
-            vec2(4., -10.)
+            automatic
         }
         Style::Global(shape) => {
             let width = tag_width(painter, name, scale, color);
@@ -215,7 +233,11 @@ fn draw(
         }
     };
     if text.is_none_or(|text| text.visible) {
-        let label_at = text.and_then(|t| t.offset).map_or_else(|| transform(offset), |offset| at + offset);
+        // Preserve the original automatic position and horizontal lettering of old sheets.
+        let label_at = match text {
+            Some(t) if t.vertical_align.is_some() => at,
+            _ => transform(offset),
+        };
         let align = text.map_or(
             if matches!(style, Style::Local | Style::Bus) {
                 if rotation == 180 { Align2::RIGHT_CENTER } else { Align2::LEFT_CENTER }
@@ -234,6 +256,11 @@ fn draw(
         } else if matches!(style, Style::Global(_)) {
             let upright = rotation % 180;
             shape = shape.with_angle_and_anchor(-(upright as f32).to_radians(), Align2::CENTER_CENTER);
+        }
+        if let Some(t) = text
+            && let Some(row) = t.vertical_align
+        {
+            place_name(&mut shape, label_at, Align2([t.align, row]), size * f32::from(t.clearance_percent) / 100.);
         }
         let name_bounds = shape.visual_bounding_rect();
         bounds = bounds.union(name_bounds);
@@ -300,6 +327,35 @@ fn global_tag(shape: Option<Shape>, width: f32) -> GlobalTag {
 mod tests {
     use super::*;
     use crate::preview_style::{HATCH_STROKE_WIDTH, MAX_HATCH_STROKES_PER_PRIMITIVE, PreviewState};
+
+    /// Each corner and edge uses the visible lettering, including at different zoom levels.
+    #[test]
+    fn nine_text_anchors_follow_the_ink_bounds() {
+        let ctx = egui::Context::default();
+        let mut output = ctx.run_ui(Default::default(), |ui| {
+            let at = egui::pos2(250., 200.);
+            for (height, percent) in [(12., 10), (30., 10), (30., 20), (30., 0)] {
+                let axes = [egui::Align::Min, egui::Align::Center, egui::Align::Max];
+                for x in axes {
+                    for y in axes {
+                        let text = Text {
+                            clearance_percent: percent,
+                            height,
+                            rotation: 0,
+                            align: x,
+                            vertical_align: Some(y),
+                            visible: true,
+                            show_name: false,
+                        };
+                        let ink = name_ink(ui.painter(), at, "CLK", Style::Local, 0, height, Some(&text)).unwrap();
+                        let edge = Align2([x, y]).pos_in_rect(&ink.bounds.expand(height * f32::from(percent) / 100.));
+                        assert!(at.distance(edge) < 0.01, "{x:?} {y:?}: {edge:?}");
+                    }
+                }
+            }
+        });
+        output.textures_delta.clear();
+    }
 
     #[test]
     fn global_label_shapes_hatch_when_commit_hatched() {

@@ -204,6 +204,219 @@ fn manual_net_label_rotation_overrides_the_pin() {
     }
 }
 
+/// An old local label opens at the pre-grid offset with horizontal text, even at quarter turns.
+#[test]
+fn automatic_net_labels_preserve_legacy_positions() {
+    use pcbcraft_chrome::net_label as chrome;
+    let ctx = egui::Context::default();
+    let mut output = ctx.run_ui(Default::default(), |ui| {
+        let at = egui::pos2(300., 200.);
+        for (rotation, dx, dy) in [(0, 8., -20.), (90, -20., -8.), (180, -8., 20.), (270, 20., 8.)] {
+            for style in [chrome::Style::Local, chrome::Style::Bus] {
+                let ink = chrome::name_ink(ui.painter(), at, "CLOCK", style, rotation, 20., None).unwrap();
+                assert_eq!(ink.anchor, at + egui::vec2(dx, dy));
+                assert!(ink.bounds.width() > ink.bounds.height());
+                assert_eq!(ink.bounds.center().x < ink.anchor.x, rotation == 180);
+            }
+        }
+    });
+    output.textures_delta.clear();
+}
+
+/// A nonzero legacy offset survives opening Properties but has no effect on placement.
+#[test]
+fn legacy_offset_is_preserved_but_ignored() {
+    use pcbcraft_engine::schematic::fields::Layout;
+    let mut h = editor(1400.);
+    let revision = h.state().session.revision();
+    let text = Layout { offset: Some(Point { x_nm: 5_080_000, y_nm: -2_540_000 }), ..Layout::default() };
+    h.state_mut()
+        .session
+        .apply(engine::ADD, &json!({"name":"CLOCK","style":"local","x_nm":0,"y_nm":0,"text":text,"expected_revision":revision}))
+        .unwrap();
+    h.run();
+    let label = decode_packed(&encode_packed(h.state().session.snapshot().unwrap()).unwrap()).unwrap().project.net_labels()[0].clone();
+    assert_eq!(label.text, Some(text));
+    let mut automatic = label.clone();
+    automatic.text.as_mut().unwrap().offset = None;
+    let ink = |item| {
+        let painter = h.ctx.debug_painter();
+        let text = crate::net_labels::visual_text(item, 20., 10);
+        pcbcraft_chrome::net_label::name_ink(&painter, egui::Pos2::ZERO, "CLOCK", pcbcraft_chrome::net_label::Style::Local, 0, 20., text.as_ref())
+            .unwrap()
+            .bounds
+    };
+    assert_eq!(ink(&label), ink(&automatic));
+    let source = h.state().views.active.input(&h.state().session).unwrap();
+    h.state_mut().net_label_action(source, label.clone(), crate::net_labels::Action::Properties);
+    h.run();
+    assert!(h.query_by_label("Text offset X").is_none());
+    assert!(h.query_by_label("Text offset Y").is_none());
+    click(&mut h, "Apply");
+    assert_eq!(h.state().session.project().unwrap().net_labels()[0], label);
+}
+
+/// R turns the lettering around the fixed contact without changing its text-local anchor.
+#[test]
+fn net_label_rotation_turns_default_and_anchored_text() {
+    use pcbcraft_engine::schematic::fields::Layout;
+    for text in [
+        Layout {
+            vertical_align: Some(pcbcraft_engine::schematic::fields::VerticalAlign::Bottom),
+            align: pcbcraft_engine::schematic::TextAlign::Start,
+            ..Layout::default()
+        },
+        Layout { vertical_align: Some(pcbcraft_engine::schematic::fields::VerticalAlign::Top), ..Layout::default() },
+    ] {
+        let mut h = editor(1400.);
+        let revision = h.state().session.revision();
+        let params = json!({"name":"CLOCK","style":"local","x_nm":0,"y_nm":0,"expected_revision":revision,"text":text});
+        h.state_mut().session.apply(engine::ADD, &params).unwrap();
+        h.run();
+        let contact = Point { x_nm: 0, y_nm: 0 };
+        let pivot = at(&h, contact);
+        let initial = label_ink(&h, "CLOCK").0 - pivot;
+        for degrees in [90_u16, 180, 270, 0] {
+            let center = label_ink(&h, "CLOCK").0;
+            h.hover_at(center);
+            h.run();
+            h.key_press(Key::R);
+            h.run();
+            let label = &h.state().session.project().unwrap().net_labels()[0];
+            let rotated = Some(text.clone());
+            assert_eq!((label.at, label.rotation, &label.text), (contact, degrees, &rotated));
+            let (center, angle) = label_ink(&h, "CLOCK");
+            let expected = -f32::from(degrees).to_radians();
+            assert_eq!(angle, expected);
+            assert!(center.distance(pivot + egui::emath::Rot2::from_angle(expected) * initial) < 1.);
+        }
+    }
+}
+
+/// A named clearance choice updates the project and undoes in one step.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn net_label_clearance_project_property() {
+    use super::assembly_export::{command, live_click};
+    let mut h = editor(1400.);
+    let ctx = h.ctx.clone();
+    h.state_mut().live_control = Some(crate::live_control::LiveControl::start(&ctx).unwrap());
+    h.state_mut().automation.observing = true;
+    let revision = h.state().session.revision();
+    let clearance = |h: &Harness<'_, PcbApp>| h.state().session.project().unwrap().net_label_clearance_percent();
+    assert_eq!(clearance(&h), 10);
+    h.state_mut().properties_open = true;
+    h.set_size(egui::vec2(1400., 1000.));
+    h.run();
+    h.get_by_role_and_label(egui::accesskit::Role::ComboBox, "Text clearance").scroll_to_me();
+    h.run();
+    let key = format!("properties:{}:project:net_label_clearance", h.state().views.active.id().0);
+    let handle = key.as_str();
+    live_click(&mut h, handle);
+    let result = command(&mut h, "ui.handles", json!({"window":0,"prefix":handle})).unwrap();
+    for key in ["0", "5", "10", "15", "20", "25"] {
+        assert!(result["handles"].as_array().unwrap().iter().any(|item| item["name"] == format!("{handle}:{key}")), "{result}");
+    }
+    live_click(&mut h, &format!("{handle}:20"));
+    assert_eq!(clearance(&h), 20);
+    assert_eq!(h.state().session.revision(), revision + 1);
+    h.state_mut().session.apply("edit.undo", &serde_json::Value::Null).unwrap();
+    assert_eq!(clearance(&h), 10);
+}
+
+/// Apply stores the selected grid point without moving the contact.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn net_label_text_anchor_keeps_contact_and_round_trips() {
+    use super::assembly_export::{command, live_click};
+    use pcbcraft_engine::schematic::TextAlign;
+    let mut h = editor(1400.);
+    let ctx = h.ctx.clone();
+    h.state_mut().live_control = Some(crate::live_control::LiveControl::start(&ctx).unwrap());
+    h.state_mut().automation.observing = true;
+    let revision = h.state().session.revision();
+    h.state_mut().run(engine::ADD, &json!({"name":"CLK","style":"local","x_nm":0,"y_nm":0,"expected_revision":revision}));
+    let label = h.state().session.project().unwrap().net_labels()[0].clone();
+    h.state_mut().select(pcbcraft_engine::selection::Selection::one_net_label(label.id));
+    h.state_mut().properties_open = true;
+    h.run();
+    let scope = format!("properties:{}:net_label:{}", h.state().views.active.id().0, label.id);
+    let result = command(&mut h, "ui.handles", json!({"window":0,"prefix":format!("{scope}:")})).unwrap();
+    let choices = result["handles"].as_array().unwrap();
+    let scope = format!("{scope}:anchor");
+    for row in ["top", "middle", "bottom"] {
+        for col in ["left", "center", "right"] {
+            let key = format!("{scope}:{row}:{col}");
+            assert!(choices.iter().any(|item| item["name"] == key && item["enabled"] == true), "{key}");
+        }
+    }
+    live_click(&mut h, &format!("{scope}:top:right"));
+    assert_eq!(h.state().session.project().unwrap().net_labels()[0], label);
+    click(&mut h, "More properties ↗");
+    click(&mut h, "Apply");
+    let project = h.state().session.snapshot().unwrap();
+    let reopened = decode_packed(&encode_packed(project).unwrap()).unwrap().project;
+    let edited = &reopened.net_labels()[0];
+    assert_eq!((edited.id, edited.at), (label.id, label.at));
+    let layout = edited.text.as_ref().unwrap();
+    assert!(layout.offset.is_none());
+    assert_eq!(layout.align, TextAlign::End);
+    assert_eq!(json!(layout)["vertical_align"], "top");
+    let h_source = h.state().views.active.input(&h.state().session).unwrap();
+    h.state_mut().net_label_action(h_source, edited.clone(), crate::net_labels::Action::Properties);
+    h.run();
+    click(&mut h, "Apply");
+    assert_eq!(h.state().session.project().unwrap().net_labels()[0], *edited);
+}
+
+/// All grid choices use the selected ink edges at every turn.
+#[test]
+fn net_label_grid_follows_rotation() {
+    use egui::Align::{Center, Max, Min};
+    use pcbcraft_chrome::net_label as chrome;
+    use pcbcraft_engine::schematic::{
+        TextAlign,
+        fields::{Layout, VerticalAlign},
+    };
+    let ctx = egui::Context::default();
+    let mut output = ctx.run_ui(Default::default(), |ui| {
+        let at = egui::pos2(300., 200.);
+        for (align, x) in [(TextAlign::Start, Min), (TextAlign::Middle, Center), (TextAlign::End, Max)] {
+            for (row, y) in [(VerticalAlign::Top, Min), (VerticalAlign::Center, Center), (VerticalAlign::Bottom, Max)] {
+                for rotation in [0, 90, 180, 270] {
+                    let layout = Layout { vertical_align: Some(row), align, ..Layout::default() };
+                    let label = engine::Label {
+                        id: 1,
+                        name: "CLK".into(),
+                        style: Style::Local,
+                        shape: None,
+                        at: Point { x_nm: 0, y_nm: 0 },
+                        rotation,
+                        text: Some(layout),
+                    };
+                    for height in [12., 30.] {
+                        let expected = chrome::Text {
+                            clearance_percent: 10,
+                            height,
+                            rotation,
+                            align: x,
+                            vertical_align: Some(y),
+                            visible: true,
+                            show_name: false,
+                        };
+                        let actual = crate::net_labels::visual_text(&label, height, 10).unwrap();
+                        let bounds = |text: &chrome::Text| {
+                            chrome::name_ink(ui.painter(), at, &label.name, chrome::Style::Local, rotation, height, Some(text)).unwrap().bounds
+                        };
+                        assert_eq!(bounds(&actual), bounds(&expected));
+                    }
+                }
+            }
+        }
+    });
+    output.textures_delta.clear();
+}
+
 /// Ordinary local/global labels keep style-owned text in both property presentations;
 /// editing their name must not create a layout that changes alignment or orientation.
 #[test]
@@ -425,6 +638,10 @@ fn a_new_label_starts_without_a_name_and_takes_the_typed_one() {
         let project = h.state().session.project().unwrap();
         let [label] = project.net_labels() else { panic!("{style:?}: exactly one label is placed") };
         assert_eq!((label.name.as_str(), label.style), ("I2C_SDA", style));
+        if style == Style::Local {
+            assert_eq!(json!(label.text)["vertical_align"], "bottom");
+            assert!(label.text.as_ref().unwrap().offset.is_none());
+        }
     }
 }
 

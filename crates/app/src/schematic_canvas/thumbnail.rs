@@ -22,6 +22,7 @@ pub(crate) struct Thumbnail {
     /// the two stay distinguishable.
     junctions: Vec<Pos2>,
     /// Local and global net labels, each with whether a wire or pin touches its anchor.
+    clearance_percent: u8,
     net_labels: Vec<(pcbcraft_engine::net_labels::Label, bool)>,
     blocks: Vec<(Rect, String)>,
     labels: Vec<(Pos2, String, pcbcraft_engine::hierarchy::Direction, pcbcraft_engine::schematic::PinOrientation)>,
@@ -124,7 +125,7 @@ impl Thumbnail {
         if let Some((sheet, _)) = &paper {
             bounds = bounds.union(*sheet);
         }
-        Some(Self { symbols, wires, junctions, net_labels, blocks, labels, paper, bounds })
+        Some(Self { symbols, wires, junctions, clearance_percent: project.net_label_clearance_percent(), net_labels, blocks, labels, paper, bounds })
     }
 
     /// An empty saved schematic has its own placeholder rather than pretending a load failed.
@@ -252,7 +253,7 @@ impl Thumbnail {
                     step,
                     t.text,
                     *attached,
-                    crate::net_labels::visual_text(label, step).as_ref(),
+                    crate::net_labels::visual_text(label, step, self.clearance_percent).as_ref(),
                 );
             }
         }

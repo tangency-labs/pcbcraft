@@ -33,6 +33,7 @@ struct Glyph {
     visible: bool,
     width: f64,
     bounds: [f64; 4],
+    ink_x: [f64; 2],
     program: String,
 }
 
@@ -139,6 +140,38 @@ impl Page {
         Ok(width * height / 1000.)
     }
 
+    /// Horizontal shift from advance-based alignment to the printed stroke edge.
+    /// Keep the same text alignment and glyph advances in the PDF text run.
+    pub(super) fn ink_shift(&mut self, height: i64, align: TextAlign, text: &str) -> Result<i64, PdfError> {
+        let (mut left, mut right, mut pen) = (f64::INFINITY, f64::NEG_INFINITY, 0.);
+        for c in text.chars() {
+            let i = self.code(c, true)?;
+            let glyph = &self.glyphs[i];
+            left = left.min(pen + glyph.ink_x[0]);
+            right = right.max(pen + glyph.ink_x[1]);
+            pen += glyph.width;
+        }
+        if left > right {
+            return Ok(0);
+        }
+        let shift = match align {
+            TextAlign::Start => -left,
+            TextAlign::Middle => (pen - left - right) / 2.,
+            TextAlign::End => pen - right,
+        };
+        Ok((shift * height as f64 / 1000.).round() as i64)
+    }
+
+    /// Ink limits in downward sheet coordinates, measured from the mid-height
+    /// anchor. Match the embedded font's stroke radius and outward rounding.
+    /// Using one extent for the whole face keeps baselines independent of spelling.
+    pub(super) fn font_vertical_bounds(height: i64) -> Result<(i64, i64), PdfError> {
+        let (low, high) = crate::board::silkscreen::stroke_vertical_limits().ok_or(PdfError::FontUnavailable)?;
+        let scale = 1000. - GLYPH_STROKE;
+        let y = |v: f64| ((0.5 - v / 1000.) * height as f64).round() as i64;
+        Ok((y((high * scale + GLYPH_STROKE / 2.).ceil()), y((low * scale - GLYPH_STROKE / 2.).floor())))
+    }
+
     /// Emit real text. The glyph codes only address the drawn face; a ToUnicode map independently
     /// preserves the original scalars for selection and search, including missing-glyph fallbacks.
     pub(crate) fn text(&mut self, at: [f64; 2], height: f64, angle: f64, align: TextAlign, text: &str) -> Result<(), PdfError> {
@@ -210,7 +243,7 @@ impl Page {
         let scale = (1000. - GLYPH_STROKE) / glyph.cap_height;
         let width = (scale * glyph.advance + GLYPH_STROKE).round();
         let margin = GLYPH_STROKE / 2.;
-        let bounds = glyph.paths.iter().flatten().fold([0_f64; 4], |[l, b, r, t], [x, y]| {
+        let [left, b, right, t] = glyph.paths.iter().flatten().fold([f64::INFINITY, 0., f64::NEG_INFINITY, 0.], |[l, b, r, t], [x, y]| {
             [
                 l.min((x * scale - margin).floor()),
                 b.min((y * scale - margin).floor()),
@@ -218,6 +251,8 @@ impl Page {
                 t.max((y * scale + margin).ceil()),
             ]
         });
+        // The font dictionary also encloses the origin. Keep the actual edges for labels.
+        let bounds = [left.min(0.), b, right.max(0.), t];
         let [l, b, r, t] = bounds;
         let mut program = format!("{width:.0} 0 {l:.0} {b:.0} {r:.0} {t:.0} d1\n{GLYPH_STROKE} w 1 J 1 j\n");
         if visible {
@@ -228,7 +263,7 @@ impl Page {
             }
         }
         let code = self.glyphs.len();
-        self.glyphs.push(Glyph { unicode: c, visible, width, bounds, program });
+        self.glyphs.push(Glyph { unicode: c, visible, width, bounds, ink_x: [left, right], program });
         self.codes.insert((c, visible), code);
         Ok(code)
     }

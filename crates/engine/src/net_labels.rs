@@ -3,6 +3,13 @@ use crate::*;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
+/// Change the shared net name clearance on every sheet.
+pub const SET_CLEARANCE: &str = "project.set_net_label_clearance";
+/// Supported percentages of text height.
+pub const CLEARANCE_CHOICES: [u8; 6] = [0, 5, 10, 15, 20, 25];
+/// Default gap in projects without an explicit clearance.
+pub const DEFAULT_CLEARANCE: u8 = 10;
+
 /// Place a local, global or bus text label.
 pub const ADD: &str = "schematic.place_net_label";
 /// Change a named anchor's properties, orientation or position.
@@ -74,7 +81,51 @@ pub(crate) fn parse_shape(spelling: &str) -> Option<Shape> {
 fn text_layout<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<schematic::fields::Layout>, D::Error> {
     schematic::fields::Layout::deserialize(d).map(Some)
 }
+
+impl Session {
+    /// Change every sheet in one undo step. The default needs no saved record.
+    pub(crate) fn set_net_label_clearance(&mut self, params: &Value) -> Result<(), CommandError> {
+        self.check_revision(params)?;
+        let project = self.open_project()?;
+        let percent = params["percent"]
+            .as_u64()
+            .and_then(|n| u8::try_from(n).ok())
+            .filter(|n| CLEARANCE_CHOICES.contains(n))
+            .ok_or_else(|| CommandError::InvalidParams("invalid net label clearance".into()))?;
+        if project.net_label_clearance_percent() == percent {
+            return Ok(());
+        }
+        let mut candidate = project.clone();
+        if percent != DEFAULT_CLEARANCE {
+            if candidate.layout.is_none() {
+                candidate = candidate.with_board_folders(".").map_err(CommandError::InvalidParams)?;
+            }
+            if !candidate.has_sheet_occurrences() {
+                candidate = candidate.with_sheet_occurrences().map_err(CommandError::InvalidParams)?;
+            }
+        }
+        candidate.net_label_clearance_percent = (percent != DEFAULT_CLEARANCE).then_some(percent);
+        candidate.sheet_index = 0;
+        self.change(candidate)
+    }
+}
+
 impl Label {
+    /// Explicit justification is independent of legacy text offsets, which remain
+    /// readable for round trips but no longer position the name.
+    pub fn name_anchor(&self) -> Option<schematic::fields::VerticalAlign> {
+        self.text.as_ref()?.vertical_align
+    }
+
+    /// Justified names turn with the contact. Older layouts store an absolute angle.
+    pub fn name_rotation_at(&self, rotation: u16) -> u16 {
+        match &self.text {
+            Some(text) if text.vertical_align.is_some() => (rotation % 360 + text.rotation % 360) % 360,
+            Some(text) => text.rotation,
+            None => 0,
+        }
+    }
+
     /// Stable command identity independent of the displayed name.
     pub fn object_id(&self) -> String {
         format!("net-label-{}", self.id)
@@ -179,6 +230,11 @@ impl Project {
         })
     }
 
+    /// Effective project-wide percentage for drawing, printing and planning.
+    pub fn net_label_clearance_percent(&self) -> u8 {
+        self.net_label_clearance_percent.unwrap_or(DEFAULT_CLEARANCE)
+    }
+
     /// Named anchors on the addressed schematic sheet.
     pub fn net_labels(&self) -> &[Label] {
         &self.net_labels
@@ -225,7 +281,7 @@ impl Project {
                     }
                 }
                 if let Some(text) = &label.text {
-                    schematic::fields::validate_layouts(&BTreeMap::from([("value".into(), text.clone())]), &schematic::fields::Metadata::default())?;
+                    text.validate_geometry()?;
                 }
                 if !wire::valid_point(&label.at) || !matches!(label.rotation, 0 | 90 | 180 | 270) {
                     return Err("invalid named-label position or quarter-turn rotation".into());
