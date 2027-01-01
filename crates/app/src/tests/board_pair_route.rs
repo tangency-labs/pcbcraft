@@ -232,7 +232,8 @@ fn a_repeated_x_does_not_hide_six_in_the_same_frame() {
         h.input_mut().events.push(egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE });
     }
     h.run();
-    assert!(h.state().views.active.board.tracks.pair.tool, "6 arms Route › Pair");
+    let prompt = "Route pair · Click a pad of a saved differential pair · Esc cancel";
+    assert!(h.query_by_label(prompt).is_some(), "6 arms Route › Pair");
 }
 
 /// Where the pair joins above the left part, then on up, across and down into the right part.

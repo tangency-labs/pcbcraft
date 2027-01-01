@@ -48,47 +48,48 @@ fn shift_x_over_a_pad_picks_it() {
     assert_eq!(group(&h).progress(), (0, false), "the next one takes it out");
 }
 
-/// Arming a tool can make the ribbon taller, which moves the board on screen. The first pick of X, 6
-/// and Shift+X is still the pad that was under the pointer when the key was pressed.
+/// Press a key in the frame that also lowers the window from 900 to 600 points, so the canvas and
+/// the board on it move before the tool sees the key. The pointer stays where it was.
+pub(super) fn press_as_the_canvas_moves(h: &mut Harness<'_, PcbApp>, modifiers: Modifiers, key: Key) {
+    let center = |h: &Harness<'_, PcbApp>| h.state().views.active.camera.painted_rect().unwrap().center();
+    let before = center(h);
+    h.set_size(egui::vec2(1400., 600.));
+    // Queued key presses get a frame each, so the event goes straight into the resized frame.
+    h.input_mut().events.push(egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers });
+    h.run_steps(1);
+    let moved = before.y - center(h).y;
+    assert!(moved > 100., "the canvas moved {moved} points up");
+    h.key_up_modifiers(modifiers, key);
+    h.run_steps(4);
+}
+
+/// Arming a tool can move the board on screen, for example when its settings make the ribbon taller.
+/// The first pick of X, 6 and Shift+X is still the pad that was under the pointer when the key was
+/// pressed.
 #[test]
-fn a_tool_key_picks_the_pad_it_was_pressed_on_when_the_ribbon_grows() {
+fn a_tool_key_picks_the_pad_it_was_pressed_on_when_the_canvas_moves() {
     let mut h = pair_board(true);
-    let canvas = |h: &Harness<'_, PcbApp>| h.state().views.active.camera.painted_rect().unwrap();
     for (key, modifiers) in [(Key::X, Modifiers::NONE), (Key::Num6, Modifiers::NONE), (Key::X, Modifiers::SHIFT)] {
-        let mut moved = 0;
-        for width in (700..1600).step_by(50) {
-            h.set_size(egui::vec2(width as f32, 900.));
-            h.run();
-            let left = footprint_at(&h, 0);
-            let pad = pad_center(&h, &left, "1");
-            // The ribbon pushes the board down, so aim near the upper edge, which then leaves the pointer.
-            let aimed = at(&h, Point { y_nm: pad.y_nm - 200_000, ..pad });
-            let before = canvas(&h);
-            if !before.contains(aimed) {
-                continue;
-            }
-            h.hover_at(aimed);
-            h.run();
-            // At some widths a floating panel lies over the pad, and the key does not reach through it.
-            if h.ctx.layer_id_at(aimed) != Some(egui::LayerId::background()) {
-                continue;
-            }
-            h.key_press_modifiers(modifiers, key);
-            h.run();
-            let case = format!("{key:?} {modifiers:?} at {width}: {:?}", h.state().message);
-            let tracks = &h.state().views.active.board.tracks;
-            match (key, modifiers.shift) {
-                (Key::X, false) => assert_eq!(tracks.fixed_route_points(), Some(&[pad][..]), "{case}"),
-                (Key::X, true) => assert_eq!(tracks.bundle.progress(), (1, false), "{case}"),
-                _ => assert!(tracks.pair.routing(), "{case}"),
-            }
-            moved += usize::from((canvas(&h).center() - before.center()).length() > 1.);
-            for _ in 0..2 {
-                h.key_press(Key::Escape);
-                h.run();
-            }
+        h.set_size(egui::vec2(1400., 900.));
+        h.run();
+        let left = footprint_at(&h, 0);
+        let pad = pad_center(&h, &left, "1");
+        let aimed = at(&h, pad);
+        h.hover_at(aimed);
+        h.run();
+        press_as_the_canvas_moves(&mut h, modifiers, key);
+        let case = format!("{key:?} {modifiers:?}: {:?}", h.state().message);
+        assert!(at(&h, pad).distance(aimed) > 100., "{case}: the pad left the pointer");
+        let tracks = &h.state().views.active.board.tracks;
+        match (key, modifiers.shift) {
+            (Key::X, false) => assert_eq!(tracks.fixed_route_points(), Some(&[pad][..]), "{case}"),
+            (Key::X, true) => assert_eq!(tracks.bundle.progress(), (1, false), "{case}"),
+            _ => assert!(tracks.pair.routing(), "{case}"),
         }
-        assert!(moved > 0, "{key:?} {modifiers:?}: no width made the ribbon grow");
+        for _ in 0..2 {
+            h.key_press(Key::Escape);
+            h.run();
+        }
     }
 }
 
