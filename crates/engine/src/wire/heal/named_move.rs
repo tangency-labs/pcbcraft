@@ -481,7 +481,7 @@ impl Project {
             .retained_symbol_poses(&[(index, to, rotation, mirrored)], revision, &BTreeSet::new())?
             .kept_anchor_routes(self)?
             .kept_label_contacts(self, revision, false)?
-            .led_around_own_pins(self, &BTreeSet::new())?
+            .led_around_own_pins(self, &BTreeSet::new())
             .linked_where_moved(self, &posed, revision, landing)?;
         let unchanged = BTreeSet::new();
         next.check_label_contacts(self, &[index], &unchanged, landing)?;

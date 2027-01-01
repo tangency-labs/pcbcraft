@@ -93,7 +93,7 @@ fn both_axes_compose_with_every_turn_and_restore_on_repeat() {
 
 /// Attached wires follow the reflected terminal positions through the ordinary identity-preserving
 /// edit path for both axes at every supported rotation. Each wire leaves its pin outward along the
-/// part's axis. With one pin wired, a mirror that swaps the pins draws that wire across the bare
+/// part's axis. With one pin wired, a mirror that swaps the pins leads that wire around the bare
 /// pin and commits. With both pins wired the two routes would lie on top of each other, so a mirror
 /// that moves the pins is refused and changes nothing.
 #[test]

@@ -722,8 +722,8 @@ across one straight run removes the span between its pins, inserting it without 
 Drawing a wire through a placed pin connects that pin too, splitting the new wire there, so
 the result does not depend on which came first. So does sliding a leg or corner, or moving a
 selected wire, onto an unconnected pin. When a part is turned, mirrored or moved so that its wire
-would cross one of its own unconnected pins, the wire goes around that pin instead, and the edit is
-refused when there is no room for that. A straight wire drawn through both pins of a
+would cross one of its own unconnected pins, the wire goes around that pin instead
+where there is room. A straight wire drawn through both pins of a
 two-pin part is cut between them, as placing the part on the wire does, so the part is not
 shorted. This holds when one of its pins is already joined to another part's pin at the same
 point: that join stays, and the wire connects through it. Drawing through two unjoined pins

@@ -552,11 +552,8 @@ impl Selection {
             self.check_selected_label_contacts(&base, &moved, "Grabbing")?;
         }
         let healing = healing.into();
-        let moved = if disconnect {
-            moved
-        } else {
-            moved.kept_label_contacts(&base, revision, healing.auto_heal)?.led_around_own_pins(&base, &self.wires)?
-        };
+        let moved =
+            if disconnect { moved } else { moved.kept_label_contacts(&base, revision, healing.auto_heal)?.led_around_own_pins(&base, &self.wires) };
         let next = moved.healed_selection(&base, revision, healing, &self.wires)?;
         if !disconnect {
             self.check_labels_on_pins(&base, &next, "Grabbing")?;
