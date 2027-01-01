@@ -146,6 +146,8 @@ mod tests {
             name: None,
             electrical_type: ElectricalType::Passive,
             alternates: Vec::new(),
+            internal_pull: None,
+            pull_resistance_range: None,
             at,
             appearance: Some(PinAppearance { orientation, ..Default::default() }),
         }

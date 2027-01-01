@@ -728,6 +728,18 @@ fn pull_spec_requires_valid_bounds_and_direction() {
         library::parse_symbol(&pull_spec_symbol("valid", None, Some(bounds))).unwrap();
     }
     assert!(library::parse_symbol(&pull_spec_symbol("invalid", Some("sideways"), None)).is_err());
+    for (field, invalid) in [
+        ("internal_pull", Value::Null),
+        ("internal_pull", json!({"up": null})),
+        ("pull_resistance_range", Value::Null),
+        ("pull_resistance_range", json!([1, 10])),
+        ("pull_resistance_range", json!({"min_ohms": 1, "max_ohms": null})),
+        ("pull_resistance_range", json!({"min_ohms": 1, "extra": 10})),
+    ] {
+        let mut symbol: Value = serde_json::from_str(&pull_spec_symbol("invalid", None, None)).unwrap();
+        symbol["terminals"][0][field] = invalid;
+        assert!(library::parse_symbol(&symbol.to_string()).is_err(), "{symbol}");
+    }
 }
 
 fn load_pull_spec_session() -> Session {
@@ -746,6 +758,7 @@ fn load_pull_spec_session() -> Session {
         "symbols/oc-internal-up.json": pull_spec_symbol("oc-internal-up", Some("up"), None),
         "symbols/oc-internal-down.json": pull_spec_symbol("oc-internal-down", Some("down"), None),
         "symbols/oc-internal-none.json": pull_spec_symbol("oc-internal-none", Some("none"), None),
+        "symbols/oc-both.json": pull_spec_symbol("oc-both", Some("up"), Some((Some(1_000), Some(10_000)))),
         "symbols/oc-range-1k-10k.json": pull_spec_symbol("oc-range-1k-10k", None, Some((Some(1_000), Some(10_000)))),
     });
     session.execute(library::sources::LOAD, &json!({"source": "pull-spec", "documents": documents})).unwrap();
@@ -767,6 +780,58 @@ fn internal_pull_clears_missing_pull_finding() {
         let docs = encode_documents(session.snapshot().unwrap()).unwrap();
         assert_eq!(check(&decode_documents(&docs).unwrap(), session.revision()).total_findings, expected, "{symbol_id}");
     }
+}
+
+/// A drawing-only edit keeps the internal pull and the independent external requirement.
+#[test]
+fn pull_settings_survive_symbol_edit_draft_and_project_copy() {
+    use crate::authoring::{Item, Primitive};
+    use library::sources::{APPLY_LOCAL_SYMBOL, READ_SYMBOL};
+
+    let mut session = load_pull_spec_session();
+    let pin = place_from(&mut session, "pull-spec-test", "oc-both", at(0, 0), None);
+    let resistor = place_part(&mut session, "resistor", at(PITCH_NM, 0), None);
+    connect(&mut session, &pin, "1", &resistor, "1");
+    let project = session.project().unwrap();
+    let placed = project.symbols().iter().find(|s| s.id() == pin).unwrap();
+    let instance = placed.component_id();
+    let pinned = &placed.definition;
+    let mut fork = Item::from_symbol(pinned).unwrap();
+    let mut edit = Item::edit_symbol(pinned).unwrap();
+    let bounds = json!({"min_ohms": 1000, "max_ohms": 10000});
+    for draft in [&mut edit, &mut fork] {
+        let drawing = draft.objects.values_mut().find(|object| matches!(object, Primitive::Circle { .. })).unwrap();
+        *drawing = drawing.translated(at(1_270_000, 0)).unwrap();
+        let reopened = Item::decode(&draft.encode().unwrap()).unwrap();
+        for native in [draft.native().unwrap(), reopened.export_native().unwrap()] {
+            assert_eq!(native["terminals"][0]["internal_pull"], "up");
+            assert_eq!(native["terminals"][0]["pull_resistance_range"], bounds);
+        }
+    }
+    let params = json!({"instances":[instance], "item":fork, "expected_revision":session.revision()});
+    let copied = session.execute(APPLY_LOCAL_SYMBOL, &params).unwrap();
+    assert_eq!(copied["applied"], true);
+    assert_eq!(copied["delta"]["changed_pin_count"], 0);
+    assert_eq!(copied["delta"]["drawing_changed_units"], json!(["main"]));
+    let read = session.execute(READ_SYMBOL, &json!({"symbol":pin})).unwrap();
+    let row = &read["definition"]["units"][0]["pins"][0];
+    assert_eq!(row["internal_pull"], "up");
+    assert_eq!(row["pull_resistance_range"], bounds);
+    // The resistor is still floating: only the internal pull can satisfy the net.
+    assert_eq!(current(&session).total_findings, 0);
+    let docs = encode_documents(session.snapshot().unwrap()).unwrap();
+    assert_eq!(check(&decode_documents(&docs).unwrap(), session.revision()).total_findings, 0);
+
+    let far = pin_position(&session, None, &resistor, 1);
+    place_rail(&mut session, "vcc", far, None);
+    let project = session.project().unwrap();
+    let sym = project.symbols().iter().find(|s| s.id() == resistor).unwrap();
+    let reference = project.components().find(|c| c.ordinal == sym.component).unwrap().reference().to_owned();
+    apply(&mut session, crate::SET_SYMBOL_FIELDS, json!({"symbol":resistor, "reference":reference, "value":"47k"}));
+    let docs = encode_documents(session.snapshot().unwrap()).unwrap();
+    let report = check(&decode_documents(&docs).unwrap(), session.revision());
+    assert_eq!(report.total_findings, 1);
+    assert_eq!(report.range_findings[0].measured_display.as_deref(), Some("47 kOhm"));
 }
 
 /// Opt-in pull resistance range check: 47 kOhm on a 1–10 kOhm pin warns naming `47 kOhm` and

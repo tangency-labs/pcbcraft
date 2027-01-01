@@ -157,7 +157,8 @@ impl Draft {
         let pad = self.value["type"] == "pad";
         let mut hidden = Vec::new();
         if self.value["type"] == "pin" {
-            hidden.push("alternates");
+            // Preserve terminal pull declarations without exposing raw schema fields.
+            hidden.extend(["alternates", "internal_pull", "pull_resistance_range"]);
             if self.value.get("appearance").is_some() {
                 alternate_fields(ui, &mut self.value, scope);
             }

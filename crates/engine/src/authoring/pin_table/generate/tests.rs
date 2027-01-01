@@ -73,7 +73,7 @@ fn accepted_256_pin_table_creates_4_units_of_64_pins_on_stated_sides_and_types()
         assert_eq!(unit_pins.len(), 64, "{unit}");
         let mut per_side = BTreeMap::new();
         for pin in unit_pins {
-            let Primitive::Pin { number, name, electrical_type, alternates, at, appearance } = pin else {
+            let Primitive::Pin { number, name, electrical_type, alternates, at, appearance, .. } = pin else {
                 panic!("expected pin primitive");
             };
             assert!(alternates.is_empty());

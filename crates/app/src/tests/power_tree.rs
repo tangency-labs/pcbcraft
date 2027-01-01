@@ -64,6 +64,8 @@ fn register_rated_part(
                 name: Some((*name).into()),
                 electrical_type: *et,
                 alternates: Vec::new(),
+                internal_pull: None,
+                pull_resistance_range: None,
                 at: Point { x_nm: 0, y_nm: (idx as i64) * 2_540_000 },
                 appearance: None,
             },

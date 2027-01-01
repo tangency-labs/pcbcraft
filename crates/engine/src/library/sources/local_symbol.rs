@@ -335,6 +335,15 @@ fn symbol_delta(pinned: &SymbolDefinition, derived: &SymbolDefinition) -> Value 
         if old_pin.name != new_pin.name {
             entry.insert("name_changed".into(), json!({"before": old_pin.name, "after": new_pin.name}));
         }
+        if old_pin.internal_pull != new_pin.internal_pull {
+            entry.insert("internal_pull_changed".into(), json!({"before": old_pin.internal_pull, "after": new_pin.internal_pull}));
+        }
+        if old_pin.pull_resistance_range != new_pin.pull_resistance_range {
+            entry.insert(
+                "pull_resistance_range_changed".into(),
+                json!({"before": old_pin.pull_resistance_range, "after": new_pin.pull_resistance_range}),
+            );
+        }
         let mut appearance_changed_units = Vec::new();
         for (old_unit, new_unit) in pinned.units.iter().zip(&derived.units) {
             let before = old_unit.pins().iter().find(|pin| pin.number == new_pin.number);

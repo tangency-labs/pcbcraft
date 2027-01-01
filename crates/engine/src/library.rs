@@ -374,9 +374,9 @@ struct TerminalFile {
     electrical_type: ElectricalType,
     #[serde(default, deserialize_with = "alternate_list")]
     alternates: Option<Vec<crate::schematic::AlternatePinFunction>>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::persistence::present")]
     internal_pull: Option<crate::schematic::InternalPull>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::persistence::present")]
     pull_resistance_range: Option<crate::schematic::PullResistanceRange>,
 }
 
@@ -549,6 +549,18 @@ fn parse_symbol_mode(value: Value, draft: bool, project_origin: bool) -> Result<
             return Err(format!("swap groups require {SWAP_GROUP_FORMAT}"));
         }
         validate_swap_groups_json(swap_groups)?;
+    }
+    // Serde also accepts positional arrays for structs and tagged objects for unit
+    // variants. The published terminal format only accepts these named JSON shapes.
+    if let Some(terminals) = value["terminals"].as_array() {
+        for terminal in terminals {
+            if terminal.get("internal_pull").is_some_and(|pull| !pull.is_string()) {
+                return Err("internal_pull must be a string".into());
+            }
+            if terminal.get("pull_resistance_range").is_some_and(|range| !range.is_object()) {
+                return Err("pull_resistance_range must be an object".into());
+            }
+        }
     }
     let file: SymbolFile = serde_json::from_value(value).map_err(|error| error.to_string())?;
     if format_version == SWAP_GROUP_FORMAT_VERSION && file.swap_groups.is_empty() {

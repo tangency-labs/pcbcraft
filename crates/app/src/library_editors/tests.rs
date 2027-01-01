@@ -1814,7 +1814,16 @@ fn pin_tool_in_added_unit_takes_a_number_unused_by_every_unit() {
         panic!("pin 1 expected")
     };
     assert_eq!(number, "1");
-    let vcc = Primitive::Pin { number, name: Some("VCC".into()), electrical_type: ElectricalType::PowerIn, alternates, at, appearance };
+    let vcc = Primitive::Pin {
+        number,
+        name: Some("VCC".into()),
+        electrical_type: ElectricalType::PowerIn,
+        alternates,
+        internal_pull: None,
+        pull_resistance_range: None,
+        at,
+        appearance,
+    };
     app.library_editors.edit(id, 0, Action::Replace { object: 1, primitive: vcc.clone() }).unwrap();
     let mut h = Harness::builder().with_size(egui::vec2(1200.0, 900.0)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
     h.run();

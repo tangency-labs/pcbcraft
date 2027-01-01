@@ -1664,6 +1664,8 @@ fn primitive(item: &Item, kind: Place, start: Point, end: Point) -> Result<Primi
             name: None,
             electrical_type: ElectricalType::Passive,
             alternates: Vec::new(),
+            internal_pull: None,
+            pull_resistance_range: None,
             at: end,
             appearance: Some(Default::default()),
         },
@@ -2197,6 +2199,8 @@ mod tests {
             name: Some("IN".into()),
             electrical_type: ElectricalType::Passive,
             alternates: Vec::new(),
+            internal_pull: None,
+            pull_resistance_range: None,
             appearance: None,
         };
         let camera = crate::canvas_camera::Camera::default();
@@ -2477,8 +2481,9 @@ mod tests {
             .iter()
             .find_map(|(id, p)| matches!(p, Primitive::Pin { .. }).then(|| (*id, p.clone())))
             .unwrap();
-        let Primitive::Pin { number, name, alternates, at, appearance, .. } = primitive else { panic!("pin expected") };
-        let input = Primitive::Pin { number, name, electrical_type: ElectricalType::Input, alternates, at, appearance };
+        let mut input = primitive;
+        let Primitive::Pin { electrical_type, .. } = &mut input else { panic!("pin expected") };
+        *electrical_type = ElectricalType::Input;
         app.library_editors.edit(id, 0, Action::Replace { object: pin, primitive: input }).unwrap();
         let revision = app.library_editors.documents[&id].session.revision();
         let mut h =
@@ -2512,11 +2517,11 @@ mod tests {
             .iter()
             .find_map(|(id, p)| matches!(p, Primitive::Pin { .. }).then(|| (*id, p.clone())))
             .unwrap();
-        let Primitive::Pin { number, name, alternates, appearance, .. } = primitive else { panic!("pin expected") };
-        let appearance =
-            appearance.map(|a| pcbcraft_engine::schematic::PinAppearance { orientation: pcbcraft_engine::schematic::PinOrientation::Down, ..a });
-        let at = Point { x_nm: 0, y_nm: -7_620_000 };
-        let input = Primitive::Pin { number, name, electrical_type: ElectricalType::Input, alternates, at, appearance };
+        let mut input = primitive;
+        let Primitive::Pin { electrical_type, appearance: Some(appearance), at, .. } = &mut input else { panic!("pin expected") };
+        *electrical_type = ElectricalType::Input;
+        appearance.orientation = pcbcraft_engine::schematic::PinOrientation::Down;
+        *at = Point { x_nm: 0, y_nm: -7_620_000 };
         app.library_editors.edit(id, 0, Action::Replace { object: pin, primitive: input }).unwrap();
         app.library_editors.documents.get_mut(&id).unwrap().camera.request_fit();
         let mut h =
@@ -2851,6 +2856,8 @@ mod tests {
                     name: None,
                     electrical_type,
                     alternates,
+                    internal_pull: None,
+                    pull_resistance_range: None,
                     at: Point { x_nm: (i64::from(k % 21) - 10) * 1_270_000, y_nm: (if row < 10 { row - 10 } else { row - 9 }) * 1_270_000 },
                     appearance,
                 }

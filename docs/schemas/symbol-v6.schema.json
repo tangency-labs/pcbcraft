@@ -105,6 +105,12 @@
         "electrical_type": {
           "$ref": "#/$defs/electrical_type"
         },
+        "internal_pull": {
+          "$ref": "urn:pcbcraft:schema:library-common:1#/$defs/internal_pull"
+        },
+        "pull_resistance_range": {
+          "$ref": "urn:pcbcraft:schema:library-common:1#/$defs/pull_resistance_range"
+        },
         "alternates": {
           "type": "array",
           "minItems": 1,
