@@ -2530,3 +2530,53 @@ fn placed_package_opens_a_copy_without_changing_the_project() {
     assert_ne!(part.id, selection.resolved.definition.id);
     assert_eq!(app.session.revision(), before);
 }
+
+/// Restoring the directory alone cannot authorize a publication from an open editor.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn failed_refresh_blocks_publication_until_reloaded() {
+    let (mut app, _temp, id) = fixture();
+    let ctx = egui::Context::default();
+    let revision = app.library_editors.parts[&id].session.revision();
+    app.refresh_test_folder(&ctx, true);
+    assert!(app.publish_library_item(&ctx, id, revision, "workshop", false).is_err());
+    assert!(!app.library_editors.publisher.busy());
+    assert!(app.inspect_library_destinations().as_array().unwrap().is_empty());
+    app.refresh_test_folder(&ctx, false);
+    app.publish_library_item(&ctx, id, revision, "workshop", false).unwrap();
+    finish(&mut app, &ctx);
+    assert!(!app.library_editors.parts[&id].dirty());
+}
+
+/// An uncertain part can confirm existing bytes, but cannot supply a missing record during a failed refresh.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn failed_refresh_limits_part_recovery_to_confirmation() {
+    use crate::library_editors::publishing::{Capture, Request};
+    use pcbcraft_engine::authoring::publishing::Publication;
+    let (mut app, temp, id) = fixture();
+    let ctx = egui::Context::default();
+    let root = temp.path().join("workshop");
+    let manifest = pcbcraft_storage::library::publishing::read_manifest(&root).unwrap();
+    let prepared = app.library_editors.parts[&id].session.prepare(app.session.libraries(), &manifest, 0, false, false).unwrap();
+    let record = root.join(prepared.documents().keys().next().unwrap());
+    let captured = prepared.reference();
+    app.library_editors.publisher.recovery = Some(Request {
+        document: id,
+        source: "workshop".into(),
+        path: root.to_str().unwrap().into(),
+        generation: app.session.libraries().generation(),
+        prepared: Capture::Part(Arc::new(prepared)),
+    });
+    app.refresh_test_folder(&ctx, true);
+    app.publish_library_item(&ctx, id, 2, "other", false).unwrap();
+    finish(&mut app, &ctx);
+    assert!(!record.exists());
+    assert_eq!(app.library_editors.publisher.unconfirmed(), Some(id));
+    // Simulate the original write becoming visible before the next verification.
+    pcbcraft_storage::library::publishing::publish(&root, &app.library_editors.publisher.recovery.as_ref().unwrap().prepared).unwrap();
+    app.publish_library_item(&ctx, id, 2, "other", false).unwrap();
+    finish(&mut app, &ctx);
+    assert_eq!(app.library_editors.parts[&id].session.published(), Some(captured));
+    assert!(app.library_editors.publisher.recovery.is_none());
+}

@@ -5,9 +5,11 @@ use super::{
     footprint_rule_area::{CopperKeepouts, Restriction},
     geometry::Contour,
     pad_groups::{DirectPadTies, allows_direct_pad_tie},
-    pair_index::{PairStep, PairWalk},
+    pair_index::{PairIndex, PairStep, PairWalk},
     post_machining::NpthStack,
-    track::{Copper, Land, Via, islands, lands, lands_from_footprints, with_logical_pad_contacts},
+    track::{
+        Copper, Land, Via, islands_with_workers, lands, lands_from_footprints, with_logical_pad_contacts, with_logical_pad_contacts_with_workers,
+    },
     view::{BoardTarget, BoardView, FootprintView},
 };
 use crate::{CommandError, Project, Session, schematic::Point};
@@ -405,6 +407,18 @@ impl ClearanceQuery {
     /// The source authority stays unchanged; this grants no transaction or connectivity proof.
     /// Routing overlays and final compound validation share ordinary exact query predicates.
     pub(super) fn with_objects(&self, items: Vec<Object>) -> Result<Self, CommandError> {
+        self.with_objects_inner(items, None)
+    }
+
+    /// Build a disposable contour projection that preserves net-tie bridge-contact proof only
+    /// for items marked `true` in `unchanged`, withholding proof from displaced copper.
+    pub(super) fn with_projected_objects(&self, items: Vec<Object>, unchanged: Vec<bool>) -> Result<Self, CommandError> {
+        let flags = (self.geometry.tie_probe_source && unchanged.len() == items.len()).then_some(unchanged);
+        self.with_objects_inner(items, flags)
+    }
+
+    /// Construct a disposable projection with optional per-item net-tie source proof flags.
+    fn with_objects_inner(&self, items: Vec<Object>, tie_probe_unchanged: Option<Vec<bool>>) -> Result<Self, CommandError> {
         let source = super::work::Source {
             snapshot: self.authority.snapshot.clone(),
             fill_authority: self.authority.fill_authority.clone(),
@@ -421,10 +435,12 @@ impl ClearanceQuery {
                 items,
                 lands: Vec::new(),
                 members: Vec::new(),
+                intent: Default::default(),
                 fill_unknown_nodes: Vec::new(),
                 shorted_pads: BTreeSet::new(),
                 tie_clearance: self.geometry.tie_clearance.clone(),
                 tie_probe_source: false,
+                tie_probe_unchanged,
                 index: OnceLock::new(),
             }),
             Coverage::Projection,
@@ -489,6 +505,10 @@ impl ClearanceQuery {
     /// Whether this captured obstacle is an intentional footprint copper bridge.
     pub(super) fn is_tie_bridge(&self, index: usize) -> bool {
         self.geometry.is_tie_bridge(index)
+    }
+    /// Logical contact-graph component of source object `index` when net-tie bridges exist.
+    pub(super) fn tie_logical_island(&self, index: usize) -> Option<usize> {
+        self.geometry.tie_clearance.logical_island(index)
     }
 
     /// The closest pair of copper objects on a shared layer that clearance applies to, as its
@@ -756,17 +776,18 @@ impl ClearanceQuery {
             .collect();
         let policy = &self.geometry.tie_clearance;
         let replaced_island = replaced.and_then(|index| policy.logical_island(index));
-        let incoming_pad = replaced.and_then(|index| self.objects().get(index)).filter(|item| item.kind == ObjectKind::Pad);
+        let incoming_pad =
+            replaced.and_then(|index| self.objects().get(index).map(|item| (index, item))).filter(|(_, item)| item.kind == ObjectKind::Pad);
         let bridge_net = self.bridge_probe_net(
             &connected,
-            incoming_pad.map(|item| (item, true)),
+            incoming_pad.map(|(index, item)| (item, self.geometry.tie_probe_unchanged(index))),
             gaps.iter().filter(|(_, _, gap)| *gap <= 0.).map(|(i, item, _)| {
-                let unchanged = self.objects().get(*i).is_some_and(|source| std::ptr::eq(source, *item));
+                let unchanged = self.geometry.tie_probe_unchanged(*i) && self.objects().get(*i).is_some_and(|source| std::ptr::eq(source, *item));
                 let independent = item.kind == ObjectKind::Pad || replaced_island.is_none() || policy.logical_island(*i) != replaced_island;
                 (*item, unchanged && independent)
             }),
         );
-        let probe = ProbeContext { contour, connected: &connected, bridge_net, incoming_pad };
+        let probe = ProbeContext { contour, connected: &connected, bridge_net, incoming_pad: incoming_pad.map(|(_, item)| item) };
         let decisions = gaps
             .into_iter()
             .map(|(index, item, gap)| {
@@ -785,7 +806,7 @@ impl ClearanceQuery {
         incoming: Option<(&Object, bool)>,
         contacts: impl Iterator<Item = (&'a Object, bool)>,
     ) -> Option<usize> {
-        if !self.geometry.tie_probe_source || self.geometry.tie_clearance.bridges.is_empty() {
+        if !self.geometry.has_tie_probe_source() || self.geometry.tie_clearance.bridges.is_empty() {
             return None;
         }
         self.geometry.tie_clearance.probe_net(connected, incoming, contacts)
@@ -797,12 +818,31 @@ pub(super) struct BoardGeometry {
     pub(crate) items: Vec<Object>,
     pub(super) lands: Vec<Land>,
     pub(crate) members: Vec<Vec<usize>>,
+    /// The already-resolved membership names used to project this copper geometry.
+    pub(super) intent: super::via_nets::Memberships,
     fill_unknown_nodes: Vec<bool>,
     /// Source pads on multi-net contact groups, before each pad retains only its own intent.
     pub(super) shorted_pads: BTreeSet<usize>,
     tie_clearance: Arc<TieClearance>,
     tie_probe_source: bool,
+    /// Per-item proof flags for projected queries; `None` falls back to `tie_probe_source`.
+    tie_probe_unchanged: Option<Vec<bool>>,
     index: OnceLock<Arc<index::Index>>,
+}
+
+impl BoardGeometry {
+    /// Whether this geometry can authenticate net-tie bridge contacts for any item.
+    pub(super) fn has_tie_probe_source(&self) -> bool {
+        self.tie_probe_source || self.tie_probe_unchanged.is_some()
+    }
+
+    /// Whether item `index` retains unmodified source proof for net-tie bridge contacts.
+    pub(super) fn tie_probe_unchanged(&self, index: usize) -> bool {
+        match &self.tie_probe_unchanged {
+            Some(flags) => flags.get(index).copied().unwrap_or(false),
+            None => self.tie_probe_source,
+        }
+    }
 }
 
 /// Intentional pair exemptions stay separate from island and intended-net identities.
@@ -952,6 +992,7 @@ mod tie_clearance_tests {
             items,
             lands: Vec::new(),
             members: Vec::new(),
+            intent: Default::default(),
             fill_unknown_nodes: Vec::new(),
             shorted_pads: BTreeSet::new(),
             tie_clearance: Arc::new(TieClearance {
@@ -962,6 +1003,7 @@ mod tie_clearance_tests {
                 logical_islands: vec![0, 0, 2],
             }),
             tie_probe_source: true,
+            tie_probe_unchanged: None,
             index: OnceLock::new(),
         });
 
@@ -983,6 +1025,16 @@ mod tie_clearance_tests {
         assert!(!bridge_is_blocked(&overlay));
         overlay.add(Uuid::from_u128(2), circle(4_000_000, 50_000.), vec![layer], None).unwrap();
         assert!(bridge_is_blocked(&overlay));
+
+        // Per-item projected proof: unchanged copper authenticates bridge contact while
+        // displaced copper (`false`) cannot authenticate or satisfy an unchanged bridge.
+        let unchanged_proj = query.with_projected_objects(query.objects().to_vec(), vec![true, true, true, true]).unwrap();
+        let hit = unchanged_proj.probe(&moved, &[layer], None).unwrap().decisions.into_iter().find(|d| d.second == 3).unwrap();
+        assert!(hit.touches && !hit.clearance_violation);
+
+        let displaced_route = query.with_projected_objects(query.objects().to_vec(), vec![false, true, true, true]).unwrap();
+        let hit = displaced_route.probe(&moved, &[layer], None).unwrap().decisions.into_iter().find(|d| d.second == 3).unwrap();
+        assert!(hit.touches && hit.clearance_violation);
     }
 
     /// Every bridge exemption is local or independently resolved, including at zero clearance.
@@ -1066,6 +1118,35 @@ mod tie_clearance_tests {
 #[cfg(test)]
 thread_local! {
     pub(in crate::board) static FORBID_SYNCHRONOUS_GEOMETRY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static GEOMETRY_WORKER_REQUESTS: std::cell::RefCell<Option<Vec<usize>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Record a board-geometry worker request when `capture_geometry_worker_requests` is active on
+/// the current test thread; otherwise do nothing.
+#[cfg(test)]
+fn record_geometry_workers(workers: usize) {
+    GEOMETRY_WORKER_REQUESTS.with(|requests| {
+        if let Some(log) = requests.borrow_mut().as_mut() {
+            log.push(workers);
+        }
+    });
+}
+
+/// Run `f` while recording every board-geometry worker limit requested on the current test thread,
+/// restoring any enclosing capture log on return or panic.
+#[cfg(test)]
+pub(in crate::board) fn capture_geometry_worker_requests<R>(f: impl FnOnce() -> R) -> (R, Vec<usize>) {
+    struct Reset(Option<Vec<usize>>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            GEOMETRY_WORKER_REQUESTS.with(|requests| *requests.borrow_mut() = self.0.take());
+        }
+    }
+    let previous = GEOMETRY_WORKER_REQUESTS.with(|requests| requests.borrow_mut().replace(Vec::new()));
+    let _reset = Reset(previous);
+    let output = f();
+    let recorded = GEOMETRY_WORKER_REQUESTS.with(|requests| requests.borrow_mut().take().unwrap_or_default());
+    (output, recorded)
 }
 
 impl BoardGeometry {
@@ -1081,24 +1162,58 @@ impl BoardGeometry {
     }
     /// Resolve supported contours and the complete intended membership of every routed island.
     pub(crate) fn new(view: BoardView<'_>) -> Self {
-        Self::from_linear_lands(view, || lands(view))
+        Self::new_with_workers(view, super::parallel::default_worker_count())
+    }
+
+    /// Resolve board geometry using at most `workers` native threads (`0` requests available
+    /// cores, capped at 16; WebAssembly targets always run single-threaded).
+    pub(crate) fn new_with_workers(view: BoardView<'_>, workers: usize) -> Self {
+        Self::from_linear_lands(view, || lands(view), workers)
     }
 
     /// Keep legacy clearance islands separate from direct-pad contact traversal used for shorts.
-    fn from_linear_lands(view: BoardView<'_>, load_lands: impl FnOnce() -> Vec<Land>) -> Self {
+    fn from_linear_lands(view: BoardView<'_>, load_lands: impl FnOnce() -> Vec<Land>, workers: usize) -> Self {
         #[cfg(test)]
-        assert!(!FORBID_SYNCHRONOUS_GEOMETRY.get(), "an over-capacity command started synchronous board geometry");
+        {
+            assert!(!FORBID_SYNCHRONOUS_GEOMETRY.get(), "an over-capacity command started synchronous board geometry");
+            record_geometry_workers(workers);
+        }
         let lands = load_lands();
-        let (copper, members) = islands(&lands, view.tracks(), view.vias());
-        Self::from_islands(view, lands, copper, members)
+        let (copper, members) = islands_with_workers(&lands, view.tracks(), view.vias(), workers);
+        Self::from_islands(view, lands, copper, members, workers)
     }
 
     /// Prepare arcs once and retain the existing projection for boards containing straight copper.
     pub(super) fn try_with_arcs(view: BoardView<'_>) -> Result<Self, String> {
+        Self::try_with_arcs_with_workers(view, super::parallel::default_worker_count())
+    }
+
+    /// [`Self::try_with_arcs`] using at most `workers` native threads (`0` requests available
+    /// cores, capped at 16; WebAssembly targets always run single-threaded).
+    pub(super) fn try_with_arcs_with_workers(view: BoardView<'_>, workers: usize) -> Result<Self, String> {
         if Self::uses_linear_projection(view) {
-            return Ok(Self::new(view));
+            return Ok(Self::new_with_workers(view, workers));
         }
-        Self::try_with_physical_islands(view).map(|(geometry, _, _)| geometry)
+        Self::try_with_physical_islands_with_workers(view, workers).map(|(geometry, _, _)| geometry)
+    }
+
+    /// [`Self::try_with_arcs`] using at most `workers` native threads, also returning the routed
+    /// copper islands it resolved so a design check can reuse them for its ratsnest. Straight
+    /// copper keeps the legacy projection exactly as `new` builds it.
+    pub(super) fn try_with_arcs_and_copper_with_workers(view: BoardView<'_>, workers: usize) -> Result<(Self, Copper), String> {
+        if Self::uses_linear_projection(view) {
+            #[cfg(test)]
+            {
+                assert!(!FORBID_SYNCHRONOUS_GEOMETRY.get(), "an over-capacity command started synchronous board geometry");
+                record_geometry_workers(workers);
+            }
+            let lands = lands(view);
+            let (copper, members) = islands_with_workers(&lands, view.tracks(), view.vias(), workers);
+            let merged = with_logical_pad_contacts_with_workers(&lands, &copper, members.clone(), &DirectPadTies::capture(view), workers);
+            let geometry = Self::project_contact_refs(view, lands, &copper, &members, merged, Vec::new());
+            return Ok((geometry, copper));
+        }
+        Self::try_with_physical_islands_with_workers(view, workers).map(|(geometry, copper, _)| (geometry, copper))
     }
 
     /// Keep the legacy straight-copper island semantics, but require the same post-machining
@@ -1108,9 +1223,9 @@ impl BoardGeometry {
         let load_lands = || lands_from_footprints(view.footprints().inspect(observe));
         if Self::uses_linear_projection(view) {
             let lands = Self::load_validated_lands(view, load_lands)?;
-            return Ok(Self::from_linear_lands(view, || lands));
+            return Ok(Self::from_linear_lands(view, || lands, super::parallel::default_worker_count()));
         }
-        Self::physical_islands_from_lands(view, load_lands).map(|(geometry, _, _)| geometry)
+        Self::physical_islands_from_lands(view, load_lands, super::parallel::default_worker_count()).map(|(geometry, _, _)| geometry)
     }
 
     /// Use the original straight-copper projection unless curved copper or authored analytic pad lands require the physical path.
@@ -1122,7 +1237,18 @@ impl BoardGeometry {
     /// Return shared clearance contours plus their original routed islands for fill to merge.
     /// Copper indices address the unmerged members, while `Self::members` includes pad contacts.
     pub(super) fn try_with_physical_islands(view: BoardView<'_>) -> Result<(Self, Copper, Vec<Vec<usize>>), String> {
-        Self::physical_islands_from_lands(view, || lands(view))
+        Self::try_with_physical_islands_with_workers(view, super::parallel::default_worker_count())
+    }
+
+    /// Return shared clearance contours plus their original routed islands using at most `workers`
+    /// native threads (`0` requests available cores, capped at 16; WebAssembly runs single-threaded).
+    pub(super) fn try_with_physical_islands_with_workers(view: BoardView<'_>, workers: usize) -> Result<(Self, Copper, Vec<Vec<usize>>), String> {
+        #[cfg(test)]
+        {
+            assert!(!FORBID_SYNCHRONOUS_GEOMETRY.get(), "an over-capacity command started synchronous board geometry");
+            record_geometry_workers(workers);
+        }
+        Self::physical_islands_from_lands(view, || lands(view), workers)
     }
 
     /// Reject unsupported machining and unresolved material before proving copper contacts.
@@ -1133,14 +1259,22 @@ impl BoardGeometry {
         Ok(lands)
     }
 
-    /// Keep the checked land projection and prepared arc contours together with their physical islands.
-    fn physical_islands_from_lands(view: BoardView<'_>, load_lands: impl FnOnce() -> Vec<Land>) -> Result<(Self, Copper, Vec<Vec<usize>>), String> {
+    /// Keep the checked land projection and prepared arc contours together with their physical
+    /// islands, using at most `workers` native threads.
+    fn physical_islands_from_lands(
+        view: BoardView<'_>,
+        load_lands: impl FnOnce() -> Vec<Land>,
+        workers: usize,
+    ) -> Result<(Self, Copper, Vec<Vec<usize>>), String> {
         let lands = Self::load_validated_lands(view, load_lands)?;
         let items = super::track::CopperItems { lands: &lands, tracks: view.tracks(), vias: view.vias(), arcs: view.arc_tracks() };
         let arcs = items.arcs.iter().map(ArcGeometry::from_track).collect::<Result<Vec<_>, _>>()?;
-        let (copper, members) =
-            if arcs.is_empty() { islands(items.lands, items.tracks, items.vias) } else { super::track::islands_with_arc_geoms(items, &arcs) };
-        let merged = with_logical_pad_contacts(&lands, &copper, members.clone(), &DirectPadTies::capture(view));
+        let (copper, members) = if arcs.is_empty() {
+            islands_with_workers(items.lands, items.tracks, items.vias, workers)
+        } else {
+            super::track::islands_with_arc_geoms_with_workers(items, &arcs, workers)
+        };
+        let merged = with_logical_pad_contacts_with_workers(&lands, &copper, members.clone(), &DirectPadTies::capture(view), workers);
         let geometry = Self::project_contact_refs(view, lands, &copper, &members, merged, arcs);
         Ok((geometry, copper, members))
     }
@@ -1197,8 +1331,14 @@ impl BoardGeometry {
     }
 
     /// Complete contour/membership projection from already evaluated legacy copper islands.
-    pub(super) fn from_islands(view: BoardView<'_>, lands: Vec<Land>, copper: super::track::Copper, members: Vec<Vec<usize>>) -> Self {
-        let merged = with_logical_pad_contacts(&lands, &copper, members.clone(), &DirectPadTies::capture(view));
+    pub(super) fn from_islands(
+        view: BoardView<'_>,
+        lands: Vec<Land>,
+        copper: super::track::Copper,
+        members: Vec<Vec<usize>>,
+        workers: usize,
+    ) -> Self {
+        let merged = with_logical_pad_contacts_with_workers(&lands, &copper, members.clone(), &DirectPadTies::capture(view), workers);
         Self::from_contacts(view, lands, copper, members, merged)
     }
 
@@ -1235,7 +1375,7 @@ impl BoardGeometry {
         arcs: Vec<ArcGeometry>,
     ) -> Self {
         let project = view.project();
-        let intent = project.board_intent_memberships();
+        let mut intent = project.board_intent_memberships();
         let tracks = view.tracks();
         let vias = view.vias();
         let via_start = lands.len() + tracks.len();
@@ -1413,6 +1553,13 @@ impl BoardGeometry {
                 }
             }
         }
+        // Keep accepted/logical membership names from the same pad projection even on
+        // via-free boards. A conflicting track deliberately has no single island name.
+        for (land, member) in lands.iter().zip(intrinsic) {
+            if let (Some(member), Some(name)) = (member, &land.net) {
+                intent.names.entry(member).or_insert_with(|| name.clone());
+            }
+        }
         for (object, net) in items[lands.len()..].iter().zip(resolved_routes) {
             if let Some(net) = net {
                 tie_clearance.resolved_routes.insert(object.name.clone(), net);
@@ -1437,10 +1584,12 @@ impl BoardGeometry {
             items,
             lands,
             members,
+            intent,
             fill_unknown_nodes,
             shorted_pads,
             tie_clearance: Arc::new(tie_clearance),
             tie_probe_source: true,
+            tie_probe_unchanged: None,
             index: OnceLock::new(),
         }
     }
@@ -1473,12 +1622,15 @@ impl BoardGeometry {
             None
         })
     }
-    /// Free at most `budget` objects, lands, islands or net-tie entries, returning the unused
+    /// Free at most `budget` objects, lands, islands, intent or net-tie entries, returning the unused
     /// budget, for a job that owns the geometry after its last query. What stays for the final
     /// drop is one allocation per emptied list and the lazily built query index, which holds one
     /// group per copper layer plus the spanning group.
     pub(in crate::board) fn release(&mut self, mut budget: usize) -> usize {
         while budget > 0 && (self.items.pop().is_some() || self.lands.pop().is_some() || self.members.pop().is_some()) {
+            budget -= 1;
+        }
+        while budget > 0 && (self.intent.ids.pop_first().is_some() || self.intent.names.pop_first().is_some()) {
             budget -= 1;
         }
         if let Some(ties) = Arc::get_mut(&mut self.tie_clearance) {
@@ -1503,6 +1655,14 @@ impl BoardGeometry {
     pub(super) fn clearance_walk(&self, clearance_nm: i64, context: Option<&super::class_rules::Context>) -> PairWalk {
         let maximum = self.local_clearance_floor(context.map_or(clearance_nm, |context| context.max_clearance(clearance_nm)));
         PairWalk::new(self.items.iter().map(|item| &item.contour), maximum)
+    }
+
+    /// Build the immutable four-axis bounds index and broad-phase clearance radius once so
+    /// parallel DRC workers can query independent source items concurrently. The radius is the
+    /// same conservative bound as [`Self::clearance_walk`], including authored local clearances.
+    pub(super) fn clearance_index(&self, clearance_nm: i64, context: Option<&super::class_rules::Context>) -> (PairIndex, f64) {
+        let maximum = self.local_clearance_floor(context.map_or(clearance_nm, |context| context.max_clearance(clearance_nm)));
+        (PairIndex::new(self.items.iter().map(|item| &item.contour)), maximum as f64)
     }
 
     /// Apply the checker’s exemptions and exact spacing predicate to one canonical pair.
@@ -1611,7 +1771,7 @@ impl ClearanceQuery {
     fn probe_decision(&self, probe: &ProbeContext<'_>, index: usize, item: &Object, gap: f64, required: i64) -> Decision {
         let gap = probe.contour.clearance_gap(&item.contour, gap, required as f64);
         let mut result = decision(None, index, gap, probe.connected, self.probe_contact_nets(item), false, required);
-        let unchanged = self.geometry.tie_probe_source && self.objects().get(index).is_some_and(|source| std::ptr::eq(source, item));
+        let unchanged = self.geometry.tie_probe_unchanged(index) && self.objects().get(index).is_some_and(|source| std::ptr::eq(source, item));
         self.geometry.tie_clearance.apply_probe(&mut result, item, probe.bridge_net, probe.incoming_pad, unchanged);
         if item.mechanical { result.mechanical_clearance() } else { result }
     }

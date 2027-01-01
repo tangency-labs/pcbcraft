@@ -104,8 +104,9 @@ Lock complete connections, therefore. An unlocked stub is left out of the file l
 unlocked copper, so the router starts again at the pad and may route across the stub.
 `fixed_tracks` and `fixed_vias` in `counts` say how many were written.
 
-The net is the one that the track or via reaches through pads and other routed copper,
-or the one that a via is assigned to; zone fill is not considered. A net is exported only
+The net is the one that the track or via reaches through pads and other routed copper, the
+one that a via is assigned to, or the one that a board with its own net table assigns to the
+track or via directly; zone fill is not considered. A net is exported only
 with at least two exported pads, so a pad that cannot be written does not count. Locked
 copper on any other net, on none, on several nets at once, or on a via assignment whose
 net no longer exists is not written and is reported as `locked_copper`. On a board with teardrops this applies to all locked copper. The router

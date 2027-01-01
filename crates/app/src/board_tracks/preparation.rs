@@ -568,7 +568,7 @@ impl PcbApp {
             let deferred_finish = tracks.planning.deferred_finish();
             if let Some(result) = tracks.planning.poll(&self.session, source, layer.as_deref(), sizes, validation) {
                 match result {
-                    Ok(planning::Adoption { points, narrowed, replacements, via_moves, action }) => {
+                    Ok(planning::Adoption { points, narrowed, replacements, via_moves, action, repaired_prefix }) => {
                         if let Some(mut draft) = tracks.draft.take().filter(|draft| Some(draft.source) == source) {
                             let circle_entry = matches!(action, planning::Action::CircleEntry { .. });
                             let original = circle_entry.then(|| draft.clone());
@@ -576,13 +576,20 @@ impl PcbApp {
                             let preserved = draft.preserved_segments.len();
                             let (remove_loops, remove_vias) = draft.pending_cleanup(&points, action.cleanup_held(), deferred_finish);
                             let preserve = draft.adopt_path(points, sizes.0, narrowed);
-                            draft.replacements = replacements;
-                            draft.via_moves = via_moves;
-                            draft.shove_prefix_dirty = false;
-                            tracks.last_preview = None;
+                            // Backspace from the new leg must return to the repaired head, not the
+                            // older snapshot preceding the split. Neither step publishes separately.
+                            if let Some(prefix) = repaired_prefix {
+                                draft.adopt_repaired_prefix(prefix);
+                            }
+                            // Adoption can move a latched endpoint without changing the board revision.
+                            if draft.replacements != replacements || draft.via_moves != via_moves {
+                                tracks.planning.snap = None;
+                            }
+                            tracks.planning.last_preview = None;
                             self.message = None;
                             match action {
                                 planning::Action::Vertex { finish: true, .. } | planning::Action::CircleEntry { .. } => {
+                                    draft.adopt_displacements(replacements, via_moves, sizes);
                                     let landing = draft.points.last().copied();
                                     let remove_loops_modifier = action.cleanup_held();
                                     // A later Finish must see the same disabled crossings as if the click
@@ -619,7 +626,10 @@ impl PcbApp {
                                         tracks.radius.placed(source, landing);
                                     }
                                 }
-                                planning::Action::Vertex { finish: false, .. } | planning::Action::NextSection { .. } => tracks.draft = Some(draft),
+                                planning::Action::Vertex { finish: false, .. } | planning::Action::NextSection { .. } => {
+                                    draft.adopt_displacements(replacements, via_moves, sizes);
+                                    tracks.draft = Some(draft);
+                                }
                                 planning::Action::Via(next) => {
                                     let index = draft.points.len() - 1;
                                     if index > 0 && !view.board.hidden_layers.contains(&next) && !draft.changes.iter().any(|(at, _)| *at == index) {
@@ -628,6 +638,7 @@ impl PcbApp {
                                         draft.layer = next.clone();
                                         view.board.active_layer = Some(next);
                                     }
+                                    draft.adopt_displacements(replacements, via_moves, sizes);
                                     tracks.draft = Some(draft);
                                 }
                             }
@@ -732,6 +743,7 @@ impl PcbApp {
                     }
                     Err(error) => {
                         if let Some(draft) = tracks.retry_route.take().filter(|d| Some(d.source) == source) {
+                            tracks.planning.snap = None;
                             tracks.draft = Some(draft);
                         }
                         if pair_commit {

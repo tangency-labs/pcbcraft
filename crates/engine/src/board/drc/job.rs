@@ -86,10 +86,12 @@ impl Session {
     /// project serialization, authored changes or an undo entry.
     pub fn design_check_job(&self, params: &Value) -> Result<CheckJob, CommandError> {
         self.validate_project_command(CHECK_DESIGN, params)?;
-        let (view, effective, page) = self.design_check_inputs(params)?;
+        let (view, effective, page, filter) = self.design_check_inputs(params)?;
         let snapshot = self.snapshot().ok_or_else(|| CommandError::Unavailable("no project is open".into()))?;
         let fill = self.capture_checker_fill(view, &snapshot);
-        Ok(self.design_check_from_capture(view.target, effective, page, snapshot, fill))
+        let mut job = self.design_check_from_capture(view.target, effective, page, snapshot, fill);
+        job.found.filter = filter;
+        Ok(job)
     }
 
     /// Build the report job using the exact suppression decision or slot from capture. `page`
@@ -106,8 +108,8 @@ impl Session {
             Some(view) => Findings::with_waivers(page, view),
             None => Findings::new(page),
         };
-        CheckJob {
-            source: CheckSource {
+        CheckJob::start(
+            CheckSource {
                 fill_authority: fill.authority,
                 fill_slot_stamp: fill.stamp,
                 snapshot,
@@ -117,6 +119,22 @@ impl Session {
                 target,
                 effective,
             },
+            found,
+            fill.worker,
+            fill.ready,
+        )
+    }
+}
+
+impl CheckJob {
+    fn start(
+        source: CheckSource,
+        found: Findings,
+        zone_worker: Option<super::super::fill::FillJob>,
+        zone_fill: Option<std::sync::Arc<super::super::fill::Fill>>,
+    ) -> Self {
+        Self {
+            source,
             phase: 0,
             lands: Vec::new(),
             builder: None,
@@ -143,9 +161,9 @@ impl Session {
             parallel_check: None,
             mask_check: None,
             report: None,
-            zone_worker: fill.worker,
+            zone_worker,
             zone_problems: None,
-            zone_fill: fill.ready,
+            zone_fill,
             matching_check: None,
         }
     }
@@ -242,7 +260,8 @@ impl CheckJob {
     }
     /// Keep the source and violation summary of a finished check, before or after consuming
     /// its report, without keeping the job or its scratch geometry. Returns `None` until
-    /// every checker phase has finished.
+    /// every checker phase has finished. A filtered report never certifies the whole board
+    /// for a fabrication run, even when the filtered total is zero.
     pub fn completed_source(&self) -> Option<CompletedCheck> {
         (self.phase == 15)
             .then_some(self.completed_violations)
@@ -348,8 +367,8 @@ impl CheckJob {
                 match arcs {
                     Ok(arcs) => self.arcs = arcs,
                     Err(message) => {
-                        let report = view.unsupported_geometry(&self.source.effective, self.found.page.clone(), message);
-                        self.completed_violations = Some(report.total);
+                        let report = view.unsupported_geometry(&self.source.effective, self.found.page.clone(), self.found.filter.take(), message);
+                        self.completed_violations = (!report.review.filter.active()).then_some(report.total);
                         self.report = Some(report);
                         self.phase = 15;
                         return true;
@@ -399,6 +418,9 @@ impl CheckJob {
             }
             3 => {
                 if let Some(g) = &self.geometry {
+                    if !self.found.prepare(view, g, budget) {
+                        return false;
+                    }
                     self.class_rules = capture_class_rules(view, g, &self.source.effective, &mut self.found);
                     self.clearance_walk = Some(g.clearance_walk(rules.clearance_nm, self.class_rules.as_ref()));
                 }
@@ -427,6 +449,9 @@ impl CheckJob {
                         // No job was captured for empty or explicitly unfilled boards.
                         super::super::fill::unavailable(view, "Copper pours are removed. Use Pour copper to fill zones.".into())
                     };
+                    if self.found.resolving() {
+                        self.zone_problems = Some(problems.clone());
+                    }
                     BoardView::add_zone_problems(problems, &mut self.found);
                     let members = self.zone_fill.as_ref().map_or(&g.members, |fill| &fill.members);
                     view.check_shorts(&g.lands, members, &g.items, &mut self.found);
@@ -446,7 +471,7 @@ impl CheckJob {
                         };
                         self.work += 1;
                         if let Some(d) = g.clearance_decision(i, j, rules.clearance_nm, self.class_rules.as_ref())
-                            && let Some(finding) = clearance_finding(&g.items, d)
+                            && let Some(finding) = clearance_finding(g, d)
                         {
                             self.found.push(finding);
                         }
@@ -465,9 +490,9 @@ impl CheckJob {
                 if let Some(g) = &self.geometry {
                     let end = self.work.saturating_add(budget).min(g.items.len());
                     let outline = self.outline.get_or_insert_with(|| view.outline_edges());
-                    BoardView::check_outline(outline, &g.items[self.work..end], rules, self.class_rules.as_ref(), &mut self.found);
+                    BoardView::check_outline(outline, g, self.work..end, rules, self.class_rules.as_ref(), &mut self.found);
                     match self.keepouts.get_or_insert_with(|| CopperKeepouts::new(view)) {
-                        Ok(keepouts) => BoardView::check_copper_keepouts(keepouts, &g.items[self.work..end], &mut self.found),
+                        Ok(keepouts) => BoardView::check_copper_keepouts(keepouts, g, self.work..end, &mut self.found),
                         Err(message) if self.work == 0 => BoardView::rule_area_error(message.clone(), &mut self.found),
                         Err(_) => {}
                     }
@@ -582,8 +607,18 @@ impl CheckJob {
                 if let Some(check) = self.matching_check.take() {
                     BoardView::push_matching_group_findings(&check.finish(view), &mut self.found);
                 }
+                if let Some(page) = self.found.replay() {
+                    // Reuse the exact captured material and diagnostics. The second pass
+                    // remains cancellable and consumes the same step budgets as the first.
+                    let mut found = Findings::with_waivers(page, view);
+                    found.filter = self.found.filter.take();
+                    let mut replay = Self::start(self.source.clone(), found, None, self.zone_fill.take());
+                    replay.zone_problems = self.zone_problems.take();
+                    *self = replay;
+                    return false;
+                }
                 let report = std::mem::take(&mut self.found).finish(view, self.source.effective.clone(), self.class_rules.take());
-                self.completed_violations = Some(report.total);
+                self.completed_violations = (!report.review.filter.active()).then_some(report.total);
                 self.report = Some(report);
             }
             _ => {}
@@ -617,8 +652,8 @@ mod tests {
         let before = session.snapshot().unwrap();
         let bytes = encode_documents(before.clone()).unwrap();
         let revision = session.revision();
-        // Field names, order and option omission of the exact pre-advisory typed envelope,
-        // including the page fields.
+        // Field names, order and option omission of the native typed envelope,
+        // including page fields but no relation advisory or opt-in review fields.
         #[derive(Serialize)]
         struct NativeEnvelope<'a> {
             #[serde(serialize_with = "crate::board::rules::serialize_resolved")]
@@ -707,7 +742,7 @@ mod tests {
         assert!(suppressed.counts[&Kind::ZoneFillUnavailable] > 0);
         let before = view(&checker).ratsnest().unwrap().lines.len();
 
-        let (board_view, effective, page) = checker.design_check_inputs(&params).unwrap();
+        let (board_view, effective, page, _) = checker.design_check_inputs(&params).unwrap();
         let captured = checker.capture_checker_fill(board_view, &snapshot);
         assert!(captured.worker.is_none() && captured.ready.is_none() && captured.stamp.is_none());
         assert_eq!(peer.execute(REFILL_ZONES, &params).unwrap()["zone_fill"]["result"]["state"], "ready");

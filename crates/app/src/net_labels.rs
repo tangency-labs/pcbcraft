@@ -8,7 +8,7 @@ use pcbcraft_chrome::{MenuItem, Tokens, net_label as chrome, shell};
 use pcbcraft_engine::{
     Project, SheetTarget,
     net_labels::{self as engine, Label, Style},
-    schematic::{Point, TextAlign, WireEndpoint},
+    schematic::{Point, QuarterTurn, TextAlign, WireEndpoint},
 };
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
@@ -19,7 +19,7 @@ pub(super) enum Action {
     Properties,
     EditText,
     Move,
-    Rotate,
+    Rotate(QuarterTurn),
     Delete,
 }
 
@@ -307,8 +307,8 @@ pub(super) fn input(
         if response.secondary_clicked() {
             return Some(Some(Click::NetLabelCancel));
         }
-        if keymap.consume(ui.ctx(), crate::keymap::SCHEMATIC_ROTATE) {
-            return Some(Some(Click::NetLabelRotate(placement.map_or(label.rotation, |pose| pose.rotation))));
+        if let Some(turn) = keymap.consume_schematic_turn(ui.ctx()) {
+            return Some(Some(Click::NetLabelRotate(placement.map_or(label.rotation, |pose| pose.rotation), turn)));
         }
         if drag.is_some() && ui.input(|i| i.pointer.button_released(egui::PointerButton::Primary)) {
             return Some(Some(if response.contains_pointer() {
@@ -400,7 +400,8 @@ pub(super) fn input(
                 for (name, icon, action) in [
                     ("Properties…", ToolIcon::Settings, Action::Properties),
                     ("Move", ToolIcon::Move, Action::Move),
-                    ("Rotate", ToolIcon::Rotate, Action::Rotate),
+                    ("Rotate", ToolIcon::Rotate, Action::Rotate(QuarterTurn::Counterclockwise)),
+                    ("Rotate Clockwise", ToolIcon::Rotate, Action::Rotate(QuarterTurn::Clockwise)),
                     ("Delete Net Label", ToolIcon::Delete, Action::Delete),
                 ] {
                     let row = MenuItem::new(name).tool_icon(icon);
@@ -423,7 +424,8 @@ pub(super) fn input(
     for (action_id, action) in [
         (crate::keymap::SCHEMATIC_EDIT, Action::Properties),
         (crate::keymap::SCHEMATIC_MOVE, Action::Move),
-        (crate::keymap::SCHEMATIC_ROTATE, Action::Rotate),
+        (crate::keymap::SCHEMATIC_ROTATE_CW, Action::Rotate(QuarterTurn::Clockwise)),
+        (crate::keymap::SCHEMATIC_ROTATE, Action::Rotate(QuarterTurn::Counterclockwise)),
     ] {
         if keymap.consume(ui.ctx(), action_id) {
             return Some(Some(Click::NetLabelAction(label, action)));
@@ -489,8 +491,8 @@ impl PcbApp {
             Action::Move => {
                 self.views.active.schematic.tool = Some(Tool::NetLabel { label, revision: source.revision, drag: None, orient_to_pin: false });
             }
-            Action::Rotate => {
-                label.rotation = (label.rotation + 90) % 360;
+            Action::Rotate(turn) => {
+                label.rotation = turn.degrees(label.rotation);
                 self.commit_net_label(source, label);
             }
             Action::Delete => self.run(engine::DELETE, &json!({"id":label.object_id(),"expected_revision":source.revision})),
