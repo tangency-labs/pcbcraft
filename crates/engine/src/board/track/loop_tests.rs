@@ -5638,7 +5638,8 @@ fn a_short_straight_between_corner_arcs_goes_under_the_new_route() {
 /// of another track on the same pad.
 #[test]
 fn a_reroute_leaves_no_old_end_piece_inside_a_pad_or_via() {
-    for (locked, other) in [(false, false), (true, false), (false, true)] {
+    // `jogged` is whether the old path itself has end pieces, or runs straight from the pad's center.
+    for (jogged, locked, other) in [(true, false, false), (true, true, false), (true, false, true), (false, false, true)] {
         let mut s = tests::routed_fixture();
         let layers = tests::copper_layers(&s);
         let front = layers[0];
@@ -5646,8 +5647,10 @@ fn a_reroute_leaves_no_old_end_piece_inside_a_pad_or_via() {
         let (a, b, step) = (pads[0], pads[1], 60_000);
         // The old path leaves the first pad's centre by two short pieces before its first leg.
         let mut path = detour(a, b, 6 * MM);
-        path.splice(1..1, [at(a.x_nm + step, a.y_nm), at(a.x_nm + step, a.y_nm + step)]);
-        path[3].x_nm = a.x_nm + step;
+        if jogged {
+            path.splice(1..1, [at(a.x_nm + step, a.y_nm), at(a.x_nm + step, a.y_nm + step)]);
+            path[3].x_nm = a.x_nm + step;
+        }
         add(&mut s, front, DEFAULT_WIDTH_NM, &path);
         let old = all_tracks(&s);
         let inner = tests::view(&s).tracks().iter().find(|track| track.start == path[0] && track.end == path[1]).unwrap().id;
@@ -5656,14 +5659,14 @@ fn a_reroute_leaves_no_old_end_piece_inside_a_pad_or_via() {
             s.apply(SET_COPPER_LOCKED, &params).unwrap();
         }
         if other {
-            add(&mut s, front, DEFAULT_WIDTH_NM, &[a, at(a.x_nm - step, a.y_nm), at(a.x_nm - step, a.y_nm + 3 * MM)]);
+            add(&mut s, front, DEFAULT_WIDTH_NM, &[a, at(a.x_nm - step, a.y_nm), at(a.x_nm - step - 3 * MM, a.y_nm + 3 * MM)]);
         }
         let spare: Vec<Uuid> = all_tracks(&s).into_iter().filter(|id| !old.contains(id)).collect();
         let before = encode_documents(s.snapshot().unwrap()).unwrap();
         let report = reroute(&mut s, front, DEFAULT_WIDTH_NM, &detour(a, b, -4 * MM), false);
         let left: Vec<Uuid> = old.iter().copied().filter(|id| all_tracks(&s).contains(id)).collect();
-        assert_eq!(left, if locked { vec![inner] } else { Vec::new() }, "locked {locked}, other {other}: {report}");
-        assert!(spare.iter().all(|id| all_tracks(&s).contains(id)), "the other track on the pad is untouched");
+        assert_eq!(left, if locked { vec![inner] } else { Vec::new() }, "jogged {jogged}, locked {locked}, other {other}: {report}");
+        assert!(spare.iter().all(|id| all_tracks(&s).contains(id)), "jogged {jogged}: the other track on the pad is untouched: {report}");
         s.apply("edit.undo", &json!({})).unwrap();
         assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), before);
     }

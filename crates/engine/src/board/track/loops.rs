@@ -2083,7 +2083,9 @@ impl IslandContext<'_> {
     /// Remove the `stubs` at a vertex whose pads or `vias` stay, so a re-route leaves no piece of
     /// the old track under the new one. Such a stub goes when its centerline ends lie in one of
     /// those lands, a removed track ended on it, and no old track that stays ends at that same
-    /// point. Removing one can release the next, so the scan repeats until nothing changes.
+    /// point. Removing one can release the next, so the scan repeats until nothing changes. A
+    /// land's center never counts as such an end: the old path stops there, and another track may
+    /// start there with an end piece of its own.
     #[allow(clippy::too_many_arguments)]
     async fn remove_landed_stubs_async(
         &self,
@@ -2123,6 +2125,12 @@ impl IslandContext<'_> {
                     .filter_map(|&pad| self.island_lands.get(pad).and_then(|&index| self.lands.get(index)))
                     .any(|land| land.layers.contains(&layer) && super::linear_copper_touches(&land.contour(), &spot))
         };
+        let centers: BTreeSet<(i64, i64)> = vias
+            .iter()
+            .map(|via| via.at)
+            .chain(vert.pads.iter().filter_map(|&pad| self.island_lands.get(pad).and_then(|&index| self.lands.get(index))).map(|land| land.center))
+            .map(|center| (center.x_nm, center.y_nm))
+            .collect();
         let mut waiting: Vec<&Strand<'_>> = Vec::new();
         for &local in stubs {
             *steps = steps.saturating_add(1);
@@ -2140,7 +2148,7 @@ impl IslandContext<'_> {
                     yield_unit().await;
                 }
                 let ends = stub.ends().map(|end| key(stub.layer(), end));
-                if !ends.iter().any(|end| released.contains(end) && !held.contains(end)) {
+                if !ends.iter().any(|end| released.contains(end) && !held.contains(end) && !centers.contains(&(end.1, end.2))) {
                     rest.push(stub);
                 } else if self.remove_stub(stub, kept, outcome) {
                     kept.landed.push(stub.id());
