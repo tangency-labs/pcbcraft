@@ -48,7 +48,12 @@ fn a_route_key_stops_a_moving_wheel_zoom() {
         .with_max_steps(20)
         .with_size(egui::vec2(1400., 900.))
         .build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    let revision = h.state().session.revision();
+    h.state_mut()
+        .run(pcbcraft_engine::INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"resolve_existing_footprints":true,"expected_revision":revision}));
+    assert_eq!(h.state().message, None);
     h.run();
+    click(&mut h, "Activate layer Top");
     let pointer = h.get_by_label("PCB canvas").rect().center() + egui::vec2(31., -17.);
     h.hover_at(pointer);
     h.run();
