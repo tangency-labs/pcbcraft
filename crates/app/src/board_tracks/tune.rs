@@ -119,7 +119,8 @@ pub(crate) struct TuneTool {
     pub(super) pick: bool,
     /// The track under the pointer while there is no target, and what a click on it would pick.
     hover: Option<(ViewInput, Uuid, Result<Target, String>)>,
-    /// Why the track that was last picked cannot be tuned, while the pointer is on it.
+    /// Why the track that was last picked cannot be tuned, while the pointer is on it, or why the
+    /// selection cannot, until the pointer reaches a track that can.
     off: Option<String>,
     /// Which of the target's groups sets the length; G steps it.
     choice: usize,
@@ -212,6 +213,12 @@ impl TuneTool {
         let ids = |target: &Target| target.copper.tracks().iter().map(|track| track.id).collect::<Vec<_>>();
         let hovered = self.hover.as_ref().and_then(|(_, _, target)| target.as_ref().ok());
         (self.target.as_ref().map(ids).unwrap_or_default(), hovered.map(ids).unwrap_or_default())
+    }
+
+    /// Why the picked track or pair cannot be tuned.
+    #[cfg(test)]
+    pub(crate) fn refusal_for_test(&self) -> Option<&str> {
+        self.off.as_deref()
     }
 
     /// Whether a dry run was requested, so a meander is or will be previewed.
@@ -822,8 +829,9 @@ fn settle_click(state: &mut State, out: &mut Interaction) {
 }
 
 /// The target the tracks `selected` before the tool started make: one straight track on `layer`, or
-/// the two side-by-side tracks of a pair. `None` for any other selection, such as a whole net, which
-/// does not say which segment to tune.
+/// the two side-by-side tracks of a pair ([`selected_pair`]). `None` for any other selection, such as
+/// a whole net, which does not say which segment to tune. A refusal is the reason why the selected
+/// track or pair cannot be tuned.
 fn preselected(
     view: BoardView<'_>,
     connectivity: Option<&Connectivity>,
@@ -831,20 +839,36 @@ fn preselected(
     layer: Uuid,
     source: ViewInput,
 ) -> Option<Result<Target, String>> {
-    let first = selected.first().filter(|_| selected.len() <= 2)?;
-    let track = view.tracks().iter().find(|track| track.id == *first && track.layer == layer && track.start != track.end)?;
-    let picked = resolve(view, connectivity, track, source);
-    let covers = |target: &Target| selected.iter().all(|id| target.copper.tracks().iter().any(|track| track.id == *id));
-    match &picked {
-        Ok(target) if !covers(target) => None,
-        Err(_) if selected.len() > 1 => None,
-        _ => Some(picked),
+    let straight = |id: &Uuid| view.tracks().iter().find(|track| track.id == *id && track.layer == layer && track.start != track.end);
+    match selected {
+        // A pair's track selected alone stands for the pair.
+        [only] => Some(resolve(view, connectivity, straight(only)?, source)),
+        [first, second] => selected_pair(view, connectivity?, [straight(first)?, straight(second)?], source),
+        _ => None,
     }
+}
+
+/// The pair target of two selected `tracks`: they are on the two nets of one saved pair and run side
+/// by side ([`partner_track`], from either track). Other tracks of the pair do not matter, even ones
+/// that are closer. `None` when the two are not such a pair; a refusal when one of them is locked.
+fn selected_pair(view: BoardView<'_>, connectivity: &Connectivity, tracks: [&Track; 2], source: ViewInput) -> Option<Result<Target, String>> {
+    let [first, second] = tracks;
+    let (pair, role) = pair_for_membership(view, connectivity.copper_membership(&first.id)?).ok()??;
+    if connectivity.copper_membership(&second.id)? != pair.partner(role) {
+        return None;
+    }
+    let other = match role {
+        PairRole::Positive => PairRole::Negative,
+        PairRole::Negative => PairRole::Positive,
+    };
+    partner_track(first, role, [second]).or_else(|| partner_track(second, other, [first]))?;
+    Some(pair_target(source, first, second, role, &pair.name, pair.id, &view.inspect_matching_groups()))
 }
 
 /// While the tool has no target: take the selection it was started with, outline the track under the
 /// pointer, and pick that one when `pick` (a click, or the tool's key). A reason why a track cannot
-/// be tuned stays while the pointer is on that track.
+/// be tuned stays while the pointer is on that track; one for the selection stays until the pointer
+/// reaches a track that can be tuned.
 fn find_target(
     (pointer, pick): (Option<Pos2>, bool),
     (camera, rect): (&Camera, egui::Rect),
@@ -867,12 +891,18 @@ fn find_target(
             .min_by(|a, b| distance(a).total_cmp(&distance(b)))
     });
     let Some(track) = hovered else {
-        (tune.hover, tune.off) = (None, None);
+        // The reason for a refused selection stays until the pointer reaches a track.
+        if tune.hover.take().is_some() {
+            tune.off = None;
+        }
         return;
     };
     if tune.hover.as_ref().is_none_or(|(seen, id, _)| (*seen, *id) != (source, track.id)) {
-        tune.hover = Some((source, track.id, resolve(view, connectivity, track, source)));
-        tune.off = None;
+        let picked = resolve(view, connectivity, track, source);
+        // Reaching a track that is refused too keeps the reason for the selection.
+        let keep = tune.hover.is_none() && picked.is_err();
+        tune.off = tune.off.take().filter(|_| keep);
+        tune.hover = Some((source, track.id, picked));
     }
     if pick && let Some((_, _, picked)) = tune.hover.clone() {
         let hover = tune.hover.clone();
