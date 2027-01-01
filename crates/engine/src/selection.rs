@@ -549,8 +549,8 @@ impl Selection {
         if !disconnect {
             self.check_selected_label_contacts(&base, &moved, "Grabbing")?;
         }
-        let moved = if disconnect { moved } else { moved.kept_label_contacts(&base, revision)? };
         let healing = healing.into();
+        let moved = if disconnect { moved } else { moved.kept_label_contacts(&base, revision, healing.auto_heal)? };
         let next = moved.healed(&base, revision, healing)?;
         if !disconnect {
             self.check_labels_on_pins(&base, &next, "Grabbing")?;
@@ -560,7 +560,8 @@ impl Selection {
             next.review_sheet_pins(project, healing.landing)?;
         }
         if !disconnect {
-            next.review_carried_labels(&base, &self.net_labels, healing.landing)?;
+            let selected = self.net_labels.union(&self.hierarchical_labels).cloned().collect();
+            next.review_carried_labels(&base, &selected, healing.landing)?;
         }
         Ok(next)
     }

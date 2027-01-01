@@ -1271,8 +1271,8 @@ A connected move takes along
 an unselected net label or hierarchical label that touches only the moved part's pins. When
 something else holds the label, or the part is rotated or mirrored, the label stays and the
 pin gains a wire back to it, routed clear of other nets; the edit is refused when there is
-no clear route. The wire is removed when the pin returns to the label. The report compares the
-project before and after the edit:
+no clear route. That wire is removed when the pin returns to the
+label, unless its route was changed by hand. The report compares the project before and after the edit:
 
 ```json
 {"net_changes": {

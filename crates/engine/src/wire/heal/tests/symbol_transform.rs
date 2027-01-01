@@ -268,6 +268,65 @@ fn label_wires_stay_apart_and_go_away_when_the_part_turns_back() {
     }
 }
 
+/// A wire drawn by hand from a pin to a label keeps its route when a turn puts the pin on the
+/// label, unless healing is on, which takes its loop away. A wire on the route that an automatic
+/// one takes goes away either way.
+#[test]
+fn a_drawn_wire_keeps_its_route_when_its_pin_turns_onto_the_label() {
+    for (detour, auto_heal) in [(false, false), (false, true), (true, false), (true, true)] {
+        let mut s = session();
+        run(&mut s, PLACE_SYMBOL, json!({"definition":"resistor","x_nm":0,"y_nm":0}));
+        let symbol = s.project().unwrap().symbols()[0].clone();
+        let turn = |degrees: u32| json!({"symbol":symbol.id(),"x_nm":0,"y_nm":0,"rotation":degrees,"auto_heal":auto_heal});
+        run(&mut s, MOVE_SYMBOL, turn(90));
+        let at = s.project().unwrap().symbols()[0].pins()[0];
+        run(&mut s, MOVE_SYMBOL, turn(0));
+        let from = s.project().unwrap().symbols()[0].pins()[0];
+        run(&mut s, crate::net_labels::ADD, json!({"name":"SIG","style":"local","x_nm":at.x_nm,"y_nm":at.y_nm}));
+        let label = WireEndpoint::NetLabel(s.project().unwrap().net_labels()[0].id);
+        let far = from.x_nm + p(-10, 0).x_nm;
+        let x_nm = if detour { far } else { (from.x_nm + at.x_nm) / 2 };
+        let bends = [from.y_nm, at.y_nm].map(|y_nm| Point { x_nm, y_nm });
+        run(&mut s, DRAW_WIRE, json!({"from":symbol.terminals()[0].inspect(),"to":label.inspect(),"bends":bends,"auto_heal":false}));
+        run(&mut s, MOVE_SYMBOL, turn(90));
+        let after = s.project().unwrap();
+        assert!(labelled(after, "SIG", 0), "detour {detour} heal {auto_heal}");
+        assert_eq!(after.wires().len(), usize::from(detour && !auto_heal), "detour {detour} heal {auto_heal}");
+        if let Some(wire) = after.wires().first() {
+            assert!(after.wire_path(wire).iter().any(|point| point.x_nm == far), "the drawn detour is kept");
+        }
+        let saved = persistence::encode_documents(s.snapshot().unwrap()).unwrap();
+        assert_eq!(persistence::encode_documents(persistence::decode_documents(&saved).unwrap()).unwrap(), saved, "detour {detour}");
+    }
+}
+
+/// A label selected together with its part was moved on purpose, so landing both on a label of
+/// another net is not refused as a carried label would be, for both kinds of label.
+#[test]
+fn a_selected_label_moves_onto_another_label_without_a_carried_label_review() {
+    for port in [false, true] {
+        let mut s = session();
+        run(&mut s, PLACE_SYMBOL, json!({"definition":"resistor","x_nm":0,"y_nm":0}));
+        let symbol = s.project().unwrap().symbols()[0].clone();
+        let (at, to) = (symbol.pins()[0], p(0, 10));
+        if port {
+            run(&mut s, crate::hierarchy::ADD_LABEL, json!({"name":"SIG","direction":"input","x_nm":at.x_nm,"y_nm":at.y_nm}));
+        } else {
+            run(&mut s, crate::net_labels::ADD, json!({"name":"SIG","style":"local","x_nm":at.x_nm,"y_nm":at.y_nm}));
+        }
+        let p = s.project().unwrap();
+        let port_id = p.hierarchical_labels().first().map(|label| format!("label-{}", label.id));
+        let items = json!({
+            "symbols":[symbol.id()],
+            "net_labels":p.net_labels().iter().map(|label| label.object_id()).collect::<Vec<_>>(),
+            "hierarchical_labels":port_id.into_iter().collect::<Vec<_>>()
+        });
+        run(&mut s, crate::net_labels::ADD, json!({"name":"OTHER","style":"local","x_nm":at.x_nm,"y_nm":at.y_nm + to.y_nm}));
+        run(&mut s, MOVE_ITEMS, json!({"items":items,"dx_nm":to.x_nm,"dy_nm":to.y_nm}));
+        assert!(labelled(s.project().unwrap(), "OTHER", 0), "port {port}");
+    }
+}
+
 /// Two labelled parts with a wire drawn between the labels themselves move together: both labels
 /// travel and the wire keeps ending on them.
 #[test]

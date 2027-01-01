@@ -177,8 +177,8 @@ impl Edit {
     /// Fails when no clear route exists, another pin of the same part now sits on the label and
     /// the wire would short the two, a no-connect mark forbids the wire, or a wire or ID limit is
     /// reached.
-    pub(super) fn keep_label_contacts(&mut self, before: &Project) -> Result<(), CommandError> {
-        self.drop_returned_label_wires(before);
+    pub(super) fn keep_label_contacts(&mut self, before: &Project, auto_heal: bool) -> Result<(), CommandError> {
+        self.drop_returned_label_wires(before, auto_heal);
         let contacts = self.project.left_labels(before);
         if contacts.is_empty() {
             return Ok(());
@@ -203,10 +203,13 @@ impl Edit {
     }
 
     /// Remove each unlocked wire that directly joins a label and a part pin which this edit
-    /// brought to one point: the contact there already connects them, and the wire would stay as
-    /// an invisible one. A wire that another label or power pin touched along its earlier route
-    /// is kept.
-    fn drop_returned_label_wires(&mut self, before: &Project) {
+    /// brought to one point, when nothing of a drawn route is lost: the wire now has no length,
+    /// or it still has the route that [`Self::keep_label_contacts`] would give it. The contact at
+    /// that point already connects the two. A wire with any other route was drawn or edited by
+    /// hand and stays, unless `auto_heal` follows, which would take its loop away and leave a wire
+    /// without length. A wire that another label or power pin touched along its earlier route
+    /// always stays.
+    fn drop_returned_label_wires(&mut self, before: &Project, auto_heal: bool) {
         let project = &self.project;
         let returned = |wire: &&Wire| {
             let (label, pin) = match wire.endpoints() {
@@ -221,6 +224,10 @@ impl Edit {
             }
             let Some(old) = before.wires().iter().find(|old| old.ordinal() == wire.ordinal()) else { return false };
             let path = before.wire_path(old);
+            let collapsed = project.wire_path(wire).iter().all(|point| Some(*point) == at);
+            if !auto_heal && !collapsed && !before.has_automatic_route(old.endpoints(), &path) {
+                return false;
+            }
             !before.wire_markers().any(|(end, _, at, _)| end != label && end != pin && super::super::path_contains_point(&path, at))
         };
         let drop: BTreeSet<u64> = project.wires().iter().filter(returned).map(|wire| wire.ordinal()).collect();
@@ -232,6 +239,15 @@ impl Edit {
 }
 
 impl Project {
+    /// Whether `path` between `ends` is the route a new automatic wire between them takes here.
+    /// False when an end is missing or no clear route exists.
+    fn has_automatic_route(&self, ends: [WireEndpoint; 2], path: &[Point]) -> bool {
+        let [Some(from), Some(to)] = ends.map(|end| self.endpoint_position(end)) else { return false };
+        // Generated wires start at their label, and the derived route depends on the direction.
+        let Ok(bends) = self.end_route(ends) else { return false };
+        super::super::wire_path(&Wire { ordinal: 0, endpoints: ends, bends, locked: false }, from, to) == path
+    }
+
     /// Pairs of a label that stayed where `before` has it and a part pin that was at its point
     /// there and is elsewhere now, in symbol and pin order.
     fn left_labels(&self, before: &Project) -> Vec<[WireEndpoint; 2]> {
@@ -288,8 +304,8 @@ impl Project {
 
     /// Refuse the nets that labels carried since `before` ([`Self::carried_labels`]) join where
     /// they land, unless `landing` accepts joined nets. The check on landing pins compares pins
-    /// and wires only, so it misses a label carried onto another label. Net labels in `selected`
-    /// were moved on purpose and are not reviewed.
+    /// and wires only, so it misses a label carried onto another label. Labels in `selected`
+    /// (object IDs of net labels and hierarchical labels) were moved on purpose and are not reviewed.
     ///
     /// # Errors
     /// [`CommandError::JoinsNets`], as for a landing pin.
@@ -298,8 +314,9 @@ impl Project {
             return Ok(());
         }
         let key = |at: Point| (at.x_nm, at.y_nm);
-        let selected: BTreeSet<_> =
-            before.net_labels().iter().filter(|label| selected.contains(&label.object_id())).map(|label| WireEndpoint::NetLabel(label.id)).collect();
+        let texts = before.net_labels().iter().map(|label| (label.object_id(), WireEndpoint::NetLabel(label.id)));
+        let ports = before.hierarchical_labels().iter().map(|label| (format!("label-{}", label.id), WireEndpoint::Label(label.id)));
+        let selected: BTreeSet<_> = texts.chain(ports).filter(|(id, _)| selected.contains(id)).map(|(_, end)| end).collect();
         let old: BTreeMap<_, _> = before.hierarchy_endpoints().collect();
         // Where each carried label went. Sheet pins move only with their sheet, which has its own review.
         let mut carried: BTreeMap<(i64, i64), Point> = BTreeMap::new();
@@ -434,10 +451,11 @@ impl Project {
     }
 
     /// Keep pins that moved since `before` joined to the unselected labels at their old points;
-    /// see [`Edit::keep_label_contacts`]. Returns the candidate unchanged when no pin left one.
-    pub(crate) fn kept_label_contacts(&self, before: &Project, revision: u64) -> Result<Self, CommandError> {
+    /// see [`Edit::keep_label_contacts`]. `auto_heal` says whether the
+    /// caller heals the result. Returns the candidate unchanged when no pin left one.
+    pub(crate) fn kept_label_contacts(&self, before: &Project, revision: u64, auto_heal: bool) -> Result<Self, CommandError> {
         let mut edit = Edit::new(self, revision);
-        edit.keep_label_contacts(before)?;
+        edit.keep_label_contacts(before, auto_heal)?;
         if edit.touched.is_empty() { Ok(self.clone()) } else { edit.finish(false) }
     }
 
@@ -462,7 +480,7 @@ impl Project {
         let next = self
             .retained_symbol_poses(&[(index, to, rotation, mirrored)], revision, &BTreeSet::new())?
             .kept_anchor_routes(self)?
-            .kept_label_contacts(self, revision)?
+            .kept_label_contacts(self, revision, false)?
             .linked_where_moved(self, &posed, revision, landing)?;
         let unchanged = BTreeSet::new();
         next.check_label_contacts(self, &[index], &unchanged, landing)?;
