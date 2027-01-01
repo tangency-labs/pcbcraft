@@ -14,6 +14,46 @@ use serde_json::{Value, json};
 
 mod bulk;
 
+/// Current readable net name and every electrical alias in a Properties row.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct NetIdentity {
+    name: String,
+    aliases: Vec<String>,
+}
+
+impl NetIdentity {
+    /// Resolve one project-wide net by its current graph index.
+    pub(super) fn at(project: &Project, index: usize) -> Self {
+        let graph = project.borrowed_electrical_connectivity();
+        Self { name: graph.net_name(index), aliases: graph.net_names(index).to_vec() }
+    }
+
+    /// Resolve the current net containing one schematic endpoint.
+    pub(super) fn for_endpoint(project: &Project, endpoint: WireEndpoint) -> Option<Self> {
+        let graph = project.borrowed_electrical_connectivity();
+        let index = graph.net_index_for_endpoint(endpoint)?;
+        Some(Self { name: graph.net_name(index), aliases: graph.net_names(index).to_vec() })
+    }
+
+    /// Preserve a probe's readable name when no current schematic endpoint resolves it.
+    pub(super) fn named(name: String) -> Self {
+        Self { name, aliases: Vec::new() }
+    }
+
+    /// Hover copy lists every authored name, including the visible primary when aliases exist.
+    fn hover_names(&self) -> String {
+        if self.aliases.is_empty() { self.name.clone() } else { self.aliases.join(", ") }
+    }
+}
+
+/// Show the resolved net name and expose all of its electrical names on hover.
+pub(super) fn identity_row(ui: &mut egui::Ui, identity: &NetIdentity) {
+    let names = identity.hover_names();
+    pcbcraft_chrome::properties::field(ui, "Net", |ui| {
+        ui.add(egui::Label::new(&identity.name).truncate()).on_hover_text(format!("Electrical names: {names}"));
+    });
+}
+
 /// A wire selection or several contact net labels can address logical nets in Properties.
 pub(super) fn has_net_selection(project: Option<&pcbcraft_engine::Project>, target: Option<DocumentTarget>, selection: &Selection) -> bool {
     if !selection.wires.is_empty() {
@@ -45,6 +85,7 @@ pub(super) struct Inspector {
 #[derive(Debug)]
 struct Edit {
     target: ClassTarget,
+    identity: NetIdentity,
     saved: Option<Appearance>,
     /// Names of the net's assigned classes, in alphabetical order.
     classes: Vec<String>,
@@ -57,12 +98,13 @@ struct Edit {
 
 impl Edit {
     /// Start with saved channel values or the current presentation defaults.
-    fn new(target: ClassTarget, saved: Option<Appearance>, classes: Vec<String>) -> Self {
+    fn new(target: ClassTarget, identity: NetIdentity, saved: Option<Appearance>, classes: Vec<String>) -> Self {
         let color = saved.and_then(|value| value.color);
         let width = saved.and_then(|value| value.width_cp);
         let ink = Tokens::get().schematic_wire;
         Self {
             target,
+            identity,
             saved,
             classes,
             use_color: color.is_some(),
@@ -98,6 +140,7 @@ impl Edit {
 
     /// Draw the net's classes and its appearance fields alongside the other wire properties.
     fn show(&mut self, ui: &mut egui::Ui, handle: &str) -> Option<Value> {
+        identity_row(ui, &self.identity);
         class_row(ui, &self.classes);
         ui.separator();
         ui.label("Net appearance");
@@ -119,7 +162,7 @@ impl Edit {
                 return Some(self.patch());
             }
             if reset {
-                *self = Self::new(self.target.clone(), self.saved, std::mem::take(&mut self.classes));
+                *self = Self::new(self.target.clone(), self.identity.clone(), self.saved, std::mem::take(&mut self.classes));
             }
         } else if self.saved.is_some() && controls::named_button(ui, true, "Use theme defaults", format!("{handle}:defaults")).clicked() {
             return Some(Value::Null);
@@ -254,9 +297,10 @@ impl PcbApp {
                 .iter()
                 .filter(|label| label.style.contact() && selection.net_labels.contains(&label.object_id()))
                 .map(|label| WireEndpoint::NetLabel(label.id));
+            let endpoints: Vec<_> = wires.chain(labels).collect();
             let mut targets = Vec::new();
             let mut unsupported = false;
-            for target in project.net_class_targets_for_endpoints(sheet, wires.chain(labels)).map_err(|error| error.to_string())? {
+            for target in project.net_class_targets_for_endpoints(sheet, endpoints.iter().copied()).map_err(|error| error.to_string())? {
                 match target {
                     Some(target) if !targets.contains(&target) => targets.push(target),
                     Some(_) => {}
@@ -274,7 +318,16 @@ impl PcbApp {
             }
             let values = project.net_property_values(&targets).map_err(|error| error.to_string())?;
             if targets.len() == 1 {
-                return Ok(Some(Fields::Single(Edit::new(targets.remove(0), values[0].appearance, class_names(project, &values[0])))));
+                let graph = project.borrowed_electrical_connectivity();
+                let indexes: std::collections::BTreeSet<_> =
+                    endpoints.iter().filter_map(|&endpoint| graph.net_index_for_endpoint(endpoint)).collect();
+                let mut indexes = indexes.into_iter();
+                let index = match (indexes.next(), indexes.next()) {
+                    (Some(index), None) => index,
+                    _ => return Err("Selection includes wires without one supported current net.".to_owned()),
+                };
+                let identity = NetIdentity::at(project, index);
+                return Ok(Some(Fields::Single(Edit::new(targets.remove(0), identity, values[0].appearance, class_names(project, &values[0])))));
             }
             Ok(Some(Fields::Bulk(bulk::Edit::new(targets, &values, project.net_classes()))))
         })();

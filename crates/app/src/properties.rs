@@ -415,6 +415,23 @@ impl PcbApp {
                 _ => None,
             };
             let project = self.session.snapshot();
+            let highlighted_net = if count == 0 {
+                self.views.net_probe_for(self.views.active.id(), &self.session).map(|probe| {
+                    project
+                        .as_deref()
+                        .and_then(|project| {
+                            let graph = project.borrowed_electrical_connectivity();
+                            probe
+                                .schematic
+                                .as_ref()
+                                .and_then(|endpoints| endpoints.iter().find_map(|&endpoint| graph.net_index_for_endpoint(endpoint)))
+                                .map(|index| crate::net_appearance::NetIdentity::at(project, index))
+                        })
+                        .unwrap_or_else(|| crate::net_appearance::NetIdentity::named(probe.name.clone()))
+                })
+            } else {
+                None
+            };
             let revision = self.session.revision();
             let view = self.views.active.id();
             let properties = &mut self.views.active.schematic.properties;
@@ -430,6 +447,9 @@ impl PcbApp {
                 width,
                 |ui| {
                     chrome::inspector_body(ui);
+                    if let Some(identity) = &highlighted_net {
+                        crate::net_appearance::identity_row(ui, identity);
+                    }
                     if let (Some(sheet), Some(project)) = (sheet, project.as_deref())
                         && enabled
                     {

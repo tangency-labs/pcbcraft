@@ -67,6 +67,76 @@ fn wire_properties_author_net_appearance_through_one_form() {
     assert_eq!(pcbcraft_engine::persistence::encode_documents(h.state().session.snapshot().unwrap()).unwrap(), saved);
 }
 
+/// A selected wire shows its resolved primary net name and lists every alias on hover.
+#[test]
+fn wire_properties_show_net_name_and_all_aliases_on_hover() {
+    let mut h = harness();
+    let endpoints: Vec<_> = {
+        let project = h.state().session.project().unwrap();
+        let wire = &project.wires()[0];
+        wire.endpoints().into_iter().filter_map(|endpoint| project.endpoint_position(endpoint)).collect()
+    };
+    for (name, at) in [("CAN_H", endpoints[0]), ("CAN_P", endpoints[1])] {
+        run(&mut h, pcbcraft_engine::net_labels::ADD, json!({"name":name,"style":"local","x_nm":at.x_nm,"y_nm":at.y_nm}));
+    }
+    h.ctx.global_style_mut(|style| {
+        style.interaction.tooltip_delay = 0.0;
+        style.interaction.show_tooltips_only_when_still = false;
+    });
+    h.run();
+
+    let name_rect = h.get_by_label("CAN_H").rect();
+    let names = "Electrical names: CAN_H, CAN_P";
+    let painted = |h: &Harness<'_, PcbApp>| {
+        h.output().shapes.iter().filter(|shape| matches!(&shape.shape, egui::Shape::Text(glyphs) if glyphs.galley.job.text == names)).count()
+    };
+    h.hover_at(egui::Pos2::ZERO);
+    h.run_steps(2);
+    assert_eq!(painted(&h), 0);
+    h.hover_at(name_rect.center());
+    h.run_steps(3);
+    assert_eq!(painted(&h), 1, "hovering the name lists every electrical alias");
+}
+
+/// Highlighting a net in Net Inspector also shows its name and aliases in Properties.
+#[test]
+fn highlighted_net_properties_show_net_name_and_all_aliases_on_hover() {
+    let mut h = harness();
+    let endpoints: Vec<_> = {
+        let project = h.state().session.project().unwrap();
+        let wire = &project.wires()[0];
+        wire.endpoints().into_iter().filter_map(|endpoint| project.endpoint_position(endpoint)).collect()
+    };
+    for (name, at) in [("CAN_H", endpoints[0]), ("CAN_P", endpoints[1])] {
+        run(&mut h, pcbcraft_engine::net_labels::ADD, json!({"name":name,"style":"local","x_nm":at.x_nm,"y_nm":at.y_nm}));
+    }
+    h.ctx.global_style_mut(|style| {
+        style.interaction.tooltip_delay = 0.0;
+        style.interaction.show_tooltips_only_when_still = false;
+    });
+    h.run();
+    let endpoint = h.state().session.project().unwrap().wires()[0].endpoints()[0];
+    h.state_mut().views.active.schematic.selection = Selection::default();
+    let view = h.state().views.active.id();
+    let app = h.state_mut();
+    app.views
+        .set_net_probe(view, &app.session, Some(crate::net_highlight::Source::Schematic(endpoint)), crate::preferences::SelectionFollow::Off)
+        .unwrap();
+    h.run();
+
+    let name_rect = h.get_by_label("CAN_H").rect();
+    let names = "Electrical names: CAN_H, CAN_P";
+    let painted = |h: &Harness<'_, PcbApp>| {
+        h.output().shapes.iter().filter(|shape| matches!(&shape.shape, egui::Shape::Text(glyphs) if glyphs.galley.job.text == names)).count()
+    };
+    h.hover_at(egui::Pos2::ZERO);
+    h.run_steps(2);
+    assert_eq!(painted(&h), 0);
+    h.hover_at(name_rect.center());
+    h.run_steps(3);
+    assert_eq!(painted(&h), 1, "hovering the highlighted net name lists every electrical alias");
+}
+
 /// A single wire and a single net label both name their net's classes, and an assignment made
 /// elsewhere appears without reselecting.
 #[test]
