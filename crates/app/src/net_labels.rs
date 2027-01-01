@@ -492,7 +492,13 @@ impl PcbApp {
                 self.dialog = Dialog::NetLabel(Box::new(edit));
             }
             Action::Move => {
-                self.views.active.schematic.tool = Some(Tool::NetLabel { label, revision: source.revision, drag: None, orient_to_pin: false });
+                self.views.active.schematic.tool = Some(Tool::NetLabel {
+                    label,
+                    revision: source.revision,
+                    drag: None,
+                    orient_to_pin: false,
+                    nudge: crate::schematic_canvas::NO_NUDGE,
+                });
             }
             Action::Rotate(turn) => {
                 label.rotation = turn.degrees(label.rotation);
@@ -522,7 +528,13 @@ impl PcbApp {
         self.run(if label.id == 0 { engine::ADD } else { engine::SET }, &params);
         self.views.active.schematic.tool = None;
         if repeat && self.message.is_none() && self.session.revision() > source.revision {
-            self.views.active.schematic.tool = Some(Tool::NetLabel { label: next, revision: self.session.revision(), drag: None, orient_to_pin });
+            self.views.active.schematic.tool = Some(Tool::NetLabel {
+                label: next,
+                revision: self.session.revision(),
+                drag: None,
+                orient_to_pin,
+                nudge: crate::schematic_canvas::NO_NUDGE,
+            });
         }
     }
     /// Place starts a new marker preview; Apply commits an existing marker edit once.
@@ -576,8 +588,13 @@ impl PcbApp {
                     edit.error = engine::bus::members(&label.name).err().map(|reason| format!("Enter a bus name such as D[0..7]: {reason}."));
                 }
                 Ok(label) if label.id == 0 => {
-                    self.views.active.schematic.tool =
-                        Some(Tool::NetLabel { label, revision: edit.source.revision, drag: None, orient_to_pin: edit.orient_to_pin });
+                    self.views.active.schematic.tool = Some(Tool::NetLabel {
+                        label,
+                        revision: edit.source.revision,
+                        drag: None,
+                        orient_to_pin: edit.orient_to_pin,
+                        nudge: crate::schematic_canvas::NO_NUDGE,
+                    });
                     return;
                 }
                 Ok(label) => match self.apply_label_edit(&edit, label) {

@@ -1,0 +1,338 @@
+//! Arrow keys nudge an idle schematic selection and shift an item being moved (#2135).
+use super::*;
+use pcbcraft_engine::{
+    CONNECT_PINS, hierarchy as engine_hierarchy, net_labels,
+    schematic::{GRID_NM, Point},
+};
+
+/// A resistor and an LED joined by one wire, built through the real placement controls.
+fn wired_editor() -> Harness<'static, PcbApp> {
+    let mut h = harness();
+    h.set_size(egui::vec2(1400., 900.));
+    h.state_mut().browser.open = false;
+    h.state_mut().properties_open = false;
+    h.run();
+    wiring_project(&mut h);
+    let revision = h.state().session.revision();
+    h.state_mut().run(
+        CONNECT_PINS,
+        &json!({"from":{"symbol":"symbol-2","terminal":"2"},"to":{"symbol":"symbol-3","terminal":"1"},"expected_revision":revision}),
+    );
+    h.run();
+    assert_eq!(h.state().message, None);
+    h
+}
+
+/// An empty project, ready for labels added through shared commands.
+fn empty_editor() -> Harness<'static, PcbApp> {
+    let mut h = harness();
+    new_project(&mut h);
+    h.set_size(egui::vec2(1400., 900.));
+    h.state_mut().browser.open = false;
+    h.state_mut().properties_open = false;
+    h.run();
+    h
+}
+
+/// Resolve model coordinates through the active canvas instead of assuming pixel positions.
+fn screen(h: &Harness<'_, PcbApp>, at: Point) -> egui::Pos2 {
+    h.state().views.active.camera.screen(at, h.get_by_label("Schematic canvas").rect())
+}
+
+/// Send a complete pointer click at a model-derived position, with explicit timing frames, so
+/// a press on a label cannot become a drag.
+fn point_click(h: &mut Harness<'_, PcbApp>, point: egui::Pos2) {
+    h.hover_at(point);
+    h.step();
+    for pressed in [true, false] {
+        h.event(egui::Event::PointerButton { pos: point, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE });
+        h.step();
+    }
+    h.run();
+}
+
+/// Give keys to the schematic canvas itself, not a panel beside it.
+fn hover_canvas(h: &mut Harness<'_, PcbApp>) {
+    let center = h.get_by_label("Schematic canvas").rect().center();
+    h.hover_at(center);
+    h.run();
+}
+
+fn grid(x: i64, y: i64) -> Point {
+    Point { x_nm: x * GRID_NM, y_nm: y * GRID_NM }
+}
+
+fn shifted(at: Point, dx: i64, dy: i64) -> Point {
+    Point { x_nm: at.x_nm + dx, y_nm: at.y_nm + dy }
+}
+
+fn first_symbol(h: &Harness<'_, PcbApp>) -> Point {
+    h.state().session.project().unwrap().symbols()[0].position
+}
+
+/// Each wire's endpoints, which name the pins it is attached to.
+fn wire_ends(h: &Harness<'_, PcbApp>) -> Vec<[pcbcraft_engine::schematic::WireEndpoint; 2]> {
+    h.state().session.project().unwrap().wires().iter().map(|wire| wire.endpoints()).collect()
+}
+
+/// Enter places a symbol or a group where the arrows shifted it, not at the pointer itself.
+#[test]
+fn enter_places_a_moving_item_at_its_shifted_position() {
+    for group in [false, true] {
+        let mut h = wired_editor();
+        let origin = first_symbol(&h);
+        let step = h.state().views.active.camera.snap_nm();
+        if group {
+            h.state_mut().select_all_schematic();
+        } else {
+            let symbol = h.state().session.project().unwrap().symbols()[0].id();
+            h.state_mut().select(Selection::one_symbol(symbol));
+        }
+        h.hover_at(screen(&h, origin));
+        h.run();
+        h.key_press(Key::G);
+        h.run();
+        h.hover_at(screen(&h, shifted(origin, 0, 6 * GRID_NM)));
+        h.run();
+        h.key_press(Key::ArrowRight);
+        h.run();
+        let revision = h.state().session.revision();
+        h.key_press(Key::Enter);
+        h.run();
+        assert_eq!(h.state().message, None);
+        assert!(h.state().views.active.schematic.tool.is_none(), "group {group}");
+        assert_eq!(h.state().session.revision(), revision + 1, "group {group}");
+        assert_eq!(first_symbol(&h), shifted(origin, step, 6 * GRID_NM), "group {group}");
+    }
+}
+
+/// Right held with a repeat, then Shift+Down, move a selected symbol two and ten grid steps
+/// with its wire still attached. The held key is one undo step and Shift+Down another.
+#[test]
+fn arrows_nudge_a_selected_symbol_with_its_wires_and_a_held_key_is_one_undo_step() {
+    let mut h = wired_editor();
+    let before = h.state().session.snapshot().unwrap();
+    let ends = wire_ends(&h);
+    let origin = first_symbol(&h);
+    let step = h.state().views.active.camera.snap_nm();
+    let symbol = before.symbols()[0].id();
+    h.state_mut().select(Selection::one_symbol(symbol));
+    hover_canvas(&mut h);
+    h.key_down(Key::ArrowRight);
+    h.run();
+    h.key_down(Key::ArrowRight);
+    h.run();
+    h.key_up(Key::ArrowRight);
+    h.run();
+    assert_eq!(h.state().message, None);
+    assert_eq!(first_symbol(&h), shifted(origin, 2 * step, 0));
+    h.key_press_modifiers(Modifiers::SHIFT, Key::ArrowDown);
+    h.run();
+    assert_eq!(h.state().message, None);
+    let after = h.state().session.snapshot().unwrap();
+    assert_eq!(first_symbol(&h), shifted(origin, 2 * step, 10 * step));
+    assert_eq!(wire_ends(&h), ends, "the wire stays on the same pins");
+    assert!(before.same_connectivity(&after));
+    h.state_mut().run("edit.undo", &json!({}));
+    assert_eq!(first_symbol(&h), shifted(origin, 2 * step, 0));
+    h.state_mut().run("edit.undo", &json!({}));
+    assert_same_content(&before, &h.state().session.snapshot().unwrap());
+    h.state_mut().run("edit.redo", &json!({}));
+    h.state_mut().run("edit.redo", &json!({}));
+    assert_same_content(&after, &h.state().session.snapshot().unwrap());
+}
+
+/// A focused text field, an empty selection and a pointer outside the canvas keep the arrows.
+#[test]
+fn arrows_in_a_focused_text_field_move_nothing() {
+    let mut h = wired_editor();
+    let revision = h.state().session.revision();
+    h.key_press(Key::ArrowRight);
+    h.run();
+    assert_eq!(h.state().session.revision(), revision, "an empty selection sends no move");
+    let origin = first_symbol(&h);
+    let symbol = h.state().session.project().unwrap().symbols()[0].id();
+    h.state_mut().select(Selection::one_symbol(symbol));
+    h.state_mut().parts.open = true;
+    h.run();
+    h.get_by_label("Search parts").focus();
+    h.run();
+    hover_canvas(&mut h);
+    assert!(h.ctx.egui_wants_keyboard_input(), "the search field keeps keyboard focus");
+    for key in [Key::ArrowRight, Key::ArrowDown, Key::ArrowLeft, Key::ArrowUp] {
+        h.key_press(key);
+        h.run();
+    }
+    assert_eq!(h.state().session.revision(), revision, "a focused text field keeps the arrows");
+    assert_eq!(first_symbol(&h), origin);
+    assert_eq!(h.state().message, None);
+}
+
+/// During M, Left shifts the picked-up symbol one grid step; the pointer can still move it,
+/// and a click places it one step left of the pointer.
+#[test]
+fn arrows_shift_a_symbol_picked_up_with_m() {
+    let mut h = wired_editor();
+    let step = h.state().views.active.camera.snap_nm();
+    let origin = first_symbol(&h);
+    let revision = h.state().session.revision();
+    h.hover_at(screen(&h, origin));
+    h.run();
+    h.key_press(Key::M);
+    h.run();
+    assert!(matches!(h.state().views.active.schematic.tool, Some(Tool::Move { .. })));
+    h.hover_at(screen(&h, shifted(origin, 0, 4 * GRID_NM)));
+    h.run();
+    h.key_press(Key::ArrowLeft);
+    h.run();
+    assert_eq!(h.state().session.revision(), revision, "a nudge during a move is only a preview");
+    let target = shifted(origin, 0, 8 * GRID_NM);
+    let at = screen(&h, target);
+    click_canvas_at(&mut h, at);
+    assert_eq!(h.state().message, None);
+    assert!(h.state().views.active.schematic.tool.is_none());
+    assert_eq!(first_symbol(&h), shifted(target, -step, 0));
+}
+
+/// M and an arrow in one frame pick the symbol or group up and shift the preview, as in two frames,
+/// so Escape leaves the project as it was.
+#[test]
+fn an_arrow_in_the_frame_of_m_shifts_the_pickup() {
+    for group in [false, true] {
+        let mut h = wired_editor();
+        let step = h.state().views.active.camera.snap_nm();
+        let origin = first_symbol(&h);
+        if group {
+            h.state_mut().select_all_schematic();
+        } else {
+            let symbol = h.state().session.project().unwrap().symbols()[0].id();
+            h.state_mut().select(Selection::one_symbol(symbol));
+        }
+        hover_canvas(&mut h);
+        let canvas = h.get_by_label("Schematic canvas").rect();
+        let under_pointer = h.state().views.active.camera.snap(canvas.center(), canvas);
+        let revision = h.state().session.revision();
+        for cancel in [true, false] {
+            for (key, pressed) in [(Key::M, true), (Key::ArrowRight, true), (Key::M, false), (Key::ArrowRight, false)] {
+                h.input_mut().events.push(egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE });
+            }
+            h.run();
+            assert!(h.state().views.active.schematic.tool.is_some(), "group {group}");
+            assert_eq!((h.state().session.revision(), first_symbol(&h)), (revision, origin), "group {group}: only the preview moves");
+            h.key_press(if cancel { Key::Escape } else { Key::Enter });
+            h.run();
+            assert!(h.state().views.active.schematic.tool.is_none(), "group {group}");
+            assert_eq!(h.state().message, None, "group {group}");
+            if cancel {
+                assert_eq!((h.state().session.revision(), first_symbol(&h)), (revision, origin), "group {group}");
+            } else if group {
+                assert_eq!(first_symbol(&h), shifted(origin, step, 0), "the arrow shifted the group");
+            } else {
+                assert_eq!(first_symbol(&h), shifted(under_pointer, step, 0), "the arrow shifted the symbol from the pointer");
+            }
+        }
+    }
+}
+
+/// During M on a hierarchical label, Left and a click put its anchor one step left of the pointer.
+#[test]
+fn arrows_shift_a_hierarchical_label_picked_up_with_m() {
+    let mut h = empty_editor();
+    let step = h.state().views.active.camera.snap_nm();
+    let revision = h.state().session.revision();
+    h.state_mut().run(engine_hierarchy::ADD_LABEL, &json!({"name":"DATA","direction":"input","x_nm":0,"y_nm":0,"expected_revision":revision}));
+    h.run();
+    assert_eq!(h.state().message, None);
+    h.hover_at(screen(&h, grid(-2, 0)));
+    h.run();
+    h.key_press(Key::M);
+    h.run();
+    assert!(matches!(h.state().views.active.schematic.tool, Some(Tool::Hierarchy { kind: crate::hierarchy::Kind::Label, .. })));
+    h.key_press(Key::ArrowLeft);
+    h.run();
+    let target = grid(10, 6);
+    let at = screen(&h, target);
+    point_click(&mut h, at);
+    assert_eq!(h.state().message, None);
+    assert!(h.state().views.active.schematic.tool.is_none());
+    assert_eq!(h.state().session.project().unwrap().hierarchical_labels()[0].at, shifted(target, -step, 0));
+}
+
+/// During M on a net label, Left and a click put its anchor one step left of the pointer.
+#[test]
+fn arrows_shift_a_net_label_picked_up_with_m() {
+    let mut h = empty_editor();
+    let step = h.state().views.active.camera.snap_nm();
+    let revision = h.state().session.revision();
+    let at = grid(0, 10);
+    h.state_mut().run(net_labels::ADD, &json!({"name":"SIG","style":"local","x_nm":at.x_nm,"y_nm":at.y_nm,"expected_revision":revision}));
+    h.run();
+    assert_eq!(h.state().message, None);
+    h.hover_at(screen(&h, at) + egui::vec2(10., 0.));
+    h.run();
+    h.key_press(Key::M);
+    h.run();
+    assert!(matches!(h.state().views.active.schematic.tool, Some(Tool::NetLabel { .. })));
+    h.key_press(Key::ArrowLeft);
+    h.run();
+    let target = grid(12, 4);
+    let at = screen(&h, target);
+    point_click(&mut h, at);
+    assert_eq!(h.state().message, None);
+    assert!(h.state().views.active.schematic.tool.is_none());
+    assert_eq!(h.state().session.project().unwrap().net_labels()[0].at, shifted(target, -step, 0));
+}
+
+/// Where the last frame drew a schematic text.
+fn drawn_text(h: &Harness<'_, PcbApp>, wanted: &str) -> Vec<egui::Pos2> {
+    /// Collect the positions of matching texts, also inside nested shape lists; other shapes are skipped.
+    fn walk(shape: &egui::Shape, wanted: &str, out: &mut Vec<egui::Pos2>) {
+        match shape {
+            egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| walk(shape, wanted, out)),
+            egui::Shape::Text(text) if text.galley.job.text == wanted => out.push(text.pos),
+            _ => {}
+        }
+    }
+    let canvas = h.get_by_label("Schematic canvas").rect();
+    let mut out = Vec::new();
+    h.output().shapes.iter().filter(|item| canvas.intersects(item.clip_rect)).for_each(|item| walk(&item.shape, wanted, &mut out));
+    out
+}
+
+/// The frame that takes the arrow already draws the moved symbol, not the one before it.
+#[test]
+fn the_nudging_frame_draws_the_new_position() {
+    let mut h = wired_editor();
+    let project = h.state().session.snapshot().unwrap();
+    let (symbol, name) = (project.symbols()[0].id(), project.reference(&project.symbols()[0]));
+    h.state_mut().select(Selection::one_symbol(symbol));
+    hover_canvas(&mut h);
+    let before = drawn_text(&h, &name);
+    assert!(!before.is_empty());
+    let revision = h.state().session.revision();
+    h.key_down(Key::ArrowDown);
+    h.step();
+    assert_eq!(h.state().session.revision(), revision + 1);
+    let first = drawn_text(&h, &name);
+    h.run();
+    assert_eq!(first.len(), before.len(), "the nudging frame still draws the symbol");
+    assert_ne!(first, before);
+    assert_eq!(first, drawn_text(&h, &name));
+}
+
+/// While a duplicate follows the pointer, the arrows leave the copied original where it is.
+#[test]
+fn arrows_leave_the_selection_alone_during_a_duplicate_preview() {
+    let mut h = wired_editor();
+    let symbol = h.state().session.project().unwrap().symbols()[0].id();
+    h.state_mut().select(Selection::one_symbol(symbol));
+    hover_canvas(&mut h);
+    h.state_mut().duplicate_schematic_clipboard();
+    h.run();
+    assert!(h.state().views.active.schematic.clipboard.active());
+    let before = h.state().session.snapshot().unwrap();
+    h.key_press(Key::ArrowRight);
+    h.run();
+    assert!(std::sync::Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
+    assert!(h.state().views.active.schematic.clipboard.active());
+}

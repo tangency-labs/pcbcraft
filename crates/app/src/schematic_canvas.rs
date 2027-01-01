@@ -59,6 +59,8 @@ pub(crate) enum Tool {
         orient_to_pin: bool,
         /// Pointer-to-anchor offset for a held drag; keyboard pickup finishes on a click.
         drag: Option<Vec2>,
+        /// Arrow-key travel added to the pointer-derived position, in nanometres; see [`Tool::nudge`].
+        nudge: Point,
     },
     /// A new free text note follows the pointer until a click places it.
     Text {
@@ -84,6 +86,8 @@ pub(crate) enum Tool {
         /// A new hierarchical label named in its dialog before placement; `None` for a moved
         /// object and for a new sheet, whose dialog opens after the click.
         new_label: Option<crate::hierarchy::NewLabel>,
+        /// Arrow-key travel added to the pointer-derived position, in nanometres; see [`Tool::nudge`].
+        nudge: Point,
     },
     PlaceSymbol {
         definition: Arc<SymbolDefinition>,
@@ -121,6 +125,8 @@ pub(crate) enum Tool {
         disconnect: bool,
         /// Keyboard/context pickup follows the pointer without holding a mouse button.
         pickup: bool,
+        /// Arrow-key travel added to the pointer-derived position, in nanometres; see [`Tool::nudge`].
+        nudge: Point,
     },
     /// Dragging a segment, corner or free end of the selected wire.
     Reshape {
@@ -146,6 +152,21 @@ pub(crate) enum Tool {
 }
 
 impl Tool {
+    /// Shift a move in progress by `step` nanometres, as if the pointer had travelled that far,
+    /// and return true. Symbol, net label and hierarchy moves keep the travel in `nudge`; a group
+    /// move takes it from its origin, and a sheet gesture keeps it in its drag. Placing a new net
+    /// or hierarchical label and every other tool change nothing and return false.
+    pub(crate) fn nudge(&mut self, step: Point) -> bool {
+        match self {
+            Self::NetLabel { label, nudge, .. } if label.id != 0 => *nudge = nudged(*nudge, step),
+            Self::Move { nudge, .. } | Self::Hierarchy { id: Some(_), nudge, .. } => *nudge = nudged(*nudge, step),
+            Self::MoveItems { origin, .. } => *origin = nudged(*origin, Point { x_nm: -step.x_nm, y_nm: -step.y_nm }),
+            Self::SheetGesture { drag, .. } => drag.nudge = nudged(drag.nudge, step),
+            _ => return false,
+        }
+        true
+    }
+
     /// Whether an item follows the pointer until a click places it, so Enter places it too. False
     /// for held drags, which end on release, and for drawing tools, which give Enter their own use.
     pub(crate) fn places_on_click(&self) -> bool {
@@ -508,11 +529,11 @@ pub(crate) fn show(
     };
     // Where a symbol move ends; only a point inside the sheet bounds gets a preview.
     let move_target = match &tool {
-        Some(Tool::Move { symbol, offset, .. }) => response
+        Some(Tool::Move { symbol, offset, nudge, .. }) => response
             .hover_pos()
             .or_else(|| response.interact_pointer_pos())
             .filter(|pointer| rect.contains(*pointer))
-            .map(|pointer| (symbol.clone(), camera.snap(pointer + *offset, rect))),
+            .map(|pointer| (symbol.clone(), nudged(camera.snap(pointer + *offset, rect), *nudge))),
         _ => None,
     };
     let moved = move_target.clone().filter(|(_, point)| valid_position(*point));
@@ -539,12 +560,12 @@ pub(crate) fn show(
         }
         _ => None,
     };
-    let hierarchy_preview = if let Some(Tool::Hierarchy { kind, id: Some(id), offset, .. }) = &tool {
+    let hierarchy_preview = if let Some(Tool::Hierarchy { kind, id: Some(id), offset, nudge, .. }) = &tool {
         response.hover_pos().and_then(|p| {
             project
                 .moved_hierarchy(
                     &format!("{}-{id}", if *kind == crate::hierarchy::Kind::Sheet { "sheet-symbol" } else { "label" }),
-                    camera.snap(p + *offset, rect),
+                    nudged(camera.snap(p + *offset, rect), *nudge),
                 )
                 .ok()
         })
@@ -558,13 +579,14 @@ pub(crate) fn show(
     };
     let label_placement_at = |pointer| {
         use pcbcraft_engine::schematic::WireEndpoint;
-        let Some(Tool::NetLabel { label, revision, drag, orient_to_pin }) = &tool else {
+        let Some(Tool::NetLabel { label, revision, drag, orient_to_pin, nudge }) = &tool else {
             return None;
         };
         let pointer = pointer + drag.unwrap_or(Vec2::ZERO);
         let ignore = (label.id != 0).then_some(WireEndpoint::NetLabel(label.id));
         let anchor = wires::label_anchor(project, camera, rect, pointer, draft, *revision, ignore);
-        let at = anchor.position(project).unwrap_or_else(|| camera.snap(pointer, rect));
+        // Arrow travel shifts the snapped or anchored position, so each press is exactly one step.
+        let at = nudged(anchor.position(project).unwrap_or_else(|| camera.snap(pointer, rect)), *nudge);
         let rotation = match anchor {
             Anchor::Existing(WireEndpoint::Terminal(pin)) if *orient_to_pin => {
                 project.terminal_symbol(pin).and_then(|symbol| symbol.pin_outward_rotation(pin.number())).unwrap_or(label.rotation)
@@ -1877,6 +1899,15 @@ fn turn_rect(rect: Rect, turns: u8, mirrored: bool) -> Rect {
     let (ax, ay) = turn(rect.min.x, rect.min.y, turns, false);
     let (bx, by) = turn(rect.max.x, rect.max.y, turns, false);
     Rect::from_two_pos(pos2(ax, ay), pos2(bx, by))
+}
+
+/// The arrow-key travel of a move that has not been nudged.
+pub(crate) const NO_NUDGE: Point = Point { x_nm: 0, y_nm: 0 };
+
+/// `point` shifted by the arrow-key travel `nudge` of a move in progress. Saturates instead of
+/// overflowing; the command's coordinate check still refuses an out-of-range result.
+pub(crate) fn nudged(point: Point, nudge: Point) -> Point {
+    Point { x_nm: point.x_nm.saturating_add(nudge.x_nm), y_nm: point.y_nm.saturating_add(nudge.y_nm) }
 }
 
 /// Keep previews inside the same coordinate bounds the command validates.

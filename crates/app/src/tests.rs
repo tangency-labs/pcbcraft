@@ -115,6 +115,7 @@ mod redo_shortcut;
 mod replace_text;
 mod ribbon;
 mod save_changes;
+mod schematic_nudge;
 mod selection_filters;
 mod selection_move;
 mod sheet_graphics;
