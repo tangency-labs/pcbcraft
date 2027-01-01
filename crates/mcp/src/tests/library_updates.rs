@@ -223,9 +223,10 @@ fn versioned_lifecycle_reports_and_typed_refusals_match_live_and_headless() {
     place["params"]["x_nm"] = json!(25_400_000);
     place["params"]["expected_revision"] = json!(editor.session.revision());
     let suppressed = execute_both(&mut headless, &mut editor, place);
-    assert_eq!(suppressed, json!({"revision":editor.session.revision()}));
     let before = editor.session.inspect();
     let snapshot = editor.session.snapshot().unwrap();
+    let placed_symbol = snapshot.symbols().last().unwrap().id();
+    assert_eq!(suppressed, json!({"revision":editor.session.revision(),"symbol_id":placed_symbol}));
     let mut list = command(lifecycle::FINDINGS, json!({}));
     let findings = execute_both(&mut headless, &mut editor, list.clone());
     list["inspect"] = json!(true);

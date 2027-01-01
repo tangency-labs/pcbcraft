@@ -1164,6 +1164,7 @@ impl PcbApp {
         };
         match action {
             Action::Move => {
+                self.clear_active_placement_notice();
                 let drag = Box::new(pin_gesture(project, block, &pin, true));
                 self.views.active.schematic.tool = Some(Tool::SheetGesture { drag, revision: source.revision });
             }
