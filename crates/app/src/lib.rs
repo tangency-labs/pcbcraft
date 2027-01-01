@@ -3150,8 +3150,12 @@ impl PcbApp {
                     }
                     // Arrow travel reaches a move in progress before the canvas reads its tool.
                     // An idle nudge edits the project, so this frame draws and reads the result.
+                    // With M in the same frame, the arrow waits for the pickup below and shifts that.
+                    let picking_up = self.views.active.schematic.move_requested && self.views.active.schematic.tool.is_none();
                     let revision = self.session.revision();
-                    self.schematic_nudge(ui, input_enabled);
+                    if !picking_up {
+                        self.schematic_nudge(ui, input_enabled);
+                    }
                     if self.session.revision() != revision {
                         snapshot = self.views.active.snapshot(&self.session);
                         sources = snapshot.as_deref().map(|project| self.views.active.source_labels(project)).unwrap_or_default();
@@ -3314,6 +3318,9 @@ impl PcbApp {
                                 self.edit_selected(action);
                             }
                         }
+                    }
+                    if picking_up && self.views.active.schematic.tool.is_some() {
+                        self.schematic_nudge(ui, input_enabled);
                     }
                     if let Some(project) = snapshot.as_deref() {
                         if self.schematic_clipboard_canvas(ui, project, &label, input_enabled) {

@@ -194,6 +194,42 @@ fn arrows_shift_a_symbol_picked_up_with_m() {
     assert_eq!(first_symbol(&h), shifted(target, -step, 0));
 }
 
+/// M and an arrow in one frame pick the symbol or group up and shift the preview, as in two frames,
+/// so Escape leaves the project as it was.
+#[test]
+fn an_arrow_in_the_frame_of_m_shifts_the_pickup() {
+    for group in [false, true] {
+        let mut h = wired_editor();
+        let step = h.state().views.active.camera.snap_nm();
+        let origin = first_symbol(&h);
+        if group {
+            h.state_mut().select_all_schematic();
+        } else {
+            let symbol = h.state().session.project().unwrap().symbols()[0].id();
+            h.state_mut().select(Selection::one_symbol(symbol));
+        }
+        hover_canvas(&mut h);
+        let revision = h.state().session.revision();
+        for cancel in [true, false] {
+            for (key, pressed) in [(Key::M, true), (Key::ArrowRight, true), (Key::M, false), (Key::ArrowRight, false)] {
+                h.input_mut().events.push(egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE });
+            }
+            h.run();
+            assert!(h.state().views.active.schematic.tool.is_some(), "group {group}");
+            assert_eq!((h.state().session.revision(), first_symbol(&h)), (revision, origin), "group {group}: only the preview moves");
+            h.key_press(if cancel { Key::Escape } else { Key::Enter });
+            h.run();
+            assert!(h.state().views.active.schematic.tool.is_none(), "group {group}");
+            assert_eq!(h.state().message, None, "group {group}");
+            if cancel {
+                assert_eq!((h.state().session.revision(), first_symbol(&h)), (revision, origin), "group {group}");
+            } else if group {
+                assert_eq!(first_symbol(&h), shifted(origin, step, 0), "the arrow shifted the group");
+            }
+        }
+    }
+}
+
 /// During M on a hierarchical label, Left and a click put its anchor one step left of the pointer.
 #[test]
 fn arrows_shift_a_hierarchical_label_picked_up_with_m() {
