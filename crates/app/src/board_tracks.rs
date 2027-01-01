@@ -1241,13 +1241,13 @@ impl State {
         self.selected.clear();
     }
     /// Ask the route, pair or track group tool that its key just armed to make its first pick at the
-    /// pointer, as a click there would. Over a spot without copper to start on, the tool only stays
-    /// armed. Does nothing when no such tool is armed or a route is already in progress, or when the
-    /// pointer is not over `canvas`, where the board was last painted.
-    pub(super) fn start_at_pointer(&mut self, ctx: &egui::Context, canvas: Option<Rect>) {
+    /// `pointer`, where the key was pressed, as a click there would. Over a spot without copper to
+    /// start on, the tool only stays armed. Does nothing when no such tool is armed or a route is
+    /// already in progress, or when `pointer` is not over `canvas`, where the board was last painted.
+    pub(super) fn start_at_pointer(&mut self, ctx: &egui::Context, canvas: Option<Rect>, pointer: Option<Pos2>) {
         let armed = (self.tool && self.draft.is_none()) || self.pair.tool || self.bundle.tool;
-        let canvas = canvas.filter(|canvas| armed && ctx.rect_contains_pointer(egui::LayerId::background(), *canvas));
-        self.start_requested = canvas.and_then(|canvas| Some(ctx.pointer_hover_pos()? - canvas.center()));
+        let pointer = pointer.filter(|pos| armed && ctx.layer_id_at(*pos) == Some(egui::LayerId::background()));
+        self.start_requested = canvas.zip(pointer).filter(|(canvas, pos)| canvas.contains(*pos)).map(|(canvas, pos)| pos - canvas.center());
     }
     /// Arm Place › Via with no authored changes; each click captures the current revision.
     pub(super) fn start_via(&mut self) {
