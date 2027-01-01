@@ -1549,6 +1549,35 @@ fn gloss_does_not_touch_a_branch_from_one_chain_end_near_the_other() {
     }
 }
 
+/// Assign ascending IDs along the requested walk. Only the path is selected; the remaining
+/// pairs model branches or obstacles and must survive preview and apply unchanged.
+fn gloss_walk(path: &[Point], reverse: bool, fixed: &[[Point; 2]], strength: &str) -> (Vec<Track>, Vec<Track>, Value) {
+    let mut s = tests::routed_fixture();
+    set_clearance(&mut s, 20_000);
+    let layer = tests::copper_layers(&s)[0];
+    let mut project = s.project().unwrap().clone();
+    let tracks = &mut std::sync::Arc::make_mut(&mut project.board).tracks;
+    let mut walk = path.to_vec();
+    if reverse {
+        walk.reverse();
+    }
+    let legs = walk.windows(2).map(|p| [p[0], p[1]]).chain(fixed.iter().copied());
+    for (i, [start, end]) in legs.enumerate() {
+        tracks.push(Track { id: Uuid::from_u128(i as u128 + 1), layer, width_nm: DEFAULT_WIDTH_NM, start, end, locked: false });
+    }
+    let before = tracks.clone();
+    let selected: Vec<_> = before[..path.len() - 1].iter().map(|track| track.id).collect();
+    s.open_snapshot(std::sync::Arc::new(project));
+    let preview = gloss(&mut s, &selected, strength, true);
+    assert_eq!(tests::view(&s).tracks(), before);
+    let report = gloss(&mut s, &selected, strength, false);
+    assert_eq!(preview["after"], report["after"]);
+    assert_eq!(preview["length_after_nm"], report["length_after_nm"]);
+    let after = tests::view(&s).tracks().to_vec();
+    assert!(after.ends_with(&before[selected.len()..]));
+    (before[..selected.len()].to_vec(), after[..after.len() - fixed.len()].to_vec(), report)
+}
+
 /// A track spanning both chain ends must not be covered by the shortcut, even when the
 /// centerlines are parallel and all four tips lie inside the two retained end contacts.
 #[test]
@@ -1557,30 +1586,19 @@ fn gloss_keeps_the_gap_between_two_end_contacts() {
     // could cover the full collinear shortcut, but the original end caps are separate.
     for span in [10 * MM, 400_000, 300_000] {
         let (start, end) = (at(0, 50 * MM), at(span, 50 * MM));
+        let path = [start, at(0, 60 * MM), at(span, 60 * MM), end];
         for offset in [Some(100_000), Some(0), None] {
-            let mut s = tests::routed_fixture();
-            if span < MM {
-                set_clearance(&mut s, 20_000);
-            }
-            let front = tests::copper_layers(&s)[0];
-            add(&mut s, front, DEFAULT_WIDTH_NM, &[start, at(0, 60 * MM), at(span, 60 * MM), end]);
-            let selected = all_tracks(&s);
-            if let Some(dy) = offset {
+            let fixed = if let Some(dy) = offset {
                 let y = start.y_nm - dy;
-                add(&mut s, front, DEFAULT_WIDTH_NM, &[at(0, y), at(span, y)]);
+                vec![[at(0, y), at(span, y)]]
             } else {
                 // Separate outgoing tracks touch only at the retained ends.
-                add(&mut s, front, DEFAULT_WIDTH_NM, &[start, at(-2 * MM, 50 * MM)]);
-                add(&mut s, front, DEFAULT_WIDTH_NM, &[end, at(span + 2 * MM, 50 * MM)]);
+                vec![[start, at(-2 * MM, 50 * MM)], [end, at(span + 2 * MM, 50 * MM)]]
+            };
+            for reverse in [false, true] {
+                let (_, _, report) = gloss_walk(&path, reverse, &fixed, "strong");
+                assert_eq!(report["length_after_nm"] == span, offset.is_none(), "{span}, {offset:?}, reverse={reverse}: {report}");
             }
-            let retained = |s: &Session| tests::view(s).tracks().iter().filter(|t| !selected.contains(&t.id)).cloned().collect::<Vec<_>>();
-            let before = retained(&s);
-            let preview = gloss(&mut s, &selected, "strong", true);
-            let report = gloss(&mut s, &selected, "strong", false);
-            assert_eq!(preview["after"], report["after"]);
-            assert_eq!(preview["length_after_nm"], report["length_after_nm"]);
-            assert_eq!(report["length_after_nm"] == span, offset.is_none(), "{span}, {offset:?}: {report}");
-            assert_eq!(retained(&s), before);
         }
     }
 }
@@ -1695,6 +1713,51 @@ fn gloss_keeps_a_non_incident_elbow_leg_off_an_end_attached_wide_track() {
             }
             let surviving: Vec<Uuid> = own.iter().map(|track| track.id).collect();
             assert_eq!(gloss(&mut s, &surviving, "strong", false)["changed"], false);
+        }
+    }
+}
+
+/// Count copper contacts independently of the planner. These walks have no short bends:
+/// a contact between any two segments without a common vertex would be a new loop.
+fn non_joint_contacts(tracks: &[Track]) -> usize {
+    let mut count = 0;
+    for (index, a) in tracks.iter().enumerate() {
+        for b in &tracks[..index] {
+            if [a.start, a.end].iter().any(|p| *p == b.start || *p == b.end) {
+                continue;
+            }
+            if segment_distance(a.start, a.end, b.start, b.end) <= (a.width_nm + b.width_nm) as f64 / 2. {
+                count += 1;
+            }
+        }
+    }
+    count
+}
+
+/// The diagonal-first shortcut runs past a retained bend. Move the bend along and
+/// across the diagonal, including just inside and just outside copper tangency. The
+/// two little obstacles prevent later cuts from removing the bend under observation.
+#[test]
+fn gloss_preserves_contact_count_across_retained_bends() {
+    let a = at(0, 50 * MM);
+    let c = at(12 * MM, 60 * MM);
+    for x in [4 * MM, 5 * MM, 6 * MM] {
+        for gap in [100_000, 250_000, 353_553, 353_554, 500_000] {
+            let y = a.y_nm + x + gap;
+            let path = [a, at(c.x_nm, a.y_nm), c, at(x, 60 * MM + c.x_nm - x), at(x, y), at(x - 2 * MM, y)];
+            let fixed = [
+                [a, at(3 * MM, 47 * MM)],
+                [at(10_500_000, 60_400_000), at(10_700_000, 60_400_000)],
+                [at(x - 800_000, y + 600_000), at(x - 600_000, y + 600_000)],
+            ];
+            for reverse in [false, true] {
+                let (before, after, report) = gloss_walk(&path, reverse, &fixed, "weak");
+                assert_eq!(non_joint_contacts(&before), 0);
+                assert_eq!(non_joint_contacts(&after), non_joint_contacts(&before), "x={x}, gap={gap}, reverse={reverse}: {after:?}");
+                assert_eq!(report["changed"], true, "{report}");
+                let corner = if gap < 353_554 { at(2 * MM, 50 * MM) } else { at(10 * MM, 60 * MM) };
+                assert!(after.iter().any(|t| [t.start, t.end].contains(&corner)), "x={x}, gap={gap}, reverse={reverse}: {after:?}");
+            }
         }
     }
 }

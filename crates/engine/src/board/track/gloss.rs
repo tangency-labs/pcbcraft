@@ -188,7 +188,8 @@ struct GlossContext<'a> {
     /// Drilled holes, when the board has a hole spacing rule.
     drills: Option<Drills>,
     track_to_src: BTreeMap<Uuid, usize>,
-    added_islands: BTreeMap<Uuid, usize>,
+    /// Physical copper per layer and island, independent of clearance probe filtering and hiding.
+    copper: BTreeMap<(Uuid, usize), BTreeMap<ObstacleId, Contour>>,
     source_points: BTreeMap<Uuid, Vec<(i64, Point, usize, bool)>>,
     glossed_points: BTreeMap<Uuid, BTreeSet<(i64, i64)>>,
     next_added_seq: u128,
@@ -237,32 +238,26 @@ fn segments_intersect_or_touch(a: Point, b: Point, c: Point, d: Point) -> bool {
     point_on_segment(c, a, b) || point_on_segment(d, a, b) || point_on_segment(a, c, d) || point_on_segment(b, c, d)
 }
 
-/// Worst contact wins across obstacles and legs. Prefer a tighter joint when elbows tie.
+/// Prefer a tighter joint only among equally good, already safe shortcuts.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum LegFit {
-    Clear,
-    ExtendedJoint,
-    Blocked,
+enum Joint {
+    Tight,
+    Wide,
 }
 
-/// Position of one candidate leg inside the proposed polyline `verts[..i] ++ cand ++ verts[j + 1..]`.
-struct LegContext<'a> {
-    verts: &'a [Point],
-    i: usize,
-    j: usize,
-    cand: &'a [Point],
-    leg_index: usize,
+/// Consecutive slices share their splice vertices. All legs of a chain have the same width.
+struct Path<'a> {
+    prefix: &'a [Point],
+    shortcut: &'a [Point],
+    suffix: &'a [Point],
+    radius: f64,
 }
 
-impl<'a> LegContext<'a> {
-    /// Intermediate vertices between the chain's start and this leg's start (`cand` then `verts`).
-    fn to_start(&self) -> (&'a [Point], &'a [Point]) {
-        (&self.cand[1..self.leg_index + 1], &self.verts[1..self.i + 1])
-    }
-
-    /// Intermediate vertices between this leg's end and the chain's end (`cand` then `verts`).
-    fn to_end(&self) -> (&'a [Point], &'a [Point]) {
-        (&self.cand[self.leg_index + 1..self.cand.len() - 1], &self.verts[self.j..self.verts.len() - 1])
+/// Charge both misses and hits to the cooperative search budget.
+async fn contact_step(steps: &mut usize) {
+    *steps = steps.saturating_add(1);
+    if (*steps).is_multiple_of(WORK_CHUNK) {
+        yield_unit().await;
     }
 }
 
@@ -275,78 +270,73 @@ fn span_stays_on_end_side(leg: [Point; 2], leg_span: (f64, f64), leg_radius: f64
     [leg_span.0, leg_span.1].iter().all(|&t| (1. - t) * side[0] + t * side[1] > margin)
 }
 
-/// Whether every vertex cap in `first`, followed by `second` (reversed when `reverse` is set
-/// so vertices closer to the candidate leg fail first), touches `contour` within `half`,
-/// yielding every `WORK_CHUNK` checks.
-async fn caps_touch_async(contour: &Contour, half: f64, first: &[Point], second: &[Point], reverse: bool, steps: &mut usize) -> bool {
-    for &point in first {
-        *steps = steps.saturating_add(1);
-        if (*steps).is_multiple_of(WORK_CHUNK) {
-            yield_unit().await;
+impl Path<'_> {
+    /// Prove that intersections with one retained object form only anchored runs. A leg and
+    /// a convex object share a convex patch. Consecutive patches are connected if they share
+    /// copper in the vertex cap. Once a cap misses, only a run reaching the far end is legal.
+    /// If there are two anchors, separate the *whole* patches, including inside a bend: every
+    /// shared point lies within one path radius of the projected contact interval.
+    async fn contacts(&self, object: &Contour, track: bool, anchors: [Option<Point>; 2], steps: &mut usize) -> Option<Joint> {
+        let [start, end] = anchors.map(|at| at.filter(|&p| object.overlaps_segment(p, p, self.radius)));
+        let mut from_start = start.is_some();
+        let mut to_end = false;
+        let mut joint = Joint::Tight;
+        for (path, changed) in [(self.prefix, false), (self.shortcut, true), (self.suffix, false)] {
+            for pair in path.windows(2) {
+                contact_step(steps).await;
+                let [a, b] = [pair[0], pair[1]];
+                let gap = object.gap(&Contour::capsule(a, b, self.radius));
+                if gap > LENGTH_EPS_NM {
+                    if from_start || to_end {
+                        return None;
+                    }
+                    continue;
+                }
+                // Ambiguous proximity or potentially disconnected material cannot prove a joint.
+                if gap > 0. || object.rounded_core().is_none() {
+                    return None;
+                }
+                let (anchor, opposite) = if from_start { (start?, end) } else { (end?, start) };
+                let next = object.overlaps_segment(b, b, self.radius);
+                if !from_start {
+                    if !next {
+                        return None;
+                    }
+                    to_end = true;
+                }
+                from_start &= next;
+                if let Some(other) = opposite {
+                    let span = object.track_proximity([a, b], self.radius + LENGTH_EPS_NM)?;
+                    if !span_stays_on_end_side([a, b], span, self.radius, anchor, other) {
+                        return None;
+                    }
+                }
+                if changed && track {
+                    joint = joint.max(local_joint([a, b], object.track_centerline()?, self.radius + object.radius, anchor)?);
+                }
+            }
         }
-        if !contour.overlaps_segment(point, point, half) {
-            return false;
-        }
+        (end.is_none() || to_end).then_some(joint)
     }
-    if reverse {
-        for &point in second.iter().rev() {
-            *steps = steps.saturating_add(1);
-            if (*steps).is_multiple_of(WORK_CHUNK) {
-                yield_unit().await;
-            }
-            if !contour.overlaps_segment(point, point, half) {
-                return false;
-            }
-        }
-    } else {
-        for &point in second {
-            *steps = steps.saturating_add(1);
-            if (*steps).is_multiple_of(WORK_CHUNK) {
-                yield_unit().await;
-            }
-            if !contour.overlaps_segment(point, point, half) {
-                return false;
-            }
-        }
-    }
-    true
 }
 
-/// Both projections of a continuous contact must fit the retained `end` that the leg reaches
-/// through touching vertex caps. When `other` is `Some`, the track also touches the other
-/// distinct chain end, so the contact envelope must stay strictly on `end`'s side of their
-/// bisector to keep separate end contacts from bridging across an elbow or gap. The probe
-/// already found contact, so an indeterminate interval cannot authorize a shortcut.
-fn contact_at_one_end(leg: [Point; 2], track: [Point; 2], reach: f64, leg_radius: f64, end: Point, other: Option<Point>) -> LegFit {
-    let Some(leg_span) = proximity_interval(leg, track, reach) else { return LegFit::Blocked };
-    let Some(track_span) = proximity_interval(track, leg, reach) else { return LegFit::Blocked };
-    // Every point of shared copper is within one leg radius of leg_span. Keep that
-    // whole envelope strictly on one side of the ends' bisector: otherwise the inside
-    // of an elbow can bridge the contacts even when its vertex clears the track.
-    if let Some(other) = other
-        && !span_stays_on_end_side(leg, leg_span, leg_radius, end, other)
-    {
-        return LegFit::Blocked;
-    }
-    let fits = |radius: f64| {
+/// Limit both projections of an anchored run. An offset contact has only the normal
+/// reach; a true centerline junction can extend to reach / sin(45°). This size limit
+/// cannot authorize an extra patch or connect two runs.
+fn local_joint(leg: [Point; 2], track: [Point; 2], reach: f64, anchor: Point) -> Option<Joint> {
+    let mut joint = Joint::Tight;
+    for (line, other) in [(leg, track), (track, leg)] {
+        let (lo, hi) = proximity_interval(line, other, reach)?;
         let covered =
-            |line, (lo, hi)| proximity_interval(line, [end, end], radius + LENGTH_EPS_NM).is_some_and(|(start, stop)| start <= lo && stop >= hi);
-        covered(leg, leg_span) && covered(track, track_span)
-    };
-    if fits(reach) {
-        return LegFit::Clear;
+            |radius| proximity_interval(line, [anchor, anchor], radius + LENGTH_EPS_NM).is_some_and(|(start, stop)| start <= lo && stop >= hi);
+        if !covered(reach) {
+            if !leg.contains(&anchor) || !point_on_segment(anchor, track[0], track[1]) || !covered(reach * std::f64::consts::SQRT_2) {
+                return None;
+            }
+            joint = Joint::Wide;
+        }
     }
-    // At a 45° junction the copper extends reach / sin(45°) along both lines. Only
-    // grant that extra room at a shared centerline joint, not for a nearby pass
-    // or a shallower angle (including a short collinear overlap).
-    let away = |[a, b]: [Point; 2]| if a == end { b } else { a };
-    let joint = leg.contains(&end)
-        && point_on_segment(end, track[0], track[1])
-        && cross_i128(end, away(leg), away(track)).abs() >= dot_i128(end, away(leg), away(track)).abs();
-    if joint && fits(reach * std::f64::consts::SQRT_2) {
-        return LegFit::ExtendedJoint;
-    }
-    LegFit::Blocked
+    Some(joint)
 }
 
 /// Stable bottom-up merge sort yielding every `WORK_CHUNK` comparisons/writes so large
@@ -454,46 +444,47 @@ async fn strictly_inside_loop_async(p: Point, loop_pts: &[Point], steps: &mut us
     winding != 0
 }
 
-/// Whether `cand` (replacing `verts[i..=j]`) intersects or folds back onto the rest of the
-/// same chain (`verts[0..=i]` or `verts[j..]`), yielding every `WORK_CHUNK` leg checks.
-async fn candidate_self_intersects_async(verts: &[Point], i: usize, j: usize, cand: &[Point], steps: &mut usize) -> bool {
-    let cand_legs = cand.len().saturating_sub(1);
-    for c_idx in 0..cand_legs {
-        let (u, v) = (cand[c_idx], cand[c_idx + 1]);
-        // Check against legs before `i`.
-        for k in 0..i {
-            *steps = steps.saturating_add(1);
-            if (*steps).is_multiple_of(WORK_CHUNK) {
-                yield_unit().await;
-            }
-            let (p, q) = (verts[k], verts[k + 1]);
-            if c_idx == 0 && k + 1 == i {
-                // Shared endpoint `q == u == verts[i]`: reject 180° foldback onto `p`–`q`.
-                if cross_i128(u, p, v) == 0 && dot_i128(u, p, v) > 0 {
-                    return true;
+impl Path<'_> {
+    /// Walk outwards from each splice. Only the splice cap can anchor a contact with that
+    /// side. A very short intervening bend is still one joint if its entire intervening walk
+    /// fits within a diameter: all those caps overlap. A return after a longer walk is not.
+    async fn retained_joints(&self, steps: &mut usize) -> Option<()> {
+        let candidate = Path { prefix: &[], shortcut: self.shortcut, suffix: &[], radius: self.radius };
+        for (side, retained) in [self.prefix, self.suffix].into_iter().enumerate() {
+            let outward = |path: &[Point], k: usize| if side == 0 { path[path.len() - 1 - k] } else { path[k] };
+            let inward = |k: usize| self.shortcut[if side == 0 { k } else { self.shortcut.len() - 1 - k }];
+            let splice = inward(0);
+            let mut anchors = [None; 2];
+            anchors[side] = Some(splice);
+            let mut distance = 0.;
+            for k in 0..retained.len() - 1 {
+                contact_step(steps).await;
+                let (p, q) = (outward(retained, k), outward(retained, k + 1));
+                let object = Contour::capsule(p, q, self.radius);
+                let mut between = distance;
+                let mut touches = false;
+                for l in 0..self.shortcut.len() - 1 {
+                    let (a, b) = (inward(l), inward(l + 1));
+                    if object.overlaps_segment(a, b, self.radius + LENGTH_EPS_NM) {
+                        if k == 0 && l == 0 {
+                            if cross_i128(splice, q, b) == 0 && dot_i128(splice, q, b) > 0 {
+                                return None;
+                            }
+                        } else if between > 2. * self.radius || segments_intersect_or_touch(a, b, p, q) {
+                            return None;
+                        }
+                        touches = true;
+                    }
+                    between += seg_len(a, b);
                 }
-            } else if segments_intersect_or_touch(u, v, p, q) {
-                return true;
+                if touches {
+                    candidate.contacts(&object, true, anchors, steps).await?;
+                }
+                distance += seg_len(p, q);
             }
         }
-        // Check against legs after `j`.
-        for k in j..verts.len().saturating_sub(1) {
-            *steps = steps.saturating_add(1);
-            if (*steps).is_multiple_of(WORK_CHUNK) {
-                yield_unit().await;
-            }
-            let (p, q) = (verts[k], verts[k + 1]);
-            if c_idx + 1 == cand_legs && k == j {
-                // Shared endpoint `v == p == verts[j]`: reject 180° foldback onto `p`–`q`.
-                if cross_i128(v, u, q) == 0 && dot_i128(v, u, q) > 0 {
-                    return true;
-                }
-            } else if segments_intersect_or_touch(u, v, p, q) {
-                return true;
-            }
-        }
+        Some(())
     }
-    false
 }
 
 /// Replace `verts[i..=j]` with a non-longer `cand`, shifting the tail in bounded chunks.
@@ -688,6 +679,7 @@ impl<'a> GlossContext<'a> {
     /// and starting from an empty working overlay.
     async fn new(query: &'a ClearanceQuery, view: BoardView<'_>) -> Self {
         let mut track_to_src = BTreeMap::new();
+        let mut copper: BTreeMap<_, BTreeMap<_, _>> = BTreeMap::new();
         let mut source_points: BTreeMap<Uuid, Vec<(i64, Point, usize, bool)>> = BTreeMap::new();
         let tracks = view.tracks();
         // `query.objects()` holds pads first, then `view.tracks()` in exact slice order.
@@ -709,6 +701,9 @@ impl<'a> GlossContext<'a> {
                 if build_steps.is_multiple_of(WORK_CHUNK) {
                     yield_unit().await;
                 }
+                if !object.mechanical {
+                    copper.entry((layer, object.island)).or_default().insert(ObstacleId::Source(src_idx), object.contour.clone());
+                }
                 let list = source_points.entry(layer).or_default();
                 list.push((object.at.x_nm, object.at, src_idx, false));
                 if has_core_ends {
@@ -728,7 +723,7 @@ impl<'a> GlossContext<'a> {
             outline: view.outline_edges(),
             drills: Drills::new(view, query),
             track_to_src,
-            added_islands: BTreeMap::new(),
+            copper,
             source_points,
             glossed_points: BTreeMap::new(),
             next_added_seq: 1,
@@ -833,135 +828,64 @@ impl<'a> GlossContext<'a> {
         true
     }
 
-    /// Whether one candidate leg in `context` satisfies footprint rule areas
-    /// (`Restriction::Tracks`), clearance, hole-to-copper spacing, net isolation, and board
-    /// outline edge clearance against the current overlay. Copper already connected to `chain`
-    /// may touch the leg only when a continuous sequence of touching shared vertex caps connects
-    /// the leg back to a retained chain end, because an isolated pass can close a loop. For a
-    /// track, check both centerlines' full contact spans against that connected end, and when
-    /// the track touches both distinct ends keep both the leg and any touching retained leg on
-    /// the opposite side strictly on their own sides of the ends' bisector.
-    async fn leg_clear(&self, chain: &Chain, first_src: usize, chain_island: usize, context: LegContext<'_>) -> Result<LegFit, CommandError> {
-        let a = context.cand[context.leg_index];
-        let b = context.cand[context.leg_index + 1];
+    /// The sole topology gate for proposed shortcuts. The same run test on the original
+    /// chain pins unanchored or ambiguous contacts before searching. On a splice, an object
+    /// clear of the replacement cannot gain a contact, so only hits need a full path walk.
+    async fn path_contacts(&self, chain: &Chain, sources: &BTreeSet<usize>, path: &Path<'_>, steps: &mut usize) -> Option<Joint> {
+        let island = self.query.objects()[*sources.first()?].island;
+        let copper = self.copper.get(&(chain.layer, island))?;
+        let anchors = [chain.vertices.first().copied(), chain.vertices.last().copied()];
+        let mut joint = Joint::Tight;
+        if !path.shortcut.is_empty() {
+            path.retained_joints(steps).await?;
+        }
+        for (&id, object) in copper {
+            contact_step(steps).await;
+            let track = match id {
+                ObstacleId::Source(index) if sources.contains(&index) => continue,
+                ObstacleId::Source(index) => self.query.objects()[index].kind == ObjectKind::Track,
+                ObstacleId::Added(_) => true,
+            };
+            if !path.shortcut.is_empty()
+                && path.shortcut.windows(2).all(|leg| object.gap(&Contour::capsule(leg[0], leg[1], path.radius)) > LENGTH_EPS_NM)
+            {
+                continue;
+            }
+            joint = joint.max(path.contacts(object, track, anchors, steps).await?);
+        }
+        Some(joint)
+    }
+
+    /// Check posture, footprint rules, holes, net conflicts, clearance and outline. Contact
+    /// topology has already been checked independently of these overlay decisions.
+    async fn leg_clear(&self, chain: &Chain, first_src: usize, a: Point, b: Point) -> Result<bool, CommandError> {
         let (layer, half) = (chain.layer, chain.width_nm as f64 / 2.);
         if !Posture::Diagonal.allows(a, b) {
-            return Ok(LegFit::Blocked);
+            return Ok(false);
         }
         let contour = Contour::capsule(a, b, half);
-        let nets = &self.query.objects()[first_src].intended_nets;
-        if self.query.authority().restricted_area(&contour, &[layer], Restriction::Tracks, nets)?.is_some() {
-            return Ok(LegFit::Blocked);
+        let source = &self.query.objects()[first_src];
+        if self.query.authority().restricted_area(&contour, &[layer], Restriction::Tracks, &source.intended_nets)?.is_some() {
+            return Ok(false);
         }
         if self.drills.as_ref().is_some_and(|drills| drills.blocking_hole(self.query, first_src, &contour, &[layer]).is_some()) {
-            return Ok(LegFit::Blocked);
+            return Ok(false);
         }
-        let verts = context.verts;
-        let start = verts[0];
-        let end = verts[verts.len() - 1];
-        let mut fit = LegFit::Clear;
-        let mut check_steps = 0usize;
+        let island = self.copper.get(&(layer, source.island));
         let results = self.overlay.probe(&contour, &[layer], Some(ObstacleId::Added(OVERLAY_ANCHOR_ID)))?;
         for (index, decision) in results.decisions.iter().enumerate() {
             if index > 0 && index.is_multiple_of(WORK_CHUNK) {
                 yield_unit().await;
             }
-            let Some(object) = self.overlay.object(decision.obstacle) else { continue };
-            let object_island = match decision.obstacle {
-                ObstacleId::Source(_) => object.island,
-                ObstacleId::Added(id) => self.added_islands.get(&id).copied().unwrap_or(object.island),
-            };
-            if !object.mechanical && !decision.conflicting_nets && object_island == chain_island {
-                if !decision.touches {
-                    continue;
-                }
-                let start_touches = object.contour.overlaps_segment(start, start, half);
-                let end_touches = if end == start { start_touches } else { object.contour.overlaps_segment(end, end, half) };
-                if !start_touches && !end_touches {
-                    return Ok(LegFit::Blocked);
-                }
-                let (c_start, v_start) = context.to_start();
-                let start_connected = start_touches && caps_touch_async(&object.contour, half, c_start, v_start, true, &mut check_steps).await;
-                let (c_end, v_end) = context.to_end();
-                let end_connected = end_touches && caps_touch_async(&object.contour, half, c_end, v_end, false, &mut check_steps).await;
-                if !start_connected && !end_connected {
-                    return Ok(LegFit::Blocked);
-                }
-                // An oval pad has a centerline too, but it is judged whole like other pads.
-                let is_track = object.kind == ObjectKind::Track || matches!(decision.obstacle, ObstacleId::Added(_));
-                if let Some(track) = object.contour.track_centerline().filter(|_| is_track) {
-                    // Reaching both distinct chain ends through touching caps bridges their contacts.
-                    if start != end && start_connected && end_connected {
-                        return Ok(LegFit::Blocked);
-                    }
-                    let assigned_end = if start_connected { start } else { end };
-                    let other = (start != end && start_touches && end_touches).then_some(if assigned_end == start { end } else { start });
-                    let reach = half + object.contour.radius;
-                    let leg_fit = contact_at_one_end([a, b], track, reach, half, assigned_end, other);
-                    if leg_fit == LegFit::Blocked {
-                        return Ok(LegFit::Blocked);
-                    }
-                    if let Some(other) = other {
-                        let other_side = if assigned_end == end { &verts[..=context.i] } else { &verts[context.j..] };
-                        for retained in other_side.windows(2) {
-                            check_steps = check_steps.saturating_add(1);
-                            if check_steps.is_multiple_of(WORK_CHUNK) {
-                                yield_unit().await;
-                            }
-                            if contour.overlaps_segment(retained[0], retained[1], half)
-                                && let Some(ret_span) = proximity_interval([retained[0], retained[1]], track, reach + LENGTH_EPS_NM)
-                                && !span_stays_on_end_side([retained[0], retained[1]], ret_span, half, other, assigned_end)
-                            {
-                                return Ok(LegFit::Blocked);
-                            }
-                        }
-                    }
-                    fit = fit.max(leg_fit);
-                }
-                continue;
-            }
-            if decision.conflicting_nets || decision.clearance_violation || decision.touches {
-                return Ok(LegFit::Blocked);
+            if decision.conflicting_nets
+                || ((decision.clearance_violation || decision.touches) && !island.is_some_and(|objects| objects.contains_key(&decision.obstacle)))
+            {
+                return Ok(false);
             }
         }
         let baseline = self.query.authority().rules().values;
         let rules = results.probe_rules.as_ref().map_or(baseline, |applied| applied.hard_values(baseline));
-        Ok(if self.outline.allows_copper(&contour, rules.edge_clearance_nm) { fit } else { LegFit::Blocked })
-    }
-
-    /// Whether any external copper in the current overlay touches `chain` away from both of
-    /// its endpoints (read-only). A contact through an unchanged endpoint remains connected.
-    /// Any external copper that touches only elsewhere pins the chain; a shorter clear route
-    /// alone cannot prove topology.
-    async fn has_unpinned_attachment(&self, chain: &Chain, src: &BTreeSet<usize>) -> Result<bool, CommandError> {
-        let half = chain.width_nm as f64 / 2.;
-        let layer = [chain.layer];
-        let anchors = [chain.vertices[0], chain.vertices[chain.vertices.len() - 1]].map(|p| Contour::capsule(p, p, half));
-        let mut steps = 0usize;
-        for pair in chain.vertices.windows(2) {
-            steps = steps.saturating_add(1);
-            if steps.is_multiple_of(WORK_CHUNK) {
-                yield_unit().await;
-            }
-            let leg = Contour::capsule(pair[0], pair[1], half);
-            for id in self.overlay.candidates(&leg, &layer)? {
-                steps = steps.saturating_add(1);
-                if steps.is_multiple_of(WORK_CHUNK) {
-                    yield_unit().await;
-                }
-                if matches!(id, ObstacleId::Source(index) if src.contains(&index)) {
-                    continue;
-                }
-                if self
-                    .overlay
-                    .object(id)
-                    .is_some_and(|obj| !obj.mechanical && obj.contour.gap(&leg) <= 0. && anchors.iter().all(|end| obj.contour.gap(end) > 0.))
-                {
-                    return Ok(true);
-                }
-            }
-        }
-        Ok(false)
+        Ok(self.outline.allows_copper(&contour, rules.edge_clearance_nm))
     }
 
     /// Pull-tight gloss one chain in place, updating the shared overlay with its final legs.
@@ -989,7 +913,10 @@ impl<'a> GlossContext<'a> {
         }
         let first_src = src_indices[0];
         let chain_island = self.query.objects()[first_src].island;
-        if self.has_unpinned_attachment(chain, &chain_src_set).await? {
+        let radius = chain.width_nm as f64 / 2.;
+        let original = Path { prefix: &chain.vertices, shortcut: &[], suffix: &[], radius };
+        let mut search_steps = 0usize;
+        if self.path_contacts(chain, &chain_src_set, &original, &mut search_steps).await.is_none() {
             return Ok(None);
         }
 
@@ -1012,7 +939,6 @@ impl<'a> GlossContext<'a> {
 
         let mut changed = false;
         let mut gloss_result: Result<(), CommandError> = Ok(());
-        let mut search_steps = 0usize;
         for pass in 0..=MAX_CHAIN_MOVES {
             yield_unit().await;
             if pass == MAX_CHAIN_MOVES && strength != Strength::Strong {
@@ -1053,69 +979,42 @@ impl<'a> GlossContext<'a> {
                         }
                     }
 
-                    // Keep only candidates that strictly improve `(length, corners)` and preserve posture.
-                    let mut ranked: Vec<(f64, usize, usize, Vec<Point>)> = candidates
-                        .into_iter()
-                        .filter_map(|cand| {
-                            let cand_len = path_len(&cand);
-                            let cand_corners = cand.len().saturating_sub(2);
-                            let strictly_shorter = cand_len + LENGTH_EPS_NM < old_len;
-                            let fewer_corners = (cand_len - old_len).abs() <= LENGTH_EPS_NM && cand_corners < old_corners;
-                            if !strictly_shorter && !fewer_corners {
-                                return None;
-                            }
-                            // Tie-break in favor of an elbow that aligns straight with an adjacent leg.
-                            let mut continuity_penalty = 2usize;
-                            if i > 0 && continues_straight(verts[i - 1], cand[0], cand[1]) {
-                                continuity_penalty -= 1;
-                            }
-                            if j + 1 < verts.len() && continues_straight(cand[cand.len() - 2], cand[cand.len() - 1], verts[j + 1]) {
-                                continuity_penalty -= 1;
-                            }
-                            Some((cand_len, cand_corners, continuity_penalty, cand))
-                        })
-                        .collect();
-                    ranked.sort_by(|left, right| left.0.total_cmp(&right.0).then(left.1.cmp(&right.1)).then(left.2.cmp(&right.2)));
-
-                    // A newly allowed acute joint should not displace an equally short,
-                    // equally continuous elbow that leaves the end with less overlap.
+                    // Rank only strictly improving, topology-preserving, clear shortcuts.
                     let mut chosen = None;
-                    for (length, corners, penalty, cand) in ranked {
-                        let rank = (length, corners, penalty);
-                        if let Some((previous, _)) = &chosen
-                            && *previous != rank
-                        {
-                            break;
-                        }
-                        if candidate_self_intersects_async(&verts, i, j, &cand, &mut search_steps).await
-                            || !self.homotopy_clear(chain, &chain_src_set, old_slice, &cand, &mut search_steps).await
-                        {
+                    'candidate: for cand in candidates {
+                        let length = path_len(&cand);
+                        let corners = cand.len().saturating_sub(2);
+                        let shorter = length + LENGTH_EPS_NM < old_len;
+                        let simpler = (length - old_len).abs() <= LENGTH_EPS_NM && corners < old_corners;
+                        if !shorter && !simpler {
                             continue;
                         }
-                        let mut fit = LegFit::Clear;
-                        for leg_index in 0..cand.len().saturating_sub(1) {
+                        let path = Path { prefix: &verts[..=i], shortcut: &cand, suffix: &verts[j..], radius };
+                        let Some(joint) = self.path_contacts(chain, &chain_src_set, &path, &mut search_steps).await else { continue };
+                        if !self.homotopy_clear(chain, &chain_src_set, old_slice, &cand, &mut search_steps).await {
+                            continue;
+                        }
+                        for leg in cand.windows(2) {
                             yield_unit().await;
-                            let context = LegContext { verts: &verts, i, j, cand: &cand, leg_index };
-                            match self.leg_clear(chain, first_src, chain_island, context).await {
-                                Ok(result) => fit = fit.max(result),
+                            match self.leg_clear(chain, first_src, leg[0], leg[1]).await {
+                                Ok(true) => {}
+                                Ok(false) => continue 'candidate,
                                 Err(err) => {
                                     gloss_result = Err(err);
                                     break 'search;
                                 }
                             }
-                            if fit == LegFit::Blocked {
-                                break;
-                            }
                         }
-                        match fit {
-                            LegFit::Clear => {
-                                chosen = Some((rank, cand));
-                                break;
-                            }
-                            LegFit::ExtendedJoint => {
-                                chosen.get_or_insert((rank, cand));
-                            }
-                            LegFit::Blocked => {}
+                        let mut penalty = 2usize;
+                        if i > 0 && continues_straight(verts[i - 1], cand[0], cand[1]) {
+                            penalty -= 1;
+                        }
+                        if j + 1 < verts.len() && continues_straight(cand[cand.len() - 2], cand[cand.len() - 1], verts[j + 1]) {
+                            penalty -= 1;
+                        }
+                        let rank = (length, corners, penalty, joint);
+                        if chosen.as_ref().is_none_or(|(best, _)| rank < *best) {
+                            chosen = Some((rank, cand));
                         }
                     }
                     if let Some((_, cand)) = chosen {
@@ -1150,16 +1049,23 @@ impl<'a> GlossContext<'a> {
             return Ok(None);
         }
 
-        // Publish final chain legs into the overlay so subsequent chains respect them.
-        let radius = chain.width_nm as f64 / 2.;
+        // Replace the sources in both views so later chains see only the final copper.
+        let island = self.copper.entry((chain.layer, chain_island)).or_default();
+        for (index, src) in src_indices.into_iter().enumerate() {
+            if index.is_multiple_of(WORK_CHUNK) {
+                yield_unit().await;
+            }
+            island.remove(&ObstacleId::Source(src));
+        }
         for (index, leg) in verts.windows(2).enumerate() {
             if index > 0 && index.is_multiple_of(WORK_CHUNK) {
                 yield_unit().await;
             }
             let id = Uuid::from_u128(OVERLAY_SEGMENT_BASE | self.next_added_seq);
             self.next_added_seq += 1;
-            self.overlay.add(id, Contour::capsule(leg[0], leg[1], radius), vec![chain.layer], Some(first_src))?;
-            self.added_islands.insert(id, chain_island);
+            let contour = Contour::capsule(leg[0], leg[1], radius);
+            self.overlay.add(id, contour.clone(), vec![chain.layer], Some(first_src))?;
+            island.insert(ObstacleId::Added(id), contour);
         }
         let extra = self.glossed_points.entry(chain.layer).or_default();
         for (index, &p) in verts.iter().enumerate() {
