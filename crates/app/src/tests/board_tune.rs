@@ -122,6 +122,18 @@ fn seven_picks_the_track_it_was_pressed_on_when_the_canvas_moves() {
     assert_eq!(on(&h).0, [near]);
 }
 
+/// A pointer that crosses onto another track in the frame that handles 7 does not change the pick.
+#[test]
+fn seven_picks_the_track_under_the_pointer_at_the_press() {
+    let (mut h, near, far) = two_tracks();
+    hover(&mut h, p(4_000_000, 0));
+    let next = at(&h, p(4_000_000, 2_000_000));
+    let press = egui::Event::Key { key: Key::Num7, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE };
+    h.input_mut().events.extend([press, egui::Event::PointerMoved(next)]);
+    h.run_steps(4);
+    assert_eq!(on(&h).0, [near], "not {far}");
+}
+
 /// The selected track is the target, also with the pointer over another one. Two unrelated tracks
 /// do not say which to tune, so the tool waits for a pick.
 #[test]
