@@ -253,9 +253,12 @@ rules, the check compares built-in dimensions or their request overrides.
 
 Besides the five minimums above, the report compares saved hole-to-hole spacing, the minimum
 via drill, enabled plated and non-plated drill and slot-width minimums, and silkscreen clearance
-to mask openings. These comparisons do **not** raise geometry limits. Drills and slot widths
-are compared with finished hole sizes of the same plating, not tool diameters. Unset spacing
-and disabled drill and slot limits are skipped. A zero hole spacing is set, not omitted.
+to mask openings. These comparisons do **not** raise geometry limits. Plated drills and slots
+compare finished hole sizes only, not tool diameters. For non-plated holes and slots, the
+stricter of the profile's finished-size and tool-drill minimums applies (preferring the
+finished-hole entry on a tie) because non-plated tool and finished sizes coincide. Unset
+spacing and disabled drill and slot limits are skipped. A zero hole spacing is set, not
+omitted.
 
 The finding names no object and has no place on the board. The report's `below_profile` list
 gives `field`, `rule_nm`, `rule_source`, `profile_nm`, `profile`, `revision` and `entry`.

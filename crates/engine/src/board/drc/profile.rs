@@ -15,21 +15,36 @@ const FLOORS: [(Field, Limit); 5] = [
     (Field::MinAnnularRingNm, Limit::AnnularRing),
 ];
 
-/// The board records finished sizes, not tool diameters. A slot's finished size is its width.
-const FINISHED_HOLES: [(Field, Limit); 5] = [
-    (Field::MinViaDrillNm, Limit::PlatedHole),
-    (Field::MinPlatedDrillNm, Limit::PlatedHole),
-    (Field::MinPlatedSlotWidthNm, Limit::PlatedHole),
-    (Field::MinNonPlatedDrillNm, Limit::UnplatedHole),
-    (Field::MinNonPlatedSlotWidthNm, Limit::UnplatedHole),
+/// Plated rules compare finished sizes only, because the plated drill tool includes an unknown
+/// plating allowance. Non-plated tool and finished sizes coincide, so the stricter present entry
+/// wins, preferring the finished-hole entry on a tie. A slot's finished size is its width.
+const HOLES: [(Field, &[Limit]); 5] = [
+    (Field::MinViaDrillNm, &[Limit::PlatedHole]),
+    (Field::MinPlatedDrillNm, &[Limit::PlatedHole]),
+    (Field::MinPlatedSlotWidthNm, &[Limit::PlatedHole]),
+    (Field::MinNonPlatedDrillNm, &[Limit::UnplatedHole, Limit::UnplatedTool]),
+    (Field::MinNonPlatedSlotWidthNm, &[Limit::UnplatedHole, Limit::UnplatedTool]),
 ];
+
+/// Return the strictest length present among `entries`, keeping the earlier entry on a tie.
+fn strictest(profile: &FabricationProfile, entries: &[Limit]) -> Option<(Limit, i64)> {
+    let mut best = None;
+    for &entry in entries {
+        if let Some(Wanted::Length(profile_nm)) = entry.of(profile)
+            && best.is_none_or(|(_, current)| profile_nm > current)
+        {
+            best = Some((entry, profile_nm));
+        }
+    }
+    best
+}
 
 /// A diagnostic override can win the check but must not hide a looser saved board rule.
 /// Without a saved record, the check uses request values in place of built-in defaults.
 pub(super) fn compare_minimums(view: BoardView<'_>, effective: &Effective, profile: &FabricationProfile) -> Vec<BelowProfile> {
     let mut below = Vec::new();
-    let mut compare = |field: &str, rule_nm, rule_source, entry: Limit| {
-        if let Some(Wanted::Length(profile_nm)) = entry.of(profile)
+    let mut compare = |field: &str, rule_nm, rule_source, entries: &[Limit]| {
+        if let Some((entry, profile_nm)) = strictest(profile, entries)
             && rule_nm < profile_nm
         {
             below.push(BelowProfile {
@@ -45,22 +60,25 @@ pub(super) fn compare_minimums(view: BoardView<'_>, effective: &Effective, profi
     };
     let saved = view.authored_rules();
     let values = saved.map_or(&effective.values, |rules| &rules.values);
-    for (field, entry) in FLOORS.into_iter().chain(FINISHED_HOLES.into_iter().filter(|(field, _)| field.value(values) > 0)) {
-        let source = match saved {
-            Some(rules) => ComparedSource::Board { rule: rules.id },
-            None if effective.sources.get(field.as_str()) == Some(&Source::Request) => ComparedSource::Request,
-            None => ComparedSource::Builtin,
-        };
-        compare(field.as_str(), field.value(values), source, entry);
+    let source_for = |field: Field| match saved {
+        Some(rules) => ComparedSource::Board { rule: rules.id },
+        None if effective.sources.get(field.as_str()) == Some(&Source::Request) => ComparedSource::Request,
+        None => ComparedSource::Builtin,
+    };
+    for (field, entry) in FLOORS {
+        compare(field.as_str(), field.value(values), source_for(field), &[entry]);
+    }
+    for (field, entries) in HOLES.into_iter().filter(|(field, _)| field.value(values) > 0) {
+        compare(field.as_str(), field.value(values), source_for(field), entries);
     }
     // An explicit zero spacing still forbids overlapping holes. Omission disables the rule.
     if let Some(rules) = saved
         && let Some(spacing) = rules.hole_spacing.and_then(|spacing| spacing.hole_to_hole_nm)
     {
-        compare("hole_to_hole_nm", spacing, ComparedSource::Board { rule: rules.id }, Limit::HoleToHole);
+        compare("hole_to_hole_nm", spacing, ComparedSource::Board { rule: rules.id }, &[Limit::HoleToHole]);
     }
     let silk = if view.project().board.silkscreen.is_some() { ComparedSource::Silkscreen } else { ComparedSource::Builtin };
-    compare("pad_clearance_nm", view.silkscreen().pad_clearance_nm, silk, Limit::SilkscreenClearance);
+    compare("pad_clearance_nm", view.silkscreen().pad_clearance_nm, silk, &[Limit::SilkscreenClearance]);
     below
 }
 

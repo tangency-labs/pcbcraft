@@ -763,6 +763,7 @@
             "holes.min_annular_ring_nm",
             "holes.min_finished_plated_hole_nm",
             "holes.min_finished_unplated_hole_nm",
+            "holes.min_tool_drill_unplated_nm",
             "holes.min_hole_to_hole_clearance_nm",
             "silkscreen.min_pad_or_mask_clearance_nm"
           ]

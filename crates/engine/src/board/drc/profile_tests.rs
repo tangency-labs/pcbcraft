@@ -325,7 +325,7 @@ fn twelve_looser_board_minimums_are_distinct_even_without_objects() {
 }
 
 #[test]
-fn omitted_spacing_disabled_hole_bounds_and_tool_limits_do_not_create_comparisons() {
+fn omitted_spacing_disabled_hole_bounds_and_plated_tool_limits_do_not_create_comparisons() {
     let mut s = routed_fixture();
     save_clearance(&mut s, 100_000);
     let baseline = s.check_design(&json!({})).unwrap();
@@ -336,16 +336,115 @@ fn omitted_spacing_disabled_hole_bounds_and_tool_limits_do_not_create_comparison
     assert_eq!(job_report(&s, &params), baseline);
 
     let board = view(&s).target.board;
-    let rules = Rules { min_non_plated_drill_nm: 100_000, ..Rules::default() };
+    let rules = Rules { min_plated_drill_nm: 100_000, min_plated_slot_width_nm: 100_000, ..Rules::default() };
     let mut save = crate::board::rules::set_rules_params(board, s.revision(), Some(rules));
     save["hole_spacing"] = json!({"hole_to_hole_nm":0});
     s.apply(SET_RULES, &save).unwrap();
     let profile =
         document(json!({"holes":{"min_hole_to_hole_clearance_nm":150_000,"min_tool_drill_plated_nm":200_000,"min_tool_drill_unplated_nm":200_000}}));
-    let report = s.check_design(&json!({"fabrication_profile":profile})).unwrap();
+    let params = json!({"fabrication_profile":profile});
+    let report = s.check_design(&params).unwrap();
+    super::finding_tests::validate_report(&report);
     assert_eq!(report["below_profile"].as_array().unwrap().len(), 1);
     assert_eq!(report["below_profile"][0]["field"], "hole_to_hole_nm");
     assert_eq!(report["below_profile"][0]["rule_nm"], 0);
+    assert_eq!(job_report(&s, &params), report);
+}
+
+#[test]
+fn non_plated_hole_and_slot_rules_use_the_stricter_unplated_profile_bound() {
+    let mut s = routed_fixture();
+    outline(&mut s);
+    let board = view(&s).target.board;
+    let rules = Rules {
+        min_plated_drill_nm: 100_000,
+        min_plated_slot_width_nm: 100_000,
+        min_non_plated_drill_nm: 100_000,
+        min_non_plated_slot_width_nm: 120_000,
+        ..Rules::default()
+    };
+    let save = crate::board::rules::set_rules_params(board, s.revision(), Some(rules));
+    s.apply(SET_RULES, &save).unwrap();
+    let id = view(&s).authored_rules().unwrap().id;
+
+    // Tool-only unplated minimum applies to both enabled non-plated rules; plated tool stays excluded.
+    let tool_only = document(json!({"holes":{"min_tool_drill_plated_nm":200_000,"min_tool_drill_unplated_nm":200_000}}));
+    let params = json!({"board":board,"fabrication_profile":tool_only});
+    let report = s.check_design(&params).unwrap();
+    super::finding_tests::validate_report(&report);
+    assert_eq!(report["counts"]["rule_below_profile"], 2, "{report}");
+    assert_eq!(
+        report["below_profile"],
+        json!([
+            {"field":"min_non_plated_drill_nm","rule_nm":100_000,"rule_source":{"kind":"board","rule":id},"profile_nm":200_000,
+                "profile":PROFILE,"revision":3,"entry":"holes.min_tool_drill_unplated_nm"},
+            {"field":"min_non_plated_slot_width_nm","rule_nm":120_000,"rule_source":{"kind":"board","rule":id},"profile_nm":200_000,
+                "profile":PROFILE,"revision":3,"entry":"holes.min_tool_drill_unplated_nm"},
+        ])
+    );
+    let messages: Vec<_> = rule_findings(&report).into_iter().map(|finding| finding["message"].as_str().unwrap()).collect();
+    assert_eq!(
+        messages,
+        [
+            "Board rule 0.100 mm for minimum non-plated drill is below the profile minimum 0.200 mm (holes.min_tool_drill_unplated_nm)",
+            "Board rule 0.120 mm for minimum non-plated slot width is below the profile minimum 0.200 mm (holes.min_tool_drill_unplated_nm)",
+        ]
+    );
+    assert_eq!(report["rules"]["min_non_plated_drill_nm"], 100_000);
+    assert_eq!(report["rules"]["min_non_plated_slot_width_nm"], 120_000);
+    assert_ne!(report["sources"]["min_non_plated_drill_nm"]["kind"], "fabrication_profile");
+    assert_ne!(report["sources"]["min_non_plated_slot_width_nm"]["kind"], "fabrication_profile");
+    assert_eq!(job_report(&s, &params), report);
+
+    let filtered = s.check_design(&json!({"board":board,"fabrication_profile":tool_only,"kinds":["rule_below_profile"]})).unwrap();
+    super::finding_tests::validate_report(&filtered);
+    assert_eq!(filtered["below_profile"], report["below_profile"]);
+
+    // Both unplated bounds present with tool stricter: one row per field citing the stricter tool entry.
+    let stricter_tool = document(json!({"holes":{"min_finished_unplated_hole_nm":110_000,"min_tool_drill_unplated_nm":200_000}}));
+    let params = json!({"board":board,"fabrication_profile":stricter_tool});
+    let report = s.check_design(&params).unwrap();
+    super::finding_tests::validate_report(&report);
+    assert_eq!(report["counts"]["rule_below_profile"], 2, "{report}");
+    assert_eq!(report["below_profile"][0]["entry"], "holes.min_tool_drill_unplated_nm");
+    assert_eq!(report["below_profile"][0]["profile_nm"], 200_000);
+    assert_eq!(report["below_profile"][1]["entry"], "holes.min_tool_drill_unplated_nm");
+    assert_eq!(report["below_profile"][1]["profile_nm"], 200_000);
+    assert_eq!(job_report(&s, &params), report);
+
+    // Equal finished and tool bounds resolve deterministically to the finished-hole entry.
+    let equal_bounds = document(json!({"holes":{"min_finished_unplated_hole_nm":150_000,"min_tool_drill_unplated_nm":150_000}}));
+    let params = json!({"board":board,"fabrication_profile":equal_bounds});
+    let report = s.check_design(&params).unwrap();
+    super::finding_tests::validate_report(&report);
+    assert_eq!(report["counts"]["rule_below_profile"], 2, "{report}");
+    assert_eq!(report["below_profile"][0]["entry"], "holes.min_finished_unplated_hole_nm");
+    assert_eq!(report["below_profile"][0]["profile_nm"], 150_000);
+    assert_eq!(report["below_profile"][1]["entry"], "holes.min_finished_unplated_hole_nm");
+    assert_eq!(report["below_profile"][1]["profile_nm"], 150_000);
+    assert_eq!(job_report(&s, &params), report);
+
+    // A tool bound equal to one rule reports only the strictly looser rule.
+    let partial = document(json!({"holes":{"min_tool_drill_unplated_nm":120_000}}));
+    let params = json!({"board":board,"fabrication_profile":partial});
+    let report = s.check_design(&params).unwrap();
+    super::finding_tests::validate_report(&report);
+    assert_eq!(report["below_profile"].as_array().unwrap().len(), 1);
+    assert_eq!(report["below_profile"][0]["field"], "min_non_plated_drill_nm");
+    assert_eq!(report["below_profile"][0]["entry"], "holes.min_tool_drill_unplated_nm");
+    assert_eq!(job_report(&s, &params), report);
+
+    // Disabling one non-plated rule skips it while keeping the enabled one compared.
+    let partial_rules = Rules { min_non_plated_drill_nm: 100_000, min_non_plated_slot_width_nm: 0, ..Rules::default() };
+    let save = crate::board::rules::set_rules_params(board, s.revision(), Some(partial_rules));
+    s.apply(SET_RULES, &save).unwrap();
+    let params = json!({"board":board,"fabrication_profile":tool_only});
+    let report = s.check_design(&params).unwrap();
+    super::finding_tests::validate_report(&report);
+    assert_eq!(report["below_profile"].as_array().unwrap().len(), 1);
+    assert_eq!(report["below_profile"][0]["field"], "min_non_plated_drill_nm");
+    assert_eq!(report["below_profile"][0]["entry"], "holes.min_tool_drill_unplated_nm");
+    assert_eq!(job_report(&s, &params), report);
 }
 
 /// The finding is built from the recorded rule alone: a board rule is labelled as such, and the

@@ -1169,7 +1169,7 @@ fn below_profile_finding(below: &super::rules::BelowProfile) -> Violation {
         ComparedSource::Board { .. } | ComparedSource::Silkscreen => "Board rule",
         ComparedSource::Request => "Requested rule",
     };
-    // Several distinct board rules share a single finished-hole entry in the profile.
+    // Several distinct board rules share the profile's hole entries.
     let label = match below.field.as_str() {
         "min_via_drill_nm" => "minimum via drill".into(),
         "min_plated_drill_nm" => "minimum plated pad drill".into(),
