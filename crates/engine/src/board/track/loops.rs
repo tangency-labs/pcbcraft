@@ -2083,7 +2083,7 @@ impl IslandContext<'_> {
     /// Remove the `stubs` at a vertex whose pads or `vias` stay, so a re-route leaves no piece of
     /// the old track under the new one. Such a stub goes when its centerline ends lie in one of
     /// those lands, a removed track ended on it, and no old track that stays ends at that same
-    /// point. Removing one can release the next, so the scan repeats until nothing changes. A
+    /// point, including another stub that is locked, too wide or reaches out of the land. Removing one can release the next, so the scan repeats until nothing changes. A
     /// land's center never counts as such an end: the old path stops there, and another track may
     /// start there with an end piece of its own.
     #[allow(clippy::too_many_arguments)]
@@ -2131,13 +2131,24 @@ impl IslandContext<'_> {
             .chain(vert.pads.iter().filter_map(|&pad| self.island_lands.get(pad).and_then(|&index| self.lands.get(index))).map(|land| land.center))
             .map(|center| (center.x_nm, center.y_nm))
             .collect();
+        // Stubs that stay, by their ends: each holds its end for the others, not for itself.
+        let mut pinned: BTreeMap<(Uuid, i64, i64), BTreeSet<Uuid>> = BTreeMap::new();
         let mut waiting: Vec<&Strand<'_>> = Vec::new();
         for &local in stubs {
             *steps = steps.saturating_add(1);
             if steps.is_multiple_of(WORK_CHUNK) {
                 yield_unit().await;
             }
-            waiting.extend(strand(local).filter(|stub| stub.ends().iter().all(|&end| in_land(stub.layer(), end))));
+            let Some(stub) = strand(local) else { continue };
+            let landed = stub.ends().iter().all(|&end| in_land(stub.layer(), end));
+            if !landed || self.is_protected_track(stub, false) || stub.width_nm() > self.new_width_nm {
+                for end in stub.ends() {
+                    pinned.entry(key(stub.layer(), end)).or_default().insert(stub.id());
+                }
+            }
+            if landed {
+                waiting.push(stub);
+            }
         }
         loop {
             let mut changed = false;
@@ -2148,7 +2159,13 @@ impl IslandContext<'_> {
                     yield_unit().await;
                 }
                 let ends = stub.ends().map(|end| key(stub.layer(), end));
-                if !ends.iter().any(|end| released.contains(end) && !held.contains(end) && !centers.contains(&(end.1, end.2))) {
+                let free = |end: &(Uuid, i64, i64)| {
+                    released.contains(end)
+                        && !held.contains(end)
+                        && !centers.contains(&(end.1, end.2))
+                        && pinned.get(end).is_none_or(|stubs| stubs.iter().all(|id| *id == stub.id()))
+                };
+                if !ends.iter().any(free) {
                     rest.push(stub);
                 } else if self.remove_stub(stub, kept, outcome) {
                     kept.landed.push(stub.id());

@@ -5683,6 +5683,20 @@ fn a_reroute_leaves_no_old_end_piece_inside_a_pad_or_via() {
     assert_eq!(all_tracks(&s).len(), 4, "the back track and the new route remain");
     assert!(all_tracks(&s).contains(&kept[0]));
     assert_eq!(all_vias(&s).len(), 1);
+
+    // A locked stub that ends where the old track's end piece does keeps that piece.
+    let (mut s, front, back) = blank_two_layer_board();
+    add(&mut s, back, DEFAULT_WIDTH_NM, &[at(-5 * MM, 0), via]);
+    s.apply(ADD_VIA, &json!({"board": board(&s), "at": via, "expected_revision": s.revision()})).unwrap();
+    add(&mut s, front, DEFAULT_WIDTH_NM, &[via, at(step, 0), at(step, 3 * MM), at(8 * MM, 3 * MM)]);
+    let piece = tests::view(&s).tracks().iter().find(|track| track.start == via && track.end == at(step, 0)).unwrap().id;
+    let before = all_tracks(&s);
+    add(&mut s, front, DEFAULT_WIDTH_NM, &[at(step, 0), at(2 * step, 0)]);
+    let locked: Vec<Uuid> = all_tracks(&s).into_iter().filter(|id| !before.contains(id)).collect();
+    s.apply(SET_COPPER_LOCKED, &json!({"board":board(&s),"tracks":locked,"locked":true,"expected_revision":s.revision()})).unwrap();
+    let report = reroute(&mut s, front, DEFAULT_WIDTH_NM, &[via, at(0, -3 * MM), at(8 * MM, -3 * MM), at(8 * MM, 3 * MM)], false);
+    assert_eq!(ids(&report, "removed_tracks").len(), 2, "the two outer legs go: {report}");
+    assert!(all_tracks(&s).contains(&piece) && all_tracks(&s).contains(&locked[0]), "{report}");
 }
 
 /// An arc wider than the new route keeps its path and is reported with it.
