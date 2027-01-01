@@ -70,7 +70,8 @@ fn stale_label(stale: Stale) -> &'static str {
 /// List the waived findings and the stale waivers of a report. A click selects a row, and shows
 /// a waived finding's objects; the selected row offers Remove waiver. Rows publish
 /// `board_drc:{view}:waived:{waiver}` and `board_drc:{view}:stale_waiver:{waiver}`, the button
-/// `board_drc:{view}:remove_waiver`; all are disabled when the result is out of date.
+/// `board_drc:{view}:remove_waiver`; all are disabled when the result is out of date. Returns the
+/// action, whether a row was clicked, and the Remove waiver button's bounds while it is revealed.
 pub(super) fn lists(
     ui: &mut Ui,
     report: &Report,
@@ -79,13 +80,15 @@ pub(super) fn lists(
     view: u64,
     selected: &mut Option<Uuid>,
     reveal: bool,
-) -> (Option<Action>, bool) {
+) -> (Option<Action>, bool, Option<egui::Rect>) {
     let mut action = None;
     let mut clicked = false;
-    let remove = |ui: &mut Ui, waiver: Uuid, scroll: bool, action: &mut Option<Action>| {
+    let mut revealed = None;
+    let remove = |ui: &mut Ui, waiver: Uuid, scroll: bool, action: &mut Option<Action>, revealed: &mut Option<egui::Rect>| {
         let button = controls::named_button(ui, current, "Remove waiver", format!("board_drc:{view}:remove_waiver"));
         if scroll {
-            button.scroll_to_me(None);
+            button.scroll_to_me_animation(None, egui::style::ScrollAnimation::none());
+            *revealed = Some(button.rect);
         }
         if button.clicked() {
             *action = Some(Action::RemoveWaiver { board, waiver });
@@ -103,7 +106,7 @@ pub(super) fn lists(
                 action = Some(Action::FocusItems { at: waived.finding.at, board, items: waived.finding.items.clone() });
             }
             if *selected == Some(waived.waiver) {
-                remove(ui, waived.waiver, row.clicked() || reveal, &mut action);
+                remove(ui, waived.waiver, row.clicked() || reveal, &mut action, &mut revealed);
             }
         }
     }
@@ -118,11 +121,11 @@ pub(super) fn lists(
                 clicked = true;
             }
             if *selected == Some(waiver.id) {
-                remove(ui, waiver.id, row.clicked() || reveal, &mut action);
+                remove(ui, waiver.id, row.clicked() || reveal, &mut action, &mut revealed);
             }
         }
     }
-    (action, clicked)
+    (action, clicked, revealed)
 }
 
 impl PcbApp {

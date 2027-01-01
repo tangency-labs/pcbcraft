@@ -103,7 +103,7 @@ fn wire_contacts_and_moving_pins_rebuild_named_connectivity() {
     label(&mut s, sheet, b, "VCC", "global");
     let old = s.snapshot().unwrap();
     assert_eq!(old.connectivity().net_for(a).unwrap(), &[a, b]);
-    apply(&mut s, MOVE_SYMBOL, json!({"symbol":a.inspect()["symbol"],"x_nm":0,"y_nm":4*G}));
+    apply(&mut s, MOVE_SYMBOL, json!({"symbol":a.inspect()["symbol"],"x_nm":0,"y_nm":4*G,"disconnect":true}));
     assert!(s.project().unwrap().connectivity().net_for(a).is_none());
     assert_eq!(old.connectivity().net_for(a).unwrap(), &[a, b]);
     s.apply("edit.undo", &Value::Null).unwrap();
@@ -525,7 +525,7 @@ fn save_name_adoption_invalidates_only_changed_electrical_erc() {
         let original = s.snapshot().unwrap();
         let saved = Arc::new(original.renamed("Saved").unwrap());
         apply(&mut s, crate::sheet_text::ADD, json!({"text":"Edit during save","x_nm":0,"y_nm":40 * G,"height_nm":1_270_000}));
-        s.run_erc(false).unwrap();
+        s.run_erc(&json!({})).unwrap();
         let revision = s.revision();
         assert!(s.adopt_saved_name(&original, &saved));
         assert_eq!(s.revision(), revision + u64::from(variable));

@@ -26,11 +26,17 @@ pub(crate) fn valid_value(value: &Value) -> bool {
     value.is_boolean() || value.as_i64().is_some_and(|nm| (MIN_WIDTH_NM..=MAX_WIDTH_NM).contains(&nm))
 }
 
-/// Set the requested property on each listed track or via of the candidate, collect resized
-/// copper in `added` for the short check, and return the command's report. An object that
-/// already has the value is neither changed nor reported. The first ID that is repeated, unknown
-/// or of a kind without the property refuses the whole edit and is named in the error, as is
-/// the first object whose new size is invalid.
+/// A resolved field in the candidate's track or via slice, with its typed replacement.
+enum Edit {
+    Width(usize, i64),
+    Diameter(usize, i64),
+    Drill(usize, i64),
+    TrackLock(usize, bool),
+    ViaLock(usize, bool),
+}
+
+/// Resolve the whole selection before enforcing its cap. Count unchanged objects too, but
+/// include only changes in the detailed report and only resized copper in the short check.
 pub(super) fn set(
     project: &Project,
     tracks: &mut [Track],
@@ -43,37 +49,55 @@ pub(super) fn set(
     let size = || value.as_i64().ok_or_else(|| CommandError::InvalidParams(format!("`{property}` takes an integer number of nanometers")));
     let flag = || value.as_bool().ok_or_else(|| CommandError::InvalidParams("`locked` takes true or false".into()));
     let mut seen = BTreeSet::new();
-    let mut changes = Vec::new();
-    for id in param::<Vec<Uuid>>(params, "ids")? {
+    let ids: Vec<Uuid> = param(params, "ids")?;
+    let matched = ids.len();
+    let mut edits = Vec::with_capacity(matched);
+    for id in ids {
         if !seen.insert(id) {
             return Err(CommandError::InvalidParams(format!("{id} is listed more than once")));
         }
-        let track = tracks.binary_search_by_key(&id, |track| track.id).ok().map(|index| &mut tracks[index]);
-        let via = vias.binary_search_by_key(&id, |via| via.id).ok().map(|index| &mut vias[index]);
-        let invalid = |message: String| CommandError::InvalidParams(format!("{id}: {message}"));
-        let old = match (property.as_str(), track, via) {
-            ("width_nm", Some(track), _) => {
-                let old = std::mem::replace(&mut track.width_nm, size()?);
-                track.validate().map_err(invalid)?;
-                json!(old)
-            }
-            ("diameter_nm", _, Some(via)) => {
-                let old = std::mem::replace(&mut via.diameter_nm, size()?);
-                via.validate().map_err(invalid)?;
-                json!(old)
-            }
-            ("drill_nm", _, Some(via)) => {
-                let old = std::mem::replace(&mut via.drill_nm, size()?);
-                via.validate().map_err(invalid)?;
-                json!(old)
-            }
-            ("locked", Some(track), _) => json!(std::mem::replace(&mut track.locked, flag()?)),
-            ("locked", _, Some(via)) => json!(std::mem::replace(&mut via.locked, flag()?)),
+        let track = tracks.binary_search_by_key(&id, |track| track.id).ok();
+        let via = vias.binary_search_by_key(&id, |via| via.id).ok();
+        let edit = match (property.as_str(), track, via) {
+            ("width_nm", Some(i), _) => Edit::Width(i, size()?),
+            ("diameter_nm", _, Some(i)) => Edit::Diameter(i, size()?),
+            ("drill_nm", _, Some(i)) => Edit::Drill(i, size()?),
+            ("locked", Some(i), _) => Edit::TrackLock(i, flag()?),
+            ("locked", _, Some(i)) => Edit::ViaLock(i, flag()?),
             (_, None, None) => return Err(CommandError::NotFound(format!("{id} is not a straight track or via on this board"))),
             (_, track, _) => {
                 let kind = if track.is_some() { "track" } else { "via" };
                 return Err(CommandError::InvalidParams(format!("{id} is a {kind}, which has no `{property}`")));
             }
+        };
+        edits.push((id, edit));
+    }
+    if let Some(max_objects) = params["max_objects"].as_u64().map(|n| n as usize)
+        && matched > max_objects
+    {
+        return Err(CommandError::PropertyCap { matched, max_objects });
+    }
+    let mut changes = Vec::new();
+    for (id, edit) in edits {
+        let invalid = |message: String| CommandError::InvalidParams(format!("{id}: {message}"));
+        let old = match edit {
+            Edit::Width(i, nm) => {
+                let old = std::mem::replace(&mut tracks[i].width_nm, nm);
+                tracks[i].validate().map_err(invalid)?;
+                json!(old)
+            }
+            Edit::Diameter(i, nm) => {
+                let old = std::mem::replace(&mut vias[i].diameter_nm, nm);
+                vias[i].validate().map_err(invalid)?;
+                json!(old)
+            }
+            Edit::Drill(i, nm) => {
+                let old = std::mem::replace(&mut vias[i].drill_nm, nm);
+                vias[i].validate().map_err(invalid)?;
+                json!(old)
+            }
+            Edit::TrackLock(i, locked) => json!(std::mem::replace(&mut tracks[i].locked, locked)),
+            Edit::ViaLock(i, locked) => json!(std::mem::replace(&mut vias[i].locked, locked)),
         };
         if old != *value {
             changes.push(json!({"id": id, "old": old, "new": value}));
@@ -84,12 +108,16 @@ pub(super) fn set(
     }
     let board = project.resolve_board(params.get("board").and_then(Value::as_str))?.board;
     let dry_run = params["dry_run"].as_bool() == Some(true);
-    Ok(json!({"set_property": {"board": board, "property": property, "changes": changes, "dry_run": dry_run}}))
+    let changed = changes.len();
+    Ok(json!({
+        "set_property": {"board": board, "property": property, "changes": changes, "dry_run": dry_run},
+        "property_edit": {"matched": matched, "changed": changed, "already_ok": matched - changed, "refused": 0}
+    }))
 }
 
 impl Session {
     /// Set one property over the listed tracks and vias through the shared copper preparation and
-    /// return `{revision, set_property}`. The edit is one undo step; a dry run, an edit that
+    /// return `{revision, set_property, property_edit}`. The edit is one undo step; a dry run, an edit that
     /// changes nothing and a refusal leave revision and history alone.
     pub(crate) fn set_property(&mut self, params: &Value) -> Result<Value, CommandError> {
         let mut job = self.prepare_copper_edit(SET_PROPERTY, params)?;

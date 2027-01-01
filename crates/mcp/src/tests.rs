@@ -615,7 +615,15 @@ fn erc_run_and_report_are_shared_with_mcp() {
     crate::backend::call_session(&mut s, "engine.execute", &json!({"command":"project.rename","params":{"name":"Changed"},"inspect":false})).unwrap();
     assert_eq!(
         call(&mut s, erc::REPORT),
-        json!({"revision":s.revision(),"status":"stale","report_revision":revision,"strict":false,"rerun":erc::RUN,"rerun_params":{"strict":false}})
+        json!({
+            "revision": s.revision(),
+            "status": "stale",
+            "report_revision": revision,
+            "strict": false,
+            "severities": {"lone_global_label": "ignore"},
+            "rerun": erc::RUN,
+            "rerun_params": {"strict": false, "severities": {"lone_global_label": "ignore"}},
+        })
     );
 }
 
@@ -940,6 +948,35 @@ fn erc_label_name_findings_are_visible_without_mcp_inspection() {
     assert!(std::sync::Arc::ptr_eq(&before, &s.snapshot().unwrap()));
     assert_eq!(s.revision(), revision);
     assert_eq!(s.inspect(), inspected, "no undo step or other session-visible change");
+}
+
+/// MCP can raise lone global label severity without inspection, then read the same report;
+/// the shared engine rejects an array instead of the advertised severity object.
+#[test]
+fn erc_lone_global_label_severity_is_shared_with_mcp() {
+    use pcbcraft_engine::{erc, net_labels};
+    let mut s = Session::default();
+    s.apply("project.new", &json!({})).unwrap();
+    let sheet = s.project().unwrap().sheet_target().id();
+    s.apply(net_labels::ADD, &json!({"sheet":sheet,"name":"SPARE","style":"global","x_nm":0,"y_nm":0,"expected_revision":s.revision()})).unwrap();
+    let snapshot = s.snapshot().unwrap();
+    let revision = s.revision();
+    let inspected = s.inspect();
+    let call = |s: &mut Session, command, params| {
+        crate::backend::call_session(s, "engine.execute", &json!({"command":command,"params":params,"inspect":false}))
+    };
+    let ran = call(&mut s, erc::RUN, json!({"severities":{"lone_global_label":"warning"}})).unwrap();
+    let rule = ran["erc_report"]["rules"].as_array().unwrap().iter().find(|entry| entry["rule"] == "label_names").unwrap();
+    let level = &rule["result"]["label_names"]["findings"][0];
+    assert_eq!(level["key"], "lone_global_label/SPARE");
+    assert_eq!(level["severity"], "warning");
+    assert_eq!(call(&mut s, erc::REPORT, json!({})).unwrap(), ran);
+    let refused = call(&mut s, erc::RUN, json!({"severities":["warning"]})).unwrap_err();
+    assert!(refused.message().contains("`severities` must map lone_global_label to ignore, warning or error"));
+    assert_eq!(call(&mut s, erc::REPORT, json!({})).unwrap(), ran);
+    assert!(std::sync::Arc::ptr_eq(&snapshot, &s.snapshot().unwrap()));
+    assert_eq!(s.revision(), revision);
+    assert_eq!(s.inspect(), inspected, "MCP has not added an Undo step");
 }
 
 /// The same public command accepts wire-end identity and returns termination findings even
@@ -5187,7 +5224,7 @@ fn fabrication_recipe_export_writes_captured_headers_through_mcp() {
     let response = call(
         &mut server,
         "execute",
-        json!({"command":pcbcraft_engine::EXPORT_FABRICATION,"params":{"board":board.board,"recipe":recipe},"inspect":false}),
+        json!({"command":pcbcraft_engine::EXPORT_FABRICATION,"params":{"board":board.board,"recipe":recipe,"neutral_net_names":false},"inspect":false}),
     );
     assert_ne!(response["isError"], true, "{response}");
     let result = body(&response);
@@ -5247,6 +5284,122 @@ fn fabrication_recipe_export_writes_captured_headers_through_mcp() {
         json!({"command":pcbcraft_engine::EXPORT_FABRICATION,"params":{"board":board.board,"recipe":"22222222-2222-4222-8222-222222222222"},"inspect":false}),
     );
     assert_eq!(missing["isError"], true, "{missing}");
+    let neutral_recipe = call(
+        &mut server,
+        "execute",
+        json!({"command":pcbcraft_engine::EXPORT_FABRICATION,"params":{"board":board.board,"recipe":recipe,"neutral_net_names":true},"inspect":false}),
+    );
+    assert_eq!(neutral_recipe["isError"], true, "{neutral_recipe}");
+    assert!(neutral_recipe.to_string().contains("neutral_net_names is not supported when running a saved output recipe"), "{neutral_recipe}");
+    assert_eq!(body(&call(&mut server, "inspect_project", json!({}))), before);
+}
+
+/// Positive recipe-free `neutral_net_names: true` export through MCP renames copper `.N` values
+/// to `N1`, `N2`, ... while keeping manifest hashes, origin, drill chart and project state sound;
+/// command discovery explicitly excludes `recipe` when `neutral_net_names` is `true`.
+#[test]
+fn fabrication_neutral_net_names_succeeds_and_discovery_schema_forbids_recipe_combination() {
+    let mut setup = Session::default();
+    setup.apply("project.new", &json!({"create_board":true})).unwrap();
+    setup.apply(pcbcraft_engine::INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":setup.revision()})).unwrap();
+    let project = setup.project().unwrap();
+    let board = project.board_target().unwrap();
+    let outline_layer = project
+        .board_view(board)
+        .unwrap()
+        .layers()
+        .into_iter()
+        .find(|layer| layer.purpose == pcbcraft_engine::board::setup::LayerPurpose::Outline)
+        .unwrap()
+        .id;
+    setup
+        .apply(
+            pcbcraft_engine::ADD_DRAWING,
+            &json!({"board":board.board,"layer":outline_layer,"closed":true,
+                "points":[{"x_nm":0,"y_nm":0},{"x_nm":10_000_000,"y_nm":0},{"x_nm":10_000_000,"y_nm":10_000_000},{"x_nm":0,"y_nm":10_000_000}],
+                "expected_revision":setup.revision()}),
+        )
+        .unwrap();
+    for (idx, name) in ["SIG_B", "SIG_A"].into_iter().enumerate() {
+        let y = (idx as i64) * 5_000_000;
+        setup
+            .apply(
+                pcbcraft_engine::net_labels::ADD,
+                &json!({"name":name,"style":"global","x_nm":-50_000_000,"y_nm":y,"expected_revision":setup.revision()}),
+            )
+            .unwrap();
+        let target = setup.project().unwrap().inspect_net_registry().unwrap()["nets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|net| net["name"] == name)
+            .map(|net| json!({"kind":"derived","anchor":net["anchor"]}))
+            .unwrap();
+        setup
+            .apply(
+                pcbcraft_engine::ADD_VIA,
+                &json!({"at":{"x_nm":(idx as i64 + 1) * 2_000_000,"y_nm":5_000_000},"target":target,"expected_revision":setup.revision()}),
+            )
+            .unwrap();
+    }
+
+    let mut server = Server::new(Box::new(Headless::with_project(setup.snapshot().unwrap())));
+    let described = body(&call(&mut server, "describe_command", json!({"command":pcbcraft_engine::EXPORT_FABRICATION})));
+    assert_eq!(described["params"]["if"], json!({"required":["recipe"]}));
+    assert_eq!(described["params"]["then"], json!({"properties":{"configuration":{"type":"null"}}}));
+    assert_eq!(
+        described["params"]["allOf"],
+        json!([{
+            "if": {"properties": {"neutral_net_names": {"const": true}}, "required": ["neutral_net_names"]},
+            "then": {"properties": {"recipe": false}}
+        }])
+    );
+
+    let before = body(&call(&mut server, "inspect_project", json!({})));
+    let design_resp = call(
+        &mut server,
+        "execute",
+        json!({"command":pcbcraft_engine::EXPORT_FABRICATION,"params":{"board":board.board,"neutral_net_names":false},"inspect":false}),
+    );
+    assert_ne!(design_resp["isError"], true, "{design_resp}");
+    let design = body(&design_resp);
+
+    let neutral_resp = call(
+        &mut server,
+        "execute",
+        json!({"command":pcbcraft_engine::EXPORT_FABRICATION,"params":{"board":board.board,"neutral_net_names":true},"inspect":false}),
+    );
+    assert_ne!(neutral_resp["isError"], true, "{neutral_resp}");
+    let neutral = body(&neutral_resp);
+    assert_eq!(neutral["revision"], before["revision"]);
+    assert!(neutral.get("project").is_none());
+    assert_eq!(neutral["fabrication"]["origin"], design["fabrication"]["origin"]);
+    assert_eq!(neutral["fabrication"]["drill_chart"], design["fabrication"]["drill_chart"]);
+
+    let files = neutral["fabrication"]["files"].as_array().unwrap();
+    let design_files = design["fabrication"]["files"].as_array().unwrap();
+    assert_eq!(files.len(), design_files.len());
+    let manifest_files = neutral["fabrication"]["manifest"]["files"].as_array().unwrap();
+    let design_manifest_files = design["fabrication"]["manifest"]["files"].as_array().unwrap();
+    assert_eq!(manifest_files.len(), files.len());
+    for ((file, entry), design_entry) in files.iter().zip(manifest_files).zip(design_manifest_files) {
+        let name = file["name"].as_str().unwrap();
+        let contents = file["contents"].as_str().unwrap();
+        assert_eq!(entry["name"], name);
+        assert_eq!(entry["size_bytes"], contents.len());
+        if name.ends_with(".gbr") && contents.contains("%TF.FileFunction,Copper,") {
+            assert_ne!(entry["sha256"], design_entry["sha256"], "neutral copper hash should reflect renamed .N fields");
+        } else {
+            assert_eq!(entry["sha256"], design_entry["sha256"], "non-copper output {name} must stay byte-identical");
+        }
+    }
+    let expected = setup.execute(pcbcraft_engine::EXPORT_FABRICATION, &json!({"board":board.board,"neutral_net_names":true})).unwrap();
+    assert_eq!(neutral["fabrication"], expected["fabrication"]);
+
+    let copper_text: String =
+        files.iter().filter(|f| f["name"].as_str().unwrap().ends_with(".gbr")).map(|f| f["contents"].as_str().unwrap()).collect();
+    assert!(copper_text.contains("%TO.N,N1*%\n") && copper_text.contains("%TO.N,N2*%\n"));
+    assert!(!copper_text.contains("%TO.N,SIG_A*%\n") && !copper_text.contains("%TO.N,SIG_B*%\n"));
     assert_eq!(body(&call(&mut server, "inspect_project", json!({}))), before);
 }
 
@@ -7030,6 +7183,42 @@ fn copper_lock_commands_and_protected_edits_share_mcp_inspection() {
     }
     let undone = body(&call(&mut server, "execute", json!({"command":"edit.undo","params":{}})));
     assert_eq!(undone["project"]["boards"][0]["tracks"][0]["locked"], false);
+}
+
+/// The headless MCP adapter preserves the part report with inspection disabled,
+/// including an empty preview and stale/unknown-target refusals without an edit.
+#[test]
+fn unroute_part_retains_its_report_with_inspection_disabled() {
+    let mut setup = Session::default();
+    setup.apply("project.new", &json!({"create_board":true})).unwrap();
+    setup.apply(pcbcraft_engine::PLACE_RESISTOR, &json!({"x_nm":0,"y_nm":0,"expected_revision":setup.revision()})).unwrap();
+    let symbol = setup.project().unwrap().symbols()[0].id();
+    setup
+        .apply(
+            pcbcraft_engine::PLACE_FOOTPRINT,
+            &json!({"symbol":symbol,"definition":"resistor-0402","mapping":{"1":"1","2":"2"},
+        "x_nm":0,"y_nm":0,"expected_revision":setup.revision()}),
+        )
+        .unwrap();
+    let project = setup.snapshot().unwrap();
+    let board = project.board_target().unwrap();
+    let footprint = project.board_view(board).unwrap().footprint_ids().next().unwrap();
+    let mut server = Server::new(Box::new(Headless::with_project(project)));
+    let before = body(&call(&mut server, "inspect_project", json!({})));
+    let mut request = json!({"command":pcbcraft_engine::UNROUTE_PART,"inspect":false,"params":{
+        "board":board.board,"footprint":footprint,"expected_revision":before["revision"],"dry_run":true}});
+    let report = body(&call(&mut server, "execute", request.clone()));
+    assert_eq!(
+        report,
+        json!({"revision":before["revision"],"footprint":footprint,"dry_run":true,"removed_by_net":[],"kept_by_net":[],"lock_blocked":[]})
+    );
+    request["params"]["footprint"] = json!("footprint-999");
+    let missing = call(&mut server, "execute", request.clone());
+    assert_eq!(missing["structuredContent"]["error"]["code"], "not_found");
+    request["params"]["expected_revision"] = json!(before["revision"].as_u64().unwrap() + 1);
+    let stale = call(&mut server, "execute", request);
+    assert_eq!(stale["structuredContent"]["error"]["code"], "stale_revision");
+    assert_eq!(body(&call(&mut server, "inspect_project", json!({}))), before);
 }
 
 /// Suppressing project inspection must not discard the command's own dry-run report.

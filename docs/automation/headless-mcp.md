@@ -114,6 +114,24 @@ report without changing copper, revision or undo. A stale revision returns `stal
 [Unroute one connection](../pcb/unroute.md#unroute-one-connection) for the
 behavior and other refusal cases.
 
+`pcb.unroute_part` takes `board`, `expected_revision` and one `footprint` ID.
+It returns `revision`, `dry_run`, `footprint`, `removed_by_net`, `kept_by_net`,
+and `lock_blocked` even with `inspect: false`. Each nonempty net group in
+`removed_by_net` and `kept_by_net` has a snapshot-local `net` index, a nullable
+display `name`, and sorted `tracks` and `vias` UUID lists for the islands
+reached from the footprint's assigned pads (unrelated islands are left
+untouched and omitted). Islands with overlapping pads or conflicting net
+intent are kept and reported once in `kept_by_net` under the first selected
+pad's net. The index is not a saved net identity. When a lock
+prevents fully detaching one or more selected pads, `lock_blocked` lists each
+affected group with its `net`, nullable `name`, selected `pads`, blocking
+`locked_tracks` and `locked_vias`, and any other `connected_pads` still joined
+to them. Set `dry_run: true` to preview the same `removed_by_net`, `kept_by_net` and `lock_blocked` without changing copper, revision, or Undo history.
+An unknown footprint returns `not_found`. If the compact JSON report with
+`dry_run: false` (excluding `revision`) exceeds 15 MiB, both preview and apply
+return `cap_exceeded` before any edit, headless or live.
+See [Unroute a part](../pcb/unroute.md#unroute-a-part) for preservation rules.
+
 `pcb.escape_pads` takes `board`, `expected_revision` and an ordered list of
 `pads`. It returns `escape.escaped` with `exit_layer`, `endpoint` and track
 geometry, and `escape.refused` with reasons, even with inspection disabled.
@@ -633,6 +651,9 @@ To start the MCP server from the repository root, run
 `cargo run --locked -p pcbcraft-cli -- mcp`. To connect an MCP client, point it
 at `pcbcraft-cli mcp`. Pass
 `--project path/to/project.json` (or a folder or `.pc`) after `mcp` to start with a saved snapshot.
+Pass `--library path/to/library` to load a native library folder beside the
+bundled libraries, and repeat it for each folder; see
+[library folders](#load-library-folders).
 Set `PCBCRAFT_MCP_TIMING=<file>` to record opt-in per-phase call timing as JSON
 Lines, and run `pcbcraft-cli timing-summary <file>` to print the per-run
 summary ([per-phase call timing](../mcp.md#per-phase-call-timing)). The
@@ -655,6 +676,29 @@ unavailable states at a captured revision; see [pin/pad correspondence](../forma
 for qualified addresses and the versioned response. `cross_probe` retains its
 singular compatibility response.
 
+### Load library folders
+
+A headless session starts with the bundled libraries and does not read the
+libraries added in the desktop app. Name each native library folder it needs:
+
+```sh
+pcbcraft-cli mcp --project path/to/project.pc --library path/to/my-library
+```
+
+The folder's items can be searched and placed like those from
+`library.load_source`, and `library.list_sources` lists it as `native-1`,
+`native-2` and so on, in the order given. Unlike `library.load_source`, which
+takes document text, the folder also supplies the 3D model files in its
+`models/assets/`, which [`pcb.export_step`](#board-assembly-step) and embedding
+need. The option works with `--read-only`, and never writes to the folder. It
+cannot be combined with `--connect`, `--connection-file` or `--recovery`: an open
+editor uses its own libraries.
+
+A folder that is missing, is not a library or conflicts with another named folder
+or a bundled library stops startup with status 1 and the reason on stderr. An item file
+that cannot be read is a warning on stderr and a problem in `library.list_sources`.
+Library documents are read once at startup; restart the session after changing them.
+
 ### Set one property on many objects
 
 `pcb.set_property` sets one `property` to one `value` on every track and via in `ids`,
@@ -670,12 +714,26 @@ in one undo step. `ids` lists 1 to 65536 unique UUIDs from
 
 ```json
 {"command": "pcb.set_property", "params": {"ids": ["<track>", "<track>"],
-  "property": "width_nm", "value": 400000, "dry_run": true, "expected_revision": 12}}
+  "property": "width_nm", "value": 400000, "max_objects": 2, "dry_run": true, "expected_revision": 12}}
 ```
 
-The result is `revision` plus `set_property`: `board`, `property`, `dry_run` and
-`changes`, with the `id`, `old` and `new` value of each object that changes. Objects
-that already have the value are left out, and an edit that changes nothing adds no
+Use `max_objects` (optional, integer 0 to 65536) to limit the **whole selection**,
+not just the objects that would change. Omitting it leaves the 65536-ID limit.
+Once the IDs and their properties are resolved, exceeding the limit refuses the
+edit before resizing or locking anything. For example, a limit of 1 on the two
+tracks above returns `cap_exceeded` with these `details`:
+
+```json
+{"matched": 2, "changed": 0, "already_ok": 0, "refused": 2, "max_objects": 1}
+```
+
+On success, preview and apply return `revision`, `set_property` and `property_edit`,
+even with `inspect: false`. `set_property` contains `board`, `property`, `dry_run`
+and `changes`, with the `id`, `old` and `new` value of each object that changes.
+`property_edit` counts the objects selected (`matched`), those that would change
+or did change (`changed`), those already at the value (`already_ok`), and
+`refused` (zero). If one track already has that width, the counts are 2, 1, 1
+and 0. Repeat the edit at the new revision and `changed` is zero, with no new
 revision or undo step.
 
 The edit is refused whole, with nothing changed, if an ID is unknown or repeated, an
@@ -1240,14 +1298,21 @@ editor contracts; headless project sessions do not host authoring documents.
 
 ### Net changes from schematic moves
 
-`schematic.move_items`, `schematic.mirror_items`, `schematic.move_symbol`,
-`schematic.rotate_symbol` and `schematic.mirror_symbol` add `net_changes` to their
+`schematic.move_items`, `schematic.rotate_items`, `schematic.mirror_items`,
+`schematic.move_symbol`, `schematic.rotate_symbol` and `schematic.mirror_symbol` add `net_changes` to their
 result, also with `inspect: false`. A move keeps its connections by default, but
 some edits still change nets: `disconnect: true` leaves unselected wiring behind, so a
 label moved that way leaves its net, and a symbol moved onto another pin joins that
-net. A connected grab that would pull a selected label off an unselected wire is
-refused (select the wire too), and so is its dry run. The report compares the
-project before and after the edit:
+net. A connected grab that would pull a selected net label or hierarchical label off an
+unselected wire is refused (select the wire too), and so is its dry run. So is one that
+takes such a label off a pin it sits on and leaves the two on different nets (select the
+part or sheet symbol too). A group rotation or mirror refuses both cases too.
+A connected move takes along
+an unselected net label or hierarchical label that touches only the moved part's pins. When
+something else holds the label, or the part is rotated or mirrored, the label stays and the
+pin gains a wire back to it, routed clear of other nets; the edit is refused when there is
+no clear route. That wire is removed when the pin returns to the
+label, unless its route was changed by hand. The report compares the project before and after the edit:
 
 ```json
 {"net_changes": {
@@ -1290,7 +1355,8 @@ stay unchanged. A dry run allocates IDs only for its plan, so an `added` ID (and
 `successors` entry naming it) differs from the one the edit later allocates. The
 live editor answers the same report.
 
-In `items` for `schematic.move_items` and `schematic.mirror_items`, every list is
+In `items` for `schematic.move_items`, `schematic.rotate_items` and
+`schematic.mirror_items`, every list is
 optional and defaults to empty, so `{"net_labels": ["net-label-4"]}` moves one label.
 Other commands that take `items` still require `symbols` and `wires`.
 
@@ -1423,7 +1489,9 @@ On Windows, reopen the session after moving the project; export refuses a
 missing or replaced project directory.
 `include_components` (default `true`), `include_copper` (default `false`) and
 `exclude_dnp` (default `false`) choose what the file holds, and `board` names a
-board when the project has several. `origin_nm` (default `[0, 0, 0]`) gives the
+board when the project has several. Supply `variant` (exact name or UUID) for
+only that build's fitted parts and substituted models; omit it for Base. Unknown
+builds are refused by name. `origin_nm` (default `[0, 0, 0]`) gives the
 board/1 point `[x, y, z]` in nanometres that maps to STEP zero. Parts are named
 by reference designator (disambiguated as occurrence names on collisions or
 reserved names). The result lists `components` (each with its generated
@@ -1431,7 +1499,9 @@ occurrence name in `reference` and placement ID in `footprint`), `excluded` and
 `unbound` parts, `copper_layers`, `origin_nm`, `thickness_nm`, `bytes` and
 `path`. A board without an outline or a declared
 finished thickness is refused with `unavailable` and the reason; a read-only
-session refuses the command with `out_of_scope`. See
+session refuses the command with `out_of_scope`. Parts whose models come from your
+own library are `unbound` unless the session was started with that
+[library folder](#load-library-folders). See
 [Board assembly STEP export](../pcb/step-export.md).
 
 ## Ordered batches
@@ -1485,8 +1555,10 @@ this release; live editor sessions do not list it and return `unavailable`).
   Each step's `result` (or `error`) is capped at 4 KiB (`4096` bytes) and the
   compact JSON encoding of the MCP tool result at 256 KiB (`262144` bytes), including
   escaped text, warnings and any structured copy, excluding the JSON-RPC wrapper.
-  Oversized step results become `{"truncated": true, "bytes": N}`. To fit the total,
-  later results are shortened first, without dropping step or commit status. If the
+  Oversized step results become `{"truncated": true, "bytes": N}`. For
+  `pcb.set_property`, the marker also keeps `property_edit` counts even when the
+  list of changes does not fit. To fit the total, later results are shortened
+  first, without dropping step or commit status. If the
   warnings still do not fit, both warning lists contain one `{"truncated": true,
   "count": N}` entry giving the original warning count. If non-step fields, error
   messages, error details or step lists still exceed 256 KiB (for example from a

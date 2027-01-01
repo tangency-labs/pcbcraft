@@ -310,6 +310,29 @@ samples and enforces no wall-clock threshold; running this gate in three-platfor
 CI (Linux, Windows and macOS) on dedicated hardware is a maintainer decision
 tracked under #237.
 
+### Parallel DRC and connectivity scaling
+
+Native synchronous DRC (`pcb.check_design`) and board connectivity (`BoardView::copper`,
+`BoardView::ratsnest`) use scoped worker threads on sufficiently large inputs;
+WebAssembly uses one worker. Results retain canonical order for every worker count.
+
+`board_perf parallel` alternates 1-worker and N-worker runs on the same saved
+artifact, comparing DRC JSON, exact fill worker payloads, and copper/ratsnest results outside the timed work:
+
+```sh
+target/release/examples/board_perf generate envelope-pour-v1 HEAD target/envelope-pour.json
+target/release/examples/board_perf parallel target/envelope-pour.json target/native-env.json 5 8 target/envelope-parallel.json
+```
+
+The reported p50/p95 ratios are measurements on the named host, not CI gates.
+The 4x reference target applies to `envelope-v1` and `envelope-pour-v1` runs requesting
+eight workers on hosts with at least eight available logical cores. The latter adds
+one 4 × 3 mm copper zone crossing the routed grid. Each cold pour uses an independent
+fresh decode of identical bytes, excluding decode and comparison time. Copper and
+ratsnest connectivity run before warming the fill cache so both arms measure island
+construction rather than cloning cached fill; DRC uses a warm fill for both arms.
+Unzoned fixtures omit the pour ratio rather than timing a no-op.
+
 ## Property-edit service-time diagnostic
 
 `property_edit_perf` in `pcbcraft-engine` measures synchronous shared property

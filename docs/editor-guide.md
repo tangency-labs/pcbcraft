@@ -515,7 +515,10 @@ pins connects it to the preserved wire ends.
 With multiple items selected, **M** moves the selection while disconnecting contacts
 to unselected objects. Selected symbols, wire routes, named-net labels, buses and
 bus entries move together; connections within the selection remain intact, and
-no-connect markers follow their selected owners. Unselected wires stay in place. **G** grabs the group
+no-connect markers follow their selected owners. Unselected wires stay in place.
+Wherever a selected pin, hierarchical label or sheet pin lands exactly on a wire end
+or wire, it joins that wire, so moving a group back onto the wire ends it left
+reconnects it; see [hierarchical sheets](schematic/hierarchical-sheets.md). **G** grabs the group
 while keeping external wires connected, as ordinary group dragging does. Click to
 place, or press **Esc** or right-click to cancel; placement is one undo step.
 A wire that stretches keeps any unselected label or power pin along its route: the
@@ -578,8 +581,11 @@ polarity and do-not-populate are not checked; use **Show** to navigate to an ope
 ERC warns when local, global or power-symbol names differ only in case (for example `CLK`
 and `clk`) or when local and global labels use the same exact spelling (excluding power
 symbols). Both warnings compare names across sheets after resolving variables, even on
-separate nets, and exclude bus labels and hierarchical labels. **Show** selects the first
-listed label or power symbol. The check does not join or rename nets.
+separate nets, and exclude bus labels and hierarchical labels. To report a global label
+with no same-name global label or power symbol, set **Lone global label** to
+**Warning** or **Error** and choose **Run again** (default **Ignore**; the choice
+is not saved in the project). **Show** selects the first listed label or power
+symbol. The check does not join or rename nets.
 **Waive…** [accepts a finding with a reason](schematic/erc-waivers.md), which takes it out of the count.
 Choose **Show** to navigate to a no-connect, unmatched label or pin-conflict finding.
 **Show pin conflict** opens the sheet and centers on the first participating pin, sheet pin
@@ -641,9 +647,10 @@ Its old contacts stay disconnected during departure. Once pulled clear,
 dropping it back onto those contacts reconnects them, including within the same drag.
 Ordinary drags of connected segments still anchor pins and shared junctions.
 **Delete Segment** removes just that leg,
-and **Delete Wire** the whole route. Hovering a row previews what it changes. An unconnected wire end shows a small square, a
-point where three or more wires meet shows a dot sized to the connected wire. Two wires meeting
-end to end read as one line. Agents use `schematic.slice_wire`, `schematic.break_wire` and
+and **Delete Wire** the whole route. Hovering a row previews what it changes. An unconnected wire end shows a small square.
+A junction dot appears where three or more connections meet. A pin counts as one connection,
+so two wires attached to the same pin show a dot. Away from a pin, two wires meeting end to
+end read as one line. Agents use `schematic.slice_wire`, `schematic.break_wire` and
 `schematic.delete_wire_segment` with a point on the wire.
 
 To connect two wires where they cross, select both (click one, Shift-click the other),
@@ -673,7 +680,8 @@ ordinary geometry-only commands omit it. A leg or corner move (`schematic.move_w
 them on purpose. These commands are available in
 headless MCP and through the live desktop connection.
 
-Right-click a junction dot, or a wire leg that ends at a junction where two or more wire
+A dot at a pin does not create a separate junction for **Detach Branch…**.
+Right-click a wire junction away from a pin, or a wire leg that ends at a junction where two or more wire
 ends meet, for **Detach Branch…** (if both ends of the leg qualify, the nearer junction is
 used). If an overlapping wire opens a different menu at the dot, right-click an exposed
 leg of the junction instead. Hovering the row highlights the leg and marks the end that will come free. The
@@ -811,7 +819,7 @@ not pick the label, so it shows no hint either. A box that
 selects some objects or a click on empty canvas shows no hint; the next click or
 box, starting a tool or paste, and any filter change clear it. The hint covers selection only: Pins and Pads are never
 named because a click on them inspects, a click that starts a wire from a pin
-shows none, and boxes never name Sheets because boxes do not select sheets. Turning a category off clears its edit selection and cancels
+shows none. Turning a category off clears its edit selection and cancels
 unfinished gestures; explicit placement and drawing tools remain available.
 Each view retains its filters through workspace changes, splitting and detach/dock,
 and saved arrangements keep them in local application settings. The card's
@@ -1030,12 +1038,34 @@ project migrates it on the next save. Authored wire routes use format 3. Footpri
 
 With no placement or wiring tool active, **left-drag empty canvas** or **right-drag**
 to select a group. Left-to-right draws a solid **Window** box and selects fully
-enclosed symbol bodies, wire paths and named-net anchors (including power and ground); right-to-left draws a dashed **Crossing**
+enclosed symbol bodies, wire paths, named-net anchors (including power and ground),
+hierarchical labels, sheet pins and hierarchical sheet symbols whose whole outline is inside; right-to-left draws a dashed **Crossing**
 box and selects touched objects. The box shows the hit count. **Shift** adds to
-selection and **Ctrl** toggles items, with either boxes or individual clicks.
+selection and **Ctrl** toggles items, with either boxes or individual clicks;
+this includes sheet symbols, hierarchical labels and sheet pins, and one of them
+picked alone by a plain click joins the next Shift or Ctrl click or box. The
+**Sheets** selection filter governs sheet symbols and sheet pins in boxes, clicks
+and **Select All**, and the **Labels** filter governs hierarchical labels. A box
+that selects a sheet symbol takes its pins with it.
 Drag a selected member to move the group, or press **Delete** to remove it;
 each operation is one undo step. Connected pins on unselected components stay
-attached. **Esc** cancels a drag or clears selection, and a stationary right-click
+attached. A selected sheet symbol moves with its pins, and wires on those pins
+follow as they follow symbol pins; **M** cuts them free instead, as it does for
+symbols. Deleting it removes the wires on its pins and keeps its child as a
+root sheet, as **Remove Sheet Symbol** does, and **Copy** or **Cut** takes it with its
+child sheet. A selected sheet pin moves to the grid point on its sheet outline
+nearest where the group takes it, as a pin drag does, and stays on the outline;
+**Delete** keeps it, since it belongs to its child label. A selected hierarchical
+label moves like a net label, and **Delete** removes it with its pin on the parent
+sheet, as **Delete Hierarchical Label** does; see
+[hierarchical sheets](schematic/hierarchical-sheets.md). **R** turns the group a
+quarter turn counterclockwise and **X** or **Y** mirrors it, each about the group's
+grid-snapped center as one undo step; the ribbon's **Move**, **Rotate**, **Mirror X**
+and **Mirror Y** buttons do the same for a selection of two or more items. Labels
+turn or flip their facing with the group, and pins land back on their sheet outline,
+as in a move. Rotating and mirroring refuse a selection that holds a sheet symbol,
+and **Move to New Sheet** refuses one that holds a sheet symbol, hierarchical label
+or sheet pin. **Esc** cancels a drag or clears selection, and a stationary right-click
 still opens the context menu. Selection alone does not modify the project.
 
 Scroll to zoom or drag with the middle mouse button to pan. Use **Fit** to bring
@@ -1549,6 +1579,9 @@ or press **Enter** to finish at the last clicked vertex.
 
 Near the horizontal or vertical line through the centre of the nearest visible pad the route can end
 on, the pointer moves onto that line and the line is shown dashed, so the last run enters the pad straight.
+Near a pad turned at an angle, such as on a part placed at 45°, the lines along and across that pad
+work the same way, and so do those of the turned pad a route started on until its first point is placed.
+Where a line of each crosses near the pointer, the pointer moves to the crossing.
 This works for a route started on a pad. Hold **Ctrl**, or turn **Snap to grid**
 off, to place a point freely.
 
@@ -1637,6 +1670,15 @@ other violations are errors. The overall counts and board status include both,
 even when no findings match. **Details** shows the checked revision, rule values and
 overall breakdown. Collapse **Finding filters** to give the list more room.
 
+Active findings start expanded in groups by kind. Each heading shows the severity
+and matching count across pages. A split group repeats its heading on each page,
+for example **Clearance · Error · 3 on this page of 8 matches**. Click the heading
+or tab to it and press **Enter** or **Space** to fold or unfold that kind. **Collapse
+all** and **Expand all** affect every matching kind, even on other pages. Folding
+hides rows without changing the selection, markers, totals or separate waiver lists.
+This board view remembers folds across filters, paging and reruns; they aren't
+saved with the project.
+
 By default DRC opens on the right, or below the board in a narrow workspace.
 Drag the divider to resize it. Use **DRC position** to dock on either side or float
 the card instead. Collapse and expand the card to reclaim space without resetting
@@ -1645,7 +1687,9 @@ the filters, selected row or list scroll position.
 **Next** (**F3**) and **Previous** (**Shift+F3**) select and frame matches just like
 a click. In a browser use **F8** and **Shift+F8**. Change **Next finding** and
 **Previous finding** under Board in the shortcut settings. The position counts
-across pages, wrapping from the last match to the first and vice versa.
+across pages, wrapping from the last match to the first and vice versa. Stepping
+includes folded findings. Stepping and restoring a selection on rerun open the
+target group and scroll to the row. You can fold it again without losing your place.
 
 When there are more, a row above the list shows the listed range and the total, such
 as "1001–2000 of 2500 findings", with **Previous page** and **Next page** (live
@@ -1766,6 +1810,19 @@ that equal `N/C` or begin with `N/C:` gain one `N/C:` prefix in Gerber only.
 These attributes change neither the plotted geometry nor the saved board. They describe
 intent, not verification of connectivity. Layer exports include the actual net and pin
 names; review what you are sharing before sending files to a fabricator.
+
+In Output Setup, select **Replace Gerber net names** for a one-off ZIP from the
+displayed configuration, or call `pcb.export_fabrication` with `neutral_net_names: true`.
+The option defaults to off and is not saved in recipes. **Publish as folder…**
+is disabled while it is selected because folders use saved recipes. The manifest records
+`neutral_net_names: true` without the mapping. A separate IPC-D-356A test netlist
+still uses design names, and Output Setup warns when both options are checked. Each distinct net name on the
+board's copper is then written as `N1`, `N2`, ... in ascending order of the
+design names, compared by Unicode code point, so the same board always gives the
+same neutral names. Only the `.N` values change: empty `.N` stays empty, copper
+without `.N` stays without it, and geometry, aperture functions, `.C` and `.P` are
+identical to the design export. Reference designators and pin numbers are still
+included.
 
 For pads exported on a layer, round pads use standard circular (`C`) flashes.
 Rectangular (`R`) and obround (`O`) flashes require library-pad and placement rotations

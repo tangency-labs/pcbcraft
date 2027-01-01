@@ -341,6 +341,11 @@
   unknown, and the read-only report is identical headless and live for requests within live MCP's
   64 KiB first-frame limit (larger charts run headless on a saved copy rather than splitting the
   chart); see [Track current capacity](../pcb/track-capacity.md).
+- `pcb.analyze_current_necks` scans every net with authored current intent and reports routed
+  tracks, arcs, entered pads and filled zones narrower than the IPC-2221A width that intent
+  requires, with actual and required widths. Conflicts, split nets, unavailable fill and unknown
+  thickness are statuses, never passes; vias are named as not checked; see
+  [Current necks](../pcb/track-capacity.md#current-necks).
 - `pcb.inspect_region` lists the footprints, pads, tracks, arcs, vias and zones of one board that
   meet a rectangle, optionally on one copper layer, in pages bounded by records and bytes whose
   continuations are tied to one revision; see
@@ -519,11 +524,14 @@
 
 - [Pad-to-pad unroute](../pcb/unroute.md#unroute-one-connection) via shared headless/live MCP
   commands: preview or remove one routed arm without dropping connections between the other pads.
+- [Part unroute](../pcb/unroute.md#unroute-a-part) via shared headless/live MCP: preview or
+  remove the eligible routed arms of one placed footprint without breaking retained paths,
+  reporting removed and kept copper by net and any lock-blocked pads.
 - Lock protection and one-step Undo.
 
 ### Remaining scope
 
-- No canvas tool, net-wide or part-wide removal.
+- No canvas tool or net-wide removal.
 
 ## Pin/pad correspondence
 
@@ -613,7 +621,8 @@
 - **File → Export STEP…**, `pcbcraft-cli export-step` and headless MCP `pcb.export_step` write
   the [board assembly as STEP](../pcb/step-export.md): the board solid, each placed footprint's
   bound model named by reference designator and, optionally, the outer copper. Do-not-populate
-  parts can be left out; parts without a readable model are listed. A board without an outline
+  parts can be left out; parts without a readable model are listed. The CLI and headless MCP read
+  models from your own library folders with `--library`. A board without an outline
   is refused, and the same project gives the same bytes.
 
 ### Remaining scope

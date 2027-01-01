@@ -351,8 +351,9 @@ fn template_rejects_project_fields_bad_slots_and_invalid_limits() {
     assert_eq!(bare["template"], json!({"format":TEMPLATE_FORMAT,"net_classes":[],"scoped_rules":[]}));
 }
 
-/// A project whose full rule set exceeds 1 MiB (due to UUIDs and names) can still export a
-/// template when the template itself fits within 1 MiB, while ordinary export still refuses it.
+/// A project whose full rule set exceeds 1 MiB (due to pretty JSON overhead) can still export a
+/// template and round-trip CSV when each stays within 1 MiB, while ordinary JSON export and
+/// oversized CSV export are still refused.
 #[test]
 fn template_exports_when_rule_set_exceeds_limit_but_template_fits() {
     let mut session = empty();
@@ -360,6 +361,7 @@ fn template_exports_when_rule_set_exceeds_limit_but_template_fits() {
         let name = format!("Net{index}");
         edit(&mut session, crate::net_labels::ADD, json!({"name":name,"style":"local","x_nm":index * 2_540_000,"y_nm":0})).unwrap();
     }
+    let base_snapshot = session.snapshot().unwrap();
     let nets: Vec<Uuid> = session
         .project()
         .unwrap()
@@ -380,6 +382,30 @@ fn template_exports_when_rule_set_exceeds_limit_but_template_fits() {
     let decoded = RuleTemplate::decode(&template_bytes).unwrap();
     assert!(decoded.encode().unwrap().len() <= MAX_BYTES);
     assert_eq!(reply["template"]["scoped_rules"].as_array().unwrap().len(), 81);
+
+    // The same 81-rule board stays well below 1 MiB in CSV, so export, decode, preview and
+    // re-import must all succeed while ordinary JSON export stays refused.
+    let csv_reply = session.execute(EXPORT_CSV, &json!({"name":"Oversized"})).unwrap();
+    let csv = csv_reply["csv"].as_str().unwrap().to_owned();
+    assert!(csv.len() <= MAX_BYTES);
+    let csv_doc = RuleCsvDocument::decode(csv.as_bytes()).unwrap();
+    assert_eq!(csv_doc.encode().unwrap(), csv);
+    assert_eq!(csv_doc.rule_set.scoped_rules.as_ref().unwrap().len(), 81);
+
+    let mut dst = Session::default();
+    dst.open_snapshot(base_snapshot);
+    let review = dst.execute(PREVIEW_CSV, &json!({"csv":csv})).unwrap();
+    assert_eq!((&review["unresolved"], &review["errors"]), (&json!([]), &json!([])));
+    assert!(review["acceptance"].is_string(), "{review}");
+    edit(&mut dst, IMPORT_CSV, json!({"csv":csv,"acceptance":review["acceptance"]})).unwrap();
+    assert_eq!(dst.project().unwrap().design_rules().len(), 81);
+
+    // Adding enough rules to push the canonical CSV past 1 MiB is still refused on CSV export.
+    for index in 81..111 {
+        rule(&mut session, &format!("Rule {index}"), json!({"nets":nets}));
+    }
+    let csv_err = session.execute(EXPORT_CSV, &json!({"name":"Oversized"})).unwrap_err();
+    assert!(matches!(csv_err, CommandError::InvalidParams(ref msg) if msg.contains("1 MiB")), "{csv_err}");
 }
 
 /// Importing the same file again matches every record and adds no undo step.
@@ -1410,4 +1436,426 @@ fn diff_keeps_unlisted_class_references_apart_from_classes_paired_by_name() {
     let found = compare(&before, &document(new, json!({new:400_000}), &[new, old], &[new]));
     assert_eq!(found, [row(&Value::Null, run)]);
     assert_eq!(compare(&before, &document(new, json!({new:400_000}), &[new], &[new, old])), [scope(&[new, old])]);
+}
+
+/// Add a named local net label and return its label object ID and persistent net UUID.
+fn add_net(session: &mut Session, name: &str, x_nm: i64) -> (String, Uuid) {
+    edit(session, crate::net_labels::ADD, json!({"name":name,"style":"local","x_nm":x_nm,"y_nm":0})).unwrap();
+    let label_id = session.project().unwrap().net_labels().last().unwrap().object_id();
+    let registry = session.project().unwrap().inspect_net_registry().unwrap();
+    let net = registry["nets"].as_array().unwrap().iter().find(|net| net["name"] == name).unwrap();
+    (label_id, Uuid::parse_str(net["id"].as_str().unwrap()).unwrap())
+}
+
+/// Assign a persistent net to an exact set of class UUIDs.
+fn bind_net(session: &mut Session, net: Uuid, classes: &[Uuid]) {
+    let project = session.project().unwrap();
+    let target = json!({"kind":"persistent","project":project.id(),"scope":project.net_scope(),"net":net});
+    edit(session, nets::SET_CLASSES, json!({"target":target,"classes":classes})).unwrap();
+}
+
+/// Active class UUIDs bound to `net`.
+fn net_class_ids(session: &Session, net: Uuid) -> BTreeSet<Uuid> {
+    session.project().unwrap().net_registry.record(net).unwrap().class_bindings.iter().map(|binding| binding.class).collect()
+}
+
+/// Exporting a full board rule set and active class memberships to CSV and importing into another
+/// board reproduces all rules, classes, scoped rules and memberships in one Undo step, preserves
+/// RFC 4180 / CWE-1236 formula-guarded names losslessly, and turns a repeat import into a no-op.
+#[test]
+fn csv_round_trip_exports_and_imports_rules_and_class_memberships() {
+    let mut src = source();
+    // Add an empty class with formula-like punctuation and a drill limit on board + class.
+    let guarded_name = "=Power, \"HV\"";
+    let hv = class(&mut src, guarded_name, json!({"min_plated_drill_nm":200_000}));
+    let empty_class = class(&mut src, "Empty", json!({}));
+    let mut values = saved(&src).values;
+    values.min_plated_drill_nm = 250_000;
+    let extra = json!({
+        "hole_spacing":{"hole_to_hole_nm":250_000,"hole_to_copper_nm":300_000},
+        "solder_mask":{"min_mask_sliver_nm":100_000},
+        "parallel_runs":saved(&src).parallel_runs
+    });
+    set_board(&mut src, values, extra);
+
+    let (_, src_net_a) = add_net(&mut src, "VIN", 0);
+    let (_, src_net_b) = add_net(&mut src, "CLK", 25_400_000);
+    let src_power = named(&src, "Power").id;
+    let src_signal = named(&src, "Signal").id;
+    bind_net(&mut src, src_net_a, &[src_power, hv]);
+    bind_net(&mut src, src_net_b, &[src_signal, empty_class]);
+    let src_board = board(&src);
+    rule(&mut src, "Clock net", json!({"boards":[src_board],"nets":[src_net_b]}));
+
+    let reply = src.execute(EXPORT_CSV, &json!({"name":"=Shared, \"CSV\""})).unwrap();
+    let csv = reply["csv"].as_str().unwrap().to_owned();
+    assert!(csv.ends_with("\r\n"));
+    // Formula-like names are guarded on export with a leading apostrophe.
+    assert!(csv.contains("\"'=Power, \"\"HV\"\"\""), "{csv}");
+    assert!(csv.contains("\"'=Shared, \"\"CSV\"\"\""), "{csv}");
+
+    // Canonical decode + re-encode is byte-for-byte identical, and also accepts UTF-8 BOM + LF.
+    let decoded = RuleCsvDocument::decode(csv.as_bytes()).unwrap();
+    assert_eq!(decoded.encode().unwrap(), csv);
+    let bom_lf = format!("\u{feff}{}", csv.replace("\r\n", "\n"));
+    assert_eq!(RuleCsvDocument::decode(bom_lf.as_bytes()).unwrap(), decoded);
+
+    // Prepare a target project with its own active nets and one pre-existing class matched by name.
+    let mut dst = empty();
+    let (_, dst_net_a) = add_net(&mut dst, "VIN", 0);
+    let (_, dst_net_b) = add_net(&mut dst, "CLK", 25_400_000);
+    let dst_power = class(&mut dst, "Power", json!({"clearance_nm":200_000}));
+    let before_snapshot = dst.snapshot().unwrap();
+    let before_rev = dst.revision();
+
+    // Retarget persistent net IDs in the CSV to the destination project's active nets.
+    let csv_for_dst = csv.replace(&src_net_a.to_string(), &dst_net_a.to_string()).replace(&src_net_b.to_string(), &dst_net_b.to_string());
+
+    // Dry-run preview mutates nothing and returns a valid acceptance digest.
+    let review = dst.execute(PREVIEW_CSV, &json!({"csv":csv_for_dst})).unwrap();
+    assert_eq!(dst.revision(), before_rev);
+    assert!(Arc::ptr_eq(&dst.snapshot().unwrap(), &before_snapshot));
+    assert_eq!((&review["unresolved"], &review["errors"]), (&json!([]), &json!([])));
+    assert!(review["acceptance"].is_string(), "{review}");
+    assert!(review["rows"].as_array().unwrap().iter().any(|row| row["section"] == "class_memberships" && row["change"] == "added"));
+
+    // Import applies everything in one Undo step.
+    edit(&mut dst, IMPORT_CSV, json!({"csv":csv_for_dst,"acceptance":review["acceptance"]})).unwrap();
+    assert_eq!(dst.revision(), before_rev + 1);
+    assert_eq!(saved(&dst).values, saved(&src).values);
+    assert_eq!(saved(&dst).hole_spacing, saved(&src).hole_spacing);
+    assert_eq!(saved(&dst).solder_mask, saved(&src).solder_mask);
+    assert_eq!(named(&dst, guarded_name).rules.get(&Property::MinPlatedDrillNm), Some(&200_000));
+    assert_eq!(named(&dst, "Empty").rules.len(), 0);
+    // "Power" was matched by name, so destination net A joins destination Power + added HV class.
+    assert_eq!(net_class_ids(&dst, dst_net_a), BTreeSet::from([dst_power, hv]));
+    assert_eq!(net_class_ids(&dst, dst_net_b), BTreeSet::from([src_signal, empty_class]));
+
+    // Re-importing the exact same CSV is a no-op with 0 rows and no new Undo step.
+    let rev_after = dst.revision();
+    let again = dst.execute(PREVIEW_CSV, &json!({"csv":csv_for_dst})).unwrap();
+    assert_eq!(again["rows"], json!([]));
+    edit(&mut dst, IMPORT_CSV, json!({"csv":csv_for_dst,"acceptance":again["acceptance"]})).unwrap();
+    assert_eq!(dst.revision(), rev_after);
+
+    // One Undo step restores the exact pre-import snapshot (rules, classes, and memberships).
+    dst.execute("edit.undo", &Value::Null).unwrap();
+    assert!(Arc::ptr_eq(&dst.snapshot().unwrap(), &before_snapshot));
+}
+
+/// CSV import protects tighter existing limits and limiting class memberships unless
+/// `apply_looser_limits` is set, lets `remove_missing` + `apply_looser_limits` drop both a
+/// class and its memberships in one step, preserves inherited origins, and leaves memberships
+/// untouched when the `class_memberships` section is omitted.
+#[test]
+fn csv_import_protects_looser_limits_and_limiting_class_memberships() {
+    let mut session = empty();
+    let limit_class = class(&mut session, "Tight", json!({"clearance_nm":400_000}));
+    let pref_class = class(&mut session, "Style", json!({"preferred_track_width_nm":500_000}));
+    let (_, net_id) = add_net(&mut session, "SIG", 0);
+    let (_, origin_net) = add_net(&mut session, "ORIGIN", 25_400_000);
+    bind_net(&mut session, net_id, &[limit_class, pref_class]);
+    // Simulate an inherited split/merge origin on `limit_class`.
+    let mut inherited = (*session.snapshot().unwrap()).clone();
+    Arc::make_mut(&mut Arc::make_mut(&mut inherited.net_registry).records)
+        .iter_mut()
+        .find(|record| record.id == net_id)
+        .unwrap()
+        .class_bindings
+        .push(crate::nets::ClassBinding { class: limit_class, origin: origin_net });
+    Arc::make_mut(&mut Arc::make_mut(&mut inherited.net_registry).records)
+        .iter_mut()
+        .find(|record| record.id == net_id)
+        .unwrap()
+        .class_bindings
+        .sort();
+    session.open_snapshot(Arc::new(inherited));
+
+    // Export full CSV, then drop all memberships and both classes from the CSV.
+    let exported = session.execute(EXPORT_CSV, &json!({})).unwrap()["csv"].as_str().unwrap().to_owned();
+    let mut doc = RuleCsvDocument::decode(exported.as_bytes()).unwrap();
+
+    // First verify adding an unrelated class preserves the inherited origin on `limit_class`.
+    let extra_class = Uuid::from_u128(0xdead_beef_0001);
+    doc.rule_set.net_classes.as_mut().unwrap().push(ClassRules {
+        id: extra_class,
+        name: "Extra".into(),
+        rules: Rules::new(),
+        clearance_to: Clearances::new(),
+        thermal: Thermal::default(),
+    });
+    doc.class_memberships.as_mut().unwrap().push(ClassMembership { net: net_id, class: extra_class });
+    let add_csv = doc.encode().unwrap();
+    let review = session.execute(PREVIEW_CSV, &json!({"csv":add_csv})).unwrap();
+    edit(&mut session, IMPORT_CSV, json!({"csv":add_csv,"acceptance":review["acceptance"]})).unwrap();
+    let bindings = &session.project().unwrap().net_registry.record(net_id).unwrap().class_bindings;
+    assert!(bindings.contains(&crate::nets::ClassBinding { class: limit_class, origin: origin_net }));
+    assert!(bindings.contains(&crate::nets::ClassBinding { class: extra_class, origin: net_id }));
+
+    // Now test omitting `class_memberships` section: removing `limit_class` must still be refused.
+    let mut no_memberships = RuleCsvDocument::decode(exported.as_bytes()).unwrap();
+    no_memberships.rule_set.net_classes = Some(Vec::new());
+    no_memberships.class_memberships = None;
+    let omitted_csv = no_memberships.encode().unwrap();
+    let review = session.execute(PREVIEW_CSV, &json!({"csv":omitted_csv,"remove_missing":true,"apply_looser_limits":true})).unwrap();
+    assert!(review["acceptance"].is_null(), "{review}");
+    assert!(review["errors"].as_array().unwrap().iter().any(|e| e.as_str().unwrap().contains("Tight")));
+
+    // Now include empty `class_memberships` with `remove_missing: true` and `apply_looser_limits: false`:
+    // `limit_class` membership is kept, `pref_class` and `extra_class` memberships are removed,
+    // and removing `limit_class` is refused because `net_id` still keeps its binding to `limit_class`.
+    let mut clear_all = RuleCsvDocument::decode(exported.as_bytes()).unwrap();
+    clear_all.rule_set.net_classes = Some(Vec::new());
+    clear_all.class_memberships = Some(Vec::new());
+    let clear_csv = clear_all.encode().unwrap();
+    let review = session.execute(PREVIEW_CSV, &json!({"csv":clear_csv,"remove_missing":true,"apply_looser_limits":false})).unwrap();
+    assert!(review["acceptance"].is_null(), "{review}");
+    let rows = review["rows"].as_array().unwrap();
+    assert!(rows.iter().any(|r| r["section"] == "class_memberships" && r["field"] == limit_class.to_string() && r["change"] == "kept"));
+    assert!(rows.iter().any(|r| r["section"] == "class_memberships" && r["field"] == pref_class.to_string() && r["change"] == "removed"));
+    assert!(review["errors"].as_array().unwrap().iter().any(|e| e.as_str().unwrap().contains("Tight")));
+
+    // With both `remove_missing: true` and `apply_looser_limits: true`, both memberships and classes
+    // are removed cleanly in one Undo step.
+    let review = session.execute(PREVIEW_CSV, &json!({"csv":clear_csv,"remove_missing":true,"apply_looser_limits":true})).unwrap();
+    assert!(review["acceptance"].is_string(), "{review}");
+    edit(&mut session, IMPORT_CSV, json!({"csv":clear_csv,"remove_missing":true,"apply_looser_limits":true,"acceptance":review["acceptance"]}))
+        .unwrap();
+    assert!(session.project().unwrap().net_classes().definitions.is_empty());
+    assert!(net_class_ids(&session, net_id).is_empty());
+}
+
+/// Malformed CSV documents, unresolved net/class references, stale/cross-command acceptance codes,
+/// and read-only session import attempts are refused without mutating the project.
+#[test]
+fn csv_import_refuses_bad_files_unresolved_references_and_read_only_writes() {
+    let mut session = empty();
+    let (_, active_net) = add_net(&mut session, "ACTIVE", 0);
+    let (retired_label, retired_net) = add_net(&mut session, "RETIRED", 25_400_000);
+    edit(&mut session, "schematic.delete_net_label", json!({"id":retired_label})).unwrap();
+    let power = class(&mut session, "Power", json!({"clearance_nm":300_000}));
+    bind_net(&mut session, active_net, &[power]);
+    let before = session.snapshot().unwrap();
+    let before_rev = session.revision();
+
+    // Read-only session can export and preview CSV, but cannot import.
+    let mut ro = Session::with_scope(crate::SessionScope::ReadOnly);
+    ro.open_snapshot(before.clone());
+    let exported = ro.execute(EXPORT_CSV, &json!({})).unwrap()["csv"].as_str().unwrap().to_owned();
+    let ro_preview = ro.execute(PREVIEW_CSV, &json!({"csv":exported})).unwrap();
+    assert!(ro_preview["acceptance"].is_string());
+    assert!(matches!(
+        ro.apply(IMPORT_CSV, &json!({"csv":exported,"acceptance":ro_preview["acceptance"],"expected_revision":ro.revision()})),
+        Err(CommandError::OutOfScope { command: IMPORT_CSV })
+    ));
+
+    // JSON acceptance digest cannot be replayed against `rules.import_csv`.
+    let json_doc = session.execute(EXPORT, &json!({})).unwrap()["rule_set"].clone();
+    let json_preview = session.execute(PREVIEW, &json!({"document":json_doc})).unwrap();
+    let err = edit(&mut session, IMPORT_CSV, json!({"csv":exported,"acceptance":json_preview["acceptance"]})).unwrap_err();
+    assert!(matches!(err, CommandError::InvalidParams(_)), "{err:?}");
+
+    // Unresolved missing net, retired net, and unknown class are flagged in preview and refused.
+    let missing_net = Uuid::from_u128(0x9999);
+    let missing_class = Uuid::from_u128(0x8888);
+    for (bad_net, bad_class, expected_field, expected_ref) in
+        [(missing_net, power, "net", missing_net), (retired_net, power, "net", retired_net), (active_net, missing_class, "class", missing_class)]
+    {
+        let mut doc = RuleCsvDocument::decode(exported.as_bytes()).unwrap();
+        doc.class_memberships = Some(vec![ClassMembership { net: bad_net, class: bad_class }]);
+        let csv = doc.encode().unwrap();
+        let review = session.execute(PREVIEW_CSV, &json!({"csv":csv})).unwrap();
+        assert!(review["acceptance"].is_null(), "{review}");
+        let expected_ref = expected_ref.to_string();
+        let entry = review["unresolved"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["section"] == "class_memberships" && entry["field"] == expected_field && entry["reference"] == expected_ref)
+            .unwrap_or_else(|| panic!("missing expected unresolved entry in {review}"));
+        if expected_field == "class" {
+            let msg = entry["message"].as_str().unwrap();
+            assert!(msg.contains("Class membership"), "{msg}");
+            assert!(msg.contains(&active_net.to_string()) && msg.contains(&missing_class.to_string()), "{msg}");
+            assert!(!msg.to_lowercase().contains("board"), "{msg}");
+        }
+    }
+
+    // Membership-only CSV referencing an active net and a missing class reports a membership
+    // diagnostic naming both net and class rather than blaming board rules.
+    let membership_only = RuleCsvDocument {
+        rule_set: RuleSet {
+            format: FORMAT.into(),
+            name: "Memberships only".into(),
+            source_board: board(&session),
+            board: None,
+            net_classes: None,
+            scoped_rules: None,
+        },
+        class_memberships: Some(vec![ClassMembership { net: active_net, class: missing_class }]),
+    }
+    .encode()
+    .unwrap();
+    let review = session.execute(PREVIEW_CSV, &json!({"csv":membership_only})).unwrap();
+    assert!(review["acceptance"].is_null(), "{review}");
+    let entry = review["unresolved"].as_array().unwrap().first().unwrap();
+    assert_eq!(entry["section"], "class_memberships");
+    assert_eq!(entry["field"], "class");
+    assert_eq!(entry["reference"], missing_class.to_string());
+    let msg = entry["message"].as_str().unwrap();
+    assert!(msg.contains("Class membership") && msg.contains(&active_net.to_string()) && msg.contains(&missing_class.to_string()), "{msg}");
+    assert!(!msg.to_lowercase().contains("board"), "{msg}");
+
+    // Malformed CSV inputs fail decoding cleanly without mutating anything.
+    let header = CSV_HEADER.join(",");
+    let board_id = board(&session);
+    let bad_inputs: &[(&str, &str)] = &[
+        ("", "empty"),
+        ("wrong,header\r\n", "header"),
+        (&format!("{header}\r\nmeta,{board_id},Name,format,pcbcraft-rules-csv/99,,,,,,,\r\n"), "unsupported"),
+        (&format!("{header}\r\nmeta,{board_id},Name,format,{CSV_FORMAT},,,,,,,\r\nunknown_row,,,,,,,,,,,\r\n"), "unknown record_type"),
+        (&format!("{header}\r\nmeta,{board_id},Name,format,{CSV_FORMAT},,,,,,,\r\nboard_value,,,clearance_nm,150000,,,,,,,\r\n"), "missing required"),
+        (&format!("{header}\r\nmeta,{board_id},Name,format,{CSV_FORMAT},,,,,,,\r\nclass_membership,not-a-uuid,,,{power},,,,,,,\r\n"), "invalid UUID"),
+        (
+            &format!(
+                "{header}\r\nmeta,{board_id},Name,format,{CSV_FORMAT},,,,,,,\r\nmeta,,,sections,net_classes,,,,,,,\r\nclass_membership,{active_net},,,{power},,,,,,,\r\n"
+            ),
+            "not listed in meta sections",
+        ),
+        (&format!("{header}\r\nmeta,{board_id},Name,format,{CSV_FORMAT},,,,,,,\r\n\"unterminated"), "unterminated"),
+        (
+            &format!(
+                "{header}\r\nmeta,{board_id},Name,format,{CSV_FORMAT},,,,,,,\r\nclass_membership,{active_net},,,{power},,,,,,,\r\nclass_membership,{active_net},,,{power},,,,,,,\r\n"
+            ),
+            "duplicate class_membership",
+        ),
+        (&format!("{header}\r\nmeta,{board_id},Name,format,{CSV_FORMAT},extra,,,,,,\r\n"), "unexpected value"),
+    ];
+    for &(input, expected) in bad_inputs {
+        let err = RuleCsvDocument::decode(input.as_bytes()).unwrap_err();
+        assert!(err.to_lowercase().contains(&expected.to_lowercase()), "input={input:?} err={err}");
+        let cmd_err = session.execute(PREVIEW_CSV, &json!({"csv":input})).unwrap_err();
+        assert!(matches!(cmd_err, CommandError::InvalidParams(_)), "{cmd_err:?}");
+    }
+    assert!(RuleCsvDocument::decode(b"a\0b").unwrap_err().contains("NUL"));
+    assert!(RuleCsvDocument::decode(&vec![b'a'; MAX_BYTES + 1]).unwrap_err().contains("1 MiB"));
+
+    assert_eq!(session.revision(), before_rev);
+    assert!(Arc::ptr_eq(&session.snapshot().unwrap(), &before));
+}
+
+/// Removing a net's membership from an otherwise empty class that is targeted by another class's
+/// pairwise `clearance_to` rule would relax the symmetric pair clearance, so CSV import keeps the
+/// membership by default and removes it only when `apply_looser_limits` is set.
+#[test]
+fn csv_import_protects_membership_targeted_by_incoming_pair_clearance() {
+    let mut session = empty();
+    let class_a = class(&mut session, "Source", json!({}));
+    let class_b = class(&mut session, "Target", json!({}));
+    edit(&mut session, net_classes::UPDATE, json!({"class":class_a,"name":"Source","rules":{},"clearance_to":{(class_b.to_string()):800_000}}))
+        .unwrap();
+    let (_, net_a) = add_net(&mut session, "NET_A", 0);
+    let (_, net_b) = add_net(&mut session, "NET_B", 25_400_000);
+    bind_net(&mut session, net_a, &[class_a]);
+    bind_net(&mut session, net_b, &[class_b]);
+
+    let pair_clearance = |session: &Session| {
+        let a_classes: Vec<Uuid> = net_class_ids(session, net_a).into_iter().collect();
+        let b_classes: Vec<Uuid> = net_class_ids(session, net_b).into_iter().collect();
+        let project = session.project().unwrap();
+        let forward = project.resolve_class_clearance(&a_classes, &b_classes, None).unwrap().clearance_nm;
+        let reverse = project.resolve_class_clearance(&b_classes, &a_classes, None).unwrap().clearance_nm;
+        assert_eq!(forward, reverse);
+        forward
+    };
+    let baseline = session.project().unwrap().resolve_class_clearance(&[], &[], None).unwrap().clearance_nm;
+    assert_eq!(pair_clearance(&session), 800_000);
+    assert!(baseline < 800_000);
+
+    // Membership-only CSV retaining only `net_a -> class_a`, omitting `net_b -> class_b`.
+    let doc = RuleCsvDocument {
+        rule_set: RuleSet {
+            format: FORMAT.into(),
+            name: "Memberships only".into(),
+            source_board: board(&session),
+            board: None,
+            net_classes: None,
+            scoped_rules: None,
+        },
+        class_memberships: Some(vec![ClassMembership { net: net_a, class: class_a }]),
+    };
+    let csv = doc.encode().unwrap();
+    let before = session.snapshot().unwrap();
+    let before_rev = session.revision();
+
+    // Without `apply_looser_limits`, removing `net_b`'s membership in `class_b` is kept.
+    let review = session.execute(PREVIEW_CSV, &json!({"csv":csv,"remove_missing":true,"apply_looser_limits":false})).unwrap();
+    assert!(review["acceptance"].is_string(), "{review}");
+    let has_row = |review: &Value, change: &str| {
+        review["rows"].as_array().unwrap().iter().any(|r| {
+            r["section"] == "class_memberships" && r["id"] == net_b.to_string() && r["field"] == class_b.to_string() && r["change"] == change
+        })
+    };
+    assert!(has_row(&review, "kept"));
+    edit(&mut session, IMPORT_CSV, json!({"csv":csv,"remove_missing":true,"apply_looser_limits":false,"acceptance":review["acceptance"]})).unwrap();
+    assert_eq!(session.revision(), before_rev);
+    assert!(Arc::ptr_eq(&session.snapshot().unwrap(), &before));
+    assert_eq!(net_class_ids(&session, net_b), BTreeSet::from([class_b]));
+    assert_eq!(pair_clearance(&session), 800_000);
+
+    // With `apply_looser_limits`, `net_b`'s membership in `class_b` is removed and the pair
+    // clearance relaxes back to the baseline.
+    let review = session.execute(PREVIEW_CSV, &json!({"csv":csv,"remove_missing":true,"apply_looser_limits":true})).unwrap();
+    assert!(review["acceptance"].is_string(), "{review}");
+    assert!(has_row(&review, "removed"));
+    edit(&mut session, IMPORT_CSV, json!({"csv":csv,"remove_missing":true,"apply_looser_limits":true,"acceptance":review["acceptance"]})).unwrap();
+    assert_eq!(net_class_ids(&session, net_a), BTreeSet::from([class_a]));
+    assert!(net_class_ids(&session, net_b).is_empty());
+    assert_eq!(pair_clearance(&session), baseline);
+}
+
+/// CSV decoding validates the header and each row's column count as rows are streamed, stopping at
+/// the first malformed row without retaining the rest of a 1 MiB file while preserving error text
+/// and 1-based line numbers.
+#[test]
+fn csv_decode_stops_at_first_malformed_row_preserving_errors_and_lines() {
+    let header = CSV_HEADER.join(",");
+    let expected_header_err = format!("Line 1: expected CSV header \"{header}\".");
+    let mut session = empty();
+    let board_id = board(&session);
+
+    // 1 MiB newline-only file stops immediately on line 1 with the header error.
+    let newline_flood = vec![b'\n'; MAX_BYTES];
+    assert_eq!(RuleCsvDocument::decode(&newline_flood).unwrap_err(), expected_header_err);
+    let newline_text = "\n".repeat(MAX_BYTES);
+    let cmd_err = session.execute(PREVIEW_CSV, &json!({"csv":newline_text})).unwrap_err();
+    assert!(matches!(cmd_err, CommandError::InvalidParams(ref msg) if msg.contains(&expected_header_err)), "{cmd_err:?}");
+
+    // Wrong header stops before parsing an unterminated quoted field on line 2.
+    assert_eq!(RuleCsvDocument::decode(b"wrong,header\r\n\"unterminated").unwrap_err(), expected_header_err);
+
+    // Valid header followed by newlines filling 1 MiB stops at line 2 with the column-count error.
+    let mut header_then_newlines = format!("{header}\n").into_bytes();
+    header_then_newlines.resize(MAX_BYTES, b'\n');
+    assert_eq!(RuleCsvDocument::decode(&header_then_newlines).unwrap_err(), "Line 2: expected 12 columns, found 1.");
+
+    // Short data row stops before parsing an unterminated quote on the following line.
+    let short_then_broken = format!("{header}\r\nmeta,{board_id},Name,format,{CSV_FORMAT},,,,,,,\r\nonly,three,cols\r\n\"unterminated");
+    assert_eq!(RuleCsvDocument::decode(short_then_broken.as_bytes()).unwrap_err(), "Line 3: expected 12 columns, found 3.");
+
+    // Too-many-columns row stops before later syntax errors and reports the exact column count.
+    let wide_then_broken = format!("{header}\r\n1,2,3,4,5,6,7,8,9,10,11,12,13\r\n\"unterminated");
+    assert_eq!(RuleCsvDocument::decode(wide_then_broken.as_bytes()).unwrap_err(), "Line 2: expected 12 columns, found 13.");
+
+    // 1 MiB comma-only rows report exact header/column errors without retaining extra cells.
+    let comma_flood = vec![b','; MAX_BYTES];
+    assert_eq!(RuleCsvDocument::decode(&comma_flood).unwrap_err(), expected_header_err);
+    let mut header_then_commas = format!("{header}\n").into_bytes();
+    let comma_count = MAX_BYTES - header_then_commas.len();
+    header_then_commas.resize(MAX_BYTES, b',');
+    assert_eq!(RuleCsvDocument::decode(&header_then_commas).unwrap_err(), format!("Line 2: expected 12 columns, found {}.", comma_count + 1));
+
+    // Multiline quoted fields advance the 1-based line counter before a later malformed row fails.
+    let multiline = format!("{header}\r\nmeta,{board_id},\"Line\nTwo\",format,{CSV_FORMAT},,,,,,,\r\nbad,row\r\n\"unterminated");
+    assert_eq!(RuleCsvDocument::decode(multiline.as_bytes()).unwrap_err(), "Line 4: expected 12 columns, found 2.");
 }

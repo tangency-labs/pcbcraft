@@ -165,7 +165,300 @@ impl Edit {
     }
 }
 
+impl Edit {
+    /// Join each pin that left a label's point since `before` to that label by a wire, as a
+    /// moved label is joined to the pins it leaves. Labels that can travel with the part have
+    /// done so by then ([`Project::carried_labels`]). Covers net labels that make contact and
+    /// hierarchical labels, when the label stayed put and nothing else connects the two now.
+    /// The wire takes the shortest route clear of other nets and is marked touched. Such a wire
+    /// goes away again when its pin comes back to the label.
+    ///
+    /// # Errors
+    /// Fails when no clear route exists, another pin of the same part now sits on the label and
+    /// the wire would short the two, a no-connect mark forbids the wire, or a wire or ID limit is
+    /// reached.
+    pub(super) fn keep_label_contacts(&mut self, before: &Project, auto_heal: bool) -> Result<(), CommandError> {
+        self.drop_returned_label_wires(before, auto_heal);
+        let contacts = self.project.left_labels(before);
+        if contacts.is_empty() {
+            return Ok(());
+        }
+        self.project.check_left_labels(before, &contacts)?;
+        self.attachments = self.project.wire_attachment_policy();
+        for [label, pin] in contacts {
+            self.project.sheet_mut().connectivity = Arc::default();
+            self.project.named_graph = Arc::default();
+            let nets = self.project.connectivity();
+            if nets.net_index_for_endpoint(label).is_some_and(|net| nets.net_index_for_endpoint(pin) == Some(net)) {
+                continue;
+            }
+            let [Some(from), Some(to)] = [label, pin].map(|end| self.project.endpoint_position(end)) else { continue };
+            let bends = self.project.end_route([label, pin])?;
+            let path = super::super::wire_path(&Wire { ordinal: 0, endpoints: [label, pin], bends, locked: false }, from, to);
+            self.draw([label, pin], &path)?;
+        }
+        self.project.sheet_mut().connectivity = Arc::default();
+        self.project.named_graph = Arc::default();
+        Ok(())
+    }
+
+    /// Remove each unlocked wire that directly joins a label and a part pin which this edit
+    /// brought to one point, when nothing of a drawn route is lost: the wire now has no length,
+    /// or it still has the route that [`Self::keep_label_contacts`] would give it. The contact at
+    /// that point already connects the two. A wire with any other route was drawn or edited by
+    /// hand and stays, unless `auto_heal` follows, which would take its loop away and leave a wire
+    /// without length. A wire that another label or power pin touched along its earlier route
+    /// always stays.
+    fn drop_returned_label_wires(&mut self, before: &Project, auto_heal: bool) {
+        let project = &self.project;
+        let returned = |wire: &&Wire| {
+            let (label, pin) = match wire.endpoints() {
+                [label @ (WireEndpoint::Label(_) | WireEndpoint::NetLabel(_)), pin @ WireEndpoint::Terminal(_)]
+                | [pin @ WireEndpoint::Terminal(_), label @ (WireEndpoint::Label(_) | WireEndpoint::NetLabel(_))] => (label, pin),
+                _ => return false,
+            };
+            let at = project.endpoint_position(pin);
+            // Label positions are looked up one by one, so only for pins that moved.
+            if wire.locked || at.is_none() || before.endpoint_position(pin) == at || project.endpoint_position(label) != at {
+                return false;
+            }
+            let Some(old) = before.wires().iter().find(|old| old.ordinal() == wire.ordinal()) else { return false };
+            let path = before.wire_path(old);
+            let collapsed = project.wire_path(wire).iter().all(|point| Some(*point) == at);
+            if !auto_heal && !collapsed && !before.has_automatic_route(old.endpoints(), &path) {
+                return false;
+            }
+            !before.wire_markers().any(|(end, _, at, _)| end != label && end != pin && super::super::path_contains_point(&path, at))
+        };
+        let drop: BTreeSet<u64> = project.wires().iter().filter(returned).map(|wire| wire.ordinal()).collect();
+        if !drop.is_empty() {
+            Arc::make_mut(&mut self.project.sheet_mut().wires).retain(|wire| !drop.contains(&wire.ordinal()));
+            self.touched.extend(drop);
+        }
+    }
+}
+
 impl Project {
+    /// Whether `path` between `ends` is the route a new automatic wire between them takes here.
+    /// False when an end is missing or no clear route exists.
+    fn has_automatic_route(&self, ends: [WireEndpoint; 2], path: &[Point]) -> bool {
+        let [Some(from), Some(to)] = ends.map(|end| self.endpoint_position(end)) else { return false };
+        // Generated wires start at their label, and the derived route depends on the direction.
+        let Ok(bends) = self.end_route(ends) else { return false };
+        super::super::wire_path(&Wire { ordinal: 0, endpoints: ends, bends, locked: false }, from, to) == path
+    }
+
+    /// Pairs of a label that stayed where `before` has it and a part pin that was at its point
+    /// there and is elsewhere now, in symbol and pin order.
+    fn left_labels(&self, before: &Project) -> Vec<[WireEndpoint; 2]> {
+        let stayed: BTreeSet<_> = self.wire_markers().map(|(end, _, at, _)| (end, at.x_nm, at.y_nm)).collect();
+        let mut labels: BTreeMap<(i64, i64), Vec<WireEndpoint>> = BTreeMap::new();
+        for (end, _, at, _) in before.wire_markers() {
+            if !matches!(end, WireEndpoint::Terminal(_)) && stayed.contains(&(end, at.x_nm, at.y_nm)) {
+                labels.entry((at.x_nm, at.y_nm)).or_default().push(end);
+            }
+        }
+        if labels.is_empty() {
+            return Vec::new();
+        }
+        let mut left = Vec::new();
+        for symbol in before.symbols() {
+            for (pin, at) in symbol.terminals().into_iter().zip(symbol.pins()) {
+                if let Some(here) = labels.get(&(at.x_nm, at.y_nm))
+                    && self.terminal_position(pin).is_some_and(|now| now != at)
+                {
+                    left.extend(here.iter().map(|label| [*label, WireEndpoint::Terminal(pin)]));
+                }
+            }
+        }
+        left
+    }
+
+    /// Refuse a wire back to a left label (`contacts`, see [`Self::left_labels`]) that another pin
+    /// of the same part now sits on, as a half turn can put it: the label would join both pins.
+    /// A pin that was on the label's net in `before` changes nothing and is allowed.
+    fn check_left_labels(&self, before: &Project, contacts: &[[WireEndpoint; 2]]) -> Result<(), CommandError> {
+        let nets = before.connectivity();
+        for &[label, pin] in contacts {
+            let (WireEndpoint::Terminal(pin), Some(at)) = (pin, self.endpoint_position(label)) else { continue };
+            let Some(symbol) = self.terminal_symbol(pin) else { continue };
+            let net = nets.net_index_for_endpoint(label);
+            let landed = symbol.terminals().into_iter().zip(symbol.pins()).find(|&(other, position)| {
+                position == at && before.terminal_position(other) != Some(at) && (net.is_none() || nets.net_index_for(other) != net)
+            });
+            if let Some((other, _)) = landed {
+                let text = self.net_labels().iter().find(|text| WireEndpoint::NetLabel(text.id) == label).map(|text| ("Label", &text.name));
+                let port = || self.hierarchical_labels().iter().find(|port| WireEndpoint::Label(port.id) == label);
+                let (kind, name) = text.or_else(|| port().map(|port| ("Hierarchical label", &port.name))).unzip();
+                return Err(CommandError::InvalidParams(format!(
+                    "{} {} would land on pin {} of {} and join two nets. Move the label first.",
+                    kind.unwrap_or("Label"),
+                    name.map_or("", |name| name.as_str()),
+                    other.number(),
+                    self.reference(symbol)
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Refuse the nets that labels carried since `before` ([`Self::carried_labels`]) join where
+    /// they land, unless `landing` accepts joined nets. The check on landing pins compares pins
+    /// and wires only, so it misses a label carried onto another label. Labels in `selected`
+    /// (object IDs of net labels and hierarchical labels) were moved on purpose and are not reviewed.
+    ///
+    /// # Errors
+    /// [`CommandError::JoinsNets`], as for a landing pin.
+    pub(crate) fn review_carried_labels(&self, before: &Project, selected: &BTreeSet<String>, landing: Landing) -> Result<(), CommandError> {
+        if landing.join_nets {
+            return Ok(());
+        }
+        let key = |at: Point| (at.x_nm, at.y_nm);
+        let texts = before.net_labels().iter().map(|label| (label.object_id(), WireEndpoint::NetLabel(label.id)));
+        let ports = before.hierarchical_labels().iter().map(|label| (format!("label-{}", label.id), WireEndpoint::Label(label.id)));
+        let selected: BTreeSet<_> = texts.chain(ports).filter(|(id, _)| selected.contains(id)).map(|(_, end)| end).collect();
+        let old: BTreeMap<_, _> = before.hierarchy_endpoints().collect();
+        // Where each carried label went. Sheet pins move only with their sheet, which has its own review.
+        let mut carried: BTreeMap<(i64, i64), Point> = BTreeMap::new();
+        let mut fixed: BTreeSet<(i64, i64)> = BTreeSet::new();
+        for (end, at) in self.hierarchy_endpoints() {
+            match old.get(&end) {
+                Some(&from) if from == at => drop(fixed.insert(key(at))),
+                Some(&from) if !matches!(end, WireEndpoint::SheetPin(_)) && !selected.contains(&end) => drop(carried.insert(key(at), from)),
+                _ => {}
+            }
+        }
+        if carried.is_empty() {
+            return Ok(());
+        }
+        let mut pins = Vec::new();
+        for (pin, at) in self.symbols().iter().flat_map(|symbol| symbol.terminals().into_iter().zip(symbol.pins())) {
+            match before.terminal_position(pin) {
+                Some(from) if from == at => drop(fixed.insert(key(at))),
+                Some(from) if carried.get(&key(at)) == Some(&from) => pins.push((WireEndpoint::Terminal(pin), at)),
+                _ => {}
+            }
+        }
+        // Most labels land on empty paper, where they can join nothing.
+        pins.retain(|(_, at)| fixed.contains(&key(*at)));
+        if pins.is_empty() { Ok(()) } else { self.review_landed(before, pins, landing) }
+    }
+
+    /// Take each label that `before` has on a part pin along when that part has only shifted since,
+    /// so a drag leaves labels where they were drawn on the part. A label stays when something
+    /// else holds it: a pin, sheet pin or other anchor there that did not move, or a wire through
+    /// its point that did not shift with the part as a whole, such as one that only follows the
+    /// pin. A label on a power pin stays too; that pin
+    /// keeps its contacts by wires. Labels that already moved with the edit are left alone.
+    ///
+    /// # Errors
+    /// Fails when a label would leave the range that labels are stored in. A pin can reach past
+    /// it, as only the part's own position is limited.
+    pub(crate) fn carried_labels(&self, before: &Project) -> Result<Self, CommandError> {
+        let key = |at: Point| (at.x_nm, at.y_nm);
+        let power: BTreeSet<_> = before.power_terminals().map(|(end, ..)| end).collect();
+        // Old point to new point, for every point that holds a label to carry.
+        let mut shifts: BTreeMap<(i64, i64), Point> = BTreeMap::new();
+        let mut labels: BTreeSet<WireEndpoint> = BTreeSet::new();
+        for [label, pin] in self.left_labels(before) {
+            let WireEndpoint::Terminal(terminal) = pin else { continue };
+            let shifted = before.terminal_symbol(terminal).zip(self.terminal_symbol(terminal));
+            if power.contains(&pin) || shifted.is_none_or(|(old, new)| (old.rotation, old.mirrored) != (new.rotation, new.mirrored)) {
+                continue;
+            }
+            if let (Some(from), Some(to)) = (before.terminal_position(terminal), self.terminal_position(terminal)) {
+                shifts.insert(key(from), to);
+                labels.insert(label);
+            }
+        }
+        if shifts.is_empty() {
+            return Ok(self.clone());
+        }
+        let [old_anchors, new_anchors] = [before, self].map(|project| project.hierarchy_endpoints().collect::<BTreeMap<_, _>>());
+        // Another pin of the shifted part may land on an old point; only what never moved holds.
+        let pins = before.symbols().iter().flat_map(|symbol| symbol.terminals().into_iter().zip(symbol.pins()));
+        let pins = pins.filter(|(pin, at)| shifts.contains_key(&key(*at)) && self.terminal_position(*pin) == Some(*at)).map(|(_, at)| at);
+        let pins: Vec<_> = pins.collect();
+        let others = old_anchors.iter().filter(|(end, at)| !labels.contains(end) && new_anchors.get(end) == Some(at)).map(|(_, at)| *at);
+        for held in pins.into_iter().chain(others) {
+            shifts.remove(&key(held));
+        }
+        let position = |project: &Project, anchors: &BTreeMap<WireEndpoint, Point>, end: WireEndpoint| match end {
+            WireEndpoint::Terminal(_) | WireEndpoint::Junction(_) => project.endpoint_position(end),
+            _ => anchors.get(&end).copied(),
+        };
+        // A label that stays can hold a wire that others travel with, so repeat until none drops out.
+        // Then the order of the wires does not matter.
+        loop {
+            let mut settled = true;
+            for wire in before.wires() {
+                let [Some(from), Some(to)] = wire.endpoints().map(|end| position(before, &old_anchors, end)) else { continue };
+                let (low, high) = super::super::route_bounds(wire, from, to);
+                let near: Vec<_> = shifts
+                    .range((low.x_nm, i64::MIN)..=(high.x_nm, i64::MAX))
+                    .filter(|((_, y), _)| (low.y_nm..=high.y_nm).contains(y))
+                    .map(|(&(x_nm, y_nm), &to)| (Point { x_nm, y_nm }, to))
+                    .collect();
+                if near.is_empty() {
+                    continue;
+                }
+                let path = super::super::wire_path(wire, from, to);
+                let now = self.wires().binary_search_by_key(&wire.ordinal(), |wire| wire.ordinal()).ok().map(|index| &self.wires()[index]);
+                // An end on the label itself goes wherever the label does.
+                let end_at = |end: WireEndpoint| match position(self, &new_anchors, end) {
+                    Some(at) if labels.contains(&end) => Some(shifts.get(&key(at)).copied().unwrap_or(at)),
+                    at => at,
+                };
+                let now = now.and_then(|wire| {
+                    let [Some(from), Some(to)] = wire.endpoints().map(end_at) else { return None };
+                    Some(([from, to], super::super::wire_path(wire, from, to)))
+                });
+                let offset = |a: Point, b: Point| (b.x_nm - a.x_nm, b.y_nm - a.y_nm);
+                for (old, new) in near {
+                    let shifted = now.as_ref().is_some_and(|(ends, now)| {
+                        [offset(from, ends[0]), offset(to, ends[1])] == [offset(old, new); 2] && super::super::path_contains_point(now, new)
+                    });
+                    if super::super::path_contains_point(&path, old) && !shifted {
+                        settled = shifts.remove(&key(old)).is_none() && settled;
+                    }
+                }
+            }
+            if settled {
+                break;
+            }
+        }
+        if shifts.is_empty() {
+            return Ok(self.clone());
+        }
+        if !shifts.values().all(super::super::valid_point) {
+            return Err(CommandError::InvalidParams("a label on the moved part would leave the schematic bounds".into()));
+        }
+        let mut next = self.clone();
+        let sheet = next.sheet_mut();
+        for label in Arc::make_mut(&mut sheet.net_labels).iter_mut().filter(|label| labels.contains(&WireEndpoint::NetLabel(label.id))) {
+            if let Some(to) = shifts.get(&key(label.at)) {
+                label.at = *to;
+            }
+        }
+        for label in Arc::make_mut(&mut sheet.labels).iter_mut().filter(|label| labels.contains(&WireEndpoint::Label(label.id))) {
+            if let Some(to) = shifts.get(&key(label.at)) {
+                label.at = *to;
+            }
+        }
+        sheet.connectivity = Arc::default();
+        next.named_graph = Arc::default();
+        Ok(next)
+    }
+
+    /// Keep pins that moved since `before` joined to the unselected labels at their old points;
+    /// see [`Edit::keep_label_contacts`]. `auto_heal` says whether the
+    /// caller heals the result. Returns the candidate unchanged when no pin left one.
+    pub(crate) fn kept_label_contacts(&self, before: &Project, revision: u64, auto_heal: bool) -> Result<Self, CommandError> {
+        let mut edit = Edit::new(self, revision);
+        edit.keep_label_contacts(before, auto_heal)?;
+        if edit.touched.is_empty() { Ok(self.clone()) } else { edit.finish(false) }
+    }
+
     /// Set a current-sheet pose while preserving naming-terminal contacts. Existing explicit
     /// routes keep their endpoints and authored bends; no automatic route cleanup is performed.
     /// A following wire that passed a fixed label or power pin keeps its old route to it, as in a
@@ -187,6 +480,7 @@ impl Project {
         let next = self
             .retained_symbol_poses(&[(index, to, rotation, mirrored)], revision, &BTreeSet::new())?
             .kept_anchor_routes(self)?
+            .kept_label_contacts(self, revision, false)?
             .linked_where_moved(self, &posed, revision, landing)?;
         let unchanged = BTreeSet::new();
         next.check_label_contacts(self, &[index], &unchanged, landing)?;
@@ -199,8 +493,8 @@ impl Project {
     /// symbol it did not touch before. Labels do not follow a symbol that turns or mirrors in
     /// place, and both kinds connect a pin at their anchor, so a label left on one pin's old
     /// position can land on another pin of the same part and join two nets without warning.
-    /// Net labels in `moved` move with the edit; hierarchical labels are never part of a
-    /// selection, so they always stay. A label that already names the pin's net in `before`
+    /// Net labels and hierarchical labels whose object IDs are in `moved` move with the edit and
+    /// are not checked. A label that already names the pin's net in `before`
     /// changes nothing and is allowed. So is a label on another symbol's pin, where `landing`
     /// connects touching pins: that pair was reviewed as a pin contact. `posed` lists symbol
     /// indices shared by both snapshots.
@@ -226,7 +520,7 @@ impl Project {
                 if at == from || stationary.contains(&(at.x_nm, at.y_nm)) {
                     continue;
                 }
-                // Contact net labels that stay put, then hierarchical labels, which always do.
+                // Contact net labels that stay put, then hierarchical labels that do.
                 let texts = self
                     .net_labels()
                     .iter()
@@ -235,6 +529,7 @@ impl Project {
                 let ports = self
                     .hierarchical_labels()
                     .iter()
+                    .filter(|label| !moved.contains(&format!("label-{}", label.id)))
                     .map(|label| ("Hierarchical label", label.name.as_str(), label.at, WireEndpoint::Label(label.id)));
                 let landed = texts
                     .chain(ports)

@@ -255,6 +255,24 @@ impl Work for pcbcraft_engine::board::route::PlanningJob {
     }
 }
 
+impl Work for pcbcraft_engine::board::fabrication::FabricationExportJob {
+    type Output = Result<serde_json::Value, pcbcraft_engine::CommandError>;
+    type Source = CheckSource;
+    fn source(&self) -> &CheckSource {
+        self.source()
+    }
+    fn progress(&self) -> CheckProgress {
+        self.progress()
+    }
+    fn step(&mut self, budget: usize) -> bool {
+        self.step(budget)
+    }
+    /// Keep engine refusals in the completed output, distinct from worker failures.
+    fn take_output(&mut self) -> Result<Option<Self::Output>, String> {
+        Ok(self.take_result())
+    }
+}
+
 impl Work for pcbcraft_engine::board::routing_proposal::RoutingJob {
     type Output = Result<pcbcraft_engine::board::routing_proposal::RoutingJobReport, pcbcraft_engine::CommandError>;
     type Source = CheckSource;

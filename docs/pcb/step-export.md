@@ -38,7 +38,17 @@ never change the project.
 | Component models | on | `--no-components` turns them off | `include_components` |
 | Outer copper | off | `--copper` | `include_copper` |
 | Leave out do-not-populate parts and placements waiting for removal | off | `--exclude-dnp` | `exclude_dnp` |
+| Variant | Base | `--variant NAME` | `variant` |
 | Export origin | `[0,0,0]` | `--origin-nm X Y Z` | `origin_nm` |
+| Library folder to read models from | none | `--library FOLDER`, repeatable | `--library FOLDER` when starting `pcbcraft-cli mcp` |
+
+Choose a variant in the editor or supply its exact name or UUID. A name takes
+precedence if it is also a UUID. The export uses that build's fitted choices
+(inheriting Base DNP where there is no choice) and substituted package models
+at the original placements. Unfitted parts and placements waiting for removal
+are excluded even without `--exclude-dnp`. A fitted choice can bring back a
+Base DNP part. Unknown or stale builds are refused, not replaced by Base.
+Omit the option for the original board with its usual DNP setting.
 
 Enter the point to put at STEP zero, in **millimetres** in the editor or
 **integer nanometres** on the CLI and in MCP. Use board/1 coordinates: X
@@ -48,14 +58,38 @@ right, Y up (negate the layout Y), Z positive above the top face. For example,
 and component positions alike. It does not turn the assembly or edit the board.
 Only placed footprints participate; schematic-only parts have no position.
 
+### Models from your own libraries
+
+A project links its library models by default: it holds each model's record, and
+the STEP bytes stay in the library. The editor reads them from the libraries added
+to it. The CLI and headless MCP have the bundled libraries only and do not read
+the editor's settings, so name each of your own library folders:
+
+```text
+pcbcraft-cli export-step board.pc board.step --library path/to/my-library
+pcbcraft-cli mcp --project board.pc --library path/to/my-library --library path/to/other
+```
+
+`FOLDER` is the native library folder that contains `library.json`, the same one
+**Add library** takes. Its model files are read from `models/assets/`. Without the
+flag, parts from such a library are listed as unbound.
+
+A folder that is missing or is not a library stops the command before the project
+is opened, with the folder and the reason. So does an item revision whose content
+differs from the same revision in another named folder or a bundled library. An
+item file that cannot be read is a warning on stderr, and the rest of its library
+is used. A model file that is missing or differs from its record leaves its parts
+unbound, with the reason.
+
 ## What is reported
 
 Only models whose records explicitly allow redistribution can be included.
 The export lists other placements as `redistribution_not_allowed` or
 `redistribution_unknown`. Readable imported STEP bodies without a permission record
-fall into the latter group, even if they appear in the preview. If a selected
-model's bytes differ in size or hash from its record, the export stops without
-writing an assembly. Board-only export does not check component bytes.
+fall into the latter group, even if they appear in the preview. If the bytes of a
+model the project carries differ in size or hash from its record, the export stops
+without writing an assembly. A model file in a library folder that differs leaves
+its parts unbound instead. Board-only export does not check component bytes.
 
 An unbound part never fails the export, and a model with a refused solid is
 left out whole rather than written in part. If a visible imported STEP body
@@ -115,7 +149,8 @@ redistribution decisions.
 
 ## Deterministic output
 
-With the same project, options and available model assets, the bytes repeat:
+With the same project, options and available model assets, the bytes repeat,
+whether the editor, the CLI or MCP writes them:
 the header carries no time stamp and the board, copper and parts are written
 in board order. An allowed linked model that goes offline between exports
 can change both the assembly and the unbound list.
@@ -124,7 +159,9 @@ can change both the assembly and the unbound list.
 
 ```text
 pcbcraft-cli export-step board.pc board.step
+pcbcraft-cli export-step board.pc lite.step --variant Lite
 pcbcraft-cli export-step board.pc board-with-copper.step --copper --exclude-dnp
+pcbcraft-cli export-step board.pc board.step --library path/to/my-library
 ```
 
 ```json
@@ -140,8 +177,8 @@ output directory, not a directory alias.
 
 ## Not covered yet
 
-Variant-aware export, importing or linking a STEP solid back into the board
-scene, collision and clearance checks, and qualifying the file in an
-independent mechanical viewer are separate pieces of
+Importing or linking a STEP solid back into the board scene, collision and
+clearance checks, and qualifying the file in an independent mechanical viewer
+are separate pieces of
 [#86](https://github.com/tangency-labs/pcbcraft/issues/86). Silkscreen, solder
 mask and inner copper are not written.
