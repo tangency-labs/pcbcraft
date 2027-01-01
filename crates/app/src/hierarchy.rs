@@ -699,6 +699,7 @@ pub(super) fn input(
     selected: Option<(Kind, u64)>,
     group: &pcbcraft_engine::selection::Selection,
     filters: crate::selection_filters::Filters,
+    can_save_block: bool,
     keymap: &crate::keymap::Keymap,
     enter: bool,
 ) -> Option<Option<Click>> {
@@ -915,15 +916,17 @@ pub(super) fn input(
                 let cut_key = keymap.display_or_empty(crate::keymap::EDIT_CUT);
                 let dup_key = keymap.display_or_empty(crate::keymap::EDIT_DUPLICATE);
                 [
-                    ("Copy", copy_key.as_str(), crate::schematic_canvas::ToolAction::Copy),
-                    ("Cut", cut_key.as_str(), crate::schematic_canvas::ToolAction::Cut),
-                    ("Duplicate", dup_key.as_str(), crate::schematic_canvas::ToolAction::Duplicate),
+                    ("Copy", copy_key.as_str(), crate::schematic_canvas::ToolAction::Copy, true),
+                    ("Cut", cut_key.as_str(), crate::schematic_canvas::ToolAction::Cut, true),
+                    ("Duplicate", dup_key.as_str(), crate::schematic_canvas::ToolAction::Duplicate, true),
+                    ("Save as Block…", "", crate::schematic_canvas::ToolAction::SaveBlock, can_save_block),
                 ]
                 .into_iter()
-                .find_map(|(label, key, action)| {
+                .find_map(|(label, key, action, item_enabled)| {
                     MenuItem::new(label)
                         .tool_icon(ToolIcon::Sheet)
                         .shortcut(key)
+                        .enabled(item_enabled)
                         .show(ui)
                         .then(|| Click::HierarchyClipboard(kind, id, action, ui.ctx().clone()))
                 })

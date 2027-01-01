@@ -77,6 +77,8 @@ pub(crate) enum Blocker {
     Dialog(DialogReport),
     /// A save, open or other project file job is running.
     FileOperation,
+    /// A reusable block picker or worker, not a project file operation ID.
+    BlockOperation,
     /// The editor waits on a save decision, or is closing the project.
     ProjectAction,
 }
@@ -119,6 +121,9 @@ impl Blocker {
                 };
                 format!("The {} dialog is open in window {}; {close} or finish it before running `{command}`", report.name(), report.window)
             }
+            Self::BlockOperation => format!(
+                "A reusable block file operation is running; finish or cancel the picker, or wait for the worker to finish, before running `{command}`"
+            ),
             Self::FileOperation => format!(
                 "A file operation is running in the editor; wait for it to finish, or release it with `file.abandon`, before running `{command}`"
             ),
@@ -137,7 +142,7 @@ impl Blocker {
                 details.insert("dialog".into(), report.to_json());
                 "dialog"
             }
-            Self::FileOperation => "file_operation",
+            Self::FileOperation | Self::BlockOperation => "file_operation",
             Self::ProjectAction => "project_action",
         };
         details.insert("blocker".into(), json!(blocker));
@@ -224,6 +229,8 @@ fn describe(dialog: &Dialog) -> Option<Description> {
         Dialog::MergeSheet(edit) => ("merge_sheet", Some("Merge into Parent Sheet"), owned(edit.dismiss_target())),
         Dialog::NetJoin(review) => ("net_join", Some("Join Nets?"), owned(review.dismiss_target())),
         Dialog::WireCleanup(edit) => ("wire_cleanup", Some("Clean Up Wires"), owned(edit.dismiss_target())),
+        Dialog::SaveBlock(draft) => ("save_block", Some("Save as Block"), owned(draft.dismiss_target())),
+        Dialog::InsertBlock(draft) => ("insert_block", Some("Insert Block"), owned(draft.dismiss_target())),
         Dialog::ReplaceText(edit) => ("replace_text", Some("Find and Replace"), owned(edit.dismiss_target())),
         Dialog::LabelPins(edit) => ("label_pins", Some("Label Pins"), owned(edit.dismiss_target())),
         Dialog::UnitSwap(edit) => ("unit_swap", Some("Swap Unit"), owned(edit.dismiss_target())),
@@ -389,7 +396,9 @@ impl PcbApp {
         if !dialog_exempt && let Some(report) = self.dialog_report() {
             return Some(Blocker::Dialog(report));
         }
-        if self.files.busy() {
+        if self.reusable_block_files.busy() {
+            Some(Blocker::BlockOperation)
+        } else if self.files.busy() {
             Some(Blocker::FileOperation)
         } else if self.project_action_pending() {
             Some(Blocker::ProjectAction)
@@ -484,6 +493,8 @@ mod tests {
             | Dialog::MergeSheet(_)
             | Dialog::WireCleanup(_)
             | Dialog::NetJoin(_)
+            | Dialog::SaveBlock(_)
+            | Dialog::InsertBlock(_)
             | Dialog::ReplaceText(_)
             | Dialog::DetachBranch(_)
             | Dialog::LabelPins(_)

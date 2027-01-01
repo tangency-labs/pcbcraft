@@ -55,6 +55,7 @@ impl PcbApp {
         let view_id = self.views.active.id();
         let host = Id::unique(("board_panels", self.views.host));
         let can_close_project = self.can_close_document();
+        let block_actions = self.block_menu_availability();
         let can_renumber = crate::board_renumber::source_available(&self.views.active);
         let state = &mut self.views.active.board;
         let browser_selection = state.probe_footprints();
@@ -81,6 +82,7 @@ impl PcbApp {
                         &state.hidden_layers,
                         Some(&mut state.zones),
                         can_close_project,
+                        block_actions,
                         can_renumber,
                     );
                 },

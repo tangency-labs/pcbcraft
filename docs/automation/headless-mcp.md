@@ -1246,18 +1246,22 @@ deleted net label, are still removed. The editor passes the person's **Keep wire
 on delete** preference, on by default; other clients choose per request, and the
 preference itself is `keep_wires_on_delete` in `app.set_preferences`.
 
-`schematic.capture_block` and `schematic.insert_block` are headless-only commands
-for standalone [reusable schematic blocks](../schematic/reusable-blocks.md)
-(`.pcblock`, `pcbcraft-block/1`). `schematic.capture_block` is read-only
-(available with `--read-only`) and returns `block` text with `revision` even
-when `inspect: false`; omit `items` to capture the addressed sheet subtree, or
-supply `items` and optional `objects` to capture a selection.
-`schematic.insert_block` takes `text`, `x_nm`, `y_nm`, `expected_revision` and
-optional `sheet` and `dry_run`. With `dry_run: true`, it validates and prepares
-the exact candidate without editing and retains `block_preview` even when
-`inspect: false`; committing inserts an independent copy with fresh references
-and isolated local nets in one undo step. Live editors omit both commands from
-their catalogs and refuse them with `unavailable`.
+`schematic.capture_block` and `schematic.insert_block` operate on standalone
+[reusable schematic blocks](../schematic/reusable-blocks.md) (`.pcblock`,
+`pcbcraft-block/1`) in both headless MCP and open live editors.
+`schematic.capture_block` is read-only (available with `--read-only`) and
+returns `block` text with `revision` even when `inspect: false`; omit `items`
+to capture the addressed sheet subtree, or supply `items` and optional
+`objects` to capture a selection. `schematic.insert_block` takes `text`,
+`x_nm`, `y_nm`, `expected_revision` and optional `sheet` and `dry_run`. With
+`dry_run: true`, it validates and prepares the exact candidate without editing
+and retains `block_preview` even when `inspect: false`; committing inserts an
+independent copy with fresh references and isolated local nets in one undo
+step. In live editors, both commands prepare off the editor thread and recheck
+revision, cancellation, modal state and the 16 MiB reply-size cap before
+publication. Large insertions use one [authenticated upload](../mcp.md) rather
+than splitting the block. Embed mode copies available redistributable models;
+check `warnings` for `model_not_embedded` if a new pin could not be embedded.
 
 `schematic.align_symbols` and `schematic.distribute_symbols` move `symbols` along one
 `axis` so their origins line up or are evenly spaced, with attached wiring kept

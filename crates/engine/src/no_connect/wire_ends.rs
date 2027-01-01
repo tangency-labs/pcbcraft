@@ -76,6 +76,7 @@ pub struct WireFinding {
 /// Snapshot-derived validation shared by editing and cursor target caches. Keeping only
 /// marked coordinates avoids rescanning pins for each merge or pointer movement.
 #[derive(Clone, Debug, Default)]
+#[cfg_attr(any(target_arch = "wasm32", test), derive(serde::Serialize, serde::Deserialize))]
 pub struct WireAttachments {
     blocked: BTreeSet<(i64, i64)>,
 }

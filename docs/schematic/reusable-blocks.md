@@ -187,11 +187,42 @@ allocating IDs or modifying project state:
   project/sheet capacity limits or exhausted net-identity registries refuse the
   entire insertion without changing the snapshot, revision or undo history.
 
+## Editor workflow and live execution
+
+- **Entry points**: **Save as Block…** and **Insert Block…** appear in the
+  **Capture → Clipboard** ribbon group, the schematic canvas context menu
+  (defaulting to the clicked grid point), and the Project Browser sheet context
+  menu (where saving is called **Save Sheet as Block…**). Right-clicking a
+  sheet symbol or port also offers **Save as Block…**. Ribbon and blank-canvas
+  saving require a selection; a sheet pin alone does not count. To save a
+  sheet without selecting objects, use **Save Sheet as Block…** in the Browser.
+- **Save as Block…**: opens a modal dialog to set the block name and choose
+  between the active selection and the full addressed sheet. Capturing runs
+  through `schematic.capture_block` without altering project revision, dirty
+  state or undo history, then writes `.pcblock` atomically off the editor
+  thread (choose a new filename; existing files, symlinks, directories and payloads above 8 MiB are refused;
+  triggering a browser download on web).
+- **Insert Block…**: reads a bounded `.pcblock` file off the editor thread,
+  runs `schematic.insert_block` with `dry_run: true` to display the engine
+  preview (name, revision, object counts, generated references, net labels with
+  scope and sheet, hierarchical ports, child sheets and free text notes)
+  alongside editable X/Y coordinates. Use **Next** and **Previous** to inspect
+  more than 64 entries per category. Choose **Place** to move the preview
+  with the cursor, then click to insert or press Esc to cancel. Alternatively,
+  **Insert at X/Y** uses the displayed coordinates. Both paths validate the
+  final position and insert in one undo step via `schematic.insert_block`.
+- **Command search**: `schematic.capture_block` opens the same save picker or
+  starts a browser download. `schematic.insert_block` with `dry_run: true`
+  opens the editable preview; without it the command inserts directly.
+  Press Esc to cancel preparation. Closing the originating editor window
+  while another remains open discards its pending block search.
+- **Live MCP and Assistant**: open desktop editors expose
+  `schematic.capture_block` and `schematic.insert_block` with headless parity.
+  Capture, dry-run preview and insert preparation run off the editor thread;
+  the editor rechecks session revision, endpoint/turn lease, cancellation,
+  modal state and the 16 MiB wire reply cap before publishing any change.
+
 ## Scope and limits
 
-- `schematic.capture_block` and `schematic.insert_block` are headless-only
-  commands in this slice (available through the engine and headless MCP; omitted
-  from and refused by open live editors).
 - Insertions are independent editable copies. Linked reusable circuits,
-  repeated child sheet instances, library-catalog hosting and desktop UI actions
-  remain deferred.
+  repeated child sheet instances and library-catalog hosting remain deferred.

@@ -8951,7 +8951,7 @@ evaluates one width or gap trial; returns one status, the method block, the cove
     Command {
         id: board::fabrication::ipc2581::EXPORT_IPC2581,
         title: "Export IPC-2581",
-        summary: "Generate the board as one IPC-2581 revision C XML file: layers, stackup, copper, mask, paste, legend, holes, nets, placements and the bill of materials of Base or one assembly variant. Refused when the Gerber files or the BOM would be. Renamed objects and content the file leaves out are listed in findings. Edits nothing; execute returns the file's name and text.",
+        summary: "Export the board as one IPC-2581 revision C XML file. Includes layers, stackup, copper, mask, paste, legend, holes, nets, placements and the bill of materials of Base or one assembly variant. Refused when the Gerber files or the BOM would be. Renamed objects and content the file leaves out are listed in findings. Edits nothing; execute returns the file's name and text.",
         params: &[
             BOARD,
             Param {
@@ -9771,19 +9771,12 @@ pub fn replaces_project(id: &str) -> bool {
 /// Whether the synchronous command must stay out of live editor automation. Live hosts leave
 /// these commands out of discovery and refuse them before work. A dedicated desktop worker can
 /// still run a library check on an immutable capture; a model import reads STEP, so the desktop
-/// runs it on a worker through `app.library_import_model`, while whole-project imports and
-/// reusable schematic block codecs need off-thread preparation before an interactive editor
-/// exposes them.
+/// runs it on a worker through `app.library_import_model`, while whole-project imports stay
+/// headless.
 pub fn headless_only(id: &str) -> bool {
     matches!(
         id,
-        kicad_import::IMPORT
-            | easyeda_import::IMPORT
-            | altium_import::IMPORT
-            | library::check::CHECK
-            | library::sources::PREPARE_MODEL_IMPORT
-            | clipboard::blocks::CAPTURE
-            | clipboard::blocks::INSERT
+        kicad_import::IMPORT | easyeda_import::IMPORT | altium_import::IMPORT | library::check::CHECK | library::sources::PREPARE_MODEL_IMPORT
     )
 }
 
@@ -11345,6 +11338,12 @@ impl Session {
         inspection
     }
 
+    /// Inspect an uncommitted post-edit snapshot as it will appear immediately after publication,
+    /// so live hosts can check the full wire reply size before authorizing commit.
+    pub(crate) fn inspect_candidate(&self, candidate: &Arc<Project>, next_revision: u64) -> Value {
+        self.inspect_snapshot(Some(candidate), next_revision, true, false, None, board::projection::BoardProjection::default(), None)
+    }
+
     /// Use already inspected vias only for their matching committed board; all other fields
     /// still describe the current session, including revision, history and pending board updates.
     fn inspect_with_prepared_vias(
@@ -11352,8 +11351,31 @@ impl Session {
         projection: board::projection::BoardProjection,
         prepared: Option<(board::view::BoardTarget, board::via_nets::RoutedInspection)>,
     ) -> Value {
-        let mut prepared = prepared;
-        let project = self.project.as_ref().map(|p| {
+        self.inspect_snapshot(
+            self.project.as_ref(),
+            self.revision,
+            !self.undo.is_empty(),
+            !self.redo.is_empty(),
+            self.board_update_summary(),
+            projection,
+            prepared,
+        )
+    }
+
+    /// Render a session inspection snapshot from an explicit project snapshot, revision and undo flags.
+    #[allow(clippy::too_many_arguments)]
+    fn inspect_snapshot(
+        &self,
+        project: Option<&Arc<Project>>,
+        revision: u64,
+        can_undo: bool,
+        can_redo: bool,
+        board_update_preview: Option<Value>,
+        projection: board::projection::BoardProjection,
+        mut prepared: Option<(board::view::BoardTarget, board::via_nets::RoutedInspection)>,
+    ) -> Value {
+        let footprint_catalog = project.map(|p| p.inspect_footprint_catalog());
+        let project = project.map(|p| {
             let mut inspected = json!({
                 "id": p.id(),
                 "name": p.name,
@@ -11435,13 +11457,13 @@ impl Session {
         });
         let mut inspection = json!({
             "project": project,
-            "footprint_catalog": self.project.as_ref().map(|p| p.inspect_footprint_catalog()),
-            "revision": self.revision,
+            "footprint_catalog": footprint_catalog,
+            "revision": revision,
             "scope": self.scope.as_str(),
-            "can_undo": !self.undo.is_empty(),
-            "can_redo": !self.redo.is_empty(),
+            "can_undo": can_undo,
+            "can_redo": can_redo,
         });
-        if let Some(preview) = self.board_update_summary() {
+        if let Some(preview) = board_update_preview {
             inspection["board_update_preview"] = preview;
         }
         inspection

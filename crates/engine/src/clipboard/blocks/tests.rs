@@ -1233,11 +1233,17 @@ fn flat_block_refuses_a_host_wire_bridge_but_inserts_clear_of_it() {
         let params = json!({"text":text,"x_nm":0,"y_nm":0,"expected_revision":revision,"dry_run":dry_run});
         let err = target.execute(INSERT, &params).unwrap_err();
         assert!(matches!(&err, CommandError::InvalidParams(reason) if reason.contains("merge copied electrical groups")), "{err:?}");
+        let prepared = target.prepare_insert_block(&params).unwrap().finish();
+        let Err(CommandError::InvalidParams(reason)) = prepared else {
+            panic!("expected the worker to reject the host wire bridge (dry_run={dry_run})");
+        };
+        assert!(matches!(&err, CommandError::InvalidParams(expected) if expected == &reason));
         assert!(Arc::ptr_eq(&before, &target.snapshot().unwrap()));
         assert_eq!(target.revision(), revision);
     }
     for dry_run in [true, false] {
         let params = json!({"text":text,"x_nm":0,"y_nm":40*GRID_NM,"expected_revision":revision,"dry_run":dry_run});
+        target.prepare_insert_block(&params).unwrap().finish().unwrap();
         target.execute(INSERT, &params).unwrap();
     }
     let docs = crate::persistence::encode_documents(target.snapshot().unwrap()).unwrap();
@@ -2142,6 +2148,107 @@ fn insert_rejects_block_carrying_project_metadata_layout_root_net_registry_or_li
     }
 }
 
+/// Off-thread preparation (`prepare_capture_block`, `prepare_insert_block`, `run_cancellable`,
+/// `commit_block`) matches synchronous `execute` for both flat and hierarchical blocks, honors
+/// cooperative cancellation, and refuses stale revisions without mutating session state.
+#[test]
+fn prepared_block_jobs_match_sync_handle_hierarchy_cancel_and_stale_revision() {
+    let mut source = Session::default();
+    source.apply("project.new", &json!({"name":"Prepared source"})).unwrap();
+    let root = source.project().unwrap().sheet_target();
+    apply(&mut source, crate::PLACE_SYMBOL, json!({"sheet":root.id(),"definition":"resistor","x_nm":0,"y_nm":0}));
+    apply(&mut source, net_labels::ADD, json!({"sheet":root.id(),"name":"SIG_IN","style":"local","x_nm":0,"y_nm":-6*GRID_NM}));
+    apply(&mut source, hierarchy::ADD_LABEL, json!({"sheet":root.id(),"name":"OUT_PORT","direction":"output","x_nm":12*GRID_NM,"y_nm":-6*GRID_NM}));
+    let view = source.project().unwrap().for_sheet(root).unwrap();
+    let pins = view.symbols()[0].terminals();
+    let local_id = view.net_labels()[0].id;
+    let port_id = view.labels[0].id;
+    connect(&mut source, root, WireEndpoint::Terminal(pins[0]), WireEndpoint::NetLabel(local_id));
+    connect(&mut source, root, WireEndpoint::Terminal(pins[1]), WireEndpoint::Label(port_id));
+
+    // 1. Capture parity + cooperative cancellation.
+    let capture_params = json!({"name":"Prepared hierarchical","sheet":root.id(),"expected_revision":source.revision()});
+    let cancelled = AtomicBool::new(true);
+    let cancelled_capture = source.prepare_capture_block(&capture_params).unwrap().run_cancellable(&cancelled).unwrap();
+    assert!(cancelled_capture.is_none());
+
+    let prepared_capture = source.prepare_capture_block(&capture_params).unwrap().finish().unwrap();
+    assert!(!prepared_capture.is_effectful());
+    let expected_capture = prepared_capture.reply(&source, false);
+    let committed_capture = source.commit_block(prepared_capture, false).unwrap();
+    assert_eq!(committed_capture, expected_capture);
+    let block_text = committed_capture["block"].as_str().unwrap().to_owned();
+
+    // 2. Preview & hierarchical insert parity against synchronous execute().
+    let mut sync_dest = Session::default();
+    sync_dest.apply("project.new", &json!({"name":"Sync dest"})).unwrap();
+    let sync_root = sync_dest.project().unwrap().sheet_target();
+    let sync_preview = sync_dest
+        .execute(INSERT, &json!({"sheet":sync_root.id(),"text":block_text,"x_nm":10*GRID_NM,"y_nm":20*GRID_NM,"dry_run":true,"expected_revision":sync_dest.revision()}))
+        .unwrap();
+    let sync_insert = sync_dest
+        .execute(
+            INSERT,
+            &json!({"sheet":sync_root.id(),"text":block_text,"x_nm":10*GRID_NM,"y_nm":20*GRID_NM,"expected_revision":sync_dest.revision()}),
+        )
+        .unwrap();
+
+    let mut prep_dest = Session::default();
+    prep_dest.apply("project.new", &json!({"name":"Prepared dest"})).unwrap();
+    let prep_root = prep_dest.project().unwrap().sheet_target();
+    let preview_params =
+        json!({"sheet":prep_root.id(),"text":block_text,"x_nm":10*GRID_NM,"y_nm":20*GRID_NM,"dry_run":true,"expected_revision":prep_dest.revision()});
+    let prep_preview = prep_dest.prepare_insert_block(&preview_params).unwrap().finish().unwrap();
+    assert!(!prep_preview.is_effectful());
+    let preview_reply = prep_dest.commit_block(prep_preview, false).unwrap();
+    assert_eq!(preview_reply["block_preview"], sync_preview["block_preview"]);
+    let browser_preview = prep_dest.prepare_insert_block(&preview_params).unwrap().browser_transfer(|| true).unwrap();
+    assert_eq!(prep_dest.commit_block(browser_preview, false).unwrap(), preview_reply);
+
+    // Cooperative cancel on insert leaves state untouched.
+    let insert_params =
+        json!({"sheet":prep_root.id(),"text":block_text,"x_nm":10*GRID_NM,"y_nm":20*GRID_NM,"expected_revision":prep_dest.revision()});
+    let before = prep_dest.snapshot().unwrap();
+    let before_rev = prep_dest.revision();
+    assert!(prep_dest.prepare_insert_block(&insert_params).unwrap().run_cancellable(&cancelled).unwrap().is_none());
+    assert_eq!(prep_dest.revision(), before_rev);
+    assert!(Arc::ptr_eq(&before, &prep_dest.snapshot().unwrap()));
+
+    // Stale revision on commit_block returns StaleRevision without mutating.
+    let stale_prepared = prep_dest.prepare_insert_block(&insert_params).unwrap().finish().unwrap();
+    assert!(stale_prepared.is_effectful());
+    prep_dest.apply("project.rename", &json!({"name":"Moved on"})).unwrap();
+    let moved_rev = prep_dest.revision();
+    let moved_snap = prep_dest.snapshot().unwrap();
+    assert!(matches!(prep_dest.commit_block(stale_prepared, false), Err(CommandError::StaleRevision { current }) if current == moved_rev));
+    assert_eq!(prep_dest.revision(), moved_rev);
+    assert!(Arc::ptr_eq(&moved_snap, &prep_dest.snapshot().unwrap()));
+    prep_dest.apply("edit.undo", &Value::Null).unwrap();
+
+    // Fresh prepared hierarchical insert matches sync execute() reply and sheet structure.
+    let fresh_params = json!({"sheet":prep_root.id(),"text":block_text,"x_nm":10*GRID_NM,"y_nm":20*GRID_NM,"expected_revision":prep_dest.revision()});
+    let prepared_insert = prep_dest.prepare_insert_block(&fresh_params).unwrap().finish().unwrap();
+    let predicted = prepared_insert.reply(&prep_dest, true);
+    let committed = prep_dest.commit_block(prepared_insert, true).unwrap();
+    assert_eq!(committed, predicted);
+    assert_eq!(committed["revision"], prep_dest.revision());
+    assert_eq!(prep_dest.project().unwrap().sheets().count(), sync_dest.project().unwrap().sheets().count());
+    assert_eq!(prep_dest.project().unwrap().components.len(), sync_dest.project().unwrap().components.len());
+    assert_eq!(sync_insert["revision"], sync_dest.revision());
+
+    // Worker deltas must carry both terminal-to-label and terminal-to-port wires,
+    // and preserve the first copy while appending a second child and its fresh IDs.
+    let params = json!({"sheet":prep_root.id(),"text":block_text,"x_nm":50*GRID_NM,"y_nm":20*GRID_NM,"expected_revision":prep_dest.revision()});
+    let browser_insert = prep_dest.prepare_insert_block(&params).unwrap().browser_transfer(|| true).unwrap();
+    prep_dest.commit_block(browser_insert, false).unwrap();
+    let saved = crate::persistence::encode_documents(prep_dest.snapshot().unwrap()).unwrap();
+    let reopened = crate::persistence::decode_documents(&saved).unwrap();
+    assert_eq!(reopened.sheet_symbols().len(), 2);
+    for child in reopened.sheets.iter().skip(1) {
+        assert_eq!((child.wires.len(), child.labels.len(), child.net_labels.len()), (2, 1, 1));
+    }
+}
+
 /// Shared destination nets must not expand the preview or impose a dry-run-only validation limit.
 #[test]
 fn repeated_block_preview_and_commit_share_validation() {
@@ -2277,7 +2384,7 @@ fn capture_strips_binary_and_utf8_asset_payloads_and_keeps_library_relative_foot
     }
 
     let source_docs = crate::persistence::encode_documents(source.snapshot().unwrap()).unwrap();
-    assert!(std::str::from_utf8(&source_docs[&png_path]).is_err());
+    assert_eq!(std::str::from_utf8(&source_docs[&png_path]).unwrap_err().valid_up_to(), 0);
     assert!(source_docs.contains_key(&utf8_path));
 
     let sheet_block =

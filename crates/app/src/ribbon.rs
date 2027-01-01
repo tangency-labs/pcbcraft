@@ -57,6 +57,8 @@ enum Action {
     Paste,
     PasteOptions,
     Duplicate,
+    SaveBlock,
+    InsertBlock,
     Symbol,
     Ground,
     HierarchicalLabel,
@@ -261,6 +263,8 @@ const CAPTURE: &[Group] = &[
         extras: &[
             tool(Action::Cut, "Cut", Icon::Sheet, "Cut selected items", Some(keymap::EDIT_CUT)),
             tool(Action::PasteOptions, "Paste Options…", Icon::Sheet, "Choose paste options", Some(keymap::EDIT_PASTE_OPTIONS)),
+            tool(Action::SaveBlock, "Save as Block…", Icon::Sheet, "Save selection as a reusable block (.pcblock)", None),
+            tool(Action::InsertBlock, "Insert Block…", Icon::Sheet, "Insert a reusable block (.pcblock) into this sheet", None),
             tool(Action::Duplicate, "Duplicate", Icon::Sheet, "Duplicate selected items", Some(keymap::EDIT_DUPLICATE)),
         ],
     },
@@ -405,6 +409,8 @@ impl Action {
                 | Self::Paste
                 | Self::PasteOptions
                 | Self::Duplicate
+                | Self::SaveBlock
+                | Self::InsertBlock
                 | Self::Arrange(_)
         )
     }
@@ -423,6 +429,8 @@ impl Action {
                 project && schematic && (!app.views.active.schematic.selection.is_empty() || hierarchy)
             }
             Self::Paste | Self::PasteOptions => project && schematic,
+            Self::SaveBlock => schematic && app.can_save_block_selection(),
+            Self::InsertBlock => schematic && app.block_menu_availability().1,
             Self::Sources => true,
             Self::Bom => app.bom_export_enabled(),
             Self::Variants => app.variants_enabled(),
@@ -663,6 +671,8 @@ impl PcbApp {
             Action::Copy | Action::Cut => self.copy_schematic_clipboard(ctx, action == Action::Cut),
             Action::Paste | Action::PasteOptions => self.request_clipboard(ctx, action == Action::PasteOptions),
             Action::Duplicate => self.duplicate_schematic_clipboard(),
+            Action::SaveBlock => self.begin_save_block_active(ctx),
+            Action::InsertBlock => self.begin_insert_block_active(ctx, None),
             Action::Sources => self.open_library_workspace(ctx),
             Action::Updates => self.open_library_updates(ctx),
             Action::Rules => self.begin_rules(),

@@ -9,6 +9,8 @@ pub(crate) enum Action {
     Paste,
     PasteOptions,
     Duplicate,
+    SaveBlock,
+    InsertBlock(Option<Point>),
     MoveToNewSheet,
     Symbols,
     Wire,
@@ -102,7 +104,14 @@ pub(super) fn active(ui: &mut Ui, tool: Option<&Tool>, repeat: bool, keymap: &cr
 }
 
 /// Clipboard actions follow the existing selection while Paste always reads the system clipboard.
-pub(super) fn clipboard(ui: &mut Ui, selected: bool, keymap: &crate::keymap::Keymap) -> Option<Action> {
+/// Save as Block… captures the selection or the whole sheet; Insert Block… targets the clicked point.
+pub(super) fn clipboard(
+    ui: &mut Ui,
+    selected: bool,
+    insert_at: Option<Point>,
+    (can_save_block, can_insert_block): (bool, bool),
+    keymap: &crate::keymap::Keymap,
+) -> Option<Action> {
     let copy_key = keymap.display_or_empty(crate::keymap::EDIT_COPY);
     let cut_key = keymap.display_or_empty(crate::keymap::EDIT_CUT);
     let paste_key = keymap.display_or_empty(crate::keymap::EDIT_PASTE);
@@ -114,6 +123,8 @@ pub(super) fn clipboard(ui: &mut Ui, selected: bool, keymap: &crate::keymap::Key
         ("Cut", cut_key.as_str(), Action::Cut, selected),
         ("Paste", paste_key.as_str(), Action::Paste, true),
         ("Paste Options…", paste_options_key.as_str(), Action::PasteOptions, true),
+        ("Save as Block…", "", Action::SaveBlock, can_save_block),
+        ("Insert Block…", "", Action::InsertBlock(insert_at), can_insert_block),
         ("Duplicate", duplicate_key.as_str(), Action::Duplicate, selected),
     ]
     .into_iter()

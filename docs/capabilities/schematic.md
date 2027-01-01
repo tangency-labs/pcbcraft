@@ -88,10 +88,13 @@
 - A read-only list of nets that cross sheets, with pages and how each arrives (Net Inspector
   **Across sheets**, `nets.sheet_overview`).
 - Standalone [reusable schematic blocks](../schematic/reusable-blocks.md) (`.pcblock`,
-  `pcbcraft-block/1`) in the engine and headless MCP: `schematic.capture_block` captures a sheet
-  subtree or selection with pinned native definitions for offline use, and `schematic.insert_block`
-  previews (`dry_run: true`) or inserts independent copies with fresh references, isolated local
-  nets, preserved ports/global/power anchors and one-step undo.
+  `pcbcraft-block/1`) across the engine, headless MCP, live editor MCP and desktop UI:
+  **Save as Block…** and **Insert Block…** appear in **Capture → Clipboard**, the schematic
+  canvas menu and the Project Browser sheet menu (there, **Save Sheet as Block…**).
+  Hierarchy menus offer only **Save as Block…**. The actions use `schematic.capture_block` and
+  `schematic.insert_block` with bounded off-thread atomic `.pcblock` I/O, a live `dry_run`
+  preview dialog with editable X/Y placement, fresh references, isolated local nets,
+  preserved ports/global/power anchors and one-step undo.
 - Optional [page references](../schematic/page-references.md) beside global labels, hierarchical
   labels and sheet pins, on the canvas and as links in the project PDF.
 - A read-only, paged list of one sheet's items, optionally only those in a rectangle and of chosen
@@ -100,8 +103,7 @@
 
 ### Remaining scope
 
-- Desktop UI actions, live-editor execution and linked/repeated reusable block instances remain
-  deferred.
+- Linked/repeated reusable block instances and library-catalog hosting remain deferred.
 - Repeated child instances remain deferred.
 - Drawing that inter-sheet flow on the root sheet:
   [#287](https://github.com/tangency-labs/pcbcraft/issues/287).

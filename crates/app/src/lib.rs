@@ -174,6 +174,7 @@ pub use render_workspace::snapshot as board_snapshot;
 pub use render_workspace::step_export;
 mod replace_text;
 mod requirement_input;
+mod reusable_blocks;
 mod ribbon;
 mod rule_diagram;
 mod schematic_canvas;
@@ -461,6 +462,8 @@ enum Dialog {
     DeleteLibraryItem(Box<native_sources::items::Draft>),
     NativePart(Box<native_part_properties::Edit>),
     PasteOptions(Box<clipboard::Options>),
+    SaveBlock(Box<reusable_blocks::SaveDraft>),
+    InsertBlock(Box<reusable_blocks::InsertDraft>),
     BoardPasteOptions(Box<board_clipboard::Options>),
     ExternalPasteOptions(Box<external_clipboard::Options>),
     /// Asks for the name that `project.rename` takes.
@@ -678,6 +681,8 @@ pub struct PcbApp {
     #[cfg(not(target_arch = "wasm32"))]
     remote_package_completion: live_control::RemotePackageCompletion,
     #[cfg(not(target_arch = "wasm32"))]
+    remote_block: live_control::RemoteBlock,
+    #[cfg(not(target_arch = "wasm32"))]
     remote_adoption: live_control::RemoteAdoption,
     #[cfg(not(target_arch = "wasm32"))]
     remote_netlist_comparison: live_control::RemoteNetlistComparison,
@@ -702,6 +707,8 @@ pub struct PcbApp {
     outline_corner_memory: board_outline_corners::Memory,
     /// The one fabrication export that may be saving at a time.
     fabrication_exports: board_outputs::Exports,
+    /// The one `.pcblock` save or open worker that may be running at a time.
+    reusable_block_files: reusable_blocks::Files,
     /// Post-save status-bar detail for the active STEP assembly export, appended only when
     /// saving completes and cleared on cancellation or failure.
     #[cfg(not(target_arch = "wasm32"))]
@@ -1530,7 +1537,7 @@ impl PcbApp {
         if self.command_row(ui, "project.new", "", &new_shortcut, MenuIcon::New) {
             self.new_project(ui.ctx());
         }
-        let file_ready = !self.files.busy();
+        let file_ready = !self.files.busy() && !self.reusable_block_busy();
         let open_shortcut = if IN_BROWSER { String::new() } else { self.keymap.display_or_empty(keymap::FILE_OPEN) };
         if MenuItem::new("Open…").named("file:open").icon(MenuIcon::Open).shortcut(&open_shortcut).enabled(file_ready).show(ui) {
             self.open_project_file(ui.ctx());
@@ -1988,7 +1995,7 @@ impl PcbApp {
         if self.fabrication_exports.package_busy() {
             return false;
         }
-        !self.files.busy() && self.session.project().is_some()
+        !self.files.busy() && !self.reusable_block_busy() && self.session.project().is_some()
     }
 
     /// Save the current desktop file or choose the encoding for a browser download.
@@ -2572,7 +2579,9 @@ impl PcbApp {
             | Action::SetPage { .. }
             | Action::SetTemplate { .. }
             | Action::UpdatePcb
-            | Action::RenumberReferences => false,
+            | Action::RenumberReferences
+            | Action::SaveBlock(_)
+            | Action::InsertBlock(_) => false,
             Action::HighlightNet { board, membership } => {
                 project.board_view(*board).is_some_and(|view| view.net_membership_name(*membership).is_some())
             }
@@ -2614,7 +2623,9 @@ impl PcbApp {
             | Action::SetPage { .. }
             | Action::SetTemplate { .. }
             | Action::UpdatePcb
-            | Action::RenumberReferences => {}
+            | Action::RenumberReferences
+            | Action::SaveBlock(_)
+            | Action::InsertBlock(_) => {}
             Action::Schematic { pick, zoom, .. } => {
                 if let Some(source) = self.views.active.input(&self.session) {
                     let at = pick.at;
@@ -3010,7 +3021,7 @@ impl PcbApp {
                     } else {
                         "Wire selected · Drag a segment, corner or free end to reshape · Del delete"
                     }));
-                } else if self.files.busy() {
+                } else if self.files.busy() || self.reusable_block_busy() {
                     ui.label(dim("File operation in progress"));
                 } else if let Some(notice) = &self.file_notice {
                     ui.label(dim(notice.as_str()));
@@ -3312,6 +3323,7 @@ impl PcbApp {
                         let counterparts = self.views.inspection_counterparts(self.views.active.id(), &self.session);
                         let net = self.views.net_probe_for(self.views.active.id(), &self.session).and_then(|probe| probe.schematic.clone());
                         let edited = self.views.active.schematic.text_edit.as_ref().map(|edit| edit.target.clone());
+                        let block_actions = self.block_menu_availability();
                         #[cfg(not(target_arch = "wasm32"))]
                         let flow_rect = ui.available_rect_before_wrap();
                         #[cfg(not(target_arch = "wasm32"))]
@@ -3365,6 +3377,7 @@ impl PcbApp {
                             &self.views.active.schematic.wire_draft,
                             &label,
                             edited.as_ref(),
+                            block_actions,
                             &self.keymap,
                             Some(crate::library_editors::placed::Access::new(self.session.libraries(), &self.library_sources.registered)),
                             false,
@@ -3719,6 +3732,8 @@ impl PcbApp {
             ToolAction::Copy | ToolAction::Cut => self.copy_schematic_clipboard(ctx, matches!(action, ToolAction::Cut)),
             ToolAction::Paste | ToolAction::PasteOptions => self.request_clipboard(ctx, matches!(action, ToolAction::PasteOptions)),
             ToolAction::Duplicate => self.duplicate_schematic_clipboard(),
+            ToolAction::SaveBlock => self.begin_save_block_active(ctx),
+            ToolAction::InsertBlock(at) => self.begin_insert_block_active(ctx, at),
             ToolAction::MoveToNewSheet => self.begin_split_sheet(),
             ToolAction::Symbols => self.parts.focus_search(),
             ToolAction::Wire => self.begin_wire(),
@@ -4361,7 +4376,7 @@ impl PcbApp {
     /// Callers check focus and modal input ownership before dispatching.
     fn project_file_shortcuts(&mut self, ctx: &egui::Context) {
         if !IN_BROWSER {
-            if !self.files.busy() {
+            if !self.files.busy() && !self.reusable_block_busy() {
                 if self.keymap.consume(ctx, keymap::FILE_OPEN) {
                     self.open_project_file(ctx);
                 }
@@ -4477,6 +4492,8 @@ impl PcbApp {
             #[cfg(not(target_arch = "wasm32"))]
             Dialog::ModelImport(draft) => self.model_import_dialog(ctx, draft),
             Dialog::PasteOptions(draft) => self.paste_options_dialog(ctx, draft),
+            Dialog::SaveBlock(draft) => self.save_block_dialog(ctx, draft),
+            Dialog::InsertBlock(draft) => self.insert_block_dialog(ctx, draft),
             Dialog::BoardPasteOptions(draft) => self.board_paste_options_dialog(ctx, draft),
             Dialog::ExternalPasteOptions(draft) => self.external_paste_options_dialog(ctx, draft),
             Dialog::LibraryArray(draft) => self.library_array_dialog(ctx, draft),
@@ -4926,6 +4943,10 @@ impl PcbApp {
             self.start_remote_package_completion(ctx, request, false);
             return;
         }
+        if self.defer_block(request.body()) {
+            self.start_remote_block(ctx, request, false);
+            return;
+        }
         if live_control::is_adoption(request.body()) {
             self.start_remote_adoption(ctx, request, false);
             return;
@@ -5102,6 +5123,10 @@ impl PcbApp {
         self.poll_remote_pair(ctx);
         self.poll_remote_adoption(ctx);
         self.poll_remote_package_completion(ctx);
+        // Only the painted editor can deliver a queued Escape or Cancel before a GUI insertion.
+        self.poll_reusable_block_job_logic_only(ctx);
+        self.poll_reusable_block_files(ctx);
+        self.poll_remote_block(ctx);
         self.poll_remote_netlist_comparison(ctx);
         self.poll_remote_screenshots(ctx);
         self.poll_remote_library_waits(ctx);
@@ -5227,6 +5252,7 @@ impl PcbApp {
         self.adopt_opened_library(&ctx);
         self.sync_library_bindings();
         self.collect_export_completion();
+        self.poll_reusable_block_files(&ctx);
         self.project_file_tick(&ctx);
         self.views.sync(&self.session);
         self.sync_arrangements(&ctx);
@@ -5241,6 +5267,7 @@ impl PcbApp {
             self.poll_remote_pair(&ctx);
             self.poll_remote_adoption(&ctx);
             self.poll_remote_package_completion(&ctx);
+            self.poll_remote_block(&ctx);
             self.poll_remote_netlist_comparison(&ctx);
             self.poll_remote_screenshots(&ctx);
             self.poll_remote_library_waits(&ctx);
@@ -5343,13 +5370,17 @@ impl PcbApp {
         }
     }
 
-    /// Draw the same editor in any visible window. Project dialogs, Home and the assistant
-    /// belong to the current main host, whose native identity can survive the original window.
+    /// Draw the same editor in any visible window. Poll block preparation only in the dialog's
+    /// host: an immediate child viewport first receives its own Escape and pointer input here.
+    /// Home and the assistant belong to the main host, which can survive the original window.
     /// Definition and project panes share the same host layout and focus routing. Arrangement forms stay in their initiating host and block edits in every window.
     /// Blocked project actions disable editor controls, while native window interactions remain
     /// enabled above project dialogs and still route Close through the shared lifecycle policy.
     fn editor_host_frame(&mut self, ui: &mut Ui, integrated_titlebar: bool) {
         let ctx = ui.ctx().clone();
+        if self.reusable_block_files.job_busy() && self.views.host == self.dialog_host() {
+            self.poll_reusable_block_job(&ctx);
+        }
         #[cfg(not(target_arch = "wasm32"))]
         let observing = self.automation.observing;
         #[cfg(target_arch = "wasm32")]
@@ -5533,6 +5564,7 @@ impl PcbApp {
             && !(main && self.home)
             && matches!(self.dialog, Dialog::None)
             && !self.files.busy()
+            && !self.reusable_block_busy()
             && !self.project_action_pending()
             && ctx.input(|input| input.focused)
             && !ctx.egui_wants_keyboard_input()
@@ -5600,7 +5632,11 @@ impl PcbApp {
                 };
                 #[cfg(not(target_arch = "wasm32"))]
                 if main {
-                    let can_edit = workspace.is_some() && matches!(self.dialog, Dialog::None) && !self.files.busy() && !self.project_action_pending();
+                    let can_edit = workspace.is_some()
+                        && matches!(self.dialog, Dialog::None)
+                        && !self.files.busy()
+                        && !self.reusable_block_busy()
+                        && !self.project_action_pending();
                     self.host_assistant(&ctx, workspace, can_edit, self.session.project().is_some());
                 }
                 #[cfg(target_arch = "wasm32")]

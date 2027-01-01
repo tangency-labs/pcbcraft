@@ -603,6 +603,33 @@ fn timed_live_requests_keep_the_untimed_board_setup_threshold() {
     assert_eq!(seen[0], seen[1], "timing must not change the request the editor receives");
 }
 
+/// A block larger than the initial frame arrives intact in one execute, including with
+/// inspection enabled. Timing may add its own flag, never a second insertion.
+#[test]
+fn large_block_upload_is_one_request_with_or_without_timing() {
+    use craft_control::loopback::AUTH_LIMIT;
+    use pcbcraft_engine::clipboard::blocks::INSERT;
+    let request = json!({"command":INSERT,"params":{"text":"x".repeat(AUTH_LIMIT + 1),"expected_revision":4},"inspect":true});
+    for timed in [false, true] {
+        let (body, result) = with_synthetic_editor(
+            |mut reader| {
+                let (header, _) = read_json(&mut reader, AUTH_LIMIT);
+                assert_eq!(header["params"]["command"], INSERT);
+                let declared = header["params"]["bytes"].as_u64().unwrap() as usize;
+                std::io::Write::write_all(reader.get_mut(), b"{\"upload\":\"board_setup_v1\"}\n").unwrap();
+                let (body, bytes) = read_json(&mut reader, 16 << 20);
+                assert_eq!(bytes, declared);
+                std::io::Write::write_all(reader.get_mut(), b"{\"result\":{\"revision\":9}}\n").unwrap();
+                body
+            },
+            |port| remote(port, timed).execute(request.clone()),
+        );
+        assert_eq!(result.unwrap().0, json!({"revision":9}));
+        assert_eq!(body["params"], request);
+        assert_eq!(body.get(WIRE_TIMING_KEY), timed.then_some(&Value::Bool(true)));
+    }
+}
+
 /// A large Board Setup upload keeps the exact two-member header older editors require; a timed
 /// client asks for editor timing in the body instead, with the declared size matching it.
 #[test]

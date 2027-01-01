@@ -56,17 +56,41 @@ impl Catalog {
     /// supplies matching bytes but at least one holds bytes that differ, the error is
     /// [`ModelAssetError::Mismatch`]; otherwise it is [`ModelAssetError::Missing`].
     pub fn verified_model_asset(&self, record: &ModelRecord) -> Result<Arc<[u8]>, ModelAssetError> {
+        use std::task::{Context, Poll, Waker};
+        let meter = super::WorkMeter::unlimited();
+        let future = self.verified_model_asset_cooperative(record, &meter);
+        match std::pin::pin!(future).poll(&mut Context::from_waker(Waker::noop())) {
+            Poll::Ready(result) => result,
+            Poll::Pending => Err(ModelAssetError::Missing("Unexpected suspension while reading a model.".into())),
+        }
+    }
+
+    /// Use the same source order and diagnostics on both hosts. A browser can suspend
+    /// between library reads and during verification of a large newly pinned model.
+    pub(crate) async fn verified_model_asset_cooperative(
+        &self,
+        record: &ModelRecord,
+        meter: &super::WorkMeter,
+    ) -> Result<Arc<[u8]>, ModelAssetError> {
+        const CHUNK: usize = 256 * 1024;
         let mut problems = Vec::new();
         let mut mismatch = false;
         for (_, source) in self.sources.iter().filter(|(id, _)| self.source_available(id)) {
             let Some(ModelReader(read)) = &source.model_reader else { continue };
+            meter.charge(1).await;
             match read(record) {
-                Ok(bytes)
-                    if bytes.len() as u64 == record.geometry.size_bytes && format!("{:x}", Sha256::digest(&bytes)) == record.geometry.sha256 =>
-                {
-                    return Ok(Arc::from(bytes));
-                }
-                Ok(_) => {
+                Ok(bytes) => {
+                    if bytes.len() as u64 == record.geometry.size_bytes {
+                        let mut hash = Sha256::new();
+                        for chunk in bytes.chunks(CHUNK) {
+                            meter.charge(1).await;
+                            hash.update(chunk);
+                        }
+                        if format!("{:x}", hash.finalize()) == record.geometry.sha256 {
+                            meter.charge(1).await;
+                            return Ok(Arc::from(bytes));
+                        }
+                    }
                     mismatch = true;
                     problems.push(format!("{} has bytes that differ from the record", source.library()));
                 }

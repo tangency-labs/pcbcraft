@@ -282,15 +282,36 @@ fn model_bytes(catalog: &Catalog, known: &[&assets::Payloads], record: &ModelRec
 /// Put the record's exact bytes in `payloads` unless they are there already, taking them from
 /// `known` or else from `catalog`. The error says why the record cannot be embedded.
 fn embed(catalog: &Catalog, known: &assets::Payloads, payloads: &mut assets::Payloads, record: &ModelRecord) -> Result<(), String> {
+    if !needs_bytes(payloads, record)? {
+        return Ok(());
+    }
+    let bytes = model_bytes(catalog, &[known], record)?;
+    assets::insert_model(payloads, &record.geometry.sha256, bytes)
+}
+
+/// Apply redistribution policy before reading any library, including for a shared hash.
+fn needs_bytes(payloads: &assets::Payloads, record: &ModelRecord) -> Result<bool, String> {
     match record.redistribution {
         Redistribution::NotAllowed => Err("redistribution: not_allowed".into()),
         Redistribution::Unknown => Err("redistribution: unknown".into()),
-        Redistribution::Allowed if held(payloads, record).is_some() => Ok(()),
-        Redistribution::Allowed => {
-            let bytes = model_bytes(catalog, &[known], record)?;
-            assets::insert_model(payloads, &record.geometry.sha256, bytes)
-        }
+        Redistribution::Allowed => Ok(held(payloads, record).is_none()),
     }
+}
+
+/// The private worker already tried the source project's bytes. Retry only the new
+/// unresolved pin against the editor's actual catalog, yielding during verification.
+#[cfg(any(target_arch = "wasm32", test))]
+pub(crate) async fn embed_from_catalog(
+    catalog: &Catalog,
+    payloads: &mut assets::Payloads,
+    record: &ModelRecord,
+    meter: &crate::library::sources::WorkMeter,
+) -> Result<(), String> {
+    if !needs_bytes(payloads, record)? {
+        return Ok(());
+    }
+    let bytes = catalog.verified_model_asset_cooperative(record, meter).await.map_err(|error| format!("bytes are unavailable: {error}"))?;
+    assets::insert_model(payloads, &record.geometry.sha256, bytes)
 }
 
 /// Embed the models an edit of `previous` newly pins in Embed, each with its exact bytes from

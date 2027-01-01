@@ -9,7 +9,10 @@ use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     num::NonZeroU32,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 use uuid::Uuid;
 
@@ -967,6 +970,17 @@ fn check_placement_contacts(next: &Project, first_id: u64) -> Result<(), Command
     Ok(())
 }
 
+/// Apply the same electrical checks to synchronous and worker-prepared placements.
+fn check_placement(source: &Project, source_pages: &SourcePages, destination: &Project, next: &Project, first_id: u64) -> Result<(), CommandError> {
+    // Both wrapper projections already include the new parts. Compare with the
+    // untouched project too: even a flat insertion can activate `${R3:REFERENCE}`.
+    if destination.electrical_names_change(next) {
+        return Err(invalid("inserting this block would change an existing electrical name; use a literal net name"));
+    }
+    check_copied_groups(source, source_pages, destination, next)?;
+    check_placement_contacts(next, first_id)
+}
+
 /// Compare placed contacts with the partition recorded in the source project.
 /// Destination project variables are used only to distinguish caller-supplied
 /// global names from automatic page or sheet renames that would hit host nets.
@@ -1051,7 +1065,352 @@ fn check_copied_groups(source: &Project, source_pages: &SourcePages, destination
     Ok(())
 }
 
+/// Runtime authority for a deferred reusable block capture or insertion, independent of view state.
+#[derive(Clone, Debug)]
+pub struct BlockSource {
+    snapshot: Arc<Project>,
+    session: Arc<()>,
+    libraries: Arc<crate::library::sources::Catalog>,
+    opening: u64,
+    revision: u64,
+    defer_net_reconciliation: bool,
+    relation_stage: crate::board::relations::RelationStage,
+}
+
+impl BlockSource {
+    /// Revision captured when preparation started.
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    /// Reject a different session, project reopening, or any edit/Undo/Redo since capture.
+    pub fn is_current(&self, session: &Session) -> bool {
+        Arc::ptr_eq(&self.session, &session.clearance_identity)
+            && Arc::ptr_eq(&self.libraries, &session.libraries)
+            && self.opening == session.history_root_revision()
+            && self.revision == session.revision()
+            && self.defer_net_reconciliation == session.defer_net_reconciliation
+            && self.relation_stage == session.relation_stage
+            && session.snapshot().is_some_and(|project| Arc::ptr_eq(&project, &self.snapshot))
+    }
+}
+
+enum PreparedOutcome {
+    Captured(Value),
+    Preview(Value, Box<super::SchematicPastePreview>),
+    Insert { candidate: Arc<Project>, highest: u64, next_revision: u64, refused: Vec<(crate::library::parts::Reference, String)> },
+}
+
+/// Engine-validated reusable block result ready for reply-size checks and atomic publication.
+pub struct PreparedBlock {
+    source: BlockSource,
+    command: &'static str,
+    params: Value,
+    outcome: PreparedOutcome,
+}
+
+impl PreparedBlock {
+    /// Disposable geometry for a dry-run cursor. Publication still requires a fresh insert at the click point.
+    pub fn cursor_preview(&self) -> Option<super::SchematicPastePreview> {
+        match &self.outcome {
+            PreparedOutcome::Preview(_, cursor) => Some((**cursor).clone()),
+            _ => None,
+        }
+    }
+
+    /// Snapshot authority validated during preparation.
+    pub fn source(&self) -> &BlockSource {
+        &self.source
+    }
+
+    /// Engine command ID that produced this prepared result.
+    pub fn command(&self) -> &'static str {
+        self.command
+    }
+
+    /// Whether committing this preparation will publish a new snapshot and Undo step.
+    pub fn is_effectful(&self) -> bool {
+        matches!(self.outcome, PreparedOutcome::Insert { .. })
+    }
+
+    /// Model warnings to budget in the live envelope before committing this candidate.
+    pub fn model_notices(&self) -> Vec<Value> {
+        match &self.outcome {
+            PreparedOutcome::Insert { candidate, refused, .. } => {
+                crate::part_instances::model_storage::notices(Some(&self.source.snapshot), Some(candidate), refused)
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    /// Exact JSON reply this preparation produces if accepted, allowing live hosts to check
+    /// the complete wire frame against `MAX_REPLY_BYTES` before committing.
+    pub fn reply(&self, session: &Session, inspect: bool) -> Value {
+        match &self.outcome {
+            PreparedOutcome::Captured(report) | PreparedOutcome::Preview(report, _) => report.clone(),
+            PreparedOutcome::Insert { candidate, next_revision, .. } => {
+                if inspect {
+                    session.inspect_candidate(candidate, *next_revision)
+                } else {
+                    json!({"revision": next_revision})
+                }
+            }
+        }
+    }
+}
+
+enum BlockWork {
+    Capture { name: String, sheet: SheetTarget },
+    Insert { sheet: SheetTarget, text: String, at: Point, next_id: u64, dry_run: bool },
+}
+
+/// Immutable-snapshot reusable block work that runs off the editor thread without mutating
+/// session state. Dropping or cancelling it leaves the project and history untouched.
+pub struct BlockJob {
+    source: BlockSource,
+    command: &'static str,
+    params: Value,
+    work: BlockWork,
+}
+
+impl BlockJob {
+    /// Captured snapshot authority for staleness checks while work is in flight.
+    pub fn source(&self) -> &BlockSource {
+        &self.source
+    }
+
+    /// Engine command ID being prepared.
+    pub fn command(&self) -> &'static str {
+        self.command
+    }
+
+    /// Run preparation to completion synchronously.
+    pub fn finish(self) -> Result<PreparedBlock, CommandError> {
+        match self.run_inner(None)? {
+            Some(prepared) => Ok(prepared),
+            None => Err(CommandError::Unavailable("reusable block operation canceled".into())),
+        }
+    }
+
+    /// Run preparation off the editor thread, stopping cooperatively if `cancelled` is set.
+    pub fn run_cancellable(self, cancelled: &AtomicBool) -> Result<Option<PreparedBlock>, CommandError> {
+        self.run_inner(Some(cancelled))
+    }
+
+    /// Execute capture or insertion preparation with optional cooperative cancellation between stages.
+    fn run_inner(self, cancelled: Option<&AtomicBool>) -> Result<Option<PreparedBlock>, CommandError> {
+        let is_cancelled = || cancelled.is_some_and(|flag| flag.load(Ordering::Relaxed));
+        if is_cancelled() {
+            return Ok(None);
+        }
+        let outcome = match self.work {
+            BlockWork::Capture { name, sheet } => {
+                let project = self.source.snapshot.for_sheet(sheet).ok_or_else(|| invalid("missing source sheet"))?;
+                let fragment = capture(&project, &self.params)?;
+                if is_cancelled() {
+                    return Ok(None);
+                }
+                let text = BlockDocument::encode(name, fragment)?;
+                if is_cancelled() {
+                    return Ok(None);
+                }
+                BlockDocument::decode(&text)?;
+                PreparedOutcome::Captured(json!({"revision": self.source.revision, "block": text}))
+            }
+            BlockWork::Insert { sheet, text, at, next_id, dry_run } => {
+                let destination = self.source.snapshot.for_sheet(sheet).ok_or_else(|| invalid("missing destination sheet"))?;
+                let (id, version, name, block) = BlockDocument::decode(&text)?;
+                if is_cancelled() {
+                    return Ok(None);
+                }
+                let CapturedBlock { mut fragment, source_pages } = block;
+                reuse_pinned_footprints(&mut fragment, &destination)?;
+                if is_cancelled() {
+                    return Ok(None);
+                }
+                let source = Arc::clone(&fragment.project);
+                let mut next = place_block(fragment, &destination, at, next_id)?;
+                if is_cancelled() {
+                    return Ok(None);
+                }
+                let originals: HashMap<Uuid, &SchematicSheet> = destination.sheets.iter().map(|sheet| (sheet.sheet_id, sheet)).collect();
+                isolate_local_names(&mut next, &originals);
+                if is_cancelled() {
+                    return Ok(None);
+                }
+                check_placement(&source, &source_pages, &destination, &next, next_id)?;
+                if is_cancelled() {
+                    return Ok(None);
+                }
+                let mut next = validate_candidate(next)?;
+                next.sheet_index = 0;
+                if is_cancelled() {
+                    return Ok(None);
+                }
+                // Use the same transaction as synchronous insertion, including Embed and Git
+                // pin policy, without sharing mutable warning state with the editor.
+                let mut worker = Session::empty_with_libraries(self.source.libraries.clone());
+                worker.project = Some(self.source.snapshot.clone());
+                worker.revision = self.source.revision;
+                worker.defer_net_reconciliation = self.source.defer_net_reconciliation;
+                worker.relation_stage = self.source.relation_stage;
+                let prepared = worker.prepare_change(next)?;
+                let next = prepared.snapshot;
+                let highest = prepared.highest;
+                if is_cancelled() {
+                    return Ok(None);
+                }
+                if dry_run {
+                    let preview = build_preview(&destination, &next, self.source.revision, id, version, name);
+                    let shown = next.for_sheet(sheet).ok_or_else(|| invalid("missing destination sheet"))?;
+                    PreparedOutcome::Preview(preview, Box::new(super::SchematicPastePreview::block(&destination, shown, at)))
+                } else {
+                    let next_revision = (self.source.revision + 1).max(highest);
+                    let refused = worker.model_refusals.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    PreparedOutcome::Insert { candidate: next, highest, next_revision, refused }
+                }
+            }
+        };
+        Ok(Some(PreparedBlock { source: self.source, command: self.command, params: self.params, outcome }))
+    }
+}
+
+/// Summarize the references, net labels, ports, sheets, texts and object counts an insertion adds.
+fn build_preview(destination: &Project, next: &Project, revision: u64, id: Uuid, version: NonZeroU32, name: String) -> Value {
+    let references: Vec<_> =
+        next.components.iter().filter(|(key, _)| !destination.components.contains_key(key)).map(|(_, part)| part.reference()).collect();
+    let originals: HashMap<Uuid, &SchematicSheet> = destination.sheets.iter().map(|sheet| (sheet.sheet_id, sheet)).collect();
+    let mut labels = Vec::new();
+    let mut ports = Vec::new();
+    let mut sheets = Vec::new();
+    let mut texts = Vec::new();
+    let mut symbols_added = 0usize;
+    let mut wires_added = 0usize;
+    let mut junctions_added = 0usize;
+    for sheet in next.sheets.iter() {
+        let original = originals.get(&sheet.sheet_id).copied();
+        if original.is_none() {
+            sheets.push(&sheet.sheet_name);
+        }
+        let old_symbols = original.map_or(0, |original| original.symbols.len());
+        symbols_added += sheet.symbols.len().saturating_sub(old_symbols);
+        let old_wires = original.map_or(0, |original| original.wires.len());
+        wires_added += sheet.wires.len().saturating_sub(old_wires);
+        let old_junctions = original.map_or(0, |original| original.junctions.len());
+        junctions_added += sheet.junctions.len().saturating_sub(old_junctions);
+        let old_labels = original.map_or(0, |original| original.net_labels.len());
+        labels.extend(
+            sheet.net_labels.iter().skip(old_labels).map(|label| json!({"sheet": sheet.sheet_name, "name": label.name, "style": label.style})),
+        );
+        let old_ports = original.map_or(0, |original| original.labels.len());
+        ports.extend(
+            sheet.labels.iter().skip(old_ports).map(|label| json!({"sheet": sheet.sheet_name, "name": label.name, "direction": label.direction})),
+        );
+        let old_texts = original.map_or(0, |original| original.texts.len());
+        texts.extend(sheet.texts.iter().skip(old_texts).map(|note| json!({"sheet": sheet.sheet_name, "text": note.text})));
+    }
+    json!({
+        "revision": revision,
+        "block_preview": {
+            "id": id,
+            "revision": version,
+            "name": name,
+            "references": references,
+            "labels": labels,
+            "ports": ports,
+            "sheets": sheets,
+            "texts": texts,
+            "counts": {
+                "symbols": symbols_added,
+                "wires": wires_added,
+                "junctions": junctions_added,
+                "net_labels": labels.len(),
+                "ports": ports.len(),
+                "sheets": sheets.len(),
+                "texts": texts.len(),
+            },
+        },
+    })
+}
+
 impl Session {
+    /// Capture the current snapshot authority so GUI workflows can reject project reopens,
+    /// edits, Undo/Redo or session changes across asynchronous file picks and dialog drafts.
+    pub fn block_source_current(&self) -> Option<BlockSource> {
+        self.snapshot().map(|snapshot| self.block_source(snapshot))
+    }
+
+    /// Capture the session identity, history root and snapshot needed to validate deferred work.
+    fn block_source(&self, snapshot: Arc<Project>) -> BlockSource {
+        BlockSource {
+            snapshot,
+            session: self.clearance_identity.clone(),
+            libraries: self.libraries.clone(),
+            opening: self.history_root_revision(),
+            revision: self.revision(),
+            defer_net_reconciliation: self.defer_net_reconciliation,
+            relation_stage: self.relation_stage,
+        }
+    }
+
+    /// Validate parameters and revision synchronously, capturing an immutable snapshot job whose
+    /// `.pcblock` encoding and round-trip validation run off the editor thread.
+    pub fn prepare_capture_block(&self, params: &Value) -> Result<BlockJob, CommandError> {
+        self.authorize_command(CAPTURE)?;
+        self.refuse_stale(CAPTURE, params)?;
+        self.validate_project_command(CAPTURE, params)?;
+        self.check_revision(params)?;
+        let name = crate::name_param(params)?;
+        let snapshot = self.snapshot().ok_or_else(|| CommandError::Unavailable("no project is open".into()))?;
+        let sheet = snapshot.resolve_sheet(params["sheet"].as_str())?;
+        if snapshot.for_sheet(sheet).is_none() {
+            return Err(invalid("missing source sheet"));
+        }
+        Ok(BlockJob { source: self.block_source(snapshot), command: CAPTURE, params: params.clone(), work: BlockWork::Capture { name, sheet } })
+    }
+
+    /// Validate parameters and revision synchronously, capturing an immutable snapshot job whose
+    /// `.pcblock` decoding, net isolation, placement and validation run off the editor thread.
+    pub fn prepare_insert_block(&self, params: &Value) -> Result<BlockJob, CommandError> {
+        self.authorize_command(INSERT)?;
+        self.refuse_stale(INSERT, params)?;
+        self.validate_project_command(INSERT, params)?;
+        self.check_revision(params)?;
+        let snapshot = self.snapshot().ok_or_else(|| CommandError::Unavailable("no project is open".into()))?;
+        let sheet = snapshot.resolve_sheet(params["sheet"].as_str())?;
+        if snapshot.for_sheet(sheet).is_none() {
+            return Err(invalid("missing destination sheet"));
+        }
+        let text = params["text"].as_str().ok_or_else(|| invalid("block text is required"))?.to_owned();
+        let at = Point { x_nm: params["x_nm"].as_i64().unwrap_or_default(), y_nm: params["y_nm"].as_i64().unwrap_or_default() };
+        let next_id = self.next_object_id()?;
+        let dry_run = params["dry_run"].as_bool() == Some(true);
+        Ok(BlockJob {
+            source: self.block_source(snapshot),
+            command: INSERT,
+            params: params.clone(),
+            work: BlockWork::Insert { sheet, text, at, next_id, dry_run },
+        })
+    }
+
+    /// Adopt a prepared reusable block result atomically after rechecking session scope and
+    /// snapshot currency. A stale or unauthorized session returns an error without mutating state.
+    pub fn commit_block(&mut self, prepared: PreparedBlock, inspect: bool) -> Result<Value, CommandError> {
+        self.authorize_command(prepared.command)?;
+        if !prepared.source.is_current(self) {
+            return Err(CommandError::StaleRevision { current: self.revision() });
+        }
+        match prepared.outcome {
+            PreparedOutcome::Captured(report) | PreparedOutcome::Preview(report, _) => Ok(report),
+            PreparedOutcome::Insert { candidate, highest, refused, .. } => {
+                *self.model_refusals.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner) = refused;
+                self.publish_change(candidate, highest);
+                self.report_committed(INSERT, &prepared.params);
+                Ok(if inspect { self.inspect() } else { json!({"revision": self.revision()}) })
+            }
+        }
+    }
+
     /// Return a saveable `.pcblock` document without changing the source snapshot or writing a path.
     pub(crate) fn capture_block(&self, params: &Value) -> Result<Value, CommandError> {
         self.check_revision(params)?;
@@ -1081,76 +1440,20 @@ impl Session {
         let mut next = place_block(fragment, &destination, at, first_id)?;
         let originals: HashMap<Uuid, &SchematicSheet> = destination.sheets.iter().map(|sheet| (sheet.sheet_id, sheet)).collect();
         isolate_local_names(&mut next, &originals);
-        // Both wrapper projections already include the new parts. Compare with the
-        // untouched project too: even a flat insertion can activate `${R3:REFERENCE}`.
-        if destination.electrical_names_change(&next) {
-            return Err(invalid("inserting this block would change an existing electrical name; use a literal net name"));
-        }
-        check_copied_groups(&source, &source_pages, &destination, &next)?;
-        check_placement_contacts(&next, first_id)?;
+        check_placement(&source, &source_pages, &destination, &next, first_id)?;
         let mut next = validate_candidate(next)?;
         next.sheet_index = 0;
         let prepared = self.prepare_change(next)?;
         if !render_preview {
             return Ok((prepared, Value::Null));
         }
-        let next = &prepared.snapshot;
-        let references: Vec<_> =
-            next.components.iter().filter(|(key, _)| !destination.components.contains_key(key)).map(|(_, part)| part.reference()).collect();
-        let mut labels = Vec::new();
-        let mut ports = Vec::new();
-        let mut sheets = Vec::new();
-        let mut texts = Vec::new();
-        let mut symbols_added = 0usize;
-        let mut wires_added = 0usize;
-        let mut junctions_added = 0usize;
-        for sheet in next.sheets.iter() {
-            let original = originals.get(&sheet.sheet_id).copied();
-            if original.is_none() {
-                sheets.push(&sheet.sheet_name);
-            }
-            let old_symbols = original.map_or(0, |original| original.symbols.len());
-            symbols_added += sheet.symbols.len().saturating_sub(old_symbols);
-            let old_wires = original.map_or(0, |original| original.wires.len());
-            wires_added += sheet.wires.len().saturating_sub(old_wires);
-            let old_junctions = original.map_or(0, |original| original.junctions.len());
-            junctions_added += sheet.junctions.len().saturating_sub(old_junctions);
-            let old_labels = original.map_or(0, |original| original.net_labels.len());
-            labels.extend(
-                sheet.net_labels.iter().skip(old_labels).map(|label| json!({"sheet": sheet.sheet_name, "name": label.name, "style": label.style})),
-            );
-            let old_ports = original.map_or(0, |original| original.labels.len());
-            ports.extend(
-                sheet.labels.iter().skip(old_ports).map(|label| json!({"sheet": sheet.sheet_name, "name": label.name, "direction": label.direction})),
-            );
-            let old_texts = original.map_or(0, |original| original.texts.len());
-            texts.extend(sheet.texts.iter().skip(old_texts).map(|note| json!({"sheet": sheet.sheet_name, "text": note.text})));
-        }
-        let preview = json!({
-            "revision": self.revision(),
-            "block_preview": {
-                "id": id,
-                "revision": version,
-                "name": name,
-                "references": references,
-                "labels": labels,
-                "ports": ports,
-                "sheets": sheets,
-                "texts": texts,
-                "counts": {
-                    "symbols": symbols_added,
-                    "wires": wires_added,
-                    "junctions": junctions_added,
-                    "net_labels": labels.len(),
-                    "ports": ports.len(),
-                    "sheets": sheets.len(),
-                    "texts": texts.len(),
-                },
-            },
-        });
+        let preview = build_preview(&destination, &prepared.snapshot, self.revision(), id, version, name);
         Ok((prepared, preview))
     }
 }
+
+#[cfg(any(target_arch = "wasm32", test))]
+mod browser;
 
 #[cfg(test)]
 mod tests;

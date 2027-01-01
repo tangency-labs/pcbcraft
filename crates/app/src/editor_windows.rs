@@ -393,6 +393,12 @@ impl PcbApp {
     pub(super) fn apply_view_action(&mut self, ctx: &Context, id: crate::ViewId, action: ViewAction) {
         match action {
             ViewAction::Browse(crate::project_browser::Action::CloseProject) => self.message = self.request_close_document(ctx).err(),
+            ViewAction::Browse(crate::project_browser::Action::SaveBlock(sheet)) => {
+                self.begin_save_block_for_sheet(ctx, id, sheet);
+            }
+            ViewAction::Browse(crate::project_browser::Action::InsertBlock(sheet)) => {
+                self.begin_insert_block_for_sheet(ctx, id, sheet, None);
+            }
             ViewAction::Browse(action) => {
                 self.apply_browser_action(ctx, id, action);
                 if matches!(self.dialog, Dialog::Sheet(_) | Dialog::Hierarchy(_) | Dialog::BoardUpdate(_)) {
@@ -613,6 +619,7 @@ impl PcbApp {
         if self.rule_dialog_host().is_some_and(|host| host != self.views.host) {
             return;
         }
+        let painting_host = self.views.host;
         let previous = self.views.active.id();
         let sheet_form = matches!(self.dialog, Dialog::Sheet(_) | Dialog::Hierarchy(_));
         let focus: Vec<_> = self.views.hosts.values().map(|host| host.focused).collect();
@@ -668,6 +675,12 @@ impl PcbApp {
                 self.views.bind(review.source.view());
             }
             Dialog::WireCleanup(edit) => {
+                self.views.bind(edit.source.view());
+            }
+            Dialog::SaveBlock(edit) => {
+                self.views.bind(edit.source.view());
+            }
+            Dialog::InsertBlock(edit) => {
                 self.views.bind(edit.source.view());
             }
             Dialog::DetachBranch(edit) => {
@@ -726,7 +739,11 @@ impl PcbApp {
         }
         self.dialogs(ctx);
         if sheet_form || self.views.hosts.values().map(|host| host.focused).ne(focus) {
-            self.views.bind_main();
+            if painting_host == self.views.main {
+                self.views.bind_main();
+            } else if let Some(layout) = self.views.hosts.get(&painting_host) {
+                self.views.bind(layout.focused);
+            }
         } else {
             self.views.bind(previous);
         }
@@ -734,15 +751,17 @@ impl PcbApp {
         let quitting =
             matches!(self.waiting, Some(Waiting::ToDecide(Then::Close) | Waiting::ForSave(Then::Close) | Waiting::Discarding(Then::Close)));
         let closing_project = matches!(self.waiting, Some(Waiting::ForSave(Then::CloseProject) | Waiting::Discarding(Then::CloseProject)));
-        if self.files.busy() && (quitting || closing_project) && matches!(self.dialog, Dialog::None) {
+        if (self.files.busy() || self.reusable_block_busy()) && (quitting || closing_project) && matches!(self.dialog, Dialog::None) {
             let (mut cancel, mut stop, mut close) = (false, false, false);
-            let open = self.files.abandonable();
-            let warning = if !open {
+            let open = self.files.busy() && self.files.abandonable() && !self.reusable_block_busy();
+            let warning = if self.files.busy() && !self.files.abandonable() {
                 Some(
                     "Closing now loses edits the save hasn't written. On disk the project keeps its earlier version or the new one; a first save may leave nothing.",
                 )
             } else if self.files.dirty(&self.session) {
                 Some("Closing now loses the project's unsaved changes.")
+            } else if self.reusable_block_busy() {
+                Some("Closing now abandons the in-progress reusable block operation.")
             } else {
                 None
             };
@@ -893,6 +912,8 @@ impl PcbApp {
             Dialog::Mass(report) => Some(report.view),
             Dialog::FabricationCheck(edit) => Some(edit.view),
             Dialog::OutlinePreview { view, .. } => Some(*view),
+            Dialog::InsertBlock(draft) => Some(draft.source.view()),
+            Dialog::CommandSearch(search) if search.block_generation.is_some() => search.view,
             _ => None,
         };
         let owned = dialog_view.is_some_and(|view| self.views.owner(view) == Some(host));
@@ -908,6 +929,11 @@ impl PcbApp {
             draft.host = self.views.main;
         }
         if close_dialog || self.arrangement_dialog_host() == Some(host) {
+            let closing_search = matches!(&self.dialog, Dialog::CommandSearch(search)
+                if search.block_generation.is_some() && search.block_generation == self.reusable_block_files.search_generation());
+            if matches!(self.dialog, Dialog::InsertBlock(_)) || closing_search {
+                self.cancel_block_preparation();
+            }
             let dismissed = std::mem::replace(&mut self.dialog, Dialog::None);
             if let Dialog::BoardSetup(mut edit) = dismissed {
                 self.cancel_ipc_preview(&mut edit);

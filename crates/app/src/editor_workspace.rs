@@ -2769,6 +2769,7 @@ impl PcbApp {
                                     &view.schematic.wire_draft,
                                     &label,
                                     None,
+                                    (false, false),
                                     &self.keymap,
                                     None,
                                     false,
@@ -2857,6 +2858,7 @@ impl PcbApp {
     fn schematic_browser(&mut self, ui: &mut Ui, area: Rect, browser_area: Rect) -> Option<(crate::ViewInput, crate::project_browser::Action)> {
         let source = self.views.active.input(&self.session)?;
         let can_close_project = self.can_close_document();
+        let block_actions = self.block_menu_availability();
         let target = self.views.active.target()?;
         let browser = &mut self.views.active.panels[crate::workspace_panels::BROWSER];
         let pick = self.browser.show(
@@ -2873,6 +2875,7 @@ impl PcbApp {
             &self.views.active.inspection,
             &self.views.active.board.hidden_layers,
             can_close_project,
+            block_actions,
         );
         pick.map(|action| (source, action))
     }

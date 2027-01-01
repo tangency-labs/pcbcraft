@@ -1827,14 +1827,11 @@ const EXCLUSIONS: &[(&str, &[&str])] = &[
     ("no paired polarized footprint with an orientation finding", &["pcb.check_assembly"]),
     (
         "headless-only commands: omitted from live discovery and refused by live editors",
-        &[
-            "library.check",
-            "project.import_altium_schematic",
-            "project.import_easyeda_board",
-            "project.import_kicad_schematic",
-            "schematic.capture_block",
-            "schematic.insert_block",
-        ],
+        &["library.check", "project.import_altium_schematic", "project.import_easyeda_board", "project.import_kicad_schematic"],
+    ),
+    (
+        "deferred block jobs in live editors; parity in src/tests.rs reusable_block_commands_have_live_and_headless_parity",
+        &["schematic.capture_block", "schematic.insert_block"],
     ),
     ("no paired group reflection with mirror-specific state assertions", &["schematic.mirror_items"]),
     (

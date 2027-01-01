@@ -11,12 +11,13 @@ use serde_json::json;
 #[derive(Debug, Default)]
 pub(super) struct State {
     paste: Option<Placement>,
+    pub(super) block: Option<Box<crate::reusable_blocks::InsertDraft>>,
 }
 
 impl State {
     /// A clipboard preview owns placement keys until committed or cancelled.
     pub(super) fn active(&self) -> bool {
-        self.paste.is_some()
+        self.paste.is_some() || self.block.is_some()
     }
     /// The status hint advertises rotation only for model-supported flat fragments.
     pub(super) fn can_rotate(&self) -> bool {
@@ -284,6 +285,10 @@ impl PcbApp {
         let objects: std::collections::BTreeSet<_> =
             [format!("{}-{id}", if kind == crate::hierarchy::Kind::Sheet { "sheet-symbol" } else { "label" })].into();
         let items = pcbcraft_engine::selection::Selection::default();
+        if matches!(action, crate::schematic_canvas::ToolAction::SaveBlock) {
+            self.begin_save_block_hierarchy(ctx, kind, id);
+            return;
+        }
         if matches!(action, crate::schematic_canvas::ToolAction::Duplicate) {
             match Fragment::capture_with_hierarchy(&project, &items, &objects, false).and_then(|f| f.to_text()) {
                 Ok(text) => self.receive_schematic_clipboard(text, false),
@@ -392,6 +397,7 @@ impl PcbApp {
     pub(super) fn paste_options_host(&self) -> Option<crate::editor_layout::HostId> {
         match &self.dialog {
             Dialog::PasteOptions(draft) => self.views.owner(draft.placement.source.view()),
+            Dialog::InsertBlock(draft) => self.views.owner(draft.source.view()),
             _ => None,
         }
     }
@@ -468,41 +474,48 @@ impl PcbApp {
     /// Paint the actual candidate through the schematic renderer. Preview IDs are disposable;
     /// Escape/right-click, focus loss or a competing edit cannot publish them.
     pub(super) fn schematic_clipboard_canvas(&mut self, ui: &mut Ui, project: &pcbcraft_engine::Project, label: &str, input_enabled: bool) -> bool {
-        let Some(mut placement) = self.views.active.schematic.clipboard.paste.clone() else {
+        let state = &self.views.active.schematic.clipboard;
+        let Some(source) = state.block.as_ref().map(|d| d.source).or_else(|| state.paste.as_ref().map(|p| p.source)) else {
             return false;
         };
-        if !self.views.active.accepts(placement.source, &self.session) {
-            self.views.active.schematic.clipboard.paste = None;
-            return false;
-        }
-        if !input_enabled
+        if !self.views.active.accepts(source, &self.session)
+            || !input_enabled
             || self.views.active.schematic.tool.is_some()
             || clipboard_keyboard_blocked(ui.ctx())
             || ui.input(|i| !i.focused || i.events.iter().any(|event| matches!(event, Event::WindowFocused(false))))
         {
-            self.views.active.schematic.clipboard.paste = None;
+            self.views.active.schematic.clipboard = State::default();
             return false;
         }
         let rect = ui.available_rect_before_wrap();
-        if input_enabled && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
-            self.views.active.schematic.clipboard.paste = None;
+        let state = &mut self.views.active.schematic.clipboard;
+        if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+            *state = State::default();
             return false;
         }
-        if input_enabled && let Some(turn) = self.keymap.consume_schematic_turn(ui.ctx()) {
-            if placement.fragment.has_hierarchy() {
-                self.message = Some("Hierarchical sheet symbols and interfaces retain their orientation.".into());
-            } else {
+        if let Some(turn) = self.keymap.consume_schematic_turn(ui.ctx()) {
+            if let Some(placement) = &mut state.paste
+                && !placement.fragment.has_hierarchy()
+            {
                 placement.options.quarter_turns = turn.turns(placement.options.quarter_turns);
-                self.views.active.schematic.clipboard.paste = Some(placement.clone());
+            } else {
+                self.message = Some("Blocks and hierarchical interfaces retain their orientation.".into());
             }
         }
         let pointer = ui.input(|i| i.pointer.hover_pos()).filter(|_| ui.rect_contains_pointer(rect));
-        let at = pointer.map(|pos| self.views.active.camera.snap(pos, rect)).unwrap_or_else(|| placement.fragment.anchor());
-        let Some(preview) = &placement.preview else {
-            self.views.active.schematic.clipboard.paste = None;
+        let (preview, anchor, turns) = if let Some(draft) = &state.block {
+            (draft.cursor.as_ref(), draft.parsed_point().unwrap_or(Point { x_nm: 0, y_nm: 0 }), 0)
+        } else if let Some(paste) = &state.paste {
+            (paste.preview.as_ref(), paste.fragment.anchor(), paste.options.quarter_turns)
+        } else {
             return false;
         };
-        let (candidate, selection, block, preview_hierarchy, error) = match preview.at(at, placement.options.quarter_turns) {
+        let at = pointer.map(|pos| self.views.active.camera.snap(pos, rect)).unwrap_or(anchor);
+        let Some(preview) = preview else {
+            *state = State::default();
+            return false;
+        };
+        let (candidate, selection, block, preview_hierarchy, error) = match preview.at(at, turns) {
             Ok(p) => {
                 let mut pasted = std::collections::BTreeSet::new();
                 if self.preferences.hatch_unconfirmed_previews {
@@ -556,6 +569,7 @@ impl PcbApp {
             &Default::default(),
             label,
             None,
+            (false, false),
             &self.keymap,
             None,
             true,
@@ -565,11 +579,15 @@ impl PcbApp {
         if input_enabled && pointer.is_some() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
             if ui.input(|i| i.pointer.secondary_clicked()) {
-                self.views.active.schematic.clipboard.paste = None;
+                self.views.active.schematic.clipboard = State::default();
             } else if ui.input(|i| i.pointer.primary_clicked()) {
                 if let Some(error) = error {
                     self.message = Some(error);
-                } else if let Err(error) = self.commit_schematic_clipboard(&placement, at) {
+                } else if let Some(draft) = self.views.active.schematic.clipboard.block.take() {
+                    self.commit_block_at(ui.ctx(), draft, at);
+                } else if let Some(placement) = self.views.active.schematic.clipboard.paste.clone()
+                    && let Err(error) = self.commit_schematic_clipboard(&placement, at)
+                {
                     self.message = Some(error);
                 }
             }

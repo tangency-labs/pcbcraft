@@ -126,6 +126,8 @@ pub(crate) enum Action {
         template: Option<TemplateRef>,
     },
     UpdatePcb,
+    SaveBlock(SheetTarget),
+    InsertBlock(SheetTarget),
     RenumberReferences,
 }
 
@@ -146,7 +148,9 @@ impl Action {
             | Self::SetPage { .. }
             | Self::SetTemplate { .. }
             | Self::UpdatePcb
-            | Self::RenumberReferences => None,
+            | Self::RenumberReferences
+            | Self::SaveBlock(_)
+            | Self::InsertBlock(_) => None,
         }
     }
 
@@ -167,7 +171,9 @@ impl Action {
             | Self::SetPage { .. }
             | Self::SetTemplate { .. }
             | Self::UpdatePcb
-            | Self::RenumberReferences => None,
+            | Self::RenumberReferences
+            | Self::SaveBlock(_)
+            | Self::InsertBlock(_) => None,
         }
     }
 
@@ -480,6 +486,7 @@ impl ProjectBrowser {
         inspection: &[pcbcraft_engine::board::correspondence::Source],
         hidden: &BTreeSet<String>,
         can_close_project: bool,
+        block_actions: (bool, bool),
     ) -> Option<Action> {
         self.rect = Rect::NOTHING;
         if !self.open {
@@ -488,7 +495,21 @@ impl ProjectBrowser {
         let snapshot = session.snapshot()?;
         let mut action = None;
         let (card, toggle, close) = panel.show_browser(ui, egui::Id::unique("project_browser"), view.0, canvas, dock, self.collapsed, |ui| {
-            action = self.tree(ui, snapshot, view, active, selected, footprints, filters, inspection, hidden, None, can_close_project, true);
+            action = self.tree(
+                ui,
+                snapshot,
+                view,
+                active,
+                selected,
+                footprints,
+                filters,
+                inspection,
+                hidden,
+                None,
+                can_close_project,
+                block_actions,
+                true,
+            );
         });
         if close {
             self.open = false;
@@ -516,6 +537,7 @@ impl ProjectBrowser {
         hidden: &BTreeSet<String>,
         mut zones: Option<&mut crate::board_drawing::State>,
         can_close_project: bool,
+        block_actions: (bool, bool),
         can_renumber: bool,
     ) -> Option<Action> {
         let mut shown = std::mem::take(&mut self.shown);
@@ -536,6 +558,8 @@ impl ProjectBrowser {
             sheets: &lists.sheets,
             sheet_count: lists.sheets.len(),
             can_close_project,
+            can_save_block: block_actions.0,
+            can_insert_block: block_actions.1,
             can_renumber,
             folded: None,
             reset: None,
@@ -746,6 +770,8 @@ struct Tree<'a> {
     sheets: &'a [SheetItems],
     sheet_count: usize,
     can_close_project: bool,
+    can_save_block: bool,
+    can_insert_block: bool,
     can_renumber: bool,
     folded: Option<(Node, bool)>,
     reset: Option<Node>,
@@ -1032,6 +1058,9 @@ impl Tree<'_> {
                     if MenuItem::new("Rename Sheet…").named(&format!("{menu}:rename_sheet")).show(ui) {
                         self.picked = Some(Action::ManageSheet { command: pcbcraft_engine::sheets::RENAME_SHEET, sheet: Some(sheet) });
                     }
+                    if MenuItem::new("Save Sheet as Block…").named(&format!("{menu}:save_block")).enabled(self.can_save_block).show(ui) {
+                        self.picked = Some(Action::SaveBlock(sheet));
+                    }
                     if MenuItem::new("Delete Sheet…")
                         .named(&format!("{menu}:delete_sheet"))
                         .tool_icon(ToolIcon::Delete)
@@ -1040,6 +1069,10 @@ impl Tree<'_> {
                         .show(ui)
                     {
                         self.picked = Some(Action::ManageSheet { command: pcbcraft_engine::sheets::DELETE_SHEET, sheet: Some(sheet) });
+                    }
+                    pcbcraft_chrome::menu::separator(ui);
+                    if MenuItem::new("Insert Block…").named(&format!("{menu}:insert_block")).enabled(self.can_insert_block).show(ui) {
+                        self.picked = Some(Action::InsertBlock(sheet));
                     }
                     if let Some(page) = self.sheets.iter().find(|row| row.target == sheet).and_then(|row| row.page) {
                         self.paper_menu(ui, &menu, sheet, page);

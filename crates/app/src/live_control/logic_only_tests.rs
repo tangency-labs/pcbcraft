@@ -45,6 +45,37 @@ fn logic_only_pass_answers_edits_and_refuses_ui_input() {
     assert_eq!(app.session.revision(), revision + 1);
 }
 
+#[test]
+fn logic_only_pass_completes_block_capture_preview_and_insert() {
+    use pcbcraft_engine::clipboard::blocks::{CAPTURE, INSERT};
+
+    let ctx = egui::Context::default();
+    let mut app = PcbApp::default();
+    app.session.apply("project.new", &json!({"create_board":true})).unwrap();
+    app.session.apply(PLACE_RESISTOR, &json!({"x_nm":0,"y_nm":0,"expected_revision":app.session.revision()})).unwrap();
+    app.live_control = Some(LiveControl::start(&ctx).unwrap());
+    let revision = app.session.revision();
+    let sheet = app.session.project().unwrap().sheet_target().id();
+    let capture = json!({"name":"Hidden window","sheet":sheet,"expected_revision":revision});
+    let captured = execute_unpainted(&mut app, &ctx, CAPTURE, capture).unwrap();
+    assert!(!app.remote_block.busy());
+    assert_eq!(app.session.revision(), revision);
+    for dry_run in [true, false] {
+        let params = json!({"sheet":sheet,"text":captured["block"],"x_nm":25_400_000,"y_nm":0,"expected_revision":revision,"dry_run":dry_run});
+        let result = execute_unpainted(&mut app, &ctx, INSERT, params).unwrap();
+        assert!(!app.remote_block.busy());
+        if dry_run {
+            assert_eq!(result["block_preview"]["name"], "Hidden window");
+            assert_eq!(app.session.revision(), revision);
+        } else {
+            // Inserting several objects can advance the revision to the highest allocated ID.
+            assert!(app.session.revision() > revision);
+            assert_eq!(result["revision"], app.session.revision());
+            assert_eq!(app.session.project().unwrap().sheet_symbols().len(), 1);
+        }
+    }
+}
+
 /// A netlist comparison asked for while hidden runs on its worker and is answered without a
 /// painted frame, leaving the project unchanged and the comparison slot free for the next one.
 #[test]

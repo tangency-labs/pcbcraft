@@ -7,7 +7,7 @@ use pcbcraft_chrome::workspace::RIBBON_MORE_TARGET;
 const CAPTURE: &[(&str, usize, &[&str])] = &[
     ("Place", 3, &["Symbol", "Ground", "Text"]),
     ("Connect", 4, &["Wire", "No connect", "Bus", "Net label"]),
-    ("Clipboard", 2, &["Copy", "Paste", "Cut", "Paste Options…", "Duplicate"]),
+    ("Clipboard", 2, &["Copy", "Paste", "Cut", "Paste Options…", "Save as Block…", "Insert Block…", "Duplicate"]),
     (
         "Modify",
         4,

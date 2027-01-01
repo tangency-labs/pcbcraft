@@ -381,6 +381,7 @@ fn disabled_no_connect_canvas_returns_focus_loss_cancellation() {
             &Draft::default(),
             "Schematic canvas",
             None,
+            (true, true),
             &crate::keymap::Keymap::default(),
             None,
             false,

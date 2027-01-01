@@ -118,10 +118,10 @@ struct RequestAuthority {
 }
 
 /// Until the editor accepts a request, the socket may retire its queued body without waiting
-/// for a paint pass. Once admitted, the editor alone releases the reservation after using it.
+/// for a paint pass. Once admitted, the editor and any worker handling the body share the slot.
 enum SetupUpload {
     Queued(Value, SetupUploadPermit),
-    Admitted { _permit: SetupUploadPermit },
+    Admitted(Arc<SetupUploadPermit>),
 }
 
 // Both native endpoints share the same editor. Count one expanded request from before the
@@ -136,7 +136,7 @@ impl SetupUploadPermit {
         SETUP_UPLOAD_BUSY
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .map(|_| Self)
-            .map_err(|_| Failure::new(ErrorCode::Busy, "A large Board Setup request is already in progress"))
+            .map_err(|_| Failure::new(ErrorCode::Busy, "A large Board Setup or block request is already in progress"))
     }
 }
 
@@ -169,10 +169,10 @@ impl RequestAuthority {
         let mut upload = self.setup_upload.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         match upload.take()? {
             SetupUpload::Queued(body, permit) => {
-                *upload = Some(SetupUpload::Admitted { _permit: permit });
+                *upload = Some(SetupUpload::Admitted(Arc::new(permit)));
                 Some(body)
             }
-            admitted @ SetupUpload::Admitted { .. } => {
+            admitted @ SetupUpload::Admitted(_) => {
                 *upload = Some(admitted);
                 None
             }
@@ -188,7 +188,18 @@ impl RequestAuthority {
         drop(retired);
     }
 
-    /// Release the expanded budget after its body is dropped, before the final reply is visible.
+    /// Pin an expanded insertion's slot with the payload even if cancellation retires the
+    /// request mid-decode. A prepared result still carries parameters, so send the share
+    /// with it rather than releasing it between preparation and delivery.
+    fn block_worker(&self, job: pcbcraft_engine::clipboard::blocks::BlockJob) -> impl FnOnce(&AtomicBool) -> BlockResult + use<> {
+        let permit = match &*self.setup_upload.lock().unwrap_or_else(std::sync::PoisonError::into_inner) {
+            Some(SetupUpload::Admitted(permit)) => Some(Arc::clone(permit)),
+            _ => None,
+        };
+        move |cancel| BlockResult { outcome: job.run_cancellable(cancel), _upload: permit }
+    }
+
+    /// Release the request's share after its body is dropped, before the final reply is visible.
     fn finish_setup_upload(&self) {
         self.setup_upload.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
     }
@@ -568,6 +579,16 @@ fn check_pair_reply_size(reply: &Value) -> Result<(), Failure> {
     })
 }
 
+/// Reusable-block capture and insertion (including dry-run previews) prepare on a background worker.
+fn is_block_job(body: &Value) -> bool {
+    let method = body["method"].as_str();
+    (method == Some("engine.execute") || (method == Some("engine.execute_versioned") && !body["params"]["version"].is_null()))
+        && matches!(
+            body["params"]["command"].as_str(),
+            Some(pcbcraft_engine::clipboard::blocks::CAPTURE | pcbcraft_engine::clipboard::blocks::INSERT)
+        )
+}
+
 fn is_netlist_comparison(body: &Value) -> bool {
     body["method"] == "engine.execute" && body["params"]["command"] == pcbcraft_engine::netlist::COMPARE_NETLIST
 }
@@ -583,6 +604,7 @@ fn is_deferred_job(body: &Value) -> bool {
         || is_copper_job(body)
         || is_package_completion(body)
         || is_pair_job(body)
+        || is_block_job(body)
         || is_netlist_comparison(body)
         || is_adoption(body)
         || LibraryWait::requested(body).is_some()
@@ -1279,6 +1301,60 @@ impl RemotePackageCompletion {
         self.pending.is_some()
     }
 
+    fn reply_limit(&self) -> usize {
+        #[cfg(test)]
+        if let Some(limit) = self.reply_limit {
+            return limit;
+        }
+        pcbcraft_mcp::live::MAX_REPLY_BYTES
+    }
+}
+
+/// Background reusable-block result: `None` when the worker observed cancellation.
+struct BlockResult {
+    outcome: Result<Option<pcbcraft_engine::clipboard::blocks::PreparedBlock>, pcbcraft_engine::CommandError>,
+    _upload: Option<Arc<SetupUploadPermit>>,
+}
+
+struct PendingBlock {
+    source: pcbcraft_engine::clipboard::blocks::BlockSource,
+    command: &'static str,
+    _cancel: CancelOnDrop,
+    result: Receiver<BlockResult>,
+    request: Request,
+    chat: bool,
+    port: u16,
+}
+
+/// One deferred reusable-block capture or insert running off the editor thread so `.pcblock`
+/// serialization, decoding, net isolation and validation do not stall UI frames.
+#[derive(Default)]
+pub(super) struct RemoteBlock {
+    pending: Option<PendingBlock>,
+    // Cancellation drops the request before the worker reaches its next checkpoint.
+    worker: Option<thread::JoinHandle<()>>,
+    #[cfg(test)]
+    reply_limit: Option<usize>,
+}
+
+impl std::fmt::Debug for RemoteBlock {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RemoteBlock").field("busy", &self.busy()).finish()
+    }
+}
+
+impl RemoteBlock {
+    /// Whether the background reusable-block worker thread is still executing.
+    fn worker_running(&self) -> bool {
+        self.worker.as_ref().is_some_and(|worker| !worker.is_finished())
+    }
+
+    /// Whether a live MCP or Assistant reusable-block worker is currently preparing a result.
+    fn busy(&self) -> bool {
+        self.pending.is_some() || self.worker_running()
+    }
+
+    /// Maximum JSON reply size allowed for this worker (overridable in tests).
     fn reply_limit(&self) -> usize {
         #[cfg(test)]
         if let Some(limit) = self.reply_limit {
@@ -2381,6 +2457,161 @@ impl PcbApp {
         request.answer(result);
     }
 
+    /// Recognize reusable-block capture and insertion so serialization, decoding, net isolation
+    /// and validation run off the editor thread.
+    pub(super) fn defer_block(&self, body: &Value) -> bool {
+        is_block_job(body)
+    }
+
+    /// Validate policy, version, sheet scope and revision on the editor thread, then move block
+    /// capture or insertion preparation onto a background worker without mutating session state.
+    pub(super) fn start_remote_block(&mut self, ctx: &egui::Context, mut request: Request, chat: bool) {
+        let command = match request.body()["params"]["command"].as_str() {
+            Some(pcbcraft_engine::clipboard::blocks::CAPTURE) => pcbcraft_engine::clipboard::blocks::CAPTURE,
+            _ => pcbcraft_engine::clipboard::blocks::INSERT,
+        };
+        if request.expired() {
+            request.answer(Err(Failure::new(ErrorCode::Cancelled, "Reusable block request expired or disconnected")));
+            return;
+        }
+        if self.remote_block.busy() {
+            request.answer(Err(Failure::new(ErrorCode::Busy, "A reusable block operation is already preparing; retry after it completes")));
+            return;
+        }
+        if let Some(failure) = (LiveEditor { app: self, ctx }).refusal_failure(command) {
+            request.answer(Err(failure));
+            return;
+        }
+        if let Err(failure) = check_deferred_version(command, &request.body()["params"]) {
+            request.answer(Err(failure));
+            return;
+        }
+        let prepared = if command == pcbcraft_engine::clipboard::blocks::CAPTURE {
+            self.session.prepare_capture_block(&request.body()["params"]["params"])
+        } else {
+            let params = request.take_command_params();
+            self.session.prepare_insert_block(&params)
+        };
+        match prepared {
+            Ok(job) => {
+                let source = job.source().clone();
+                let cancel = Arc::new(AtomicBool::new(false));
+                let worker_cancel = Arc::clone(&cancel);
+                let worker_ctx = ctx.clone();
+                let (tx, result) = mpsc::sync_channel(1);
+                let worker = request.authority.block_worker(job);
+                match thread::Builder::new().name("pcbcraft-block".to_owned()).spawn(move || {
+                    let outcome = worker(&worker_cancel);
+                    let _ = tx.try_send(outcome);
+                    worker_ctx.request_repaint();
+                }) {
+                    Ok(worker) => {
+                        self.remote_block.worker = Some(worker);
+                        let port = self.live_control.as_ref().map_or(0, LiveControl::port);
+                        self.remote_block.pending =
+                            Some(PendingBlock { source, command, _cancel: CancelOnDrop(cancel), result, request, chat, port });
+                        ctx.request_repaint();
+                    }
+                    Err(error) => {
+                        request.answer(Err(Failure::new(ErrorCode::Unavailable, format!("Could not start reusable block worker: {error}"))));
+                    }
+                }
+            }
+            Err(error) => request.answer(Err(error.into())),
+        }
+    }
+
+    /// Recheck endpoint, turn, modal, snapshot currency, reply size and commit grant immediately
+    /// before atomic publication. Refused, oversized, stale or canceled runs never alter history.
+    pub(super) fn poll_remote_block(&mut self, ctx: &egui::Context) {
+        let Some((valid, current)) = self.remote_block.pending.as_ref().map(|pending| {
+            let valid = !pending.request.expired()
+                && if pending.chat {
+                    self.assistant.turn_open() && self.assistant.generation() == Some(pending.request.generation())
+                } else {
+                    self.live_control.as_ref().is_some_and(|live| live.port() == pending.port && live.current() == pending.request.generation())
+                };
+            (valid, pending.source.is_current(&self.session))
+        }) else {
+            return;
+        };
+        if !valid || !current {
+            if let Some(pending) = self.remote_block.pending.take() {
+                let PendingBlock { request, result, _cancel, .. } = pending;
+                drop((_cancel, result));
+                request.answer(Err(obsolete(valid, "Reusable block operation canceled, disconnected or stale", self.session.revision())));
+            }
+            return;
+        }
+        // The worker sends before it repaints and exits. Deliver normal replies with the slot free.
+        if self.remote_block.worker_running() {
+            ctx.request_repaint_after(Duration::from_millis(8));
+            return;
+        }
+        let received = match self.remote_block.pending.as_ref().map(|pending| pending.result.try_recv()) {
+            Some(Ok(result)) => Ok(result),
+            Some(Err(mpsc::TryRecvError::Empty)) => {
+                ctx.request_repaint_after(Duration::from_millis(8));
+                return;
+            }
+            Some(Err(mpsc::TryRecvError::Disconnected)) => {
+                Err(Failure::new(ErrorCode::Unavailable, "Reusable block worker stopped before completing"))
+            }
+            None => return,
+        };
+        let Some(PendingBlock { source, command, mut request, chat, .. }) = self.remote_block.pending.take() else {
+            return;
+        };
+        self.remote_block.worker = None;
+        let revision = self.session.revision();
+        let refusal = (LiveEditor { app: self, ctx }).refusal_failure(command);
+        let reply_limit = self.remote_block.reply_limit();
+        let inspect = request.body()["params"]["inspect"].as_bool() != Some(false);
+        // Drop any received PreparedBlock (and its worker upload permit share) before
+        // `request.answer` releases the request's final upload slot.
+        let result = {
+            let received = received;
+            if request.expired() {
+                Err(Failure::new(ErrorCode::Cancelled, "Reusable block operation canceled, disconnected or stale"))
+            } else if !source.is_current(&self.session) {
+                Err(Failure::new(ErrorCode::StaleRevision, "Reusable block operation canceled, disconnected or stale")
+                    .with_details(serde_json::Map::from_iter([("current_revision".into(), revision.into())])))
+            } else if let Some(failure) = refusal {
+                Err(failure)
+            } else {
+                received.and_then(|BlockResult { outcome, _upload }| {
+                    let prepared =
+                        outcome.map_err(Failure::from)?.ok_or_else(|| Failure::new(ErrorCode::Cancelled, "Reusable block operation canceled"))?;
+                    let candidate_reply = prepared.reply(&self.session, inspect);
+                    request.warn(&prepared.model_notices());
+                    pcbcraft_mcp::live::check_block_reply_with_warnings(
+                        request.body(),
+                        &candidate_reply,
+                        command,
+                        prepared.is_effectful(),
+                        &request.warnings,
+                        reply_limit,
+                    )?;
+                    if prepared.is_effectful() && !request.authority.grant_commit(request.deadline) {
+                        return Err(Failure::new(ErrorCode::Cancelled, "Reusable block request expired or disconnected before publication"));
+                    }
+                    self.session.commit_block(prepared, inspect).map_err(Failure::from)
+                })
+            }
+        };
+        if self.session.revision() != revision {
+            self.views.sync(&self.session);
+            let title = pcbcraft_engine::command(command).map_or("Edit", |c| c.title);
+            self.message = None;
+            self.file_notice = Some(format!("{title} {}", if chat { "by the Assistant" } else { "through MCP" }));
+            if chat {
+                self.assistant.note(format!("Edited: {title}. Undo reverts it."));
+            }
+            self.repaint_editors(ctx);
+        }
+        request.answer(result);
+    }
+
     /// Capture the request without cloning its selection or walking project records.
     pub(super) fn start_remote_adoption(&mut self, ctx: &egui::Context, mut request: Request, chat: bool) {
         let result = (|| {
@@ -2633,7 +2864,15 @@ impl PcbApp {
         let verdict = crate::assistant::gate(mode, method, command.as_deref(), params, |scope| self.assistant.always_allowed(scope));
         match (verdict, command, scope) {
             (crate::assistant::Verdict::Ask, Some(command), Some(scope)) if !request.expired() => {
-                let detail = if request.authority.has_setup_upload() {
+                let detail = if command == pcbcraft_engine::clipboard::blocks::INSERT {
+                    let sheet = params["sheet"]
+                        .as_str()
+                        .and_then(|s| uuid::Uuid::parse_str(s).ok())
+                        .map_or_else(|| "the default sheet".into(), |id| id.to_string());
+                    let action = if params["dry_run"] == true { "Preview without editing" } else { "Insert as one edit" };
+                    let revision = params["expected_revision"].as_u64().map_or_else(|| "invalid revision".into(), |n| n.to_string());
+                    format!("{action}: reusable block on {sheet}, revision {revision}.")
+                } else if request.authority.has_setup_upload() {
                     let params = &request.body()["params"]["params"];
                     let board = params["board"]
                         .as_str()
@@ -2679,6 +2918,10 @@ impl PcbApp {
         }
         if self.defer_package_completion(request.body()) {
             self.start_remote_package_completion(ctx, request, true);
+            return;
+        }
+        if self.defer_block(request.body()) {
+            self.start_remote_block(ctx, request, true);
             return;
         }
         if is_adoption(request.body()) {
@@ -3311,6 +3554,43 @@ mod tests {
         let other = json!({"method":"engine.execute","params":{"command":"project.rename","params":{"name":"x"}}});
         assert!(!is_deferred_job(&other));
         assert_eq!(waits.for_request(&other), waits.command);
+    }
+
+    /// Reusable-block capture and insertion (both dry-run previews and commits, including
+    /// versioned requests with a non-null version) prepare on a background worker, so the socket
+    /// grants them `waits.deferred` and returns a typed `cancelled` reply if they expire.
+    #[test]
+    fn reusable_block_commands_are_deferred_jobs() -> io::Result<()> {
+        use pcbcraft_engine::clipboard::blocks::{CAPTURE, INSERT};
+        let waits = Waits { command: Duration::from_millis(100), deferred: Duration::from_secs(30) };
+        for command in [CAPTURE, INSERT] {
+            for dry_run in [true, false] {
+                let body = json!({"method":"engine.execute","params":{"command":command,"params":{"dry_run":dry_run}}});
+                assert!(is_deferred_job(&body), "{command} dry_run={dry_run}");
+                assert_eq!(waits.for_request(&body), waits.deferred, "{command} dry_run={dry_run}");
+                let versioned = json!({"method":"engine.execute_versioned","params":{"command":command,"version":1,"params":{"dry_run":dry_run}}});
+                assert!(is_deferred_job(&versioned), "versioned {command} dry_run={dry_run}");
+                assert_eq!(waits.for_request(&versioned), waits.deferred, "versioned {command} dry_run={dry_run}");
+            }
+            let missing_version = json!({"method":"engine.execute_versioned","params":{"command":command,"params":{}}});
+            assert!(!is_deferred_job(&missing_version), "missing version must stay non-deferred");
+            assert_eq!(waits.for_request(&missing_version), waits.command);
+        }
+
+        // Over the live loopback socket, an expired block job receives a typed `cancelled` reply
+        // instead of closing with `no_reply`, and its commit grant is permanently revoked.
+        let socket_waits = Waits { command: Duration::from_millis(200), deferred: Duration::from_secs(1) };
+        let endpoint = LiveControl::start_with_waits(&egui::Context::default(), socket_waits)?;
+        let insert = json!({"method":"engine.execute","params":{"command":INSERT,"params":{"text":"{}","x_nm":0,"y_nm":0,"expected_revision":0}}});
+        let mut client = Connection::connect(endpoint.port, &endpoint.token, insert, Duration::from_secs(10))?;
+        let request = endpoint.requests.recv_timeout(Duration::from_secs(2)).unwrap();
+        let reply = client.receive(4096)?.expect("an expired reusable block job must get a typed reply");
+        assert_eq!(reply["code"], "cancelled");
+        assert_eq!(reply["details"]["wait_s"], 1);
+        assert!(reply["error"].as_str().unwrap().contains(INSERT));
+        assert!(request.expired());
+        assert!(!request.authority.grant_commit(request.deadline + Duration::from_secs(60)), "an expired block job must not publish");
+        Ok(())
     }
 
     /// Only a model import or a library refresh that asks to wait is held for the deferred wait;
@@ -4189,6 +4469,54 @@ mod copper_tests {
         });
         app.session.execute(LOAD, &json!({"source":"demo","documents":documents})).unwrap();
         (app, ctx)
+    }
+
+    /// A block model refusal counts toward the wire limit even for a compact reply.
+    #[test]
+    fn deferred_block_budgets_and_delivers_model_warning() {
+        use pcbcraft_engine::{
+            clipboard::blocks::{CAPTURE, INSERT},
+            library::{parts::Reference, sources::part_digest},
+            part_instances::PLACE_PART,
+        };
+        let (mut app, ctx) = restricted_model_app();
+        let reference = Reference { library: "parts-demo".into(), id: "resistor".into(), revision: 2 };
+        let digest = part_digest(app.session.libraries().resolve_part(&reference).unwrap());
+        app.session
+            .apply(
+                PLACE_PART,
+                &json!({"library":"parts-demo","definition":"resistor","definition_revision":2,
+            "definition_digest":digest,"package":"0603","x_nm":0,"y_nm":0,"expected_revision":app.session.revision()}),
+            )
+            .unwrap();
+        let capture = app.session.execute(CAPTURE, &json!({"name":"Model","expected_revision":app.session.revision()})).unwrap();
+        app.session.apply("edit.undo", &Value::Null).unwrap();
+        app.session.apply("project.set_model_storage", &json!({"default":"embed","expected_revision":app.session.revision()})).unwrap();
+        let revision = app.session.revision();
+        let body = json!({"method":"engine.execute","params":{"command":INSERT,"inspect":false,"params":{
+            "text":capture["block"],"x_nm":0,"y_nm":0,"expected_revision":revision}}});
+        for limit in [Some(64), None] {
+            app.remote_block.reply_limit = limit;
+            let (r, reply, _) = request(&app, body.clone());
+            app.start_remote_block(&ctx, r, false);
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let answer = loop {
+                app.poll_remote_block(&ctx);
+                if let Ok(answer) = reply.try_recv() {
+                    break answer;
+                }
+                assert!(Instant::now() < deadline);
+                thread::yield_now();
+            };
+            if limit.is_some() {
+                assert_eq!(answer["code"], "cap_exceeded", "{answer}");
+                assert_eq!(app.session.revision(), revision);
+            } else {
+                assert!(app.session.revision() > revision, "{answer}");
+                assert_eq!(answer["warnings"][0]["code"], "model_not_embedded");
+                assert_eq!(answer["warnings"][0]["reason"], "redistribution: not_allowed");
+            }
+        }
     }
 
     /// A deferred footprint revision that pins a model it cannot embed answers with the same
@@ -6362,6 +6690,170 @@ mod package_completion_tests {
         assert_eq!(answer["result"]["changes"].as_array().unwrap().len(), 1);
         assert_eq!(answer["result"]["revision"], redo_revision + 1);
         assert_eq!(app.session.revision(), redo_revision + 1);
+    }
+
+    /// Poll `poll_remote_block` in a tight bounded loop until the deferred block reply arrives.
+    fn poll_block_until_reply(app: &mut PcbApp, ctx: &egui::Context, reply: &Receiver<Value>) -> Value {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            app.poll_remote_block(ctx);
+            if let Ok(value) = reply.try_recv() {
+                return value;
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for deferred reusable block operation");
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// Wait until the deferred reusable-block worker thread has exited and freed its slot.
+    fn wait_for_block_idle(app: &PcbApp) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while app.remote_block.busy() {
+            assert!(Instant::now() < deadline, "reusable block slot stayed busy");
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// Retiring a cancelled or stale ordinary-frame block request must keep the live block slot
+    /// busy until the running worker thread exits.
+    #[test]
+    fn cancelled_block_keeps_slot_until_worker_exits() {
+        use pcbcraft_engine::clipboard::blocks::CAPTURE;
+
+        let (mut app, ctx) = fixture();
+        let sheet = app.session.project().unwrap().sheet_target().id();
+        let rev = app.session.revision();
+        let body = json!({"method":"engine.execute","params":{"command":CAPTURE,"inspect":false,"params":{
+            "name":"Busy guard","sheet":sheet,"expected_revision":rev}}});
+        let (req, reply, authority) = request(&app, body.clone());
+        app.start_remote_block(&ctx, req, false);
+        // Hold the worker lifetime open deterministically, even if the tiny capture finished.
+        let worker = app.remote_block.worker.take().unwrap();
+        let (release, wait) = mpsc::channel();
+        app.remote_block.worker = Some(thread::spawn(move || {
+            worker.join().unwrap();
+            let _ = wait.recv();
+        }));
+        authority.cancel();
+        app.poll_remote_block(&ctx);
+        assert_eq!(reply.try_recv().unwrap()["code"], "cancelled");
+        assert!(app.remote_block.pending.is_none());
+        let (retry, refused, _) = request(&app, body);
+        app.start_remote_block(&ctx, retry, false);
+        assert_eq!(refused.try_recv().unwrap()["code"], "busy");
+        release.send(()).unwrap();
+        wait_for_block_idle(&app);
+    }
+
+    /// Live `schematic.capture_block` and `schematic.insert_block` prepare off the editor thread,
+    /// recheck revision/lease/cancel/deadline/modal policy before publication, and refuse replies
+    /// exceeding the wire byte limit without mutating revision or Undo history.
+    #[test]
+    fn deferred_block_runs_off_editor_thread_and_rechecks_before_commit() {
+        use pcbcraft_engine::clipboard::blocks::{CAPTURE, INSERT};
+
+        let (mut source_app, ctx) = fixture();
+        let source_sheet = source_app.session.project().unwrap().sheet_target().id();
+        let source_rev = source_app.session.revision();
+        let source_before = source_app.session.snapshot().unwrap();
+        let capture_body = json!({"method":"engine.execute","params":{"command":CAPTURE,"inspect":false,"params":{
+            "name":"Live block","sheet":source_sheet,"expected_revision":source_rev}}});
+        assert!(source_app.defer_block(&capture_body));
+        let (req, reply, _) = request(&source_app, capture_body);
+        source_app.start_remote_block(&ctx, req, false);
+        assert!(source_app.remote_block.busy());
+        let captured = poll_block_until_reply(&mut source_app, &ctx, &reply);
+        assert_eq!(captured["result"]["revision"], source_rev);
+        assert!(Arc::ptr_eq(&source_before, &source_app.session.snapshot().unwrap()));
+        assert!(!source_app.remote_block.busy());
+        let block_text = captured["result"]["block"].as_str().unwrap().to_owned();
+
+        // Dry-run preview on a fresh destination project leaves state untouched.
+        let (mut dest_app, ctx) = fixture();
+        let dest_sheet = dest_app.session.project().unwrap().sheet_target().id();
+        let dest_rev = dest_app.session.revision();
+        let dest_before = dest_app.session.snapshot().unwrap();
+        let preview_body = json!({"method":"engine.execute","params":{"command":INSERT,"inspect":false,"params":{
+            "sheet":dest_sheet,"text":block_text,"x_nm":0,"y_nm":0,"dry_run":true,"expected_revision":dest_rev}}});
+        assert!(dest_app.defer_block(&preview_body));
+        let (req, reply, _) = request(&dest_app, preview_body);
+        dest_app.start_remote_block(&ctx, req, false);
+        let preview = poll_block_until_reply(&mut dest_app, &ctx, &reply);
+        assert_eq!(preview["result"]["revision"], dest_rev);
+        assert_eq!(preview["result"]["block_preview"]["name"], "Live block");
+        assert!(Arc::ptr_eq(&dest_before, &dest_app.session.snapshot().unwrap()));
+
+        // Commit modes: 0=ok, 1=stale revision, 2=cancelled, 3=expired, 4=disconnected, 5=modal, 6=busy.
+        for mode in 0..7 {
+            let (mut app, ctx) = fixture();
+            let sheet = app.session.project().unwrap().sheet_target().id();
+            let revision = app.session.revision();
+            let before = app.session.snapshot().unwrap();
+            let before_project = app.session.inspect()["project"].clone();
+            let body = json!({"method":"engine.execute","params":{"command":INSERT,"inspect":false,"params":{
+                "sheet":sheet,"text":block_text,"x_nm":25_400_000,"y_nm":0,"expected_revision":revision}}});
+            let (req, reply, authority) = request(&app, body.clone());
+            app.start_remote_block(&ctx, req, false);
+            assert!(app.remote_block.busy());
+            assert_eq!(app.session.revision(), revision);
+            match mode {
+                1 => {
+                    app.session.apply("project.rename", &json!({"name":"Concurrent edit"})).unwrap();
+                }
+                2 => authority.cancel(),
+                3 => app.remote_block.pending.as_mut().unwrap().request.deadline = Instant::now(),
+                4 => app.live_control = None,
+                5 => app.dialog = Dialog::About,
+                6 => {
+                    let (second_req, second_reply, _) = request(&app, body);
+                    app.start_remote_block(&ctx, second_req, false);
+                    let busy = second_reply.try_recv().unwrap();
+                    assert_eq!(busy["code"], "busy");
+                }
+                _ => {}
+            }
+            let result = poll_block_until_reply(&mut app, &ctx, &reply);
+            if mode == 0 || mode == 6 {
+                assert!(app.session.revision() > revision, "{mode}: {result}");
+                assert_eq!(result["result"]["revision"], app.session.revision(), "{mode}: {result}");
+                app.session.apply("edit.undo", &Value::Null).unwrap();
+                assert_eq!(app.session.inspect()["project"], before_project);
+            } else {
+                let code = match mode {
+                    1 => "stale_revision",
+                    5 => "unavailable",
+                    _ => "cancelled",
+                };
+                assert_eq!(result["code"], code, "{mode}: {result}");
+                if mode != 1 {
+                    assert_eq!(app.session.revision(), revision);
+                    assert!(Arc::ptr_eq(&before, &app.session.snapshot().unwrap()));
+                }
+            }
+            wait_for_block_idle(&app);
+        }
+
+        // Oversized reply refusal before publication leaves revision and Undo history untouched.
+        let (mut app, ctx) = fixture();
+        let sheet = app.session.project().unwrap().sheet_target().id();
+        let revision = app.session.revision();
+        let before = app.session.snapshot().unwrap();
+        app.remote_block.reply_limit = Some(64);
+        for (command, params) in [
+            (CAPTURE, json!({"name":"Too big","sheet":sheet,"expected_revision":revision})),
+            (INSERT, json!({"sheet":sheet,"text":block_text,"x_nm":0,"y_nm":0,"dry_run":true,"expected_revision":revision})),
+            (INSERT, json!({"sheet":sheet,"text":block_text,"x_nm":0,"y_nm":0,"expected_revision":revision})),
+        ] {
+            let body = json!({"method":"engine.execute","params":{"command":command,"inspect":true,"params":params}});
+            let (req, reply, _) = request(&app, body);
+            app.start_remote_block(&ctx, req, false);
+            let answer = poll_block_until_reply(&mut app, &ctx, &reply);
+            assert_eq!(answer["code"], "cap_exceeded", "{command}: {answer}");
+            assert!(answer["error"].as_str().unwrap().contains("16 MiB"), "{answer}");
+            assert_eq!(app.session.revision(), revision);
+            assert!(Arc::ptr_eq(&before, &app.session.snapshot().unwrap()));
+            assert!(!app.remote_block.busy());
+        }
     }
 
     /// Live bulk net-class and part-group requests prepare off the editor thread, enforce the

@@ -451,6 +451,7 @@ pub(crate) fn show(
     draft: &Draft,
     label: &str,
     editing: Option<&crate::inline_text::Target>,
+    block_actions: (bool, bool),
     keymap: &crate::keymap::Keymap,
     library: Option<crate::library_editors::placed::Access<'_>>,
     preview_selection: bool,
@@ -956,6 +957,7 @@ pub(crate) fn show(
         selected_hierarchy,
         selected,
         filters,
+        block_actions.0,
         keymap,
         place,
     ) {
@@ -1352,7 +1354,11 @@ pub(crate) fn show(
                 }
                 menu::separator(ui);
             }
-            if let Some(action) = tool_menu::clipboard(ui, !selected.is_empty() || selected_hierarchy.is_some(), keymap) {
+            let insert_at = ui.data(|data| data.get_temp::<Pos2>(origin_id)).map(|pointer| camera.snap(pointer, rect));
+            let can_save = block_actions.0 && crate::reusable_blocks::has_block_selection(selected, selected_hierarchy);
+            if let Some(action) =
+                tool_menu::clipboard(ui, !selected.is_empty() || selected_hierarchy.is_some(), insert_at, (can_save, block_actions.1), keymap)
+            {
                 return Some(Click::ToolAction(action, ui.ctx().clone()));
             }
             menu::separator(ui);
