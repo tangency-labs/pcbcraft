@@ -1603,6 +1603,33 @@ fn gloss_keeps_the_gap_between_two_end_contacts() {
     }
 }
 
+/// Two short tracks can bridge the gap together. Neither reaches the opposite anchor,
+/// but at y=49.82 mm their round tips share copper inside the straight shortcut.
+#[test]
+fn gloss_keeps_separate_contacts_even_when_the_obstacle_is_split() {
+    let path = [at(0, 50 * MM), at(0, 60 * MM), at(320_000, 60 * MM), at(320_000, 50 * MM)];
+    for reverse in [false, true] {
+        for (length, clear) in [(70_000, false), (30_000, true)] {
+            let y = 49_820_000;
+            let fixed = [[at(0, y), at(length, y)], [at(320_000 - length, y), at(320_000, y)]];
+            let (_, _, report) = gloss_walk(&path, reverse, &fixed, "strong");
+            assert_eq!(report["length_after_nm"] == 320_000, clear, "{report}");
+        }
+    }
+}
+
+/// The short horizontal step leaves the next diagonal's cap inside the splice joint.
+/// This is a continuous bend, not a second contact after a trip around the chain.
+#[test]
+fn gloss_keeps_a_short_contiguous_bend_at_the_splice() {
+    let path = [at(0, 50 * MM), at(0, 60 * MM), at(5 * MM, 55 * MM), at(5_150_000, 55 * MM), at(6_150_000, 56 * MM)];
+    for reverse in [false, true] {
+        let (_, after, _) = gloss_walk(&path, reverse, &[], "weak");
+        assert_eq!(after.len(), 3, "{after:?}");
+        assert!(after.iter().any(|t| [t.start, t.end].contains(&path[0]) && [t.start, t.end].contains(&path[2])));
+    }
+}
+
 /// Both legs clear the wide track at the elbow vertex, but the copper inside the
 /// bend can still join their two end contacts. Moving the track down 65 µm leaves
 /// both ends connected and opens a gap between the contacts on the short elbow.

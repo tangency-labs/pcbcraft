@@ -270,13 +270,44 @@ fn span_stays_on_end_side(leg: [Point; 2], leg_span: (f64, f64), leg_radius: f64
     [leg_span.0, leg_span.1].iter().all(|&t| (1. - t) * side[0] + t * side[1] > margin)
 }
 
+/// An object reached from just one side, or from both (`None`). Keep the contour so
+/// two different objects cannot silently form a bridge where their copper overlaps.
+struct Contact {
+    side: Option<usize>,
+    contour: Contour,
+}
+
 impl Path<'_> {
+    /// Intersecting objects can share a new patch only if they already share a joint.
+    /// At an interior splice the entire cap belongs to the incident retained leg. At a
+    /// terminal require a common point on the original cap. Otherwise refuse ambiguity.
+    async fn add_contact(&self, contacts: &mut Vec<Contact>, contact: Contact, steps: &mut usize) -> Option<()> {
+        for previous in contacts.iter() {
+            contact_step(steps).await;
+            if previous.contour.gap(&contact.contour) > LENGTH_EPS_NM {
+                continue;
+            }
+            let side = contact.side?;
+            if previous.side != Some(side) {
+                return None;
+            }
+            let retained = [self.prefix, self.suffix][side];
+            if let &[terminal] = retained
+                && !(previous.contour.overlaps_segment(terminal, terminal, 0.) && contact.contour.overlaps_segment(terminal, terminal, 0.))
+            {
+                return None;
+            }
+        }
+        contacts.push(contact);
+        Some(())
+    }
+
     /// Prove that intersections with one retained object form only anchored runs. A leg and
     /// a convex object share a convex patch. Consecutive patches are connected if they share
     /// copper in the vertex cap. Once a cap misses, only a run reaching the far end is legal.
     /// If there are two anchors, separate the *whole* patches, including inside a bend: every
     /// shared point lies within one path radius of the projected contact interval.
-    async fn contacts(&self, object: &Contour, track: bool, anchors: [Option<Point>; 2], steps: &mut usize) -> Option<Joint> {
+    async fn contacts(&self, object: &Contour, track: bool, anchors: [Option<Point>; 2], steps: &mut usize) -> Option<(Joint, Option<usize>)> {
         let [start, end] = anchors.map(|at| at.filter(|&p| object.overlaps_segment(p, p, self.radius)));
         let mut from_start = start.is_some();
         let mut to_end = false;
@@ -316,7 +347,12 @@ impl Path<'_> {
                 }
             }
         }
-        (end.is_none() || to_end).then_some(joint)
+        let side = match (start, end) {
+            (Some(_), None) => Some(0),
+            (None, Some(_)) => Some(1),
+            _ => None,
+        };
+        (end.is_none() || to_end).then_some((joint, side))
     }
 }
 
@@ -448,7 +484,7 @@ impl Path<'_> {
     /// Walk outwards from each splice. Only the splice cap can anchor a contact with that
     /// side. A very short intervening bend is still one joint if its entire intervening walk
     /// fits within a diameter: all those caps overlap. A return after a longer walk is not.
-    async fn retained_joints(&self, steps: &mut usize) -> Option<()> {
+    async fn retained_joints(&self, contacts: &mut Vec<Contact>, steps: &mut usize) -> Option<()> {
         let candidate = Path { prefix: &[], shortcut: self.shortcut, suffix: &[], radius: self.radius };
         for (side, retained) in [self.prefix, self.suffix].into_iter().enumerate() {
             let outward = |path: &[Point], k: usize| if side == 0 { path[path.len() - 1 - k] } else { path[k] };
@@ -479,6 +515,7 @@ impl Path<'_> {
                 }
                 if touches {
                     candidate.contacts(&object, true, anchors, steps).await?;
+                    self.add_contact(contacts, Contact { side: Some(side), contour: object }, steps).await?;
                 }
                 distance += seg_len(p, q);
             }
@@ -836,8 +873,9 @@ impl<'a> GlossContext<'a> {
         let copper = self.copper.get(&(chain.layer, island))?;
         let anchors = [chain.vertices.first().copied(), chain.vertices.last().copied()];
         let mut joint = Joint::Tight;
+        let mut contacts = Vec::new();
         if !path.shortcut.is_empty() {
-            path.retained_joints(steps).await?;
+            path.retained_joints(&mut contacts, steps).await?;
         }
         for (&id, object) in copper {
             contact_step(steps).await;
@@ -851,7 +889,11 @@ impl<'a> GlossContext<'a> {
             {
                 continue;
             }
-            joint = joint.max(path.contacts(object, track, anchors, steps).await?);
+            let (fit, side) = path.contacts(object, track, anchors, steps).await?;
+            if !path.shortcut.is_empty() {
+                path.add_contact(&mut contacts, Contact { side, contour: object.clone() }, steps).await?;
+            }
+            joint = joint.max(fit);
         }
         Some(joint)
     }
