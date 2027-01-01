@@ -1311,6 +1311,7 @@ impl PcbApp {
         self.views.active.schematic.tool = Some(Tool::PlaceSymbol {
             unit: definition.unit_id().to_owned(),
             component: None,
+            all_units: true,
             part: None,
             value: definition.default_value().to_owned(),
             definition,
@@ -1327,6 +1328,32 @@ impl PcbApp {
         }
         if let Some(Tool::PlaceSymbol { value, .. }) = &mut self.views.active.schematic.tool {
             *value = placement.value;
+        }
+    }
+
+    /// Arm the placement tool for what follows a unit placed from the catalog: the same
+    /// component's next unplaced unit, or a new component once all are placed and Repeat placement
+    /// is on. `component` is the one the unit was added to, or `None` when the placement created
+    /// it. Leaves the tool alone if the placement after `revision` was refused.
+    fn continue_placement(&mut self, placement: parts_browser::Placement, component: Option<String>, turns: u8, revision: u64) {
+        if self.message.is_some() || self.session.revision() <= revision {
+            return;
+        }
+        // Component IDs only grow, so a component that was just created is the last one.
+        let next = self.session.project().and_then(|project| {
+            let component = component.or_else(|| project.components().last().map(|part| part.id()))?;
+            let unit = project.available_units(&component).first()?.unit_id().to_owned();
+            Some((component, unit))
+        });
+        if next.is_none() && !self.parts.repeats() {
+            return;
+        }
+        self.begin_template(placement);
+        if let Some(Tool::PlaceSymbol { component, unit, turns: rotation, .. }) = &mut self.views.active.schematic.tool {
+            *rotation = turns;
+            if let Some((owner, next)) = next {
+                (*component, *unit) = (Some(owner), next);
+            }
         }
     }
 
@@ -2988,7 +3015,11 @@ impl PcbApp {
                             dim(format!("Place hierarchical label {} · R rotate · X/Y mirror · Esc to cancel", label.name))
                         }
                         Tool::Hierarchy { .. } => dim("Hierarchical sheet or label · Esc to cancel"),
-                        Tool::PlaceSymbol { definition, .. } => dim(format!("Place {} · R rotate · Esc to cancel", definition.name)),
+                        Tool::PlaceSymbol { definition, unit, component, .. } => {
+                            let owner = component.as_ref().and_then(|id| self.session.project()?.components().find(|part| part.id() == *id));
+                            let name = owner.map_or_else(|| definition.name.clone(), |part| format!("{} {}", part.reference(), unit.to_uppercase()));
+                            dim(format!("Place {name} · R rotate · Esc to cancel"))
+                        }
                         Tool::Move { disconnect: true, .. } => dim("Disconnect and move symbol · R rotate · Esc cancel"),
                         Tool::Move { pickup: true, .. } => dim("Grab symbol · R rotate · Click or Enter to place · Esc cancel"),
                         Tool::Move { .. } => dim("Move symbol · R rotate · Esc cancel"),
@@ -3554,23 +3585,20 @@ impl PcbApp {
             }
             (None, Click::HierarchyAction(kind, id, action)) => self.hierarchy_action(source, kind, id, action),
             (None, Click::HierarchyClipboard(kind, id, action, ctx)) => self.hierarchy_clipboard_action(&ctx, kind, id, action),
-            (Some(Tool::PlaceSymbol { definition, unit, component, part, value, revision, turns }), Click::Place(point)) => {
+            (Some(Tool::PlaceSymbol { definition, unit, component, all_units, part, value, revision, turns }), Click::Place(point)) => {
                 self.views.active.schematic.tool = None;
                 let mut params =
                     json!({"x_nm": point.x_nm, "y_nm": point.y_nm, "expected_revision": revision, "rotation": u16::from(turns) * 90, "unit":unit});
-                if let Some(component) = component {
+                let placement = parts_browser::Placement { definition, value, part };
+                if let Some(component) = &component {
                     params["component"] = json!(component);
                     self.run(pcbcraft_engine::PLACE_UNIT, &params);
                 } else {
-                    params["value"] = json!(value);
-                    self.place_native_template(
-                        &parts_browser::Placement { definition: definition.clone(), value: value.clone(), part: part.clone() },
-                        params,
-                    );
-                    if self.parts.repeats() && self.message.is_none() && self.session.revision() > revision {
-                        self.views.active.schematic.tool =
-                            Some(Tool::PlaceSymbol { definition, unit, component: None, part, value, revision: self.session.revision(), turns });
-                    }
+                    params["value"] = json!(placement.value);
+                    self.place_native_template(&placement, params);
+                }
+                if all_units {
+                    self.continue_placement(placement, component, turns, revision);
                 }
             }
             (Some(Tool::Wire { revision, start: None }), Click::WirePoint(anchor, _)) => {
@@ -3670,9 +3698,7 @@ impl PcbApp {
                     &placement,
                     json!({"x_nm": point.x_nm, "y_nm": point.y_nm, "expected_revision": revision, "value":placement.value}),
                 );
-                if self.parts.repeats() && self.message.is_none() && self.session.revision() > revision {
-                    self.begin_template(placement);
-                }
+                self.continue_placement(placement, None, 0, revision);
             }
 
             (None, Click::WireEdit(action, leg)) => self.edit_wire(action, &leg),

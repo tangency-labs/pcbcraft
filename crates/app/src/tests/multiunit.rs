@@ -66,3 +66,48 @@ fn catalog_places_remaining_unit_on_another_sheet_without_duplicate_part() {
         assert_eq!(h.state().session.project().unwrap().components().count(), 1);
     }
 }
+
+/// Each click places the next unit of the same part. Repeat placement then starts a new part, and
+/// without it the tool ends. Esc leaves the remaining units unplaced.
+#[test]
+fn placing_a_multi_unit_part_continues_with_its_next_unit() {
+    for repeat in [false, true] {
+        let (mut h, _) = fixture(1400.0);
+        h.state_mut().run("edit.undo", &Value::Null);
+        h.state_mut().run("edit.undo", &Value::Null);
+        h.state_mut().run(CREATE_SHEET, &json!({"name":"Second"}));
+        let target = h.state().session.project().unwrap().sheets().nth(1).unwrap().target;
+        let app = h.state_mut();
+        app.views.active.open_document(DocumentTarget::Sheet(target), &app.session);
+        app.parts.set_repeat(repeat);
+        let definition = app.session.libraries().latest_symbol("parts-demo", "dual-amplifier").unwrap();
+        app.begin_template(crate::parts_browser::Placement::new(definition));
+        h.key_press(Key::R);
+        h.run();
+        let center = h.get_by_label("Schematic canvas").rect().center();
+        let placed = |h: &Harness<'_, PcbApp>| -> Vec<String> {
+            let project = h.state().session.project().unwrap().for_sheet(target).unwrap();
+            project.symbols().iter().map(|symbol| format!("{} {}", project.component(symbol).unwrap().reference(), symbol.unit_id())).collect()
+        };
+        crate::tests::click_canvas_at(&mut h, center + egui::vec2(-200., -100.));
+        assert_eq!(placed(&h), ["U1 a"]);
+        assert!(matches!(&h.state().views.active.schematic.tool,
+            Some(Tool::PlaceSymbol { component: Some(_), unit, turns: 1, .. }) if unit == "b"));
+        crate::tests::click_canvas_at(&mut h, center + egui::vec2(0., -100.));
+        assert_eq!(placed(&h), ["U1 a", "U1 b"]);
+        if !repeat {
+            assert!(h.state().views.active.schematic.tool.is_none());
+            continue;
+        }
+        crate::tests::click_canvas_at(&mut h, center + egui::vec2(200., -100.));
+        assert_eq!(placed(&h), ["U1 a", "U1 b", "U2 a"]);
+        h.key_press(Key::Escape);
+        h.run();
+        assert!(h.state().views.active.schematic.tool.is_none());
+        let project = h.state().session.project().unwrap();
+        assert_eq!(project.components().map(|part| project.available_units(&part.id()).len()).collect::<Vec<_>>(), [0, 1]);
+        h.state_mut().run("edit.undo", &Value::Null);
+        h.state_mut().run("edit.undo", &Value::Null);
+        assert_eq!(placed(&h), ["U1 a"]);
+    }
+}

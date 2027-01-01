@@ -2926,6 +2926,7 @@ impl PcbApp {
                     self.views.active.schematic.tool = Some(crate::schematic_canvas::Tool::PlaceSymbol {
                         definition,
                         component: Some(component),
+                        all_units: false,
                         part: None,
                         unit,
                         value,
