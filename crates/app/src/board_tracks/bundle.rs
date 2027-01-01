@@ -1109,7 +1109,9 @@ fn pick(state: &mut State, view: BoardView<'_>, source: ViewInput, layer: &str, 
     pick_box(state, view, source, layer, vec![hit])
 }
 
-/// Input of the armed tool on the active copper layer; see the module's description. Enter, End, a
+/// Input of the armed tool on the active copper layer; see the module's description. The tool's key
+/// (`keys.start`) picks the first pad under the pointer, as a click does; with no pad there it changes
+/// nothing and the tool stays armed. Enter, End, a
 /// double-click or the menu's Finish submits the fixed vertices, and Backspace takes back the last
 /// vertex or pad. A changed revision or view, another active layer or disabled input drops the draft
 /// without editing. An open menu or chooser elsewhere (`popup_suspended`) only pauses input and keeps

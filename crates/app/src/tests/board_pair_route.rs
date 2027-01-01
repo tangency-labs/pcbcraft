@@ -217,6 +217,24 @@ fn six_over_a_pair_pad_starts_the_pair() {
     }
 }
 
+/// A held X that repeats in the same frame as a fresh 6 does not swallow it.
+#[test]
+fn a_repeated_x_does_not_hide_six_in_the_same_frame() {
+    let mut h = pair_board(true);
+    let pos = at(&h, p(0, -5_080_000));
+    h.hover_at(pos);
+    h.run();
+    h.key_down(Key::X);
+    h.run();
+    assert!(h.state().views.active.board.tracks.tool, "X arms Route");
+    // egui marks a second press of a held key as a repeat.
+    for key in [Key::X, Key::Num6] {
+        h.input_mut().events.push(egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE });
+    }
+    h.run();
+    assert!(h.state().views.active.board.tracks.pair.tool, "6 arms Route › Pair");
+}
+
 /// Where the pair joins above the left part, then on up, across and down into the right part.
 const VERTICES: [(i64, i64); 3] = [(0, -1_270_000), (0, -2_540_000), (PITCH, -2_540_000)];
 

@@ -4054,9 +4054,12 @@ impl PcbApp {
                 self.views.active.board.tracks.tune.next_group();
             }
             // The key of a route tool also starts it on the copper under the pointer. A held key
-            // repeats neither.
+            // repeats neither, and does not hide another key pressed in the same frame.
             let route_tools = [keymap::BOARD_ROUTE_GROUP, keymap::BOARD_ROUTE, keymap::BOARD_ROUTE_PAIR, keymap::BOARD_TUNE_LENGTH];
-            if let Some((tool, false)) = ctx.input_mut(|input| self.keymap.consume_any_with_repeat(input, &route_tools)) {
+            while let Some((tool, repeat)) = ctx.input_mut(|input| self.keymap.consume_any_with_repeat(input, &route_tools)) {
+                if repeat {
+                    continue;
+                }
                 match tool {
                     0 => self.start_route_group(),
                     1 => self.start_route(),
