@@ -688,12 +688,26 @@ in one undo step. `ids` lists 1 to 65536 unique UUIDs from
 
 ```json
 {"command": "pcb.set_property", "params": {"ids": ["<track>", "<track>"],
-  "property": "width_nm", "value": 400000, "dry_run": true, "expected_revision": 12}}
+  "property": "width_nm", "value": 400000, "max_objects": 2, "dry_run": true, "expected_revision": 12}}
 ```
 
-The result is `revision` plus `set_property`: `board`, `property`, `dry_run` and
-`changes`, with the `id`, `old` and `new` value of each object that changes. Objects
-that already have the value are left out, and an edit that changes nothing adds no
+Use `max_objects` (optional, integer 0 to 65536) to limit the **whole selection**,
+not just the objects that would change. Omitting it leaves the 65536-ID limit.
+Once the IDs and their properties are resolved, exceeding the limit refuses the
+edit before resizing or locking anything. For example, a limit of 1 on the two
+tracks above returns `cap_exceeded` with these `details`:
+
+```json
+{"matched": 2, "changed": 0, "already_ok": 0, "refused": 2, "max_objects": 1}
+```
+
+On success, preview and apply return `revision`, `set_property` and `property_edit`,
+even with `inspect: false`. `set_property` contains `board`, `property`, `dry_run`
+and `changes`, with the `id`, `old` and `new` value of each object that changes.
+`property_edit` counts the objects selected (`matched`), those that would change
+or did change (`changed`), those already at the value (`already_ok`), and
+`refused` (zero). If one track already has that width, the counts are 2, 1, 1
+and 0. Repeat the edit at the new revision and `changed` is zero, with no new
 revision or undo step.
 
 The edit is refused whole, with nothing changed, if an ID is unknown or repeated, an
@@ -1513,8 +1527,10 @@ this release; live editor sessions do not list it and return `unavailable`).
   Each step's `result` (or `error`) is capped at 4 KiB (`4096` bytes) and the
   compact JSON encoding of the MCP tool result at 256 KiB (`262144` bytes), including
   escaped text, warnings and any structured copy, excluding the JSON-RPC wrapper.
-  Oversized step results become `{"truncated": true, "bytes": N}`. To fit the total,
-  later results are shortened first, without dropping step or commit status. If the
+  Oversized step results become `{"truncated": true, "bytes": N}`. For
+  `pcb.set_property`, the marker also keeps `property_edit` counts even when the
+  list of changes does not fit. To fit the total, later results are shortened
+  first, without dropping step or commit status. If the
   warnings still do not fit, both warning lists contain one `{"truncated": true,
   "count": N}` entry giving the original warning count. If non-step fields, error
   messages, error details or step lists still exceed 256 KiB (for example from a
