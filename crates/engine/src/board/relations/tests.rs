@@ -2150,6 +2150,10 @@ fn a_eco_compat_exact_base_command_contracts() {
                 assert!(props.remove("confirm_remaps").is_some());
                 assert!(props.remove("exclude_changes").is_some());
             }
+            crate::library::sources::lifecycle::ADOPT => {
+                let state_props = props["policy"]["properties"]["states"]["items"]["properties"].as_object_mut().unwrap();
+                assert!(state_props.remove("on_place").is_some());
+            }
             crate::netlist::COMPARE_NETLIST => {
                 assert!(props.remove("inputs").is_some());
                 assert!(props.remove("pin_map").is_some());

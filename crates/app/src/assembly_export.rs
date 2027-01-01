@@ -676,7 +676,7 @@ impl PcbApp {
 
     /// Select the parts with these comma-separated component IDs in the schematic, on the first sheet
     /// that has one of them, and bring the first into view. Returns false when no sheet can be shown.
-    fn show_components(&mut self, ctx: &egui::Context, project: &Project, components: &str) -> bool {
+    pub(super) fn show_components(&mut self, ctx: &egui::Context, project: &Project, components: &str) -> bool {
         let wanted: BTreeSet<&str> = components.split(',').collect();
         let found = project.sheets().find_map(|sheet| {
             let shown = project.for_sheet(sheet.target)?;
@@ -697,6 +697,7 @@ impl PcbApp {
         if let Some(host) = self.views.owner(id) {
             ctx.send_viewport_cmd_to(crate::editor_windows::viewport(host), egui::ViewportCommand::Focus);
         }
+        self.clear_placement_notice_for(id);
         true
     }
 

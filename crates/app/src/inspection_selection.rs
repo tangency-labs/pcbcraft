@@ -199,6 +199,8 @@ impl PcbApp {
                 Workspace::Schematic => self.select(Default::default()),
                 Workspace::Board => self.select_board_items(Default::default()),
             }
+        } else if self.views.active.workspace == Workspace::Schematic {
+            self.clear_active_placement_notice();
         }
         self.views.active.inspection = next;
         self.views.bind(previous);

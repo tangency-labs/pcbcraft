@@ -556,6 +556,7 @@ impl PcbApp {
                 if self.keymap.consume_schematic_delete(ctx) {
                     self.delete_bus_item(item);
                 } else if key(Key::Escape) {
+                    self.clear_active_placement_notice();
                     self.select(Selection::default());
                 } else if let Item::Entry(id) = item {
                     if let Some(turn) = self.keymap.consume_schematic_turn(ctx) {

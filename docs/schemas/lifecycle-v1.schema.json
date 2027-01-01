@@ -69,7 +69,8 @@
             "properties": {
               "id": {"$ref": "#/$defs/stateId"},
               "label": {"$ref": "#/$defs/singleLineText", "maxLength": 256},
-              "disposition": {"enum": ["draft", "released", "deprecated", "obsolete"]}
+              "disposition": {"enum": ["draft", "released", "deprecated", "obsolete"]},
+              "on_place": {"enum": ["allow", "warn"]}
             }
           }
         }

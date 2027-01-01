@@ -20,6 +20,8 @@ pub(crate) mod assets;
 pub use archive::ArchiveEncoder;
 pub use assets::{MAX_ASSET_BYTES, MAX_MODEL_ASSET_BYTES, MAX_MODEL_ASSETS_BYTES, is_asset_path, is_model_asset_path};
 mod documents;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use documents::decode_documents_with_canonical_lifecycle;
 #[cfg(test)]
 pub(crate) use documents::{
     BOARD_ONLY_FORMAT, BOARD_TEXT_FORMAT, CURVED_DRAWING_BOARD_FORMAT, FILLED_DRAWING_BOARD_FORMAT, HATCHED_ZONE_BOARD_FORMAT,

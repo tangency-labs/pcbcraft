@@ -6357,6 +6357,7 @@ export interface CommandSignatures {
         "disposition": ("draft" | "released" | "deprecated" | "obsolete");
         "id": string;
         "label": string;
+        "on_place"?: ("allow" | "warn");
       }>;
     };
   }): unknown;
@@ -6444,6 +6445,7 @@ export interface CommandSignatures {
   }): unknown;
   "project.inspect_lifecycle"(options: Record<string, never>): unknown;
   "project.inspect_variants"(options: Record<string, never>): unknown;
+  "project.lifecycle_findings"(options: Record<string, never>): unknown;
   "project.new"(options: {
     "create_board"?: boolean;
     "name"?: string;

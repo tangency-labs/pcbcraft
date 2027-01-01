@@ -121,6 +121,11 @@ class LibrarySchemaTests(unittest.TestCase):
         validator.validate(assertion)
         validator.validate({"assertions": [assertion], "policies": [{"scheme": assertion["scheme"], "states": [
             {"id": "released", "label": "Released", "disposition": "released"}]}]})
+        for on_place, valid in [("allow", True), ("warn", True), ("refuse", False), ("Warn", False)]:
+            with self.subTest(on_place=on_place):
+                state = {"id": "obsolete", "label": "Obsolete", "disposition": "obsolete", "on_place": on_place}
+                policy = {"scheme": assertion["scheme"], "states": [state]}
+                self.assertEqual(validator.is_valid({"assertions": [assertion], "policies": [policy]}), valid)
         for change in [{"format": "pcbcraft-lifecycle-assertion/2"}, {"reason": None}, {"unexpected_field": True},
                        {"state": "Released"}, {"address": {**assertion["address"], "revision": 0}}]:
             with self.subTest(change=change):

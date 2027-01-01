@@ -815,6 +815,10 @@ fn large_layout_menu_keeps_last_layout_and_new_action_reachable() {
         h.run();
         let before = h.state().session.inspect();
         click(&mut h, "File");
+        if !crate::tests::fully_visible(&h, "Layouts") {
+            h.get_by_label("Layouts").scroll_to_me();
+            h.run();
+        }
         h.get_by_label("Layouts").hover();
         h.run();
         h.get_by_role_and_label(egui::Role::RadioButton, "Saved layout 23").scroll_to_me();
@@ -826,6 +830,10 @@ fn large_layout_menu_keeps_last_layout_and_new_action_reachable() {
         click(&mut h, "Activate");
         assert_eq!(h.state().arrangements.active(), last);
         click(&mut h, "File");
+        if !crate::tests::fully_visible(&h, "Layouts") {
+            h.get_by_label("Layouts").scroll_to_me();
+            h.run();
+        }
         h.get_by_label("Layouts").hover();
         h.run();
         h.get_by_label("New arrangement").scroll_to_me();

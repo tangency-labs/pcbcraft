@@ -232,6 +232,7 @@ fn catalog_reads_succeed_and_authoring_commands_are_refused() {
             | sources::LIST
             | sources::AVAILABLE_REVISIONS
             | sources::lifecycle::INSPECT
+            | sources::lifecycle::FINDINGS
             | board::relations::commands::LIST
             | board::relations::commands::FEATURES
             | EXPORT_FABRICATION

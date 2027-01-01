@@ -1349,9 +1349,24 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     decode_documents_with_relation_policy(documents, READ_EARLY_RELATION_HEADERS)
 }
 
+/// Strictly decode a project document set whose `library/lifecycle.json` bytes were already
+/// canonically pretty-printed and size-checked by `StorageCheck`, skipping only the redundant
+/// re-encode during native adoption completion.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn decode_documents_with_canonical_lifecycle(documents: &Documents) -> Result<Arc<Project>, String> {
+    decode_documents_inner(documents, READ_EARLY_RELATION_HEADERS, false)
+}
+
 /// Decode with the legacy relation exception enabled or disabled. Neither policy allows
 /// relations before format 59 or relaxes the separate driving and slanted-witness gates.
 pub(crate) fn decode_documents_with_relation_policy(documents: &Documents, read_early_relations: bool) -> Result<Arc<Project>, String> {
+    decode_documents_inner(documents, read_early_relations, true)
+}
+
+/// Decode a split project document set with configurable early-relation reading and lifecycle size
+/// validation. Callers may pass `check_canonical_lifecycle_size = false` only when
+/// `library/lifecycle.json` has already been canonically encoded and verified within its 4 MiB cap.
+fn decode_documents_inner(documents: &Documents, read_early_relations: bool, check_canonical_lifecycle_size: bool) -> Result<Arc<Project>, String> {
     check_documents(documents)?;
     let mut project: ProjectDocument = parse_versioned(documents, ENTRY_POINT)?;
     // Project/70 is the current vocabulary with pinned 3D model records and optional assembly
@@ -1588,7 +1603,18 @@ pub(crate) fn decode_documents_with_relation_policy(documents: &Documents, read_
     };
     let lifecycle = match documents.get(LIFECYCLE_PATH) {
         Some(bytes) if current_format => {
-            crate::library::sources::lifecycle::Assessments::decode(bytes).map_err(|error| format!("{LIFECYCLE_PATH}: {error}"))?
+            #[cfg(not(target_arch = "wasm32"))]
+            let decoded = if check_canonical_lifecycle_size {
+                crate::library::sources::lifecycle::Assessments::decode(bytes)
+            } else {
+                crate::library::sources::lifecycle::Assessments::decode_canonical(bytes)
+            };
+            #[cfg(target_arch = "wasm32")]
+            let decoded = {
+                let _ = check_canonical_lifecycle_size;
+                crate::library::sources::lifecycle::Assessments::decode(bytes)
+            };
+            decoded.map_err(|error| format!("{LIFECYCLE_PATH}: {error}"))?
         }
         Some(_) => return Err(format!("{LIFECYCLE_PATH} requires {CURRENT_PROJECT_FORMAT}.")),
         None => Default::default(),
@@ -4576,6 +4602,9 @@ pub struct DocumentsEncoder {
     profile_validation: crate::board::assembly_profile::CatalogValidation,
     profile_encoding: crate::board::assembly_profile::CatalogEncoding,
     board_rows: BoardRows,
+    preencoded_lifecycle: Option<Vec<u8>>,
+    lifecycle_encode_records: usize,
+    lifecycle_encode_states: usize,
     /// Completed output, including buffers transferred into the document map.
     metered_bytes: usize,
     authored_lists: AuthoredListSteps,
@@ -4638,9 +4667,33 @@ impl DocumentsEncoder {
             profile_validation: crate::board::assembly_profile::CatalogValidation::default(),
             profile_encoding: crate::board::assembly_profile::CatalogEncoding::default(),
             board_rows: BoardRows::default(),
+            preencoded_lifecycle: None,
+            lifecycle_encode_records: 0,
+            lifecycle_encode_states: 0,
             metered_bytes: 0,
             authored_lists: AuthoredListSteps::default(),
         }
+    }
+
+    /// Retain the save snapshot along with pre-validated canonical `library/lifecycle.json`
+    /// bytes so incremental adoption checks aggregate project limits without re-encoding every
+    /// lifecycle record in a single encoder unit.
+    pub(crate) fn with_preencoded_lifecycle(project: Arc<Project>, bytes: Vec<u8>) -> Self {
+        let mut encoder = Self::new(project);
+        encoder.preencoded_lifecycle = Some(bytes);
+        encoder
+    }
+
+    /// Lifecycle `(records, policy_states)` serialized directly by this encoder (zero when
+    /// constructed with pre-encoded lifecycle bytes).
+    pub(crate) fn lifecycle_encode_work(&self) -> (usize, usize) {
+        (self.lifecycle_encode_records, self.lifecycle_encode_states)
+    }
+
+    /// Project snapshot retained by this encoder.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn project(&self) -> &Arc<Project> {
+        &self.project
     }
 
     /// Advance one encoder record and report the bytes serialized in that step so cooperative
@@ -4683,14 +4736,19 @@ impl DocumentsEncoder {
         !self.use_compact_memberships && !self.project.part_group_memberships.is_empty()
     }
 
-    /// Start the same encoding again with compact membership records, keeping the work count
-    /// and the registry and asset modes.
+    /// Start the same encoding again with compact membership records, keeping the work count,
+    /// any pre-encoded lifecycle bytes, and the registry and asset modes.
     fn restart_compact(&mut self) {
+        let preencoded_lifecycle = self.preencoded_lifecycle.take().or_else(|| self.documents.remove(LIFECYCLE_PATH));
+        let (encoded_records, encoded_states) = (self.lifecycle_encode_records, self.lifecycle_encode_states);
         let project = self.project.clone();
         let registry_check = self.registry_check;
         let borrow_assets = self.borrow_assets;
         let work_done = self.work_done;
         *self = Self::new(project);
+        self.preencoded_lifecycle = preencoded_lifecycle;
+        self.lifecycle_encode_records = encoded_records;
+        self.lifecycle_encode_states = encoded_states;
         self.work_done = work_done;
         self.registry_check = registry_check;
         self.borrow_assets = borrow_assets;
@@ -5038,7 +5096,15 @@ impl DocumentsEncoder {
                         self.documents.insert(LOCAL_LIBRARY_PATH.into(), bytes);
                     }
                     if !p.lifecycle.is_empty() {
-                        let bytes = p.lifecycle.encode()?;
+                        let bytes = match self.preencoded_lifecycle.take() {
+                            Some(bytes) => bytes,
+                            None => {
+                                let (records, states) = p.lifecycle.work_counts();
+                                self.lifecycle_encode_records += records;
+                                self.lifecycle_encode_states += states;
+                                p.lifecycle.encode()?
+                            }
+                        };
                         self.metered_bytes = self.metered_bytes.saturating_add(bytes.len());
                         self.documents.insert(LIFECYCLE_PATH.into(), bytes);
                     }

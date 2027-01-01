@@ -702,20 +702,70 @@ The transfer packager and bundled-library embedding include this directory, and
   Optionally pass `dry_run: true` for the before/after report without editing, or
   `policy` to supply a project mapping for that exact scheme revision. The policy
   has a `scheme` reference and one to 64 `states` with their stable `id`, display
-  `label` and explicit `disposition`. Adoption or a policy change is one Undo step;
-  reselecting the same pin and policy leaves history unchanged.
+  `label` and explicit `disposition`, and optionally `on_place`: `allow` or
+  `warn` (when omitted, `draft` and `released` default to `allow`, `deprecated`
+  and `obsolete` default to `warn`, and a state's default is not written). There
+  is no value that refuses a placement.
+  Adoption or a policy change is one Undo step; reselecting the same pin and
+  policy leaves history unchanged.
 - `project.inspect_lifecycle` reads adopted assertions and project policy,
   including offline. Only `pcbcraft/lifecycle` revision 1 has a default policy:
   draft, released, deprecated and obsolete. Other schemes and unmapped state IDs
   remain unknown until explicitly mapped; labels do not determine release status.
+- `project.lifecycle_findings` lists findings for placed revisions, including
+  offline. Each entry has a `severity`: `info` for draft, `warning` for
+  deprecated or obsolete revisions with `on_place: "warn"`. Released revisions
+  have no finding. Changing the policy updates the list without editing parts.
+
+The standard mapping enables warnings for deprecated and obsolete revisions.
+Draft is informational only: select the placed symbol to see it in Properties.
+Neither draft nor released triggers a placement warning, even if a supplied
+policy sets `warn` for that disposition. Only the project's adopted assessment
+is consulted, not newer assessments in a loaded library.
+
+When `schematic.place_symbol`, `schematic.place_part` or
+`schematic.place_resistor` adds a part whose exact symbol or part revision has
+a deprecated or obsolete disposition mapped to `warn`, placement succeeds and its reply carries
+`findings`: one `placed_revision_state` finding per such revision, naming the
+part `instance`, its `reference`, the exact `revision`, the `state`, the
+adopted `assertion`, `severity: "warning"` and `state_source: "lifecycle_assessment"`. No adopted
+assessment, an `allow` state or an unmapped state adds no finding.
+
+With or without inspection, `schematic.place_part` returns the revision and
+`placed_part`: the component ID, shared reference and units in placement order,
+including each unit's symbol ID, display reference and position. With inspection,
+any placement warnings accompany these details and the inspected project.
+With `inspect: false`, placement skips inspection and omits inline findings;
+use `project.lifecycle_findings` to read them. `schematic.paste` and `part.set_selection`
+report no finding either; any findings for their parts appear in `project.lifecycle_findings`.
+
+In the editor, **File → Project Lifecycle…** shows current policy mappings and
+lifecycle findings, even offline. To adopt an assertion, load its publishing
+library, enter the library ID, assertion ID and exact revision, then select
+**Inspect**. Before adopting, choose which states should warn on placement for
+that exact scheme revision. The editor edits the placement action on an existing
+mapping or on the standard mapping; authoring a custom mapping for a new scheme
+uses the command above. The dialog shows progress while it builds findings or
+validates an adoption. **Refresh** replaces unfinished work; **Close** discards
+it. Adoption rechecks the inspected assertion and current project before adding
+an Undo step. Source changes are never automatically adopted.
+
+Ordinary canvas placement shows the same advisory in the schematic status bar
+without stopping the placement tool or replacing PCB status. It never hides an
+error or another schematic hint, except that while Repeat keeps the placement
+tool armed it replaces that tool's own placement hint: otherwise it shows beside
+the hint of an earlier selection, gives way to file operations, and clears when
+Escape cancels a schematic tool or clears the schematic selection (a highlighted
+net is dismissed first), on a new schematic selection, schematic paste, another
+schematic tool or the next edit. Hover
+over a truncated warning for the full
+text. The placement checks only the newly committed instance, while the findings
+list is queried on demand. A `warn` state never changes placement eligibility.
 
 These are shared engine commands accessible through MCP. A
 [read-only session](../mcp.md) runs the lookup and inspection; adoption returns
-`out_of_scope` there. There is no dedicated
-lifecycle editor or publisher action in this slice. Source changes are never
-automatically adopted. The [project storage contract](../formats/native-project-storage.md#adopted-lifecycle-assessments)
-describes offline pins. Lifecycle metadata does not change placement eligibility
-or emit a design finding.
+`out_of_scope` there. The [project storage contract](../formats/native-project-storage.md#adopted-lifecycle-assessments)
+describes offline pins.
 
 ## Find where a revision is used
 

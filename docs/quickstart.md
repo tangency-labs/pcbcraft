@@ -961,12 +961,24 @@ address (replace these example values with your library item's address):
 See [where-used](libraries/native-library-sources.md#find-where-a-revision-is-used) for
 what counts as a use and how to distinguish assignments from board placements.
 
-If a loaded source has a publisher lifecycle assertion, use
-[`library.lifecycle_assertion`](libraries/native-library-sources.md#lifecycle-assertions)
+**File → Project Lifecycle…** lists findings from adopted assessments, even
+when the library is offline. Draft is informational in Properties and the list;
+released is silent. Deprecated and obsolete warn by default. To adopt an assertion from a loaded
+library, inspect the publishing library ID, assertion ID and exact revision,
+then choose which states should warn before adopting. A matching canvas
+placement still succeeds; look for the warning in the status bar.
+
+From MCP, use [`library.lifecycle_assertion`](libraries/native-library-sources.md#lifecycle-assertions)
 with its exact assertion revision. Pass the returned digest and the project
 revision to `project.adopt_lifecycle`; `dry_run: true` previews the assessment
 without editing. `project.inspect_lifecycle` works offline after adoption. This
-changes lifecycle metadata, not the definition selected by the placed part.
+changes lifecycle metadata, not the definition selected by the placed part. A
+deprecated or obsolete state with `on_place: "warn"` makes `schematic.place_symbol`,
+`schematic.place_part` and `schematic.place_resistor` report a
+`placed_revision_state` finding when inspected (`inspect: false` omits inline
+findings).
+`schematic.paste` and `part.set_selection` report none; `project.lifecycle_findings`
+lists these warnings and draft information, however the parts were added.
 
 For multiple-sheet projects, take the desired sheet UUID from `inspect_project`
 and include it as `sheet` in schematic edits and footprint placement. Use

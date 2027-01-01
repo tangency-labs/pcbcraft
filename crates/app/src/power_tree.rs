@@ -446,7 +446,7 @@ impl PcbApp {
             && !self.project_action_pending()
             && matches!(self.dialog, crate::Dialog::None)
         {
-            self.views.reveal_component(&component, &self.session);
+            self.reveal_component(&component);
             self.repaint_editors(ui.ctx());
         }
         self.power_tree.rect

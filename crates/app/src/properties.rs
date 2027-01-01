@@ -498,11 +498,9 @@ impl PcbApp {
         let view = self.views.active.id();
         let ties_enabled = enabled && !self.files.busy() && !self.project_action_pending();
         let mut constraints = crate::decoupling_ties::Outcome::default();
-        let native_part = self
-            .session
-            .project()
-            .and_then(|project| project.components().find(|part| part.id() == current.component))
-            .is_some_and(|part| part.part.is_some());
+        let selected =
+            project.as_deref().and_then(|project| project.components().find(|part| part.id() == current.component).map(|part| (project, part)));
+        let native_part = selected.is_some_and(|(_, part)| part.part.is_some());
         let state = &mut self.views.active.schematic.properties;
         let mut edit = match state.draft.take() {
             Some(edit) if edit.source == current.source && edit.symbol == current.symbol => {
@@ -547,6 +545,12 @@ impl PcbApp {
                 // previewed variant's choice, which the canvas marks show.
                 let fitting = edit.original_metadata.attributes.do_not_populate.then_some(DO_NOT_POPULATE);
                 chrome::identity_with_state(ui, &edit.reference, &edit.value, fitting);
+                if let Some((project, part)) = selected {
+                    for row in project.component_lifecycle_findings(part) {
+                        let label = crate::project_lifecycle::property_finding(project, &row);
+                        ui.add(egui::Label::new(&label).truncate()).on_hover_text(label);
+                    }
+                }
                 if !enabled {
                     return;
                 }
@@ -658,6 +662,7 @@ impl PcbApp {
             }
         }
         if let Some(unit) = place_unit {
+            self.clear_active_placement_notice();
             self.views.active.schematic.tool = Some(crate::schematic_canvas::Tool::PlaceSymbol {
                 definition: edit.definition.clone(),
                 unit,

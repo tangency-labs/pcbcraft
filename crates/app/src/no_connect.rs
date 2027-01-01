@@ -646,6 +646,7 @@ impl PcbApp {
         self.views.sync(&self.session);
         self.select(Selection::default());
         self.message = None;
+        self.clear_active_placement_notice();
         self.views.active.schematic.tool = Some(Tool::NoConnect { revision: self.session.revision() });
     }
 
@@ -935,6 +936,7 @@ impl PcbApp {
                 if let Some(host) = self.views.owner(id) {
                     ctx.send_viewport_cmd_to(crate::editor_windows::viewport(host), egui::ViewportCommand::Focus);
                 }
+                self.clear_placement_notice_for(id);
             }
             return;
         }

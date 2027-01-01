@@ -193,6 +193,7 @@ fn describe(dialog: &Dialog) -> Option<Description> {
         Dialog::Mass(_) => ("mass", Some("Board mass"), fixed(dialog_target!("mass", "close"))),
         Dialog::FabricationCheck(_) => ("fabrication_check", Some("Fabrication check"), fixed(dialog_target!("fabrication_check", "close"))),
         Dialog::AddLibrary(_) => (ADD_LIBRARY, None, None),
+        Dialog::ProjectLifecycle(_) => ("project_lifecycle", Some("Project lifecycle"), fixed(dialog_target!("project_lifecycle", "close"))),
         #[cfg(not(target_arch = "wasm32"))]
         Dialog::AddConnection(_) => ("add_connection", Some("Add connection"), fixed(dialog_target!("add_connection", "cancel"))),
         Dialog::ViaZoneNet(_) => (VIA_ZONE_NET, None, None),
@@ -468,6 +469,7 @@ mod tests {
             | Dialog::Rules(_)
             | Dialog::BoardRules(_)
             | Dialog::Pairs(_)
+            | Dialog::ProjectLifecycle(_)
             | Dialog::MatchingGroups(_)
             | Dialog::Annotate(_)
             | Dialog::BoardUpdate(_)

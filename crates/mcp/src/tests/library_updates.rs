@@ -132,7 +132,7 @@ fn versioned_lifecycle_reports_and_typed_refusals_match_live_and_headless() {
         address: Reference { library: symbol.library.clone(), id: "drawing-review".into(), revision: 1 },
         target: Key { library: symbol.library.clone(), kind: NativeKind::Symbol, id: symbol.id.clone(), revision: symbol.revision() },
         scheme: Policy::standard().scheme,
-        state: "released".into(),
+        state: "deprecated".into(),
         reason: "Drawing approved".into(),
         provenance: Provenance { publisher: "Lifecycle demo".into() },
     };
@@ -169,6 +169,7 @@ fn versioned_lifecycle_reports_and_typed_refusals_match_live_and_headless() {
     let mut params = exact;
     params["digest"] = lookup["digest"].clone();
     params["expected_revision"] = json!(opening);
+    params["policy"] = json!(Policy::standard());
     let adopt = command(lifecycle::ADOPT, params.clone());
     params["dry_run"] = json!(true);
     let preview = command(lifecycle::ADOPT, params);
@@ -189,7 +190,7 @@ fn versioned_lifecycle_reports_and_typed_refusals_match_live_and_headless() {
     assert_eq!(report["changed"], true);
     assert_eq!(report["dry_run"], true);
     assert_eq!(report["revision"], opening);
-    assert_eq!(report["disposition_after"], "released");
+    assert_eq!(report["disposition_after"], "deprecated");
     assert!(Arc::ptr_eq(&snapshot, &editor.session.snapshot().unwrap()));
     let commit = execute_both(&mut headless, &mut editor, adopt.clone());
     assert_eq!(commit["revision"], opening + 1);
@@ -203,6 +204,38 @@ fn versioned_lifecycle_reports_and_typed_refusals_match_live_and_headless() {
     let inspection = execute_both(&mut headless, &mut editor, command(lifecycle::INSPECT, json!({})));
     assert_eq!(inspection["revision"], opening + 1);
     assert_eq!(inspection["assessments"][0]["assertion"], json!(assertion));
+
+    let loaded = editor.session.libraries().symbol(&symbol.library, &symbol.id, symbol.revision()).unwrap();
+    let mut place = command(
+        PLACE_SYMBOL,
+        json!({"library":loaded.library,"definition":loaded.id,"definition_revision":loaded.revision(),
+        "definition_digest":symbol_digest(&loaded).unwrap(),"x_nm":0,"y_nm":0,"expected_revision":editor.session.revision()}),
+    );
+    place["inspect"] = json!(true);
+    let reply = execute_both(&mut headless, &mut editor, place.clone());
+    assert_eq!(reply["findings"].as_array().map(Vec::len), Some(1));
+    let first = &reply["findings"][0];
+    assert_eq!(first["kind"], "placed_revision_state");
+    assert_eq!(first["revision"], json!(assertion.target));
+    assert_eq!(first["assertion"], json!(assertion.address));
+    assert_eq!(first["instance"], editor.session.project().unwrap().components().next().unwrap().id());
+    place["inspect"] = json!(false);
+    place["params"]["x_nm"] = json!(25_400_000);
+    place["params"]["expected_revision"] = json!(editor.session.revision());
+    let suppressed = execute_both(&mut headless, &mut editor, place);
+    let before = editor.session.inspect();
+    let snapshot = editor.session.snapshot().unwrap();
+    let placed_symbol = snapshot.symbols().last().unwrap().id();
+    assert_eq!(suppressed, json!({"revision":editor.session.revision(),"symbol_id":placed_symbol}));
+    let mut list = command(lifecycle::FINDINGS, json!({}));
+    let findings = execute_both(&mut headless, &mut editor, list.clone());
+    list["inspect"] = json!(true);
+    assert_eq!(execute_both(&mut headless, &mut editor, list), findings);
+    assert_eq!(findings["findings"].as_array().map(Vec::len), Some(2));
+    assert_eq!(&findings["findings"][0], first);
+    assert_eq!(findings["findings"][1]["instance"], snapshot.components().last().unwrap().id());
+    assert_eq!(editor.session.inspect(), before);
+    assert!(Arc::ptr_eq(&snapshot, &editor.session.snapshot().unwrap()));
 }
 
 /// A read-only headless MCP session answers where-used through the ordinary execute tool in

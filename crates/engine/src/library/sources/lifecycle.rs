@@ -9,8 +9,12 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 
 mod adoption;
+mod placement;
 pub(crate) use adoption::COMMANDS;
-pub use adoption::{ADOPT, Assessments, INSPECT, LOOKUP};
+pub use adoption::{ADOPT, AdoptionJob, Assessments, INSPECT, LOOKUP, PreparedAdoption};
+#[cfg(test)]
+pub(crate) use placement::count_component_iteration;
+pub use placement::{FINDINGS, PLACED_REVISION_STATE, PlacedRevisionState, PlacementReport, Severity, StateSource, is_advised_placement};
 
 /// Native source document format for an immutable publisher assertion revision.
 pub const FORMAT: &str = "pcbcraft-lifecycle-assertion/1";
@@ -63,13 +67,91 @@ pub enum Disposition {
     Obsolete,
 }
 
+impl Disposition {
+    /// Default placement action when a stored state omits `on_place`.
+    const fn default_on_place(self) -> OnPlace {
+        match self {
+            Self::Draft | Self::Released => OnPlace::Allow,
+            Self::Deprecated | Self::Obsolete => OnPlace::Warn,
+        }
+    }
+}
+
+/// What placing a part in a state does. Placement is never refused; `warn` adds a finding.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OnPlace {
+    #[default]
+    Allow,
+    Warn,
+}
+
+// Derived enum decoding also accepts externally tagged objects such as {"allow":null}.
+impl<'de> Deserialize<'de> for OnPlace {
+    /// Decode only the plain string values `"allow"` and `"warn"`, rejecting `null`, objects, and unknown strings.
+    fn deserialize<D: serde::Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
+        match String::deserialize(de)?.as_str() {
+            "allow" => Ok(Self::Allow),
+            "warn" => Ok(Self::Warn),
+            other => Err(serde::de::Error::unknown_variant(other, &["allow", "warn"])),
+        }
+    }
+}
+
+/// Reject explicit `null` when `on_place` is present while still allowing the field to be omitted.
+fn present_on_place<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Option<OnPlace>, D::Error> {
+    OnPlace::deserialize(de).map(Some)
+}
+
 /// A stable scheme state, with a presentation label independent of its policy meaning.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct State {
     pub id: String,
     pub label: String,
     pub disposition: Disposition,
+    /// When omitted on decode, `draft`/`released` read as `allow` and `deprecated`/`obsolete` read
+    /// as `warn`. The per-disposition default is not written; non-default values are refused as
+    /// unknown fields by readers that predate `on_place`.
+    pub on_place: OnPlace,
+}
+
+impl Serialize for State {
+    /// Serialize a policy state, omitting `on_place` when it matches the disposition's default.
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        #[derive(Serialize)]
+        struct Wire<'a> {
+            id: &'a str,
+            label: &'a str,
+            disposition: Disposition,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            on_place: Option<OnPlace>,
+        }
+        Wire {
+            id: &self.id,
+            label: &self.label,
+            disposition: self.disposition,
+            on_place: (self.on_place != self.disposition.default_on_place()).then_some(self.on_place),
+        }
+        .serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for State {
+    /// Deserialize a policy state, filling omitted `on_place` from the disposition's default and rejecting explicit `null` or unknown fields.
+    fn deserialize<D: serde::Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Wire {
+            id: String,
+            label: String,
+            disposition: Disposition,
+            #[serde(default, deserialize_with = "present_on_place")]
+            on_place: Option<OnPlace>,
+        }
+        let wire = Wire::deserialize(de)?;
+        let on_place = wire.on_place.unwrap_or_else(|| wire.disposition.default_on_place());
+        Ok(Self { id: wire.id, label: wire.label, disposition: wire.disposition, on_place })
+    }
 }
 
 /// An exact scheme revision and its project-authored state mapping in presentation order.
@@ -102,7 +184,7 @@ impl Policy {
                 ("obsolete", "Obsolete", Obsolete),
             ]
             .into_iter()
-            .map(|(id, label, disposition)| State { id: id.into(), label: label.into(), disposition })
+            .map(|(id, label, disposition)| State { id: id.into(), label: label.into(), disposition, on_place: disposition.default_on_place() })
             .collect(),
         }
     }
@@ -127,6 +209,11 @@ impl Policy {
     /// Resolve a stable ID, leaving unknown states unclassified.
     pub fn disposition(&self, id: &str) -> Option<Disposition> {
         self.states.iter().find(|state| state.id == id).map(|state| state.disposition)
+    }
+
+    /// Resolve the placement action of a stable ID; an unmapped state has none.
+    pub fn on_place(&self, id: &str) -> Option<OnPlace> {
+        self.states.iter().find(|state| state.id == id).map(|state| state.on_place)
     }
 }
 

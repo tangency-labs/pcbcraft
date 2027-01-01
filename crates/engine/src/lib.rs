@@ -1008,7 +1008,7 @@ impl ParamKind {
             // Use an absolute end check in both ECMAScript and Python's JSON Schema validator.
             Self::LifecyclePolicy => json!({"type":"object","additionalProperties":false,"required":["scheme","states"],"properties":{
                 "scheme":{"type":"object","additionalProperties":false,"required":["library","id","revision"],"properties":{"library":Self::LibrarySource.schema(),"id":Self::LibrarySource.schema(),"revision":Self::DefinitionRevision.schema()}},
-                "states":{"type":"array","minItems":1,"maxItems":64,"items":{"type":"object","additionalProperties":false,"required":["id","label","disposition"],"properties":{"id":{"type":"string","minLength":1,"maxLength":256,"pattern":"^[a-z0-9]+(?:[a-z0-9-]*[a-z0-9])?(?![\\s\\S])"},"label":{"type":"string","minLength":1,"maxLength":256,"pattern":"^[^\\s\u{feff}\\x00-\\x1f\\x7f-\\x9f](?:[^\\x00-\\x1f\\x7f-\\x9f]*[^\\s\u{feff}\\x00-\\x1f\\x7f-\\x9f])?(?![\\s\\S])"},"disposition":{"enum":["draft","released","deprecated","obsolete"]}}}}}}),
+                "states":{"type":"array","minItems":1,"maxItems":64,"items":{"type":"object","additionalProperties":false,"required":["id","label","disposition"],"properties":{"id":{"type":"string","minLength":1,"maxLength":256,"pattern":"^[a-z0-9]+(?:[a-z0-9-]*[a-z0-9])?(?![\\s\\S])"},"label":{"type":"string","minLength":1,"maxLength":256,"pattern":"^[^\\s\u{feff}\\x00-\\x1f\\x7f-\\x9f](?:[^\\x00-\\x1f\\x7f-\\x9f]*[^\\s\u{feff}\\x00-\\x1f\\x7f-\\x9f])?(?![\\s\\S])"},"disposition":{"enum":["draft","released","deprecated","obsolete"]},"on_place":{"enum":["allow","warn"]}}}}}}),
             Self::LibraryDocuments => {
                 json!({"type":"object","maxProperties":library::sources::MAX_FILES,"additionalProperties":{"type":"string","maxLength":library::sources::MAX_FILE_BYTES}})
             }
@@ -5655,6 +5655,7 @@ evaluates one width or gap trial; returns one status, the method block, the cove
     library::sources::lifecycle::COMMANDS[0],
     library::sources::lifecycle::COMMANDS[1],
     library::sources::lifecycle::COMMANDS[2],
+    library::sources::lifecycle::COMMANDS[3],
     review_comments::COMMANDS[0],
     review_comments::COMMANDS[1],
     review_comments::COMMANDS[2],
@@ -9998,6 +9999,7 @@ pub struct SheetTarget {
 
 #[cfg(test)]
 std::thread_local! {
+    static SESSION_INSPECTIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static DESIGNATOR_METADATA_PREPARATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
@@ -10124,7 +10126,10 @@ impl Project {
 
     /// Return the logical components in stable component ID order.
     pub fn components(&self) -> impl Iterator<Item = &PartInstance> {
-        self.components.values()
+        let components = self.components.values();
+        #[cfg(test)]
+        let components = components.inspect(|_| library::sources::lifecycle::count_component_iteration());
+        components
     }
 
     /// Adopt storage metadata after an edit introduces a locked part. Decoding already
@@ -10985,6 +10990,7 @@ impl Session {
             | library::sources::PREVIEW_FOOTPRINT_REVISION
             | library::sources::lifecycle::ADOPT
             | library::sources::lifecycle::INSPECT
+            | library::sources::lifecycle::FINDINGS
             | review_comments::ADD
             | review_comments::REPLY
             | review_comments::SET_RESOLVED
@@ -11352,6 +11358,8 @@ impl Session {
         projection: board::projection::BoardProjection,
         prepared: Option<(board::view::BoardTarget, board::via_nets::RoutedInspection)>,
     ) -> Value {
+        #[cfg(test)]
+        SESSION_INSPECTIONS.set(SESSION_INSPECTIONS.get() + 1);
         let mut prepared = prepared;
         let project = self.project.as_ref().map(|p| {
             let mut inspected = json!({
@@ -11651,15 +11659,13 @@ impl Session {
             return Ok(result);
         }
         if id == library::sources::lifecycle::ADOPT {
-            let before = self.revision();
-            let result = self.adopt_lifecycle(params)?;
-            if self.revision() != before {
-                self.report_committed(id, params);
-            }
-            return Ok(result);
+            return self.adopt_lifecycle(params);
         }
         if id == library::sources::lifecycle::INSPECT {
             return self.inspect_lifecycle(params);
+        }
+        if id == library::sources::lifecycle::FINDINGS {
+            return self.lifecycle_findings(params);
         }
         if review_comments::is_command(id) {
             let before = self.revision();
@@ -12191,12 +12197,17 @@ impl Session {
             result["courtyard_overlaps"] = self.placement_overlaps(before);
             return Ok(result);
         }
-        if id == part_instances::PLACE_PART {
+        if library::sources::lifecycle::is_advised_placement(id) {
             let before = self.newest_part();
-            self.apply(id, params)?;
-            let mut result = self.inspect();
-            if let Some(placed) = self.placed_part(before) {
+            let findings = self.apply_with_placement_findings(id, params)?;
+            let mut result = inspect(self);
+            if id == part_instances::PLACE_PART
+                && let Some(placed) = self.placed_part(before)
+            {
                 result["placed_part"] = placed;
+            }
+            if !findings.is_empty() {
+                result["findings"] = json!(findings);
             }
             return Ok(result);
         }
@@ -12501,6 +12512,25 @@ impl Session {
         Ok(feedback)
     }
 
+    /// Apply an edit and return only the newly placed component's lifecycle warnings.
+    pub fn apply_with_placement_findings(
+        &mut self,
+        id: &str,
+        params: &Value,
+    ) -> Result<Vec<library::sources::lifecycle::PlacedRevisionState>, CommandError> {
+        let before = self.project.as_ref().map_or(0, |project| project.components.len());
+        self.apply(id, params)?;
+        // Newly allocated IDs exceed the project high-water mark, including after Undo.
+        if library::sources::lifecycle::is_advised_placement(id)
+            && let Some(project) = &self.project
+            && project.components.len() > before
+            && let Some((&ordinal, _)) = project.components.last_key_value()
+        {
+            return Ok(project.new_placement_states(ordinal));
+        }
+        Ok(Vec::new())
+    }
+
     /// Run the shared command without building an inspection snapshot. Returns the current
     /// revision, which remains unchanged on a no-op. Failed commands leave the project intact.
     /// Assignment previews validate the same final candidate as `execute` without publishing it;
@@ -12571,6 +12601,10 @@ impl Session {
         }
         if id == COMPLETE_PACKAGES {
             self.complete_packages(params)?;
+            return Ok(self.revision);
+        }
+        if id == library::sources::lifecycle::ADOPT {
+            self.adopt_lifecycle(params)?;
             return Ok(self.revision);
         }
         if id == schematic::swap_units::SWAP_UNITS {
@@ -12839,8 +12873,8 @@ impl Session {
             self.library_command(id, params)?;
             return Ok(self.revision);
         }
-        if id == library::sources::lifecycle::ADOPT {
-            self.adopt_lifecycle(params)?;
+        if id == library::sources::lifecycle::FINDINGS {
+            self.lifecycle_findings(params)?;
             return Ok(self.revision);
         }
         if review_comments::is_command(id) {

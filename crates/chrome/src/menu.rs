@@ -115,11 +115,21 @@ pub fn labeled_action(ui: &mut Ui, icon: MenuIcon, label: &str) -> Response {
 
 /// Draw the File trigger and render the fixed-width popup only while it is open.
 /// The inner response contains the popup content's return value when it is shown.
+/// Long menus scroll within the room below the bar instead of overlapping it.
 pub fn file<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> egui::InnerResponse<Option<R>> {
     let t = Tokens::get();
+    let bar_bottom = ui.max_rect().bottom();
+    let max_height = (ui.ctx().content_rect().bottom() - bar_bottom - frame().total_margin().sum().y - t.space_12).max(t.control_height * 3.0);
     top(ui, "File", |ui| {
         ui.set_width(t.control_height * 8.0 + t.space_12);
-        add(ui)
+        let scroll =
+            egui::ScrollArea::vertical().id_salt("file_menu").max_height(max_height).min_scrolled_height(max_height).auto_shrink([false, true]);
+        scroll
+            .show(ui, |ui| {
+                crate::workspace::describe_scroll_viewport(ui);
+                add(ui)
+            })
+            .inner
     })
 }
 

@@ -1053,6 +1053,7 @@ impl PcbApp {
             self.begin_hierarchy_edit(source, kind, None, Point { x_nm: 0, y_nm: 0 });
             return;
         }
+        self.clear_active_placement_notice();
         self.views.active.schematic.tool =
             Some(Tool::Hierarchy { kind, id: None, offset: Vec2::ZERO, revision: self.session.revision(), held: false, new_label: None });
     }
@@ -1100,6 +1101,7 @@ impl PcbApp {
                 }
             }
             Action::Move => {
+                self.clear_active_placement_notice();
                 self.views.active.schematic.tool =
                     Some(Tool::Hierarchy { kind, id: Some(id), offset: Vec2::ZERO, revision: source.revision, held: false, new_label: None });
             }
@@ -1162,6 +1164,7 @@ impl PcbApp {
         };
         match action {
             Action::Move => {
+                self.clear_active_placement_notice();
                 let drag = Box::new(pin_gesture(project, block, &pin, true));
                 self.views.active.schematic.tool = Some(Tool::SheetGesture { drag, revision: source.revision });
             }

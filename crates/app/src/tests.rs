@@ -265,6 +265,10 @@ pub(super) fn queue_click(harness: &mut Harness<'_, PcbApp>, label: &str) {
     if (layout.is_some() || label == "New arrangement") && harness.query_by_label(label).is_none() {
         harness.get_by_label("File").click();
         harness.run();
+        if !fully_visible(harness, "Layouts") {
+            harness.get_by_label("Layouts").scroll_to_me();
+            harness.run();
+        }
         harness.get_by_label("Layouts").hover();
         harness.run();
     }

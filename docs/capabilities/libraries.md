@@ -66,6 +66,8 @@
   same publication path as parts; there is no desktop category editor yet.
 - External footprint assignment.
 - Complete project pinning and offline reopen after source relocation/removal.
+- **File → Project Lifecycle…** inspects exact assertions, adopts a project's placement-warning
+  policy and lists findings offline; ordinary canvas placement shows matching non-blocking warnings.
 - [source guide](../libraries/native-library-sources.md).
 
 ### Remaining scope
@@ -349,8 +351,20 @@ symbols the destination already holds are reported and never replaced; see
 [Lifecycle assertions](../libraries/native-library-sources.md#lifecycle-assertions) are separate
 publisher records. With the publishing source loaded, projects can preview, adopt
 and undo an exact assessment through shared commands; inspecting an adopted
-assessment works offline. There is no lifecycle-specific
-editor, finding or placement gate.
+assessment works offline. Draft appears as information in Properties and the
+findings list; released is silent. The standard policy maps deprecated and
+obsolete to `warn`: placing
+such a revision with `schematic.place_symbol`, `schematic.place_part` or
+`schematic.place_resistor` succeeds with a `placed_revision_state` finding when
+inspected. With `inspect: false`, those placement replies omit inline findings
+(including for deprecated or obsolete revisions mapped to `warn`); call
+`project.lifecycle_findings` to read them.
+`schematic.paste` and `part.set_selection` report no finding; any findings for parts they add or
+change, like parts already placed, appear in `project.lifecycle_findings`.
+**File → Project Lifecycle…** inspects assertions, edits project policy
+placement actions on an existing or standard mapping, adopts assessments and
+lists findings offline; there is no editor for authoring publisher assertions or
+custom schemes and no placement gate.
 
 Generic-part authoring supports independently optional symbols and footprints in
 `pcbcraft-part/2`, or `pcbcraft-part/5` when the definition carries a

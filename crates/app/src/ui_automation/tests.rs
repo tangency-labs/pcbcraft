@@ -656,6 +656,7 @@ const DISMISS_OPENERS: &[(&str, Opener)] = &[
         let app = h.state_mut();
         app.begin_board_update(app.views.active.id()).unwrap();
     }),
+    ("project_lifecycle", |h| h.state_mut().open_project_lifecycle()),
     ("board_renumber", |h| {
         let app = h.state_mut();
         app.begin_board_renumber(app.views.active.id()).unwrap();

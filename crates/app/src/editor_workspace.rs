@@ -1865,9 +1865,25 @@ impl PcbApp {
         shapes
     }
 
+    /// Route explicit component navigation across open documents and clear any schematic
+    /// placement advisory whose sheet selection was replaced.
+    pub(super) fn reveal_component(&mut self, key: &str) {
+        self.views.reveal_component(key, &self.session);
+        if self.session.project().is_some()
+            && let Some((_, owner, _)) = &self.placement_notice
+            && self
+                .views
+                .view(*owner)
+                .is_some_and(|view| matches!(view.target(), Some(DocumentTarget::Sheet(_))) && view.snapshot(&self.session).is_some())
+        {
+            self.placement_notice = None;
+        }
+    }
+
     /// Route explicit selection through the coordinator with the current follow policy. A new
     /// selection replaces the excluded-objects hint of an earlier click.
     pub(super) fn select(&mut self, selection: Selection) {
+        self.clear_active_placement_notice();
         self.views.active.schematic.filter_hint = None;
         self.views.active.schematic.selected_leg = None;
         self.views.active.schematic.whole_wire_drag = false;
@@ -2923,6 +2939,7 @@ impl PcbApp {
                 }
                 crate::parts_browser::Pick::Place(placement) => self.begin_template(placement),
                 crate::parts_browser::Pick::Unit { definition, component, unit, value } => {
+                    self.clear_active_placement_notice();
                     self.views.active.schematic.tool = Some(crate::schematic_canvas::Tool::PlaceSymbol {
                         definition,
                         component: Some(component),

@@ -222,6 +222,7 @@ pub fn is_read_command(id: &str) -> bool {
             | check::CHECK
             | sources::lifecycle::LOOKUP
             | sources::lifecycle::INSPECT
+            | sources::lifecycle::FINDINGS
             | board::relations::commands::LIST
             | board::relations::commands::FEATURES
     )
