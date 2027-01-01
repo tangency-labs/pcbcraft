@@ -380,11 +380,14 @@ pub enum Kind {
     /// One internal wire-jumper group (or connected set of overlapping jumper groups) of a placed
     /// footprint has pads on distinct intended nets, so the part itself joins those nets.
     JumperNets,
+    /// A minimum is looser than the fabrication profile given to the check. Reported once per
+    /// rule with both values; `below_profile` lists the comparisons with their sources.
+    RuleBelowProfile,
 }
 
 impl Kind {
     /// Every kind in report order.
-    pub const ALL: [Self; 42] = [
+    pub const ALL: [Self; 43] = [
         Self::ZoneNetUnavailable,
         Self::ZoneDisconnected,
         Self::ThermalSpokes,
@@ -427,6 +430,7 @@ impl Kind {
         Self::MatchingGroupUnchecked,
         Self::RuleArea,
         Self::JumperNets,
+        Self::RuleBelowProfile,
     ];
 }
 
@@ -629,6 +633,10 @@ pub struct Report {
     pub parallel_runs: Vec<super::rules::ParallelRun>,
     /// Per-property built-in, saved board-rule or request-local provenance.
     pub sources: BTreeMap<String, super::rules::Source>,
+    /// Minimums looser than the supplied profile, with both values and their sources. Omitted
+    /// without a profile or a mismatch. Each one also has a `rule_below_profile` finding.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub below_profile: Vec<super::rules::BelowProfile>,
     /// Snapshot-local copper addresses refer to deduplicated class/origin/conflict reports.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub class_rules: Option<super::class_rules::Context>,
@@ -900,8 +908,12 @@ impl Findings {
     /// The page lists at most `limit` retained findings, after skipping `offset` of them in
     /// offset mode, and names the next page's offset and cursor while findings remain. A page
     /// at or past the end lists nothing and has no next page. A page that names a fingerprint
-    /// is marked stale when this check's fingerprint differs.
-    fn finish(self, view: BoardView<'_>, effective: super::rules::Effective, class_rules: Option<super::class_rules::Context>) -> Report {
+    /// is marked stale when this check's fingerprint differs. Both checkers add one rule-level
+    /// finding per profile mismatch here, independently of object counts.
+    fn finish(mut self, view: BoardView<'_>, effective: super::rules::Effective, class_rules: Option<super::class_rules::Context>) -> Report {
+        for below in &effective.below_profile {
+            self.push(below_profile_finding(below));
+        }
         let missing_boundary = self.resolving();
         let Page { offset, after, limit, fingerprint: requested } = self.page;
         let (offset, skip) = if after.is_some() { (self.before, 0) } else { (offset, offset) };
@@ -933,6 +945,7 @@ impl Findings {
             solder_mask: effective.solder_mask,
             parallel_runs: effective.parallel_runs,
             sources: effective.sources,
+            below_profile: effective.below_profile,
             class_rules,
             violations,
             leading_ties,
@@ -1132,6 +1145,50 @@ fn clearance_finding(geometry: &BoardGeometry, decision: super::clearance::Decis
 /// Format a length for messages in millimeters, independent of the viewer's display units.
 fn mm(nm: f64) -> String {
     format!("{:.3} mm", nm / 1_000_000.)
+}
+
+/// Preserve integer nanometres while keeping at least three millimetre decimals for readability.
+fn minimum_mm(nm: i64) -> String {
+    let mut value = format!("{}.{:06}", nm / 1_000_000, nm % 1_000_000);
+    for _ in 0..3 {
+        if !value.ends_with('0') {
+            break;
+        }
+        value.pop();
+    }
+    format!("{value} mm")
+}
+
+/// The one board-level finding for a rule minimum looser than the profile, for example "Board
+/// rule 0.080 mm for copper clearance is below the profile minimum 0.090 mm
+/// (copper.min_copper_spacing_nm)". It names no object and has no place on the board.
+fn below_profile_finding(below: &super::rules::BelowProfile) -> Violation {
+    use super::rules::ComparedSource;
+    let rule = match below.rule_source {
+        ComparedSource::Builtin => "Built-in rule",
+        ComparedSource::Board { .. } | ComparedSource::Silkscreen => "Board rule",
+        ComparedSource::Request => "Requested rule",
+    };
+    // Several distinct board rules share the profile's hole entries.
+    let label = match below.field.as_str() {
+        "min_via_drill_nm" => "minimum via drill".into(),
+        "min_plated_drill_nm" => "minimum plated pad drill".into(),
+        "min_plated_slot_width_nm" => "minimum plated slot width".into(),
+        "min_non_plated_drill_nm" => "minimum non-plated drill".into(),
+        "min_non_plated_slot_width_nm" => "minimum non-plated slot width".into(),
+        _ => below.entry.label().to_lowercase(),
+    };
+    let entry = serde_json::to_value(below.entry).ok().and_then(|entry| entry.as_str().map(str::to_owned)).unwrap_or_default();
+    Violation {
+        origin: Origin::Standard,
+        kind: Kind::RuleBelowProfile,
+        message: format!("{rule} {} for {label} is below the profile minimum {} ({entry})", minimum_mm(below.rule_nm), minimum_mm(below.profile_nm)),
+        at: Point { x_nm: 0, y_nm: 0 },
+        items: Vec::new(),
+        clearance: None,
+        nets: Vec::new(),
+        measure: None,
+    }
 }
 
 /// Capture exact per-object authority once for either checker. Unavailable policy becomes an
@@ -1433,8 +1490,9 @@ impl BoardView<'_> {
         Ok((total, first.into_values().collect()))
     }
 
-    /// Report an unavailable check without publishing partial findings; its single finding is
-    /// listed only when `page` covers canonical position 0.
+    /// Report an unavailable check without publishing partial findings; its single geometry
+    /// finding is listed only when `page` covers canonical position 0. Rules looser than a given
+    /// fabrication profile are still reported, after it in canonical order.
     fn unsupported_geometry(self, effective: &super::rules::Effective, page: Page, filter: Option<Filter>, message: String) -> Report {
         let mut found = Findings { filter, ..Findings::with_waivers(page, self) };
         found.push(Violation {
@@ -3329,7 +3387,8 @@ impl Session {
         let mut effective = view.resolve_rules(&overrides)?;
         if let Some(document) = params.get("fabrication_profile") {
             let profile = capability::profile(document).map_err(|error| CommandError::InvalidParams(format!("fabrication_profile: {error}")))?;
-            tighten_minimums(&mut effective, &profile);
+            effective.below_profile = profile::compare_minimums(view, &effective, &profile);
+            profile::tighten_minimums(&mut effective, &profile);
             if view.authored_rules().is_some() {
                 effective.values.validate_via_bounds().map_err(CommandError::InvalidParams)?;
             }
@@ -3361,6 +3420,8 @@ mod mask_tests;
 mod parallel_tests;
 #[cfg(test)]
 pub(crate) mod parallel_workers_tests;
+#[cfg(test)]
+mod profile_tests;
 
 pub(super) mod courtyard;
 pub(super) mod curved_outline;
@@ -3391,27 +3452,7 @@ pub use job::{CheckJob, CheckProgress, CheckSource, CompletedCheck};
 
 pub mod capability;
 
-/// Apply only the profile entries that correspond to hard design-rule minimums.
-fn tighten_minimums(effective: &mut super::rules::Effective, profile: &super::fabrication_profile::FabricationProfile) {
-    use capability::{Limit, Wanted};
-    let rules = &mut effective.values;
-    for (field, minimum, entry) in [
-        ("clearance_nm", &mut rules.clearance_nm, Limit::CopperSpacing),
-        ("min_track_width_nm", &mut rules.min_track_width_nm, Limit::TraceWidth),
-        ("edge_clearance_nm", &mut rules.edge_clearance_nm, Limit::CopperToEdge),
-        ("min_via_diameter_nm", &mut rules.min_via_diameter_nm, Limit::ViaLand),
-        ("min_annular_ring_nm", &mut rules.min_annular_ring_nm, Limit::AnnularRing),
-    ] {
-        if let Some(Wanted::Length(limit)) = entry.of(profile)
-            && limit > *minimum
-        {
-            *minimum = limit;
-            effective
-                .sources
-                .insert(field.into(), super::rules::Source::FabricationProfile { profile: profile.id, revision: profile.revision, entry });
-        }
-    }
-}
+mod profile;
 
 pub mod dirty;
 pub use dirty::{ChangeKind, DirtyRegion, EditDelta, ObjectChange, RegionFootprint};

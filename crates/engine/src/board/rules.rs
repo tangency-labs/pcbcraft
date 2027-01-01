@@ -671,6 +671,37 @@ pub enum Source {
     FabricationProfile { profile: Uuid, revision: u32, entry: super::drc::capability::Limit },
 }
 
+/// Origin of a minimum compared with a profile, distinct from the source used for geometry.
+/// Silkscreen settings belong to the board but do not have a board-rule UUID.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ComparedSource {
+    Builtin,
+    Board { rule: Uuid },
+    Request,
+    Silkscreen,
+}
+
+/// One minimum looser than the fabrication profile given to a design check. This comparison
+/// does not imply that the profile supplied the limit used to check objects.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct BelowProfile {
+    /// The stable schema field name of the minimum, for example `clearance_nm`.
+    pub field: String,
+    /// The board minimum, or the diagnostic value on a board without saved rules.
+    pub rule_nm: i64,
+    /// Where that looser value came from.
+    pub rule_source: ComparedSource,
+    /// The profile's stricter minimum.
+    pub profile_nm: i64,
+    /// The profile that gave the stricter minimum.
+    pub profile: Uuid,
+    /// The revision of that profile.
+    pub revision: u32,
+    /// The profile entry that gave the stricter minimum.
+    pub entry: super::drc::capability::Limit,
+}
+
 // Unlike stored records, inspection and DRC expose even the implicit bounds.
 pub(crate) fn serialize_resolved<S: serde::Serializer>(values: &Values, serializer: S) -> Result<S::Ok, S::Error> {
     serializer.collect_map(Field::ALL.map(|field| (field.as_str(), field.value(values))))
@@ -694,6 +725,9 @@ pub struct Effective {
     /// One explicit source for each typed property, keyed by its stable schema field name. An
     /// unset hole-spacing or solder-mask rule has no source.
     pub sources: BTreeMap<String, Source>,
+    /// Minimums below the supplied profile, in comparison order; omitted when none are below.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub below_profile: Vec<BelowProfile>,
 }
 
 impl<'a> BoardView<'a> {
@@ -712,7 +746,7 @@ impl<'a> BoardView<'a> {
         let sources =
             LIMIT_FIELDS.iter().chain(PREFERENCE_FIELDS).chain(set_holes).chain(set_mask).map(|name| ((*name).into(), source.clone())).collect();
         let parallel_runs = self.authored_rules().map_or_else(Vec::new, |s| s.parallel_runs.clone());
-        Effective { values, hole_spacing, solder_mask, parallel_runs, sources }
+        Effective { values, hole_spacing, solder_mask, parallel_runs, sources, below_profile: Vec::new() }
     }
 
     /// Diagnostic overrides replace built-ins on legacy boards; authored hard limits may only

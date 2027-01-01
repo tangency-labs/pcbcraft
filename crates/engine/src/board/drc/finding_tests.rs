@@ -254,6 +254,22 @@ fn fixtures() -> Vec<Report> {
         json!({"board":board,"rules":Rules { min_track_width_nm:300_000, preferred_track_width_nm:350_000, ..Rules::default() }}),
     );
     reports.push(report(&mut session, json!({})));
+    reports.push(report(
+        &mut session,
+        json!({
+            "board": board,
+            "fabrication_profile": {
+                "format": crate::board::fabrication_profile::CURRENT_FORMAT,
+                "id": Uuid::from_u128(0x1282),
+                "revision": 1,
+                "name": "Fixture profile",
+                "version_date": "2026-12-13",
+                "provenance": {"document": "Synthetic capability table"},
+                "units": {"length": "nm", "ratio": "1"},
+                "constraints": {"copper": {"min_copper_spacing_nm": 250_000}}
+            }
+        }),
+    ));
     let placements: Vec<_> = view(&session).footprints().map(|footprint| (footprint.id.clone(), footprint.position)).collect();
     apply(
         &mut session,
@@ -568,6 +584,12 @@ fn every_kind_has_a_valid_serialized_fixture() {
                     let nets = row["nets"].as_array().unwrap();
                     assert_eq!(nets.len(), 2);
                     assert!(nets.iter().all(|net| !net["pads"].as_array().unwrap().is_empty() && net["network"].as_array().unwrap().len() == 32));
+                }
+                Kind::RuleBelowProfile => {
+                    assert_eq!(id, "fabrication_profile_minimum");
+                    assert_eq!(row["rule_source"], "implicit");
+                    assert!(row.get("measure").is_none());
+                    assert!(!report.below_profile.is_empty());
                 }
                 _ => {}
             }

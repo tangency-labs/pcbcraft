@@ -1169,6 +1169,71 @@ fn design_check_job_completes_and_refuses_stale_or_invalid_requests() {
     assert_eq!(code(stale), "stale_revision");
 }
 
+/// Both blocking `pcb.check_design` and `design_check_job` over MCP report a board rule looser
+/// than a fabrication profile as one `rule_below_profile` finding with both values, without
+/// mutating the board, and leave checks without a profile unchanged.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn design_check_reports_board_rule_below_fabrication_profile_over_mcp() {
+    let mut s = server();
+    let created = body(&call(&mut s, "execute", json!({"command":"project.new","params":{"create_board":true}})));
+    let board = created["project"]["boards"][0]["id"].clone();
+    let mut rev = created["revision"].as_u64().unwrap();
+    let setup = body(&call(
+        &mut s,
+        "execute",
+        json!({"command":pcbcraft_engine::INITIALIZE_BOARD_SETUP,"params":{"copper_layers":2,"expected_revision":rev}}),
+    ));
+    rev = setup["revision"].as_u64().unwrap();
+    let values = pcbcraft_engine::board::rules::Values { clearance_nm: 100_000, ..Default::default() };
+    let set_params = pcbcraft_engine::board::rules::set_rules_params(serde_json::from_value(board.clone()).unwrap(), rev, Some(values));
+    let saved = body(&call(&mut s, "execute", json!({"command":pcbcraft_engine::SET_RULES,"params":set_params})));
+    rev = saved["revision"].as_u64().unwrap();
+
+    let baseline = body(&call(&mut s, "execute", json!({"command":pcbcraft_engine::CHECK_DESIGN,"params":{"board":board}})));
+    assert!(baseline["design_check"]["counts"].get("rule_below_profile").is_none());
+    assert!(baseline["design_check"].get("below_profile").is_none());
+
+    let profile = json!({
+        "format": pcbcraft_engine::board::fabrication_profile::CURRENT_FORMAT,
+        "id": "00000000-0000-0000-0000-000000001282",
+        "revision": 1,
+        "name": "Standard",
+        "version_date": "2026-12-13",
+        "provenance": {"document": "Synthetic capability table"},
+        "units": {"length": "nm", "ratio": "1"},
+        "constraints": {"copper": {"min_copper_spacing_nm": 150_000}}
+    });
+    let params = json!({"board":board,"fabrication_profile":profile});
+    let blocking = body(&call(&mut s, "execute", json!({"command":pcbcraft_engine::CHECK_DESIGN,"params":params})));
+    assert_eq!(blocking["revision"], rev);
+    let check = &blocking["design_check"];
+    assert_eq!(check["counts"]["rule_below_profile"], 1);
+    let rows: Vec<_> = check["violations"].as_array().unwrap().iter().filter(|row| row["kind"] == "rule_below_profile").collect();
+    assert_eq!(rows.len(), 1);
+    let message = rows[0]["message"].as_str().unwrap();
+    assert!(message.contains("0.100 mm") && message.contains("0.150 mm"), "{message}");
+    assert_eq!(rows[0]["rule_id"], "fabrication_profile_minimum");
+    assert_eq!(rows[0]["rule_source"], "implicit");
+    assert_eq!(check["below_profile"].as_array().unwrap().len(), 1);
+    assert_eq!(check["below_profile"][0]["rule_nm"], 100_000);
+    assert_eq!(check["below_profile"][0]["profile_nm"], 150_000);
+
+    let tool = crate::design_check::METHOD;
+    let active = body(&call(&mut s, tool, json!({"action":"start","params":params})));
+    let poll = json!({"action":"poll","job":active["job"]});
+    let mut result = active;
+    for _ in 0..32 {
+        result = body(&call(&mut s, tool, poll.clone()));
+        if result["state"] == "completed" {
+            break;
+        }
+    }
+    assert_eq!(result, json!({"state":"completed","revision":rev,"design_check":check}));
+    let after = body(&call(&mut s, "execute", json!({"command":pcbcraft_engine::CHECK_DESIGN,"params":{"board":board}})));
+    assert_eq!(after, baseline);
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 fn assert_supported_job_schema(schema: &Value) {
     let object = schema.as_object().expect("schema must be an object");

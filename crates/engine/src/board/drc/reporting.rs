@@ -161,6 +161,7 @@ impl Violation {
             MatchingGroupUnchecked => implicit("matching_group_measurement"),
             RuleArea => implicit("rule_area_restriction"),
             JumperNets => implicit("jumper_net_consistency"),
+            RuleBelowProfile => implicit("fabrication_profile_minimum"),
         })
     }
 

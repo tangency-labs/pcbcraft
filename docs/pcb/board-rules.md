@@ -245,6 +245,28 @@ for that check only. The stricter value wins. For each minimum the profile raise
 gives the profile ID, revision and entry. Nothing is saved. To check the profile alone,
 without the board rules, use [`pcb.check_capability`](../manufacturing/fabrication-profile-check.md).
 
+The report lists each looser rule once, even on an empty board. For example, a
+`rule_below_profile` finding can say "Board rule 0.080 mm for copper clearance is below the
+profile minimum 0.090 mm (copper.min_copper_spacing_nm)". A stricter request may win the
+geometry check but does not hide or replace the saved value in this comparison. Without saved
+rules, the check compares built-in dimensions or their request overrides.
+
+Besides the five minimums above, the report compares saved hole-to-hole spacing, the minimum
+via drill, enabled plated and non-plated drill and slot-width minimums, and silkscreen clearance
+to mask openings. These comparisons do **not** raise geometry limits. Plated drills and slots
+compare finished hole sizes only, not tool diameters. For non-plated holes and slots, the
+stricter of the profile's finished-size and tool-drill minimums applies (preferring the
+finished-hole entry on a tie) because non-plated tool and finished sizes coincide. Unset
+spacing and disabled drill and slot limits are skipped. A zero hole spacing is set, not
+omitted.
+
+The finding names no object and has no place on the board. The report's `below_profile` list
+gives `field`, `rule_nm`, `rule_source`, `profile_nm`, `profile`, `revision` and `entry`.
+The source identifies a saved rule by UUID, a built-in default, a request or the board's
+separate silkscreen settings. Equal or looser profile minimums add nothing. Without a profile
+the report is unchanged. Net-class minimums and via-type-specific capabilities are not part of
+this board-wide comparison. The GUI check does not pass a profile yet.
+
 Omitting dimensions from `pcb.add_tracks` or `pcb.add_via` uses the corresponding
 board preferences, including layer-change vias, unless the starting contact has
 applicable class preferences. The GUI initializes its sizes from those same

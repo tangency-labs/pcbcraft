@@ -166,7 +166,8 @@ impl Kind {
             | Self::DecouplingUnavailable
             | Self::MatchingGroupLength
             | Self::MatchingGroupPairSkew
-            | Self::MatchingGroupUnchecked => false,
+            | Self::MatchingGroupUnchecked
+            | Self::RuleBelowProfile => false,
         }
     }
 
