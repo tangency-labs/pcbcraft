@@ -861,6 +861,44 @@ fn pending_native_handoff_waits_for_focus_then_uses_normal_cancellation() {
     assert!(Arc::ptr_eq(&accepted, &h.state().session.snapshot().unwrap()));
 }
 
+/// Capture the clipboard command from the frame that handles the click.
+fn copy_report(h: &mut Harness<'_, PcbApp>) -> String {
+    h.get_by_label("Copy report").click();
+    let mut copied = None;
+    for _ in 0..3 {
+        h.step();
+        for command in &h.output().platform_output.commands {
+            if let egui::OutputCommand::CopyText(text) = command {
+                copied = Some(text.clone());
+            }
+        }
+    }
+    h.run();
+    copied.expect("Copy report should write to the clipboard")
+}
+
+/// With no detail rows, copy the comparison result without suggesting a failed comparison succeeded.
+#[test]
+fn copy_report_exports_summary_only_results() {
+    let mut h = fixture(true);
+    open(&mut h);
+    click(&mut h, "Place new footprints after updating");
+    click(&mut h, "Update PCB");
+    let accepted = h.state().session.snapshot().unwrap();
+    h.get_by_label("0 remaining differences.");
+    assert_eq!(copy_report(&mut h), "0 remaining differences.");
+
+    let error = pcbcraft_engine::CommandError::Unavailable("report budget".into());
+    let reason = format!("Could not compare the updated PCB: {error}. Choose Review again to retry.");
+    let Dialog::BoardUpdate(edit) = &mut h.state_mut().dialog else { panic!("Update PCB is not open") };
+    edit.record_residual(Err(error));
+    h.run();
+    h.get_by_label(&reason);
+    assert!(h.query_by_label("No changes.").is_none());
+    assert_eq!(copy_report(&mut h), reason);
+    assert!(Arc::ptr_eq(&accepted, &h.state().session.snapshot().unwrap()));
+}
+
 /// Collapsing report groups and copying never change approval or authored state; a collapsed
 /// error still blocks Update PCB and keeps its status line.
 #[test]
@@ -873,18 +911,7 @@ fn report_groups_and_copy_leave_blockers_and_project_state_unchanged() {
     assert!(h.query_by_label("R1: no footprint assigned.").is_none());
     h.get_by_label("Resolve 1 error to continue.");
     assert!(h.get_by_label("Update PCB").accesskit_node().is_disabled());
-    h.get_by_label("Copy report").click();
-    let mut copied = None;
-    for _ in 0..3 {
-        h.step();
-        for command in &h.output().platform_output.commands {
-            if let egui::OutputCommand::CopyText(text) = command {
-                copied = Some(text.clone());
-            }
-        }
-    }
-    h.run();
-    let copied = copied.unwrap();
+    let copied = copy_report(&mut h);
     assert!(copied.contains("R1: no footprint assigned.") && !copied.contains("Add footprint R1:"));
     assert!(Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
     assert_eq!(h.state().session.cached_board_update().unwrap().plan_token, token);
@@ -998,8 +1025,11 @@ fn partial_update_lists_remaining_differences_before_placement() {
     assert!(h.state().views.active.board.placement.is_none());
     h.get_by_label("PCB updated. Review this report, then choose Place footprints.");
     h.get_by_label("3 remaining differences.");
+    let copied = copy_report(&mut h);
+    assert_eq!(copied.lines().next(), Some("3 remaining differences."));
     for index in 1..=5 {
         assert_eq!(h.query_by_label(&row(index)).is_some(), index >= 3, "R{index}");
+        assert_eq!(copied.contains(&row(index)), index >= 3, "R{index}");
     }
     h.get_by_label("2 footprints ready to place");
 

@@ -427,6 +427,11 @@ impl PcbApp {
                         ui.horizontal_wrapped(|ui| {
                             if let Some(summary) = &edit.residual_summary {
                                 ui.strong(summary);
+                                if edit.report.is_empty()
+                                    && pcbcraft_chrome::controls::named_button(ui, true, "Copy report", format!("{report_scope}:copy")).clicked()
+                                {
+                                    ui.ctx().copy_text(summary.clone());
+                                }
                             }
                             if source_current
                                 && pcbcraft_chrome::controls::named_button(ui, true, "Review again", "board_update:review_again").clicked()
