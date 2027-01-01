@@ -1654,11 +1654,26 @@ fn arcs_meet(first: &ArcGeometry, second: &ArcGeometry) -> Option<(f64, f64)> {
         return None;
     }
     let (r1, r2) = (first.radius(), second.radius());
-    let along = (distance * distance - r2 * r2 + r1 * r1) / (2. * distance);
-    // Circles that just fail to touch give a slightly negative square; `on` keeps only a
-    // point that lies on both within tolerance.
-    let height = (r1 * r1 - along * along).max(0.).sqrt();
     let (ux, uy) = (dx / distance, dy / distance);
+    // How far apart the circles are, side by side or one inside the other; negative where they cross.
+    let (beside, inside) = (distance - (r1 + r2), (r1 - r2).abs() - distance);
+    let apart = beside.max(inside);
+    if apart > CENTERLINE_MEET_NM {
+        return None;
+    }
+    if apart > 0. {
+        // They just fail to touch: halfway between the two nearest points, on the line of centers.
+        let along = if beside > 0. {
+            r1 + beside / 2.
+        } else if r1 > r2 {
+            (r1 + distance + r2) / 2.
+        } else {
+            (distance - r2 - r1) / 2.
+        };
+        return Some((ax + along * ux, ay + along * uy)).filter(|&point| on(first, point) && on(second, point));
+    }
+    let along = (distance * distance - r2 * r2 + r1 * r1) / (2. * distance);
+    let height = (r1 * r1 - along * along).max(0.).sqrt();
     [height, -height]
         .into_iter()
         .map(|height| (ax + along * ux - height * uy, ay + along * uy + height * ux))
@@ -1978,9 +1993,40 @@ fn stackup_distance(strata: &[Option<i64>], stratum_layers: &[Option<Uuid>], a: 
 
 #[cfg(test)]
 mod tests {
-    use super::{CopperShape, MAX_NET_COPPER, PieceCopper, nearest_to_centre, stackup_distance};
-    use crate::schematic::Point;
+    use super::{CopperShape, MAX_NET_COPPER, PieceCopper, arcs_meet, nearest_to_centre, stackup_distance};
+    use crate::{
+        board::arc::{Direction, geometry::ArcGeometry},
+        schematic::Point,
+    };
     use uuid::Uuid;
+
+    /// The right half of a circle around `center_x_nm`, or the left half when `left`, from its top to
+    /// its bottom.
+    fn half(center_x_nm: i64, radius: i64, left: bool) -> ArcGeometry {
+        let at = |y_nm| Point { x_nm: center_x_nm, y_nm };
+        let direction = if left { Direction::Counterclockwise } else { Direction::Clockwise };
+        ArcGeometry::from_stroke(at(0), at(-radius), at(radius), direction, 200_000).unwrap()
+    }
+
+    /// Two half circles that come close without crossing meet up to the tolerance of 25 nm and not
+    /// beyond it, side by side or one inside the other.
+    #[test]
+    fn arcs_that_just_miss_meet_only_within_the_tolerance() {
+        for (gap, meets) in [(0, true), (1, true), (24, true), (26, false), (40, false), (400, false)] {
+            let beside = [half(0, 300_000, false), half(600_000 + gap, 300_000, true)];
+            let inside = [half(0, 300_000, false), half(200_000 - gap, 100_000, false)];
+            let barely_inside = [half(0, 300_000, false), half(100, 299_900 - gap, false)];
+            for (case, [first, second], x) in
+                [("beside", &beside, 300_000.), ("inside", &inside, 300_000.), ("barely inside", &barely_inside, 300_000.)]
+            {
+                for (first, second) in [(first, second), (second, first)] {
+                    let met = arcs_meet(first, second);
+                    assert_eq!(met.is_some(), meets, "{case}, {gap} nm apart: {met:?}");
+                    assert!(met.is_none_or(|(px, py)| (px - x).hypot(py) <= 25.), "{case}, {gap} nm apart: {met:?}");
+                }
+            }
+        }
+    }
 
     /// Two ends equally far from the centre resolve to the lower coordinates, whichever end the
     /// track starts from, so the join cannot depend on how the copper was drawn or split.
