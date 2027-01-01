@@ -192,12 +192,14 @@ fn replace_run(
         (None, None) => return Err(CommandError::InvalidParams("the run mixes track widths; pass `width_nm` for the new path".into())),
     };
     let assigned = authored_net(project, &run.order)?;
-    validate_counts(tracks.len() - run.order.len() + points.len() - 1, project.board.vias.len()).map_err(CommandError::InvalidParams)?;
+    let curved: Vec<PathArc> = if params.get("arcs").is_some() { param(params, "arcs")? } else { Vec::new() };
+    let curved: BTreeMap<usize, PathArc> = curved.into_iter().map(|arc| (arc.segment, arc)).collect();
+    // Curved pieces become circular tracks, which have a limit of their own.
+    let straight = (0..points.len() - 1).filter(|segment| !curved.contains_key(segment)).count();
+    validate_counts(tracks.len() - run.order.len() + straight, project.board.vias.len()).map_err(CommandError::InvalidParams)?;
     let removed: BTreeSet<Uuid> = run.order.iter().copied().collect();
     let old: Vec<Track> = tracks.iter().filter(|track| removed.contains(&track.id)).cloned().collect();
     tracks.retain(|track| !removed.contains(&track.id));
-    let curved: Vec<PathArc> = if params.get("arcs").is_some() { param(params, "arcs")? } else { Vec::new() };
-    let curved: BTreeMap<usize, PathArc> = curved.into_iter().map(|arc| (arc.segment, arc)).collect();
     let mut path = Vec::with_capacity(points.len() - 1);
     let mut arcs = Vec::with_capacity(curved.len());
     let mut shapes = Vec::with_capacity(points.len() - 1);

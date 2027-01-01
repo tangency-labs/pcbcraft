@@ -255,7 +255,7 @@ impl TuneTool {
     /// shown meander, with its label, and stop awaiting it. Does nothing without a target.
     fn adopt(&mut self, params: Value, report: &Value) {
         let Some(target) = &self.target else { return };
-        let (command, _) = command_for(&target.copper, true);
+        let (command, _) = command_for(&target.copper);
         let report = &report[if command == TUNE_PAIR_LENGTH { "tune_pair_length" } else { "tune_track_length" }];
         let paths: Vec<Vec<Point>> = match &target.copper {
             Copper::Track(_) => vec![drawn_path(report)],
@@ -547,10 +547,10 @@ fn drawn_path(report: &Value) -> Vec<Point> {
 }
 
 /// The command and the copper part of its parameters for `copper`. A single track gets half-circle
-/// bumps when `round`; a pair's tracks keep 45-degree corners.
-fn command_for(copper: &Copper, round: bool) -> (&'static str, Value) {
+/// bumps; a pair's tracks keep 45-degree corners.
+fn command_for(copper: &Copper) -> (&'static str, Value) {
     match copper {
-        Copper::Track(track) => (TUNE_TRACK_LENGTH, json!({"track": track.id, "corners": if round { "round" } else { "chamfer" }})),
+        Copper::Track(track) => (TUNE_TRACK_LENGTH, json!({"track": track.id, "corners": "round"})),
         Copper::Pair { pair, positive, negative } => {
             (TUNE_PAIR_LENGTH, json!({"pair": pair, "positive_track": positive.id, "negative_track": negative.id}))
         }
@@ -824,7 +824,7 @@ fn settle_click(state: &mut State, out: &mut Interaction) {
     if let Some(params) = params.as_object_mut() {
         params.remove("dry_run");
     }
-    let (command, _) = command_for(&target.copper, true);
+    let (command, _) = command_for(&target.copper);
     out.command = Some(Command::new(target.source, command, params));
 }
 
@@ -953,8 +953,7 @@ pub(super) fn prepare_preview(
     let Some(pointer) = pointer else { return };
     let at = camera.unsnapped(pointer, rect);
     let offset = target.copper.offset_nm(at);
-    // A board with teardrops takes no arcs.
-    let (command, copper) = command_for(&target.copper, view.teardrops().is_empty());
+    let (command, copper) = command_for(&target.copper);
     let member = target.member.map(|member| json!(member));
     let group = tune.group().map(|group| group.id);
     let Some(params) =
