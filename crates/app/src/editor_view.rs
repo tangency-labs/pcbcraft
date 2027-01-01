@@ -1007,6 +1007,8 @@ pub(super) struct BoardState {
     pub(super) router_settings_collapsed: bool,
     /// The last design rules check run from this view, with its card and focused finding.
     pub(super) drc: crate::board_drc::Drc,
+    /// Where an unmeasured matching group member's route stops, shown from its report.
+    pub(super) route_fault: Option<crate::route_fault::Mark>,
     /// View-scoped, disposable geometry report and native worker.
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) reference_check: crate::board_reference_check::State,

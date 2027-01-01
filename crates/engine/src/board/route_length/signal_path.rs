@@ -725,7 +725,7 @@ pub(crate) fn signal_path(
             let copper = copper.map_err(Clone::clone)?;
             let mut topology = graph::topology_in(copper, *net, persistent, ZoneCopper::TouchedFillOrOutline)?;
             let layers = layers.get_or_insert_with(|| stackup_layers(view, &topology));
-            match path_report(&mut topology, start, end, layers) {
+            match path_report(view, &mut topology, start, end, layers) {
                 // Both pads are placed on this net, so a missing node is a pad with no copper.
                 Err(CommandError::NotFound(_)) => {
                     unmeasured("unsupported", vec![format!("{start} or {end} has no copper, so no routed length reaches it")])

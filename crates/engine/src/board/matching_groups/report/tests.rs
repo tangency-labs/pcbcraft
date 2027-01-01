@@ -335,6 +335,7 @@ fn absolute_mismatch_is_proven_without_every_member() {
         nets: Vec::new(),
         pair: None,
         segments: Vec::new(),
+        faults: Vec::new(),
     };
     let group = MatchingGroup {
         id: Uuid::from_u128(9),
@@ -1734,6 +1735,7 @@ fn findings_follow_the_report_verdicts() {
         nets: Vec::new(),
         pair: None,
         segments: Vec::new(),
+        faults: Vec::new(),
     };
     let group = MatchingGroup {
         id: Uuid::from_u128(9),

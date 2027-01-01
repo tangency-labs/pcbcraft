@@ -719,6 +719,30 @@ impl Topology {
         self.builder.nodes.iter().filter_map(|(key, node)| if let NodeKey::Pad(name) = key { Some((name.clone(), *node)) } else { None }).collect()
     }
 
+    /// The layer and position of every track, arc or contact point, by its junction: all points
+    /// joined into one junction share its root, which [`Self::junction`] gives for a raw node.
+    pub(crate) fn junction_points(&mut self) -> BTreeMap<usize, Vec<(Uuid, Point)>> {
+        let points: Vec<(usize, Uuid, Point)> = self
+            .builder
+            .nodes
+            .iter()
+            .filter_map(|(key, node)| match key {
+                NodeKey::Point { layer, x, y } => Some((*node, *layer, Point { x_nm: *x, y_nm: *y })),
+                _ => None,
+            })
+            .collect();
+        let mut junctions: BTreeMap<usize, Vec<(Uuid, Point)>> = BTreeMap::new();
+        for (node, layer, point) in points {
+            junctions.entry(self.builder.root(node)).or_default().push((layer, point));
+        }
+        junctions
+    }
+
+    /// The junction a raw node belongs to.
+    pub(crate) fn junction(&mut self, node: usize) -> usize {
+        self.builder.root(node)
+    }
+
     /// Compact the chosen edges and every pad to plain node indices, numbered in
     /// first-use order: edges first, then pads in name order. Edges whose ends share
     /// one junction are dropped. Returns the node count, the edges and the pads.
