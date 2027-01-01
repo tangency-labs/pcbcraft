@@ -93,6 +93,39 @@ fn a_tool_key_picks_the_pad_it_was_pressed_on_when_the_canvas_moves() {
     }
 }
 
+/// The pointer can move in the frame that handles a tool's key. X, 6 and Shift+X pick the pad that was
+/// under it at the press, whether it rested there or came there earlier in that frame.
+#[test]
+fn a_tool_key_picks_the_pad_under_the_pointer_at_the_press() {
+    let mut h = pair_board(true);
+    let left = footprint_at(&h, 0);
+    let pad = pad_center(&h, &left, "1");
+    for (key, modifiers) in [(Key::X, Modifiers::NONE), (Key::Num6, Modifiers::NONE), (Key::X, Modifiers::SHIFT)] {
+        for (rested, arrived, moved_off, picked) in [(true, false, true, true), (false, true, true, true), (false, false, false, false)] {
+            let (on, off) = (at(&h, pad), at(&h, p(0, -5_080_000)));
+            h.hover_at(if rested { on } else { off });
+            h.run();
+            let event = egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers };
+            let before = arrived.then_some(egui::Event::PointerMoved(on));
+            let after = egui::Event::PointerMoved(if moved_off { off } else { on });
+            h.input_mut().events.extend(before.into_iter().chain([event, after]));
+            h.run();
+            let tracks = &h.state().views.active.board.tracks;
+            let started = match (key, modifiers.shift) {
+                (Key::X, false) => tracks.fixed_route_points() == Some(&[pad][..]),
+                (Key::X, true) => tracks.bundle.progress().0 == 1,
+                _ => tracks.pair.routing(),
+            };
+            assert_eq!(started, picked, "{key:?} {modifiers:?}, rested {rested}, arrived {arrived}: {:?}", h.state().message);
+            h.key_up_modifiers(modifiers, key);
+            for _ in 0..2 {
+                h.key_press(Key::Escape);
+                h.run();
+            }
+        }
+    }
+}
+
 /// Pick both pads of the left part.
 fn pick_left(h: &mut Harness<'_, PcbApp>) {
     let left = footprint_at(h, 0);
