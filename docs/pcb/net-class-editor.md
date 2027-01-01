@@ -42,6 +42,12 @@ In the standalone Rules window, **Net color…** edits the board's personal
 color for a selected net with an active persistent ID. The color picker
 returns to **Effective net rules** and retains any pending class choices.
 
+**New class** puts the cursor in **Class name**. In the standalone window **Cancel** drops
+the page's unsaved changes and keeps Rules open; once nothing is unsaved the same button
+says **Close** and closes it. The title bar's X and Escape always close the window. Drag its
+left, right or bottom edge, or a bottom corner, to resize it; it reopens at that size for
+the rest of the session.
+
 The page shows **Effective value** and **Active source**, with conflicts above the
 dimension rows. Changed checkboxes show an **Unsaved assignment preview** with
 preview column headings until **Assign classes** succeeds.
