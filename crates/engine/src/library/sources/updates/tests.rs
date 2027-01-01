@@ -1131,6 +1131,34 @@ fn assign_footprint(session: &mut Session, instance: &str) {
         .unwrap();
 }
 
+/// Check adoption history before placing the new unit: placement allocates IDs whose high-water
+/// mark survives Undo. Reopen without sources, save unchanged and place the unit on its owner.
+fn check_additive_history_and_placement(session: &mut Session, before: Arc<crate::Project>, instance: &str) {
+    let original = encode_documents(before).unwrap();
+    let saved = encode_documents(session.snapshot().unwrap()).unwrap();
+    session.apply("edit.undo", &Value::Null).unwrap();
+    assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), original);
+    session.apply("edit.redo", &Value::Null).unwrap();
+    assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), saved);
+
+    let mut offline = Session::default();
+    offline.open_snapshot(decode_documents(&saved).unwrap());
+    let reopened = offline.snapshot().unwrap();
+    assert_eq!(unplaced_units(&reopened), [(json!(instance), json!("unit-b"))]);
+    assert_eq!(encode_documents(reopened).unwrap(), saved);
+    offline
+        .apply(
+            crate::PLACE_UNIT,
+            &json!({"component":instance,"unit":"unit-b","x_nm":0,"y_nm":25_400_000,"expected_revision":offline.revision()}),
+        )
+        .unwrap();
+    let placed = offline.snapshot().unwrap();
+    assert_eq!(placed.components().count(), 2);
+    assert_eq!(placed.symbols().len(), 3);
+    assert_eq!(placed.symbols()[2].component, placed.symbols()[0].component);
+    assert!(unplaced_units(&placed).is_empty());
+}
+
 /// A symbol without a footprint takes a revision that appends a unit with a new, named
 /// terminal. The preview lists both; the placed unit keeps its position and wire, the other
 /// instance keeps its original revision, the new unit starts unplaced and can then be placed,
@@ -1149,7 +1177,6 @@ fn adoption_appends_a_unit_and_terminal_to_a_symbol_without_footprint() {
         )
         .unwrap();
     let before = session.snapshot().unwrap();
-    let original = encode_documents(before.clone()).unwrap();
     assert!(unplaced_units(&before).is_empty());
     let changes = adopt(&mut session, &instances[..1]);
     assert_eq!(changes[0]["added_units"], json!(["unit-b"]));
@@ -1166,24 +1193,7 @@ fn adoption_appends_a_unit_and_terminal_to_a_symbol_without_footprint() {
     assert_eq!(after.wires(), before.wires());
     assert_eq!(after.netlist().unwrap().netlist.nets, before.netlist().unwrap().netlist.nets);
     assert_eq!(unplaced_units(&after), [(json!(instances[0]), json!("unit-b"))]);
-    let saved = encode_documents(after.clone()).unwrap();
-    assert_eq!(encode_documents(decode_documents(&saved).unwrap()).unwrap(), saved);
-
-    session
-        .apply(
-            crate::PLACE_UNIT,
-            &json!({"component":instances[0],"unit":"unit-b","x_nm":0,"y_nm":25_400_000,"expected_revision":session.revision()}),
-        )
-        .unwrap();
-    let placed = session.snapshot().unwrap();
-    assert_eq!(placed.symbols().len(), 3);
-    assert!(unplaced_units(&placed).is_empty());
-    session.apply("edit.undo", &Value::Null).unwrap();
-    assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), saved);
-    session.apply("edit.undo", &Value::Null).unwrap();
-    assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), original);
-    session.apply("edit.redo", &Value::Null).unwrap();
-    assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), saved);
+    check_additive_history_and_placement(&mut session, before, &instances[0]);
 }
 
 /// With a footprint assigned, an appended unit that shows only existing terminals is taken and
@@ -1981,8 +1991,9 @@ fn adoption_appends_a_unit_and_terminal_to_a_native_part_and_maps_unconnected_pa
     session.execute(LOAD, &json!({"source": "part-units", "documents": documents})).unwrap();
 
     let before = session.snapshot().unwrap();
-    let original = encode_documents(before.clone()).unwrap();
     assert!(unplaced_units(&before).is_empty());
+    let available = session.execute(AVAILABLE_REVISIONS, &json!({})).unwrap();
+    assert_eq!(available["outdated_instances"], json!(instances));
     let changes = adopt(&mut session, &instances[..1]);
     assert_eq!(changes[0]["added_units"], json!(["unit-b"]));
     assert_eq!(changes[0]["added_terminals"], json!(["3"]));
@@ -2007,24 +2018,7 @@ fn adoption_appends_a_unit_and_terminal_to_a_native_part_and_maps_unconnected_pa
     assert!(first_assignment.unconnected_pads.is_empty());
     assert_eq!(after.schematic_packages.assignments[&second_id].unconnected_pads, ["3"]);
     assert_eq!(unplaced_units(&after), [(json!(instances[0]), json!("unit-b"))]);
-    let saved = encode_documents(after.clone()).unwrap();
-    assert_eq!(encode_documents(decode_documents(&saved).unwrap()).unwrap(), saved);
-
-    session
-        .apply(
-            crate::PLACE_UNIT,
-            &json!({"component":instances[0],"unit":"unit-b","x_nm":0,"y_nm":25_400_000,"expected_revision":session.revision()}),
-        )
-        .unwrap();
-    let placed = session.snapshot().unwrap();
-    assert_eq!(placed.symbols().len(), 3);
-    assert!(unplaced_units(&placed).is_empty());
-    session.apply("edit.undo", &Value::Null).unwrap();
-    assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), saved);
-    session.apply("edit.undo", &Value::Null).unwrap();
-    assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), original);
-    session.apply("edit.redo", &Value::Null).unwrap();
-    assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), saved);
+    check_additive_history_and_placement(&mut session, before, &instances[0]);
 }
 
 /// On an initialized board with an accepted baseline, adopting a native part revision that adds a
@@ -2138,6 +2132,13 @@ fn adoption_refuses_invalid_native_part_additive_unit_revisions() {
         state.assert_unchanged(&session);
         error.to_string()
     };
+
+    // With no package variant at all the new part cannot supply a mapping either.
+    let err = refused_symbol_revision(|symbol| {
+        symbol["format"] = json!("pcbcraft-symbol/11");
+        append_unit(symbol, "unit-b", "3");
+    });
+    assert!(err.contains("no package to map added terminal 3"), "{err}");
 
     // 1. Missing added-terminal mapping in one package variant (`qfn` left unmapped).
     let err = run_refused(|_, sym, part| {

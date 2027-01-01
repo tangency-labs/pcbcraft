@@ -613,7 +613,7 @@ terminals may carry names.
 
 | Instance | Appended unit rule |
 | --- | --- |
-| **Native-part instance** | Allowed when a newer part revision supplies complete, valid package mappings for every added terminal across every package variant while keeping all existing terminal-to-pad mappings, footprints and package IDs unchanged. A previously explicitly unconnected pad may serve an added terminal only when the candidate part declares that mapping; already connected pads cannot be reassigned. Desired package intent updates without mutating accepted board geometry; use **Update PCB** to reconcile placed footprints. |
+| **Native-part instance** | New terminals require at least one package and a complete, valid mapping in every package variant of the new part revision. Existing terminal-to-pad mappings, footprints and package IDs must stay unchanged. A previously explicitly unconnected pad may serve an added terminal only when the candidate part declares that mapping; already connected pads cannot be reassigned. Desired package intent updates without mutating accepted board geometry; use **Update PCB** to reconcile placed footprints. |
 | **Symbol-only without a footprint** | Allowed, including appended units and new terminals, while existing units and connections stay unchanged. |
 | **Symbol-only with a footprint** | Allowed only when the appended unit introduces no new terminals (for example, another appearance of existing terminals). Appended terminals are refused, naming the unmapped terminal(s). |
 

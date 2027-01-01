@@ -425,8 +425,8 @@ async fn prepare_project(
     digest.update(b"[");
     // Many instances usually share a few pinned roots; discover and resolve each exact root once.
     let mut discoveries: BTreeMap<Key, RootReport<'_>> = BTreeMap::new();
-    // Parts with a footprint, read from the board only when a plain symbol adds a terminal.
-    let mut with_footprint: Option<BTreeSet<u64>> = None;
+    // Index legacy placements once, without cloning the project's assignment and pad maps.
+    let mut legacy_owners: Option<BTreeSet<u64>> = None;
     for &id in ids {
         meter.charge(1).await;
         let instance = project.components.get(&id).ok_or_else(|| format!("No part instance component-{id}."))?;
@@ -475,6 +475,11 @@ async fn prepare_project(
             let resolved = &keep_pinned_models(old, resolved);
             meter.charge(old.symbol.iter().chain(&resolved.symbol).map(|s| s.pins.len()).sum()).await;
             let (symbol, appended) = redrawn_symbol(old, resolved).map_err(|reason| invalid(&reason))?;
+            if let Some(terminal) = appended.terminals.first()
+                && resolved.definition.packages.is_empty()
+            {
+                return Err(invalid(&format!("The new part revision has no package to map added terminal {terminal}.")));
+            }
             let same_part = same_part_for_adoption_cooperative(&resolved.definition, &old.definition, &appended.terminals, meter).await;
             let same_category = resolved.category == old.category;
             let mut same_footprints = resolved.footprints.len() == old.footprints.len();
@@ -513,11 +518,19 @@ async fn prepare_project(
             // A footprint maps pads to the existing terminals only; a pad for a new one would
             // need a new mapping, which a symbol-only update cannot supply.
             if !appended.terminals.is_empty() {
-                if with_footprint.is_none() {
-                    meter.charge(1 + project.board.footprints().len()).await;
+                if legacy_owners.is_none() {
+                    let mut owners = BTreeSet::new();
+                    for footprint in project.board.footprints() {
+                        meter.charge(1).await;
+                        if footprint.library.is_some() && footprint.mapping.is_some()
+                            && let Some(owner) = footprint.schematic_owner()
+                        {
+                            owners.insert(owner);
+                        }
+                    }
+                    legacy_owners = Some(owners);
                 }
-                let assigned = with_footprint.get_or_insert_with(|| project.effective_package_assignments().into_keys().collect());
-                if assigned.contains(&id) {
+                if project.package_assignments().contains_key(&id) || legacy_owners.as_ref().is_some_and(|owners| owners.contains(&id)) {
                     return Err(invalid(&unmapped_terminals_reason(&appended.terminals)));
                 }
             }
@@ -614,25 +627,15 @@ async fn prepare_project(
         let mut component = original.clone();
         match replacements.remove(&id) {
             Some(Replacement::Part(selection, symbol)) => {
-                if let Some(pkg_id) = &selection.package
-                    && let Some(package) = selection.resolved.definition.packages.get(pkg_id)
-                    && let Some(existing) = project.package_assignments().get(&id)
+                // Only an appended terminal can change the selected package's mapping.
+                if symbol.as_ref().is_some_and(|next| next.pins.len() > original.definition.pins.len())
+                    && let Some(pkg_id) = &selection.package
                 {
-                    let mapping: BTreeMap<String, crate::library::parts::PadIds> =
-                        package.mapping.iter().map(|(terminal, pads)| (terminal.clone(), pads.clone().into())).collect();
-                    if existing.mapping != mapping || existing.unconnected_pads != package.unconnected_pads {
-                        updated_assignments.push((
-                            id,
-                            Assignment {
-                                component: id,
-                                library: package.footprint.library.clone(),
-                                definition: package.footprint.id.clone(),
-                                definition_revision: package.footprint.revision,
-                                mapping,
-                                unconnected_pads: package.unconnected_pads.clone(),
-                            },
-                        ));
-                    }
+                    let package = selection.resolved.definition.packages.get(pkg_id).ok_or("Missing selected package.")?;
+                    let mut assignment = project.package_assignments().get(&id).ok_or("Missing selected package assignment.")?.clone();
+                    assignment.mapping = package.mapping.iter().map(|(terminal, pads)| (terminal.clone(), pads.clone().into())).collect();
+                    assignment.unconnected_pads.clone_from(&package.unconnected_pads);
+                    updated_assignments.push((id, assignment));
                 }
                 component.part = Some(selection);
                 if let Some(symbol) = symbol {
