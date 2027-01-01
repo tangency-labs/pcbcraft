@@ -488,11 +488,11 @@ impl PcbApp {
             self.views.active.schematic.clipboard.paste = None;
             return false;
         }
-        if input_enabled && self.keymap.consume(ui.ctx(), crate::keymap::SCHEMATIC_ROTATE) {
+        if input_enabled && let Some(turn) = self.keymap.consume_schematic_turn(ui.ctx()) {
             if placement.fragment.has_hierarchy() {
                 self.message = Some("Hierarchical sheet symbols and interfaces retain their orientation.".into());
             } else {
-                placement.options.quarter_turns = (placement.options.quarter_turns + 1) % 4;
+                placement.options.quarter_turns = turn.turns(placement.options.quarter_turns);
                 self.views.active.schematic.clipboard.paste = Some(placement.clone());
             }
         }
@@ -594,6 +594,7 @@ impl PcbApp {
                 graphics: project.graphics().iter().map(|g| g.object_id()).collect(),
                 buses: project.buses().iter().map(|b| b.object_id()).collect(),
                 bus_entries: project.bus_entries().iter().map(|e| e.object_id()).collect(),
+                hierarchical_labels: project.hierarchical_labels().iter().map(|l| format!("label-{}", l.id)).collect(),
                 ..Default::default()
             },
             blocks: project.sheet_symbols().iter().map(|s| s.id).collect(),
@@ -618,10 +619,10 @@ impl PcbApp {
     }
 
     /// Select what a paste added to the active sheet, which is everything that is not in `existing`:
-    /// the objects, or the sheet symbol when it added nothing else.
+    /// the objects with any pasted sheet symbols, or the sheet symbol alone when it added only that.
     pub(crate) fn select_pasted(&mut self, Existing { objects: before, blocks }: &Existing) -> Result<(), String> {
         let project = self.views.active.snapshot(&self.session).ok_or("Schematic unavailable after paste.")?;
-        let selected = pcbcraft_engine::selection::Selection {
+        let mut selected = pcbcraft_engine::selection::Selection {
             symbols: project.symbols().iter().map(|s| s.id()).filter(|id| !before.symbols.contains(id)).collect(),
             wires: project.wires().iter().map(|w| w.id()).filter(|id| !before.wires.contains(id)).collect(),
             net_labels: project.net_labels().iter().map(|l| l.object_id()).filter(|id| !before.net_labels.contains(id)).collect(),
@@ -629,13 +630,22 @@ impl PcbApp {
             graphics: project.graphics().iter().map(|g| g.object_id()).filter(|id| !before.graphics.contains(id)).collect(),
             buses: project.buses().iter().map(|b| b.object_id()).filter(|id| !before.buses.contains(id)).collect(),
             bus_entries: project.bus_entries().iter().map(|e| e.object_id()).filter(|id| !before.bus_entries.contains(id)).collect(),
+            hierarchical_labels: project
+                .hierarchical_labels()
+                .iter()
+                .map(|l| format!("label-{}", l.id))
+                .filter(|id| !before.hierarchical_labels.contains(id))
+                .collect(),
             ..Default::default()
         };
-        let block = project.sheet_symbols().iter().find(|s| !blocks.contains(&s.id)).map(|s| s.id);
-        let flat = selected.is_empty();
+        let pasted: Vec<u64> = project.sheet_symbols().iter().map(|s| s.id).filter(|id| !blocks.contains(id)).collect();
+        let lone = if selected.is_empty() && pasted.len() == 1 { pasted.first().copied() } else { None };
+        if lone.is_none() {
+            selected.sheets = pasted.iter().map(|id| format!("sheet-symbol-{id}")).collect();
+        }
         self.select(selected);
-        if flat {
-            self.views.active.schematic.selected_hierarchy = block.map(|id| (crate::hierarchy::Kind::Sheet, id));
+        if let Some(id) = lone {
+            self.views.active.schematic.selected_hierarchy = Some((crate::hierarchy::Kind::Sheet, id));
         }
         Ok(())
     }

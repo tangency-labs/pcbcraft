@@ -47,7 +47,10 @@ const ENVELOPE_BYTES: usize = 256;
 /// Whether `command` is a schematic move or transform that reports `net_changes` from
 /// `execute` and accepts `dry_run`.
 pub fn reports_net_changes(command: &str) -> bool {
-    matches!(command, crate::MOVE_ITEMS | crate::MIRROR_ITEMS | crate::MOVE_SYMBOL | crate::ROTATE_SYMBOL | crate::MIRROR_SYMBOL)
+    matches!(
+        command,
+        crate::MOVE_ITEMS | crate::MIRROR_ITEMS | crate::ROTATE_ITEMS | crate::MOVE_SYMBOL | crate::ROTATE_SYMBOL | crate::MIRROR_SYMBOL
+    )
 }
 
 /// Whether `params` ask a net-reporting schematic move (see [`reports_net_changes`]) only to be

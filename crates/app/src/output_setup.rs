@@ -41,6 +41,8 @@ pub(super) struct Draft {
     user_layers: Vec<Layer>,
     /// The chosen notes layer; never saved in a recipe.
     notes: Option<Uuid>,
+    /// One-off Gerber option, not part of a saved recipe.
+    neutral_net_names: bool,
     /// The project's assembly variants by name, offered as the assembly drawing's build.
     variants: Vec<(Uuid, String)>,
     /// The build to draw, `None` for Base; never saved in a recipe.
@@ -65,6 +67,7 @@ impl Draft {
     /// Load the selected recipe or the board's default selection into independent form fields.
     fn load(&mut self, recipe: Option<Uuid>) {
         self.recipe = recipe;
+        self.neutral_net_names = false;
         self.content = recipe
             .and_then(|id| self.recipes.iter().find(|entry| entry.id == id))
             .map_or_else(|| self.defaults.clone(), |entry| entry.content.clone());
@@ -198,7 +201,14 @@ fn form(ui: &mut Ui, draft: &mut Draft, idle: bool) -> Option<Printed> {
         changed |= controls::checkbox(ui, &mut draft.content.assembly_layers, "Gerber X3 assembly layers").changed();
         ui.label(shell::dim("Component outlines and pin flashes, one file per populated side"));
     });
-    ui.label(shell::dim("Gerber X2, optional X3 assembly layers and Excellon · millimeters"));
+    ui.horizontal_wrapped(|ui| {
+        controls::named_checkbox(ui, &mut draft.neutral_net_names, "Replace Gerber net names", format!("{scope}:neutral_net_names"))
+            .on_hover_text("For this ZIP only, generate from the displayed settings. Does not rename nets in the IPC-D-356A test netlist.");
+        ui.label(shell::dim("Gerber X2 · millimeters"));
+    });
+    if draft.neutral_net_names && draft.content.test_netlist {
+        controls::warning(ui, &format!("{scope}:neutral_test_netlist_warning"), NEUTRAL_TEST_NETLIST_WARNING);
+    }
     let mut enabled = draft.content.panel.is_some();
     ui.horizontal_wrapped(|ui| {
         if controls::named_checkbox(ui, &mut enabled, "Repeat board in a panel", format!("{scope}:panel")).changed() {
@@ -402,6 +412,7 @@ impl PcbApp {
             feedback: None,
             user_layers,
             notes: None,
+            neutral_net_names: false,
             variants: project.assembly_variants().iter().map(|variant| (variant.id, variant.name.clone())).collect(),
             build: None,
             open_in_viewer: self.preferences.open_manufacturing_after_export,
@@ -479,13 +490,17 @@ impl PcbApp {
                         }
                         #[cfg(not(target_arch = "wasm32"))]
                         {
-                            let (can_publish, tooltip) = folder_publish_state(
-                                board_outputs::package::FOLDER_PUBLICATION_SUPPORTED,
-                                valid,
-                                supported,
-                                self.fabrication_exports.busy() || self.files.busy(),
-                                saved_unmodified,
-                            );
+                            let (can_publish, tooltip) = if draft.neutral_net_names {
+                                (false, Some(NEUTRAL_ZIP_ONLY))
+                            } else {
+                                folder_publish_state(
+                                    board_outputs::package::FOLDER_PUBLICATION_SUPPORTED,
+                                    valid,
+                                    supported,
+                                    self.fabrication_exports.busy() || self.files.busy(),
+                                    saved_unmodified,
+                                )
+                            };
                             let mut folder = controls::form_button(ui, can_publish, "Publish as folder…", format!("{scope}:publish_folder"));
                             if let Some(tip) = tooltip {
                                 folder = folder.on_disabled_hover_text(tip);
@@ -659,11 +674,23 @@ impl PcbApp {
         }
         self.file_notice = None;
         let saved = draft.saved_recipe(content);
-        let params = match saved {
-            Some(recipe) => json!({"board": draft.board.board, "recipe": recipe}),
-            None => json!({"board": draft.board.board, "configuration": content}),
+        let archive = match saved {
+            Some(recipe) if draft.neutral_net_names => self
+                .session
+                .export_fabrication_recipe_archive(&json!({"board": draft.board.board, "recipe": recipe}), true)
+                .map_err(|error| error.to_string())?,
+            Some(recipe) => {
+                self.session.export_fabrication_archive(&json!({"board": draft.board.board, "recipe": recipe})).map_err(|error| error.to_string())?
+            }
+            None => {
+                let params = if draft.neutral_net_names {
+                    json!({"board": draft.board.board, "configuration": content, "neutral_net_names": true})
+                } else {
+                    json!({"board": draft.board.board, "configuration": content})
+                };
+                self.session.export_fabrication_archive(&params).map_err(|error| error.to_string())?
+            }
         };
-        let archive = self.session.export_fabrication_archive(&params).map_err(|error| error.to_string())?;
         let source = board_outputs::Source { board: draft.board, opening: draft.opening, kind: board_outputs::Kind::Fabrication };
         let directory = self.files.project_directory(&self.session).map(std::path::Path::to_owned);
         self.fabrication_exports.start(ctx, source, archive_name(&content.file_stem), archive, directory, draft.open_in_viewer)?;
@@ -675,7 +702,10 @@ impl PcbApp {
     /// Capture one saved, unmodified recipe run and publish it as an atomic folder through the
     /// existing single export slot. Unsaved or modified drafts are refused before capture.
     #[cfg(not(target_arch = "wasm32"))]
-    fn publish_output_folder(&mut self, ctx: &Context, draft: &Draft, content: &Content) -> Result<(), String> {
+    pub(super) fn publish_output_folder(&mut self, ctx: &Context, draft: &Draft, content: &Content) -> Result<(), String> {
+        if draft.neutral_net_names {
+            return Err(NEUTRAL_ZIP_ONLY.into());
+        }
         if !board_outputs::package::FOLDER_PUBLICATION_SUPPORTED {
             return Err(board_outputs::package::UNSUPPORTED_PLATFORM_REASON.into());
         }
@@ -716,6 +746,13 @@ impl PcbApp {
         Ok(())
     }
 }
+
+/// Shown in Output Setup when both Gerber net-name replacement and the IPC-D-356A test netlist
+/// are checked, so the user sees before generating that the test netlist keeps design net names.
+pub(crate) const NEUTRAL_TEST_NETLIST_WARNING: &str = "The test netlist in this ZIP still includes your original net names.";
+
+#[cfg(not(target_arch = "wasm32"))]
+const NEUTRAL_ZIP_ONLY: &str = "Replace Gerber net names applies to Generate ZIP only.";
 
 /// Enable "Publish as folder…" only on Linux for a valid, supported, saved and unmodified recipe
 /// while the export slot is idle. Non-Linux native targets show the stub's own refusal reason;

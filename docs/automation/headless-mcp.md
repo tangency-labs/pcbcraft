@@ -114,6 +114,24 @@ report without changing copper, revision or undo. A stale revision returns `stal
 [Unroute one connection](../pcb/unroute.md#unroute-one-connection) for the
 behavior and other refusal cases.
 
+`pcb.unroute_part` takes `board`, `expected_revision` and one `footprint` ID.
+It returns `revision`, `dry_run`, `footprint`, `removed_by_net`, `kept_by_net`,
+and `lock_blocked` even with `inspect: false`. Each nonempty net group in
+`removed_by_net` and `kept_by_net` has a snapshot-local `net` index, a nullable
+display `name`, and sorted `tracks` and `vias` UUID lists for the islands
+reached from the footprint's assigned pads (unrelated islands are left
+untouched and omitted). Islands with overlapping pads or conflicting net
+intent are kept and reported once in `kept_by_net` under the first selected
+pad's net. The index is not a saved net identity. When a lock
+prevents fully detaching one or more selected pads, `lock_blocked` lists each
+affected group with its `net`, nullable `name`, selected `pads`, blocking
+`locked_tracks` and `locked_vias`, and any other `connected_pads` still joined
+to them. Set `dry_run: true` to preview the same `removed_by_net`, `kept_by_net` and `lock_blocked` without changing copper, revision, or Undo history.
+An unknown footprint returns `not_found`. If the compact JSON report with
+`dry_run: false` (excluding `revision`) exceeds 15 MiB, both preview and apply
+return `cap_exceeded` before any edit, headless or live.
+See [Unroute a part](../pcb/unroute.md#unroute-a-part) for preservation rules.
+
 `pcb.escape_pads` takes `board`, `expected_revision` and an ordered list of
 `pads`. It returns `escape.escaped` with `exit_layer`, `endpoint` and track
 geometry, and `escape.refused` with reasons, even with inspection disabled.
@@ -1161,6 +1179,16 @@ If a save changes resolved electrical names, inspect again before detaching.
 `schematic.place_symbol` also accepts an optional `rotation` of 0, 90, 180 or 270
 counterclockwise degrees, defaulting to 0.
 
+`schematic.create_sheet`, `schematic.add_hierarchical_label`, `schematic.place_text`
+and `schematic.place_symbol` name the object that they create beside `revision`,
+with or without `inspect: false`. Use the ID in the next command without searching
+an inspection. `schematic.create_sheet` adds two IDs. `sheet_id` is the UUID of the
+new sheet, which other commands take as `sheet`. `sheet_symbol_id` is the
+`sheet-symbol-N` ID of the sheet symbol that places the new sheet on its parent.
+The other three commands add `label_id`, `text_id` and `symbol_id`. These IDs have
+the `label-N`, `text-N` and `symbol-N` forms that inspection and the editing commands
+use. A refused edit returns its error and creates nothing.
+
 `schematic.move_items` and `schematic.delete_items` perform the same atomic group
 edits as the editor. Both accept `items: {"symbols": ["symbol-2"], "wires": []}`
 and `expected_revision`; moving also takes `dx_nm` and `dy_nm`. Optional
@@ -1230,13 +1258,16 @@ editor contracts; headless project sessions do not host authoring documents.
 
 ### Net changes from schematic moves
 
-`schematic.move_items`, `schematic.mirror_items`, `schematic.move_symbol`,
-`schematic.rotate_symbol` and `schematic.mirror_symbol` add `net_changes` to their
+`schematic.move_items`, `schematic.rotate_items`, `schematic.mirror_items`,
+`schematic.move_symbol`, `schematic.rotate_symbol` and `schematic.mirror_symbol` add `net_changes` to their
 result, also with `inspect: false`. A move keeps its connections by default, but
 some edits still change nets: `disconnect: true` leaves unselected wiring behind, so a
 label moved that way leaves its net, and a symbol moved onto another pin joins that
-net. A connected grab that would pull a selected label off an unselected wire is
-refused (select the wire too), and so is its dry run. The report compares the
+net. A connected grab that would pull a selected net label or hierarchical label off an
+unselected wire is refused (select the wire too), and so is its dry run. So is one that
+takes such a label off a pin it sits on and leaves the two on different nets (select the
+part or sheet symbol too). A group rotation or mirror refuses both cases too. The
+report compares the
 project before and after the edit:
 
 ```json
@@ -1280,7 +1311,8 @@ stay unchanged. A dry run allocates IDs only for its plan, so an `added` ID (and
 `successors` entry naming it) differs from the one the edit later allocates. The
 live editor answers the same report.
 
-In `items` for `schematic.move_items` and `schematic.mirror_items`, every list is
+In `items` for `schematic.move_items`, `schematic.rotate_items` and
+`schematic.mirror_items`, every list is
 optional and defaults to empty, so `{"net_labels": ["net-label-4"]}` moves one label.
 Other commands that take `items` still require `symbols` and `wires`.
 
@@ -1413,7 +1445,9 @@ On Windows, reopen the session after moving the project; export refuses a
 missing or replaced project directory.
 `include_components` (default `true`), `include_copper` (default `false`) and
 `exclude_dnp` (default `false`) choose what the file holds, and `board` names a
-board when the project has several. `origin_nm` (default `[0, 0, 0]`) gives the
+board when the project has several. Supply `variant` (exact name or UUID) for
+only that build's fitted parts and substituted models; omit it for Base. Unknown
+builds are refused by name. `origin_nm` (default `[0, 0, 0]`) gives the
 board/1 point `[x, y, z]` in nanometres that maps to STEP zero. Parts are named
 by reference designator (disambiguated as occurrence names on collisions or
 reserved names). The result lists `components` (each with its generated

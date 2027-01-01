@@ -120,6 +120,7 @@ impl BoardView<'_> {
                     net_memberships: p.net_memberships,
                     net_ids: p.net_ids,
                     net_gaps: p.net_gaps,
+                    routed_gaps: p.routed_gaps,
                     routed_members: p.routed_members,
                     accepted_intent: p.accepted_intent,
                 };
