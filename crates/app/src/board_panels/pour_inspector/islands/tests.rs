@@ -2326,7 +2326,7 @@ fn layer_color_edit_updates_island_swatches_without_changing_fill_authority() {
     let (mut h, front, back, _) = mixed_multilayer_board();
     let view = h.state().views.active.id();
     let initial_rev = h.state().session.revision();
-    let initial_auth = h.state().views.active.board.pour_inspector.current_authority().expect("ready fill authority");
+    let initial_auth = h.state().views.active.board.pour_inspector.current_authority().cloned().expect("ready fill authority");
     let initial_epoch = h.state().views.active.board.pour_inspector.review_epoch();
 
     let front_entry = h
@@ -2363,7 +2363,7 @@ fn layer_color_edit_updates_island_swatches_without_changing_fill_authority() {
     h.run();
 
     assert_eq!(h.state().session.revision(), initial_rev, "personal layer-color edits must leave session revision unchanged");
-    assert_eq!(h.state().views.active.board.pour_inspector.current_authority(), Some(initial_auth.clone()), "fill authority must stay unchanged");
+    assert_eq!(h.state().views.active.board.pour_inspector.current_authority(), Some(&initial_auth), "fill authority must stay unchanged");
     assert_eq!(h.state().views.active.board.pour_inspector.review_epoch(), initial_epoch, "review epoch must not churn on appearance edits");
     assert_eq!(
         h.state().views.active.board.pour_inspector.focused_island.as_ref(),
@@ -2385,7 +2385,7 @@ fn layer_color_edit_updates_island_swatches_without_changing_fill_authority() {
     // Resetting the override restores the default swatch while keeping fill authority intact.
     h.state_mut().set_layer_color(view, &front.to_string(), None).unwrap();
     h.run();
-    assert_eq!(h.state().views.active.board.pour_inspector.current_authority(), Some(initial_auth));
+    assert_eq!(h.state().views.active.board.pour_inspector.current_authority(), Some(&initial_auth));
     assert_eq!(h.state().views.active.board.pour_inspector.review_epoch(), initial_epoch);
     for entry in h.state().views.active.board.pour_inspector.island_entries() {
         if entry.target.key.layer == front {
@@ -2412,7 +2412,6 @@ fn compact_800pt_canvas_keeps_drc_off_left_docked_layers_when_pour_inspector_ope
         app.views.active.board.pour_inspector.open = true;
         app.views.active.board.pour_inspector.collapsed = false;
         app.views.active.board.drc.open = true;
-        app.views.active.board.drc.collapsed = false;
     }
     h.set_size(egui::vec2(800.0, 680.0));
     h.run();
