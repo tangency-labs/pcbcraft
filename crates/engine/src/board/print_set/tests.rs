@@ -631,7 +631,7 @@ fn merging_disjoint_print_set_removals_restores_class_hole_format() {
     }
 }
 
-/// Print sets coexist with format 86 sizing targets under project/90, keep comments and setup
+/// Print sets coexist with format 86 sizing targets under project/91, keep comments and setup
 /// ownership flags, and step back to project/86 when the last print set is removed.
 #[test]
 fn print_sets_coexist_with_sizing_targets_and_step_back_cleanly() {
@@ -674,7 +674,7 @@ fn print_sets_coexist_with_sizing_targets_and_step_back_cleanly() {
     set(&mut s, ID, &Value::Null).unwrap();
     assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), sizing_only);
 
-    // Panel recipes combine with print sets under project/90 and fall back to project/87 once print sets are removed.
+    // Panel recipes combine with print sets under project/91 and fall back to project/87 once print sets are removed.
     let board = s.project().unwrap().board_target().unwrap().board;
     let recipe = Uuid::from_u128(0x87);
     apply(
@@ -704,7 +704,7 @@ fn print_sets_coexist_with_sizing_targets_and_step_back_cleanly() {
     set(&mut s, ID, &Value::Null).unwrap();
     assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), sizing_only);
 
-    // Restoring print sets and clearing sizing keeps project/90 with flags and print set intact.
+    // Restoring print sets and clearing sizing keeps project/91 with flags and print set intact.
     s.apply("edit.undo", &Value::Null).unwrap();
     assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), both);
     apply(&mut s, crate::nets::intent::SET, json!({"version":1,"target":target,"intent":{"allowed_temperature_rise":null}}));

@@ -1179,7 +1179,7 @@ no geometry, copied boards or spacing findings are saved.
 
 **Recovery before saving.** If you enable Recovery snapshots and the recorder
 writes a state containing a panel recipe, recovering that state requires a build
-that reads `pcbcraft-project/87` (or `/88` with BOM-only parts, `/89` with schematic directives, or `/90` with substitution-only embedded assets). This is separate from replaying an interrupted
+that reads `pcbcraft-project/87` (or `/88` with BOM-only parts, `/89` with schematic directives, `/90` with substitution-only embedded assets, or `/91` with saved print sets). This is separate from replaying an interrupted
 folder save. Even if an older build can still open the saved project, it cannot
 recover unrelated edits from that snapshot because it must decode the whole
 project. A failed recovery leaves the files intact, but **Keep for later** does
@@ -1987,10 +1987,10 @@ and unknown fields are refused.
 
 Project/88 accepts every project/87 record, including sizing targets and panel
 recipes, each optional, and requires at least one component with `bom_parts` (and
-`pcbcraft-project/89` and `/90` also accept `bom_parts` optionally alongside schematic
-routing directives and substitution-only embedded models). The
+`pcbcraft-project/89`, `/90` and `/91` also accept `bom_parts` optionally alongside schematic
+routing directives, substitution-only embedded models and saved print sets). The
 writer selects `pcbcraft-project/88` only while a component carries BOM-only parts
-and neither schematic routing directives nor substitution-only embedded models are present,
+and none of schematic routing directives, substitution-only embedded models or saved print sets are present,
 so other projects keep their header and bytes, and clearing the last attachment
 returns to the header required by the remaining records (such as `/87` for panel
 recipes or `/86` for sizing targets). Earlier headers refuse `bom_parts`, and builds

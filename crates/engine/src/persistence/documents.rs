@@ -812,7 +812,7 @@ struct ProjectDocument {
     net_classes: Option<crate::net_classes::Catalog>,
     #[serde(default, deserialize_with = "present")]
     design_rules: Option<crate::design_rules::Record>,
-    /// Project/89, which requires it, and project/90: schematic routing directives.
+    /// Project/89, which requires it, and project/90–/91: schematic routing directives.
     #[serde(default, deserialize_with = "present")]
     schematic_directives: Option<Vec<crate::directives::Directive>>,
     #[serde(default, deserialize_with = "present")]
@@ -858,7 +858,7 @@ struct ProjectDocument {
     /// Project/75 and later: true when the Simulation setup document exists, otherwise omitted.
     #[serde(default, deserialize_with = "present")]
     simulation_setup: Option<bool>,
-    /// Project/90 only, which requires a nonempty list: saved print sets.
+    /// Project/91 only, which requires a nonempty list: saved print sets.
     #[serde(default, deserialize_with = "crate::board::print_set::stored_print_sets")]
     print_sets: Option<Vec<crate::board::print_set::PrintSet>>,
     sheets: Vec<SheetReference>,
