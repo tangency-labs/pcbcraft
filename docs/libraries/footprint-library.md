@@ -156,7 +156,7 @@ edition for both families. IPC-7351B changed goals for chips, so chips stay enti
 the 2005 edition. Results are whole nanometers before the standard's round-off.
 
 A footprint generated with the earlier 2005 gull-wing equations keeps its pads, and
-the deviation check reports the difference. Generate it again to get the new lands.
+the deviation check may report a difference. Generate it again to get the new lands.
 
 | Family | Toe, heel and side goals | Lands |
 |---|---|---|
