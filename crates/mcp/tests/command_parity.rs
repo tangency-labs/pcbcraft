@@ -776,7 +776,7 @@ fn rule_set_cases(coverage: &mut Coverage) {
         "name":"Power width", "kind":"min_track_width_nm", "scope":{"net_classes":[class]}, "priority":0,
         "value_nm":400_000, "enabled":{"live":true,"full":true}
     });
-    seed(&mut s, "rules.create", json!({"definition":definition}));
+    let rule = seed(&mut s, "rules.create", json!({"definition":definition}))["project"]["design_rules"][0]["id"].clone();
     let values = s.inspect()["project"]["boards"][0]["rules"]["effective"]["values"].clone();
     seed(&mut s, "pcb.set_rules", json!({"board":board,"rules":values}));
     let original = s.execute("rules.export_set", &json!({"board":board})).unwrap()["rule_set"].clone();
@@ -792,6 +792,17 @@ fn rule_set_cases(coverage: &mut Coverage) {
     let mut import = request.clone();
     import["acceptance"] = review["acceptance"].clone();
     import["expected_revision"] = Value::Null;
+    let mut template = s.execute("rules.export_template", &json!({"board":board})).unwrap()["template"].clone();
+    template["board"]["values"]["clearance_nm"] = json!(values["clearance_nm"].as_i64().unwrap() + 50_000);
+    let template_request = json!({
+        "board": board,
+        "template": template,
+        "bindings": { "net_classes": { "0": class }, "scoped_rules": { "0": rule } }
+    });
+    let template_review = reviewer.execute("rules.preview_template_apply", &template_request).unwrap();
+    let mut template_apply = template_request.clone();
+    template_apply["acceptance"] = template_review["acceptance"].clone();
+    template_apply["expected_revision"] = Value::Null;
     let original_csv = s.execute("rules.export_csv", &json!({"board":board})).unwrap()["csv"].as_str().unwrap().to_owned();
     let mut csv_doc = pcbcraft_engine::rule_set::RuleCsvDocument::decode(original_csv.as_bytes()).unwrap();
     csv_doc.rule_set.board.as_mut().unwrap().values.clearance_nm = values["clearance_nm"].as_i64().unwrap() + 50_000;
@@ -806,6 +817,8 @@ fn rule_set_cases(coverage: &mut Coverage) {
         &[
             ("rules.export_set", Payload("rule_set"), json!({"board":board})),
             ("rules.export_template", Payload("template"), json!({"board":board})),
+            ("rules.preview_template_apply", Payload("diff"), template_request),
+            ("rules.apply_template", Edit, template_apply),
             ("rules.preview_set_import", Payload("rows"), request),
             ("rules.import_set", Edit, import),
             ("rules.diff", Payload("entries"), diff_request),

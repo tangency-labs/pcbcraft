@@ -1812,3 +1812,378 @@ fn csv_decode_stops_at_first_malformed_row_preserving_errors_and_lines() {
     let multiline = format!("{header}\r\nmeta,{board_id},\"Line\nTwo\",format,{CSV_FORMAT},,,,,,,\r\nbad,row\r\n\"unterminated");
     assert_eq!(RuleCsvDocument::decode(multiline.as_bytes()).unwrap_err(), "Line 4: expected 12 columns, found 2.");
 }
+
+/// Export a template from `source()`, preview and apply it into another project by explicit
+/// references (mixing existing UUID bindings and `{"create":"<name>"}` targets, plus active net
+/// slots and board rules), verify the structured per-rule diff and flat rows, confirm existing
+/// record names and electrical intent are preserved, confirm one Undo restores the pre-apply
+/// project, and confirm re-applying with the resulting UUIDs is an empty-diff no-op.
+#[test]
+fn template_apply_by_reference_previews_diff_applies_in_one_undo_and_is_idempotent() {
+    let mut src = source();
+    let (_, src_net) = add_net(&mut src, "SRC_CLK", 0);
+    let src_power = named(&src, "Power").id;
+    let src_board = board(&src);
+    rule(&mut src, "Clock net", json!({"boards":[src_board],"net_classes":[src_power],"nets":[src_net]}));
+    let template = src.execute(EXPORT_TEMPLATE, &json!({})).unwrap()["template"].clone();
+    let mut src_classes = src.project().unwrap().net_classes().definitions.clone();
+    src_classes.sort_by_key(|c| c.id);
+    let slot_of_class = |name: &str| src_classes.iter().position(|c| c.name == name).unwrap();
+    let power_slot = slot_of_class("Power");
+    let signal_slot = slot_of_class("Signal");
+    let mut src_rules = src.project().unwrap().design_rules().to_vec();
+    src_rules.sort_by_key(|r| r.id);
+    let slot_of_rule = |name: &str| src_rules.iter().position(|r| r.name == name).unwrap();
+    let everywhere_slot = slot_of_rule("Everywhere");
+    let power_here_slot = slot_of_rule("Power here");
+    let clock_slot = slot_of_rule("Clock net");
+
+    // Destination project has an existing class with a completely different display name and
+    // authored electrical intent, an existing scoped rule with its own name, and an active net.
+    let mut dst = empty();
+    let dst_power = class(&mut dst, "DestSupplyRail", json!({"clearance_nm":200_000}));
+    let intent_target = json!({"kind":"net_class","project":dst.project().unwrap().id(),"class":dst_power});
+    let voltage = json!({"working_voltage":{"magnitude":{"value":"48","unit":"V"},"basis":"dc","reference":{"kind":"earth"}}});
+    edit(&mut dst, nets::intent::SET, json!({"version":1,"target":intent_target,"intent":voltage})).unwrap();
+    let dst_power_intent = dst.project().unwrap().net_classes().get(dst_power).unwrap().authored_intent.clone();
+    assert!(!dst_power_intent.is_empty());
+    rule(&mut dst, "ExistingGlobalRule", json!({}));
+    let dst_existing_rule = dst.project().unwrap().design_rules()[0].id;
+    let (_, dst_net) = add_net(&mut dst, "DST_CLK", 0);
+    let dst_board = board(&dst);
+
+    let bindings = json!({
+        "net_classes": {
+            (power_slot.to_string()): dst_power,
+            (signal_slot.to_string()): {"create": "DestSignal"}
+        },
+        "nets": {
+            "0": dst_net
+        },
+        "scoped_rules": {
+            (everywhere_slot.to_string()): dst_existing_rule,
+            (power_here_slot.to_string()): {"create": "DestPowerHere"},
+            (clock_slot.to_string()): {"create": "DestClockRule"}
+        }
+    });
+
+    let before_snapshot = dst.snapshot().unwrap();
+    let before_rev = dst.revision();
+
+    // Preview is read-only and returns explicit slot mapping, flat rows, per-rule diff, and acceptance.
+    let preview = dst.execute(PREVIEW_TEMPLATE, &json!({"template":template,"bindings":bindings})).unwrap();
+    assert_eq!(dst.revision(), before_rev);
+    assert!(Arc::ptr_eq(&dst.snapshot().unwrap(), &before_snapshot));
+    assert_eq!(preview["unresolved"], json!([]));
+    assert_eq!(preview["errors"], json!([]));
+    assert!(preview["acceptance"].is_string(), "{preview}");
+    assert_eq!(preview["mapping"]["boards"], json!([{"slot":0,"project":dst_board,"by":"board"}]));
+    assert_eq!(preview["mapping"]["nets"], json!([{"slot":0,"project":dst_net,"by":"existing"}]));
+    // Existing class retains its destination display name; newly created class has project=null in preview.
+    let mapped_classes = preview["mapping"]["net_classes"].as_array().unwrap();
+    assert_eq!(mapped_classes[power_slot], json!({"slot":power_slot,"name":"DestSupplyRail","project":dst_power,"by":"existing"}));
+    assert_eq!(mapped_classes[signal_slot], json!({"slot":signal_slot,"name":"DestSignal","project":null,"by":"created"}));
+    // Structured diff lists board (added), DestSupplyRail (changed), DestSignal (added), and 2 added rules.
+    // ExistingGlobalRule matches "Everywhere" identically except name (preserved), so it is unchanged.
+    assert_eq!(preview["diff"]["summary"], json!({"added":4,"changed":1,"removed":0}));
+    let diff_entries = preview["diff"]["entries"].as_array().unwrap();
+    assert_eq!(diff_entries.len(), 5);
+    let power_diff = diff_entries.iter().find(|e| e["section"] == "net_classes" && e["id"] == dst_power.to_string()).unwrap();
+    assert_eq!(power_diff["change"], "changed");
+    assert_eq!(power_diff["name"], "DestSupplyRail");
+    // Clearance to the newly created class slot is sanitized to `clearance_to.slot:<signal_slot>` (no stand-in UUID).
+    assert!(
+        power_diff["fields"].as_array().unwrap().iter().any(|f| f["field"] == format!("clearance_to.slot:{signal_slot}") && f["after"] == 800_000),
+        "{power_diff}"
+    );
+    let signal_diff = diff_entries.iter().find(|e| e["section"] == "net_classes" && e["name"] == "DestSignal").unwrap();
+    assert_eq!(signal_diff["change"], "added");
+    assert!(signal_diff["id"].is_null());
+    assert_eq!(signal_diff["slot"], signal_slot);
+    assert!(signal_diff["after"]["id"].is_null());
+
+    // Apply in one Undo step.
+    edit(
+        &mut dst,
+        APPLY_TEMPLATE,
+        json!({"template":template,"bindings":bindings,"acceptance":preview["acceptance"]}),
+    )
+    .unwrap();
+    assert_eq!(dst.revision(), before_rev + 1);
+
+    // Existing class preserved its display name and authored electrical intent while adopting template rules.
+    let updated_power = dst.project().unwrap().net_classes().get(dst_power).unwrap().clone();
+    assert_eq!(updated_power.name, "DestSupplyRail");
+    assert_eq!(updated_power.authored_intent, dst_power_intent);
+    assert_eq!(updated_power.rules.get(&Property::ClearanceNm), Some(&300_000));
+    let created_signal = named(&dst, "DestSignal").clone();
+    assert_eq!(updated_power.clearance_to.get(&created_signal.id), Some(&800_000));
+    assert_eq!(created_signal.rules.get(&Property::MaxViaDrillNm), Some(&500_000));
+
+    // Existing rule kept its destination name; created rules got real UUIDs and resolved scopes.
+    let dst_rules = dst.project().unwrap().design_rules().to_vec();
+    assert_eq!(dst_rules.len(), 3);
+    assert_eq!(dst_rules.iter().find(|r| r.id == dst_existing_rule).unwrap().name, "ExistingGlobalRule");
+    let created_power_here = dst_rules.iter().find(|r| r.name == "DestPowerHere").unwrap();
+    let created_clock = dst_rules.iter().find(|r| r.name == "DestClockRule").unwrap();
+    assert_eq!(created_power_here.scope.boards.as_deref(), Some(&[dst_board][..]));
+    assert_eq!(created_clock.scope.nets.as_deref(), Some(&[dst_net][..]));
+    assert_eq!(created_clock.scope.net_classes.as_deref(), Some(&[dst_power][..]));
+
+    // Persistence round-trip succeeds.
+    let encoded = encode_documents(dst.snapshot().unwrap()).unwrap();
+    decode_documents(&encoded).unwrap();
+
+    // Re-applying the same template bound to the real UUIDs produces an empty diff and adds no Undo step.
+    let idempotent_bindings = json!({
+        "net_classes": {
+            (power_slot.to_string()): dst_power,
+            (signal_slot.to_string()): created_signal.id
+        },
+        "nets": {
+            "0": dst_net
+        },
+        "scoped_rules": {
+            (everywhere_slot.to_string()): dst_existing_rule,
+            (power_here_slot.to_string()): created_power_here.id,
+            (clock_slot.to_string()): created_clock.id
+        }
+    });
+    let after_apply = dst.snapshot().unwrap();
+    let rev_after_apply = dst.revision();
+    let noop_preview = dst.execute(PREVIEW_TEMPLATE, &json!({"template":template,"bindings":idempotent_bindings})).unwrap();
+    assert_eq!(noop_preview["rows"], json!([]));
+    assert_eq!(noop_preview["diff"]["entries"], json!([]));
+    assert_eq!(noop_preview["diff"]["summary"], json!({"added":0,"changed":0,"removed":0}));
+    edit(
+        &mut dst,
+        APPLY_TEMPLATE,
+        json!({"template":template,"bindings":idempotent_bindings,"acceptance":noop_preview["acceptance"]}),
+    )
+    .unwrap();
+    assert_eq!(dst.revision(), rev_after_apply);
+    assert!(Arc::ptr_eq(&dst.snapshot().unwrap(), &after_apply));
+
+    // One Undo restores the entire pre-apply project.
+    edit(&mut dst, "edit.undo", json!({})).unwrap();
+    crate::assert_same_content(&before_snapshot, &dst.snapshot().unwrap());
+}
+
+/// Template apply keeps tighter existing limits by default (reporting `kept` rows with reasons
+/// while omitting unchanged fields from `diff`) and loosens or removes missing records only when
+/// `apply_looser_limits` / `remove_missing` are requested. Also verifies template diffs never
+/// pair newly created classes against removed classes by name.
+#[test]
+fn template_apply_keeps_tighter_limits_and_handles_remove_missing_without_name_pairing() {
+    let mut dst = empty();
+    set_board(&mut dst, Values { clearance_nm: 300_000, ..Values::default() }, json!({}));
+    let strict_class = class(&mut dst, "Shared", json!({"clearance_nm":400_000}));
+    let extra_class = class(&mut dst, "Unused", json!({"clearance_nm":250_000}));
+    rule(&mut dst, "StrictRule", json!({}));
+    let strict_rule_id = dst.project().unwrap().design_rules()[0].id;
+
+    let template = json!({
+        "format": TEMPLATE_FORMAT,
+        "board": { "values": Values { clearance_nm: 150_000, ..Values::default() } },
+        "net_classes": [
+            { "rules": { "clearance_nm": 200_000 } },
+            { "rules": { "clearance_nm": 350_000 } }
+        ],
+        "scoped_rules": []
+    });
+    // Bind slot 0 -> existing strict_class; create slot 1 with the SAME display name "Unused" as
+    // the removed extra_class to prove diff_by_id never pairs them by name.
+    let bindings = json!({
+        "net_classes": {
+            "0": strict_class,
+            "1": {"create": "Unused"}
+        }
+    });
+
+    // Without apply_looser_limits, tighter board/class/rule limits are kept.
+    let review = dst
+        .execute(PREVIEW_TEMPLATE, &json!({"template":template,"bindings":bindings,"remove_missing":true,"apply_looser_limits":false}))
+        .unwrap();
+    assert!(review["acceptance"].is_string(), "{review}");
+    let kept = rows(&review, "kept");
+    assert!(kept.iter().any(|(field, before, after)| field == "clearance_nm" && before == 300_000 && after == 300_000), "{review}");
+    assert!(kept.iter().any(|(field, before, after)| field == "clearance_nm" && before == 400_000 && after == 400_000), "{review}");
+    assert!(kept.iter().any(|(field, _, _)| field.is_null()), "missing limiting rule should be kept: {review}");
+    // Diff has added "Unused" (slot 1) and removed "Unused" (extra_class), never merged as changed!
+    assert_eq!(review["diff"]["summary"], json!({"added":1,"changed":0,"removed":1}), "{review}");
+    let entries = review["diff"]["entries"].as_array().unwrap();
+    assert!(entries.iter().any(|e| e["change"] == "removed" && e["id"] == extra_class.to_string() && e["name"] == "Unused"));
+    assert!(entries.iter().any(|e| e["change"] == "added" && e["id"].is_null() && e["slot"] == 1 && e["name"] == "Unused"));
+
+    // With apply_looser_limits + remove_missing, board/class loosen and the missing limiting rule is removed.
+    let looser = dst
+        .execute(PREVIEW_TEMPLATE, &json!({"template":template,"bindings":bindings,"remove_missing":true,"apply_looser_limits":true}))
+        .unwrap();
+    assert!(looser["acceptance"].is_string(), "{looser}");
+    assert_eq!(looser["diff"]["summary"], json!({"added":1,"changed":2,"removed":2}), "{looser}");
+    edit(
+        &mut dst,
+        APPLY_TEMPLATE,
+        json!({
+            "template": template,
+            "bindings": bindings,
+            "remove_missing": true,
+            "apply_looser_limits": true,
+            "acceptance": looser["acceptance"]
+        }),
+    )
+    .unwrap();
+    assert_eq!(saved(&dst).values.clearance_nm, 150_000);
+    assert_eq!(dst.project().unwrap().net_classes().get(strict_class).unwrap().rules.get(&Property::ClearanceNm), Some(&200_000));
+    assert!(dst.project().unwrap().net_classes().get(extra_class).is_none());
+    assert!(dst.project().unwrap().design_rules().iter().all(|r| r.id != strict_rule_id));
+}
+
+/// Template preview and apply refuse unbound slots, unknown/inactive/duplicate targets, wrong
+/// board slot 0, extra unused bindings, in-use class removal, contradictory combined limits,
+/// stale revision, tampered or cross-command acceptance digests, oversized payloads, and
+/// read-only write attempts — leaving the project unchanged in every case.
+#[test]
+fn template_apply_refuses_invalid_bindings_unresolved_slots_bad_acceptance_and_read_only() {
+    let mut dst = empty();
+    let dst_board = board(&dst);
+    let power = class(&mut dst, "Power", json!({"clearance_nm":400_000}));
+    let (_, active_net) = add_net(&mut dst, "ACTIVE", 0);
+    let (retired_label, retired_net) = add_net(&mut dst, "RETIRED", 25_400_000);
+    edit(&mut dst, "schematic.delete_net_label", json!({"id":retired_label})).unwrap();
+    bind_net(&mut dst, active_net, &[power]);
+
+    let template = json!({
+        "format": TEMPLATE_FORMAT,
+        "board": { "values": Values { clearance_nm: 250_000, ..Values::default() } },
+        "net_classes": [
+            { "rules": { "clearance_nm": 250_000 } },
+            { "rules": { "clearance_nm": 300_000 } }
+        ],
+        "scoped_rules": [
+            {
+                "kind": "clearance_nm",
+                "scope": { "boards": [0], "net_classes": [0], "nets": [0] },
+                "value_nm": 300_000,
+                "priority": 1,
+                "enabled": { "live": true, "full": true }
+            }
+        ]
+    });
+
+    let before = dst.snapshot().unwrap();
+    let before_rev = dst.revision();
+    let missing_uuid = Uuid::from_u128(0xdead_beef);
+
+    // 1. Omitted bindings -> every class, net, and scoped rule slot is reported unresolved (no name/position guessing).
+    let unbound = dst.execute(PREVIEW_TEMPLATE, &json!({"template":template})).unwrap();
+    assert!(unbound["acceptance"].is_null(), "{unbound}");
+    assert_eq!(unbound["diff"]["entries"], json!([]));
+    assert_eq!(unbound["unresolved"].as_array().unwrap().len(), 4, "{unbound}");
+
+    // 2. Duplicate target UUID, retired net, wrong board slot 0, extra unused slot.
+    let bad_bindings = json!({
+        "boards": { "0": missing_uuid, "1": dst_board },
+        "net_classes": { "0": power, "1": power, "2": {"create": "OutOfRange"} },
+        "nets": { "0": retired_net },
+        "scoped_rules": { "0": missing_uuid }
+    });
+    let bad_review = dst.execute(PREVIEW_TEMPLATE, &json!({"template":template,"bindings":bad_bindings})).unwrap();
+    assert!(bad_review["acceptance"].is_null(), "{bad_review}");
+    let msgs: Vec<&str> = bad_review["unresolved"].as_array().unwrap().iter().map(|u| u["message"].as_str().unwrap()).collect();
+    assert!(msgs.iter().any(|m| m.contains("board slot 0")), "{msgs:?}");
+    assert!(msgs.iter().any(|m| m.contains("board slot 1")), "{msgs:?}");
+    assert!(msgs.iter().any(|m| m.contains("already bound to slot 0")), "{msgs:?}");
+    assert!(msgs.iter().any(|m| m.contains("net class slot 2")), "{msgs:?}");
+    assert!(msgs.iter().any(|m| m.contains("missing or inactive")), "{msgs:?}");
+    assert!(msgs.iter().any(|m| m.contains("design rule")), "{msgs:?}");
+    assert!(
+        edit(
+            &mut dst,
+            APPLY_TEMPLATE,
+            json!({"template":template,"bindings":bad_bindings,"acceptance":"0".repeat(64)})
+        )
+        .is_err()
+    );
+
+    // 3. Removing an in-use class is refused in `errors`.
+    let empty_template = json!({"format":TEMPLATE_FORMAT,"net_classes":[],"scoped_rules":[]});
+    let in_use = dst.execute(PREVIEW_TEMPLATE, &json!({"template":empty_template,"remove_missing":true})).unwrap();
+    assert!(in_use["acceptance"].is_null(), "{in_use}");
+    assert!(in_use["errors"].as_array().unwrap().iter().any(|e| e.as_str().unwrap().contains("Power")), "{in_use}");
+
+    // 4. Contradictory combined limit: existing min_track_width_nm=400_000 kept while template sets
+    // preferred_track_width_nm=200_000 -> refused in `errors`.
+    let tight_width = class(&mut dst, "TightWidth", json!({"min_track_width_nm":400_000}));
+    let clash_template = json!({
+        "format": TEMPLATE_FORMAT,
+        "net_classes": [{ "rules": { "min_track_width_nm": 150_000, "preferred_track_width_nm": 200_000 } }],
+        "scoped_rules": []
+    });
+    let clash = dst
+        .execute(PREVIEW_TEMPLATE, &json!({"template":clash_template,"bindings":{"net_classes":{"0":tight_width}}}))
+        .unwrap();
+    assert!(clash["acceptance"].is_null(), "{clash}");
+    assert!(!clash["errors"].as_array().unwrap().is_empty(), "{clash}");
+
+    // 5. Valid preview: tampered acceptance, cross-command acceptance, and stale revision are refused.
+    let good_bindings = json!({
+        "net_classes": { "0": power, "1": {"create": "NewClass"} },
+        "nets": { "0": active_net },
+        "scoped_rules": { "0": {"create": "NewRule"} }
+    });
+    let good_review = dst.execute(PREVIEW_TEMPLATE, &json!({"template":template,"bindings":good_bindings})).unwrap();
+    let acceptance = good_review["acceptance"].as_str().unwrap().to_owned();
+    let set_review = dst.execute(PREVIEW, &json!({"document":export(&mut dst)})).unwrap();
+    let set_acceptance = set_review["acceptance"].as_str().unwrap().to_owned();
+    assert_ne!(acceptance, set_acceptance);
+    assert!(
+        edit(
+            &mut dst,
+            APPLY_TEMPLATE,
+            json!({"template":template,"bindings":good_bindings,"acceptance":set_acceptance})
+        )
+        .is_err()
+    );
+    assert!(
+        edit(
+            &mut dst,
+            APPLY_TEMPLATE,
+            json!({"template":template,"bindings":good_bindings,"acceptance":"a".repeat(64)})
+        )
+        .is_err()
+    );
+    assert!(
+        dst.apply(
+            APPLY_TEMPLATE,
+            &json!({"template":template,"bindings":good_bindings,"acceptance":acceptance,"expected_revision":dst.revision() + 99})
+        )
+        .is_err()
+    );
+
+    // 6. Malformed bindings (duplicate keys, leading-zero slot key, nil UUID, blank create name, >1 MiB).
+    assert!(TemplateBindings::decode(br#"{"nets":{"0":"00000000-0000-0000-0000-000000000001","0":"00000000-0000-0000-0000-000000000002"}}"#).is_err());
+    assert!(TemplateBindings::decode(br#"{"nets":{"01":"00000000-0000-0000-0000-000000000001"}}"#).is_err());
+    assert!(TemplateBindings::decode(br#"{"nets":{"0":"00000000-0000-0000-0000-000000000000"}}"#).is_err());
+    assert!(TemplateBindings::decode(br#"{"net_classes":{"0":{"create":"   "}}}"#).is_err());
+    let oversized = vec![b' '; MAX_BYTES + 1];
+    assert!(TemplateBindings::decode(&oversized).is_err());
+
+    // 7. Read-only session admits preview_template_apply and refuses apply_template with OutOfScope.
+    let mut reader = Session::with_scope(crate::SessionScope::ReadOnly);
+    reader.open_snapshot(dst.snapshot().unwrap());
+    let ro_preview = reader.execute(PREVIEW_TEMPLATE, &json!({"template":template,"bindings":good_bindings})).unwrap();
+    assert_eq!(ro_preview["diff"], good_review["diff"]);
+    assert!(matches!(
+        reader.apply(
+            APPLY_TEMPLATE,
+            &json!({"template":template,"bindings":good_bindings,"acceptance":ro_preview["acceptance"],"expected_revision":reader.revision()})
+        ),
+        Err(CommandError::OutOfScope { command: APPLY_TEMPLATE })
+    ));
+
+    // Confirm nothing in `dst` was mutated except the TightWidth setup class created above.
+    assert_eq!(dst.revision(), before_rev + 1);
+    assert_eq!(dst.project().unwrap().board.rules, before.board.rules);
+    assert_eq!(dst.project().unwrap().design_rules().len(), before.design_rules().len());
+}

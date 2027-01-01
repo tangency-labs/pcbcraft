@@ -146,18 +146,21 @@ const USAGE: &str = "Usage: pcbcraft-cli mcp [--read-only] [--project FILE_OR_FO
                         file. Use --template for local slots instead of object names and IDs, or
                         --csv for versioned CSV including active class memberships.
                         The project is never changed.
-       pcbcraft-cli rules preview PROJECT RULES [--csv] [--remove-missing] [--looser]
+       pcbcraft-cli rules preview PROJECT RULES [--csv|--template [--bindings FILE]] [--remove-missing] [--looser]
                         List what importing the rules would change. Add --csv for a versioned rules
-                        CSV file. Exits with 3 when the import would be refused, after listing why.
-                        The project is never changed.
-       pcbcraft-cli rules import PROJECT RULES OUTPUT [--csv] [--remove-missing] [--looser]
+                        CSV file, or --template (with optional --bindings FILE) to apply a rule
+                        template by explicit reference. Exits with 3 when the import would be
+                        refused, after listing why. The project is never changed.
+       pcbcraft-cli rules import PROJECT RULES OUTPUT [--csv|--template [--bindings FILE]] [--remove-missing] [--looser]
                         Write a copy of the project with the rules to OUTPUT, a new folder or .pc
                         package, and list what changed. Add --csv for a versioned rules CSV file
-                        (which can also update active class memberships). A refused import writes
-                        nothing and exits with 3. --remove-missing also removes net classes, design
-                        rules and class memberships the file does not have. --looser applies limits
-                        looser than the project's, which are kept otherwise, and lets
-                        --remove-missing remove limiting design rules and class memberships.
+                        (which can also update active class memberships), or --template (with
+                        optional --bindings FILE) to apply a rule template by explicit reference.
+                        A refused import writes nothing and exits with 3. --remove-missing also
+                        removes net classes, design rules and class memberships the file does not
+                        have. --looser applies limits looser than the project's, which are kept
+                        otherwise, and lets --remove-missing remove limiting design rules and
+                        class memberships.
        pcbcraft-cli rules diff BEFORE.json AFTER.json [--json]
                         Compare two rule set files and list each changed rule once. Neither file is
                         changed. --json prints the structured diff as JSON.

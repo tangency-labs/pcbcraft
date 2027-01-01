@@ -17,36 +17,39 @@ pub const TEMPLATE_FORMAT: &str = "pcbcraft-rule-template/1";
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RuleTemplate {
-    format: String,
+    pub(super) format: String,
     #[serde(default, deserialize_with = "present_keyed", skip_serializing_if = "Option::is_none")]
-    board: Option<Board>,
+    pub(super) board: Option<Board>,
     #[serde(deserialize_with = "keyed_list")]
-    net_classes: Vec<Class>,
+    pub(super) net_classes: Vec<Class>,
     #[serde(deserialize_with = "keyed_list")]
-    scoped_rules: Vec<Scoped>,
+    pub(super) scoped_rules: Vec<Scoped>,
 }
 
+/// Portable board limits and preferences inside a [`RuleTemplate`], using class slots for
+/// parallel-run limits.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Board {
+pub(super) struct Board {
     #[serde(deserialize_with = "crate::board::rules::saved_values")]
-    values: Values,
+    pub(super) values: Values,
     #[serde(default, deserialize_with = "present_keyed", skip_serializing_if = "Option::is_none")]
-    hole_spacing: Option<HoleSpacing>,
+    pub(super) hole_spacing: Option<HoleSpacing>,
     #[serde(default, deserialize_with = "present_keyed", skip_serializing_if = "Option::is_none")]
-    solder_mask: Option<SolderMask>,
+    pub(super) solder_mask: Option<SolderMask>,
     #[serde(default, deserialize_with = "keyed_list", skip_serializing_if = "Vec::is_empty")]
-    parallel_runs: Vec<Run>,
+    pub(super) parallel_runs: Vec<Run>,
 }
 
+/// One board parallel-run limit referencing net classes by zero-based template slot.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Run {
-    classes: [Option<usize>; 2],
+pub(super) struct Run {
+    pub(super) classes: [Option<usize>; 2],
     #[serde(deserialize_with = "string_enum")]
-    layers: ParallelLayers,
-    gap_nm: i64,
-    length_nm: i64,
+    pub(super) layers: ParallelLayers,
+    pub(super) gap_nm: i64,
+    pub(super) length_nm: i64,
 }
 
 /// Templates use variant names, not Serde's alternate singleton objects. The shared enums
@@ -103,38 +106,41 @@ fn unique_slot_clearances<'de, D: serde::Deserializer<'de>>(deserializer: D) -> 
     deserializer.deserialize_map(Visitor)
 }
 
+/// One net-class entry in a [`RuleTemplate`], without display name or project UUID.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Class {
+pub(super) struct Class {
     #[serde(deserialize_with = "net_classes::unique_rules")]
-    rules: Rules,
+    pub(super) rules: Rules,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty", deserialize_with = "unique_slot_clearances")]
-    clearance_to: BTreeMap<usize, i64>,
+    pub(super) clearance_to: BTreeMap<usize, i64>,
     #[serde(default, skip_serializing_if = "Thermal::is_empty", deserialize_with = "template_thermal")]
-    thermal: Thermal,
+    pub(super) thermal: Thermal,
 }
 
+/// One scoped design rule in a [`RuleTemplate`], without display name or project UUID.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Scoped {
+pub(super) struct Scoped {
     #[serde(deserialize_with = "crate::design_rules::rule_kind")]
-    kind: Property,
+    pub(super) kind: Property,
     #[serde(deserialize_with = "keyed")]
-    scope: Selectors,
-    value_nm: i64,
-    priority: u32,
-    enabled: Enabled,
+    pub(super) scope: Selectors,
+    pub(super) value_nm: i64,
+    pub(super) priority: u32,
+    pub(super) enabled: Enabled,
 }
 
+/// Slot-based selectors inside a [`Scoped`] template rule.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Selectors {
+pub(super) struct Selectors {
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
-    boards: Option<Vec<usize>>,
+    pub(super) boards: Option<Vec<usize>>,
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
-    net_classes: Option<Vec<usize>>,
+    pub(super) net_classes: Option<Vec<usize>>,
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
-    nets: Option<Vec<usize>>,
+    pub(super) nets: Option<Vec<usize>>,
 }
 
 /// Boards and nets have no definition list. Give them slots on first use across the whole file.
@@ -213,6 +219,11 @@ impl RuleTemplate {
         template.validate_fields()?;
         write_document(&template, std::io::sink(), "Rule template")?;
         Ok(template)
+    }
+
+    /// Read and validate a template supplied as a JSON command parameter.
+    pub(crate) fn from_value(value: &serde_json::Value) -> Result<Self, String> {
+        Self::decode(&serde_json::to_vec(value).map_err(|error| error.to_string())?)
     }
 
     /// Checked, canonical pretty JSON with a trailing newline.

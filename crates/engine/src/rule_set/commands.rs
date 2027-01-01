@@ -1,11 +1,13 @@
 //! The rule set commands: export and preview read the project, import publishes one undo step.
 
 use super::{
-    RuleCsvDocument, RuleSet, UNSAVED_RULE_ID,
+    RuleCsvDocument, RuleSet, RuleTemplate, TemplateBindings, TemplateDiff, UNSAVED_RULE_ID,
     plan::{Options, plan, plan_with_memberships},
+    template_apply::{build_template_candidate, plan_template_preview},
 };
 use crate::{CommandError, Project, Session, board::relations::Prepared};
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 use uuid::Uuid;
 
 /// Read the two switches; an omitted one is off.
@@ -211,4 +213,127 @@ impl Session {
         }
         Ok(())
     }
+
+    /// Answer [`super::PREVIEW_TEMPLATE`]. Edits nothing. Returns explicit slot mappings, flat
+    /// change rows (including kept tighter limits), a per-rule `diff`, `unresolved` slot
+    /// diagnostics, `errors`, and an `acceptance` digest (`null` when refused).
+    pub(crate) fn preview_rule_template(&self, params: &Value) -> Result<Value, CommandError> {
+        self.review_rule_template(params).map(|review| review.report)
+    }
+
+    /// Compare a [`RuleTemplate`] and [`TemplateBindings`] against the addressed board without
+    /// allocating random UUIDs or mutating the session. Produces a deterministic preview report
+    /// and domain-separated SHA-256 acceptance digest.
+    fn review_rule_template(&self, params: &Value) -> Result<TemplateReview, CommandError> {
+        use sha2::{Digest, Sha256};
+        let project = self.open_project()?;
+        let target = project.resolve_board(params.get("board").and_then(Value::as_str))?;
+        let invalid_template = |error: String| CommandError::InvalidParams(format!("template: {error}"));
+        let invalid_bindings = |error: String| CommandError::InvalidParams(format!("bindings: {error}"));
+        let template = RuleTemplate::from_value(&params["template"]).map_err(invalid_template)?;
+        let bindings = match params.get("bindings") {
+            Some(value) => TemplateBindings::from_value(value).map_err(invalid_bindings)?,
+            None => TemplateBindings::default(),
+        };
+        let options = options(params);
+        let mut plan = plan_template_preview(project, target, &template, &bindings, options, UNSAVED_RULE_ID);
+        let has_changes = match plan.candidate.take() {
+            Some(candidate) => match self.prepare_rule_set(candidate) {
+                Ok(_) => true,
+                Err(error) => {
+                    plan.errors.push(error.to_string());
+                    plan.diff = TemplateDiff::default();
+                    false
+                }
+            },
+            None => false,
+        };
+        let mut report = json!({
+            "project": project.id(),
+            "opening": self.history_root_revision(),
+            "board": target.board,
+            "revision": self.revision(),
+            "options": options,
+            "mapping": plan.mapping,
+            "rows": plan.rows,
+            "diff": plan.diff,
+            "unresolved": plan.unresolved,
+            "errors": plan.errors,
+        });
+        report["acceptance"] = if plan.refused() {
+            Value::Null
+        } else {
+            let mut digest = Sha256::new();
+            digest.update(b"pcbcraft-rule-template-acceptance/1\0");
+            digest.update(serde_json::to_vec(&report).map_err(|error| CommandError::InvalidParams(error.to_string()))?);
+            digest.update(template.encode().map_err(invalid_template)?);
+            digest.update(bindings.encode().map_err(invalid_bindings)?);
+            json!(format!("{:x}", digest.finalize()))
+        };
+        Ok(TemplateReview {
+            report,
+            target,
+            template,
+            bindings,
+            options,
+            has_changes,
+            created_class_slots: plan.created_class_slots,
+            created_rule_slots: plan.created_rule_slots,
+        })
+    }
+
+    /// Apply a previewed rule template in one undo step. Validates `expected_revision` and the
+    /// preview's `acceptance` digest before allocating real UUIDs for any created net classes or
+    /// scoped rules. A no-op apply adds no undo step.
+    pub(crate) fn apply_rule_template(&mut self, params: &Value) -> Result<(), CommandError> {
+        self.check_revision(params)?;
+        let reviewed = self.review_rule_template(params)?;
+        if reviewed.report["acceptance"].is_null() {
+            return Err(CommandError::InvalidParams(reasons(&reviewed.report)));
+        }
+        if params.get("acceptance") != reviewed.report.get("acceptance") {
+            return Err(CommandError::InvalidParams("The rule template preview changed; preview again before applying.".into()));
+        }
+        if !reviewed.has_changes {
+            return Ok(());
+        }
+        let board_rule_id = crate::fresh_id()?;
+        let mut created_classes = BTreeMap::new();
+        for slot in reviewed.created_class_slots {
+            created_classes.insert(slot, crate::fresh_id()?);
+        }
+        let mut created_rules = BTreeMap::new();
+        for slot in reviewed.created_rule_slots {
+            created_rules.insert(slot, crate::fresh_id()?);
+        }
+        let project = self.open_project()?;
+        let candidate = build_template_candidate(
+            project,
+            reviewed.target,
+            &reviewed.template,
+            &reviewed.bindings,
+            reviewed.options,
+            board_rule_id,
+            created_classes,
+            created_rules,
+        )
+        .map_err(CommandError::InvalidParams)?;
+        if let Some(candidate) = candidate {
+            let prepared = self.prepare_rule_set(candidate)?;
+            self.publish(prepared);
+        }
+        Ok(())
+    }
+}
+
+/// Intermediate output of [`Session::review_rule_template`] shared by preview and apply.
+struct TemplateReview {
+    report: Value,
+    target: crate::board::view::BoardTarget,
+    template: RuleTemplate,
+    bindings: TemplateBindings,
+    options: Options,
+    has_changes: bool,
+    created_class_slots: Vec<usize>,
+    created_rule_slots: Vec<usize>,
 }

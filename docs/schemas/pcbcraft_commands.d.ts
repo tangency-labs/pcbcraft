@@ -6174,6 +6174,28 @@ export interface CommandSignatures {
     });
     "variant": string;
   }): unknown;
+  "rules.apply_template"(options: {
+    "acceptance": string;
+    "apply_looser_limits"?: boolean;
+    "bindings"?: {
+      "boards"?: Record<string, string>;
+      "net_classes"?: Record<string, (string | {
+        "create": string;
+      })>;
+      "nets"?: Record<string, string>;
+      "scoped_rules"?: Record<string, (string | {
+        "create": string;
+      })>;
+    };
+    "board"?: string;
+    "expected_revision": number;
+    "remove_missing"?: boolean;
+    "template": OpenRecord<{
+      "format": "pcbcraft-rule-template/1";
+      "net_classes": unknown;
+      "scoped_rules": unknown;
+    }>;
+  }): unknown;
   "rules.create"(options: {
     "definition": {
       "enabled": {
@@ -6260,6 +6282,26 @@ export interface CommandSignatures {
       "source_board": unknown;
     }>;
     "remove_missing"?: boolean;
+  }): unknown;
+  "rules.preview_template_apply"(options: {
+    "apply_looser_limits"?: boolean;
+    "bindings"?: {
+      "boards"?: Record<string, string>;
+      "net_classes"?: Record<string, (string | {
+        "create": string;
+      })>;
+      "nets"?: Record<string, string>;
+      "scoped_rules"?: Record<string, (string | {
+        "create": string;
+      })>;
+    };
+    "board"?: string;
+    "remove_missing"?: boolean;
+    "template": OpenRecord<{
+      "format": "pcbcraft-rule-template/1";
+      "net_classes": unknown;
+      "scoped_rules": unknown;
+    }>;
   }): unknown;
   "rules.remove"(options: {
     "expected_revision": number;
