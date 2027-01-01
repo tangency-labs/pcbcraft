@@ -160,10 +160,11 @@ fn tracks_narrower_than_net_intent_are_necks() {
     assert!(session.execute(CURRENT_NECKS, &json!({"board":Uuid::from_u128(0x6e65636b)})).is_err());
 
     let report = &reply["current_necks"];
-    assert_eq!(report["version"], 1);
+    assert_eq!(report["version"], 2);
     assert_eq!(report["method"]["name"], "ipc2221a_fig6_4_v1");
-    assert_eq!(report["method"]["checked"], json!(["tracks", "arc_tracks", "pad_entry", "filled_zones"]));
-    assert_eq!(report["method"]["not_checked"], json!(["vias"]));
+    assert_eq!(report["method"]["checked"], json!(["tracks", "arc_tracks", "pad_entry", "filled_zones", "vias"]));
+    assert_eq!(report["method"]["not_checked"], json!(["branch_currents", "thermal_coupling"]));
+    assert!(report["method"]["via_barrel"]["count"].as_str().unwrap().contains("thin plating"));
     let need = required(&session, layer, "1");
     assert!(need > 200_000, "1 A needs more than the routed 0.2 mm, got {need} nm");
     let row = row(report, net);
@@ -782,13 +783,29 @@ fn fill_snapshot_controls_both_pad_entries_and_pour_checks() {
     assert_eq!(pending["segments_checked"], 1);
     assert_eq!(pending["pads_checked"], 0);
     assert_eq!(pending["zones_unchecked"], 1);
+    assert!(pending["vias_unchecked_reason"].as_str().unwrap().contains("refill"));
     session.execute(crate::board::fill::REFILL_ZONES, &json!({"board":board})).unwrap();
     let ready = row(&necks(&mut session), net);
     assert_eq!(ready["status"], "necks");
     assert_eq!(ready["zones_checked"], 1);
     assert_eq!(ready["segments_checked"], 1);
     assert_eq!(ready["pad_entries"], 1);
+    assert!(ready["vias_unchecked_reason"].is_null());
+    assert_eq!(ready["via_transitions_checked"], 0, "only one contacted layer");
+
+    // With only the back route, the front contact must come from this same fill.
+    let track = view(&session).tracks()[0].id;
+    session.apply(crate::board::track::DELETE_TRACKS, &json!({"board":board,"tracks":[track],"expected_revision":session.revision()})).unwrap();
+    let back = copper_layers(&session)[1];
+    session.apply(ADD_TRACKS, &json!({"layer":back,"points":[at,end],"width_nm":width,"expected_revision":session.revision()})).unwrap();
+    session.execute(crate::board::fill::REFILL_ZONES, &json!({"board":board})).unwrap();
+    let changed = necks(&mut session);
+    assert_eq!(row(&changed, net)["via_transitions_checked"], 1);
+    assert_eq!(changed["via_transitions"][0]["detail"]["from_layer"], json!(layer));
+    assert_eq!(changed["via_transitions"][0]["detail"]["to_layer"], json!(back));
 }
+
+mod via_tests;
 
 /// Add a solid dumbbell with a 3 mm left lobe and a separately sized right lobe.
 fn add_dumbbell_zone(session: &mut Session, net: Uuid, layer: Uuid, bridge_width_nm: i64, right: i64) -> Uuid {

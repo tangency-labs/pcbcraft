@@ -698,6 +698,44 @@ impl Topology {
         source_island.into_iter().chain(groups.into_values()).collect()
     }
 
+    /// Collapse planar routes, but not barrels, for the current-intent count. Unlike
+    /// the resistance graph this needs neither finished foil nor dielectric heights.
+    /// A pad can draw current; a two-port intermediate stub without a pad cannot.
+    pub(crate) fn via_transitions(mut self) -> BTreeMap<(Uuid, Uuid, usize, usize), Vec<Uuid>> {
+        let pads = self.raw_pads();
+        let mut barrels = Vec::new();
+        for edge in self.edges {
+            if edge.kind == EdgeKind::ViaBarrel {
+                barrels.push(edge);
+            } else {
+                self.builder.join(edge.from, edge.to);
+            }
+        }
+        let mut ports = vec![0usize; self.builder.parent.len()];
+        for node in pads.into_values() {
+            ports[self.builder.root(node)] += 1;
+        }
+        for edge in &mut barrels {
+            edge.from = self.builder.root(edge.from);
+            edge.to = self.builder.root(edge.to);
+            ports[edge.from] += 1;
+            ports[edge.to] += 1;
+        }
+        let mut groups = BTreeMap::<_, Vec<Uuid>>::new();
+        let mut barrels = barrels.into_iter().peekable();
+        while let Some(first) = barrels.next() {
+            let (mut to, mut layer) = (first.to, first.barrel_to);
+            while let Some(next) = barrels.next_if(|edge| edge.object == first.object && edge.from == to && ports[to] == 2) {
+                to = next.to;
+                layer = next.barrel_to;
+            }
+            if let Some(layer) = layer {
+                groups.entry((first.layer, layer, first.from, to)).or_default().push(first.object);
+            }
+        }
+        groups
+    }
+
     /// Model refusals found while placing contacts; see [`RoutedGraph::refusals`].
     pub(crate) fn refusals(&self) -> &[String] {
         &self.builder.refusals
@@ -990,6 +1028,46 @@ impl<'a> BoardCopper<'a> {
             by_membership,
             outlines,
         }
+    }
+
+    /// Include the entire routed island behind a filled contact, not just its first
+    /// touched track. Return the memberships with vias so a batch scan can skip the rest.
+    pub(crate) fn index_via_nets(&mut self, memberships: &BTreeMap<Uuid, usize>) -> Result<BTreeSet<usize>, CommandError> {
+        if let Some(fill) = &self.fill {
+            // Browser v1 carries the contacts and members but not island_component.
+            // Use those same inputs on both paths to retain front-end parity.
+            let invalid = || CommandError::Unavailable("Fill contact has no corresponding copper object.".into());
+            let mut roots = vec![None; self.geometry.items.len()];
+            for (root, nodes) in fill.members.iter().enumerate() {
+                for &node in nodes {
+                    *roots.get_mut(node).ok_or_else(invalid)? = Some(root);
+                }
+            }
+            let mut seen = BTreeSet::new();
+            for zone in &fill.zones {
+                let Some(&net) = memberships.get(&zone.net) else { continue };
+                for &node in zone.islands.iter().flat_map(|island| &island.contacts) {
+                    let root = roots.get(node).copied().flatten().ok_or_else(invalid)?;
+                    if seen.insert((net, root)) {
+                        self.by_membership.entry(net).or_default().extend(&fill.members[root]);
+                    }
+                }
+            }
+        }
+        Ok(self
+            .by_membership
+            .iter()
+            .filter_map(|(&net, nodes)| nodes.iter().any(|&node| self.geometry.items[node].kind == ObjectKind::Via).then_some(net))
+            .collect())
+    }
+
+    /// The given memberships whose copper touches a non-plated opening or crosses the board edge. An
+    /// overlap can remove copper without severing it, but the contact graph assumes intact
+    /// copper either way. Call [`Self::index_via_nets`] first to include copper joined by fill.
+    pub(crate) fn nets_with_cut_copper(&self, nets: &BTreeSet<usize>) -> BTreeSet<usize> {
+        let outline = self.view.outline_edges();
+        let cut = |index: usize| self.geometry.mechanical_violation(index, 0) || !outline.allows_copper(&self.geometry.items[index].contour, 0);
+        nets.iter().copied().filter(|net| self.by_membership.get(net).is_some_and(|items| items.iter().any(|&index| cut(index)))).collect()
     }
 
     /// Every authored zone with its outline material, built on the first call. A refused

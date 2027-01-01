@@ -52,7 +52,8 @@ a maximum continuous current and an allowed temperature rise. It takes only an
 optional `board`; there is no request-local current. For each such net it
 derives the IPC-2221A minimum width on every copper layer, inverting the
 [relationship above](#method), and reports routed copper narrower than that
-width.
+width. Report version 2 also compares parallel via counts at individual layer
+changes. It does not add an authored rule or change the project format.
 
 The requirement follows the same single-owner rule as the
 `min_track_width_nm` resolution in `rules.inspect`: the net's own intent wins
@@ -127,17 +128,60 @@ connectivity and pour measurements, even if a new fill finishes during the scan:
   contact radii per part), or a missing location witness count toward
   `zones_unchecked` rather than passing cleanly.
 
+### Via counts at layer changes
+
+`via_transitions` lists both `within` and `shortfall` estimates. A shortfall
+also produces a `via_count` finding. `detail` identifies the net, intent source,
+`from_layer` and `to_layer` in stack order, a representative via location,
+`actual_vias`, `required_vias`, `required_current_a` and the combined thin- and
+thick-wall `capacity_a` estimates. The report lists up to 500 transitions
+separately from the findings and nets (`via_transitions_omitted` counts the
+rest). Each group lists up to 64 via IDs in UUID order, with `items_omitted`.
+
+The [voltage-drop](voltage-drop.md) contact graph groups barrels connecting
+the same two non-barrel copper components across the same layers. Sharing
+only one side is not enough. Uncontacted layers and vias touching fewer than
+two layers do not create transitions. An intermediate contact that leads only
+to a stub does not split a barrel; a pad or another barrel there can take
+current and splits the transition. The model uses the current fill snapshot,
+not zone outlines. Missing dielectric heights do not prevent counting.
+
+For finished hole diameter *d* and wall thickness *t*, the annular area is
+π·t·(d + t) (Infineon AN52209, equation 17). The existing via-barrel model
+uses that area in square mils in the [open formula above](#method) with the
+external coefficient and the authored rise. The assumed plating bounds are
+reported as `method.via_barrel.plating_bounds_nm`, not measured board data.
+The estimate assumes ideal sharing proportional to capacity, without thermal
+coupling. For equal drills the count is the net current divided by one
+thin-wall capacity, rounded up. For mixed drills take the largest first until
+their summed thin-wall capacity meets the target (equality suffices). If short,
+keep the installed set and add copies of its smallest drill (`additional_drill_nm`).
+This estimates count, not placement feasibility or actual branch currents.
+
+A graph refusal (including over 4096 copper objects on a net), unsupported
+inputs or unrepresentable counts leave `vias_unchecked_reason` on the row.
+Missing fill leaves via counts unchecked only if the net owns an authored
+zone. Nets without zones can be sized without a fill snapshot.
+
+The graph assumes intact copper, so a net with vias is also left
+unchecked when any of its copper meets a non-plated drill, slot or recess on
+that layer, crosses a closed board outline or cut-out, or lies off the board. This
+includes edge-plated pads. An unsupported post-machined recess anywhere on the
+board leaves every net with vias unchecked. `via_transitions_checked` and `via_shortfalls` count only sized
+changes, including when another status takes priority.
+
 Each listed net row has a `status`:
 
 | Status | Meaning |
 |---|---|
-| `ok` | Every routed segment, applicable pad land and filled zone island was compared, and no neck was found within the limits above. |
-| `necks` | At least one `current_neck`, `pad_entry` or `pour_neck` finding. |
+| `ok` | Every routed segment, applicable pad land, filled zone island and layer change was compared, and no neck or via shortfall was found within the limits above. |
+| `necks` | At least one `current_neck`, `pad_entry`, `pour_neck` or `via_count` finding. |
+| `vias_unchecked` | The layer-change count could not be fully assessed; see `vias_unchecked_reason`. |
 | `unknown_thickness`, `out_of_range` | A routed segment or filled zone island sits on a layer without a usable requirement. |
 | `zones_unchecked` | The net owns authored zones whose current fill is unavailable or could not be checked. |
 | `routes_unchecked` | A routed group touches this net but has conflicting or unresolved ownership. |
 | `pads_unchecked` | An entered land could not be compared, or a marker has no manufactured copper. |
-| `unrouted` | The net has intent but no routed segments or filled zone islands. |
+| `unrouted` | The net has intent but no routed segments, filled zone islands or checked layer changes. |
 | `conflicting_classes`, `incomplete_intent`, `needs_review` | The intent gives no single usable requirement: classes disagree, only the current or only the rise is authored, or the net was split since its intent was reviewed. Its copper is not compared. |
 | `no_board_counterpart`, `pending_update` | The net has no board copper to compare, or a board update must be reviewed first; `reason` explains. |
 
@@ -151,9 +195,9 @@ ambiguous or retired is not scanned, listed or counted; use
 `electrical_intent.inspect` to review its intent.
 
 The method block names the formula, constants and sources. It lists tracks,
-arc tracks, pad entry and filled zones as checked, and vias as not checked. It
-states the assumption that every segment, entered pad and filled zone island
-carries the net's full authored current. A width or current target does not
+arc tracks, pad entry, filled zones and vias as checked. It assumes each
+segment, entered pad, filled zone island and layer change carries the net's
+full authored current. A width, via count or current target does not
 establish ampacity: the report is an estimate for review, not a thermal or
 compliance certification. Findings
 are listed first from half of the shared listing budget and net rows fill the
