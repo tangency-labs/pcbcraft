@@ -2324,6 +2324,9 @@ fn island_jump_keeps_the_camera_from_an_earlier_finding_when_the_layout_changes(
 #[test]
 fn layer_color_edit_updates_island_swatches_without_changing_fill_authority() {
     let (mut h, front, back, _) = mixed_multilayer_board();
+    h.state_mut().views.active.board.pour_inspector.open = true;
+    h.state_mut().views.active.board.pour_inspector.islands_expanded = true;
+    h.run();
     let view = h.state().views.active.id();
     let initial_rev = h.state().session.revision();
     let initial_auth = h.state().views.active.board.pour_inspector.current_authority().cloned().expect("ready fill authority");
@@ -2411,6 +2414,7 @@ fn compact_800pt_canvas_keeps_drc_off_left_docked_layers_when_pour_inspector_ope
         app.views.active.board.layers_collapsed = false;
         app.views.active.board.pour_inspector.open = true;
         app.views.active.board.pour_inspector.collapsed = false;
+        app.views.active.board.pour_inspector.islands_expanded = true;
         app.views.active.board.drc.open = true;
     }
     h.set_size(egui::vec2(800.0, 680.0));
@@ -2437,11 +2441,14 @@ fn compact_800pt_canvas_keeps_drc_off_left_docked_layers_when_pour_inspector_ope
                 "DRC card {drc_rect:?} must not overlap left-docked card {left_card:?} on an 800pt compact canvas"
             );
         }
-        assert!(!drc_rect.intersects(pours_rect), "DRC card {drc_rect:?} must not overlap right-docked Pour Inspector {pours_rect:?}");
+        assert!(
+            drc_rect.top() >= pours_rect.bottom() - 1.0,
+            "without enough width between columns, DRC {drc_rect:?} must remain below Pour Inspector {pours_rect:?}"
+        );
     }
 
     // On a wider compact canvas with >= 300 pt remaining between Layers and Pour Inspector, DRC
-    // still relocates cleanly between the two columns without overlapping either.
+    // relocates beside Pour Inspector without overlapping either column.
     h.set_size(egui::vec2(1280.0, 680.0));
     h.run();
     let wide_canvas = h.state().views.active.camera.painted_rect().expect("wide compact canvas");
@@ -2461,5 +2468,8 @@ fn compact_800pt_canvas_keeps_drc_off_left_docked_layers_when_pour_inspector_ope
     for left_card in &wide_left_cards {
         assert!(!wide_drc.intersects(*left_card), "relocated DRC {wide_drc:?} must stay clear of left card {left_card:?}");
     }
-    assert!(!wide_drc.intersects(wide_pours), "relocated DRC {wide_drc:?} must stay clear of Pour Inspector {wide_pours:?}");
+    assert!(
+        wide_drc.right() <= wide_pours.left() + 1.0,
+        "relocated DRC {wide_drc:?} must sit beside Pour Inspector {wide_pours:?} without overlapping it"
+    );
 }
