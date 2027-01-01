@@ -1,7 +1,8 @@
 //! Route › Tune length through real canvas input: which track is the target, and when it changes.
+use super::board_pair_route::pair_board;
 use super::board_tracks::{at, layer_named, routable, tracks};
 use super::*;
-use pcbcraft_engine::{ADD_TRACKS, schematic::Point};
+use pcbcraft_engine::{ADD_TRACKS, SET_COPPER_LOCKED, schematic::Point};
 use uuid::Uuid;
 
 /// The point `x` right of the left part and `y` further up than 2 mm above it.
@@ -108,4 +109,48 @@ fn the_selected_track_is_the_target() {
     h.key_press(Key::Num7);
     h.run_steps(4);
     assert!(armed(&h) && on(&h).0.is_empty());
+}
+
+/// Two selected tracks of a pair are the target even when another track of the pair's negative net
+/// runs closer to the positive one. When one of them is locked, the tool says so and has no target.
+#[test]
+fn two_selected_tracks_of_a_pair_are_the_target_over_a_closer_one() {
+    let mut h = pair_board(true);
+    let layer = layer_named(&h, "Top");
+    let at = |x_nm: i64, y_nm: i64| Point { x_nm, y_nm };
+    // The positive net from the left part's right pad, and the negative net from its left pad twice.
+    for (pad, y) in [(525_000, -2_000_000), (-525_000, -2_400_000), (-525_000, -2_800_000)] {
+        let revision = h.state().session.revision();
+        let points = [at(pad, 0), at(pad, y), at(8_000_000, y)];
+        h.state_mut().run(ADD_TRACKS, &json!({"layer":layer,"points":points,"width_nm":150_000,"expected_revision":revision}));
+        assert_eq!(h.state().message, None, "{y}");
+    }
+    h.run();
+    let id = |h: &Harness<'_, PcbApp>, y: i64| tracks(h).iter().find(|track| track.start.y_nm == y && track.end.y_nm == y).unwrap().id;
+    let (positive, close, far) = (id(&h, -2_000_000), id(&h, -2_400_000), id(&h, -2_800_000));
+    for negative in [close, far] {
+        h.state_mut().views.active.board.tracks.selected = [positive, negative].into();
+        hover(&mut h, at(4_000_000, -4_000_000));
+        h.key_press(Key::Num7);
+        h.run_steps(4);
+        assert_eq!(on(&h).0, [positive, negative]);
+        for _ in 0..2 {
+            h.key_press(Key::Escape);
+            h.run_steps(4);
+        }
+        assert!(!armed(&h));
+    }
+    let revision = h.state().session.revision();
+    h.state_mut().run(SET_COPPER_LOCKED, &json!({"tracks":[far],"vias":[],"locked":true,"expected_revision":revision}));
+    assert_eq!(h.state().message, None);
+    h.run();
+    h.state_mut().views.active.board.tracks.selected = [positive, far].into();
+    hover(&mut h, at(4_000_000, -4_000_000));
+    h.key_press(Key::Num7);
+    h.run_steps(4);
+    let refusal = h.state().views.active.board.tracks.tune.refusal_for_test().map(str::to_owned);
+    assert!(refusal.as_deref().is_some_and(|reason| reason.contains("pair is locked")), "{refusal:?}");
+    assert!(armed(&h) && on(&h).0.is_empty());
+    hover(&mut h, at(4_000_000, -2_000_000));
+    assert_eq!(h.state().views.active.board.tracks.tune.refusal_for_test(), None, "a track that can be tuned clears it");
 }
