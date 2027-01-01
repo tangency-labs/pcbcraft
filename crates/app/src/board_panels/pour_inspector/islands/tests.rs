@@ -2447,9 +2447,10 @@ fn compact_800pt_canvas_keeps_drc_off_left_docked_layers_when_pour_inspector_ope
         );
     }
 
-    // On a wider compact canvas with >= 300 pt remaining between Layers and Pour Inspector, DRC
-    // relocates beside Pour Inspector without overlapping either column.
-    h.set_size(egui::vec2(1280.0, 680.0));
+    // On a wider compact canvas whose right column still leaves < 220 pt below Pour Inspector
+    // (window height 560 pt) and >= 300 pt between Layers and Pour Inspector, DRC relocates
+    // beside Pour Inspector without overlapping either column.
+    h.set_size(egui::vec2(1280.0, 560.0));
     h.run();
     let wide_canvas = h.state().views.active.camera.painted_rect().expect("wide compact canvas");
     let wide_pours = h.state().views.active.board.pour_inspector.rect;
