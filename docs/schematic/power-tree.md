@@ -76,5 +76,7 @@ for the ERC rules), and protection and back-feed analysis are separate work.
 **Copy JSON** copies the report. `schematic.power_tree` returns the same report as
 `power_tree` over MCP, for the open project and without parameters. Repeated calls on
 one revision return identical bytes. `roots` holds the hierarchy; `rails`, `sources`,
-`converters` and `loads` list each item once. `voltage_warnings` holds up to 256 rating
+`converters` and `loads` list each item once. In `reference_nets` as in `rails`,
+`voltage_status` distinguishes `declared`, `missing` and `conflicting_classes` even
+when `voltage` is null. `voltage_warnings` holds up to 256 rating
 findings, each with its `component`, and `summary.voltage_warnings` is the exact total.

@@ -32,6 +32,8 @@ struct Harness {
 }
 
 impl Harness {
+    /// Start a boardless project and load the current-field category and fixture footprint.
+    /// Extend the template to four pads if pad 2 is present. Setup or publication errors panic.
     fn new() -> Self {
         let mut session = Session::default();
         session.apply("project.new", &json!({"create_board": false})).unwrap();
@@ -87,6 +89,9 @@ impl Harness {
         assert_eq!(loaded["problems"], json!([]));
     }
 
+    /// Publish a symbol and generic part, mapping up to four pins in order to the fixture pads.
+    /// Insert pins after the third through the editor and store only supplied fixed currents in A.
+    /// Invalid drafts, edits, publication or library reloads panic.
     fn register_part(&mut self, id: &str, name: &str, pins: &[PinSpec<'_>], rated_out_a: Option<&str>, load_a: Option<&str>) {
         let mut symbol = Item::new(Kind::Symbol).unwrap();
         symbol.id = id.into();
@@ -158,6 +163,8 @@ impl Harness {
         self.load_library();
     }
 
+    /// Publish and reload an orderable for revision 1 of a registered generic part. Set only
+    /// the supplied amp specifications; missing parts or invalid records panic during setup.
     fn register_mpn(&mut self, part_id: &str, mpn_id: &str, rated_out_a: Option<&str>, load_a: Option<&str>) {
         let reference = Reference { library: LIB.into(), id: part_id.into(), revision: 1 };
         let mut orderable = Draft::new_orderable(self.session.libraries(), reference).unwrap();
@@ -176,6 +183,9 @@ impl Harness {
         self.load_library();
     }
 
+    /// Place revision 1 on the current sheet, pinning the requested MPN if given. Advance the
+    /// placement cursor, set reference and value, and return the symbol ID. Resolution, placement
+    /// or field errors panic rather than leaving a usable fixture.
     fn place_part(&mut self, id: &str, mpn_id: Option<&str>, reference: &str, value: &str) -> String {
         let resolved = self.session.execute(sources::RESOLVE_PART, &json!({"library": LIB, "definition": id, "definition_revision": 1})).unwrap();
         let sheet = self.session.project().unwrap().sheet_target();
@@ -278,6 +288,8 @@ impl Harness {
             .unwrap();
     }
 
+    /// Promote the current sheet's net anchored by this symbol terminal and return its persistent
+    /// ID from the matching connectivity group. Panic if promotion or any lookup fails.
     fn promote_pin(&mut self, sym_id: &str, pin_number: &str) -> Uuid {
         let sheet = self.session.project().unwrap().sheet_target();
         let rev = self.session.revision();
@@ -705,6 +717,22 @@ fn a_converter_draws_from_its_input_rail() {
 #[test]
 fn percentages_near_a_whole_percent_are_not_shown_as_it() {
     for (sum, expected) in [(100_000, "100"), (100_010, ">100"), (99_990, "<100"), (80_500, "80.5"), (120_000, "120")] {
-        assert_eq!(format_percent(sum, 100_000).as_deref(), Some(expected));
+        assert_eq!(format_percent(sum * 100, 100_000), expected);
     }
+}
+
+/// The exact margin comparison fits even though multiplying the percentage remainder by ten would overflow.
+#[test]
+fn large_current_warning_reports_the_actual_share() {
+    let mut h = Harness::new();
+    h.register_part("source", "Source", &source_pin(), Some("100000000000000000000"), None);
+    h.register_part("load", "Load", &load_pin(), None, Some("1200000000000000000"));
+    let source = h.place_part("source", None, "U1", "SRC");
+    let load = h.place_part("load", None, "U2", "LOAD");
+    h.connect(&source, "1", &load, "1");
+    let (budget, ..) = run_at(&mut h, 1);
+    assert_eq!((budget.total_findings, budget.total_errors, budget.total_not_checked), (1, 0, 0));
+    let finding = &budget.findings[0];
+    assert_eq!((finding.severity, finding.percent.as_str()), ("warning", "1.2"));
+    assert!(finding.message.contains("(1.2%)"));
 }

@@ -34,8 +34,9 @@ Give the ground net a [working voltage](../formats/electrical-intent.md) of 0 V 
 A ground pin on that net then does not count as a second supply rail, so a part with one
 supply pin and one ground pin has its load current and UVLO checked on its supply rail.
 Without that declaration the net is not assumed to be ground, whatever its name, and such
-parts are listed as not checked. A 0 V net with a populated source, or with an input that has
-a `supply_min` or `supply_max`, still counts as a rail.
+parts are listed as not checked. A 0 V net with a populated source or a populated input rated
+with `supply_min` or `supply_max` still counts as a rail. Ratings on parts marked **Do Not
+Populate** do not change which nets count as ground returns.
 
 ## Rail current budget (`power_budget`)
 
@@ -63,9 +64,12 @@ For each rail in the power tree:
 
 For each populated consumer `power_in` terminal connected to a rail:
 
-- Requires a valid, current, DC working voltage referenced to Earth or a `0 V`
-  return net. Missing, stale (`needs_review`), AC, conflicting, or unreferenced
-  rail voltages are reported in `not_checked`.
+- Requires a current DC working voltage referenced to Earth or to a net with
+  no stated voltage or a current `0 V` DC declaration to Earth. Conflicting
+  declarations on the reference net are not the same as no declaration: the
+  input is `not_checked` with reason `conflicting_reference_voltage`. Missing,
+  stale (`needs_review`), AC, conflicting or unreferenced rail voltages are
+  also reported in `not_checked`.
 - Compares the rail voltage against inclusive per-terminal `supply_min` and
   `supply_max` bounds and optional `pcbcraft:uvlo`:
   - `rail_voltage > supply_max` → `supply_above_max` **error** naming both values.

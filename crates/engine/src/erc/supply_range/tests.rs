@@ -7,7 +7,7 @@ use crate::{
         parts::{CATEGORY_FORMAT, Category, CategoryBinding, Field, FieldType, Package, Quantity, Reference},
         sources,
     },
-    net_labels, nets,
+    net_classes, net_labels, nets,
     part_authoring::Record as Draft,
     part_instances::PLACE_PART,
     persistence::{decode_documents, encode_documents},
@@ -401,11 +401,82 @@ fn a_declared_ground_return_does_not_hide_uvlo() {
     assert_eq!(r.total_findings, 0);
     assert!(r.not_checked.iter().any(|n| n.reason == Reason::AmbiguousMultiRailUvlo && n.terminal.as_deref() == Some("1")));
 
+    // Rated inputs of an unpopulated load and converter must not turn GND into a second supply.
+    let converter = [
+        PinSpec { number: "1", name: "VIN", electrical_type: ElectricalType::PowerIn, supply_range: Some(("1 V", "5 V")) },
+        PinSpec { number: "2", name: "VOUT", electrical_type: ElectricalType::PowerOut, supply_range: None },
+    ];
+    h.register_part("converter", "Converter", &converter, None);
+    let optional_load = h.place_part("mcu", "U3", "OPTION");
+    let optional_converter = h.place_part("converter", "U4", "OPTION");
+    h.label_pin(&optional_converter, "2", "VDD");
+    for symbol in [&optional_load, &optional_converter] {
+        h.label_pin(symbol, "1", "GND");
+        let attributes = json!({
+            "do_not_populate": true, "exclude_from_bom": false, "exclude_from_board": false,
+            "exclude_from_simulation": false, "exclude_from_position_files": false
+        });
+        let params = json!({"symbol": symbol, "metadata": {"fields": {}, "attributes": attributes}, "expected_revision": h.session.revision()});
+        h.session.apply(crate::SET_SYMBOL_FIELDS, &params).unwrap();
+    }
     let ground = h.declare(&u1, "2", "0", None);
     for reference in [None, Some(ground)] {
         h.declare(&u1, "1", "1.9", reference);
         let r = check(h.session.project().unwrap(), h.session.revision());
         assert_eq!((r.total_findings, r.total_not_checked), (1, 0), "{reference:?}: {:?}", r.not_checked);
         assert_eq!(r.findings[0].rule, SUPPLY_BELOW_UVLO);
+        assert_eq!(r.findings[0].consumer.reference, "U2");
+        let tree = h.session.project().unwrap().power_tree(h.session.revision()).unwrap();
+        assert!(tree.return_rails().contains(ground.to_string().as_str()));
     }
+}
+
+/// A passive reference net is not in the rail list. Its class conflict must survive projection
+/// even though the same 3.3 V supply was acceptable before the classes were assigned.
+#[test]
+fn conflicting_reference_is_not_an_unstated_return() {
+    let mut h = Harness::new();
+    let source = [
+        PinSpec { number: "1", name: "VOUT", electrical_type: ElectricalType::PowerOut, supply_range: None },
+        PinSpec { number: "2", name: "REF", electrical_type: ElectricalType::Passive, supply_range: None },
+    ];
+    let load = [PinSpec { number: "1", name: "VDD", electrical_type: ElectricalType::PowerIn, supply_range: Some(("1.8 V", "3.6 V")) }];
+    h.register_part("source", "Supply", &source, None);
+    h.register_part("mcu", "MCU", &load, None);
+    let u1 = h.place_part("source", "U1", "SRC");
+    let u2 = h.place_part("mcu", "U2", "MCU");
+    h.connect(&u1, "1", &u2, "1");
+    h.label_pin(&u1, "1", "VDD");
+    h.label_pin(&u1, "2", "REF");
+    let reference = h.promote_pin(&u1, "2");
+    h.declare(&u1, "1", "3.3", Some(reference));
+    let project = h.session.project().unwrap();
+    let id = project.id();
+    let target = nets::ClassTarget::Persistent { project: id, scope: project.net_scope(), net: reference };
+    assert_eq!(check(project, h.session.revision()).total_within_range, 1);
+
+    let mut classes = Vec::new();
+    for value in ["0", "5"] {
+        let name = format!("Class{value}V");
+        let create = json!({"name": name, "rules": {}, "expected_revision": h.session.revision()});
+        h.session.apply(net_classes::CREATE, &create).unwrap();
+        let class = h.session.project().unwrap().net_classes().definitions.iter().find(|d| d.name == name).unwrap().id;
+        let params = json!({
+            "version": 1, "target": {"kind": "net_class", "project": id, "class": class},
+            "intent": {"working_voltage": {"magnitude": {"value": value, "unit": "V"}, "basis": "dc", "reference": {"kind": "earth"}}},
+            "expected_revision": h.session.revision()
+        });
+        h.session.apply(nets::intent::SET, &params).unwrap();
+        classes.push(class);
+    }
+    let assign = json!({"target": target, "classes": classes, "expected_revision": h.session.revision()});
+    h.session.apply(nets::SET_CLASSES, &assign).unwrap();
+    let project = h.session.project().unwrap();
+    let tree = project.power_tree(h.session.revision()).unwrap();
+    assert_eq!(tree.rails.len(), 1);
+    assert_eq!(tree.reference_nets[0].voltage_status, VoltageStatus::ConflictingClasses);
+    assert!(tree.reference_nets[0].voltage.is_none());
+    let report = check(project, h.session.revision());
+    assert_eq!((report.total_within_range, report.total_findings, report.total_not_checked), (0, 0, 1));
+    assert_eq!(report.not_checked[0].reason, Reason::ConflictingReferenceVoltage);
 }

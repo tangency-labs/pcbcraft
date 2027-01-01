@@ -90,6 +90,7 @@ pub enum Reason {
     AmbiguousMultiRailUvlo,
     MissingRailVoltage,
     ConflictingRailVoltage,
+    ConflictingReferenceVoltage,
     RailVoltageNeedsReview,
     RailVoltageNotDc,
     RailVoltageNotToReturn,
@@ -133,7 +134,8 @@ pub struct Report {
 enum ReturnState {
     Unstated,
     Zero,
-    NonZero,
+    Conflicting,
+    Invalid,
 }
 
 enum UvloLookup {
@@ -218,26 +220,31 @@ fn push_not_checked(report: &mut Report, item: impl FnOnce() -> NotChecked) {
     }
 }
 
+/// Classify referenced nets, including those without power pins. Only a genuinely missing
+/// declaration is unstated: a conflict also lacks a voltage value but cannot serve as a return.
 fn return_states(tree: &PowerTree) -> HashMap<Uuid, ReturnState> {
     let mut states = HashMap::new();
-    let classify = |voltage: Option<&VoltageInfo>| match voltage {
-        None => ReturnState::Unstated,
-        Some(v) if v.is_current_zero_dc_earth() => ReturnState::Zero,
-        Some(_) => ReturnState::NonZero,
+    let classify = |status, voltage: Option<&VoltageInfo>| match (status, voltage) {
+        (VoltageStatus::Missing, None) => ReturnState::Unstated,
+        (VoltageStatus::Declared, Some(v)) if v.is_current_zero_dc_earth() => ReturnState::Zero,
+        (VoltageStatus::ConflictingClasses, _) => ReturnState::Conflicting,
+        _ => ReturnState::Invalid,
     };
     for r in &tree.reference_nets {
         if let Some(id) = r.net_id {
-            states.insert(id, classify(r.voltage.as_ref()));
+            states.insert(id, classify(r.voltage_status, r.voltage.as_ref()));
         }
     }
     for r in &tree.rails {
         if let Some(id) = r.net_id {
-            states.entry(id).or_insert_with(|| classify(r.voltage.as_ref()));
+            states.entry(id).or_insert_with(|| classify(r.voltage_status, r.voltage.as_ref()));
         }
     }
     states
 }
 
+/// Accept current DC declarations relative to Earth, an unstated reference or a verified zero.
+/// Report rail and reference conflicts separately before comparing any consumer bounds.
 fn valid_rail_voltage<'a>(rail: &'a Rail, returns: &HashMap<Uuid, ReturnState>) -> Result<&'a str, Reason> {
     match rail.voltage_status {
         VoltageStatus::Missing => return Err(Reason::MissingRailVoltage),
@@ -255,11 +262,11 @@ fn valid_rail_voltage<'a>(rail: &'a Rail, returns: &HashMap<Uuid, ReturnState>) 
     }
     match &voltage.reference {
         VoltageRefInfo::Earth => {}
-        VoltageRefInfo::Net { net, .. } => {
-            if !matches!(returns.get(net), Some(&ReturnState::Unstated | &ReturnState::Zero)) {
-                return Err(Reason::RailVoltageNotToReturn);
-            }
-        }
+        VoltageRefInfo::Net { net, .. } => match returns.get(net) {
+            Some(ReturnState::Unstated | ReturnState::Zero) => {}
+            Some(ReturnState::Conflicting) => return Err(Reason::ConflictingReferenceVoltage),
+            Some(ReturnState::Invalid) | None => return Err(Reason::RailVoltageNotToReturn),
+        },
     }
     if !is_canonical_decimal(&voltage.magnitude.value) {
         return Err(Reason::MissingRailVoltage);
@@ -300,6 +307,8 @@ struct ConsumerEntry<'a> {
     terminals: &'a [RailTerminalPin],
 }
 
+/// Compare populated non-return inputs against usable rail voltages. Report ambiguous part-level
+/// UVLO separately so it does not suppress per-pin bounds, and screen violations for waivers.
 fn evaluate_tree(project: &Project, tree: &PowerTree, screen: &mut Screen, report: &mut Report) {
     let parts_by_id: HashMap<String, &PartInstance> = project.components().map(|part| (part.id(), part)).collect();
     let rails_by_key: BTreeMap<&str, &Rail> = tree.rails.iter().map(|r| (r.rail.as_str(), r)).collect();
@@ -436,6 +445,7 @@ fn evaluate_tree(project: &Project, tree: &PowerTree, screen: &mut Screen, repor
                     let why = match reason {
                         Reason::MissingRailVoltage => "rail voltage is not stated",
                         Reason::ConflictingRailVoltage => "rail has conflicting class working voltages",
+                        Reason::ConflictingReferenceVoltage => "reference net has conflicting working voltages",
                         Reason::RailVoltageNeedsReview => "rail working voltage needs review",
                         Reason::RailVoltageNotDc => "rail working voltage is not DC",
                         Reason::RailVoltageNotToReturn => "rail working voltage is not referenced to earth or a 0 V return",

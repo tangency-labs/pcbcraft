@@ -127,6 +127,8 @@ enum FieldLookup {
     Value(i128, String),
 }
 
+/// An instance without a pinned part has no stated current. Otherwise resolve its selection,
+/// requiring a positive rating for a driver but allowing a stated zero for a load.
 fn lookup_current(part: &PartInstance, field: &str, require_positive: bool) -> FieldLookup {
     let Some(selection) = part.part.as_ref() else {
         return FieldLookup::Missing;
@@ -134,6 +136,8 @@ fn lookup_current(part: &PartInstance, field: &str, require_positive: bool) -> F
     lookup_current_selection(selection, field, require_positive)
 }
 
+/// Read only the selected MPN's specifications, or the generic fixed fields if no MPN is
+/// selected. Distinguish an absent field from a wrong unit, unrepresentable value or bad sign.
 fn lookup_current_selection(selection: &Selection, field: &str, require_positive: bool) -> FieldLookup {
     let value = match &selection.manufacturer {
         Some(manufacturer) => manufacturer.specifications.get(field),
@@ -160,6 +164,8 @@ fn lookup_current_selection(selection: &Selection, field: &str, require_positive
     FieldLookup::Value(q, value.clone())
 }
 
+/// Convert canonical amps (at most 36 digits, 18 fractional places) to signed attoamps.
+/// Reject noncanonical input or a scaled magnitude larger than `i128::MAX` rather than round.
 fn quanta(decimal_str: &str) -> Option<i128> {
     if !crate::library::parts::decimal(decimal_str) {
         return None;
@@ -170,24 +176,31 @@ fn quanta(decimal_str: &str) -> Option<i128> {
     Some(if negative { -scaled } else { scaled })
 }
 
-/// Format `sum / rated * 100` as a readable exact-or-1-decimal percentage string (e.g. `"120"`, `"80.5"`).
-/// A share too close to a whole percent for one decimal reads `>100` or `<100`, never the whole percent itself.
-fn format_percent(sum: i128, rated: i128) -> Option<String> {
-    let num = sum.checked_mul(100)?;
-    let whole = num / rated;
-    let rem = num % rated;
+/// Divide the already checked `100 * sum` by the positive rating, rounding half up to tenths.
+/// Use `<` or `>` when rounding would hide which side of a whole percent the share falls on.
+fn format_percent(scaled_sum: i128, rated: i128) -> String {
+    let whole = scaled_sum / rated;
+    let rem = scaled_sum % rated;
     if rem == 0 {
-        return Some(whole.to_string());
+        return whole.to_string();
     }
-    // Round to 1 decimal place (half-up) so non-integer percentages like 80.5% or 33.3% stay clear.
-    let tenths_num = rem.checked_mul(10)?.checked_add(rated / 2)?;
-    let tenths = tenths_num / rated;
-    if tenths >= 10 {
-        Some(format!("<{}", whole + 1))
-    } else if tenths == 0 {
-        Some(format!(">{whole}"))
-    } else {
-        Some(format!("{whole}.{tenths}"))
+    // Count carries in (10 * rem + rated / 2) / rated without forming the oversized numerator.
+    // Each addition below stays below rated; on a carry subtract the gap instead.
+    let gap = rated - rem;
+    let mut remainder = rated / 2;
+    let mut tenths = 0;
+    for _ in 0..10 {
+        if remainder >= gap {
+            remainder -= gap;
+            tenths += 1;
+        } else {
+            remainder += rem;
+        }
+    }
+    match tenths {
+        10 => format!("<{}", whole + 1),
+        0 => format!(">{whole}"),
+        _ => format!("{whole}.{tenths}"),
     }
 }
 
@@ -241,6 +254,9 @@ fn push_not_checked(report: &mut Report, item: impl FnOnce() -> NotChecked) {
     }
 }
 
+/// Skip returns and empty rails, and count populated loads and converter inputs once per rail.
+/// A missing or ambiguous driver, unallocatable multi-rail current, missing or invalid field,
+/// or arithmetic overflow blocks comparison. Screen valid over-budget findings for waivers.
 fn evaluate_tree(project: &Project, tree: &PowerTree, margin_percent: u8, screen: &mut Screen, report: &mut Report) {
     let parts_by_id: HashMap<String, &PartInstance> = project.components().map(|part| (part.id(), part)).collect();
     let sources_by_id: BTreeMap<&str, _> = tree.sources.iter().map(|s| (s.component.as_str(), s)).collect();
@@ -475,7 +491,7 @@ fn evaluate_tree(project: &Project, tree: &PowerTree, margin_percent: u8, screen
             continue;
         }
 
-        let percent = format_percent(sum_quanta, rated_quanta).unwrap_or_else(|| ">100".into());
+        let percent = format_percent(scaled_sum, rated_quanta);
         let severity = if over_error { "error" } else { "warning" };
         let contrib_summary: Vec<String> =
             contributors.iter().map(|c| format!("{}: {}", c.reference, display_quantity(&c.load_current_amps, "A"))).collect();
