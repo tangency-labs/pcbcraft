@@ -119,6 +119,7 @@ struct PullAnalysis<'a> {
 
 /// Index terminal membership and supply declarations first, then examine each part once. A
 /// declared internal pull holds its own net but cannot turn it into a supply for another net.
+/// A resistor between supplies is a load, not an external pull on either net.
 fn analyze_pulls<'a>(project: &'a Project, index: &PinIndex<'a>) -> PullAnalysis<'a> {
     let electrical = project.borrowed_electrical_connectivity();
     let mut net_of = BTreeMap::new();
@@ -155,7 +156,7 @@ fn analyze_pulls<'a>(project: &'a Project, index: &PinIndex<'a>) -> PullAnalysis
                 anchored.insert(order);
                 if let Some(&net) = net_of.get(&order)
                     && ranged[net]
-                    && net != supply
+                    && !supplied[net]
                 {
                     external.entry(net).or_default().push((part, supply));
                 }

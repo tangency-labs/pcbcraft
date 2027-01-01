@@ -139,6 +139,8 @@ pub(super) fn sync_inactive_units(item: &mut Item) {
     }
 }
 
+/// Overwrite the name, electrical type, alternates and pull settings of pins matched by
+/// terminal number. Leave unmatched pins and other primitives unchanged.
 fn sync(objects: &mut BTreeMap<u64, Primitive>, shared: &BTreeMap<String, Shared>) {
     for primitive in objects.values_mut() {
         if let Primitive::Pin { number, name, electrical_type, alternates, internal_pull, pull_resistance_range, .. } = primitive

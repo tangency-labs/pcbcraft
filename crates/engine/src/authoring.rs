@@ -146,8 +146,12 @@ pub enum Primitive {
         electrical_type: ElectricalType,
         #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "library::authored_alternates")]
         alternates: Vec<crate::schematic::AlternatePinFunction>,
+        /// A built-in pull (`up` or `down`) satisfies the missing-pull check on this net.
+        /// Omission leaves the setting unspecified; explicit `none` declares no pull. Neither holds the net.
         #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::persistence::present")]
         internal_pull: Option<crate::schematic::InternalPull>,
+        /// Inclusive limits in ohms for external pulls, checked independently of `internal_pull`.
+        /// Omit this field to skip resistance checks for this pin.
         #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::persistence::present")]
         pull_resistance_range: Option<crate::schematic::PullResistanceRange>,
         at: Point,

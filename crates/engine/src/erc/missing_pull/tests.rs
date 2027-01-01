@@ -824,14 +824,38 @@ fn pull_settings_survive_symbol_edit_draft_and_project_copy() {
 
     let far = pin_position(&session, None, &resistor, 1);
     place_rail(&mut session, "vcc", far, None);
-    let project = session.project().unwrap();
-    let sym = project.symbols().iter().find(|s| s.id() == resistor).unwrap();
-    let reference = project.components().find(|c| c.ordinal == sym.component).unwrap().reference().to_owned();
-    apply(&mut session, crate::SET_SYMBOL_FIELDS, json!({"symbol":resistor, "reference":reference, "value":"47k"}));
+    set_value(&mut session, &resistor, "47k");
     let docs = encode_documents(session.snapshot().unwrap()).unwrap();
     let report = check(&decode_documents(&docs).unwrap(), session.revision());
     assert_eq!(report.total_findings, 1);
     assert_eq!(report.range_findings[0].measured_display.as_deref(), Some("47 kOhm"));
+}
+
+/// Change a placed resistor's value without changing its reference.
+fn set_value(session: &mut Session, symbol: &str, value: &str) {
+    let project = session.project().unwrap();
+    let sym = project.symbols().iter().find(|s| s.id() == symbol).unwrap();
+    let reference = project.components().find(|c| c.ordinal == sym.component).unwrap().reference().to_owned();
+    apply(session, crate::SET_SYMBOL_FIELDS, json!({"symbol": symbol, "reference": reference, "value": value}));
+}
+
+/// Tying the ranged pin directly to VCC turns its pull-down into a rail-to-rail load.
+#[test]
+fn pull_range_ignores_resistors_between_supplies() {
+    let mut session = load_pull_spec_session();
+    let pin = place_from(&mut session, "pull-spec-test", "oc-range-1k-10k", at(0, 0), None);
+    let resistor = place_part(&mut session, "resistor", at(PITCH_NM, 0), None);
+    connect(&mut session, &pin, "1", &resistor, "1");
+    set_value(&mut session, &resistor, "47k");
+    let far = pin_position(&session, None, &resistor, 1);
+    place_rail(&mut session, "gnd", far, None);
+    assert_eq!(current(&session).range_findings[0].issue, RangeIssue::OutOfRange);
+
+    let near = pin_position(&session, None, &pin, 0);
+    place_rail(&mut session, "vcc", near, None);
+    let report = current(&session);
+    assert!(report.range_findings.is_empty());
+    assert_eq!(report.total_findings, 0);
 }
 
 /// Opt-in pull resistance range check: 47 kOhm on a 1–10 kOhm pin warns naming `47 kOhm` and
@@ -845,13 +869,6 @@ fn pull_resistance_range_opt_in_and_value_checks() {
     connect(&mut session, &pin, "1", &resistor, "1");
     let far = pin_position(&session, None, &resistor, 1);
     place_rail(&mut session, "vcc", far, None);
-
-    let set_value = |session: &mut Session, symbol: &str, value: &str| {
-        let project = session.project().unwrap();
-        let sym = project.symbols().iter().find(|s| s.id() == symbol).unwrap();
-        let reference = project.components().find(|c| c.ordinal == sym.component).unwrap().reference().to_owned();
-        apply(session, crate::SET_SYMBOL_FIELDS, json!({"symbol": symbol, "reference": reference, "value": value}));
-    };
 
     // 47 kOhm is outside 1 kOhm to 10 kOhm.
     set_value(&mut session, &resistor, "47k");

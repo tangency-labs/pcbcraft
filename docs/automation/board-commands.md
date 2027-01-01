@@ -489,6 +489,8 @@ The rules, in this order, are:
   value. Each row includes the pin and its positions, resistor, authored value,
   required range and message. Parsed values include exact decimal `measured_ohms`
   and readable `measured_display`. Parallel pulls are checked individually.
+  If the pin is tied directly to a declared supply, ERC does not check resistors
+  between that supply and another rail as pulls.
   The two lists share a limit of 256 rows, missing pulls first, with exact totals.
 - `single_pin_net`: `result.single_pin_net_check` warns when a wire or name
   reaches just one logical component pin. Look for a stub or a misspelled

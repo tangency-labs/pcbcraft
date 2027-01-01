@@ -72,6 +72,9 @@ impl Harness {
         self.register_with_marker(id, name, pins, None);
     }
 
+    /// Publish the fixture symbol and its packaged part, marking the given terminal as a power
+    /// terminal only when `marker` is set. Add alternate functions by replacing the affected
+    /// pins in the editor after inserting the primary pins, before publishing the symbol.
     fn register_with_marker(&mut self, id: &str, name: &str, pins: &[PinSpec<'_>], marker: Option<&str>) {
         let mut symbol = Item::new(Kind::Symbol).unwrap();
         symbol.behavior = marker.map(|terminal| crate::library::Behavior::Power { terminal: terminal.into() });
