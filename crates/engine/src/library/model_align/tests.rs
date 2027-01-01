@@ -138,16 +138,24 @@ fn align_face_rejects_conflicting_points_and_normals() {
     }
 }
 
+/// A face normal encodes direction, not a distance in model units.
 #[test]
-fn align_face_preserves_direction_for_large_finite_normals() {
+fn align_face_preserves_direction_across_finite_normal_magnitudes() {
     let mut session = Session::default();
     let mut params = json!({"point_nm": {"x_nm": 0, "y_nm": 0, "z_nm": 0}, "normal": [1.0, 0.0, 0.0], "dry_run": true});
     let unit = session.execute(ALIGN_FACE, &params).unwrap();
-    params["normal"] = json!([1e200, 0.0, 0.0]);
-    let large = session.execute(ALIGN_FACE, &params).unwrap();
-    assert_eq!(large["alignment"], unit["alignment"]);
-    assert_eq!(large["normal_error_mdeg"], 0);
-    assert_eq!(parse_alignment(&large).unwrap().to_transform().apply_point_nm([1000, 0, 0]), [0, 0, -1000]);
+    assert_eq!(parse_alignment(&unit).unwrap().to_transform().apply_point_nm([1000, 0, 0]), [0, 0, -1000]);
+    for scale in [f64::from_bits(1), 1e-10, 1e200, f64::MAX] {
+        params["normal"] = json!([scale, 0.0, 0.0]);
+        let result = session.execute(ALIGN_FACE, &params).unwrap();
+        assert_eq!(result["alignment"], unit["alignment"]);
+        assert_eq!(result["normal_error_mdeg"], 0);
+    }
+
+    params.as_object_mut().unwrap().remove("normal");
+    params["face"] = json!({"pick": [1e-10, 0.0, 0.0]});
+    params["target_normal"] = json!([0.0, 0.0, -1e-10]);
+    assert_eq!(session.execute(ALIGN_FACE, &params).unwrap()["alignment"], unit["alignment"]);
 }
 
 /// Acceptance test 3: `model.align_two_points` registers two model pins onto two target pads

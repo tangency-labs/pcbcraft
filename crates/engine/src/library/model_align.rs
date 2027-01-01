@@ -1461,20 +1461,18 @@ fn vec_len(v: [f64; 3]) -> f64 {
     (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt()
 }
 
+/// Normalize any finite nonzero direction. Callers check geometric distances separately.
 fn normalize(v: [f64; 3]) -> Option<[f64; 3]> {
     if !v.iter().all(|x| x.is_finite()) {
         return None;
     }
-    // Scale before squaring: even a finite component can overflow when squared.
+    // Scaling the largest magnitude to one prevents overflow or underflow of the norm.
     let scale = v.into_iter().map(f64::abs).fold(0.0, f64::max);
     if scale == 0.0 {
         return None;
     }
     let scaled = v.map(|x| x / scale);
     let len = vec_len(scaled);
-    if scale < 1e-9 / len {
-        return None;
-    }
     Some(scaled.map(|x| x / len))
 }
 

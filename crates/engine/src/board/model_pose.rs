@@ -144,6 +144,7 @@ pub enum ModelBindingStatus {
 }
 
 impl ModelBindingStatus {
+    /// Return the `snake_case` value serialized in the inspection `binding` field.
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::NoBody => "no_body",
@@ -156,6 +157,7 @@ impl ModelBindingStatus {
         }
     }
 
+    /// Return the user-facing binding status shown in Properties.
     pub const fn label(self) -> &'static str {
         match self {
             Self::NoBody => "No body",

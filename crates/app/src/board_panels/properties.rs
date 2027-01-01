@@ -633,6 +633,7 @@ pub(crate) fn format_model_transform(tf: &pcbcraft_geometry::Transform, unit: un
     format!("({}, {}, {}) · X {} · Z {}", units::label(tx, unit), units::label(ty, unit), units::label(tz, unit), axis(ax), axis(az))
 }
 
+/// Display axis components with magnitude below `1e-9` as positive zero.
 fn clean_zero(v: f64) -> f64 {
     if v.abs() < 1e-9 { 0.0 } else { v }
 }
@@ -671,6 +672,7 @@ pub(crate) fn format_scale_ppm(scale: pcbcraft_engine::board::footprint_assets::
     format!("({}, {}, {})", factor(scale.x), factor(scale.y), factor(scale.z))
 }
 
+/// Show `Embed` as “Embedded” and `Link` as “Linked” in Properties.
 fn storage_label(storage: pcbcraft_engine::part_instances::model_storage::ModelMode) -> &'static str {
     match storage {
         pcbcraft_engine::part_instances::model_storage::ModelMode::Embed => "Embedded",
@@ -678,6 +680,8 @@ fn storage_label(storage: pcbcraft_engine::part_instances::model_storage::ModelM
     }
 }
 
+/// Use the trimmed source filename or, if missing or blank, the record name and
+/// library/id with revision. Append the storage label when requested.
 fn body_display_name(body: &pcbcraft_engine::board::model_pose::ResolvedModelBody, include_storage: bool) -> String {
     let base = if let Some(path) = body.source_path.as_deref() {
         let leaf = path.rsplit(['/', '\\']).next().unwrap_or(path).trim();
