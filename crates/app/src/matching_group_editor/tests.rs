@@ -754,6 +754,7 @@ fn show_on_board_marks_the_gap_of_an_unmeasured_member() {
         pcbcraft_engine::board::Pad::parse(&footprint.id.to_string(), "1").unwrap()
     };
     let pad = Source::Pad(PadTarget { board: target, pad });
+    h.state_mut().views.active.filters.pads = true;
     h.state_mut().select_inspection(view, vec![pad], "add").unwrap();
     h.run();
     assert!(h.state().views.active.board.route_fault.is_none(), "another selection dismisses the mark");
