@@ -518,6 +518,41 @@ fn metal_base_configured_fabrication_omits_bottom_and_drill_and_refuses_drilled_
     assert!(Arc::ptr_eq(&s.snapshot().unwrap(), &before));
 }
 
+/// A drill-only recipe works on rigid boards, but cannot produce a metal-base file list or ZIP.
+/// Back-only artwork is omitted too. An added test netlist still counts as an output.
+#[test]
+fn metal_base_rejects_empty_fabrication_selections() {
+    let mut s = session(2);
+    outline(&mut s);
+    let board = s.project().unwrap().board_target().unwrap().board;
+    let mut content = json!({"board":board,"name":"Drill only","file_stem":"mb","units":"mm","gerber_layers":[],"drill":true});
+    let inline = json!({"configuration":content});
+    let files = s.export_fabrication(&inline).unwrap();
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0].name, "mb-PTH.drl");
+
+    let candidate = aluminium(&s);
+    apply(&mut s, SET_BOARD_SETUP, json!({"setup":candidate}));
+    let recipe = Uuid::from_u128(703);
+    apply(&mut s, crate::board::output_recipe::SET_OUTPUT_RECIPE, json!({"recipe":recipe,"content":content}));
+    let layers = s.project().unwrap().board_setup().unwrap().layers();
+    let back_mask = layers.iter().find(|l| l.purpose == LayerPurpose::Mask && l.side == Some(Side::Back)).unwrap().id;
+    let mut back_only = inline.clone();
+    back_only["configuration"]["gerber_layers"] = json!([back_mask]);
+    back_only["configuration"]["drill"] = json!(false);
+    for params in [inline, json!({"recipe":recipe}), back_only] {
+        let err = s.execute(crate::EXPORT_FABRICATION, &params).unwrap_err();
+        assert!(matches!(&err, CommandError::Unavailable(message) if message.contains("produce no files")), "{err}");
+        let err = s.export_fabrication_archive(&params).unwrap_err();
+        assert!(matches!(&err, CommandError::Unavailable(message) if message.contains("produce no files")), "{err}");
+    }
+
+    content["test_netlist"] = json!(true);
+    let files = s.export_fabrication(&json!({"configuration":content})).unwrap();
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0].name, "mb-Netlist.d356");
+}
+
 /// A complete default metal-base package passes the Manufacturing preflight: its manifest records
 /// the construction, so the omitted bottom copper and drill files are not reported missing. Its
 /// top copper and outline stay required, a selected export does not record the construction, and a

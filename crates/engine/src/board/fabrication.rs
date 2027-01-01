@@ -1370,7 +1370,8 @@ impl BoardView<'_> {
     /// Write the chosen fabrication files, recording the plots when `plots` is given. Refuses a board
     /// with machining the files cannot describe before writing any. Blind and buried vias get a
     /// plated drill file for each pair of copper layers they run between, and copper only on the
-    /// layers they reach.
+    /// layers they reach. Refuse a selection that produces no files after board-specific omissions
+    /// and optional test netlist and assembly output.
     async fn write_fabrication(
         self,
         selection: Selection<'_>,
@@ -1800,6 +1801,9 @@ impl BoardView<'_> {
             // Same snapshot, origin and frame identity as the files above, so one package reads
             // back registered; a refusal here discards the whole set.
             files.extend(self.part_layers_in(origin, base, Some(&frame_id), true, snapshot_header, build.variant)?.files);
+        }
+        if files.is_empty() {
+            return Err("The selected fabrication outputs produce no files for this board. Select front copper or the board outline.".into());
         }
         if panel.is_some() {
             mark_panel_copies(&mut files, frame, &layout.copies);
