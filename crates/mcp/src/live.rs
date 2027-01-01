@@ -831,6 +831,21 @@ fn check_window_version(editor: &dyn Editor, id: &str, stated: &Value) -> Result
     Ok(())
 }
 
+/// Keep the committed revision and Apply's own reports if the optional full inspection
+/// would push the combined reply over the transport limit.
+fn bound_board_update_reply(request: &Value, mut result: Value, budget: usize) -> Value {
+    if check_execute_reply_size(request, &result, budget).is_ok() {
+        return result;
+    }
+    let mut reply = json!({"inspection_omitted":true});
+    for field in ["revision", "board_update_result", "board_update_residual", "net_names_lost"] {
+        if let Some(value) = result.get_mut(field) {
+            reply[field] = value.take();
+        }
+    }
+    reply
+}
+
 /// Serve one live request against the open editor, including callers that bypass the MCP CLI.
 /// Document/presentation commands obey the editor's refusal; UI automation uses its own input
 /// lifecycle and returns query data or a queue ticket. Other window commands answer with editor
@@ -1118,6 +1133,7 @@ pub(crate) fn call_editor_with_commit_limit(
                     pcbcraft_engine::board::fabrication::ipc2581::EXPORT_IPC2581 => ipc2581_reply(result),
                     pcbcraft_engine::netlist::COMPARE_NETLIST => comparison_netlist_reply(result),
                     pcbcraft_engine::board::dxf::EXPORT_DXF => dxf_reply(result),
+                    pcbcraft_engine::APPLY_UPDATE if params["inspect"] != false => Ok(bound_board_update_reply(request, result, reply_limit)),
                     _ => Ok(result),
                 };
             }
@@ -1457,6 +1473,12 @@ pub(crate) fn call_editor_with_commit_limit_timed(
                     checked?;
                 }
                 return match id {
+                    pcbcraft_engine::APPLY_UPDATE if params["inspect"] != false => {
+                        let size_start = Instant::now();
+                        let bounded = bound_board_update_reply(request, result, reply_limit);
+                        timing.reply_size_check_ns = timing.reply_size_check_ns.saturating_add(elapsed_ns(size_start));
+                        Ok(bounded)
+                    }
                     pcbcraft_engine::netlist::EXPORT_BOARD_NETLIST => {
                         let size_start = Instant::now();
                         let checked = board_netlist_reply(result);
@@ -1765,6 +1787,21 @@ mod reply_size_tests {
         fn run_window_command(&mut self, _id: &str, _params: &Value) -> Result<(), Failure> {
             Ok(())
         }
+    }
+
+    /// Only a reply that would cross the limit drops the optional inspection.
+    #[test]
+    fn oversized_board_update_reply_keeps_the_committed_revision_and_reports() {
+        let residual = json!({"status":"compared","change_count":0,"changes":{"components":[],"removed_nets":[],"added_nets":[],"promoted_nets":[],"blockers":[]},"component_details":{}});
+        let outcome = json!({"complete":true,"remaining_changes":0});
+        let result = json!({"revision":7,"project":{"name":"a".repeat(1024)},"board_update_result":outcome,"board_update_residual":residual,"net_names_lost":["GND"]});
+        let request = json!({"method":"engine.execute","params":{"command":pcbcraft_engine::APPLY_UPDATE}});
+        let len = success_reply(&request, result.clone()).to_string().len();
+        assert_eq!(bound_board_update_reply(&request, result.clone(), len), result);
+        assert_eq!(
+            bound_board_update_reply(&request, result, len - 1),
+            json!({"revision":7,"board_update_result":outcome,"board_update_residual":residual,"net_names_lost":["GND"],"inspection_omitted":true})
+        );
     }
 
     /// Live discovery must not offer the synchronous checker, and execution must refuse

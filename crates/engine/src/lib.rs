@@ -5038,7 +5038,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: APPLY_UPDATE,
         title: "Apply Board Update",
-        summary: "Accept one current preview atomically, preserving unchanged footprint placement and optionally excluding named changes. A blocked preview is refused unless Preview or Apply supplied exclude_changes. The reply's board_update_result says whether the board is complete and how many changes remain. Stale, replaced or foreign-session tokens are refused.",
+        summary: "Accept one current preview atomically, preserving unchanged footprint placement and optionally excluding named changes. A blocked preview is refused unless Preview or Apply supplied exclude_changes. The reply's board_update_result says whether the board is complete and how many changes remain; board_update_residual lists what still differs. Stale, replaced or foreign-session tokens are refused.",
         params: &[
             BOARD,
             EXPECTED_REVISION,
@@ -11474,7 +11474,8 @@ impl Session {
     /// `schematic.add_hierarchical_label` adds `label_id`, `schematic.place_text` adds `text_id`
     /// and `schematic.place_symbol` adds `symbol_id`.
     /// `pcb.apply_update` adds `board_update_result`: `complete` when no preview change is left
-    /// pending, and `remaining_changes`, the preview rows left blocked or excluded.
+    /// pending, and `remaining_changes`, the preview rows left blocked or excluded. It also adds
+    /// `board_update_residual`, a tokenless comparison of the resulting board with the schematic.
     /// An edit that leaves a named net connected but without any label or power symbol adds
     /// `net_names_lost`.
     /// `schematic.place_symbol`, `schematic.place_part`, `schematic.place_unit` and `schematic.place_resistor`
@@ -12239,11 +12240,7 @@ impl Session {
             return Ok(result);
         }
         if id == APPLY_UPDATE {
-            let outcome = self.board_update_apply_outcome(params);
-            self.apply(id, params)?;
-            let mut result = inspect(self);
-            result["board_update_result"] = outcome.unwrap_or(Value::Null);
-            return Ok(result);
+            return self.execute_board_update(params, inspect);
         }
         self.apply(id, params)?;
         if id == wire::cleanup::CLEAN_UP {
@@ -12293,7 +12290,8 @@ impl Session {
     /// returns the published `track_ids`, `via_ids` and `replacement_track_ids`, while a preview
     /// publishes nothing and returns no created IDs. A dry run of `project.set_variant_overrides` or
     /// `project.set_variant_substitution` returns its preview as `execute` does, which carries no
-    /// project inspection. `pcb.apply_update` adds `board_update_result` as `execute` does.
+    /// project inspection. `pcb.apply_update` adds `board_update_result` and
+    /// `board_update_residual` as `execute` does.
     /// `pcb.set_property` returns `{revision, set_property, property_edit}` for both preview and apply.
     /// `pcb.place_footprint_array` returns `placement` and `courtyard_overlaps` alongside the
     /// revision; its dry run returns the preview without publishing any changes.
@@ -12376,9 +12374,7 @@ impl Session {
             return Ok(reply);
         }
         if id == APPLY_UPDATE {
-            let outcome = self.board_update_apply_outcome(params);
-            let revision = self.apply(id, params)?;
-            return Ok(json!({"revision":revision,"board_update_result":outcome}));
+            return self.execute_board_update(params, |session| json!({"revision":session.revision}));
         }
         if !reports_dragged_tracks(id, params) {
             return self.apply(id, params).map(|revision| json!({"revision":revision}));

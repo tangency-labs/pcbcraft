@@ -766,14 +766,16 @@ choices and pad-override conflicts do not block independent updates, and checked
 removals of locked footprints are refused by name. Above the undoable per-board
 [removal limit](../pcb/single-board-update.md#confirming-removals) (default 10), the dialog and MCP list the selected parts and require explicit confirmation.
 **Relink by designator** optionally recovers lost IDs for unique matching parts
-without replacing their existing footprints. By default, the dialog hands
+without replacing their existing footprints. By default, when no differences remain, the dialog hands
 accepted unplaced parts to a spaced cursor group for one-click placement, with
 quarter-turn rotation and cancellation. Package assignment returns to the review;
 previously unchecked choices require a fresh review. Compatible pad numbers are
 preselected for named and unnamed terminals, with
 saved choices taking precedence over revision-qualified library defaults. Full change
-records remain available in the report, and a placement option can leave the
-updated report open. Atomic group placement shares the engine and
+records remain available in the report. Apply reports remaining differences in
+the command response and in the copyable dialog, which stays open before placement
+while any remain; **Place footprints** then starts placing the accepted parts.
+A new preview is required before applying any further changes. Atomic group placement shares the engine and
 live/headless MCP command, while the individual X/Y chooser remains available. Stale or replaced previews require
 re-review; legacy current-state adoption and board creation remain separate
 explicit edits.

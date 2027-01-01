@@ -32,7 +32,9 @@ mod commands;
 pub(crate) use codec::BaselineEncoding;
 #[cfg(test)]
 pub(crate) use commands::MAX_PREVIEW_BYTES;
-pub use commands::{APPLY_UPDATE, BoardUpdatePreview, CANCEL_UPDATE, PREVIEW_UPDATE, RemovalPart, RemovalSafety};
+pub use commands::{
+    APPLY_UPDATE, BoardUpdateDifferences, BoardUpdatePreview, BoardUpdateResidual, CANCEL_UPDATE, PREVIEW_UPDATE, RemovalPart, RemovalSafety,
+};
 pub(crate) use commands::{CachedPlan, parse_exclude_changes, parse_removal_limit};
 mod relink;
 mod selection;
@@ -914,6 +916,7 @@ pub(super) fn reconcile(snapshot: &Project) -> Result<(Arc<Baseline>, Baseline, 
     Ok((accepted, proposed, changes))
 }
 
+#[derive(Debug)]
 struct Reconciliation {
     accepted: Arc<Baseline>,
     proposed: Baseline,
@@ -923,8 +926,13 @@ struct Reconciliation {
 
 /// Shared read-only reconciliation. Only Update PCB goes on to create a selectable plan.
 fn reconcile_with_relinks(snapshot: &Project, relink_by_designator: bool) -> Result<Reconciliation, crate::CommandError> {
-    use crate::CommandError;
     let source = capture_source(snapshot)?;
+    reconcile_with_source(snapshot, source, relink_by_designator)
+}
+
+/// Compare current inputs with a captured source without mutating the project or creating a plan.
+fn reconcile_with_source(snapshot: &Project, source: SourceCapture, relink_by_designator: bool) -> Result<Reconciliation, crate::CommandError> {
+    use crate::CommandError;
     let mut accepted = if let Some(baseline) = &snapshot.board.baseline {
         Arc::clone(baseline)
     } else if snapshot.board.footprints().is_empty() {

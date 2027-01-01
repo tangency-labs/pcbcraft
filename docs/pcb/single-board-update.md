@@ -28,7 +28,8 @@ earlier accepted state. Cancelling a later preview does not undo either action.
 
 The dialog groups the report into **Errors**, **Warnings**, **Changes** and
 **Details**. Each heading shows a count. Collapsing a group leaves its selection
-intact. Use **Place new footprints after updating** to start placement on Apply.
+intact. Use **Place new footprints after updating** to start placement on Apply
+when no differences remain.
 Legacy net renames and origin updates start checked like other changes. Uncheck a change
 to leave it for the next review. Rows that would leave invalid connections or
 mappings if separated share a checkbox choice. Missing packages and pad-override
@@ -49,8 +50,13 @@ Compatible terminal and pad numbers are preselected, including named terminals;
 revision-qualified library data handles known alternative numbering. Existing mappings for the
 selected package take precedence, and every default remains editable. Terminal
 functions stay visible beside the controls.
-The current placement option controls whether acceptance starts the cursor tool;
-turning it off leaves the updated report open so placement can resume later.
+After Apply, the dialog lists the remaining differences so you can read or copy
+them. Accepted changes disappear from this report. Deferred or blocked changes
+remain, with reasons for blockers. Choose **Place footprints** to place the
+accepted footprints, or **Review again** for a new selectable plan. If the
+comparison is unavailable, the dialog says why.
+With the placement option on, the dialog closes and the cursor tool starts at
+once only when no differences remain and a footprint is ready to place.
 Reference/value fields remain shared project data. Group transfer and selective
 field synchronization are not options in this dialog. It does not remove locked
 footprints.
@@ -60,9 +66,10 @@ the dialog opens. Changing the option starts a fresh preview and resets earlier
 checkbox choices and removal confirmation. Review the proposed relinks before
 applying them.
 
-**Update PCB** accepts the captured plan and opens PCB layout in the originating
-pane. New accepted footprints follow the cursor together in an initial spaced
-grid. Click to place, **R**/**Shift+R** to rotate, or **Esc**/right-click to cancel.
+**Update PCB** accepts the captured plan. When automatic placement starts, it
+opens PCB layout in the originating pane and accepted footprints follow the
+cursor together in an initial spaced grid. Click to place, **R**/**Shift+R** to
+rotate, or **Esc**/right-click to cancel.
 The canvas click makes one atomic group-placement edit; cancelling retains the
 accepted assignments without placing them. Reopen Update PCB and choose
 **Place footprints** to resume unplaced work, including after save/reopen. If
@@ -214,7 +221,7 @@ change is blocked, Apply refuses and keeps the report open.
 The Apply reply includes `board_update_result`, for example
 `{"complete": false, "remaining_changes": 1}`. `complete` is true when no
 preview row was left pending. `remaining_changes` counts the rows Apply left
-blocked or excluded; a fresh preview lists them. Pass unique choice IDs to exclude more rows. Apply adds
+blocked or excluded; `board_update_residual` lists them. Pass unique choice IDs to exclude more rows. Apply adds
 these exclusions to the preview's exclusions; repeating an ID from the preview
 is harmless. To restore a deferred row, request a new preview. Explicitly
 excluding all remaining choices succeeds as a no-op: it consumes the token
@@ -230,10 +237,23 @@ that subset with `pcb.preview_update` (`exclude_changes` and any
 `remap_choices`) and apply with its disclosed consent IDs. Any accepted removal
 of a locked footprint refuses the whole Apply with the footprint named, without
 partial changes. Skipped package choices remain pending and skipped connectivity
-remains unchanged. A fresh preview shows what is still pending. A partial
-acceptance records the source of the proposal, not an assertion that the entire
+remains unchanged. A partial acceptance records the source of the proposal, not an assertion that the entire
 proposal was accepted. A no-op consumes the token without changing bytes, history,
 accepted capture identity or revision.
+
+The reply also includes `board_update_residual`. The engine compares the
+committed board with the current schematic and package intent, using the applied
+preview's relink option. A successful comparison has `status: "compared"`,
+`change_count`, `changes` and `component_details`. The count covers component and
+net rows, including `promoted_nets`, but not the blockers that explain them. It
+is zero when the board matches the schematic. The report is read-only: it has
+neither a plan token nor choice IDs. If the comparison cannot be returned, it has
+`status: "unavailable"` and a `reason`; Apply has still succeeded. Request a fresh
+preview to review or apply anything further. Live and headless MCP return the
+same report. Set `inspect` to `false` to omit the full project inspection on a
+large design. If the combined live reply exceeds the transport limit, it returns
+the revision and both reports with `inspection_omitted: true` instead of the full
+inspection.
 
 A partial Apply can be refused on an older board if it would mix net records
 with and without saved display names, or keep an unnamed one-pin net with no

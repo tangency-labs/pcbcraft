@@ -658,8 +658,11 @@ the related choices; uncheck the removal of a locked footprint, or Update PCB
 refuses and names it. If the checked changes remove more parts than the board's
 [removal limit](pcb/single-board-update.md#confirming-removals) (10 by default),
 review the references and IDs and confirm, or uncheck changes. You can change
-the limit in this dialog. Choose **Update PCB** to accept the remaining checked changes; reopen
-the review to see what is still pending. The PCB opens with accepted new footprints on the cursor;
+the limit in this dialog. Choose **Update PCB** to accept the remaining checked
+changes. If differences remain, the dialog lists them; choose **Place
+footprints** when you are ready to place the accepted parts. If none remain,
+placement starts at once. The PCB opens with accepted new footprints on the
+cursor;
 click to place the group, **R**/**Shift+R** to rotate or **Esc**/right-click to cancel.
 Cancellation retains accepted assignments; reopen Update PCB and choose
 **Place footprints** to resume. Package assignment returns to the review; if
@@ -675,8 +678,9 @@ a selectable row's text toggles its checkbox. Only existing
 footprints can be highlighted on the PCB. The report includes full mapping and
 connection changes; Show filters control visibility while totals always count
 every warning/error.
-Turn off **Place new footprints after updating** to keep the updated report open
-and place later. **Copy report** includes all message categories.
+Turn off **Place new footprints after updating** to keep the report open after
+Apply and place later, even when no differences remain. The report also stays
+open if there is nothing to place or the comparison is unavailable. Choose **Review again** to make another selection. **Copy report** includes all message categories.
 **Close** leaves an unapplied review unchanged, while board creation/current-state
 adoption remain separate edits. External changes or another client's preview
 require **Review again**; a reopened/replaced project requires a fresh dialog.

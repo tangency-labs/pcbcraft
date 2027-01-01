@@ -124,7 +124,7 @@ fn check_edit(pair: &mut Pair, before: &Value, command: &str, [mut a, mut b]: [V
         "schematic.draw_wire" => &["wire_changes"],
         "schematic.place_part" => &["placed_part"],
         "pcb.add_zone" => &["zone_id"],
-        "pcb.apply_update" => &["board_update_result"],
+        "pcb.apply_update" => &["board_update_result", "board_update_residual"],
         "schematic.create_sheet" => &["sheet_id", "sheet_symbol_id"],
         "schematic.add_hierarchical_label" => &["label_id"],
         _ => &[],
@@ -147,6 +147,10 @@ fn check_edit(pair: &mut Pair, before: &Value, command: &str, [mut a, mut b]: [V
                 };
                 if let Some(expected) = expected {
                     assert_eq!(reply[field], expected, "{command} {field}");
+                }
+                if field == "board_update_residual" {
+                    assert_eq!(reply[field]["status"], "compared");
+                    assert_eq!(reply[field]["change_count"], 0);
                 }
                 reply.as_object_mut().unwrap().remove(field);
             }

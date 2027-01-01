@@ -167,8 +167,11 @@ fn selective_apply_checkbox_leaves_assignment_pending() {
     let accepted = assignments[0]["component"].as_str().unwrap();
     let snapshot = h.state().session.snapshot().unwrap();
     h.get_by_label("1 footprint ready to place");
-    click(&mut h, "Close");
-    open(&mut h);
+    h.get_by_label("1 remaining difference.");
+    h.get_by_label("Add footprint R2: basic-components / resistor-0603 · r4.");
+    assert!(h.query_by_label("Add footprint R1: basic-components / resistor-0402 · r4.").is_none());
+    assert!(h.state().session.cached_board_update().is_none());
+    click(&mut h, "Review again");
     assert_eq!(h.state().session.cached_board_update().unwrap().change_choices.len(), 1);
     h.get_by_label("Add footprint R2: basic-components / resistor-0603 · r4.");
     h.get_by_label("1 footprint ready to place");
@@ -252,9 +255,8 @@ fn a_legacy_net_name_is_reviewed_as_a_rename() {
     let revision = h.state().session.revision();
     click(&mut h, "Update PCB");
     assert_eq!((h.state().message.as_ref(), h.state().session.revision()), (None, revision + 1));
-    let app = h.state_mut();
-    app.begin_board_update(app.views.active.id()).unwrap();
-    h.run();
+    h.get_by_label("0 remaining differences.");
+    click(&mut h, "Review again");
     h.get_by_label("PCB is up to date.");
 }
 
@@ -429,7 +431,9 @@ fn placed_package_choice_waits_for_update_and_preserves_layout() {
     assert!(Arc::ptr_eq(&before, &app.session.snapshot().unwrap()));
     h.get_by_label("Previous footprint for R1: basic-components / resistor-0402 · r4. Previous mapping: Pin 1 → pad 1, Pin 2 → pad 2.");
     click(&mut h, "Update PCB");
-    assert!(matches!(h.state().dialog, Dialog::None));
+    assert!(matches!(h.state().dialog, Dialog::BoardUpdate(_)));
+    assert!(h.state().views.active.board.placement.is_none());
+    h.get_by_label("0 remaining differences.");
     let replaced = h.state().session.inspect()["project"]["board"]["footprints"][0].clone();
     assert_eq!(replaced["definition"], "resistor-0603");
     for field in ["id", "component", "x_nm", "y_nm", "rotation"] {
@@ -679,8 +683,9 @@ fn excluded_accepted_unplaced_part_is_reviewed_then_removed_from_handoff() {
     open(&mut h);
     h.get_by_label("1 warning to review.");
     click(&mut h, "Update PCB");
-    assert!(matches!(h.state().dialog, Dialog::None));
+    assert!(matches!(h.state().dialog, Dialog::BoardUpdate(_)));
     assert!(h.state().views.active.board.placement.is_none());
+    h.get_by_label("0 remaining differences.");
     assert_eq!(h.state().session.project().unwrap().boards().next().unwrap().footprints().count(), 0);
 }
 
@@ -856,6 +861,44 @@ fn pending_native_handoff_waits_for_focus_then_uses_normal_cancellation() {
     assert!(Arc::ptr_eq(&accepted, &h.state().session.snapshot().unwrap()));
 }
 
+/// Capture the clipboard command from the frame that handles the click.
+fn copy_report(h: &mut Harness<'_, PcbApp>) -> String {
+    h.get_by_label("Copy report").click();
+    let mut copied = None;
+    for _ in 0..3 {
+        h.step();
+        for command in &h.output().platform_output.commands {
+            if let egui::OutputCommand::CopyText(text) = command {
+                copied = Some(text.clone());
+            }
+        }
+    }
+    h.run();
+    copied.expect("Copy report should write to the clipboard")
+}
+
+/// With no detail rows, copy the comparison result without suggesting a failed comparison succeeded.
+#[test]
+fn copy_report_exports_summary_only_results() {
+    let mut h = fixture(true);
+    open(&mut h);
+    click(&mut h, "Place new footprints after updating");
+    click(&mut h, "Update PCB");
+    let accepted = h.state().session.snapshot().unwrap();
+    h.get_by_label("0 remaining differences.");
+    assert_eq!(copy_report(&mut h), "0 remaining differences.");
+
+    let error = pcbcraft_engine::CommandError::Unavailable("report budget".into());
+    let reason = format!("Could not compare the updated PCB: {error}. Choose Review again to retry.");
+    let Dialog::BoardUpdate(edit) = &mut h.state_mut().dialog else { panic!("Update PCB is not open") };
+    edit.record_residual(Err(error));
+    h.run();
+    h.get_by_label(&reason);
+    assert!(h.query_by_label("No changes.").is_none());
+    assert_eq!(copy_report(&mut h), reason);
+    assert!(Arc::ptr_eq(&accepted, &h.state().session.snapshot().unwrap()));
+}
+
 /// Collapsing report groups and copying never change approval or authored state; a collapsed
 /// error still blocks Update PCB and keeps its status line.
 #[test]
@@ -868,18 +911,7 @@ fn report_groups_and_copy_leave_blockers_and_project_state_unchanged() {
     assert!(h.query_by_label("R1: no footprint assigned.").is_none());
     h.get_by_label("Resolve 1 error to continue.");
     assert!(h.get_by_label("Update PCB").accesskit_node().is_disabled());
-    h.get_by_label("Copy report").click();
-    let mut copied = None;
-    for _ in 0..3 {
-        h.step();
-        for command in &h.output().platform_output.commands {
-            if let egui::OutputCommand::CopyText(text) = command {
-                copied = Some(text.clone());
-            }
-        }
-    }
-    h.run();
-    let copied = copied.unwrap();
+    let copied = copy_report(&mut h);
     assert!(copied.contains("R1: no footprint assigned.") && !copied.contains("Add footprint R1:"));
     assert!(Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
     assert_eq!(h.state().session.cached_board_update().unwrap().plan_token, token);
@@ -894,14 +926,18 @@ fn report_groups_and_copy_leave_blockers_and_project_state_unchanged() {
 #[test]
 fn placement_option_can_leave_an_updated_report_without_starting_a_cursor_group() {
     let mut h = fixture(true);
+    edit(&mut h, pcbcraft_engine::PLACE_RESISTOR, json!({"x_nm":20_000_000,"y_nm":0}));
     open(&mut h);
     click(&mut h, "Place new footprints after updating");
     click(&mut h, "Update PCB");
     h.get_by_label("PCB updated.");
+    h.get_by_label("1 remaining difference.");
+    assert!(h.query_by_label("Add footprint R1: basic-components / resistor-0402 · r4.").is_none());
+    assert!(h.state().session.cached_board_update().is_none());
     assert!(matches!(h.state().dialog, Dialog::BoardUpdate(_)));
     assert!(h.state().views.active.board.placement.is_none());
     assert!(h.get_by_label("Update PCB").accesskit_node().is_disabled());
-    let row = "Add footprint R1: basic-components / resistor-0402 · r4.";
+    let row = "R2: no footprint assigned.";
     assert!(!h.get_by_label(row).accesskit_node().is_disabled());
     let source = h.state().views.active.id();
     click(&mut h, row);
@@ -925,16 +961,116 @@ fn placement_option_can_leave_an_updated_report_without_starting_a_cursor_group(
     assert!(matches!(app.dialog, Dialog::BoardUpdate(_)));
     assert!(h.query_by_label("Place footprints").is_none());
     assert!(!h.get_by_label("Copy report").accesskit_node().is_disabled());
-    h.get_by_label_contains("Changes (").click();
+    h.get_by_label_contains("Errors (").click();
     h.run();
     assert!(h.query_by_label(row).is_none());
-    h.get_by_label_contains("Changes (").click();
+    h.get_by_label_contains("Errors (").click();
     h.run();
     assert!(h.get_by_label(row).accesskit_node().is_disabled());
     click(&mut h, "Review again");
     click(&mut h, "Place footprints");
     assert!(matches!(h.state().dialog, Dialog::None));
     assert!(h.state().views.active.board.placement.is_some());
+}
+
+/// With automatic placement still enabled, a removal with no placement group
+/// leaves the post-Apply report open with the skipped addition and its reason.
+#[test]
+fn update_without_a_placement_group_keeps_the_blocked_residual_visible() {
+    let mut h = fixture(true);
+    place_first(&mut h, 3_000_000, 4_000_000);
+    edit(&mut h, pcbcraft_engine::INITIALIZE_UPDATE_BASELINE, json!({}));
+    let old = h.state().session.project().unwrap().symbols()[0].id();
+    edit(&mut h, pcbcraft_engine::PLACE_RESISTOR, json!({"x_nm":20_000_000,"y_nm":0}));
+    edit(&mut h, pcbcraft_engine::DELETE_SYMBOL, json!({"symbol":old}));
+    let before = h.state().session.revision();
+    open(&mut h);
+    h.get_by_label("Place new footprints after updating");
+    click(&mut h, "Update PCB");
+    assert_eq!(h.state().session.revision(), before + 1);
+    assert_eq!(h.state().session.project().unwrap().boards().next().unwrap().footprints().count(), 0);
+    assert!(h.state().views.active.board.placement.is_none());
+    assert!(h.state().session.cached_board_update().is_none());
+    h.get_by_label("1 remaining difference.");
+    h.get_by_label("R2: no footprint assigned.");
+    assert!(h.query_by_label("R1 is proposed for removal from the PCB.").is_none());
+    assert!(h.get_by_label("Update PCB").accesskit_node().is_disabled());
+}
+
+/// With automatic placement left on, accepting two of five additions first lists the other
+/// three. Place footprints then takes only the two accepted parts.
+#[test]
+fn partial_update_lists_remaining_differences_before_placement() {
+    let mut h = fixture(true);
+    for index in 1_i64..5 {
+        edit(&mut h, pcbcraft_engine::PLACE_RESISTOR, json!({"x_nm":0,"y_nm":index * 10_000_000}));
+        let project = h.state().session.project().unwrap();
+        let component = project.components().last().unwrap().id();
+        let package = project.footprint_catalog().into_iter().find(|p| p.id == "resistor-0402").unwrap();
+        edit(
+            &mut h,
+            ASSIGN_FOOTPRINT,
+            json!({"component":component,"library":package.library,"definition":package.id,"definition_revision":package.revision,"mapping":{"1":"1","2":"2"}}),
+        );
+    }
+    let row = |index: usize| format!("Add footprint R{index}: basic-components / resistor-0402 · r4.");
+    let revision = h.state().session.revision();
+    open(&mut h);
+    for index in 3..=5 {
+        click(&mut h, &row(index));
+    }
+    click(&mut h, "Update PCB");
+    assert_eq!(h.state().session.revision(), revision + 1);
+    assert!(matches!(h.state().dialog, Dialog::BoardUpdate(_)));
+    assert!(h.state().views.active.board.placement.is_none());
+    h.get_by_label("PCB updated. Review this report, then choose Place footprints.");
+    h.get_by_label("3 remaining differences.");
+    let copied = copy_report(&mut h);
+    assert_eq!(copied.lines().next(), Some("3 remaining differences."));
+    for index in 1..=5 {
+        assert_eq!(h.query_by_label(&row(index)).is_some(), index >= 3, "R{index}");
+        assert_eq!(copied.contains(&row(index)), index >= 3, "R{index}");
+    }
+    h.get_by_label("2 footprints ready to place");
+
+    let accepted: Vec<_> = h
+        .state()
+        .session
+        .project()
+        .unwrap()
+        .footprint_assignments()
+        .iter()
+        .filter(|assignment| assignment["pending_update"] == false)
+        .map(|assignment| assignment["component"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(accepted.len(), 2);
+    click(&mut h, "Place footprints");
+    assert!(matches!(h.state().dialog, Dialog::None));
+    assert_eq!(h.state().views.active.board.placement.as_ref().unwrap().components, accepted);
+    assert_eq!(h.state().session.revision(), revision + 1);
+    let before_placement = h.state().session.snapshot().unwrap();
+    click(&mut h, "PCB canvas");
+    assert_eq!(h.state().session.project().unwrap().boards().next().unwrap().footprints().count(), 2);
+    edit(&mut h, "edit.undo", json!({}));
+    super::assert_same_content(&before_placement, &h.state().session.snapshot().unwrap());
+}
+
+/// Zero remaining differences let placement start. An unavailable comparison does not, so its
+/// explanation stays open.
+#[test]
+fn unavailable_residual_does_not_start_placement() {
+    let mut h = fixture(true);
+    open(&mut h);
+    let app = h.state_mut();
+    let plan = app.session.cached_board_update().unwrap().plan_token;
+    let revision = app.session.revision();
+    let residual = app.session.apply_board_update_with_report(&json!({"plan_token":plan,"expected_revision":revision})).unwrap();
+    let Dialog::BoardUpdate(edit) = &mut app.dialog else { panic!("Update PCB is not open") };
+    assert!(!edit.starts_placement());
+    edit.record_residual(residual);
+    assert!(edit.starts_placement());
+    edit.record_residual(Err(pcbcraft_engine::CommandError::Unavailable("report budget".into())));
+    assert!(!edit.starts_placement());
 }
 
 /// Native package selection keeps its parent review on cancellation and refreshes it after Apply.
@@ -1070,7 +1206,10 @@ fn missing_first_footprint_keeps_the_next_choice_and_group_state() {
     click(&mut h, row);
     click(&mut h, "Place new footprints after updating");
     click(&mut h, "Update PCB");
-    h.get_by_label("1 error · 1 change applied");
+    h.get_by_label("1 error left to resolve.");
+    h.get_by_label("1 remaining difference.");
+    h.get_by_label("R1: no footprint assigned.");
+    assert!(h.query_by_label(row).is_none());
     let assignments = h.state().session.project().unwrap().footprint_assignments();
     assert_eq!(assignments.iter().filter(|a| a["pending_update"] == false).count(), 1);
 }
@@ -1108,9 +1247,9 @@ fn selective_apply_locked_footprint_replacement_state() {
     assert!(!h.get_by_label("Update PCB").accesskit_node().is_disabled());
 }
 
-/// Stop on the post-Apply report showing the read-only Skipped label beside an excluded row.
+/// Stop on the post-Apply report showing the read-only remaining differences for an excluded row.
 #[test]
-fn selective_apply_applied_skipped_label_state() {
+fn selective_apply_remaining_differences_state() {
     let mut h = fixture(true);
     add_assigned_resistor(&mut h);
     open(&mut h);
@@ -1118,7 +1257,10 @@ fn selective_apply_applied_skipped_label_state() {
     click(&mut h, "Place new footprints after updating");
     click(&mut h, "Update PCB");
     h.get_by_label("PCB updated.");
-    h.get_by_label("Skipped");
+    h.get_by_label("1 remaining difference.");
+    h.get_by_label("Add footprint R2: basic-components / resistor-0603 · r4.");
+    assert!(h.query_by_label("Add footprint R1: basic-components / resistor-0402 · r4.").is_none());
+    assert!(h.query_by_label("Skipped").is_none());
     h.get_by_label("1 footprint ready to place");
 }
 
@@ -1163,9 +1305,9 @@ fn legacy_rename_with_independent_blocker() {
     let revision = h.state().session.revision();
     click(&mut h, "Update PCB");
     assert_eq!(h.state().session.revision(), revision + 1);
-    let app = h.state_mut();
-    app.begin_board_update(app.views.active.id()).unwrap();
-    h.run();
+    h.get_by_label("1 remaining difference.");
+    h.get_by_label("R3: no footprint assigned.");
+    click(&mut h, "Review again");
     h.get_by_label("Errors (1)");
     assert!(h.query_by_label(row).is_none());
     assert!(h.get_by_label("Update PCB").accesskit_node().is_disabled());
@@ -1251,7 +1393,7 @@ fn selective_apply_long_checkbox_row_wraps_and_toggles() {
         let terminals = net
             .terminals
             .iter()
-            .map(|terminal| format!("{}.{}", preview.component(terminal.component).unwrap().reference, terminal.terminal))
+            .map(|terminal| format!("{}.{}", preview.differences().component(terminal.component).unwrap().reference, terminal.terminal))
             .collect::<Vec<_>>()
             .join(", ");
         format!("Update connections — {name}: {terminals}.")
@@ -1438,26 +1580,24 @@ fn relink_by_designator_is_an_opt_in_review_in_the_dialog() {
     click(&mut h, "Update PCB");
     assert_eq!(h.state().session.revision(), before + 1);
     assert_eq!(h.state().session.project().unwrap().boards().next().unwrap().footprints().count(), 1);
-    // After Apply, Reveal resolves the actual current placement under the new part ID.
-    click(&mut h, row);
-    h.get_by_label_contains("PCB  X 3.00  Y 4.00 mm");
-    let app = h.state();
-    assert_eq!(app.views.board_highlight_for(pcb, &app.session), [footprint].into());
-    assert_eq!(app.views.highlight_for(schematic, &app.session).single_symbol(), Some(symbol.as_str()));
+    h.get_by_label("0 remaining differences.");
+    assert!(h.query_by_label(row).is_none());
 }
 
-/// Relink Reveal covers placed, unplaced, detail and net rows before Apply, and current state after Apply.
+/// Relink Reveal covers placed, unplaced, detail and net rows before Apply, and deferred vs
+/// accepted relinks in the post-Apply residual report.
 #[test]
 fn relink_reveal_resolves_placed_unplaced_detail_and_net_rows() {
     let mut h = fixture(true);
     add_assigned_resistor(&mut h);
     place_first(&mut h, 3_000_000, 4_000_000);
+    let old: Vec<_> = h.state().session.project().unwrap().symbols().iter().map(|s| s.id()).collect();
+    edit(&mut h, pcbcraft_engine::CONNECT_PINS, json!({"from":{"symbol":old[0],"terminal":"1"},"to":{"symbol":old[1],"terminal":"1"}}));
     edit(&mut h, pcbcraft_engine::INITIALIZE_UPDATE_BASELINE, json!({}));
     let board = h.state().session.project().unwrap().board_target().unwrap();
     let footprint = h.state().session.project().unwrap().board_view(board).unwrap().footprint_ids().next().unwrap();
-    let old: Vec<_> = h.state().session.project().unwrap().symbols().iter().map(|s| s.id()).collect();
     for id in old {
-        edit(&mut h, pcbcraft_engine::DELETE_SYMBOL, json!({"symbol":id}));
+        edit(&mut h, pcbcraft_engine::DELETE_SYMBOL, json!({"symbol":id,"keep_wires":false}));
     }
     edit(&mut h, pcbcraft_engine::PLACE_RESISTOR, json!({"x_nm":0,"y_nm":0}));
     let r1 = h.state().session.project().unwrap().symbols().last().unwrap().id();
@@ -1489,7 +1629,7 @@ fn relink_reveal_resolves_placed_unplaced_detail_and_net_rows() {
         let terminals = net
             .terminals
             .iter()
-            .map(|terminal| format!("{}.{}", preview.component(terminal.component).unwrap().reference, terminal.terminal))
+            .map(|terminal| format!("{}.{}", preview.differences().component(terminal.component).unwrap().reference, terminal.terminal))
             .collect::<Vec<_>>()
             .join(", ");
         format!("Update connections — {name}: {terminals}.")
@@ -1537,22 +1677,35 @@ fn relink_reveal_resolves_placed_unplaced_detail_and_net_rows() {
         assert!(Arc::ptr_eq(&snapshot, &app.session.snapshot().unwrap()));
     }
 
-    // Apply and verify post-Apply Reveal uses actual current placements.
+    // Defer R1 and the regenerated net rename while applying R2: the residual still keeps R1's
+    // deferred relink mapping so Reveal highlights the prior PCB footprint.
+    click(&mut h, r1_row);
+    click(&mut h, &net_row);
     click(&mut h, "Place new footprints after updating");
     click(&mut h, "Update PCB");
     assert_eq!(h.state().session.revision(), before + 1);
+    assert!(h.query_by_label(r2_row).is_none());
     click(&mut h, r1_row);
     h.get_by_label_contains("PCB  X 3.00  Y 4.00 mm");
-    assert_eq!(h.state().views.board_highlight_for(pcb, &h.state().session), [footprint].into());
+    assert_eq!(h.state().views.board_highlight_for(pcb, &h.state().session), [footprint.clone()].into());
     assert_eq!(h.state().views.highlight_for(schematic, &h.state().session).single_symbol(), Some(r1.as_str()));
-    click(&mut h, r2_row);
+
+    // Now apply R1 while deferring only the net rename: R1 disappears from the residual and
+    // revealing the remaining net row resolves R1 under its new physical owner ID.
+    click(&mut h, "Review again");
+    click(&mut h, &net_row);
+    click(&mut h, "Update PCB");
+    assert_eq!(h.state().session.revision(), before + 2);
+    assert!(h.query_by_label(r1_row).is_none());
+    click(&mut h, &net_row);
+    h.get_by_label_contains("PCB  X 3.00  Y 4.00 mm");
     h.get_by_label_contains("Not placed on PCB");
-    assert!(h.state().views.board_highlight_for(pcb, &h.state().session).is_empty());
-    assert_eq!(h.state().views.highlight_for(schematic, &h.state().session).single_symbol(), Some(r2.as_str()));
+    assert_eq!(h.state().views.board_highlight_for(pcb, &h.state().session), [footprint].into());
+    assert_eq!(h.state().views.highlight_for(schematic, &h.state().session).symbols, [r1, r2].into());
 }
 
 /// After a partial Apply, a skipped relink still reveals the footprint held by its prior part ID,
-/// while an accepted one reveals its footprint through the new ID.
+/// while an accepted one leaves the report and its footprint belongs to the new ID.
 #[test]
 fn relink_reveal_after_partial_apply_locates_skipped_footprints() {
     for blocked in [false, true] {
@@ -1579,7 +1732,7 @@ fn relink_reveal_after_partial_apply_locates_skipped_footprints() {
             symbol
         };
         let r1 = place(&mut h, "R1", 0, 0);
-        let r2 = place(&mut h, "R2", 0, 40_000_000);
+        place(&mut h, "R2", 0, 40_000_000);
         // A connection to a part without a footprint blocks R1's relink with it.
         let r3 = blocked.then(|| {
             let r3 = place(&mut h, "R3", 20_000_000, 0);
@@ -1600,8 +1753,9 @@ fn relink_reveal_after_partial_apply_locates_skipped_footprints() {
         let r2_row = "Relink footprint for R2: basic-components / resistor-0603 · r4.";
         let net_row = {
             let preview = h.state().session.cached_board_update().unwrap();
+            let parts = preview.differences();
             let choice = |reference: &str| {
-                let row = preview.changes.components.iter().position(|change| preview.component(change.component()).unwrap().reference == reference);
+                let row = preview.changes.components.iter().position(|change| parts.component(change.component()).unwrap().reference == reference);
                 preview.change_choices[row.unwrap()]
             };
             assert_eq!(choice("R1").blocked_by.is_some(), blocked);
@@ -1641,10 +1795,10 @@ fn relink_reveal_after_partial_apply_locates_skipped_footprints() {
             assert_eq!(app.views.board_highlight_for(pcb, &app.session), [first_footprint].into());
             assert_eq!(app.views.highlight_for(schematic, &app.session).symbols, [r1, r3].into());
         }
-        click(&mut h, r2_row);
-        h.get_by_label_contains("PCB  X 20.00  Y 4.00 mm");
-        let app = h.state();
-        assert_eq!(app.views.board_highlight_for(pcb, &app.session), [second_footprint].into());
-        assert_eq!(app.views.highlight_for(schematic, &app.session).single_symbol(), Some(r2.as_str()));
+        assert!(h.query_by_label(r2_row).is_none());
+        let project = h.state().session.project().unwrap();
+        let live = project.components().find(|component| component.reference() == "R2").unwrap().id();
+        let owner = project.board_view(board).unwrap().footprint_part(&second_footprint).unwrap();
+        assert_eq!(format!("component-{owner}"), live);
     }
 }

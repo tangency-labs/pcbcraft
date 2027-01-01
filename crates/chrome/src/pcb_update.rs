@@ -187,9 +187,10 @@ pub fn options(ui: &mut Ui, place: &mut bool) {
 
 /// Selection state belongs to the current review, not to the report's filter or navigation actions.
 pub struct Selection<'a> {
-    /// Choice IDs the user has deferred, including during the applied summary.
+    /// Choice IDs the user has deferred in the current review.
     pub excluded: &'a mut BTreeSet<u32>,
-    /// Whether checkboxes can edit the current review selection.
+    /// Whether checkboxes can edit the current review selection. False on the report of what
+    /// still differs after Apply, whose rows carry no choices.
     pub editable: bool,
     /// Last row revealed on this plan, with one location per affected unit.
     pub revealed: Option<(usize, &'a [String])>,
@@ -301,8 +302,9 @@ pub fn report(
                         && messages.iter().any(|m| m.choice.is_some_and(|c| !c.blocked))
                     {
                         let selected = selected_count(messages.iter().filter_map(|m| m.choice), selection.excluded);
-                        let verb = if selection.editable { "selected" } else { "applied" };
-                        format!("{errors} {noun} · {selected} {} {verb}", if selected == 1 { "change" } else { "changes" })
+                        format!("{errors} {noun} · {selected} {} selected", if selected == 1 { "change" } else { "changes" })
+                    } else if selection.as_ref().is_some_and(|selection| !selection.editable) {
+                        format!("{errors} {noun} left to resolve.")
                     } else {
                         format!("Resolve {errors} {noun} to continue.")
                     };
@@ -421,12 +423,6 @@ fn report_row(
                 }
             });
             return;
-        }
-        if choice.blocked || selection.excluded.contains(&choice.id) {
-            let response = ui
-                .scope_builder(UiBuilder::new().max_rect(band).layout(egui::Layout::right_to_left(egui::Align::Center)), |ui| ui.weak("Skipped"))
-                .inner;
-            text_right = response.rect.left() - t.space_8;
         }
     }
     let left = glyph_left + indent;

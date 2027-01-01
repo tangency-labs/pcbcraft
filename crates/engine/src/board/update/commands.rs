@@ -33,6 +33,8 @@ pub(crate) struct CachedPlan {
     accepted: Arc<Baseline>,
     proposed: Baseline,
     recovered: BTreeMap<u64, u64>,
+    /// The review's matching mode, reused when Apply reports what is still different.
+    relink_by_designator: bool,
     changes: Preview,
     selection: Selection,
     removal_safety: RemovalSafety,
@@ -44,6 +46,58 @@ pub(crate) struct CachedPlan {
     target: PlanTarget,
     remap_choices: Vec<Choice>,
     payload: Payload,
+}
+
+/// The differences left after a successful Apply, detached from the session and
+/// without a plan token or choice IDs.
+#[derive(Debug)]
+pub struct BoardUpdateResidual(super::Reconciliation);
+
+impl BoardUpdateResidual {
+    /// Borrow the remaining changes and part details as Preview reports them.
+    pub fn differences(&self) -> BoardUpdateDifferences<'_> {
+        let super::Reconciliation { accepted, proposed, changes, .. } = &self.0;
+        BoardUpdateDifferences::new(accepted, proposed, changes)
+    }
+}
+
+/// Changes and part details shared by a preview and a post-Apply report.
+#[derive(Clone, Copy, Debug, Serialize)]
+pub struct BoardUpdateDifferences<'a> {
+    /// Complete differences, including the reasons unresolved parts cannot be accepted.
+    pub changes: &'a Preview,
+    #[serde(rename = "component_details")]
+    details: ComponentDetails<'a>,
+}
+
+impl<'a> BoardUpdateDifferences<'a> {
+    fn new(accepted: &'a Baseline, proposed: &'a Baseline, changes: &'a Preview) -> Self {
+        Self { changes, details: ComponentDetails { proposed: &proposed.components, accepted: &accepted.components, changes: &changes.components } }
+    }
+
+    /// Count component and net rows. Blockers explain rows and are not counted again.
+    pub fn change_count(&self) -> usize {
+        let Preview { components, removed_nets, added_nets, promoted_nets, .. } = self.changes;
+        components.len() + removed_nets.len() + added_nets.len() + promoted_nets.len()
+    }
+
+    /// Resolve stable part metadata from the compared inputs, including parts
+    /// removed from the current schematic. It is safe to use for review labels.
+    pub fn component(&self, id: u64) -> Option<&'a PartInstanceState> {
+        self.details.proposed.get(&id).or_else(|| self.details.accepted.get(&id))
+    }
+
+    /// Inspect the previous accepted package, mapping and metadata for an old/new
+    /// review row. A newly added part has no accepted predecessor.
+    pub fn accepted_component(&self, id: u64) -> Option<&'a PartInstanceState> {
+        self.details.accepted.get(&id)
+    }
+
+    /// Inspect proposed metadata independently of the accepted predecessor. A
+    /// removed part has no proposed record even though `component` labels it.
+    pub fn proposed_component(&self, id: u64) -> Option<&'a PartInstanceState> {
+        self.details.proposed.get(&id)
+    }
 }
 
 #[derive(Debug)]
@@ -107,6 +161,7 @@ impl<'a> BoardUpdatePreview<'a> {
         change_choices: &'a [ChangeChoice],
         removal_safety: &'a RemovalSafety,
     ) -> Self {
+        let BoardUpdateDifferences { changes, details } = BoardUpdateDifferences::new(accepted, proposed, changes);
         Self {
             plan_token: base.token,
             revision: base.revision,
@@ -117,7 +172,7 @@ impl<'a> BoardUpdatePreview<'a> {
             change_choices,
             removal_safety,
             can_apply: changes.blockers.is_empty(),
-            details: ComponentDetails { proposed: &proposed.components, accepted: &accepted.components, changes: &changes.components },
+            details,
             relation_detail: None,
             candidate_digest: None,
             intent_digest: None,
@@ -131,32 +186,19 @@ impl<'a> BoardUpdatePreview<'a> {
             revision: u64,
             board_update_preview: BoardUpdatePreview<'a>,
         }
-        serde_json::to_writer(ReportSize { bytes: 0 }, &Envelope { revision: self.revision, board_update_preview: self })
-            .map_err(|error| CommandError::Unavailable(format!("board update preview is too large to review: {error}")))
+        serde_json::to_writer(ReportSize { bytes: 0, limit: MAX_PREVIEW_BYTES }, &Envelope { revision: self.revision, board_update_preview: self })
+            .map_err(|_| CommandError::Unavailable("board update preview is too large to review: complete preview exceeds 8 MiB".into()))
     }
 
-    /// Resolve stable part metadata from this captured plan, including parts
-    /// removed from the current schematic. It is safe to use for review labels.
-    pub fn component(&self, id: u64) -> Option<&'a PartInstanceState> {
-        self.details.proposed.get(&id).or_else(|| self.details.accepted.get(&id))
-    }
-
-    /// Inspect the previous accepted package, mapping and metadata for an old/new
-    /// review row. A newly added part has no accepted predecessor.
-    pub fn accepted_component(&self, id: u64) -> Option<&'a PartInstanceState> {
-        self.details.accepted.get(&id)
-    }
-
-    /// Inspect proposed metadata independently of the accepted predecessor. A
-    /// removed part has no proposed record even though `component` labels it.
-    pub fn proposed_component(&self, id: u64) -> Option<&'a PartInstanceState> {
-        self.details.proposed.get(&id)
+    /// Borrow the reviewed changes and part details without this preview's authority.
+    pub fn differences(&self) -> BoardUpdateDifferences<'a> {
+        BoardUpdateDifferences { changes: self.changes, details: self.details }
     }
 }
 
 /// Serialize old/new metadata only for changed parts, without copying whole maps
 /// into a native view or repeating unchanged parts in every MCP response.
-#[derive(Debug)]
+#[derive(Clone, Copy, Debug)]
 struct ComponentDetails<'a> {
     accepted: &'a BTreeMap<u64, PartInstanceState>,
     proposed: &'a BTreeMap<u64, PartInstanceState>,
@@ -425,6 +467,7 @@ impl Session {
             accepted,
             proposed,
             recovered,
+            relink_by_designator,
             changes,
             selection,
             removal_safety,
@@ -579,7 +622,7 @@ impl Session {
     /// with the schematic and how many preview rows it would leave pending: the blocked rows
     /// and those excluded by Preview or by these params. `None` when `params` do not name the
     /// current preview or carry an invalid exclusion list; Apply then refuses anyway.
-    pub(crate) fn board_update_apply_outcome(&self, params: &Value) -> Option<Value> {
+    fn board_update_apply_outcome(&self, params: &Value) -> Option<Value> {
         let plan = self.eco_plan().filter(|plan| plan_token(params).is_ok_and(|token| token == plan.base.token))?;
         let excluded = params.get("exclude_changes").map(parse_exclude_changes).transpose().ok()?.unwrap_or_default();
         let remaining = plan
@@ -589,6 +632,60 @@ impl Session {
             .filter(|choice| choice.blocked_by.is_some() || plan.excluded.contains(&choice.id) || excluded.contains(&choice.id))
             .count();
         Some(json!({"complete":remaining == 0,"remaining_changes":remaining}))
+    }
+
+    /// Run the shared Apply command, then compare the resulting board with the schematic.
+    /// The outer error means Apply failed. The inner error means Apply succeeded but the
+    /// comparison is unavailable. This creates neither a new plan nor another undo step.
+    pub fn apply_board_update_with_report(&mut self, params: &Value) -> Result<Result<BoardUpdateResidual, CommandError>, CommandError> {
+        self.apply_board_update_with_budget(params, MAX_PREVIEW_BYTES)
+    }
+
+    /// Apply first, then enforce the report budget independently of the commit.
+    fn apply_board_update_with_budget(
+        &mut self,
+        params: &Value,
+        report_limit: usize,
+    ) -> Result<Result<BoardUpdateResidual, CommandError>, CommandError> {
+        let input = self.eco_plan().map(|plan| (plan.proposed.source.clone(), plan.relink_by_designator));
+        self.apply(APPLY_UPDATE, params)?;
+        Ok(input.zip(self.project()).ok_or_else(|| CommandError::Unavailable("board update comparison inputs are unavailable".into())).and_then(
+            |((source, relink_by_designator), project)| {
+                let compared = BoardUpdateResidual(super::reconcile_with_source(project, source, relink_by_designator)?);
+                serde_json::to_writer(ReportSize { bytes: 0, limit: report_limit }, &compared.differences())
+                    .map_err(|_| CommandError::Unavailable(format!("remaining board changes exceed the {report_limit}-byte report budget")))?;
+                Ok(compared)
+            },
+        ))
+    }
+
+    /// Apply, then add `board_update_result` and `board_update_residual` to the reply built by `reply`.
+    pub(crate) fn execute_board_update(&mut self, params: &Value, reply: impl FnOnce(&Self) -> Value) -> Result<Value, CommandError> {
+        self.execute_board_update_with_budget(params, reply, MAX_PREVIEW_BYTES)
+    }
+
+    /// Distinguish a failed edit from a committed edit whose comparison is unavailable.
+    fn execute_board_update_with_budget(
+        &mut self,
+        params: &Value,
+        reply: impl FnOnce(&Self) -> Value,
+        report_limit: usize,
+    ) -> Result<Value, CommandError> {
+        let outcome = self.board_update_apply_outcome(params);
+        let residual = match self.apply_board_update_with_budget(params, report_limit)? {
+            Ok(residual) => {
+                let differences = residual.differences();
+                let mut report = json!(differences);
+                report["status"] = json!("compared");
+                report["change_count"] = json!(differences.change_count());
+                report
+            }
+            Err(error) => json!({"status":"unavailable","reason":error.to_string()}),
+        };
+        let mut result = reply(self);
+        result["board_update_result"] = outcome.unwrap_or(Value::Null);
+        result["board_update_residual"] = residual;
+        Ok(result)
     }
 
     /// Revoke only the named current capability. Cancel cannot delete another
@@ -649,15 +746,16 @@ pub(crate) fn parse_exclude_changes(value: &Value) -> Result<BTreeSet<u32>, Comm
 /// Count serialized output without retaining an oversized intermediate report.
 struct ReportSize {
     bytes: usize,
+    limit: usize,
 }
 impl Write for ReportSize {
-    /// Stop before a preview could exceed the bounded complete-review response.
+    /// Stop before a report could exceed its byte limit.
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         self.bytes = self
             .bytes
             .checked_add(bytes.len())
-            .filter(|size| *size <= MAX_PREVIEW_BYTES)
-            .ok_or_else(|| io::Error::other("complete preview exceeds 8 MiB"))?;
+            .filter(|size| *size <= self.limit)
+            .ok_or_else(|| io::Error::other("report exceeds its byte limit"))?;
         Ok(bytes.len())
     }
     /// The size-only sink has no buffered output to publish.
