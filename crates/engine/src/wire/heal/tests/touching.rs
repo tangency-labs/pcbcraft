@@ -498,7 +498,8 @@ fn crossing_wires_do_not_cost_a_run_its_pins() {
     for (from, to) in [(-20, 4), (-30, 12)] {
         draw(&mut s, p(from, -6), p(from, 6));
         let wire = s.project().unwrap().wires().last().unwrap().id();
-        run(&mut s, crate::MOVE_WIRE_SEGMENT, json!({"wire":wire,"at":p(from,3),"to":p(to,3)}));
+        // Moved as a selection, a wire crosses a pin that has a net without joining it.
+        run(&mut s, crate::MOVE_ITEMS, json!({"items":{"symbols":[],"wires":[wire]},"dx_nm":p(to - from,0).x_nm,"dy_nm":0}));
     }
     assert!(joined(&s, pin(&s, 0, 2), pin(&s, 1, 1)));
     let error = refused(&mut s, |s| resistor(s, p(8, 0), json!({"connect_pins":false})));

@@ -128,7 +128,8 @@ fn declared_contacts_without_one_unique_component_pin_keep_the_marker_identity()
                 }
             }
             let marker = power(&mut s, p(10, 8));
-            draw(&mut s, p(0, 0), p(10, 0));
+            // From above, so that the wire crosses none of the resistors' other pins.
+            draw(&mut s, p(10, -10), p(10, 0));
             let wire = s.project().unwrap().wires.last().unwrap().id();
             run(&mut s, MOVE_ITEMS, json!({"items":{"symbols":[],"wires":[wire]},"dx_nm":0,"dy_nm":p(0,8).y_nm,"auto_heal":auto_heal}));
             let project = s.project().unwrap();
