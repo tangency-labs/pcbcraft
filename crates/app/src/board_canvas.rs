@@ -172,6 +172,7 @@ pub(super) struct Interaction {
     pub(super) reference_pick: Option<String>,
     pub(super) placement: Option<Placement>,
     pub(super) net_probe: Option<Option<usize>>,
+    pub(super) connected: Option<pcbcraft_engine::board::connectivity_selection::Target>,
     pub(super) toggle_auto_remove_loops: bool,
     pub(super) toggle_remove_loops_with_vias: bool,
     pub(super) dimension: Option<crate::board_dimension::Click>,
@@ -946,6 +947,7 @@ pub(super) fn show(
     let style_airwires = ratsnest.is_some() && (!state.ratsnest_nets.is_default() || !state.ratsnest_classes.is_default());
     let live_routing = ratsnest.is_some() && state.tracks.routing();
     let live_moving = ratsnest.is_some() && (state.draft.is_some() || out.edit.is_some());
+    let focus_zones = !project.zones().is_empty() && (requested || highlighted_net.is_some());
     let connectivity = (!state.hidden_layers.contains(crate::editor_view::NET_NAMES_KEY)
         || requested
         || palette.is_some()
@@ -958,9 +960,8 @@ pub(super) fn show(
         // Routing always requests IDs, a superset of either render request. Keep errors too:
         // transient clipboard and move previews have no revision-keyed cache.
         .then(|| {
-            route_connectivity
-                .cloned()
-                .unwrap_or_else(|| state.copper_connectivity(project, source, palette.is_some() || style_airwires || state.tracks.tune.tool))
+            let need_ids = palette.is_some() || style_airwires || state.tracks.tune.tool || focus_zones;
+            route_connectivity.cloned().unwrap_or_else(|| state.copper_connectivity(project, source, need_ids))
         })
         .transpose();
     let connectivity = match connectivity {
@@ -1009,7 +1010,9 @@ pub(super) fn show(
         dim_inactive,
         highlighted: pour_highlight.map(|key| (key.zone, key.layer)),
     };
-    let mut pour_warnings = crate::board_fills::paint(&context, rect, camera, project, &state.hidden_layers, appearance, palette, fill_pass(false));
+    let zone_painter = if focus.is_some() { &p } else { &context };
+    let mut pour_warnings =
+        crate::board_fills::paint(zone_painter, rect, camera, project, &state.hidden_layers, appearance, palette, fill_pass(false), focus);
     // A transform committed in this frame is painted at its new pose. The engine applies it after
     // this pass, so painting the stored pose here would make the footprint spring back for a frame.
     // Tracks on its pads are painted where the move carries them.
@@ -1094,10 +1097,20 @@ pub(super) fn show(
             &mut pad_outlines,
             &mut track_labels,
         );
-        pour_warnings.extend(crate::board_fills::paint(&context, rect, camera, project, &state.hidden_layers, appearance, palette, fill_pass(true)));
+        pour_warnings.extend(crate::board_fills::paint(
+            zone_painter,
+            rect,
+            camera,
+            project,
+            &state.hidden_layers,
+            appearance,
+            palette,
+            fill_pass(true),
+            focus,
+        ));
     }
     crate::board_drawing::paint(
-        &context,
+        zone_painter,
         rect,
         camera,
         project,
@@ -1106,6 +1119,7 @@ pub(super) fn show(
         &state.hidden_layers,
         appearance,
         palette,
+        focus,
         hatch_unconfirmed_previews,
         state.preview_selection,
     );
@@ -1118,6 +1132,7 @@ pub(super) fn show(
         state.tracks.width_nm,
         &state.hidden_layers,
         appearance,
+        None,
         None,
         hatch_unconfirmed_previews,
         state.preview_selection,
@@ -1292,10 +1307,10 @@ pub(super) fn show(
         if let Some((_, head, lines)) = &live_route_lines {
             // The dashed alignment line stands in for the airwire from the route's head to the same pad, which
             // would fill its gaps. The head can be a few frames behind the pointer the dashed line ends at.
-            let aligned = state.tracks.alignment(&response).map(|[pad, _]| pad);
+            let aligned = state.tracks.alignment(&response);
             let covered = |line: &&pcbcraft_engine::board::ratsnest::Airwire| {
                 let ends = [line.from.position, line.to.position];
-                aligned.is_some_and(|pad| ends == [pad, *head] || ends == [*head, pad])
+                aligned.iter().any(|&[pad, _]| ends == [pad, *head] || ends == [*head, pad])
             };
             for line in lines.iter().filter(|line| !covered(line)) {
                 let net_id = connectivity.as_deref().and_then(|conn| conn.airwire_net(line));
@@ -1603,6 +1618,21 @@ pub(super) fn show(
                     .filter(|(_, selectable)| *selectable)
                     .find_map(|(outline, _)| crate::board_drawing::vertex_menu(outline, project, &state.hidden_layers, pointer, camera, rect, source))
             };
+            use pcbcraft_engine::board::connectivity_selection::Target;
+            let layers = (&state.hidden_layers, &colors);
+            let all_copper = crate::board_tracks::Kinds::ALL;
+            let pad = crate::inspection_selection::pads_at(project, footprints, &hit_bounds, camera, rect, pointer, layers).next();
+            let target = pad
+                .map(Target::from)
+                .or_else(|| {
+                    crate::board_tracks::copper_at(pointer, camera, rect, project, layers.0, all_copper, state.active_layer.as_deref())
+                        .map(|id| Target::Copper { id })
+                })
+                .or_else(|| {
+                    crate::board_drawing::edge_choices(&state.zones, project, layers.0, pointer, camera, rect).next().map(|id| Target::Copper { id })
+                })
+                .or_else(|| highlighted_net.map(|index| Target::Net { index }));
+            state.connectivity_menu = target.map(|target| (source, target));
             state.ratsnest_menu = None;
             if ratsnest.is_some()
                 && let Ok(connectivity) = state.copper_connectivity(project, Some(source), true)
@@ -1668,6 +1698,19 @@ pub(super) fn show(
                     }
                 }
                 pcbcraft_chrome::menu::separator(ui);
+            }
+            if let Some((owner, target)) = &state.connectivity_menu
+                && *owner == source
+            {
+                let label = if matches!(target, pcbcraft_engine::board::connectivity_selection::Target::Net { .. }) {
+                    "Select Whole Net"
+                } else {
+                    "Select Connected Copper"
+                };
+                if MenuItem::new(label).show(ui) {
+                    out.connected = Some(target.clone());
+                    return;
+                }
             }
             if let Some(params) = crate::board_fanout::selection(state, project.target, inspection)
                 && MenuItem::new("Fan out to planes").show(ui)

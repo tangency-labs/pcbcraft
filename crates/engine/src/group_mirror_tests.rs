@@ -279,7 +279,7 @@ fn followed_wires_never_run_over_another_net_label() {
         (MIRROR_ITEMS, json!({"items":{"symbols":[led],"wires":[]},"axis":"horizontal"})),
         (MOVE_ITEMS, json!({"items":group,"dx_nm":-50 * MM,"dy_nm":0})),
         (MIRROR_SYMBOL, json!({"symbol":led,"axis":"horizontal"})),
-        (MOVE_SYMBOL, json!({"symbol":led,"x_nm":120 * MM,"y_nm":95 * MM})),
+        (MOVE_SYMBOL, json!({"symbol":led,"x_nm":45 * MM,"y_nm":95 * MM})),
     ] {
         params["expected_revision"] = json!(revision);
         let result = session.apply(command, &params);
@@ -288,6 +288,11 @@ fn followed_wires_never_run_over_another_net_label() {
         assert_eq!(session.revision(), revision);
         assert_eq!((session.undo.len(), session.redo.len()), history);
     }
+    // The label on the LED's other pin travels with it, so the wire does not sweep over it.
+    apply(&mut session, MOVE_SYMBOL, json!({"symbol":led,"x_nm":120 * MM,"y_nm":95 * MM}));
+    assert_eq!(before.inspect_schematic()["netlist"], session.project().unwrap().inspect_schematic()["netlist"]);
+    session.apply("edit.undo", &Value::Null).unwrap();
+    let revision = session.revision();
     apply(&mut session, MOVE_ITEMS, json!({"items":group,"dx_nm":10 * MM,"dy_nm":0}));
     assert_eq!(session.revision(), revision + 1);
     assert_eq!(before.inspect_schematic()["netlist"], session.project().unwrap().inspect_schematic()["netlist"]);

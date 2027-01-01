@@ -277,6 +277,12 @@ pub(crate) fn paint(
     }
 }
 
+/// Use the same targets for the cursor ring and automatic completion of a bus.
+fn bus_target(project: &Project, at: Point) -> bool {
+    project.buses().iter().any(|bus| bus.contains(at))
+        || project.net_labels().iter().any(|label| label.style == pcbcraft_engine::net_labels::Style::Bus && label.at == at)
+}
+
 /// Route canvas pointer input for the bus tools and for picking buses and entries. The bus and
 /// entry tools own pointer input until cancelled. Without a tool, a click or drag on a bus or
 /// entry selects or moves it unless `occupied` reports another object under the pointer, which
@@ -302,6 +308,17 @@ pub(crate) fn input(
         Some(Tool::Bus { .. } | Tool::BusEntry { .. }) => {
             if !enabled || lost_focus || response.secondary_clicked() {
                 return Some(Some(Click::Bus(Event::Cancel)));
+            }
+            if response.hovered()
+                && let (Some(raw), Some(at)) = (response.hover_pos(), pointer)
+            {
+                let connected = if matches!(tool, Some(Tool::BusEntry { .. })) {
+                    project.buses().iter().any(|bus| bus.contains(at))
+                } else {
+                    bus_target(project, at)
+                };
+                ui.ctx().set_cursor_icon(egui::CursorIcon::None);
+                pcbcraft_chrome::cursor::wire(&ui.painter_at(rect), raw, camera.screen(at, rect), connected);
             }
             if response.clicked_by(egui::PointerButton::Primary)
                 && let Some(at) = pointer
@@ -393,11 +410,7 @@ impl PcbApp {
             (Some(Tool::Bus { revision, mut points }), Event::Point(at)) => {
                 let repeated = points.last() == Some(&at);
                 let full = extend_capped(&mut points, at);
-                let lands = points.len() >= 2
-                    && self.views.active.snapshot(&self.session).is_some_and(|project| {
-                        project.buses().iter().any(|bus| bus.contains(at))
-                            || project.net_labels().iter().any(|label| label.style == pcbcraft_engine::net_labels::Style::Bus && label.at == at)
-                    });
+                let lands = points.len() >= 2 && self.views.active.snapshot(&self.session).is_some_and(|project| bus_target(&project, at));
                 if repeated || lands || full {
                     self.finish_bus(points, revision);
                 } else {
@@ -490,7 +503,7 @@ impl PcbApp {
 
     /// Keys for the bus tools and a selected bus item. While drawing, Enter finishes the chain,
     /// Backspace removes its last point and Escape drops the chain, then leaves the tool. While
-    /// placing entries, the schematic Rotate key (R by default) turns and the Mirror X/Y keys
+    /// placing entries, the schematic Rotate keys (R and Shift+R by default) turn and the Mirror X/Y keys
     /// (X/Y) reflect the next entry, as bound in the keymap. With an item selected, Delete
     /// removes it, the same keys turn or reflect an entry and Escape clears the selection.
     /// Returns whether a key was used, so later shortcuts skip it.
@@ -514,8 +527,8 @@ impl PcbApp {
                 true
             }
             Some(Tool::BusEntry { revision, direction }) => {
-                let turned = if self.keymap.consume(ctx, crate::keymap::SCHEMATIC_ROTATE) {
-                    direction.rotated()
+                let turned = if let Some(turn) = self.keymap.consume_schematic_turn(ctx) {
+                    turn.bus(direction)
                 } else if self.keymap.consume(ctx, crate::keymap::SCHEMATIC_MIRROR_X) {
                     direction.mirrored(MirrorAxis::Horizontal)
                 } else if self.keymap.consume(ctx, crate::keymap::SCHEMATIC_MIRROR_Y) {
@@ -545,8 +558,8 @@ impl PcbApp {
                 } else if key(Key::Escape) {
                     self.select(Selection::default());
                 } else if let Item::Entry(id) = item {
-                    if self.keymap.consume(ctx, crate::keymap::SCHEMATIC_ROTATE) {
-                        self.turn_bus_entry(id, Direction::rotated);
+                    if let Some(turn) = self.keymap.consume_schematic_turn(ctx) {
+                        self.turn_bus_entry(id, |direction| turn.bus(direction));
                     } else if self.keymap.consume(ctx, crate::keymap::SCHEMATIC_MIRROR_X) {
                         self.turn_bus_entry(id, |d| d.mirrored(MirrorAxis::Horizontal));
                     } else if self.keymap.consume(ctx, crate::keymap::SCHEMATIC_MIRROR_Y) {

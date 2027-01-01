@@ -92,6 +92,7 @@ fn action<'a>(title: &'a ToolTitle, input: Option<&'a Value>) -> &'a str {
         return command.map_or("Run command", |id| pcbcraft_engine::command(id).map_or(id, |c| c.title));
     }
     match name {
+        "skill_reference" => "Read PCBcraft skill",
         "list_commands" => "Find commands",
         "describe_command" | "describe_commands" => "Read command details",
         "inspect_project" => "Inspect project",

@@ -473,7 +473,7 @@ pub(super) fn junction_ends(project: &Project) -> std::collections::BTreeMap<u64
 /// Paint resolved paths, including a disposable symbol move, and free-point markers. As in
 /// KiCad, a free point on one wire end is unconnected and drawn as a small open square; where two
 /// wire ends meet the route reads as continuous, so nothing is drawn; three or more get a filled
-/// junction dot.
+/// junction dot. A pin contributes one connection, including during symbol moves.
 /// Local selection takes precedence over a counterpart highlight for the thin outline color;
 /// neither changes connectivity or replaces the wire's saved ink and thickness.
 /// Ink matching any resolved surface (canvas, paper or surround) gets a contrasting underlay,
@@ -541,6 +541,25 @@ pub(super) fn paint(
             paint_stroked_route(painter, rect, camera, route, color, width);
         }
     }
+    let paint_dot = |pos: Pos2, wire: &Wire| {
+        let appearance = (!appearances.is_empty()).then(|| appearances.get(&wire.id())).flatten();
+        let ink = Stroke::new(wire_width(camera, appearance), wire_color(appearance));
+        let radius = junction_radius(ink.width);
+        let underlay = surface_underlay(ink, paper);
+        let outer_radius = underlay.map_or(radius, |stroke| radius + (stroke.width - ink.width) / 2.0);
+        if !rect.expand(outer_radius).contains(pos) {
+            return;
+        }
+        if let Some(underlay) = underlay {
+            painter.circle_filled(pos, outer_radius, underlay.color);
+        }
+        painter.circle_filled(pos, radius, ink.color);
+    };
+    for (pin, wire) in project.pin_junctions() {
+        if let Some(point) = position(pin) {
+            paint_dot(camera.screen(point, rect), wire);
+        }
+    }
     let ends = junction_ends(project);
     for (id, point) in project.junctions() {
         let pos = camera.screen(point, rect);
@@ -555,20 +574,7 @@ pub(super) fn paint(
                     paint_dangling(painter, pos, tokens.schematic_wire);
                 }
             }
-            Some((_, wire)) => {
-                let appearance = (!appearances.is_empty()).then(|| appearances.get(&wire.id())).flatten();
-                let ink = Stroke::new(wire_width(camera, appearance), wire_color(appearance));
-                let radius = junction_radius(ink.width);
-                let underlay = surface_underlay(ink, paper);
-                let outer_radius = underlay.map_or(radius, |stroke| radius + (stroke.width - ink.width) / 2.0);
-                if !rect.expand(outer_radius).contains(pos) {
-                    continue;
-                }
-                if let Some(underlay) = underlay {
-                    painter.circle_filled(pos, outer_radius, underlay.color);
-                }
-                painter.circle_filled(pos, radius, ink.color);
-            }
+            Some((_, wire)) => paint_dot(pos, wire),
         }
     }
 }

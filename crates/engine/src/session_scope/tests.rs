@@ -370,6 +370,9 @@ fn catalog_reads_succeed_and_authoring_commands_are_refused() {
                 continue;
             }
             board::circular_guide::INSPECT_GUIDES => json!({"board":board}),
+            // A read over every net with authored current intent; the fixture authors none, so both
+            // hosts report the same empty scan. The scans with findings are in board::power::necks::tests.
+            board::power::CURRENT_NECKS => json!({"board":board}),
             crate::page_references::LIST | crate::schematic_pdf::EXPORT_PDF => json!({}),
             board::class_rules::ROUTE_RULES => json!({"at":{"x_nm":0,"y_nm":0},"layer":layer}),
             board::region::INSPECT_REGION => {
@@ -631,6 +634,15 @@ fn catalog_reads_succeed_and_authoring_commands_are_refused() {
                     "metadata":{"name":"Box","license":"CC0-1.0","redistribution":"unknown","source":{"kind":"original","reference":"pcbcraft","locator":"tests"}}})
             }
             check::CHECK => json!({"documents":part_publication["documents"],"record":part_publication["record"]}),
+            board::connectivity_selection::RESOLVE => {
+                let params = json!({"board":board,"target":{"kind":"copper","id":Uuid::from_u128(0x949)},"expected_revision":revision});
+                let expected = control.execute(id, &params).unwrap_err();
+                assert_ne!(expected.code(), ErrorCode::OutOfScope);
+                for error in [reader.execute(id, &params).unwrap_err(), reader.apply(id, &params).unwrap_err()] {
+                    assert_eq!((error.code(), error.to_string()), (expected.code(), expected.to_string()), "{id}");
+                }
+                continue;
+            }
             board::via_nets::INSPECT_VIA_CONTACTS => {
                 // A read: this fixture has no vias, so both hosts give the same selection
                 // refusal, never a scope refusal. The successful clipped-contact inspection

@@ -114,6 +114,24 @@ report without changing copper, revision or undo. A stale revision returns `stal
 [Unroute one connection](../pcb/unroute.md#unroute-one-connection) for the
 behavior and other refusal cases.
 
+`pcb.unroute_part` takes `board`, `expected_revision` and one `footprint` ID.
+It returns `revision`, `dry_run`, `footprint`, `removed_by_net`, `kept_by_net`,
+and `lock_blocked` even with `inspect: false`. Each nonempty net group in
+`removed_by_net` and `kept_by_net` has a snapshot-local `net` index, a nullable
+display `name`, and sorted `tracks` and `vias` UUID lists for the islands
+reached from the footprint's assigned pads (unrelated islands are left
+untouched and omitted). Islands with overlapping pads or conflicting net
+intent are kept and reported once in `kept_by_net` under the first selected
+pad's net. The index is not a saved net identity. When a lock
+prevents fully detaching one or more selected pads, `lock_blocked` lists each
+affected group with its `net`, nullable `name`, selected `pads`, blocking
+`locked_tracks` and `locked_vias`, and any other `connected_pads` still joined
+to them. Set `dry_run: true` to preview the same `removed_by_net`, `kept_by_net` and `lock_blocked` without changing copper, revision, or Undo history.
+An unknown footprint returns `not_found`. If the compact JSON report with
+`dry_run: false` (excluding `revision`) exceeds 15 MiB, both preview and apply
+return `cap_exceeded` before any edit, headless or live.
+See [Unroute a part](../pcb/unroute.md#unroute-a-part) for preservation rules.
+
 `pcb.escape_pads` takes `board`, `expected_revision` and an ordered list of
 `pads`. It returns `escape.escaped` with `exit_layer`, `endpoint` and track
 geometry, and `escape.refused` with reasons, even with inspection disabled.
@@ -131,8 +149,22 @@ project inspection disabled. `dry_run` and `all_or_nothing` are supported. See
 `pcb.check_design` checks the addressed board without editing it; `execute` returns
 `design_check` with the `rules` used, `violations` (each with a `kind`, `message`,
 representative `at` point and `items`), `counts` per kind and the `total`.
-[Waived findings](../pcb/waivers.md) are listed in `waived` and are not counted. `counts` and
-`total` always cover every finding, while `violations` lists one page of them in a
+[Waived findings](../pcb/waivers.md) are listed in `waived` and are not counted.
+Optional `severities`, `kinds` and `nets` arrays restrict the report, not the checks.
+For example, `{"severities":["error"],"kinds":["clearance"],"nets":["N1"]}` shows
+clearances involving N1. `warning` marks incomplete checks (for example, a missing
+outline); other findings are `error`. Neither category counts as a pass. An empty or
+omitted list allows all values. A finding must match each list, but any one value
+within a list suffices. Net names match exactly, including case and sheet qualifiers,
+against a finding's named nets, involved copper memberships or active zone net.
+Omit all three lists to keep the [v1 report](../schemas/drc-report-v1.schema.json),
+where `counts` and `total` cover the board. Supplying any list, even `"nets":[]`,
+selects the [v2 report](../schemas/drc-report-v2.schema.json) for both blocking and
+job results. Its `filter` gives all three lists without duplicates. `overall` gives the board's
+unfiltered `counts`, `total`, `errors`, `warnings` and `passed` (true only at zero
+overall findings). Zero matches does not mean the board is clean. Keep the same filters when paging; start again without a cursor
+when changing them. `counts`, `total` and `fingerprint` cover all matching findings,
+while `violations` lists one page of them in a
 deterministic order (kind, then position, then items). `limit` (1–1000, default 1000)
 sets the page size. The report gives `next`, an opaque cursor for the last listed finding,
 or `null` once the page reaches the last finding. Repeat the request with `after` set to
@@ -141,16 +173,19 @@ however late the page is. `offset` (0–9000, default 0) is also accepted and th
 echoes `offset`, the position of its first listed finding, and `limit`, and gives
 `next_offset`. An offset page keeps its whole prefix in memory, so offsets above 9000 are
 refused and point to `after`; `offset` and `after` cannot be combined. Pages of the same
-revision and rules never overlap or skip while the copper pours stay as they are. Each
-report also gives `fingerprint`, 32 hex digits that digest every finding, listed or not,
+revision, rules and filters never overlap or skip while the copper pours stay as they are. Each
+report also gives `fingerprint`, 32 hex digits that digest every match, listed or not,
 so all pages of one finding set share it. `pcb.unfill_zones` and `pcb.refill_zones` keep
 the revision but can change the findings: pass the first page's `fingerprint` with each
 later page request, and the report adds `stale`, which is `true` when this check's
-findings differ from that page's. A solder-mask bridge or jumper-net cursor also returns `stale: true`
-if its compact lookup index no longer identifies the same finding, even without a requested
-fingerprint. Discard a stale page and read again from the first page. A `fingerprint`
+findings differ from that page's. A solder-mask bridge, jumper-net, matching-group finding, or large item list uses a
+compact cursor. A large list can require an extra checker pass to recover the exact
+ordering key. If the compact position no longer identifies the same finding, the
+report returns `stale: true` even without a requested fingerprint. Discard a stale page and read again from the first page. A `fingerprint`
 that is not 32 lowercase hex digits, or an `after` that is not an earlier report's
-`next`, is refused as `invalid_params`. A page at or past `total` is empty. A
+`next`, is refused as `invalid_params`. Cursor encodings are versioned independently
+of the report: after an engine upgrade or rollback restart without `after` or
+`fingerprint`, even when reading v1 reports. A page at or past `total` is empty. A
 non-integer, negative or out-of-range `offset` or `limit` is
 refused as `invalid_params`. For pads, tracks, vias and holes, a `clearance` finding's `at` is the
 middle of the gap between the nearest copper of its two objects, an `outside_board`
@@ -347,6 +382,25 @@ which holds about 1,600 via UUIDs; a longer `vias` list fails with
 `connection_failed` before the editor receives it, and no via changes. To group a
 larger selection in one undo step, use headless MCP on the saved project;
 splitting the list into several live requests makes each one its own undo step.
+
+`pcb.fence_route` places one or two rows of shielding vias along a selected track chain
+(`tracks`, ordered unique UUIDs of straight tracks and/or circular arcs) or an active
+differential pair (`pair`, `positive_tracks`, `negative_tracks`) in one stitch group (`group`)
+and one undo step. It takes `board`, `expected_revision`, `target` (active shielding net,
+different from the fenced signal net(s)), `offset_nm` (centerline-to-via-center distance),
+`pitch_nm` (spacing along each fence row, larger than the via diameter), plus optional `sides`
+(`both`, `left`, or `right`; default `both`), `via_diameter_nm`, `via_drill_nm`, and `dry_run`.
+Corners use exact radius-preserving circular fillets on the outside and analytical curve
+trimming on the inside (supporting straight segments and circular arcs); differential pair
+fences place rows strictly on the outward sides of the pair and verify every segment's
+resolved net identity. Incremental design checking (with zone fill on zoned boards) drops any
+site that would add a finding and reports it in `fence.skipped`, while keeping zone fill
+consistent and never joining different nets. The result's `fence` object reports `sites`,
+`occupied`, `placed`, `vias` (`at` in preview, `id` and `at` on apply), and `skipped` (`at`, `rule`).
+`fence.net` is the shielding net UUID, or `null` if the target is an unregistered derived
+anchor and the request only previews or places no vias. Preview checks the same document
+size limit as apply. Applying the preview at the same revision uses the same coordinates.
+Boards with teardrops or unfilled zones return `unavailable`.
 
 `pcb.stitch_zones` takes `board`, `expected_revision`, `zones` (two or more zone
 UUIDs of one active net on at least two copper layers), `pitch_nm` (larger than the
@@ -597,6 +651,9 @@ To start the MCP server from the repository root, run
 `cargo run --locked -p pcbcraft-cli -- mcp`. To connect an MCP client, point it
 at `pcbcraft-cli mcp`. Pass
 `--project path/to/project.json` (or a folder or `.pc`) after `mcp` to start with a saved snapshot.
+Pass `--library path/to/library` to load a native library folder beside the
+bundled libraries, and repeat it for each folder; see
+[library folders](#load-library-folders).
 Set `PCBCRAFT_MCP_TIMING=<file>` to record opt-in per-phase call timing as JSON
 Lines, and run `pcbcraft-cli timing-summary <file>` to print the per-run
 summary ([per-phase call timing](../mcp.md#per-phase-call-timing)). The
@@ -619,6 +676,29 @@ unavailable states at a captured revision; see [pin/pad correspondence](../forma
 for qualified addresses and the versioned response. `cross_probe` retains its
 singular compatibility response.
 
+### Load library folders
+
+A headless session starts with the bundled libraries and does not read the
+libraries added in the desktop app. Name each native library folder it needs:
+
+```sh
+pcbcraft-cli mcp --project path/to/project.pc --library path/to/my-library
+```
+
+The folder's items can be searched and placed like those from
+`library.load_source`, and `library.list_sources` lists it as `native-1`,
+`native-2` and so on, in the order given. Unlike `library.load_source`, which
+takes document text, the folder also supplies the 3D model files in its
+`models/assets/`, which [`pcb.export_step`](#board-assembly-step) and embedding
+need. The option works with `--read-only`, and never writes to the folder. It
+cannot be combined with `--connect`, `--connection-file` or `--recovery`: an open
+editor uses its own libraries.
+
+A folder that is missing, is not a library or conflicts with another named folder
+or a bundled library stops startup with status 1 and the reason on stderr. An item file
+that cannot be read is a warning on stderr and a problem in `library.list_sources`.
+Library documents are read once at startup; restart the session after changing them.
+
 ### Set one property on many objects
 
 `pcb.set_property` sets one `property` to one `value` on every track and via in `ids`,
@@ -634,12 +714,26 @@ in one undo step. `ids` lists 1 to 65536 unique UUIDs from
 
 ```json
 {"command": "pcb.set_property", "params": {"ids": ["<track>", "<track>"],
-  "property": "width_nm", "value": 400000, "dry_run": true, "expected_revision": 12}}
+  "property": "width_nm", "value": 400000, "max_objects": 2, "dry_run": true, "expected_revision": 12}}
 ```
 
-The result is `revision` plus `set_property`: `board`, `property`, `dry_run` and
-`changes`, with the `id`, `old` and `new` value of each object that changes. Objects
-that already have the value are left out, and an edit that changes nothing adds no
+Use `max_objects` (optional, integer 0 to 65536) to limit the **whole selection**,
+not just the objects that would change. Omitting it leaves the 65536-ID limit.
+Once the IDs and their properties are resolved, exceeding the limit refuses the
+edit before resizing or locking anything. For example, a limit of 1 on the two
+tracks above returns `cap_exceeded` with these `details`:
+
+```json
+{"matched": 2, "changed": 0, "already_ok": 0, "refused": 2, "max_objects": 1}
+```
+
+On success, preview and apply return `revision`, `set_property` and `property_edit`,
+even with `inspect: false`. `set_property` contains `board`, `property`, `dry_run`
+and `changes`, with the `id`, `old` and `new` value of each object that changes.
+`property_edit` counts the objects selected (`matched`), those that would change
+or did change (`changed`), those already at the value (`already_ok`), and
+`refused` (zero). If one track already has that width, the counts are 2, 1, 1
+and 0. Repeat the edit at the new revision and `changed` is zero, with no new
 revision or undo step.
 
 The edit is refused whole, with nothing changed, if an ID is unknown or repeated, an
@@ -1125,6 +1219,16 @@ If a save changes resolved electrical names, inspect again before detaching.
 `schematic.place_symbol` also accepts an optional `rotation` of 0, 90, 180 or 270
 counterclockwise degrees, defaulting to 0.
 
+`schematic.create_sheet`, `schematic.add_hierarchical_label`, `schematic.place_text`
+and `schematic.place_symbol` name the object that they create beside `revision`,
+with or without `inspect: false`. Use the ID in the next command without searching
+an inspection. `schematic.create_sheet` adds two IDs. `sheet_id` is the UUID of the
+new sheet, which other commands take as `sheet`. `sheet_symbol_id` is the
+`sheet-symbol-N` ID of the sheet symbol that places the new sheet on its parent.
+The other three commands add `label_id`, `text_id` and `symbol_id`. These IDs have
+the `label-N`, `text-N` and `symbol-N` forms that inspection and the editing commands
+use. A refused edit returns its error and creates nothing.
+
 `schematic.move_items` and `schematic.delete_items` perform the same atomic group
 edits as the editor. Both accept `items: {"symbols": ["symbol-2"], "wires": []}`
 and `expected_revision`; moving also takes `dx_nm` and `dy_nm`. Optional
@@ -1194,14 +1298,21 @@ editor contracts; headless project sessions do not host authoring documents.
 
 ### Net changes from schematic moves
 
-`schematic.move_items`, `schematic.mirror_items`, `schematic.move_symbol`,
-`schematic.rotate_symbol` and `schematic.mirror_symbol` add `net_changes` to their
+`schematic.move_items`, `schematic.rotate_items`, `schematic.mirror_items`,
+`schematic.move_symbol`, `schematic.rotate_symbol` and `schematic.mirror_symbol` add `net_changes` to their
 result, also with `inspect: false`. A move keeps its connections by default, but
 some edits still change nets: `disconnect: true` leaves unselected wiring behind, so a
 label moved that way leaves its net, and a symbol moved onto another pin joins that
-net. A connected grab that would pull a selected label off an unselected wire is
-refused (select the wire too), and so is its dry run. The report compares the
-project before and after the edit:
+net. A connected grab that would pull a selected net label or hierarchical label off an
+unselected wire is refused (select the wire too), and so is its dry run. So is one that
+takes such a label off a pin it sits on and leaves the two on different nets (select the
+part or sheet symbol too). A group rotation or mirror refuses both cases too.
+A connected move takes along
+an unselected net label or hierarchical label that touches only the moved part's pins. When
+something else holds the label, or the part is rotated or mirrored, the label stays and the
+pin gains a wire back to it, routed clear of other nets; the edit is refused when there is
+no clear route. That wire is removed when the pin returns to the
+label, unless its route was changed by hand. The report compares the project before and after the edit:
 
 ```json
 {"net_changes": {
@@ -1244,7 +1355,8 @@ stay unchanged. A dry run allocates IDs only for its plan, so an `added` ID (and
 `successors` entry naming it) differs from the one the edit later allocates. The
 live editor answers the same report.
 
-In `items` for `schematic.move_items` and `schematic.mirror_items`, every list is
+In `items` for `schematic.move_items`, `schematic.rotate_items` and
+`schematic.mirror_items`, every list is
 optional and defaults to empty, so `{"net_labels": ["net-label-4"]}` moves one label.
 Other commands that take `items` still require `symbols` and `wires`.
 
@@ -1377,7 +1489,9 @@ On Windows, reopen the session after moving the project; export refuses a
 missing or replaced project directory.
 `include_components` (default `true`), `include_copper` (default `false`) and
 `exclude_dnp` (default `false`) choose what the file holds, and `board` names a
-board when the project has several. `origin_nm` (default `[0, 0, 0]`) gives the
+board when the project has several. Supply `variant` (exact name or UUID) for
+only that build's fitted parts and substituted models; omit it for Base. Unknown
+builds are refused by name. `origin_nm` (default `[0, 0, 0]`) gives the
 board/1 point `[x, y, z]` in nanometres that maps to STEP zero. Parts are named
 by reference designator (disambiguated as occurrence names on collisions or
 reserved names). The result lists `components` (each with its generated
@@ -1385,7 +1499,9 @@ occurrence name in `reference` and placement ID in `footprint`), `excluded` and
 `unbound` parts, `copper_layers`, `origin_nm`, `thickness_nm`, `bytes` and
 `path`. A board without an outline or a declared
 finished thickness is refused with `unavailable` and the reason; a read-only
-session refuses the command with `out_of_scope`. See
+session refuses the command with `out_of_scope`. Parts whose models come from your
+own library are `unbound` unless the session was started with that
+[library folder](#load-library-folders). See
 [Board assembly STEP export](../pcb/step-export.md).
 
 ## Ordered batches
@@ -1439,8 +1555,10 @@ this release; live editor sessions do not list it and return `unavailable`).
   Each step's `result` (or `error`) is capped at 4 KiB (`4096` bytes) and the
   compact JSON encoding of the MCP tool result at 256 KiB (`262144` bytes), including
   escaped text, warnings and any structured copy, excluding the JSON-RPC wrapper.
-  Oversized step results become `{"truncated": true, "bytes": N}`. To fit the total,
-  later results are shortened first, without dropping step or commit status. If the
+  Oversized step results become `{"truncated": true, "bytes": N}`. For
+  `pcb.set_property`, the marker also keeps `property_edit` counts even when the
+  list of changes does not fit. To fit the total, later results are shortened
+  first, without dropping step or commit status. If the
   warnings still do not fit, both warning lists contain one `{"truncated": true,
   "count": N}` entry giving the original warning count. If non-step fields, error
   messages, error details or step lists still exceed 256 KiB (for example from a

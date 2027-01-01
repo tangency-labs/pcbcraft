@@ -47,6 +47,143 @@ fn radius(arc: &ArcTrack) -> i64 {
     (arc.radius_squared_nm2().unwrap() as f64).sqrt().round() as i64
 }
 
+/// A board with one track from (0, 0) over (10, 10) to (30, 10) mm, and its copper layer.
+fn bent_track() -> (Session, Uuid) {
+    let mut s = Session::default();
+    s.apply("project.new", &json!({"create_board": true})).unwrap();
+    run(&mut s, crate::INITIALIZE_BOARD_SETUP, json!({"copper_layers": 2})).unwrap();
+    let layer = copper_layers(&s)[0];
+    run(&mut s, ADD_TRACKS, json!({"layer": layer, "width_nm": 250_000, "points": [p(0., 0.), p(10., 10.), p(30., 10.)]})).unwrap();
+    (s, layer)
+}
+
+/// Re-route the bent track from (5, 5) over (15, 5) to (20, 10) mm with every corner rounded.
+fn reroute_bend(s: &mut Session, layer: Uuid, joints: bool, dry_run: bool) -> Value {
+    let points = [p(5., 5.), p(15., 5.), p(20., 10.)];
+    let mut params = json!({"layer": layer, "width_nm": 250_000, "points": points, "corner_radius_nm": MM, "remove_loops": true, "dry_run": dry_run});
+    if joints {
+        params["round_joints"] = json!(true);
+    }
+    run(s, ADD_TRACKS, params).unwrap()
+}
+
+/// Whether every end of a straight track or an arc on the board, except `loose` ones, meets
+/// exactly one other end.
+fn one_smooth_chain(session: &Session, loose: &[Point]) -> bool {
+    let board = view(session);
+    let mut ends: Vec<Point> = board.tracks().iter().flat_map(|track| [track.start, track.end]).collect();
+    ends.extend(board.arc_tracks().iter().flat_map(|arc| [arc.start, arc.end]));
+    ends.iter().all(|end| ends.iter().filter(|other| *other == end).count() == if loose.contains(end) { 1 } else { 2 })
+}
+
+/// A re-route rounds the two joints with the track it replaces a part of, in the same undo step,
+/// and only when asked to.
+#[test]
+fn a_reroute_rounds_its_joints_with_the_old_track() {
+    let (mut s, layer) = bent_track();
+    let before = encode_documents(s.snapshot().unwrap()).unwrap();
+    let reply = reroute_bend(&mut s, layer, false, false);
+    assert_eq!(arcs(&s, &reply).len(), 1, "without the option the joints stay sharp");
+    s.apply("edit.undo", &json!({})).unwrap();
+
+    let revision = s.revision();
+    let preview = reroute_bend(&mut s, layer, true, true);
+    assert_eq!((s.revision(), preview["loop_removal"]["added_tracks"].as_array().unwrap().len()), (revision, 5));
+    let history = s.undo.len();
+    let reply = reroute_bend(&mut s, layer, true, false);
+    assert_eq!(s.undo.len(), history + 1, "one undo step");
+    assert_eq!(reply["reduced_corners"], json!([]));
+    let found = arcs(&s, &reply);
+    assert_eq!(found.iter().map(radius).collect::<Vec<_>>(), [MM; 3], "{reply}");
+    // In path order: the first joint, the route's bend, the last joint.
+    assert!(found.windows(2).all(|pair| pair[0].start.x_nm.max(pair[0].end.x_nm) < pair[1].start.x_nm.min(pair[1].end.x_nm)));
+    let added: Vec<Uuid> = serde_json::from_value(reply["loop_removal"]["added_tracks"].clone()).unwrap();
+    assert!(added.is_sorted() && found.iter().all(|arc| added.contains(&arc.id)));
+    assert_eq!((view(&s).tracks().len(), view(&s).arc_tracks().len()), (4, 3));
+    assert!(one_smooth_chain(&s, &[p(0., 0.), p(30., 10.)]));
+    // The kept ends run in the direction they were drawn in.
+    assert!(view(&s).tracks().iter().any(|track| track.start == p(0., 0.)) && view(&s).tracks().iter().any(|track| track.end == p(30., 10.)));
+    s.apply("edit.undo", &json!({})).unwrap();
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), before);
+}
+
+/// A route of one straight segment rounds the joints at both its ends, and two that do not both
+/// fit on it share the length.
+#[test]
+fn a_single_segment_rounds_both_its_joints() {
+    for (from, to, radius_nm, full) in [(5., 20., MM, true), (9., 11., 20 * MM, false)] {
+        let (mut s, layer) = bent_track();
+        let params = json!({"layer": layer, "width_nm": 250_000, "points": [p(from, from), p(to, 10.)], "corner_radius_nm": radius_nm, "remove_loops": true, "round_joints": true});
+        let reply = run(&mut s, ADD_TRACKS, params).unwrap();
+        let found = arcs(&s, &reply);
+        assert_eq!(found.len(), 2, "{reply}");
+        assert!(found.iter().all(|arc| if full { radius(arc) == radius_nm } else { radius(arc) < radius_nm }));
+        let vertices: Vec<u64> = reply["reduced_corners"].as_array().unwrap().iter().map(|corner| corner["vertex"].as_u64().unwrap()).collect();
+        assert_eq!(vertices, if full { vec![] } else { vec![0, 1] });
+        // The reply names only copper that is on the board, also when the arcs use up the segment.
+        let left: Vec<Uuid> = serde_json::from_value(reply["track_ids"].clone()).unwrap();
+        assert!(left.iter().all(|id| view(&s).tracks().iter().any(|track| track.id == *id)), "{reply}");
+        let added: Vec<Uuid> = serde_json::from_value(reply["loop_removal"]["added_tracks"].clone()).unwrap();
+        assert_eq!(added.len(), left.len() + 2, "{reply}");
+        assert!(one_smooth_chain(&s, &[p(0., 0.), p(30., 10.)]));
+    }
+}
+
+/// A route that goes on at an angle from the loose end of a track rounds that joint, whichever
+/// way the track was drawn.
+#[test]
+fn a_route_from_a_loose_end_rounds_the_joint() {
+    for reversed in [false, true] {
+        let (mut s, layer) = bent_track();
+        let mut line = [p(0., 30.), p(10., 30.)];
+        if reversed {
+            line.reverse();
+        }
+        run(&mut s, ADD_TRACKS, json!({"layer": layer, "width_nm": 250_000, "points": line})).unwrap();
+        let params = json!({"layer": layer, "width_nm": 250_000, "points": [p(10., 30.), p(15., 35.)], "corner_radius_nm": MM, "remove_loops": true, "round_joints": true});
+        let reply = run(&mut s, ADD_TRACKS, params).unwrap();
+        assert_eq!(arcs(&s, &reply).iter().map(radius).collect::<Vec<_>>(), [MM]);
+        let kept = view(&s).tracks().iter().find(|track| track.start == p(0., 30.) || track.end == p(0., 30.)).unwrap().clone();
+        assert_eq!(kept.end == p(0., 30.), reversed, "the stored direction stays");
+        assert!(kept.start.x_nm.max(kept.end.x_nm) < 10 * MM);
+    }
+}
+
+/// Joints on a locked track, on a wider one, at a via and at a branch stay sharp, and the option
+/// needs a radius and loop removal.
+#[test]
+fn joints_that_something_else_holds_stay_sharp() {
+    for case in ["locked", "wider", "via", "branch"] {
+        let (mut s, layer) = bent_track();
+        let width = if case == "wider" { 400_000 } else { 250_000 };
+        run(&mut s, ADD_TRACKS, json!({"layer": layer, "width_nm": width, "points": [p(0., 30.), p(10., 30.)]})).unwrap();
+        let track = view(&s).tracks().iter().find(|track| track.end == p(10., 30.)).unwrap().clone();
+        match case {
+            "locked" => {
+                let board = view(&s).target.board;
+                run(&mut s, crate::SET_COPPER_LOCKED, json!({"board": board, "tracks": [track.id], "locked": true})).map(drop).unwrap()
+            }
+            "via" => run(&mut s, ADD_VIA, json!({"at": p(10., 30.)})).map(drop).unwrap(),
+            "branch" => {
+                run(&mut s, ADD_TRACKS, json!({"layer": layer, "width_nm": 250_000, "points": [p(10., 30.), p(10., 25.)]})).map(drop).unwrap()
+            }
+            _ => {}
+        }
+        let params = json!({"layer": layer, "width_nm": 250_000, "points": [p(10., 30.), p(15., 35.)], "corner_radius_nm": MM, "remove_loops": true, "round_joints": true});
+        let reply = run(&mut s, ADD_TRACKS, params).unwrap();
+        assert_eq!((&reply["arc_ids"], &reply["reduced_corners"]), (&json!([]), &json!([])), "{case}");
+        assert_eq!(view(&s).tracks().iter().find(|kept| kept.id == track.id), Some(&Track { locked: case == "locked", ..track }), "{case}");
+    }
+    let (mut s, layer) = bent_track();
+    for (radius, loops) in [(Some(MM), false), (None, true)] {
+        let mut params = json!({"layer": layer, "points": [p(0., 30.), p(5., 30.)], "remove_loops": loops, "round_joints": true});
+        if let Some(radius) = radius {
+            params["corner_radius_nm"] = json!(radius);
+        }
+        assert!(run(&mut s, ADD_TRACKS, params).unwrap_err().to_string().contains("round_joints needs"));
+    }
+}
+
 /// Every corner becomes an arc of the requested radius in the same undo step, exactly where
 /// rounding the finished route would put it.
 #[test]

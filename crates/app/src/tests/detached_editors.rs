@@ -103,6 +103,27 @@ fn detached_assistant_uses_the_host_titlebar_policy() {
     }
 }
 
+/// With OS window buttons, detached editors and the Assistant paint no controls of their own and
+/// keep their contents clear of the OS buttons at the narrowest width.
+#[test]
+fn detached_windows_leave_room_for_system_window_buttons() {
+    let (mut h, peers) = many_windows();
+    h.state_mut().integrated_titlebar = true;
+    h.state_mut().system_window_buttons = true;
+    h.run();
+    detach(&mut h);
+    click(&mut h, "Assistant");
+    click(&mut h, "Pop out Assistant");
+    h.run_steps(4);
+    for (id, first) in [(editor_windows::viewport(HostId(1)), "Home"), (ViewportId::from_hash_of("pcbcraft_assistant"), "Assistant")] {
+        let child = peers.borrow()[&id].clone();
+        child.borrow_mut().size = Some(vec2(320.0, 480.0));
+        h.run_steps(4);
+        assert!(!child.borrow().nodes.values().any(|node| node.label() == Some("Close window")), "{first}");
+        assert!(child_rect(&child, first).left() >= 76.0, "{first}");
+    }
+}
+
 /// Named geometry remains window-local even though immediate hosts share the toolkit registry.
 #[test]
 fn ui_automation_lookup_keeps_detached_hosts_separate() {
@@ -2818,7 +2839,7 @@ fn standalone_rule_modal_stays_in_its_detached_source_host() {
     assert_eq!(h.state().rule_dialog_host(), Some(HostId(1)));
     child_rect(&peer, "New class");
     assert!(h.query_by_label("New class").is_none());
-    let at = child_rect(&peer, "Cancel").center();
+    let at = child_rect(&peer, "Close").center();
     child_click_at(&mut h, &peer, at);
     assert!(matches!(h.state().dialog, Dialog::None));
     assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);

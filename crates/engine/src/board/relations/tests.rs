@@ -2078,6 +2078,14 @@ fn a_eco_compat_exact_base_command_contracts() {
             assert!(params.remove("if").is_some());
             assert!(params.remove("then").is_some());
         }
+        // Continue a publisher-note review (#312); the original preview parameters remain unchanged.
+        if name.as_str() == crate::library::sources::PREVIEW_ADOPTION {
+            let params = now["params"].as_object_mut().unwrap();
+            assert_eq!(params.remove("dependentRequired"), Some(json!({"note_offset": ["preview"], "preview": ["note_offset"]})));
+            let props = params["properties"].as_object_mut().unwrap();
+            assert_eq!(props.remove("note_offset"), Some(json!({"type":"integer","minimum":0,"maximum":u32::MAX})));
+            assert_eq!(props.remove("preview"), Some(json!({"type":"string","pattern":"^[0-9a-f]{64}$"})));
+        }
         let props = now["params"]["properties"].as_object_mut().unwrap();
         // Optional choices for pins that land on other pins or on another net (#967).
         if let Some(connect_pins) = props.remove("connect_pins") {
@@ -2098,6 +2106,7 @@ fn a_eco_compat_exact_base_command_contracts() {
                 assert_eq!(props.remove("rotation"), Some(json!({"type":"integer","minimum":0,"maximum":359})));
                 assert_eq!(props.remove("side"), Some(json!({"type":"string","enum":["front","back"]})));
             }
+
             // Composed pin-number column list and optional separator (#916).
             crate::library::sources::PREVIEW_PIN_TABLE => {
                 // Optional captured symbol for the pin-table re-import difference preview.
@@ -2131,6 +2140,7 @@ fn a_eco_compat_exact_base_command_contracts() {
                 assert!(props.remove("paste").is_some());
             }
             update::PREVIEW_UPDATE => {
+                assert_eq!(props.remove("relink_by_designator"), Some(json!({"type": "boolean"})));
                 assert!(props.remove("remap_choices").is_some());
                 assert!(props.remove("exclude_changes").is_some());
             }
@@ -2152,11 +2162,18 @@ fn a_eco_compat_exact_base_command_contracts() {
                 now["params"]["required"] = json!(["netlist"]);
             }
             board::track::ADD_TRACKS => {
-                for flag in ["remove_loops", "remove_vias", "dry_run"] {
+                for flag in ["remove_loops", "remove_vias", "dry_run", "round_joints"] {
                     assert_eq!(props.remove(flag), Some(json!({"type": "boolean"})), "{flag}");
                 }
                 // The optional corner radius of a new route (#910).
                 assert_eq!(props.remove("corner_radius_nm"), Some(json!({"type": "integer", "minimum": 1, "maximum": 100_000_000})));
+            }
+            board::route::PLAN_ROUTE => {
+                assert_eq!(props.remove("replacements"), Some(board::track::replacements::schema()));
+                assert_eq!(props.remove("via_moves"), Some(board::track::replacements::via_moves_schema()));
+                // Optional recorded pointer samples for trace-mode routing; shares the `previous`
+                // path schema, and omission keeps ordinary walkaround/shove planning.
+                assert_eq!(props.remove("trace"), props.get("previous").cloned(), "{name}");
             }
             board::clipboard::COPY | board::clipboard::CUT | board::clipboard::DELETE | board::movement::MOVE_ITEMS => {
                 assert!(props["items"]["properties"].as_object_mut().unwrap().remove("arcs").is_some());
@@ -2175,10 +2192,13 @@ fn a_eco_compat_exact_base_command_contracts() {
                 assert_eq!(definitions.pop(), Some(json!("capacitor-1206")));
                 assert_eq!(definitions.pop(), Some(json!("capacitor-0805")));
             }
-            // Optional report paging (#276), drill-spacing (#906), solder mask sliver (#1217),
-            // per-hole-kind drill range, and fabrication profile (#1282) inputs; every other check
-            // field is unchanged.
+            // Optional report filters, paging (#276), drill-spacing (#906), solder mask sliver
+            // (#1217), per-hole-kind drill range, and fabrication profile (#1282) inputs; every
+            // other check field is unchanged.
             crate::board::drc::CHECK_DESIGN => {
+                assert_eq!(props.remove("severities"), Some(json!({"type":"array","items":{"type":"string","enum":["error","warning"]}})));
+                assert_eq!(props.remove("kinds"), Some(json!({"type":"array","items":{"type":"string","enum":board::drc::FINDING_KINDS}})));
+                assert_eq!(props.remove("nets"), Some(json!({"type":"array","items":board::drc::net_schema()})));
                 let profile = crate::board::drc::capability::profile_schema();
                 assert_eq!(props.remove("fabrication_profile"), Some(crate::command_api::contract_of(&profile)));
                 for field in ["offset", "after", "limit", "fingerprint", "hole_to_hole_nm", "hole_to_copper_nm", "min_mask_sliver_nm"] {
@@ -2202,6 +2222,8 @@ fn a_eco_compat_exact_base_command_contracts() {
             }
             board::fabrication::EXPORT_FABRICATION => {
                 assert!(props.remove("variant").is_some());
+                // Optional paste without the parts a build leaves off (#84).
+                assert_eq!(props.remove("skip_unfitted_paste"), Some(json!({"type": "boolean"})));
                 assert!(props.remove("recipe").is_some());
                 // The optional archive reply (#1726).
                 assert_eq!(props.remove("format"), Some(json!({"type": "string", "enum": ["zip"]})));
@@ -2213,6 +2235,14 @@ fn a_eco_compat_exact_base_command_contracts() {
                 let params = now["params"].as_object_mut().unwrap();
                 assert_eq!(params.remove("if"), Some(json!({"required": ["recipe"]})));
                 assert_eq!(params.remove("then"), Some(json!({"properties": {"configuration": {"type": "null"}}})));
+                assert_eq!(
+                    params.remove("allOf"),
+                    Some(json!([{
+                        "if": {"properties": {"neutral_net_names": {"const": true}}, "required": ["neutral_net_names"]},
+                        "then": {"properties": {"recipe": false}}
+                    }]))
+                );
+                assert!(params["properties"].as_object_mut().unwrap().remove("neutral_net_names").is_some());
             }
             // The saved export settings take the same optional test netlist switch (#1425).
             crate::SET_OUTPUT_RECIPE => {
@@ -2298,9 +2328,13 @@ fn a_eco_compat_exact_base_command_contracts() {
                 assert_eq!(props.remove("keep_wires"), Some(json!({"type": "boolean", "default": false})), "{name}");
             }
             // Schematic moves reporting net changes (#963): optional `dry_run`, and every list of
-            // the moved `items` optional. Nothing else changes.
+            // the moved `items` optional.
             crate::MOVE_ITEMS | crate::MIRROR_ITEMS | crate::MOVE_SYMBOL | crate::ROTATE_SYMBOL | crate::MIRROR_SYMBOL => {
                 assert_eq!(props.remove("dry_run"), Some(json!({"type": "boolean"})), "{name}");
+                // Optional turn direction (#2131); omission keeps the counterclockwise turn.
+                if name == crate::ROTATE_SYMBOL {
+                    assert_eq!(props.remove("clockwise"), Some(json!({"type": "boolean"})), "{name}");
+                }
                 if let Some(items) = props.get_mut("items") {
                     let items = items.as_object_mut().unwrap();
                     assert_eq!(items.insert("required".into(), json!(["symbols", "wires"])), None, "{name}");
@@ -2399,17 +2433,16 @@ fn a_eco_compat_exact_base_command_contracts() {
             crate::ADD_VIA | crate::ADD_VIA_ARRAY => {
                 assert_eq!(props.remove("span"), Some(board::via_span::schema(false)), "{name}");
             }
-            // Optional recorded pointer samples for trace-mode routing; shares the `previous`
-            // path schema, and omission keeps ordinary walkaround/shove planning.
-            board::route::PLAN_ROUTE => {
-                assert_eq!(props.remove("trace"), props.get("previous").cloned(), "{name}");
-            }
             // Sheet pins that land on another net ask first, as part pins do (#1903).
             crate::hierarchy::MOVE_SHEET | crate::hierarchy::RESIZE_SHEET => {
                 assert_eq!(props.remove("join_nets"), Some(json!({"type": "boolean"})), "{name}");
             }
             // Optional label facing (#2066); omission keeps the direction's default facing.
             crate::hierarchy::ADD_LABEL | crate::hierarchy::EDIT_LABEL => {
+                // Optional route cleanup when an edit moves the label (#2123).
+                if name.as_str() == crate::hierarchy::EDIT_LABEL {
+                    assert_eq!(props.remove("auto_heal"), Some(json!({"type": "boolean", "default": true})));
+                }
                 assert_eq!(props.remove("orientation"), Some(json!({"type":"string", "enum":["right", "down", "left", "up"]})), "{name}");
             }
             // Optional DC trial supply (#1270) has the same quantity schema as the drop limit.
@@ -2422,8 +2455,10 @@ fn a_eco_compat_exact_base_command_contracts() {
     }
 }
 
-/// Drop the optional `graphics` (#46), `buses` and `bus_entries` (#1901) lists from every
-/// schematic selection schema in a contract, so selecting drawings and buses shows as no drift
+/// Drop the optional `graphics` (#46), `buses` and `bus_entries` (#1901), `sheets` (#2113) and
+/// `hierarchical_labels` and `sheet_pins` (#2123) lists from every schematic selection schema in
+/// a contract, so selecting drawings, buses, sheet symbols, hierarchical labels and sheet pins
+/// shows as no drift
 /// while any other selection change still does.
 fn without_graphics(value: &mut Value) {
     match value {
@@ -2436,6 +2471,11 @@ fn without_graphics(value: &mut Value) {
                 // Optional bus and bus entry lists of the shared selection (#1901).
                 selection.remove("buses");
                 selection.remove("bus_entries");
+                // Optional sheet symbol list of the shared selection (#2113).
+                selection.remove("sheets");
+                // Optional hierarchical label and sheet pin lists of the shared selection (#2123).
+                selection.remove("hierarchical_labels");
+                selection.remove("sheet_pins");
             }
             map.values_mut().for_each(without_graphics);
         }

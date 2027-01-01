@@ -81,7 +81,7 @@ fn the_file_menu_exports_the_board_assembly() {
     let points: Vec<_> = [(0, 0), (20, 0), (20, 10), (0, 10)].iter().map(|(x, y)| json!({"x_nm": x * 1_000_000, "y_nm": y * 1_000_000})).collect();
     apply(&mut h, pcbcraft_engine::board::drawing::ADD_DRAWING, json!({"layer": outline, "points": points, "closed": true, "stroke_nm": 250_000}));
     let options = step_export::Options { origin_nm: [1_000_000, -2_000_000, 500_000], ..Default::default() };
-    let bytes = expected(&h, options);
+    let bytes = expected(&h, options.clone());
 
     click(&mut h, "File");
     click_handle(&mut h, "file:export_step");
@@ -96,6 +96,24 @@ fn the_file_menu_exports_the_board_assembly() {
     h.state_mut().fabrication_exports.complete_captured(Ok(crate::board_outputs::Outcome::Saved(name.into()))).unwrap();
     h.run();
     assert!(h.query_by_label("Saved STEP assembly").is_some(), "the status bar names the saved file");
+}
+
+#[test]
+fn step_export_chooses_a_named_variant() {
+    let (mut h, _) = harness_with_unbound_parts();
+    let id = "11110000-0000-4000-8000-000000000001";
+    apply(&mut h, "project.create_variant", json!({"variant": id, "name": "Lite"}));
+    apply(&mut h, "project.set_variant_population", json!({"variant": id, "population": {"component-8": false, "component-25": false}}));
+    let bytes = expected(&h, step_export::Options { variant: Some("Lite".into()), ..Default::default() });
+    assert!(bytes != expected(&h, step_export::Options::default()));
+    click(&mut h, "File");
+    click_handle(&mut h, "file:export_step");
+    click_handle(&mut h, "dialog:step_export:variant");
+    click_handle(&mut h, "dialog:step_export:variant:Lite");
+    click_handle(&mut h, "dialog:step_export:ok");
+    finish_export(&mut h);
+    let (_, saved) = h.state_mut().fabrication_exports.captured_file.take().unwrap();
+    assert!(saved == bytes);
 }
 
 /// Open the bundled dual-LED example with a declared thickness and one embedded model asset

@@ -370,6 +370,8 @@ fn route_planning_uses_the_same_exception() {
             mode: Default::default(),
             merge_same_net: false,
             fixed: Vec::new(),
+            replacements: Vec::new(),
+            via_moves: Vec::new(),
             head,
             target,
             layer: copper_layers(&s)[0],

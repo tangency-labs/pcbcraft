@@ -4,7 +4,7 @@ use egui::{Align, Frame, Label, Layout, Margin, RichText, Sense, Ui, UiBuilder, 
 
 use crate::{fonts, theme::Tokens, titlebar};
 
-pub use crate::titlebar::resize_window_edges;
+pub use crate::titlebar::{resize_window_edges, set_system_window_buttons};
 
 const BRAND_SVG: &[u8] = include_bytes!("../../../assets/branding/pcbcraft.svg");
 
@@ -28,6 +28,7 @@ pub fn app_bar_ink(ui: &Ui) -> Option<crate::theme::AppBarInk> {
 /// Pass the project name and whether it has unsaved edits, or `None` for the empty workspace.
 /// `home` draws beside the brand, before the separator, and stays at compact widths.
 /// An integrated title bar adds desktop controls; the brand, project title and free space move the window.
+/// Where the OS draws the window buttons ([`set_system_window_buttons`]), the contents start after them.
 /// `actions_enabled` gates Home, file/history actions and utilities, leaving native controls usable.
 /// Call [`resize_window_edges`] after dialogs to keep native interactions above their backdrop.
 /// The utility callback gets the full bar width to decide which controls fit.
@@ -72,6 +73,9 @@ pub fn app_bar(
                         }
                     })
                     .ui(ui, |ui| {
+                        if integrated {
+                            titlebar::skip_system_buttons(ui);
+                        }
                         let bar_width = ui.available_width();
                         let compact = bar_width < 380.0;
                         if compact {
@@ -292,7 +296,7 @@ pub fn resizable_dialog(ctx: &egui::Context, id: &str, title: &str, size: Dialog
 /// `limits.default` at first, kept between `limits.min` and `max`, which wins when the window is
 /// smaller than the minimum. A size the user chose is remembered even while a small window
 /// shows less of it, and dragging continues from the size that is shown.
-fn resized_body(ui: &Ui, limits: DialogSize, growth: egui::Vec2, max: egui::Vec2) -> egui::Vec2 {
+pub(crate) fn resized_body(ui: &Ui, limits: DialogSize, growth: egui::Vec2, max: egui::Vec2) -> egui::Vec2 {
     let key = ui.make_persistent_id("dialog_body_size");
     let chosen = ui.data(|data| data.get_temp::<egui::Vec2>(key)).unwrap_or(limits.default);
     let shown = chosen.max(limits.min).min(max);

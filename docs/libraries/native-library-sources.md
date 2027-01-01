@@ -117,6 +117,29 @@ registration is saved in personal settings and reloaded in the background at
 startup. **Refresh** rereads the selected folder; **Relocate** chooses its new
 location. Missing sources remain listed with their names and errors.
 
+If a registered folder cannot be read during **Refresh** or **Relocate**, for
+example while a network share is offline or access is denied, or its content
+no longer loads as a library, the library stays
+as it was last loaded in this session: its items can still be searched,
+previewed and placed, and the source shows the error followed by **Showing the
+library as last loaded. Refresh to try again.** The project and its Undo history
+are not changed. **Refresh** after the folder returns loads its current content
+and clears the error; **Relocate** points the source at its new location.
+The last loaded copy is read-only. You cannot publish to it, delete its items
+or delete the library until a refresh or relocation succeeds. Restoring the
+folder alone is not enough. A refused or discarded retry keeps the notice,
+even if another library changed during the read.
+
+If a publication or 3D model import was interrupted, you can still verify
+files that already match the captured revision exactly. Verification cannot
+create missing files while the last loaded copy is read-only. Refresh the
+folder successfully, then retry to finish the same revision.
+
+A live `library.load_source` that replaces the entry under the same source ID
+does not inherit the old warning or the restriction. A reader that disconnects
+before reporting a result still withdraws the source unless it was already
+showing its last loaded copy. A folder missing at startup has no copy to show.
+
 On desktop, choosing an empty folder in **Add library** offers **Create a library
 here** instead of an error: the **New library** form opens with that folder
 shown, its name prefilled from the folder name. Enter the library name, portable
@@ -565,7 +588,7 @@ for the chosen `instances` (a nonempty list of distinct `component-N` IDs;
 Use the `expected_revision` from project inspection. The result lists the exact
 old and new pins, candidate digest, changed text and whether the drawing changed
 (`drawing_changed`) per instance without making an edit. Pass the returned `preview` token with the same parameters to
-`library.apply_adoption` in the same session. Another successful preview, an
+`library.apply_adoption` in the same session. Starting a different review, an
 intervening project edit (including Undo), adoption of new saved project
 metadata, or a source change requires a new preview. A different selection also
 requires its own preview. If apply refuses a stale preview, get a new preview
@@ -598,6 +621,60 @@ footprint updates, changed pin connections or names (in a plain symbol or a part
 redrawn symbol) and changed package maps are not adopted by these commands. A conflict, unresolved
 candidate or ineligible selection refuses the entire batch; there is no fallback
 to a different revision.
+
+A source can supply an immutable note for a revision with both the `.pcrelease.json` suffix
+and the [`pcbcraft-library-release/1` format](../schemas/library-release-v1.schema.json).
+An ordinary native record remains valid with that filename suffix. The wrapper in the item's
+normal directory contains the native record's UTF-8 text and `{reason, note}`. The native reader
+still validates the enclosed item. Notes are one line of 1–1,024 Unicode scalars: no controls,
+line or paragraph separators, or leading or trailing whitespace or U+FEFF. Changing the reason
+or note at the same source address conflicts just like changing native content.
+A project's own copy of a revision carries no note, so it matches a source record with the
+same content whatever note that record has. Notes are always read from the registered source
+record, so a revision the project already pins still shows its publisher's note. Project-scoped
+KiCad-imported revisions update only from the project's own saved copies and never take notes
+from a registered source.
+Updates shows the publisher's notes oldest first, from just after the placed revision through
+the proposed revision. Each note names its revision. Only loaded, unambiguous records with notes
+are listed. A compatibility refusal includes the proposed revision's note beside the reason.
+If the whole selection fails a pin or save check, the refusal lists notes by target, once per
+noted revision. Live and headless commands include the first 1,024 such notes and say how many
+were omitted. Preview smaller selections to read the remaining notes, or use the desktop Updates
+pane for the full list. A refusal does not create a review to page through.
+
+Preview and Apply return a zero-based `history` index on each change row into the report's
+shared `publisher_notes` arrays (no per-row copy of the note). Instances sharing a target share
+one history; read entries with `revision` greater than that row's `from.revision`, where the
+target's own note (if present) is the entry with `revision == to.revision`. The desktop shows up
+to eight changes per page and eight notes at a time per row, with controls to read the rest.
+
+Live and headless commands return up to 1,024 `publisher_notes` entries across all histories
+per reply, including target notes. For a longer review, **before applying**, repeat
+`library.preview_adoption` with the same `instances` and `expected_revision`, supplying both the
+returned `preview` token and `note_offset` set to `next_note_offset`. Append entries to the
+corresponding history by index, including when a page has an empty array for that history. Stop
+when `next_note_offset` is absent. Pages keep the same review token and check the complete
+history, not just the visible entries. Paged previews include `note_offset` and `note_count`
+(total shared entries). Start over if the review becomes stale.
+
+Apply takes the original selection, revision and token without `note_offset`. If the history fits
+in one page, Apply returns it in full. Otherwise, Apply reports `note_count` and `target_note_count`
+(distinct adopted revisions with a note) and returns only the first 1,024 target notes in preview
+traversal order, in their original history slots. Keep the preview pages for skipped revisions
+and any remaining targets: Apply consumes the token. The usual live reply limit still applies to
+the complete frame, including change rows and warnings.
+
+The notes are the publisher's statements, not evidence that the checker was run. The
+checker-gated authoring path and reporting are not part of this source slice.
+**Save Library Copy** still saves the draft without running publication checks.
+
+**Format compatibility:** Sources that publish only ordinary native records keep the same
+cached Git snapshots and history digests as earlier builds. Once a Git registration caches a
+snapshot containing a `pcbcraft-library-release/1` record, older builds that do not support
+release records refuse to reopen or refresh that cached snapshot rather than discarding records
+or resetting history; the refusal leaves the cache and placed project items untouched. Keep a
+compatible build to preserve that registration's saved revision history, or disconnect it if
+rolling back to an older build with a plain-native branch.
 
 ## Lifecycle assertions
 
@@ -695,6 +772,11 @@ relative-path map as `library.load_source`), an optional footprint authoring
 writes no file, changes no project, source registration or history, and runs in
 read-only headless MCP sessions with either `inspect` setting. Live editor MCP
 and the in-app Assistant do not offer the synchronous command.
+
+For a `.pcrelease.json` release record, the checker reads the enclosed symbol,
+footprint or part and reports findings against the original file path. An invalid
+reason or note is a file error, not a clean report. When the enclosed part still
+declares its address, `library.resolve_part` can report that error too.
 
 In the desktop **Parts Library**, open **Manage**, select a registered native
 folder, and choose **Check library**. The report lists the rule, exact item and
@@ -1016,7 +1098,9 @@ remain available; publishing and native library creation are desktop-only.
 GUI source loading and MCP use the same validated catalog transaction. Native
 folder reads and desktop bundle parsing run on a single background worker;
 MCP supplies already transported UTF-8 document text rather than asking the
-engine to read a path.
+engine to read a path. A headless session can instead start with library folders,
+including their 3D model files: see
+[loading library folders](../automation/headless-mcp.md#load-library-folders).
 
 | Command | Parameters and result |
 | --- | --- |
@@ -1226,7 +1310,9 @@ save the model, so follow it up as below rather than assuming nothing changed.
 Without `wait`, poll `inspect_editor` until `library_editors.publication.busy`
 is false, then read `library_editors.notice`.
 While it is unconfirmed, `app.library_verify_model_import` (no parameters)
-verifies it: it writes or confirms that same captured revision, never another.
+verifies that same captured revision. It can write missing files only after
+the destination has loaded successfully. A failed refresh allows confirmation
+of existing files only.
 In the desktop app, **New › 3D model** becomes **Verify unconfirmed 3D model
 import** for this, and **Review edits** in the close prompt runs it too when no
 part or library document is unsaved. Importing the captured request again (same
@@ -1336,7 +1422,8 @@ Pass `wait: true` with it to have the reply wait for the reload instead: the
 usual reply then also carries `library_source` with the `source`, its `name`,
 `state: "available"` and its `symbols`, `footprints`, `models` and `parts`
 counts plus the number of `problems`, or the command fails (code `unavailable`)
-with the source's load error. `wait` applies only to `refresh` of a local folder
+with the source's load error. While the library stays in use as last loaded, that
+error ends with the note the source row shows. `wait` applies only to `refresh` of a local folder
 registered on this desktop, which never opens a picker; it is refused before
 anything starts for other actions, including `git` and `cancel_git`, and for a
 Git connection, whose refresh can be cancelled and keep its old snapshot. The editor holds such a
