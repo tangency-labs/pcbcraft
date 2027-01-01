@@ -20,19 +20,26 @@ The import needs the desktop app and a writable folder library to import into.
 **New library…** in the window makes one.
 
 1. In **Parts Library**, open **Share › Import** and choose **From KiCad…**.
-2. Click **Choose…** and pick a **Library file (.kicad_sym)** or a **Library
-   folder (.kicad_symdir)**. Picking a file inside a `.kicad_symdir` folder opens
-   the whole folder.
+2. Click **Choose…** and pick a **Library file (.kicad_sym)** or a **Folder of
+   libraries**, such as KiCad's own `symbols` folder. A folder lists the
+   libraries in it: search by name and click one to open it, or press
+   <kbd>Enter</kbd>. **Libraries | Symbols** at the top goes back to the list and
+   keeps your selection until you open another library. Libraries in subfolders
+   aren't listed. A `.kicad_symdir` folder is one library and opens directly, also
+   when you pick a file inside it.
 3. Search by name, description, keywords or footprint. Every word you type must
    match. Click a row, or press <kbd>↑</kbd> and <kbd>↓</kbd>, to see the symbol
    in the preview. This doesn't select it.
-4. Tick the symbols to import, or click **Select all** for all listed ones. With
-   the keyboard outside the search field, <kbd>Space</kbd> ticks the previewed
-   symbol and <kbd>Ctrl</kbd>+<kbd>A</kbd> all listed ones. One import takes at
+4. Tick the symbols to import, or click **Select all** for all listed ones. After
+   a click on a row, <kbd>Space</kbd> ticks the previewed symbol and
+   <kbd>Ctrl</kbd>+<kbd>A</kbd> all listed ones; they do nothing here while the
+   search field or a button has the keyboard. One import takes at
    most 500 symbols.
 5. Choose the library under **Into**. Imported symbols take its license, shown
    beside it, so pick a library whose license fits the KiCad library's.
-6. Check the **Status** column, then click **Import**. The window stays open;
+6. Check the **Status** column, then click **Import**. The line below the table
+   counts the symbols being written. Hundreds of large ones can take a minute or
+   more, and closing the window doesn't stop them. The window stays open;
    **Show in Parts Library** goes to the first imported symbol.
 
 ![The Import from KiCad window with a library open, three symbols selected and the preview of one of them.](../book/images/import-from-kicad.png)

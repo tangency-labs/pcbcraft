@@ -1626,10 +1626,10 @@ mod live {
         WindowCommand {
             id: "app.library_open_kicad_import",
             title: "Open Import from KiCad",
-            summary: "Open the Import from KiCad window to browse a KiCad symbol library, preview its symbols and import chosen ones into a writable native library. With a path the library is read at once; without one the window opens empty. Its controls are ui.handles targets named kicad_symbol_import:*.",
+            summary: "Open the Import from KiCad window to browse a KiCad symbol library, preview its symbols and import chosen ones into a writable native library. With a path the library is read at once, or the libraries of an ordinary folder are listed to choose from; without one the window opens empty. Its controls are ui.handles targets named kicad_symbol_import:*.",
             params: &[Param {
                 name: "path",
-                summary: "Absolute path of a .kicad_sym file or .kicad_symdir folder; a .kicad_sym file inside a .kicad_symdir folder selects the whole folder",
+                summary: "Absolute path of a .kicad_sym file, a .kicad_symdir folder or a folder holding such libraries; a .kicad_sym file inside a .kicad_symdir folder selects the whole library",
                 required: false,
                 kind: Kind::Path,
             }],

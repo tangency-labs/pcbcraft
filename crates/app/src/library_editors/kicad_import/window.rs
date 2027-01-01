@@ -1,6 +1,6 @@
 //! The **Import from KiCad…** window over [`State`]: Parts Library › Share › Import.
 
-use super::{Opened, Preview, Show, State, Status, Target, is_symbol_library};
+use super::{Found, Preview, Show, State, Status, Target, is_symbol_library};
 use crate::{Dialog, PcbApp};
 use egui::{Context, Key, Modifiers, Ui};
 use pcbcraft_chrome::{MenuItem, Tokens, controls, properties, symbol_import as chrome};
@@ -19,17 +19,19 @@ struct Asked {
     pick: Option<bool>,
     new_library: bool,
     reveal: bool,
+    /// Open the folder's current library.
+    open_listed: bool,
 }
 
 impl PcbApp {
-    /// Open the **Import from KiCad…** window, empty or reading the library at `path`
+    /// Open the **Import from KiCad…** window, empty or reading the library or folder at `path`
     /// (`app.library_open_kicad_import`). Refuses while another dialog is open.
     pub(crate) fn open_kicad_import(&mut self, ctx: &Context, path: Option<PathBuf>) -> Result<(), String> {
         if !matches!(self.dialog, Dialog::None) || self.library_editors.publisher.kicad_window.is_some() {
             return Err("Close the open dialog first.".into());
         }
-        if path.as_ref().is_some_and(|path| !is_symbol_library(path)) {
-            return Err("Choose a .kicad_sym file or a .kicad_symdir folder.".into());
+        if path.as_ref().is_some_and(|path| !is_symbol_library(path) && !path.is_dir()) {
+            return Err("Choose a .kicad_sym file, a .kicad_symdir folder or a folder with such libraries.".into());
         }
         let mut state = Box::new(State::new(self.preferred_library_source().unwrap_or_default()));
         if let Some(path) = path {
@@ -72,9 +74,13 @@ impl PcbApp {
         state.target(target, |target| super::remembered(libraries, target));
         self.take_kicad_result(&mut state);
         state.update(ctx);
-        let unconfirmed = self.library_editors.publisher.recovery.is_some();
         let importing = state.importing.is_some();
+        // A running import keeps the symbol it is writing for recovery; that isn't a problem yet.
+        let unconfirmed = !importing && self.library_editors.publisher.recovery.is_some();
+        let progress = state.importing.as_ref().map(|import| import.progress(self.library_editors.publisher.kicad_progress));
         let count = state.importable().len();
+        // Symbols out of sight aren't imported.
+        let count = if state.browsing { 0 } else { count };
         let primary = match (importing, unconfirmed, count) {
             (true, ..) => "Importing…".to_owned(),
             (_, true, _) => "Verify".to_owned(),
@@ -111,8 +117,15 @@ impl PcbApp {
             |ui| {
                 egui::Frame::new().inner_margin(t.space_16).show(ui, |ui| {
                     ui.spacing_mut().item_spacing = egui::vec2(t.space_8, t.space_8);
-                    header(ui, &state, &mut asked);
+                    header(ui, &mut state, &mut asked);
                     ui.add_enabled_ui(!importing, |ui| {
+                        if state.browsing {
+                            let height = (ui.available_height() - 2. * (t.control_height + t.space_8)).max(t.control_height * 4.);
+                            let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), height), egui::Sense::hover());
+                            let mut pane = ui.new_child(egui::UiBuilder::new().id_salt("kicad_libraries").max_rect(rect));
+                            libraries_pane(&mut pane, &mut state, &mut asked);
+                            return destination(ui, &mut state, &writable, license.as_deref(), &mut asked);
+                        }
                         filter(ui, &mut state);
                         keys(ui, &mut state);
                         state.list();
@@ -130,7 +143,7 @@ impl PcbApp {
                         state.compact = compact;
                         destination(ui, &mut state, &writable, license.as_deref(), &mut asked);
                     });
-                    footer_line(ui, &state, unconfirmed, &mut asked);
+                    footer_line(ui, &state, unconfirmed, progress.as_deref(), &mut asked);
                 });
             },
         );
@@ -152,6 +165,12 @@ impl PcbApp {
         {
             state.error = Some(error);
         }
+        if asked.open_listed
+            && let Some(path) = state.folder.as_ref().and_then(|folder| folder.library())
+            && let Err(error) = state.open(ctx, path)
+        {
+            state.error = Some(error);
+        }
         if action.primary
             && let Err(error) = self.start_window_import(ctx, &mut state, unconfirmed)
         {
@@ -164,21 +183,24 @@ impl PcbApp {
     /// import left unconfirmed. The publication worker gets the library the window shows.
     fn start_window_import(&mut self, ctx: &Context, state: &mut State, unconfirmed: bool) -> Result<(), String> {
         let verifying = unconfirmed && self.verify_kicad_symbols(ctx)?;
+        let mut count = 1;
         if !verifying {
             let choices = state.importable();
+            count = choices.len();
             let Some(opened) = state.opened.clone().filter(|_| !choices.is_empty()) else { return Ok(()) };
             self.start_kicad_import(ctx, state.into.clone(), choices, false, move || Ok(opened))?;
             self.library_editors.publisher.kicad_into = Some(state.into.clone());
         }
         state.error = None;
         state.notice = None;
-        state.importing = Some(super::Import { job: self.library_editors.publisher.kicad_job, source: state.into.clone(), verifying });
+        state.forget_failures();
+        state.importing = Some(super::Import { job: self.library_editors.publisher.kicad_job, source: state.into.clone(), count, verifying });
         Ok(())
     }
 
     /// Take the outcome of the import this window started, once its worker is done: the summary
     /// where there is one, otherwise the notice that says what went wrong or was verified.
-    fn take_kicad_result(&self, state: &mut State) {
+    pub(super) fn take_kicad_result(&self, state: &mut State) {
         let publisher = &self.library_editors.publisher;
         if publisher.busy() {
             return;
@@ -188,7 +210,14 @@ impl PcbApp {
             return;
         }
         match publisher.kicad_import.as_ref().and_then(|summary| summary["symbols"].as_array()) {
-            Some(symbols) => state.finish_import(import.source, symbols),
+            Some(symbols) => {
+                state.finish_import(import.source, symbols);
+                if let Some(warning) = &publisher.kicad_refresh_error {
+                    // The Parts Library doesn't have the symbols yet, so there is nothing to show in it.
+                    state.saved = None;
+                    state.error = Some(warning.clone());
+                }
+            }
             None if import.verifying => state.notice = self.library_editors.notice.clone(),
             None => state.error = self.library_editors.notice.clone(),
         }
@@ -218,47 +247,62 @@ impl State {
         self.into = source;
     }
 
-    /// Ask for a library file or folder and read it, all on a worker. Cancelling keeps the open one.
+    /// Ask for a library file or a folder and read it, all on a worker. Cancelling keeps what is open.
     fn pick(&mut self, ctx: &Context, folder: bool) -> Result<(), String> {
         let picker = crate::native_picker::NativePicker::start(ctx);
-        let start = self.opened.as_ref().and_then(|opened| opened.path.parent().map(PathBuf::from));
+        let listed = self.folder.as_ref().map(|folder| folder.path.clone());
+        let start = listed.or_else(|| self.opened.as_ref().and_then(|opened| opened.path.parent().map(PathBuf::from)));
         self.start_opening(ctx, move || {
             let mut dialog = rfd::FileDialog::new();
             if let Some(start) = start {
                 dialog = dialog.set_directory(start);
             }
             let path = if folder {
-                dialog.set_title("Open a KiCad symbol library folder (.kicad_symdir)").pick_folder()
+                dialog.set_title("Open a folder with KiCad symbol libraries").pick_folder()
             } else {
                 dialog.set_title("Open a KiCad symbol library").add_filter("KiCad symbol library", &["kicad_sym"]).pick_file()
             };
             drop(picker);
             let Some(path) = path else { return Ok(None) };
-            if !is_symbol_library(&path) {
-                return Err("Choose a .kicad_sym file or a .kicad_symdir folder.".into());
+            if !folder && !is_symbol_library(&path) {
+                return Err("Choose a .kicad_sym file.".into());
             }
-            Opened::read(&path).map(Some)
+            Found::read(&path).map(Some)
         })
     }
 }
 
-/// The opened library and the menu that opens another.
-fn header(ui: &mut Ui, state: &State, asked: &mut Asked) {
+/// What is open, the menu that opens something else, and for a library from a listed folder the
+/// choice between its symbols and the folder's libraries.
+fn header(ui: &mut Ui, state: &mut State, asked: &mut Asked) {
     ui.horizontal(|ui| {
         let idle = state.opening.is_none() && state.importing.is_none();
         pcbcraft_chrome::menu::named_button(ui, idle, "Choose…", &format!("{SCOPE}:source"), |ui| {
-            for (folder, label, key) in [(false, "Library file (.kicad_sym)…", "file"), (true, "Library folder (.kicad_symdir)…", "folder")] {
+            for (folder, label, key) in [(false, "Library file (.kicad_sym)…", "file"), (true, "Folder of libraries…", "folder")] {
                 if MenuItem::new(label).named(&format!("{SCOPE}:source:{key}")).show(ui) {
                     asked.pick = Some(folder);
                 }
             }
         });
         if state.opening.is_some() {
-            ui.label("Reading the KiCad symbol library…");
+            ui.label("Reading…");
             return;
         }
+        if let Some(folder) = &state.folder {
+            if state.opened.is_some() {
+                let options = [(true, "libraries", "Libraries"), (false, "symbols", "Symbols")];
+                ui.add_enabled_ui(idle, |ui| properties::named_tabs(ui, &mut state.browsing, &options, &format!("{SCOPE}:view")));
+            }
+            if state.browsing {
+                let name = folder.path.file_name().unwrap_or_default().to_string_lossy();
+                let text = format!("{name} · {} {}", folder.len(), if folder.len() == 1 { "library" } else { "libraries" });
+                let hover = folder.path.display().to_string();
+                ui.add(egui::Label::new(text).truncate().show_tooltip_when_elided(false)).on_hover_text(hover);
+                return;
+            }
+        }
         let Some(opened) = &state.opened else {
-            ui.label("Choose a KiCad symbol library to import from");
+            ui.label("Choose a KiCad symbol library, or a folder of them");
             return;
         };
         let symbols = opened.library.symbols().len();
@@ -273,6 +317,43 @@ fn header(ui: &mut Ui, state: &State, asked: &mut Asked) {
         }
         let hover = std::iter::once(opened.path.display().to_string()).chain(problems).collect::<Vec<_>>().join("\n");
         ui.add(egui::Label::new(text).truncate().show_tooltip_when_elided(false)).on_hover_text(hover);
+    });
+}
+
+/// The listed folder's libraries with their search field. A click opens one, as Enter does the
+/// current row, which Up and Down move also while searching.
+fn libraries_pane(ui: &mut Ui, state: &mut State, asked: &mut Asked) {
+    let Some(folder) = &mut state.folder else { return };
+    ui.add_enabled_ui(state.opening.is_none(), |ui| {
+        if ui.is_enabled() && !egui::Popup::is_any_open(ui.ctx()) {
+            for (key, forward) in [(Key::ArrowDown, true), (Key::ArrowUp, false)] {
+                if ui.input_mut(|input| input.consume_key(Modifiers::NONE, key)) {
+                    folder.step(forward);
+                }
+            }
+        }
+        let id = egui::Id::unique("kicad_symbol_import_library_search");
+        // Enter in another control, such as Choose…, is that control's.
+        if ui.is_enabled()
+            && ui.memory(|memory| memory.focused()).is_none_or(|focused| focused == id)
+            && !egui::Popup::is_any_open(ui.ctx())
+            && ui.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Enter))
+        {
+            asked.open_listed = true;
+        }
+        let response = controls::search(ui, id, &mut folder.query, "Library name", "Search KiCad libraries");
+        pcbcraft_chrome::automation::publish(ui, &response, format!("{SCOPE}:library_search"));
+        if std::mem::take(&mut state.focus) {
+            response.request_focus();
+        }
+        folder.list();
+        let listed = folder.listed();
+        ui.label(format!("{listed} {} · click one to open it", if listed == 1 { "library" } else { "libraries" }));
+        let reveal = folder.take_reveal();
+        if let Some(index) = chrome::libraries(ui, SCOPE, listed, reveal, "No matching libraries", |index| folder.row(index)) {
+            folder.pick(index);
+            asked.open_listed = true;
+        }
     });
 }
 
@@ -493,8 +574,8 @@ fn destination(ui: &mut Ui, state: &mut State, writable: &[(String, String)], li
     });
 }
 
-/// One line on what the import would do or did; an error takes its place.
-fn footer_line(ui: &mut Ui, state: &State, unconfirmed: bool, asked: &mut Asked) {
+/// One line on what the import would do, does (`progress`) or did; an error takes its place.
+fn footer_line(ui: &mut Ui, state: &State, unconfirmed: bool, progress: Option<&str>, asked: &mut Asked) {
     let t = Tokens::get();
     ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), t.control_height), egui::Layout::left_to_right(egui::Align::Center), |ui| {
         if state.saved.is_some()
@@ -502,9 +583,11 @@ fn footer_line(ui: &mut Ui, state: &State, unconfirmed: bool, asked: &mut Asked)
         {
             asked.reveal = true;
         }
-        let (text, error) = match (&state.error, unconfirmed) {
+        let (text, error) = match (state.error.as_ref().or(state.check_error.as_ref()), unconfirmed) {
             (Some(error), _) => (error.clone(), true),
             (None, true) => ("An earlier library change isn't confirmed. Verify it before importing.".into(), true),
+            (None, false) if let Some(progress) = progress => (progress.to_owned(), false),
+            (None, false) if state.browsing => (String::new(), false),
             (None, false) => (state.notice.clone().unwrap_or_else(|| state.summary()), false),
         };
         let shown = egui::RichText::new(&text);

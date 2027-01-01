@@ -389,6 +389,33 @@ pub fn load_symbol_library(
     Ok((source, root.to_path_buf()))
 }
 
+/// List the KiCad symbol libraries directly in `folder`, by name: its regular `.kicad_sym` files
+/// and its `.kicad_symdir` folders. Symlinks and everything else are skipped, and nothing is
+/// opened. Refuses a folder that can't be read, that holds none, or that holds more than
+/// [`MAX_FILES`](pcbcraft_engine::library::sources::MAX_FILES). Call from a worker.
+pub fn symbol_libraries(folder: &Path) -> Result<Vec<std::path::PathBuf>, String> {
+    use pcbcraft_engine::library::sources::MAX_FILES;
+    let failed = |error: std::io::Error| format!("{}: {error}", folder.display());
+    let mut libraries = Vec::new();
+    for entry in std::fs::read_dir(folder).map_err(failed)? {
+        let entry = entry.map_err(failed)?;
+        let path = entry.path();
+        let Some(extension) = path.extension() else { continue };
+        let kind = entry.file_type().map_err(failed)?;
+        if (extension == "kicad_sym" && kind.is_file()) || (extension == "kicad_symdir" && kind.is_dir()) {
+            if libraries.len() == MAX_FILES {
+                return Err(format!("{}: a folder may hold at most {MAX_FILES} KiCad symbol libraries", folder.display()));
+            }
+            libraries.push(path);
+        }
+    }
+    if libraries.is_empty() {
+        return Err(format!("{}: no KiCad symbol libraries (.kicad_sym or .kicad_symdir) in this folder", folder.display()));
+    }
+    libraries.sort_by_cached_key(|path| (path.file_name().unwrap_or_default().to_string_lossy().to_lowercase(), path.clone()));
+    Ok(libraries)
+}
+
 /// Opens a KiCad symbol library file read-only as the entry itself: a symbolic link isn't
 /// followed (Unix `O_NOFOLLOW`; on Windows the reparse point is opened), so the caller's
 /// regular-file check on the opened file refuses it, and on Unix a pipe or device doesn't make
@@ -420,6 +447,23 @@ mod tests {
     use super::*;
     use pcbcraft_engine::persistence::{decode_packed, encode_documents, encode_packed};
     use sha2::{Digest, Sha256};
+
+    /// A folder lists its libraries by name and nothing else in it; one without any is refused.
+    #[test]
+    fn symbol_libraries_lists_files_and_library_folders_by_name() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(symbol_libraries(dir.path()).unwrap_err().contains("no KiCad symbol libraries"));
+        for file in ["beta.kicad_sym", "Alpha.kicad_sym", "notes.txt", "sym-lib-table"] {
+            std::fs::write(dir.path().join(file), "").unwrap();
+        }
+        for folder in ["gamma.kicad_symdir", "other", "folder.kicad_sym"] {
+            std::fs::create_dir(dir.path().join(folder)).unwrap();
+        }
+        std::fs::write(dir.path().join("other").join("deep.kicad_sym"), "").unwrap();
+        let names: Vec<_> = symbol_libraries(dir.path()).unwrap().iter().map(|path| path.file_name().unwrap().to_str().unwrap().to_owned()).collect();
+        assert_eq!(names, ["Alpha.kicad_sym", "beta.kicad_sym", "gamma.kicad_symdir"]);
+        assert!(symbol_libraries(&dir.path().join("gone")).is_err());
+    }
 
     #[test]
     fn import_progress_reports_stackup_failure_without_paths_or_input_text() {

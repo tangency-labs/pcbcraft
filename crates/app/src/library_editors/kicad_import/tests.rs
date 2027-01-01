@@ -145,7 +145,7 @@ fn a_stale_check_is_discarded() {
     drop(send);
     state.selection.pending = Some((state.question(vec![first]), receive));
     state.take_selection();
-    assert!(state.error.is_some() && state.checked());
+    assert!(state.check_error.is_some() && state.checked());
 }
 
 /// A destination that can't be read shows no earlier status and is read again by the next check,
@@ -172,11 +172,48 @@ fn a_failed_check_forgets_statuses_and_reads_the_destination_again() {
     state.statuses.insert(first, Status::New);
     std::fs::rename(&folder, &away).unwrap();
     check(&mut state);
-    assert!(state.error.is_some() && state.statuses.is_empty() && state.importable().is_empty());
+    assert!(state.check_error.is_some() && state.statuses.is_empty() && state.importable().is_empty());
     std::fs::rename(&away, &folder).unwrap();
     state.choose(second, true).unwrap();
     check(&mut state);
     assert_eq!(state.importable().len(), 2);
+    assert_eq!(state.check_error, None);
+}
+
+/// What an import couldn't write keeps its reason beside the check that finds it still new, so
+/// it can be tried again, until its choice changes or another attempt starts.
+#[test]
+fn a_failed_write_stays_visible_until_it_is_tried_again() {
+    let mut state = opened(KICAD_SYMBOLS);
+    let (first, second) = (position(&state, "R_TEST"), position(&state, "R_TEST_1K"));
+    let target = Target { source: "a".into(), path: "nowhere".into(), library: "a".into(), generation: Some(1) };
+    state.target(Some(target.clone()), |_| BTreeMap::new());
+    let fail = |state: &mut State| {
+        for position in [first, second] {
+            state.choose(position, true).unwrap();
+        }
+        let entry = |name: &str| json!({"name":name,"id":"x","status":"not_written","reason":"locked"});
+        state.finish_import("a".into(), &[entry("R_TEST"), entry("R_TEST_1K")]);
+        assert!(!state.checked(), "the destination is checked again");
+        state.selection.answered = Some(state.question(vec![first, second]));
+        state.statuses = BTreeMap::from([(first, Status::New), (second, Status::New)]);
+    };
+    fail(&mut state);
+    assert_eq!(state.status(first), Some(Status::NotWritten("locked".into())));
+    assert!(state.summary().ends_with("2 not written"), "{}", state.summary());
+    assert_eq!(state.importable().len(), 2);
+    state.choose(first, false).unwrap();
+    state.choose(first, true).unwrap();
+    assert_eq!(state.status(first), Some(Status::New));
+    assert!(state.status(second).unwrap().failed());
+    state.forget_failures();
+    assert_eq!(state.status(second), Some(Status::New));
+
+    // An error of one destination says nothing about another.
+    state.check_failed("unreadable".into());
+    state.error = Some("not a library".into());
+    state.target(Some(Target { source: "b".into(), ..target }), |_| BTreeMap::new());
+    assert!(state.check_error.is_none() && state.error.is_some());
 }
 
 /// Going to another destination and back asks again rather than trusting the earlier answer.
@@ -226,6 +263,11 @@ fn handles(h: &mut Harness<'_, PcbApp>, prefix: &str) -> Vec<String> {
 
 /// Click a control by its live target, as an MCP client does.
 fn click(h: &mut Harness<'_, PcbApp>, handle: &str) {
+    click_watching(h, handle, |_| {});
+}
+
+/// [`click`] that shows `watch` every frame it takes.
+fn click_watching(h: &mut Harness<'_, PcbApp>, handle: &str, mut watch: impl FnMut(&Harness<'_, PcbApp>)) {
     let ctx = h.ctx.clone();
     // A menu or a changed row publishes its targets some frames after it was asked for.
     let mut shown = false;
@@ -247,6 +289,7 @@ fn click(h: &mut Harness<'_, PcbApp>, handle: &str) {
         h.state_mut().automation_input(&ctx, &mut raw);
         *h.input_mut() = raw;
         h.step();
+        watch(h);
         let status = h.state_mut().automation_command(&ctx, "ui.inspect", &json!({})).unwrap();
         if status["operation"]["state"] != "pending" {
             assert_eq!(status["operation"]["state"], "completed", "{handle}: {status}");
@@ -256,6 +299,7 @@ fn click(h: &mut Harness<'_, PcbApp>, handle: &str) {
     panic!("click did not complete: {handle}");
 }
 
+/// The open window's state; panics when another dialog or none is open.
 fn state<'a>(h: &'a Harness<'_, PcbApp>) -> &'a State {
     let Dialog::KicadSymbolImport(state) = &h.state().dialog else { panic!("the window is closed: {:?}", h.state().message) };
     state
@@ -273,6 +317,7 @@ fn wait(h: &mut Harness<'_, PcbApp>, what: &str, done: impl Fn(&PcbApp) -> bool)
     h.step();
 }
 
+/// The open window's state, or `None` when another dialog or none is open.
 fn window(app: &PcbApp) -> Option<&State> {
     match &app.dialog {
         Dialog::KicadSymbolImport(state) => Some(state),
@@ -499,6 +544,122 @@ fn a_bad_file_keeps_the_open_library() {
     wait(&mut h, "the refusal", |app| super::tests::window(app).is_some_and(|state| state.opening.is_none()));
     assert!(state(&h).error.is_some());
     assert_eq!(state(&h).opened.as_ref().unwrap().file_name, "bench.kicad_sym");
+}
+
+/// An ordinary folder lists its libraries; a click or Enter opens one, and the list stays at hand
+/// for the next. Nothing is imported from behind the list.
+#[test]
+fn a_folder_lists_its_libraries_to_open() {
+    let (mut app, temp) = fixture();
+    let folder = temp.path().join("symbols");
+    std::fs::create_dir(&folder).unwrap();
+    file(&folder);
+    std::fs::write(folder.join("Long.kicad_sym"), many(3)).unwrap();
+    std::fs::write(folder.join("broken.kicad_sym"), "(not a library)").unwrap();
+    app.run_window_command(&egui::Context::default(), "app.library_open_kicad_import", &json!({"path":folder})).unwrap();
+    let mut h = harness(app, egui::vec2(1500., 900.));
+    let listed = |h: &mut Harness<'_, PcbApp>| handles(h, "kicad_symbol_import:library:");
+    wait(&mut h, "the list", |app| window(app).is_some_and(|state| state.browsing));
+    let row = |name: &str| format!("kicad_symbol_import:library:{name}.kicad_sym");
+    assert_eq!(listed(&mut h), [row("bench"), row("broken"), row("Long")]);
+
+    click(&mut h, &row("broken"));
+    wait(&mut h, "the refusal", |app| window(app).is_some_and(|state| state.error.is_some()));
+    assert!(state(&h).browsing && state(&h).opened.is_none());
+
+    click(&mut h, &row("bench"));
+    settle(&mut h);
+    assert_eq!(state(&h).opened.as_ref().unwrap().file_name, "bench.kicad_sym");
+    assert!(!state(&h).browsing && state(&h).error.is_none());
+    // A click on a row takes the keyboard from the button before it, so Space reaches the table.
+    click(&mut h, "kicad_symbol_import:select_all");
+    click(&mut h, "kicad_symbol_import:select_none");
+    click(&mut h, "kicad_symbol_import:symbol:R_TEST");
+    h.key_press(egui::Key::Space);
+    h.step();
+    h.step();
+    settle(&mut h);
+    assert_eq!(state(&h).selected.len(), 1);
+    click(&mut h, "kicad_symbol_import:view:libraries");
+    h.step();
+    h.step();
+    assert_eq!(targets(&mut h, "kicad_symbol_import:primary")[0]["enabled"], false);
+    click(&mut h, "kicad_symbol_import:view:symbols");
+    assert_eq!(state(&h).selected.len(), 1, "looking at the list keeps the selection");
+
+    click(&mut h, "kicad_symbol_import:view:libraries");
+    click(&mut h, "kicad_symbol_import:library_search");
+    h.event(egui::Event::Text("LON".into()));
+    h.step();
+    h.step();
+    assert_eq!(listed(&mut h), [row("Long")]);
+    h.key_press(egui::Key::Enter);
+    h.step();
+    wait(&mut h, "the other library", |app| window(app).is_some_and(|state| !state.browsing && state.opening.is_none()));
+    assert_eq!(state(&h).opened.as_ref().unwrap().file_name, "Long.kicad_sym");
+    assert!(state(&h).selected.is_empty());
+}
+
+/// Nothing is written while a library is being deleted: its folder stays registered until then.
+#[test]
+fn a_running_deletion_blocks_the_import() {
+    let (mut app, temp) = fixture();
+    app.open_kicad_import(&egui::Context::default(), Some(file(temp.path()))).unwrap();
+    let mut h = harness(app, egui::vec2(1500., 900.));
+    settle(&mut h);
+    click(&mut h, "kicad_symbol_import:choose:R_TEST");
+    settle(&mut h);
+    let deletion = h.state_mut().hold_library_mutation();
+    click(&mut h, "kicad_symbol_import:primary");
+    assert!(state(&h).importing.is_none() && state(&h).error.is_some());
+    assert!(!h.state().library_editors.publisher.busy());
+    assert!(!temp.path().join("workshop/symbols/r-test-r1.json").exists());
+    drop(deletion);
+}
+
+/// The symbol being written is kept for recovery meanwhile; that isn't reported as a problem.
+#[test]
+fn a_running_import_shows_its_progress() {
+    use egui_kittest::kittest::Queryable;
+    let (mut app, temp) = fixture();
+    app.open_kicad_import(&egui::Context::default(), Some(file(temp.path()))).unwrap();
+    let mut h = harness(app, egui::vec2(1500., 900.));
+    settle(&mut h);
+    click(&mut h, "kicad_symbol_import:choose:R_TEST");
+    settle(&mut h);
+    let mut recovering = false;
+    let mut watch = |h: &Harness<'_, PcbApp>| {
+        recovering |= h.state().library_editors.publisher.recovery.is_some();
+        assert!(h.query_by_label_contains("isn't confirmed").is_none());
+    };
+    click_watching(&mut h, "kicad_symbol_import:primary", &mut watch);
+    let deadline = Instant::now() + LIMIT;
+    while state(&h).importing.is_some() {
+        assert!(Instant::now() < deadline, "the import didn't end");
+        h.step();
+        watch(&h);
+    }
+    assert!(recovering, "the import was seen while it wrote");
+    let import = |verifying| Import { job: 1, source: "a".into(), count: 3, verifying };
+    assert_eq!(import(false).progress(0), "Preparing the import…");
+    assert_eq!(import(false).progress(2), "Importing symbol 2 of 3…");
+    assert_eq!(import(true).progress(0), "Verifying the unconfirmed symbol…");
+}
+
+/// Symbols that were written but couldn't be reloaded are reported so, without an offer to show
+/// them in a catalog that doesn't have them.
+#[test]
+fn a_failed_reload_after_an_import_is_reported() {
+    let (mut app, _temp) = fixture();
+    let mut state = opened(KICAD_SYMBOLS);
+    state.choose(position(&state, "R_TEST"), true).unwrap();
+    state.importing = Some(Import { job: 0, source: "workshop-source".into(), count: 1, verifying: false });
+    app.library_editors.publisher.kicad_import = Some(json!({"symbols":[{"name":"R_TEST","id":"r-test","status":"imported"}]}));
+    app.library_editors.publisher.kicad_refresh_error = Some("Refresh failed: gone.".into());
+    app.take_kicad_result(&mut state);
+    assert_eq!(state.status(position(&state, "R_TEST")), Some(Status::Imported));
+    assert_eq!(state.error.as_deref(), Some("Refresh failed: gone."));
+    assert!(state.saved.is_none());
 }
 
 /// Closing the window while it imports doesn't stop the import; the library notice reports it.

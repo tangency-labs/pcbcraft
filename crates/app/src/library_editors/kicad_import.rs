@@ -25,7 +25,9 @@ use std::sync::{
     mpsc::{self, Receiver, TryRecvError},
 };
 
+mod folder;
 mod window;
+use folder::{Folder, Found};
 pub(crate) use window::{SCOPE, TITLE};
 
 /// A KiCad symbol library as it was read. The window keeps it until it closes or opens another,
@@ -144,6 +146,11 @@ impl Status {
             Some("not_attempted") => Self::NotAttempted,
             _ => Self::Refused(reason()),
         }
+    }
+
+    /// Whether an import tried or meant to write the symbol and didn't surely do so.
+    fn failed(&self) -> bool {
+        matches!(self, Self::NotWritten(_) | Self::Unconfirmed(_) | Self::NotAttempted)
     }
 
     /// The status as the symbol table names it.
@@ -292,6 +299,8 @@ type Previewed = (Result<Box<ConvertedLibrarySymbol>, String>, Option<Result<Sta
 struct Import {
     job: u64,
     source: String,
+    /// How many symbols it was asked to write.
+    count: usize,
     /// It only verifies a symbol an earlier import left unconfirmed.
     verifying: bool,
 }
@@ -300,7 +309,11 @@ struct Import {
 #[derive(Debug, Default)]
 pub(crate) struct State {
     opened: Option<Arc<Opened>>,
-    opening: Option<Receiver<Result<Option<Opened>, String>>>,
+    opening: Option<Receiver<Result<Option<Found>, String>>>,
+    /// The folder whose libraries can be opened one after the other.
+    folder: Option<Folder>,
+    /// The folder's libraries are listed in place of the open library's symbols.
+    browsing: bool,
     query: String,
     show: Show,
     /// The positions the table lists, for the query and filter in `listed`.
@@ -330,6 +343,8 @@ pub(crate) struct State {
     /// The first symbol the last import saved: its destination and native ID.
     saved: Option<(String, String)>,
     error: Option<String>,
+    /// Why the last check of the destination couldn't tell; gone with the next one that can.
+    check_error: Option<String>,
     /// How a verification ended, until the selection changes.
     notice: Option<String>,
     compact: usize,
@@ -343,13 +358,14 @@ impl State {
         Self { into, ..Self::default() }
     }
 
-    /// Read the library at `path` on a worker; the open one stays until that succeeds.
+    /// Read the library at `path`, or list the libraries of the folder it is, on a worker. What
+    /// is open stays until that succeeds.
     fn open(&mut self, ctx: &egui::Context, path: PathBuf) -> Result<(), String> {
-        self.start_opening(ctx, move || Opened::read(&path).map(Some))
+        self.start_opening(ctx, move || Found::read(&path).map(Some))
     }
 
-    /// Open the library `read` gives, or keep the open one when it gives none. One at a time.
-    fn start_opening(&mut self, ctx: &egui::Context, read: impl FnOnce() -> Result<Option<Opened>, String> + Send + 'static) -> Result<(), String> {
+    /// Open what `read` gives, or keep what is open when it gives nothing. One at a time.
+    fn start_opening(&mut self, ctx: &egui::Context, read: impl FnOnce() -> Result<Option<Found>, String> + Send + 'static) -> Result<(), String> {
         if self.opening.is_some() {
             return Err("A KiCad symbol library is already being opened.".into());
         }
@@ -361,12 +377,22 @@ impl State {
         Ok(())
     }
 
-    /// Show a newly read library; everything chosen in the one before goes with it.
+    /// Show a newly read library; everything chosen in the one before goes with it. The listed
+    /// folder stays for a library from it.
     fn show_library(&mut self, opened: Opened) {
         let into = std::mem::take(&mut self.into);
-        *self = Self { opened: Some(Arc::new(opened)), into, focus: true, compact: self.compact, ..Self::default() };
+        let folder = self.folder.take().filter(|folder| opened.path.parent() == Some(folder.path.as_path()));
+        *self = Self { opened: Some(Arc::new(opened)), into, folder, focus: true, compact: self.compact, ..Self::default() };
         self.list();
         self.current = self.rows.first().copied();
+    }
+
+    /// List the libraries of `folder`; the open library and its selection stay until one of them
+    /// is opened.
+    fn show_folder(&mut self, folder: Folder) {
+        self.folder = Some(folder);
+        self.browsing = true;
+        self.focus = true;
     }
 
     /// Whether the symbol at `position` can be chosen.
@@ -378,6 +404,10 @@ impl State {
     fn status(&self, position: usize) -> Option<Status> {
         if let Some(problem) = self.opened.as_ref()?.problem(position) {
             return Some(Status::Refused(problem.to_owned()));
+        }
+        // Why a symbol wasn't written outlasts the check that finds it still new.
+        if let Some(failed) = self.results.get(&position).filter(|status| status.failed()) {
+            return Some(failed.clone());
         }
         if self.selected.contains(&position) {
             return self.statuses.get(&position).or_else(|| self.results.get(&position)).cloned();
@@ -423,6 +453,7 @@ impl State {
         if !chosen {
             self.copies.remove(&position);
             if self.selected.remove(&position) {
+                self.forget_failure(position);
                 self.epoch += 1;
             }
             return Ok(());
@@ -433,9 +464,25 @@ impl State {
         if !self.selected.contains(&position) && self.selected.len() == MAX_CHOICES {
             return Err(format!("One import takes at most {MAX_CHOICES} symbols."));
         }
-        self.selected.insert(position);
+        if self.selected.insert(position) {
+            self.forget_failure(position);
+        }
         self.epoch += 1;
         Ok(())
+    }
+
+    /// Drop why the symbol at `position` wasn't written, once its choice changed.
+    fn forget_failure(&mut self, position: usize) {
+        if self.results.get(&position).is_some_and(Status::failed) {
+            self.results.remove(&position);
+        }
+    }
+
+    /// Drop why symbols weren't written, when another attempt starts or an unconfirmed write
+    /// was verified.
+    fn forget_failures(&mut self) {
+        self.results.retain(|_, status| !status.failed());
+        self.epoch += 1;
     }
 
     /// Choose every listed symbol that can be imported, up to what one import takes; the error
@@ -453,7 +500,7 @@ impl State {
     fn choose_none(&mut self) {
         self.selected.clear();
         self.copies.clear();
-        self.epoch += 1;
+        self.forget_failures();
     }
 
     /// Move the previewed symbol one listed row down or up.
@@ -473,6 +520,7 @@ impl State {
 
     /// Import the symbol at `position` as a copy under `id`, or under its own ID.
     fn copy_as(&mut self, position: usize, id: Option<String>) -> Result<(), String> {
+        self.forget_failure(position);
         match id {
             Some(id) => {
                 self.choose(position, true)?;
@@ -531,6 +579,7 @@ impl State {
         self.destination = target.map(|target| Arc::new(Destination { remembered: remembered(&target), target, loaded: OnceLock::new() }));
         self.statuses.clear();
         self.known.clear();
+        self.check_error = None;
         self.selection.answered = None;
         self.previewing.answered = None;
         self.epoch += 1;
@@ -542,7 +591,8 @@ impl State {
         if let Some(result) = self.opening.as_ref().and_then(finished) {
             self.opening = None;
             match result {
-                Finished::Done(Ok(Some(opened))) => self.show_library(opened),
+                Finished::Done(Ok(Some(Found::Library(opened)))) => self.show_library(opened),
+                Finished::Done(Ok(Some(Found::Folder(folder)))) => self.show_folder(folder),
                 Finished::Done(Ok(None)) => {}
                 Finished::Done(Err(error)) => self.error = Some(error),
                 Finished::Lost => self.error = Some("Opening the KiCad symbol library stopped unexpectedly.".into()),
@@ -585,6 +635,7 @@ impl State {
         }
         match result {
             Finished::Done(Ok(statuses)) => {
+                self.check_error = None;
                 self.statuses = question.positions.iter().copied().zip(statuses).collect();
                 for (position, status) in &self.statuses {
                     // A refusal can come from another chosen symbol, and a copy's status from its ID.
@@ -603,14 +654,19 @@ impl State {
     /// Report a check that couldn't tell. Nothing is known of the chosen symbols then, and the
     /// next check reads the destination again instead of repeating this failure.
     fn check_failed(&mut self, error: String) {
-        self.error = Some(error);
+        self.check_error = Some(error);
+        self.read_destination_again();
+        self.epoch += 1;
+    }
+
+    /// Forget what is known of the chosen symbols and read the destination again for the next check.
+    fn read_destination_again(&mut self) {
         self.statuses.clear();
         self.selection.answered = None;
         if let Some(destination) = &self.destination {
             let (target, remembered) = (destination.target.clone(), destination.remembered.clone());
             self.destination = Some(Arc::new(Destination { target, remembered, loaded: OnceLock::new() }));
         }
-        self.epoch += 1;
     }
 
     /// Adopt a finished preview, unless another symbol or destination is shown by now.
@@ -621,6 +677,7 @@ impl State {
             Finished::Done((converted, status)) => {
                 match status {
                     Some(Ok(status)) => {
+                        self.check_error = None;
                         if !self.copies.contains_key(&position) {
                             self.known.insert(position, status);
                         }
@@ -665,6 +722,9 @@ impl State {
             }
             self.results.insert(position, status);
         }
+        // The folder changed even when the catalog couldn't take the change in.
+        self.known.clear();
+        self.read_destination_again();
         self.epoch += 1;
     }
 
@@ -681,15 +741,30 @@ impl State {
         if !self.checked() {
             return format!("{selected} · checking…");
         }
-        let count = |wanted: fn(&Status) -> bool| self.statuses.values().filter(|status| wanted(status)).count();
+        let statuses: Vec<Status> = self.selected.iter().filter_map(|&position| self.status(position)).collect();
+        let count = |wanted: fn(&Status) -> bool| statuses.iter().filter(|status| wanted(status)).count();
         let parts = [
             (count(|status| *status == Status::New), "new"),
             (count(|status| *status == Status::Available), "already in the library"),
             (count(|status| *status == Status::Differs), "different, skipped"),
             (count(|status| matches!(status, Status::Refused(_))), "can't be imported"),
+            (count(|status| matches!(status, Status::NotWritten(_))), "not written"),
+            (count(|status| matches!(status, Status::Unconfirmed(_))), "unconfirmed"),
+            (count(|status| *status == Status::NotAttempted), "not attempted"),
         ];
         let parts: Vec<String> = parts.into_iter().filter(|(count, _)| *count > 0).map(|(count, what)| format!("{count} {what}")).collect();
         if parts.is_empty() { selected } else { format!("{selected} · {}", parts.join(", ")) }
+    }
+}
+
+impl Import {
+    /// What it is doing, `begun` symbols in.
+    fn progress(&self, begun: usize) -> String {
+        match (self.verifying, begun) {
+            (true, _) => "Verifying the unconfirmed symbol…".into(),
+            (_, 0) => "Preparing the import…".into(),
+            (_, begun) => format!("Importing symbol {begun} of {}…", self.count.max(begun)),
+        }
     }
 }
 

@@ -39,6 +39,13 @@ pub(super) enum Outcome {
 }
 
 impl PcbApp {
+    /// Hold the destructive-operation slot, as a deletion in progress does, while the result lives.
+    #[cfg(test)]
+    pub(crate) fn hold_library_mutation(&mut self) -> impl Sized + use<> {
+        let (send, receive) = mpsc::channel();
+        self.library_sources.mutation = Some(Job { receive });
+        send
+    }
     /// Source writes/deletion never overlap a source reader or another destructive operation.
     pub(crate) fn library_mutation_busy(&self) -> bool {
         self.library_sources.mutating() || self.library_editors.publisher.busy()

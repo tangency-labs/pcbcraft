@@ -258,6 +258,12 @@ pub(crate) struct Publisher {
     /// The summary of the last KiCad symbol import, until the next one starts.
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) kicad_import: Option<Value>,
+    /// That the last KiCad symbol import wrote symbols the catalog couldn't reload.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) kicad_refresh_error: Option<String>,
+    /// How many symbols the running KiCad import has begun to write.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) kicad_progress: usize,
     /// Counts the KiCad symbol imports and verifications started, so the window that started
     /// one doesn't take another's summary for its own.
     #[cfg(not(target_arch = "wasm32"))]
@@ -893,9 +899,7 @@ impl PcbApp {
     /// another uncertain publication is open.
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn verify_kicad_symbols(&mut self, ctx: &Context) -> Result<bool, String> {
-        if self.library_editors.busy() || self.library_sources.busy() || self.library_mutation_busy() {
-            return Err("Finish the current library operation first.".into());
-        }
+        self.kicad_import_allowed()?;
         let Some(recovery) = self.library_editors.publisher.recovery.clone() else { return Ok(false) };
         if !matches!(recovery.prepared, Capture::KicadSymbol(_)) {
             return Err("Verify the previous uncertain publication before importing KiCad symbols.".into());
@@ -904,9 +908,21 @@ impl PcbApp {
         self.message = None;
         // The summary named this symbol as unconfirmed; the notice now reports it.
         self.library_editors.publisher.kicad_import = None;
+        self.library_editors.publisher.kicad_refresh_error = None;
+        self.library_editors.publisher.kicad_progress = 0;
         self.library_editors.publisher.kicad_job += 1;
         self.library_editors.notice = Some("Verifying the unconfirmed KiCad symbol…".into());
         Ok(true)
+    }
+
+    /// Refuse a KiCad import or its verification while another library operation runs. A folder
+    /// being deleted stays registered until its worker ends, so writing now could lose symbols.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn kicad_import_allowed(&self) -> Result<(), String> {
+        if self.library_editors.busy() || self.library_sources.busy() || self.library_mutation_busy() {
+            return Err("Finish the current library operation first.".into());
+        }
+        Ok(())
     }
 
     /// Import `choices` of the KiCad library that `open` gives into the writable `source`, or
@@ -921,6 +937,7 @@ impl PcbApp {
         dry_run: bool,
         open: impl FnOnce() -> Result<Arc<kicad_import::Opened>, String> + Send + 'static,
     ) -> Result<(), String> {
+        self.kicad_import_allowed()?;
         if !self.writable_libraries().iter().any(|(id, _)| *id == source) {
             return Err("Choose an available writable native folder library.".into());
         }
@@ -938,6 +955,8 @@ impl PcbApp {
         })?;
         self.message = None;
         self.library_editors.publisher.kicad_import = None;
+        self.library_editors.publisher.kicad_refresh_error = None;
+        self.library_editors.publisher.kicad_progress = 0;
         self.library_editors.publisher.kicad_job += 1;
         self.library_editors.notice = Some(if dry_run { "Checking KiCad symbols…" } else { "Importing KiCad symbols…" }.into());
         Ok(())
@@ -988,7 +1007,9 @@ impl PcbApp {
             match self.adopt_published_source(&target.source, &target.path, target.generation, refresh) {
                 Ok(()) => adopted = true,
                 Err(error) => {
-                    notice.push_str(&format!(" Refresh failed: {error}. The symbols are saved; refresh the source without importing again."))
+                    let warning = format!("Refresh failed: {error}. The symbols are saved; refresh the source without importing again.");
+                    notice.push_str(&format!(" {warning}"));
+                    self.library_editors.publisher.kicad_refresh_error = Some(warning);
                 }
             }
         }
@@ -1218,6 +1239,9 @@ impl PcbApp {
             let Some(receive) = self.library_editors.publisher.pending.as_ref() else { return };
             let result = match receive.try_recv() {
                 Ok(Event::Prepared(request)) => {
+                    if matches!(request.prepared, Capture::KicadSymbol(_)) {
+                        self.library_editors.publisher.kicad_progress += 1;
+                    }
                     self.library_editors.publisher.recovery = Some(request);
                     ctx.request_repaint();
                     return;
