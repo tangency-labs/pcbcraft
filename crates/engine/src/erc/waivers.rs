@@ -23,7 +23,7 @@ pub const MAX_WAIVERS: usize = 1_000;
 /// Longest reason, in characters.
 pub const MAX_REASON: usize = 500;
 /// Longest finding key, in bytes.
-const MAX_KEY_LEN: usize = 256;
+pub(super) const MAX_KEY_LEN: usize = 256;
 /// Hexadecimal digits of a fingerprint.
 const FINGERPRINT_LEN: usize = 32;
 
@@ -94,6 +94,8 @@ pub enum Finding {
     MissingPull(super::missing_pull::Finding),
     /// A single-pin net (`single_pin_net`) or strict-only passive-only net (`passive_only_net`) finding.
     NetPopulation(super::net_population::Finding),
+    /// A case-only or local/global label conflict.
+    LabelNames(super::label_names::Finding),
 }
 
 impl From<super::undriven_input::Finding> for Finding {
@@ -290,8 +292,9 @@ impl Session {
             ));
         }
         let mut screen = Screen { probe: Some(&finding), ..Screen::default() };
+        let severities = super::Severities { lone_global_label: super::Severity::Warning };
         for rule in super::rules() {
-            rule.screened(project, self.revision(), true, &mut screen);
+            rule.screened(project, self.revision(), true, &severities, &mut screen);
         }
         let Some(circuit) = screen.circuit else {
             let hint = if finding.sheet.is_none() && finding.key.starts_with("bus_") { " A bus finding also needs its sheet." } else { "" };

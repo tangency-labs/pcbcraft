@@ -100,6 +100,14 @@
   output refuses a board with such a via.
 - MCP can place [linear and circular arrays of standalone plated vias](../pcb-layout-workflow.md#place-a-via-array)
   in one edit.
+- `pcb.fence_route` places one or two rows of grouped shielding vias along a routed track chain
+  (straight segments and/or circular arcs) or an active differential pair (strictly on the outward
+  sides) at a requested centerline offset and row-measured pitch in one undo step, skipping sites
+  that would add a design-check finding (counted separately from occupied via centers) and
+  supporting `dry_run` preview and group removal through `pcb.remove_stitch_group`
+  ([Stitch groups](../pcb/stitch-groups.md)). It is available through live and headless MCP (no
+  PCB Layout editor control yet). Boards with teardrops or unfilled zones are not supported yet
+  and return `unavailable`.
 - Modify › Place Array… and `pcb.place_footprint_array` repeat a selection of unlocked footprints
   in a bounded grid (rows, columns, signed row/column pitch and corner anchor) or circular
   (count, center, even or set angle step, direction and optional copy rotation) array in the
@@ -333,6 +341,11 @@
   unknown, and the read-only report is identical headless and live for requests within live MCP's
   64 KiB first-frame limit (larger charts run headless on a saved copy rather than splitting the
   chart); see [Track current capacity](../pcb/track-capacity.md).
+- `pcb.analyze_current_necks` scans every net with authored current intent and reports routed
+  tracks, arcs, entered pads and filled zones narrower than the IPC-2221A width that intent
+  requires, with actual and required widths. Conflicts, split nets, unavailable fill and unknown
+  thickness are statuses, never passes; vias are named as not checked; see
+  [Current necks](../pcb/track-capacity.md#current-necks).
 - `pcb.inspect_region` lists the footprints, pads, tracks, arcs, vias and zones of one board that
   meet a rectangle, optionally on one copper layer, in pages bounded by records and bytes whose
   continuations are tied to one revision; see
@@ -425,7 +438,7 @@
   Properties can set board-local text appearance or rename the shared designator. The changes
   appear in silkscreen output. Footprints without silkscreen reference lettering show an
   editor-only label that grows with zoom up to a fixed size. Modify › Tidy Reference Text and
-  `pcb.tidy_footprint_references` move default references clear of pads, other references and
+  `pcb.tidy_footprint_references` move default references clear of pads, open vias, other references and
   the board edge ([Tidy reference text](../pcb/tidy-reference-text.md)). With several footprints
   selected, Properties and `pcb.set_footprint_reference_settings` change or reset visibility,
   font, height, stroke width, rotation and alignment on all of them in one undo step, keeping
@@ -511,11 +524,14 @@
 
 - [Pad-to-pad unroute](../pcb/unroute.md#unroute-one-connection) via shared headless/live MCP
   commands: preview or remove one routed arm without dropping connections between the other pads.
+- [Part unroute](../pcb/unroute.md#unroute-a-part) via shared headless/live MCP: preview or
+  remove the eligible routed arms of one placed footprint without breaking retained paths,
+  reporting removed and kept copper by net and any lock-blocked pads.
 - Lock protection and one-step Undo.
 
 ### Remaining scope
 
-- No canvas tool, net-wide or part-wide removal.
+- No canvas tool or net-wide removal.
 
 ## Pin/pad correspondence
 
@@ -747,7 +763,9 @@ marker, and out-of-date rows do not navigate. Uncheck individual changes to leav
 them for a later review. Rows needed together share a choice, missing footprint
 choices and pad-override conflicts do not block independent updates, and checked
 removals of locked footprints are refused by name. Above the undoable per-board
-[removal limit](../pcb/single-board-update.md#confirming-removals) (default 10), the dialog and MCP list the selected parts and require explicit confirmation. By default, the dialog hands
+[removal limit](../pcb/single-board-update.md#confirming-removals) (default 10), the dialog and MCP list the selected parts and require explicit confirmation.
+**Relink by designator** optionally recovers lost IDs for unique matching parts
+without replacing their existing footprints. By default, the dialog hands
 accepted unplaced parts to a spaced cursor group for one-click placement, with
 quarter-turn rotation and cancellation. Package assignment returns to the review;
 previously unchecked choices require a fresh review. Compatible pad numbers are

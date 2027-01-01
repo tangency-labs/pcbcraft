@@ -261,3 +261,57 @@ fn degenerate_and_illegal_starts_follow_the_walkaround_contract() {
     assert!(blocked.start_blocked, "{blocked:?}");
     assert_eq!((blocked.outcome, blocked.points), (Outcome::Blocked { last_legal: centre }, vec![centre]));
 }
+
+/// Trace mode explicitly refuses non-empty prior track replacements and via moves rather than
+/// silently ignoring displaced copper.
+#[test]
+fn trace_rejects_prior_displacements() {
+    let (mut s, layer) = open_board();
+    let rev = s.revision();
+    let track_pts = [p(20_000_000, 10_000_000), p(25_000_000, 10_000_000)];
+    s.execute(crate::ADD_TRACKS, &json!({"layer": layer, "width_nm": 250_000, "points": track_pts, "expected_revision": rev})).unwrap();
+    let track_id = view(&s).tracks().iter().find(|t| t.start == track_pts[0] && t.end == track_pts[1]).unwrap().id;
+    let via_at = p(30_000_000, 12_000_000);
+    via(&mut s, via_at);
+    let via_id = view(&s).vias().iter().find(|v| v.at == via_at).unwrap().id;
+    let samples = s_trace(p(6_000_000, 10_000_000), 4_000_000, 20);
+    let (request, trace) = traced(&s, &samples);
+    let q = query(&s);
+    let moved_track =
+        crate::board::track::replacements::Replacement { track: track_id, points: vec![p(20_000_000, 11_000_000), p(25_000_000, 11_000_000)] };
+    let moved_via = crate::board::route::ViaMove { via: via_id, at: p(30_000_000, 13_000_000) };
+    let with_track = Request { replacements: vec![moved_track.clone()], ..request.clone() };
+    let with_via = Request { via_moves: vec![moved_via], ..request.clone() };
+    for bad in [&with_track, &with_via] {
+        match s.plan_trace(&q, bad, &trace, DEFAULT_BUDGET, &|| false) {
+            Err(CommandError::InvalidParams(msg)) => assert!(msg.contains("prior displacements"), "{msg}"),
+            other => panic!("expected InvalidParams for trace with prior displacements, got {other:?}"),
+        }
+    }
+    let err = s
+        .execute(
+            PLAN_ROUTE,
+            &json!({
+                "from": request.head,
+                "to": request.target,
+                "layer": layer,
+                "trace": trace,
+                "replacements": [{"track": track_id, "points": moved_track.points}],
+            }),
+        )
+        .unwrap_err();
+    assert!(matches!(err, CommandError::InvalidParams(ref msg) if msg.contains("prior displacements")), "{err:?}");
+    let err = s
+        .execute(
+            PLAN_ROUTE,
+            &json!({
+                "from": request.head,
+                "to": request.target,
+                "layer": layer,
+                "trace": trace,
+                "via_moves": [{"via": via_id, "at": moved_via.at}],
+            }),
+        )
+        .unwrap_err();
+    assert!(matches!(err, CommandError::InvalidParams(ref msg) if msg.contains("prior displacements")), "{err:?}");
+}

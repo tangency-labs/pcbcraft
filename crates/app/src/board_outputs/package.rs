@@ -302,6 +302,9 @@ mod native {
         /// rejected as malformed provenance.
         #[serde(default)]
         variant: Option<uuid::Uuid>,
+        /// Whether the paste layers left out unfitted parts; other runs omit it.
+        #[serde(default, rename = "skip_unfitted_paste")]
+        _skip_unfitted_paste: bool,
         // Older records omit this field; runs without drill output serialize null.
         #[serde(default, rename = "drill_census")]
         _drill_census: Option<Keyed<DrillCensus>>,

@@ -915,7 +915,7 @@ struct ReadArc {
 }
 
 #[derive(Debug, Default)]
-struct ReadGerber {
+pub(super) struct ReadGerber {
     apertures: BTreeMap<usize, ReadAperture>,
     flashes: Vec<(Point, ReadAperture)>,
     strokes: Vec<(Point, Point, ReadAperture)>,
@@ -924,16 +924,16 @@ struct ReadGerber {
     region_functions: Vec<&'static str>,
     rounded: BTreeMap<usize, ReadRounded>,
     rounded_flashes: Vec<(Point, usize)>,
-    objects: Vec<(Option<&'static str>, ReadObject)>,
+    pub(super) objects: Vec<(Option<&'static str>, ReadObject)>,
     /// What each entry of `objects` drew, in the same order.
-    drawn: Vec<Drawn>,
+    pub(super) drawn: Vec<Drawn>,
     /// Conductor regions: copper pours, with one or more contours of lines and arcs.
     pours: Vec<Vec<Vec<ReadSegment>>>,
 }
 
 /// The primitive that captured one entry of `ReadGerber::objects`.
 #[derive(Clone, Copy, Debug)]
-enum Drawn {
+pub(super) enum Drawn {
     Flash(Point, usize),
     Stroke(Point, Point, usize),
     Arc,
@@ -961,9 +961,9 @@ struct ReadRounded {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-struct ReadObject {
-    net: Option<String>,
-    pin: Option<(String, String)>,
+pub(super) struct ReadObject {
+    pub(super) net: Option<String>,
+    pub(super) pin: Option<(String, String)>,
     component: Option<String>,
 }
 
@@ -1104,7 +1104,7 @@ fn board_zero_frame_id() -> String {
 /// operation order and structural contour closure.
 /// Reconstruct circular centers from the preceding current point and signed I/J;
 /// this is not a general Gerber parser or a CAM validity check.
-fn try_read_gerber(text: &str, expected_function: &str, expected_polarity: &str) -> Result<ReadGerber, &'static str> {
+pub(super) fn try_read_gerber(text: &str, expected_function: &str, expected_polarity: &str) -> Result<ReadGerber, &'static str> {
     if text.contains('\r') || !text.ends_with('\n') {
         return Err("invalid line endings");
     }
@@ -2551,11 +2551,9 @@ fn check_unwired_multi_pad_terminal_groups(accept_baseline: bool) {
     }
 }
 
-/// Rebuild the CAD netlist from .N/.P/.C attached to copper objects, following
-/// Ucamco Gerber 2026.05 §§5.4–5.5, 5.6.13–15 and 6.8. Compare with accepted logical
-/// membership projected via the fixture's deliberately swapped physical pad mapping.
-#[test]
-fn gerber_object_attributes_round_trip_two_layer_board_netlist() {
+/// Two copper layers with a component on each side, one named route through a via and one
+/// unnamed back track, built through shared commands.
+fn two_layer_netlist_fixture() -> Session {
     let mut s = routed_fixture();
     outline(&mut s);
     let [front, back] = copper_layers(&s)[..] else { panic!("two copper layers") };
@@ -2575,7 +2573,15 @@ fn gerber_object_attributes_round_trip_two_layer_board_netlist() {
     route_with_vias(&mut s, front, &[a, Point { y_nm: y, ..a }, Point { y_nm: y, ..b }, b], &[(1, back)]).unwrap();
     let x = 1_000_000;
     route(&mut s, back, &[Point { x_nm: x, y_nm: 20_000_000 }, Point { x_nm: 2 * x, y_nm: 20_000_000 }]).unwrap();
+    s
+}
 
+/// Rebuild the CAD netlist from .N/.P/.C attached to copper objects, following
+/// Ucamco Gerber 2026.05 §§5.4–5.5, 5.6.13–15 and 6.8. Compare with accepted logical
+/// membership projected via the fixture's deliberately swapped physical pad mapping.
+#[test]
+fn gerber_object_attributes_round_trip_two_layer_board_netlist() {
+    let s = two_layer_netlist_fixture();
     let revision = s.revision();
     let board = view(&s).target.board;
     let outputs = s.export_fabrication(&json!({"board":board})).unwrap();
@@ -2664,6 +2670,284 @@ fn gerber_object_attributes_round_trip_two_layer_board_netlist() {
     assert_eq!(try_read_gerber(&in_region, function, polarity).unwrap_err(), "object attribute outside copper object");
 }
 
+/// Design names written as copper `.N` values, as escaped in the file, excluding no-net.
+fn design_net_fields(outputs: &[Output]) -> BTreeSet<&str> {
+    outputs
+        .iter()
+        .flat_map(|output| output.contents.lines())
+        .filter_map(|line| line.strip_prefix("%TO.N,")?.strip_suffix("*%"))
+        .filter(|name| !name.is_empty())
+        .collect()
+}
+
+/// Done test for net-name neutralisation of the `.N` attribute (Ucamco Gerber 2026.05
+/// §5.6.13): a neutral export writes each distinct design name as N1, N2, ... in
+/// ascending order of the design names. Only those `.N` lines differ from the design export:
+/// the read-back apertures, flashes, strokes, regions, `.C` and `.P` are identical, and no-net
+/// copper keeps its empty `.N`. The shared command accepts only a boolean switch.
+#[test]
+fn neutral_net_names_change_only_object_net_values() {
+    let mut s = two_layer_netlist_fixture();
+    let revision = s.revision();
+    let board = view(&s).target.board;
+    let design = s.export_fabrication(&json!({"board":board})).unwrap();
+    let params = json!({"board":board,"neutral_net_names":true});
+    let neutral = s.export_fabrication(&params).unwrap();
+    assert_eq!(s.export_fabrication(&params).unwrap(), neutral);
+    let report = s.execute(EXPORT_FABRICATION, &params).unwrap();
+    assert_eq!(report["fabrication"]["files"], json!(neutral));
+    let archive = s.export_fabrication_archive(&params).unwrap();
+    let manifest = embedded_manifest(&archive);
+    assert_eq!(report["fabrication"]["manifest"], manifest);
+    assert_eq!(manifest["neutral_net_names"], true);
+    assert_eq!(manifest["origin_record"], json!(view(&s).placement_origin().unwrap().record().unwrap()));
+    assert_eq!(manifest.as_object().unwrap().len(), 4);
+    assert_eq!(zip::ZipArchive::new(std::io::Cursor::new(archive.bytes())).unwrap().len(), design.len() + 1);
+    let default = s.export_fabrication_archive(&json!({"board":board})).unwrap();
+    assert!(embedded_manifest(&default).get("neutral_net_names").is_none());
+    assert_eq!(s.export_fabrication_archive(&json!({"board":board,"neutral_net_names":false})).unwrap(), default);
+    let invalid = json!({"board":board,"neutral_net_names":"yes"});
+    let before = s.snapshot().unwrap();
+    let history = (s.undo.len(), s.redo.len());
+    let applied = s.apply(EXPORT_FABRICATION, &invalid).unwrap_err();
+    let executed = s.execute(EXPORT_FABRICATION, &invalid).unwrap_err();
+    assert!(matches!(&applied, CommandError::InvalidParams(message) if message == "`neutral_net_names` must be a boolean"), "{applied:?}");
+    assert_eq!(executed.to_string(), applied.to_string());
+    assert!(std::sync::Arc::ptr_eq(&before, &s.snapshot().unwrap()));
+    assert_eq!((s.undo.len(), s.redo.len()), history);
+    assert_eq!(s.export_fabrication(&json!({"board":board,"neutral_net_names":false})).unwrap(), design);
+    assert_eq!(s.revision(), revision);
+
+    let names = design_net_fields(&design);
+    assert!(names.len() >= 2 && names.contains("ACCEPTED"), "{names:?}");
+    let neutral_names: BTreeMap<&str, String> = names.iter().zip(1..).map(|(name, number)| (*name, format!("N{number}"))).collect();
+    assert_eq!(design_net_fields(&neutral), neutral_names.values().map(String::as_str).collect::<BTreeSet<_>>());
+
+    assert_eq!(neutral.iter().map(|output| &output.name).collect::<Vec<_>>(), design.iter().map(|output| &output.name).collect::<Vec<_>>());
+    let mut renamed = 0;
+    let mut unnamed = 0;
+    for (before, after) in design.iter().zip(&neutral) {
+        let (before, after): (Vec<_>, Vec<_>) = (before.contents.lines().collect(), after.contents.lines().collect());
+        assert_eq!(before.len(), after.len());
+        for (b, a) in before.iter().zip(&after) {
+            match b.strip_prefix("%TO.N,").and_then(|value| value.strip_suffix("*%")) {
+                Some("") => {
+                    assert_eq!(a, b);
+                    unnamed += 1;
+                }
+                Some(name) => {
+                    assert_eq!(*a, format!("%TO.N,{}*%", neutral_names[name]));
+                    renamed += 1;
+                }
+                None => assert_eq!(a, b),
+            }
+        }
+    }
+    assert!(renamed > 0 && unnamed > 0, "the fixture has named and unnamed copper");
+
+    for layer in [TOP_COPPER, BOTTOM[0]] {
+        let (before, after) = (read_gerber(&design, layer), read_gerber(&neutral, layer));
+        assert_eq!(after.apertures, before.apertures);
+        assert_eq!(after.flashes, before.flashes);
+        assert_eq!(after.strokes, before.strokes);
+        assert_eq!(after.regions, before.regions);
+        assert_eq!(after.region_functions, before.region_functions);
+        let expected: Vec<_> = before
+            .objects
+            .into_iter()
+            .map(|(function, object)| {
+                let net = object.net.as_deref().map(|name| if name.is_empty() { String::new() } else { neutral_names[name].clone() });
+                (function, ReadObject { net, ..object })
+            })
+            .collect();
+        assert_eq!(after.objects, expected);
+    }
+}
+
+/// The neutral map depends only on the board's design names, not on export order or geometry:
+/// repeated exports give identical files and ZIP bytes, and adding unnamed copper keeps every
+/// pad, track and via on the same neutral name.
+#[test]
+fn neutral_net_name_map_is_deterministic_across_exports() {
+    let mut s = two_layer_netlist_fixture();
+    let params = json!({"neutral_net_names":true});
+    let first = s.export_fabrication(&params).unwrap();
+    let repeat = s.export_fabrication(&params).unwrap();
+    assert_eq!(first, repeat);
+    assert_eq!(zip(&first).unwrap(), zip(&repeat).unwrap());
+
+    let named = |outputs: &[Output]| {
+        [TOP_COPPER, BOTTOM[0]]
+            .into_iter()
+            .flat_map(|layer| read_gerber(outputs, layer).objects)
+            .filter(|(_, object)| object.net.as_deref().is_some_and(|name| !name.is_empty()))
+            .collect::<Vec<_>>()
+    };
+    let before = named(&first);
+    assert!(before.iter().any(|(function, _)| *function == Some("ViaPad")));
+    let front = copper_layers(&s)[0];
+    route(&mut s, front, &[Point { x_nm: 1_000_000, y_nm: 25_000_000 }, Point { x_nm: 2_000_000, y_nm: 25_000_000 }]).unwrap();
+    let edited = s.export_fabrication(&params).unwrap();
+    assert_ne!(edited, first);
+    assert_eq!(named(&edited), before);
+}
+
+/// Neutral numbering sorts raw design net names by Unicode scalar value, not by Gerber-escaped
+/// `.N` field text (where `,` escapes to `\u002C` after `A` and `N/C` acquires an `N/C:` prefix).
+#[test]
+fn neutral_net_names_order_uses_raw_design_names_not_escaped_fields() {
+    let mut s = Session::default();
+    s.apply("project.new", &json!({"create_board":true})).unwrap();
+    s.apply(crate::INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":s.revision()})).unwrap();
+    outline(&mut s);
+    let specs = [
+        (",BUS", r"\u002CBUS", "N1", 2_000_000),
+        ("ALPHA", "ALPHA", "N2", 4_000_000),
+        ("N/C", "N/C:N/C", "N3", 6_000_000),
+        ("N/C:A", "N/C:N/C:A", "N4", 8_000_000),
+    ];
+    for (idx, (name, _, _, x_nm)) in specs.iter().enumerate() {
+        let y = (idx as i64) * 5_000_000;
+        s.apply(crate::net_labels::ADD, &json!({"name":name,"style":"global","x_nm":-50_000_000,"y_nm":y,"expected_revision":s.revision()})).unwrap();
+        let target = s.project().unwrap().inspect_net_registry().unwrap()["nets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|net| net["name"] == *name)
+            .map(|net| json!({"kind":"derived","anchor":net["anchor"]}))
+            .unwrap();
+        s.apply(crate::ADD_VIA, &json!({"at":{"x_nm":x_nm,"y_nm":5_000_000},"target":target,"expected_revision":s.revision()})).unwrap();
+    }
+
+    let design = s.export_fabrication(&json!({})).unwrap();
+    let neutral = s.export_fabrication(&json!({"neutral_net_names":true})).unwrap();
+    // Escaped fields sort `ALPHA` before `\u002CBUS`, opposite to raw Unicode order `",BUS" < "ALPHA"`.
+    let escaped_fields = design_net_fields(&design);
+    assert_eq!(escaped_fields.iter().copied().collect::<Vec<_>>(), ["ALPHA", "N/C:N/C", "N/C:N/C:A", r"\u002CBUS"]);
+    assert_eq!(design_net_fields(&neutral).iter().copied().collect::<Vec<_>>(), ["N1", "N2", "N3", "N4"]);
+
+    let via_nets = |outputs: &[Output]| -> Vec<String> {
+        read_gerber(outputs, TOP_COPPER)
+            .objects
+            .into_iter()
+            .filter(|(function, _)| *function == Some("ViaPad"))
+            .map(|(_, object)| object.net.expect("via net"))
+            .collect()
+    };
+    let design_vias = via_nets(&design);
+    let neutral_vias = via_nets(&neutral);
+    assert_eq!(design_vias.len(), specs.len());
+    assert_eq!(neutral_vias.len(), specs.len());
+    for (design_name, neutral_name) in design_vias.iter().zip(&neutral_vias) {
+        let (_, _, expected_neutral, _) = specs
+            .iter()
+            .find(|(raw, _, _, _)| {
+                let expected_read = if *raw == "N/C" || raw.starts_with("N/C:") { format!("N/C:{raw}") } else { (*raw).to_owned() };
+                design_name == &expected_read
+            })
+            .unwrap_or_else(|| panic!("unexpected design via net {design_name:?}"));
+        assert_eq!(neutral_name, expected_neutral, "design net {design_name:?} must map to {expected_neutral}");
+    }
+}
+
+/// Direct session exporters (`export_fabrication`, `export_fabrication_archive`) and command
+/// dispatch (`apply`, `execute`) all enforce the same boolean and recipe-exclusion contract,
+/// including against a real saved output recipe, without changing snapshot, revision or history.
+#[test]
+fn direct_fabrication_exporters_and_saved_recipe_enforce_neutral_net_names_contract() {
+    const RECIPE: Uuid = Uuid::from_u128(0x5257);
+    let mut s = two_layer_netlist_fixture();
+    let board = view(&s).target.board;
+    // Drill-only files do not include wall-clock Gerber capture headers.
+    let content = json!({"board":board,"name":"Saved","units":"mm","file_stem":"saved","gerber_layers":[],"drill":true});
+    s.apply(crate::board::output_recipe::SET_OUTPUT_RECIPE, &json!({"recipe":RECIPE,"expected_revision":s.revision(),"content":content})).unwrap();
+
+    let before = s.snapshot().unwrap();
+    let revision = s.revision();
+    let history = (s.undo.len(), s.redo.len());
+    let assert_unchanged = |s: &Session| {
+        assert!(std::sync::Arc::ptr_eq(&before, &s.snapshot().unwrap()));
+        assert_eq!(s.revision(), revision);
+        assert_eq!((s.undo.len(), s.redo.len()), history);
+    };
+
+    for bad in [json!("true"), json!(null), json!(1)] {
+        for params in [json!({"board":board,"neutral_net_names":bad}), json!({"board":board,"recipe":RECIPE,"neutral_net_names":bad})] {
+            let applied = s.apply(EXPORT_FABRICATION, &params).unwrap_err();
+            let executed = s.execute(EXPORT_FABRICATION, &params).unwrap_err();
+            let direct = s.export_fabrication(&params).unwrap_err();
+            let archive = s.export_fabrication_archive(&params).unwrap_err();
+            assert!(matches!(&applied, CommandError::InvalidParams(message) if message == "`neutral_net_names` must be a boolean"), "{applied:?}");
+            assert_eq!(executed.to_string(), applied.to_string());
+            assert_eq!(direct.to_string(), applied.to_string());
+            assert_eq!(archive.to_string(), applied.to_string());
+            assert_unchanged(&s);
+        }
+    }
+
+    let recipe_neutral = json!({"board":board,"recipe":RECIPE,"neutral_net_names":true});
+    let applied = s.apply(EXPORT_FABRICATION, &recipe_neutral).unwrap_err();
+    let executed = s.execute(EXPORT_FABRICATION, &recipe_neutral).unwrap_err();
+    let direct = s.export_fabrication(&recipe_neutral).unwrap_err();
+    let archive = s.export_fabrication_archive(&recipe_neutral).unwrap_err();
+    assert!(
+        matches!(&applied, CommandError::InvalidParams(message) if message.contains("neutral_net_names is not supported when running a saved output recipe")),
+        "{applied:?}"
+    );
+    assert_eq!(executed.to_string(), applied.to_string());
+    assert_eq!(direct.to_string(), applied.to_string());
+    assert_eq!(archive.to_string(), applied.to_string());
+    assert_unchanged(&s);
+
+    let recipe_omitted = s.export_fabrication(&json!({"board":board,"recipe":RECIPE})).unwrap();
+    let recipe_false = s.export_fabrication(&json!({"board":board,"recipe":RECIPE,"neutral_net_names":false})).unwrap();
+    assert_eq!(recipe_false, recipe_omitted);
+    let archive_false = s.export_fabrication_archive(&json!({"board":board,"recipe":RECIPE,"neutral_net_names":false})).unwrap();
+    let mut expected_manifest = Manifest::from_outputs(&recipe_omitted, true);
+    expected_manifest.origin_record = Some(view(&s).placement_origin().unwrap().record().unwrap());
+    assert_eq!(archive_false.bytes(), Archive::with_manifest(&recipe_omitted, &expected_manifest).unwrap().bytes());
+    assert_unchanged(&s);
+}
+
+/// Stepping `FabricationExportJob` in small budgets advances progress monotonically, refuses
+/// zero-budget early completion, and produces the exact same report as synchronous `execute`.
+#[test]
+fn fabrication_export_job_steps_incrementally_and_matches_sync_execute() {
+    let mut s = two_layer_netlist_fixture();
+    let board = view(&s).target.board;
+    let params = json!({"board":board,"neutral_net_names":true});
+    let expected = s.execute(EXPORT_FABRICATION, &params).unwrap()["fabrication"].clone();
+
+    assert!(matches!(s.prepare_fabrication_export(&json!({"board":board,"neutral_net_names":"true"})), Err(CommandError::InvalidParams(_))));
+    assert!(matches!(
+        s.prepare_fabrication_export(&json!({"board":board,"recipe":Uuid::from_u128(99),"neutral_net_names":true})),
+        Err(CommandError::InvalidParams(_))
+    ));
+
+    let mut job = s.prepare_fabrication_export(&params).unwrap();
+    assert!(!job.step(0), "zero budget must not complete the job");
+    assert!(job.take_result().is_none());
+    let mut steps = 0usize;
+    let mut last_completed = 0usize;
+    while !job.step(1) {
+        steps += 1;
+        let progress = job.progress();
+        assert!(progress.completed >= last_completed, "progress regressed: {progress:?} after {last_completed}");
+        assert!(progress.completed <= progress.total, "progress exceeded total: {progress:?}");
+        last_completed = progress.completed;
+        assert!(steps < 10_000, "job failed to terminate");
+    }
+    assert!(steps > 4, "expected multi-step incremental execution, got {steps}");
+    let report = job.take_result().expect("completed job must yield result").unwrap();
+    assert_eq!(report, expected);
+
+    let zip_params = json!({"board":board,"neutral_net_names":true,"format":"zip"});
+    let expected_zip = s.execute(EXPORT_FABRICATION, &zip_params).unwrap()["fabrication"].clone();
+    let mut zip_job = s.prepare_fabrication_export(&zip_params).unwrap();
+    while !zip_job.step(64) {}
+    assert_eq!(zip_job.take_result().expect("completed zip job must yield result").unwrap(), expected_zip);
+}
+
 /// A board update can split the intended nets while leaving a plated bridge. Pads retain
 /// individual intent; every conductor on the shorted island has no .N. Wholly unassigned
 /// copper instead carries an empty .N, as in Ucamco Gerber 2026.05 §5.6.13.
@@ -2674,27 +2958,32 @@ fn gerber_conflicting_and_unnamed_islands_are_not_conflated() {
     outline(&mut s);
     let front = copper_layers(&s)[0];
     route(&mut s, front, &[Point { x_nm: 0, y_nm: 20_000_000 }, Point { x_nm: 2_000_000, y_nm: 20_000_000 }]).unwrap();
-    let outputs = view(&s).fabrication_outputs().unwrap();
-    let mut pad_names = BTreeSet::new();
-    for (layer, unnamed) in [(TOP_COPPER, 1), (BOTTOM[0], 0)] {
-        let mut unresolved = 0;
-        let mut empty = 0;
-        for (function, object) in read_gerber(&outputs, layer).objects {
-            if matches!(function, Some("Conductor" | "ViaPad")) {
-                assert!(object.pin.is_none() && object.component.is_none());
-                match object.net.as_deref() {
-                    None => unresolved += 1,
-                    Some("") => empty += 1,
-                    Some(name) => panic!("misleading net on conductor: {name}"),
+    for neutral_net_names in [false, true] {
+        let outputs = s.export_fabrication(&json!({"neutral_net_names":neutral_net_names})).unwrap();
+        let mut pad_names = BTreeSet::new();
+        for (layer, unnamed) in [(TOP_COPPER, 1), (BOTTOM[0], 0)] {
+            let mut unresolved = 0;
+            let mut empty = 0;
+            for (function, object) in read_gerber(&outputs, layer).objects {
+                if matches!(function, Some("Conductor" | "ViaPad")) {
+                    assert!(object.pin.is_none() && object.component.is_none());
+                    match object.net.as_deref() {
+                        None => unresolved += 1,
+                        Some("") => empty += 1,
+                        Some(name) => panic!("misleading net on conductor: {name}"),
+                    }
+                } else if let Some(name) = object.net.filter(|name| !name.is_empty()) {
+                    pad_names.insert(name);
                 }
-            } else if let Some(name) = object.net.filter(|name| !name.is_empty()) {
-                pad_names.insert(name);
             }
+            assert!(unresolved > 0, "the short crosses both layers");
+            assert_eq!(empty, unnamed);
         }
-        assert!(unresolved > 0, "the short crosses both layers");
-        assert_eq!(empty, unnamed);
+        assert_eq!(pad_names.len(), 2, "pad intent is still visible");
+        if neutral_net_names {
+            assert_eq!(pad_names.into_iter().collect::<Vec<_>>(), ["N1", "N2"]);
+        }
     }
-    assert_eq!(pad_names.len(), 2, "pad intent is still visible");
 }
 
 /// An isolated explicitly assigned via exports its net on both layers until the
@@ -3847,6 +4136,11 @@ fn fabrication_apply_and_execute_share_validation() {
     assert_eq!(s.apply(EXPORT_FABRICATION, &json!({})).unwrap(), s.revision());
     let exported = s.execute(EXPORT_FABRICATION, &json!({})).unwrap();
     assert!(!exported["fabrication"]["files"].as_array().unwrap().is_empty());
+    let recipe_neutral = json!({"recipe":uuid::Uuid::from_u128(99),"neutral_net_names":true});
+    let applied_err = s.apply(EXPORT_FABRICATION, &recipe_neutral).unwrap_err();
+    assert!(matches!(applied_err, CommandError::InvalidParams(_)), "{applied_err}");
+    assert!(applied_err.to_string().contains("neutral_net_names is not supported when running a saved output recipe"), "{applied_err}");
+    assert_eq!(s.execute(EXPORT_FABRICATION, &recipe_neutral).unwrap_err().to_string(), applied_err.to_string());
     assert_eq!(exported["fabrication"]["drill_census"]["matched"], true);
     assert_eq!(s.inspect(), before);
 }
@@ -4644,6 +4938,19 @@ fn fabrication_variant_changes_only_x3_and_manifest() {
     let report = s.fabrication_report(&json!({"configuration": cfg, "variant": variant_b})).unwrap();
     assert_eq!(report["manifest"]["variant"], json!(variant_b));
     assert_eq!(embedded_manifest(&archive_b), report["manifest"]);
+
+    // A one-off Gerber option must not discard the build, assembly review or drill census.
+    let params = json!({"configuration": cfg, "variant": variant_b, "neutral_net_names": true});
+    let neutral = s.fabrication_report(&params).unwrap();
+    assert_eq!(neutral["manifest"]["neutral_net_names"], true);
+    assert_eq!(neutral["manifest"]["variant"], json!(variant_b));
+    assert_eq!(neutral["drill_census"], report["drill_census"]);
+    assert_eq!(embedded_manifest(&s.export_fabrication_archive(&params).unwrap()), neutral["manifest"]);
+    assert_eq!(by_name(&s.export_fabrication(&params).unwrap(), "-Assembly_Top.gbr").contents, *asm_top_b);
+    let mut job = s.prepare_fabrication_export(&params).unwrap();
+    assert!(job.step(10_000));
+    assert_eq!(job.take_result().unwrap().unwrap(), neutral);
+
     let default_zip = s.export_fabrication_archive(&json!({})).unwrap();
     assert!(embedded_manifest(&default_zip).get("variant").is_none());
     assert_eq!(default_zip.bytes(), s.export_fabrication_archive(&json!({"variant": null})).unwrap().bytes());
@@ -5310,4 +5617,103 @@ fn drill_census_counts_plated_and_non_plated_routed_slots() {
         .unwrap();
     assert!(!unclosed_slot.matched);
     assert!(unclosed_slot.parse_errors.iter().any(|error| error.contains("expected M16 and G05")));
+}
+
+/// `skip_unfitted_paste` leaves an unfitted part's pads and paste artwork out of the paste layers,
+/// exactly as if its footprint were not placed, for a variant and for Base. Every other file stays
+/// byte-identical, the manifest records the choice, and an export without it is unchanged.
+#[test]
+fn paste_can_leave_out_unfitted_parts() {
+    use crate::{
+        board::user_artwork::{Artwork, LayerRef, LocalSide, TechnicalPurpose},
+        library_graphics::{Fill, Geometry, Graphic},
+        schematic::fields::{Attributes, Metadata},
+    };
+    let p = |x_nm, y_nm| Point { x_nm, y_nm };
+    let mut s = aperture_fixture_at(
+        &std::array::from_fn::<_, 2, _>(|_| (PadShape::Circle, 800_000, 800_000, 0)),
+        30,
+        true,
+        p(0, 0),
+        p(31_000_001, -21_000_003),
+        None,
+        None,
+    );
+    add_assembly_resistor(&mut s, 10_000_000, p(7_000_000, 9_000_000), 270);
+    let optional = add_assembly_resistor(&mut s, 20_000_000, p(12_000_000, 16_000_000), 90);
+    let component = s.project().unwrap().components().last().unwrap().id();
+    // Both resistors share one package; give it a paste rectangle of its own beside the pads.
+    let mut project = s.snapshot().unwrap();
+    let board = std::sync::Arc::make_mut(&mut std::sync::Arc::make_mut(&mut project).board);
+    let key = board.footprints().last().unwrap().key().unwrap();
+    let definition = std::sync::Arc::make_mut(board.definitions.get_mut(&key).unwrap());
+    definition.format = crate::board::definition::USER_ARTWORK_FORMAT.to_owned();
+    definition.layer_artwork.push(Artwork::Shape {
+        layer: LayerRef::Technical { purpose: TechnicalPurpose::Paste, side: LocalSide::Mounting },
+        shape: Graphic { geometry: Geometry::Rectangle { min: p(-100_000, 600_000), max: p(100_000, 800_000) }, stroke_nm: 0, fill: Fill::Solid },
+    });
+    s.open_snapshot(project);
+    let variant = Uuid::from_u128(0x5a);
+    s.apply(crate::CREATE_VARIANT, &json!({"variant":variant,"name":"Lite","expected_revision":s.revision()})).unwrap();
+    s.apply(crate::SET_VARIANT_POPULATION, &json!({"variant":variant,"population":{&component:false},"expected_revision":s.revision()})).unwrap();
+
+    let paste = |files: &[Output]| files.iter().filter(|file| file.name.contains("-Paste_")).cloned().collect::<Vec<_>>();
+    let others = |files: &[Output]| files.iter().filter(|file| !file.name.contains("-Paste_")).cloned().collect::<Vec<_>>();
+    let export = |s: &Session, params: Value| s.export_fabrication(&params).unwrap();
+    let full = export(&s, json!({}));
+    for params in [json!({"variant":variant}), json!({"variant":variant,"skip_unfitted_paste":false}), json!({"skip_unfitted_paste":true})] {
+        assert_eq!(export(&s, params.clone()), full, "{params} fits every part or keeps all paste");
+    }
+    // The same board without the part's footprint is the reference for its paste.
+    let mut without = Session::default();
+    without.open_snapshot(s.snapshot().unwrap());
+    let footprint = view(&without).footprint_ids().last().unwrap();
+    without.apply(crate::DELETE_FOOTPRINTS, &json!({"footprints":[footprint],"expected_revision":without.revision()})).unwrap();
+    let expected = paste(&export(&without, json!({})));
+    let skipped = export(&s, json!({"variant":variant,"skip_unfitted_paste":true}));
+    assert_ne!(paste(&skipped), paste(&full));
+    assert_eq!(paste(&skipped), expected);
+    assert_eq!(others(&skipped), others(&full));
+
+    let request = json!({"variant":variant,"skip_unfitted_paste":true});
+    let manifest = embedded_manifest(&s.export_fabrication_archive(&request).unwrap());
+    assert_eq!((&manifest["variant"], &manifest["skip_unfitted_paste"]), (&json!(variant), &json!(true)));
+    assert!(embedded_manifest(&s.export_fabrication_archive(&json!({"variant":variant})).unwrap()).get("skip_unfitted_paste").is_none());
+    let recipe = Uuid::from_u128(123);
+    let content = full_recipe(&s, "kit");
+    s.apply(crate::board::output_recipe::SET_OUTPUT_RECIPE, &json!({"recipe":recipe,"content":content,"expected_revision":s.revision()})).unwrap();
+    let saved = json!({"recipe":recipe,"variant":variant,"skip_unfitted_paste":true});
+    assert_eq!(s.fabrication_report(&saved).unwrap()["run"]["skip_unfitted_paste"], true);
+    // A ZIP reply names the option only for a saved recipe; a direct one leaves it to the archive.
+    let zip = |mut params: Value| {
+        params["format"] = json!("zip");
+        s.fabrication_report(&params).unwrap()
+    };
+    assert_eq!(zip(request.clone()).as_object().unwrap().keys().collect::<Vec<_>>(), ["file"]);
+    let recipe_zip = zip(saved.clone());
+    assert_eq!((&recipe_zip["run"]["skip_unfitted_paste"], recipe_zip.get("manifest")), (&json!(true), None));
+    // Replacing net names keeps the paste choice in direct, deferred and saved recipe exports.
+    let neutral = json!({"variant":variant,"skip_unfitted_paste":true,"neutral_net_names":true});
+    assert_eq!(paste(&export(&s, neutral.clone())), expected);
+    let report = s.fabrication_report(&neutral).unwrap();
+    let mut job = s.prepare_fabrication_export(&neutral).unwrap();
+    while !job.step(64) {}
+    assert_eq!(job.take_result().unwrap().unwrap(), report);
+    let recipe_manifest = embedded_manifest(&s.export_fabrication_recipe_archive(&saved, true).unwrap());
+    for manifest in [&report["manifest"], &recipe_manifest] {
+        assert_eq!(
+            (&manifest["variant"], &manifest["skip_unfitted_paste"], &manifest["neutral_net_names"]),
+            (&json!(variant), &json!(true), &json!(true))
+        );
+    }
+    let body = |file: &Output| file.contents.split_once("%FSLAX46Y46*%").unwrap().1.to_owned();
+    let paste_bodies = |files: &[Output]| paste(files).iter().map(body).collect::<Vec<_>>();
+    assert_eq!(paste_bodies(&export(&s, saved)), paste_bodies(&skipped));
+
+    // Base follows the part's own Do not populate attribute.
+    let metadata = Metadata { attributes: Attributes { do_not_populate: true, ..Attributes::default() }, ..Metadata::default() };
+    let fields = json!({"symbol":optional,"reference":"R3","value":"R","metadata":metadata,"expected_revision":s.revision()});
+    s.apply(crate::SET_SYMBOL_FIELDS, &fields).unwrap();
+    assert_eq!(paste(&export(&s, json!({}))), paste(&full));
+    assert_eq!(paste(&export(&s, json!({"skip_unfitted_paste":true}))), expected);
 }

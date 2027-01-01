@@ -46,9 +46,9 @@ impl PcbApp {
         self.run(pcbcraft_engine::SWAP_FOOTPRINTS, &params);
     }
 
-    /// Move the focused view's selected footprints' default reference text clear of pads, other
-    /// references and the board edge through the shared `pcb.tidy_footprint_references` command,
-    /// as one undo step. References the user moved stay put; refusals appear in the status bar.
+    /// Move the focused view's selected footprints' default reference text clear of pads, open
+    /// vias, other references and the board edge through the shared
+    /// `pcb.tidy_footprint_references` command, as one undo step. References the user moved stay put; refusals appear in the status bar.
     pub(super) fn tidy_reference_text(&mut self) {
         let Some(target) = self.views.active.board.target else { return };
         let params = serde_json::json!({
@@ -418,7 +418,7 @@ impl PcbApp {
         let tidy = RibbonTool {
             icon: ToolIcon::Text,
             label: "Tidy Reference Text",
-            description: "Move selected footprints' default reference text clear of pads, other references and the board edge",
+            description: "Move selected footprints' default reference text clear of pads, open vias, other references and the board edge",
             shortcut: "",
             enabled: enabled && !editing && count > 0,
             active: false,
@@ -681,7 +681,8 @@ impl PcbApp {
         if !panel.is_dragging() && panel.position() == Position::Floating && panel.saved_state().at.is_none() {
             panel.set_position(Position::Floating, Some([(area.width() - width) / 2.0, 20.0]));
         }
-        let available = enabled && !state.editing_footprint() && state.tracks.can_change_policy();
+        let can_change_mode = enabled && !state.editing_footprint() && state.tracks.can_change_mode();
+        let can_change_policy = enabled && !state.editing_footprint() && state.tracks.can_change_policy();
         let loop_controls_enabled = enabled && !state.editing_footprint();
         let (original, original_merge) = state.tracks.policy();
         let (mut mode, mut merge) = (original, original_merge);
@@ -720,8 +721,8 @@ impl PcbApp {
                         "router:corners",
                     );
                 });
-                ui.add_enabled_ui(available, |ui| {
-                    let mut policy = if mode == Mode::ShoveVias { Mode::Shove } else { mode };
+                let mut policy = if mode == Mode::ShoveVias { Mode::Shove } else { mode };
+                ui.add_enabled_ui(can_change_mode, |ui| {
                     let routing_label = "Routing new tracks";
                     ui.label(routing_label);
                     if menu::named_choice(
@@ -744,6 +745,12 @@ impl PcbApp {
                         if via_toggle.changed() {
                             mode = if vias { Mode::ShoveVias } else { Mode::Shove };
                         }
+                    }
+                })
+                .response
+                .on_disabled_hover_text("Finish or cancel the current edit to change routing mode.");
+                ui.add_enabled_ui(can_change_policy, |ui| {
+                    if policy == Mode::Shove {
                         let merge_toggle = settings::checkbox(ui, "Merge same-net copper", "Merge same-net copper", &mut merge);
                         pcbcraft_chrome::automation::publish(ui, &merge_toggle, "router:new_tracks:merge_same_net");
                     }
@@ -786,10 +793,10 @@ impl PcbApp {
                 pcbcraft_chrome::automation::publish(ui, &dismiss, "router:close");
                 close = dismiss.clicked();
             });
-        if available {
-            if mode != original {
-                state.tracks.select_mode(mode);
-            }
+        if can_change_mode && mode != original {
+            state.tracks.select_mode(mode);
+        }
+        if can_change_policy {
             if merge != original_merge {
                 state.tracks.select_same_net_merge(merge);
             }
@@ -1725,6 +1732,12 @@ impl PcbApp {
         let pair = &mut view.board.tracks.pair;
         if pair.fixed_count() > fixed && pair.notice.take().is_some_and(|notice| self.message.as_ref() == Some(&notice)) {
             self.message = None;
+        }
+        if let Some(target) = pick.connected
+            && source.is_some_and(|source| self.views.active.accepts(source, &self.session))
+        {
+            self.message = self.select_connectivity(id, target).err();
+            self.repaint_editors(ui.ctx());
         }
         if pick.toggle_auto_remove_loops && owner_enabled {
             self.preferences.routing.auto_remove_loops = !self.preferences.routing.auto_remove_loops;

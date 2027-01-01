@@ -281,6 +281,7 @@ pub fn scoped_command(id: &str) -> bool {
         && !matches!(
             id,
             crate::clipboard_text::LABELS
+                | crate::directives::SET
                 | crate::no_connect::SET
                 | crate::no_connect::CHECK
                 | crate::erc::RUN
@@ -300,8 +301,8 @@ pub fn scoped_command(id: &str) -> bool {
 impl Session {
     /// Execute against an immutable sheet projection in an isolated transaction. A failure or
     /// no-op preserves the exact canonical snapshot and history; success commits once project-wide
-    /// and carries a drawn wire's lineage back for its reply. A dry run of a net-reporting
-    /// schematic move (see [`crate::schematic::net_changes::is_dry_run`]) prepares the candidate
+    /// and carries back, for its reply, a drawn wire's lineage and the object a creating command
+    /// made. A dry run of a net-reporting schematic move (see [`crate::schematic::net_changes::is_dry_run`]) prepares the candidate
     /// as the commit would, refusing what it would refuse, and publishes nothing.
     /// `schematic.connect_pins` and `schematic.route_wire` without `sheet` in a multi-sheet project
     /// target the sheet holding both terminals' symbols; every other command keeps [`Project::resolve_sheet`].
@@ -315,6 +316,7 @@ impl Session {
         };
         crate::phase_timing::timed("adopt", || self.change_with_relocated_anchors(project, transaction.relocated_net_anchors))?;
         self.wire_lineage = transaction.wire_lineage.take();
+        self.created = transaction.created.take();
         Ok(self.revision)
     }
 

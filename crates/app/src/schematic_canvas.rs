@@ -37,7 +37,7 @@ use pcbcraft_chrome::{MenuItem, Tokens, grid as canvas_grid, menu, theme, worksp
 use pcbcraft_engine::wire::Anchor;
 use pcbcraft_engine::{
     Project,
-    schematic::{GRID_NM, MAX_CENTER_NM, Point, Shape, SymbolDefinition, SymbolPlacement, TextAlign, WireEndpoint},
+    schematic::{GRID_NM, MAX_CENTER_NM, Point, QuarterTurn, Shape, SymbolDefinition, SymbolPlacement, TextAlign, WireEndpoint},
     selection::Selection,
 };
 
@@ -83,6 +83,9 @@ pub(crate) enum Tool {
         revision: u64,
         /// Moved by a held drag: the release places it. Otherwise a click places it.
         held: bool,
+        /// A new hierarchical label named in its dialog before placement; `None` for a moved
+        /// object and for a new sheet, whose dialog opens after the click.
+        new_label: Option<crate::hierarchy::NewLabel>,
         /// Arrow-key travel added to the pointer-derived position, in nanometres; see [`Tool::nudge`].
         nudge: Point,
     },
@@ -215,7 +218,7 @@ pub(crate) enum Click {
     /// Copy the symbol shared by these placed symbols into a Project-only draft for their part instances.
     EditSymbolInProject(Vec<String>),
     GrabField(fields::Drag),
-    RotateField(fields::Drag),
+    RotateField(fields::Drag, QuarterTurn),
     EditField(fields::Drag),
     FinishField(Option<pcbcraft_engine::schematic::fields::Layouts>),
     NetLabelCommit(pcbcraft_engine::net_labels::Label),
@@ -223,11 +226,11 @@ pub(crate) enum Click {
     NetLabelAction(pcbcraft_engine::net_labels::Label, crate::net_labels::Action),
     NetLabelDrag(pcbcraft_engine::net_labels::Label, Vec2),
     NetLabelCancel,
-    NetLabelRotate(u16),
+    NetLabelRotate(u16, QuarterTurn),
     TextCommit(pcbcraft_engine::sheet_text::Text),
     TextAction(pcbcraft_engine::sheet_text::Text, crate::sheet_text::Action),
     TextCancel,
-    TextRotate,
+    TextRotate(QuarterTurn),
     /// A clicked point for the active drawing tool; `true` when it was a double click.
     GraphicPoint(Point, bool),
     /// Commit the line drawn so far, or drop a lone first point.
@@ -245,6 +248,8 @@ pub(crate) enum Click {
     FinishSheetGesture(Option<crate::hierarchy::Geometry>),
     SelectHierarchy(crate::hierarchy::Kind, u64),
     HierarchyPlace(Point),
+    /// R, X or Y gave the new hierarchical label preview this facing.
+    HierarchyFacing(pcbcraft_engine::schematic::PinOrientation),
     /// A drag on a hierarchical label picks it up, keeping this pointer-to-anchor offset.
     HierarchyLabelDrag(u64, Vec2),
     HierarchyCancel,
@@ -368,7 +373,7 @@ pub(crate) enum WireAction {
 pub(crate) enum SymbolAction {
     Grab,
     DisconnectMove,
-    Rotate,
+    Rotate(QuarterTurn),
     Mirror(pcbcraft_engine::schematic::MirrorAxis),
     EditFields,
     AssignFootprint,
@@ -823,11 +828,11 @@ pub(crate) fn show(
         })
     {
         let (anchor, action) = popup.inner;
-        if matches!(action, Some(ToolAction::Rotate))
+        if let Some(ToolAction::Rotate(turn)) = action
             && let Some(Tool::NetLabel { label, .. }) = &tool
         {
             let rotation = anchor.and_then(label_placement_at).map_or(label.rotation, |pose| pose.rotation);
-            return Some(Click::NetLabelRotate(rotation));
+            return Some(Click::NetLabelRotate(rotation, turn));
         }
         if let (Some(Tool::PlaceSymbol { definition, unit, value, turns, .. }), Some(at)) = (&tool, anchor)
             && let Some(drawing) = definition.unit(unit)
@@ -914,6 +919,16 @@ pub(crate) fn show(
         return (input_enabled && valid_position(point)).then(|| Click::Drop(PartDrag::clone(&drag), point));
     }
 
+    // A sheet, hierarchical label or sheet pin picked alone joins a Shift or Ctrl click or box
+    // as an ordinary selected item.
+    let joined = match selected_hierarchy {
+        Some((kind, id)) if kind.allowed(filters) && selected.is_empty() => std::borrow::Cow::Owned(match kind {
+            crate::hierarchy::Kind::Sheet => Selection::one_sheet(id),
+            crate::hierarchy::Kind::Label => Selection::one_hierarchical_label(id),
+            crate::hierarchy::Kind::SheetPin => Selection::one_sheet_pin(id),
+        }),
+        _ => std::borrow::Cow::Borrowed(selected),
+    };
     // Enter places the item that follows the pointer, as a click there does. Off the canvas it
     // does nothing: finishing without a position would cancel the move.
     let place = draft.finish_requested && response.contains_pointer() && tool.as_ref().is_some_and(Tool::places_on_click);
@@ -926,7 +941,7 @@ pub(crate) fn show(
         project,
         tool.as_ref(),
         input_enabled,
-        selected,
+        &joined,
         label_placement,
         filters,
         keymap,
@@ -943,7 +958,7 @@ pub(crate) fn show(
         project,
         tool.as_ref(),
         input_enabled,
-        selected,
+        &joined,
         text_pointer,
         filters,
         keymap,
@@ -961,6 +976,7 @@ pub(crate) fn show(
         tool.as_ref(),
         input_enabled,
         selected_hierarchy,
+        selected,
         filters,
         keymap,
         place,
@@ -993,7 +1009,7 @@ pub(crate) fn show(
         project,
         tool.as_ref(),
         input_enabled,
-        selected,
+        &joined,
         graphic_pointer,
         picked_graphic,
         handle_obstructed,
@@ -1009,7 +1025,7 @@ pub(crate) fn show(
             || (filters.symbols && fields::at(ui, project, camera, rect, p, sources).is_some())
     };
     if let Some(click) =
-        crate::bus::input(ui, &response, rect, camera, project, tool.as_ref(), input_enabled, filters.wires, bus_pointer, selected, occupied)
+        crate::bus::input(ui, &response, rect, camera, project, tool.as_ref(), input_enabled, filters.wires, bus_pointer, &joined, occupied)
     {
         return click;
     }
@@ -1158,10 +1174,15 @@ pub(crate) fn show(
             return Some(Click::GrabReshape(drag));
         }
         let hit = selection::at(ui, project, camera, rect, origin, filters, &appearances);
-        if right || hit.is_empty() || modifiers.shift || modifiers.ctrl || modifiers.command {
+        // Hierarchy input already took a drag it moves; one it left on a lone label or pin
+        // outside the group, such as at a label's wire anchor, still starts a box, also when it is
+        // the whole selection.
+        let loose_hierarchy =
+            (hit.single_hierarchical_label().is_some() || hit.single_sheet_pin().is_some()) && (selected.len() <= 1 || !hit.is_subset(selected));
+        if right || hit.is_empty() || loose_hierarchy || modifiers.shift || modifiers.ctrl || modifiers.command {
             return Some(Click::StartBox(BoxDrag {
                 start: origin,
-                base: selected.clone(),
+                base: joined.clone().into_owned(),
                 add: modifiers.shift,
                 toggle: modifiers.ctrl || modifiers.command,
                 button: if right { egui::PointerButton::Secondary } else { egui::PointerButton::Primary },
@@ -1401,13 +1422,15 @@ pub(crate) fn show(
             let grab_key = keymap.display_or_empty(crate::keymap::SCHEMATIC_GRAB);
             let move_key = keymap.display_or_empty(crate::keymap::SCHEMATIC_MOVE);
             let rotate_key = keymap.display_or_empty(crate::keymap::SCHEMATIC_ROTATE);
+            let rotate_cw_key = keymap.display_or_empty(crate::keymap::SCHEMATIC_ROTATE_CW);
             let mirror_x_key = keymap.display_or_empty(crate::keymap::SCHEMATIC_MIRROR_X);
             let mirror_y_key = keymap.display_or_empty(crate::keymap::SCHEMATIC_MIRROR_Y);
             let edit_key = keymap.display_or_empty(crate::keymap::SCHEMATIC_EDIT);
             let rows = [
                 ("Grab (keep connected)", ToolIcon::Move, grab_key.as_str(), SymbolAction::Grab),
                 ("Disconnect and Move", ToolIcon::Move, move_key.as_str(), SymbolAction::DisconnectMove),
-                ("Rotate", ToolIcon::Rotate, rotate_key.as_str(), SymbolAction::Rotate),
+                ("Rotate", ToolIcon::Rotate, rotate_key.as_str(), SymbolAction::Rotate(QuarterTurn::Counterclockwise)),
+                ("Rotate Clockwise", ToolIcon::Rotate, rotate_cw_key.as_str(), SymbolAction::Rotate(QuarterTurn::Clockwise)),
                 (
                     "Mirror Horizontally",
                     ToolIcon::Mirror,
@@ -1535,7 +1558,15 @@ pub(crate) fn show(
         && keymap.consume(ui.ctx(), crate::keymap::SCHEMATIC_GRAB)
         && let Some(pointer) = response.hover_pos()
     {
-        if selected.len() > 1 || grabs_alone(selected, filters) {
+        // A lone sheet, net label, hierarchical label or sheet pin from the selection moves
+        // through the same group command.
+        if selected.len() > 1
+            || !selected.sheets.is_empty()
+            || !selected.net_labels.is_empty()
+            || !selected.hierarchical_labels.is_empty()
+            || !selected.sheet_pins.is_empty()
+            || grabs_alone(selected, filters)
+        {
             return Some(Click::MoveItems { items: selected.clone(), origin: camera.snap(pointer, rect), pickup: true, disconnect: false });
         }
         if filters.symbols && fields::at(ui, project, camera, rect, pointer, sources).is_some() {
@@ -1605,18 +1636,18 @@ pub(crate) fn show(
         };
         if let Some(target) = filters.no_connects.then(|| crate::no_connect::marker_at(project, camera, rect, pointer)).flatten() {
             let modifiers = ui.input(|i| i.modifiers);
-            return Some(choose(selected.combine(&Selection::one_no_connect(target), modifiers.shift, modifiers.ctrl || modifiers.command)));
+            return Some(choose(joined.combine(&Selection::one_no_connect(target), modifiers.shift, modifiers.ctrl || modifiers.command)));
         }
         if filters.symbols
             && let Some(field) = fields::at(ui, project, camera, rect, pointer, sources)
         {
             let modifiers = ui.input(|i| i.modifiers);
-            return Some(choose(selected.combine(&Selection::one_symbol(field.symbol), modifiers.shift, modifiers.ctrl || modifiers.command)));
+            return Some(choose(joined.combine(&Selection::one_symbol(field.symbol), modifiers.shift, modifiers.ctrl || modifiers.command)));
         }
         let hit = selection::at(ui, project, camera, rect, pointer, filters, &appearances);
         let modifiers = ui.input(|i| i.modifiers);
         if !hit.no_connects.is_empty() {
-            return Some(choose(selected.combine(&hit, modifiers.shift, modifiers.ctrl || modifiers.command)));
+            return Some(choose(joined.combine(&hit, modifiers.shift, modifiers.ctrl || modifiers.command)));
         }
         if !modifiers.shift
             && !modifiers.ctrl
@@ -1637,7 +1668,7 @@ pub(crate) fn show(
         {
             return Some(Click::SelectLeg(leg));
         }
-        let click = choose(selected.combine(&hit, modifiers.shift, modifiers.ctrl || modifiers.command));
+        let click = choose(joined.combine(&hit, modifiers.shift, modifiers.ctrl || modifiers.command));
         if hit.is_empty() {
             let excluded = selection::excluded_at(ui, project, camera, rect, pointer, filters, &appearances, sources);
             if !excluded.is_empty() {

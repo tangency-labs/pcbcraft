@@ -112,7 +112,8 @@ pins that the part does not have. `decoupling.edit` answers with the same list.
 Ties are project data. `project.json` holds them in `decoupling`, one tie per line, and then has
 format [`pcbcraft-project/80`](../formats/native-project-storage.md#native-write-policy), `/81` with
 voltage rating rules, `/82` with ERC waivers, `/83` with custom placement columns, `/84` while a net class overrides a plated drill
-or slot width limit, `/85` with matching groups and no board, `/86` with current or temperature-rise targets, `/87` with panel recipes, or `/88` with BOM-only parts. Removing
+or slot width limit, `/85` with matching groups and no board, `/86` with current or temperature-rise targets, `/87` with panel recipes, `/88` with BOM-only parts,
+`/89` with schematic routing directives, or `/90` with embedded STEP bytes retained only by variant substitutions. Removing
 the last tie and the default restores the format the rest of the project needs. The first tie in a
 project opened from older storage also adopts current project storage, in the same undo step. On
 opening, a tie must name an existing capacitor. Its part may be deleted, but a deleted part's number

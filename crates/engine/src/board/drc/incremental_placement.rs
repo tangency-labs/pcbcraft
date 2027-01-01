@@ -137,6 +137,9 @@ fn report(query: &ClearanceQuery, view: BoardView<'_>, courtyards: &Courtyards, 
             found.push(finding.clone());
         }
     }
+    if let Some(page) = found.replay() {
+        return report(query, view, courtyards, silk, holes, page);
+    }
     let authority = query.authority();
     let class_rules = authority.class_rules().filter(|context| !context.policies.is_empty()).cloned();
     found.finish(view, authority.rules().clone(), class_rules)
