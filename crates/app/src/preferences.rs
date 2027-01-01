@@ -39,7 +39,8 @@ const ZOOM_SPEED_RANGE: std::ops::RangeInclusive<u16> = 50..=200;
 pub enum ScrollAction {
     #[default]
     Zoom,
-    /// Scrolling pans; hold Ctrl (⌘ on macOS) to zoom. Suits trackpads.
+    /// Scrolling pans, including from a mouse wheel; hold Ctrl (⌘ on macOS) to zoom. A trackpad
+    /// pans by default on its own, through `trackpad_pan`, with or without this setting.
     Pan,
 }
 
@@ -51,7 +52,8 @@ pub enum ZoomAround {
     Center,
 }
 
-/// Canvas navigation. The defaults keep the wheel zooming around the pointer.
+/// Canvas navigation. The defaults keep a wheel zooming around the pointer and a trackpad
+/// panning, on the platforms that can tell the two apart.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Navigation {
@@ -66,6 +68,14 @@ pub struct Navigation {
     /// Right-button drag pans the canvas instead of starting a selection box. A right-click
     /// without a drag still opens the canvas menu and cancels an active tool.
     pub right_drag_pan: bool,
+    /// Reverses horizontal panning, independently of `pan_reverse_y`.
+    pub pan_reverse_x: bool,
+    /// Reverses vertical panning, independently of `pan_reverse_x`.
+    pub pan_reverse_y: bool,
+    /// A two-finger trackpad scroll pans instead of zooming, where the platform can tell a
+    /// trackpad from a wheel. Off makes a trackpad follow `scroll`, like a wheel. A pinch
+    /// always zooms, regardless of this setting.
+    pub trackpad_pan: bool,
 }
 
 impl Default for Navigation {
@@ -77,6 +87,9 @@ impl Default for Navigation {
             zoom_around: ZoomAround::Pointer,
             middle_drag_zoom: false,
             right_drag_pan: false,
+            pan_reverse_x: false,
+            pan_reverse_y: false,
+            trackpad_pan: true,
         }
     }
 }
@@ -86,6 +99,21 @@ impl Navigation {
     pub fn zoom_speed(self) -> f32 {
         f32::from(self.zoom_speed_percent) / 100.0
     }
+
+    /// The per-axis pan direction, `1.0` or `-1.0`, to multiply a pan delta by.
+    pub fn pan_signs(self) -> egui::Vec2 {
+        let sign = |reversed: bool| if reversed { -1.0 } else { 1.0 };
+        egui::vec2(sign(self.pan_reverse_x), sign(self.pan_reverse_y))
+    }
+}
+
+/// Whether a scroll event on this build ever carries units precise enough to tell a trackpad
+/// from a wheel without a platform tag: true on every native platform, false in the browser,
+/// where a plain wheel can also report the same precise pixel units. This is the starting value
+/// for the running app's own trackpad-detection capability, and the rule `canvas_camera::wheel`
+/// uses to guess an untagged event's device from its unit alone.
+pub(crate) fn scroll_guess_precise() -> bool {
+    cfg!(not(target_arch = "wasm32"))
 }
 
 /// Which views may pan to reveal a selection. The serialized names retain compatibility with
@@ -1131,6 +1159,12 @@ pub(crate) struct PreferencesWindow {
     /// Whether any saved per-net override forces automatic loop removal (`RemoveLoops`), refreshed
     /// by the host before showing the window so `Remove loops with vias` stays editable.
     pub(crate) per_net_loop_removal: bool,
+    /// Whether this running app can tell a two-finger trackpad scroll from a wheel scroll right
+    /// now, refreshed by the host before showing the window so Navigation's trackpad row and
+    /// Shortcuts' trackpad wording match the app's own capability. Defaults to
+    /// [`scroll_guess_precise`] so a window built directly, without going through the app (as in
+    /// a test), still shows the row on every native platform.
+    pub(crate) trackpad_detection_available: bool,
     /// Identifies this opening of the window, so a theme file picked for it is used only while
     /// it stays open, never by a later Preferences window.
     session: u64,
@@ -1252,6 +1286,9 @@ pub(crate) struct PageData<'a> {
     was_searching: bool,
     shortcuts_shown: bool,
     per_net_loop_removal: bool,
+    /// Whether this running app can tell a two-finger trackpad scroll from a wheel scroll right
+    /// now, gating the Navigation page's trackpad row and the Shortcuts page's trackpad wording.
+    trackpad_detection_available: bool,
     pending_scale: &'a mut Option<u16>,
     #[cfg(not(target_arch = "wasm32"))]
     saving: &'a mut Option<(u8, u8)>,
@@ -1319,6 +1356,7 @@ impl PreferencesWindow {
             scheme_name: String::new(),
             scheme_error: None,
             per_net_loop_removal: false,
+            trackpad_detection_available: scroll_guess_precise(),
             session: {
                 static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
                 NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
@@ -1432,6 +1470,7 @@ impl PreferencesWindow {
             was_searching,
             shortcuts_shown: false,
             per_net_loop_removal: self.per_net_loop_removal,
+            trackpad_detection_available: self.trackpad_detection_available,
             pending_scale: &mut self.pending_scale,
             #[cfg(not(target_arch = "wasm32"))]
             saving: &mut self.saving,
@@ -2185,17 +2224,39 @@ fn interface_scale(ui: &mut Ui, scale: &mut u16, pending: &mut Option<u16>) {
     }
 }
 
-/// How the scroll wheel and pointer move around the schematic.
+/// How the scroll wheel and pointer move around the schematic. The two-finger scroll row only
+/// draws where `data.trackpad_detection_available` is true: a build or platform that cannot
+/// tell a trackpad from a wheel must not offer a setting it can never honor.
 fn navigation(ui: &mut Ui, data: &mut PageData<'_>) {
     settings::heading(ui, "Navigation", "How the mouse and trackpad move around the canvas.");
+    let trackpad_detection_available = data.trackpad_detection_available;
     let navigation = &mut data.preferences.navigation;
-    settings::section(ui, "Mouse wheel", |ui| {
+    settings::section(ui, "Wheel and trackpad", |ui| {
         settings::row(ui, "Scrolling", |ui| {
             settings::segmented(ui, &mut navigation.scroll, &[(ScrollAction::Zoom, "Zooms"), (ScrollAction::Pan, "Pans")]);
         });
-        if navigation.scroll == ScrollAction::Pan {
-            settings::hint(ui, "Hold Ctrl and scroll to zoom. Pinch zooms on a trackpad.");
+        if trackpad_detection_available {
+            settings::row_with_keywords(ui, "Two-finger scroll pans", &["trackpad", "touchpad", "two-finger", "scroll", "pan"], |ui| {
+                let response = settings::checkbox(ui, "Enabled", "Two-finger scroll pans", &mut navigation.trackpad_pan);
+                pcbcraft_chrome::automation::publish(ui, &response, "prefs:trackpad_pan");
+            });
+            settings::hint(
+                ui,
+                "A trackpad scroll pans and a pinch zooms. Hold Ctrl (Cmd on macOS) and scroll to zoom. Off: a trackpad follows Scrolling.",
+            );
         }
+        if navigation.scroll == ScrollAction::Pan {
+            settings::hint(ui, "Hold Ctrl and scroll to zoom.");
+        }
+        settings::row_with_keywords(ui, "Horizontal pan", &["pan", "reverse", "invert", "direction", "trackpad", "scroll"], |ui| {
+            let response = settings::checkbox(ui, "Reversed", "Reverse horizontal pan direction", &mut navigation.pan_reverse_x);
+            pcbcraft_chrome::automation::publish(ui, &response, "prefs:pan_reverse_x");
+        });
+        settings::row_with_keywords(ui, "Vertical pan", &["pan", "reverse", "invert", "direction", "trackpad", "scroll"], |ui| {
+            let response = settings::checkbox(ui, "Reversed", "Reverse vertical pan direction", &mut navigation.pan_reverse_y);
+            pcbcraft_chrome::automation::publish(ui, &response, "prefs:pan_reverse_y");
+        });
+        settings::hint(ui, "Applies to scrolling that pans. On macOS the system's natural scrolling setting is applied first.");
         settings::row(ui, "Zoom direction", |ui| {
             settings::segmented(ui, &mut navigation.reverse_zoom, &[(false, "Normal"), (true, "Reversed")]);
         });
@@ -2218,9 +2279,9 @@ fn navigation(ui: &mut Ui, data: &mut PageData<'_>) {
         if navigation.middle_drag_zoom {
             // The drag follows Zoom direction, so the hint does too.
             let hint = if navigation.reverse_zoom {
-                "Drag down to zoom in and up to zoom out. The wheel still follows Mouse wheel."
+                "Drag down to zoom in and up to zoom out. The wheel still follows Wheel and trackpad."
             } else {
-                "Drag up to zoom in and down to zoom out. The wheel still follows Mouse wheel."
+                "Drag up to zoom in and down to zoom out. The wheel still follows Wheel and trackpad."
             };
             settings::hint(ui, hint);
         }
@@ -2268,11 +2329,18 @@ fn ai_page(ui: &mut Ui, data: &mut PageData<'_>) {
     data.request = data.assistant.settings_page(ui);
 }
 
-/// Mouse-wheel and pointer gesture hints derived from the current navigation preferences,
-/// shown in the View section of Preferences → Shortcuts.
-pub(crate) fn navigation_shortcut_rows(ctx: &egui::Context, navigation: Navigation) -> Vec<(&'static str, String)> {
+/// Mouse-wheel, trackpad and pointer gesture hints derived from the current navigation
+/// preferences, shown in the View section of Preferences → Shortcuts. The two-finger scroll and
+/// pinch entries only appear where `trackpad_detection_available` is true, the same capability
+/// `fn navigation` gates the setting's row on.
+pub(crate) fn navigation_shortcut_rows(
+    ctx: &egui::Context,
+    navigation: Navigation,
+    trackpad_detection_available: bool,
+) -> Vec<(&'static str, String)> {
     let mut rows = Vec::new();
     let wheel_pans = navigation.scroll == ScrollAction::Pan;
+    let trackpad = trackpad_detection_available && navigation.trackpad_pan;
     let mut pan_keys: Vec<&str> = Vec::new();
     if wheel_pans {
         pan_keys.push("mouse wheel");
@@ -2283,13 +2351,20 @@ pub(crate) fn navigation_shortcut_rows(ctx: &egui::Context, navigation: Navigati
     if navigation.right_drag_pan {
         pan_keys.push("right-button drag");
     }
+    if trackpad {
+        pan_keys.push("two-finger scroll");
+    }
     let zoom_wheel = if wheel_pans {
         let command = if ctx.os() == egui::os::OperatingSystem::Mac { "Cmd" } else { "Ctrl" };
         format!("{command}+mouse wheel")
     } else {
         "Mouse wheel".to_owned()
     };
-    let zoom_keys = if navigation.middle_drag_zoom { format!("{zoom_wheel} or middle-button drag") } else { zoom_wheel };
+    let mut zoom_keys = if navigation.middle_drag_zoom { format!("{zoom_wheel} or middle-button drag") } else { zoom_wheel };
+    // A pinch zooms whether or not a two-finger scroll pans, so it follows detection alone.
+    if trackpad_detection_available {
+        zoom_keys = format!("{zoom_keys} or pinch");
+    }
     rows.push(("Zoom", zoom_keys));
     if !pan_keys.is_empty() {
         rows.push(("Pan", pan_keys.join(" or ")));
@@ -2305,10 +2380,11 @@ pub(crate) fn supplementary_shortcut_rows(
     routing: RoutingPreferences,
     keymap: &crate::keymap::Keymap,
     section: &str,
+    trackpad_detection_available: bool,
 ) -> Vec<(&'static str, String)> {
     match section {
         "View" => {
-            let mut rows = navigation_shortcut_rows(ctx, navigation);
+            let mut rows = navigation_shortcut_rows(ctx, navigation, trackpad_detection_available);
             rows.push(("Back from Home", "Esc".to_owned()));
             rows
         }
@@ -2405,7 +2481,14 @@ fn shortcuts_page(ui: &mut Ui, data: &mut PageData<'_>) {
         settings::section(ui, "Board routing", |ui| post_placement_shortcut_row(ui, shortcut, data.keymap));
     }
     for &section in crate::keymap::SECTIONS {
-        let mut extra = supplementary_shortcut_rows(ui.ctx(), data.preferences.navigation, data.preferences.routing, data.keymap, section);
+        let mut extra = supplementary_shortcut_rows(
+            ui.ctx(),
+            data.preferences.navigation,
+            data.preferences.routing,
+            data.keymap,
+            section,
+            data.trackpad_detection_available,
+        );
         if !filter.is_empty() && !section.to_lowercase().contains(&filter) {
             extra.retain(|(action, keys)| action.to_lowercase().contains(&filter) || keys.to_lowercase().contains(&filter));
         }
@@ -2531,6 +2614,24 @@ mod tests {
         assert_eq!(kept.navigation.reverse_zoom, Preferences::default().navigation.reverse_zoom);
     }
 
+    /// A pan reversal or a trackpad-pan change outside the window survives Cancel, while a
+    /// window edit to zoom speed beside it in the same Navigation group still goes back. The
+    /// merge itself has no per-field code to exercise field by field; this only guards that
+    /// `trackpad_pan` rides along with the rest of the serialized preferences.
+    #[test]
+    fn cancel_adopts_a_pan_reversal_changed_outside_the_window() {
+        let mut kept = Preferences::default();
+        let mut seen = kept.clone();
+        seen.navigation.zoom_speed_percent += 10;
+        let mut now = seen.clone();
+        now.navigation.pan_reverse_x = !kept.navigation.pan_reverse_x;
+        now.navigation.trackpad_pan = !kept.navigation.trackpad_pan;
+        adopt_outside_changes(&mut kept, &seen, &now);
+        assert_eq!(kept.navigation.pan_reverse_x, now.navigation.pan_reverse_x);
+        assert_eq!(kept.navigation.trackpad_pan, now.navigation.trackpad_pan);
+        assert_eq!(kept.navigation.zoom_speed_percent, Preferences::default().navigation.zoom_speed_percent);
+    }
+
     use super::*;
 
     /// Older settings keep their grid defaults. Enabling one legacy opacity-zero grid leaves
@@ -2570,6 +2671,9 @@ mod tests {
                 zoom_around: ZoomAround::Center,
                 middle_drag_zoom: true,
                 right_drag_pan: true,
+                pan_reverse_x: true,
+                pan_reverse_y: true,
+                trackpad_pan: false,
             },
             grid_opacity_percent: 35,
             schematic_grid_visible: false,
@@ -2781,6 +2885,45 @@ mod tests {
             let parsed = Preferences::parse(&format!("{{\"board_grid_nm\":{bad},\"grid_opacity_percent\":40}}"));
             assert_eq!(parsed, Preferences::default(), "{bad}");
         }
+    }
+
+    // Settings saved before pan reversal existed keep today's unreversed panning direction.
+    #[test]
+    fn navigation_saved_before_pan_reversal_keeps_today_s_direction() {
+        let older = Preferences::parse(r#"{"navigation":{"scroll":"Pan","reverse_zoom":true}}"#).navigation;
+        assert_eq!((older.scroll, older.reverse_zoom), (ScrollAction::Pan, true));
+        assert!(!older.pan_reverse_x && !older.pan_reverse_y);
+        assert!(older.trackpad_pan);
+        assert_eq!(Navigation::default().pan_signs(), egui::vec2(1.0, 1.0));
+    }
+
+    /// Every row label on the Navigation page fits `settings::row_with_keywords`'s fixed label
+    /// column at the default label font, so a future long label fails here instead of silently
+    /// truncating with an ellipsis.
+    #[test]
+    fn navigation_row_labels_fit_the_settings_label_column() {
+        let ctx = egui::Context::default();
+        pcbcraft_chrome::install(&ctx);
+        let labels = [
+            "Scrolling",
+            "Two-finger scroll pans",
+            "Horizontal pan",
+            "Vertical pan",
+            "Zoom direction",
+            "Zoom speed",
+            "Zoom around",
+            "Middle-button drag",
+            "Right-button drag",
+        ];
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let t = pcbcraft_chrome::Tokens::get();
+            let column = t.form_label_width * 2.0 + t.space_8;
+            for label in labels {
+                let width = ui.painter().layout_no_wrap(label.into(), egui::FontId::proportional(t.font_label), t.text).size().x;
+                assert!(width <= column, "{label:?} is {width} wide, wider than the {column}-wide label column");
+            }
+        });
+        output.textures_delta.clear();
     }
 
     /// Unoffered u8 intervals reset only that setting; unreadable types reset the whole file.

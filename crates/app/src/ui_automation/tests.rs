@@ -65,6 +65,39 @@ fn symbol(h: &Harness<'_, PcbApp>) -> Pos2 {
     view.camera.screen(h.state().session.project().unwrap().symbols()[0].position, view.camera.schematic_rect().unwrap())
 }
 
+/// `ui.scroll` synthesizes a wheel, not a trackpad, so it keeps zooming the schematic canvas at
+/// the default settings even though an untagged precise scroll from a real trackpad now pans.
+/// Scrolling over the canvas rect's own center anchors the zoom there: a genuine zoom scales
+/// the camera's offset by the zoom ratio, while a pan would instead add the raw scroll delta to
+/// it, moving the displayed center by far more than the zoom alone explains.
+#[test]
+fn automation_scroll_still_zooms_the_canvas() {
+    let mut h = ready();
+    let target = h.state().views.active.camera.schematic_rect().unwrap().center();
+    let (zoom_before, offset_before) = h.state().views.active.camera.view_transform();
+    command(&mut h, "ui.scroll", json!({"window":0,"target":{"x":target.x,"y":target.y},"delta_x":0,"delta_y":120})).unwrap();
+    let sources: Vec<_> = h
+        .state()
+        .automation
+        .job
+        .as_ref()
+        .unwrap()
+        .frames
+        .iter()
+        .flatten()
+        .filter_map(|event| match event {
+            egui::Event::MouseWheel { source, .. } => Some(*source),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(sources, vec![egui::MouseWheelSource::Wheel]);
+    finish(&mut h);
+    let (zoom_after, offset_after) = h.state().views.active.camera.view_transform();
+    assert_ne!(zoom_after, zoom_before);
+    let zoomed_only = offset_before * (zoom_after / zoom_before);
+    assert!((offset_after - zoomed_only).length() < 0.01, "offset {offset_after:?} should just be {zoomed_only:?} scaled, not panned");
+}
+
 #[test]
 fn named_ribbon_click_and_keyboard_follow_real_editor_tools() {
     let mut h = ready();

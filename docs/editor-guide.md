@@ -118,7 +118,33 @@ PCB and library editor canvases. Pinch gestures and panning remain direct. A
 middle-button drag pans by default; **Navigation → Middle-button drag** can make it
 zoom up and down about the press point instead, with the wheel still following its
 own setting. **Right-button drag** can pan instead of starting a selection box;
-right-click menus and tool cancellation are unchanged. The chosen pointer
+right-click menus and tool cancellation are unchanged.
+
+Under **Navigation → Wheel and trackpad**, **Scrolling** chooses whether a mouse
+wheel zooms or pans; the default zooms. A two-finger trackpad scroll pans by
+default, whatever **Scrolling** is set to. **Two-finger scroll pans** controls
+this: turn it off and a trackpad follows **Scrolling** like a wheel. A pinch
+always zooms, and holding Ctrl (Cmd on macOS) while scrolling always zooms too,
+from a wheel or a trackpad. **Two-finger scroll pans** only appears where PCBcraft
+can tell a trackpad from a wheel:
+
+| Platform | Trackpad detection |
+| --- | --- |
+| macOS | Exact; a Magic Mouse counts as a trackpad. |
+| Windows | By its precise scroll units. |
+| Linux, Wayland | By its precise scroll units inside a finger gesture, so a high-resolution mouse wheel still zooms. |
+| Linux, X11, and the browser build | Not detected; a trackpad behaves like a wheel there. Set **Scrolling** to **Pans** instead. |
+
+On Wayland, the first two-finger scroll after a mouse wheel scroll zooms instead
+of panning. Lift your fingers and scroll again, and it pans. The windowing
+library reports that one gesture without its start
+([SolidCraft issue 46187](https://github.com/tangency-labs/solidcraft/issues/46187)).
+
+The **Horizontal pan** and **Vertical pan** rows' **Reversed** checkboxes each
+flip one axis of scroll panning, whether the scroll comes from a mouse wheel or
+a trackpad; both are off by default and apply whenever the scroll pans, through
+**Scrolling** or through a trackpad's own panning. Middle-button drag, right-button
+drag, pinch zoom and wheel zoom are unaffected. The chosen pointer
 or center anchor stays fixed during the transition,
 while the snap spacing stays unchanged. Clicking, leaving the canvas, losing focus, or
 using Fit or an explicit view command stops pending wheel movement. Fine grid
@@ -148,7 +174,8 @@ the project, its unsaved marker and Undo stay as they are.
 The app bar shows the project name and an unsaved marker beside **Undo**, **Redo**, and **Save** (**Download** in the
 browser). The gear (or **Ctrl+,**) opens **Preferences**, with
 pages for Appearance (theme, interface scale, panel style, PCB grid, grid opacity, schematic grid outside paper, hatched unconfirmed previews, units), Navigation (whether the wheel
-zooms or pans, zoom direction, speed and anchor, and how middle- and right-button drag behave), Views (selection following),
+zooms or pans, whether a trackpad's two-finger scroll pans on its own, zoom direction, speed and
+anchor, and how middle- and right-button drag behave), Views (selection following),
 PCB Editor (interactive routing contact finish, continue-past-contact modifier, and loop removal),
 a list of Shortcuts (including the customizable post-placement loop-removal shortcut) and, on the desktop, the AI page for the Assistant. The
 [schematic keyboard shortcuts](schematic/keyboard-shortcuts.md) page inventories the

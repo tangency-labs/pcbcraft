@@ -1855,6 +1855,10 @@ fn preferences_restore_defaults_for_the_open_page() {
     click(&mut harness, "Reversed");
     click(&mut harness, "Center of view");
     click(&mut harness, "Zoom");
+    // Mouse buttons sits below the fold now that Wheel and trackpad carries an extra row;
+    // scroll it into view explicitly, the same way other below-the-fold preferences do.
+    harness.get_by_label("Pan view").scroll_to_me();
+    harness.run();
     click(&mut harness, "Pan view");
     assert!(harness.state().preferences().navigation.reverse_zoom);
     assert!(harness.state().preferences().navigation.middle_drag_zoom);
@@ -1928,6 +1932,9 @@ fn preferences_search_filters_rows_across_pages() {
     harness.get_by_label("Theme");
     assert!(harness.query_by_role_and_label(egui::accesskit::Role::Slider, "Zoom speed").is_none());
 
+    search(&mut harness, "trackpad");
+    harness.get_by_role_and_label(egui::accesskit::Role::CheckBox, "Two-finger scroll pans");
+
     search(&mut harness, "Draw wire");
     harness.get_by_label("Draw wire");
     harness.key_press(Key::Enter);
@@ -1943,6 +1950,138 @@ fn preferences_search_filters_rows_across_pages() {
     harness.run();
     assert!(matches!(harness.state().dialog, Dialog::Preferences(_)), "Esc clears the search first");
     harness.get_by_label("Add symbol");
+}
+
+/// Two-finger scroll pans is a checkbox under the Wheel and trackpad section of Navigation, on
+/// by default. Turning it off clears the preference field, and Restore page defaults turns it
+/// back on.
+#[test]
+fn two_finger_scroll_row_toggles_and_restores() {
+    let mut harness = harness();
+    click(&mut harness, "Preferences");
+    click(&mut harness, "Navigation");
+    harness.get_by_label("WHEEL AND TRACKPAD");
+    assert!(harness.state().preferences().navigation.trackpad_pan);
+    let checkbox = egui::accesskit::Role::CheckBox;
+    harness.get_by_role_and_label(checkbox, "Two-finger scroll pans").click();
+    harness.run();
+    assert!(!harness.state().preferences().navigation.trackpad_pan);
+    click(&mut harness, "Restore page defaults");
+    assert!(harness.state().preferences().navigation.trackpad_pan);
+}
+
+/// Reverse horizontal/vertical pan direction are two checkboxes under Scrolling on Navigation.
+/// Turning each on sets its preference field, and Restore page defaults turns both off again.
+#[test]
+fn pan_reversal_rows_toggle_and_restore() {
+    let mut harness = harness();
+    click(&mut harness, "Preferences");
+    click(&mut harness, "Navigation");
+    assert!(!harness.state().preferences().navigation.pan_reverse_x);
+    assert!(!harness.state().preferences().navigation.pan_reverse_y);
+    let checkbox = egui::accesskit::Role::CheckBox;
+    harness.get_by_role_and_label(checkbox, "Reverse horizontal pan direction").click();
+    harness.run();
+    harness.get_by_role_and_label(checkbox, "Reverse vertical pan direction").click();
+    harness.run();
+    assert!(harness.state().preferences().navigation.pan_reverse_x);
+    assert!(harness.state().preferences().navigation.pan_reverse_y);
+    click(&mut harness, "Restore page defaults");
+    assert!(!harness.state().preferences().navigation.pan_reverse_x);
+    assert!(!harness.state().preferences().navigation.pan_reverse_y);
+}
+
+/// Reverse horizontal/vertical pan direction and two-finger scroll pans each publish one enabled
+/// live target, `prefs:pan_reverse_x`, `prefs:pan_reverse_y` and `prefs:trackpad_pan`, while
+/// Navigation is open, and a named click through live UI automation turns its preference field
+/// on, as a live client would from `ui.handles`.
+#[test]
+fn pan_reversal_rows_publish_live_targets() {
+    let mut h = harness();
+    let ctx = h.ctx.clone();
+    h.state_mut().live_control = Some(crate::live_control::LiveControl::start(&ctx).unwrap());
+    h.state_mut().automation.observing = true;
+    click(&mut h, "Preferences");
+    click(&mut h, "Navigation");
+    let command = |h: &mut Harness<'_, PcbApp>, id: &str, params: Value| -> Value {
+        let ctx = h.ctx.clone();
+        let answer = pcbcraft_mcp::live::call_editor(
+            &mut crate::live_control::LiveEditor { app: h.state_mut(), ctx: &ctx },
+            &json!({"method":"engine.execute","params":{"command":id,"params":params}}),
+        )
+        .unwrap();
+        let live = h.state().live_control.as_ref().unwrap();
+        let owner = live.automation_owner(false, live.current());
+        h.state_mut().automation.authorize(owner);
+        answer
+    };
+    let targets = command(&mut h, "ui.handles", json!({"window":0,"prefix":"prefs:"}));
+    for handle in ["prefs:pan_reverse_x", "prefs:pan_reverse_y", "prefs:trackpad_pan"] {
+        assert!(
+            targets["handles"].as_array().unwrap().iter().any(|target| target["name"] == handle && target["enabled"] == true),
+            "{handle} is not an enabled live target: {targets}"
+        );
+    }
+    assert!(!h.state().preferences().navigation.pan_reverse_x);
+    command(&mut h, "ui.click", json!({"window":0,"target":{"handle":"prefs:pan_reverse_x"}}));
+    let ctx = h.ctx.clone();
+    let mut completed = false;
+    for _ in 0..32 {
+        let mut raw = std::mem::take(h.input_mut());
+        h.state_mut().automation_input(&ctx, &mut raw);
+        *h.input_mut() = raw;
+        h.step();
+        let status = command(&mut h, "ui.inspect", Value::Null);
+        if status["operation"]["state"] != "pending" {
+            assert_eq!(status["operation"]["state"], "completed", "{status}");
+            h.run();
+            completed = true;
+            break;
+        }
+    }
+    assert!(completed, "the named click on prefs:pan_reverse_x did not retire");
+    assert!(h.state().preferences().navigation.pan_reverse_x);
+}
+
+/// With trackpad detection off, such as on X11, Navigation hides "Two-finger scroll pans" and
+/// its hint, so the page never promises a gesture this launch cannot recognize, while the
+/// pan-reversal rows beside it stay. `ui.handles` under `prefs:` drops `prefs:trackpad_pan` in
+/// step, since it is the same row's publish call that stops running, and keeps the two reversal
+/// handles a live client still needs.
+#[test]
+fn two_finger_scroll_row_and_live_target_hide_without_trackpad_detection() {
+    let mut h = harness();
+    h.state_mut().set_trackpad_detection(crate::TrackpadDetection::Unavailable);
+    let ctx = h.ctx.clone();
+    h.state_mut().live_control = Some(crate::live_control::LiveControl::start(&ctx).unwrap());
+    h.state_mut().automation.observing = true;
+    click(&mut h, "Preferences");
+    click(&mut h, "Navigation");
+    h.get_by_label("WHEEL AND TRACKPAD");
+    assert!(h.query_by_role_and_label(egui::accesskit::Role::CheckBox, "Two-finger scroll pans").is_none());
+    h.get_by_role_and_label(egui::accesskit::Role::CheckBox, "Reverse horizontal pan direction");
+    h.get_by_role_and_label(egui::accesskit::Role::CheckBox, "Reverse vertical pan direction");
+    let command = |h: &mut Harness<'_, PcbApp>, id: &str, params: Value| -> Value {
+        let ctx = h.ctx.clone();
+        let answer = pcbcraft_mcp::live::call_editor(
+            &mut crate::live_control::LiveEditor { app: h.state_mut(), ctx: &ctx },
+            &json!({"method":"engine.execute","params":{"command":id,"params":params}}),
+        )
+        .unwrap();
+        let live = h.state().live_control.as_ref().unwrap();
+        let owner = live.automation_owner(false, live.current());
+        h.state_mut().automation.authorize(owner);
+        answer
+    };
+    let targets = command(&mut h, "ui.handles", json!({"window":0,"prefix":"prefs:"}));
+    let handles = targets["handles"].as_array().unwrap();
+    assert!(!handles.iter().any(|target| target["name"] == "prefs:trackpad_pan"), "{targets}");
+    for handle in ["prefs:pan_reverse_x", "prefs:pan_reverse_y"] {
+        assert!(
+            handles.iter().any(|target| target["name"] == handle && target["enabled"] == true),
+            "{handle} is not an enabled live target: {targets}"
+        );
+    }
 }
 
 /// Grid opacity is on Appearance and found by searching "grid". Its slider moves in 5% steps,

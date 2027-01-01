@@ -235,20 +235,58 @@ fn right_drag_pans_without_selecting_when_enabled() {
 }
 
 /// The Shortcuts page lists the wheel under Pan when it pans, and Ctrl+wheel under Zoom, so
-/// the Pan row survives middle-drag zoom without right-drag pan.
+/// the Pan row survives middle-drag zoom without right-drag pan. Trackpad detection and panning are
+/// off here so these wheel-only rows read the same as before either existed; `shortcut_list_names_trackpad_gestures`
+/// covers the rows it adds.
 #[test]
 fn shortcut_list_follows_wheel_scroll_mode() {
     let ctx = egui::Context::default();
     ctx.set_os(egui::os::OperatingSystem::Nix);
     let view_row = |navigation: Navigation, action: &str| {
-        crate::preferences::navigation_shortcut_rows(&ctx, navigation).into_iter().find(|(row, _)| *row == action).map(|(_, keys)| keys)
+        crate::preferences::navigation_shortcut_rows(&ctx, navigation, false).into_iter().find(|(row, _)| *row == action).map(|(_, keys)| keys)
     };
-    let panning = Navigation { scroll: ScrollAction::Pan, middle_drag_zoom: true, ..Navigation::default() };
+    let panning = Navigation { scroll: ScrollAction::Pan, middle_drag_zoom: true, trackpad_pan: false, ..Navigation::default() };
     assert_eq!(view_row(panning, "Pan").as_deref(), Some("mouse wheel"));
     assert_eq!(view_row(panning, "Zoom").as_deref(), Some("Ctrl+mouse wheel or middle-button drag"));
-    let zooming = Navigation { middle_drag_zoom: true, ..Navigation::default() };
+    let zooming = Navigation { middle_drag_zoom: true, trackpad_pan: false, ..Navigation::default() };
     assert_eq!(view_row(zooming, "Pan"), None);
     assert_eq!(view_row(zooming, "Zoom").as_deref(), Some("Mouse wheel or middle-button drag"));
+}
+
+/// With trackpad panning on (the default), the Shortcuts page adds a two-finger scroll to Pan
+/// and a pinch to Zoom, alongside whatever the wheel already contributes. Turning the preference
+/// off removes the two-finger scroll only: a pinch still zooms, so it stays listed.
+/// `middle_drag_zoom` is turned on so the wheel contributes
+/// nothing to Pan, isolating the trackpad's own addition the same way the zooming case above
+/// isolates the wheel's.
+#[test]
+fn shortcut_list_names_trackpad_gestures() {
+    let ctx = egui::Context::default();
+    ctx.set_os(egui::os::OperatingSystem::Nix);
+    let view_row = |navigation: Navigation, action: &str| {
+        crate::preferences::navigation_shortcut_rows(&ctx, navigation, true).into_iter().find(|(row, _)| *row == action).map(|(_, keys)| keys)
+    };
+    let on = Navigation { middle_drag_zoom: true, ..Navigation::default() };
+    assert!(view_row(on, "Pan").unwrap().contains("two-finger scroll"));
+    assert!(view_row(on, "Zoom").unwrap().contains("pinch"));
+    let off = Navigation { middle_drag_zoom: true, trackpad_pan: false, ..Navigation::default() };
+    assert_eq!(view_row(off, "Pan"), None);
+    assert!(view_row(off, "Zoom").unwrap().contains("pinch"));
+}
+
+/// With trackpad detection unavailable, such as on X11, the Shortcuts page drops the two-finger
+/// scroll and pinch wording even though `trackpad_pan` itself is still on: the gesture can never
+/// reach this launch, so naming it would be a false promise.
+#[test]
+fn shortcut_list_omits_trackpad_gestures_without_detection() {
+    let ctx = egui::Context::default();
+    ctx.set_os(egui::os::OperatingSystem::Nix);
+    let navigation = Navigation { middle_drag_zoom: true, ..Navigation::default() };
+    let view_row = |action: &str| {
+        crate::preferences::navigation_shortcut_rows(&ctx, navigation, false).into_iter().find(|(row, _)| *row == action).map(|(_, keys)| keys)
+    };
+    assert_eq!(view_row("Pan"), None);
+    assert!(!view_row("Zoom").unwrap().contains("pinch"));
 }
 
 /// Two free wires far apart on a new sheet, drawn through the shared command.
