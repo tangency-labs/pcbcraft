@@ -358,6 +358,28 @@ fn newly_floating_via_group_respects_anchors() {
     }
 }
 
+/// Removing only the unlocked spur would leave the pads joined through the locked segment.
+#[test]
+fn locked_connection_refuses_without_trimming_an_unlocked_spur() {
+    let Tee { mut session, mut args, front, tip, junction, arm, .. } = tee();
+    session.apply(DELETE_TRACKS, &json!({"tracks":[arm],"expected_revision":session.revision()})).unwrap();
+    // Start at the pad contour and cross the pad so both segments touch it.
+    let above = Point { x_nm: tip.x_nm, y_nm: tip.y_nm + 400_000 };
+    route(&mut session, front, &[tip, above]).unwrap();
+    route(&mut session, front, &[above, junction]).unwrap();
+    let tracks = view(&session).tracks();
+    assert!(tracks.iter().any(|track| track.start == tip && track.end == above && !track.locked));
+    let long = tracks.iter().find(|track| track.start == above && track.end == junction).unwrap().id;
+    session.apply(SET_COPPER_LOCKED, &json!({"board":args["board"],"tracks":[long],"locked":true,"expected_revision":session.revision()})).unwrap();
+    let locked = encode_documents(session.snapshot().unwrap()).unwrap();
+    args["expected_revision"] = json!(session.revision());
+    for dry_run in [true, false] {
+        args["dry_run"] = json!(dry_run);
+        refuses_without_edit(&mut session, &args, "locked");
+        assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), locked);
+    }
+}
+
 /// Check both paths for atomicity when deletion conflicts with the existing copper lock.
 #[test]
 fn locked_arm_refuses_preview_and_apply() {
