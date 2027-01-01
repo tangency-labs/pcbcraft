@@ -142,7 +142,7 @@ fn two_selected_tracks_of_a_pair_are_the_target_over_a_closer_one() {
     }
     let revision = h.state().session.revision();
     let board = h.state().session.project().unwrap().board_target().unwrap().board;
-    h.state_mut().run(SET_COPPER_LOCKED, &json!({"board":board,"tracks":[far],"vias":[],"locked":true,"expected_revision":revision}));
+    h.state_mut().run(SET_COPPER_LOCKED, &json!({"board":board,"tracks":[far],"locked":true,"expected_revision":revision}));
     assert_eq!(h.state().message, None);
     h.run();
     h.state_mut().views.active.board.tracks.selected = [positive, far].into();
