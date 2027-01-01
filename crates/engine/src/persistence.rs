@@ -18,30 +18,31 @@ use crate::{
 mod archive;
 pub(crate) mod assets;
 pub use archive::ArchiveEncoder;
-pub use assets::{MAX_MODEL_ASSET_BYTES, MAX_MODEL_ASSETS_BYTES, is_model_asset_path};
+pub use assets::{MAX_ASSET_BYTES, MAX_MODEL_ASSET_BYTES, MAX_MODEL_ASSETS_BYTES, is_asset_path, is_model_asset_path};
 mod documents;
 #[cfg(test)]
 pub(crate) use documents::{
     BOARD_ONLY_FORMAT, BOARD_TEXT_FORMAT, CURVED_DRAWING_BOARD_FORMAT, FILLED_DRAWING_BOARD_FORMAT, HATCHED_ZONE_BOARD_FORMAT,
     LOCAL_NETS_BOARD_FORMAT, MATCHING_MULTI_LAYER_BOARD_FORMAT, MIN_WIDTH_MATCHING_GROUP_BOARD_FORMAT, MULTI_LAYER_ZONE_BOARD_FORMAT,
     PAD_OVERRIDE_BOARD_FORMAT, POUR_KEEPOUT_BOARD_FORMAT, READ_EARLY_RELATION_HEADERS, READABLE_TEXT_BOARD_FORMAT, RELATIONS_BOARD_FORMAT,
-    STITCH_GROUP_BOARD_FORMAT, VIA_PROTECTION_BOARD_FORMAT, WINDOWED_PASTE_BOARD_FORMAT, ZONE_HOLES_BOARD_FORMAT, ZONE_MIN_WIDTH_BOARD_FORMAT,
-    check_omitted_entry_bytes, decode_documents_with_relation_policy, historical_documents, take_board_record_writes,
+    STITCH_GROUP_BOARD_FORMAT, TIED_PLANE_BOARD_FORMAT, VIA_PROTECTION_BOARD_FORMAT, WINDOWED_PASTE_BOARD_FORMAT, ZONE_HOLES_BOARD_FORMAT,
+    ZONE_MIN_WIDTH_BOARD_FORMAT, check_omitted_entry_bytes, decode_documents_with_relation_policy, design_rules_entry, historical_documents,
+    schematic_directives_entry, take_board_record_writes,
 };
 pub(crate) use documents::{
     BoardSizeCheck, COMMENT_FLAG_FORMATS, PairDocumentBudget, PairDocumentProbe, RouteBudget, RouteProbe, UNUSED_DOCUMENT, check_board_document_size,
-    check_documents_size, design_rules_entry, document_row_framing_bytes, encode_documents_with_omitted_entry_bytes, newest_format,
-    oldest_written_format, simulation_setup_flagged,
+    check_documents_size, document_row_framing_bytes, encode_documents_with_omitted_bytes, newest_format, oldest_written_format, omitted_board_bytes,
+    omitted_entry_bytes, omitted_instances_bytes, simulation_setup_flagged,
 };
 pub mod layout;
 mod part_group_storage;
 pub use documents::{
-    CURRENT_BOARD_FORMAT, CURRENT_INSTANCES_FORMAT, CURRENT_PROJECT_FORMAT, CURRENT_SHEET_FORMAT, Documents, DocumentsEncoder, ENTRY_POINT,
-    MAX_DOCUMENT_BYTES, MAX_DOCUMENTS, MAX_DOCUMENTS_BYTES, MAX_STORED_BYTES, MODEL_PROJECT_FORMAT, OLDEST_READABLE_PROJECT_FORMAT,
-    SIMULATION_PROJECT_FORMAT, SIMULATION_SETUP_PATH, STORAGE_PROJECT_FORMAT, VARIANT_PROJECT_FORMAT, convert_legacy_documents, decode_documents,
-    document_format, document_limit, encode_documents, has_current_write_formats, is_document_path, migrate_board_layout, project_board_path,
-    project_instances_path, project_layout_root, project_owns_comments, project_owns_simulation_setup, project_owns_variants,
-    project_registered_board_id,
+    BOM_PARTS_PROJECT_FORMAT, CURRENT_BOARD_FORMAT, CURRENT_INSTANCES_FORMAT, CURRENT_PROJECT_FORMAT, CURRENT_SHEET_FORMAT, Documents,
+    DocumentsEncoder, ENTRY_POINT, MAX_DOCUMENT_BYTES, MAX_DOCUMENTS, MAX_DOCUMENTS_BYTES, MAX_STORED_BYTES, MODEL_PROJECT_FORMAT,
+    OLDEST_READABLE_PROJECT_FORMAT, PAGE_REFERENCE_PROJECT_FORMAT, SIMULATION_PROJECT_FORMAT, SIMULATION_SETUP_PATH, STORAGE_PROJECT_FORMAT,
+    VARIANT_MODEL_STORAGE_PROJECT_FORMAT, VARIANT_PROJECT_FORMAT, convert_legacy_documents, decode_documents, document_format, document_limit,
+    encode_documents, has_current_write_formats, is_document_path, migrate_board_layout, project_board_path, project_instances_path,
+    project_layout_root, project_owns_comments, project_owns_simulation_setup, project_owns_variants, project_registered_board_id,
 };
 mod packed;
 mod power_migration;
@@ -79,6 +80,8 @@ pub fn adopt_paper(project: Arc<Project>) -> Arc<Project> {
 }
 #[cfg(test)]
 mod split_tests;
+#[cfg(test)]
+pub(crate) use split_tests::embedded_substitution;
 
 /// Explain the intentional app 0.1.0 break when a legacy standalone document is opened.
 pub const UNSUPPORTED_PROJECT_LAYOUT: &str = "Unsupported project layout. Open a split project folder, its project.json or project.pc entry point, or a packed project ZIP. Legacy standalone JSON and container-v1 projects remain unsupported.";
@@ -259,6 +262,8 @@ struct ComponentRecord<'a> {
     designator_locked: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
     alternates: Option<Vec<crate::part_instances::alternates::Alternate>>,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
+    bom_parts: Option<Vec<crate::part_instances::bom_parts::BomPart>>,
 }
 
 /// A schematic unit stores only its identity, owner and geometry.
@@ -453,6 +458,7 @@ fn migrate_to_4(document: Document2) -> Result<Document, String> {
             pin_functions: None,
             designator_locked: None,
             alternates: None,
+            bom_parts: None,
         });
         used.insert((definition.id.clone(), definition.revision()), definition);
     }
@@ -601,6 +607,9 @@ impl Encoder {
         if project.components.values().any(|part| !part.alternates.is_empty()) {
             return Err("Alternate parts require split documents or a packed archive.".into());
         }
+        if project.components.values().any(|part| !part.bom_parts.is_empty()) {
+            return Err("BOM-only parts require split documents or a packed archive.".into());
+        }
         if !project.net_classes.definitions.is_empty() {
             return Err("Net classes require split documents or a packed archive.".into());
         }
@@ -660,6 +669,7 @@ impl Encoder {
             || !project.board.vias.is_empty()
             || project.board.rules.is_some()
             || !project.design_rules.is_empty()
+            || !project.schematic_directives.is_empty()
             || project.board.placement_origin.is_some()
             || !project.board.assembly_profiles.is_empty()
             || !project.assembly_profiles.is_empty()
@@ -769,6 +779,7 @@ impl Encoder {
                     pin_functions: None,
                     designator_locked: None,
                     alternates: None,
+                    bom_parts: None,
                 };
                 let more = self.project.components.last_key_value().is_some_and(|(&last, _)| last != id);
                 write_record(&mut self.bytes, &record, more)?;
@@ -860,9 +871,12 @@ fn write_record(bytes: &mut Vec<u8>, record: &impl Serialize, more: bool) -> Res
 pub fn read_bytes(mut input: impl Read) -> io::Result<Vec<u8>> {
     let mut bytes = Vec::new();
     (&mut input).take(4).read_to_end(&mut bytes)?;
-    let limit = Encoding::detect(&bytes).input_limit();
+    let encoding = Encoding::detect(&bytes);
+    let limit = encoding.input_limit();
     input.take((limit + 1 - bytes.len()) as u64).read_to_end(&mut bytes)?;
-    if bytes.len() > limit {
+    if encoding == Encoding::Json {
+        crate::limits::check("document_bytes", limit, bytes.len()).map_err(|message| io::Error::new(io::ErrorKind::InvalidData, message))?;
+    } else if bytes.len() > limit {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "project exceeds the native file size limit"));
     }
     Ok(bytes)
@@ -958,9 +972,9 @@ fn validate_with_hierarchy(
     if name.is_empty() || name.trim() != name || name.chars().count() > MAX_NAME || name.chars().any(char::is_control) {
         return Err("invalid project name".to_owned());
     }
-    if records.len() > MAX_SYMBOLS || sheet.symbols.len() > MAX_SYMBOLS || sheet.wires.len() > MAX_WIRES {
-        return Err("project exceeds the symbol or wire limit".to_owned());
-    }
+    crate::limits::check("part_instances", MAX_SYMBOLS, records.len())?;
+    crate::limits::check("symbols", MAX_SYMBOLS, sheet.symbols.len())?;
+    crate::limits::check("wires", MAX_WIRES, sheet.wires.len())?;
     if symbol_definitions.len() > records.len() {
         return Err("project saves more symbol definitions than it has components".to_owned());
     }
@@ -989,6 +1003,9 @@ fn validate_with_hierarchy(
         }
         if record.alternates.is_some() {
             return Err("Alternate parts require split project format 76.".into());
+        }
+        if record.bom_parts.is_some() {
+            return Err(format!("BOM-only parts require {BOM_PARTS_PROJECT_FORMAT}."));
         }
         if record.no_connects.is_some() {
             return Err("No-connect intent requires the split marker format.".into());
@@ -1032,6 +1049,7 @@ fn validate_with_hierarchy(
                 part: None,
                 no_connects: BTreeMap::new(),
                 alternates: Vec::new(),
+                bom_parts: Vec::new(),
             },
         );
     }
@@ -1239,6 +1257,7 @@ fn validate_with_hierarchy(
         net_records_proof: Default::default(),
         net_classes: Arc::default(),
         design_rules: Arc::default(),
+        schematic_directives: Arc::default(),
         parameters: Arc::default(),
         assembly_profiles: Arc::default(),
         local_library: Arc::default(),

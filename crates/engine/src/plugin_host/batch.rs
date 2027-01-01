@@ -15,14 +15,15 @@ use web_time::Instant;
 
 use super::{RunReport, SessionHost};
 use crate::{
-    CommandError, EXPECTED_REVISION, PLACE_SYMBOL, Session, annotation, command, error_codes::ErrorCode, schematic::sheet_inspect::INSPECT_SHEET,
+    CommandError, EXPECTED_REVISION, PLACE_SYMBOL, SET_PROPERTY, Session, annotation, command, error_codes::ErrorCode,
+    schematic::sheet_inspect::INSPECT_SHEET,
 };
 
 /// Strict subset of [`super::COMMANDS`] allowed in `engine.execute_batch`.
 ///
 /// `annotate.apply` is excluded because JSON batch steps have fixed arguments (no intra-batch
 /// token forwarding) and review tokens remain isolated to the disposable scratch session.
-pub const BATCH_COMMANDS: &[&str] = &[INSPECT_SHEET, "project.rename", PLACE_SYMBOL, annotation::PREVIEW];
+pub const BATCH_COMMANDS: &[&str] = &[INSPECT_SHEET, "project.rename", PLACE_SYMBOL, annotation::PREVIEW, SET_PROPERTY];
 
 /// Tool and journal command name (RFC `docs/RFC/plugin-host.md` §11 question 8).
 pub const EXECUTE_BATCH: &str = "engine.execute_batch";
@@ -40,6 +41,9 @@ const OUTER_OVERHEAD: usize = 2048;
 /// Per-step fixed JSON envelope reserve for a truncated, not-run, or minimal error step entry
 /// (excluding the JSON-encoded command string): `<= 45` B step wrapper + `<= 100` B minimal error + margin.
 const MIN_STEP_OVERHEAD: usize = 176;
+/// Leave room for four five-digit property counts, or a cap error with the limit and counts,
+/// even if earlier steps consume the rest of the reply budget.
+const PROPERTY_STEP_OVERHEAD: usize = 256;
 /// Maximum JSON-encoded byte length (including quotes and escapes) kept for bounded error messages.
 const MAX_ERROR_MESSAGE_BYTES: usize = 512;
 
@@ -211,7 +215,14 @@ fn run_parsed(
         return Err(stale_failure(base_revision, steps));
     }
 
-    let min_step_bytes: Vec<usize> = request.steps.iter().map(|step| step.encoded_command_bytes.saturating_add(MIN_STEP_OVERHEAD)).collect();
+    let min_step_bytes: Vec<usize> = request
+        .steps
+        .iter()
+        .map(|step| {
+            let overhead = if step.command == SET_PROPERTY { PROPERTY_STEP_OVERHEAD } else { MIN_STEP_OVERHEAD };
+            step.encoded_command_bytes.saturating_add(overhead)
+        })
+        .collect();
     let mut used_bytes = OUTER_OVERHEAD;
     let mut remaining_min: usize = min_step_bytes.iter().copied().sum();
     let mut step_entries = Vec::with_capacity(request.steps.len());
@@ -332,6 +343,8 @@ fn preview_changes(tx: &super::Transaction) -> Option<Value> {
         "no_connect_end": counts(no_connect_ends(before), no_connect_ends(after)),
         "net": counts(before.net_registry.records.iter().map(|n| (n.id, n)), after.net_registry.records.iter().map(|n| (n.id, n))),
         "pair": counts(before.net_registry.pairs.iter().map(|p| (p.id, p)), after.net_registry.pairs.iter().map(|p| (p.id, p))),
+        "track": counts(before.board.tracks.iter().map(|t| (t.id, t)), after.board.tracks.iter().map(|t| (t.id, t))),
+        "via": counts(before.board.vias.iter().map(|v| (v.id, v)), after.board.vias.iter().map(|v| (v.id, v))),
     }))
 }
 
@@ -455,7 +468,7 @@ fn truncate_json_str(text: &str, max_json_bytes: usize) -> String {
 }
 
 /// Format a successful step entry within [`MAX_STEP_RESULT_BYTES`] and `available_bytes`,
-/// substituting `{"truncated": true, "bytes": N}` when either bound would be exceeded.
+/// substituting a truncation marker with the original byte size and any property counts.
 fn bounded_ok_entry(index: usize, cmd: &str, value: Value, available_bytes: usize) -> (Value, usize) {
     let raw_bytes = json_byte_len(&value);
     if raw_bytes <= MAX_STEP_RESULT_BYTES {
@@ -465,7 +478,11 @@ fn bounded_ok_entry(index: usize, cmd: &str, value: Value, available_bytes: usiz
             return (candidate, candidate_bytes);
         }
     }
-    let truncated = json!({"index": index, "command": cmd, "ok": true, "result": {"truncated": true, "bytes": raw_bytes}});
+    let mut marker = json!({"truncated": true, "bytes": raw_bytes});
+    if cmd == SET_PROPERTY {
+        marker["property_edit"] = value["property_edit"].clone();
+    }
+    let truncated = json!({"index": index, "command": cmd, "ok": true, "result": marker});
     let truncated_bytes = json_byte_len(&truncated).saturating_add(1);
     (truncated, truncated_bytes)
 }

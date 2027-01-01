@@ -19,10 +19,18 @@ IndexedDB for repeat visits. The cache uses the embedded file's content
 hash, so a changed model gets a new mesh. Clearing site data removes the
 cache. If browser storage is unavailable, the viewer still builds meshes
 from embedded files. Up to two workers process missing meshes in parallel.
+To measure other limits on your own machine, see
+[Browser STEP import limit](../testing/performance-testing.md#browser-step-import-limit).
 
 The browser skips external links, individual files over 16 MiB and models
 exceeding the preview triangle budget. If the STEP worker fails, the bare
 board remains available.
+
+If the browser cannot create the 3D renderer, the pane shows **3D rendering is
+unavailable in this browser** and starts no preview worker. PCB Layout and the
+other workspaces keep working, and the pane tries again after the next board
+edit or visibility change. A preview worker that cannot start reports its
+reason in the pane the same way.
 
 The desktop preview and ray tracer use the same neutral-shaded component
 geometry. **Visibility filters → Components** starts enabled. Each occurrence
@@ -59,6 +67,10 @@ If a placement exceeds the remaining budget, the viewer skips that whole
 occurrence. Models assigned to a package come first, so footprint defaults are
 left out before them. Headless snapshots still show the bare board.
 
+On desktop, use [**File → Export STEP…**](step-export.md) to take the board and
+its parts to a mechanical CAD program. Exported models keep their pose from this
+view and use their reference designators. Browser builds cannot export STEP.
+
 On desktop, **Recent projects** includes the primary board’s embedded STEP
 models in the thumbnail. Home skips linked models so that browsing recent files
 doesn’t open external libraries. If the board exceeds 32 distinct embedded
@@ -86,7 +98,23 @@ Live MCP clients control the same 3D render pane through
 `view.set_render_orientation`, `view.fit`, `view.zoom_to_selection`,
 `view.set_render_card`, `view.set_render_visibility` and `view.set_layer`.
 
+## Finding a component on desktop
+
+In the 3D **Browser**, expand **Components** and search by reference, value
+or manufacturer part number. The search ignores case and lists placements
+on the displayed board. Choose a result to frame its body or visible pads
+in the current orientation. If PCB Layout is open for the same board, the
+result also selects its footprint subject to the layout's selection filters.
+
+Live clients can discover `render:components`, `field:Search 3D components`
+and visible results such as `render:component:footprint-5` with `ui.handles`.
+
 ## Net Inspector and opacity
+
+On desktop, hover over an exposed pad in the focused 3D pane and press
+**Backtick** to highlight its net across views. Press it over empty space
+to clear the highlight. If a component covers the land, hide **Components**
+in the visibility filters first. Clicking a part still selects its footprint.
 
 Open the [Sensor Node example](../../examples/sensor-node.pc) and display
 **3D render** beside the schematic and PCB Layout. In the 3D **Browser**,
@@ -161,6 +189,24 @@ openings). The substrate hides parts and pads behind it unless **Substrate** is
 hidden; cut-outs in the outline don't let a click through. Selection is view
 state only: it doesn't change the project or add an undo step. To select from
 3D, open a PCB Layout pane for the same board.
+
+## Model coverage
+
+In the desktop app, **Check models** in the 3D ribbon opens the **Models** panel under the Browser
+and reports the [3D model state](../design/3d-model-records.md#model-states) of
+each placed footprint on the shown board. The check runs
+`pcb.inspect_model_states` on a background worker, so reading library bytes and
+STEP files never blocks the editor. The panel counts footprints by state and
+lists each one without a usable body. When the check knows why, the reason
+appears on hover; `no_body` and `unbound` need none. An edit marks the result as
+changed since the check until **Check again**. The panel is hidden until opened,
+and Close gives its space back to the canvas and stops a check still running;
+reopening it shows the last result without checking again. The browser build does not offer the panel.
+
+Live MCP clients open it through the `toolbar:Models:Check models` target, check
+again with `render_models:check` and close it with `panel:Models:close`.
+`view.set_render_card` with `models` collapses it, and the render inspection
+reports `models_open`. Headless clients call `pcb.inspect_model_states` directly.
 
 ## Headless CLI and MCP snapshots
 

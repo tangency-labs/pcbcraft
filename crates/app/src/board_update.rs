@@ -1,5 +1,5 @@
 //! Review one captured schematic-to-board change set without granting stale approval authority.
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::{Dialog, PcbApp, ViewId, ViewInput, editor_view::DocumentTarget};
 use pcbcraft_chrome::{pcb_update as form, shell};
@@ -35,11 +35,24 @@ pub(super) struct Edit {
     stale: bool,
     error: Option<String>,
     place_new_footprints: bool,
+    relink_by_designator: bool,
     groups: form::Groups,
     excluded: BTreeSet<u32>,
+    limit_draft: String,
+    selected_removals: usize,
+    confirm_removals: bool,
     selection_needs_review: bool,
     report: Vec<ReportRow>,
+    relinks: Vec<Relink>,
     revealed: Option<(usize, Vec<String>)>,
+}
+
+/// A proposed relink kept with the frozen report, because Apply consumes the preview.
+#[derive(Clone, Copy, Debug)]
+struct Relink {
+    component: u64,
+    previous: u64,
+    choice: ChangeChoice,
 }
 
 /// Frozen report text and the part instances it describes, independently of approval.
@@ -82,6 +95,7 @@ enum Action {
     Initialize,
     Review,
     Apply,
+    SaveLimit(u32),
     Assign(u64),
     Probe(usize),
     PlaceAll,
@@ -94,6 +108,26 @@ impl Edit {
         self.phase == Phase::Applied
     }
 
+    /// A changed or invalid draft needs attention even when the editor is collapsed.
+    fn limit_is_saved(&self, limit: usize) -> bool {
+        self.limit_draft.parse::<u32>().is_ok_and(|value| value as usize == limit)
+    }
+
+    /// Only the current selection may use the user's confirmation.
+    fn removals_authorized(&self, limit: Option<usize>) -> bool {
+        limit.is_some_and(|limit| self.limit_is_saved(limit) && (self.confirm_removals || self.selected_removals <= limit))
+    }
+
+    /// Map live parts to the prior IDs that still own their footprints. Before Apply that is
+    /// every proposed relink; afterwards only those the update skipped.
+    fn prior_owners(&self) -> BTreeMap<u64, u64> {
+        self.relinks
+            .iter()
+            .filter(|relink| self.phase != Phase::Applied || relink.choice.blocked_by.is_some() || self.excluded.contains(&relink.choice.id))
+            .map(|relink| (relink.component, relink.previous))
+            .collect()
+    }
+
     /// Changed chooser or project inputs invalidate a successful update result. Preserve the
     /// explicit creation/adoption steps, which capture their inputs when the user accepts them.
     pub(super) fn invalidate_review(&mut self) {
@@ -101,6 +135,7 @@ impl Edit {
             self.phase = Phase::Review;
         }
         self.plan = None;
+        self.confirm_removals = false;
     }
 }
 
@@ -129,10 +164,15 @@ impl PcbApp {
             stale: false,
             error: None,
             place_new_footprints: true,
+            relink_by_designator: false,
             groups: form::Groups::default(),
             excluded: BTreeSet::new(),
+            limit_draft: String::new(),
+            selected_removals: 0,
+            confirm_removals: false,
             selection_needs_review: false,
             report: Vec::new(),
+            relinks: Vec::new(),
             revealed: None,
         };
         if edit.phase == Phase::Review {
@@ -159,14 +199,20 @@ impl PcbApp {
         }
         let board = edit.board.ok_or("Create a board before reviewing changes.")?;
         let source = self.views.view(edit.source.view()).and_then(|view| view.input(&self.session)).ok_or("The source pane is unavailable.")?;
-        self.session.apply(PREVIEW_UPDATE, &json!({"board":board.board,"expected_revision":source.revision})).map_err(|error| error.to_string())?;
+        self.session
+            .apply(PREVIEW_UPDATE, &json!({"board":board.board,"expected_revision":source.revision,"relink_by_designator":edit.relink_by_designator}))
+            .map_err(|error| error.to_string())?;
         let preview = self.session.cached_board_update().ok_or("The update preview is unavailable. Review again.")?;
         edit.plan = Some(preview.plan_token);
         edit.source = source;
         edit.excluded.clear();
+        edit.limit_draft = preview.removal_safety.limit.to_string();
+        edit.selected_removals = preview.removal_safety.parts.len();
+        edit.confirm_removals = false;
         edit.selection_needs_review = false;
         edit.revealed = None;
         edit.report = report_entries(&preview);
+        edit.relinks = relinks(&preview);
         edit.phase = Phase::Review;
         Ok(())
     }
@@ -188,6 +234,7 @@ impl PcbApp {
             return;
         }
         edit.plan = None;
+        edit.confirm_removals = false;
         edit.error = None;
         if let Some(source) = self.views.view(edit.source.view()).and_then(|view| view.input(&self.session)) {
             edit.source = source;
@@ -217,6 +264,7 @@ impl PcbApp {
                     .as_ref()
                     .is_some_and(|preview| preview.change_choices.iter().any(|choice| choice.blocked_by.is_none() && !excluded.contains(&choice.id)))
         };
+        let removal_limit = preview.as_ref().filter(|_| current_plan).map(|preview| preview.removal_safety.limit);
         let stale = !context || !source_current || (edit.phase == Phase::Review && !current_plan);
         if stale != edit.stale {
             edit.stale = stale;
@@ -226,6 +274,7 @@ impl PcbApp {
         }
         let project = self.session.snapshot();
         let mut action = Action::None;
+        let mut selection_changed = false;
         let missing_legacy_package = project.as_ref().is_some_and(|project| {
             let choices = Baseline::current_choices(project);
             project.components().any(|component| {
@@ -235,7 +284,7 @@ impl PcbApp {
         let (primary, enabled) = match edit.phase {
             Phase::Create => ("Create board", context && source_current),
             Phase::Initialize => ("Use current state", context && source_current && !missing_legacy_package),
-            _ => ("Update PCB", can_apply(&edit.excluded)),
+            _ => ("Update PCB", can_apply(&edit.excluded) && edit.removals_authorized(removal_limit)),
         };
         let has_report = matches!(edit.phase, Phase::Review | Phase::Applied) && context;
         let report_scope = edit.plan.map_or_else(
@@ -277,11 +326,62 @@ impl PcbApp {
                         }
                     }
                     Phase::Review => {
+                        if pcbcraft_chrome::controls::checkbox(ui, &mut edit.relink_by_designator, "Relink by designator").changed() {
+                            action = Action::Review;
+                        }
+                        ui.label("For lost IDs only. Changing this option starts a fresh review and resets unchecked choices.");
                         if let Some(preview) = preview.as_ref().filter(|_| current_plan) {
                             form::options(ui, &mut edit.place_new_footprints);
+                            let safety = preview.removal_safety;
+                            pcbcraft_chrome::controls::named_collapsing(
+                                ui,
+                                "removal_limit",
+                                &format!("Removal limit: {}", safety.limit),
+                                false,
+                                None,
+                                "board_update:removal_limit".to_owned(),
+                                |ui| {
+                                    let label = ui.label("Parts allowed without confirmation (10 by default). Saving starts a new review.");
+                                    let field = pcbcraft_chrome::controls::text(ui, &mut edit.limit_draft).labelled_by(label.id);
+                                    pcbcraft_chrome::automation::publish(ui, &field, "board_update:limit_value");
+                                    if let Ok(limit) = edit.limit_draft.parse::<u32>() {
+                                        if pcbcraft_chrome::controls::named_button(
+                                            ui,
+                                            limit as usize != safety.limit,
+                                            "Save removal limit",
+                                            "board_update:save_limit",
+                                        )
+                                        .clicked()
+                                        {
+                                            action = Action::SaveLimit(limit);
+                                        }
+                                    } else {
+                                        ui.label("Enter a whole number from 0 to 4294967295.");
+                                    }
+                                },
+                            );
+                            if !edit.limit_is_saved(safety.limit) {
+                                ui.label(format!("Unsaved limit. Open Removal limit to save a new value or re-enter {}.", safety.limit));
+                            }
+                            if edit.selected_removals > safety.limit {
+                                ui.label(format!(
+                                    "This update would remove {} of {} accepted parts (limit {}). Uncheck removals or confirm to continue.",
+                                    edit.selected_removals, safety.accepted_parts, safety.limit
+                                ));
+                                egui::ScrollArea::vertical().id_salt(("removal_parts", &report_scope)).max_height(72.0).show(ui, |ui| {
+                                    for part in safety.selected_parts(&edit.excluded) {
+                                        ui.label(format!("{} ({})", part.reference, part.part_id));
+                                    }
+                                });
+                                pcbcraft_chrome::controls::checkbox(ui, &mut edit.confirm_removals, "Confirm part removals");
+                            }
                             let unplaced = project.as_ref().map_or(0, |p| ready_to_place(p).len());
                             let show_empty = preview.changes.is_noop();
-                            draw_report(ui, &mut edit, &mut action, show_empty || unplaced > 0, true, &report_scope);
+                            selection_changed = draw_report(ui, &mut edit, &mut action, show_empty || unplaced > 0, true, &report_scope);
+                            if selection_changed {
+                                edit.selected_removals = safety.selected_parts(&edit.excluded).count();
+                                edit.confirm_removals = false;
+                            }
                             draw_unplaced(ui, unplaced, &mut action, show_empty);
                         } else if edit.selection_needs_review {
                             ui.label("Previous unchecked choices cannot carry over. Review again and reselect changes before applying.");
@@ -312,7 +412,7 @@ impl PcbApp {
                 ui.label(shell::error(error));
             }
         });
-        if response.primary {
+        if response.primary && !matches!(action, Action::Review) {
             action = match edit.phase {
                 Phase::Create => Action::Create,
                 Phase::Initialize => Action::Initialize,
@@ -332,8 +432,10 @@ impl PcbApp {
             if (current_plan || (edit.phase == Phase::Applied && source_current))
                 && let (Some(board), Some(row)) = (edit.board, edit.report.get(index))
             {
-                edit.revealed = project.as_deref().map(|p| (index, affected_parts(p, board, &row.parts, preview.as_ref())));
-                self.views.probe_update_parts(edit.source.view(), board, &row.parts, &self.session);
+                let relinks = edit.prior_owners();
+                let board_parts = board_parts_for(&row.parts, &relinks);
+                edit.revealed = project.as_deref().map(|p| (index, affected_parts(p, board, &row.parts, &relinks, preview.as_ref())));
+                self.views.probe_update_parts(edit.source.view(), board, &row.parts, &board_parts, &self.session);
                 self.repaint_editors(ctx);
             }
             self.dialog = Dialog::BoardUpdate(edit);
@@ -362,6 +464,17 @@ impl PcbApp {
                     edit.phase = Phase::Review;
                     self.review_board_update(&mut edit)
                 }),
+            Action::SaveLimit(limit) if current_plan => self
+                .session
+                .apply(
+                    pcbcraft_engine::SET_REMOVAL_LIMIT,
+                    &json!({"board":edit.board.map(|board|board.board),"expected_revision":edit.source.revision,"limit":limit}),
+                )
+                .map_err(|error| error.to_string())
+                .and_then(|_| {
+                    self.views.sync(&self.session);
+                    self.review_board_update(&mut edit)
+                }),
             Action::Review => {
                 edit.groups = form::Groups::default();
                 self.cancel_board_update_review(&mut edit);
@@ -371,11 +484,12 @@ impl PcbApp {
                 }
                 if edit.phase == Phase::Review { self.review_board_update(&mut edit) } else { Ok(()) }
             }
-            Action::Apply if can_apply(&edit.excluded) => self
+            Action::Apply if can_apply(&edit.excluded) && !selection_changed && edit.removals_authorized(removal_limit) => self
                 .session
                 .apply(
                     APPLY_UPDATE,
-                    &json!({"board":edit.board.map(|board|board.board),"plan_token":edit.plan,"expected_revision":edit.source.revision,"exclude_changes":edit.excluded}),
+                    &json!({"board":edit.board.map(|board|board.board),"plan_token":edit.plan,"expected_revision":edit.source.revision,
+                        "exclude_changes":edit.excluded,"confirm_removals":edit.confirm_removals}),
                 )
                 .map_err(|error| error.to_string())
                 .map(|_| {
@@ -561,6 +675,7 @@ fn report_entries(preview: &BoardUpdatePreview<'_>) -> Vec<ReportRow> {
         let (id, verb) = match change {
             ComponentChange::Added { component } => (*component, "Add footprint"),
             ComponentChange::Removed { component } => (*component, "Remove footprint"),
+            ComponentChange::Relinked { component, .. } => (*component, "Relink footprint for"),
             ComponentChange::Definition { component } => (*component, "Update symbol definition for"),
             ComponentChange::Package { component } => (*component, "Replace footprint for"),
             ComponentChange::Mapping { component } => (*component, "Update pin mapping for"),
@@ -626,19 +741,48 @@ fn report_entries(preview: &BoardUpdatePreview<'_>) -> Vec<ReportRow> {
     rows
 }
 
+/// Capture proposed relinks with their choices, which lead the engine's component-ordered list.
+fn relinks(preview: &BoardUpdatePreview<'_>) -> Vec<Relink> {
+    preview
+        .changes
+        .components
+        .iter()
+        .zip(preview.change_choices)
+        .filter_map(|(change, &choice)| match *change {
+            ComponentChange::Relinked { previous_part_instance, component } => Some(Relink { component, previous: previous_part_instance, choice }),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Resolve the current physical owner IDs on the board for a set of report part IDs.
+fn board_parts_for(parts: &BTreeSet<u64>, relinks: &BTreeMap<u64, u64>) -> BTreeSet<u64> {
+    parts.iter().map(|part| relinks.get(part).copied().unwrap_or(*part)).collect()
+}
+
 /// Resolve locations only on a reveal gesture. The modal covers the centered canvas,
 /// so show each affected unit and its current physical placement in the review too.
-fn affected_parts(project: &Project, board: BoardTarget, parts: &BTreeSet<u64>, preview: Option<&BoardUpdatePreview<'_>>) -> Vec<String> {
+fn affected_parts(
+    project: &Project,
+    board: BoardTarget,
+    parts: &BTreeSet<u64>,
+    relinks: &BTreeMap<u64, u64>,
+    preview: Option<&BoardUpdatePreview<'_>>,
+) -> Vec<String> {
     let Some(view) = project.board_view(board) else { return Vec::new() };
     let sheets: std::collections::HashMap<_, _> = project.sheets().map(|sheet| (sheet.target, sheet.name)).collect();
     let coords = |at: pcbcraft_engine::schematic::Point| format!("X {:.2}  Y {:.2} mm", at.x_nm as f64 / 1e6, at.y_nm as f64 / 1e6);
-    let mut placements = std::collections::BTreeMap::new();
-    for id in view.footprints_for_parts(parts) {
+    let board_parts = board_parts_for(parts, relinks);
+    let mut placements = BTreeMap::new();
+    for id in view.footprints_for_parts(&board_parts) {
         if let (Some(part), Some(at)) = (view.footprint_part(&id), view.footprint_anchor(&id)) {
             placements.insert(part, format!("PCB  {}", coords(at)));
         }
     }
-    let location = |part: &u64| placements.get(part).map_or("Not placed on PCB", String::as_str);
+    let location = |part: &u64| {
+        let owner = relinks.get(part).unwrap_or(part);
+        placements.get(owner).map_or("Not placed on PCB", String::as_str)
+    };
     let mut lines = Vec::new();
     let mut missing = parts.clone();
     for (sheet, part, unit) in view.sheet_symbols().filter(|(_, part, _)| parts.contains(part)) {
@@ -653,8 +797,9 @@ fn affected_parts(project: &Project, board: BoardTarget, parts: &BTreeSet<u64>, 
     lines
 }
 
-/// Keep navigation, checkbox state, explicit assignment and clipboard export separate from plan authority.
-fn draw_report(ui: &mut egui::Ui, edit: &mut Edit, action: &mut Action, trailing_actions: bool, current: bool, scope: &str) {
+/// Keep navigation, checkbox state, explicit assignment and clipboard export separate from plan
+/// authority; report any change to checked rows.
+fn draw_report(ui: &mut egui::Ui, edit: &mut Edit, action: &mut Action, trailing_actions: bool, current: bool, scope: &str) -> bool {
     let rows = &edit.report;
     let messages: Vec<_> = rows.iter().map(|row| &row.message).collect();
     let selection = form::Selection {
@@ -671,6 +816,7 @@ fn draw_report(ui: &mut egui::Ui, edit: &mut Edit, action: &mut Action, trailing
     if selected.copy {
         ui.ctx().copy_text(rows.iter().map(|row| row.message.text.as_str()).collect::<Vec<_>>().join("\n"));
     }
+    selected.selection_changed
 }
 
 /// Display terminal membership in a captured connection group using board annotations.

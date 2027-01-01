@@ -13,12 +13,18 @@ use pcbcraft_chrome::{
     units::{self, Unit},
 };
 use pcbcraft_engine::{
-    CHOOSE_TEST_POINTS, Project,
-    board::{test_points::choose::MAX_PER_NET, view::BoardTarget},
+    CHOOSE_TEST_POINTS, CommandError, Project,
+    board::{
+        test_points::choose::{MAX_PER_NET, Remedy, covered},
+        view::{BoardTarget, BoardView},
+    },
     schematic::Point,
 };
 use serde_json::{Value, json};
-use std::{collections::BTreeSet, sync::Arc};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 
 /// Shown in place of the result once the view shows another board.
 const GONE: &str = "The view no longer shows this board. Cancel and open Choose Test Points again.";
@@ -275,9 +281,17 @@ impl PcbApp {
         let mut params = request.clone();
         params["dry_run"] = json!(true);
         params["expected_revision"] = json!(revision);
-        edit.result = self.session.execute(CHOOSE_TEST_POINTS, &params).map(|reply| choice(&reply)).map_err(|error| error.to_string());
+        let result = self.session.execute(CHOOSE_TEST_POINTS, &params);
+        edit.result = result.map(|reply| choice(&reply)).map_err(|error| refused(&error, self.selection_is_narrower(edit)));
         edit.key = Some((revision, snapshot, request));
         true
+    }
+
+    /// Whether switching `edit` from every net to the nets of its selected parts asks for some
+    /// of those nets and no other, on its board as the board is now.
+    fn selection_is_narrower(&self, edit: &Edit) -> bool {
+        !edit.only_selected
+            && self.session.project().and_then(|project| project.board_view(edit.board)).is_some_and(|view| narrower(view, &edit.selected_nets))
     }
 
     /// Render the form and mark the points through the shared engine command at the checked
@@ -327,7 +341,7 @@ impl PcbApp {
                 }
                 Some(error) => {
                     self.message = None;
-                    edit.result = Err(error.to_string());
+                    edit.result = Err(refused(&error, self.selection_is_narrower(&edit)));
                 }
             }
         }
@@ -350,6 +364,55 @@ fn fields(ui: &mut Ui, edit: &mut Edit, scope: &str) {
         }
         properties::named_text(ui, &format!("{} ({symbol})", length.label), text, format!("{scope}:{}", length.name));
     }
+}
+
+/// How one pad or via is marked by hand for the test and side the form asked for. The context
+/// menu's Mark as Test Point is not offered here: it marks for the assembled board only.
+const BY_HAND: &str = "To mark single pads and vias by hand, select one via, or one pad with the Pads selection filter on, and set its side for this test under Test point in Properties.";
+
+/// What the form shows for a refused request: the engine's reason and, for a request the engine
+/// refused for its size, what this form can still do about it.
+fn refused(error: &CommandError, narrower: bool) -> String {
+    advice(error.to_string(), Remedy::of(error), narrower)
+}
+
+/// Whether setting Nets to "Nets of the selected parts" narrows the request for every net with
+/// two or more pads on `view`, as the engine resolves both: the selection reaches some of those
+/// nets, not all, and no other. The selection may reach every net, and then switching to it is
+/// no smaller. It may reach a net with a single pad, which the request for every net leaves out,
+/// and then switching to it asks for other nets and not for fewer.
+pub(crate) fn narrower(view: BoardView<'_>, selected: &BTreeSet<String>) -> bool {
+    let Ok(all) = covered(view, &json!({})) else { return false };
+    !selected.is_empty() && covered(view, &json!({"nets":selected})).is_ok_and(|nets| within(&nets, &all))
+}
+
+/// Whether `nets` are some of `all` and not all of them: fewer nets, and none from outside.
+fn within(nets: &BTreeMap<usize, String>, all: &BTreeMap<usize, String>) -> bool {
+    nets.len() < all.len() && nets.keys().all(|net| all.contains_key(net))
+}
+
+/// `reason`, followed by the next steps `remedy` allows; `reason` alone without one. The engine
+/// resolved the nets and knows which step ran out, so fewer nets and fewer points are offered
+/// only when its remedy has them: a request for every net on a board with one connected net is
+/// a request for one net. The form has no list of nets: it asks for every net, or for the nets
+/// of the parts that were selected when it opened, and offers the switch to those only when it
+/// is `narrower`. Marking by hand is always possible.
+fn advice(reason: String, remedy: Option<Remedy>, narrower: bool) -> String {
+    let Some(remedy) = remedy else {
+        return reason;
+    };
+    let mut steps = vec![reason];
+    if remedy.fewer_points {
+        steps.push("To ask for fewer points here, lower Points per net.".into());
+    }
+    if remedy.fewer_nets {
+        let offered = if narrower { "set Nets to \"Nets of the selected parts\", or " } else { "" };
+        steps.push(format!(
+            "To ask for fewer nets here, {offered}cancel, select parts that reach fewer nets and open Choose Test Points again. If no selection is small enough, name the nets in `pcb.choose_test_points` over MCP."
+        ));
+    }
+    steps.push(BY_HAND.into());
+    steps.join("\n\n")
 }
 
 /// What the dry run found, or why the request cannot be used.
@@ -414,5 +477,48 @@ mod tests {
         );
         let nothing = super::choice(&json!({"test_points":{"nets":3,"per_net":1,"kept":3,"added":[],"short":[]}}));
         assert_eq!(nothing.summary[0], "Every net has enough test points.");
+    }
+
+    /// A request over the work limit gets only the next steps the engine's remedy allows, and
+    /// marking by hand goes through Properties, which has the test and the side. Another
+    /// refusal keeps the engine's reason alone.
+    #[test]
+    fn a_request_over_the_work_limit_offers_only_what_can_make_it_smaller() {
+        let advice = |fewer_nets, fewer_points, narrower| super::advice("Too much work.".into(), Some(Remedy { fewer_nets, fewer_points }), narrower);
+        let narrow = "cancel, select parts that reach fewer nets and open Choose Test Points again";
+        let all = advice(true, false, false);
+        assert!(all.starts_with("Too much work.") && all.contains(narrow) && all.contains("`pcb.choose_test_points` over MCP"), "{all}");
+        assert!(!all.contains("set Nets to") && !all.contains("Points per net"), "{all}");
+        let offered = advice(true, false, true);
+        assert!(offered.contains("set Nets to \"Nets of the selected parts\", or cancel, select parts"), "{offered}");
+        let several = advice(true, true, false);
+        assert!(several.contains(narrow) && several.contains("lower Points per net") && !several.contains("set Nets to"), "{several}");
+        // One net, whether it was selected or is the only connected net of the board.
+        for narrower in [false, true] {
+            let survey = advice(false, false, narrower);
+            assert_eq!(survey, format!("Too much work.\n\n{BY_HAND}"));
+            let pick = advice(false, true, narrower);
+            assert!(pick.contains("lower Points per net") && !pick.contains("fewer nets") && !pick.contains("over MCP"), "{pick}");
+        }
+        for text in [all, offered, several] {
+            assert!(text.ends_with(BY_HAND) && !text.contains("Mark as Test Point"), "{text}");
+        }
+        assert!(BY_HAND.contains("Test point in Properties") && BY_HAND.contains("for this test"));
+        let other = CommandError::InvalidParams("no placed pad is on a net named X".into());
+        assert_eq!(refused(&other, true), other.to_string());
+    }
+
+    /// The nets of the selected parts narrow a request only as some of its nets. Fewer nets with
+    /// one from outside, such as a net with a single pad, replace the request and do not narrow it.
+    #[test]
+    fn the_selected_nets_narrow_a_request_only_inside_its_nets() {
+        let nets = |ids: &[usize]| ids.iter().map(|id| (*id, format!("N{id}"))).collect::<BTreeMap<usize, String>>();
+        let all = nets(&[1, 2, 3]);
+        assert!(within(&nets(&[1]), &all));
+        assert!(within(&nets(&[1, 3]), &all));
+        assert!(!within(&all, &all));
+        assert!(!within(&nets(&[4]), &all), "one net from outside");
+        assert!(!within(&nets(&[1, 4]), &all), "one net of the request and one from outside");
+        assert!(!within(&nets(&[]), &nets(&[])));
     }
 }

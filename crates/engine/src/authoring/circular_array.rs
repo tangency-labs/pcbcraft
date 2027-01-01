@@ -132,8 +132,10 @@ pub(super) fn apply(item: &mut Item, objects: &[u64], circle: Circle, cursor: &m
             _ => Err("Select only pads for a circular array.".to_owned()),
         })
         .collect::<Result<Vec<_>, _>>()?;
+    let added = usize::from(circle.count - 1) * pads.len();
+    crate::limits::check("pads", footprint::MAX_PADS, item.pad_count() + added)?;
     let limit = item.reachable_max_objects();
-    if item.objects.len().saturating_add(usize::from(circle.count - 1).saturating_mul(pads.len())) > limit {
+    if item.objects.len() + added > limit {
         return Err(format!("Array exceeds the definition's {limit} primitive limit."));
     }
     let anchor = pads[0].center;

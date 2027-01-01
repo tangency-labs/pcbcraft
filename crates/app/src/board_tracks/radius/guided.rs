@@ -133,6 +133,7 @@ impl Guide {
         if !(1. ..=pcbcraft_engine::schematic::MAX_CENTER_NM as f64).contains(&radius) {
             return Err("The route head needs a supported nonzero guide radius.".into());
         }
+        pcbcraft_engine::board::radius_route::check_centerline_radius(width, radius).map_err(|error| error.to_string())?;
         let inside = circle.material_inside.unwrap_or(radius < circle.radius_nm);
         let gap = if inside { circle.radius_nm - radius } else { radius - circle.radius_nm };
         let clearance = gap - width as f64 / 2.;
@@ -143,6 +144,7 @@ impl Guide {
         if !(1. ..=pcbcraft_engine::schematic::MAX_CENTER_NM as f64).contains(&reconstructed) {
             return Err("The preserved radius cannot be represented at this width.".into());
         }
+        pcbcraft_engine::board::radius_route::check_centerline_radius(width, reconstructed).map_err(|error| error.to_string())?;
         Ok((inside, radius))
     }
     /// Only this view's successful publication advances the captured revision. Other edits
@@ -230,24 +232,46 @@ impl Guide {
 
 /// Cache source candidates once per revision, then capture a visible circumference. The start
 /// and destination snap to existing copper, while the analytic solver calculates tangent joins.
-pub(super) fn interact(ui: &mut Ui, response: &Response, camera: &Camera, state: &mut State, input: Input<'_>) -> Interaction {
-    let Input { view, active, hidden, source, enabled, popup_suspended } = input;
+pub(super) fn interact(
+    ui: &mut Ui,
+    response: &Response,
+    camera: &Camera,
+    state: &mut State,
+    input: Input<'_>,
+    routing: RoutingPreferences,
+) -> Interaction {
+    enum Action {
+        Resume,
+        Edit(ShapeAction),
+    }
+    let Input { view, active, hidden, source, enabled, popup_suspended, connectivity, per_net_remove_loops } = input;
     let mut out = Interaction { consumed: true, ..Default::default() };
     if enabled && let (Some(source), Some(layer)) = (source, active) {
         let action = menu::named_context(response, format!("canvas_menu:{}:circle", source.view().0), |ui| {
             if MenuItem::new("Route normally").tool_icon(ToolIcon::Track).shortcut("X").enabled(!state.committing()).show(ui) {
-                return Some(true);
+                return Some(Action::Resume);
             }
-            MenuItem::new("Cancel").icon(MenuIcon::Close).shortcut("Esc").show(ui).then_some(false)
+            if state.radius.approaching() {
+                return shape_menu(ui, routing, &state.loop_toggle_key, per_net_remove_loops).map(Action::Edit);
+            }
+            MenuItem::new("Cancel").icon(MenuIcon::Close).shortcut("Esc").show(ui).then_some(Action::Edit(ShapeAction::Cancel))
         })
         .and_then(|menu| menu.inner);
-        if let Some(resume) = action {
-            if resume {
-                if let Err(error) = state.resume_route(view, source, layer) {
-                    out.error = Some(error);
+        if let Some(action) = action {
+            match action {
+                Action::Resume => {
+                    if let Err(error) = state.resume_route(view, source, layer, connectivity) {
+                        out.error = Some(error);
+                    }
                 }
-            } else {
-                state.escape();
+                Action::Edit(ShapeAction::Cancel) => {
+                    state.escape();
+                }
+                Action::Edit(toggle) => {
+                    out.toggle_auto_remove_loops = toggle == ShapeAction::ToggleAutoCleanup;
+                    out.toggle_remove_loops_with_vias = toggle == ShapeAction::ToggleRemoveLoopsWithVias;
+                    state.invalidate_preview_preparation();
+                }
             }
             return out;
         }
@@ -276,7 +300,7 @@ pub(super) fn interact(ui: &mut Ui, response: &Response, camera: &Camera, state:
         return out;
     }
     if !enabled {
-        if popup_suspended && (state.preparation.committing() || state.planning.committing()) {
+        if (popup_suspended && (state.preparation.committing() || state.planning.committing())) || state.preparation.is_last_route_commit(source) {
             return out;
         }
         if guide.approaching {
@@ -306,7 +330,21 @@ pub(super) fn interact(ui: &mut Ui, response: &Response, camera: &Camera, state:
         return out;
     }
     let Some((captured, _, circle)) = guide.selected.as_ref() else { return out };
-    let (point, contact) = route_target(pointer, camera, response.rect, view, layer, !ui.input(|i| i.modifiers.ctrl), true);
+    let target = route_target(pointer, camera, response.rect, view, layer, !ui.input(|i| i.modifiers.ctrl), true, None, None);
+    let (point, contact) = (target.point, target.contact);
+    // A width change can invalidate a captured fractional radius even when rounding
+    // the guide clearance to whole nanometres would put it back on the boundary.
+    if let Some((_, radius)) = guide.offset
+        && let Err(error) = pcbcraft_engine::board::radius_route::check_centerline_radius(state.width_nm, radius)
+    {
+        guide.preview = None;
+        guide.landing = None;
+        guide.next_start = None;
+        state.preview_target = None;
+        state.preparation.cancel();
+        out.error = geometry_refusal(response, error, clicked);
+        return out;
+    }
     // Validate text here as well as in the settings panel, which may be closed.
     let clearance = if guide.offset.is_some() {
         guide.preserved_clearance(state.width_nm)
@@ -336,15 +374,19 @@ pub(super) fn interact(ui: &mut Ui, response: &Response, camera: &Camera, state:
         layer: Uuid::parse_str(layer).unwrap_or_default(),
         width_nm: state.width_nm,
     };
-    if (contact.is_none() || guide.approaching) && (guide.from.is_none() || guide.approaching) {
+    if guide.from.is_none() || guide.approaching {
+        let snapped = contact.is_some() && !guide.approaching;
         match circular_guide::pointer_pickup(circle, &spec, camera.unsnapped(pointer, response.rect)) {
-            Ok(point) => spec.to = point,
+            // Snapped starts keep the copper contact, not the projected pointer position.
+            Ok(point) if !snapped => spec.to = point,
+            Ok(_) => {}
+            Err(error) if snapped && !matches!(error, pcbcraft_engine::CommandError::RadiusTooSmall { .. }) => {}
             Err(error) => {
                 guide.preview = None;
+                state.preview_target = None;
+                state.planning.cancel();
                 state.preparation.cancel();
-                if clicked {
-                    out.error = Some(error.to_string());
-                }
+                out.error = geometry_refusal(response, error, clicked);
                 return out;
             }
         }
@@ -367,7 +409,9 @@ pub(super) fn interact(ui: &mut Ui, response: &Response, camera: &Camera, state:
             spec.to,
             state.bend(),
             (state.width_nm, state.via_diameter_nm, state.via_drill_nm),
-            clicked.then_some(planning::Action::CircleEntry),
+            clicked.then(|| planning::Action::CircleEntry {
+                remove_loops_modifier: routing.modifier_loop_removal && routing.remove_loops_modifier.matches(primary_release_modifiers(ui)),
+            }),
         );
         return out;
     }
@@ -397,10 +441,11 @@ pub(super) fn interact(ui: &mut Ui, response: &Response, camera: &Camera, state:
         }
         Err(error) => {
             guide.preview = None;
+            guide.landing = None;
+            guide.next_start = None;
+            state.preview_target = None;
             state.preparation.cancel();
-            if clicked {
-                out.error = Some(error.to_string());
-            }
+            out.error = geometry_refusal(response, error, clicked);
             return out;
         }
     }
@@ -484,6 +529,97 @@ pub(super) fn paint(
 mod tests {
     use super::*;
     use crate::editor_view::{EditorView, ViewId, Workspace};
+
+    /// Hover shows a tight-radius refusal without committing. Narrowing the track restores
+    /// a feasible preview, and resetting the tool clears the refusal after widening again.
+    #[test]
+    fn tight_radius_hover_shows_a_transient_refusal_without_clicking() {
+        let mut s = pcbcraft_engine::Session::default();
+        s.apply("project.new", &json!({"create_board":true})).unwrap();
+        s.apply(pcbcraft_engine::INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":s.revision()})).unwrap();
+        let mut editor = EditorView::new(ViewId(780));
+        editor.bind_opened_project(&s);
+        editor.switch(Workspace::Board, &s);
+        let source = editor.input(&s).unwrap();
+        let view = s.project().unwrap().board_view(editor.board.target.unwrap()).unwrap();
+        let layer = view.layers().into_iter().find(|l| l.purpose == LayerPurpose::Copper).unwrap().id.to_string();
+        let hidden = BTreeSet::new();
+        let input = Input {
+            view,
+            active: Some(&layer),
+            hidden: &hidden,
+            source: Some(source),
+            enabled: true,
+            popup_suspended: false,
+            connectivity: None,
+            per_net_remove_loops: false,
+        };
+        let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(1000., 800.));
+        let camera = Camera::default();
+        let center = Point { x_nm: 0, y_nm: 0 };
+        let start = Point { x_nm: 250_000, y_nm: 0 };
+        for (guided, sweep) in [(false, true), (true, false), (true, true)] {
+            let mut state = State::default();
+            state.radius.active = true;
+            state.radius.guided = guided;
+            if guided {
+                let guide = &mut state.radius.guide;
+                guide.inside = true;
+                guide.select(
+                    source,
+                    &layer,
+                    Circle {
+                        board: view.target,
+                        address: circular_guide::Address::Drawing { drawing: Uuid::from_u128(1) },
+                        center,
+                        radius_nm: 850_000.,
+                        physical_hole: false,
+                        material_inside: None,
+                        label: String::new(),
+                        layer: None,
+                    },
+                );
+                guide.from = sweep.then_some(start);
+            } else {
+                state.radius.start = Some((source, layer.clone(), center));
+                state.radius.tangent = Some(start);
+                state.radius.text = "0.15 mm".into();
+            }
+            let ctx = egui::Context::default();
+            let hover = |state: &mut State| {
+                let events = vec![egui::Event::PointerMoved(egui::pos2(600., 500.))];
+                let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(rect), events, ..Default::default() }, |ui| {
+                    let response = ui.allocate_rect(rect, egui::Sense::click());
+                    let result = super::super::interact(ui, &response, &camera, state, input, RoutingPreferences::default());
+                    assert!(result.error.is_none());
+                });
+                output.textures_delta.clear();
+                assert!(!state.preparation.committing());
+                let radius = if state.radius.guide.offset.is_some() { "199999.75" } else { "150000" };
+                let expected = ["blocked", radius, "400000", "200000"];
+                output
+                    .shapes
+                    .iter()
+                    .any(|shape| matches!(&shape.shape, egui::Shape::Text(text) if expected.iter().all(|s| text.galley.text().contains(*s))))
+            };
+            state.width_nm = 400_000;
+            hover(&mut state); // Establish the canvas hit target.
+            assert!(hover(&mut state), "guided={guided}, sweep={sweep}");
+            assert!(state.radius.landing().is_none());
+            state.width_nm = 200_000;
+            assert!(!hover(&mut state));
+            assert_eq!(state.radius.landing().is_some(), sweep);
+            state.width_nm = 400_000;
+            assert!(hover(&mut state));
+            if guided && sweep {
+                state.radius.guide.offset = Some((true, 199_999.75));
+                assert!(hover(&mut state));
+                assert!(state.radius.landing().is_none());
+            }
+            state.radius.reset();
+            assert!(!hover(&mut state));
+        }
+    }
 
     /// The guided arc and its tangent lead, both placed by the next click, are hatched with
     /// the preference on and keep their solid copper strokes with the preference off.
@@ -569,7 +705,16 @@ mod tests {
         let mut guide = Guide { catalog: Some((source, vec![near.clone(), feasible.clone()])), ..Default::default() };
         let layer = layer.to_string();
         let hidden = BTreeSet::new();
-        let input = Input { view, active: Some(&layer), hidden: &hidden, source: Some(source), enabled: true, popup_suspended: false };
+        let input = Input {
+            view,
+            active: Some(&layer),
+            hidden: &hidden,
+            source: Some(source),
+            enabled: true,
+            popup_suspended: false,
+            connectivity: None,
+            per_net_remove_loops: false,
+        };
         let camera = Camera::default();
         let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(1000., 1000.));
         let head = Point { x_nm: 1_000_000, y_nm: 0 };
@@ -581,5 +726,12 @@ mod tests {
         let pointer = camera.screen(Point { x_nm: 2_000_000, y_nm: 0 }, rect);
         assert_eq!(guide.candidate(input, &camera, rect, pointer, Some((head, 250_000))).unwrap().address, feasible.address);
         assert_eq!(guide.candidate(input, &camera, rect, pointer, None).unwrap().address, zero.address);
+        // A route head closer to a guide center than half the track width is filtered out too.
+        let tight = circle(4, head.x_nm - 100_000, 1_000_000.);
+        guide.catalog = Some((source, vec![tight.clone(), feasible.clone()]));
+        let pointer = camera.screen(head, rect);
+        assert_eq!(guide.candidate(input, &camera, rect, pointer, Some((head, 250_000))).unwrap().address, feasible.address);
+        let err = Guide::offset_for(&tight, head, 250_000).unwrap_err();
+        assert!(err.contains("blocked") && err.contains("250000") && err.contains("100000"), "{err}");
     }
 }

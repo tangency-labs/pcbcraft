@@ -205,7 +205,7 @@ fn bus_label_inspector_and_rules_omit_single_net_actions() {
     assert!(h.state().message.is_none());
     assert!(h.query_by_label_contains("Unknown or foreign selected endpoint").is_none());
     assert!(h.query_by_label("No supported net selected").is_some());
-    click(&mut h, "Cancel");
+    click_footer_close(&mut h);
 
     let app = h.state_mut();
     app.views.active.schematic.selection = pcbcraft_engine::selection::Selection::default();

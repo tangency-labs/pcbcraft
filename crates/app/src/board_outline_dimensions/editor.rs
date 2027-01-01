@@ -272,8 +272,8 @@ impl Draft {
         let anchor = Anchor::Start;
         let (edit, mut params) = match self.field {
             Field::Fillet(i) => return super::solver::fillet(view, drawing, i, value).map(Preview::Shape),
-            Field::Length | Field::Radius => return super::solver::resize(drawing, 0, value).map(Preview::Shape),
-            Field::Edge(i) if !drawing.closed => return super::solver::resize(drawing, i, value).map(Preview::Shape),
+            Field::Length | Field::Radius => return super::solver::resize(view, drawing, 0, value).map(Preview::Shape),
+            Field::Edge(i) if !drawing.closed => return super::solver::resize(view, drawing, i, value).map(Preview::Shape),
             Field::Diameter => return super::solver::circle(view, drawing, value).map(Preview::Shape),
             Field::Width | Field::Height if !drawing.arcs.is_empty() => {
                 let axis = usize::from(self.field == Field::Height);
@@ -319,10 +319,7 @@ impl Draft {
         automation::publish(&child, &response, format!("outline_input:{}:{}:{key}", self.source.view().0, self.drawing));
         if self.focus {
             self.focus = false;
-            response.request_focus();
-            let mut state = egui::TextEdit::load_state(ui.ctx(), response.id).unwrap_or_default();
-            state.cursor.set_char_range(Some(egui::text::CCursorRange::select_all_str(&self.text)));
-            state.store(ui.ctx(), response.id);
+            controls::focus_and_select_all(ui, &response, &self.text);
         }
         if response.has_focus() {
             ui.memory_mut(|m| {

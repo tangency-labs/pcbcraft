@@ -1,4 +1,4 @@
-//! MCP tool definitions and dispatch. Every tool wraps an engine or window command, or an inspection.
+//! MCP tool definitions and dispatch. Commands and inspections use the backend while bundled skills are local.
 
 use std::sync::Arc;
 
@@ -60,8 +60,16 @@ pub fn tool_definitions() -> Vec<Value> {
         tool(
             "list_commands",
             "List commands",
-            "Every available command, with its summary and parameters. Set `detail` to false for a compact list. Without a filter it stays within 40,000 characters: the most used commands with IDs and opening summary sentences, then less common ones with IDs and titles, then lines such as `{\"namespace\": \"pcb\", \"more\": 12, \"summary\": \"12 more pcb commands: use search\"}` that count the rest, which `filter` finds and `describe_commands` describes. Pass `structuredContent.next_cursor` as `cursor` without a filter to continue through opening summaries, including title-only previews. Stop when absent; on `catalog_changed`, omit both `cursor` and `if_none_match` to restart from the first page. With a filter, every hit carries its ID and opening summary sentence. `describe_command` gives the full descriptor for one command, and `describe_commands` describes several in one call. `filter` runs ranked keyword and EDA-synonym search across command IDs, titles and summaries and returns hits in ranked order; unless `detail` is false, the top 5 hits carry full summaries and parameter schemas (compact summaries for further hits) so a discovered command can be invoked in one round trip. A command this session refuses with `out_of_scope` carries `\"allowed\": false`; set `allowed_only` to true to leave those out. A second part gives the command API version, the catalog revision, the session scope and the optional features this build offers. Set `if_none_match` to a catalog revision you already hold: while it is still current and no `filter` is set, the reply is only `{\"unchanged\": true, \"catalog_revision\": ...}` (with `scope` in a scoped session), so reuse the list you have; a filtered search always returns its hits.",
+            "Start with skill_reference for pcbcraft-schematic before schematic work. Browse available commands, summaries and parameters. Set `detail` to false for a compact list. Without a filter it stays within 40,000 characters: the most used commands with IDs and opening summary sentences, then less common ones with IDs and titles, then lines such as `{\"namespace\": \"pcb\", \"more\": 12, \"summary\": \"12 more pcb commands: use search\"}` that count the rest, which `filter` finds and `describe_commands` describes. Pass `structuredContent.next_cursor` as `cursor` without a filter to continue through opening summaries, including title-only previews. Stop when absent; on `catalog_changed`, omit both `cursor` and `if_none_match` to restart from the first page. With a filter, every hit carries its ID and opening summary sentence. `describe_command` gives the full descriptor for one command, and `describe_commands` describes several in one call. `filter` runs ranked keyword and EDA-synonym search across command IDs, titles and summaries and returns hits in ranked order; unless `detail` is false, the top 5 hits carry full summaries and parameter schemas (compact summaries for further hits) so a discovered command can be invoked in one round trip. A command this session refuses with `out_of_scope` carries `\"allowed\": false`; set `allowed_only` to true to leave those out. A second part gives the command API version, the catalog revision, the session scope and the optional features this build offers. Set `if_none_match` to a catalog revision you already hold: while it is still current and no `filter` is set, the reply is only `{\"unchanged\": true, \"catalog_revision\": ...}` (with `scope` in a scoped session), so reuse the list you have; a filtered search always returns its hits.",
             json!({"filter": {"type": "string"}, "detail": {"type": "boolean", "default": true}, "allowed_only": {"type": "boolean", "default": false}, "if_none_match": {"type": "string"}, "cursor": {"type": "string"}}),
+            &[],
+            Effect::ReadOnly,
+        ),
+        tool(
+            "skill_reference",
+            "Read a PCBcraft skill",
+            "Read pcbcraft-schematic before designing or reviewing circuits. Omit skill to list the bundled guides.",
+            json!({"skill":{"type":"string","examples":crate::skills::names().collect::<Vec<_>>()}}),
             &[],
             Effect::ReadOnly,
         ),
@@ -84,7 +92,7 @@ pub fn tool_definitions() -> Vec<Value> {
         tool(
             "execute",
             "Run a command",
-            "Run a project or live-window command. ui. commands locate controls or send ordinary input, which can edit, save or close documents; input returns a ticket to poll with ui.inspect. Other window commands (view., window., arrangement., app., file.) answer with the editor; set inspect to false for only the revision. Project edits answer with the project or just the revision. Board-update, annotation and sheet-split previews return review data even with inspect set to false. Optionally pin `version` to the discovered command API version. Successful use of deprecated commands or parameters adds warnings.",
+            "Run a project or live-window command. ui. commands locate controls or send ordinary input, which can edit, save or close documents; input returns a ticket to poll with ui.inspect. Other window commands (view., window., arrangement., app., file.) answer with the editor; set inspect to false for only the revision. Project edits normally answer with the project or just the revision. Even with inspect set to false, pcb.set_property returns property_edit counts and changes, and board-update, annotation and sheet-split previews return review data. Optionally pin `version` to the discovered command API version. Successful use of deprecated commands or parameters adds warnings.",
             json!({"command": {"type": "string"}, "params": {"type": "object"}, "inspect": {"type": "boolean", "default": true}, "version": {"type": "integer", "minimum": 1}}),
             &["command"],
             Effect::Edits,
@@ -116,7 +124,7 @@ pub fn tool_definitions() -> Vec<Value> {
         tool(
             "inspect_project",
             "Inspect the project",
-            "The open project and whether undo and redo can run. `board_view` places board footprints: `compatibility` (default) under `project.board`, `boards` under each `project.boards[]` entry without that copy, or `both`. `effective_fields: true` adds each schematic symbol's drawn fields with their sheet position, rotation and justification, including fields at the library default.",
+            "Inspect the project and undo history. Start with skill_reference for pcbcraft-schematic before schematic work. `board_view` places board footprints: `compatibility` (default) under `project.board`, `boards` under each `project.boards[]` entry without that copy, or `both`. `effective_fields: true` adds each schematic symbol's drawn fields with their sheet position, rotation and justification, including fields at the library default.",
             json!({
                 "board_view": {"type": "string", "enum": pcbcraft_engine::board::projection::BoardProjection::NAMES, "default": "compatibility"},
                 "effective_fields": {"type": "boolean", "default": false}
@@ -152,7 +160,7 @@ pub(crate) fn batch_tool_definition() -> Value {
     tool(
         EXECUTE_BATCH,
         "Run a command batch",
-        "Run 1 to 256 allowlisted commands in order inside one transaction (headless sessions only in this release). All steps succeed together as one Undo/Redo step, or the first failing step rolls back everything and marks later steps `not_run`. A reads-only batch adds no history (`committed: false`). `annotate.preview` is display-only (`display_only: true`, no approval token) and `annotate.apply` is excluded; run both via `execute` to apply annotation changes. Set dry_run to preview net changes by kind without committing. MCP cancellation rolls back and reports stopped_at. Returns `{revision, committed, steps: [{index, command, ok, result | error | not_run}]}` (plus `warnings` in a second text part and `structuredContent.warnings` when models cannot be embedded); each step result is bounded to 4 KiB and the total batch reply to 256 KiB (larger step results become `{truncated: true, bytes}`).",
+        "Run 1 to 256 allowlisted commands in order inside one transaction (headless sessions only in this release). All steps succeed together as one Undo/Redo step, or the first failing step rolls back everything and marks later steps `not_run`. A reads-only batch adds no history (`committed: false`). `annotate.preview` is display-only (`display_only: true`, no approval token) and `annotate.apply` is excluded; run both via `execute` to apply annotation changes. Set dry_run to preview net changes by kind without committing. MCP cancellation rolls back and reports stopped_at. Returns `{revision, committed, steps: [{index, command, ok, result | error | not_run}]}` (plus `warnings` in a second text part and `structuredContent.warnings` when models cannot be embedded); each step result is bounded to 4 KiB and the total batch reply to 256 KiB (larger step results become `{truncated: true, bytes}`, retaining property_edit counts for pcb.set_property).",
         json!({
             "expected_revision": {"type": "integer", "minimum": 0},
             "dry_run": {"type": "boolean", "default": false},
@@ -248,6 +256,7 @@ pub(crate) fn listing(commands: Value, catalog: &Catalog, scope: Option<SessionS
 /// of the whole unfiltered catalog and the session scope when the backend has one.
 pub(crate) fn about(catalog: &Catalog, scope: Option<SessionScope>) -> Value {
     let mut about = catalog.metadata().clone();
+    about["skill_reference"] = Value::Array(crate::skills::calls().collect());
     about["catalog_revision"] = Value::String(catalog.revision().to_owned());
     if let Some(scope) = scope {
         about["scope"] = json!(scope.as_str());
@@ -357,6 +366,41 @@ fn truncation_marker(value: &Value) -> Value {
     json!({"truncated": true, "bytes": value.to_string().len()})
 }
 
+/// Whether `value` holds exactly the four unsigned `property_edit` counts and nothing else.
+fn is_property_counts(value: &Value) -> bool {
+    value.as_object().is_some_and(|map| map.len() == 4) && ["matched", "changed", "already_ok", "refused"].iter().all(|&key| value[key].is_u64())
+}
+
+/// Whether `value` is a truncation marker with valid property counts as its only extra field.
+fn is_property_truncation_marker(value: &Value) -> bool {
+    value.as_object().is_some_and(|obj| obj.len() == 3)
+        && value["truncated"] == true
+        && value["bytes"].is_u64()
+        && value.get("property_edit").is_some_and(is_property_counts)
+}
+
+/// Whether a step result is already a marker to keep as it is. Only a `pcb.set_property` step
+/// (`property`) may carry counts in its marker.
+fn is_step_result_marker(property: bool, value: &Value) -> bool {
+    is_truncation_marker(value) || (property && is_property_truncation_marker(value))
+}
+
+/// Keep the engine's fixed-size property counts when the MCP envelope forces a second
+/// truncation. Custom backends must not be able to smuggle unbounded data through the marker.
+fn step_result_marker(property: bool, result: &Value, bytes: usize) -> Value {
+    if is_step_result_marker(property, result) {
+        return result.clone();
+    }
+    let mut marker = json!({"truncated": true, "bytes": bytes});
+    if property
+        && let Some(counts) = result.get("property_edit")
+        && is_property_counts(counts)
+    {
+        marker["property_edit"] = counts.clone();
+    }
+    marker
+}
+
 fn render_batch_reply(body: &Value, warnings: &[Value], message: Option<&str>) -> Value {
     match message {
         Some(message) => failure_content(message, body),
@@ -454,6 +498,11 @@ fn bound_step_error_value(error: &mut Value, compact: bool) {
     *error = Value::Object(bounded);
 }
 
+/// Rebuild a step entry from its known fields, dropping any others and bounding each one kept.
+/// A result that is already a marker, including an engine marker with valid property counts, stays
+/// as it is with its original byte size. So does a result of at most 48 bytes. Any other result
+/// becomes a marker with its encoded size, plus its counts if they are valid and the command is
+/// `pcb.set_property`. `compact_error` reduces an error to its code and size.
 fn bound_step_entry(step: &mut Value, compact_error: bool) {
     let Some(map) = step.as_object() else {
         *step = truncation_marker(step);
@@ -477,8 +526,14 @@ fn bound_step_entry(step: &mut Value, compact_error: bool) {
             bounded.insert(flag.into(), kept);
         }
     }
+    let property = map.get("command").and_then(Value::as_str) == Some(pcbcraft_engine::SET_PROPERTY);
     if let Some(result) = map.get("result") {
-        let kept = if is_truncation_marker(result) || result.to_string().len() <= 48 { result.clone() } else { truncation_marker(result) };
+        let kept = if is_step_result_marker(property, result) {
+            result.clone()
+        } else {
+            let bytes = result.to_string().len();
+            if bytes <= 48 { result.clone() } else { step_result_marker(property, result, bytes) }
+        };
         bounded.insert("result".into(), kept);
     }
     if let Some(mut error) = map.get("error").cloned() {
@@ -505,6 +560,10 @@ fn select_steps_subset(steps: &[Value], keep: usize, highlight: Option<usize>) -
     selected
 }
 
+/// Shorten each step `result` or `error` larger than [`BATCH_STEP_RESULT_LIMIT`]. A larger result
+/// becomes a marker with its encoded size, plus its counts if they are valid and the command is
+/// `pcb.set_property`. Smaller results and existing markers, including engine markers with valid
+/// property counts, stay as they are with their original byte size.
 fn enforce_step_payload_limits(body: &mut Value, is_error: bool) {
     let Some(steps) = batch_steps_mut(body, is_error) else {
         return;
@@ -513,11 +572,14 @@ fn enforce_step_payload_limits(body: &mut Value, is_error: bool) {
         let Some(map) = step.as_object_mut() else {
             continue;
         };
+        let property = map.get("command").and_then(Value::as_str) == Some(pcbcraft_engine::SET_PROPERTY);
         if let Some(result) = map.get_mut("result")
-            && !is_truncation_marker(result)
-            && result.to_string().len() > BATCH_STEP_RESULT_LIMIT
+            && !is_step_result_marker(property, result)
         {
-            *result = truncation_marker(result);
+            let bytes = result.to_string().len();
+            if bytes > BATCH_STEP_RESULT_LIMIT {
+                *result = step_result_marker(property, result, bytes);
+            }
         }
         if let Some(error) = map.get_mut("error")
             && error.to_string().len() > BATCH_STEP_RESULT_LIMIT
@@ -572,12 +634,13 @@ fn batch_reply(result: Result<(Value, Vec<Value>), Failure>) -> Value {
     let cost = |raw: &str| Value::String(raw.to_owned()).to_string().len() + if duplicated { raw.len() } else { 0 };
     if let Some(steps) = batch_steps_mut(&mut body, is_error) {
         for step in steps.iter_mut().rev() {
+            let property = step["command"] == pcbcraft_engine::SET_PROPERTY;
             let Some(result) = step.get_mut("result") else { continue };
-            if is_truncation_marker(result) {
+            if is_step_result_marker(property, result) {
                 continue;
             }
             let raw = result.to_string();
-            let marker = json!({"truncated": true, "bytes": raw.len()});
+            let marker = step_result_marker(property, result, raw.len());
             let saved = cost(&raw).saturating_sub(cost(&marker.to_string()));
             if saved > 0 {
                 *result = marker;
@@ -985,6 +1048,7 @@ pub(crate) fn call_tool_with_cancel(
 ) -> Value {
     let recorder = &mut recorder;
     match name {
+        "skill_reference" => measure(recorder, serialize_slot, || crate::skills::reference(args)),
         "list_commands" => list_commands(backend, args, recorder),
         "describe_command" => describe_command(backend, args["command"].as_str().unwrap_or_default(), recorder),
         "describe_commands" => describe_commands(backend, args, recorder),

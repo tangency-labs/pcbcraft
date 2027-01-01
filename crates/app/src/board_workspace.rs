@@ -46,9 +46,9 @@ impl PcbApp {
         self.run(pcbcraft_engine::SWAP_FOOTPRINTS, &params);
     }
 
-    /// Move the focused view's selected footprints' default reference text clear of pads, other
-    /// references and the board edge through the shared `pcb.tidy_footprint_references` command,
-    /// as one undo step. References the user moved stay put; refusals appear in the status bar.
+    /// Move the focused view's selected footprints' default reference text clear of pads, open
+    /// vias, other references and the board edge through the shared
+    /// `pcb.tidy_footprint_references` command, as one undo step. References the user moved stay put; refusals appear in the status bar.
     pub(super) fn tidy_reference_text(&mut self) {
         let Some(target) = self.views.active.board.target else { return };
         let params = serde_json::json!({
@@ -91,6 +91,24 @@ impl PcbApp {
         }
         let params = serde_json::json!({"board": target.board, "tracks": tracks, "expected_revision": source.revision});
         self.prepare_canvas_copper(crate::board_drawing::Command::new(source, pcbcraft_engine::MERGE_TRACKS, params));
+    }
+
+    /// Run cleanup on the last interactive route placed without loop removal,
+    /// as one separate undo step. Clears stale tracking and shows a brief status hint when no
+    /// eligible route exists.
+    pub(super) fn trigger_post_placement_loop_removal(&mut self) {
+        if !self.preferences.routing.post_placement_loop_removal {
+            return;
+        }
+        let Some(source) = self.views.active.input(&self.session) else { return };
+        let Some(target) = self.views.active.board.target else { return };
+        let eligible = self.views.active.board.tracks.last_route.clone().filter(|last| last.matches(Some(target), self.session.revision()));
+        let Some(last) = eligible else {
+            self.views.active.board.tracks.last_route = None;
+            self.loop_notice = Some("No recent route available for loop removal.".to_owned());
+            return;
+        };
+        self.prepare_last_route(source, last);
     }
 
     /// Preview the same selection and revision that confirmation will commit.
@@ -400,7 +418,7 @@ impl PcbApp {
         let tidy = RibbonTool {
             icon: ToolIcon::Text,
             label: "Tidy Reference Text",
-            description: "Move selected footprints' default reference text clear of pads, other references and the board edge",
+            description: "Move selected footprints' default reference text clear of pads, open vias, other references and the board edge",
             shortcut: "",
             enabled: enabled && !editing && count > 0,
             active: false,
@@ -424,6 +442,15 @@ impl PcbApp {
             active: matches!(self.dialog, Dialog::CopyLayout(_)),
             menu_check: None,
         };
+        let footprint_array = RibbonTool {
+            icon: ToolIcon::Align,
+            label: "Place Array…",
+            description: "Repeat selected unlocked footprints in a grid or circular array",
+            shortcut: "",
+            enabled: enabled && !editing && crate::footprint_array::can_array(count),
+            active: matches!(self.dialog, Dialog::FootprintArray(_)),
+            menu_check: None,
+        };
         let decoupling = RibbonTool {
             icon: ToolIcon::Align,
             label: "Decoupling…",
@@ -433,8 +460,11 @@ impl PcbApp {
             active: matches!(self.dialog, Dialog::Decoupling(_)),
             menu_check: None,
         };
-        let menu: Vec<_> =
-            [delete, merge, straighten].into_iter().chain(aligns).chain([circle, swap, tidy, copy_layout, set_outline, decoupling]).collect();
+        let menu: Vec<_> = [delete, merge, straighten]
+            .into_iter()
+            .chain(aligns)
+            .chain([circle, swap, tidy, copy_layout, set_outline, decoupling, footprint_array])
+            .collect();
         match workspace::ribbon_group_with_menu(ui, "Modify", &modify, &menu) {
             Some(0) => self.views.active.board.move_requested = true,
             Some(1) => self.views.active.board.rotate_requested = 90,
@@ -449,6 +479,7 @@ impl PcbApp {
             Some(index) if index == 9 + ALIGNMENTS.len() => self.begin_copy_layout(),
             Some(index) if index == 10 + ALIGNMENTS.len() => self.set_outline_from_selection(),
             Some(index) if index == 11 + ALIGNMENTS.len() => self.begin_decoupling(),
+            Some(index) if index == 12 + ALIGNMENTS.len() => self.begin_footprint_array(),
             _ => {}
         }
     }
@@ -525,13 +556,11 @@ impl PcbApp {
         }
     }
 
-    /// Tracks and vias share layer and dimension controls. Route › Pair arms the differential
-    /// pair tool from the group's menu; the unfinished length-tuning tool stays disabled there.
+    /// Tracks and vias share layer and dimension controls. Route › Pair, Track group and Tune
+    /// length arm their tools from the group's menu, under the same conditions as the track tool.
     fn board_route_tools(&mut self, ui: &mut Ui) {
         let enabled = self.session.project().and_then(|project| project.board_target()).is_some();
         let editing = self.views.active.board.editing_footprint();
-        let planned =
-            |icon, label, description| RibbonTool { icon, label, description, shortcut: "", enabled: false, active: false, menu_check: None };
         let route_shortcut = self.keymap.display_or_empty(crate::keymap::BOARD_ROUTE);
         let pair_shortcut = self.keymap.display_or_empty(crate::keymap::BOARD_ROUTE_PAIR);
         let group_shortcut = self.keymap.display_or_empty(crate::keymap::BOARD_ROUTE_GROUP);
@@ -603,7 +632,15 @@ impl PcbApp {
                 active: self.views.active.board.tracks.bundle.tool,
                 menu_check: None,
             },
-            planned(ToolIcon::Tune, "Tune", "Tune track length (planned)"),
+            RibbonTool {
+                icon: ToolIcon::Tune,
+                label: "Tune length",
+                description: "Lengthen a straight track or differential pair with a meander",
+                shortcut: "",
+                enabled: enabled && self.can_route() && !editing && !self.views.active.board.tracks.committing(),
+                active: self.views.active.board.tracks.tune.tool,
+                menu_check: None,
+            },
         ];
         match workspace::ribbon_group_with_menu(ui, "Route", &tools, &menu) {
             Some(0) => self.start_route(),
@@ -619,6 +656,7 @@ impl PcbApp {
             Some(4) => self.start_radius_route(),
             Some(5) => self.start_route_pair(),
             Some(6) => self.start_route_group(),
+            Some(7) => self.start_route_tune(),
             _ => {}
         }
     }
@@ -643,10 +681,14 @@ impl PcbApp {
         if !panel.is_dragging() && panel.position() == Position::Floating && panel.saved_state().at.is_none() {
             panel.set_position(Position::Floating, Some([(area.width() - width) / 2.0, 20.0]));
         }
-        let available = enabled && !state.editing_footprint() && state.tracks.can_change_policy();
+        let can_change_mode = enabled && !state.editing_footprint() && state.tracks.can_change_mode();
+        let can_change_policy = enabled && !state.editing_footprint() && state.tracks.can_change_policy();
+        let loop_controls_enabled = enabled && !state.editing_footprint();
         let (original, original_merge) = state.tracks.policy();
         let (mut mode, mut merge) = (original, original_merge);
         let mut drag_mode = state.tracks.drag_policy;
+        let mut routing = self.preferences.routing;
+        let original_routing = routing;
         let mut close = false;
         let (rect, toggle, header_close) =
             panel.show_dismissible(ui, id, "Router Settings", area, dock, state.router_settings_collapsed, width, |ui| {
@@ -679,8 +721,8 @@ impl PcbApp {
                         "router:corners",
                     );
                 });
-                ui.add_enabled_ui(available, |ui| {
-                    let mut policy = if mode == Mode::ShoveVias { Mode::Shove } else { mode };
+                let mut policy = if mode == Mode::ShoveVias { Mode::Shove } else { mode };
+                ui.add_enabled_ui(can_change_mode, |ui| {
                     let routing_label = "Routing new tracks";
                     ui.label(routing_label);
                     if menu::named_choice(
@@ -703,6 +745,12 @@ impl PcbApp {
                         if via_toggle.changed() {
                             mode = if vias { Mode::ShoveVias } else { Mode::Shove };
                         }
+                    }
+                })
+                .response
+                .on_disabled_hover_text("Finish or cancel the current edit to change routing mode.");
+                ui.add_enabled_ui(can_change_policy, |ui| {
+                    if policy == Mode::Shove {
                         let merge_toggle = settings::checkbox(ui, "Merge same-net copper", "Merge same-net copper", &mut merge);
                         pcbcraft_chrome::automation::publish(ui, &merge_toggle, "router:new_tracks:merge_same_net");
                     }
@@ -726,18 +774,37 @@ impl PcbApp {
                 })
                 .response
                 .on_disabled_hover_text("Finish or cancel the current edit to change router policy.");
+                ui.separator();
+                ui.add_enabled_ui(loop_controls_enabled, |ui| {
+                    ui.label("Loop removal");
+                    let mut label = String::from("Auto-clean up tracks");
+                    if let Some(key) = self.keymap.display_for(crate::keymap::BOARD_TOGGLE_LOOP_REMOVAL) {
+                        label.push_str(&format!(" ({key})"));
+                    }
+                    let auto = settings::checkbox(ui, &label, &label, &mut routing.auto_remove_loops);
+                    pcbcraft_chrome::automation::publish(ui, &auto, "router:loop_removal:remove_loops");
+                    let per_net = state.target.is_some_and(|board| self.board_appearance.has_remove_loops_override(board));
+                    ui.add_enabled_ui(routing.via_loop_removal_applicable(per_net), |ui| {
+                        let vias = settings::checkbox(ui, "Remove loops with vias", "Remove loops with vias", &mut routing.remove_loops_with_vias);
+                        pcbcraft_chrome::automation::publish(ui, &vias, "router:loop_removal:remove_vias");
+                    });
+                });
                 let dismiss = controls::button(ui, "Close");
                 pcbcraft_chrome::automation::publish(ui, &dismiss, "router:close");
                 close = dismiss.clicked();
             });
-        if available {
-            if mode != original {
-                state.tracks.select_mode(mode);
-            }
+        if can_change_mode && mode != original {
+            state.tracks.select_mode(mode);
+        }
+        if can_change_policy {
             if merge != original_merge {
                 state.tracks.select_same_net_merge(merge);
             }
             state.tracks.drag_policy = drag_mode;
+        }
+        if loop_controls_enabled && routing != original_routing {
+            self.preferences.routing = routing;
+            state.tracks.invalidate_preview_preparation();
         }
         state.router_settings_collapsed ^= toggle;
         if close || header_close {
@@ -761,7 +828,7 @@ impl PcbApp {
             .session
             .project()
             .and_then(|p| self.views.active.board.target.and_then(|t| p.board_view(t)))
-            .is_some_and(|b| crate::board_drawing::outline_active(b, self.views.active.board.active_layer.as_deref()));
+            .is_some_and(|b| crate::board_drawing::curve_active(b, self.views.active.board.active_layer.as_deref()));
         let outline = [
             RibbonTool {
                 icon: ToolIcon::Line,
@@ -784,7 +851,7 @@ impl PcbApp {
             RibbonTool {
                 icon: ToolIcon::Circle,
                 label: "Circle",
-                description: "Draw circle on Board Outline",
+                description: "Draw circle on active layer",
                 shortcut: "",
                 enabled: enabled && can_draw && can_curve && !editing,
                 active: self.views.active.board.drawing.tool == Some(crate::board_drawing::Tool::Circle),
@@ -1011,12 +1078,7 @@ impl PcbApp {
             menu_check: None,
         }];
         if workspace::ribbon_group(ui, "Cross-probe", &reveal).is_some() {
-            let id = self.views.active.id();
-            // A received pin without exact lands reveals nothing; say why instead of moving.
-            if let Some(status) = crate::inspection_selection::counterpart_status(&self.session, self.views.probe_inspection(id, &self.session)) {
-                self.message = Some(status);
-            }
-            self.views.reveal_highlight(id, &self.session, self.preferences.selection_follow);
+            self.reveal_counterpart(self.views.active.id());
         }
         workspace::ribbon_separator(ui);
         let reports = [
@@ -1029,7 +1091,7 @@ impl PcbApp {
             RibbonTool {
                 icon: ToolIcon::SplitView,
                 label: "Compare",
-                description: "Show what changed on the board since an earlier copy of the project",
+                description: "Compare board revisions, outstanding schematic changes or a saved schematic",
                 shortcut: "",
                 enabled,
                 active: self.views.active.board.compare.open,
@@ -1233,6 +1295,14 @@ impl PcbApp {
         }
     }
 
+    /// Arm Route › Tune length in the focused board view, as [`Self::start_route_pair`] does.
+    pub(super) fn start_route_tune(&mut self) {
+        if self.ready_to_route() {
+            let unit = self.preferences.units;
+            self.views.active.board.tracks.start_tune(unit);
+        }
+    }
+
     /// Put other canvas tools of the focused board view away for a routing tool. False, with nothing
     /// changed, where the board cannot be routed now.
     fn ready_to_route(&mut self) -> bool {
@@ -1427,6 +1497,7 @@ impl PcbApp {
         if self.views.active.workspace != Workspace::Board || self.views.active.board.editing_footprint() || !self.can_route() {
             return;
         }
+        self.loop_notice = None;
         self.views.active.board.drawing.cancel();
         self.views.active.board.zones.cancel();
         self.views.active.board.measure.cancel();
@@ -1435,7 +1506,8 @@ impl PcbApp {
             (self.views.active.input(&self.session), self.views.active.board.target, self.views.active.board.active_layer.clone())
             && let Some(view) = self.session.project().and_then(|p| p.board_view(target))
         {
-            match self.views.active.board.tracks.resume_route(view, source, &layer) {
+            let connectivity = self.views.active.board.copper_connectivity(view, Some(source), true).ok();
+            match self.views.active.board.tracks.resume_route(view, source, &layer, connectivity.as_deref()) {
                 Ok(true) => return,
                 Err(error) => {
                     self.message = Some(error);
@@ -1627,7 +1699,10 @@ impl PcbApp {
                         &self.board_appearance,
                         owner_enabled,
                         navigation_enabled,
+                        &mut view.nav_toggle,
+                        owner_enabled,
                         navigation,
+                        self.preferences.routing,
                         self.preferences.grid_opacity(true),
                         self.preferences.board_grid_style,
                         &label,
@@ -1657,6 +1732,25 @@ impl PcbApp {
         let pair = &mut view.board.tracks.pair;
         if pair.fixed_count() > fixed && pair.notice.take().is_some_and(|notice| self.message.as_ref() == Some(&notice)) {
             self.message = None;
+        }
+        if let Some(target) = pick.connected
+            && source.is_some_and(|source| self.views.active.accepts(source, &self.session))
+        {
+            self.message = self.select_connectivity(id, target).err();
+            self.repaint_editors(ui.ctx());
+        }
+        if pick.toggle_auto_remove_loops && owner_enabled {
+            self.preferences.routing.auto_remove_loops = !self.preferences.routing.auto_remove_loops;
+            self.loop_notice = Some(if self.preferences.routing.auto_remove_loops {
+                "Automatic loop removal enabled.".to_owned()
+            } else {
+                "Automatic loop removal disabled.".to_owned()
+            });
+            self.repaint_editors(ui.ctx());
+        }
+        if pick.toggle_remove_loops_with_vias && owner_enabled {
+            self.preferences.routing.remove_loops_with_vias = !self.preferences.routing.remove_loops_with_vias;
+            self.repaint_editors(ui.ctx());
         }
         if let Some(net) = pick.net_probe
             && source.is_some_and(|source| self.views.active.accepts(source, &self.session))
@@ -1766,14 +1860,16 @@ impl PcbApp {
                 && let Some(target) = self.views.active.board.target
             {
                 edit.params["board"] = serde_json::json!(target.board);
-                // Select the new primitive so its dimension is immediately available.
+                // Select a new outline line, or a circle or arc on any layer, so its dimension
+                // is immediately available.
                 let primitive = edit.id == pcbcraft_engine::ADD_DRAWING
                     && edit.params["points"].as_array().is_some_and(|p| p.len() == 2)
-                    && self
-                        .session
-                        .project()
-                        .and_then(|p| p.board_view(target))
-                        .is_some_and(|b| crate::board_drawing::outline_active(b, edit.params["layer"].as_str()));
+                    && (edit.params["arcs"].is_array()
+                        || self
+                            .session
+                            .project()
+                            .and_then(|p| p.board_view(target))
+                            .is_some_and(|b| crate::board_drawing::outline_active(b, edit.params["layer"].as_str())));
                 let existing = primitive.then(|| {
                     self.session
                         .project()

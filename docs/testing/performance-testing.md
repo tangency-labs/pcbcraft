@@ -36,6 +36,7 @@ routine feature verification.
 | --- | --- |
 | Geometry queries, connectivity, DRC or validated engine commands | `board_perf` with the [CPU collection and comparison commands](#record-native-evidence); the CPU example also has a [browser runner](#record-browser-evidence) |
 | Editor input, routing interaction, painting or live MCP edits | `board_perf_window` and browser `rendered.html`, with [rendered replay and comparison](#rendered-native-and-browser-replay) |
+| Number of STEP imports the browser 3D viewer runs at once | `tools/performance/step_imports.mjs` with the [browser STEP import limit](#browser-step-import-limit) procedure, on each machine class the decision is for |
 | Memory/allocation costs, including a new index or worker implementation | Add [process-resource collection](#extended-workloads-and-process-resources) to the affected workload; keep profiler timings separate |
 | Native idle/exposure behavior or the recorded Wayland stall | Use the [idle and presentation diagnostics](#idle-and-presentation-diagnostics) and preserve failed instances for investigation |
 | Harness correctness or ordinary CI verification | Run the short [harness verification](#harness-verification); it validates replay, failure paths and saved evidence without collecting full GPU baselines |
@@ -309,6 +310,29 @@ samples and enforces no wall-clock threshold; running this gate in three-platfor
 CI (Linux, Windows and macOS) on dedicated hardware is a maintainer decision
 tracked under #237.
 
+### Parallel DRC and connectivity scaling
+
+Native synchronous DRC (`pcb.check_design`) and board connectivity (`BoardView::copper`,
+`BoardView::ratsnest`) use scoped worker threads on sufficiently large inputs;
+WebAssembly uses one worker. Results retain canonical order for every worker count.
+
+`board_perf parallel` alternates 1-worker and N-worker runs on the same saved
+artifact, comparing DRC JSON, exact fill worker payloads, and copper/ratsnest results outside the timed work:
+
+```sh
+target/release/examples/board_perf generate envelope-pour-v1 HEAD target/envelope-pour.json
+target/release/examples/board_perf parallel target/envelope-pour.json target/native-env.json 5 8 target/envelope-parallel.json
+```
+
+The reported p50/p95 ratios are measurements on the named host, not CI gates.
+The 4x reference target applies to `envelope-v1` and `envelope-pour-v1` runs requesting
+eight workers on hosts with at least eight available logical cores. The latter adds
+one 4 × 3 mm copper zone crossing the routed grid. Each cold pour uses an independent
+fresh decode of identical bytes, excluding decode and comparison time. Copper and
+ratsnest connectivity run before warming the fill cache so both arms measure island
+construction rather than cloning cached fill; DRC uses a warm fill for both arms.
+Unzoned fixtures omit the pour ratio rather than timing a no-op.
+
 ## Property-edit service-time diagnostic
 
 `property_edit_perf` in `pcbcraft-engine` measures synchronous shared property
@@ -408,6 +432,41 @@ count, compiler/profile, and exact revision. This is command service time, not
 file-open, MCP transport, or rendered latency. CI checks correctness without a
 wall-clock cutoff.
 
+## Voltage reference chain diagnostic
+
+To measure the voltage rating check on long chains of declarations, run this
+focused Engine test on the revision under review:
+
+```sh
+cargo test --locked --release -p pcbcraft-engine --lib \
+  erc::voltage_rating::tests::chain_timing -- --nocapture
+```
+
+The test builds synthetic, in-memory ladders of 15, 30, 60 and 120 steps. `N0` is
+declared 0 V DC against Earth and each `N<k>` 1 V DC against `N<k-1>`. One rated
+part spans each step and one spans the whole ladder, so every pair of chains
+meets at its first shared reference. Each length is timed five times after one
+warm-up, without fixture building. The test checks the report in every build:
+each step within its limit and one finding at the ladder's full voltage. Keep
+the printed `voltage_rating_ladder` lines, CPU model and core count,
+compiler/profile, and exact revision. CI checks correctness without a
+wall-clock cutoff.
+
+Release samples (`rustc 1.99.1`, `--release`, Intel Xeon Gold 6248, 80 logical
+CPUs, a shared and loaded build host), medians of five:
+
+| Nets | Before (ns) | After (ns) |
+| ---: | ---: | ---: |
+| 16 | 155,357 | 104,457 |
+| 31 | 484,917 | 227,367 |
+| 61 | 1,688,324 | 435,791 |
+| 121 | 7,031,790 | 921,353 |
+
+Before, every net followed its whole chain on its own and each pair searched one
+chain for every step of the other. Each step now resolves once and pairs meet by
+chain depth, so doubling the ladder about doubles the time instead of
+quadrupling it.
+
 ## Record browser evidence
 
 The browser diagnostic is a separate opt-in WebAssembly example, without changing
@@ -501,6 +560,7 @@ cargo clippy --locked -p pcbcraft-app --features performance-harness --all-targe
 cargo check --locked -p pcbcraft-app --features performance-harness --example board_perf_web --target wasm32-unknown-unknown
 python3 -B -m unittest discover -s scripts -p 'test*performance*.py'
 node --no-warnings --experimental-vm-modules --test scripts/test-performance-page.cjs scripts/test-rendered-performance-page.cjs
+node --test scripts/test_board_preview_worker.mjs scripts/test_step_imports.mjs
 ```
 
 Run the repository's ordinary required checks as well. CI smoke tests establish
@@ -601,6 +661,7 @@ The following original command-generated recipes extend the existing artifacts:
 | `schematic-limits-v1` | The current 4,096-symbol / 64-sheet limits; eight physical footprints and explicit board exclusions for the other schematic parts |
 | `bga-v1` | The `reference-v1` board plus one 32 x 32 ball grid array at the 1,024-pad, 256-artwork and 1,024-terminal limits, loaded as a native library and placed with all eight symbol units and the full terminal map. After all fixed-artifact samples, a separate pass times library load, part, unit and footprint placement, baseline capture, packed encode and decode, and the design check of a fresh project holding only the array (`bga.*` metrics). The fresh BGA-only subcase has no routing; the retained reference-plus-BGA artifact has the reference tracks and standard replay |
 | `envelope-v1` | Board at the current 65,536-track, 16,384-via and 1,024-pad BGA limits built through shared commands: 65,536 tracks, 16,384 vias, 512 footprints (chosen to match `board-limits-v1`, not a limit: 511 discrete resistors plus one 32 x 32 ball grid array at the 1,024-pad, 256-artwork and 1,024-terminal limits) and a closed board outline, staying within the engine limits of 18 MiB per split document and 512 MiB per packed archive; these are caps, not measured fixture sizes. Uses `route-reverse-capacity-cancel-edit-v1`, seeded geometry and counts, generated on demand rather than checked in |
+| `curved-outline-v1` | The `reference-v1` board plus a 194 x 66 mm Board Outline of 256 arcs (endpoints on a 192 x 64 mm rectangle) and eight curved cut-outs with 136 more arcs |
 
 Generate with `board_perf generate RECIPE REVISION ARTIFACT`, retain the exact
 artifact, then reuse it across runs. The `bga.*` diagnostics are generated from
@@ -790,6 +851,45 @@ waits for the displayed validated shove, cancels once, then releases and verifie
 one edit. The final check compares the moved joint and displaced rail against the
 source, checks clearance, and exercises exact Undo/Redo and native reopen.
 
+## Curved Board Outline diagnostics
+
+`board_perf curved_outline ARTIFACT ENVIRONMENT_JSON ITERATIONS REPORT` measures
+a long curved Board Outline on a `curved-outline-v1` artifact and writes a
+`pcbcraft-curved-outline-performance/1` report:
+
+```sh
+target/release/examples/board_perf generate curved-outline-v1 "$(git rev-parse HEAD)" curved-outline-v1.json
+target/release/examples/board_perf curved_outline curved-outline-v1.json native-env.json 100 curved-outline-report.json
+```
+
+- `outline.bounds` finds the bounds of the whole Board Outline.
+- `outline.select_edge` finds the drawing and arc under the pointer, as a canvas
+  click does. Each iteration picks four arcs: three on the outer loop and one on
+  a cut-out.
+- `outline.local_edit` moves one smooth joint 0.2 mm and refits its two arcs with
+  the shared `pcb.set_drawing` command.
+
+Every generation gives the same geometry, and `geometry_sha256` identifies it
+without the random drawing IDs. An artifact with other geometry is refused. The
+outer loop has 190 smooth joints, 62 joints that fold back and four right angles.
+Outside the timers, the harness picks the middle and start of every arc, checks
+that the middle of each chord is not picked, compares the bounds, and checks that
+the edit changed only one joint and its two arcs and that Undo restores them.
+There is no pass limit. Painting, input latency, design checks and zone fill are
+not measured.
+
+One recorded run: 100 iterations on an Intel Xeon at 2.20 GHz (8 logical CPUs
+available, Linux 6.6), `rustc 1.100.1`, the repository's `ci` Cargo profile
+(`opt-level = 1` for PCBCraft crates, debug assertions on). This was before the
+cut-out probe was pinned to the same scalloped loop across generations. These
+are reference numbers, not release-build timings.
+
+| Metric (ms) | p50 | p95 | p99 | max |
+| --- | ---: | ---: | ---: | ---: |
+| `outline.bounds` | 0.174 | 0.982 | 1.050 | 1.100 |
+| `outline.select_edge` | 0.096 | 0.153 | 0.171 | 0.223 |
+| `outline.local_edit` | 1.491 | 1.600 | 1.723 | 1.833 |
+
 ## Electrical rule checking diagnostics
 
 `board_perf erc ARTIFACT ENVIRONMENT_JSON ITERATIONS REPORT` measures read-only
@@ -976,3 +1076,170 @@ They are initial regression checks, not estimates of hardware GPU performance
 or portable CI requirements. `reference_check.pass` requires both limits. The
 field `reference_check` is null when the machine label, adapter, device type,
 backend or driver information differs, or when debug assertions are enabled.
+
+### Browser STEP import limit
+
+The browser viewer imports missing STEP models in workers, two at a time. Each
+worker has its own WebAssembly memory, so a higher limit can finish sooner and
+still cost memory or smoothness. `tools/performance/step_imports.mjs` measures
+that trade-off in the packaged editor, in a real Chrome, for limits from 1 to 8.
+The shipped limit stays two: the script changes it only for its own page.
+
+A page sets the limit before the editor starts:
+
+```js
+globalThis.pcbcraftBoardProbe = {imports: 4, report: result => console.log(result)};
+```
+
+The same number sets how many models the board worker requests ahead and how
+many import workers it may run, so the workers are never starved. The viewer
+calls `report` once for each finished preview with the limit it used, the size
+of the packed snapshot it sent (zero when the worker reused its copy), the time
+spent packing it, the time to the bare board and to the populated board, the
+size and hash of the packed scene, whether placements were skipped at the
+triangle budget, and the import counts: mesh cache hits, imports run, the most
+running at once and those still running. Without the probe the viewer does
+none of this.
+
+When a preview stops without a populated board (the 60 second limit, or a
+worker that fails), the viewer calls the optional `failed` of the probe with
+the reason as text. What the pane shows does not change.
+
+Build the web package and the harness, then generate both boards once and keep
+their files. `distinct-3d-v1` is the populated eight-layer board with twelve
+parts, each bound to its own generated STEP model of 128 solids, so a first
+load has twelve different files to import. `populated-3d-v1` repeats two models
+over 1,500 placements.
+
+```sh
+(cd apps/pcbcraft-web && trunk build --release --locked)
+cargo build --locked --release -p pcbcraft-app --features performance-harness --example board_perf
+target/release/examples/board_perf generate distinct-3d-v1 "$(git rev-parse HEAD)" distinct-3d-v1.json
+target/release/examples/board_perf generate populated-3d-v1 "$(git rev-parse HEAD)" populated-3d-v1.json
+node tools/performance/step_imports.mjs --chrome /path/to/chrome --dist dist/web \
+  --board distinct=distinct-3d-v1.json --board repeated=populated-3d-v1.json \
+  --imports 2,4,8 --trials 5 --machine 'model, CPU, memory, GPU, OS, power' \
+  --out step-imports.json --markdown step-imports.md --screenshots step-imports-shots
+```
+
+The script needs Node 22 or later and no packages. It serves `dist/web` on a
+loopback port (only files whose real path is inside that folder), to any local
+client and whatever a file's permissions, so that folder must hold only the
+public build. The script refuses a `--board` artifact, `--out`, `--markdown` or
+`--screenshots` path inside it, by any name: it works out once where the file
+system puts each path (links followed, then `..`), checks that place and uses
+only that place. A report is checked as the entry it replaces, so a link at a
+report's name is replaced and never followed. `--out` and `--markdown` must be
+two different files. Neither may be an input of the run: a `--board` artifact,
+the `--clicks` file or the `--chrome` program, each as the name you give, every
+link on the way and the file they lead to. A `--chrome` name without a folder
+is looked up on `PATH` once, and that program is the one checked and started.
+The same holds for the names and links that lead to the `--dist` and
+`--screenshots` folders. Neither may be one of the pictures the run can write in the
+`--screenshots` folder (`<board>-limit<N>-cold.png`, `-layer-off.png`,
+`-warm.png` and `failed-<board>-limit<N>-trial<T>.png`), and no picture may be
+an input. Two names are one file here when they differ only in letter case or
+Unicode form, on every file system, or are the same entry on disk (a hard link). `..` after a name that is not a folder is refused. A path
+that cannot be examined stops the run before Chrome starts. It starts Chrome
+headless with an empty profile and drives the editor with real input events at
+1280 × 800. `--timeout-ms` (1000 to 2147483647) also bounds Chrome's startup, the DevTools connection and each
+DevTools command; on every way out,
+`SIGINT` and `SIGTERM` included, the script stops Chrome (with `SIGKILL` when it
+ignores `SIGTERM` for 5 s), closes the port and its open connections, and removes
+its temporary folder. If Chrome still runs 5 s after `SIGKILL`, the script prints a
+warning with its PID to stderr and does not record it in the report. The JSON
+and Markdown reports and the screenshots replace earlier files of the same name
+in one step: each is written to a new file beside its destination that only you
+can read, never through a file or link already there, and then renamed. A run
+that is stopped while it does this can leave that file, named like its
+destination with `.<16 hex digits>.partial` added. The script never removes
+such a file of another run, because it cannot tell a stopped run from a paused
+one: delete them yourself once no benchmark is writing to that folder. A report or screenshot is readable
+and writable by you alone, and so is a screenshot folder the script creates;
+change the mode after the run to share them. A
+replaced report keeps an owner bit the earlier file had taken away, so a
+read-only report stays read-only, and never group or other access. The script
+reads the earlier permissions once, before it writes: a change of mode made
+while it runs is not synchronized with the replacement and can be lost. Each `--board` needs its own name of letters,
+digits, `-` and `_`. While it runs,
+Chrome's DevTools port is open on loopback without authentication, as with any
+DevTools automation: run it on a machine whose local users you trust. Pass `--chrome-arg=...` for flags
+the machine needs, and record them: they are saved in the report. Every trial
+uses a new browser context, and the limits take turns inside each repetition
+so that drift in the machine's load reaches all of them.
+
+The checks of the paths are made once, before Chrome starts. They do not
+protect against another user who changes a folder or a link on the way to an
+output while the benchmark runs: such a change could send a later picture or
+report to another place, the served folder included. Use output folders, and
+folders above them, that only you can change.
+
+Each run uses its own empty profile folder and removes it. `--chrome-arg`
+cannot set `--user-data-dir`, in any spelling Chrome reads (one or two dashes,
+any letter case): the script refuses it before Chrome starts, so the arguments
+in the report are all that was passed besides that folder.
+
+| Phase | What the trial does |
+| --- | --- |
+| `cold` | Opens the board from the start page and chooses **3D render** with an empty mesh cache, dragging the view in circles until the board is populated |
+| `layer_off`, `layer_on` | Hides the top copper layer in the **Layers** card, then shows it again; the worker reuses its snapshot and meshes |
+| `warm` | Waits until IndexedDB holds a mesh for every model, reloads the page, opens the board again and chooses **3D render**; the meshes come from IndexedDB |
+
+For each phase the report keeps the probe's values and adds the intervals between
+animation frames during the build and Chrome's memory. `click_to_request_ms`,
+the time from the key press that opens the pane to the viewer's request, is
+measured for `cold` and `warm` only: `layer_off` and `layer_on` start with a
+click that is not timed, and report `null` there. Memory is the
+proportional set size of the browser and all its child processes, read from
+`/proc` every 100 ms from before the click or key press that starts the phase
+until its report arrives (readings that ended later are left out): the lowest value up to the page's request for the
+board (memory from the previous step is still being freed), the peak and the
+difference. A reading counts for the
+baseline only when it ended before that request. A reading is unknown, not a
+lower number, when a process of the browser gives no figure and is not confirmed
+gone or exited, or its parent cannot be read (a sandboxed Chrome can refuse
+it). Unknown readings
+are left out: the baseline and the peak come from the known readings only, so
+a peak can miss memory that an unknown reading would have shown. Each phase
+records `pss_samples` and `unknown_pss_samples`; trust its memory values only
+when the second is zero. A value is null when no known reading applies to it,
+and the difference is null when the baseline or the peak is. The summary
+shows n/a for a value only when no trial of that board, limit and phase has
+it.
+A reading lists the processes once and then reads each one, so it can miss a
+child that starts in between, and a child that starts and exits between two
+readings is never counted. A missed process makes that reading too low: the
+peak can be too low, and the difference can be too low or, when the baseline
+reading missed it, too high. The Markdown table says so below its rows.
+It is recorded on Linux only. The summary table gives the median and the range
+of each value; the raw trials stay in the JSON report.
+
+The run fails, with a sentence for each case, when two configurations of a
+board pack different scenes, a placement is skipped at the triangle budget, an
+import is still running when a preview completes, a cold load does not import
+every model, a warm load imports any, or the peak exceeds the limit. The number
+of models comes from the board's recipe (12 for `distinct-3d-v1`, 2 for the
+repeated-placement boards), not from the run; the report keeps the count the
+first cold load imported beside it. Timings from a failed run are not evidence.
+
+Read the results with these limits in mind:
+
+- Run the same Chrome build and the same board files on every machine you
+  compare, on real hardware of each class. CPU or network throttling in one
+  machine does not stand in for another machine.
+- Animation-frame intervals show how busy the page's main thread and renderer
+  are. They are not presentation times. Without a hardware GPU Chrome draws
+  with a software rasterizer, and the intervals mostly measure that.
+- The click positions belong to the editor's layout at this size. After a
+  layout change, pass the new ones with `--clicks FILE.json` (the script's
+  `CLICKS` constant names them). A step without effect stops the run and saves
+  a screenshot.
+- Process memory includes the browser itself. Compare the difference a phase
+  adds between limits, on the same machine.
+- The viewer stops a preview after 60 seconds. A machine that cannot build
+  `populated-3d-v1` in that time keeps the board without components, and the
+  pane shows no message. The viewer tells the probe why it stopped, and the run
+  stops at once with that reason (`the viewer stopped the preview: Board preview
+  timed out.`) and a screenshot of the bare board. Record that as the result, and measure repeated
+  placements there with `populated-3d-small-v1` (16 placements of the same two
+  models).

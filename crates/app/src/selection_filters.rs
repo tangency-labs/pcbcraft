@@ -107,7 +107,9 @@ impl Filters {
         Value::Object(self.rows(workspace).into_iter().filter(|row| row.enabled).map(|row| (row.key.to_owned(), Value::Bool(row.checked))).collect())
     }
 
-    /// Restrict components, wires, drawings and named anchors without changing geometry or connectivity.
+    /// Restrict components, wires, drawings, named anchors and sheet symbols without changing
+    /// geometry or connectivity. Buses and bus entries follow the Wires row, sheet pins follow
+    /// Sheets and hierarchical labels follow Labels.
     /// Named-anchor styles are resolved on the addressed sheet; absent anchors are dropped.
     pub(super) fn retain(self, selection: &mut Selection, project: Option<&pcbcraft_engine::Project>) {
         selection
@@ -127,6 +129,15 @@ impl Filters {
         }
         if !self.wires {
             selection.wires.clear();
+            selection.buses.clear();
+            selection.bus_entries.clear();
+        }
+        if !self.sheets {
+            selection.sheets.clear();
+            selection.sheet_pins.clear();
+        }
+        if !self.labels {
+            selection.hierarchical_labels.clear();
         }
     }
 
@@ -285,7 +296,6 @@ impl PcbApp {
             next.retain(&mut view.schematic.selection, project.as_deref());
             if !next.wires {
                 view.schematic.selected_leg = None;
-                view.schematic.selected_bus = None;
                 view.schematic.whole_wire_drag = false;
             }
             view.schematic.selected_hierarchy = view.schematic.selected_hierarchy.filter(|(kind, _)| kind.allowed(next));

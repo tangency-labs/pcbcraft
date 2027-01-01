@@ -99,7 +99,29 @@
   change which layers a via runs between. The editor has no control for it yet, and fabrication
   output refuses a board with such a via.
 - MCP can place [linear and circular arrays of standalone plated vias](../pcb-layout-workflow.md#place-a-via-array)
-  in one edit. Footprint arrays are not supported.
+  in one edit.
+- `pcb.fence_route` places one or two rows of grouped shielding vias along a routed track chain
+  (straight segments and/or circular arcs) or an active differential pair (strictly on the outward
+  sides) at a requested centerline offset and row-measured pitch in one undo step, skipping sites
+  that would add a design-check finding (counted separately from occupied via centers) and
+  supporting `dry_run` preview and group removal through `pcb.remove_stitch_group`
+  ([Stitch groups](../pcb/stitch-groups.md)). It is available through live and headless MCP (no
+  PCB Layout editor control yet). Boards with teardrops or unfilled zones are not supported yet
+  and return `unavailable`.
+- Modify › Place Array… and `pcb.place_footprint_array` repeat a selection of unlocked footprints
+  in a bounded grid (rows, columns, signed row/column pitch and corner anchor) or circular
+  (count, center, even or set angle step, direction and optional copy rotation) array in the
+  board-zero or saved placement-origin frame. Each copy receives a fresh stable footprint
+  identity and its own new schematic counterpart with paste-renumbered references. Copies keep
+  the source side. Grids preserve rotation; circular arrays rotate copies by default. Set
+  `rotate_copies: false` to preserve rotation in a circle. Dry run and apply both report
+  new symbols, wires, junctions and net labels by sheet in `placement.schematic_additions`.
+  If a preview exceeds the live MCP reply limit, reduce the selection or array size. An
+  oversized apply can return just the committed revision and omission flags (`report_omitted`);
+  inspect the project instead of repeating the edit.
+  The command refuses locked or out-of-bounds/off-board placements by name, applies in one
+  undo step and survives save and reopen. Arrays of tracks,
+  zones, drawings and linked parametric array objects are not supported.
 - [Explicit via net assignments](../pcb/via-net-assignments.md) use searchable placement and
   Properties choosers with bounded result pages, automatic contact inheritance, a net menu at the
   click point when zones of several nets overlap, unresolved-target diagnostics and same-board
@@ -126,7 +148,9 @@
   unselected track also touches the selected one; then that unselected end follows instead. The
   [dockable Router Settings](../pcb/route-planning.md#track-shove) apply Walkaround, Shove and
   Highlight collisions to new routes, D and held drags on a single track with its neighbors
-  attached (`pcb.reshape_tracks`). Properties edits track width and via size. Footprint moves,
+  attached (`pcb.reshape_tracks`). Properties edits track width and via size, and
+  [`pcb.set_property`](../automation/headless-mcp.md#set-one-property-on-many-objects) sets one
+  property on a list of tracks and vias in one undo step. Footprint moves,
   rotations, flips and alignments carry attached track ends and refuse new shorts.
 - On a board with placement dimensions, footprint moves, turns and alignments keep the driving
   and edge-to-edge dimensions: the [connected parts follow](../pcb/placement-dimensions.md#turn-and-move-that-keep-dimensions),
@@ -206,6 +230,11 @@
 - Modify › Straighten Tracks… and `pcb.straighten_tracks` remove detours and needless corners from
   selected tracks, or from a whole net through the command, between the points a route must keep.
   The change of each net is shown first. See [Straighten tracks](../pcb/straighten-tracks.md).
+- `pcb.widen_necks` returns straight segments narrower than their net's preferred width to that
+  width where the full width keeps every clearance, the board edge and rule areas, without moving
+  the centerline. A preview lists each section with the object or rule that keeps it narrow;
+  applying takes the reviewed tracks and the preview's revision in one undo step. It has no menu
+  item yet. See [Widen necked tracks](../pcb/widen-necks.md).
 - `pcb.replace_track_path` replaces one connected run of segments with a new path between the
   same two ends, such as a meander, in one undo step, with the short, lock and rule-area checks
   of `pcb.add_tracks`. It has no canvas tool yet.
@@ -227,6 +256,7 @@
   minimum [solder mask sliver](../pcb/board-rules.md#solder-mask-sliver) between same-side mask
   openings, optional limits on [parallel runs](../pcb/board-rules.md#parallel-runs) of two nets,
   the distance from [decoupling capacitors](../pcb/decoupling.md) to the pins they are tied to,
+  [matching group](../formats/matching-groups.md#design-check-findings) lengths and pair skew,
   unrouted connections, board edges and courtyard overlap. Findings appear in the results card, canvas and status.
   A reviewed finding can be [waived](../pcb/waivers.md) with a reason.
 - `pcb.census` counts footprints, pads, tracks, vias, drawings and zones without editing the board.
@@ -264,12 +294,13 @@
   embedded microstrip (which needs the other side's dielectric model) return `unsupported` with
   `reasons`, no `estimate` or `cross_section`, and never reach a solver. For single-ended
   [`symmetric_stripline` and `asymmetric_stripline`](../pcb/board-materials.md#single-ended-stripline),
+  and outer-layer [`surface_microstrip`](../pcb/board-materials.md#outer-layer-microstrip),
   use `forward` with `width_nm` or `inverse_width` with `target_z0_milliohm`. For
   [`edge_coupled_stripline`](../pcb/board-materials.md#edge-coupled-stripline), use `forward` with
   `width_nm` and `gap_nm` or `inverse_gap` with `width_nm` and `target_zdiff_milliohm` to obtain
   `estimate.zdiff_ohms`, `estimate.even_ohms`, `estimate.odd_ohms` and `estimate.gap_nm`. Other
   complete structures—including `edge_coupled_microstrip` (unsupported until follow-up work builds
-  on #1235's single-ended microstrip model)—return `unsupported`. A complete result returns the typed `cross_section` it used: signal copper thickness, Dk, one
+  on #1235's single-ended microstrip model)—return `unsupported`. A complete result, except the refusal for an outer trace over hatched copper, returns the typed `cross_section` it used: signal copper thickness, Dk, one
   dielectric span per reference side, and for surface topologies the cover. Pass that `cross_section`
   back with a new `width_nm` or `gap_nm` to try another trial without resolving the stackup again; it
   replaces `signal_layer`, `reference_layers`, `topology`, `selector` and the cover inputs.
@@ -292,18 +323,29 @@
   `unsupported` with no `estimate`. An optional `model` input is returned separately as
   `requested_model`; it does not select a method.
 - `pcb.placement_report` reports total airwire length, crossings between airwires and
-  per-net and per-footprint airwire lengths, and capacitor-to-IC distances on supply
+  per-net, per-net-class and per-footprint airwire lengths, and capacitor-to-IC distances on supply
   nets, from the accepted ratsnest, read-only, so
   agents can compare placements before routing; see
   [Placement report](../pcb/board-ratsnest.md#placement-report).
+- `pcb.propose_swaps` previews pin and gate swaps within each placed part's declared
+  groups that shorten its estimated connections. It reports each saving in order and
+  the total, excluding routed pins by default. See
+  [Swap proposals](../pcb/board-ratsnest.md#swap-proposals).
 - `pcb.placement_forces` suggests, for each placed footprint, the move that makes its
   airwires shortest, read-only; **Layers → Force vectors** draws the same moves as arrows. See
   [Force vectors](../pcb/board-ratsnest.md#force-vectors).
 - `pcb.analyze_track_capacity` checks every routed track of one addressed net, straight or arc,
   against a requested current and allowed temperature rise with the published IPC-2221
-  relationship. Vias, pads and zones are named as not checked, unknown copper thickness stays
-  unknown, and the read-only report is identical headless and live; see
-  [Track current capacity](../pcb/track-capacity.md).
+  relationship by default, or with an IPC-2152 chart the caller supplies in the request; no chart
+  data is bundled. Vias, pads and zones are named as not checked, unknown copper thickness stays
+  unknown, and the read-only report is identical headless and live for requests within live MCP's
+  64 KiB first-frame limit (larger charts run headless on a saved copy rather than splitting the
+  chart); see [Track current capacity](../pcb/track-capacity.md).
+- `pcb.analyze_current_necks` scans every net with authored current intent and reports routed
+  tracks, arcs, entered pads and filled zones narrower than the IPC-2221A width that intent
+  requires, with actual and required widths. Conflicts, split nets, unavailable fill and unknown
+  thickness are statuses, never passes; vias are named as not checked; see
+  [Current necks](../pcb/track-capacity.md#current-necks).
 - `pcb.inspect_region` lists the footprints, pads, tracks, arcs, vias and zones of one board that
   meet a rectangle, optionally on one copper layer, in pages bounded by records and bytes whose
   continuations are tied to one revision; see
@@ -317,7 +359,10 @@
 - `pcb.measure_routes` reports one addressed net's routed length per copper layer with via barrels
   per layer pair, and the routed path between two of its pads with stubs listed separately.
   Parallel routes and pour-joined pads are `ambiguous`, never guessed; track inspection
-  carries `length_nm`. See [Route length](../pcb/route-length.md).
+  carries `length_nm`. With a differential `pair` it reports the skew each bend of the pair adds.
+  A bend with no partner counts as uncoupled; the pair is `unmatched` when the pairing is
+  ambiguous (a bend runs beside two), out of order, or one conductor bends on its own between two
+  paired bends. See [Route length](../pcb/route-length.md).
 - `pcb.measure_signal_path` measures one path from a pad to a pad across nets through two-pad
   series parts: each segment, each part's pad-centre span and the total. Two candidate chains of any length,
   a branching `through` list or a part with more than two pads are statuses with reasons. See
@@ -330,7 +375,8 @@
 - `pcb.tune_track_length` replaces one straight segment with a 45° meander that adds a length
   or reaches a net, pad-to-pad or matching-group target, in one undo step, refusing bumps that would break
   clearance. A signal path member is tuned on its longest unshared segment unless a track is
-  named. No canvas tool yet. See [Length tuning](../pcb/length-tuning.md).
+  named. **Route › Tune length** runs it and `pcb.tune_pair_length` from the canvas, with the
+  meander's height and side following the pointer. See [Length tuning](../pcb/length-tuning.md).
 - `pcb.tune_pair_length` meanders both tracks of a straight differential-pair run together,
   keeping the gap and adding no skew, to add a length or reach a mean-length or matching-group
   target, in one undo step. See [Length tuning](../pcb/length-tuning.md#differential-pairs).
@@ -366,9 +412,18 @@
   filter keeps only findings located inside it, while net rows and their per-net finding counts
   still cover the whole net. See [Route quality report](../pcb/route-quality.md).
 - `pcb.export_specctra_dsn` writes the board as a Specctra `.dsn` design for an external
-  autorouter, with net-class rules as `(class ...)` blocks; content it cannot write is listed in
+  autorouter, with net-class rules as `(class ...)` blocks and locked tracks and vias as fixed
+  wiring; content it cannot write is listed in
   its findings. Reading routes back from `.ses` and a GUI entry are not available yet. See
   [Specctra DSN export](../formats/specctra-dsn-export.md).
+- `pcb.export_idf` writes the board as IDF 3.0 board and library files for mechanical tools: outline,
+  cutouts, drilled holes, keepouts and placements with side and rotation, and each part's courtyard
+  outline with its recorded height. Parts without a height are listed, not given one. Importing IDF
+  and a GUI entry are not available yet. See [IDF export](../formats/idf-export.md).
+- **File → Export EasyEDA Pro Board…** and `pcb.export_easyeda_pro` write the board as an EasyEDA Pro `.epru` row database: outline,
+  top-side footprints with pad nets, tracks and vias; content it cannot write is listed in its
+  findings, and footprints or pads it cannot express exactly refuse the export. See
+  [EasyEDA Pro board export](../formats/easyeda-pro-export.md).
 - Closed outlines use even-odd nesting for cutouts. Meeting outlines form one union component and
   report `ambiguous_outline`, while disjoint cutouts stay cutouts.
 - Native background and browser incremental DRC support cancellation, stage progress, coalesced
@@ -383,8 +438,12 @@
   Properties can set board-local text appearance or rename the shared designator. The changes
   appear in silkscreen output. Footprints without silkscreen reference lettering show an
   editor-only label that grows with zoom up to a fixed size. Modify › Tidy Reference Text and
-  `pcb.tidy_footprint_references` move default references clear of pads, other references and
-  the board edge ([Tidy reference text](../pcb/tidy-reference-text.md)).
+  `pcb.tidy_footprint_references` move default references clear of pads, open vias, other references and
+  the board edge ([Tidy reference text](../pcb/tidy-reference-text.md)). With several footprints
+  selected, Properties and `pcb.set_footprint_reference_settings` change or reset visibility,
+  font, height, stroke width, rotation and alignment on all of them in one undo step, keeping
+  each position and custom text
+  ([Edit the reference text of several footprints](../pcb/bulk-reference-text.md)).
 - [Preview one proposed shared reference from a placed footprint](../pcb/single-board-update.md#preview-a-reference-rename-from-the-board)
   in PCB Properties or live/headless MCP, without changing the schematic or printed text.
   Selectable Apply, positional renumbering, other fields and board-driven pin or gate swapping
@@ -465,11 +524,14 @@
 
 - [Pad-to-pad unroute](../pcb/unroute.md#unroute-one-connection) via shared headless/live MCP
   commands: preview or remove one routed arm without dropping connections between the other pads.
+- [Part unroute](../pcb/unroute.md#unroute-a-part) via shared headless/live MCP: preview or
+  remove the eligible routed arms of one placed footprint without breaking retained paths,
+  reporting removed and kept copper by net and any lock-blocked pads.
 - Lock protection and one-step Undo.
 
 ### Remaining scope
 
-- No canvas tool, net-wide or part-wide removal.
+- No canvas tool or net-wide removal.
 
 ## Pin/pad correspondence
 
@@ -496,6 +558,8 @@
   list marked test points for each test purpose with board revision, coordinate origin, units,
   same-side probe clearance and spacing findings, optional density findings, and digest
   metadata for checking staleness.
+- [Plot Test Points](../automation/board-commands.md#test-point-plot) exports a vector PDF
+  with one page per marked side, viewed from above or below.
 - [Choose test points](../pcb/test-points.md) for many nets at once from existing pads and vias
   (Manufacture › **Test Points** or `pcb.choose_test_points`),
   with limits for probe spacing, land size, parts and the board edge, and the kept and new points
@@ -554,10 +618,16 @@
   `pcbcraft-cli mcp --project` startup still opens through the in-place reader, which can acquire
   the writer lock and run recovery).
 
+- **File → Export STEP…**, `pcbcraft-cli export-step` and headless MCP `pcb.export_step` write
+  the [board assembly as STEP](../pcb/step-export.md): the board solid, each placed footprint's
+  bound model named by reference designator and, optionally, the outer copper. Do-not-populate
+  parts can be left out; parts without a readable model are listed. The CLI and headless MCP read
+  models from your own library folders with `--library`. A board without an outline
+  is refused, and the same project gives the same bytes.
+
 ### Remaining scope
 
-- Part bodies, picking, measuring and sectioning, and CLI STEP export
-  (`pcbcraft-board-solid` already provides library STEP assembly export)
+- Part bodies, picking, measuring and sectioning, and variant-aware STEP export
   ([#86](https://github.com/tangency-labs/pcbcraft/issues/86)).
 
 ## Implementation notes
@@ -646,7 +716,8 @@ limit `pcbcraft-board/93`, which earlier versions refuse to open.
 `pcb.matching_group_report` evaluates them read-only against routed lengths: each
 member's length, the target, the deviation and pass/fail, with unmeasurable members
 named; a path member adds each segment's length, the length it still needs and its default
-tuning segment. DRC and the router do not use them yet.
+tuning segment. DRC reports the same verdicts as
+[findings](../formats/matching-groups.md#design-check-findings); the router does not use them yet.
 [Net-class assignments](../formats/net-class-assignments.md)
 can be authored through shared commands, with retained origins, split inheritance,
 merge conflicts and protected class removal. [Class-aware routing, clearance
@@ -692,7 +763,10 @@ linked schematic parts; findings without bounded objects center the PCB on the
 marker, and out-of-date rows do not navigate. Uncheck individual changes to leave
 them for a later review. Rows needed together share a choice, missing footprint
 choices and pad-override conflicts do not block independent updates, and checked
-removals of locked footprints are refused by name. By default, the dialog hands
+removals of locked footprints are refused by name. Above the undoable per-board
+[removal limit](../pcb/single-board-update.md#confirming-removals) (default 10), the dialog and MCP list the selected parts and require explicit confirmation.
+**Relink by designator** optionally recovers lost IDs for unique matching parts
+without replacing their existing footprints. By default, the dialog hands
 accepted unplaced parts to a spaced cursor group for one-click placement, with
 quarter-turn rotation and cancellation. Package assignment returns to the review;
 previously unchecked choices require a fresh review. Compatible pad numbers are

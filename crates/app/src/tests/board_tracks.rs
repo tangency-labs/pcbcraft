@@ -235,6 +235,11 @@ pub(super) fn routable_two_nets<'a>() -> Harness<'a, PcbApp> {
 /// The routable board, connecting each listed terminal of the first resistor to the same
 /// terminal of the second before board setup and the accepted baseline.
 fn routable_connected<'a>(definition: &str, pitch_nm: i64, terminals: &[&str], layers: usize) -> Harness<'a, PcbApp> {
+    routable_named(definition, pitch_nm, terminals, layers, None)
+}
+
+/// Build a connected two-resistor board, optionally giving its routed net an exact label.
+fn routable_named<'a>(definition: &str, pitch_nm: i64, terminals: &[&str], layers: usize, name: Option<&str>) -> Harness<'a, PcbApp> {
     let mut h = harness();
     h.set_size(egui::vec2(1400., 900.));
     h.state_mut().run("project.new", &json!({"create_board":true}));
@@ -257,6 +262,13 @@ fn routable_connected<'a>(definition: &str, pitch_nm: i64, terminals: &[&str], l
             &json!({"from":{"symbol":symbols[0],"terminal":terminal},"to":{"symbol":symbols[1],"terminal":terminal},"expected_revision":revision}),
         );
         assert_eq!(h.state().message, None, "connect terminal {terminal}");
+    }
+    if let Some(name) = name {
+        let terminal = engine::schematic::Terminal::parse(&json!({"symbol":symbols[0],"terminal":"1"})).unwrap();
+        let at = h.state().session.project().unwrap().terminal_position(terminal).unwrap();
+        let revision = h.state().session.revision();
+        h.state_mut().run(engine::net_labels::ADD, &json!({"name":name,"style":"global","x_nm":at.x_nm,"y_nm":at.y_nm,"expected_revision":revision}));
+        assert_eq!(h.state().message, None);
     }
     let revision = h.state().session.revision();
     h.state_mut().run(INITIALIZE_BOARD_SETUP, &json!({"copper_layers":layers,"resolve_existing_footprints":true,"expected_revision":revision}));
@@ -1103,6 +1115,52 @@ fn a_track_lines_up_with_its_end_pad() {
     h.state_mut().views.active.camera.set_snap_enabled(false);
     let (target, lined_up) = hover(&mut h, 5.);
     assert!(target.is_some_and(|at| at.y_nm != end.y_nm) && lined_up.is_none(), "with Snap to grid off a free point is exact");
+}
+
+/// Near a line along a pad turned by 45 degrees, a route's free point moves exactly onto it: along the
+/// start pad while only the start is placed, along the end pad, and to the crossing of a line of each.
+/// Held Ctrl leaves the point alone.
+#[test]
+fn a_track_lines_up_along_turned_pads() {
+    let mut h = routable();
+    let footprints: Vec<_> = {
+        let board = h.state().session.project().unwrap().boards().next().unwrap();
+        board.footprints().map(|footprint| (footprint.id, footprint.position)).collect()
+    };
+    // The second part sits 3 mm higher, so the start's diagonal crosses the end pad's level line in the open.
+    for (rise, (id, at)) in [0, 3_000_000].into_iter().zip(&footprints) {
+        let revision = h.state().session.revision();
+        let params = json!({"footprint":id,"x_nm":at.x_nm,"y_nm":at.y_nm - rise,"rotation":45,"side":"front","expected_revision":revision});
+        h.state_mut().run(pcbcraft_engine::SET_FOOTPRINT_TRANSFORM, &params);
+        assert_eq!(h.state().message, None);
+    }
+    h.run();
+    let line = airwires(&h)[0].clone();
+    let (start, end) =
+        if line.from.position.x_nm < line.to.position.x_nm { (line.from.position, line.to.position) } else { (line.to.position, line.from.position) };
+    h.key_press(Key::X);
+    h.run();
+    click_route(&mut h, start);
+    let hover = |h: &mut Harness<'_, PcbApp>, point: Point| {
+        let pos = at(h, point) + egui::vec2(4., 0.);
+        h.hover_at(pos);
+        h.run();
+        h.state().views.active.board.tracks.lined_up_for_test()
+    };
+    let diagonal = |from: Point, to: Point| (to.x_nm - from.x_nm).abs() == (to.y_nm - from.y_nm).abs();
+    let along_start = Point { x_nm: start.x_nm + 2_000_000, y_nm: start.y_nm - 2_000_000 };
+    let (target, lined_up) = hover(&mut h, along_start);
+    assert!(target.is_some_and(|at| at != start && diagonal(start, at)), "{target:?} from {start:?}");
+    assert_eq!(lined_up, Some(start));
+    let along_end = Point { x_nm: end.x_nm - 1_500_000, y_nm: end.y_nm + 1_500_000 };
+    let (target, lined_up) = hover(&mut h, along_end);
+    assert!(target.is_some_and(|at| diagonal(end, at)), "{target:?} to {end:?}");
+    assert_eq!(lined_up, Some(end));
+    let crossing = Point { x_nm: start.x_nm + (end.y_nm - start.y_nm).abs(), y_nm: end.y_nm };
+    assert_eq!(hover(&mut h, crossing).0, Some(crossing));
+    h.event(egui::Event::ModifiersChanged(Modifiers::CTRL));
+    let (target, lined_up) = hover(&mut h, along_start);
+    assert!(target.is_some_and(|at| !diagonal(start, at)) && lined_up.is_none());
 }
 
 /// Held Ctrl updates the preview without pointer movement, places free vertices and vias off-grid,
@@ -2029,7 +2087,9 @@ fn via_track_board<'a>() -> (Harness<'a, PcbApp>, Uuid, Uuid, Point, Point) {
 /// Run frames until the released copper edit publishes or is refused, and return whether the
 /// release handed a new edit to copper preparation. A small board's job can start and finish
 /// within one frame, so the view's request count is compared rather than its busy state.
-fn settle_copper_release(h: &mut Harness<'_, PcbApp>, revision: u64) -> bool {
+/// Step until publication or refusal, panicking after 30 seconds. Return whether the
+/// release started another copper request while settling.
+pub(super) fn settle_copper_release(h: &mut Harness<'_, PcbApp>, revision: u64) -> bool {
     let requests = h.state().views.active.board.tracks.copper_requests();
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
     loop {
@@ -3409,6 +3469,7 @@ fn routed_secondary_click_cancels_text_placement() {
             None,
             filters,
             &crate::keymap::Keymap::default(),
+            false,
         );
     });
     output.textures_delta.clear();
@@ -3433,6 +3494,7 @@ fn routed_secondary_click_cancels_text_placement() {
             None,
             filters,
             &crate::keymap::Keymap::default(),
+            false,
         );
     });
     output.textures_delta.clear();
@@ -3624,12 +3686,1003 @@ fn drc_drops_displayed_and_pending_findings_after_edits() {
     assert!(h.get_all_by_label_contains("Board changed; check discarded").next().is_some());
     click(&mut h, "Run again");
     finish_drc(&mut h);
+    click(&mut h, "Details");
     assert!(h.get_all_by_label_contains(&format!("Revision {edited}")).next().is_some());
     let board = h.state().views.active.board.target;
     assert!(!h.state().views.active.board.drc.markers(board, &h.state().session).is_empty(), "open findings mark the canvas");
     click(&mut h, "Close");
     assert!(h.query_by_label_contains("Unrouted connection").is_none());
     assert!(h.state().views.active.board.drc.markers(board, &h.state().session).is_empty(), "closing the card clears its markers");
+}
+
+/// A heading contains the same kind label as its rows. Click the actual finding.
+fn click_drc_row(h: &mut Harness<'_, PcbApp>, kind: engine::board::drc::Kind) {
+    let row = h.state().views.active.board.drc.report().unwrap().violations.iter().find(|row| row.kind == kind).unwrap();
+    let text = format!("{} · {}", crate::board_drc::label(kind), row.message);
+    h.get_all_by_label(&text).next().unwrap().scroll_to_me();
+    h.run();
+    h.get_all_by_label(&text).next().unwrap().click();
+}
+
+#[test]
+fn drc_groups_preserve_selection_counts_and_other_views() {
+    use egui::accesskit::Role;
+    let mut h = routable();
+    h.state_mut().run_drc();
+    finish_drc(&mut h);
+    let error = "Unconnected · Error · 1 match";
+    let warning = "No outline · Warning · 1 match";
+    let row = "Unconnected · Unrouted connection";
+    let heading = h.get_by_role_and_label(Role::DisclosureTriangle, error);
+    assert!(heading.rect().top() < h.get_by_role_and_label(Role::DisclosureTriangle, warning).rect().top());
+    assert!(h.query_by_label_contains(row).is_some());
+    h.key_press(Key::F3);
+    h.run();
+    let snapshot = |h: &Harness<'_, PcbApp>| {
+        let app = h.state();
+        let board = &app.views.active.board;
+        (json!(board.drc.report().unwrap()), board.drc.focused(), board.drc.markers(board.target, &app.session), board.selection.clone())
+    };
+    let selected = snapshot(&h);
+    assert_eq!(selected.1, Some(0));
+    click(&mut h, error);
+    assert!(h.query_by_label_contains(row).is_none());
+    assert!(h.query_by_label_contains("No outline · The board").is_some());
+    assert_eq!(snapshot(&h), selected);
+    h.get_by_label(error).focus();
+    h.run();
+    assert!(h.get_by_label(error).is_focused());
+    h.key_press(Key::Space);
+    h.run();
+    assert!(h.query_by_label_contains(row).is_some());
+    h.key_press(Key::Enter);
+    h.run();
+    click(&mut h, "Collapse DRC");
+    click(&mut h, "Expand DRC");
+    assert!(h.query_by_label_contains(row).is_none());
+    assert_eq!(snapshot(&h), selected);
+    let owner = h.state().views.active.id();
+    click(&mut h, "Choose workspace");
+    click(&mut h, "Open PCB Layout beside current view");
+    let peer = h.state().views.hosts[&h.state().views.host].layout.visible_views().into_iter().find(|&id| id != owner).unwrap();
+    let ctx = h.ctx.clone();
+    h.state_mut().activate_editor(&ctx, peer);
+    h.run();
+    assert_eq!(h.state().views.active.id(), peer);
+    h.state_mut().run_drc();
+    finish_drc(&mut h);
+    assert!(h.query_by_label_contains(row).is_some());
+    h.state_mut().activate_editor(&ctx, owner);
+    h.run();
+    assert!(h.query_by_label_contains(row).is_none());
+    assert_eq!(snapshot(&h), selected);
+}
+
+#[test]
+fn drc_groups_split_pages_bulk_folds_and_bidirectional_navigation() {
+    let mut h = routable();
+    let layer = layer_named(&h, "Top");
+    for x_nm in [20_000_000, 30_000_000, 40_000_000] {
+        let points = [20_000_000, 25_000_000].map(|y_nm| Point { x_nm, y_nm });
+        let revision = h.state().session.revision();
+        h.state_mut().run(engine::ADD_TRACKS, &json!({"layer":layer,"width_nm":50_000,"points":points,"expected_revision":revision}));
+    }
+    h.run();
+    h.state_mut().views.active.board.drc.page_limit = Some(2);
+    h.state_mut().run_drc();
+    finish_drc(&mut h);
+    let first = "Track width · Error · 2 on this page of 3 matches";
+    let second = "Track width · Error · 1 on this page of 3 matches";
+    assert_eq!(h.state().views.active.board.drc.report().unwrap().total, 5);
+    assert!(h.query_by_label(first).is_some());
+    click(&mut h, "Collapse all");
+    assert_eq!(h.get_all_by_label_contains("Track width ·").count(), 1);
+    click(&mut h, "Next page");
+    finish_drc(&mut h);
+    assert!(h.query_by_label(second).is_some());
+    assert_eq!(h.get_all_by_label_contains("Track width ·").count(), 1);
+    assert!(h.query_by_label_contains("Unconnected · Unrouted connection").is_none());
+    click(&mut h, "Expand all");
+    // A disclosure on the continuation page folds the same kind back on page one,
+    // without folding the other kind here or changing the off-page bulk choice.
+    click(&mut h, second);
+    let assert_mixed = |h: &Harness<'_, PcbApp>| {
+        assert!(h.query_by_label(second).is_some());
+        assert_eq!(h.get_all_by_label_contains("Track width ·").count(), 1);
+        assert!(h.query_by_label_contains("Unconnected · Unrouted connection").is_some());
+    };
+    assert_mixed(&h);
+    click(&mut h, "Previous page");
+    finish_drc(&mut h);
+    assert!(h.query_by_label(first).is_some());
+    assert_eq!(h.get_all_by_label_contains("Track width ·").count(), 1);
+    click(&mut h, "Next page");
+    finish_drc(&mut h);
+    assert_mixed(&h);
+    click(&mut h, second);
+    click(&mut h, "Next page");
+    finish_drc(&mut h);
+    assert!(h.query_by_label_contains("No outline · The board").is_some());
+    for _ in 0..2 {
+        click(&mut h, "Previous page");
+        finish_drc(&mut h);
+    }
+    assert_eq!(h.get_all_by_label_contains("Track width ·").count(), 3);
+    h.state_mut().keymap.bind(crate::keymap::BOARD_NEXT_FINDING, "F8", true).unwrap();
+    h.state_mut().keymap.bind(crate::keymap::BOARD_PREVIOUS_FINDING, "Shift+F8", true).unwrap();
+    for keys in [false, true] {
+        for (back, indices) in [(false, [0, 1, 2, 3, 4, 0]), (true, [4, 3, 2, 1, 0, 4])] {
+            for index in indices {
+                click(&mut h, "Collapse all");
+                for row in &h.state().views.active.board.drc.report().unwrap().violations {
+                    let text = format!("{} · {}", crate::board_drc::label(row.kind), row.message);
+                    assert!(h.query_all_by_label(&text).next().is_none(), "{text} still listed before {index}: keys={keys}, back={back}");
+                }
+                if keys {
+                    h.key_press_modifiers(if back { egui::Modifiers::SHIFT } else { egui::Modifiers::NONE }, Key::F8);
+                    h.run();
+                } else {
+                    click(&mut h, if back { "Previous" } else { "Next" });
+                }
+                // A reverse wrap follows both cursors, with one completion per page.
+                for _ in 0..2 {
+                    finish_drc(&mut h);
+                }
+                // Arriving from another page selects and reveals the row after the checker's
+                // last frame. Let the dock settle before measuring the next click.
+                h.run();
+                let drc = &h.state().views.active.board.drc;
+                assert_eq!(drc.focused(), Some(index), "keys={keys}, back={back}");
+                let report = drc.report().unwrap();
+                let row = &report.violations[index - report.offset];
+                let text = format!("{} · {}", crate::board_drc::label(row.kind), row.message);
+                assert!(h.query_all_by_label(&text).next().is_some(), "missing {index}");
+                if index == 2 {
+                    assert!(h.query_by_label_contains("Unconnected · Unrouted connection").is_none());
+                }
+            }
+        }
+    }
+}
+
+/// The largest clear area extends below this short right dock. Its moving bottom edge
+/// must change the area available to Fit without undoing the user's pan or zoom.
+#[test]
+fn drc_groups_keep_the_board_camera_when_the_dock_shrinks() {
+    let mut h = routable();
+    h.set_size(egui::vec2(700., 1160.));
+    let app = h.state_mut();
+    app.browser.open = false;
+    app.views.active.board.layers_panel_hidden = true;
+    app.views.active.board.properties_panel_hidden = true;
+    app.views.active.board.drc.panel.set_position(pcbcraft_chrome::workspace::panels::Position::Right, None);
+    app.run_drc();
+    finish_drc(&mut h);
+    h.key_press(Key::F3);
+    h.run();
+    let camera = &mut h.state_mut().views.active.camera;
+    camera.zoom_step(-2);
+    camera.center_on(Point { x_nm: 60_000_000, y_nm: 60_000_000 });
+    h.run();
+    let panned = h.state().views.active.camera.saved_state();
+    let heading = "Unconnected · Error · 1 match";
+    for control in [heading, heading, "Collapse all", "Expand all"] {
+        let previous = h.state().views.active.board.drc.uncovered;
+        click(&mut h, control);
+        let view = &h.state().views.active;
+        assert_eq!(view.board.drc.focused(), Some(0));
+        assert_ne!(view.board.drc.uncovered, previous, "{control}: expected a change in clear area");
+        assert_eq!(view.camera.saved_state(), panned, "{control}");
+    }
+}
+
+/// A 60 Hz frame is shorter than either scroll animation. Start with the card at its
+/// bottom and check the complete row against both the list and the containing card.
+#[test]
+fn drc_groups_reveal_from_the_bottom_of_a_short_strip_at_60_hz() {
+    let mut h = Harness::builder()
+        .with_step_dt(1. / 60.)
+        .with_max_steps(64)
+        .with_size(egui::vec2(1400., 900.))
+        .build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), PcbApp::default());
+    h.run();
+    h.state_mut().preferences.panel_style = pcbcraft_chrome::workspace::PanelStyle::Compact;
+    h.state_mut().run("project.new", &json!({"create_board":true}));
+    let revision = h.state().session.revision();
+    h.state_mut().run(INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":revision}));
+    let layer = layer_named(&h, "Top");
+    for i in 0..6 {
+        let points = [20_000_000, 25_000_000].map(|y_nm| Point { x_nm: 10_000_000 + i * 2_000_000, y_nm });
+        let revision = h.state().session.revision();
+        h.state_mut().run(engine::ADD_TRACKS, &json!({"layer":layer,"width_nm":50_000+i*1000,"points":points,"expected_revision":revision}));
+    }
+    h.run();
+    click(&mut h, "Choose workspace");
+    click(&mut h, "PCB Layout");
+    h.set_size(egui::vec2(620., 580.));
+    h.state_mut().run_drc();
+    finish_drc(&mut h);
+    h.run();
+    let height = h.state().views.active.board.drc.canvas.height();
+    h.set_size(egui::vec2(620., 580. + 380. - height));
+    h.run();
+    let card = h.state().views.active.board.drc.rect;
+    assert!((card.height() - 228.).abs() < 2., "{card:?}");
+    let next_top = h.get_by_label("Next").rect().top();
+    click(&mut h, "Finding filters");
+    for (modifiers, index) in [(Modifiers::NONE, 0), (Modifiers::SHIFT, 6), (Modifiers::SHIFT, 5)] {
+        click(&mut h, "Collapse all");
+        h.get_by_role_and_label(egui::accesskit::Role::ComboBox, "Kind").scroll_to_me();
+        h.run();
+        assert!(h.get_by_label("Next").rect().top() < next_top - 10., "expected scrolled-down card");
+        h.key_press_modifiers(modifiers, Key::F3);
+        h.run();
+        let drc = &h.state().views.active.board.drc;
+        assert_eq!(drc.focused(), Some(index));
+        let row = &drc.report().unwrap().violations[index];
+        let text = format!("{} · {}", crate::board_drc::label(row.kind), row.message);
+        let rect = h.get_by_label(&text).rect();
+        assert!(card.contains_rect(rect), "{text}: {rect:?} outside {card:?}");
+        assert!(
+            h.output().shapes.iter().any(|shape| {
+                matches!(&shape.shape, egui::Shape::Text(label) if label.galley.text() == text && shape.clip_rect.contains_rect(rect))
+            }),
+            "{text}: {rect:?} clipped inside the list"
+        );
+    }
+}
+
+#[test]
+fn drc_groups_fit_wide_lower_and_explicit_panels() {
+    let mut h = routable();
+    h.state_mut().preferences.panel_style = pcbcraft_chrome::workspace::PanelStyle::Compact;
+    h.state_mut().preferences.panel_placement = crate::preferences::PanelPlacement::FocusedPane;
+    h.state_mut().run_drc();
+    finish_drc(&mut h);
+    let title = "Unconnected · Error · 1 match";
+    let check = |h: &mut Harness<'_, PcbApp>| {
+        let rect = h.state().views.active.board.drc.rect;
+        assert!(painted_visible_texts(h, rect).iter().any(|text| text == title));
+        click(h, "Collapse all");
+        assert!(h.query_by_label_contains("Unconnected · Unrouted connection").is_none());
+        click(h, title);
+        assert!(h.query_by_label_contains("Unconnected · Unrouted connection").is_some());
+    };
+    check(&mut h);
+    let owner = h.state().views.active.id();
+    h.state_mut().views.open_at(owner, Some(pcbcraft_chrome::editor::DockSide::Right)).unwrap();
+    h.state_mut().views.bind(owner);
+    h.set_size(egui::vec2(1160., 940.));
+    h.run();
+    h.get_by_label("Resize DRC height").focus();
+    h.run();
+    h.key_press(Key::ArrowUp);
+    h.run();
+    check(&mut h);
+    click(&mut h, "DRC position");
+    click(&mut h, "Dock right");
+    h.run();
+    check(&mut h);
+}
+
+/// Stepping or rerunning into a folded via finding in a short, narrow panel when all 64
+/// copper layers are hidden must keep the revealed row painted inside the card clip after
+/// the multi-line hidden-layer cue settles, and a subsequent manual fold must stay closed.
+#[test]
+fn drc_short_panel_keeps_revealed_row_visible_after_focus_cues_and_rerun() {
+    use pcbcraft_engine::board::setup::LayerPurpose;
+
+    let mut h = harness();
+    h.state_mut().preferences.panel_style = pcbcraft_chrome::workspace::PanelStyle::Compact;
+    h.state_mut().preferences.panel_placement = crate::preferences::PanelPlacement::FocusedPane;
+    h.state_mut().run("project.new", &json!({"create_board": true}));
+    let revision = h.state().session.revision();
+    h.state_mut().run(INITIALIZE_BOARD_SETUP, &json!({"copper_layers": 64, "expected_revision": revision}));
+    assert_eq!(h.state().message, None);
+    for i in 0..6_i64 {
+        let revision = h.state().session.revision();
+        h.state_mut().run(
+            engine::ADD_VIA,
+            &json!({
+                "at": {"x_nm": 10_000_000 + i * 2_000_000, "y_nm": 10_000_000},
+                "via_diameter_nm": 320_000 + i * 10_000,
+                "via_drill_nm": 300_000,
+                "expected_revision": revision
+            }),
+        );
+        assert_eq!(h.state().message, None);
+    }
+    click(&mut h, "Choose workspace");
+    click(&mut h, "PCB Layout");
+    h.run();
+
+    // Hide every copper layer so focusing any via produces a 64-layer wrapping cue taller
+    // than the short, narrow DRC card viewport.
+    let copper_ids: Vec<String> = {
+        let board = h.state().session.project().unwrap().boards().next().unwrap();
+        board.layers().into_iter().filter(|l| l.purpose == LayerPurpose::Copper).map(|l| l.id.to_string()).collect()
+    };
+    assert_eq!(copper_ids.len(), 64);
+    h.state_mut().views.active.board.hidden_layers.extend(copper_ids);
+
+    // Put the board view in a narrow split pane and a short window so the responsive lower
+    // strip is both narrow and short.
+    let owner = h.state().views.active.id();
+    h.state_mut().views.open_at(owner, Some(pcbcraft_chrome::editor::DockSide::Right)).unwrap();
+    h.state_mut().views.bind(owner);
+    h.set_size(egui::vec2(800., 560.));
+    h.run();
+
+    h.state_mut().run_drc();
+    finish_drc(&mut h);
+    h.run();
+    let canvas = h.state().views.active.board.drc.canvas;
+    assert!(h.state().views.active.board.drc.lower_strip(canvas).is_some(), "expected narrow lower strip: {canvas:?}");
+
+    let heading = "Annular ring · Error · 6 matches";
+    let (first_text, last_index, last_text) = {
+        let report = h.state().views.active.board.drc.report().unwrap();
+        let rings: Vec<_> = report.violations.iter().enumerate().filter(|(_, v)| v.kind == engine::board::drc::Kind::AnnularRing).collect();
+        assert_eq!(rings.len(), 6);
+        let fmt = |v: &engine::board::drc::Violation| format!("{} · {}", crate::board_drc::label(v.kind), v.message);
+        (fmt(rings[0].1), rings[5].0, fmt(rings[5].1))
+    };
+    assert_ne!(first_text, last_text);
+    assert_eq!(h.state().views.active.board.drc.focused(), None);
+
+    let fold_rings = |h: &mut Harness<'_, PcbApp>, context: &str| {
+        h.get_by_label(heading).scroll_to_me();
+        h.run();
+        let drc_rect = h.state().views.active.board.drc.rect;
+        let heading_rect = h.get_by_label(heading).rect();
+        click(h, heading);
+        assert!(
+            h.query_by_label(&first_text).is_none(),
+            "{context}: first via row still visible after folding (drc={drc_rect:?}, heading={heading_rect:?}, visible={:?})",
+            painted_visible_texts(h, drc_rect)
+        );
+        assert!(h.query_by_label(&last_text).is_none(), "{context}: last via row still visible after folding");
+    };
+    let assert_row_painted = |h: &Harness<'_, PcbApp>, expected: &str, context: &str| {
+        let drc_rect = h.state().views.active.board.drc.rect;
+        assert!(drc_rect.height() < 260. && drc_rect.width() < 420., "{context}: expected short narrow card, got {drc_rect:?}");
+        let hint_rect = h.get_by_label_contains("Finding includes objects on hidden layer(s): Top, Inner 1,").rect();
+        assert!(
+            hint_rect.height() > drc_rect.height() * 0.6,
+            "{context}: expected tall wrapping hidden-layer cue ({hint_rect:?}) relative to card ({drc_rect:?})"
+        );
+        let visible = painted_visible_texts(h, drc_rect);
+        assert!(visible.iter().any(|text| text == expected), "{context}: {expected:?} not painted inside {drc_rect:?}; visible={visible:?}");
+    };
+
+    // 1. From no focus with the group folded, step forward to the first via finding.
+    fold_rings(&mut h, "initial fold");
+    h.key_press(Key::F3);
+    h.run();
+    assert_eq!(h.state().views.active.board.drc.focused(), Some(0));
+    assert_row_painted(&h, &first_text, "step from no focus");
+
+    // 2. Step backward to No outline (clears the hidden-layer cue), fold Annular ring, then
+    //    step backward into the 6th via finding so both inner and outer scroll areas settle.
+    h.key_press_modifiers(egui::Modifiers::SHIFT, Key::F3);
+    h.run();
+    assert!(h.query_by_label_contains("hidden layer(s)").is_none());
+    fold_rings(&mut h, "fold before deep step");
+    h.key_press_modifiers(egui::Modifiers::SHIFT, Key::F3);
+    h.run();
+    assert_eq!(h.state().views.active.board.drc.focused(), Some(last_index));
+    assert_row_painted(&h, &last_text, "step backward into deep via");
+
+    // 3. A subsequent manual fold stays closed across later frames without losing focus.
+    fold_rings(&mut h, "manual fold after navigation");
+    for _ in 0..4 {
+        h.step();
+    }
+    assert_eq!(h.state().views.active.board.drc.focused(), Some(last_index));
+    assert!(h.query_by_label(&last_text).is_none(), "manual fold must stay closed after navigation");
+
+    // 4. Rerun while still folded restores the 6th via bookmark, unfolds it, and keeps the
+    //    revealed row painted inside the clip after the 64-layer cue reappears.
+    h.state_mut().run_drc();
+    finish_drc(&mut h);
+    h.run();
+    assert_eq!(h.state().views.active.board.drc.focused(), Some(last_index));
+    assert_row_painted(&h, &last_text, "rerun restoration");
+
+    // 5. Folding manually after rerun also stays closed across later frames.
+    fold_rings(&mut h, "manual fold after rerun");
+    for _ in 0..4 {
+        h.step();
+    }
+    assert_eq!(h.state().views.active.board.drc.focused(), Some(last_index));
+    assert!(h.query_by_label(&last_text).is_none(), "manual fold must stay closed after rerun");
+}
+
+/// Folding with keyboard focus on a group disclosure or bulk fold button must allow
+/// configured finding-stepping shortcuts (desktop F3/Shift+F3 and browser/remapped
+/// F8/Shift+F8) in both directions without any intervening click or focus release, while
+/// retaining Enter/Space activation and all text-entry, popup, modal, view, non-finding
+/// shortcut, and pending-work guards.
+#[test]
+fn drc_keyboard_fold_focus_allows_only_finding_shortcuts_and_keeps_guards() {
+    use egui::accesskit::Role;
+
+    let mut h = routable();
+    let layer = layer_named(&h, "Top");
+    for x_nm in [20_000_000, 30_000_000, 40_000_000] {
+        let points = [20_000_000, 25_000_000].map(|y_nm| Point { x_nm, y_nm });
+        let revision = h.state().session.revision();
+        h.state_mut().run(engine::ADD_TRACKS, &json!({"layer":layer,"width_nm":50_000,"points":points,"expected_revision":revision}));
+        assert_eq!(h.state().message, None);
+    }
+    h.run();
+    h.state_mut().views.active.board.drc.page_limit = Some(2);
+    h.state_mut().run_drc();
+    finish_drc(&mut h);
+
+    let first_heading = "Track width · Error · 2 on this page of 3 matches";
+    let row_text = |h: &Harness<'_, PcbApp>, index: usize| {
+        let report = h.state().views.active.board.drc.report().unwrap();
+        let row = &report.violations[index - report.offset];
+        format!("{} · {}", crate::board_drc::label(row.kind), row.message)
+    };
+    let row0 = row_text(&h, 0);
+
+    // 1. Focus the group disclosure with the keyboard and fold it with Space, then step
+    //    forward with F3 without any pointer click or focus release.
+    h.get_by_role_and_label(Role::DisclosureTriangle, first_heading).focus();
+    h.run();
+    assert!(h.get_by_label(first_heading).is_focused());
+    assert!(h.ctx.egui_wants_keyboard_input());
+    h.key_press(Key::Space);
+    h.run();
+    assert!(h.query_all_by_label(&row0).next().is_none(), "Space folds the focused group");
+    assert!(h.get_by_label(first_heading).is_focused());
+    assert!(h.ctx.egui_wants_keyboard_input());
+
+    h.key_press(Key::F3);
+    h.run();
+    assert_eq!(h.state().views.active.board.drc.focused(), Some(0));
+    assert_eq!(h.state().views.active.board.tracks.selected.len(), 1);
+    assert_eq!(h.query_all_by_label(&row0).count(), 2, "F3 unfolds and reveals target row");
+    assert!(h.get_by_label(first_heading).is_focused());
+
+    // 2. Enter still activates the focused disclosure to fold it again, then Shift+F3 steps
+    //    backwards (wrapping across pages) without any intervening click or focus release.
+    h.key_press(Key::Enter);
+    h.run();
+    assert!(h.query_all_by_label(&row0).next().is_none(), "Enter folds the focused group");
+    assert_eq!(h.state().views.active.board.drc.focused(), Some(0));
+    assert!(h.get_by_label(first_heading).is_focused());
+
+    h.key_press_modifiers(egui::Modifiers::SHIFT, Key::F3);
+    h.run();
+    for _ in 0..2 {
+        finish_drc(&mut h);
+    }
+    assert_eq!(h.state().views.active.board.drc.focused(), Some(4));
+    assert!(h.query_by_label_contains("No outline · The board").is_some());
+
+    // Step forward from Page 3 to wrap back to Page 1 (vanished Page-1 heading focus must not block F3).
+    h.key_press(Key::F3);
+    h.run();
+    finish_drc(&mut h);
+    assert_eq!(h.state().views.active.board.drc.focused(), Some(0));
+    assert_eq!(h.state().views.active.board.tracks.selected.len(), 1);
+    assert_eq!(h.query_all_by_label(&row0).count(), 2);
+
+    // 3. Keyboard focus on bulk Collapse all / Expand all works with remapped browser chords
+    //    (F8 / Shift+F8) in both directions across pages and wrap, without any pointer click.
+    h.state_mut().keymap.bind(crate::keymap::BOARD_NEXT_FINDING, "F8", true).unwrap();
+    h.state_mut().keymap.bind(crate::keymap::BOARD_PREVIOUS_FINDING, "Shift+F8", true).unwrap();
+    h.get_by_label("Collapse all").focus();
+    h.run();
+    assert!(h.get_by_label("Collapse all").is_focused());
+    assert!(h.ctx.egui_wants_keyboard_input());
+    for (back, expected) in [(false, [1, 2, 3, 4, 0]), (true, [4, 3, 2, 1, 0])] {
+        for index in expected {
+            // Alternate Space and Enter to fold via the still-focused Collapse all button.
+            h.key_press(if index % 2 == 0 { Key::Space } else { Key::Enter });
+            h.run();
+            assert!(h.get_by_label("Collapse all").is_focused(), "Collapse all keeps focus: back={back} index={index}");
+            assert!(h.ctx.egui_wants_keyboard_input());
+            h.key_press_modifiers(if back { egui::Modifiers::SHIFT } else { egui::Modifiers::NONE }, Key::F8);
+            h.run();
+            for _ in 0..2 {
+                finish_drc(&mut h);
+            }
+            assert_eq!(h.state().views.active.board.drc.focused(), Some(index), "back={back}");
+            let target_text = row_text(&h, index);
+            assert!(h.query_all_by_label(&target_text).next().is_some(), "missing revealed row {index}");
+        }
+    }
+
+    // Expand all focused with Space also allows immediate F8 stepping.
+    h.get_by_label("Expand all").focus();
+    h.run();
+    h.key_press(Key::Space);
+    h.run();
+    assert!(h.get_by_label("Expand all").is_focused());
+    h.key_press(Key::F8);
+    h.run();
+    assert_eq!(h.state().views.active.board.drc.focused(), Some(1));
+
+    // 4. Only configured finding commands bypass fold-control focus: unrelated board shortcuts
+    //    (Delete, Route track, Move) stay blocked while the heading owns keyboard focus.
+    h.get_by_role_and_label(Role::DisclosureTriangle, first_heading).focus();
+    h.run();
+    assert!(h.get_by_label(first_heading).is_focused());
+    let revision = h.state().session.revision();
+    assert_eq!(h.state().views.active.board.tracks.selected.len(), 1);
+    h.key_press(Key::Delete);
+    h.run();
+    assert_eq!(h.state().session.revision(), revision, "Delete must not run while a DRC heading has focus");
+    assert_eq!(h.state().views.active.board.tracks.selected.len(), 1);
+    assert!(h.get_by_label(first_heading).is_focused());
+    h.key_press(Key::X);
+    h.run();
+    assert!(!h.state().views.active.board.tracks.tool, "Route track must not start while a DRC heading has focus");
+    assert!(h.get_by_label(first_heading).is_focused());
+    h.key_press(Key::M);
+    h.run();
+    assert!(!h.state().views.active.board.move_requested, "Move must not start while a DRC heading has focus");
+    assert!(h.get_by_label(first_heading).is_focused());
+
+    // 5. Even if Next finding is rebound to Space, native Space activation wins on the focused heading.
+    h.state_mut().keymap.bind(crate::keymap::BOARD_NEXT_FINDING, "Space", true).unwrap();
+    let before_space = h.state().views.active.board.drc.focused();
+    h.key_press(Key::Space);
+    h.run();
+    assert_eq!(h.state().views.active.board.drc.focused(), before_space, "Space must toggle the disclosure, not step");
+    assert!(h.query_all_by_label(&row0).next().is_none());
+    h.state_mut().keymap.bind(crate::keymap::BOARD_NEXT_FINDING, "F8", true).unwrap();
+
+    // 6. Popup, modal/dialog, text-entry, inactive-view, and pending-work guards stay enforced.
+    let popup = egui::Id::unique("drc_fold_focus_popup_guard");
+    egui::Popup::open_id(&h.ctx, popup);
+    h.key_press(Key::F8);
+    h.run();
+    assert_eq!(h.state().views.active.board.drc.focused(), before_space, "open popup blocks F8");
+    egui::Popup::close_id(&h.ctx, popup);
+    h.run();
+
+    // Modal dialog (Waive) blocks F8 even if a DRC control was focused beforehand.
+    h.state_mut().open_waive(1);
+    h.run();
+    assert!(!matches!(h.state().dialog, Dialog::None));
+    h.key_press(Key::F8);
+    h.run();
+    assert_eq!(h.state().views.active.board.drc.focused(), before_space, "modal dialog blocks F8");
+    click(&mut h, "Cancel");
+    assert!(matches!(h.state().dialog, Dialog::None));
+
+    // Text-entry guard: Net field keeps F8 blocked.
+    h.get_by_role_and_label(Role::TextInput, "Net").focus();
+    h.run();
+    assert!(h.ctx.text_edit_focused());
+    h.key_press(Key::F8);
+    h.run();
+    assert_eq!(h.state().views.active.board.drc.focused(), before_space, "text entry blocks F8");
+
+    // Inactive view guard: a second board view cannot step via the first view's focused
+    // heading or via an inactive-view shortcut call.
+    let owner = h.state().views.active.id();
+    click(&mut h, "Choose workspace");
+    click(&mut h, "Open PCB Layout beside current view");
+    let peer = h.state().views.hosts[&h.state().views.host].layout.visible_views().into_iter().find(|&id| id != owner).unwrap();
+    let ctx = h.ctx.clone();
+    h.state_mut().activate_editor(&ctx, peer);
+    h.run();
+    h.state_mut().run_drc();
+    finish_drc(&mut h);
+    assert_eq!(h.state().views.active.board.drc.focused(), None);
+
+    h.state_mut().activate_editor(&ctx, owner);
+    h.run();
+    h.get_by_role_and_label(Role::DisclosureTriangle, first_heading).focus();
+    h.run();
+    assert!(h.get_by_label(first_heading).is_focused());
+    let owner_heading_id = ctx.memory(|memory| memory.focused()).expect("owner heading focused");
+
+    h.state_mut().activate_editor(&ctx, peer);
+    assert!(!h.state().views.active.board.drc.has_fold_control_focus(&ctx), "peer must not accept owner's focused heading");
+    ctx.run_ui(
+        egui::RawInput {
+            focused: true,
+            events: vec![egui::Event::Key { key: Key::F8, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE }],
+            ..Default::default()
+        },
+        |ui| {
+            let ctx = ui.ctx().clone();
+            ctx.memory_mut(|memory| memory.request_focus(owner_heading_id));
+            h.state_mut().shortcuts(&ctx, false, peer);
+            h.state_mut().shortcuts(&ctx, false, owner);
+        },
+    )
+    .textures_delta
+    .clear();
+    assert_eq!(h.state().views.active.board.drc.focused(), None, "peer must not step while owner's heading owns focus");
+
+    // Pending-work guard: while a DRC check is running, F8 does not step or clear
+    // restoration even with fold focus.
+    h.state_mut().activate_editor(&ctx, owner);
+    h.run();
+    h.get_by_label("Collapse all").focus();
+    h.run();
+    h.state_mut().run_drc();
+    assert!(h.state().views.active.board.drc.pending());
+    h.key_press(Key::F8);
+    h.step();
+    assert_eq!(h.state().views.active.board.drc.focused(), None, "pending DRC blocks F8");
+    finish_drc(&mut h);
+    assert_eq!(h.state().views.active.board.drc.focused(), before_space, "pending F8 must not override rerun restore");
+}
+
+#[test]
+fn drc_groups_absent_on_clean_board() {
+    let mut h = routable_connected("resistor-0402", 10_160_000, &[], 2);
+    let layer = layer_named(&h, "Board Outline");
+    let revision = h.state().session.revision();
+    let points = [(-10, -10), (30, -10), (30, 10), (-10, 10)].map(|(x, y)| Point { x_nm: x * 1_000_000, y_nm: y * 1_000_000 });
+    h.state_mut().run(engine::ADD_DRAWING, &json!({"layer":layer,"points":points,"closed":true,"expected_revision":revision}));
+    h.run();
+    h.state_mut().run_drc();
+    finish_drc(&mut h);
+    assert!(h.state().views.active.board.drc.report().unwrap().review.overall.passed);
+    assert!(h.query_by_label("0 matching of 0 total").is_some());
+    assert!(h.query_by_label("Expand all").is_none() && h.query_by_label("Collapse all").is_none());
+}
+
+/// Insert an earlier width error, then remove the selected one. A rerun must
+/// relocate by object identity before considering any replacement row.
+#[test]
+fn drc_rerun_relocates_and_replaces_stale_selection() {
+    let mut h = routable();
+    let layer = layer_named(&h, "Top");
+    let add = |h: &mut Harness<'_, PcbApp>, x_nm| {
+        let points = [20_000_000, 25_000_000].map(|y_nm| Point { x_nm, y_nm });
+        let revision = h.state().session.revision();
+        h.state_mut().run(engine::ADD_TRACKS, &json!({"layer":layer,"width_nm":50_000,"points":points,"expected_revision":revision}));
+        assert_eq!(h.state().message, None);
+        h.run();
+    };
+    add(&mut h, 40_000_000);
+    h.state_mut().run_drc();
+    finish_drc(&mut h);
+    click_drc_row(&mut h, engine::board::drc::Kind::TrackWidth);
+    h.run();
+    click(&mut h, "Collapse all");
+    let selected = h.state().views.active.board.tracks.selected.clone();
+    assert_eq!(selected.len(), 1);
+    let index = h.state().views.active.board.drc.focused().unwrap();
+    add(&mut h, 30_000_000);
+    assert!(h.state().views.active.board.drc.report().is_none());
+    h.state_mut().run_drc();
+    finish_drc(&mut h);
+    assert_eq!(h.state().views.active.board.drc.focused(), Some(index + 1));
+    assert_eq!(h.get_all_by_label_contains("Track width ·").count(), 3);
+    assert!(h.query_by_label_contains("Unconnected · Unrouted connection").is_none());
+    assert_eq!(h.state().views.active.board.tracks.selected, selected);
+    // Select the just-inserted predecessor, then undo that insertion.
+    h.key_press_modifiers(egui::Modifiers::SHIFT, egui::Key::F3);
+    h.run();
+    assert_eq!(h.state().views.active.board.drc.focused(), Some(index));
+    click(&mut h, "Collapse all");
+    h.state_mut().run("edit.undo", &json!({}));
+    h.run();
+    h.state_mut().run_drc();
+    finish_drc(&mut h);
+    assert_eq!(h.state().views.active.board.drc.focused(), Some(0));
+    assert_eq!(h.get_all_by_label_contains("Track width ·").count(), 2);
+}
+
+#[test]
+fn drc_blank_net_does_not_block_recovery_after_edit_and_close() {
+    use egui::accesskit::Role;
+    let mut h = routable();
+    h.state_mut().run_drc();
+    finish_drc(&mut h);
+    h.get_by_role_and_label(Role::TextInput, "Net").click();
+    h.run();
+    h.get_by_role_and_label(Role::TextInput, "Net").type_text("   ");
+    h.run();
+    assert!(h.query_by_label_contains("Enter a nonblank net").is_some());
+    assert!(h.query_by_label("Add net").is_none());
+    let layer = layer_named(&h, "Top");
+    let revision = h.state().session.revision();
+    let points = [20_000_000, 25_000_000].map(|y_nm| Point { x_nm: 40_000_000, y_nm });
+    h.state_mut().run(engine::ADD_TRACKS, &json!({"layer":layer,"width_nm":50_000,"points":points,"expected_revision":revision}));
+    h.run();
+    assert!(h.state().views.active.board.drc.report().is_none());
+    assert!(h.query_by_label("Clear filters").is_some());
+    assert!(h.query_by_label_contains("Enter a nonblank net").is_some());
+    click(&mut h, "Close");
+    h.state_mut().run_drc();
+    finish_drc(&mut h);
+    assert!(!h.state().views.active.board.drc.report().unwrap().review.filter.active());
+    assert!(h.query_by_label_contains("Enter a nonblank net").is_none());
+}
+
+/// The same two clearances survive the command and card filters, in both directions.
+#[test]
+fn drc_kind_filter_and_keyboard_step_use_the_visible_rows() {
+    use egui::accesskit::Role;
+    let mut h = routable_named("resistor-0402", 10_160_000, &["1", "2"], 2, Some("N1"));
+    let layer = layer_named(&h, "Top");
+    for x_nm in [0, 10_160_000] {
+        let revision = h.state().session.revision();
+        let points = [-2_000_000, 2_000_000].map(|y_nm| Point { x_nm, y_nm });
+        h.state_mut().run(engine::ADD_TRACKS, &json!({"layer":layer,"width_nm":100_000,"points":points,"expected_revision":revision}));
+        assert_eq!(h.state().message, None);
+    }
+    let revision = h.state().session.revision();
+    let expected = h.state().session.check_design(&json!({"severities":["error"],"kinds":["clearance"],"nets":["N1"]})).unwrap();
+    assert!(expected["overall"]["errors"].as_u64().unwrap() >= 2);
+    assert!(expected["overall"]["warnings"].as_u64().unwrap() > 0);
+    assert_eq!(expected["total"], 2);
+    h.run();
+    click(&mut h, "Analyze");
+    click(&mut h, "Run design rules check");
+    finish_drc(&mut h);
+    click(&mut h, "Finding filters");
+    click(&mut h, "Error");
+    h.get_by_role_and_label(Role::ComboBox, "Kind").click();
+    h.run();
+    click(&mut h, "Clearance");
+    h.get_by_role_and_label(Role::TextInput, "Net").click();
+    h.run();
+    h.get_by_role_and_label(Role::TextInput, "Net").type_text("N1");
+    h.run();
+    click(&mut h, "Apply filters");
+    finish_drc(&mut h);
+    let report = |h: &Harness<'_, PcbApp>| json!(h.state().views.active.board.drc.report().unwrap());
+    assert_eq!(report(&h), expected);
+    assert!(h.query_by_label("Clearance · Error · 2 matches").is_some());
+    assert_eq!(h.get_all_by_label_contains("Clearance · ").filter(|n| n.accesskit_node().role() != Role::DisclosureTriangle).count(), 2);
+    let board = h.state().views.active.board.target;
+    for (modifiers, index) in [(egui::Modifiers::NONE, 0), (egui::Modifiers::NONE, 1), (egui::Modifiers::SHIFT, 0), (egui::Modifiers::SHIFT, 1)] {
+        h.key_press_modifiers(modifiers, egui::Key::F3);
+        h.run();
+        assert_eq!(h.state().views.active.board.drc.markers(board, &h.state().session).iter().position(|(_, focused)| *focused), Some(index));
+        assert_eq!(h.state().views.active.board.tracks.selected.len(), 1);
+        assert!(h.query_by_label_contains(&format!("{} of 2", index + 1)).is_some());
+    }
+    h.state_mut().keymap.bind(crate::keymap::BOARD_NEXT_FINDING, "F8", true).unwrap();
+    h.key_press(egui::Key::F3);
+    h.run();
+    assert!(h.query_by_label("2 of 2").is_some());
+    h.key_press(egui::Key::F8);
+    h.run();
+    assert!(h.query_by_label("1 of 2").is_some());
+    click(&mut h, "Run again");
+    finish_drc(&mut h);
+    assert_eq!(report(&h), expected);
+    assert_eq!(h.state().views.active.board.drc.focused(), Some(0));
+    let width = h.state().views.active.board.drc.rect.width();
+    click(&mut h, "Collapse DRC");
+    click(&mut h, "Expand DRC");
+    assert_eq!(report(&h), expected);
+    assert_eq!(h.state().views.active.board.drc.focused(), Some(0));
+    assert_eq!(h.state().views.active.board.drc.rect.width(), width);
+    click(&mut h, "Collapse all");
+    click(&mut h, "Collapse Properties");
+    h.get_by_role_and_label(Role::TextInput, "Net").scroll_to_me();
+    h.run();
+    h.get_by_role_and_label(Role::TextInput, "Net").focus();
+    h.run();
+    h.get_by_role_and_label(Role::TextInput, "Net").type_text("missing");
+    h.run();
+    click(&mut h, "Apply filters");
+    finish_drc(&mut h);
+    assert_eq!(report(&h)["total"], 0);
+    assert_eq!(report(&h)["violations"], json!([]));
+    assert_eq!(report(&h)["overall"], expected["overall"]);
+    assert!(h.query_by_label("Expand all").is_none() && h.query_by_label("Collapse all").is_none());
+    assert!(h.query_by_label_contains("Clearance · Error").is_none());
+    assert!(h.query_by_label_contains("0 matching of").is_some());
+    assert!(h.query_by_label_contains("Not passed ·").is_some());
+    h.state_mut().preferences.panel_placement = crate::preferences::PanelPlacement::FocusedPane;
+    let view = h.state().views.active.id();
+    h.state_mut().views.open_at(view, Some(pcbcraft_chrome::editor::DockSide::Right)).unwrap();
+    h.state_mut().views.bind(view);
+    h.set_size(egui::vec2(1160., 580.));
+    h.run();
+    let lower = h.state().views.active.board.drc.rect;
+    assert!(lower.width() > 400. && lower.height() < 320.);
+    h.get_by_label("Details").scroll_to_me();
+    h.run();
+    click(&mut h, "Details");
+    assert!(h.query_by_label_contains("Overall: ").is_some());
+    h.get_by_label_contains("0 matching of").scroll_to_me();
+    h.run();
+    let summary = format!("Not passed · incomplete · 0 matches · {} total", expected["overall"]["total"]);
+    assert!(h.output().shapes.iter().any(|shape| match &shape.shape {
+        egui::Shape::Text(text) if text.galley.text().starts_with(&summary) => {
+            let label = egui::Rect::from_min_size(text.pos, text.galley.size());
+            !text.galley.elided && shape.clip_rect.contains_rect(label) && lower.contains_rect(label)
+        }
+        _ => false,
+    }));
+    h.get_by_label("Clear filters").scroll_to_me();
+    h.run();
+    click(&mut h, "Clear filters");
+    finish_drc(&mut h);
+    assert_eq!(report(&h)["total"], expected["overall"]["total"]);
+    assert_eq!(h.get_all_by_label_contains("Clearance · ").count(), 1, "the filter did not reset the fold");
+    assert_eq!(h.state().session.revision(), revision);
+}
+
+/// Painted non-elided text shapes that lie completely inside `bounds` and their own clip rect.
+fn painted_visible_texts(h: &Harness<'_, PcbApp>, bounds: egui::Rect) -> Vec<String> {
+    h.output()
+        .shapes
+        .iter()
+        .filter_map(|shape| match &shape.shape {
+            egui::Shape::Text(text) => {
+                let label = egui::Rect::from_min_size(text.pos, text.galley.size());
+                (!text.galley.elided && shape.clip_rect.contains_rect(label) && bounds.contains_rect(label)).then(|| text.galley.text().to_owned())
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// On a failing, incomplete board with a zero-match filter, canceling an unchanged rerun and
+/// collapsing DRC keeps the retained verdict, incomplete indicator, overall totals and zero
+/// matches visibly painted inside the collapsed DRC card; editing the board drops stale counts.
+#[test]
+fn drc_collapsed_zero_match_cancel_and_edit_keep_truthful_status() {
+    use egui::accesskit::Role;
+    let mut h = routable_named("resistor-0402", 10_160_000, &["1", "2"], 2, Some("N1"));
+    let layer = layer_named(&h, "Top");
+    for x_nm in [0, 10_160_000] {
+        let revision = h.state().session.revision();
+        let points = [-2_000_000, 2_000_000].map(|y_nm| Point { x_nm, y_nm });
+        h.state_mut().run(engine::ADD_TRACKS, &json!({"layer":layer,"width_nm":100_000,"points":points,"expected_revision":revision}));
+        assert_eq!(h.state().message, None);
+    }
+    h.run();
+    click(&mut h, "Analyze");
+    click(&mut h, "Run design rules check");
+    finish_drc(&mut h);
+    click(&mut h, "Finding filters");
+    h.get_by_role_and_label(Role::TextInput, "Net").click();
+    h.run();
+    h.get_by_role_and_label(Role::TextInput, "Net").type_text("missing");
+    h.run();
+    click(&mut h, "Apply filters");
+    finish_drc(&mut h);
+
+    let report = h.state().views.active.board.drc.report().expect("expected zero-match report");
+    assert_eq!(report.total, 0);
+    assert!(!report.review.overall.passed);
+    assert!(report.review.overall.warnings > 0);
+    let total = report.review.overall.total;
+    let count_marker = format!("0/{total}");
+    let full_marker = format!("0 matches · {total} total");
+
+    let target = h.state().views.active.board.target.expect("expected active board target");
+    {
+        let app = h.state_mut();
+        app.views.active.board.drc.run(&app.session, target).unwrap();
+        app.views.active.board.drc.cancel();
+    }
+    h.run();
+    click(&mut h, "Collapse DRC");
+    let card = h.state().views.active.board.drc.rect;
+    let painted = painted_visible_texts(&h, card);
+    assert!(
+        painted
+            .iter()
+            .any(|text| text.contains("Check canceled · Not passed · incomplete") && (text.contains(&full_marker) || text.contains(&count_marker))),
+        "collapsed DRC card must paint retained verdict, incomplete indicator, matches and total after cancel: {painted:?}"
+    );
+
+    // Editing the board invalidates the retained report so stale counts disappear immediately.
+    let revision = h.state().session.revision();
+    let extra = [Point { x_nm: 4_000_000, y_nm: -2_000_000 }, Point { x_nm: 4_000_000, y_nm: 2_000_000 }];
+    h.state_mut().run(engine::ADD_TRACKS, &json!({"layer":layer,"width_nm":100_000,"points":extra,"expected_revision":revision}));
+    assert_eq!(h.state().message, None);
+    h.run();
+    let card = h.state().views.active.board.drc.rect;
+    let painted = painted_visible_texts(&h, card);
+    assert!(
+        painted.iter().all(|text| !text.contains("Not passed") && !text.contains(&full_marker) && !text.contains(&count_marker)),
+        "stale counts must disappear immediately after edit: {painted:?}"
+    );
+    assert!(
+        painted.iter().any(|text| text.contains("This check is out of date")),
+        "collapsed DRC card must show stale indication after edit: {painted:?}"
+    );
+}
+
+/// On a narrow window with a failing, incomplete board filtered to zero matches, the collapsed
+/// DRC strip keeps non-elided painted verdict, incomplete indication and match/overall counts
+/// visible even while a competing paste prompt or app error occupies the status bar, and drops
+/// stale counts as soon as the board changes.
+#[test]
+fn drc_collapsed_narrow_zero_match_stays_painted_with_paste_prompt_and_app_error() {
+    use egui::accesskit::Role;
+    let mut h = routable_named("resistor-0402", 10_160_000, &["1", "2"], 2, Some("N1"));
+    let layer = layer_named(&h, "Top");
+    for x_nm in [0, 10_160_000] {
+        let revision = h.state().session.revision();
+        let points = [-2_000_000, 2_000_000].map(|y_nm| Point { x_nm, y_nm });
+        h.state_mut().run(engine::ADD_TRACKS, &json!({"layer":layer,"width_nm":100_000,"points":points,"expected_revision":revision}));
+        assert_eq!(h.state().message, None);
+    }
+    h.run();
+    click(&mut h, "Analyze");
+    click(&mut h, "Run design rules check");
+    finish_drc(&mut h);
+    click(&mut h, "Finding filters");
+    h.get_by_role_and_label(Role::TextInput, "Net").click();
+    h.run();
+    h.get_by_role_and_label(Role::TextInput, "Net").type_text("missing");
+    h.run();
+    click(&mut h, "Apply filters");
+    finish_drc(&mut h);
+
+    let report = h.state().views.active.board.drc.report().expect("expected zero-match report");
+    assert_eq!(report.total, 0);
+    assert!(!report.review.overall.passed);
+    assert!(report.review.overall.warnings > 0);
+    let total = report.review.overall.total;
+    let full_marker = format!("0 matches · {total} total");
+    let compact_marker = format!("0/{total}");
+
+    // Narrow the window into lower-strip mode and collapse DRC.
+    h.set_size(egui::vec2(520., 600.));
+    h.run();
+    click(&mut h, "Collapse DRC");
+    let canvas = h.state().views.active.board.drc.canvas;
+    assert!(h.state().views.active.board.drc.lower_strip(canvas).is_some(), "expected narrow lower strip: {canvas:?}");
+
+    let assert_collapsed_summary_painted = |h: &Harness<'_, PcbApp>, context: &str| {
+        let card = h.state().views.active.board.drc.rect;
+        let painted = painted_visible_texts(h, card);
+        assert!(
+            painted.iter().any(|text| text.contains("Not passed · incomplete") && (text.contains(&full_marker) || text.contains(&compact_marker))),
+            "{context}: expected non-elided painted collapsed DRC summary inside {card:?}, got {painted:?}"
+        );
+    };
+
+    assert_collapsed_summary_painted(&h, "collapsed narrow lower strip");
+
+    // 1. Arm a board paste prompt so the status bar shows the paste prompt instead of DRC status.
+    let track_id = tracks(&h)[0].id;
+    h.state_mut().views.active.board.tracks.selected.insert(track_id);
+    h.state_mut().duplicate_board_clipboard();
+    h.run();
+    assert!(h.state().views.active.board.clipboard.active(), "paste preview must be active");
+    assert!(h.query_by_label_contains("Paste · Click to place").is_some(), "board paste prompt must remain preserved in the status bar");
+    assert_collapsed_summary_painted(&h, "with active board paste prompt");
+
+    // 2. Show a competing app error in the status bar while DRC stays collapsed.
+    h.state_mut().message = Some("Competing board error".into());
+    h.run();
+    assert!(h.query_by_label_contains("Competing board error").is_some(), "app error must remain visible in the status bar");
+    assert_collapsed_summary_painted(&h, "with competing app error");
+
+    // 3. Cancel paste, clear the error, and edit the board: stale counts disappear immediately.
+    h.state_mut().message = None;
+    h.key_press(Key::Escape);
+    h.run();
+    let revision = h.state().session.revision();
+    let extra = [Point { x_nm: 4_000_000, y_nm: -2_000_000 }, Point { x_nm: 4_000_000, y_nm: 2_000_000 }];
+    h.state_mut().run(engine::ADD_TRACKS, &json!({"layer":layer,"width_nm":100_000,"points":extra,"expected_revision":revision}));
+    assert_eq!(h.state().message, None);
+    h.run();
+    let card = h.state().views.active.board.drc.rect;
+    let painted = painted_visible_texts(&h, card);
+    assert!(
+        painted.iter().all(|text| !text.contains("Not passed") && !text.contains(&full_marker) && !text.contains(&compact_marker)),
+        "stale counts must not remain painted after board edit: {painted:?}"
+    );
+    assert!(
+        painted.iter().any(|text| text.contains("This check is out of date")),
+        "stale indication must be painted inside collapsed DRC card: {painted:?}"
+    );
 }
 
 /// The model point at each placed footprint's origin, by footprint ID.
@@ -3671,7 +4724,9 @@ fn drc_finding_selects_and_frames_its_objects_in_the_owning_view_only() {
     assert!(footprints.iter().all(|(_, at)| !camera_shows(&h.state().views.active.camera, *at)), "start away from the finding");
     let peer_camera = |h: &Harness<'_, PcbApp>| {
         let camera = &h.state().views.view(peer).unwrap().camera;
-        (camera.center(), camera.zoom())
+        // Where the origin is drawn, not `center()`: that follows the clear area beside the cards,
+        // which changes with the height of the Properties card while the camera stays put.
+        (camera.screen(Point { x_nm: 0, y_nm: 0 }, egui::Rect::ZERO), camera.zoom())
     };
     let peer_before = peer_camera(&h);
     let state = |h: &Harness<'_, PcbApp>| {
@@ -3716,11 +4771,32 @@ fn drc_finding_selects_and_frames_its_objects_in_the_owning_view_only() {
 /// Keep a legal routed connection while accepting two independently named schematic nets.
 /// Every fixture edit uses the same engine commands as the app and MCP.
 fn shorted_routable<'a>() -> Harness<'a, PcbApp> {
+    shorted_with_branch(false)
+}
+
+/// Short two nets, optionally adding a 400-segment branch to exercise compact paging.
+fn shorted_with_branch<'a>(large: bool) -> Harness<'a, PcbApp> {
     let mut h = routable();
     let line = airwires(&h)[0].clone();
     let layer = layer_named(&h, "Top");
     let s = &mut h.state_mut().session;
     let board = line.from.terminal.board.board;
+    if large {
+        let start = line.from.position;
+        for chunk in 0..2 {
+            let points: Vec<_> = (0..=200)
+                .map(|i| {
+                    let step = chunk * 200 + i;
+                    Point { x_nm: start.x_nm + (step % 2) * 500_000, y_nm: start.y_nm + step * 500_000 }
+                })
+                .collect();
+            s.apply(engine::ADD_TRACKS, &json!({"board":board,"layer":layer,"width_nm":250_000,"points":points,"expected_revision":s.revision()}))
+                .unwrap();
+        }
+        let points = [30_000_000, 35_000_000].map(|x_nm| Point { x_nm, y_nm: 20_000_000 });
+        s.apply(engine::ADD_TRACKS, &json!({"board":board,"layer":layer,"width_nm":50_000,"points":points,"expected_revision":s.revision()}))
+            .unwrap();
+    }
     s.apply(
         pcbcraft_engine::ADD_TRACKS,
         &json!({"board":board,"layer":layer,"width_nm":250_000,
@@ -3744,6 +4820,658 @@ fn shorted_routable<'a>() -> Harness<'a, PcbApp> {
     s.apply(pcbcraft_engine::board::update::APPLY_UPDATE, &json!({"board":board,"plan_token":token,"expected_revision":s.revision()})).unwrap();
     h.run();
     h
+}
+
+/// A one-row page puts a large short directly on the card boundary without
+/// requiring a thousand islands. Forward crossing and reverse wrap use its cursor.
+#[test]
+fn drc_large_island_crossing_and_reverse_wrap() {
+    let mut h = shorted_with_branch(true);
+    h.state_mut().views.active.board.drc.page_limit = Some(1);
+    h.state_mut().run_drc();
+    finish_drc(&mut h);
+    click(&mut h, "Finding filters");
+    click(&mut h, "Error");
+    click(&mut h, "Apply filters");
+    finish_drc(&mut h);
+    let first = h.state().views.active.board.drc.report().unwrap();
+    assert_eq!(first.total, 2);
+    assert!(first.violations[0].items.len() >= 400);
+    for (back, index) in [(false, 0), (false, 1), (false, 0), (true, 1)] {
+        h.key_press_modifiers(if back { egui::Modifiers::SHIFT } else { egui::Modifiers::NONE }, egui::Key::F3);
+        h.run();
+        finish_drc(&mut h);
+        let drc = &h.state().views.active.board.drc;
+        assert_eq!(drc.report().unwrap().offset, index);
+        assert_eq!(drc.focused(), Some(index));
+    }
+    h.state_mut().run_drc();
+    for _ in 0..2 {
+        finish_drc(&mut h);
+    }
+    assert_eq!(h.state().views.active.board.drc.focused(), Some(1));
+}
+
+/// Distinct lands can have identical rings. Keep the opposite land as pages shift and
+/// its width changes, falling back to the surviving pad only when that land is removed.
+#[test]
+fn drc_rerun_retains_measured_land_across_one_row_pages_and_reorder() {
+    use engine::board::definition::PadShape;
+    use engine::board::padstack::{LandGeometry, SET_PAD_PROPERTIES};
+    let mut h = routable_with("header-1x02-254");
+    let board = h.state().session.project().unwrap().boards().next().unwrap();
+    let footprint = board.footprints().next().unwrap().id;
+    let mut pad = board.pad_properties(&footprint, "1").unwrap().effective.clone();
+    pad.shape = PadShape::Circle;
+    pad.drill_nm = Some(850_000);
+    pad.width_nm = 950_000;
+    pad.height_nm = 950_000;
+    let opposite = LandGeometry { width_nm: 950_000, height_nm: 1_050_000, rotation: 0, shape: PadShape::Rectangle, corner_radius_nm: 0 };
+    pad.opposite_copper = Some(Box::new(opposite));
+    let save = |h: &mut Harness<'_, PcbApp>, pad: &engine::board::definition::RectPad| {
+        let revision = h.state().session.revision();
+        h.state_mut().run(SET_PAD_PROPERTIES, &json!({"footprint":footprint,"pad":"1","properties":pad,"expected_revision":revision}));
+        assert_eq!(h.state().message, None);
+        h.run();
+    };
+    save(&mut h, &pad);
+    h.state_mut().views.active.board.drc.page_limit = Some(1);
+    h.state_mut().run_drc();
+    finish_drc(&mut h);
+    let first = &h.state().views.active.board.drc.report().unwrap().violations[0];
+    assert_eq!(first.kind, engine::board::drc::Kind::AnnularRing);
+    assert_eq!(first.measure.unwrap().value, 50_000);
+    assert_eq!(first.land_layer(), None);
+    let bottom: Uuid = layer_named(&h, "Bottom").parse().unwrap();
+    let items = first.items.clone();
+    let at = first.at;
+    let check = |h: &Harness<'_, PcbApp>, index, value, layer| {
+        let drc = &h.state().views.active.board.drc;
+        let page = drc.report().unwrap();
+        assert_eq!((page.offset, drc.focused()), (index, Some(index)));
+        let row = &page.violations[0];
+        assert_eq!(row.kind, engine::board::drc::Kind::AnnularRing);
+        assert_eq!(row.items, items);
+        assert_eq!(row.at, at);
+        assert_eq!(row.measure.unwrap().value, value);
+        assert_eq!(row.land_layer(), layer);
+        assert_eq!(row.measure.unwrap().layer, None);
+    };
+    for _ in 0..2 {
+        h.key_press(Key::F3);
+        h.run();
+        finish_drc(&mut h);
+    }
+    check(&h, 1, 50_000, Some(bottom));
+    let rerun = |h: &mut Harness<'_, PcbApp>| {
+        h.state_mut().run_drc();
+        for _ in 0..8 {
+            finish_drc(h);
+            if h.state().views.active.board.drc.focused().is_some() {
+                return;
+            }
+        }
+        panic!("restore did not focus a finding");
+    };
+    rerun(&mut h);
+    check(&h, 1, 50_000, Some(bottom));
+    let layer = layer_named(&h, "Top");
+    let points = [30_000_000, 35_000_000].map(|x_nm| Point { x_nm, y_nm: 30_000_000 });
+    let revision = h.state().session.revision();
+    h.state_mut().run(engine::ADD_TRACKS, &json!({"layer":layer,"width_nm":50_000,"points":points,"expected_revision":revision}));
+    assert_eq!(h.state().message, None);
+    h.run();
+    rerun(&mut h);
+    check(&h, 2, 50_000, Some(bottom));
+
+    // The first row still has the old measurement, but it is the wrong land.
+    pad.opposite_copper.as_mut().unwrap().width_nm = 950_020;
+    save(&mut h, &pad);
+    rerun(&mut h);
+    check(&h, 2, 50_010, Some(bottom));
+    rerun(&mut h);
+    check(&h, 2, 50_010, Some(bottom));
+
+    // Without an exact match, return from the last page to the surviving pad.
+    pad.opposite_copper = None;
+    pad.width_nm = 970_000;
+    pad.height_nm = 970_000;
+    save(&mut h, &pad);
+    rerun(&mut h);
+    check(&h, 1, 60_000, None);
+}
+
+/// A pad can be outside twice at its center, or have the same gap to a via on both faces.
+/// Neither the wire row nor the filtered position distinguishes the two physical sources.
+#[test]
+fn drc_rerun_retains_tied_outline_and_clearance_lands() {
+    use engine::board::definition::PadShape;
+    use engine::board::drc::Kind;
+    use engine::board::padstack::{LandGeometry, SET_PAD_PROPERTIES};
+    for (kind, label) in [(Kind::OutsideBoard, "Outside board"), (Kind::Clearance, "Clearance")] {
+        let mut h = routable_with("header-1x02-254");
+        let board = h.state().session.project().unwrap().boards().next().unwrap();
+        let owner = board.footprints().next().unwrap();
+        let center = owner.pads.iter().find(|pad| pad.number == "1").unwrap().center;
+        let footprint = owner.id;
+        let item = format!("{footprint}:1");
+        let mut pad = board.pad_properties(&footprint, "1").unwrap().effective.clone();
+        pad.shape = PadShape::Circle;
+        pad.drill_nm = Some(850_000);
+        pad.width_nm = 950_000;
+        pad.height_nm = 950_000;
+        let (width_nm, height_nm, shape) =
+            if kind == Kind::OutsideBoard { (970_000, 970_000, PadShape::Circle) } else { (950_000, 1_050_000, PadShape::Rectangle) };
+        pad.opposite_copper = Some(Box::new(LandGeometry { width_nm, height_nm, rotation: 0, shape, corner_radius_nm: 0 }));
+        let save = |h: &mut Harness<'_, PcbApp>, pad: &engine::board::definition::RectPad| {
+            let revision = h.state().session.revision();
+            h.state_mut().run(SET_PAD_PROPERTIES, &json!({"footprint":footprint,"pad":"1","properties":pad,"expected_revision":revision}));
+            assert_eq!(h.state().message, None);
+            h.run();
+        };
+        save(&mut h, &pad);
+        let via = |h: &mut Harness<'_, PcbApp>, at: Point| {
+            let revision = h.state().session.revision();
+            h.state_mut().run(engine::ADD_VIA, &json!({"at":at,"via_diameter_nm":600_000,"via_drill_nm":300_000,"expected_revision":revision}));
+            assert_eq!(h.state().message, None);
+            h.run();
+        };
+        if kind == Kind::OutsideBoard {
+            let layer = layer_named(&h, "Board Outline");
+            let revision = h.state().session.revision();
+            let points = [(30, 30), (40, 30), (40, 40), (30, 40)].map(|(x, y)| Point { x_nm: x * 1_000_000, y_nm: y * 1_000_000 });
+            h.state_mut().run(engine::ADD_DRAWING, &json!({"layer":layer,"points":points,"closed":true,"expected_revision":revision}));
+            assert_eq!(h.state().message, None);
+            h.run();
+        } else {
+            via(&mut h, Point { x_nm: center.x_nm - 875_000, ..center });
+        }
+        h.state_mut().views.active.board.drc.page_limit = Some(1);
+        h.state_mut().run_drc();
+        finish_drc(&mut h);
+        click(&mut h, "Finding filters");
+        h.get_by_role_and_label(egui::accesskit::Role::ComboBox, "Kind").click();
+        h.run();
+        click(&mut h, label);
+        click(&mut h, "Apply filters");
+        finish_drc(&mut h);
+        let step = |h: &mut Harness<'_, PcbApp>| {
+            h.key_press(Key::F3);
+            h.run();
+            finish_drc(h);
+        };
+        let total = h.state().views.active.board.drc.report().unwrap().total;
+        for _ in 0..total {
+            step(&mut h);
+            if h.state().views.active.board.drc.report().unwrap().violations[0].items.contains(&item) {
+                break;
+            }
+        }
+        let first = h.state().views.active.board.drc.report().unwrap().violations[0].clone();
+        assert!(first.items.contains(&item));
+        step(&mut h);
+        let page = h.state().views.active.board.drc.report().unwrap();
+        let second = &page.violations[0];
+        assert_eq!(second.kind, kind);
+        assert_eq!(json!(first), json!(second));
+        assert_ne!(first.land_layer(), second.land_layer());
+        let selected = second.land_layer();
+        let index = page.offset;
+        let rerun = |h: &mut Harness<'_, PcbApp>, index, layer| {
+            h.state_mut().run_drc();
+            for _ in 0..total + 3 {
+                finish_drc(h);
+                if h.state().views.active.board.drc.focused().is_some() {
+                    break;
+                }
+            }
+            let drc = &h.state().views.active.board.drc;
+            let page = drc.report().unwrap();
+            assert_eq!((page.offset, drc.focused()), (index, Some(index)));
+            assert_eq!(page.violations[0].items, first.items);
+            assert_eq!(page.violations[0].land_layer(), layer);
+        };
+        rerun(&mut h, index, selected);
+        via(&mut h, Point { x_nm: -30_000_000, y_nm: 0 });
+        if kind == Kind::Clearance {
+            via(&mut h, Point { x_nm: -29_300_000, y_nm: 0 });
+        }
+        rerun(&mut h, index + 1, selected);
+        pad.opposite_copper = None;
+        save(&mut h, &pad);
+        rerun(&mut h, index, None);
+    }
+}
+
+/// A pair of tracks can break several limits at the same place. Keep the selected rule,
+/// not the first match, its saved slot, or the last-page fallback when the rules move.
+#[test]
+fn drc_rerun_retains_parallel_rule_across_one_row_pages_and_reorder() {
+    use engine::board::rules::{ParallelLayers, ParallelRun, Values};
+    let mut h = routable_two_nets();
+    let class = classify_route(&mut h, "Quiet", json!({}));
+    let pads = h.state().session.project().unwrap().boards().next().unwrap().footprints().next().unwrap().pads;
+    for pad in pads {
+        let from = pad.center;
+        add_track(&mut h, from, Point { y_nm: from.y_nm + 30_000_000, ..from });
+    }
+    let board = h.state().views.active.board.target.unwrap().board;
+    let selected = ParallelRun { classes: [Some(class), None], layers: ParallelLayers::Same, gap_nm: 2_000_000, length_nm: 20_000_000 };
+    let short = ParallelRun { length_nm: 10_000_000, ..selected };
+    let any = ParallelRun { classes: [None, None], ..selected };
+    let other = ParallelRun { classes: [None, None], ..short };
+    let save = |h: &mut Harness<'_, PcbApp>, runs: [ParallelRun; 4]| {
+        let revision = h.state().session.revision();
+        h.state_mut().run(engine::SET_RULES, &json!({"board":board,"rules":Values::default(),"parallel_runs":runs,"expected_revision":revision}));
+        assert_eq!(h.state().message, None);
+        h.run();
+    };
+    save(&mut h, [short, selected, any, other]);
+    h.state_mut().views.active.board.drc.page_limit = Some(1);
+    h.state_mut().run_drc();
+    finish_drc(&mut h);
+    click(&mut h, "Finding filters");
+    h.get_by_role_and_label(egui::accesskit::Role::ComboBox, "Kind").click();
+    h.run();
+    click(&mut h, "Parallel run");
+    click(&mut h, "Apply filters");
+    finish_drc(&mut h);
+    for _ in 0..2 {
+        h.key_press(Key::F3);
+        h.run();
+        finish_drc(&mut h);
+    }
+    let reversed = ParallelRun { classes: [None, Some(class)], ..selected };
+    let check = |h: &Harness<'_, PcbApp>, index| {
+        let drc = &h.state().views.active.board.drc;
+        let page = drc.report().unwrap();
+        assert_eq!((page.total, page.offset, drc.focused()), (4, index, Some(index)));
+        assert_eq!(page.parallel_rule(&page.violations[0]), Some(reversed));
+    };
+    check(&h, 1);
+    for index in [1, 2] {
+        if index == 2 {
+            save(&mut h, [any, short, reversed, other]);
+        }
+        h.state_mut().run_drc();
+        for _ in 0..4 {
+            finish_drc(&mut h);
+        }
+        check(&h, index);
+    }
+}
+
+/// Two open vias produce Front and Back mask sliver findings with identical kind, items and
+/// midpoint. Selecting the Back sliver and rerunning must retain Back across one-row pages,
+/// both unchanged and after an unrelated earlier finding shifts its page and index.
+#[test]
+fn drc_rerun_retains_back_mask_sliver_across_one_row_pages_and_reorder() {
+    let mut h = harness();
+    h.set_size(egui::vec2(1400., 900.));
+    h.state_mut().run("project.new", &json!({"create_board":true}));
+    let revision = h.state().session.revision();
+    h.state_mut().run(INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":revision}));
+    let board = h.state().session.project().unwrap().board_target().unwrap();
+    let outline = layer_named(&h, "Board Outline");
+    let revision = h.state().session.revision();
+    h.state_mut().run(
+        engine::ADD_DRAWING,
+        &json!({
+            "layer": outline,
+            "points": [
+                {"x_nm": 0, "y_nm": 0},
+                {"x_nm": 50_000_000, "y_nm": 0},
+                {"x_nm": 50_000_000, "y_nm": 50_000_000},
+                {"x_nm": 0, "y_nm": 50_000_000}
+            ],
+            "closed": true,
+            "expected_revision": revision
+        }),
+    );
+    assert_eq!(h.state().message, None);
+    for x_nm in [10_000_000, 10_650_000] {
+        let revision = h.state().session.revision();
+        h.state_mut().run(
+            engine::ADD_VIA,
+            &json!({"at":{"x_nm":x_nm,"y_nm":10_000_000},"via_diameter_nm":600_000,"via_drill_nm":300_000,"expected_revision":revision}),
+        );
+        assert_eq!(h.state().message, None);
+    }
+    let revision = h.state().session.revision();
+    h.state_mut()
+        .run(engine::SET_VIA_PROTECTION, &json!({"board":board.board,"board_default":true,"protection":"open","expected_revision":revision}));
+    assert_eq!(h.state().message, None);
+    let revision = h.state().session.revision();
+    let rules = engine::board::rules::Values { clearance_nm: 0, ..engine::board::rules::Values::default() };
+    h.state_mut().run(
+        engine::SET_RULES,
+        &json!({
+            "board": board.board,
+            "rules": rules,
+            "solder_mask": {"min_mask_sliver_nm": 100_000},
+            "expected_revision": revision
+        }),
+    );
+    assert_eq!(h.state().message, None);
+    click(&mut h, "Choose workspace");
+    click(&mut h, "PCB Layout");
+    h.run();
+
+    let report = h.state().session.check_design(&json!({"board":board.board})).unwrap();
+    let slivers: Vec<_> = report["violations"].as_array().unwrap().iter().filter(|v| v["kind"] == "mask_sliver").collect();
+    assert_eq!(slivers.len(), 2, "{report:#}");
+    assert_eq!(slivers[0]["items"], slivers[1]["items"]);
+    assert_eq!(slivers[0]["at"], slivers[1]["at"]);
+    assert!(slivers[0]["message"].as_str().unwrap().starts_with("Front "));
+    assert!(slivers[1]["message"].as_str().unwrap().starts_with("Back "));
+
+    let finish_restore = |h: &mut Harness<'_, PcbApp>| {
+        for _ in 0..8 {
+            finish_drc(h);
+            if !h.state().views.active.board.drc.pending() && h.state().views.active.board.drc.focused().is_some() {
+                return;
+            }
+        }
+        panic!("restore did not focus a finding");
+    };
+
+    h.state_mut().views.active.board.drc.page_limit = Some(1);
+    h.state_mut().run_drc();
+    finish_drc(&mut h);
+    let initial = h.state().views.active.board.drc.report().unwrap();
+    assert_eq!(initial.total, 2);
+    assert_eq!(initial.offset, 0);
+    assert!(initial.violations[0].message.starts_with("Front "));
+
+    // Step to index 0 (Front), then across the one-row page boundary to index 1 (Back).
+    h.key_press(Key::F3);
+    h.run();
+    assert_eq!(h.state().views.active.board.drc.focused(), Some(0));
+    h.key_press(Key::F3);
+    h.run();
+    finish_drc(&mut h);
+    {
+        let drc = &h.state().views.active.board.drc;
+        assert_eq!(drc.focused(), Some(1));
+        let page = drc.report().unwrap();
+        assert_eq!(page.offset, 1);
+        assert!(page.violations[0].message.starts_with("Back "), "{}", page.violations[0].message);
+    }
+
+    // Rerun unchanged: Back must be retained rather than colliding with Front on page 0.
+    h.state_mut().run_drc();
+    finish_restore(&mut h);
+    {
+        let drc = &h.state().views.active.board.drc;
+        assert_eq!(drc.focused(), Some(1));
+        let page = drc.report().unwrap();
+        assert_eq!(page.offset, 1);
+        assert!(page.violations[0].message.starts_with("Back "), "{}", page.violations[0].message);
+    }
+
+    // Insert an unrelated earlier finding (TrackWidth sorts before MaskSliver) and rerun:
+    // Front moves to index 1 and Back moves to index 2; Back must still be retained.
+    let top = layer_named(&h, "Top");
+    let revision = h.state().session.revision();
+    let points = [Point { x_nm: 30_000_000, y_nm: 30_000_000 }, Point { x_nm: 35_000_000, y_nm: 30_000_000 }];
+    h.state_mut().run(engine::ADD_TRACKS, &json!({"layer":top,"width_nm":50_000,"points":points,"expected_revision":revision}));
+    assert_eq!(h.state().message, None);
+    h.run();
+    h.state_mut().run_drc();
+    finish_restore(&mut h);
+    {
+        let drc = &h.state().views.active.board.drc;
+        assert_eq!(drc.focused(), Some(2));
+        let page = drc.report().unwrap();
+        assert_eq!(page.total, 3);
+        assert_eq!(page.offset, 2);
+        assert!(page.violations[0].message.starts_with("Back "), "{}", page.violations[0].message);
+    }
+}
+
+/// Three matching groups sharing a colon-prefixed label and the same routed net produce
+/// identical `(kind, at, items, measure)` length findings. Removing the earlier group and
+/// renaming the selected group without changing its UUID must both keep the selected UUID
+/// focused across one-row pages rather than drifting to a later group at the old tie index.
+#[test]
+fn drc_rerun_retains_matching_group_identity_across_one_row_pages_removal_and_rename() {
+    use engine::board::matching_groups::{CREATE, Member, REMOVE, UPDATE};
+    let mut h = routable_two_nets();
+    let (board, layer, nets, lines) = {
+        let project = h.state().session.project().unwrap();
+        let target = project.board_target().unwrap();
+        let view = project.board_view(target).unwrap();
+        let layer = layer_named(&h, "Top");
+        let registry = project.inspect_net_registry().unwrap();
+        let nets: Vec<Uuid> = registry["nets"].as_array().unwrap().iter().filter_map(|net| serde_json::from_value(net["id"].clone()).ok()).collect();
+        let lines: Vec<_> = view.ratsnest().unwrap().lines.iter().map(|line| (line.from.position, line.to.position)).collect();
+        (target.board, layer, nets, lines)
+    };
+    assert_eq!(nets.len(), 2);
+    assert_eq!(lines.len(), 2);
+    for ((from, to), y_offset) in lines.into_iter().zip([-2_000_000_i64, 6_000_000_i64]) {
+        let mid_y = from.y_nm + y_offset;
+        let points = [from, Point { x_nm: from.x_nm, y_nm: mid_y }, Point { x_nm: to.x_nm, y_nm: mid_y }, to];
+        let revision = h.state().session.revision();
+        h.state_mut().run(engine::ADD_TRACKS, &json!({"layer":layer,"width_nm":200_000,"points":points,"expected_revision":revision}));
+        assert_eq!(h.state().message, None);
+    }
+    let members = json!([{"kind":"net","net":nets[0]},{"kind":"net","net":nets[1]}]);
+    let tolerance = json!({"kind":"absolute","length_nm":500_000});
+    for name in ["Bus: 1", "Bus: 2", "Bus: 3"] {
+        let revision = h.state().session.revision();
+        h.state_mut().run(CREATE, &json!({"name":name,"members":members,"tolerance":tolerance,"expected_revision":revision}));
+        assert_eq!(h.state().message, None);
+    }
+    let ids: Vec<Uuid> = h.state().session.project().unwrap().matching_groups().iter().map(|group| group.id).collect();
+    assert_eq!(ids.len(), 3);
+    for (&id, name) in ids.iter().zip(["Bus: A", "Bus: B", "Bus: C"]) {
+        let revision = h.state().session.revision();
+        h.state_mut().run(UPDATE, &json!({"group":id,"name":name,"members":members,"tolerance":tolerance,"expected_revision":revision}));
+        assert_eq!(h.state().message, None);
+    }
+    h.run();
+
+    // Confirm all three length findings share identical location, items and measurement.
+    let report = h.state().session.check_design(&json!({"board":board})).unwrap();
+    let lengths: Vec<_> = report["violations"].as_array().unwrap().iter().filter(|v| v["kind"] == "matching_group_length").collect();
+    assert_eq!(lengths.len(), 3, "{report:#}");
+    for other in &lengths[1..] {
+        assert_eq!(other["at"], lengths[0]["at"]);
+        assert_eq!(other["items"], lengths[0]["items"]);
+        assert_eq!(other["measure"], lengths[0]["measure"]);
+    }
+
+    let finish_restore = |h: &mut Harness<'_, PcbApp>| {
+        for _ in 0..16 {
+            finish_drc(h);
+            if !h.state().views.active.board.drc.pending() && h.state().views.active.board.drc.focused().is_some() {
+                return;
+            }
+        }
+        panic!("restore did not focus a finding");
+    };
+
+    h.state_mut().views.active.board.drc.page_limit = Some(1);
+    h.state_mut().run_drc();
+    finish_drc(&mut h);
+    click(&mut h, "Finding filters");
+    h.get_by_role_and_label(egui::accesskit::Role::ComboBox, "Kind").click();
+    h.run();
+    click(&mut h, "Matching group length");
+    click(&mut h, "Apply filters");
+    finish_drc(&mut h);
+    for _ in 0..2 {
+        h.key_press(Key::F3);
+        h.run();
+        finish_drc(&mut h);
+    }
+    let selected = {
+        let drc = &h.state().views.active.board.drc;
+        let page = drc.report().unwrap();
+        assert_eq!((page.total, page.offset, drc.focused()), (3, 1, Some(1)));
+        let meta = page.violations[0].matching_group().expect("matching group metadata");
+        assert_eq!(meta.0, ids[1]);
+        assert!(matches!(meta.1, Some(Member::Net { .. })));
+        assert!(page.violations[0].message.contains("\"Bus: B\""), "{}", page.violations[0].message);
+        meta
+    };
+
+    // Fold the continuation page. Removing the earlier group shifts Bus: B from tie 1 to
+    // tie 0; the rerun must reveal Bus: B, not the new occupant of tie 1 (Bus: C).
+    click(&mut h, "Matching group length · Error · 1 on this page of 3 matches");
+    assert_eq!(h.get_all_by_label_contains("Matching group length · ").count(), 1);
+    let revision = h.state().session.revision();
+    h.state_mut().run(REMOVE, &json!({"group":ids[0],"expected_revision":revision}));
+    assert_eq!(h.state().message, None);
+    h.run();
+    h.state_mut().run_drc();
+    finish_restore(&mut h);
+    {
+        let drc = &h.state().views.active.board.drc;
+        let page = drc.report().unwrap();
+        assert_eq!((page.total, page.offset, drc.focused()), (2, 0, Some(0)));
+        assert_eq!(page.violations[0].matching_group(), Some(selected));
+        assert!(page.violations[0].message.contains("\"Bus: B\""), "{}", page.violations[0].message);
+        assert!(h.query_by_label("Matching group length · Error · 1 on this page of 2 matches").is_some());
+        assert!(h.query_by_label(&format!("Matching group length · {}", page.violations[0].message)).is_some());
+    }
+
+    // Renaming the surviving group without changing its UUID must also retain selection.
+    let revision = h.state().session.revision();
+    h.state_mut().run(UPDATE, &json!({"group":ids[1],"name":"Clock: Renamed","members":members,"tolerance":tolerance,"expected_revision":revision}));
+    assert_eq!(h.state().message, None);
+    h.run();
+    h.state_mut().run_drc();
+    finish_restore(&mut h);
+    {
+        let drc = &h.state().views.active.board.drc;
+        let page = drc.report().unwrap();
+        assert_eq!((page.total, page.offset, drc.focused()), (2, 0, Some(0)));
+        assert_eq!(page.violations[0].matching_group(), Some(selected));
+        assert!(page.violations[0].message.contains("\"Clock: Renamed\""), "{}", page.violations[0].message);
+    }
+}
+
+/// Unchecked matching-group findings (both member-level and group-level) must retain their
+/// stable group UUID and member identity across earlier-group removal and display-name renames.
+#[test]
+fn drc_rerun_retains_matching_group_unchecked_identity_across_removal_and_rename() {
+    use engine::board::matching_groups::{CREATE, Member, REMOVE, UPDATE};
+    let mut h = routable_two_nets();
+    let nets: Vec<Uuid> = {
+        let registry = h.state().session.project().unwrap().inspect_net_registry().unwrap();
+        registry["nets"].as_array().unwrap().iter().filter_map(|net| serde_json::from_value(net["id"].clone()).ok()).collect()
+    };
+    assert_eq!(nets.len(), 2);
+    let members = json!([{"kind":"net","net":nets[0]},{"kind":"net","net":nets[1]}]);
+    let tolerance = json!({"kind":"absolute","length_nm":500_000});
+    for name in ["Bus: 1", "Bus: 2", "Bus: 3"] {
+        let revision = h.state().session.revision();
+        h.state_mut().run(CREATE, &json!({"name":name,"members":members,"tolerance":tolerance,"expected_revision":revision}));
+        assert_eq!(h.state().message, None);
+    }
+    let (ids, first_member) = {
+        let groups = h.state().session.project().unwrap().matching_groups();
+        let ids: Vec<Uuid> = groups.iter().map(|group| group.id).collect();
+        (ids, groups[1].members[0])
+    };
+    assert_eq!(ids.len(), 3);
+    for (&id, name) in ids.iter().zip(["Bus: A", "Bus: B", "Bus: C"]) {
+        let revision = h.state().session.revision();
+        h.state_mut().run(UPDATE, &json!({"group":id,"name":name,"members":members,"tolerance":tolerance,"expected_revision":revision}));
+        assert_eq!(h.state().message, None);
+    }
+    h.run();
+
+    let finish_restore = |h: &mut Harness<'_, PcbApp>| {
+        for _ in 0..24 {
+            finish_drc(h);
+            if !h.state().views.active.board.drc.pending() && h.state().views.active.board.drc.focused().is_some() {
+                return;
+            }
+        }
+        panic!("restore did not focus a finding");
+    };
+    let step_to = |h: &mut Harness<'_, PcbApp>, target: (Uuid, Option<Member>)| {
+        let total = h.state().views.active.board.drc.report().unwrap().total;
+        for _ in 0..=total {
+            h.key_press(Key::F3);
+            h.run();
+            finish_drc(h);
+            if h.state().views.active.board.drc.report().unwrap().violations[0].matching_group() == Some(target) {
+                return;
+            }
+        }
+        panic!("did not find matching group finding {target:?}");
+    };
+
+    h.state_mut().views.active.board.drc.page_limit = Some(1);
+    h.state_mut().run_drc();
+    finish_drc(&mut h);
+    click(&mut h, "Finding filters");
+    h.get_by_role_and_label(egui::accesskit::Role::ComboBox, "Kind").click();
+    h.run();
+    click(&mut h, "Matching group not checked");
+    click(&mut h, "Apply filters");
+    finish_drc(&mut h);
+    assert_eq!(h.state().views.active.board.drc.report().unwrap().total, 9);
+
+    // Select Bus: B's member-level unchecked finding; remove Bus: A and rename Bus: B.
+    let member_target = (ids[1], Some(first_member));
+    step_to(&mut h, member_target);
+    click(&mut h, "Collapse all");
+    assert!(h.query_by_label("Matching group not checked · Warning · 1 on this page of 9 matches").is_some());
+    assert_eq!(h.get_all_by_label_contains("Matching group not checked · ").count(), 1);
+    let revision = h.state().session.revision();
+    h.state_mut().run(REMOVE, &json!({"group":ids[0],"expected_revision":revision}));
+    assert_eq!(h.state().message, None);
+    h.run();
+    h.state_mut().run_drc();
+    finish_restore(&mut h);
+    {
+        let drc = &h.state().views.active.board.drc;
+        let page = drc.report().unwrap();
+        assert_eq!(page.total, 6);
+        assert_eq!(drc.focused(), Some(page.offset));
+        assert_eq!(page.violations[0].matching_group(), Some(member_target));
+        assert!(h.query_by_label("Matching group not checked · Warning · 1 on this page of 6 matches").is_some());
+        assert!(h.query_by_label(&format!("Matching group not checked · {}", page.violations[0].message)).is_some());
+        assert!(page.violations[0].message.contains("\"Bus: B\""), "{}", page.violations[0].message);
+    }
+
+    let revision = h.state().session.revision();
+    h.state_mut().run(UPDATE, &json!({"group":ids[1],"name":"Clock: Renamed","members":members,"tolerance":tolerance,"expected_revision":revision}));
+    assert_eq!(h.state().message, None);
+    h.run();
+    h.state_mut().run_drc();
+    finish_restore(&mut h);
+    {
+        let drc = &h.state().views.active.board.drc;
+        let page = drc.report().unwrap();
+        assert_eq!(drc.focused(), Some(page.offset));
+        assert_eq!(page.violations[0].matching_group(), Some(member_target));
+        assert!(page.violations[0].message.contains("\"Clock: Renamed\""), "{}", page.violations[0].message);
+    }
+
+    // Now select the group-level unchecked finding on the same UUID (which shares location
+    // and items with first_member) and verify rename keeps it distinct from member-level rows.
+    let group_target = (ids[1], None);
+    step_to(&mut h, group_target);
+    let revision = h.state().session.revision();
+    h.state_mut()
+        .run(UPDATE, &json!({"group":ids[1],"name":"Clock: Unchecked","members":members,"tolerance":tolerance,"expected_revision":revision}));
+    assert_eq!(h.state().message, None);
+    h.run();
+    h.state_mut().run_drc();
+    finish_restore(&mut h);
+    {
+        let drc = &h.state().views.active.board.drc;
+        let page = drc.report().unwrap();
+        assert_eq!(drc.focused(), Some(page.offset));
+        assert_eq!(page.violations[0].matching_group(), Some(group_target));
+        assert!(page.violations[0].message.contains("\"Clock: Unchecked\""), "{}", page.violations[0].message);
+    }
 }
 
 /// A short's pad addresses select their owning footprints for editing and reveal their
@@ -3773,7 +5501,9 @@ fn drc_shows_and_focuses_an_existing_short() {
     click(&mut h, "Analyze");
     click(&mut h, "Run design rules check");
     finish_drc(&mut h);
+    click(&mut h, "Details");
     assert!(h.query_by_label_contains("1 short").is_some());
+    click(&mut h, "Details");
     let label = format!("Short · {finding}");
     h.get_by_label(&label).click();
     h.run();
@@ -3785,7 +5515,10 @@ fn drc_shows_and_focuses_an_existing_short() {
     assert_eq!(app.views.highlight_for(schematic, &app.session).symbols, project.symbols().iter().map(|symbol| symbol.id()).collect());
     assert_eq!(app.views.active.board.selection, project.board_view(board).unwrap().footprint_ids().collect());
     assert!(app.views.view(schematic).unwrap().schematic.selection.is_empty());
-    h.get_all_by_label_contains("No outline · The board has no closed Board Outline").next().unwrap().click();
+    let outline = "No outline · The board has no closed Board Outline";
+    h.get_all_by_label_contains(outline).next().unwrap().scroll_to_me();
+    h.run();
+    h.get_all_by_label_contains(outline).next().unwrap().click();
     h.run();
     let app = h.state();
     assert!(app.views.board_highlight_for(pcb, &app.session).is_empty());
@@ -3793,6 +5526,122 @@ fn drc_shows_and_focuses_an_existing_short() {
     assert!(app.views.active.board.selection.is_empty() && app.views.active.board.tracks.selected.is_empty());
     assert_eq!(h.state().session.revision(), revision);
     assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+}
+
+/// Selecting row 0 in a PCB pane highlights its counterparts in a linked Schematic pane; when a
+/// filter change replaces the report so a different finding moves into row 0 without editing the
+/// board, the stale linked highlight clears immediately and then follows the new row 0 once focused.
+#[test]
+fn drc_filter_change_clears_and_rebinds_linked_pane_highlight() {
+    use egui::accesskit::Role;
+    use pcbcraft_engine::board::drc::Kind;
+
+    let mut h = harness();
+    h.set_size(egui::vec2(2000., 1000.));
+    h.state_mut().run("project.new", &json!({"create_board":true}));
+    let mut symbols = Vec::new();
+    for (sym_x, fp_x, fp_y) in [(0, -50_000_000, 20_000_000), (15_000_000, 15_000_000, 20_000_000), (30_000_000, 16_950_000, 20_000_000)] {
+        let revision = h.state().session.revision();
+        h.state_mut().run(PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":sym_x,"y_nm":0,"expected_revision":revision}));
+        let symbol = h.state().session.project().unwrap().symbols().last().unwrap().id();
+        let revision = h.state().session.revision();
+        h.state_mut().run(
+            PLACE_FOOTPRINT,
+            &json!({"symbol":symbol,"definition":"resistor-0402","mapping":{"1":"2","2":"1"},"x_nm":fp_x,"y_nm":fp_y,"expected_revision":revision}),
+        );
+        symbols.push(symbol);
+    }
+    let revision = h.state().session.revision();
+    h.state_mut().run(INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"resolve_existing_footprints":true,"expected_revision":revision}));
+    let revision = h.state().session.revision();
+    h.state_mut().run(INITIALIZE_BASELINE, &json!({"expected_revision":revision}));
+    let outline = layer_named(&h, "Board Outline");
+    let points = [(0, 0), (40, 0), (40, 40), (0, 40)].map(|(x, y)| Point { x_nm: x * 1_000_000, y_nm: y * 1_000_000 });
+    let revision = h.state().session.revision();
+    h.state_mut().run(engine::ADD_DRAWING, &json!({"layer":outline,"points":points,"closed":true,"expected_revision":revision}));
+    assert_eq!(h.state().message, None);
+    h.run();
+
+    click(&mut h, "Choose workspace");
+    click(&mut h, "PCB Layout");
+    let pcb = h.state().views.active.id();
+    click(&mut h, "Choose workspace");
+    click(&mut h, "Open Schematic beside current view");
+    let schematic = h.state().views.hosts[&h.state().views.host]
+        .layout
+        .visible_views()
+        .into_iter()
+        .find(|&id| h.state().views.view(id).unwrap().workspace == Workspace::Schematic)
+        .unwrap();
+    let ctx = h.ctx.clone();
+    h.state_mut().activate_editor(&ctx, pcb);
+    h.run();
+
+    let board = h.state().views.active.board.target.unwrap();
+    let footprints: Vec<_> = h.state().session.project().unwrap().board_view(board).unwrap().footprint_ids().collect();
+    assert_eq!(footprints.len(), 3);
+    let before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+    let revision = h.state().session.revision();
+
+    // Run unfiltered DRC: row 0 is R1's OutsideBoard finding.
+    click(&mut h, "Analyze");
+    click(&mut h, "Run design rules check");
+    finish_drc(&mut h);
+    {
+        let report = h.state().views.active.board.drc.report().unwrap();
+        assert_eq!(report.violations[0].kind, Kind::OutsideBoard);
+    }
+
+    // Focus row 0 via keyboard stepping and verify both panes highlight R1.
+    h.key_press(Key::F3);
+    h.run();
+    {
+        let app = h.state();
+        assert_eq!(app.views.active.board.drc.focused(), Some(0));
+        assert_eq!(app.views.board_highlight_for(pcb, &app.session), BTreeSet::from([footprints[0].clone()]));
+        assert_eq!(app.views.highlight_for(schematic, &app.session).symbols, BTreeSet::from([symbols[0].clone()]));
+        assert!(app.views.view(schematic).unwrap().schematic.selection.is_empty());
+    }
+
+    // Filter to Courtyard overlap so R2/R3 becomes row 0 without editing the board.
+    click(&mut h, "Finding filters");
+    h.get_by_role_and_label(Role::ComboBox, "Kind").click();
+    h.run();
+    click(&mut h, "Courtyard overlap");
+    click(&mut h, "Apply filters");
+    finish_drc(&mut h);
+    {
+        let app = h.state();
+        assert_eq!(app.session.revision(), revision);
+        let report = app.views.active.board.drc.report().unwrap();
+        assert_eq!(report.violations[0].kind, Kind::CourtyardOverlap);
+        assert_eq!(app.views.active.board.drc.focused(), None);
+        assert!(app.views.highlight_for(schematic, &app.session).is_empty(), "linked schematic pane must clear R1's stale highlight");
+        assert!(app.views.board_highlight_for(pcb, &app.session).is_empty(), "board pane must clear R1's stale highlight");
+    }
+
+    // Stepping to row 0 now binds both panes to R2/R3.
+    h.key_press(Key::F3);
+    h.run();
+    {
+        let app = h.state();
+        assert_eq!(app.views.active.board.drc.focused(), Some(0));
+        assert_eq!(app.views.board_highlight_for(pcb, &app.session), BTreeSet::from([footprints[1].clone(), footprints[2].clone()]));
+        assert_eq!(app.views.highlight_for(schematic, &app.session).symbols, BTreeSet::from([symbols[1].clone(), symbols[2].clone()]));
+    }
+
+    // Rerunning with the same filter restores focus and rebinds the linked highlight to the new report generation.
+    click(&mut h, "Run again");
+    finish_drc(&mut h);
+    h.run();
+    {
+        let app = h.state();
+        assert_eq!(app.views.active.board.drc.focused(), Some(0));
+        assert_eq!(app.views.board_highlight_for(pcb, &app.session), BTreeSet::from([footprints[1].clone(), footprints[2].clone()]));
+        assert_eq!(app.views.highlight_for(schematic, &app.session).symbols, BTreeSet::from([symbols[1].clone(), symbols[2].clone()]));
+        assert_eq!(app.session.revision(), revision);
+        assert_eq!(encode_documents(app.session.snapshot().unwrap()).unwrap(), before);
+    }
 }
 
 /// A pad clearance finding on a large multi-pad footprint selects the owning footprint and track
@@ -3877,7 +5726,7 @@ fn drc_pad_finding_frames_only_pad_and_track_tighter_than_whole_footprint() {
     };
     let before = state(&h);
 
-    h.get_all_by_label_contains("Clearance ·").next().unwrap().click();
+    click_drc_row(&mut h, engine::board::drc::Kind::Clearance);
     h.run();
     let app = h.state();
     assert_eq!(app.views.active.board.selection, BTreeSet::from([fp_id]), "owning footprint stays selected for editing");
@@ -3938,7 +5787,7 @@ fn drc_arc_track_finding_selects_the_arc_and_frames_its_extent() {
         encode_documents(h.state().session.snapshot().unwrap()).unwrap(),
     );
 
-    h.get_all_by_label_contains("Track width ·").next().unwrap().click();
+    click_drc_row(&mut h, engine::board::drc::Kind::TrackWidth);
     h.run();
     let app = h.state();
     assert_eq!(app.views.active.board.tracks.selected, BTreeSet::from([arc.id]), "the arc is selected for editing");
@@ -4036,7 +5885,7 @@ fn drc_hidden_layer_cue_for_bottom_track_and_bottom_smd_pad() {
     // 3. Focus the Unconnected finding between the two Bottom SMD pads.
     h.state_mut().views.active.camera.center_on(Point { x_nm: -150_000_000, y_nm: -150_000_000 });
     h.run();
-    h.get_all_by_label_contains("Unconnected · Unrouted connection").next().unwrap().click();
+    click_drc_row(&mut h, engine::board::drc::Kind::Unconnected);
     h.run();
     assert!(footprints.iter().all(|(_, pos)| camera_shows(&h.state().views.active.camera, *pos)), "hidden Bottom SMD pads are framed");
     assert_eq!(h.state().views.active.board.hidden_layers, hidden_before, "pad focus never auto-unhides layers");
@@ -4080,7 +5929,7 @@ fn drc_hidden_layer_cue_refreshes_on_layer_visibility_toggle() {
     };
     let before = state(&h);
 
-    h.get_all_by_label_contains("Track width ·").next().unwrap().click();
+    click_drc_row(&mut h, engine::board::drc::Kind::TrackWidth);
     h.run();
     assert!(h.query_by_label_contains("Finding includes objects on hidden layer(s): Bottom.").is_some());
 
@@ -4116,6 +5965,60 @@ fn drc_hidden_layer_cue_refreshes_on_layer_visibility_toggle() {
         "hiding Bottom again restores collapsed status cue"
     );
     assert_eq!(state(&h), before);
+}
+
+/// Widening or shrinking the pane moves the projection origin even if the same strip of
+/// screen remains clear to the left of a stationary floating DRC card. A simultaneous
+/// explicit Fit must instead give the same view as Fit on the settled layout.
+#[test]
+fn drc_settled_focus_stays_visible_beside_a_stationary_float_on_resize() {
+    use pcbcraft_chrome::workspace::{catalog::uncovered, panels::Position};
+    let mut h = routable();
+    h.set_size(egui::vec2(1200., 800.));
+    let layer = layer_named(&h, "Top");
+    let points = [20_000_000, 80_000_000].map(|x_nm| Point { x_nm, y_nm: 30_000_000 });
+    let app = h.state_mut();
+    let revision = app.session.revision();
+    app.run(engine::ADD_TRACKS, &json!({"layer":layer,"width_nm":50_000,"points":points,"expected_revision":revision}));
+    app.browser.open = false;
+    app.views.active.filters_open = false;
+    app.views.active.board.layers_panel_hidden = true;
+    app.views.active.board.properties_panel_hidden = true;
+    app.views.active.board.drc.panel.set_position(Position::Floating, Some([800., 40.]));
+    app.run_drc();
+    finish_drc(&mut h);
+    h.run();
+    click_drc_row(&mut h, engine::board::drc::Kind::TrackWidth);
+    h.run();
+    let canvas = h.get_by_label("PCB canvas").rect();
+    let view = &h.state().views.active;
+    let card = view.board.drc.rect;
+    let strip = uncovered(canvas, &view.canvas_cards);
+    assert_eq!(strip.right(), card.left());
+    assert!(view.board.drc.focused().is_some() && !view.camera.has_pending_frame());
+    assert!(points.iter().all(|&point| camera_shows(&view.camera, point)));
+
+    for width in [1320., 1200.] {
+        h.set_size(egui::vec2(width, 800.));
+        h.run();
+        let resized = h.get_by_label("PCB canvas").rect();
+        let view = &h.state().views.active;
+        assert_eq!(resized.center().x - canvas.center().x, (width - 1200.) / 2.);
+        assert_eq!(view.board.drc.rect, card);
+        assert_eq!(uncovered(resized, &view.canvas_cards), strip);
+        for point in points {
+            assert!(strip.contains(view.camera.screen(point, resized)), "{point:?} outside {strip:?} at width {width}");
+        }
+    }
+
+    h.set_size(egui::vec2(1320., 800.));
+    h.state_mut().views.active.camera.request_fit();
+    h.run();
+    let first_fit = h.state().views.active.camera.saved_state();
+    assert!(h.state().views.active.board.drc.focused().is_some());
+    h.state_mut().views.active.camera.request_fit();
+    h.run();
+    assert_eq!(first_fit, h.state().views.active.camera.saved_state(), "the resize must not swallow Fit");
 }
 
 /// Clicking a finding while floating panels leave no uncovered canvas queues a deferred frame
@@ -4870,7 +6773,7 @@ fn drc_bare_footprint_courtyard_overlap_shows_read_only_hidden_layer_cue() {
     };
     let before = state(&h);
 
-    h.get_all_by_label_contains("Courtyard overlap ·").next().unwrap().click();
+    click_drc_row(&mut h, engine::board::drc::Kind::CourtyardOverlap);
     h.run();
     assert!(camera_shows(&h.state().views.active.camera, Point { x_nm: 0, y_nm: 0 }), "bare footprint finding is framed");
     assert_eq!(h.state().views.active.board.hidden_layers, hidden_before, "focus never auto-unhides layers");
@@ -6457,6 +8360,34 @@ fn properties_summarize_the_board_when_nothing_is_selected() {
     h.state_mut().run(pcbcraft_engine::ADD_TRACKS, &json!({"layer":top,"width_nm":250_000,"points":path,"expected_revision":revision}));
     h.run();
     assert!(in_row(&h, "Unrouted", "0"), "the next frame uses the new connectivity revision");
+}
+
+/// The PCB canvas heading names the board and leaves the footprint count to Properties, which
+/// shows it beside the canvas. A schematic heading keeps its sheet position.
+#[test]
+fn board_heading_leaves_the_footprint_count_to_properties() {
+    let mut h = routable();
+    h.run();
+    let painted = |h: &Harness<'_, PcbApp>| -> Vec<String> {
+        h.output().shapes.iter().filter_map(|s| if let egui::Shape::Text(t) = &s.shape { Some(t.galley.text().to_owned()) } else { None }).collect()
+    };
+    let path = h.state().views.active.sheet_path(&h.state().session).unwrap();
+    let texts = painted(&h);
+    assert!(texts.contains(&path), "the board path stays in the heading: {texts:?}");
+    let count = h.query_all_by_label("Footprints").any(|label| {
+        let row = label.rect();
+        h.query_all_by_label("2").any(|value| (value.rect().center().y - row.center().y).abs() < 2. && value.rect().left() > row.right())
+    });
+    assert!(count, "Properties shows the footprint count");
+    assert!(!texts.iter().any(|text| text.ends_with("footprints")), "the heading doesn't repeat the count: {texts:?}");
+    let view = h.state().views.active.id();
+    {
+        let app = h.state_mut();
+        app.views.switch_workspace(view, crate::editor_view::Workspace::Schematic, &app.session);
+    }
+    h.run();
+    let texts = painted(&h);
+    assert!(texts.iter().any(|text| text == "1 / 1"), "a schematic heading keeps the sheet position: {texts:?}");
 }
 
 /// Independent track and via filters apply to clicking, marquee and connected selection.
@@ -8456,6 +10387,8 @@ fn shove_from_an_unconnected_pad_pushes_both_rails_forward() {
             mode: Mode::Shove,
             merge_same_net: false,
             fixed: Vec::new(),
+            replacements: Vec::new(),
+            via_moves: Vec::new(),
             head: start,
             target: end,
             origin: None,
@@ -9538,7 +11471,13 @@ fn place_next_section_handles_single_section_refusals_and_keeps_left_click_uncha
 #[test]
 fn place_next_section_shortcut_is_listed_and_context_menu_works() {
     let mut h = routable();
-    let listed = crate::preferences::supplementary_shortcut_rows(&h.ctx, crate::Navigation::default(), &h.state().keymap, "Board");
+    let listed = crate::preferences::supplementary_shortcut_rows(
+        &h.ctx,
+        crate::Navigation::default(),
+        h.state().preferences.routing,
+        &h.state().keymap,
+        "Board",
+    );
     assert!(
         listed.iter().any(|(action, keys)| *action == "Place next section" && keys == "Shift+Click"),
         "expected Place next section (Shift+Click) in the Board shortcut rows"
@@ -10449,6 +12388,724 @@ fn opposite_silk_precedes_active_track() {
     };
     let silk = order(Point { x_nm: -400_000, y_nm: 650_000 }, Point { x_nm: 400_000, y_nm: 650_000 });
     assert!(silk < order(path[0], path[1]));
+}
+
+/// A named Browser search narrows the actual placement choices without editing the design.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn render_workspace_finds_placed_components() {
+    use super::assembly_export::{command, live_click};
+    let mut h = routable_connected("resistor-0402", 10_160_000, &["1"], 4);
+    let ctx = h.ctx.clone();
+    let revision = h.state().session.revision();
+    let layout = h.state().views.active.id();
+    let board = h.state().session.project().unwrap().boards().next().unwrap();
+    let layer = board.layers().into_iter().find(|l| l.purpose == engine::board::setup::LayerPurpose::Outline).unwrap().id;
+    let fp = board.footprints().find(|f| f.reference == "R2").unwrap();
+    let id = fp.id;
+    let points = [(-5_000_000, -5_000_000), (20_000_000, -5_000_000), (20_000_000, 5_000_000), (-5_000_000, 5_000_000)]
+        .map(|(x_nm, y_nm)| Point { x_nm, y_nm });
+    h.state_mut()
+        .session
+        .apply(engine::ADD_DRAWING, &json!({"layer":layer,"points":points,"closed":true,"stroke_nm":250_000,"expected_revision":revision}))
+        .unwrap();
+    let revision = h.state().session.revision();
+    h.state_mut().place_render(&ctx, pcbcraft_chrome::workspace::Placement::Beside).unwrap();
+    h.state_mut().live_control = Some(crate::live_control::LiveControl::start(&ctx).unwrap());
+    h.state_mut().automation.observing = true;
+    crate::render_workspace::wait_for_preview(&mut h);
+    h.run_steps(3);
+    live_click(&mut h, "render:components");
+    live_click(&mut h, "field:Search 3D components");
+    h.get_by_label("Search 3D components").type_text("r2");
+    h.run();
+    let results = command(&mut h, "ui.handles", json!({"window":0,"prefix":"render:component:"})).unwrap();
+    let handle = format!("render:component:{id}");
+    assert_eq!(results["handles"].as_array().unwrap().len(), 1, "{results}");
+    assert_eq!(results["handles"][0]["name"], handle);
+    live_click(&mut h, &handle);
+    assert_eq!(h.state().views.view(layout).unwrap().board.selection, BTreeSet::from([id]));
+    assert_eq!(h.state().session.revision(), revision);
+}
+
+/// A route started in Shove mode keeps its 3 fixed segments and displaced track after switching
+/// mid-route to Walkaround from the route context menu, commits atomically, and undoes cleanly.
+#[test]
+fn push_mode_route_switched_to_walkaround_after_three_segments_keeps_prefix_and_commits() {
+    let mut h = routable();
+    let p = |x_nm, y_nm| Point { x_nm, y_nm };
+    let layer = layer_named(&h, "Top");
+    let rev = h.state().session.revision();
+    // Place an unlocked obstacle track across the shove path in open canvas space.
+    let rail_pts = [p(-2_000_000, -7_620_000), p(12_000_000, -7_620_000)];
+    h.state_mut().run(pcbcraft_engine::ADD_TRACKS, &json!({"layer": layer, "width_nm": 250_000, "points": rail_pts, "expected_revision": rev}));
+    h.run();
+    assert_eq!(h.state().message, None);
+    let rail = tracks(&h).into_iter().find(|t| t.start == rail_pts[0] && t.end == rail_pts[1]).unwrap();
+    let before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+    let revision = h.state().session.revision();
+
+    let v0 = p(1_270_000, -6_350_000);
+    let v1 = p(2_540_000, -6_350_000);
+    let v2 = p(5_080_000, -7_620_000);
+    let v3 = p(7_620_000, -7_620_000);
+    let v4 = p(10_160_000, -6_350_000);
+
+    h.key_press(Key::X);
+    h.run();
+    right_click_route(&mut h, v0);
+    click(&mut h, "Shove tracks");
+    click_route(&mut h, v0);
+    for vertex in [v1, v2, v3] {
+        h.hover_at(at(&h, vertex));
+        h.run_steps(200);
+        click_route(&mut h, vertex);
+        h.run_steps(200);
+    }
+    let prefix = h.state().views.active.board.tracks.fixed_route_points().unwrap().to_vec();
+    assert!(prefix.len() >= 4, "expected at least 3 fixed segments before switching mode: {prefix:?}");
+    let shoved = h.state().views.active.board.tracks.displacements().0.to_vec();
+    assert!(shoved.iter().any(|r| r.track == rail.id), "shove prefix should displace obstacle track: {shoved:?}");
+
+    // Switch mid-route to Walkaround via the route context menu.
+    right_click_route(&mut h, v3);
+    click(&mut h, "Walk around obstacles");
+    h.run();
+    assert_eq!(
+        h.state().views.active.board.tracks.fixed_route_points().unwrap(),
+        prefix.as_slice(),
+        "switching mode mid-route must preserve the fixed prefix"
+    );
+    assert_eq!(
+        h.state().views.active.board.tracks.displacements().0,
+        shoved.as_slice(),
+        "switching mode mid-route must keep already-adopted displacements"
+    );
+
+    // Finish a 4th leg in Walkaround mode and commit in one undo step.
+    h.hover_at(at(&h, v4));
+    h.run_steps(200);
+    click_route(&mut h, v4);
+    h.key_press(Key::Enter);
+    h.run_steps(200);
+    assert_eq!(h.state().message, None);
+    assert_eq!(h.state().session.revision(), revision + 1);
+    let after = tracks(&h);
+    assert_ne!(after.iter().find(|t| t.id == rail.id).unwrap(), &rail, "displaced neighbor must be published");
+
+    h.state_mut().run("edit.undo", &json!({}));
+    h.run();
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+}
+
+/// Undoing a shoved leg after switching to Walkaround rolls back that leg's displacement so
+/// untouched neighbor copper is not moved on Finish.
+#[test]
+fn shove_to_walkaround_backspace_rolls_back_undone_displacement() {
+    let mut h = routable();
+    let p = |x_nm, y_nm| Point { x_nm, y_nm };
+    let layer = layer_named(&h, "Top");
+    let rev = h.state().session.revision();
+    let rail_pts = [p(-2_000_000, -7_620_000), p(12_000_000, -7_620_000)];
+    h.state_mut().run(pcbcraft_engine::ADD_TRACKS, &json!({"layer": layer, "width_nm": 250_000, "points": rail_pts, "expected_revision": rev}));
+    h.run();
+    assert_eq!(h.state().message, None);
+    let rail = tracks(&h).into_iter().find(|t| t.start == rail_pts[0] && t.end == rail_pts[1]).unwrap();
+    let revision = h.state().session.revision();
+
+    let v0 = p(1_270_000, -6_350_000);
+    let v1 = p(2_540_000, -6_350_000);
+    let v2 = p(5_080_000, -7_620_000);
+
+    h.key_press(Key::X);
+    h.run();
+    right_click_route(&mut h, v0);
+    click(&mut h, "Shove tracks");
+    click_route(&mut h, v0);
+    // Leg 1 is clear of the obstacle rail.
+    h.hover_at(at(&h, v1));
+    h.run_steps(200);
+    click_route(&mut h, v1);
+    h.run_steps(200);
+    assert!(h.state().views.active.board.tracks.displacements().0.is_empty(), "leg 1 should not displace the rail");
+    let len_after_leg1 = h.state().views.active.board.tracks.fixed_route_points().unwrap().len();
+
+    // Leg 2 shoves the obstacle rail.
+    h.hover_at(at(&h, v2));
+    h.run_steps(200);
+    click_route(&mut h, v2);
+    h.run_steps(200);
+    assert!(h.state().views.active.board.tracks.displacements().0.iter().any(|r| r.track == rail.id), "leg 2 should displace the obstacle rail");
+
+    // Switch to Walkaround, Backspace all vertices back to leg 1, and Finish.
+    right_click_route(&mut h, v2);
+    click(&mut h, "Walk around obstacles");
+    h.run();
+    while h.state().views.active.board.tracks.fixed_route_points().unwrap().len() > len_after_leg1 {
+        h.key_press(Key::Backspace);
+        h.run();
+    }
+    assert!(h.state().views.active.board.tracks.displacements().0.is_empty(), "rolling back to leg 1 must drop the undone leg's displacement");
+    h.key_press(Key::Enter);
+    h.run_steps(200);
+    assert_eq!(h.state().message, None);
+    assert_eq!(h.state().session.revision(), revision + 1);
+    assert_eq!(tracks(&h).iter().find(|t| t.id == rail.id).unwrap(), &rail, "untouched neighbor rail must stay unmoved");
+}
+
+/// Splitting a multi-segment Shove adoption with Backspace, switching to Walkaround, and
+/// pressing Finish re-plans the shortened dirty prefix in Shove mode instead of committing
+/// stale or unvalidated displacements.
+#[test]
+fn shove_backspace_to_walkaround_finish_revalidates_split_prefix() {
+    check_split_prefix(None);
+    check_split_prefix(Some(false));
+    check_split_prefix(Some(true));
+}
+
+/// Finish at the retained head, after a free click, or directly from the off-head menu.
+fn check_split_prefix(menu_finish: Option<bool>) {
+    let mut h = routable();
+    let p = |x_nm, y_nm| Point { x_nm, y_nm };
+    let layer = layer_named(&h, "Top");
+    let rev = h.state().session.revision();
+    let rail_pts = [p(-2_000_000, -7_620_000), p(12_000_000, -7_620_000)];
+    h.state_mut().run(pcbcraft_engine::ADD_TRACKS, &json!({"layer": layer, "width_nm": 250_000, "points": rail_pts, "expected_revision": rev}));
+    h.run();
+    assert_eq!(h.state().message, None);
+    let rail = tracks(&h).into_iter().find(|t| t.start == rail_pts[0] && t.end == rail_pts[1]).unwrap();
+    let before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+    let revision = h.state().session.revision();
+
+    let v0 = p(1_270_000, -6_350_000);
+    let v2 = p(5_080_000, -7_620_000);
+
+    h.key_press(Key::X);
+    h.run();
+    right_click_route(&mut h, v0);
+    click(&mut h, "Shove tracks");
+    // Diagonal-first so segment 1 lands on the rail and segment 2 continues horizontally along it.
+    h.key_press(Key::Slash);
+    h.run();
+    click_route(&mut h, v0);
+    h.hover_at(at(&h, v2));
+    h.run_steps(200);
+    click_route(&mut h, v2);
+    h.run_steps(200);
+    let adopted = h.state().views.active.board.tracks.fixed_route_points().unwrap().to_vec();
+    assert!(adopted.len() >= 3, "expected multi-segment shove adoption: {adopted:?}");
+    assert!(h.state().views.active.board.tracks.displacements().0.iter().any(|r| r.track == rail.id), "adoption should displace the rail");
+
+    // Backspace once splits the multi-segment adoption, dropping stale displacements and marking dirty.
+    h.key_press(Key::Backspace);
+    h.run();
+    let shortened = h.state().views.active.board.tracks.fixed_route_points().unwrap().to_vec();
+    assert_eq!(shortened.len(), adopted.len() - 1);
+
+    // Switch to Walkaround while dirty: stale displacements stay cleared, then placing a free
+    // Walkaround leg repairs the shortened prefix first and continues in Walkaround mode.
+    right_click_route(&mut h, *shortened.last().unwrap());
+    click(&mut h, "Walk around obstacles");
+    h.run();
+    assert!(h.state().views.active.board.tracks.fixed_replacements().is_empty(), "split Backspace must not keep stale displacements");
+    assert_eq!(shortened.last().unwrap().y_nm, rail.start.y_nm);
+    let continuation = p(7_620_000, -6_350_000);
+    match menu_finish {
+        None => h.key_press(Key::Enter),
+        Some(false) => {
+            h.hover_at(at(&h, continuation));
+            h.run_steps(200);
+            click_route(&mut h, continuation);
+            h.run_steps(200);
+            let extended = h.state().views.active.board.tracks.fixed_route_points().unwrap();
+            assert!(extended.starts_with(&shortened));
+            assert_eq!(extended.last().copied(), Some(continuation));
+            assert_eq!(h.state().session.revision(), revision);
+            h.key_press(Key::Enter);
+        }
+        Some(true) => {
+            right_click_route(&mut h, continuation);
+            click(&mut h, "Finish track");
+        }
+    }
+    h.run_steps(200);
+    assert_eq!(h.state().message, None);
+    assert_eq!(h.state().session.revision(), revision + 1);
+    assert_ne!(tracks(&h).iter().find(|t| t.id == rail.id).unwrap(), &rail, "shortened crossing prefix must displace the rail");
+    if menu_finish.is_some() {
+        assert!(tracks(&h).iter().any(|t| t.end == continuation));
+    }
+
+    h.state_mut().run("edit.undo", &json!({}));
+    h.run();
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+}
+
+/// A shove on Top moves the through-via on Bottom too. A normal Walkaround click at its
+/// old center must place a vertex, not auto-finish against the unedited board snapshot.
+#[test]
+fn adopted_shove_contacts_follow_via_across_layers_and_rollback() {
+    let mut h = routable();
+    let p = |x_nm| Point { x_nm, y_nm: -7_620_000 };
+    let (start, original, head) = (p(2_540_000), p(5_080_000), p(7_620_000));
+    let rev = h.state().session.revision();
+    h.state_mut().run(pcbcraft_engine::ADD_VIA, &json!({"at": original, "expected_revision": rev}));
+    h.run();
+    let revision = h.state().session.revision();
+    let bottom = layer_named(&h, "Bottom");
+    // Separate the two centers beyond both magnetic pickup and release radii.
+    h.state_mut().views.active.camera.set_zoom(5.0);
+    h.state_mut().views.active.camera.center_on(original);
+    h.key_press(Key::X);
+    h.run();
+    right_click_route(&mut h, start);
+    click(&mut h, "Shove tracks and vias");
+    click_route(&mut h, start);
+    h.hover_at(at(&h, head));
+    h.run_steps(200);
+    click_route(&mut h, head);
+    h.run_steps(200);
+    via_at(&mut h, head);
+    h.run_steps(200);
+    assert_eq!(h.state().views.active.board.active_layer.as_deref(), Some(bottom.as_str()));
+    right_click_route(&mut h, head);
+    click(&mut h, "Walk around obstacles");
+    h.run();
+    let moved = h.state().views.active.board.tracks.displacements().1[0].at;
+    assert_ne!(moved, original);
+    h.hover_at(at(&h, moved));
+    h.run_steps(200);
+    assert_eq!(h.state().views.active.board.tracks.preview_target_for_test(), Some((moved, true)));
+    h.hover_at(at(&h, original));
+    h.run_steps(200);
+    assert_eq!(h.state().views.active.board.tracks.preview_target_for_test(), Some((original, false)));
+    click_route(&mut h, original);
+    h.run_steps(200);
+    assert_eq!(h.state().session.revision(), revision);
+    assert_eq!(h.state().views.active.board.tracks.fixed_route_points().unwrap().last(), Some(&original));
+
+    // Back through the bottom leg and the layer change. Latch the moved via on Top, then
+    // undo the shove itself without moving the pointer or changing the board revision.
+    for _ in 0..2 {
+        h.key_press(Key::Backspace);
+        h.run();
+    }
+    h.hover_at(at(&h, moved));
+    h.run_steps(200);
+    assert_eq!(h.state().views.active.board.tracks.preview_target_for_test(), Some((moved, true)));
+    h.key_press(Key::Backspace);
+    h.run_steps(200);
+    assert!(!h.state().views.active.board.tracks.preview_target_for_test().unwrap().1);
+    h.hover_at(at(&h, original));
+    h.run_steps(200);
+    assert_eq!(h.state().views.active.board.tracks.preview_target_for_test(), Some((original, true)));
+}
+
+/// Splitting an elbow leaves the via at the elbow displaced even though the last recorded
+/// displacement snapshot is empty. Only its repaired center is a Walkaround snap target.
+#[test]
+fn dirty_prefix_contacts_follow_the_repaired_via_on_hover_and_click() {
+    for click_via in [false, true] {
+        let mut h = routable();
+        let start = Point { x_nm: 2_540_000, y_nm: -7_620_000 };
+        let elbow = Point { x_nm: 7_620_000, y_nm: -7_620_000 };
+        let end = Point { x_nm: 8_890_000, y_nm: -6_350_000 };
+        let rev = h.state().session.revision();
+        h.state_mut().run(pcbcraft_engine::ADD_VIA, &json!({"at": elbow, "expected_revision": rev}));
+        h.run();
+        let revision = h.state().session.revision();
+        h.state_mut().views.active.camera.set_zoom(5.0);
+        h.state_mut().views.active.camera.center_on(elbow);
+        h.key_press(Key::X);
+        h.run();
+        right_click_route(&mut h, start);
+        click(&mut h, "Shove tracks and vias");
+        click_route(&mut h, start);
+        h.hover_at(at(&h, end));
+        h.run_steps(200);
+        click_route(&mut h, end);
+        h.run_steps(200);
+        assert_eq!(h.state().views.active.board.tracks.fixed_route_points().unwrap(), &[start, elbow, end]);
+        h.key_press(Key::Backspace);
+        h.run();
+        right_click_route(&mut h, elbow);
+        click(&mut h, "Walk around obstacles");
+        h.hover_at(at(&h, end));
+        h.run_steps(200);
+        let moved = h.state().views.active.board.tracks.displacements().1[0].at;
+        assert_ne!(moved, elbow);
+        for (point, contact) in [(moved, true), (elbow, false)] {
+            h.hover_at(at(&h, point));
+            h.run_steps(200);
+            assert_eq!(h.state().views.active.board.tracks.preview_target_for_test(), Some((point, contact)));
+        }
+        let target = if click_via { moved } else { elbow };
+        h.hover_at(at(&h, target));
+        h.run_steps(200);
+        let route = &h.state().views.active.board.tracks;
+        assert_eq!(route.preview_target_for_test(), Some((target, click_via)));
+        let preview = route.preview_route_points().unwrap();
+        click_route(&mut h, target);
+        h.run_steps(200);
+        assert_eq!(h.state().message, None);
+        assert_eq!(h.state().session.revision(), revision);
+        let fixed = h.state().views.active.board.tracks.fixed_route_points().unwrap();
+        if click_via {
+            // Walkaround must still stop short of this unrelated island. A snap is not
+            // permission to connect: the click fixes only the legal adjusted preview.
+            assert_ne!(preview.last(), Some(&moved));
+            assert!(preview.len() > 2, "expected an approach to the via: {preview:?}");
+            assert_eq!(fixed, preview);
+        } else {
+            assert_eq!(fixed, &[start, elbow], "the vacated center must not auto-finish");
+        }
+    }
+}
+
+/// Switching from ShoveVias to Shove and pressing Backspace on a subsequent clean leg preserves
+/// the earlier via move so Shove continues routing and commits without hitting the unmoved via.
+#[test]
+fn shove_vias_to_shove_backspace_preserves_prior_via_move() {
+    let mut h = routable();
+    let p = |x_nm, y_nm| Point { x_nm, y_nm };
+    let original = p(5_080_000, -7_920_000);
+    let rev = h.state().session.revision();
+    h.state_mut().run(pcbcraft_engine::ADD_VIA, &json!({"at": original, "expected_revision": rev}));
+    h.run();
+    let id = vias(&h)[0].id;
+    let before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+    let revision = h.state().session.revision();
+
+    let start = p(2_540_000, -7_620_000);
+    let mid = p(7_620_000, -7_620_000);
+    let clean_leg = p(10_160_000, -6_350_000);
+    let final_end = p(10_160_000, -8_890_000);
+
+    h.key_press(Key::X);
+    h.run();
+    right_click_route(&mut h, start);
+    click(&mut h, "Shove tracks and vias");
+    click_route(&mut h, start);
+    h.hover_at(at(&h, mid));
+    h.run_steps(200);
+    click_route(&mut h, mid);
+    h.run_steps(200);
+    let moved_at = {
+        let moves = h.state().views.active.board.tracks.displacements().1;
+        assert_eq!(moves.len(), 1, "leg 1 should shove the obstructing via");
+        assert_eq!(moves[0].via, id);
+        assert_ne!(moves[0].at, original);
+        moves[0].at
+    };
+
+    // Switch to Shove (tracks only), place a clean leg, then Backspace once.
+    right_click_route(&mut h, mid);
+    click(&mut h, "Shove tracks");
+    h.run();
+    h.hover_at(at(&h, clean_leg));
+    h.run_steps(200);
+    click_route(&mut h, clean_leg);
+    h.run_steps(200);
+    h.key_press(Key::Backspace);
+    h.run();
+    assert_eq!(
+        h.state().views.active.board.tracks.displacements().1,
+        &[pcbcraft_engine::board::route::ViaMove { via: id, at: moved_at }],
+        "Backspace after switching to Shove must keep the prior via move"
+    );
+
+    // Continue routing in Shove mode and finish atomically with the preserved via move.
+    h.hover_at(at(&h, final_end));
+    h.run_steps(200);
+    click_route(&mut h, final_end);
+    h.run_steps(200);
+    h.key_press(Key::Enter);
+    h.run_steps(200);
+    assert_eq!(h.state().message, None);
+    assert_eq!(h.state().session.revision(), revision + 1);
+    assert_eq!((vias(&h)[0].id, vias(&h)[0].at), (id, moved_at));
+
+    h.state_mut().run("edit.undo", &json!({}));
+    h.run();
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+}
+
+/// Switching from Shove to Walkaround after a three-segment prefix locks those pre-switch vertices
+/// against sub-width `slid_prefix` adjustment on an offset continuation, while post-switch legs
+/// still slide normally.
+#[test]
+fn mode_switch_locks_pre_switch_prefix_against_offset_continuation_slide() {
+    let mut h = routable();
+    assert!(h.state_mut().views.active.camera.set_snap_nm(100_000));
+    let p = |x_nm, y_nm| Point { x_nm, y_nm };
+    let y0 = -8_000_000;
+    let before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+    let revision = h.state().session.revision();
+
+    let v0 = p(0, y0);
+    let v1 = p(1_000_000, y0);
+    let v2 = p(2_000_000, y0 + 1_000_000);
+    let v3 = p(3_000_000, y0 + 1_000_000);
+    let expected_prefix = vec![v0, v1, v2, v3];
+
+    h.key_press(Key::X);
+    h.run();
+    right_click_route(&mut h, v0);
+    click(&mut h, "Shove tracks");
+    click_route(&mut h, v0);
+    for vertex in [v1, v2, v3] {
+        h.hover_at(at(&h, vertex));
+        h.run_steps(200);
+        click_route(&mut h, vertex);
+        h.run_steps(200);
+    }
+    assert_eq!(h.state().views.active.board.tracks.fixed_route_points().unwrap(), expected_prefix.as_slice());
+
+    // Switch to Walkaround and place an offset target (0.10 mm < 0.25 mm width).
+    right_click_route(&mut h, v3);
+    click(&mut h, "Walk around obstacles");
+    h.run();
+    let offset_target = p(5_000_000, y0 + 1_100_000);
+    h.hover_at(at(&h, offset_target));
+    h.run_steps(200);
+    click_route(&mut h, offset_target);
+    h.run_steps(200);
+    let after_offset = h.state().views.active.board.tracks.fixed_route_points().unwrap().to_vec();
+    assert_eq!(
+        &after_offset[..expected_prefix.len()],
+        expected_prefix.as_slice(),
+        "offset continuation after mode switch must not slide pre-switch vertices: {after_offset:?}"
+    );
+    assert_eq!(after_offset.last().copied(), Some(offset_target));
+
+    // Place a post-switch diagonal corner and offset continuation: that post-switch corner still slides.
+    let post_corner = p(6_000_000, y0 + 2_100_000);
+    h.hover_at(at(&h, post_corner));
+    h.run_steps(200);
+    click_route(&mut h, post_corner);
+    h.run_steps(200);
+    let post_offset = p(8_000_000, y0 + 2_200_000);
+    h.hover_at(at(&h, post_offset));
+    h.run_steps(200);
+    click_route(&mut h, post_offset);
+    h.run_steps(200);
+    let after_post = h.state().views.active.board.tracks.fixed_route_points().unwrap().to_vec();
+    assert_eq!(&after_post[..expected_prefix.len()], expected_prefix.as_slice());
+    assert!(after_post.contains(&p(6_100_000, y0 + 2_200_000)), "post-switch corner should still slide for a sub-width offset: {after_post:?}");
+
+    h.key_press(Key::Enter);
+    h.run_steps(200);
+    assert_eq!(h.state().message, None);
+    assert_eq!(h.state().session.revision(), revision + 1);
+    h.state_mut().run("edit.undo", &json!({}));
+    h.run();
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+}
+
+/// Pressing Backspace after a same-mode Shove slide cannot falsely match the pre-slide snapshot by
+/// vertex count alone: switching to Walkaround and pressing Finish must repair the slid prefix in
+/// Shove mode so the rail violated by the slid vertex is displaced atomically.
+#[test]
+fn same_mode_slide_then_backspace_and_walkaround_finish_repairs_slid_prefix() {
+    let mut h = routable();
+    assert!(h.state_mut().views.active.camera.set_snap_nm(100_000));
+    let p = |x_nm, y_nm| Point { x_nm, y_nm };
+    let y0 = -8_000_000;
+    let layer = layer_named(&h, "Top");
+    let rev = h.state().session.revision();
+    // Rail at y0 + 1.50 mm: clear of (1.0, y0 + 1.0) at 0.50 mm center distance,
+    // but closer than 0.45 mm (width 0.25 + clearance 0.20) to slid vertex (1.1, y0 + 1.1).
+    let rail_pts = [p(-1_000_000, y0 + 1_500_000), p(7_000_000, y0 + 1_500_000)];
+    h.state_mut().run(pcbcraft_engine::ADD_TRACKS, &json!({"layer": layer, "width_nm": 250_000, "points": rail_pts, "expected_revision": rev}));
+    h.run();
+    assert_eq!(h.state().message, None);
+    let rail = tracks(&h).into_iter().find(|t| t.start == rail_pts[0] && t.end == rail_pts[1]).unwrap();
+    let before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+    let revision = h.state().session.revision();
+
+    let v0 = p(0, y0);
+    let v1 = p(1_000_000, y0 + 1_000_000);
+    let v2 = p(5_000_000, y0 + 1_100_000);
+
+    h.key_press(Key::X);
+    h.run();
+    right_click_route(&mut h, v0);
+    click(&mut h, "Shove tracks");
+    click_route(&mut h, v0);
+    // Leg 1 to (1.0, y0 + 1.0): clear of the rail at y0 + 1.50 mm.
+    h.hover_at(at(&h, v1));
+    h.run_steps(200);
+    click_route(&mut h, v1);
+    h.run_steps(200);
+    assert_eq!(h.state().views.active.board.tracks.fixed_route_points().unwrap(), &[v0, v1]);
+    assert!(h.state().views.active.board.tracks.displacements().0.is_empty(), "pre-slide leg must not displace the rail");
+
+    // Leg 2 to (5.0, y0 + 1.1): slides v1 to (1.1, y0 + 1.1) and shoves the rail.
+    h.hover_at(at(&h, v2));
+    h.run_steps(200);
+    click_route(&mut h, v2);
+    h.run_steps(200);
+    let slid_head = p(1_100_000, y0 + 1_100_000);
+    assert_eq!(
+        h.state().views.active.board.tracks.fixed_route_points().unwrap(),
+        &[v0, slid_head, v2],
+        "same-mode extension should slide the prior vertex"
+    );
+    assert!(h.state().views.active.board.tracks.displacements().0.iter().any(|r| r.track == rail.id), "slid extension must displace the rail");
+
+    // Backspace pops only v2, leaving [v0, slid_head] — same vertex count as [v0, v1] but different geometry.
+    h.key_press(Key::Backspace);
+    h.run();
+    assert_eq!(h.state().views.active.board.tracks.fixed_route_points().unwrap(), &[v0, slid_head]);
+    assert!(
+        h.state().views.active.board.tracks.displacements().0.is_empty(),
+        "rollback past invalidated pre-slide snapshot must clear stale displacements and mark dirty"
+    );
+
+    // Switch to Walkaround and Finish: must run Shove head repair for [v0, slid_head] and displace the rail.
+    right_click_route(&mut h, slid_head);
+    click(&mut h, "Walk around obstacles");
+    h.run();
+    h.key_press(Key::Enter);
+    h.run_steps(200);
+    assert_eq!(h.state().message, None);
+    assert_eq!(h.state().session.revision(), revision + 1);
+    assert_ne!(tracks(&h).iter().find(|t| t.id == rail.id).unwrap(), &rail, "Finish must repair slid prefix and displace the rail");
+    assert!(tracks(&h).iter().any(|t| (t.start == v0 && t.end == slid_head) || (t.start == slid_head && t.end == v0)));
+
+    h.state_mut().run("edit.undo", &json!({}));
+    h.run();
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+}
+
+/// Increasing the track width mid-route after adopting a clear Shove prefix invalidates the
+/// narrower snapshot: Backspace back to the first boundary marks the widened prefix dirty so
+/// Enter repairs and displaces the adjacent rail instead of failing final validation.
+#[test]
+fn width_increase_then_backspace_repairs_shove_prefix_on_finish() {
+    for switch_first in [false, true] {
+        let mut h = routable();
+        let p = |x_nm, y_nm| Point { x_nm, y_nm };
+        let layer = layer_named(&h, "Top");
+        let rev = h.state().session.revision();
+        // Place a horizontal rail 0.50 mm below the route: at 0.25 mm width the 0.25 mm gap clears
+        // the 0.20 mm rule without displacement, while at 0.50 mm width the 0.125 mm gap needs shove.
+        let rail_pts = [p(-2_000_000, -6_850_000), p(12_000_000, -6_850_000)];
+        h.state_mut().run(pcbcraft_engine::ADD_TRACKS, &json!({"layer": layer, "width_nm": 250_000, "points": rail_pts, "expected_revision": rev}));
+        h.run();
+        assert_eq!(h.state().message, None);
+        let rail = tracks(&h).into_iter().find(|t| t.start == rail_pts[0] && t.end == rail_pts[1]).unwrap();
+        let before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+        let revision = h.state().session.revision();
+
+        // Keep the pickup well above the rail so widening the route never fails pickup clearance;
+        // at v1 the route sits 0.50 mm above the rail, clear at 0.25 mm width (0.25 mm gap) and
+        // needing shove at 0.50 mm width (0.125 mm gap < 0.20 mm rule).
+        let v0 = p(1_270_000, -5_080_000);
+        let v1 = p(1_270_000, -6_350_000);
+        let v2 = p(6_350_000, -6_350_000);
+
+        h.key_press(Key::X);
+        h.run();
+        right_click_route(&mut h, v0);
+        click(&mut h, "Shove tracks");
+        h.state_mut().views.active.board.tracks.width_nm = 250_000;
+        click_route(&mut h, v0);
+
+        // Step 1: adopt a 0.25 mm Shove prefix that needs no displacement.
+        h.hover_at(at(&h, v1));
+        h.run_steps(200);
+        click_route(&mut h, v1);
+        h.run_steps(200);
+        assert_eq!(h.state().views.active.board.tracks.fixed_route_points().unwrap(), &[v0, v1]);
+        assert!(h.state().views.active.board.tracks.displacements().0.is_empty(), "0.25 mm prefix should not displace the rail");
+
+        // Widen before adoption, or keep both adoptions clear and widen after the switch.
+        if !switch_first {
+            h.state_mut().views.active.board.tracks.select_width(500_000);
+        }
+        h.hover_at(at(&h, v2));
+        h.run_steps(200);
+        click_route(&mut h, v2);
+        h.run_steps(200);
+        assert_eq!(h.state().views.active.board.tracks.fixed_route_points().unwrap(), &[v0, v1, v2]);
+        if switch_first {
+            assert!(h.state().views.active.board.tracks.displacements().0.is_empty());
+            right_click_route(&mut h, v2);
+            click(&mut h, "Walk around obstacles");
+            h.run();
+            h.state_mut().views.active.board.tracks.select_width(500_000);
+        } else {
+            assert!(h.state().views.active.board.tracks.displacements().0.iter().any(|r| r.track == rail.id));
+        }
+
+        // Step 3: Backspace back to v1 and press Enter: Finish must repair the widened prefix and commit cleanly.
+        h.key_press(Key::Backspace);
+        h.run();
+        assert_eq!(h.state().views.active.board.tracks.fixed_route_points().unwrap(), &[v0, v1]);
+        h.key_press(Key::Enter);
+        h.run_steps(200);
+        assert_eq!(h.state().message, None);
+        assert_eq!(h.state().session.revision(), revision + 1);
+        assert_ne!(tracks(&h).iter().find(|t| t.id == rail.id).unwrap(), &rail, "widened prefix repair must displace the rail");
+        assert!(tracks(&h).iter().any(|t| t.width_nm == 500_000 && ((t.start == v0 && t.end == v1) || (t.start == v1 && t.end == v0))));
+
+        h.state_mut().run("edit.undo", &json!({}));
+        h.run();
+        assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+    }
+}
+
+/// Widening a uniform Shove prefix after switching to Walkaround marks the prefix dirty even
+/// without Backspace, so pressing Enter repairs it under the retained Shove policy and displaces
+/// the adjacent rail instead of submitting stale displacements.
+#[test]
+fn width_increase_after_mode_switch_repairs_shove_prefix_on_finish_without_backspace() {
+    let mut h = routable();
+    let p = |x_nm, y_nm| Point { x_nm, y_nm };
+    let layer = layer_named(&h, "Top");
+    let rev = h.state().session.revision();
+    let rail_pts = [p(-2_000_000, -6_850_000), p(12_000_000, -6_850_000)];
+    h.state_mut().run(pcbcraft_engine::ADD_TRACKS, &json!({"layer": layer, "width_nm": 250_000, "points": rail_pts, "expected_revision": rev}));
+    h.run();
+    assert_eq!(h.state().message, None);
+    let rail = tracks(&h).into_iter().find(|t| t.start == rail_pts[0] && t.end == rail_pts[1]).unwrap();
+    let before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+    let revision = h.state().session.revision();
+
+    let v0 = p(1_270_000, -5_080_000);
+    let v1 = p(1_270_000, -6_350_000);
+
+    h.key_press(Key::X);
+    h.run();
+    right_click_route(&mut h, v0);
+    click(&mut h, "Shove tracks");
+    h.state_mut().views.active.board.tracks.width_nm = 250_000;
+    click_route(&mut h, v0);
+
+    // Adopt a 0.25 mm Shove prefix that needs no displacement.
+    h.hover_at(at(&h, v1));
+    h.run_steps(200);
+    click_route(&mut h, v1);
+    h.run_steps(200);
+    assert_eq!(h.state().views.active.board.tracks.fixed_route_points().unwrap(), &[v0, v1]);
+    assert!(h.state().views.active.board.tracks.displacements().0.is_empty());
+
+    // Switch to Walkaround, widen to 0.50 mm, and press Enter directly without Backspace.
+    right_click_route(&mut h, v1);
+    click(&mut h, "Walk around obstacles");
+    h.run();
+    h.state_mut().views.active.board.tracks.select_width(500_000);
+    h.key_press(Key::Enter);
+    h.run_steps(200);
+    assert_eq!(h.state().message, None);
+    assert_eq!(h.state().session.revision(), revision + 1);
+    assert_ne!(tracks(&h).iter().find(|t| t.id == rail.id).unwrap(), &rail, "widened prefix repair must displace the rail");
+    assert!(tracks(&h).iter().any(|t| t.width_nm == 500_000 && ((t.start == v0 && t.end == v1) || (t.start == v1 && t.end == v0))));
+
+    h.state_mut().run("edit.undo", &json!({}));
+    h.run();
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
 }
 
 /// Check cross-probing and follow preferences across editors and a four-layer render without edits.

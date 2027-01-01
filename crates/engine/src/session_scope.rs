@@ -1,9 +1,9 @@
 //! Runtime authority for command dispatch. Project snapshots do not carry permission to edit.
 
 use crate::{
-    CANCEL_BOARD_SETUP_PREVIEW, CANCEL_UPDATE, CHECK_ASSEMBLY, CHECK_DESIGN, CommandError, EXPORT_ASSEMBLY, EXPORT_FABRICATION, EXPORT_TEST_POINTS,
-    INSPECT_JUNCTION, INSPECT_LAYER_GROUPS, INSPECT_PAD_OPENINGS, PREVIEW_ASSEMBLY_PROFILE, PREVIEW_BOARD_SETUP, PREVIEW_UPDATE, Session, annotation,
-    board, clipboard, clipboard_text, command, design_rules, erc,
+    CANCEL_BOARD_SETUP_PREVIEW, CANCEL_UPDATE, CHECK_ASSEMBLY, CHECK_DESIGN, CommandError, EXPORT_ASSEMBLY, EXPORT_FABRICATION,
+    EXPORT_STACKUP_IPC2581, EXPORT_TEST_POINTS, INSPECT_JUNCTION, INSPECT_LAYER_GROUPS, INSPECT_PAD_OPENINGS, PREVIEW_ASSEMBLY_PROFILE,
+    PREVIEW_BOARD_SETUP, PREVIEW_STACKUP_IPC2581, PREVIEW_UPDATE, Session, annotation, board, clipboard, clipboard_text, command, design_rules, erc,
     library::{check, sources},
     net_classes, netlist, nets, no_connect, parameters, part_groups, part_instances, sheet_split, sheets,
 };
@@ -69,6 +69,7 @@ impl Session {
 /// overlap check only measures drawings in the open snapshot, and sheet inspection only reads
 /// one sheet of it. The fabrication connectivity check only reads the package it is given.
 /// Library checks only report findings. Lifecycle lookup and inspection, and symbol definition reads, only read exact pinned or loaded content.
+/// IPC-2581 stack review only replaces the session-local setup preview; adopting it through `pcb.set_board_setup` is an edit.
 /// Relation listing and the reference feature catalog only resolve the open board's relations and native
 /// features; relation previews, Apply and Cancel stay edit-only because they hold or spend a review token.
 /// Applying annotation, splitting a sheet, cleaning up wires, loading or removing library
@@ -80,6 +81,7 @@ pub fn is_read_command(id: &str) -> bool {
         no_connect::CHECK
             | erc::RUN
             | erc::REPORT
+            | erc::power_tree::POWER_TREE
             | crate::schematic::overlaps::CHECK
             | clipboard_text::LABELS
             | clipboard_text::OUTLINE
@@ -107,6 +109,8 @@ pub fn is_read_command(id: &str) -> bool {
             | PREVIEW_BOARD_SETUP
             | CANCEL_BOARD_SETUP_PREVIEW
             | INSPECT_LAYER_GROUPS
+            | EXPORT_STACKUP_IPC2581
+            | PREVIEW_STACKUP_IPC2581
             | board::impedance::CALCULATE_IMPEDANCE
             | PREVIEW_ASSEMBLY_PROFILE
             | board::class_rules::ROUTE_RULES
@@ -116,19 +120,23 @@ pub fn is_read_command(id: &str) -> bool {
             | board::replication::MATCH_BLOCK_TARGETS
             | board::region::INSPECT_REGION
             | board::matching_objects::FIND_MATCHING
+            | board::connectivity_selection::RESOLVE
             | board::bus_selection::RESOLVE_BUS
             | board::via_nets::INSPECT_VIA_CONTACTS
             | board::power::TRACK_CAPACITY
+            | board::power::CURRENT_NECKS
             | board::power::VOLTAGE_DROP
             | board::power::VOLTAGE_DROP_CONTEXT
             | board::placement_forces::PLACEMENT_FORCES
             | board::placement_report::PLACEMENT_REPORT
             | board::statistics::STATISTICS
+            | board::swap_proposal::PROPOSE_SWAPS
             | board::mass::BOARD_MASS
             | board::model_states::INSPECT_MODEL_STATES
             | board::route_length::MEASURE_ROUTES
             | board::route_length::MEASURE_SIGNAL_PATH
             | board::impedance::ESTIMATE_IMPEDANCE
+            | board::impedance::SOLVE_ROUTED_NET
             | board::route::PLAN_ROUTE
             | board::route_quality::ROUTE_QUALITY
             | board::fill::INSPECT_FILL
@@ -139,6 +147,7 @@ pub fn is_read_command(id: &str) -> bool {
             | board::height::CHECK_HEIGHTS
             | board::drc::capability::CHECK_CAPABILITY
             | EXPORT_FABRICATION
+            | crate::EXPORT_TEST_POINT_PLOT
             | EXPORT_TEST_POINTS
             | INSPECT_PAD_OPENINGS
             | EXPORT_ASSEMBLY
@@ -146,6 +155,8 @@ pub fn is_read_command(id: &str) -> bool {
             | board::dxf::EXPORT_DXF
             | board::fabrication::drawing::EXPORT_FABRICATION_DRAWING
             | board::specctra::EXPORT_SPECCTRA_DSN
+            | board::easyeda_export::EXPORT_EASYEDA_PRO
+            | board::idf::EXPORT_IDF
             | board::fabrication::ipc2581::EXPORT_IPC2581
             | board::fabrication::review::connectivity::CHECK_CONNECTIVITY
             | crate::CHECK_OUTPUT_ORIGINS
@@ -159,7 +170,11 @@ pub fn is_read_command(id: &str) -> bool {
             | design_rules::INSPECT
             | design_rules::KINDS
             | crate::rule_set::EXPORT
+            | crate::rule_set::EXPORT_TEMPLATE
             | crate::rule_set::PREVIEW
+            | crate::rule_set::DIFF
+            | crate::rule_set::EXPORT_CSV
+            | crate::rule_set::PREVIEW_CSV
             | net_classes::RESOLVE
             | nets::INSPECT_CLASSES
             | nets::FIND_CLASS_CANDIDATES
@@ -167,6 +182,7 @@ pub fn is_read_command(id: &str) -> bool {
             | nets::SHEET_OVERVIEW
             | crate::page_references::LIST
             | crate::schematic_pdf::EXPORT_PDF
+            | crate::easyeda_export::EXPORT_SCHEMATIC
             | crate::net_labels::bus::INSPECT
             | crate::buses::INSPECT
             | crate::schematic::sheet_inspect::INSPECT_SHEET
@@ -194,11 +210,14 @@ pub fn is_read_command(id: &str) -> bool {
             | sources::GENERATE_SYMBOL_FROM_PIN_TABLE
             | sources::CHECK_LAND_PATTERN_DEVIATION
             | sources::GENERATE_LAND_PATTERN_FOOTPRINT
+            | sources::PREVIEW_BSDL
+            | sources::LAND_PATTERN_PRESETS
             | sources::PREVIEW_FOOTPRINT_REVISION
             | sources::PREVIEW_LOCAL_FOOTPRINT
             | sources::PREVIEW_LOCAL_SYMBOL
             | sources::PREPARE_PART_PUBLICATION
             | sources::PREPARE_PUBLICATION
+            | sources::PREPARE_CATEGORY_PUBLICATION
             | sources::PREPARE_MODEL_IMPORT
             | check::CHECK
             | sources::lifecycle::LOOKUP

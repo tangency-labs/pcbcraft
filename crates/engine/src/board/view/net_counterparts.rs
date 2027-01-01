@@ -51,12 +51,14 @@ impl BoardView<'_> {
             let graph = self.project.borrowed_electrical_connectivity();
             graph.nets.get(index).map(|_| graph.net_name(index))
         };
-        name.or_else(|| self.project.board_intent_memberships().names.remove(&index))
+        // A zone-only persistent net can have a synthetic membership even without via intent.
+        name.or_else(|| self.project.accepted_net_memberships().names.remove(&index))
     }
 
     /// Every name [`Self::net_membership_name`] can give a net of this board, sorted and without
     /// repeats: the board's own net names, as an imported board keeps them whether or not a pad
-    /// is on the net, the accepted or current schematic net names, and via intent names.
+    /// is on the net, the accepted or current schematic net names, and persistent membership
+    /// names, including via intent and zone-only nets.
     pub fn net_membership_names(self) -> Vec<String> {
         let mut names: BTreeSet<String> = self.project.board.local_nets.names().map(|(_, name)| name).collect();
         if let Some(baseline) = &self.project.board.baseline {
@@ -65,7 +67,7 @@ impl BoardView<'_> {
             let graph = self.project.borrowed_electrical_connectivity();
             names.extend((0..graph.nets.len()).map(|index| graph.net_name(index)));
         }
-        names.extend(self.project.board_intent_memberships().names.into_values());
+        names.extend(self.project.accepted_net_memberships().names.into_values());
         names.into_iter().collect()
     }
 

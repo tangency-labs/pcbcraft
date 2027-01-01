@@ -24,6 +24,11 @@ pub(crate) fn substrate(_regions: &[Region], _drills: BTreeSet<RoundDrill>, _slo
     Err(unavailable("build board substrate"))
 }
 
+/// Planar material cannot be extruded without a kernel.
+pub(crate) fn extrude(_regions: &crate::planar::Regions, _bottom: f64, _top: f64) -> Result<KernelBody> {
+    Err(unavailable("extrude planar material"))
+}
+
 pub(crate) fn cut_recesses(body: KernelBody, _recesses: &[Recess], _thickness_nm: i64) -> Result<KernelBody> {
     match body {}
 }
@@ -67,6 +72,7 @@ pub(crate) fn write_assembly(
 #[allow(dead_code)]
 pub(crate) struct Read {
     pub(crate) bodies: Vec<(String, KernelBody)>,
+    pub(crate) length_units: Vec<f64>,
     pub(crate) placements: Vec<(usize, [[f64; 4]; 4])>,
     pub(crate) refused: Vec<RefusedItem>,
 }

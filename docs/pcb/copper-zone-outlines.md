@@ -62,7 +62,15 @@ existing footprint movement policy.
 
 With a zone selected, **Properties** edits its net, copper layers, priority,
 clearance override, thermal gap, spoke width, connection style and
-[island removal](#island-removal). Lengths use the selected display units and accept explicit unit suffixes.
+[island removal](#island-removal). When a plane zone is tied to the Board
+Outline, **Properties** also shows its **Outline pullback** and a **Break
+outline tie** action. While tied, an accepted Board Outline edit regenerates the zone
+with the same pullback in the same undo step. An edit the zone cannot follow is
+[refused in full](reference-planes.md#generate-a-full-board-zone). Direct edits to the
+zone's outline or independent moves are refused until you break the tie. Breaking the
+tie is one undoable edit (`pcb.set_zone` with `outline_tie: null`), after which
+the zone behaves like an ordinary fixed polygon and future outline edits leave
+it unchanged. Lengths use the selected display units and accept explicit unit suffixes.
 Island area is shown in mm². Each committed change is one undoable transaction;
 the resulting fill is recalculated from the new saved intent.
 
@@ -105,6 +113,9 @@ zone lie edge to edge on the same net. Run DRC afterwards to check that the
 filled copper still connects the way you want.
 The outlines are stored in whole nanometres, so a corner made on a slanted edge
 can lie up to 1 nm beside that edge.
+For an outline-tied plane, **Split zone**, **Subtract shape from zone** and
+**Merge zones** require breaking the outline tie first; **Split zone by layer**
+and **Copy zone to layer** keep the outline tie on each resulting layer.
 
 The stored net UUID follows the existing registry's anchored continuation after
 a split. When an edit merges the zone's net into a fresh identity, or an
@@ -137,8 +148,10 @@ Curved closed Board Outlines, including curved cut-outs, are filled: each arc
 is replaced by chords that stay within 1 µm of the true curve, and fill keeps
 the board-edge clearance plus that 1 µm from the chords, so the clearance holds
 from the authored curve. For edge rules below 1 µm, including zero, the chords
-stay within 498 nm and the board material is inset by 500 nm before applying
-that clearance, so the approximation adds no stock outside the board.
+stay within 498 nm and fill keeps a further 500 nm from them, so the
+approximation adds no stock outside the board. That 500 nm is removed together
+with the clearance in one step, which keeps the pour outline in lines and arcs
+around round cut-outs.
 A cut-out is a void of the board, and fill keeps the same clearance around it.
 Before a curved-board pour becomes available, each retained island is checked
 against the original lines and circular arcs, including the edges of cut-outs
@@ -167,17 +180,76 @@ for fill and DRC; Gerber pour export refuses a curved board whose closed Board
 Outline drawings meet or cross because the Profile file keeps the individual
 loops.
 
+A [net class](../formats/net-classes.md) on the zone's net can ask for more room
+with `edge_clearance_nm`. Fill resolves the clearance for each net on its own:
+every zone keeps the larger of the board rule and the class rules of its own
+net from the Board Outline, its cut-outs and open paths. DRC holds each zone's
+copper to the same value and reports copper that lies nearer the board edge
+than the current value as a board-edge finding. An older pour that already
+keeps that distance is accepted. Refill the zones after changing the class rule
+or its assignment.
+
 Foreign and unknown copper is cleared by the larger applicable board, object
 class or zone minimum, with a 2 nm numerical reserve. Higher-priority zones are
 filled first; equal-priority foreign zones clear each other's authored outlines.
 Thermal connections use up to four board-axis spokes, retaining only spokes that
-reach the remaining material. Solid connects pads directly; None leaves gaps.
+reach the remaining material. Beyond its own pad's gap, a spoke ends where it enters
+another pad's thermal gap, so it leaves no stub there and does not connect to that
+pad. Inside its own pad's gap a spoke keeps its full width, also where the gap of a
+closely spaced pad overlaps it. A pad whose smaller gap lies wholly inside a
+neighbor's gap can therefore still be crossed by that neighbor's spoke.
+
+A spoke that ends at copper of another net or at the pour's edge is left out, so a pad
+with such a neighbor has fewer spokes and no dead-end stub. The minimum copper width
+below counts here: a spoke with only narrower copper beside its end is left out too.
+The stub stays only where it touches a track, via or pad of the zone's net that does
+not touch the pad itself, and it does not count as a spoke then. Only the copper right
+around the spoke's end decides. A spoke into a pocket that is wide enough for the
+minimum width stays and counts, even if the pocket has no other way out.
+
+Solid connects pads directly; None leaves gaps.
+
 A spoke counts toward its pad only when one unbroken piece of it touches the pad
 and reaches past the thermal gap into copper that survives minimum-area removal.
 A pad that one spoke reaches still joins the zone, and DRC reports it as
 `thermal_spokes` with the found and required counts. A pad that no spoke reaches
 gets no copper from the zone, and its airwire stays. Retired or ambiguous
 net identities produce no conductive fill and remain explicit findings.
+
+### Reading the 2D copper warnings
+
+Desktop and browser use the same canvas legend. It lists only warnings on
+shown pours. These marks describe **retained** material, not islands in the
+removal report. They do not change the pour, airwires, design checks or Gerbers.
+
+- **Plain copper** reaches the reference group for that net.
+- **Crosshatch — Floating copper**: no same-net pad or via is reachable,
+  even through other pours, tracks or arcs. A track stub alone is not an anchor.
+- **Diagonal stripes — Split / unanchored**: a pad or via is reachable but
+  the reference group is not. A net without a pad reference has no connected
+  group; its via-bearing groups are unanchored.
+- **Dots — Unknown connection**: missing or conflicting membership prevents
+  a reliable classification.
+
+The reference is the physical group with the most distinct same-net pad
+terminals across the board, including pads outside pours. Count each
+(footprint ID, pad number) once. Equal counts favor the group with the
+lexicographically first such pair. Only unambiguous groups can be references.
+This models connectivity, not a guarantee of ground or a return path.
+
+![Two views of the same split pour: plain, crosshatched and striped copper](retained-copper.svg)
+
+To see this example in either app, put two same-net pads on opposite sides
+of a board. Extend a solid zone beyond the board outline. Cut two parallel
+slots in its interior between the pads, running past both board edges. Keep
+unconnected islands and pour. The empty middle patch is crosshatched and
+one pad's patch is striped. Add a same-net zone overlapping all three outside
+the pads: after refill the warnings disappear, even though the middle patch
+still has no direct pad or via contact. Hide the layer or remove pours to hide
+its warnings. These display patterns follow the actual copper triangles, so
+holes and openings in a hatched pour stay empty.
+
+### Minimum copper width
 
 **Minimum copper width** in zone Properties (`min_width_nm`, 0.15 mm in a new zone) removes
 every part of the fill narrower than that width. Each island is shrunk by half
@@ -191,7 +263,13 @@ the narrow strips and near-folded corners that fabrication export refuses
 clearances only slightly closer together than the width, shrinking and growing
 would leave a thinner neck, or two ends that almost touch. The engine cuts such
 a place with a slot 0.1 mm wide, or as wide as the minimum width if that is less,
-so the copper there is either wide enough or clearly separated. An island with no
+so the copper there is either wide enough or clearly separated. Where copper only
+a few micrometres narrower than the width passes the corner of a clearance, with
+wider copper beyond the corner, shrinking and growing would leave two rounded ends
+meeting in a point a few micrometres from that corner, with edges too short or too
+close to write. The engine puts the copper back up to the corner when the rounded
+ends overlap at least as wide as a neck it keeps, so the corner stays as it was
+without the minimum width. An island with no
 part that wide is removed with reason
 `minimum_width`. Convex corners of the fill become arcs of half the width;
 wider copper and inside corners are unchanged. Thermal spokes are never drawn
@@ -539,6 +617,8 @@ boundaries and keeps the outline hatch on the surrounding material. Movement
 translates the exterior and holes together. To set or clear holes through MCP,
 pass the optional `holes` array to `pcb.add_zone` or `pcb.set_zone`. Each entry
 is a polygon in board coordinates. Pass an empty array to clear existing holes.
+Holes must lie strictly inside the exterior and must not cross or touch each
+other or the zone edge; an edit that breaks this is refused in those terms.
 
 ## Storage and limits
 
@@ -568,8 +648,12 @@ use the authored records. Fill and preview are derived in memory.
 
 A board allows 256 zones, 1,024 zone layers in total (each zone counts once per
 layer) and 8,192 total vertices, with 3–256 distinct bounded
-vertices per zone. Closure is implicit, area must be nonzero and edges must not
-self-intersect or touch. Priority is 0–1000. Clearance overrides, thermal gaps
+vertices per zone. Closure is implicit, the outline and each hole must enclose
+at least 1 µm², and edges must not self-intersect or touch. The 1 µm² minimum applies to
+outlines and holes an edit adds or changes: a board saved with smaller ones opens
+unchanged, so they can be corrected or deleted. KiCad import fills in a smaller hole,
+with a note in the report, and keeps the zone or keepout around it. Priority is 0–1000.
+Clearance overrides, thermal gaps
 and spoke widths are 10 µm–10 mm, and both island area limits are 0–1 m². Layer UUIDs
 must name copper on the owning board, up to 64 per zone, and net UUIDs must exist in its registry.
 Zone clipboard copying and duplication remain outside this slice; a selection

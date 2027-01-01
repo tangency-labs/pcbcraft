@@ -15,7 +15,7 @@ use crate::{
     hierarchy::PinEdge,
     library_graphics::{Fill, Geometry, Graphic},
     net_labels::Style,
-    schematic::{GRID_NM, Point, Shape, SymbolPlacement, TextAlign, WireEndpoint, fields::Layout, place},
+    schematic::{GRID_NM, PinOrientation, Point, Shape, SymbolPlacement, TextAlign, WireEndpoint, fields::Layout, place},
     sheets::{page::Page, template::Align},
 };
 
@@ -26,6 +26,11 @@ const STROKE_NM: i64 = 180_000;
 const LABEL_NM: i64 = GRID_NM;
 /// Line width of the cross over a part that is not fitted.
 const CROSS_NM: i64 = 3 * STROKE_NM;
+/// The tag printed after the reference of a part that is not fitted, so the state survives
+/// grayscale printing and reads without the cross.
+pub(crate) const DNP_TAG: &str = "DNP";
+/// Height of that tag beside the body when the reference is hidden.
+const DNP_TAG_NM: i64 = LABEL_NM * 4 / 5;
 /// Distance of the variant's note from the sheet border, clear of the frame's zone marks.
 const NOTE_INSET_NM: i64 = 8_000_000;
 /// Page references read smaller than the label they follow.
@@ -151,7 +156,9 @@ fn export_occurrences(project: &Project, records: &[crate::instances::SheetOccur
 
 /// Render the saved paper, frame and geometry with print colours. Project export supplies its
 /// occurrence's one-based page number and page count, and resolved link targets; addressed
-/// export keeps the editor frame values and draws no links.
+/// export keeps the editor frame values and draws no links. A title-block text too wide for its
+/// cell in the PDF font prints smaller, and past a minimum size is shortened with an ellipsis;
+/// the shortened text searches and copies as the whole value.
 ///
 /// With a variant, the frame, symbol fields and text notes resolve part references through that
 /// build's part values. Label and sheet pin names and power marker fields are net names, so they
@@ -181,7 +188,19 @@ fn draw_page(
             Align::Center => TextAlign::Middle,
             Align::Right => TextAlign::End,
         };
-        page.text(text.at, text.size_nm, 0, align, &text.text)?;
+        let fitted = text.fit(ellipsis(), |height, value, literal| page.printed_width(height, value, literal))?;
+        if fitted.shortened {
+            // Search and copy find the whole value: its visible characters when it has markup.
+            let actual: String = if pcbcraft_text::has_markup(&text.text) {
+                pcbcraft_text::runs(&text.text).iter().map(|run| run.text).collect()
+            } else {
+                text.text.clone()
+            };
+            let at = page.point(text.at);
+            page.pdf.text_standing_for(at, pt(fitted.size_nm), 0., align, &fitted.text, &actual)?;
+        } else {
+            page.text(text.at, fitted.size_nm, 0, align, &fitted.text)?;
+        }
     }
     // Drawings are annotations like text notes, so colour print uses the note/label ink. Only
     // sheets that have drawings switch ink, keeping other pages' ink stream unchanged.
@@ -208,6 +227,11 @@ fn draw_page(
     draw_texts(resolver, &mut page)?;
     draw_build(&mut page, paper, print, crossed)?;
     Ok(page.pdf)
+}
+
+/// The mark that ends a shortened title-block text: `…` when the PDF font draws it, else `...`.
+fn ellipsis() -> &'static str {
+    if crate::board::silkscreen::has_stroke_glyph('…') { "…" } else { "..." }
 }
 
 /// Draw buses as heavy lines and bus entries as plain diagonal strokes.
@@ -302,6 +326,20 @@ impl Drawing {
         self.literal_text_width(height, text)
     }
 
+    /// Measure `text` as [`Self::literal_text`] prints it when `literal` is set, else as
+    /// [`Self::text`] does: the widest of its printed lines, so line breaks and empty lines take
+    /// no room. Formatted text is measured whole, as its strokes are.
+    fn printed_width(&mut self, height: i64, text: &str, literal: bool) -> Result<i64, PdfError> {
+        if !literal && pcbcraft_text::has_markup(text) {
+            return self.text_width(height, text);
+        }
+        let mut widest = 0;
+        for line in text.lines() {
+            widest = widest.max(self.literal_text_width(height, line)?);
+        }
+        Ok(widest)
+    }
+
     /// Measure `text` as printed characters, without reading markup in it.
     fn literal_text_width(&mut self, height: i64, text: &str) -> Result<i64, PdfError> {
         Ok((self.pdf.text_width(pt(height), text)? / PT_PER_NM).ceil() as i64)
@@ -382,6 +420,11 @@ fn draw_wires(sheet: &Project, page: &mut Drawing) {
             }
         }
     }
+    for (pin, _) in sheet.pin_junctions() {
+        if let Some(&at) = ends.get(&pin) {
+            page.circle(at, GRID_NM / 5, Fill::Solid);
+        }
+    }
     for (id, at) in sheet.junctions() {
         if sheet.no_connect_ends.contains(&id) {
             page.no_connect(at);
@@ -427,8 +470,9 @@ fn draw_shapes(page: &mut Drawing, symbol: &SymbolPlacement, shapes: Vec<Shape>,
 /// With a `variant` the fields show its values, and references in them resolve through
 /// `resolver`, the sheet with that build's part values. A power marker's fields name its net, so
 /// it prints its authored fields, ignoring any variant override of the marker itself, and they
-/// resolve through the authored `sheet`, as net labels do. A part the build does not fit is
-/// crossed out; the result says whether this one was.
+/// resolve through the authored `sheet`, as net labels do. A part the build does not fit (in
+/// Base, one marked Do not populate) prints in a lighter ink, is crossed out in full ink and
+/// carries a `DNP` tag after its reference; the result says whether this one was.
 fn draw_symbol(
     sheet: &Project,
     resolver: &Project,
@@ -437,8 +481,42 @@ fn draw_symbol(
     variant: Option<&Variant>,
 ) -> Result<bool, PdfError> {
     let mut bounds = [symbol.position.y_nm; 2];
-    draw_shapes(page, symbol, sheet.symbol_graphics(symbol), &mut bounds)?;
-    let Some(base) = sheet.component(symbol) else { return Ok(false) };
+    let crossed =
+        sheet.component(symbol).is_some_and(|base| !variant.map_or(!base.metadata.attributes.do_not_populate, |variant| variant.fitted(base)));
+    if crossed {
+        page.pdf.dim(true);
+    }
+    let drawn = draw_shapes(page, symbol, sheet.symbol_graphics(symbol), &mut bounds);
+    let drawn = drawn.and_then(|()| draw_fields(sheet, resolver, page, symbol, variant, bounds));
+    if crossed {
+        page.pdf.dim(false);
+    }
+    let Some(tag) = drawn? else { return Ok(false) };
+    if crossed {
+        let [low, high] = body_bounds(symbol, &symbol.unit_definition().drawing);
+        page.path([low, high], CROSS_NM, false, Fill::None);
+        page.path([Point { x_nm: low.x_nm, y_nm: high.y_nm }, Point { x_nm: high.x_nm, y_nm: low.y_nm }], CROSS_NM, false, Fill::None);
+        draw_dnp_tag(page, symbol, tag)?;
+    }
+    Ok(crossed)
+}
+
+/// Where the `DNP` tag of a printed symbol goes: after its printed reference (anchor, height,
+/// page angle, alignment and printed width), or `None` when the reference is hidden.
+type ReferenceInk = Option<(Point, i64, u16, TextAlign, i64)>;
+
+/// Print the instance fields and no-connect marks of a placed symbol whose body is drawn, with
+/// `bounds` the vertical extent of that body. `Ok(None)` when the symbol has no part, else where
+/// its reference printed.
+fn draw_fields(
+    sheet: &Project,
+    resolver: &Project,
+    page: &mut Drawing,
+    symbol: &SymbolPlacement,
+    variant: Option<&Variant>,
+    bounds: [i64; 2],
+) -> Result<Option<ReferenceInk>, PdfError> {
+    let Some(base) = sheet.component(symbol) else { return Ok(None) };
     let power = symbol.definition.power_terminal().is_some();
     let part = match variant {
         Some(_) if power => Cow::Borrowed(base),
@@ -449,6 +527,7 @@ fn draw_symbol(
     let value = part.display_value();
     let fields = [("reference", "Reference", reference.as_str()), ("value", "Value", value.as_ref())];
     let names = if power { sheet } else { resolver };
+    let mut printed_reference = None;
     for (i, (id, name, value)) in
         fields.into_iter().chain(part.metadata.fields.iter().map(|(id, f)| (id.as_str(), f.name.as_str(), f.value.as_str()))).enumerate()
     {
@@ -474,6 +553,9 @@ fn draw_symbol(
                 layout.align,
             ),
         };
+        if i == 0 {
+            printed_reference = Some((anchor, layout.height_nm, layout.rotation, align, page.printed_width(layout.height_nm, &shown, false)?));
+        }
         page.text(anchor, layout.height_nm, layout.rotation, align, &shown)?;
     }
     for (terminal, at) in symbol.terminals().into_iter().zip(symbol.pins()) {
@@ -481,13 +563,32 @@ fn draw_symbol(
             page.no_connect(at);
         }
     }
-    let crossed = !variant.map_or(!base.metadata.attributes.do_not_populate, |variant| variant.fitted(base));
-    if crossed {
-        let [low, high] = body_bounds(symbol, &symbol.unit_definition().drawing);
-        page.path([low, high], CROSS_NM, false, Fill::None);
-        page.path([Point { x_nm: low.x_nm, y_nm: high.y_nm }, Point { x_nm: high.x_nm, y_nm: low.y_nm }], CROSS_NM, false, Fill::None);
-    }
-    Ok(crossed)
+    Ok(Some(printed_reference))
+}
+
+/// Print `DNP` slightly smaller than the reference, a gap past its end along its reading
+/// direction and at its angle. With the reference hidden, the tag sits upright beside the
+/// body's top right corner instead, so the state still prints in grayscale.
+fn draw_dnp_tag(page: &mut Drawing, symbol: &SymbolPlacement, reference: ReferenceInk) -> Result<(), PdfError> {
+    let (at, degrees) = match reference {
+        Some((anchor, height, degrees, align, width)) => {
+            let gap = height / 2;
+            let along = (match align {
+                TextAlign::Start => width + gap,
+                TextAlign::Middle => width / 2 + gap,
+                TextAlign::End => gap,
+            }) as f64;
+            // Page angles turn counterclockwise; sheet Y points down.
+            let (sin, cos) = f64::from(degrees).to_radians().sin_cos();
+            (Point { x_nm: anchor.x_nm + (along * cos).round() as i64, y_nm: anchor.y_nm - (along * sin).round() as i64 }, degrees)
+        }
+        None => {
+            let [low, high] = body_bounds(symbol, &symbol.unit_definition().drawing);
+            (Point { x_nm: high.x_nm + DNP_TAG_NM / 2, y_nm: low.y_nm - DNP_TAG_NM / 2 }, 0)
+        }
+    };
+    let height = reference.map_or(DNP_TAG_NM, |(_, height, ..)| height * 4 / 5);
+    page.literal_text(at, height, degrees, TextAlign::Start, DNP_TAG)
 }
 
 /// Name the printed variant, and explain the crosses on a page that has any, in the lower left
@@ -679,17 +780,27 @@ fn draw_labels(sheet: &Project, page: &mut Drawing, nav: Option<(&navigation::Na
         }
     }
     for label in sheet.hierarchical_labels() {
-        let (dx, align) = if label.direction.right() { (GRID_NM / 2, TextAlign::Start) } else { (-GRID_NM / 2, TextAlign::End) };
+        // A port can be turned independently of its electrical direction.
+        let rotation = (360 - label.orientation().degrees()) % 360;
+        let pose = |x: i64, y: i64| {
+            let (dx, dy) = match label.orientation() {
+                PinOrientation::Right => (x, y),
+                PinOrientation::Left => (-x, y),
+                PinOrientation::Up => (y, -x),
+                PinOrientation::Down => (y, x),
+            };
+            add(label.at, dx, dy)
+        };
+        let (degrees, align) = upright(i32::from(rotation), TextAlign::Start);
         let wing = GRID_NM / 4;
-        page.path([add(label.at, dx, -wing), label.at, add(label.at, dx, wing)], STROKE_NM, false, Fill::None);
-        page.text(add(label.at, dx + dx / 2, 0), LABEL_NM, 0, align, &sheet.resolved_net_name(&label.name))?;
-        // Cover the marker and the name on whichever side the direction puts it.
-        let width = page.text_width(LABEL_NM, &sheet.resolved_net_name(&label.name))?;
-        let end = dx + dx / 2 + dx.signum() * width;
+        page.path([pose(2 * wing, -wing), label.at, pose(2 * wing, wing)], STROKE_NM, false, Fill::None);
+        let name = sheet.resolved_net_name(&label.name);
+        page.text(pose(3 * wing, 0), LABEL_NM, degrees, align, &name)?;
+        let end = 3 * wing + page.text_width(LABEL_NM, &name)?;
         if let Some(destination) = nav.and_then(|(nav, _)| nav.net(WireEndpoint::Label(label.id))) {
-            page.link(add(label.at, 0, -LABEL_NM), add(label.at, end, LABEL_NM), destination);
+            page.link(pose(0, -LABEL_NM), pose(end, LABEL_NM), destination);
         }
-        refer(page, WireEndpoint::Label(label.id), add(label.at, end + dx.signum() * LABEL_NM / 2, 0), (0, align))?;
+        refer(page, WireEndpoint::Label(label.id), pose(end + LABEL_NM / 2, 0), (degrees, align))?;
     }
     for block in sheet.sheet_symbols() {
         let size = sheet.sheet_symbol_size(block);
