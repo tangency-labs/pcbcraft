@@ -107,7 +107,7 @@ impl Destination {
         let outcomes = publication::prepare(&opened.library, &opened.file_name, choices, source, &self.remembered, manifest)?;
         Ok(Checked {
             statuses: outcomes.iter().map(|(_, outcome)| Status::read(&outcome.inspect())).collect(),
-            overflow: publication::check_size(source, outcomes.iter().map(|(_, outcome)| outcome)).err(),
+            overflow: publication::check_size(source.size(), outcomes.iter().map(|(_, outcome)| outcome)).err(),
         })
     }
 }

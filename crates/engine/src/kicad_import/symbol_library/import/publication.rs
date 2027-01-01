@@ -177,13 +177,14 @@ pub fn prepare(
         .collect())
 }
 
-/// Whether the new symbols among `outcomes` fit into `destination` together, beside what it
-/// holds. A caller checks this before it publishes the first one; otherwise the import would
-/// stop fitting partway.
+/// Whether the new symbols among `outcomes` fit together into a library that already holds
+/// `used`, its number of files and of bytes ([`NativeSource::size`]). A caller checks this
+/// before it publishes the first one, against the library as read under its publication lock;
+/// otherwise the import could stop fitting partway.
 ///
 /// # Errors
 /// When they exceed [`MAX_SOURCE_BYTES`] or [`MAX_FILES`], with what they take and what is left.
-pub fn check_size<'a>(destination: &NativeSource, outcomes: impl IntoIterator<Item = &'a Outcome>) -> Result<(), String> {
+pub fn check_size<'a>(used: (usize, usize), outcomes: impl IntoIterator<Item = &'a Outcome>) -> Result<(), String> {
     let (mut files, mut bytes) = (0, 0);
     for outcome in outcomes {
         if let Outcome::New(prepared) = outcome {
@@ -191,7 +192,7 @@ pub fn check_size<'a>(destination: &NativeSource, outcomes: impl IntoIterator<It
             bytes += prepared.documents.values().map(String::len).sum::<usize>();
         }
     }
-    fits(destination.size(), (files, bytes), (MAX_FILES, MAX_SOURCE_BYTES))
+    fits(used, (files, bytes), (MAX_FILES, MAX_SOURCE_BYTES))
 }
 
 /// Whether `new` fits beside `used` within `limit`, each a number of files and of bytes.

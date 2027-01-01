@@ -960,7 +960,7 @@ impl PcbApp {
             let opened = open()?;
             let (destination, manifest) = kicad_import::open_destination(std::path::Path::new(&target.path), &target.library)?;
             let outcomes = publication::prepare(&opened.library, &opened.file_name, &choices, &destination, &remembered, &manifest)?;
-            publication::check_size(&destination, outcomes.iter().map(|(_, outcome)| outcome))?;
+            publication::check_size(destination.size(), outcomes.iter().map(|(_, outcome)| outcome))?;
             drop((opened, destination));
             Ok(publish_kicad_symbols(target, outcomes, send))
         })?;
@@ -1691,27 +1691,37 @@ fn collection_id(name: &str) -> String {
 /// Publish the new symbols of a prepared KiCad import into `target`, one after the other, and
 /// summarize every chosen symbol. They share one
 /// [`Batch`](pcbcraft_storage::library::publishing::Batch), so the library is read once and stays
-/// locked meanwhile. Each symbol's capture reaches the UI before it is written, so a stopped
-/// worker leaves it verifiable. A symbol whose write fails before it is visible is
-/// `not_written` and the next one is tried; one that may be visible without durable
-/// confirmation is `unconfirmed` and ends the import, leaving the rest `not_attempted`. A dry
-/// run writes nothing and reports the new symbols as `new`.
+/// locked meanwhile. When the library can't be opened, or the new symbols don't fit into it
+/// together any more, all of them are `not_written`. Each symbol's capture reaches the UI
+/// before it is written, so a stopped worker leaves it verifiable. A symbol whose write fails
+/// before it is visible is `not_written` and the next one is tried; one that may be visible
+/// without durable confirmation is `unconfirmed` and ends the import, leaving the rest
+/// `not_attempted`. A dry run writes nothing and reports the new symbols as `new`.
 #[cfg(not(target_arch = "wasm32"))]
 fn publish_kicad_symbols(
     target: KicadTarget,
     outcomes: Vec<(String, pcbcraft_engine::kicad_import::symbol_library::import::publication::Outcome)>,
     send: &mpsc::SyncSender<Event>,
 ) -> Completion {
-    use pcbcraft_engine::kicad_import::symbol_library::import::publication::Outcome;
+    use pcbcraft_engine::kicad_import::symbol_library::import::publication::{Outcome, check_size};
     use pcbcraft_storage::library::publishing::{Batch, Failure};
-    // Opened for the first new symbol; a library that can't be opened then refuses them all.
-    let mut batch = None;
+    // Only for a write with something new. Another publisher may have filled the library since
+    // the import was prepared, so the size is checked again now that it is locked.
+    let manifest = outcomes.iter().find_map(|(_, outcome)| match outcome {
+        Outcome::New(prepared) if !target.dry_run => Some(prepared.manifest()),
+        _ => None,
+    });
+    let mut batch = manifest.map(|manifest| {
+        let batch = Batch::open(std::path::Path::new(&target.path), manifest)?;
+        check_size(batch.size(), outcomes.iter().map(|(_, outcome)| outcome))?;
+        Ok::<_, String>(batch)
+    });
     let (mut symbols, mut written, mut unconfirmed, mut stopped) = (Vec::new(), false, None, false);
     for (name, outcome) in outcomes {
         let mut entry = outcome.inspect();
         entry["name"] = json!(name);
         if let Outcome::New(prepared) = outcome
-            && !target.dry_run
+            && let Some(opened) = &mut batch
         {
             let request = Request {
                 document: 0,
@@ -1724,7 +1734,6 @@ fn publish_kicad_symbols(
             if stopped {
                 entry["status"] = json!("not_attempted");
             } else {
-                let opened = batch.get_or_insert_with(|| Batch::open(std::path::Path::new(&target.path), request.prepared.manifest()));
                 let result = match opened {
                     Ok(batch) => batch.publish(&request.prepared),
                     Err(error) => Err(Failure::BeforeWrite(error.clone())),

@@ -148,6 +148,12 @@ impl Batch {
         Ok(Self { root: root.to_path_buf(), directory, manifest: manifest.to_owned(), library, documents, latest, _lock: lock })
     }
 
+    /// The number of documents in the locked library and their bytes, with the records published
+    /// so far. A caller whose records belong together checks them against this before the first.
+    pub fn size(&self) -> (usize, usize) {
+        (self.documents.len(), self.documents.values().map(String::len).sum())
+    }
+
     /// Publish one record as [`publish`] does. After [`Failure::BeforeWrite`] the batch can go
     /// on with another record; after [`Failure::Published`] drop it and verify that record.
     pub fn publish(&mut self, prepared: &impl Publication) -> Result<(), Failure> {

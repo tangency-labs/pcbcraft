@@ -1379,6 +1379,58 @@ fn kicad_request(app: &PcbApp, root: &std::path::Path, name: &str, published: bo
     }
 }
 
+/// Another publisher fills the library after an import was prepared, so that only the first of
+/// its two symbols still fits: neither is written, as if the import had been refused before.
+#[test]
+fn a_kicad_import_that_no_longer_fits_writes_nothing() {
+    use pcbcraft_engine::kicad_import::symbol_library::import::{KicadSymbolLibrary, publication};
+    use sources::{MAX_FILE_BYTES, MAX_SOURCE_BYTES};
+    let (app, temp) = fixture();
+    let root = temp.path().join("workshop");
+    let manifest = pcbcraft_storage::library::publishing::read_manifest(&root).unwrap();
+    let kicad = KicadSymbolLibrary::packed(KICAD_SYMBOLS).unwrap();
+    let choices = ["R_TEST", "R_TEST_1K"].map(|name| publication::Choice { name: name.into(), copy_as: None });
+    let before = pcbcraft_storage::library::load(&root).unwrap();
+    let outcomes = publication::prepare(&kicad, "bench.kicad_sym", &choices, &before, &Default::default(), &manifest).unwrap();
+    let texts = outcomes.iter().map(|(_, outcome)| match outcome {
+        publication::Outcome::New(prepared) => prepared.documents().values().next().unwrap().clone(),
+        _ => panic!("not new"),
+    });
+    let texts: Vec<String> = texts.collect();
+
+    // Valid symbols, padded so that exactly the first new symbol still fits.
+    let mut fill = MAX_SOURCE_BYTES - before.size().1 - texts[0].len();
+    for index in 0.. {
+        // The last two share the rest, so that neither is smaller than a symbol.
+        let size = if fill > 2 * MAX_FILE_BYTES { MAX_FILE_BYTES } else { fill.div_ceil(2).max(MAX_FILE_BYTES / 2) }.min(fill);
+        let mut text = texts[0].replacen("\"id\": \"r-test\"", &format!("\"id\": \"fill-{index}\""), 1);
+        text.push_str(&" ".repeat(size - text.len()));
+        std::fs::write(root.join(format!("symbols/fill-{index}-r1.json")), text).unwrap();
+        fill -= size;
+        if fill == 0 {
+            break;
+        }
+    }
+    let full = pcbcraft_storage::library::load(&root).unwrap();
+    assert!(full.problems().is_empty(), "{:?}", full.problems());
+    assert_eq!(full.size().1 + texts[0].len(), MAX_SOURCE_BYTES);
+
+    let path = root.to_str().unwrap().to_owned();
+    let generation = app.session.libraries().generation();
+    let target = KicadTarget { source: "workshop-source".into(), path, library: full.library().into(), generation, dry_run: false };
+    let (send, _events) = mpsc::sync_channel(8);
+    let Completion::KicadImported { symbols, refresh, unconfirmed, .. } = publish_kicad_symbols(target, outcomes, &send) else {
+        panic!("not an import")
+    };
+    for symbol in &symbols {
+        assert_eq!(symbol["status"], "not_written", "{symbol}");
+        assert!(symbol["reason"].as_str().unwrap().contains("The new symbols take"), "{symbol}");
+    }
+    assert_eq!(symbols.len(), 2);
+    assert!(refresh.is_none() && unconfirmed.is_none());
+    assert_eq!(pcbcraft_storage::library::load(&root).unwrap().size(), full.size());
+}
+
 /// While a symbol of an import is unconfirmed, another import, even a dry run, only verifies
 /// that symbol: it confirms the visible record without writing another, and other imports are
 /// refused first.

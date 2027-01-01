@@ -284,11 +284,11 @@ fn only_new_symbols_count_against_the_size() {
     let before = NativeSource::load(&documents).unwrap();
     assert_eq!(before.size(), (1, manifest.len()));
     let outcomes = prepare(&library, FILE, &choices, &before, &BTreeMap::new(), &manifest).unwrap();
-    assert_eq!(check_size(&before, outcomes.iter().map(|(_, outcome)| outcome)), Ok(()));
+    assert_eq!(check_size(before.size(), outcomes.iter().map(|(_, outcome)| outcome)), Ok(()));
     publish(&mut documents, &outcomes);
     let after = NativeSource::load(&documents).unwrap();
     assert_eq!(after.size(), (2, documents.values().map(String::len).sum()));
     let again = prepare(&library, FILE, &choices, &after, &BTreeMap::new(), &manifest).unwrap();
     assert!(matches!(again[0].1, Outcome::Available { .. }));
-    assert_eq!(check_size(&after, again.iter().map(|(_, outcome)| outcome)), Ok(()));
+    assert_eq!(check_size(after.size(), again.iter().map(|(_, outcome)| outcome)), Ok(()));
 }
