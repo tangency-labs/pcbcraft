@@ -11,6 +11,8 @@ pub(super) use form::parse_mdeg;
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) mod footprint_model;
 mod io;
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) mod kicad_import;
 pub(super) mod land_pattern;
 pub(super) mod pin_list;
 pub(super) mod pin_table;
@@ -2087,6 +2089,7 @@ impl PcbApp {
             "app.library_import_model" => self.import_library_model(ctx, params)?,
             "app.library_verify_model_import" => self.verify_model_import(ctx)?,
             "app.library_import_kicad_symbols" => self.import_kicad_symbols(ctx, params)?,
+            "app.library_open_kicad_import" => self.open_kicad_import(ctx, params["path"].as_str().map(std::path::PathBuf::from))?,
             _ => return Err("Unknown library command.".into()),
         }
         self.sync_library_bindings();

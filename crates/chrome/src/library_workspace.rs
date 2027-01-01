@@ -1007,6 +1007,14 @@ pub fn add_choices(ui: &mut Ui) -> (bool, bool) {
     (folder, bundle)
 }
 
+/// The formats **Share › Import** reads; `true` when **From KiCad…** was chosen. Its row is the
+/// live target `library:import:kicad`.
+pub fn import_choices(ui: &mut Ui) -> bool {
+    ui.set_min_width(Tokens::get().control_height * 8.0);
+    ui.spacing_mut().item_spacing.y = 0.0;
+    crate::MenuItem::new("From KiCad…").tool_icon(crate::workspace::ToolIcon::Symbol).named("library:import:kicad").show(ui)
+}
+
 /// Available provider choices for **Add connection +**, with no disabled placeholder rows.
 /// Each entry supplies `(label, handle)` so the menu row publishes a stable live MCP target.
 pub fn connection_choices(ui: &mut Ui, providers: &[(&str, &str)]) -> Option<usize> {

@@ -1299,7 +1299,7 @@ fn package_step_import_observes_draft_revision() {
     }
 }
 
-const KICAD_SYMBOLS: &str = include_str!("../../../../kicad/tests/fixtures/symbols-kicad10.kicad_sym");
+pub(in crate::library_editors) const KICAD_SYMBOLS: &str = include_str!("../../../../kicad/tests/fixtures/symbols-kicad10.kicad_sym");
 
 /// The KiCad symbol statuses of the last import, by symbol name.
 #[allow(clippy::unwrap_used)]

@@ -185,6 +185,10 @@ export interface CommandSignatures {
   /** Window command. */
   "app.library_open"(options: Record<string, never>): unknown;
   /** Window command. */
+  "app.library_open_kicad_import"(options: {
+    "path"?: string;
+  }): unknown;
+  /** Window command. */
   "app.library_pin_remap"(options: ({
     "document": string;
     "expected_revision": string;

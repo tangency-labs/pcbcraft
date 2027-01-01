@@ -257,3 +257,9 @@ for trash recovery and platform limits.
 to one bundle file that Add library can install, and is disabled for project
 pins. See the [source guide](native-library-sources.md) for the file, dependency
 report and browser download.
+
+**Share › Import › From KiCad…** (#338) opens a window on desktop that searches a
+KiCad symbol library, previews its symbols and imports chosen ones into a
+writable library; see
+[importing symbols from KiCad](kicad-symbol-libraries.md#importing-symbols-from-kicad).
+In the browser the tool is disabled.
