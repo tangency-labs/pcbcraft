@@ -1,6 +1,6 @@
 //! Token-local choices for the changes already reported by the board update planner.
 
-use super::{Baseline, NetState, Preview};
+use super::{Baseline, ComponentChange, NetState, Preview, relink};
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -31,17 +31,35 @@ impl Selection {
         let count = added_start + changes.added_nets.len() + changes.promoted_nets.len();
         let mut groups = Groups((0..count).collect());
         let mut parts = BTreeMap::new();
+        let mut relinked = BTreeSet::new();
         for (row, change) in changes.components.iter().enumerate() {
             let component = change.component();
+            if matches!(change, ComponentChange::Relinked { .. }) {
+                relinked.insert(component);
+            }
             if let Some(other) = parts.insert(component, row) {
                 groups.join(row, other);
             }
         }
         let before_nets: BTreeSet<_> = before.nets.iter().flat_map(|net| net.terminals.iter()).collect();
         let after_nets: BTreeSet<_> = after.nets.iter().flat_map(|net| net.terminals.iter()).collect();
+        // Compare in live ID space. A display-only replacement still shares one
+        // choice across both net rows, but either name works with either owner.
+        let added: BTreeMap<_, _> = changes.added_nets.iter().map(|net| (net.terminals.as_slice(), net)).collect();
+        let display_only: BTreeSet<_> = changes
+            .removed_nets
+            .iter()
+            .filter(|old| {
+                added
+                    .get(old.terminals.as_slice())
+                    .is_some_and(|new| old.names == new.names && old.origin == new.origin && old.display_name != new.display_name)
+            })
+            .map(|net| net.terminals.as_slice())
+            .collect();
         let mut terminals = BTreeMap::new();
         for (row, net) in changes.removed_nets.iter().chain(&changes.added_nets).enumerate() {
             let row = row + removed_start;
+            let rename = display_only.contains(net.terminals.as_slice());
             for key in &net.terminals {
                 if let Some(other) = terminals.insert(key, row) {
                     groups.join(row, other);
@@ -61,7 +79,11 @@ impl Selection {
                     // A removed singleton may stay with the new package, or an added
                     // one with the old package, if that pin still has multiple lands.
                     let opposite = if row < added_start { after } else { before };
-                    if has_terminal(before) != has_terminal(after)
+                    if relinked.contains(&key.component) && rename {
+                        continue;
+                    }
+                    if relinked.contains(&key.component)
+                        || has_terminal(before) != has_terminal(after)
                         || (net.terminals.len() == 1 && net.names.is_empty() && !multi_land(opposite))
                         || (multi_land(after) && !before_nets.contains(key))
                         || (multi_land(before) && !after_nets.contains(key))
@@ -165,6 +187,18 @@ impl Selection {
             }
         }
         next.format = format.into();
+        // The diff uses live addresses. A skipped link must keep its historical
+        // identity even when its component and net records otherwise compare equal.
+        let skipped = changes
+            .components
+            .iter()
+            .enumerate()
+            .filter_map(|(row, change)| match *change {
+                ComponentChange::Relinked { previous_part_instance, component } if !included(row) => Some((component, previous_part_instance)),
+                _ => None,
+            })
+            .collect();
+        relink::remap(&mut next, &skipped);
         Ok(Some(next))
     }
 }

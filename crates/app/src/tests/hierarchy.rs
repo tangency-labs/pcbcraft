@@ -77,6 +77,17 @@ fn name(h: &mut Harness<'_, PcbApp>, value: &str) {
     click(h, "OK");
 }
 
+/// Name a new hierarchical label in the form H opened, place it with a click on `canvas`, and
+/// close the form that repeated placement then opens for the next label.
+fn place_label(h: &mut Harness<'_, PcbApp>, canvas: &str, value: &str) {
+    name(h, value);
+    assert!(matches!(h.state().dialog, Dialog::None), "{:?}", h.state().dialog);
+    click(h, canvas);
+    h.key_press(Key::Escape);
+    h.run();
+    assert!(matches!(h.state().dialog, Dialog::None), "{:?}", h.state().dialog);
+}
+
 /// Send a complete pointer click at a model-derived position, with explicit timing frames.
 fn point_click(h: &mut Harness<'_, PcbApp>, point: egui::Pos2) {
     h.hover_at(point);
@@ -131,7 +142,6 @@ fn a_new_hierarchical_label_starts_without_a_name() {
     let before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
     h.key_press(Key::H);
     h.run();
-    click(&mut h, "Schematic canvas");
     assert!(matches!(h.state().dialog, Dialog::Hierarchy(_)));
     assert_eq!(h.get_by_label("Name").value().unwrap_or_default(), "");
     assert!(h.get_by_label("OK").accesskit_node().is_disabled());
@@ -150,8 +160,115 @@ fn a_new_hierarchical_label_starts_without_a_name() {
     h.run();
     click(&mut h, "OK");
     assert!(matches!(h.state().dialog, Dialog::None), "{:?}", h.state().dialog);
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+    click(&mut h, "Schematic canvas");
     let names: Vec<String> = h.state().session.project().unwrap().hierarchical_labels().iter().map(|label| label.name.clone()).collect();
     assert_eq!(names, ["SDA"]);
+}
+
+/// H opens the label form before anything follows the pointer, as L does. Enter starts the
+/// named preview without editing the document; R turns it; a click adds the label with that
+/// name, direction and facing at the clicked grid point as one undo step. Repeated placement
+/// then opens the form for the next label, keeping the direction (#2137).
+#[test]
+fn h_names_a_hierarchical_label_before_it_follows_the_pointer() {
+    let mut h = hierarchy_harness(1400.);
+    let before = h.state().session.snapshot().unwrap();
+    let revision = h.state().session.revision();
+    h.key_press(Key::H);
+    h.run();
+    assert!(matches!(h.state().dialog, Dialog::Hierarchy(_)), "{:?}", h.state().dialog);
+    assert!(h.state().views.active.schematic.tool.is_none());
+    let combo = h.get_by_role_and_label(egui::accesskit::Role::ComboBox, "Direction").rect().center();
+    same_frame_click(&mut h, combo);
+    let option = h.query_all_by_label("Output").last().unwrap().rect().center();
+    same_frame_click(&mut h, option);
+    assert!(matches!(h.state().dialog, Dialog::Hierarchy(_)), "{:?}", h.state().dialog);
+    h.get_by_label("Name").click();
+    h.run();
+    h.get_by_label("Name").type_text("RESET");
+    h.run();
+    h.key_press(Key::Enter);
+    h.run();
+    assert!(matches!(h.state().dialog, Dialog::None), "{:?}", h.state().dialog);
+    let preview = |h: &Harness<'_, PcbApp>| match &h.state().views.active.schematic.tool {
+        Some(Tool::Hierarchy { new_label: Some(label), .. }) => Some(label.clone()),
+        _ => None,
+    };
+    let label = preview(&h).expect("Enter starts the named preview");
+    assert_eq!((label.name.as_str(), label.direction), ("RESET", engine::Direction::Output));
+    assert_eq!(label.orientation, engine::default_orientation(engine::Direction::Output));
+    assert_eq!(h.state().session.revision(), revision);
+
+    let rect = h.get_by_label("Schematic canvas").rect();
+    let grid = pcbcraft_engine::schematic::GRID_NM;
+    let pos = h.state().views.active.camera.screen(Point { x_nm: 6 * grid, y_nm: -4 * grid }, rect);
+    h.hover_at(pos);
+    h.run();
+    h.key_press(Key::R);
+    h.run();
+    let turned = engine::turned_orientation(label.orientation);
+    assert_eq!(preview(&h).map(|label| label.orientation), Some(turned));
+    h.key_press_modifiers(Modifiers::SHIFT, Key::R);
+    h.run();
+    assert_eq!(preview(&h).map(|new| new.orientation), Some(label.orientation), "Shift+R turns the preview back");
+    h.key_press(Key::R);
+    h.run();
+    assert_eq!(preview(&h).map(|label| label.orientation), Some(turned));
+    assert_eq!(h.state().session.revision(), revision);
+
+    let at = h.state().views.active.camera.snap(pos, rect);
+    point_click(&mut h, pos);
+    h.run();
+    let labels = h.state().views.active.snapshot(&h.state().session).unwrap().hierarchical_labels().to_vec();
+    assert_eq!(labels.len(), 1);
+    assert_eq!((labels[0].name.as_str(), labels[0].direction, labels[0].at), ("RESET", engine::Direction::Output, at));
+    assert_eq!(labels[0].orientation(), turned);
+    match &h.state().dialog {
+        Dialog::Hierarchy(_) => {}
+        other => panic!("repeated placement reopens the form: {other:?}"),
+    }
+    assert_eq!(h.get_by_label("Name").value().unwrap_or_default(), "");
+    h.key_press(Key::Escape);
+    h.run();
+    assert!(matches!(h.state().dialog, Dialog::None), "{:?}", h.state().dialog);
+    assert!(h.state().views.active.schematic.tool.is_none());
+    h.state_mut().run("edit.undo", &Value::Null);
+    h.run();
+    crate::tests::assert_same_content(&before, &h.state().session.snapshot().unwrap());
+}
+
+/// Escape in the new label's form, or Escape while its preview follows the pointer, leaves the
+/// document untouched; a later canvas click places nothing.
+#[test]
+fn escape_leaves_a_new_hierarchical_label_unplaced() {
+    let mut h = hierarchy_harness(1400.);
+    let before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+    h.key_press(Key::H);
+    h.run();
+    h.get_by_label("Name").type_text("IRQ");
+    h.run();
+    h.key_press(Key::Escape);
+    h.run();
+    assert!(matches!(h.state().dialog, Dialog::None), "{:?}", h.state().dialog);
+    assert!(h.state().views.active.schematic.tool.is_none());
+
+    h.key_press(Key::H);
+    h.run();
+    h.get_by_label("Name").type_text("IRQ");
+    h.run();
+    h.key_press(Key::Enter);
+    h.run();
+    assert!(matches!(h.state().views.active.schematic.tool, Some(Tool::Hierarchy { new_label: Some(_), .. })));
+    let rect = h.get_by_label("Schematic canvas").rect();
+    h.hover_at(rect.center());
+    h.run();
+    h.key_press(Key::Escape);
+    h.run();
+    assert!(h.state().views.active.schematic.tool.is_none());
+    click(&mut h, "Schematic canvas");
+    assert!(matches!(h.state().dialog, Dialog::None), "{:?}", h.state().dialog);
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
 }
 
 /// The suggested child-sheet name and an existing label's name open selected, so typing
@@ -206,8 +323,7 @@ fn hierarchical_sheet_and_label_workflow() {
         assert_eq!(h.state().views.active.target(), Some(DocumentTarget::Sheet(child)));
         h.key_press(Key::H);
         h.run();
-        click(&mut h, "Schematic canvas");
-        name(&mut h, "ENABLE");
+        place_label(&mut h, "Schematic canvas", "ENABLE");
         assert_eq!(h.state().views.active.snapshot(&h.state().session).unwrap().hierarchical_labels()[0].name, "ENABLE");
         h.key_press_modifiers(Modifiers::ALT, Key::Backspace);
         h.run();
@@ -278,8 +394,7 @@ fn hierarchy_edits_stay_bound_to_their_split_pane() {
     assert_ne!(first, second);
     h.key_press(Key::H);
     h.run();
-    click(&mut h, &format!("Schematic canvas {}", second.0 + 1));
-    name(&mut h, "DATA");
+    place_label(&mut h, &format!("Schematic canvas {}", second.0 + 1), "DATA");
     let p = h.state().session.project().unwrap();
     assert_eq!(p.sheet_pins(&p.sheet_symbols()[0]).next().unwrap().label.name, "DATA");
     assert_eq!(h.state().views.view(first).unwrap().target(), Some(DocumentTarget::Sheet(parent)));
@@ -548,7 +663,6 @@ fn a_reopened_label_form_takes_its_direction_pick() {
     let direction = |h: &Harness<'_, PcbApp>| h.get_by_role_and_label(egui::accesskit::Role::ComboBox, "Direction").rect().center();
     h.key_press(Key::H);
     h.run();
-    click(&mut h, "Schematic canvas");
     let at = direction(&h);
     same_frame_click(&mut h, at);
     h.key_press(Key::Escape);
@@ -557,13 +671,12 @@ fn a_reopened_label_form_takes_its_direction_pick() {
     assert!(matches!(h.state().dialog, Dialog::None), "{:?}", h.state().dialog);
     h.key_press(Key::H);
     h.run();
-    click(&mut h, "Schematic canvas");
     let at = direction(&h);
     same_frame_click(&mut h, at);
     let option = h.query_all_by_label("Bidirectional").last().unwrap().rect().center();
     same_frame_click(&mut h, option);
     assert!(matches!(h.state().dialog, Dialog::Hierarchy(_)), "the pick closed the form: {:?}", h.state().dialog);
-    name(&mut h, "ENABLE");
+    place_label(&mut h, "Schematic canvas", "ENABLE");
     let project = h.state().views.active.snapshot(&h.state().session).unwrap();
     let label = &project.hierarchical_labels()[0];
     assert_eq!((label.name.as_str(), format!("{:?}", label.direction).as_str()), ("ENABLE", "Bidirectional"));
@@ -999,6 +1112,32 @@ fn r_x_and_y_turn_a_hovered_or_selected_hierarchical_label() {
     assert_eq!(label_pose(&h, id), (Down, "DATA".into(), engine::Direction::Input, origin));
 }
 
+/// Shift+R turns a hovered hierarchical label clockwise in one undo step, and the context menu's
+/// Rotate Clockwise does the same.
+#[test]
+fn shift_r_turns_a_hierarchical_label_clockwise() {
+    use pcbcraft_engine::schematic::PinOrientation::{Left, Right, Up};
+    let grid = pcbcraft_engine::schematic::GRID_NM;
+    let mut h = hierarchy_harness(1400.);
+    let revision = h.state().session.revision();
+    h.state_mut().run(engine::ADD_LABEL, &json!({"name":"DATA","direction":"input","x_nm":0,"y_nm":0,"expected_revision":revision}));
+    h.run();
+    let id = h.state().session.project().unwrap().hierarchical_labels()[0].id;
+    assert_eq!(label_pose(&h, id).0, Left);
+    let text = screen(&h, Point { x_nm: -2 * grid, y_nm: 0 });
+    h.hover_at(text);
+    h.run();
+    let revision = h.state().session.revision();
+    h.key_press_modifiers(Modifiers::SHIFT, Key::R);
+    h.run();
+    assert_eq!((label_pose(&h, id).0, h.state().session.revision()), (Up, revision + 1));
+    // Facing up, the label's name runs above its anchor.
+    let text = screen(&h, Point { x_nm: 0, y_nm: -2 * grid });
+    crate::tests::tool_modes::right_click(&mut h, text);
+    click(&mut h, "Rotate Clockwise");
+    assert_eq!(label_pose(&h, id).0, Right);
+}
+
 /// The sheet pin's label ID, position and edge on the open parent sheet.
 fn pin_pose(h: &Harness<'_, PcbApp>, pin: u64) -> (Point, pcbcraft_engine::hierarchy::PinEdge) {
     let project = h.state().session.project().unwrap();
@@ -1066,4 +1205,156 @@ fn x_and_y_move_a_sheet_pin_to_the_opposite_edge_and_r_explains() {
     h.key_press(Key::Y);
     h.run();
     assert_eq!(pin_pose(&h, pin), (Point { x_nm: 6 * grid, y_nm: 10 * grid }, PinEdge::Bottom));
+}
+
+/// Click at `at` while `modifiers` are held, then release them.
+fn click_with(h: &mut Harness<'_, PcbApp>, at: egui::Pos2, modifiers: Modifiers) {
+    h.event(egui::Event::ModifiersChanged(modifiers));
+    h.event(egui::Event::PointerMoved(at));
+    for pressed in [true, false] {
+        h.event(egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers });
+        h.run();
+    }
+    h.event(egui::Event::ModifiersChanged(Modifiers::NONE));
+    h.run();
+}
+
+/// A hierarchical label selected alone by Ctrl+click, so it is the item selection rather than
+/// the plain-click pick, takes R, X and Y with the pointer away as a plain-clicked one does, and
+/// the ribbon's Rotate and Mirror act on it. With a second label in the selection, R and X turn
+/// and mirror both labels as one group, each in one undo step.
+#[test]
+fn r_x_and_y_turn_a_hierarchical_label_selected_alone_by_ctrl_click() {
+    use pcbcraft_engine::schematic::PinOrientation::{Down, Left, Right, Up};
+    let grid = pcbcraft_engine::schematic::GRID_NM;
+    let mut h = hierarchy_harness(1400.);
+    for (name, y) in [("DATA", 0), ("CLK", 6 * grid)] {
+        let revision = h.state().session.revision();
+        h.state_mut().run(engine::ADD_LABEL, &json!({"name":name,"direction":"input","x_nm":0,"y_nm":y,"expected_revision":revision}));
+        h.run();
+    }
+    let ids: Vec<u64> = h.state().session.project().unwrap().hierarchical_labels().iter().map(|label| label.id).collect();
+    let (data, clk) = (ids[0], ids[1]);
+    let data_text = screen(&h, Point { x_nm: -2 * grid, y_nm: 0 });
+    click_with(&mut h, data_text, Modifiers::CTRL);
+    assert_eq!(h.state().views.active.schematic.selection.single_hierarchical_label(), Some(data));
+    assert_eq!(h.state().views.active.schematic.selected_hierarchy, None);
+    let away = screen(&h, Point { x_nm: 0, y_nm: 16 * grid });
+    h.hover_at(away);
+    h.run();
+    for (key, facing) in [(Key::R, Down), (Key::Y, Up), (Key::R, Left), (Key::X, Right)] {
+        h.key_press(key);
+        h.run();
+        assert_eq!(label_pose(&h, data), (facing, "DATA".into(), engine::Direction::Input, Point { x_nm: 0, y_nm: 0 }), "{key:?}");
+    }
+    assert_eq!(h.state().views.active.schematic.selection.single_hierarchical_label(), Some(data));
+    click(&mut h, "Rotate selected object");
+    assert_eq!(label_pose(&h, data).0, Up);
+    click(&mut h, "Mirror selected symbol top to bottom (Y)");
+    assert_eq!(label_pose(&h, data).0, Down);
+
+    // Facing down, the label's name runs below its anchor; Ctrl+click the other label to join it.
+    let at = screen(&h, Point { x_nm: -2 * grid, y_nm: 6 * grid });
+    click_with(&mut h, at, Modifiers::CTRL);
+    assert_eq!(h.state().views.active.schematic.selection.hierarchical_labels.len(), 2, "{:?}", h.state().views.active.schematic.selection);
+    h.hover_at(away);
+    h.run();
+    let before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+    // R turns both facings a quarter turn counterclockwise as one group.
+    h.key_press(Key::R);
+    h.run();
+    assert_eq!((label_pose(&h, data).0, label_pose(&h, clk).0), (Right, Down), "{:?}", h.state().message);
+    h.state_mut().run("edit.undo", &Value::Null);
+    h.run();
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before, "R on the group undoes in one step");
+    // X keeps the facing along the mirror line and swaps left for right.
+    h.hover_at(away);
+    h.run();
+    h.key_press(Key::X);
+    h.run();
+    assert_eq!((label_pose(&h, data).0, label_pose(&h, clk).0), (Down, Right), "{:?}", h.state().message);
+    h.state_mut().run("edit.undo", &Value::Null);
+    h.run();
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before, "X on the group undoes in one step");
+}
+
+/// G picks up one hierarchical label, clicked or only hovered, with its wire attached; a click
+/// places it as one undo step (#2145).
+#[test]
+fn g_picks_up_a_single_hierarchical_label_with_its_wire() {
+    use pcbcraft_engine::schematic::WireEndpoint;
+    let grid = pcbcraft_engine::schematic::GRID_NM;
+    for clicked in [true, false] {
+        let mut h = hierarchy_harness(1400.);
+        h.state_mut().browser.open = false;
+        h.state_mut().views.active.filters_open = false;
+        let revision = h.state().session.revision();
+        let label = json!({"name":"DATA","direction":"output","x_nm":0,"y_nm":0,"expected_revision":revision});
+        h.state_mut().run(engine::ADD_LABEL, &label);
+        let revision = h.state().session.revision();
+        let id = h.state().session.project().unwrap().hierarchical_labels()[0].id;
+        let wire = json!({"from":WireEndpoint::Label(id).inspect(),"to":{"x_nm":-8*grid,"y_nm":0},"bends":[],"expected_revision":revision});
+        h.state_mut().run(pcbcraft_engine::DRAW_WIRE, &wire);
+        h.run();
+        assert_eq!(h.state().message, None);
+        let before = h.state().session.snapshot().unwrap();
+        assert!(before.wires()[0].endpoints().contains(&WireEndpoint::Label(id)));
+        let text = screen(&h, Point { x_nm: 3 * grid, y_nm: 0 });
+        if clicked {
+            point_click(&mut h, text);
+            assert_eq!(h.state().views.active.schematic.selected_hierarchy, Some((crate::hierarchy::Kind::Label, id)));
+        }
+        h.hover_at(text);
+        h.run();
+        h.key_press(Key::G);
+        h.run();
+        assert!(
+            matches!(h.state().views.active.schematic.tool, Some(Tool::MoveItems { pickup: true, disconnect: false, .. })),
+            "clicked {clicked}: {:?}",
+            h.state().views.active.schematic.tool
+        );
+        let to = screen(&h, Point { x_nm: 3 * grid, y_nm: 4 * grid });
+        point_click(&mut h, to);
+        assert_eq!(h.state().message, None);
+        assert!(h.state().views.active.schematic.tool.is_none());
+        let after = h.state().session.snapshot().unwrap();
+        assert_eq!(after.hierarchical_labels()[0].at, Point { x_nm: 0, y_nm: 4 * grid });
+        assert!(after.wires().iter().any(|wire| wire.endpoints().contains(&WireEndpoint::Label(id))), "the wire stays attached");
+        h.state_mut().run("edit.undo", &Value::Null);
+        h.run();
+        assert_eq!(h.state().session.project().unwrap().hierarchical_labels()[0].at, Point { x_nm: 0, y_nm: 0 });
+    }
+}
+
+/// G picks up one sheet symbol and one selected net label the same way (#2145).
+#[test]
+fn g_picks_up_a_single_sheet_or_net_label() {
+    let grid = pcbcraft_engine::schematic::GRID_NM;
+    let mut h = movable_sheet(1400.);
+    let at = h.state().session.project().unwrap().sheet_symbols()[0].at;
+    let body = screen(&h, Point { x_nm: at.x_nm + 4 * grid, y_nm: at.y_nm + 4 * grid });
+    h.hover_at(body);
+    h.run();
+    h.key_press(Key::G);
+    h.run();
+    let to = screen(&h, Point { x_nm: at.x_nm + 4 * grid, y_nm: at.y_nm + 8 * grid });
+    point_click(&mut h, to);
+    assert_eq!(h.state().message, None);
+    assert_eq!(h.state().session.project().unwrap().sheet_symbols()[0].at, Point { y_nm: at.y_nm + 4 * grid, ..at });
+
+    let from = Point { x_nm: -12 * grid, y_nm: 0 };
+    let revision = h.state().session.revision();
+    let label = json!({"name":"SIG","style":"local","x_nm":from.x_nm,"y_nm":from.y_nm,"expected_revision":revision});
+    h.state_mut().run(pcbcraft_engine::net_labels::ADD, &label);
+    let id = h.state().session.project().unwrap().net_labels()[0].id;
+    h.state_mut().select(pcbcraft_engine::selection::Selection::one_net_label(id));
+    h.run();
+    h.hover_at(screen(&h, from));
+    h.run();
+    h.key_press(Key::G);
+    h.run();
+    let to = screen(&h, Point { y_nm: from.y_nm - 4 * grid, ..from });
+    point_click(&mut h, to);
+    assert_eq!(h.state().message, None);
+    assert_eq!(h.state().session.project().unwrap().net_labels()[0].at, Point { y_nm: from.y_nm - 4 * grid, ..from });
 }

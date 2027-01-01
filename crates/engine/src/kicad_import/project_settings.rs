@@ -57,14 +57,51 @@ pub fn apply_board_defaults(imported: &mut Imported, settings: &Value) -> Result
     scratch.open_snapshot(imported.project.clone());
     let params = rules::set_rules_params(target.board, scratch.revision(), Some(values));
     match scratch.apply(rules::SET_RULES, &params) {
-        Ok(_) => {
-            imported.project = scratch.snapshot().ok_or_else(|| CommandError::NotFound("imported project is missing".into()))?;
-        }
+        Ok(_) => {}
         Err(CommandError::InvalidParams(reason)) => imported.report.note(&format!("KiCad board defaults left out: {reason}")),
         Err(error) => return Err(error),
     }
+    apply_silkscreen_clearance(&mut scratch, target, &design_rules["min_silk_clearance"], &mut imported.report)?;
+    imported.project = scratch.snapshot().ok_or_else(|| CommandError::NotFound("imported project is missing".into()))?;
     imported.report.note("other KiCad project rules and settings left out");
     Ok(())
+}
+
+/// Set the board's silkscreen clearance from KiCad's `min_silk_clearance` in millimetres, keeping
+/// its other silkscreen settings. A file without the setting keeps the native clearance. A value
+/// that is not a number, is negative or is over the native limit is left out and reported.
+fn apply_silkscreen_clearance(
+    scratch: &mut Session,
+    target: crate::board::view::BoardTarget,
+    setting: &Value,
+    report: &mut super::Report,
+) -> Result<(), CommandError> {
+    if setting.is_null() {
+        return Ok(());
+    }
+    let Some(view) = scratch.project().and_then(|project| project.board_view(target)) else {
+        return Err(CommandError::NotFound("the imported board is missing".into()));
+    };
+    let current = view.silkscreen();
+    // Checked before rounding, so a tiny negative value or one just past the limit isn't taken as 0 or 10 mm.
+    let clearance = setting.as_f64().filter(|mm| (0. ..=10.).contains(mm)).map(|mm| (mm * 1_000_000.).round());
+    let Some(clearance) = clearance.map(|nm| nm as i64) else {
+        report.note(&format!("KiCad silkscreen clearance {setting} left out: expected a distance from 0 to 10 mm"));
+        return Ok(());
+    };
+    if clearance == current.pad_clearance_nm {
+        return Ok(());
+    }
+    let settings = crate::board::silkscreen::Settings { pad_clearance_nm: clearance, ..current };
+    let params = json!({"board":target.board,"settings":settings,"expected_revision":scratch.revision()});
+    match scratch.apply(crate::SET_SILKSCREEN, &params) {
+        Ok(_) => Ok(()),
+        Err(CommandError::InvalidParams(reason)) => {
+            report.note(&format!("KiCad silkscreen clearance {setting} mm left out: {reason}"));
+            Ok(())
+        }
+        Err(error) => Err(error),
+    }
 }
 
 /// Create the named net classes of a project that has no board to assign them on.
