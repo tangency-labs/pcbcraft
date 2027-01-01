@@ -173,6 +173,13 @@ class ReleaseRunnerTests(unittest.TestCase):
         self.assertIn("ubuntu:22.04", package)
         self.assertNotIn('"target/release/$program"', package)
 
+    def test_linux_package_runner_builds_one_crate_at_a_time(self):
+        package = jobs(WORKFLOW.with_name("desktop-preview.yml"))["package"]
+        setup = package.split("- name: Prepare persistent Linux package directory", 1)[1].split("\n      - ", 1)[0]
+        self.assertIn("if: runner.environment == 'self-hosted' && runner.name == 'pcbcraft-linux-packages'", setup)
+        self.assertIn('echo "CARGO_BUILD_JOBS=1" >> "$GITHUB_ENV"', setup)
+        self.assertEqual(package.count("CARGO_BUILD_JOBS="), 1)
+
     def test_only_self_hosted_mac_packages_tune_artifact_uploads(self):
         package = jobs(WORKFLOW.with_name("desktop-preview.yml"))["package"]
         setup = package.split("- name: Prepare persistent Mac build directory", 1)[1].split("\n      - ", 1)[0]

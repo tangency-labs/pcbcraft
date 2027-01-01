@@ -61,7 +61,8 @@ jobs:
           "$HOME/package-python/bin/python" -c 'import tomllib'
           echo "$HOME/package-python/bin" >> "$GITHUB_PATH"
           echo "CARGO_TARGET_DIR=$HOME/pcbcraft-target" >> "$GITHUB_ENV"
-          echo "CARGO_BUILD_JOBS=4" >> "$GITHUB_ENV"
+          # Compiling the engine and app together can exhaust the 10 GiB runner.
+          echo "CARGO_BUILD_JOBS=1" >> "$GITHUB_ENV"
       - name: Prepare persistent Mac build directory
         if: runner.os == 'macOS' && runner.environment == 'self-hosted'
         shell: bash
