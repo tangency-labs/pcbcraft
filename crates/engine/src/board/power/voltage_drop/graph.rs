@@ -925,17 +925,27 @@ impl<'a> BoardCopper<'a> {
     /// Build the board geometry and indexes once, with the board's current zone fill; refuses
     /// a board whose geometry is invalid.
     pub(crate) fn prepare(view: BoardView<'a>) -> Result<Self, CommandError> {
-        Self::prepare_with_fill(view, view.filled_zones().and_then(Result::ok))
+        Self::prepare_with_workers(view, crate::board::parallel::default_worker_count())
+    }
+
+    /// [`Self::prepare`] using at most `workers` native threads.
+    pub(crate) fn prepare_with_workers(view: BoardView<'a>, workers: usize) -> Result<Self, CommandError> {
+        Self::prepare_with_fill_and_workers(view, view.filled_zones().and_then(Result::ok), workers)
     }
 
     /// Build the board geometry and indexes once with the given zone `fill` in place of the
     /// board's current one, so a caller holding a captured fill (the design check) measures
-    /// against the same copper as its other checks. `None` means no completed fill: zones then
-    /// take part by their authored outlines. Refuses a board whose geometry is invalid.
-    pub(crate) fn prepare_with_fill(view: BoardView<'a>, fill: Option<std::sync::Arc<crate::board::fill::Fill>>) -> Result<Self, CommandError> {
+    /// against the same copper as its other checks, using at most `workers` native threads.
+    /// `None` means no completed fill: zones then take part by their authored outlines. Refuses
+    /// a board whose geometry is invalid.
+    pub(crate) fn prepare_with_fill_and_workers(
+        view: BoardView<'a>,
+        fill: Option<std::sync::Arc<crate::board::fill::Fill>>,
+        workers: usize,
+    ) -> Result<Self, CommandError> {
         #[cfg(test)]
         PREPARED.with(|count| count.set(count.get() + 1));
-        let geometry = BoardGeometry::try_with_arcs(view).map_err(CommandError::InvalidParams)?;
+        let geometry = BoardGeometry::try_with_arcs_with_workers(view, workers).map_err(CommandError::InvalidParams)?;
         let mut by_membership: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
         for (index, item) in geometry.items.iter().enumerate().filter(|(_, item)| !item.mechanical) {
             for &net in &item.intended_nets {

@@ -85,7 +85,7 @@ pub(crate) fn edits_schema() -> Value {
     json!({"type":"array","minItems":1,"maxItems":schematic::MAX_SYMBOLS,"items":{"type":"object","additionalProperties":false,"required":["component"],
         "properties":{"component":{"type":"string","pattern":"^component-[1-9][0-9]*$"},"reference":{"type":"string"},"value":{"type":"string"},
             "tolerance":{"type":"string","maxLength":2048},
-            "fields":{"type":"object","maxProperties":MAX_FIELDS,"additionalProperties":field},"alternates":alternates::schema(),"bom_parts":bom_parts::schema(),"footprint":footprint}}})
+            "fields":{"type":"object","description":format!("{}. Null removes a field.", schematic::fields::KEYS_DESCRIPTION),"maxProperties":MAX_FIELDS,"additionalProperties":field},"alternates":alternates::schema(),"bom_parts":bom_parts::schema(),"footprint":footprint}}})
 }
 
 /// Parse the bounded row list. Explicit nulls are refused where the schema has no null,

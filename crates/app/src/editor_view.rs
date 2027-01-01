@@ -571,7 +571,8 @@ pub(super) struct SchematicState {
     pub(super) whole_wire_drag: bool,
     pub(super) tool: Option<Tool>,
     pub(super) wire_draft: Draft,
-    pub(super) rotate_requested: bool,
+    /// A requested quarter turn of the hovered or selected symbol, field or group.
+    pub(super) rotate_requested: Option<pcbcraft_engine::schematic::QuarterTurn>,
     /// A requested screen-axis reflection of the hovered or selected symbol.
     pub(super) mirror_requested: Option<pcbcraft_engine::schematic::MirrorAxis>,
     pub(super) edit_requested: bool,
@@ -590,6 +591,24 @@ impl SchematicState {
     /// uses the group commands.
     pub(super) fn selected_bus(&self) -> Option<crate::bus::Item> {
         self.selection.single_bus().map(crate::bus::Item::Bus).or_else(|| self.selection.single_bus_entry().map(crate::bus::Item::Entry))
+    }
+
+    /// The sheet symbol, hierarchical label or sheet pin that is the whole item selection, if
+    /// one is, so the ribbon's Move picks it up as its own Move does.
+    pub(super) fn lone_hierarchy_selection(&self) -> Option<(crate::hierarchy::Kind, u64)> {
+        use crate::hierarchy::Kind;
+        self.selection
+            .single_sheet()
+            .map(|id| (Kind::Sheet, id))
+            .or_else(|| self.selection.single_hierarchical_label().map(|id| (Kind::Label, id)))
+            .or_else(|| self.selection.single_sheet_pin().map(|id| (Kind::SheetPin, id)))
+    }
+
+    /// The sheet symbol, hierarchical label or sheet pin that Rotate and Mirror act on: the one
+    /// picked by a plain click, otherwise the one that is the whole item selection after a box or
+    /// a Ctrl/Shift click, if either.
+    pub(super) fn hierarchy_target(&self) -> Option<(crate::hierarchy::Kind, u64)> {
+        self.selected_hierarchy.or_else(|| self.lone_hierarchy_selection())
     }
 }
 
@@ -2117,7 +2136,7 @@ impl EditorView {
         self.schematic.tool = None;
         self.schematic.wire_draft = Draft::default();
         self.schematic.preview_cache.clear();
-        self.schematic.rotate_requested = false;
+        self.schematic.rotate_requested = None;
         self.schematic.mirror_requested = None;
         self.schematic.edit_requested = false;
         self.schematic.text_edit = None;

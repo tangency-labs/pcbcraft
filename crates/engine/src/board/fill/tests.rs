@@ -834,6 +834,148 @@ fn drc_uses_current_fill_and_stricter_diagnostics_do_not_replace_it() {
     assert!(Arc::ptr_eq(&before, &v.filled_zones().unwrap().unwrap()));
 }
 
+/// Checks that cold zoned DRC forwards the worker budget and warm DRC reuses the cached fill.
+#[test]
+fn cold_zoned_drc_honors_requested_workers_and_reuses_fill() {
+    for workers in [1, 4] {
+        let session = fixture(Connection::Solid, 0);
+        let view = view(&session);
+        assert!(view.filled_zones().is_none(), "fixture must start with a cold fill cache");
+        super::FILL_WORKER_REQUEST.with(|last| last.set(None));
+        let rules = view.effective_rules().values;
+        let cold = view.check_design_with_workers(rules, workers);
+        assert_eq!(super::FILL_WORKER_REQUEST.with(std::cell::Cell::get), Some(workers));
+        let fill = view.filled_zones().unwrap().unwrap();
+        assert!(!fill.zones.is_empty());
+        super::FILL_WORKER_REQUEST.with(|last| last.set(None));
+        let warm = view.check_design_with_workers(rules, 1);
+        assert_eq!(super::FILL_WORKER_REQUEST.with(std::cell::Cell::get), None);
+        assert!(Arc::ptr_eq(&fill, &view.filled_zones().unwrap().unwrap()));
+        assert_eq!(serde_json::to_value(cold).unwrap(), serde_json::to_value(warm).unwrap());
+    }
+}
+
+/// Cold fill payloads produced with 1 vs multiple workers encode identical comparison bytes,
+/// including removed islands, contacts and copper connectivity, and diverge when fill changes.
+#[test]
+fn cold_fill_comparison_bytes_match_across_worker_counts() {
+    use crate::persistence::{decode_packed, encode_packed};
+
+    let mut session = two_islands(true);
+    let target = view(&session).target;
+    let packed = encode_packed(session.snapshot().unwrap()).unwrap();
+    let cold_fill = |workers: usize| {
+        let project = decode_packed(&packed).unwrap().project;
+        let board = project.board_view(target).unwrap();
+        assert!(board.filled_zones().is_none(), "decoded project must start with a cold fill cache");
+        super::FILL_WORKER_REQUEST.with(|last| last.set(None));
+        let fill = board.fill_for_check_with_workers(workers).unwrap();
+        assert_eq!(super::FILL_WORKER_REQUEST.with(std::cell::Cell::get), Some(workers));
+        fill
+    };
+    let single = cold_fill(1);
+    assert_eq!(single.zones[0].islands.len(), 1);
+    assert_eq!(single.zones[0].dropped, 1);
+    let single_bytes = single.comparison_bytes().unwrap();
+    assert!(!single_bytes.is_empty());
+    for workers in [2, 4] {
+        let multi = cold_fill(workers);
+        assert_eq!(multi.comparison_bytes().unwrap(), single_bytes, "fill comparison bytes diverged for workers={workers}");
+    }
+
+    let zone = view(&session).zones()[0].clone();
+    let options = Options { remove_unconnected_islands: false, ..zone.options };
+    session.apply(super::super::zones::SET_ZONE, &json!({"zone":zone.id,"options":options,"expected_revision":session.revision()})).unwrap();
+    let kept = view(&session).fill_for_check_with_workers(1).unwrap();
+    assert_eq!(kept.zones[0].islands.len(), 2);
+    assert_ne!(kept.comparison_bytes().unwrap(), single_bytes);
+}
+
+/// Peer zones stay strictly sequential on the calling thread when `workers == 1` (both in
+/// direct cold fill and cold zoned DRC), avoid nested worker multiplication when peers run
+/// in parallel, and produce identical comparison bytes and DRC JSON across worker counts.
+#[test]
+fn peer_zones_cold_fill_honors_worker_budget_and_matches_bytes() {
+    use crate::persistence::{decode_packed, encode_packed};
+
+    let mut session = fixture(Connection::Solid, 0);
+    let (target, layer, net) = {
+        let v = view(&session);
+        (v.target, v.zones()[0].layers[0], v.zones()[0].net)
+    };
+    let other = obstacles(view(&session), &BoardGeometry::new(view(&session)))
+        .unwrap()
+        .into_iter()
+        .find(|o| o.pad && o.net.is_some() && o.net != Some(net))
+        .unwrap();
+    let other_target = view(&session).net_class_target_for_copper(&other.object.name).unwrap().unwrap();
+    let points =
+        [[8_000_000, 5_000_000], [16_000_000, 5_000_000], [16_000_000, 15_000_000], [8_000_000, 15_000_000]].map(|[x_nm, y_nm]| Point { x_nm, y_nm });
+    let options = Options { connection: Connection::Solid, remove_unconnected_islands: false, ..Options::default() };
+    session
+        .apply(ADD_ZONE, &json!({"target":other_target,"layer":layer,"points":points,"options":options,"expected_revision":session.revision()}))
+        .unwrap();
+    let packed = encode_packed(session.snapshot().unwrap()).unwrap();
+
+    let run_cold_fill = |workers: usize| {
+        let project = decode_packed(&packed).unwrap().project;
+        let board = project.board_view(target).unwrap();
+        assert!(board.filled_zones().is_none(), "decoded project must start with a cold fill cache");
+        super::FILL_WORKER_REQUEST.with(|last| last.set(None));
+        super::FILL_BATCH_TRACE.with(|last| last.set(None));
+        let fill = board.fill_for_check_with_workers(workers).unwrap();
+        assert_eq!(super::FILL_WORKER_REQUEST.with(std::cell::Cell::get), Some(workers));
+        let trace = super::FILL_BATCH_TRACE.with(std::cell::Cell::get).expect("fill batch trace recorded");
+        (fill, trace)
+    };
+
+    let (single, single_trace) = run_cold_fill(1);
+    assert_eq!(single.zones.len(), 2);
+    assert_eq!(single_trace.max_zone_group, 1, "workers=1 must not group peer zones for parallel dispatch");
+    assert_eq!(single_trace.off_thread_zones, 0, "workers=1 must run every zone on the calling thread");
+    assert_eq!(single_trace.max_inner_workers, 1);
+    let single_bytes = single.comparison_bytes().unwrap();
+
+    for workers in [2, 4, 100] {
+        let (multi, multi_trace) = run_cold_fill(workers);
+        assert_eq!(multi.comparison_bytes().unwrap(), single_bytes, "peer-zone fill bytes diverged for workers={workers}");
+        let expected_group = if super::batch::active_workers(workers, 2) > 1 { 2 } else { 1 };
+        assert_eq!(multi_trace.max_zone_group, expected_group, "unexpected peer-zone batching for workers={workers}");
+        if multi_trace.max_zone_group > 1 {
+            assert_eq!(multi_trace.max_inner_workers, 1, "parallel peer zones must not multiply inner workers");
+        } else {
+            assert_eq!(multi_trace.off_thread_zones, 0, "singleton peer-zone fallback must run on the calling thread");
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    super::batch::with_unavailable_pool(|| {
+        for workers in [2, 4, 100] {
+            assert_eq!(super::batch::active_workers(workers, 2), 1);
+            let (fallback, fallback_trace) = run_cold_fill(workers);
+            assert_eq!(fallback.comparison_bytes().unwrap(), single_bytes, "unavailable-pool fill bytes diverged for workers={workers}");
+            assert_eq!(fallback_trace.max_zone_group, 1, "unavailable pool must fall back to singleton groups for workers={workers}");
+            assert_eq!(fallback_trace.off_thread_zones, 0, "unavailable pool must not run zones off-thread for workers={workers}");
+        }
+    });
+
+    let run_cold_drc = |workers: usize| {
+        let project = decode_packed(&packed).unwrap().project;
+        let board = project.board_view(target).unwrap();
+        assert!(board.filled_zones().is_none());
+        super::FILL_BATCH_TRACE.with(|last| last.set(None));
+        let report = board.check_design_with_workers(board.effective_rules().values, workers);
+        let trace = super::FILL_BATCH_TRACE.with(std::cell::Cell::get).expect("DRC cold fill batch trace recorded");
+        (serde_json::to_value(report).unwrap(), trace)
+    };
+    let (drc_1, drc_1_trace) = run_cold_drc(1);
+    assert_eq!(drc_1_trace.max_zone_group, 1);
+    assert_eq!(drc_1_trace.off_thread_zones, 0);
+    assert_eq!(drc_1_trace.max_inner_workers, 1);
+    let (drc_4, _) = run_cold_drc(4);
+    assert_eq!(drc_4, drc_1);
+}
+
 #[test]
 fn peer_zones_reserve_both_outlines_and_publish_in_id_order() {
     let mut session = fixture(Connection::Solid, 0);

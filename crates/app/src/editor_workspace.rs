@@ -950,11 +950,18 @@ impl EditorViews {
                 .is_some_and(|pane| pane.views().contains(&id))
     }
 
-    /// Project an Update PCB row's part instances. The schematic side remains useful before
-    /// placement, or the PCB side alone when a placed part is pending removal.
-    pub(super) fn probe_update_parts(&mut self, source: ViewId, board: BoardTarget, parts: &BTreeSet<u64>, session: &Session) {
+    /// Project an Update PCB row's schematic and physical part instances separately, so a
+    /// pre-Apply relink highlights the live schematic symbol beside its prior PCB footprint.
+    pub(super) fn probe_update_parts(
+        &mut self,
+        source: ViewId,
+        board: BoardTarget,
+        schematic_parts: &BTreeSet<u64>,
+        board_parts: &BTreeSet<u64>,
+        session: &Session,
+    ) {
         let Some(view) = session.project().and_then(|project| project.board_view(board)) else { return };
-        self.show_report_probe(source, board, parts, view.footprints_for_parts(parts), view, session, None);
+        self.show_report_probe(source, board, schematic_parts, view.footprints_for_parts(board_parts), view, session, None);
     }
 
     /// Project a current finding. The marker, not the owning placement, locates the fault. The
@@ -2343,11 +2350,15 @@ impl PcbApp {
         let mut reference_focus = None;
         #[cfg(not(target_arch = "wasm32"))]
         let mut compare_focus = None;
+        let mut fold_relayout = false;
         if board && board_panel.is_some() {
             use crate::workspace_panels::POURS;
             use pcbcraft_chrome::workspace::panels::Position;
             // Respect the same window-edge vs focused-pane preference as the other cards.
             let drc = &mut self.views.active.board.drc;
+            let previous_card = drc.rect;
+            let same_canvas = drc.canvas == panel_canvas;
+            let folded_last_pass = drc.manual_fold;
             drc.canvas = panel_canvas;
             let below_cards = |mut canvas: Rect, side: Position| {
                 let bottom = slot_panels
@@ -2396,7 +2407,7 @@ impl PcbApp {
             }
             let has_zones =
                 self.session.project().and_then(|project| target.and_then(|t| project.board_view(t))).is_some_and(|board| !board.zones().is_empty());
-            let drc_action = {
+            let action = {
                 let board_state = &mut self.views.active.board;
                 let pour_islands = crate::board_drc::PourIslandWarnings {
                     has_zones,
@@ -2410,7 +2421,16 @@ impl PcbApp {
                 };
                 board_state.drc.show(ui, drc_area, &self.session, target, self.preferences.units, view, pour_islands)
             };
-            match drc_action {
+            let drc = &self.views.active.board.drc;
+            // A manual fold can change a side card's natural height (on the next pass for
+            // bulk buttons below the list). Keep the new Fit area, not a new camera position.
+            fold_relayout = (drc.manual_fold || folded_last_pass)
+                && matches!(action, crate::board_drc::Action::None)
+                && same_canvas
+                && previous_card.min == drc.rect.min
+                && previous_card.right() == drc.rect.right()
+                && previous_card.bottom() != drc.rect.bottom();
+            match action {
                 crate::board_drc::Action::Focus { at, board, index } => {
                     self.focus_drc_finding(at, board, index);
                     self.repaint_editors(ui.ctx());
@@ -2671,6 +2691,7 @@ impl PcbApp {
                         let settled = view.camera.set_uncovered(canvas, uncovered);
                         // Reframe only when layout changes; ordinary pan and zoom stay under user control.
                         if changed
+                            && !fold_relayout
                             && !pending
                             && drc.follows_layout()
                             && uncovered.is_positive()
@@ -3109,7 +3130,7 @@ mod tests {
         let peer = views.open_beside(schematic).unwrap();
         let pcb = views.open_beside(peer).unwrap();
         views.switch_workspace(pcb, Workspace::Board, &session);
-        views.probe_update_parts(schematic, board, &part_numbers, &session);
+        views.probe_update_parts(schematic, board, &part_numbers, &part_numbers, &session);
         let report = views.report_probe.as_ref().unwrap();
         assert_eq!(report.symbols_visited, UNITS);
         let (_, symbol_set) = &report.schematic[&project.sheet_target()];

@@ -158,7 +158,7 @@ pub fn merge(base: &Documents, ours: &Documents, theirs: &Documents, prefer: Opt
         }
     }
     drop_linked_models(&merged, &mut documents);
-    let restored = restore_definitions(&mut merged, [&our_json, &their_json]);
+    restore_definitions(&mut merged, [&our_json, &their_json]);
     if let Some(entry) = merged.get_mut(ENTRY_POINT) {
         entry["numeric_id_high_water"] = json!(our_last + (their_last - from));
         designators(entry, &our_json, prefer, &mut merger);
@@ -199,13 +199,17 @@ pub fn merge(base: &Documents, ours: &Documents, theirs: &Documents, prefer: Opt
     let fits = |error| format!("The merged project does not fit together: {error}");
     let mut mixed = mixed_formats(&our_json, &their_json);
     // The project header also states what other documents hold, so it can need another format while
-    // both copies have the same one: it may claim the dropped setup document, or current and rise
-    // targets that were on board-owned nets and that the copies cleared between them.
+    // both copies have the same one: it may claim the dropped setup document, current and rise
+    // targets that were on board-owned nets and that the copies cleared between them, or assets
+    // retained only by substitutions. With Embed and variants, even unchanged variant files can
+    // need a new header if board or local-library footprints stop packaging the same STEP bytes.
     let instances_changed = mixed.iter().any(|path| path == "instances.json" || path.ends_with("/instances.json"));
-    if (setup_dropped || instances_changed) && !mixed.iter().any(|path| path == ENTRY_POINT) {
+    let variants_changed = mixed.iter().any(|path| path.starts_with("variants/"));
+    let variant_storage = merged.get(ENTRY_POINT).is_some_and(|entry| !entry["model_storage"].is_null() && !entry["assembly_variants"].is_null());
+    if (setup_dropped || instances_changed || variants_changed || variant_storage) && !mixed.iter().any(|path| path == ENTRY_POINT) {
         mixed.push(ENTRY_POINT.to_owned());
     }
-    let mut project = open_merged(&mut documents, &restored, &mixed, owns_comments).map_err(fits)?;
+    let mut project = open_merged(&mut documents, &mixed, owns_comments).map_err(fits)?;
     // Either copy's claim on the `comments` folder stays, also when no comment is left. A format
     // that was only tried to open the project, such as `/79`, adds no claim of its own.
     if project.owns_comments != owns_comments {
@@ -240,10 +244,8 @@ const LIBRARY_KINDS: &[&str] = &["symbols", "footprints", "parts", "categories",
 /// Keep a pinned library file that one copy dropped with its last use while the other copy started
 /// to use it, with everything it pins in turn: a part's category, footprints and models, say.
 /// Files are restored from either copy until every name the merged documents pin is present or
-/// found in neither. A file that no merged record names stays dropped. Returns the restored paths;
-/// some can be unused, restored under the wrong kind.
-fn restore_definitions(merged: &mut Parsed, sides: [&Parsed; 2]) -> BTreeSet<String> {
-    let mut restored = BTreeSet::new();
+/// found in neither. A file that no merged record names stays dropped.
+fn restore_definitions(merged: &mut Parsed, sides: [&Parsed; 2]) {
     let mut used = BTreeSet::new();
     merged.values().for_each(|document| collect_definitions(document, &mut used));
     let mut pending: Vec<String> = used.iter().cloned().collect();
@@ -257,11 +259,9 @@ fn restore_definitions(merged: &mut Parsed, sides: [&Parsed; 2]) -> BTreeSet<Str
             let mut found = BTreeSet::new();
             collect_definitions(document, &mut found);
             pending.extend(found.into_iter().filter(|name| used.insert(name.clone())));
-            merged.insert(path.clone(), document.clone());
-            restored.insert(path);
+            merged.insert(path, document.clone());
         }
     }
-    restored
 }
 
 /// The bytes of the embedded 3D model at `path` from whichever copy still carries them, when the
@@ -290,17 +290,20 @@ fn drop_linked_models(merged: &Parsed, documents: &mut Documents) {
     }
 }
 
-/// Decode the merged documents, dropping each `restored` library file that the project turns out
-/// not to use, until it opens or fails for another reason. That error is returned.
-fn decode_pruned(documents: &mut Documents, restored: &BTreeSet<String>) -> Result<Arc<Project>, String> {
+/// Drop only pinned definitions the decoder reports as unused. Besides a file restored under
+/// the wrong kind, this can be a file both copies still need: clearing different substitutions
+/// can remove the last two uses of the same part and model. Other errors still refuse the merge.
+fn decode_pruned(documents: &mut Documents) -> Result<Arc<Project>, String> {
     loop {
         let error = match decode_documents(documents) {
             Ok(project) => return Ok(project),
             Err(error) => error,
         };
-        let unused = error.strip_suffix(&format!(": {UNUSED_DOCUMENT}")).filter(|path| restored.contains(*path) && documents.contains_key(*path));
-        let Some(path) = unused.map(str::to_owned) else { return Err(error) };
-        documents.remove(&path);
+        let Some(path) = error.strip_suffix(&format!(": {UNUSED_DOCUMENT}")) else { return Err(error) };
+        let kind = path.strip_prefix("library/").and_then(|name| name.split_once('/')).map(|(kind, _)| kind);
+        if !kind.is_some_and(|kind| LIBRARY_KINDS.contains(&kind)) || documents.remove(path).is_none() {
+            return Err(error);
+        }
     }
 }
 
@@ -333,8 +336,8 @@ fn mixed_formats(ours: &Parsed, theirs: &Parsed) -> Vec<String> {
 /// document changes at most once, which bounds the attempts. Encoding afterwards writes the
 /// lowest format that holds the result. Returns the first error when no combination opens; then
 /// every header is as merged.
-fn open_merged(documents: &mut Documents, restored: &BTreeSet<String>, mixed: &[String], owns_comments: bool) -> Result<Arc<Project>, String> {
-    let first = match decode_pruned(documents, restored) {
+fn open_merged(documents: &mut Documents, mixed: &[String], owns_comments: bool) -> Result<Arc<Project>, String> {
+    let first = match decode_pruned(documents) {
         Ok(project) => return Ok(project),
         Err(error) => error,
     };
@@ -353,7 +356,7 @@ fn open_merged(documents: &mut Documents, restored: &BTreeSet<String>, mixed: &[
                     project_markers(&mut document, documents.contains_key(SIMULATION_SETUP_PATH), owns_comments);
                 }
                 documents.insert(path.clone(), serde_json::to_vec(&document).map_err(|failure| format!("{path}: {failure}"))?);
-                match decode_pruned(documents, restored) {
+                match decode_pruned(documents) {
                     Ok(project) => return Ok(project),
                     Err(next) if !names_document(&next, path, original) => {
                         settled.insert(path.clone());
