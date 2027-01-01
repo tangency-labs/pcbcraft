@@ -14,6 +14,7 @@ pub mod net_changes;
 pub mod overlaps;
 pub mod pins;
 pub mod place_fields;
+pub mod quarter_turn;
 pub mod replace_text;
 pub mod sheet_inspect;
 pub mod source;
@@ -377,6 +378,8 @@ pub fn rotate(x: i64, y: i64, turns: u8) -> (i64, i64) {
         _ => (-y, x),
     }
 }
+
+pub use quarter_turn::QuarterTurn;
 
 /// Which screen-space axis a mirror action reflects a placed symbol across, about its center.
 /// Horizontal flips left and right; vertical flips top and bottom.

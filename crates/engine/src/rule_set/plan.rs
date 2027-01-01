@@ -2,7 +2,7 @@
 //! values and prepare the changed project. Nothing here changes the open project.
 
 use super::{
-    BoardRules, ClassRules, RuleSet, ScopedRule,
+    BoardRules, ClassMembership, ClassRules, RuleSet, ScopedRule,
     merge::{self, Change, Recorder, Row, Section},
 };
 use crate::{
@@ -10,6 +10,7 @@ use crate::{
     board::{rules::ParallelRun, view::BoardTarget},
     design_rules::{self, Rule, Scope},
     net_classes::{self, Catalog, Clearances, Definition},
+    nets::{ClassBinding, Registry, State},
 };
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -107,6 +108,19 @@ impl Plan {
 /// Compare `set` with the rules of `target` and its project. `board_rule_id` identifies the board
 /// record if the board has none yet.
 pub(super) fn plan(project: &Project, target: BoardTarget, set: &RuleSet, options: Options, board_rule_id: Uuid) -> Plan {
+    plan_with_memberships(project, target, set, None, options, board_rule_id)
+}
+
+/// Compare `set` and optional active `class_memberships` with the rules and net registry of
+/// `target` and its project.
+pub(super) fn plan_with_memberships(
+    project: &Project,
+    target: BoardTarget,
+    set: &RuleSet,
+    class_memberships: Option<&[ClassMembership]>,
+    options: Options,
+    board_rule_id: Uuid,
+) -> Plan {
     let catalog = project.net_classes();
     let mut unresolved = Vec::new();
     let file_classes = set.net_classes.as_deref().unwrap_or_default();
@@ -125,6 +139,7 @@ pub(super) fn plan(project: &Project, target: BoardTarget, set: &RuleSet, option
     let classes: Vec<ClassRules> = file_classes.iter().filter_map(|class| references.class(class)).collect();
     let rules: Option<Vec<ScopedRule>> = set.scoped_rules.as_ref().map(|rules| rules.iter().map(|rule| references.rule(rule)).collect());
     let board: Option<BoardRules> = set.board.as_ref().map(|board| references.board(board));
+    let memberships: Option<BTreeMap<Uuid, BTreeSet<Uuid>>> = class_memberships.map(|entries| references.memberships(entries));
     let unresolved = references.unresolved;
 
     let mut rows = Vec::new();
@@ -141,6 +156,7 @@ pub(super) fn plan(project: &Project, target: BoardTarget, set: &RuleSet, option
     let next_classes =
         merge_classes(&catalog.definitions, &classes, &mut rows, loosen, |class| remove_classes && !undecided.contains(class.name.as_str()));
     let next_rules = rules.as_deref().map(|rules| merge_rules(project.design_rules(), rules, &mut rows, loosen, options.remove_missing));
+    let next_memberships = memberships.as_ref().and_then(|proposed| merge_memberships(project, proposed, &mut rows, loosen, options.remove_missing));
 
     let mapping = Mapping {
         board: MappingEntry { name: None, file: set.source_board, project: target.board, by: MappedBy::Board },
@@ -153,7 +169,7 @@ pub(super) fn plan(project: &Project, target: BoardTarget, set: &RuleSet, option
     if unresolved.is_empty()
         && let (Some(classes), Some(rules)) = (next_classes, next_rules)
     {
-        let next = Next { classes, rules, board: next_board };
+        let next = Next { classes, rules, board: next_board, memberships: next_memberships };
         errors.extend(next.removed_classes_in_use(project));
         errors.extend(next.invalid_values());
         if errors.is_empty() {
@@ -326,6 +342,38 @@ impl References<'_> {
         }
         BoardRules { parallel_runs, ..board.clone() }
     }
+
+    /// Translate class IDs in membership rows and verify each net is active in this project.
+    fn memberships(&mut self, entries: &[ClassMembership]) -> BTreeMap<Uuid, BTreeSet<Uuid>> {
+        let mut translated: BTreeMap<Uuid, BTreeSet<Uuid>> = BTreeMap::new();
+        for entry in entries {
+            let record = self.project.net_registry.canonical_record(entry.net);
+            let active = record.is_some_and(|record| matches!(record.state, State::Active {}));
+            if !active {
+                self.unresolved.push(Unresolved {
+                    section: Section::ClassMemberships,
+                    name: None,
+                    field: "net",
+                    reference: entry.net,
+                    message: format!("Class membership needs net {}, which is missing or inactive in this project.", entry.net),
+                });
+            }
+            let class = self.class_id(entry.class);
+            if class.is_none() {
+                self.unresolved.push(Unresolved {
+                    section: Section::ClassMemberships,
+                    name: None,
+                    field: "class",
+                    reference: entry.class,
+                    message: format!("Class membership for net {} names net class {}, which has no match.", entry.net, entry.class),
+                });
+            }
+            if active && let Some(class) = class {
+                translated.entry(entry.net).or_default().insert(class);
+            }
+        }
+        translated
+    }
 }
 
 /// Combine the class lists: matched classes are merged, the others stay or are removed as
@@ -387,6 +435,80 @@ fn merge_rules(
     Ok(next)
 }
 
+/// Whether `class_id` currently enforces any hard limit in `project`, either directly on the
+/// class, via an incoming class-to-class clearance, via an active limiting scoped rule, or via a
+/// board parallel-run limit.
+fn class_enforces_limit(project: &Project, class_id: Uuid) -> bool {
+    let catalog = project.net_classes();
+    let own =
+        catalog.get(class_id).is_some_and(|class| class.rules.keys().any(|property| !property.is_preference()) || !class.clearance_to.is_empty());
+    let incoming_clearance = catalog.definitions.iter().any(|other| other.clearance_to.contains_key(&class_id));
+    let scoped = project
+        .design_rules()
+        .iter()
+        .any(|rule| !rule.kind.is_preference() && (rule.enabled.live || rule.enabled.full) && rule.scope.names_class(class_id));
+    let parallel =
+        project.board.rules.as_ref().is_some_and(|settings| settings.parallel_runs.iter().any(|run| run.classes.contains(&Some(class_id))));
+    own || incoming_clearance || scoped || parallel
+}
+
+/// Combine active net-class memberships with the project's net registry. Existing bindings retain
+/// their original assigning net IDs. Missing memberships are removed only when `remove_missing` is
+/// set, and removing a membership in a class that enforces a hard limit also requires `loosen`.
+fn merge_memberships(
+    project: &Project,
+    proposed: &BTreeMap<Uuid, BTreeSet<Uuid>>,
+    rows: &mut Vec<Row>,
+    loosen: bool,
+    remove_missing: bool,
+) -> Option<Registry> {
+    let mut registry = (*project.net_registry).clone();
+    let mut changed = false;
+    let empty = BTreeSet::new();
+    for record in Arc::make_mut(&mut registry.records).iter_mut() {
+        if !matches!(record.state, State::Active {}) {
+            continue;
+        }
+        let current: BTreeSet<Uuid> = record.class_bindings.iter().map(|binding| binding.class).collect();
+        let wanted = proposed.get(&record.id).unwrap_or(&empty);
+        let mut final_classes = current.clone();
+        let mut recorder = Recorder { rows: &mut *rows, section: Section::ClassMemberships, name: None, id: record.id, loosen };
+
+        for &class_id in wanted.difference(&current) {
+            final_classes.insert(class_id);
+            let field = class_id.to_string();
+            recorder.push(Change::Added, Some(&field), Value::Null, json!(class_id), None);
+        }
+        if remove_missing {
+            for &class_id in current.difference(wanted) {
+                let limits = class_enforces_limit(project, class_id);
+                let field = class_id.to_string();
+                if limits && !loosen {
+                    recorder.push(
+                        Change::Kept,
+                        Some(&field),
+                        json!(class_id),
+                        json!(class_id),
+                        Some("The file does not list this class membership.".into()),
+                    );
+                } else {
+                    final_classes.remove(&class_id);
+                    let reason = limits.then(|| "The file does not list this class membership.".to_owned());
+                    recorder.push(Change::Removed, Some(&field), json!(class_id), Value::Null, reason);
+                }
+            }
+        }
+        if final_classes != current {
+            changed = true;
+            let net_id = record.id;
+            record.class_bindings.retain(|binding| final_classes.contains(&binding.class));
+            record.class_bindings.extend(final_classes.difference(&current).map(|&class| ClassBinding { class, origin: net_id }));
+            record.class_bindings.sort();
+        }
+    }
+    changed.then_some(registry)
+}
+
 /// The combined rules, before they are checked against the project.
 struct Next {
     classes: Vec<Definition>,
@@ -394,13 +516,17 @@ struct Next {
     rules: Option<Vec<Arc<Rule>>>,
     /// `None` leaves the board's rules alone.
     board: Option<BoardRules>,
+    /// `None` leaves the project's net-class memberships alone.
+    memberships: Option<Registry>,
 }
 
 impl Next {
-    /// One message for each removed class that nets or remaining rules still use, naming both.
+    /// One message for each removed class that nets, remaining rules or schematic directives still
+    /// use, naming both.
     fn removed_classes_in_use(&self, project: &Project) -> Vec<String> {
         let remaining: BTreeSet<Uuid> = self.classes.iter().map(|class| class.id).collect();
         let rules = self.rules.as_deref().unwrap_or(project.design_rules());
+        let registry = self.memberships.as_ref().unwrap_or(&project.net_registry);
         let runs = match (&self.board, &project.board.rules) {
             (Some(board), _) => board.parallel_runs.as_slice(),
             (None, Some(saved)) => saved.parallel_runs.as_slice(),
@@ -409,7 +535,7 @@ impl Next {
         let mut messages = Vec::new();
         for class in project.net_classes().definitions.iter().filter(|class| !remaining.contains(&class.id)) {
             let mut users = Vec::new();
-            let nets = project.net_registry.records.iter().filter(|net| net.class_bindings.iter().any(|binding| binding.class == class.id)).count();
+            let nets = registry.records.iter().filter(|net| net.class_bindings.iter().any(|binding| binding.class == class.id)).count();
             if nets > 0 {
                 users.push(format!("{nets} net{}", if nets == 1 { "" } else { "s" }));
             }
@@ -417,6 +543,13 @@ impl Next {
                 self.classes.iter().filter(|other| other.clearance_to.contains_key(&class.id)).map(|other| format!("net class \"{}\"", other.name)),
             );
             users.extend(rules.iter().filter(|rule| rule.scope.names_class(class.id)).map(|rule| format!("design rule \"{}\"", rule.name)));
+            users.extend(
+                project
+                    .schematic_directives()
+                    .iter()
+                    .filter(|directive| directive.entries.contains(&crate::directives::Entry::Class { class: class.id }))
+                    .map(|directive| format!("schematic directive {}", directive.id)),
+            );
             if runs.iter().any(|run| run.classes.contains(&Some(class.id))) {
                 users.push("a parallel run limit of the board".into());
             }
@@ -447,12 +580,13 @@ impl Next {
         let rules = self.rules.filter(|rules| rules.as_slice() != project.design_rules());
         let saved = project.board.rules.as_ref();
         let board = self.board.map(|board| board.settings(saved.map_or(board_rule_id, |saved| saved.id))).filter(|next| saved != Some(next));
-        if classes.is_none() && rules.is_none() && board.is_none() {
+        let memberships = self.memberships;
+        if classes.is_none() && rules.is_none() && board.is_none() && memberships.is_none() {
             return Ok(None);
         }
         let mut candidate = project.clone();
-        // Saved classes and scoped rules need the current project layout, as their own commands do.
-        if classes.is_some() || rules.is_some() {
+        // Saved classes, scoped rules and class bindings need the current project layout.
+        if classes.is_some() || rules.is_some() || memberships.is_some() {
             candidate.prepare_storage_metadata()?;
         }
         if let Some(definitions) = classes {
@@ -467,14 +601,21 @@ impl Next {
             settings.validate()?;
             Arc::make_mut(&mut candidate.board).rules = Some(settings);
         }
+        let memberships_changed = memberships.is_some();
+        if let Some(registry) = memberships {
+            candidate.net_registry = Arc::new(registry);
+        }
         // Check every record again, changed or not: a class can lose or gain users in any section.
         candidate.net_classes.validate()?;
         design_rules::validate(&candidate, &candidate.design_rules)?;
+        crate::directives::validate(&candidate, candidate.schematic_directives())?;
         let runs = candidate.board.rules.iter().flat_map(|settings| &settings.parallel_runs);
         if let Some(missing) = runs.flat_map(|run| run.classes).flatten().find(|class| candidate.net_classes.get(*class).is_none()) {
             return Err(format!("A parallel run limit names an unknown net class {missing}."));
         }
-        if candidate.net_registry.has_class_bindings() {
+        if memberships_changed {
+            candidate.net_registry.validate(&candidate)?;
+        } else if candidate.net_registry.has_class_bindings() {
             candidate.net_registry.validate_after_catalog_edit(project, &candidate)?;
         }
         Ok(Some(candidate))

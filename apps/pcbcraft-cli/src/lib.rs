@@ -45,6 +45,7 @@ const EXPORT_STEP_COMMAND: &str = "pcb.export_step";
 
 mod checks;
 mod inspection;
+mod libraries;
 mod merge;
 mod new_output;
 mod recovery;
@@ -54,11 +55,13 @@ mod step_tests;
 
 use new_output::NewOutput;
 
-const USAGE: &str = "Usage: pcbcraft-cli mcp [--read-only] [--project FILE_OR_FOLDER]
+const USAGE: &str = "Usage: pcbcraft-cli mcp [--read-only] [--project FILE_OR_FOLDER] [--library FOLDER]...
        pcbcraft-cli mcp --recovery
        pcbcraft-cli mcp --connect PORT [--token-file FILE] [--wait SECONDS]
        pcbcraft-cli mcp --connection-file FILE [--wait SECONDS]
                         Serve MCP on stdin and stdout. --read-only applies only to headless sessions.
+                        --library loads a native library folder, with its 3D models, into a headless
+                        session beside the bundled libraries. Repeat it for each folder.
                         An editable headless session can write a new project copy with file.save_as,
                         save back to its --project with file.save, list and restore the
                         project's Git versions with file.versions and file.restore_version,
@@ -114,15 +117,19 @@ const USAGE: &str = "Usage: pcbcraft-cli mcp [--read-only] [--project FILE_OR_FO
                         Copper pours are filled as in the 3D view; removed pours stay removed.
                         Use a new output path outside the input project folder, if any.
                         The default size is 800x600.
-       pcbcraft-cli export-step PROJECT OUTPUT.step [--no-components] [--copper] [--exclude-dnp] [--origin-nm X Y Z]
+       pcbcraft-cli export-step PROJECT OUTPUT.step [--variant NAME] [--no-components] [--copper] [--exclude-dnp] [--origin-nm X Y Z] [--library FOLDER]...
                         Write the board and each placed part's bound 3D model as one STEP assembly
                         whose parts are named by reference designator. --no-components writes the
                         board alone, --copper adds the outer copper layers, and --exclude-dnp
                         leaves out do-not-populate parts and placements waiting for removal.
+                        --variant NAME uses that build's fitted parts and substituted models.
                         With --copper, unavailable pours or via teardrops stop the export.
                         The board needs a Board Outline and a finished thickness in Board Setup. Parts
                         with unavailable models or without redistribution permission are listed.
-                        A model size or hash mismatch stops export. Choose a new path outside the project.
+                        Models come from the project, the bundled libraries and each native library
+                        folder named with --library; libraries added in the desktop app are not read.
+                        A size or hash mismatch in a model the project carries stops export; one in a library
+                        folder leaves its parts out and lists them. Choose a new path outside the project.
                         On Unix keep the output directory and its ancestors stable: concurrent moves
                         can leave output inside a split project on success or failure.
        pcbcraft-cli check PROJECT [--erc] [--drc] [--fail-on error|warning|none] [--json FILE]
@@ -141,20 +148,23 @@ const USAGE: &str = "Usage: pcbcraft-cli mcp [--read-only] [--project FILE_OR_FO
                         package OURS to replace it. When both copies changed the same thing, the
                         conflicts are listed, nothing is written and the exit status is 3; --ours or
                         --theirs takes that side's version instead.
-       pcbcraft-cli rules export PROJECT OUTPUT.json [--template]
+       pcbcraft-cli rules export PROJECT OUTPUT [--template|--csv]
                         Write the board rules, net classes and design rules of a project to a new
-                        file. Use --template for local slots instead of object names and IDs.
+                        file. Use --template for local slots instead of object names and IDs, or
+                        --csv for versioned CSV including active class memberships.
                         The project is never changed.
-       pcbcraft-cli rules preview PROJECT RULES.json [--remove-missing] [--looser]
-                        List what importing the rules would change. Exits with 3 when the import
-                        would be refused, after listing why. The project is never changed.
-       pcbcraft-cli rules import PROJECT RULES.json OUTPUT [--remove-missing] [--looser]
+       pcbcraft-cli rules preview PROJECT RULES [--csv] [--remove-missing] [--looser]
+                        List what importing the rules would change. Add --csv for a versioned rules
+                        CSV file. Exits with 3 when the import would be refused, after listing why.
+                        The project is never changed.
+       pcbcraft-cli rules import PROJECT RULES OUTPUT [--csv] [--remove-missing] [--looser]
                         Write a copy of the project with the rules to OUTPUT, a new folder or .pc
-                        package, and list what changed. A refused import writes nothing and exits
-                        with 3. --remove-missing also removes net classes and design rules the file
-                        does not have. --looser applies limits looser than the project's, which are
-                        kept otherwise, and lets --remove-missing remove design rules that limit
-                        something.
+                        package, and list what changed. Add --csv for a versioned rules CSV file
+                        (which can also update active class memberships). A refused import writes
+                        nothing and exits with 3. --remove-missing also removes net classes, design
+                        rules and class memberships the file does not have. --looser applies limits
+                        looser than the project's, which are kept otherwise, and lets
+                        --remove-missing remove limiting design rules and class memberships.
        pcbcraft-cli rules diff BEFORE.json AFTER.json [--json]
                         Compare two rule set files and list each changed rule once. Neither file is
                         changed. --json prints the structured diff as JSON.
@@ -212,7 +222,7 @@ pub fn run(args: Vec<OsString>) -> ExitCode {
             None => Err(format!("unrecognized snapshot view or options\n{}", usage())),
         },
         [command, project, output, options @ ..] if command == "export-step" => match step_options(options) {
-            Some(options) => write_step(Path::new(project), Path::new(output), options),
+            Some((options, libraries)) => write_step(Path::new(project), Path::new(output), options, &libraries),
             None => Err(format!("unrecognized export-step options\n{}", usage())),
         },
         [command, project, options @ ..] if command == "check" => {
@@ -270,11 +280,10 @@ pub fn run(args: Vec<OsString>) -> ExitCode {
             }
         }
         [command, options @ ..] if command == "mcp" => {
-            let Some((scope, path)) = headless_options(options) else {
+            let Some((scope, path, folders)) = headless_options(options) else {
                 return usage_error();
             };
-            let project = path.map(|path| load_project(path, scope)).transpose();
-            project.and_then(|project| serve(Box::new(CliHeadless::from_opened(scope, path, project))))
+            headless_session(scope, path, &folders).and_then(|session| serve(Box::new(session)))
         }
         [flag] if flag == "--help" || flag == "-h" => {
             println!("{}", usage());
@@ -456,6 +465,14 @@ impl CliHeadless {
         Self::new(headless(scope, path, project)).with_protected_folder(folder)
     }
 
+    /// Add the folders named with `--library` to the session's catalog.
+    fn with_libraries(mut self, libraries: libraries::Libraries) -> Result<Self, String> {
+        for (id, source) in libraries.sources {
+            self.inner.install_library_source(&id, source).map_err(|error| error.to_string())?;
+        }
+        Ok(self)
+    }
+
     /// Refuse `pcb.export_step` destinations inside `folder`, the opened project's own folder.
     fn with_protected_folder(mut self, folder: StepFolder) -> Self {
         self.protected = folder;
@@ -466,7 +483,7 @@ impl CliHeadless {
         json!({
             "id": EXPORT_STEP_COMMAND,
             "title": "Export STEP Assembly",
-            "summary": "Write the board solid and each placed footprint's bound 3D model as one AP242 STEP assembly at a new absolute path, as File › Export STEP… does. Component occurrences are named by reference designator (disambiguated when shared or reserved; returned in `components[].reference`); the board is `board`. The board needs a Board Outline and a declared finished thickness. Missing or unreadable models are listed in `unbound`; models without redistribution permission and parts left out by the options are listed in `excluded`. A selected model's size or hash mismatch stops export. Identical inputs including available models give identical bytes. Edit scope only. Creates a new file and checks it is outside the split project. On Unix keep the output directory and its ancestors stable: concurrent moves can leave output inside the project on success or failure. For split projects the reply names the resolved destination.",
+            "summary": "Write the board solid and each placed footprint's bound 3D model as one AP242 STEP assembly at a new absolute path, as File › Export STEP… does. Component occurrences are named by reference designator (disambiguated when shared or reserved; returned in `components[].reference`); the board is `board`. The board needs a Board Outline and a declared finished thickness. Models come from the project, the bundled libraries and the library folders the session was started with (`--library`). Missing or unreadable models are listed in `unbound`; models without redistribution permission and parts left out by the options are listed in `excluded`. A size or hash mismatch in a model the project carries stops export; one in a library folder leaves its parts in `unbound`. Identical inputs including available models give identical bytes. Edit scope only. Creates a new file and checks it is outside the split project. On Unix keep the output directory and its ancestors stable: concurrent moves can leave output inside the project on success or failure. For split projects the reply names the resolved destination.",
             "params": {
                 "type": "object",
                 "additionalProperties": false,
@@ -477,6 +494,7 @@ impl CliHeadless {
                     "include_components": {"type": "boolean", "default": true, "description": "Place each footprint's bound 3D model"},
                     "include_copper": {"type": "boolean", "default": false, "description": "Add outer copper as solids on the board faces. Refuse unavailable pours or via teardrops; intentionally removed pours stay unfilled."},
                     "origin_nm": {"type":"array", "items":{"type":"integer"}, "minItems":3, "maxItems":3, "default":[0,0,0], "description":"Board/1 point [X,Y,Z] in nm mapped to STEP zero (+Y up, +Z above board)"},
+                    "variant": {"type": "string", "minLength": 1, "maxLength": 80, "description": "Assembly variant name or UUID; include only fitted parts, using substituted models. Omit for Base."},
                     "exclude_dnp": {"type": "boolean", "default": false, "description": "Leave out do-not-populate parts and placements waiting for removal"}
                 }
             }
@@ -494,8 +512,11 @@ impl CliHeadless {
             .protected
             .as_ref()
             .map_err(|error| Failure::new(ErrorCode::Unavailable, format!("Cannot verify the project folder for STEP export: {error}")))?;
-        let params =
-            picture_params(EXPORT_STEP_COMMAND, request, &["path", "board", "include_components", "include_copper", "exclude_dnp", "origin_nm"])?;
+        let params = picture_params(
+            EXPORT_STEP_COMMAND,
+            request,
+            &["path", "board", "include_components", "include_copper", "exclude_dnp", "origin_nm", "variant"],
+        )?;
         let path = params
             .get("path")
             .and_then(Value::as_str)
@@ -508,6 +529,11 @@ impl CliHeadless {
         };
         let defaults = StepOptions::default();
         let options = StepOptions {
+            variant: match params.get("variant") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(name)) if (1..=80).contains(&name.chars().count()) => Some(name.clone()),
+                _ => return Err(invalid("`variant` must be a name or UUID of 1 to 80 characters".into())),
+            },
             include_components: flag("include_components", defaults.include_components)?,
             include_copper: flag("include_copper", defaults.include_copper)?,
             exclude_dnp: flag("exclude_dnp", defaults.exclude_dnp)?,
@@ -990,9 +1016,10 @@ fn materialize_history(command: &std::ffi::OsStr, project: &std::ffi::OsStr, id:
     println!("History version written to {}", destination.display());
     Ok(())
 }
-/// Read headless options in either order, refusing duplicates and all live-only options.
-fn headless_options(mut options: &[OsString]) -> Option<(SessionScope, Option<&Path>)> {
-    let (mut scope, mut path) = (SessionScope::Edit, None);
+/// Read headless options in any order, refusing all live-only options. `--read-only` and
+/// `--project` may each be given once; `--library` repeats, and its folders keep their order.
+fn headless_options(mut options: &[OsString]) -> Option<(SessionScope, Option<&Path>, Vec<&Path>)> {
+    let (mut scope, mut path, mut libraries) = (SessionScope::Edit, None, Vec::new());
     while let Some((flag, rest)) = options.split_first() {
         match (flag, rest) {
             (flag, _) if flag == "--read-only" && scope == SessionScope::Edit => {
@@ -1003,10 +1030,23 @@ fn headless_options(mut options: &[OsString]) -> Option<(SessionScope, Option<&P
                 path = Some(Path::new(project));
                 options = tail;
             }
+            (flag, [folder, tail @ ..]) if flag == "--library" => {
+                libraries.push(Path::new(folder));
+                options = tail;
+            }
             _ => return None,
         }
     }
-    Some((scope, path))
+    Some((scope, path, libraries))
+}
+
+/// Start a headless session with the project at `path`, if any, and the library `folders`. The
+/// libraries are read first, so a refused one leaves the project unopened: opening for edit can
+/// take the writer lock and finish an interrupted save.
+fn headless_session(scope: SessionScope, path: Option<&Path>, folders: &[&Path]) -> Result<CliHeadless, String> {
+    let libraries = libraries::open(folders)?;
+    let project = path.map(|path| load_project(path, scope)).transpose()?;
+    CliHeadless::from_opened(scope, path, project).with_libraries(libraries)
 }
 
 /// A project opened for a headless session: the snapshot it serves and, in edit scope, that
@@ -1561,13 +1601,19 @@ fn write_snapshot(project: &Path, view: StandardView, size: [u32; 2], output: &P
     Ok(())
 }
 
-/// The `export-step` flags, each at most once; `None` for anything else.
-fn step_options(options: &[OsString]) -> Option<StepOptions> {
+/// The `export-step` flags, each at most once, and the folders of the repeatable `--library`;
+/// `None` for anything else.
+fn step_options(options: &[OsString]) -> Option<(StepOptions, Vec<&Path>)> {
     let mut chosen = StepOptions::default();
+    let mut libraries = Vec::new();
     let mut seen = std::collections::BTreeSet::new();
     let mut args = options.iter();
     while let Some(flag) = args.next() {
         let flag = flag.to_str()?;
+        if flag == "--library" {
+            libraries.push(Path::new(args.next()?));
+            continue;
+        }
         if !seen.insert(flag) {
             return None;
         }
@@ -1575,6 +1621,7 @@ fn step_options(options: &[OsString]) -> Option<StepOptions> {
             "--no-components" => chosen.include_components = false,
             "--copper" => chosen.include_copper = true,
             "--exclude-dnp" => chosen.exclude_dnp = true,
+            "--variant" => chosen.variant = Some(args.next()?.to_str()?.to_owned()),
             "--origin-nm" => {
                 for coordinate in &mut chosen.origin_nm {
                     *coordinate = args.next()?.to_str()?.parse().ok()?;
@@ -1583,20 +1630,20 @@ fn step_options(options: &[OsString]) -> Option<StepOptions> {
             _ => return None,
         }
     }
-    Some(chosen)
+    Some((chosen, libraries))
 }
 
 /// Export the project's board assembly from a no-lock preview to a new STEP file outside the
 /// input's split project folder, as [`NewOutput`] does, and say what it holds. Models come from
-/// the project and the bundled libraries, as in a headless session.
-fn write_step(project: &Path, output: &Path, options: StepOptions) -> Result<(), String> {
+/// the project, the bundled libraries and the library `folders`, as in a headless session.
+fn write_step(project: &Path, output: &Path, options: StepOptions, folders: &[&Path]) -> Result<(), String> {
+    let catalog = libraries::open(folders)?.catalog;
     let refused = |error: String| format!("could not open {}: {error}", project.display());
     let resolved = if project.is_dir() { std::fs::canonicalize(project).map_err(|error| refused(error.to_string()))? } else { project.to_owned() };
     let (opened, folder_root) = pcbcraft_storage::preview_with_folder_root(&resolved).map_err(refused)?;
     let destination = NewOutput::bind(output, folder_root.as_ref(), "STEP output")?;
     let target = opened.board_target().ok_or("the project has no addressed board")?;
     let board = opened.board_view(target).ok_or("the project has no addressed board")?;
-    let catalog = pcbcraft_engine::Session::default().model_catalog();
     let export = step_export::export(&opened, board, Some(&*catalog), options).map_err(|error| error.to_string())?;
     destination.write(&export.step)?;
     println!("STEP assembly written to {}: the board and {} component(s)", output.display(), export.components.len());
@@ -1711,14 +1758,20 @@ mod tests {
     }
 
     /// A headless scope and project may be given in either order but not repeated or mixed
-    /// with live options. The default headless scope remains editable.
+    /// with live options; only `--library` repeats. The default headless scope remains editable.
     #[test]
     fn headless_options_keep_read_only_separate_from_live_connections() {
-        assert_eq!(headless_options(&[]), Some((SessionScope::Edit, None)));
+        assert_eq!(headless_options(&[]), Some((SessionScope::Edit, None, vec![])));
         for flags in [["--read-only", "--project", "example.pc"], ["--project", "example.pc", "--read-only"]] {
-            assert_eq!(headless_options(&options(&flags)), Some((SessionScope::ReadOnly, Some(Path::new("example.pc")))));
+            assert_eq!(headless_options(&options(&flags)), Some((SessionScope::ReadOnly, Some(Path::new("example.pc")), vec![])));
         }
-        assert_eq!(headless_options(&options(&["--project", "--review.pc"])), Some((SessionScope::Edit, Some(Path::new("--review.pc")))));
+        assert_eq!(headless_options(&options(&["--project", "--review.pc"])), Some((SessionScope::Edit, Some(Path::new("--review.pc")), vec![])));
+        assert_eq!(
+            headless_options(&options(&["--library", "a", "--project", "example.pc", "--library", "b"])),
+            Some((SessionScope::Edit, Some(Path::new("example.pc")), vec![Path::new("a"), Path::new("b")]))
+        );
+        assert_eq!(headless_options(&options(&["--library"])), None);
+        assert_eq!(connect_options(&options(&["--library", "a"]), true), None);
         for bad in [&["--read-only", "--read-only"][..], &["--project"], &["--project", "x", "--project", "y"], &["--read-only", "--connect", "10"]] {
             assert_eq!(headless_options(&options(bad)), None, "{bad:?}");
         }

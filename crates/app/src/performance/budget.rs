@@ -63,7 +63,7 @@ pub const BUDGETS: &[Budget] = &[
 const UNMEASURED: &[&str] = &[
     "memory: process RSS on the envelope board (use the resource collector)",
     "agent bulk change of 10,000 objects",
-    "multi-core speedup of DRC, pour fill and connectivity",
+    "multi-core speedup of DRC, pour fill and connectivity (use board_perf parallel; zoned fixture for pour fill)",
     "window routing input p95 < 4 ms (CPU replay is a proxy)",
     "valid visible preview p95 < 16.7 ms / p99 < 33 ms (CPU replay is a proxy)",
 ];

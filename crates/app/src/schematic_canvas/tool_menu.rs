@@ -13,7 +13,7 @@ pub(crate) enum Action {
     Symbols,
     Wire,
     Ground,
-    Rotate,
+    Rotate(QuarterTurn),
     Repeat(bool),
     FlipWire,
     Cancel,
@@ -87,7 +87,11 @@ pub(super) fn active(ui: &mut Ui, tool: Option<&Tool>, repeat: bool, keymap: &cr
     } else {
         let rotate_key = keymap.display_or_empty(crate::keymap::SCHEMATIC_ROTATE);
         if MenuItem::new("Rotate").tool_icon(ToolIcon::Rotate).shortcut(&rotate_key).show(ui) {
-            return Some(Action::Rotate);
+            return Some(Action::Rotate(QuarterTurn::Counterclockwise));
+        }
+        let rotate_cw_key = keymap.display_or_empty(crate::keymap::SCHEMATIC_ROTATE_CW);
+        if MenuItem::new("Rotate Clockwise").tool_icon(ToolIcon::Rotate).shortcut(&rotate_cw_key).show(ui) {
+            return Some(Action::Rotate(QuarterTurn::Clockwise));
         }
         if MenuItem::new("Repeat placement").toggle(repeat).show(ui) {
             return Some(Action::Repeat(!repeat));

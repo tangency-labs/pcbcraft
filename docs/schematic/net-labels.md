@@ -37,7 +37,12 @@ Wire legs referencing the same electrical endpoint, such as a junction or symbol
 terminal, also connect without a named contact; a geometric crossing alone creates
 no connection.
 Connected movement of a local or global label retains touching wires, with fixed
-pins connected by a wire leg. Local names join only within their sheet, including hierarchical
+pins connected by a wire leg. A part that is grabbed takes along each local,
+global or hierarchical label that touches only its pins. A label that something else
+holds, such as another pin or a wire that does not move along, stays and is joined to the
+moved pin by a wire leg, and so is any label on a part that is rotated or mirrored; the
+leg goes away when the pin returns to the label. **M** leaves the labels behind.
+Local names join only within their sheet, including hierarchical
 interfaces. Global labels and definition-declared power terminals join matching
 global names across sheets. Names are case-sensitive, so GND and gnd are distinct.
 A local label joins that connection when a matching global name exists on its sheet.
@@ -148,7 +153,12 @@ exists there.
 
 ### Bus wires and entries
 
-**Bus** in the Connect group draws a bus: a heavy line with horizontal and
+Press **B** on a schematic or choose **Bus** in the Connect group. The wiring
+crosshair follows the pointer. A dot marks the snapped point and a ring marks
+a bus or bus label where the line can connect. In PCB layout **B**
+still pours copper.
+
+A bus is a heavy line with horizontal and
 vertical legs on the grid. Click a start point, then each corner; a click off
 both axes adds a horizontal-first corner. Click the last point again, press
 Enter, or click on another bus or a bus label to finish. Backspace removes the

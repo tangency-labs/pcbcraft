@@ -1196,6 +1196,21 @@ mod tests {
         assert!(guide.is_some_and(|uri| acp::SYSTEM_NOTE.contains(uri)), "{listed}");
     }
 
+    /// The note must point to actual skill names in this build, even for tools-only agents.
+    #[test]
+    fn the_assistant_note_names_the_bundled_skills() {
+        let mut server = pcbcraft_mcp::Server::new(Box::new(pcbcraft_mcp::Headless::default()));
+        let listed = server
+            .handle(serde_json::json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
+            "params":{"name":"skill_reference","arguments":{}}}))
+            .unwrap_or_default();
+        let skills = listed["result"]["structuredContent"]["skills"].as_array().unwrap();
+        assert!(!skills.is_empty() && acp::SYSTEM_NOTE.contains("skill_reference"));
+        for skill in skills {
+            assert!(acp::SYSTEM_NOTE.contains(skill["name"].as_str().unwrap()));
+        }
+    }
+
     /// The token file holds the secret, is the user's alone and goes when its folder is dropped.
     #[test]
     fn the_token_file_is_private_and_removed_with_its_folder() -> std::io::Result<()> {

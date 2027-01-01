@@ -120,9 +120,11 @@ pub fn is_read_command(id: &str) -> bool {
             | board::replication::MATCH_BLOCK_TARGETS
             | board::region::INSPECT_REGION
             | board::matching_objects::FIND_MATCHING
+            | board::connectivity_selection::RESOLVE
             | board::bus_selection::RESOLVE_BUS
             | board::via_nets::INSPECT_VIA_CONTACTS
             | board::power::TRACK_CAPACITY
+            | board::power::CURRENT_NECKS
             | board::power::VOLTAGE_DROP
             | board::power::VOLTAGE_DROP_CONTEXT
             | board::placement_forces::PLACEMENT_FORCES
@@ -172,6 +174,8 @@ pub fn is_read_command(id: &str) -> bool {
             | crate::rule_set::EXPORT_TEMPLATE
             | crate::rule_set::PREVIEW
             | crate::rule_set::DIFF
+            | crate::rule_set::EXPORT_CSV
+            | crate::rule_set::PREVIEW_CSV
             | net_classes::RESOLVE
             | nets::INSPECT_CLASSES
             | nets::FIND_CLASS_CANDIDATES

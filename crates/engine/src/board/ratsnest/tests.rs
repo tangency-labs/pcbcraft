@@ -458,15 +458,8 @@ fn pads_only_route_can_contact_accepted_jumpers() {
     assert!(view.ratsnest_live_for_net(&view.copper().unwrap(), lines[0].net, &draft).unwrap().is_empty());
 }
 
-/// A Front route joins two real lands but not the legacy marker midway between them.
-/// The remaining airwire must match the committed track's, including the marker endpoint.
-#[test]
-fn live_route_crossing_legacy_marker_keeps_its_airwire() {
-    use crate::board::track::{
-        DEFAULT_WIDTH_NM,
-        tests::{copper_layers, route, view},
-    };
-
+/// Two land pads and a legacy marker midway between them, on the same accepted net.
+pub(crate) fn legacy_marker_fixture() -> Session {
     let mut session = Session::default();
     session.apply("project.new", &json!({"create_board":true})).unwrap();
     // Align terminal 1 (pad 2) on x = 0 for all three placements.
@@ -501,6 +494,19 @@ fn live_route_crossing_legacy_marker_keeps_its_airwire() {
         .unwrap();
     session.apply(super::super::update::INITIALIZE_BASELINE, &json!({"expected_revision":session.revision()})).unwrap();
 
+    session
+}
+
+/// A Front route joins two real lands but not the legacy marker midway between them.
+/// The remaining airwire must match the committed track's, including the marker endpoint.
+#[test]
+fn live_route_crossing_legacy_marker_keeps_its_airwire() {
+    use crate::board::track::{
+        DEFAULT_WIDTH_NM,
+        tests::{copper_layers, route, view},
+    };
+
+    let mut session = legacy_marker_fixture();
     let board = view(&session);
     let before = board.ratsnest().unwrap();
     assert_eq!(before.lines.len(), 2);
