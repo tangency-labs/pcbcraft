@@ -68,6 +68,10 @@ jobs:
         run: |
           python -c 'import tomllib'
           echo "CARGO_TARGET_DIR=$HOME/Library/Caches/pcbcraft-actions/target" >> "$GITHUB_ENV"
+          # The Mac VM has resumed uploads after 31 minutes without chunk progress.
+          # Keep one chunk in flight and allow 35 minutes for a slow transfer.
+          echo "ACTIONS_ARTIFACT_UPLOAD_CONCURRENCY=1" >> "$GITHUB_ENV"
+          echo "ACTIONS_ARTIFACT_UPLOAD_TIMEOUT_MS=2100000" >> "$GITHUB_ENV"
       - uses: dtolnay/rust-toolchain@stable
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
         if: runner.environment != 'self-hosted' || (runner.os != 'macOS' && runner.name != 'pcbcraft-linux-packages')

@@ -173,6 +173,14 @@ class ReleaseRunnerTests(unittest.TestCase):
         self.assertIn("ubuntu:22.04", package)
         self.assertNotIn('"target/release/$program"', package)
 
+    def test_only_self_hosted_mac_packages_tune_artifact_uploads(self):
+        package = jobs(WORKFLOW.with_name("desktop-preview.yml"))["package"]
+        setup = package.split("- name: Prepare persistent Mac build directory", 1)[1].split("\n      - ", 1)[0]
+        self.assertIn("if: runner.os == 'macOS' && runner.environment == 'self-hosted'", setup)
+        self.assertIn('echo "ACTIONS_ARTIFACT_UPLOAD_CONCURRENCY=1" >> "$GITHUB_ENV"', setup)
+        self.assertIn('echo "ACTIONS_ARTIFACT_UPLOAD_TIMEOUT_MS=2100000" >> "$GITHUB_ENV"', setup)
+        self.assertNotIn("ACTIONS_ARTIFACT_UPLOAD_", package.replace(setup, ""))
+
     def test_mac_parallelism_controls(self):
         ci = jobs(WORKFLOW)["macos-tests"]
         release = jobs(WORKFLOW.with_name("release.yml"))["tests"]
