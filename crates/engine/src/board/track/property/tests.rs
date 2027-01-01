@@ -413,6 +413,8 @@ fn query_refuses_unsupported_kinds_with_counts_and_allows_supported_kinds_on_arc
     assert!(view(&s).tracks().iter().all(|t| t.locked) && view(&s).vias().iter().all(|v| v.locked));
 }
 
+/// With no matches, preview and apply report zero counts and preserve revision and undo/redo
+/// history, but still reject a value of the wrong type.
 #[test]
 fn query_zero_matches_is_noop_and_preserves_redo_while_rejecting_bad_values() {
     let (mut s, tracks, _) = fixture();
@@ -499,6 +501,8 @@ fn query_validation_offsets_byte_limit_cap_revision_and_board() {
     assert!(refused_with(&mut s, unknown_board).contains("board"));
 }
 
+/// Active teardrops make both width and lock queries unavailable. Unsupported pad geometry
+/// also blocks a track width query, even though the query does not select pads.
 #[test]
 fn query_refuses_teardrops_and_unsupported_pad_geometry() {
     use crate::board::{

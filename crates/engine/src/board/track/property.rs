@@ -43,6 +43,8 @@ enum TypedValue {
     Flag(bool),
 }
 
+/// Resolve `width_nm` on straight tracks, `diameter_nm` or `drill_nm` on vias, and `locked` on either.
+/// `None` means no supplied index supports the property and value type, not that the value is unchanged.
 fn resolve_edit(property: &str, typed: TypedValue, track: Option<usize>, via: Option<usize>) -> Option<Edit> {
     match (property, typed, track, via) {
         ("width_nm", TypedValue::Size(nm), Some(i), _) => Some(Edit::Width(i, nm)),
@@ -54,6 +56,8 @@ fn resolve_edit(property: &str, typed: TypedValue, track: Option<usize>, via: Op
     }
 }
 
+/// Map syntax and binding failures to `InvalidParams`, preserving byte offsets. A missing board
+/// is `NotFound`; unsupported geometry or active teardrops make the query `Unavailable`.
 fn query_error(error: query::Error) -> CommandError {
     use query::Error;
     match error {
@@ -65,6 +69,8 @@ fn query_error(error: query::Error) -> CommandError {
     }
 }
 
+/// Reject the whole selection as `InvalidParams`, counting only incompatible matches by kind
+/// and suggesting a `kind` filter for the requested property.
 fn unsupported_kinds_error(property: &str, tracks: usize, arcs: usize, vias: usize) -> CommandError {
     let mut parts = Vec::new();
     for (count, singular, plural) in [(tracks, "track", "tracks"), (arcs, "arc", "arcs"), (vias, "via", "vias")] {

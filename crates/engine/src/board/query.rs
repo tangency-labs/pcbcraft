@@ -101,6 +101,8 @@ pub(crate) fn evaluate(project: &Project, target: BoardTarget, text: &str) -> Re
     evaluate_parsed(project, target, &syntax)
 }
 
+/// Bind a parsed query to the target board in this snapshot. Both reads and property edits
+/// reject the whole query on binding errors, active teardrops or unsupported geometry.
 fn evaluate_parsed(project: &Project, target: BoardTarget, syntax: &query::Query) -> Result<Vec<ObjectMatch>, Error> {
     let board = project.board_view(target).ok_or(Error::UnknownBoard)?;
     let layers = board.layers();
