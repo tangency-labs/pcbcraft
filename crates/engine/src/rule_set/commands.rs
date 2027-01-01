@@ -3,7 +3,7 @@
 use super::{
     RuleCsvDocument, RuleSet, RuleTemplate, TemplateBindings, TemplateDiff, UNSAVED_RULE_ID,
     plan::{Options, plan, plan_with_memberships},
-    template_apply::{build_template_candidate, plan_template_preview},
+    template_apply::{TemplateApplyIds, build_template_candidate, plan_template_preview},
 };
 use crate::{CommandError, Project, Session, board::relations::Prepared};
 use serde_json::{Value, json};
@@ -313,9 +313,7 @@ impl Session {
             &reviewed.template,
             &reviewed.bindings,
             reviewed.options,
-            board_rule_id,
-            created_classes,
-            created_rules,
+            TemplateApplyIds { board_rule_id, created_classes, created_rules },
         )
         .map_err(CommandError::InvalidParams)?;
         if let Some(candidate) = candidate {

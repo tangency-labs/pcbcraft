@@ -978,6 +978,13 @@ pub(super) fn plan_template_preview(
     plan_template_inner(project, target, template, bindings, options, board_rule_id, &mut ids, true)
 }
 
+/// Freshly allocated destination IDs supplied when committing a previewed template apply.
+pub(super) struct TemplateApplyIds {
+    pub(super) board_rule_id: Uuid,
+    pub(super) created_classes: BTreeMap<usize, Uuid>,
+    pub(super) created_rules: BTreeMap<usize, Uuid>,
+}
+
 /// Build the actual apply candidate project using freshly allocated UUIDs for newly created
 /// records and `board_rule_id`.
 pub(super) fn build_template_candidate(
@@ -986,12 +993,10 @@ pub(super) fn build_template_candidate(
     template: &RuleTemplate,
     bindings: &TemplateBindings,
     options: Options,
-    board_rule_id: Uuid,
-    created_classes: BTreeMap<usize, Uuid>,
-    created_rules: BTreeMap<usize, Uuid>,
+    allocated: TemplateApplyIds,
 ) -> Result<Option<Project>, String> {
-    let mut ids = CreatedIds::real(created_classes, created_rules);
-    let plan = plan_template_inner(project, target, template, bindings, options, board_rule_id, &mut ids, false);
+    let mut ids = CreatedIds::real(allocated.created_classes, allocated.created_rules);
+    let plan = plan_template_inner(project, target, template, bindings, options, allocated.board_rule_id, &mut ids, false);
     if !plan.unresolved.is_empty() {
         return Err(plan.unresolved.into_iter().map(|entry| entry.message).collect::<Vec<_>>().join(" "));
     }
