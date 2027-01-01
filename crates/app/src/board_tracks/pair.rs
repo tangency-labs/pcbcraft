@@ -1232,7 +1232,8 @@ fn pair_menu(
 }
 
 /// Pair-tool input on the active copper layer. The first click on a pad of a saved pair starts
-/// a route; later clicks fix centerline vertices, and a click on a pad of the pair finishes on
+/// a route, and so does the tool's key (`keys.start`) with the pointer there. Away from any pad the
+/// key only leaves the tool armed, where a click explains what to click; later clicks fix centerline vertices, and a click on a pad of the pair finishes on
 /// it. Enter or End (`finish`), a double-click or the menu's Finish submits the fixed vertices,
 /// Backspace removes the last one with any via pair on it and `/` flips the posture, or
 /// switches where the tracks converge until the join is fixed. Clicking compatible open ends finishes the pair there. V, the menu's Switch layer, or

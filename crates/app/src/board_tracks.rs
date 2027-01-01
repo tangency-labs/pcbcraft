@@ -2529,7 +2529,10 @@ fn menu_anchor(response: &Response) -> Option<Pos2> {
     Some(response.ctx.layer_transform_from_global(response.layer_id).map_or(pointer, |transform| transform * pointer))
 }
 
-/// Route on the active copper layer, or select tracks and vias when no tool owns input. While the
+/// Route on the active copper layer, or select tracks and vias when no tool owns input. A click
+/// starts a route on the copper under the pointer or at a free point. The tool's own key
+/// ([`State::start_at_pointer`]) makes that first pick too, but only on copper: over a free point
+/// the tool just stays armed. While the
 /// pair or track group tool is armed it owns input (see [`pair::interact`] and [`bundle::interact`]). V drops a
 /// via at the pointer and continues on the paired layer, reported through `switch_layer`.
 /// Release over chrome, stale input, disabled input or a hidden/changed layer never
