@@ -35,6 +35,9 @@ pub(super) struct Edit {
     x: String,
     y: String,
     units: pcbcraft_chrome::units::Unit,
+    /// The net's class names, read once per draft because that builds the net graph. The outer
+    /// `None` is not read yet; the inner one is a label without a supported net.
+    classes: Option<Option<Vec<String>>>,
 }
 
 impl Edit {
@@ -48,7 +51,7 @@ impl Edit {
         let x = pcbcraft_chrome::units::edit_label(label.at.x_nm, units);
         let y = pcbcraft_chrome::units::edit_label(label.at.y_nm, units);
         let orient_to_pin = label.id == 0;
-        Self { source, sheet, label, orient_to_pin, error: None, focused: false, x, y, units }
+        Self { source, sheet, label, orient_to_pin, error: None, focused: false, x, y, units, classes: None }
     }
 
     /// Parse both axes and text together so invalid appearance cannot partially rename a net.
@@ -639,7 +642,7 @@ impl PcbApp {
                     let response = pcbcraft_chrome::controls::button(ui, "Reset changes");
                     pcbcraft_chrome::automation::publish(ui, &response, format!("{scope}:reset"));
                     if response.clicked() {
-                        edit = current.clone();
+                        edit = Edit { classes: edit.classes.take(), ..current.clone() };
                     }
                 }
                 let response = pcbcraft_chrome::controls::button(ui, "More properties ↗");
@@ -650,6 +653,13 @@ impl PcbApp {
                         ui.add_enabled_ui(edit.read().as_ref() == Ok(&current.label), |ui| pcbcraft_chrome::controls::button(ui, "Net rules…")).inner;
                     pcbcraft_chrome::automation::publish(ui, &response, format!("{scope}:net_rules"));
                     net_rules = response.clicked();
+                    let classes = edit.classes.get_or_insert_with(|| {
+                        let endpoint = WireEndpoint::NetLabel(id);
+                        crate::net_appearance::endpoint_class_names(self.session.project()?, edit.sheet, endpoint)
+                    });
+                    if let Some(names) = classes {
+                        crate::net_appearance::class_row(ui, names);
+                    }
                 }
             },
         );
