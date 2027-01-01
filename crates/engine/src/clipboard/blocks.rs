@@ -338,7 +338,7 @@ impl BlockDocument {
         if !root.output_recipes.is_empty()
             || !root.assembly_profiles.is_empty()
             || !root.assembly_variants.is_empty()
-            || !root.design_rules().is_empty()
+            || !root.design_rules.is_empty()
             || !root.schematic_directives().is_empty()
             || !root.net_classes.definitions.is_empty()
             || !root.parameters.is_empty()

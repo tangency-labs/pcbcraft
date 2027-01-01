@@ -51,7 +51,7 @@ reference coverage. Use the owner's inspection command for actual records.
 | `name` | Display name, 1–200 characters. Names need not be unique; the UUID identifies the rule. |
 | `kind` | The dimension the rule sets, from the net-class property list: `clearance_nm`, `min_track_width_nm`, `edge_clearance_nm`, `min_annular_ring_nm`, `min_via_diameter_nm`, `max_via_diameter_nm`, `min_via_drill_nm`, `max_via_drill_nm`, `preferred_track_width_nm`, `preferred_via_diameter_nm` or `preferred_via_drill_nm`. The plated drill and slot limits of the net-class list are not rule kinds; set them as [board rules](board-rules.md) or net-class overrides. |
 | `scope` | The objects the rule applies to (below). |
-| `value_nm` | The value in integer nanometres, within the range command discovery lists for the kind. |
+| `value_nm` or `rule_set` | Exactly one: an inline integer nanometre value in the kind's range, or the UUID of a named set supplying this kind. |
 | `priority` | An integer from 0 to 4,294,967,295. Among rules of equal specificity a larger priority wins; priority never beats a more specific scope. |
 | `enabled` | `{"live": bool, "full": bool}`: whether the rule is checked while editing, and in a full design check. The two are independent. |
 
@@ -106,6 +106,52 @@ are unresolved too, but a preference outside a hard limit leaves the hard
 limit in force. An unresolved dimension has a null `winner` and retains its
 `level`. With no match, both are null and both lists are empty.
 
+## Named sets and class-pair cells
+
+Create a set once, then reuse its UUID from `rules.inspect` in place of
+`value_nm` on any number of rules. A set has a name and a nonempty `values`
+map of the eleven rule kinds above, with net-class ranges and consistency checks.
+Plated drill and slot limits cannot be stored in a named set.
+It has no scope and never applies by itself. For example:
+
+```json
+{"command":"rules.create","params":{"expected_revision":5,
+ "definition":{"name":"Isolation","values":{"clearance_nm":300000,"min_track_width_nm":250000}}}}
+```
+
+A unary scope reads the dimension named by `kind`. When it wins, `rules.inspect`
+returns its `winner` with the effective `value_nm` and reference UUID, and the
+source set as `rule_set` alongside it. Use the authored record from the list,
+not the expanded winner, as the starting point for edits.
+
+To assign a clearance to a matrix cell, use a `class_pair` of two distinct
+class UUIDs. Their order does not matter. The only other selector allowed is
+`boards`. The pair resolver has no mode switch, so use `clearance_nm` with
+both checks enabled. These cells do not participate in unary lookup.
+
+```json
+{"command":"rules.create","params":{"expected_revision":6,
+ "definition":{"name":"Power to logic","kind":"clearance_nm",
+  "scope":{"class_pair":["<power UUID>","<logic UUID>"]},"rule_set":"<set UUID>",
+  "priority":0,"enabled":{"live":true,"full":true}}}}
+```
+
+For each matching pair, a board-specific cell beats a project cell, and higher
+priority wins next; equal-priority ties tighten to the strictest (largest)
+clearance, with lowest rule UUID breaking ties only among equal clearances. To
+override one pair, create a cell for that pair with `boards` and an inline
+`value_nm` or another set.
+`net_classes.resolve` with two class sets reports the selected `cells`,
+including each authored rule, effective value and any source set. The
+strictest selected value, existing `clearance_to` minima and both objects'
+own clearance requirements all contribute to the final maximum.
+
+To change a shared value, use `rules.update` with the set UUID as `rule` and
+the complete replacement `name` and `values` as `definition`. All references
+see the change together, in one undo step. The set's revision changes, not
+the references' revisions. Remove references first before deleting the set
+or dropping a dimension they use. Set and rule identities are not interchangeable.
+
 ## Current-based minimum width
 
 ```json
@@ -144,22 +190,21 @@ thermal performance, IPC-2152 compliance or isolation. `needs_review` (a split),
 or `out_of_range` leaves the resolved value null even with a saved winner.
 A supplied layer must be copper on this board and is valid only for minimum
 track width on an active net. The calculation does not edit the saved rules.
-
 ## Commands
 
 Edits name boards only in a scope. Each edit
 takes `expected_revision` and is one undo step. A refused edit changes nothing.
 
 - `rules.create` takes `definition`: an object with `name`, `kind`, `scope`,
-  `value_nm`, `priority` and `enabled`, all required. The rule gets a fresh
-  UUID and revision 1. A project can hold up to 1,024 rules, including disabled
-  rules. At the limit, update an existing rule or remove one before creating another.
+  `value_nm` or `rule_set`, `priority` and `enabled`; or `name` and `values`
+  for a set. Each gets a fresh UUID and revision 1. A project can hold up to
+  1,024 rules and sets combined, including disabled rules. At the limit, update an existing rule or remove one before creating another.
 - `rules.update` takes the `rule` UUID and a complete replacement
   `definition`. An update that changes nothing adds no history.
 - `rules.remove` takes the `rule` UUID.
-- `rules.inspect` without `resolve` returns `revision` and `rules`, in
-  ascending UUID order. Both forms work in read-only sessions. Project inspection also
-  lists the project's `design_rules`.
+- `rules.inspect` without `resolve` returns `revision`, `rules` and `sets`,
+  each list in ascending UUID order. Both forms work in read-only sessions.
+  Project inspection also lists `design_rules` and `rule_sets`.
 
 ```json
 {"command":"rules.create","params":{"expected_revision":4,
@@ -172,11 +217,12 @@ To turn off live checking only, update the rule with `"enabled":{"live":false,"f
 
 ### Reusing rules on another project
 
-`rules.export_set` returns the design rules with the board rules and net classes as one file,
-`rules.import_set` applies such a file to another project, `rules.export_csv` /
-`rules.preview_csv_import` / `rules.import_csv` exchange rules together with active class
-memberships in versioned CSV, and `rules.diff` compares two rule set
-files. See [Rule sets](../formats/rule-sets.md).
+`rules.export_set` packages inline unary rules with board rules and net classes for
+`rules.import_set`, `rules.export_csv` / `rules.preview_csv_import` / `rules.import_csv` exchange
+rules together with active class memberships in versioned CSV, and `rules.diff` compares two rule
+set files. The portable formats, including the templates of `rules.export_template` and versioned
+CSV, cannot represent named sets or class-pair cells, so these exports refuse projects containing
+either. See [Rule sets](../formats/rule-sets.md).
 
 ### Removing a class that a rule names
 
@@ -190,10 +236,14 @@ Rules are an optional `design_rules` record in `project.json` after the net
 classes. They use `pcbcraft-project/68` or the format already required by other
 features, such as `/69` for assembly variants. They add no format number.
 Earlier project headers refuse the record, and builds that do
-not know it refuse it as an unknown field. The record uses
-`pcbcraft-design-rules/1` unless a rule has a `nets` term; then it uses
-`pcbcraft-design-rules/2`. Each label must match the content. Builds that
-read only `/1` refuse a `/2` record, but still open projects without net-scoped rules:
+not know it refuse it as an unknown field. The record uses the oldest format
+that expresses its content: `pcbcraft-design-rules/1` for inline rules
+without a `nets` term, `pcbcraft-design-rules/2` when a rule has a `nets`
+term, and `pcbcraft-design-rules/3` when the record holds a named set or a
+class-pair cell, with or without `nets` terms. Each label must match the
+content. Builds that read only `/1` refuse `/2` and `/3` records, and builds
+that read only `/2` refuse `/3` records, but each still opens projects whose
+record needs no newer format:
 
 ```json
   "design_rules": {"format":"pcbcraft-design-rules/1","rules":[
@@ -201,8 +251,9 @@ read only `/1` refuse a `/2` record, but still open projects without net-scoped 
   ]},
 ```
 
-Each rule is on its own line, in ascending UUID order. A project without rules
-omits the record, so its bytes are unchanged. Board documents do not change. See
+Each rule is on its own line, in ascending UUID order. Named sets and class-pair
+cells select `pcbcraft-design-rules/3`, the only format that stores a `sets` array.
+A project without rules or sets omits the record, so its bytes are unchanged. Board documents do not change. See
 [project storage](../formats/native-project-storage.md#design-rule-records).
 
 ### Opening a project in a build that reads only `/1`
@@ -262,3 +313,22 @@ remain); verify that it opens in the `/1` build. Removing only the `nets` term
 can make a rule apply to more objects, so check each replacement before saving.
 Keep the original project (or, when the recovered final state held net-scoped
 rules, the verified first recovery export) untouched.
+
+A build that reads `/1` or `/2` but not `/3` likewise refuses a project once it
+holds a named set or a class-pair cell, and refuses a recovery entry if either
+its recovery snapshot or its final replayed state holds one (even if a later
+journaled edit removed the last named set and class-pair cell). Follow the same
+saved-project or recovery-entry steps above in a build that reads `/3`: preserve
+the source recovery entry before desktop Save As on partial recovery or if you
+still need earlier snapshot definitions, write and verify a first unchanged
+recovery export in a `/3` build whenever the recovered final state still holds a
+named set or class-pair cell (or still needs net-scoped rules converted for a
+`/1` build), then make and convert only a separate compatibility copy. To convert that
+copy, remove the class-pair cells, give each remaining rule that references a
+set an inline `value_nm`, then remove the sets (and, for a `/1` build, also
+convert any remaining `nets` terms as above), and save. The copy then uses `/2`
+if a rule keeps a `nets` term, `/1` if only inline rules without `nets` remain,
+or omits `design_rules` if no rules remain; verify that it opens in the target
+build. Removing a cell can change the clearance between its two classes, so
+check the affected pairs with `net_classes.resolve` before saving. Keep the
+original project (or verified first recovery export) untouched.

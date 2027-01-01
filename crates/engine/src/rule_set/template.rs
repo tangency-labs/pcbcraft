@@ -178,7 +178,8 @@ impl BoardView<'_> {
         let mut nets = BTreeMap::new();
         let mut scoped_rules = Vec::new();
         for rule in set.scoped_rules.unwrap_or_default() {
-            let Scope { boards: board_ids, net_classes, nets: net_ids } = rule.scope;
+            // `build_rule_set` refuses class-pair cells and set references, which have no slot form.
+            let Scope { boards: board_ids, net_classes, nets: net_ids, class_pair: _ } = rule.scope;
             let scope = Selectors {
                 boards: selectors(board_ids, &mut boards),
                 net_classes: net_classes.map(|ids| ids.into_iter().map(class_slot).collect::<Result<_, _>>()).transpose()?,
@@ -221,6 +222,14 @@ impl RuleTemplate {
         write_document(self, Vec::new(), "Rule template")
     }
 
+    /// Check the template on its own, with the validators of the saved records.
+    ///
+    /// # Errors
+    ///
+    /// Fails for another format, too many classes or rules, a class slot outside `net_classes`, a
+    /// class clearance to itself, or board and net slots that do not start at zero or leave gaps
+    /// (slot zero is always the exporting board). Also fails for board, class or rule values and
+    /// scopes that the saved records would refuse.
     fn validate_fields(&self) -> Result<(), String> {
         if self.format != TEMPLATE_FORMAT {
             return Err(format!("Expected {TEMPLATE_FORMAT}."));
@@ -255,9 +264,16 @@ impl RuleTemplate {
         for rule in &self.scoped_rules {
             let Selectors { boards: board_slots, net_classes, nets: net_slots } = &rule.scope;
             net_classes.iter().flatten().try_for_each(check_class)?;
-            let scope = Scope { boards: term(board_slots), net_classes: term(net_classes), nets: term(net_slots) };
-            let draft =
-                Draft { name: "Template".into(), kind: rule.kind, scope, value_nm: rule.value_nm, priority: rule.priority, enabled: rule.enabled };
+            let scope = Scope { boards: term(board_slots), net_classes: term(net_classes), nets: term(net_slots), class_pair: None };
+            let draft = Draft {
+                name: "Template".into(),
+                kind: rule.kind,
+                scope,
+                value_nm: Some(rule.value_nm),
+                rule_set: None,
+                priority: rule.priority,
+                enabled: rule.enabled,
+            };
             draft.validate_fields()?;
             boards.extend(board_slots.iter().flatten().copied());
             nets.extend(net_slots.iter().flatten().copied());

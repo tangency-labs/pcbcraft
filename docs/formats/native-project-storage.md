@@ -1756,16 +1756,22 @@ recipes; project/47 and /57 refuse pin functions.
 
 `pcbcraft-project/68` and its supported extensions (including `/69` for assembly
 variants) may carry an optional `design_rules` record in `project.json`, after
-the net-class catalog, with at least one rule. Its format is
-`pcbcraft-design-rules/2` when a rule scope has a `nets` term, and
-`pcbcraft-design-rules/1` otherwise; decoding refuses a label that does not
-match the content. It adds no project format
-number. Each rule stores its UUID, revision, name, kind, scope,
-integer-nanometre value, priority and live/full enabling, one rule per line in
-ascending UUID order. Decoding refuses unknown fields, repeated or unsorted
+the net-class catalog. Its format is the oldest that expresses the content:
+`pcbcraft-design-rules/1` for inline unary rules, `pcbcraft-design-rules/2`
+when a rule scope has a `nets` term, and `pcbcraft-design-rules/3` when the
+record holds named sets or `class_pair` scopes (with or without `nets` terms);
+decoding refuses a label that does not match the content. Only `/3` adds a
+`sets` array of
+`id`, `revision`, `name` and dimensional `values` records in ascending UUID
+order. The two lists share a limit of 1,024 entries and cannot both be empty.
+No new project header is needed. Each rule stores its UUID, revision, name,
+kind, scope, integer-nanometre value or `rule_set` UUID, priority and live/full
+enabling, one rule per line in ascending UUID order. References must resolve
+to a set defining the rule's kind. A class pair stores two distinct class IDs
+in ascending order. Decoding refuses unknown fields, repeated or unsorted
 identities, out-of-range values, and scopes that name boards, classes or persistent nets missing
 from the project. Earlier project headers refuse the record, and builds that do
-not know it refuse it as an unknown field. A project without rules writes no
+not know it refuse it as an unknown field. A project without rules or sets writes no
 record, so its bytes do not change. The legacy single-document encoder refuses
 to discard rules. See [design rules](../pcb/design-rules.md), including how to
 [make a copy](../pcb/design-rules.md#opening-a-project-in-a-build-that-reads-only-1)

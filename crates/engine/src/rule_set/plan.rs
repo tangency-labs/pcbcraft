@@ -322,7 +322,7 @@ impl References<'_> {
                 });
             }
         }
-        let mut scope = Scope { boards, net_classes, nets: rule.scope.nets.clone() };
+        let mut scope = Scope { boards, net_classes, nets: rule.scope.nets.clone(), class_pair: None };
         scope.normalize();
         ScopedRule { scope, ..rule.clone() }
     }
@@ -420,7 +420,7 @@ fn merge_rules(
         match proposed.remove(&rule.id) {
             Some(file) => next.push(Arc::new(merge::rule(record, rule, file)?)),
             None => {
-                if !remove_missing || merge::keep_missing_rule(record, rule) {
+                if !remove_missing || merge::keep_missing_rule(record, rule)? {
                     next.push(Arc::clone(rule));
                 }
             }
@@ -595,7 +595,7 @@ impl Next {
             candidate.net_classes = Arc::new(catalog);
         }
         if let Some(rules) = rules {
-            candidate.design_rules = Arc::new(rules);
+            Arc::make_mut(&mut candidate.design_rules).replace_rules(rules);
         }
         if let Some(settings) = board {
             settings.validate()?;

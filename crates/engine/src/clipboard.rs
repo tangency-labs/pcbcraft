@@ -945,13 +945,13 @@ impl Session {
 /// candidate retains both, and publication rechecks zones against the reconciled identities.
 /// Matching groups, reference intent, schematic directives, and design rules can also name
 /// registry nets, so omit them from the temporary empty-registry geometry check. The exact saved
-/// bytes of `design_rules`, `schematic_directives`, and schematic `matching_groups` (in
-/// `project.json`), of the retained `net_registry` (in the instances document for board projects
-/// or in `project.json` for schematic-only projects), and of `zones`, `pour_keepouts`,
-/// `matching_groups`, `reference_intent`, and `relations` plus any dependent format-header or
-/// `pad_override_format` compatibility-marker delta (in `board.json`) still count against their
-/// destination document limits and the folder total without validating them against the temporary
-/// empty registry.
+/// bytes of `design_rules` (rules and named sets), `schematic_directives`, and schematic
+/// `matching_groups` (in `project.json`), of the retained `net_registry` (in the instances document
+/// for board projects or in `project.json` for schematic-only projects), and of `zones`,
+/// `pour_keepouts`, `matching_groups`, `reference_intent`, and `relations` plus any dependent
+/// format-header or `pad_override_format` compatibility-marker delta (in `board.json`) still count
+/// against their destination document limits and the folder total without validating them against
+/// the temporary empty registry.
 /// Like the writer, an expanded membership encoding that exceeds a limit with those bytes restarts
 /// with compact memberships, at most once in total.
 pub(crate) fn validate_candidate(mut project: Project) -> Result<Project, CommandError> {

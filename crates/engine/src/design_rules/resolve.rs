@@ -13,8 +13,13 @@ pub enum Mode {
 }
 
 impl Scope {
+    /// Whether a unary lookup for an object on `board` selects this scope. Every present term must
+    /// match, and an absent term matches everything: `nets` needs the object's `net`, and
+    /// `net_classes` needs any one of its `classes`. A class-pair cell never matches, because it
+    /// applies between two objects.
     fn matches(&self, board: Uuid, net: Option<Uuid>, classes: &BTreeSet<Uuid>) -> bool {
-        self.boards.as_ref().is_none_or(|ids| ids.contains(&board))
+        self.class_pair.is_none()
+            && self.boards.as_ref().is_none_or(|ids| ids.contains(&board))
             && self.nets.as_ref().is_none_or(|ids| net.is_some_and(|id| ids.contains(&id)))
             && self.net_classes.as_ref().is_none_or(|ids| ids.iter().any(|id| classes.contains(id)))
     }
@@ -42,6 +47,9 @@ pub struct Resolution<'a> {
     pub level: Option<Level>,
     /// Representative of the tightest bound or agreed preference; absent if unresolved.
     pub winner: Option<&'a Rule>,
+    /// Shared source of the winning dimension, if it was not authored inline.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rule_set: Option<&'a super::RuleSet>,
     pub contributors: Vec<Contributor>,
     pub conflicts: Vec<Conflict>,
     /// Effective value after current sizing; unknown if requested sizing was inconclusive.
@@ -52,20 +60,27 @@ pub struct Resolution<'a> {
     pub derived: Option<Value>,
 }
 
+#[derive(Clone, Copy)]
+struct Input<'a> {
+    rule: &'a Rule,
+    value_nm: i64,
+    source: Option<&'a super::RuleSet>,
+}
+
 /// Keep the tightest bound, or require agreement for preferences. Rules arrive in UUID
 /// order, so the first equivalent representative is stable without ranking values by ID.
-fn combine<'a>(rules: &[&'a Rule]) -> Option<&'a Rule> {
+fn combine<'a>(rules: &[Input<'a>]) -> Option<Input<'a>> {
     let mut best = *rules.first()?;
-    for &rule in &rules[1..] {
-        if rule.value_nm == best.value_nm {
+    for &input in &rules[1..] {
+        if input.value_nm == best.value_nm {
             continue;
         }
-        if rule.kind.is_preference() {
+        if input.rule.kind.is_preference() {
             return None;
         }
-        let tighter = if rule.kind.is_maximum() { rule.value_nm < best.value_nm } else { rule.value_nm > best.value_nm };
+        let tighter = if input.rule.kind.is_maximum() { input.value_nm < best.value_nm } else { input.value_nm > best.value_nm };
         if tighter {
-            best = rule;
+            best = input;
         }
     }
     Some(best)
@@ -111,7 +126,7 @@ impl Project {
                 sizing = self.width_target(record, &classes, view.setup(), layer);
             }
         }
-        let mut groups: BTreeMap<Property, Vec<&Rule>> = BTreeMap::new();
+        let mut groups: BTreeMap<Property, Vec<Input<'_>>> = BTreeMap::new();
         let rank = |rule: &Rule| (rule.scope.level(), rule.priority);
         for rule in self.design_rules() {
             let enabled = match mode {
@@ -123,16 +138,17 @@ impl Project {
             }
             let group = groups.entry(rule.kind).or_default();
             if let Some(first) = group.first() {
-                match rank(rule).cmp(&rank(first)) {
+                match rank(rule).cmp(&rank(first.rule)) {
                     std::cmp::Ordering::Less => continue,
                     std::cmp::Ordering::Greater => group.clear(),
                     std::cmp::Ordering::Equal => {}
                 }
             }
-            group.push(rule);
+            let (value_nm, source) = self.design_rules.dimension(rule)?;
+            group.push(Input { rule, value_nm, source: source.map(AsRef::as_ref) });
         }
         let mut result = resolve_groups(&groups, kind, sizing.as_ref().and_then(|(width, _)| *width));
-        let authored = result.winner.map(|rule| rule.value_nm);
+        let authored = result.value_nm;
         result.value_nm = match &sizing {
             Some((width, _)) => width.map(|w| authored.map_or(w, |a| a.max(w))),
             None => authored,
@@ -180,7 +196,7 @@ impl Project {
 
 /// Check the same dimensional relationships as net classes, but only report conflicts
 /// involving the requested property. A bad preference cannot invalidate a hard limit.
-fn resolve_groups<'a>(groups: &BTreeMap<Property, Vec<&'a Rule>>, kind: Property, floor: Option<i64>) -> Resolution<'a> {
+fn resolve_groups<'a>(groups: &BTreeMap<Property, Vec<Input<'a>>>, kind: Property, floor: Option<i64>) -> Resolution<'a> {
     let requested = groups.get(&kind).map_or(&[][..], Vec::as_slice);
     if requested.is_empty() && floor.is_none() {
         return Resolution::default();
@@ -192,7 +208,7 @@ fn resolve_groups<'a>(groups: &BTreeMap<Property, Vec<&'a Rule>>, kind: Property
         conflicts.push(Conflict { properties: vec![kind], message: "Equally ranked preferences disagree." });
     } else {
         let mut values: BTreeMap<_, _> =
-            groups.iter().filter_map(|(&property, rules)| combine(rules).map(|rule| (property, rule.value_nm))).collect();
+            groups.iter().filter_map(|(&property, rules)| combine(rules).map(|input| (property, input.value_nm))).collect();
         if let Some(width) = floor {
             values.entry(Property::MinTrackWidthNm).and_modify(|min| *min = (*min).max(width)).or_insert(width);
         }
@@ -210,9 +226,17 @@ fn resolve_groups<'a>(groups: &BTreeMap<Property, Vec<&'a Rule>>, kind: Property
         .iter()
         .filter_map(|property| groups.get(property))
         .flatten()
-        .map(|rule| Contributor { id: rule.id, revision: rule.revision, kind: rule.kind, value_nm: rule.value_nm })
+        .map(|input| Contributor { id: input.rule.id, revision: input.rule.revision, kind: input.rule.kind, value_nm: input.value_nm })
         .collect();
-    Resolution { level: requested.first().map(|rule| rule.scope.level()), winner, contributors, conflicts, ..Resolution::default() }
+    Resolution {
+        level: requested.first().map(|input| input.rule.scope.level()),
+        winner: winner.map(|input| input.rule),
+        rule_set: winner.and_then(|input| input.source),
+        contributors,
+        conflicts,
+        value_nm: winner.map(|input| input.value_nm),
+        derived: None,
+    }
 }
 
 pub(crate) struct Query {

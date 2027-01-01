@@ -1125,6 +1125,41 @@ fn export_fabrication_neutral_recipe_guard_is_compatible_with_plain_export() {
     assert!(changes.iter().any(|change| change.breaking && change.what.contains("params.allOf")), "{changes:?}");
 }
 
+/// Named sets and class-pair cells extend `rules.create` and `rules.update` without refusing any
+/// earlier rule: their conditions need `values` or `scope.class_pair`, which the closed older
+/// schemas refused. An open or optional older `scope` gives no such proof.
+#[test]
+fn named_set_and_class_pair_definitions_are_compatible_with_earlier_rules() {
+    for id in [crate::design_rules::CREATE, crate::design_rules::UPDATE] {
+        let current = contract_of(&crate::command(id).unwrap().to_json());
+        let mut old = current.clone();
+        let definition = old["params"]["properties"]["definition"].as_object_mut().unwrap();
+        definition.remove("oneOf").unwrap();
+        definition.insert("required".into(), json!(["name", "kind", "scope", "value_nm", "priority", "enabled"]));
+        let conditions = definition["allOf"].as_array_mut().unwrap();
+        conditions.truncate(conditions.len() - 2);
+        for field in ["values", "rule_set"] {
+            definition["properties"].as_object_mut().unwrap().remove(field).unwrap();
+        }
+        let scope = definition["properties"]["scope"].as_object_mut().unwrap();
+        for keyword in ["if", "then"] {
+            scope.remove(keyword).unwrap();
+        }
+        scope["properties"].as_object_mut().unwrap().remove("class_pair").unwrap();
+        let changes = compare(id, &old, &current);
+        assert!(!changes.is_empty() && changes.iter().all(|change| !change.breaking), "{changes:?}");
+
+        let mut open = old.clone();
+        open["params"]["properties"]["definition"]["properties"]["scope"]["additionalProperties"] = json!(true);
+        let mut optional = old;
+        optional["params"]["properties"]["definition"]["required"] = json!(["name", "kind", "value_nm", "priority", "enabled"]);
+        for unproven in [open, optional] {
+            let changes = compare(id, &unproven, &current);
+            assert!(changes.iter().any(|change| change.breaking && change.what.contains("definition.allOf")), "{changes:?}");
+        }
+    }
+}
+
 /// Adding an `if`/`then` (without `else`) whose condition matches only values absent from the
 /// old schema's required property enum is compatible, whereas matching an old value, adding an
 /// `else`, or lacking an object/required enum guard remains breaking.

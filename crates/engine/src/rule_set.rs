@@ -174,9 +174,25 @@ pub struct ScopedRule {
 
 impl ScopedRule {
     /// The portable part of a saved rule.
-    fn of(rule: &Rule) -> Self {
-        let Rule { id, revision: _, name, kind, scope, value_nm, priority, enabled } = rule;
-        Self { id: *id, name: name.clone(), kind: *kind, scope: scope.clone(), value_nm: *value_nm, priority: *priority, enabled: *enabled }
+    ///
+    /// # Errors
+    ///
+    /// Fails for a rule that borrows its value from a named set and for a class-pair cell, because
+    /// the portable formats have no form for either.
+    fn of(rule: &Rule) -> Result<Self, String> {
+        let Rule { id, revision: _, name, kind, scope, value_nm, rule_set: _, priority, enabled } = rule;
+        let value_nm = value_nm.ok_or_else(|| format!("Portable rule sets cannot represent the named set reference in \"{name}\"."))?;
+        let rule = Self { id: *id, name: name.clone(), kind: *kind, scope: scope.clone(), value_nm, priority: *priority, enabled: *enabled };
+        rule.check_scope()?;
+        Ok(rule)
+    }
+
+    /// Portable formats do not map class-pair cells between projects.
+    fn check_scope(&self) -> Result<(), String> {
+        if self.scope.class_pair.is_some() {
+            return Err(format!("Portable rule sets cannot represent the `class_pair` scope in \"{}\".", self.name));
+        }
+        Ok(())
     }
 
     /// The fields `rules.create` takes.
@@ -185,7 +201,8 @@ impl ScopedRule {
             name: self.name.clone(),
             kind: self.kind,
             scope: self.scope.clone(),
-            value_nm: self.value_nm,
+            value_nm: Some(self.value_nm),
+            rule_set: None,
             priority: self.priority,
             enabled: self.enabled,
         }
@@ -325,6 +342,7 @@ fn validate_scoped_rules(rules: &[ScopedRule]) -> Result<(), String> {
         if rule.id.is_nil() || !ids.insert(rule.id) {
             return Err("Design rule IDs must be unique non-nil UUIDs.".into());
         }
+        rule.check_scope()?;
         rule.draft().validate_fields().map_err(|error| format!("Design rule \"{}\": {error}", rule.name))?;
     }
     Ok(())
@@ -332,11 +350,19 @@ fn validate_scoped_rules(rules: &[ScopedRule]) -> Result<(), String> {
 
 impl BoardView<'_> {
     /// Build and field-validate the rule set without enforcing the 1 MiB rule-set size limit.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the project has any named set, even one no rule uses, or a class-pair cell,
+    /// because leaving them out would lose rules. Also fails when a field is invalid.
     pub(super) fn build_rule_set(self, name: &str) -> Result<RuleSet, String> {
         let project = self.project();
         let mut classes: Vec<_> = project.net_classes().definitions.iter().map(ClassRules::of).collect();
         classes.sort_by_key(|class| class.id);
-        let mut rules: Vec<_> = project.design_rules().iter().map(|rule| ScopedRule::of(rule)).collect();
+        if !project.rule_sets().is_empty() {
+            return Err("Portable rule sets cannot represent named design rule sets.".into());
+        }
+        let mut rules: Vec<_> = project.design_rules().iter().map(|rule| ScopedRule::of(rule)).collect::<Result<_, _>>()?;
         rules.sort_by_key(|rule| rule.id);
         let mut set = RuleSet {
             format: String::new(),

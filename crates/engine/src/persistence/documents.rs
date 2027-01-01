@@ -4056,13 +4056,13 @@ pub(super) fn refuse_newer_format(path: &str, format: &str, newest: &str) -> Res
     }
 }
 
-/// The exact `design_rules` entry the native writer adds to `project.json`; empty without rules.
-/// Encoding does not check scopes against the project's catalogs.
-pub(crate) fn design_rules_entry(rules: &[Arc<crate::design_rules::Rule>]) -> Result<String, String> {
-    if rules.is_empty() {
+/// The exact `design_rules` entry the native writer adds to `project.json`; empty without rules or
+/// named sets. Encoding does not check scopes or set references against the project's catalogs.
+pub(crate) fn design_rules_entry(catalog: &crate::design_rules::Catalog) -> Result<String, String> {
+    if catalog.is_empty() {
         return Ok(String::new());
     }
-    Ok(format!("  \"design_rules\": {},\n", crate::design_rules::encode(rules)?))
+    Ok(format!("  \"design_rules\": {},\n", crate::design_rules::encode(catalog)?))
 }
 
 /// The exact `schematic_directives` entry the native writer adds to `project.json`; empty without

@@ -5,6 +5,13 @@ classes and the scoped design rules. Export it from one project and import it in
 it as a company standard. Export and import are available on the command line and
 [through MCP](../mcp.md); there is no window for them yet.
 
+The portable file is distinct from [named dimensions in a project](../pcb/design-rules.md).
+Its three versions, the templates, and the versioned CSV format described below cannot store named
+sets or class-pair cells. Export, whether JSON, `--template`, or `--csv`, refuses projects
+containing these rather than losing data. An import can add ordinary rules alongside them, but
+cannot replace or remove a cell or a rule that refers to a named set. Named definitions stay in the
+project.
+
 Export uses `pcbcraft-rule-set/3` if any rule has `scope.nets`, whether or not the file also
 has drill or slot limits. Without net scopes, export uses `pcbcraft-rule-set/2` when
 `board.values` has a non-default minimum or maximum
@@ -224,7 +231,7 @@ Lengths are whole nanometres. The values are checked as the commands above check
 The standalone [JSON Schema](../schemas/rule-set.schema.json) covers `/1` and `/2` only, not `/3`. The reader
 also checks what a schema cannot: IDs that repeat, limits that contradict each other, the size, and
 that numbers are written without a decimal point (`150000`, not `150000.0`).
-It covers both formats. Readers that only support `pcbcraft-rule-set/1` refuse `/2` files. IDs are
+Readers that only support `pcbcraft-rule-set/1` refuse `/2` files. IDs are
 lowercase with hyphens in the schema, as the program writes them.
 
 The file does not have:

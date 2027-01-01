@@ -174,6 +174,12 @@ entries are returned in `class_pairs` (holder `rule`, its `revision`, the `other
 class and `value_nm`); the field is omitted when no entry applies, so other
 results are unchanged. Single-object resolution never uses entries.
 
+A [scoped matrix cell](../pcb/design-rules.md#named-sets-and-class-pair-cells)
+can also reference a shared named set. Pair resolution includes the winning
+cell for each matching unordered pair in `cells` (omitted when empty). A
+board-specific cell overrides its project cell but cannot weaken either
+object's minimum or an independent `clearance_to` entry.
+
 An entry must name a different existing class with a clearance in the
 `clearance_nm` range. `net_classes.create` accepts `clearance_to`;
 `net_classes.update` replaces it when given and keeps the current entries when it
@@ -193,9 +199,9 @@ zones after changing or removing an entry to see the updated copper.
 | `net_classes.inspect` | No parameters; returns `net_classes` and unchanged session `revision` without preparing connectivity |
 | `net_classes.resolve` | Required `classes` UUID array, optional `board` UUID and optional `other_classes`; returns `resolution` and unchanged session `revision` |
 
-The command API version does not change: `clearance_to` is optional and `class_pairs`
-is omitted when no entry applies. Even with `rebind`, removal is refused if another
-class's `clearance_to` or a design rule's scope names the class.
+`clearance_to` is optional and `class_pairs` is omitted when no entry applies.
+Even with `rebind`, removal is refused if another class's `clearance_to` or a
+design rule's scope names the class, including either side of a matrix cell.
 
 Both queries return their data through MCP `execute` even with `inspect: false`.
 Normal project inspection includes a nonempty `net_classes` catalog. Commands

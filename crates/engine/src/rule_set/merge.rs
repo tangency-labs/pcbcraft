@@ -280,10 +280,12 @@ fn covers_scope(wider: &Scope, narrower: &Scope) -> bool {
 ///
 /// # Errors
 ///
-/// Fails when the rule has used up its revision numbers.
+/// Fails when the current rule borrows its value from a named set or is a class-pair cell, because
+/// the file cannot describe either, and when a changed rule has used up its revision numbers.
 pub(super) fn rule(mut record: Recorder, current: &Rule, file: &ScopedRule) -> Result<Rule, String> {
     let limits = is_limit(current);
     let keep = limits && !record.loosen;
+    let before = ScopedRule::of(current)?.value_nm;
     let mut draft = file.draft();
     let other_kind = (limits && current.kind != file.kind).then(|| format!("The file's rule sets {} instead.", file.kind.as_str()));
     if keep && other_kind.is_some() {
@@ -308,10 +310,9 @@ pub(super) fn rule(mut record: Recorder, current: &Rule, file: &ScopedRule) -> R
         record.field("scope", &current.scope, &file.scope);
     }
     if limits && same_kind {
-        let value = record.limit("value_nm", file.kind.is_maximum(), Some(current.value_nm), Some(file.value_nm));
-        draft.value_nm = value.unwrap_or(current.value_nm);
+        draft.value_nm = record.limit("value_nm", file.kind.is_maximum(), Some(before), Some(file.value_nm));
     } else {
-        record.field("value_nm", &current.value_nm, &file.value_nm);
+        record.field("value_nm", &before, &file.value_nm);
     }
     record.field("priority", &current.priority, &file.priority);
     let checks = Enabled { live: current.enabled.live || file.enabled.live, full: current.enabled.full || file.enabled.full };
@@ -337,8 +338,13 @@ pub(super) fn rule(mut record: Recorder, current: &Rule, file: &ScopedRule) -> R
 /// Decide about a scoped rule the file does not have, when missing rules are to be removed.
 /// Returns whether it stays: one that limits something does, unless looser limits are applied. Only
 /// the row of a rule that limits something gives a reason.
-pub(super) fn keep_missing_rule(mut record: Recorder, current: &Rule) -> bool {
-    let rule = json!(ScopedRule::of(current));
+///
+/// # Errors
+///
+/// Fails, whether or not the rule would stay, when it borrows its value from a named set or is a
+/// class-pair cell, because its row cannot describe either.
+pub(super) fn keep_missing_rule(mut record: Recorder, current: &Rule) -> Result<bool, String> {
+    let rule = json!(ScopedRule::of(current)?);
     let keep = is_limit(current) && !record.loosen;
     if keep {
         record.push(Change::Kept, None, rule.clone(), rule, Some("The file does not have this rule.".into()));
@@ -346,5 +352,5 @@ pub(super) fn keep_missing_rule(mut record: Recorder, current: &Rule) -> bool {
         let reason = is_limit(current).then(|| "The file does not have this rule.".to_owned());
         record.push(Change::Removed, None, rule, Value::Null, reason);
     }
-    keep
+    Ok(keep)
 }

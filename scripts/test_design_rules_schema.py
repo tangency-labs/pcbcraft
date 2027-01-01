@@ -73,6 +73,45 @@ class DesignRulesSchemaTests(unittest.TestCase):
             self.assertFalse(validator.is_valid(make_definition(scope={"boards": [SAMPLE_ID], "net_classes": None})))
             self.assertFalse(validator.is_valid(make_definition(scope={"boards": None, "net_classes": [SAMPLE_ID]})))
 
+    def test_class_pairs_require_clearance_in_both_modes(self):
+        """Cell constraints apply to either value source, but not to unary scopes."""
+        pair = {"class_pair": [str(uuid.UUID(int=1)), str(uuid.UUID(int=2))]}
+        for command, validator in self.validators.items():
+            for source in ("value_nm", "rule_set"):
+                cell = make_definition(scope=pair)
+                if source == "rule_set":
+                    del cell["value_nm"]
+                    cell["rule_set"] = SAMPLE_ID
+                with self.subTest(command=command, source=source):
+                    self.assertTrue(validator.is_valid(cell))
+                    for change in (
+                        {"kind": "min_track_width_nm"},
+                        {"enabled": {"live": False, "full": True}},
+                        {"enabled": {"live": True, "full": False}},
+                    ):
+                        with self.subTest(change=change):
+                            self.assertFalse(validator.is_valid({**cell, **change}))
+                            self.assertTrue(validator.is_valid({**cell, **change, "scope": {}}))
+
+    def test_definitions_take_exactly_one_form(self):
+        """A named set, an inline rule and a borrowing rule are valid alone and refused when mixed."""
+        inline = make_definition()
+        reference = {**inline, "rule_set": SAMPLE_ID}
+        del reference["value_nm"]
+        shared = {"name": "Isolation", "values": {"clearance_nm": 300_000}}
+        for command, validator in self.validators.items():
+            with self.subTest(command=command):
+                for definition in (inline, reference, shared):
+                    self.assertTrue(validator.is_valid(definition))
+                self.assertFalse(validator.is_valid({**inline, "rule_set": SAMPLE_ID}))
+                self.assertFalse(validator.is_valid({"name": "Nothing"}))
+                for field, value in [*reference.items(), ("value_nm", 0)]:
+                    if field != "name":
+                        with self.subTest(field=field):
+                            self.assertFalse(validator.is_valid({**shared, field: value}))
+                self.assertFalse(validator.is_valid({**inline, **shared}))
+                self.assertFalse(validator.is_valid({**reference, **shared}))
+
     def test_positional_arrays_fail_for_definition_scope_and_enabled(self):
         """Object-shaped definition, scope and enabled schemas reject positional arrays."""
         for command, validator in self.validators.items():

@@ -83,6 +83,49 @@ fn source() -> Session {
     session
 }
 
+/// Exports refuse a project with a named set or a class-pair cell. An import keeps the project's
+/// sets, and refuses to replace or remove a rule that borrows from one and to read a cell.
+#[test]
+fn portable_rules_preserve_native_sets_and_refuse_lossy_changes() {
+    let mut session = empty();
+    let set = json!({"name":"Isolation","values":{"clearance_nm":300_000}});
+    edit(&mut session, design_rules::CREATE, json!({"definition":set})).unwrap();
+    let id = session.project().unwrap().rule_sets()[0].id;
+    assert!(session.execute(EXPORT, &json!({"name":"Shared rules"})).is_err());
+    let refused = |session: &mut Session, reason: &str| {
+        for command in [EXPORT_TEMPLATE, EXPORT_CSV] {
+            let error = session.execute(command, &json!({})).unwrap_err();
+            assert!(matches!(&error, CommandError::InvalidParams(message) if message.contains(reason)), "{command}: {error:?}");
+        }
+    };
+    refused(&mut session, "named design rule sets");
+    let mut other = empty();
+    rule(&mut other, "Inline", json!({}));
+    let mut document = export(&mut other);
+    import(&mut session, &document, json!({}));
+    assert_eq!(session.project().unwrap().rule_sets()[0].id, id);
+    let definition = json!({"name":"Gap","kind":"clearance_nm","scope":{},"rule_set":id,"priority":2,"enabled":{"live":true,"full":true}});
+    edit(&mut session, design_rules::CREATE, json!({"definition":definition})).unwrap();
+    let review = preview(&mut session, &document, &json!({"remove_missing":true}));
+    assert!(review["errors"].to_string().contains("named set reference"));
+    let mut replacement = document.clone();
+    let borrowed = session.project().unwrap().design_rules().iter().find(|rule| rule.rule_set == Some(id)).unwrap();
+    replacement["scoped_rules"][0]["id"] = json!(borrowed.id);
+    let review = preview(&mut session, &replacement, &json!({"apply_looser_limits":true}));
+    assert!(review["errors"].to_string().contains("named set reference"));
+    let mut cells = empty();
+    let a = class(&mut cells, "A", json!({"clearance_nm":200_000}));
+    let b = class(&mut cells, "B", json!({"clearance_nm":200_000}));
+    document["scoped_rules"][0]["scope"] = json!({"class_pair":[a,b]});
+    document["scoped_rules"][0]["enabled"]["live"] = json!(true);
+    assert!(RuleSet::from_value(&document).unwrap_err().contains("class_pair"));
+    let mut cell = document["scoped_rules"][0].clone();
+    cell.as_object_mut().unwrap().remove("id");
+    edit(&mut cells, design_rules::CREATE, json!({"definition":cell})).unwrap();
+    assert!(cells.execute(EXPORT, &json!({"name":"Shared rules"})).is_err());
+    refused(&mut cells, "class_pair");
+}
+
 /// The exported document as a client gets it.
 fn export(session: &mut Session) -> Value {
     session.execute(EXPORT, &json!({"name":"Shared rules"})).unwrap()["rule_set"].clone()
@@ -453,10 +496,11 @@ fn the_published_fixture_matches_the_original_board() {
         catalog.definitions.push(serde_json::from_value(native(class)).unwrap());
     }
     catalog.format = catalog.content_format().into();
-    let rules = Arc::make_mut(&mut project.design_rules);
+    let mut rules = Vec::new();
     for rule in document["scoped_rules"].as_array().unwrap() {
         rules.push(Arc::new(serde_json::from_value(native(rule)).unwrap()));
     }
+    Arc::make_mut(&mut project.design_rules).replace_rules(rules);
 
     // Save and reopen to check references and dimensions under the project's own validation.
     let reopened = decode_documents(&encode_documents(snapshot).unwrap()).unwrap();
@@ -950,7 +994,7 @@ fn a_scoped_rule_is_not_loosened_unless_asked() {
     let on = (json!("enabled"), json!({"live":false,"full":true}), json!({"live":true,"full":true}));
     assert_eq!((rows(&review, "changed"), rows(&review, "kept")), (vec![on.clone()], vec![on]));
     let saved = &session.project().unwrap().design_rules()[0];
-    assert_eq!((saved.enabled, saved.value_nm, saved.revision), (design_rules::Enabled { live: true, full: true }, 250_000, 2));
+    assert_eq!((saved.enabled, saved.value_nm, saved.revision), (design_rules::Enabled { live: true, full: true }, Some(250_000), 2));
 }
 
 /// A maximum is loosened by raising it. Preferred sizes and switched-off rules limit nothing, so

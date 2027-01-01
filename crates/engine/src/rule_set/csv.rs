@@ -371,6 +371,7 @@ impl RuleCsvDocument {
                         boards: parse_uuid_list(line, "scope_boards", scope_boards)?,
                         net_classes: parse_uuid_list(line, "scope_net_classes", scope_net_classes)?,
                         nets: parse_uuid_list(line, "scope_nets", scope_nets)?,
+                        class_pair: None,
                     };
                     scope.normalize();
                     scoped_rules.push(ScopedRule {

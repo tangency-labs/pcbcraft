@@ -7361,21 +7361,21 @@ evaluates one width or gap trial; returns one status, the method block, the cove
     Command {
         id: design_rules::CREATE,
         title: "Create Design Rule",
-        summary: "Add a scoped project design rule. Assigns a fresh stable UUID in one undo step.",
+        summary: "Add a scoped rule or a named rule set. Assigns a fresh stable UUID in one undo step.",
         params: &[
             EXPECTED_REVISION,
             Param {
                 name: "definition",
                 kind: ParamKind::DesignRuleDraft,
                 required: true,
-                summary: "Name, kind, scope, integer-nanometre value, priority, and live/full enabling",
+                summary: "Scoped rule with value_nm or rule_set, or a named set with values",
             },
         ],
     },
     Command {
         id: design_rules::UPDATE,
         title: "Update Design Rule",
-        summary: "Replace a design rule's authored fields. Keeps its UUID and increases its revision only on change.",
+        summary: "Replace a rule or named set. Keeps its UUID and increases its revision only on change.",
         params: &[
             EXPECTED_REVISION,
             Param { name: "rule", kind: ParamKind::DesignRuleId, required: true, summary: "Stable rule UUID from inspection" },
@@ -7385,7 +7385,7 @@ evaluates one width or gap trial; returns one status, the method block, the cove
     Command {
         id: design_rules::REMOVE,
         title: "Remove Design Rule",
-        summary: "Remove a project design rule. Undo restores it in one step.",
+        summary: "Remove a rule or unreferenced named set. Undo restores it in one step.",
         params: &[
             EXPECTED_REVISION,
             Param { name: "rule", kind: ParamKind::DesignRuleId, required: true, summary: "Stable rule UUID from inspection" },
@@ -7400,7 +7400,7 @@ evaluates one width or gap trial; returns one status, the method block, the cove
     Command {
         id: design_rules::INSPECT,
         title: "Inspect Scoped Rules",
-        summary: "List rules or resolve the winner, level, contributors and conflicts. Supply a copper layer for current-based minimum width.",
+        summary: "List rules and named sets or resolve the winner, source, level, contributors and conflicts. Supply a copper layer for current-based minimum width.",
         params: &[Param {
             name: "resolve",
             kind: ParamKind::DesignRuleQuery,
@@ -10062,7 +10062,7 @@ pub struct Project {
     /// Authored dimensional class definitions, independent of net assignments and boards.
     net_classes: Arc<net_classes::Catalog>,
     /// Scoped design rules in ascending identity order, owned by the project beside its classes.
-    design_rules: Arc<Vec<Arc<design_rules::Rule>>>,
+    design_rules: Arc<design_rules::Catalog>,
     /// Project-owned schematic intent keyed by stable directive UUID.
     schematic_directives: Arc<Vec<directives::Directive>>,
     /// The project's own parameter values, `@project.Name`; stored only from project/22.
@@ -11359,6 +11359,7 @@ impl Session {
                 "name": p.name,
                 "assembly_profiles":p.assembly_profiles(),
                 "design_rules":p.design_rules(),
+                "rule_sets":p.rule_sets(),
                 "schematic_directives":p.schematic_directives(),
                 "directives_needing_review":p.schematic_directives().iter().filter(|d| d.needs_review(p)).map(|d| d.id).collect::<Vec<_>>(),
                 "boards": p.boards().map(|board| {

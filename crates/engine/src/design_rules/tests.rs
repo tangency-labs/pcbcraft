@@ -1,4 +1,6 @@
 use super::*;
+
+mod named_sets;
 use crate::{
     board::track::tests::routed_fixture,
     persistence::{CURRENT_PROJECT_FORMAT, ENTRY_POINT, decode_documents, decode_packed, encode_documents, encode_packed},
@@ -53,6 +55,7 @@ fn create(session: &mut Session, definition: Value) -> Uuid {
 /// Project metadata that must not travel with a clipboard selection or reusable block.
 pub(crate) fn add_scoped_rules(session: &mut Session) {
     let board = board_id(session);
+    edit(session, CREATE, json!({"definition":{"name":"Source only","values":{"clearance_nm":300000}}})).unwrap();
     let class = class(session, "Clipboard class");
     create(session, definition("Board clearance", "clearance_nm", json!({"boards":[board]}), 150_000));
     create(session, definition("Class clearance", "clearance_nm", json!({"net_classes":[class]}), 200_000));
@@ -240,7 +243,7 @@ fn design_rule_record_round_trips_and_refuses_earlier_headers() {
         assert!(!original_text.contains("design_rules"), "{original_text}");
         assert!(text.contains("\"design_rules\": {\"format\":\"pcbcraft-design-rules/1\",\"rules\":[\n    {"), "{text}");
         // Geometry checks measure exactly the bytes the writer adds for the record.
-        let entry = crate::persistence::design_rules_entry(session.project().unwrap().design_rules()).unwrap();
+        let entry = crate::persistence::design_rules_entry(&session.project().unwrap().design_rules).unwrap();
         assert!(text.contains(&entry), "{text}");
         assert_eq!(documents[ENTRY_POINT].len(), original[ENTRY_POINT].len() + entry.len());
         assert_eq!(reopen(&session)[0].id, rule);
@@ -405,7 +408,12 @@ fn kinds_have_unique_owners_and_discovery_does_not_edit_or_evaluate() {
         };
         assert_eq!(row.get("authoring_command"), Some(&expected));
         if owner == "design_rule" {
-            assert_eq!(row["targets"], json!(["project", "board", "net_class", "net"]));
+            let targets = if kind == "clearance_nm" {
+                json!(["project", "board", "net_class", "net", "class_pair"])
+            } else {
+                json!(["project", "board", "net_class", "net"])
+            };
+            assert_eq!(row["targets"], targets);
         } else if owner == "electrical_intent" && !expected.is_null() {
             assert_eq!(row["targets"], json!(["net", "net_class"]));
             let unit = match kind {
@@ -460,10 +468,15 @@ fn read_only_sessions_inspect_but_do_not_edit_rules() {
 /// without checking their scopes against the project's catalogs.
 fn wide_rule(id: u128) -> Arc<Rule> {
     let ids: Vec<Uuid> = (1..=MAX_SCOPE_IDS as u128).map(Uuid::from_u128).collect();
-    let scope = Scope { boards: Some(ids.clone()), net_classes: Some(ids.clone()), nets: Some(ids) };
+    let scope = Scope { boards: Some(ids.clone()), net_classes: Some(ids.clone()), nets: Some(ids), class_pair: None };
     let enabled = Enabled { live: true, full: true };
-    let draft = Draft { name: "Wide".into(), kind: Property::ClearanceNm, scope, value_nm: 0, priority: 0, enabled };
+    let draft = Draft { name: "Wide".into(), kind: Property::ClearanceNm, scope, value_nm: Some(0), rule_set: None, priority: 0, enabled };
     Arc::new(Rule::from_draft(Uuid::from_u128(id), 1, draft))
+}
+
+/// A catalog of inline rules without named sets, built directly for byte-limit checks.
+fn rule_catalog(rules: impl IntoIterator<Item = Arc<Rule>>) -> Arc<Catalog> {
+    Arc::new(Catalog { rules: rules.into_iter().collect(), sets: Vec::new() })
 }
 
 /// Disposable geometry checks leave rules out of their encoding, so a net the temporary registry
@@ -473,10 +486,10 @@ fn wide_rule(id: u128) -> Arc<Rule> {
 fn geometry_checks_count_saved_rule_bytes_against_the_document_limits() {
     let project = Project::clone(&board_fixture().snapshot().unwrap());
     let mut small = project.clone();
-    small.design_rules = Arc::new(vec![wide_rule(1)]);
+    small.design_rules = rule_catalog([wide_rule(1)]);
     assert!(crate::clipboard::validate_candidate(small).is_ok());
     let mut large = project;
-    large.design_rules = Arc::new((1..=MAX_RULES as u128).map(wide_rule).collect());
+    large.design_rules = rule_catalog((1..=MAX_RULES as u128).map(wide_rule));
     assert!(crate::persistence::design_rules_entry(&large.design_rules).unwrap().len() > crate::persistence::MAX_DOCUMENT_BYTES);
     let error = crate::clipboard::validate_candidate(large).unwrap_err();
     assert!(matches!(&error, CommandError::InvalidParams(message) if crate::limits::reports_document_overflow(message)), "{error:?}");
@@ -489,7 +502,8 @@ fn project_rule(id: u128) -> Arc<Rule> {
         name: format!("Project clearance {id:04}"),
         kind: Property::ClearanceNm,
         scope: Scope::default(),
-        value_nm: 100_000,
+        value_nm: Some(100_000),
+        rule_set: None,
         priority: 0,
         enabled,
     };
@@ -544,7 +558,7 @@ fn geometry_checks_retry_compact_memberships_with_the_saved_rule_bytes() {
     let compact = entry_len(&Project { prefer_compact_part_groups: true, ..project.clone() });
     // Compact memberships free `saved` bytes, so rules of up to `saved + 1` bytes fit beside them.
     let saved = MAX_DOCUMENT_BYTES - 1 - compact;
-    let rule_list = |count: usize| -> Arc<Vec<Arc<Rule>>> { Arc::new((1..=count as u128).map(project_rule).collect()) };
+    let rule_list = |count: usize| rule_catalog((1..=count as u128).map(project_rule));
     assert!(design_rules_entry(&rule_list(1)).unwrap().len() <= saved + 1, "one rule must fit beside compact memberships");
     let refused = (2..=MAX_RULES).find(|&count| design_rules_entry(&rule_list(count)).unwrap().len() > saved + 1).unwrap();
 
@@ -729,7 +743,8 @@ fn discovery_schema_and_param_checks_match_every_kind_and_scope_bound() {
             }
         }
         let all_of = published["allOf"].as_array().unwrap();
-        assert_eq!(all_of.len(), RULE_KINDS.len());
+        // One range per kind, then the named-set and class-pair conditions.
+        assert_eq!(all_of.len(), RULE_KINDS.len() + 2);
         for property in RULE_KINDS {
             let (min, max) = property.range();
             let entry = all_of.iter().find(|item| item["if"]["properties"]["kind"]["const"] == json!(property.as_str())).unwrap();

@@ -1,6 +1,6 @@
 //! Exercise unary rule selection with real promoted nets and class bindings.
 use super::*;
-use crate::design_rules::{CREATE, FORMAT, INSPECT, Mode, NET_FORMAT, RULE_KINDS, UPDATE};
+use crate::design_rules::{CREATE, FORMAT, INSPECT, Mode, NET_FORMAT, RULE_KINDS, SET_FORMAT, UPDATE};
 use crate::net_classes::Property;
 
 fn add(s: &mut Session, scope: &Value, priority: u32, live: bool, full: bool) {
@@ -509,6 +509,66 @@ fn inspection_tightens_maxima_and_reports_incompatible_bounds_and_preferences() 
     assert_eq!(s.execute(INSPECT, &query("min_track_width_nm")).unwrap()["winner"]["value_nm"], 300000);
 }
 
+/// A class-pair cell or a named set needs the set vocabulary even beside a net-scoped rule. Undo
+/// returns the net vocabulary and its exact bytes, without a `sets` array.
+#[test]
+fn sets_and_cells_select_the_set_vocabulary_above_net_scopes() {
+    let (mut s, pins) = circuit(2, true);
+    connect(&mut s, &pins[0], &pins[1]);
+    let net = promote(&mut s, &pins[0]);
+    let power = class(&mut s, "Power", json!({}));
+    let logic = class(&mut s, "Logic", json!({}));
+    add(&mut s, &json!({"nets":[net]}), 0, true, true);
+    let text = |documents: &crate::persistence::Documents| String::from_utf8(documents[ENTRY_POINT].clone()).unwrap();
+    let earlier = encode_documents(s.snapshot().unwrap()).unwrap();
+    assert!(text(&earlier).contains(&format!("\"design_rules\": {{\"format\":\"{NET_FORMAT}\"")), "{}", text(&earlier));
+    assert!(!text(&earlier).contains("\"sets\""), "{}", text(&earlier));
+
+    let enabled = json!({"live":true,"full":true});
+    let cell = json!({"name":"Cell","kind":"clearance_nm","scope":{"class_pair":[logic,power]},"value_nm":400000,"priority":0,"enabled":enabled});
+    apply(&mut s, CREATE, json!({"definition":cell}));
+    let documents = encode_documents(s.snapshot().unwrap()).unwrap();
+    let saved = text(&documents);
+    assert!(saved.contains(&format!("\"design_rules\": {{\"format\":\"{SET_FORMAT}\"")), "{saved}");
+    assert!(saved.contains(",\"sets\":[]},\n"), "{saved}");
+    assert!(!saved.contains(NET_FORMAT), "{saved}");
+    assert_eq!(decode_documents(&documents).unwrap().design_rules(), s.project().unwrap().design_rules());
+    // The net label without the `sets` array names the vocabulary a cell needs.
+    let mut relabeled = documents.clone();
+    relabeled.insert(ENTRY_POINT.into(), saved.replace(SET_FORMAT, NET_FORMAT).replace(",\"sets\":[]", "").into_bytes());
+    assert!(decode_documents(&relabeled).unwrap_err().contains(SET_FORMAT));
+    apply(&mut s, "edit.undo", json!({}));
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), earlier);
+
+    // A net-scoped rule that borrows its value from a named set also needs the set vocabulary.
+    apply(&mut s, CREATE, json!({"definition":{"name":"Isolation","values":{"clearance_nm":350000}}}));
+    let set = s.project().unwrap().rule_sets()[0].id;
+    // Tie the inline rule on rank so the larger effective value must win, independent of UUID.
+    let borrowed = json!({"name":"Borrowed","kind":"clearance_nm","scope":{"nets":[net]},"rule_set":set,"priority":0,"enabled":enabled});
+    apply(&mut s, CREATE, json!({"definition":borrowed}));
+    let board = s.project().unwrap().board_target().unwrap().board;
+    let query = json!({"resolve":{"board":board,"net":net,"kind":"clearance_nm","mode":"live"}});
+    let check = |session: &mut Session| {
+        let result = session.execute(INSPECT, &query).unwrap();
+        assert_eq!(result["level"], "net");
+        assert_eq!(result["winner"]["value_nm"], 350000);
+        assert_eq!(result["rule_set"]["id"], json!(set));
+        let mut values: Vec<_> = result["contributors"].as_array().unwrap().iter().map(|item| item["value_nm"].as_i64().unwrap()).collect();
+        values.sort_unstable();
+        assert_eq!(values, [300000, 350000]);
+        assert_eq!(result["conflicts"], json!([]));
+    };
+    check(&mut s);
+    let documents = encode_documents(s.snapshot().unwrap()).unwrap();
+    assert!(text(&documents).contains(&format!("\"design_rules\": {{\"format\":\"{SET_FORMAT}\"")), "{}", text(&documents));
+    let mut reopened = Session::default();
+    reopened.open_snapshot(decode_documents(&documents).unwrap());
+    check(&mut reopened);
+    apply(&mut s, "edit.undo", json!({}));
+    apply(&mut s, "edit.undo", json!({}));
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), earlier);
+}
+
 #[test]
 fn current_width_uses_one_owner_and_prefers_finished_copper() {
     let (mut s, pins) = circuit(2, true);
@@ -628,4 +688,55 @@ fn three_amp_class_target_resolves_the_worked_example_widths() {
     assert_eq!(finished["derived"]["thickness_nm"], 46_000);
     assert_eq!(finished["derived"]["thickness_source"], "finished");
     assert_eq!(finished["derived"]["thickness_basis"], "minimum");
+}
+
+/// A minimum-width rule borrowing its value from a named rule set participates in the resolved
+/// `value_nm` both with and without current-based width sizing.
+#[test]
+fn named_set_min_track_width_combines_with_current_based_floor() {
+    let (mut s, pins) = circuit(2, true);
+    connect(&mut s, &pins[0], &pins[1]);
+    let power = class(&mut s, "Power", json!({}));
+    let net = assign(&mut s, &pins[0], &[power]);
+    apply(&mut s, crate::INITIALIZE_BOARD_SETUP, json!({"copper_layers":2}));
+    let project = s.project().unwrap();
+    let board = project.board_target().unwrap().board;
+    let mut setup = serde_json::to_value(project.board_setup().unwrap()).unwrap();
+    let layer = setup["stackup"]["strata"][0]["layer"].clone();
+    setup["stackup"]["layer_groups"] = json!([]);
+    setup["stackup"]["strata"][0]["thickness_nm"] = json!(46_000);
+    setup["stackup"]["strata"][0]["thickness_basis"] = json!("minimum");
+    apply(&mut s, crate::SET_BOARD_SETUP, json!({"board":board,"setup":setup}));
+
+    let query = json!({"resolve":{"board":board,"net":net,"layer":layer,"kind":"min_track_width_nm","mode":"full"}});
+    apply(&mut s, CREATE, json!({"definition":{"name":"PowerWidth","values":{"min_track_width_nm":300_000}}}));
+    let set = s.project().unwrap().rule_sets()[0].id;
+    let enabled = json!({"live":true,"full":true});
+    let rule = json!({"name":"BorrowedMin","kind":"min_track_width_nm","scope":{"nets":[net]},"rule_set":set,"priority":0,"enabled":enabled});
+    apply(&mut s, CREATE, json!({"definition":rule}));
+
+    // Without a sizing target, `value_nm` uses the effective width borrowed from the named set.
+    let without_sizing = s.execute(INSPECT, &query).unwrap();
+    assert_eq!(without_sizing["winner"]["value_nm"], 300_000);
+    assert_eq!(without_sizing["rule_set"]["id"], json!(set));
+    assert_eq!(without_sizing["value_nm"], 300_000);
+    assert!(without_sizing["derived"].is_null());
+
+    // With a 3 A / 10 K sizing target (floor 1_040_134 nm), the larger calculated floor wins `value_nm`.
+    let target = json!({"kind":"net_class","project":s.project().unwrap().id(),"class":power});
+    let intent = json!({"maximum_continuous_current":{"value":"3","unit":"A"},"allowed_temperature_rise":{"value":"10","unit":"K"}});
+    apply(&mut s, crate::nets::intent::SET, json!({"version":1,"target":target,"intent":intent}));
+    let floor_wins = s.execute(INSPECT, &query).unwrap();
+    assert_eq!(floor_wins["winner"]["value_nm"], 300_000);
+    assert_eq!(floor_wins["rule_set"]["id"], json!(set));
+    assert_eq!(floor_wins["value_nm"], 1_040_134);
+    assert_eq!(floor_wins["derived"]["value_nm"], 1_040_134);
+
+    // Raising the named set above the calculated floor updates `value_nm` in one undo step.
+    apply(&mut s, UPDATE, json!({"rule":set,"definition":{"name":"PowerWidth","values":{"min_track_width_nm":1_500_000}}}));
+    let set_wins = s.execute(INSPECT, &query).unwrap();
+    assert_eq!(set_wins["winner"]["value_nm"], 1_500_000);
+    assert_eq!(set_wins["rule_set"]["id"], json!(set));
+    assert_eq!(set_wins["value_nm"], 1_500_000);
+    assert_eq!(set_wins["derived"]["value_nm"], 1_040_134);
 }

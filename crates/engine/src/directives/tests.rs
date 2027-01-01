@@ -251,12 +251,15 @@ fn geometry_checks_count_saved_directive_bytes_against_the_document_limits() {
             name: "Project clearance".into(),
             kind: Property::ClearanceNm,
             scope: design_rules::Scope::default(),
-            value_nm: 100_000,
+            value_nm: Some(100_000),
+            rule_set: None,
             priority: 0,
             enabled: design_rules::Enabled { live: true, full: true },
         },
     ));
-    let rule_bytes = design_rules_entry(std::slice::from_ref(&rule)).unwrap().len();
+    let mut rules = design_rules::Catalog::default();
+    rules.replace_rules(vec![rule]);
+    let rule_bytes = design_rules_entry(&rules).unwrap().len();
     assert!(directive_bytes > 1 && rule_bytes > 1);
 
     // Directives alone count against MAX_DOCUMENT_BYTES: exact fit passes, +1 byte is refused.
@@ -272,7 +275,7 @@ fn geometry_checks_count_saved_directive_bytes_against_the_document_limits() {
     // Directives and design rules sum together against MAX_DOCUMENT_BYTES.
     let mut combined = base;
     pad(&mut combined, MAX_DOCUMENT_BYTES - rule_bytes - directive_bytes);
-    combined.design_rules = Arc::new(vec![rule]);
+    combined.design_rules = Arc::new(rules);
     combined.schematic_directives = Arc::new(vec![directive]);
     assert!(crate::clipboard::validate_candidate(combined.clone()).is_ok());
     add_one_byte(&mut combined);

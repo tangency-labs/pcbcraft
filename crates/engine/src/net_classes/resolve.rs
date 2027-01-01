@@ -174,6 +174,9 @@ pub struct PairResolution {
     /// (holder, other) UUID order. They only tighten `clearance_nm`; omitted when empty.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub class_pairs: Vec<ClassPairContribution>,
+    /// Scoped matrix cells, in canonical class-pair order. Existing hard minima still apply.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub cells: Vec<crate::design_rules::Cell>,
 }
 
 /// One authored class-to-class clearance: the class holding the entry, its definition
@@ -437,7 +440,9 @@ impl Project {
             }
         }
         let class_pairs: Vec<_> = class_pairs.into_values().collect();
-        let clearance_nm = class_pairs.iter().map(|entry| entry.value_nm).fold(pair_clearance(left, right), pair_clearance);
-        Ok(PairResolution { board, clearance_nm, contributions, objects, conflicts, class_pairs })
+        let cells = self.matrix_cells(&objects[0].classes, &objects[1].classes, board.map(|target| target.board))?;
+        let minima = class_pairs.iter().map(|entry| entry.value_nm).chain(cells.iter().map(|cell| cell.value_nm));
+        let clearance_nm = minima.fold(pair_clearance(left, right), pair_clearance);
+        Ok(PairResolution { board, clearance_nm, contributions, objects, conflicts, class_pairs, cells })
     }
 }

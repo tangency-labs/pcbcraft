@@ -174,7 +174,7 @@ impl Fragment {
         if !p.schematic_directives().is_empty() {
             return Err(invalid("clipboard cannot transfer project-owned schematic directives"));
         }
-        if !p.design_rules().is_empty() {
+        if !p.design_rules.is_empty() {
             return Err(invalid("clipboard cannot transfer project-owned design rules"));
         }
         if !p.part_groups.groups.is_empty() || !p.part_group_memberships.is_empty() {
