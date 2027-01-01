@@ -1262,7 +1262,7 @@ enum ScrollDevice {
 /// tagged as a wheel or in line/page units, so an untagged scroll in precise (`Point`) units is
 /// taken to be a trackpad. Browsers report pixels for wheels too, so an untagged browser scroll
 /// is always treated as a wheel. On Wayland a high-resolution wheel also sends precise units;
-/// `scroll_source::FingerScroll` tags those as a wheel before they reach this function.
+/// `scroll_source::tag_wheel_scrolls` tags those as a wheel before they reach this function.
 fn scroll_device(source: MouseWheelSource, unit: MouseWheelUnit, guess_precise: bool) -> ScrollDevice {
     match source {
         MouseWheelSource::Trackpad | MouseWheelSource::Momentum => ScrollDevice::Trackpad,

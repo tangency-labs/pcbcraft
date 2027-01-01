@@ -1,7 +1,9 @@
 //! How this launch tells a two-finger trackpad scroll from a mouse wheel when the platform
 //! leaves scroll events untagged.
 
-use egui::{Event, MouseWheelSource, MouseWheelUnit, TouchPhase};
+use std::collections::HashMap;
+
+use egui::{Event, MouseWheelSource, MouseWheelUnit, RawInput, TouchPhase, ViewportId};
 
 /// The evidence this launch's display backend gives for an untagged scroll event. macOS tags
 /// every event itself, so the choice only matters elsewhere.
@@ -72,6 +74,39 @@ impl FingerScroll {
             }
         }
     }
+}
+
+/// Tags wheel scrolls in every window's input, each window following its own finger gesture.
+///
+/// Detached editors are immediate child viewports whose input never passes eframe's raw input
+/// hook, so the tagging runs as an egui plugin, whose input hook sees every viewport's pass.
+#[derive(Default)]
+struct ScrollTagger {
+    detection: TrackpadDetection,
+    gestures: HashMap<ViewportId, FingerScroll>,
+}
+
+impl egui::Plugin for ScrollTagger {
+    fn debug_name(&self) -> &'static str {
+        "pcbcraft_scroll_tagger"
+    }
+
+    /// Tag this pass's scrolls with its own viewport's gesture, and forget the gestures of
+    /// windows that have closed.
+    fn input_hook(&mut self, _ctx: &egui::Context, input: &mut RawInput) {
+        if self.detection != TrackpadDetection::ByGesture {
+            return;
+        }
+        self.gestures.retain(|viewport, _| *viewport == input.viewport_id || input.viewports.contains_key(viewport));
+        self.gestures.entry(input.viewport_id).or_default().tag_wheel_scrolls(self.detection, &mut input.events);
+    }
+}
+
+/// Make every later pass of `ctx`, in any window, tag its wheel scrolls under `detection`.
+/// Calling it again only updates the detection, so gestures in progress are kept.
+pub(crate) fn tag_wheel_scrolls(ctx: &egui::Context, detection: TrackpadDetection) {
+    ctx.add_plugin(ScrollTagger::default());
+    ctx.with_plugin(|tagger: &mut ScrollTagger| tagger.detection = detection);
 }
 
 #[cfg(test)]
@@ -155,5 +190,36 @@ mod tests {
             state.tag_wheel_scrolls(detection, &mut events);
             assert_eq!(sources(&events), [Unknown]);
         }
+    }
+
+    /// Each window follows its own gesture: a gesture open in one window does not make a
+    /// high-resolution wheel frame in a detached window pass for a trackpad, and the first
+    /// window's gesture is still open on its next pass.
+    #[test]
+    fn each_window_follows_its_own_gesture() {
+        use egui::Plugin as _;
+        let ctx = egui::Context::default();
+        let detached = ViewportId::from_hash_of("detached");
+        let mut tagger = ScrollTagger { detection: TrackpadDetection::ByGesture, ..Default::default() };
+        let mut pass = |viewport, events: Vec<Event>| {
+            let mut input = RawInput { viewport_id: viewport, events, ..Default::default() };
+            input.viewports.insert(ViewportId::ROOT, Default::default());
+            input.viewports.insert(detached, Default::default());
+            tagger.input_hook(&ctx, &mut input);
+            sources(&input.events)
+        };
+        assert_eq!(pass(ViewportId::ROOT, vec![precise(TouchPhase::Start)]), [Unknown]);
+        assert_eq!(pass(detached, vec![precise(TouchPhase::Move)]), [Wheel]);
+        assert_eq!(pass(ViewportId::ROOT, vec![precise(TouchPhase::Move)]), [Unknown]);
+    }
+
+    /// Without gesture detection the plugin leaves every window's input alone.
+    #[test]
+    fn the_plugin_tags_nothing_by_unit() {
+        use egui::Plugin as _;
+        let mut tagger = ScrollTagger { detection: TrackpadDetection::ByUnit, ..Default::default() };
+        let mut input = RawInput { events: vec![precise(TouchPhase::Move)], ..Default::default() };
+        tagger.input_hook(&egui::Context::default(), &mut input);
+        assert_eq!(sources(&input.events), [Unknown]);
     }
 }

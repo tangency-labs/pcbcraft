@@ -660,8 +660,6 @@ pub struct PcbApp {
     system_window_buttons: bool,
     /// How this launch recognizes a trackpad scroll; see [`PcbApp::set_trackpad_detection`].
     trackpad_detection: TrackpadDetection,
-    /// The finger scroll gesture that [`TrackpadDetection::ByGesture`] follows across frames.
-    finger_scroll: scroll_source::FingerScroll,
     #[cfg(not(target_arch = "wasm32"))]
     assistant: assistant::Assistant,
     session: Session,
@@ -5531,11 +5529,12 @@ fn pointer_on_canvas(ui: &Ui, camera: &schematic_canvas::Camera) -> Option<pcbcr
 }
 
 impl eframe::App for PcbApp {
-    /// Tag wheel scrolls the platform left untagged, then deliver authenticated synthetic input,
-    /// before egui builds its pointer/keyboard state. Synthetic scrolls arrive already tagged.
+    /// Arrange for every window's pass to tag the wheel scrolls the platform left untagged, then
+    /// deliver authenticated synthetic input, before egui builds its pointer/keyboard state.
+    /// Synthetic scrolls arrive already tagged.
     #[cfg_attr(target_arch = "wasm32", allow(unused_variables))]
     fn raw_input_hook(&mut self, ctx: &egui::Context, input: &mut egui::RawInput) {
-        self.finger_scroll.tag_wheel_scrolls(self.trackpad_detection, &mut input.events);
+        scroll_source::tag_wheel_scrolls(ctx, self.trackpad_detection);
         #[cfg(not(target_arch = "wasm32"))]
         self.automation_input(ctx, input);
     }
