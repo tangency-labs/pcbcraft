@@ -36,6 +36,36 @@ fn empty_boards_start_close_and_keep_remembered_navigation() {
     assert_eq!(h.state().views.active.camera.zoom(), 4.0);
 }
 
+/// A route tool's key picks on the board as it is shown, so like a click it stops a wheel zoom that is
+/// still moving.
+#[test]
+fn a_route_key_stops_a_moving_wheel_zoom() {
+    let mut app = PcbApp::default();
+    app.start_new_project_in(Workspace::Board);
+    app.preferences.navigation.zoom_around = ZoomAround::Center;
+    let mut h = Harness::builder()
+        .with_step_dt(1. / 60.)
+        .with_max_steps(20)
+        .with_size(egui::vec2(1400., 900.))
+        .build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    h.run();
+    let pointer = h.get_by_label("PCB canvas").rect().center() + egui::vec2(31., -17.);
+    h.hover_at(pointer);
+    h.run();
+    let initial = h.state().views.active.camera.zoom();
+    h.event(wheel(2.));
+    h.step();
+    h.step();
+    let moving = h.state().views.active.camera.zoom();
+    assert!(moving > initial && moving < initial * 0.32_f32.exp(), "{initial} -> {moving}");
+    h.key_press(Key::X);
+    for _ in 0..4 {
+        h.step();
+    }
+    assert!(h.state().views.active.board.tracks.tool, "X arms Route › Track");
+    assert_eq!(h.state().views.active.camera.zoom(), moving);
+}
+
 /// Wheel zoom traverses intermediate scales and keeps its anchor fixed in either workspace,
 /// while a pinch follows the fingers in its input frame. Navigation never edits the project.
 #[test]
