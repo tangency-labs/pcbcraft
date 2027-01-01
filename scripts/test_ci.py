@@ -18,27 +18,54 @@ ROOT = Path(__file__).resolve().parent.parent
 
 
 class RustCacheTests(unittest.TestCase):
-    def test_live_cargo_home_is_outside_the_checkout(self):
+    def cache_settings(self, platform, target, lock="package = []"):
+        """Run the cache setup with a fixed compiler and capture its GitHub step files."""
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             workspace = root / "checkout"
             workspace.mkdir()
-            (workspace / "Cargo.lock").write_text("package = []\n", encoding="utf-8")
+            (workspace / "Cargo.lock").write_text(lock, encoding="utf-8")
             environment = {
+                "RUNNER_OS": platform,
+                "PCBCRAFT_CACHE_TARGET": target,
                 "GITHUB_WORKSPACE": str(workspace),
                 "RUNNER_TEMP": str(root / "runner"),
                 "GITHUB_ENV": str(root / "env"),
                 "GITHUB_OUTPUT": str(root / "output"),
             }
             with (
-                patch.dict(os.environ, environment),
+                patch.dict(os.environ, environment, clear=True),
                 patch("subprocess.check_output", return_value=b"rustc fixture"),
                 patch("subprocess.run"),
             ):
                 runpy.run_path(str(ROOT / "scripts/ci/setup_solidcraft_cache.py"))
             config = dict(line.split("=", 1) for line in (root / "env").read_text().splitlines())
-            self.assertFalse(Path(config["CARGO_HOME"]).is_relative_to(workspace))
-            self.assertEqual(Path(config["PCBCRAFT_CARGO_GIT_CHECKOUTS"]), Path(config["CARGO_HOME"]) / "git" / "checkouts")
+            outputs = dict(line.split("=", 1) for line in (root / "output").read_text().splitlines())
+            return workspace, config, outputs
+
+    def test_live_cargo_home_is_outside_the_checkout(self):
+        workspace, config, _ = self.cache_settings("Linux", "native")
+        self.assertFalse(Path(config["CARGO_HOME"]).is_relative_to(workspace))
+        self.assertEqual(Path(config["PCBCRAFT_CARGO_GIT_CHECKOUTS"]), Path(config["CARGO_HOME"]) / "git" / "checkouts")
+
+    def test_windows_native_cache_tracks_registry_dependencies(self):
+        _, config, outputs = self.cache_settings("Windows", "native")
+        self.assertEqual(outputs["wrapper"], "sccache")
+        self.assertEqual(outputs["cache-version"], "v2")
+        self.assertEqual(config["SCCACHE_CACHE_SIZE"], "2G")
+        self.assertGreater(int(config["SCCACHE_IDLE_TIMEOUT"]), 210 * 60)
+        _, _, changed = self.cache_settings("Windows", "native", '[[package]]\nname = "fixture"')
+        self.assertNotEqual(outputs["dependency-pins"], changed["dependency-pins"])
+
+    def test_other_targets_keep_the_solidcraft_only_cache(self):
+        for platform, target in [("Linux", "native"), ("macOS", "native"), ("Windows", "browser"), ("Linux", "browser")]:
+            with self.subTest(platform=platform, target=target):
+                _, config, outputs = self.cache_settings(platform, target)
+                self.assertEqual(Path(outputs["wrapper"]).stem, "cache-rustc")
+                self.assertEqual(outputs["cache-version"], "v1")
+                self.assertEqual(config["SCCACHE_CACHE_SIZE"], "1G")
+                _, _, changed = self.cache_settings(platform, target, '[[package]]\nname = "fixture"')
+                self.assertEqual(outputs["dependency-pins"], changed["dependency-pins"])
 
     def test_source_snapshot_restores_only_portable_cargo_data(self):
         with tempfile.TemporaryDirectory() as directory:

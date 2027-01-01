@@ -298,11 +298,23 @@ that would lay an attached wire along another net's wire or across another
 net's pin is refused unchanged; reroute the wire first.
 `schematic.mirror_items` mirrors an `items` selection (the shape `schematic.move_items`
 takes) across `axis` as one revision-checked undo step. The pivot is the center of
-the selected symbol origins, net-label anchors, wire vertices and bus points, snapped so grid
-points stay on the grid; mirroring twice on the same axis restores the group. An
+the box around the selected symbol origins, net-label and hierarchical label anchors, text
+note anchors, drawing points, wire vertices, bus points, bus entry ends and sheet pins whose
+sheet is not selected, snapped so grid points stay on the grid. Mirroring twice on the same
+axis restores the group, with two exceptions, which can also shift the second mirror's
+center: a selected sheet pin that landed elsewhere than its reflected position (off its sheet
+outline, or snapped to the grid), and a selected wire with an end that is not selected, whose
+route changes as only its other end moves. An
 empty selection, an unknown ID or an item on another sheet is refused unchanged.
+`schematic.rotate_items` turns the same kind of selection a quarter turn
+counterclockwise, or clockwise with `clockwise: true` (which `schematic.rotate_symbol` takes
+too), as R and Shift+R turn one symbol, about that center snapped to a grid point
+(or to a point half a step off the grid on both axes), so grid points stay on the
+grid. Both take hierarchical labels, which turn or flip their facing, and sheet pins,
+which land back on their sheet outline; both refuse sheet symbols. See
+[hierarchical sheets](schematic/hierarchical-sheets.md).
 `schematic.move_symbol`, `schematic.rotate_symbol`, `schematic.mirror_symbol`,
-`schematic.move_items` and `schematic.mirror_items` add a `net_changes` report of
+`schematic.move_items`, `schematic.rotate_items` and `schematic.mirror_items` add a `net_changes` report of
 the nets they split, join or rename and the persistent net IDs they retire or add, at most
 64 KiB with total counts and a `truncated` flag. `dry_run: true` returns that report without changing the project.
 See [net changes from schematic moves](automation/headless-mcp.md#net-changes-from-schematic-moves).
@@ -356,7 +368,9 @@ are integer nanometres; GUI unit suffixes are converted before the same command
 validation runs. Position changes retain attached wires and use the ordinary
 exact-contact rules, with optional `auto_heal`. A failed field or contact check
 leaves the whole project and history unchanged. Optional `metadata` replaces the
-component's standard/custom fields and attributes; optional `field_layout`
+component's standard/custom fields and attributes. Its `fields` map uses stable IDs as
+keys, not names: `datasheet`, `description`, `manufacturer`, `manufacturer_part_number`,
+or a non-nil lowercase UUID that the client generates for a new custom field. Optional `field_layout`
 replaces only the addressed unit's text appearance. Omission preserves either
 map. Inspection publishes component metadata and each symbol's field layout;
 positions remain symbol-local nanometres. With the `inspect_project` option
@@ -584,6 +598,7 @@ A pane lists every document it keeps, such as each schematic sheet it has shown;
 | `pcb.match_block_targets` | Read-only. Give the placed `footprints` of a source block (at most 256). Returns other copies of that block on the board by matching accepted parts and connectivity. A target includes decided source-to-target pairs, `undecided` source footprints without distinguishing connectivity (for example an unconnected part or a decoupling capacitor on shared rails) with a `suggested` counterpart where the copy is drawn alike in the schematic, and groups of pairs the connectivity could exchange (for example two equal resistors in parallel). Needs accepted board connectivity. See [matching repeated blocks](pcb/match-repeated-blocks.md) |
 | `pcb.copy_block_layout` | Place and route matching blocks like a source block, in one undo step. `items` holds the source footprints and the tracks, vias and arcs to copy; each of the `targets` pairs source and target `parts`, with an optional `at` and `rotation`. `replace_routing: true` first deletes copper on nets that only the target uses. Returns `block_layout` with moved parts, added, removed, skipped and detached copper, and clearance findings; parts that differ and copper that would join two nets are refused. `dry_run: true` returns the report without changing anything. See [copying the layout](pcb/match-repeated-blocks.md#copy-the-layout) |
 | `pcb.place_near_pad` | Move a footprint next to a pad of another footprint: its courtyard sits `gap_nm` beyond the anchor footprint's courtyard `left`, `right`, `above` or `below`, or the nearest free side with `auto`, with its pad in the anchor pad's net membership (or its origin when no pad shares it) level with the anchor pad. Refused with each direction's reason when the spot overlaps another same-side courtyard, a footprint rule area or the board edge. One undo step; the result adds `placement` and, like other moves, `dragged_tracks` and `courtyard_overlaps`. See [placing next to a pad](automation/board-commands.md#placing-a-footprint-next-to-a-pad) |
+| `pcb.set_pad_properties` | Replace one placed pad's properties with a complete pad, or reset them with null. A refusal names the missing properties or the broken rule. See [Placed pad properties](automation/board-commands.md#placed-pad-properties) |
 | `pcb.set_footprint_transform` | Set a footprint center, whole-degree orientation and optional `side` (`front` or `back`) through the same atomic command used by the PCB canvas; inspection reports each footprint's `side`. Track ends follow the pads that move on their layer, and the result lists those tracks in `dragged_tracks` and courtyard overlaps with neighbours in `courtyard_overlaps`, also with `inspect: false` ([footprint moves](automation/board-commands.md#footprint-moves-and-dragged-tracks)). `dry_run: true` returns those reports without changing anything. A live reply over the 16 MiB limit is refused with `cap_exceeded` before the move; retry with `inspect: false`. Edits that join two nets are refused |
 | `pcb.set_footprint_reference_offset` | Move the reference of a placed footprint. `offset` is a local `{x_nm, y_nm}` displacement from the library default. A zero offset restores that default |
 | `pcb.tidy_footprint_references` | Move each addressed footprint's default reference that covers a pad, an open via, another reference or the board edge to the first clear side of the footprint (above, below, left, right as seen on the board), in one undo step. Clear, hidden and, unless `include_moved` is true, already-offset references stay put. See [Tidy reference text](pcb/tidy-reference-text.md) |
@@ -802,6 +817,21 @@ changes the lookup. See
 [Track current capacity](pcb/track-capacity.md) for the method, sources and
 net resolution.
 
+`pcb.analyze_current_necks` scans every net with authored maximum continuous
+current and allowed temperature rise, net intent over class intent, and
+reports routed straight and arc tracks, entered pads and filled zone pours
+narrower than the IPC-2221A width that intent requires on their layer.
+Findings carry `actual_width_nm` and `required_width_nm` with the item and its
+location. Conflicting class targets, incomplete intent, split nets, missing
+board copper, unavailable zone fill and unknown copper thickness are per-net
+statuses, never passes. Ambiguous routes, unsupported pad shapes and projected
+pad artwork count as unchecked; failed pad artwork projection refuses the check.
+A zone can be checked by net ID without a routed pad or
+via. Vias are named as not checked. The command takes only
+an optional `board`, is read-only, and keeps its report with `inspect: false`.
+See
+[Current necks](pcb/track-capacity.md#current-necks).
+
 `pcb.analyze_voltage_drop` accumulates the DC drop from a source pad to load
 pads over one addressed net's routed tree, with request-local currents and
 temperature rise, via barrels bounded by the published plating range, zones as
@@ -943,7 +973,9 @@ using or changing the board's rules; see
 `rules.export_set` returns a board's limits, the net classes and the scoped design rules as one
 document. `rules.preview_set_import` compares such a document with the open project,
 `rules.import_set` applies it in one undo step, and `rules.diff` compares two documents directly
-without opening a project; see [Rule sets](formats/rule-sets.md). To share rules without object
+without opening a project; see [Rule sets](formats/rule-sets.md). `rules.export_csv`,
+`rules.preview_csv_import` and `rules.import_csv` provide the same preview-and-apply workflow in
+versioned CSV (`pcbcraft-rules-csv/1`) including active net-class memberships. To share rules without object
 names or IDs, use `rules.export_template` and save its [template](formats/rule-sets.md#templates-without-object-names)
 object instead. Its slots are not bound to a project, so it cannot be imported as a rule set.
 

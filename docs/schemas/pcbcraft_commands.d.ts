@@ -2128,6 +2128,9 @@ export interface CommandSignatures {
     "pitch_nm"?: number;
     "reference_footprint"?: string;
   }): unknown;
+  "pcb.analyze_current_necks"(options: {
+    "board"?: string;
+  }): unknown;
   "pcb.analyze_track_capacity"(options: {
     "board"?: string;
     "current": {
@@ -3223,6 +3226,7 @@ export interface CommandSignatures {
       "gerber_layers"?: Array<string>;
     })));
     "format"?: "zip";
+    "neutral_net_names"?: boolean;
     "recipe"?: string;
     "skip_unfitted_paste"?: boolean;
     "variant"?: (null | string);
@@ -4231,6 +4235,7 @@ export interface CommandSignatures {
           "bus_entries"?: Array<string>;
           "buses"?: Array<string>;
           "graphics"?: Array<string>;
+          "hierarchical_labels"?: Array<string>;
           "net_labels"?: Array<string>;
           "no_connects"?: Array<({
             "junction"?: never;
@@ -4241,6 +4246,8 @@ export interface CommandSignatures {
             "part"?: never;
             "terminal"?: never;
           })>;
+          "sheet_pins"?: Array<string>;
+          "sheets"?: Array<string>;
           "symbols": Array<string>;
           "texts"?: Array<string>;
           "wires": Array<string>;
@@ -4255,6 +4262,7 @@ export interface CommandSignatures {
           "bus_entries"?: Array<string>;
           "buses"?: Array<string>;
           "graphics"?: Array<string>;
+          "hierarchical_labels"?: Array<string>;
           "net_labels"?: Array<string>;
           "no_connects"?: Array<({
             "junction"?: never;
@@ -4265,6 +4273,8 @@ export interface CommandSignatures {
             "part"?: never;
             "terminal"?: never;
           })>;
+          "sheet_pins"?: Array<string>;
+          "sheets"?: Array<string>;
           "symbols": Array<string>;
           "texts"?: Array<string>;
           "wires": Array<string>;
@@ -4626,6 +4636,7 @@ export interface CommandSignatures {
     "board"?: string;
     "exclude_changes"?: Array<number>;
     "expected_revision": number;
+    "relink_by_designator"?: boolean;
     "remap_choices"?: Array<{
       "choice": ({
         "kind": "correspond";
@@ -6264,6 +6275,12 @@ export interface CommandSignatures {
       "pad": string;
     };
   }): unknown;
+  "pcb.unroute_part"(options: {
+    "board": string;
+    "dry_run"?: boolean;
+    "expected_revision": number;
+    "footprint": string;
+  }): unknown;
   "pcb.voltage_drop_context"(options: {
     "board": string;
     "track": string;
@@ -6584,12 +6601,24 @@ export interface CommandSignatures {
       "source_board": unknown;
     }>;
   }): unknown;
+  "rules.export_csv"(options: {
+    "board"?: string;
+    "name"?: string;
+  }): unknown;
   "rules.export_set"(options: {
     "board"?: string;
     "name"?: string;
   }): unknown;
   "rules.export_template"(options: {
     "board"?: string;
+  }): unknown;
+  "rules.import_csv"(options: {
+    "acceptance": string;
+    "apply_looser_limits"?: boolean;
+    "board"?: string;
+    "csv": string;
+    "expected_revision": number;
+    "remove_missing"?: boolean;
   }): unknown;
   "rules.import_set"(options: {
     "acceptance": string;
@@ -6613,6 +6642,12 @@ export interface CommandSignatures {
     };
   }): unknown;
   "rules.kinds"(options: Record<string, never>): unknown;
+  "rules.preview_csv_import"(options: {
+    "apply_looser_limits"?: boolean;
+    "board"?: string;
+    "csv": string;
+    "remove_missing"?: boolean;
+  }): unknown;
   "rules.preview_set_import"(options: {
     "apply_looser_limits"?: boolean;
     "board"?: string;
@@ -6813,6 +6848,7 @@ export interface CommandSignatures {
       "bus_entries"?: Array<string>;
       "buses"?: Array<string>;
       "graphics"?: Array<string>;
+      "hierarchical_labels"?: Array<string>;
       "net_labels"?: Array<string>;
       "no_connects"?: Array<({
         "junction"?: never;
@@ -6823,6 +6859,8 @@ export interface CommandSignatures {
         "part"?: never;
         "terminal"?: never;
       })>;
+      "sheet_pins"?: Array<string>;
+      "sheets"?: Array<string>;
       "symbols": Array<string>;
       "texts"?: Array<string>;
       "wires": Array<string>;
@@ -6839,6 +6877,7 @@ export interface CommandSignatures {
       "bus_entries"?: Array<string>;
       "buses"?: Array<string>;
       "graphics"?: Array<string>;
+      "hierarchical_labels"?: Array<string>;
       "net_labels"?: Array<string>;
       "no_connects"?: Array<({
         "junction"?: never;
@@ -6849,6 +6888,8 @@ export interface CommandSignatures {
         "part"?: never;
         "terminal"?: never;
       })>;
+      "sheet_pins"?: Array<string>;
+      "sheets"?: Array<string>;
       "symbols": Array<string>;
       "texts"?: Array<string>;
       "wires": Array<string>;
@@ -6879,6 +6920,7 @@ export interface CommandSignatures {
       "bus_entries"?: Array<string>;
       "buses"?: Array<string>;
       "graphics"?: Array<string>;
+      "hierarchical_labels"?: Array<string>;
       "net_labels"?: Array<string>;
       "no_connects"?: Array<({
         "junction"?: never;
@@ -6889,6 +6931,8 @@ export interface CommandSignatures {
         "part"?: never;
         "terminal"?: never;
       })>;
+      "sheet_pins"?: Array<string>;
+      "sheets"?: Array<string>;
       "symbols": Array<string>;
       "texts"?: Array<string>;
       "wires": Array<string>;
@@ -6909,6 +6953,7 @@ export interface CommandSignatures {
       "bus_entries"?: Array<string>;
       "buses"?: Array<string>;
       "graphics"?: Array<string>;
+      "hierarchical_labels"?: Array<string>;
       "net_labels"?: Array<string>;
       "no_connects"?: Array<({
         "junction"?: never;
@@ -6919,6 +6964,8 @@ export interface CommandSignatures {
         "part"?: never;
         "terminal"?: never;
       })>;
+      "sheet_pins"?: Array<string>;
+      "sheets"?: Array<string>;
       "symbols": Array<string>;
       "texts"?: Array<string>;
       "wires": Array<string>;
@@ -6955,6 +7002,7 @@ export interface CommandSignatures {
       "bus_entries"?: Array<string>;
       "buses"?: Array<string>;
       "graphics"?: Array<string>;
+      "hierarchical_labels"?: Array<string>;
       "net_labels"?: Array<string>;
       "no_connects"?: Array<({
         "junction"?: never;
@@ -6965,6 +7013,8 @@ export interface CommandSignatures {
         "part"?: never;
         "terminal"?: never;
       })>;
+      "sheet_pins"?: Array<string>;
+      "sheets"?: Array<string>;
       "symbols": Array<string>;
       "texts"?: Array<string>;
       "wires": Array<string>;
@@ -7203,6 +7253,7 @@ export interface CommandSignatures {
     });
   }): unknown;
   "schematic.edit_hierarchical_label"(options: {
+    "auto_heal"?: boolean;
     "direction": ("input" | "output" | "bidirectional" | "tri_state" | "passive");
     "expected_revision": number;
     "id": string;
@@ -7227,6 +7278,7 @@ export interface CommandSignatures {
       "bus_entries"?: Array<string>;
       "buses"?: Array<string>;
       "graphics"?: Array<string>;
+      "hierarchical_labels"?: Array<string>;
       "net_labels"?: Array<string>;
       "no_connects"?: Array<({
         "junction"?: never;
@@ -7237,6 +7289,8 @@ export interface CommandSignatures {
         "part"?: never;
         "terminal"?: never;
       })>;
+      "sheet_pins"?: Array<string>;
+      "sheets"?: Array<string>;
       "symbols": Array<string>;
       "texts"?: Array<string>;
       "wires": Array<string>;
@@ -7321,6 +7375,7 @@ export interface CommandSignatures {
       "bus_entries"?: Array<string>;
       "buses"?: Array<string>;
       "graphics"?: Array<string>;
+      "hierarchical_labels"?: Array<string>;
       "net_labels"?: Array<string>;
       "no_connects"?: Array<({
         "junction"?: never;
@@ -7331,6 +7386,8 @@ export interface CommandSignatures {
         "part"?: never;
         "terminal"?: never;
       })>;
+      "sheet_pins"?: Array<string>;
+      "sheets"?: Array<string>;
       "symbols"?: Array<string>;
       "texts"?: Array<string>;
       "wires"?: Array<string>;
@@ -7359,6 +7416,7 @@ export interface CommandSignatures {
       "bus_entries"?: Array<string>;
       "buses"?: Array<string>;
       "graphics"?: Array<string>;
+      "hierarchical_labels"?: Array<string>;
       "net_labels"?: Array<string>;
       "no_connects"?: Array<({
         "junction"?: never;
@@ -7369,6 +7427,8 @@ export interface CommandSignatures {
         "part"?: never;
         "terminal"?: never;
       })>;
+      "sheet_pins"?: Array<string>;
+      "sheets"?: Array<string>;
       "symbols"?: Array<string>;
       "texts"?: Array<string>;
       "wires"?: Array<string>;
@@ -7655,6 +7715,7 @@ export interface CommandSignatures {
       "bus_entries"?: Array<string>;
       "buses"?: Array<string>;
       "graphics"?: Array<string>;
+      "hierarchical_labels"?: Array<string>;
       "net_labels"?: Array<string>;
       "no_connects"?: Array<({
         "junction"?: never;
@@ -7665,6 +7726,8 @@ export interface CommandSignatures {
         "part"?: never;
         "terminal"?: never;
       })>;
+      "sheet_pins"?: Array<string>;
+      "sheets"?: Array<string>;
       "symbols": Array<string>;
       "texts"?: Array<string>;
       "wires": Array<string>;
@@ -7678,6 +7741,7 @@ export interface CommandSignatures {
       "bus_entries"?: Array<string>;
       "buses"?: Array<string>;
       "graphics"?: Array<string>;
+      "hierarchical_labels"?: Array<string>;
       "net_labels"?: Array<string>;
       "no_connects"?: Array<({
         "junction"?: never;
@@ -7688,6 +7752,8 @@ export interface CommandSignatures {
         "part"?: never;
         "terminal"?: never;
       })>;
+      "sheet_pins"?: Array<string>;
+      "sheets"?: Array<string>;
       "symbols": Array<string>;
       "texts"?: Array<string>;
       "wires": Array<string>;
@@ -7730,7 +7796,37 @@ export interface CommandSignatures {
     "x_nm": number;
     "y_nm": number;
   }): unknown;
+  "schematic.rotate_items"(options: {
+    "clockwise"?: boolean;
+    "connect_pins"?: boolean;
+    "dry_run"?: boolean;
+    "expected_revision": number;
+    "items": {
+      "bus_entries"?: Array<string>;
+      "buses"?: Array<string>;
+      "graphics"?: Array<string>;
+      "hierarchical_labels"?: Array<string>;
+      "net_labels"?: Array<string>;
+      "no_connects"?: Array<({
+        "junction"?: never;
+        "part": string;
+        "terminal": string;
+      } | {
+        "junction": string;
+        "part"?: never;
+        "terminal"?: never;
+      })>;
+      "sheet_pins"?: Array<string>;
+      "sheets"?: Array<string>;
+      "symbols"?: Array<string>;
+      "texts"?: Array<string>;
+      "wires"?: Array<string>;
+    };
+    "join_nets"?: boolean;
+    "sheet"?: string;
+  }): unknown;
   "schematic.rotate_symbol"(options: {
+    "clockwise"?: boolean;
     "connect_pins"?: boolean;
     "dry_run"?: boolean;
     "expected_revision": number;
@@ -7752,6 +7848,9 @@ export interface CommandSignatures {
     };
   }): unknown;
   "schematic.run_erc"(options: {
+    "severities"?: {
+      "lone_global_label"?: ("ignore" | "warning" | "error");
+    };
     "strict"?: boolean;
   }): unknown;
   "schematic.set_bus"(options: {
@@ -8015,6 +8114,7 @@ export interface CommandSignatures {
       "bus_entries"?: Array<string>;
       "buses"?: Array<string>;
       "graphics"?: Array<string>;
+      "hierarchical_labels"?: Array<string>;
       "net_labels"?: Array<string>;
       "no_connects"?: Array<({
         "junction"?: never;
@@ -8025,6 +8125,8 @@ export interface CommandSignatures {
         "part"?: never;
         "terminal"?: never;
       })>;
+      "sheet_pins"?: Array<string>;
+      "sheets"?: Array<string>;
       "symbols": Array<string>;
       "texts"?: Array<string>;
       "wires": Array<string>;
@@ -8047,6 +8149,7 @@ export interface CommandSignatures {
       "bus_entries"?: Array<string>;
       "buses"?: Array<string>;
       "graphics"?: Array<string>;
+      "hierarchical_labels"?: Array<string>;
       "net_labels"?: Array<string>;
       "no_connects"?: Array<({
         "junction"?: never;
@@ -8057,6 +8160,8 @@ export interface CommandSignatures {
         "part"?: never;
         "terminal"?: never;
       })>;
+      "sheet_pins"?: Array<string>;
+      "sheets"?: Array<string>;
       "symbols": Array<string>;
       "texts"?: Array<string>;
       "wires": Array<string>;
@@ -8417,6 +8522,7 @@ export interface CommandSignatures {
       "bus_entries"?: Array<string>;
       "buses"?: Array<string>;
       "graphics"?: Array<string>;
+      "hierarchical_labels"?: Array<string>;
       "net_labels"?: Array<string>;
       "no_connects"?: Array<({
         "junction"?: never;
@@ -8427,6 +8533,8 @@ export interface CommandSignatures {
         "part"?: never;
         "terminal"?: never;
       })>;
+      "sheet_pins"?: Array<string>;
+      "sheets"?: Array<string>;
       "symbols": Array<string>;
       "wires": Array<string>;
     };

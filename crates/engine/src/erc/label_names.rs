@@ -1,6 +1,7 @@
 //! Project-wide spelling conflicts, independent of whether the labels are wired together.
 //! Compare the same resolved names as connectivity, without changing the nets they name.
 
+use super::Severities;
 use super::waivers::{self, Screen};
 use crate::{
     Project, SheetTarget,
@@ -13,6 +14,8 @@ use std::collections::BTreeMap;
 pub const CASE_ONLY: &str = "case_only_names";
 /// The same spelling on a local and a global label.
 pub const LOCAL_GLOBAL: &str = "local_global_same_name";
+/// A global label with no other global label or power symbol of the same resolved spelling.
+pub const LONE_GLOBAL: &str = "lone_global_label";
 
 const MAX_FINDINGS: usize = 256;
 const MAX_NAMES: usize = 64;
@@ -44,7 +47,7 @@ pub struct NameUse {
     pub total_placements: usize,
 }
 
-/// A warning for one group of spellings or one shared local/global spelling.
+/// One label-name finding: a conflict between names, or a lone global label.
 #[derive(Clone, Debug, Serialize)]
 pub struct Finding {
     pub key: String,
@@ -59,6 +62,8 @@ pub struct Finding {
 pub struct Report {
     pub findings: Vec<Finding>,
     pub total_findings: usize,
+    /// Includes errors omitted by the finding cap.
+    pub total_errors: usize,
     /// Whether any list (findings, names or placements) omits entries its total counts.
     pub truncated: bool,
 }
@@ -105,63 +110,81 @@ fn circuit(spellings: &[Spelling<'_>]) -> Vec<String> {
 }
 
 /// Build details only for retained or waived findings.
-fn detail(key: String, rule: &'static str, spellings: &[Spelling<'_>]) -> Finding {
+fn detail(key: String, rule: &'static str, severity: &'static str, spellings: &[Spelling<'_>]) -> Finding {
     let mut names = Vec::new();
     for &(name, all) in spellings.iter().take(MAX_NAMES) {
         let placements = all.iter().take(MAX_PLACEMENTS).cloned().collect();
         names.push(NameUse { name: name.into(), placements, total_placements: all.len() });
     }
-    Finding { key, rule, severity: "warning", names, total_names: spellings.len() }
+    Finding { key, rule, severity, names, total_names: spellings.len() }
 }
 
-/// Group exact spellings once, and use byte-ordered spelling groups for both warnings.
-/// Local/global comparisons omit power symbols, even if they use the same spelling.
-pub(super) fn evaluate(project: &Project, screen: &mut Screen) -> Report {
+/// Group exact spellings once, and use byte-ordered spelling groups for all label-name rules.
+/// Local/global comparisons omit power symbols, even if they use the same spelling. A lone global
+/// label is reported when `severities.lone_global_label` is not ignore and no other global label
+/// or power symbol uses the same resolved spelling.
+pub(super) fn evaluate(project: &Project, severities: &Severities, screen: &mut Screen) -> Report {
     let mut by_name = authored_names(project);
     let mut folded = BTreeMap::<String, Vec<Spelling<'_>>>::new();
     let mut kept = BTreeMap::new();
     let mut total_findings = 0;
-    let mut consider = |rule, name: &str, spellings: Vec<_>| {
+    let mut total_errors = 0;
+    let mut consider = |rule, severity: &'static str, name: &str, spellings: Vec<_>| {
         let key = finding_key(rule, name);
-        if screen.covers(&key, None, || circuit(&spellings), || waivers::Finding::LabelNames(detail(key.clone(), rule, &spellings))) {
+        if screen.covers(&key, None, || circuit(&spellings), || waivers::Finding::LabelNames(detail(key.clone(), rule, severity, &spellings))) {
             return;
         }
         total_findings += 1;
-        kept.insert(key, (rule, spellings));
+        total_errors += usize::from(severity == "error");
+        kept.insert(key, (rule, severity, spellings));
         if kept.len() > MAX_FINDINGS {
             kept.pop_last();
         }
     };
     for (name, placements) in &mut by_name {
-        // Group the three sources so the two text-label sources form one contiguous slice.
+        // Group the three sources so Local, Global and Power each form a contiguous slice.
         placements.sort_unstable_by(|a, b| {
             (a.source, a.sheet.id(), a.at.y_nm, a.at.x_nm, &a.object).cmp(&(b.source, b.sheet.id(), b.at.y_nm, b.at.x_nm, &b.object))
         });
         let labels = &placements[..placements.partition_point(|at| at.source != Source::Power)];
         if labels.first().is_some_and(|at| at.source == Source::Local) && labels.last().is_some_and(|at| at.source == Source::Global) {
-            consider(LOCAL_GLOBAL, name, vec![(name.as_str(), labels)]);
+            consider(LOCAL_GLOBAL, "warning", name, vec![(name.as_str(), labels)]);
+        }
+        let global_uses = &placements[placements.partition_point(|at| at.source == Source::Local)..];
+        if global_uses.len() == 1
+            && global_uses[0].source == Source::Global
+            && let Some(severity) = severities.lone_global_label.label()
+        {
+            consider(LONE_GLOBAL, severity, name, vec![(name.as_str(), global_uses)]);
         }
         folded.entry(name.to_lowercase()).or_default().push((name, placements));
     }
     for (fold, spellings) in folded {
         if spellings.len() > 1 {
-            consider(CASE_ONLY, &fold, spellings);
+            consider(CASE_ONLY, "warning", &fold, spellings);
         }
     }
     let mut truncated = total_findings > kept.len();
     let mut findings = Vec::with_capacity(kept.len());
-    for (key, (rule, spellings)) in kept {
-        let finding = detail(key, rule, &spellings);
+    for (key, (rule, severity, spellings)) in kept {
+        let finding = detail(key, rule, severity, &spellings);
         truncated |= finding.total_names > MAX_NAMES || finding.names.iter().any(|usage| usage.total_placements > MAX_PLACEMENTS);
         findings.push(finding);
     }
-    Report { findings, total_findings, truncated }
+    Report { findings, total_findings, total_errors, truncated }
 }
 
 impl Project {
-    /// Check label spellings across the project without applying waivers or editing the project.
+    /// Check label spellings across the project at default severities without applying waivers or
+    /// editing the project.
     pub fn check_label_names(&self) -> Report {
-        evaluate(self, &mut Screen::default())
+        self.check_label_names_with(&Severities::default())
+    }
+
+    /// Check label spellings across the project with the given severities without applying waivers
+    /// or editing the project.
+    pub fn check_label_names_with(&self, severities: &Severities) -> Report {
+        evaluate(self, severities, &mut Screen::default())
     }
 }
 

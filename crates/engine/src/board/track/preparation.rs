@@ -45,11 +45,17 @@ pub fn is_copper_edit(command: &str) -> bool {
             | DELETE_TRACKS
             | MERGE_TRACKS
             | unroute::UNROUTE_CONNECTION
+            | unroute::part::UNROUTE_PART
             | crate::STITCH_ZONES
             | crate::FENCE_ROUTE
             | fanout::FANOUT_PADS
             | ESCAPE_PADS
     )
+}
+
+/// Unroute commands plan cooperatively instead of through the edit candidate phases.
+fn is_unroute(command: &str) -> bool {
+    matches!(command, unroute::UNROUTE_CONNECTION | unroute::part::UNROUTE_PART)
 }
 
 /// Keep the first short refusal for later when `defer` is set (compound diagnostic mode),
@@ -862,6 +868,8 @@ impl CopperEditJob {
                 | crate::board::circular_guide::ROUTE_GUIDE
                 | crate::STITCH_ZONES
                 | crate::FENCE_ROUTE
+                | unroute::UNROUTE_CONNECTION
+                | unroute::part::UNROUTE_PART
         ) && self.params["dry_run"].as_bool() == Some(true)
     }
 
@@ -952,7 +960,8 @@ impl CopperEditJob {
     /// Keep the unroute continuation private until the shared deletion checks finish.
     fn advance_unroute(&mut self, budget: usize) -> Result<bool, CommandError> {
         let source = &self.context.source;
-        let planner = self.unroute.get_or_insert_with(|| unroute::Planner::new(source.snapshot.clone(), source.target(), (*self.params).clone()));
+        let planner =
+            self.unroute.get_or_insert_with(|| unroute::Planner::new(self.command, source.snapshot.clone(), source.target(), (*self.params).clone()));
         let prepared = planner.step(budget);
         self.work = planner.completed();
         let Some(prepared) = prepared else { return Ok(false) };
@@ -1202,10 +1211,14 @@ impl CopperEditJob {
                 total: self.work.saturating_add(1),
             };
         }
-        if self.command == unroute::UNROUTE_CONNECTION && (self.phase == 0 || self.phase == PHASE_DONE) {
+        if is_unroute(self.command) && (self.phase == 0 || self.phase == PHASE_DONE) {
             let done = self.phase == PHASE_DONE;
             return Progress {
-                stage: if done { "Prepared" } else { "Planning connection unroute" },
+                stage: match (done, self.command) {
+                    (true, _) => "Prepared",
+                    (false, unroute::part::UNROUTE_PART) => "Planning part unroute",
+                    _ => "Planning connection unroute",
+                },
                 completed: self.work,
                 total: self.work.saturating_add(usize::from(!done)),
             };
@@ -2047,7 +2060,7 @@ impl CopperEditJob {
         if self.command == super::parallel_fix::PROPOSE_PARALLEL_RUN_FIX {
             return self.advance_parallel_fix(budget);
         }
-        if self.command == unroute::UNROUTE_CONNECTION && self.phase == 0 {
+        if is_unroute(self.command) && self.phase == 0 {
             return self.advance_unroute(budget);
         }
         if matches!(self.command, MERGE_TRACKS | super::straighten::STRAIGHTEN_TRACKS) && self.phase == 0 {

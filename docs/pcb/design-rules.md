@@ -218,9 +218,11 @@ To turn off live checking only, update the rule with `"enabled":{"live":false,"f
 ### Reusing rules on another project
 
 `rules.export_set` packages inline unary rules with board rules and net classes for
-`rules.import_set`, and `rules.diff` compares two rule set files. The portable formats, including
-the templates of `rules.export_template`, cannot represent named sets or class-pair cells, so
-both exports refuse projects containing either. See [Rule sets](../formats/rule-sets.md).
+`rules.import_set`, `rules.export_csv` / `rules.preview_csv_import` / `rules.import_csv` exchange
+rules together with active class memberships in versioned CSV, and `rules.diff` compares two rule
+set files. The portable formats, including the templates of `rules.export_template` and versioned
+CSV, cannot represent named sets or class-pair cells, so these exports refuse projects containing
+either. See [Rule sets](../formats/rule-sets.md).
 
 ### Removing a class that a rule names
 
