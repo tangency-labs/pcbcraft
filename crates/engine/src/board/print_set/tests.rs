@@ -13,7 +13,7 @@ use crate::{
 mod render;
 
 const ID: Uuid = Uuid::from_u128(0x51);
-const FORMAT: &str = "pcbcraft-project/90";
+const FORMAT: &str = "pcbcraft-project/91";
 /// PDF points per board millimetre at 1:1.
 const POINTS_PER_MM: f64 = 72. / 25.4;
 /// The A4 landscape drawing area: the paper less 36 pt margins and the 104 pt title block with
@@ -559,7 +559,7 @@ fn stored_set_round_trips_and_undo_restores_previous_bytes() {
     assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), empty);
 }
 
-/// Only project/90 stores print sets, and it requires a nonempty, valid list for the registered
+/// Only project/91 stores print sets, and it requires a nonempty, valid list for the registered
 /// board; page references stay optional in it.
 #[test]
 fn print_set_envelope_is_required_and_checked() {
@@ -576,9 +576,9 @@ fn print_set_envelope_is_required_and_checked() {
             entry["format"] = json!("pcbcraft-project/78");
             entry["page_references"] = json!({"limit":5});
         }),
-        "print_sets require pcbcraft-project/90",
+        "print_sets require pcbcraft-project/91",
     );
-    refused(replace_entry(&saved, |entry| entry["format"] = json!("pcbcraft-project/86")), "print_sets require pcbcraft-project/90");
+    refused(replace_entry(&saved, |entry| entry["format"] = json!("pcbcraft-project/86")), "print_sets require pcbcraft-project/91");
     refused(replace_entry(&saved, |entry| drop(entry.as_object_mut().unwrap().remove("print_sets"))), "requires a nonempty print_sets list");
     refused(replace_entry(&saved, |entry| entry["print_sets"] = json!([])), "requires a nonempty print_sets list");
     refused(
@@ -663,12 +663,12 @@ fn print_sets_coexist_with_sizing_targets_and_step_back_cleanly() {
     assert_eq!(reopened.print_sets().len(), 1);
     assert_eq!(encode_documents(reopened).unwrap(), both);
 
-    // Reserved intermediate formats /88../89 are refused, and /91 reports a newer format.
-    for reserved in ["pcbcraft-project/88", "pcbcraft-project/89"] {
-        assert!(decode_documents(&replace_entry(&both, |entry| entry["format"] = json!(reserved))).is_err(), "{reserved}");
+    // Earlier formats /88../90 refuse print_sets, and /92 reports a newer format.
+    for earlier in ["pcbcraft-project/88", "pcbcraft-project/89", "pcbcraft-project/90"] {
+        assert!(decode_documents(&replace_entry(&both, |entry| entry["format"] = json!(earlier))).is_err(), "{earlier}");
     }
-    let newer = decode_documents(&replace_entry(&both, |entry| entry["format"] = json!("pcbcraft-project/91"))).unwrap_err();
-    assert!(newer.contains("reads formats up to pcbcraft-project/90"), "{newer}");
+    let newer = decode_documents(&replace_entry(&both, |entry| entry["format"] = json!("pcbcraft-project/92"))).unwrap_err();
+    assert!(newer.contains("reads formats up to pcbcraft-project/91"), "{newer}");
 
     // Removing print sets returns byte-identically to project/86 sizing format.
     set(&mut s, ID, &Value::Null).unwrap();

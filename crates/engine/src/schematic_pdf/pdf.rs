@@ -9,10 +9,15 @@ use super::PdfError;
 // Type 3 uses one byte per character. The same page can use several font dictionaries.
 const CODES: usize = 255;
 const GLYPH_STROKE: f64 = 70.;
+/// How far [`Page::dim`] moves the current ink toward paper white: half way, so a part that is
+/// not fitted still prints legibly in grey.
+const DIM_TOWARD_WHITE: f64 = 0.5;
 
 pub(crate) struct Page {
     size: [f64; 2],
     ink: String,
+    /// The ink last chosen with [`Page::set_ink`], which [`Page::dim`] lightens.
+    rgb: [u8; 3],
     codes: BTreeMap<(char, bool), usize>,
     glyphs: Vec<Glyph>,
     links: Vec<Link>,
@@ -37,6 +42,7 @@ impl Page {
         Self {
             size: [width, height],
             ink: format!("q\n0 0 {width:.5} {height:.5} re W n\n1 J 1 j\n"),
+            rgb: [0, 0, 0],
             codes: BTreeMap::new(),
             glyphs: Vec::new(),
             links: Vec::new(),
@@ -55,8 +61,24 @@ impl Page {
 
     /// Set both stroking and nonstroking ink so strokes, fills and text share the print colour.
     pub(crate) fn set_ink(&mut self, rgb: [u8; 3]) {
+        self.rgb = rgb;
         let [r, g, b] = rgb.map(|channel| f64::from(channel) / 255.);
         let _ = writeln!(self.ink, "{r:.5} {g:.5} {b:.5} RG\n{r:.5} {g:.5} {b:.5} rg");
+    }
+
+    /// With `on`, save the graphics state and print what follows in the current ink moved half
+    /// way to paper white, for a part that is not fitted; without, restore the saved state and
+    /// with it the full ink. Calls must pair, and [`Self::set_ink`] must not be called between.
+    pub(crate) fn dim(&mut self, on: bool) {
+        if !on {
+            self.ink.push_str("Q\n");
+            return;
+        }
+        let [r, g, b] = self.rgb.map(|channel| {
+            let channel = f64::from(channel) / 255.;
+            channel + (1. - channel) * DIM_TOWARD_WHITE
+        });
+        let _ = writeln!(self.ink, "q\n{r:.5} {g:.5} {b:.5} RG\n{r:.5} {g:.5} {b:.5} rg");
     }
 
     /// Paint a nonempty polyline. A paper fill changes only nonstroking ink, and only for

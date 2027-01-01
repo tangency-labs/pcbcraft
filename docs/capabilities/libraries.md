@@ -61,6 +61,9 @@
   through MCP and in the 3D view's Models panel, reading the bytes and running the
   STEP reader off the editor thread.
 - Native part placement and typed requirements.
+- New categories and later category revisions, such as one that adds `pcbcraft:tolerance`,
+  [prepared through MCP](../libraries/part-schema.md#creating-and-revising-a-category) for the
+  same publication path as parts; there is no desktop category editor yet.
 - External footprint assignment.
 - Complete project pinning and offline reopen after source relocation/removal.
 - [source guide](../libraries/native-library-sources.md).
@@ -196,7 +199,17 @@ in memory with the open symbol, without creating pins, altering symbol history o
 with its stated electrical type. Pins stay on the 1.27 mm grid within 12.7 mm of the
 unit center, so a unit side holds at most 17 pins (21 when the neighboring sides
 are empty); a larger side is refused with the unit and side named, and the preview
-reply reports it as `generation_error` with `can_generate` false. Headless
+reply reports it as `generation_error` with `can_generate` false. If a unit has pins on more
+than one side, its body is at least 10.16 mm wide and high. If all its pins are on one side, as on
+a connector or test point, the body is only as large as the pins and their names need, from
+2.54 mm; a name too long for the largest body brings the 10.16 mm minimum back. The body grows
+within the same 12.7 mm limit until every pin name fits inside it without running into the names
+on the other sides.
+With 2.54 mm leads, names can widen or heighten the body to 20.32 mm; only a long row of pins
+on sides without neighbors makes it larger. If the names are too long even for that, the
+symbol is still generated, at the size with the fewest names from different sides running into
+each other; shorten those names or move the pins to another side or unit. Because the body
+follows the names, generating again after a rename can move the pins. Headless
 `library.generate_symbol_from_pin_table` takes the same table and mapping as
 `library.preview_pin_table` and runs **Generate symbol** on a new in-memory symbol.
 The reply includes the unsaved authoring `item` with a fresh ID (`saved: false`)
@@ -291,12 +304,13 @@ place. Undo restores the old package in one step.
 The shared read-only `library.check` command reports repeated footprint pad
 numbers, incomplete or inconsistent package maps, plated and non-plated annular
 rings below the IPC-2221A minimums, resolved paste apertures with an area ratio
-of 0.66 or less (IPC-7525), missing or non-enclosing courtyards, silkscreen over
+of 0.66 or less by default (IPC-7525), exposed-pad paste coverage outside the
+configured band (50–80% by default), missing or non-enclosing courtyards, silkscreen over
 mounting lands and missing pin-1 markers, in transported library documents, a
 footprint draft or a part draft. Each finding names its rule, exact subject, authored pad
 occurrences, protruding fabrication rectangle or artwork indices when applicable,
-measured value, limit and basis, with the standard clause for
-measured rules. On desktop, **Check library** in the Parts Library checks the
+measured value, limit and basis, with the standard clause or project rule
+behind the limit. On desktop, **Check library** in the Parts Library checks the
 selected native folder on a worker. Automation uses headless MCP, including
 read-only sessions and `inspect: false`; the command is not offered through live
 editor MCP. The check changes nothing and does not relax loading or publication;

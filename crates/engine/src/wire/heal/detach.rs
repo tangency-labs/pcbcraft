@@ -62,15 +62,104 @@ impl Edit {
         }
         Ok(())
     }
+
+    /// Join each hierarchical label and sheet pin whose anchor moved from `before` to the wire
+    /// it lands on, as a moved symbol pin joins one in [`Self::contacts`]: a wire end there takes
+    /// the label's or pin's identity, and a wire passing through is split there first. Wires
+    /// already ending on the moved endpoint follow it and are not candidates; wire ends on
+    /// another symbol pin or named anchor stay apart, and so do the free ends in `held`.
+    ///
+    /// A sheet pin follows the pin rule: two different candidates at its point refuse the edit.
+    /// A hierarchical label already joins every wire through its anchor by coincidence, so it
+    /// never refuses: it takes every free wire end there, or splits the one wire passing
+    /// through when no wire ends there; on a crossing it splits neither.
+    /// Endpoints that only appear in one snapshot (new or removed) are left alone. The cost is
+    /// one pass over the sheet's hierarchy endpoints plus one broad-phase lookup per moved one.
+    ///
+    /// # Errors
+    /// An ambiguous sheet pin contact, and any refusal of the split or merge steps, such as a
+    /// no-connect mark at the point.
+    pub(super) fn connect_moved_hierarchy(&mut self, before: &Project) -> Result<(), CommandError> {
+        let hierarchy = |end: &WireEndpoint| matches!(end, WireEndpoint::Label(_) | WireEndpoint::SheetPin(_));
+        if before.labels.is_empty() && before.subsheets.is_empty() {
+            return Ok(());
+        }
+        let old: HashMap<WireEndpoint, Point> = before.hierarchy_endpoints().filter(|(end, _)| hierarchy(end)).collect();
+        if old.is_empty() {
+            return Ok(());
+        }
+        let moved: Vec<(WireEndpoint, Point)> =
+            self.project.hierarchy_endpoints().filter(|(end, at)| hierarchy(end) && old.get(end).is_some_and(|old| old != at)).collect();
+        let mut query = WireQuery::new(moved.len() > DIRECT_TOUCHED_LIMIT);
+        for (end, point) in moved {
+            self.wires_meeting((point, point), &mut query);
+            let mut ends = Vec::new();
+            let mut splits = Vec::new();
+            for &i in &query.hits {
+                let wire = &self.project.wires[i];
+                if wire.endpoints.contains(&end) {
+                    continue;
+                }
+                let path = self.route(wire);
+                if !path.windows(2).any(|pair| on_segment(point, pair[0], pair[1])) {
+                    continue;
+                }
+                let anchor = if path.first() == Some(&point) {
+                    Anchor::Existing(wire.endpoints[0])
+                } else if path.last() == Some(&point) {
+                    Anchor::Existing(wire.endpoints[1])
+                } else {
+                    Anchor::Split { wire: wire.ordinal, at: point }
+                };
+                match anchor {
+                    // Only a free end can take a fixed identity; a pin or named anchor touching
+                    // this one stays a separate endpoint.
+                    Anchor::Existing(WireEndpoint::Junction(id)) if !self.held.contains(&id) => {
+                        if !ends.contains(&anchor) {
+                            ends.push(anchor);
+                        }
+                    }
+                    Anchor::Split { .. } => splits.push(anchor),
+                    _ => {}
+                }
+            }
+            let targets = if matches!(end, WireEndpoint::SheetPin(_)) {
+                if ends.len() + splits.len() > 1 {
+                    return Err(CommandError::InvalidParams("sheet pin drop meets ambiguous wire connections".into()));
+                }
+                ends.into_iter().chain(splits).collect()
+            } else if !ends.is_empty() {
+                ends
+            } else if splits.len() == 1 {
+                splits
+            } else {
+                Vec::new()
+            };
+            for target in targets {
+                let other = self.resolve(target)?;
+                self.merge(other, end)?;
+                query.invalidate();
+            }
+        }
+        Ok(())
+    }
 }
 
 impl Project {
     /// Partition electrical contacts at a validated selection boundary without moving geometry.
+    /// Pins of selected sheet symbols, selected sheet pins and selected hierarchical labels
+    /// belong to the moving side, as symbol pins do. The sheet pins in `resting`, by child label
+    /// ID, are selected but do not move, so every wire on them stays attached.
     /// Each cut creates one free junction shared by the wires on its detached side. A cut
     /// zero-length contact between touching pins is removed unless other wires meet there. Moving
     /// junctions keep their IDs (and attached intent); stationary routes retain their exact paths.
     /// The ordinary edit allocator bounds new IDs, and failure discards the entire candidate.
-    pub(crate) fn detached_selection(&self, items: &crate::selection::Selection, revision: u64) -> Result<Project, CommandError> {
+    pub(crate) fn detached_selection(
+        &self,
+        items: &crate::selection::Selection,
+        resting: &BTreeSet<u64>,
+        revision: u64,
+    ) -> Result<Project, CommandError> {
         let mut incident = BTreeMap::<WireEndpoint, (bool, bool)>::new();
         for wire in self.wires.iter() {
             let moving = items.wires.contains(&wire.id());
@@ -85,12 +174,19 @@ impl Project {
         }
         let mut edit = Edit::new(self, revision);
         let mut cuts = BTreeMap::new();
+        let sheet_pins = items.moving_sheet_pins(self);
+        let labels = items.hierarchical_label_ids();
         for (end, (moving_wires, fixed_wires)) in incident {
+            if matches!(end, WireEndpoint::SheetPin(id) if resting.contains(&id)) {
+                continue;
+            }
             let moving_owner = match end {
                 WireEndpoint::Terminal(pin) => items.symbols.contains(&format!("symbol-{}", pin.symbol)),
                 WireEndpoint::NetLabel(id) => items.net_labels.contains(&format!("net-label-{id}")),
                 WireEndpoint::Junction(_) => moving_wires,
-                WireEndpoint::Label(_) | WireEndpoint::SheetPin(_) => false,
+                // A pin of a selected sheet symbol moves with it, as does a selected pin.
+                WireEndpoint::SheetPin(id) => sheet_pins.contains(&id),
+                WireEndpoint::Label(id) => labels.contains(&id),
             };
             if (moving_owner && fixed_wires) || (!moving_owner && moving_wires) {
                 let at = self.endpoint_position(end).ok_or_else(|| CommandError::InvalidParams("selection contact no longer exists".into()))?;
@@ -161,7 +257,7 @@ impl Project {
         healing: Healing,
     ) -> Result<Project, CommandError> {
         let items = crate::selection::Selection::one_symbol(self.symbols[index].id());
-        let detached = self.detached_selection(&items, revision)?;
+        let detached = self.detached_selection(&items, &BTreeSet::new(), revision)?;
         let mut moved = detached.clone();
         let symbol = &mut Arc::make_mut(&mut moved.sheet_mut().symbols)[index];
         symbol.position = to;

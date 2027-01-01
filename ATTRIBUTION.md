@@ -1043,7 +1043,10 @@ and `c553365a2197a689e749389a6fbf707a38df9b61` (`move.svg`, `mirror.svg`,
 `list.svg`, `configuration_table.svg`), MIT OR Apache-2.0, copyright 2026 SolidCraft
 contributors. Both projects' license texts and SolidCraft's NOTICE are retained
 beside the assets, included in About's Toolbar licenses, and copied into the web
-build's `ribbon-notices/` directory. Save, Undo and Redo remain in upstream's app bar with their existing menu glyphs. This is a bounded UI/artwork adaptation; the chrome module remains
+build's `ribbon-notices/` directory. `mirror-vertical.svg` is a derivative of
+`mirror.svg` made in this repository, its path coordinates transposed so the
+pair mirrors across a horizontal axis for Mirror Y; it keeps the same licence and
+is recorded in `provenance.json`. Save, Undo and Redo remain in upstream's app bar with their existing menu glyphs. This is a bounded UI/artwork adaptation; the chrome module remains
 replaceable by the shared Craft UI layer.
 
 SVG rendering adds `egui_extras` 0.36.2 with only its `svg` feature, using

@@ -71,6 +71,7 @@ before treating an older plan as implemented behavior.
 | QR codes on silkscreen | [QR codes](pcb/qr-codes.md) |
 | Routed length per net, between two pads or through series parts | [Route length](pcb/route-length.md) · [Signal paths](pcb/route-length.md#signal-paths-through-series-parts) |
 | Remove detours and needless corners from routes | [Straighten tracks](pcb/straighten-tracks.md) |
+| Return necked tracks to their preferred width where it fits | [Widen necked tracks](pcb/widen-necks.md) |
 | Lengthen a net with a meander on one segment | [Length tuning](pcb/length-tuning.md) |
 | Lengthen a differential pair, both tracks together | [Length tuning: differential pairs](pcb/length-tuning.md#differential-pairs) |
 | Add a meander from the canvas with the pointer | [Length tuning: Tune length tool](pcb/length-tuning.md#tune-length-tool) |
@@ -83,7 +84,7 @@ before treating an older plan as implemented behavior.
 | Round track and differential-pair corners into arcs | [Round track corners](pcb/round-corners.md) |
 | Leave review comments on parts, nets and tracks | [Review comments](review-comments.md) |
 | Select every object like one, such as vias of one size | [Select objects that match](pcb/select-matching.md) |
-| Remove one routed arm | [Unroute one connection](pcb/unroute.md#unroute-one-connection) |
+| Remove routed arms | [Unroute one connection](pcb/unroute.md#unroute-one-connection) · [Unroute a part](pcb/unroute.md#unroute-a-part) |
 | Connect pads to inner-layer planes | [Fan out pads to planes](pcb/fanout.md#fan-out-pads-to-planes) |
 | Switch between saved layer views of a board | [View presets](pcb/view-presets.md) |
 | Space footprints or protect placed copper | [Set-pitch distribution](pcb/set-pitch-distribution.md) · [PCB locks](pcb/locks.md) |
@@ -117,7 +118,9 @@ supported versions and deferred work before extending a format or consumer.
 | EasyEDA Pro interchange | [Overview](formats/easyeda-pro-interchange.md) · [EasyEDA Pro board and schematic reader and import](formats/easyeda-pro-reader.md): `.epru`/`.epro2` framing, supported board/footprint and schematic conversion, reported omissions and refusals · [Board export](formats/easyeda-pro-export.md): `pcb.export_easyeda_pro` and `pcbcraft-cli export-easyeda` |
 | EasyEDA Pro schematic export | [Schematic export, observed format and unverified areas](formats/easyeda-pro-schematic-export.md) |
 | Specctra interchange | [DSN export for external autorouters](formats/specctra-dsn-export.md) |
+| IDF interchange | [IDF 3.0 board and library export for mechanical tools](formats/idf-export.md) |
 | Netlist export | [JSON netlist format](formats/netlist-format.md) · [Schema, format 1](schemas/netlist-v1.schema.json) · [Schema, format 2 (board)](schemas/netlist-v2.schema.json) |
+| Physical stack exchange | [IPC-2581 stack-only commands, mappings and qualification limits](stackup-ipc2581.md) |
 | Schematic document output | [Schematic PDF](manufacturing/schematic-pdf.md) |
 | Object identities | [Identity inventory](formats/object-identity.md) |
 | Object queries | [Syntax, diagnostics, and read-only board copper evaluation](design/object-queries.md), without UI |
@@ -125,7 +128,7 @@ supported versions and deferred work before extending a format or consumer.
 | Pin/pad correspondence | [Complete counterparts and unavailable states](formats/pin-pad-correspondence.md) |
 | Dimensional net classes | [Catalog and resolver](formats/net-classes.md) · [Assignments and topology reconciliation](formats/net-class-assignments.md) · [Routing and checking consumers](formats/net-class-consumers.md) · [Authored electrical intent](formats/electrical-intent.md) |
 | Insulation spacing tables | [User-supplied spacing tables](formats/spacing-tables.md) |
-| Rule sets | [Portable board rules, net classes and design rules](formats/rule-sets.md) · [Schema](schemas/rule-set.schema.json) |
+| Rule sets | [Portable board rules, net classes and design rules](formats/rule-sets.md) · [Rule set schema](schemas/rule-set.schema.json) · [Template schema](schemas/rule-template-v1.schema.json) |
 | Part groups | [Catalog, membership and storage](formats/part-groups.md) |
 | Library records | [Symbol schema](libraries/symbol-schema.md) · [Footprint and placement schema](libraries/footprint-schema.md) · [Parts, categories and manufacturer records](libraries/part-schema.md), with [format-5 descriptive metadata](libraries/part-schema.md#descriptive-metadata-and-search) · [Machine-readable schemas](schemas/) |
 | Typed quantities | [Quantities and units](formats/quantity-units.md) |

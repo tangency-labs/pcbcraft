@@ -38,7 +38,16 @@ never change the project.
 | Component models | on | `--no-components` turns them off | `include_components` |
 | Outer copper | off | `--copper` | `include_copper` |
 | Leave out do-not-populate parts and placements waiting for removal | off | `--exclude-dnp` | `exclude_dnp` |
+| Variant | Base | `--variant NAME` | `variant` |
 | Export origin | `[0,0,0]` | `--origin-nm X Y Z` | `origin_nm` |
+
+Choose a variant in the editor or supply its exact name or UUID. A name takes
+precedence if it is also a UUID. The export uses that build's fitted choices
+(inheriting Base DNP where there is no choice) and substituted package models
+at the original placements. Unfitted parts and placements waiting for removal
+are excluded even without `--exclude-dnp`. A fitted choice can bring back a
+Base DNP part. Unknown or stale builds are refused, not replaced by Base.
+Omit the option for the original board with its usual DNP setting.
 
 Enter the point to put at STEP zero, in **millimetres** in the editor or
 **integer nanometres** on the CLI and in MCP. Use board/1 coordinates: X
@@ -124,6 +133,7 @@ can change both the assembly and the unbound list.
 
 ```text
 pcbcraft-cli export-step board.pc board.step
+pcbcraft-cli export-step board.pc lite.step --variant Lite
 pcbcraft-cli export-step board.pc board-with-copper.step --copper --exclude-dnp
 ```
 
@@ -140,8 +150,8 @@ output directory, not a directory alias.
 
 ## Not covered yet
 
-Variant-aware export, importing or linking a STEP solid back into the board
-scene, collision and clearance checks, and qualifying the file in an
-independent mechanical viewer are separate pieces of
+Importing or linking a STEP solid back into the board scene, collision and
+clearance checks, and qualifying the file in an independent mechanical viewer
+are separate pieces of
 [#86](https://github.com/tangency-labs/pcbcraft/issues/86). Silkscreen, solder
 mask and inner copper are not written.

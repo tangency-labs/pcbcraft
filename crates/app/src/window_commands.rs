@@ -6,10 +6,10 @@
 use egui::Context;
 
 use crate::PcbApp;
-#[cfg(all(test, not(target_arch = "wasm32")))]
-pub(super) use live::fit_counterpart_reports;
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) use live::{check_command, inspect_editor, inspect_editor_with_remap, window_catalog};
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(super) use live::{fit_optional_detail, net_inspector_row_entries, net_inspector_rows};
 
 /// A contextual panel that a window shows or hides.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -188,6 +188,39 @@ impl PcbApp {
         Ok(())
     }
 
+    /// Choose the library of `host`'s Parts Catalog as its **Libraries** row or its **Library**
+    /// list does, in the expanded chooser or the compact dock. The window's focused view must be
+    /// a schematic and its catalog must be showing, as the controls are only there to click. A
+    /// Parts Library, Manufacturing or 3D pane taken over the schematic hides the catalog, so it
+    /// is refused as any other view is, and so is the main window while Home takes the place of
+    /// its workspace. A compact dock collapsed to its header shows no list either and is refused
+    /// until it is expanded. `collection` must be a choice the controls offer. A refusal changes
+    /// nothing. Search text, category, presentation, keyboard focus, placement, library sources,
+    /// the project and its history are never touched.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn set_catalog_collection(&mut self, host: crate::editor_layout::HostId, collection: &str) -> Result<(), String> {
+        self.catalog_window(host)?;
+        if self.views.hosts.get(&host).and_then(|host| self.views.view(host.focused)).is_some_and(|view| view.auxiliary()) {
+            return Err("The Parts Catalog is available in a schematic view.".into());
+        }
+        if self.home && host == self.views.main {
+            return Err("Home is showing. Return to the workspace first (app.set_home).".into());
+        }
+        if !self.host_panels(host).parts {
+            return Err("Open the Parts Catalog with window.set_catalog_mode or window.set_panel before choosing its library.".into());
+        }
+        if self.host_catalog_header_only(host) {
+            return Err(
+                "The compact Parts Catalog is collapsed to its header. Expand it with window.set_catalog_mode before choosing its library.".into()
+            );
+        }
+        let sources = self.session.libraries().inspect();
+        self.bind_editor_host(host);
+        let result = self.parts.set_collection(collection, &sources);
+        self.bind_editor_host(self.views.main);
+        result
+    }
+
     /// Refuse a window whose focused view is not a project schematic: the Parts Catalog belongs
     /// to schematic capture, and its commands leave every other view alone.
     #[cfg(not(target_arch = "wasm32"))]
@@ -291,6 +324,89 @@ impl PcbApp {
         .to_string();
         self.views.view_mut(id).ok_or("The addressed view closed")?.board.set_layer(&chosen, true, None);
         Ok(())
+    }
+
+    /// The longest net name `window.set_net_inspector_row` takes. The card shows the displayed
+    /// name: two nets with one authored name, which is at most 200 characters, each also carry
+    /// their sheet path and at times a digest, so a displayed name is longer than its authored one.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) const NET_NAME_LIMIT: usize = 4096;
+
+    /// How many characters of a net name a `window.set_net_inspector_row` refusal quotes.
+    #[cfg(not(target_arch = "wasm32"))]
+    const NET_NAME_QUOTED: usize = 200;
+
+    /// Whether `host` shows the folding rows of the schematic Net Inspector now, or the reason
+    /// it shows none: a project must be open, Home must not cover the main window, the window's
+    /// focused view must be a schematic view, and the card must be open and expanded. The PCB
+    /// Layout form of the card lists board nets, which do not fold.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn net_inspector_rows_shown(&self, host: crate::editor_layout::HostId) -> Result<(), &'static str> {
+        if self.session.project().is_none() {
+            return Err("No project is open. Open or create one first.");
+        }
+        if self.home && host == self.views.main {
+            return Err("Home is showing. Return to the workspace first (app.set_home).");
+        }
+        let focused = self.views.hosts.get(&host).and_then(|host| self.views.view(host.focused));
+        if !focused.is_some_and(|view| !view.auxiliary() && view.workspace == crate::Workspace::Schematic) {
+            return Err("The Net Inspector folds rows in a schematic view.");
+        }
+        let panels = self.host_panels(host);
+        if !panels.nets {
+            return Err("Open the Net Inspector with window.set_panel before folding its rows.");
+        }
+        if panels.nets_collapsed {
+            return Err("Expand the Net Inspector with window.set_panel before folding its rows.");
+        }
+        Ok(())
+    }
+
+    /// The sheet `host`'s focused view shows, as its Net Inspector reads it: the project at
+    /// its present revision. A definition pane and a closed window have none.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn host_sheet(&self, host: crate::editor_layout::HostId) -> Option<std::sync::Arc<pcbcraft_engine::Project>> {
+        self.views.view(self.views.hosts.get(&host)?.focused)?.snapshot(&self.session)
+    }
+
+    /// Expand or fold one net row of `host`'s schematic Net Inspector as its arrow does. The
+    /// card must show the row, so an unknown or stale name, a net the search hides, a
+    /// connected net without pins and a net of the other section are refused, and so is a name
+    /// that two shown connected nets share. The rows are those of the project as it is now,
+    /// also when the card has not drawn since an edit. A refusal changes nothing. Keyboard
+    /// focus, the selection, the project and its history are never touched.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn set_net_inspector_row(
+        &mut self,
+        host: crate::editor_layout::HostId,
+        section: crate::net_inspector::Section,
+        net: &str,
+        open: bool,
+    ) -> Result<(), String> {
+        self.net_inspector_rows_shown(host)?;
+        let project = self.host_sheet(host).ok_or("The Net Inspector folds rows in a schematic view.")?;
+        self.bind_editor_host(host);
+        let set = self.net_inspector.set_row_of(project, section, net, open);
+        self.bind_editor_host(self.views.main);
+        set.map_err(|rows| {
+            // A displayed name can be long; a refusal quotes its start.
+            let quoted = match net.char_indices().nth(Self::NET_NAME_QUOTED) {
+                Some((cut, _)) => format!("{:?}...", &net[..cut]),
+                None => format!("{net:?}"),
+            };
+            match rows {
+                0 => format!(
+                    "The Net Inspector of window {} shows no folding row {quoted} under {}. inspect_editor lists the rows it shows as net_inspector_rows.",
+                    host.0,
+                    section.name()
+                ),
+                rows => format!(
+                    "The Net Inspector of window {} shows {rows} rows named {quoted} under {}, so the name picks no single row.",
+                    host.0,
+                    section.name()
+                ),
+            }
+        })
     }
 
     /// Change one board view's per-net ratsnest filter, as the Net Inspector's eye toggles and
@@ -423,8 +539,8 @@ impl PcbApp {
     }
 
     /// Frame the addressed view on its own selection: the selected objects on its schematic
-    /// sheet, including a selected sheet symbol or hierarchical label, the selected objects on
-    /// its board, or in a 3D render pane the parts it highlights. Label names are measured as
+    /// sheet, including selected sheet symbols, hierarchical labels and sheet pins, the selected objects on
+    /// its board, or in a 3D render pane the parts it highlights. Label, pin and sheet names are measured as
     /// drawn, so a long or offset name stays in view. This is view state only; the project, its
     /// history and other views stay unchanged. Fails, leaving the camera alone, when the view
     /// closed or shows no sheet or board, when nothing in it is selected, or before its first paint.
@@ -446,11 +562,24 @@ impl PcbApp {
         } else {
             let painter = ctx.debug_painter();
             let (selection, hierarchy) = (&view.schematic.selection, view.schematic.selected_hierarchy);
+            use crate::hierarchy::Kind;
+            // The picked sheet symbol, hierarchical label or sheet pin and those in the item selection.
+            let sheets = project.sheet_symbols().iter().map(|block| (Kind::Sheet, block.id, &selection.sheets));
+            let ports = project.hierarchical_labels().iter().map(|label| (Kind::Label, label.id, &selection.hierarchical_labels));
+            let pins = project.sheet_symbols().iter().flat_map(|block| project.sheet_pins(block));
+            let pins = pins.map(|pin| (Kind::SheetPin, pin.label.id, &selection.sheet_pins));
+            let named: Vec<_> = sheets
+                .chain(ports)
+                .chain(pins)
+                .filter(|(kind, id, chosen)| chosen.contains(&kind.object_id(*id)))
+                .map(|(kind, id, _)| (kind, id))
+                .chain(hierarchy)
+                .collect();
             let measure = |camera: &crate::canvas_camera::Camera| {
                 let labels = project.net_labels().iter().filter(|label| selection.net_labels.contains(&label.object_id()));
                 labels
                     .map(|label| crate::net_labels::bounds(&project, &painter, camera, egui::Rect::ZERO, label))
-                    .chain(hierarchy.map(|(kind, id)| crate::hierarchy::bounds(&painter, &project, camera, egui::Rect::ZERO, kind, id)))
+                    .chain(named.iter().map(|&(kind, id)| crate::hierarchy::bounds(&painter, &project, camera, egui::Rect::ZERO, kind, id)))
                     .fold(camera.selection_bounds(&project, selection), egui::Rect::union)
             };
             // Label names appear only above a zoom threshold and label outlines keep a minimum
@@ -576,6 +705,7 @@ mod live {
         /// Qualified terminal/pad addresses, distinct from editable owner selections.
         Inspection,
         NetHighlight,
+        ConnectivityTarget,
         /// A list of distinct footprint IDs.
         Footprints,
         /// Persistent document/object UUID, resolved against the addressed view before acting.
@@ -774,6 +904,7 @@ mod live {
                     json!({"type": "object", "properties": {"x_nm": coordinate, "y_nm": coordinate}, "required": ["x_nm", "y_nm"], "additionalProperties": false})
                 }
                 Self::NetHighlight => crate::net_highlight::Request::schema(),
+                Self::ConnectivityTarget => pcbcraft_engine::board::connectivity_selection::Target::schema(),
                 Self::Inspection => {
                     json!({"type":"array","maxItems":crate::inspection_selection::MAX_TARGETS,"uniqueItems":true,"items":pcbcraft_engine::board::correspondence::Source::schema()})
                 }
@@ -786,7 +917,13 @@ mod live {
                     buses["maxItems"] = json!(pcbcraft_engine::buses::MAX_BUSES);
                     let mut bus_entries = ids.clone();
                     bus_entries["maxItems"] = json!(pcbcraft_engine::buses::MAX_ENTRIES);
-                    json!({"type": "object", "properties": {"symbols": ids, "wires": ids, "net_labels": labels, "graphics": graphics, "buses": buses, "bus_entries": bus_entries, "no_connects": pcbcraft_engine::selection::Selection::marker_schema()}, "required": ["symbols", "wires"], "additionalProperties": false})
+                    let mut sheets = ids.clone();
+                    sheets["maxItems"] = json!(pcbcraft_engine::sheets::MAX_SHEETS);
+                    let mut hierarchical_labels = ids.clone();
+                    hierarchical_labels["maxItems"] = json!(pcbcraft_engine::hierarchy::MAX_LABELS);
+                    let mut sheet_pins = ids.clone();
+                    sheet_pins["maxItems"] = json!(pcbcraft_engine::selection::MAX_SHEET_PINS);
+                    json!({"type": "object", "properties": {"symbols": ids, "wires": ids, "net_labels": labels, "graphics": graphics, "buses": buses, "bus_entries": bus_entries, "sheets": sheets, "hierarchical_labels": hierarchical_labels, "sheet_pins": sheet_pins, "no_connects": pcbcraft_engine::selection::Selection::marker_schema()}, "required": ["symbols", "wires"], "additionalProperties": false})
                 }
                 Self::Footprints => ids,
             }
@@ -865,6 +1002,7 @@ mod live {
                 }
                 Self::Inspection => crate::inspection_selection::parse(value).is_ok(),
                 Self::NetHighlight => return crate::net_highlight::Request::parse(value).map(|_| ()),
+                Self::ConnectivityTarget => pcbcraft_engine::board::connectivity_selection::Target::parse(value).is_ok(),
                 Self::Selection => Selection::parse(value).is_some(),
                 Self::Footprints => footprints(value).is_some(),
             };
@@ -913,6 +1051,7 @@ mod live {
                 Self::Point => "must be a point with whole-nanometre x_nm and y_nm within the schematic bounds".to_owned(),
                 Self::Inspection => "must be a bounded list of distinct qualified terminal or pad addresses".into(),
                 Self::NetHighlight => "must specify one net source or clear".into(),
+                Self::ConnectivityTarget => "must specify one board pad, copper UUID or net index".into(),
                 Self::Selection => "must contain unique symbol, wire and optional named-net anchor or drawing ID lists".to_owned(),
                 Self::Footprints => "must be a list of distinct footprint IDs".to_owned(),
             })
@@ -2189,9 +2328,30 @@ mod live {
             ],
         },
         WindowCommand {
+            id: "view.select_connectivity",
+            title: "Select Connected Copper",
+            summary: "Select connected copper in a PCB pane. Pad and routed targets select one connected copper island including ready pours, unsplit zones select their component (split zones are refused), and net targets select the whole net, inspecting pads without selecting whole footprints.",
+            params: &[
+                VIEW,
+                Param { name: "target", summary: "Board pad, copper UUID or net membership", required: true, kind: Kind::ConnectivityTarget },
+                Param {
+                    name: "expected_revision",
+                    summary: "Current project revision",
+                    required: true,
+                    kind: Kind::Integer { min: 0, max: i64::MAX, step: 1 },
+                },
+                Param {
+                    name: "history_root_revision",
+                    summary: "Current project opening",
+                    required: true,
+                    kind: Kind::Integer { min: 0, max: i64::MAX, step: 1 },
+                },
+            ],
+        },
+        WindowCommand {
             id: "view.select",
             title: "Select",
-            summary: "Replace a schematic view's selection with these symbols, wires, named-net anchors and no-connect markers, as clicking does. Empty lists clear it. Other views highlight it under the Follow selection setting. PCB views take view.select_footprints.",
+            summary: "Replace a schematic view's selection with these symbols, wires, named-net anchors, sheet symbols, hierarchical labels, sheet pins and no-connect markers, as clicking does. Empty lists clear it. Other views highlight it under the Follow selection setting. PCB views take view.select_footprints.",
             params: &[VIEW, Param { name: "items", summary: "IDs from inspect_project", required: true, kind: Kind::Selection }],
         },
         WindowCommand {
@@ -2250,6 +2410,27 @@ mod live {
             ],
         },
         WindowCommand {
+            id: "window.set_net_inspector_row",
+            title: "Fold Net Inspector Row",
+            summary: "Expand or fold one net row of the window's schematic Net Inspector as its arrow does. The card must be open and expanded in a schematic view and must show the row. While a search is active the card shows each matching net open, and the fold shows once the search is cleared. Keeps keyboard focus and the selection, and leaves the project and its history unchanged. inspect_editor reports the folding rows each window shows as net_inspector_rows.",
+            params: &[
+                WINDOW,
+                Param {
+                    name: "section",
+                    summary: "connected for a net under Connected nets; across_sheets for a net under Across sheets",
+                    required: true,
+                    kind: Kind::Choice(crate::net_inspector::Section::NAMES),
+                },
+                Param {
+                    name: "net",
+                    summary: "The row's net name, from net_inspector_rows",
+                    required: true,
+                    kind: Kind::Text(PcbApp::NET_NAME_LIMIT),
+                },
+                Param { name: "open", summary: "true expands the row; false folds it", required: true, kind: Kind::Bool },
+            ],
+        },
+        WindowCommand {
             id: "window.set_catalog_mode",
             title: "Catalog Presentation",
             summary: "Show the Parts Catalog as the expanded chooser or its compact dock, retaining its library, query and selection.",
@@ -2257,6 +2438,20 @@ mod live {
                 WINDOW,
                 Param { name: "mode", summary: "Catalog presentation", required: true, kind: Kind::Choice(CATALOG_MODES) },
                 Param { name: "repeat", summary: "Keep placing the selected part or power symbol until Escape", required: false, kind: Kind::Bool },
+            ],
+        },
+        WindowCommand {
+            id: "window.set_catalog_collection",
+            title: "Catalog Library",
+            summary: "Choose the library the Parts Catalog lists, as its Libraries row or Library list does, in the expanded chooser or the compact dock. The catalog must be showing in a schematic view. Keeps its search text, category, presentation and keyboard focus, adds or removes no library, places nothing and leaves the project and its history unchanged. inspect_editor reports each window's catalog_collection.",
+            params: &[
+                WINDOW,
+                Param {
+                    name: "collection",
+                    summary: "`all` or `library:<ID>` of a loaded library, as inspect_editor reports catalog_collection",
+                    required: true,
+                    kind: Kind::Text(256),
+                },
             ],
         },
         WindowCommand {
@@ -2375,6 +2570,11 @@ mod live {
                 setting("schematic_grid_visible", "Show the schematic grid; true restores zero opacity", Kind::Bool),
                 setting("schematic_grid_outside_paper", "Continue the schematic grid on the canvas outside the sheet's paper", Kind::Bool),
                 setting("schematic_paper_background", "Uniform canvas, shaded paper, or a custom sheet color", Kind::Choice(PAPER_BACKGROUNDS)),
+                setting(
+                    "auto_heal_wires",
+                    "Clean up overlaps, returns and replaced loops when the editor draws, places, moves or attaches wires, as the Auto-heal wires toggle does; MCP commands take auto_heal instead",
+                    Kind::Bool,
+                ),
                 setting(
                     "keep_wires_on_delete",
                     "Keep a deleted symbol's wires, ending at its former pins, when the editor deletes it; MCP delete commands take keep_wires instead",
@@ -2651,6 +2851,7 @@ mod live {
             "grid_opacity_percent": preferences.grid_opacity_percent,
             "schematic_grid_visible": preferences.schematic_grid_visible,
             "schematic_grid_outside_paper": preferences.schematic_grid_outside_paper,
+            "auto_heal_wires": preferences.auto_heal_wires,
             "keep_wires_on_delete": preferences.keep_wires_on_delete,
             "schematic_paper_background": match preferences.schematic_paper_background { PaperBackground::Uniform => "uniform", PaperBackground::Shaded => "shaded", PaperBackground::Custom => "custom" },
             "schematic_canvas_color_light": preferences.schematic_canvas_color_light.map(|[r,g,b]|crate::board_appearance::hex(egui::Color32::from_rgb(r,g,b))),
@@ -2748,6 +2949,9 @@ mod live {
         }
         if let Some(outside) = params.get("schematic_grid_outside_paper").and_then(Value::as_bool) {
             preferences.schematic_grid_outside_paper = outside;
+        }
+        if let Some(heal) = params.get("auto_heal_wires").and_then(Value::as_bool) {
+            preferences.auto_heal_wires = heal;
         }
         if let Some(keep) = params.get("keep_wires_on_delete").and_then(Value::as_bool) {
             preferences.keep_wires_on_delete = keep;
@@ -2880,21 +3084,88 @@ mod live {
         })
     }
 
+    /// The most Net Inspector rows `inspect_editor` lists for one window.
+    const NET_INSPECTOR_ROW_LIMIT: usize = 64;
+
+    /// The share of one editor reply that the Net Inspector rows of all windows may take
+    /// together, in encoded bytes. A shown net name has no small upper bound, so a row count
+    /// alone does not bound the reply.
+    const NET_INSPECTOR_ROW_BYTES: usize = pcbcraft_mcp::live::MAX_REPLY_BYTES / 16;
+
+    /// List `rows`, one window's folding rows top to bottom, as `{section, net, open, folded}`
+    /// entries, and count the rows left out. A row is listed while its window has fewer than
+    /// [`NET_INSPECTOR_ROW_LIMIT`] and `budget` covers the entry as the reply encodes it, with
+    /// its escapes and its separating comma; `budget` then goes down by those bytes. From the
+    /// first row left out every later row is counted too, so the list is always the top of
+    /// the card.
+    pub(crate) fn net_inspector_row_entries(
+        rows: &mut dyn Iterator<Item = crate::net_inspector::Row<'_>>,
+        budget: &mut usize,
+    ) -> (Vec<Value>, usize) {
+        let mut listed = Vec::new();
+        let mut omitted = 0;
+        for row in rows {
+            if omitted == 0 && listed.len() < NET_INSPECTOR_ROW_LIMIT {
+                let entry = json!({"section": row.section.name(), "net": row.net, "open": row.open, "folded": row.folded});
+                let bytes = entry.to_string().len() + 1;
+                if bytes <= *budget {
+                    *budget -= bytes;
+                    listed.push(entry);
+                    continue;
+                }
+            }
+            omitted += 1;
+        }
+        (listed, omitted)
+    }
+
+    /// For every window in ID order, the folding rows its schematic Net Inspector shows and how
+    /// many more it shows than are listed. The windows share `budget` encoded bytes: a window
+    /// lists rows from what the windows before it left. A window that shows no such rows has
+    /// none. The rows are those of the project as it is now, also when the card has not drawn
+    /// since an edit.
+    pub(crate) fn net_inspector_rows(app: &PcbApp, mut budget: usize) -> Vec<(Vec<Value>, usize)> {
+        app.views
+            .hosts
+            .keys()
+            .map(|host| {
+                let shown = app.net_inspector_rows_shown(*host).ok().and_then(|()| app.host_net_inspector(*host).zip(app.host_sheet(*host)));
+                shown.map_or_else(Default::default, |(nets, project)| nets.with_rows(&project, |rows| net_inspector_row_entries(rows, &mut budget)))
+            })
+            .collect()
+    }
+
     /// The share of one editor reply that all views' counterpart reports may take together.
     const COUNTERPART_REPORT_BYTES: usize = pcbcraft_mcp::live::MAX_REPLY_BYTES / 16;
 
-    /// Leave the counterpart reports out of an editor reply that does not fit its live reply
-    /// frame with them, so optional detail never costs the editor state, a window command's
-    /// acknowledgement or a pin remap preview. A reply that carries no report is not measured.
-    pub(crate) fn fit_counterpart_reports(inspection: &mut Value, fits: impl Fn(&Value) -> bool) {
+    /// Leave optional detail out of an editor reply that does not fit its live reply frame with
+    /// it, so that detail never costs the editor state, a window command's acknowledgement or a
+    /// pin remap preview. The counterpart reports go first. If the reply still does not fit, the
+    /// Net Inspector rows go too, and each window counts the rows it listed as omitted. A reply
+    /// that carries neither is not measured.
+    pub(crate) fn fit_optional_detail(inspection: &mut Value, fits: impl Fn(&Value) -> bool) {
         let reported = |view: &Value| view.get("inspection_counterparts").is_some_and(|report| !report.is_null());
-        if !inspection["views"].as_array().is_some_and(|views| views.iter().any(reported)) || fits(inspection) {
+        let lists = |window: &Value| window["net_inspector_rows"].as_array().is_some_and(|rows| !rows.is_empty());
+        let reports = inspection["views"].as_array().is_some_and(|views| views.iter().any(reported));
+        let rows = inspection["windows"].as_array().is_some_and(|windows| windows.iter().any(lists));
+        if !(reports || rows) || fits(inspection) {
             return;
         }
-        for view in inspection.get_mut("views").and_then(Value::as_array_mut).into_iter().flatten() {
-            if let Some(report) = view.get_mut("inspection_counterparts") {
-                *report = Value::Null;
+        if reports {
+            for view in inspection.get_mut("views").and_then(Value::as_array_mut).into_iter().flatten() {
+                if let Some(report) = view.get_mut("inspection_counterparts") {
+                    *report = Value::Null;
+                }
             }
+            if !rows || fits(inspection) {
+                return;
+            }
+        }
+        for window in inspection.get_mut("windows").and_then(Value::as_array_mut).into_iter().flatten() {
+            let listed = window["net_inspector_rows"].as_array().map_or(0, Vec::len);
+            let omitted = window["net_inspector_rows_omitted"].as_u64().unwrap_or(0);
+            window["net_inspector_rows"] = json!([]);
+            window["net_inspector_rows_omitted"] = json!(omitted.saturating_add(u64::try_from(listed).unwrap_or(u64::MAX)));
         }
     }
 
@@ -2915,11 +3186,13 @@ mod live {
             Some((document, _)) => Some(app.pin_remap_dialog_report(*document)),
             None => app.dialog_report(),
         };
+        let mut net_rows = net_inspector_rows(app, NET_INSPECTOR_ROW_BYTES).into_iter();
         let windows: Vec<Value> = app
             .views
             .hosts
             .iter()
             .map(|(id, host)| {
+                let (net_inspector_rows, net_inspector_rows_omitted) = net_rows.next().unwrap_or_default();
                 let panels = app.host_panels(*id);
                 let (browser_nodes, browser_nodes_omitted) = browser_nodes(app, *id);
                 json!({
@@ -2935,8 +3208,11 @@ mod live {
                     "net_inspector_query": app.host_net_inspector_query(*id),
                     "panels_collapsed": panels_collapsed(app, host.focused, &panels),
                     "catalog_mode": panels.catalog_mode,
+                    "catalog_collection": app.host_catalog_collection(*id),
                     "catalog_query": app.host_catalog_query(*id),
                     "repeat_placement": panels.repeat_placement,
+                    "net_inspector_rows": net_inspector_rows,
+                    "net_inspector_rows_omitted": net_inspector_rows_omitted,
                     "ribbon_tab": app.inspect_library_view(host.focused).map(|v|v["ribbon_tab"].clone()).unwrap_or_else(|| json!(match panels.ribbon {
                         0 if app.views.view(host.focused).is_some_and(|view| view.workspace == Workspace::Board) => "layout",
                         0 => "capture",
@@ -3017,6 +3293,8 @@ mod live {
                 entry["selected_bus"] = json!(view.schematic.selected_bus().map(crate::bus::Item::object_id));
                 if view.workspace == Workspace::Board && !view.auxiliary() {
                     entry["board"]["target"] = json!(view.board.target);
+                    entry["board"]["edit_selection"] = json!(view.board.target.and_then(|target| app.session.project()?.board_view(target))
+                        .map(|board| crate::board_clipboard::selection_in(&view.board, board)));
                     // The armed routing tool, as `drawing_tool` names the drawing one: `track`
                     // (Route › Track), `via`, `pair`, `track_group`, `tune`, `follow_circle`, `radius` or null.
                     let tracks = &view.board.tracks;
@@ -3083,7 +3361,7 @@ mod live {
         inspection["view_presets"] = app.view_presets.inspect();
         #[cfg(not(target_arch = "wasm32"))]
         {
-            inspection["library_sources"] = app.library_sources.folder_status();
+            inspection["library_sources"] = app.library_sources.folder_status(app.session.libraries());
             inspection["versions"] = app.inspect_versions();
             inspection["version_restore"] = app.inspect_version_restores();
         }
@@ -3096,7 +3374,7 @@ mod live {
         {
             inspection["dialog"] = Value::Null;
         }
-        fit_counterpart_reports(&mut inspection, |reply| pcbcraft_mcp::live::check_reply_size(reply).is_ok());
+        fit_optional_detail(&mut inspection, |reply| pcbcraft_mcp::live::check_reply_size(reply).is_ok());
         inspection
     }
 
@@ -3239,6 +3517,7 @@ mod live {
             if (id.starts_with("arrangement.")
                 || id == "window.set_panel"
                 || id == "window.set_net_inspector_query"
+                || id == "window.set_catalog_collection"
                 || id == "window.set_catalog_mode"
                 || id == "window.set_catalog_query"
                 || (id.starts_with("view.")
@@ -3622,6 +3901,14 @@ mod live {
                         params["expected_revision"].as_u64().ok_or("The result revision is required.")?,
                     )?;
                 }
+                ("view.select_connectivity", Some((id, _)), _) => {
+                    if params["expected_revision"].as_u64() != Some(self.session.revision())
+                        || params["history_root_revision"].as_u64() != Some(self.session.history_root_revision())
+                    {
+                        return Err("Connectivity selection requires the current project revision and opening.".into());
+                    }
+                    self.select_connectivity(id, pcbcraft_engine::board::connectivity_selection::Target::parse(&params["target"])?)?;
+                }
                 ("view.highlight_net", Some((id, _)), _) => {
                     if params["expected_revision"].as_u64() != Some(self.session.revision())
                         || params["history_root_revision"].as_u64() != Some(self.session.history_root_revision())
@@ -3768,6 +4055,15 @@ mod live {
                     });
                     result?;
                 }
+                ("window.set_net_inspector_row", _, Some(host)) => self.set_net_inspector_row(
+                    host,
+                    params["section"]
+                        .as_str()
+                        .and_then(crate::net_inspector::Section::named)
+                        .ok_or("`section` must be connected or across_sheets")?,
+                    params["net"].as_str().ok_or("`net` must be a net name")?,
+                    params["open"].as_bool().ok_or("`open` must be true or false")?,
+                )?,
                 ("window.set_catalog_mode", _, Some(host)) => {
                     self.catalog_window(host)?;
                     self.in_window(host, |app| {
@@ -3776,6 +4072,9 @@ mod live {
                             app.parts.set_repeat(repeat);
                         }
                     });
+                }
+                ("window.set_catalog_collection", _, Some(host)) => {
+                    self.set_catalog_collection(host, params["collection"].as_str().ok_or("`collection` must be a library choice")?)?
                 }
                 ("window.set_catalog_query", _, Some(host)) => {
                     self.set_catalog_query(host, params["query"].as_str().ok_or("`query` must be search text")?)?
@@ -4601,6 +4900,8 @@ mod live {
             for bad in [json!({"theme": "blue"}), json!({"scale_percent": 126}), json!({"zoom_speed_percent": 40}), json!({"other": 1}), json!([])] {
                 assert!(preferences.check(&bad).is_err(), "{bad}");
             }
+            assert!(preferences.check(&json!({"auto_heal_wires": false})).is_ok());
+            assert_eq!(preferences.check(&json!({"auto_heal_wires": "off"})).unwrap_err(), "`auto_heal_wires` must be true or false");
             let center = CATALOG.iter().find(|command| command.id == "view.center").unwrap();
             assert!(center.check(&json!({"view": 0, "at": {"x_nm": 0, "y_nm": 5}})).is_ok());
             assert!(center.check(&json!({"view": 0, "at": {"x_nm": 0}})).is_err());
@@ -4644,6 +4945,32 @@ mod live {
             assert_eq!(schema["properties"]["bus_entries"]["maxItems"], json!(pcbcraft_engine::buses::MAX_ENTRIES));
             let select = CATALOG.iter().find(|command| command.id == "view.select").unwrap();
             let items = json!({"symbols":[],"wires":[],"buses":["bus-1"],"bus_entries":["bus-entry-2"]});
+            assert!(select.check(&json!({"view":0,"items":items})).is_ok());
+            assert!(pcbcraft_engine::selection::Selection::parse(&items).is_some());
+        }
+
+        /// The published selection schema lists sheet symbols with the limit `Selection::parse`
+        /// enforces, so a client can select them for group moves and deletes (#2113).
+        #[test]
+        fn selection_schema_lists_sheet_symbols() {
+            let schema = Kind::Selection.schema();
+            assert_eq!(schema["properties"]["sheets"]["maxItems"], json!(pcbcraft_engine::sheets::MAX_SHEETS));
+            let select = CATALOG.iter().find(|command| command.id == "view.select").unwrap();
+            let items = json!({"symbols":[],"wires":[],"sheets":["sheet-symbol-3"]});
+            assert!(select.check(&json!({"view":0,"items":items})).is_ok());
+            assert!(pcbcraft_engine::selection::Selection::parse(&items).is_some());
+        }
+
+        /// The published selection schema lists hierarchical labels and sheet pins with the limits
+        /// `Selection::parse` enforces, so a client can select them for group moves and deletes
+        /// (#2123).
+        #[test]
+        fn selection_schema_lists_hierarchical_labels_and_sheet_pins() {
+            let schema = Kind::Selection.schema();
+            assert_eq!(schema["properties"]["hierarchical_labels"]["maxItems"], json!(pcbcraft_engine::hierarchy::MAX_LABELS));
+            assert_eq!(schema["properties"]["sheet_pins"]["maxItems"], json!(pcbcraft_engine::selection::MAX_SHEET_PINS));
+            let select = CATALOG.iter().find(|command| command.id == "view.select").unwrap();
+            let items = json!({"symbols":[],"wires":[],"hierarchical_labels":["label-3"],"sheet_pins":["label-4"]});
             assert!(select.check(&json!({"view":0,"items":items})).is_ok());
             assert!(pcbcraft_engine::selection::Selection::parse(&items).is_some());
         }
@@ -4872,6 +5199,12 @@ mod live {
             assert_eq!(inspected["right_drag_pan"], true);
             assert_eq!(inspected["schematic_grid_outside_paper"], false);
             assert_eq!(inspected["keep_wires_on_delete"], false);
+            assert_eq!(inspected["auto_heal_wires"], true);
+            let unhealed = update(&changed, &json!({"auto_heal_wires": false}));
+            assert!(changed.auto_heal_wires && !unhealed.auto_heal_wires);
+            assert_eq!(inspect_preferences(&unhealed)["auto_heal_wires"], false);
+            assert!(!update(&Preferences::default(), &inspect_preferences(&unhealed)).auto_heal_wires);
+            assert!(update(&unhealed, &json!({"auto_heal_wires": true})).auto_heal_wires);
             assert_eq!(inspected["schematic_paper_background"], "custom");
             assert_eq!(inspected["schematic_canvas_color_dark"], "#202832");
             assert_eq!(inspected["schematic_paper_color_light"], "#FFFDF0");

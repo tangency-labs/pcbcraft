@@ -66,7 +66,7 @@ one round trip) when inspecting multiple commands, or `describe_command` for an
 individual command's full descriptor. Builds from before the `detail` option was added reject that
 argument, so omit it when requesting full descriptors from those builds. A
 second text part reads
-`{"command_api_version": 4, "catalog_revision": "<64 hex digits>", "capabilities": ["command_api", "error_codes", "version_check", "deprecation_warnings"]}`,
+`{"command_api_version": 5, "catalog_revision": "<64 hex digits>", "capabilities": ["command_api", "error_codes", "version_check", "deprecation_warnings"]}`,
 plus `scope` in a headless session. The result's `structuredContent` holds the
 same fields and the listed commands under `commands`, so a client that reads
 only `structuredContent` gets the same list as the first text part. Both lists
@@ -157,8 +157,11 @@ Without references or unevaluated keywords, the rules are:
   or `uniqueItems` dropped, `additionalProperties`, `items` or `propertyNames`
   loosened, `anyOf` alternatives appended, an `anyOf` added where one
   alternative is only a `required` list of names the old schema already
-  required (every old call matches it), a `$defs` or `definitions` entry
-  added, `examples` changed, or an equal-length `prefixItems` child loosened;
+  required (every old call matches it), `dependentRequired` added or extended
+  on a closed object while keeping existing entries unchanged and triggering
+  only on parameter names absent from the old schema's `properties`, a `$defs`
+  or `definitions` entry added, `examples` changed, or an equal-length
+  `prefixItems` child loosened;
 - breaking otherwise: a command or parameter removed, a parameter newly
   required, enum values removed, a type narrowed or added, a bound tightened or
   added, a `pattern`, `format`, `const` or `multipleOf` added or changed, a
@@ -218,7 +221,9 @@ fields they do not know, and existing fields keep their meaning. For example,
 legs split from shoved tracks by `replacements`), and with `corner_radius_nm` also
 `reduced_corners` and, once published, `arc_ids`; `pcb.add_via` returns `via_id`, `pcb.add_zone` returns
 `zone_id` and `pcb.add_drawing` returns `drawing_id`, beside the
-`revision` it already returned; see [headless MCP](headless-mcp.md). This needs
+`revision` it already returned. The schematic commands that create a sheet, a
+hierarchical label, a text note or a symbol return its ID in the same way; see
+[headless MCP](headless-mcp.md). This needs
 no change to the snapshot or to `COMMAND_API_VERSION`.
 
 ### Stating a version
@@ -276,6 +281,13 @@ The version applies to the entire command API, so a client pinned to version 3
 can receive `version_mismatch` even on unrelated commands such as `edit.undo`.
 Refresh `list_commands`, check the schemas for the commands you use and update
 the pin to the version the editor reports.
+
+### Version 5
+
+`pcb.apply_update` now refuses selected part removals above the board's limit
+without `confirm_removals: true`. Check the [selected removal list](../pcb/single-board-update.md#confirming-removals)
+from `pcb.preview_update` before confirming. The default limit is 10; change it
+with `pcb.set_removal_limit`. Refresh discovery before updating a version pin.
 
 ### Deprecated commands and parameters
 
@@ -366,7 +378,7 @@ a malformed reply from another editor may omit the facts it describes.
 | Code | Meaning |
 | --- | --- |
 | `unknown_command` | No command has the requested id. |
-| `invalid_params` | The parameters are a non-null scalar or array, name a parameter the command does not describe, leave out a required one, have the wrong type or range, or fail the command's own checks. Some command checks name the rule in `details.reason`, such as the [matching-group refusals](../formats/matching-groups.md#refusals). When a board edit (adding, moving or pasting copper, moving footprints or changing a pad) is refused because it would connect two nets, `details` says where: `nets` (the two net names), `edited` (`id` and `kind` of the edited track, via, arc or pad, plus `segment` for a `pcb.add_tracks` track or `vertex` for its via), `obstacle` (`id` and `kind` of the copper it touches), `layer` (the copper layer ID, or `null` when the contact spans several layers) and `at` (a point on both objects' copper, or `null` when none was found). The nets in `details` and in the message are the two that this touch joins. A join that cannot be traced to one touch, or lies in a very large copper island, keeps empty `details`. A `pcb.reshape_tracks` drag in `highlight`, `shove` or `shove_vias` mode that also violates clearance reports its clearance `blockers` instead. A `pcb.add_via` without `target` inside zones of several nets has `details.reason` `choose_via_net` and the active nets in `details.choices` (see [via net assignments](../pcb/via-net-assignments.md)). When net assignments or part memberships block `net_classes.remove` or `part_groups.remove`, `details.references` lists those records. Other refusals have empty details. |
+| `invalid_params` | The parameters are a non-null scalar or array, name a parameter the command does not describe, leave out a required one, have the wrong type or range, or fail the command's own checks. Some command checks name the rule in `details.reason`, such as the [matching-group refusals](../formats/matching-groups.md#refusals). When a board edit (adding, moving or pasting copper, moving footprints or changing a pad) is refused because it would connect two nets, `details` says where: `nets` (the two net names), `edited` (`id` and `kind` of the edited track, via, arc or pad, plus `segment` for a `pcb.add_tracks` track or `vertex` for its via), `obstacle` (`id` and `kind` of the copper it touches), `layer` (the copper layer ID, or `null` when the contact spans several layers) and `at` (a point on both objects' copper, or `null` when none was found). The nets in `details` and in the message are the two that this touch joins. A join that cannot be traced to one touch, or lies in a very large copper island, keeps empty `details`. A `pcb.reshape_tracks` drag in `highlight`, `shove` or `shove_vias` mode that also violates clearance reports its clearance `blockers` instead. A `pcb.add_via` without `target` inside zones of several nets has `details.reason` `choose_via_net` and the active nets in `details.choices` (see [via net assignments](../pcb/via-net-assignments.md)). When net assignments or part memberships block `net_classes.remove` or `part_groups.remove`, `details.references` lists those records. A `pcb.route_radius` or `pcb.route_circular_guide` request whose centerline radius is below half the track width has `details.reason` `radius_too_small` with `width_nm`, `radius_nm` and `min_radius_nm` (see [radius routing](../pcb/radius-routing.md)). Other refusals have empty details. |
 | `unavailable` | The command cannot run in the current state: no project is open, nothing to undo, a dialog or file operation is open in the editor, and similar; also a headless-only command sent to an open editor. When the refusal is because the open editor is held, `details.blocker` is `dialog`, `file_operation` or `project_action`, and a dialog adds `details.dialog` (`kind`, `title`, `window`, `dismiss`, as `inspect_editor` reports it). A refusal for an earlier reason, such as an inline text edit in progress, has no `details.blocker`. |
 | `stale_revision` | The request was prepared against an earlier revision. `details.current_revision` gives the current one. The one exception is the refusal of a connection-file bridge after an editor restart: it carries `details.session_changed` set to `true` and no revision, and it lasts until `inspect_project` or `inspect_editor` succeeds; a read of `pcbcraft://project` counts as one, `inspect_project_page` does not ([live MCP](../mcp.md#start-a-local-connection-from-the-command-line)). For annotation, `details.part_instances` names affected parts; preview again instead of retrying a stale token. |
 | `not_found` | An ID names nothing in the project, such as a deleted wire, symbol, net label, sheet or footprint. Some commands report an ID that is not of the expected form the same way, others as `invalid_params`. |

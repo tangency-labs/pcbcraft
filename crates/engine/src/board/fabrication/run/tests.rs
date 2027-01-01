@@ -13,7 +13,10 @@ use crate::{
     persistence::decode_documents,
 };
 use serde_json::{Value, json};
-use std::time::Duration;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    time::Duration,
+};
 use web_time::UNIX_EPOCH;
 
 const RECIPE: Uuid = Uuid::from_u128(0x123);
@@ -306,6 +309,7 @@ fn captured_fabrication_run_identifies_content_across_openings() {
     let later = first.generate().unwrap();
     assert_eq!(before, later);
     assert_eq!(super::super::zip(before.files()).unwrap(), super::super::zip(later.files()).unwrap());
+    assert_eq!(before.clone().into_archive().unwrap(), later.into_archive().unwrap());
     assert_ne!(first.captured_at_utc(), second.captured_at_utc());
     assert_eq!(first.project_guid(), second.project_guid());
     assert_eq!(first.source_revision(), second.source_revision());
@@ -315,8 +319,12 @@ fn captured_fabrication_run_identifies_content_across_openings() {
     let captured_date = "%TF.CreationDate,1970-01-01T00:00:01Z*%\n";
     let reopened_date = "%TF.CreationDate,1970-01-01T00:05:01Z*%\n";
     let ordinary_fill = view(&authored).capture_zone_fill();
-    let ordinary_recipe =
-        view(&authored).fabrication_selection(Selection::recipe(&authored.project().unwrap().output_recipes()[0], "", &ordinary_fill), None).unwrap();
+    let ordinary_recipe = view(&authored)
+        .fabrication_selection(
+            Selection::recipe(&authored.project().unwrap().output_recipes()[0], "", &ordinary_fill),
+            crate::board::fabrication::Build::default(),
+        )
+        .unwrap();
     let capture_header = format!("{captured_date}{project_id}");
     assert_eq!(before.files().len(), layers.len() + 1);
     assert_eq!(before.files().len(), reopened_run.files().len());
@@ -377,8 +385,12 @@ fn captured_drill_only_recipe_accepts_a_native_uuid_without_gerber_support() {
     assert_eq!(drill.project_guid(), id);
     let generated = drill.generate().unwrap();
     let expected_fill = view(&reopened).capture_zone_fill();
-    let expected =
-        view(&reopened).fabrication_selection(Selection::recipe(&reopened.project().unwrap().output_recipes()[0], "", &expected_fill), None).unwrap();
+    let expected = view(&reopened)
+        .fabrication_selection(
+            Selection::recipe(&reopened.project().unwrap().output_recipes()[0], "", &expected_fill),
+            crate::board::fabrication::Build::default(),
+        )
+        .unwrap();
     assert_eq!(generated.files(), expected.files.as_slice());
     assert_eq!(generated.files().len(), 1);
     assert!(generated.files()[0].name.ends_with("-PTH.drl"));
@@ -519,6 +531,22 @@ fn captured_fabrication_run_refuses_missing_or_unsupported_inputs() {
     assert_eq!(drill_only.files, both.files[1..]);
 }
 
+/// Read back the active `.N` attribute on every `Conductor` pour region (`G36*`..`G37*`)
+/// through the strict Gerber X2 object-attribute state machine (`%TO.N` / `%TD.N`).
+fn active_conductor_pour_nets(text: &str) -> Result<Vec<Option<String>>, &'static str> {
+    let read = super::super::tests::try_read_gerber(text, "Copper,L1,Top", "Positive")?;
+    Ok(read
+        .drawn
+        .iter()
+        .zip(&read.objects)
+        .filter(|(drawn, _)| matches!(drawn, super::super::tests::Drawn::Pour(_)))
+        .map(|(_, (function, object))| {
+            assert_eq!(*function, Some("Conductor"));
+            object.net.clone()
+        })
+        .collect())
+}
+
 /// Capture freezes the current copper zone fill alongside the project snapshot: a later
 /// pour removal, repour or live edit + repour cannot alter or break an already-captured run,
 /// while new captures reflect the updated pour and check state.
@@ -531,21 +559,101 @@ fn captured_fabrication_run_freezes_zone_fill_across_repour_and_unfill() {
     content["gerber_layers"] = json!([front]);
     content["test_netlist"] = json!(true);
     set_recipe(&mut s, &content);
-    let target = {
+    let (target, pad_pin, zone_design_net) = {
         let board = view(&s);
-        let (footprint, pad) = board
+        let (footprint, reference, pad, net) = board
             .footprints()
-            .flat_map(|footprint| footprint.pads.into_iter().map(move |pad| (footprint.id.clone(), pad)))
-            .find(|(_, pad)| pad.net.as_deref().is_some_and(|net| !net.is_empty()))
-            .map(|(footprint, pad)| (footprint, pad.number.as_str().to_owned()))
+            .find_map(|footprint| {
+                let (pad, net) = footprint.pads.into_iter().find_map(|pad| {
+                    let net = pad.net.filter(|net| !net.is_empty())?;
+                    Some((pad.number, net))
+                })?;
+                Some((footprint.id, footprint.reference.into_owned(), pad, net))
+            })
             .unwrap();
-        board.net_class_target_for_copper(&format!("{footprint}:{pad}")).unwrap().unwrap()
+        let target = board.net_class_target_for_copper(&format!("{footprint}:{pad}")).unwrap().unwrap();
+        (target, (reference, pad), net)
     };
     let point = |x_mm: i64, y_mm: i64| json!({"x_nm":x_mm * 1_000_000,"y_nm":y_mm * 1_000_000});
     let zone = [point(-10, -10), point(30, -10), point(30, 40), point(-10, 40)];
     s.apply(ADD_ZONE, &json!({"target":target,"layer":front,"points":zone,"options":ZoneOptions::default(),"expected_revision":s.revision()}))
         .unwrap();
     assert_eq!(s.execute(REFILL_ZONES, &json!({})).unwrap()["zone_fill"]["result"]["state"], "ready");
+
+    // An inline selection keeps the current pour and reports its active `.N` attribute with the
+    // expected neutral net (matching both the design export's sorted order and the target pad) on
+    // both the headless and the deferred route, without claiming a captured recipe run.
+    let design_report = s.execute(crate::EXPORT_FABRICATION, &json!({"configuration":content})).unwrap()["fabrication"].clone();
+    let design_copper = design_report["files"][0]["contents"].as_str().unwrap();
+    let design_read = super::super::tests::try_read_gerber(design_copper, "Copper,L1,Top", "Positive").unwrap();
+    let design_pad_net = design_read
+        .objects
+        .iter()
+        .find_map(|(_, object)| (object.pin.as_ref() == Some(&pad_pin)).then_some(object.net.as_deref()).flatten())
+        .expect("target pad net in design export");
+    assert_eq!(design_pad_net, zone_design_net);
+    let design_pours = active_conductor_pour_nets(design_copper).unwrap();
+    assert!(!design_pours.is_empty(), "expected at least one poured conductor region");
+    assert!(design_pours.iter().all(|net| net.as_deref() == Some(zone_design_net.as_str())));
+
+    let design_names: BTreeSet<&str> =
+        design_read.objects.iter().filter_map(|(_, object)| object.net.as_deref().filter(|name| !name.is_empty())).collect();
+    assert!(design_names.len() >= 2, "fixture should carry at least two distinct named nets: {design_names:?}");
+    let neutral_map: BTreeMap<&str, String> = design_names.iter().zip(1_usize..).map(|(name, number)| (*name, format!("N{number}"))).collect();
+    let expected_neutral = &neutral_map[zone_design_net.as_str()];
+    let other_neutral = neutral_map.values().find(|id| *id != expected_neutral).expect("second distinct neutral net");
+    assert_ne!(expected_neutral, &zone_design_net);
+
+    let params = json!({"configuration":content,"neutral_net_names":true});
+    let report = s.execute(crate::EXPORT_FABRICATION, &params).unwrap()["fabrication"].clone();
+    let copper = report["files"][0]["contents"].as_str().unwrap();
+    let neutral_read = super::super::tests::try_read_gerber(copper, "Copper,L1,Top", "Positive").unwrap();
+    let neutral_pad_net = neutral_read
+        .objects
+        .iter()
+        .find_map(|(_, object)| (object.pin.as_ref() == Some(&pad_pin)).then_some(object.net.as_deref()).flatten())
+        .expect("target pad net in neutral export");
+    assert_eq!(neutral_pad_net, expected_neutral);
+    assert!(!copper.contains(&format!("%TO.N,{zone_design_net}*%")));
+
+    let neutral_pours = active_conductor_pour_nets(copper).unwrap();
+    assert_eq!(neutral_pours, vec![Some(expected_neutral.clone()); design_pours.len()]);
+
+    // Verify the active-attribute readback rejects both a missing pour `.N` (even when an earlier
+    // pad emitted and cleared the expected neutral net) and a different valid neutral ID.
+    let lines: Vec<&str> = copper.lines().collect();
+    let g36 = (1..lines.len()).find(|&i| lines[i] == "G36*" && lines[i - 1] == "%TA.AperFunction,Conductor*%").expect("conductor region");
+    let net_line = if g36 >= 2 && lines[g36 - 2] == "G75*" { g36 - 3 } else { g36 - 2 };
+    let expected_to = format!("%TO.N,{expected_neutral}*%");
+    assert_eq!(lines[net_line], expected_to);
+    let g37 = ((g36 + 1)..lines.len()).find(|&i| lines[i] == "G37*").expect("conductor region end");
+    assert_eq!(lines[g37 + 1], "%TD.AperFunction*%");
+    assert_eq!(lines[g37 + 2], "%TD.N*%");
+    assert!(lines[..net_line].contains(&expected_to.as_str()), "preceding pad should set the same neutral net before clearing it");
+
+    let missing_net = format!(
+        "{}\n",
+        lines.iter().enumerate().filter_map(|(i, line)| (i != net_line && i != g37 + 2).then_some(*line)).collect::<Vec<_>>().join("\n")
+    );
+    let missing_pours = active_conductor_pour_nets(&missing_net).unwrap();
+    assert_eq!(missing_pours[0], None);
+    assert_ne!(missing_pours, neutral_pours);
+
+    for wrong_id in [other_neutral.as_str(), "N999"] {
+        let wrong_to = format!("%TO.N,{wrong_id}*%");
+        let wrong_net = format!(
+            "{}\n",
+            lines.iter().enumerate().map(|(i, line)| if i == net_line { wrong_to.as_str() } else { *line }).collect::<Vec<_>>().join("\n")
+        );
+        let wrong_pours = active_conductor_pour_nets(&wrong_net).unwrap();
+        assert_eq!(wrong_pours[0].as_deref(), Some(wrong_id));
+        assert_ne!(wrong_pours, neutral_pours);
+    }
+
+    assert_eq!(report["manifest"]["selected_outputs"], true);
+    let mut job = s.prepare_fabrication_export(&params).unwrap();
+    while !job.step(32) {}
+    assert_eq!(job.take_result().unwrap().unwrap(), report);
 
     let revision = s.revision();
     let completed = completed_check(&s, &json!({"board":content["board"]}));

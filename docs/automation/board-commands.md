@@ -375,12 +375,19 @@ preserved and remain reportable.
 
 `schematic.run_erc` runs every rule in the ERC registry in a fixed order and
 keeps the result as the session's ERC report. Both ERC commands require an
-open project, take no parameters, work with `inspect:false` and do not change
-project data, revision or undo history. A successful run returns `revision`,
-`status` (set to `"current"`) and `erc_report`.
+open project, work with `inspect:false` and do not change project data,
+revision or undo history. A successful run returns `revision`, `status` (set to
+`"current"`) and `erc_report`. Pass `{"strict":true}` to `schematic.run_erc` to
+include passive-only nets, or toggle **Strict** in the ERC dialog to rerun in
+that mode (`erc_report.strict` defaults to `false`). A run also accepts an
+optional `severities` object, for example
+`{"severities":{"lone_global_label":"warning"}}`. The rule accepts `ignore`
+(default), `warning` or `error`. Leaving out the object or its rule uses the
+default; unknown rule names or values are rejected without replacing the
+previous report. `schematic.erc_report` takes no parameters.
 
-The `erc_report` object contains `project`, the `revision` it ran on,
-`total_findings` and a `rules` array. [Waived findings](../schematic/erc-waivers.md)
+The `erc_report` object contains `project`, the `revision` it ran on, `strict`,
+`severities` (including defaults), `total_findings` and a `rules` array. [Waived findings](../schematic/erc-waivers.md)
 are left out of the rules and the counts; the report lists them in `waived` and
 waivers that no longer apply in `stale_waivers`, both omitted when empty. Each rule has a stable `rule` id,
 `title`, `total_findings`, `truncated` and a `result` keyed by result kind.
@@ -404,10 +411,13 @@ The rules, in this order, are:
 - `undriven_input`: `result.undriven_input_check` warns once per wired or named net
   with an `input` but no `output`, `bidirectional`, `tri_state`, `open_collector`,
   `open_emitter` or `power_out` driver. The selected function determines the
-  type, falling back to the primary type. Each finding names the net and
-  lists up to 64 receiving terminals with sheet positions, `total_receivers`
-  and `receivers_truncated`. The report keeps up to 256 findings with exact
-  totals. Pins sharing a contact without a wire or name stay in the no-connect check.
+  type, falling back to the primary type. A power symbol on the net supplies its
+  inputs. So does a resistor, recognised as for `missing_pull` below and not
+  marked do-not-populate, whose other end is on a net with a driver or a power
+  symbol, such as a pull-up, pull-down or series resistor; a capacitor or a chain
+  of resistors does not. Each finding names the net and lists up to 64 receiving
+  terminals with sheet positions, `total_receivers` and `receivers_truncated`. The
+  report keeps up to 256 findings with exact totals. Pins sharing a contact without a wire or name stay in the no-connect check.
 - `multiply_driven`: `result.multiply_driven_check` checks the same six physical
   driver types against the [default conflict table](../schematic/erc-pin-conflict-table.md).
   A net gets one finding at the highest non-OK severity, with `conflicting_pairs`
@@ -438,11 +448,15 @@ The rules, in this order, are:
 - `multiple_net_names`: `result.multiple_net_names_check` reports once per net
   that carries [more than one name](../schematic/net-labels.md#several-names-on-one-net).
   Each finding has `severity` (`error` when two power symbol names meet,
-  otherwise `warning`), `net_id`, `net_name`, the sorted `names` and
-  `power_names`, and up to 64 `anchors`, each with `kind` (`power`,
-  `global_label` or `local_label`), `name`, `sheet`, `object` and `at`, plus
-  `total_anchors` and `anchors_truncated`. The report keeps up to 256 findings
-  with exact `total_findings` and `total_errors`.
+  otherwise `warning`), `net_id`, `net_name` (the resolved display name: the
+  chosen primary alias, qualified as `<path>::<primary>`—and `~<digest>` if
+  equal paths also collide—when another net in the project shares that primary
+  name), `resolution` (`"bytewise_smallest_name"`, the primary alias selection
+  rule that picks the UTF-8 bytewise smallest authored name before project-wide
+  qualification), the sorted `names` and `power_names`, and up to 64 `anchors`,
+  each with `kind` (`power`, `global_label` or `local_label`), `name`, `sheet`,
+  `object` and `at`, plus `total_anchors` and `anchors_truncated`. The report
+  keeps up to 256 findings with exact `total_findings` and `total_errors`.
 - `missing_pull`: `result.missing_pull_check` warns once per wired or named net
   with an `open_collector` or `open_emitter` pin and no pull resistor. An
   `output` or `power_out` pin on the net exempts it, since it drives both
@@ -464,13 +478,43 @@ The rules, in this order, are:
   sheet positions,
   `total_open_pins` and `open_pins_truncated`. The report keeps up to 256
   findings with exact totals.
+- `single_pin_net`: `result.single_pin_net_check` warns when a wire or name
+  reaches just one logical component pin. Look for a stub or a misspelled
+  label. Unwired, unnamed pins stay with the no-connect check. A power symbol's
+  declared supply terminal and pins of type `no_connect` do not count as
+  physical connections.
+- `passive_only_net`: `result.passive_only_net_check` is disabled by default
+  (`enabled: false`). Strict mode warns once per wired or named net with at
+  least two pins, all passive. Such nets can be intentional, for example a
+  junction between two resistors. Both rules list up to 256 findings and 64
+  addressed `pins` per finding with `total_pins` and `pins_truncated`.
+- `label_names`: `result.label_names` reports project-wide label-name findings,
+  even without a wire between the labels. `case_only_names` groups distinct
+  local, global and power names whose Unicode lowercase spellings match, such as
+  `CLK` and `clk`. `local_global_same_name` groups local and global text labels
+  with the same exact spelling, excluding power symbols. When enabled via
+  `severities.lone_global_label`, `lone_global_label` identifies one global
+  label by sheet and object ID if no other global label or power symbol uses its
+  exact spelling; local labels and differently cased spellings do not count as
+  partners. All three compare resolved names and ignore bus and hierarchical
+  labels. The `key` is the rule followed by `/` and the percent-escaped
+  lowercase (case-only) or exact (local/global and lone global) spelling. Keys
+  longer than 256 bytes use `long/` and a fingerprint instead of the escaped
+  spelling. `findings` lists up to 256 findings in key order, each with up to 64
+  `names` in byte order and 16 `placements` per name (`source`, `sheet`,
+  `object`, `at`). `total_findings`, `total_errors`, `total_names` and
+  `total_placements` count omitted entries; `truncated` flags shortened lists.
 
-Two runs on one revision return identical bytes.
+Two runs on one revision in the same mode and with equal severities return
+identical bytes.
 
 `schematic.erc_report` reads the cached report without running anything.
 Before the first run it returns `status: "not_run"`. After an edit, Undo or
-Redo it returns `status: "stale"` and `report_revision`, with no findings.
-In both cases `rerun` names the command to run next. Closing, opening,
+Redo it returns `status: "stale"`, `report_revision`, `strict` and `severities`
+(the previous run's mode and severities), and `rerun_params`
+(`{"strict": ..., "severities": ...}`), with no findings. In both cases `rerun`
+names the command to run next; pass `rerun_params` on a stale report to repeat
+the previous mode and severities. Closing, opening,
 creating or importing a project discards the previous project's report. The
 ERC dialog shows the same report and allows live MCP to read it while the
 dialog is open; edits remain blocked by the dialog.
@@ -769,6 +813,48 @@ Placing footprints drags no tracks, so `pcb.place_footprint`,
 `courtyard_overlaps`, with or without inspection. It lists the pairs that include a
 footprint the command placed, also two of one group, in the same form and with the same
 limit. The placement is still made.
+
+## Placed pad properties
+
+`pcb.set_pad_properties` replaces the properties of one pad on one placed
+footprint, or resets them with `properties: null`. It is the command behind
+**Pad Properties** in PCB Layout. `properties` is the complete pad. Lengths are
+integer nanometres and `rotation` is whole degrees. Only names ending in `_mdeg`
+are millidegrees: a slot at 90 degrees has `"rotation_mdeg": 90000`.
+
+```json
+{
+  "footprint": "footprint-1",
+  "pad": "1",
+  "properties": {
+    "number": "1",
+    "center": {"x_nm": -825000, "y_nm": 0},
+    "width_nm": 800000,
+    "height_nm": 950000,
+    "rotation": 0,
+    "shape": "rectangle",
+    "copper": "component_side"
+  },
+  "expected_revision": 12
+}
+```
+
+All seven properties in the example are required. `number`, `center` and
+`copper` must match the pad in the footprint definition. The remaining
+properties are optional; leave one out instead of sending null. An optional
+property that you leave out is removed from the pad, so repeat the ones to keep.
+`process` and `finished_hole` are the exception: they come from the footprint
+definition, stay in effect when you leave them out, and can only be changed there.
+
+`describe_command` lists the properties. `$defs/pad` in the
+[footprint schema](../schemas/footprint-v26.schema.json) defines the structure of
+all of them except `opposite_copper`, which that format replaces with `pad_stack`.
+The command still takes it; its structure is `$defs/land` in the
+[format 14 schema](../schemas/footprint-v14.schema.json).
+
+A refusal names all missing required properties, the first property that can't be
+read, the one that differs from the footprint definition, or the geometry rule
+the pad breaks.
 
 ## Placing a footprint next to a pad
 

@@ -40,6 +40,7 @@ fn pour_center_avoids_concavities_holes_and_removed_copper() {
         islands: vec![Island { region, mesh, contacts: vec![] }],
         dropped: 0,
         removed: vec![],
+        edge_clearance_nm: 0,
         clearance_nm: 0,
     };
     let target = pour_center(&zone, Some(&fill)).unwrap();
@@ -641,7 +642,7 @@ fn mechanical_curves_change_no_edge_check_fill_or_fabrication_file() {
 }
 
 /// Author the same closed circle on the selected layer to isolate layer purpose in fill.
-fn add_closed_curved_drawing(s: &mut Session, purpose: LayerPurpose) {
+pub(super) fn add_closed_curved_drawing(s: &mut Session, purpose: LayerPurpose) {
     let layer = view(s).layers().into_iter().find(|layer| layer.purpose == purpose).unwrap().id;
     let points = [Point { x_nm: 9_000_000, y_nm: 15_000_000 }, Point { x_nm: 11_000_000, y_nm: 15_000_000 }];
     let center = Point { x_nm: 10_000_000, y_nm: 15_000_000 };
@@ -831,6 +832,148 @@ fn drc_uses_current_fill_and_stricter_diagnostics_do_not_replace_it() {
     let stricter = v.check_design(super::super::rules::Values { clearance_nm: 500_000, ..v.effective_rules().values });
     assert!(stricter.counts.get(&super::super::drc::Kind::Clearance).copied().unwrap_or(0) > 0);
     assert!(Arc::ptr_eq(&before, &v.filled_zones().unwrap().unwrap()));
+}
+
+/// Checks that cold zoned DRC forwards the worker budget and warm DRC reuses the cached fill.
+#[test]
+fn cold_zoned_drc_honors_requested_workers_and_reuses_fill() {
+    for workers in [1, 4] {
+        let session = fixture(Connection::Solid, 0);
+        let view = view(&session);
+        assert!(view.filled_zones().is_none(), "fixture must start with a cold fill cache");
+        super::FILL_WORKER_REQUEST.with(|last| last.set(None));
+        let rules = view.effective_rules().values;
+        let cold = view.check_design_with_workers(rules, workers);
+        assert_eq!(super::FILL_WORKER_REQUEST.with(std::cell::Cell::get), Some(workers));
+        let fill = view.filled_zones().unwrap().unwrap();
+        assert!(!fill.zones.is_empty());
+        super::FILL_WORKER_REQUEST.with(|last| last.set(None));
+        let warm = view.check_design_with_workers(rules, 1);
+        assert_eq!(super::FILL_WORKER_REQUEST.with(std::cell::Cell::get), None);
+        assert!(Arc::ptr_eq(&fill, &view.filled_zones().unwrap().unwrap()));
+        assert_eq!(serde_json::to_value(cold).unwrap(), serde_json::to_value(warm).unwrap());
+    }
+}
+
+/// Cold fill payloads produced with 1 vs multiple workers encode identical comparison bytes,
+/// including removed islands, contacts and copper connectivity, and diverge when fill changes.
+#[test]
+fn cold_fill_comparison_bytes_match_across_worker_counts() {
+    use crate::persistence::{decode_packed, encode_packed};
+
+    let mut session = two_islands(true);
+    let target = view(&session).target;
+    let packed = encode_packed(session.snapshot().unwrap()).unwrap();
+    let cold_fill = |workers: usize| {
+        let project = decode_packed(&packed).unwrap().project;
+        let board = project.board_view(target).unwrap();
+        assert!(board.filled_zones().is_none(), "decoded project must start with a cold fill cache");
+        super::FILL_WORKER_REQUEST.with(|last| last.set(None));
+        let fill = board.fill_for_check_with_workers(workers).unwrap();
+        assert_eq!(super::FILL_WORKER_REQUEST.with(std::cell::Cell::get), Some(workers));
+        fill
+    };
+    let single = cold_fill(1);
+    assert_eq!(single.zones[0].islands.len(), 1);
+    assert_eq!(single.zones[0].dropped, 1);
+    let single_bytes = single.comparison_bytes().unwrap();
+    assert!(!single_bytes.is_empty());
+    for workers in [2, 4] {
+        let multi = cold_fill(workers);
+        assert_eq!(multi.comparison_bytes().unwrap(), single_bytes, "fill comparison bytes diverged for workers={workers}");
+    }
+
+    let zone = view(&session).zones()[0].clone();
+    let options = Options { remove_unconnected_islands: false, ..zone.options };
+    session.apply(super::super::zones::SET_ZONE, &json!({"zone":zone.id,"options":options,"expected_revision":session.revision()})).unwrap();
+    let kept = view(&session).fill_for_check_with_workers(1).unwrap();
+    assert_eq!(kept.zones[0].islands.len(), 2);
+    assert_ne!(kept.comparison_bytes().unwrap(), single_bytes);
+}
+
+/// Peer zones stay strictly sequential on the calling thread when `workers == 1` (both in
+/// direct cold fill and cold zoned DRC), avoid nested worker multiplication when peers run
+/// in parallel, and produce identical comparison bytes and DRC JSON across worker counts.
+#[test]
+fn peer_zones_cold_fill_honors_worker_budget_and_matches_bytes() {
+    use crate::persistence::{decode_packed, encode_packed};
+
+    let mut session = fixture(Connection::Solid, 0);
+    let (target, layer, net) = {
+        let v = view(&session);
+        (v.target, v.zones()[0].layers[0], v.zones()[0].net)
+    };
+    let other = obstacles(view(&session), &BoardGeometry::new(view(&session)))
+        .unwrap()
+        .into_iter()
+        .find(|o| o.pad && o.net.is_some() && o.net != Some(net))
+        .unwrap();
+    let other_target = view(&session).net_class_target_for_copper(&other.object.name).unwrap().unwrap();
+    let points =
+        [[8_000_000, 5_000_000], [16_000_000, 5_000_000], [16_000_000, 15_000_000], [8_000_000, 15_000_000]].map(|[x_nm, y_nm]| Point { x_nm, y_nm });
+    let options = Options { connection: Connection::Solid, remove_unconnected_islands: false, ..Options::default() };
+    session
+        .apply(ADD_ZONE, &json!({"target":other_target,"layer":layer,"points":points,"options":options,"expected_revision":session.revision()}))
+        .unwrap();
+    let packed = encode_packed(session.snapshot().unwrap()).unwrap();
+
+    let run_cold_fill = |workers: usize| {
+        let project = decode_packed(&packed).unwrap().project;
+        let board = project.board_view(target).unwrap();
+        assert!(board.filled_zones().is_none(), "decoded project must start with a cold fill cache");
+        super::FILL_WORKER_REQUEST.with(|last| last.set(None));
+        super::FILL_BATCH_TRACE.with(|last| last.set(None));
+        let fill = board.fill_for_check_with_workers(workers).unwrap();
+        assert_eq!(super::FILL_WORKER_REQUEST.with(std::cell::Cell::get), Some(workers));
+        let trace = super::FILL_BATCH_TRACE.with(std::cell::Cell::get).expect("fill batch trace recorded");
+        (fill, trace)
+    };
+
+    let (single, single_trace) = run_cold_fill(1);
+    assert_eq!(single.zones.len(), 2);
+    assert_eq!(single_trace.max_zone_group, 1, "workers=1 must not group peer zones for parallel dispatch");
+    assert_eq!(single_trace.off_thread_zones, 0, "workers=1 must run every zone on the calling thread");
+    assert_eq!(single_trace.max_inner_workers, 1);
+    let single_bytes = single.comparison_bytes().unwrap();
+
+    for workers in [2, 4, 100] {
+        let (multi, multi_trace) = run_cold_fill(workers);
+        assert_eq!(multi.comparison_bytes().unwrap(), single_bytes, "peer-zone fill bytes diverged for workers={workers}");
+        let expected_group = if super::batch::active_workers(workers, 2) > 1 { 2 } else { 1 };
+        assert_eq!(multi_trace.max_zone_group, expected_group, "unexpected peer-zone batching for workers={workers}");
+        if multi_trace.max_zone_group > 1 {
+            assert_eq!(multi_trace.max_inner_workers, 1, "parallel peer zones must not multiply inner workers");
+        } else {
+            assert_eq!(multi_trace.off_thread_zones, 0, "singleton peer-zone fallback must run on the calling thread");
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    super::batch::with_unavailable_pool(|| {
+        for workers in [2, 4, 100] {
+            assert_eq!(super::batch::active_workers(workers, 2), 1);
+            let (fallback, fallback_trace) = run_cold_fill(workers);
+            assert_eq!(fallback.comparison_bytes().unwrap(), single_bytes, "unavailable-pool fill bytes diverged for workers={workers}");
+            assert_eq!(fallback_trace.max_zone_group, 1, "unavailable pool must fall back to singleton groups for workers={workers}");
+            assert_eq!(fallback_trace.off_thread_zones, 0, "unavailable pool must not run zones off-thread for workers={workers}");
+        }
+    });
+
+    let run_cold_drc = |workers: usize| {
+        let project = decode_packed(&packed).unwrap().project;
+        let board = project.board_view(target).unwrap();
+        assert!(board.filled_zones().is_none());
+        super::FILL_BATCH_TRACE.with(|last| last.set(None));
+        let report = board.check_design_with_workers(board.effective_rules().values, workers);
+        let trace = super::FILL_BATCH_TRACE.with(std::cell::Cell::get).expect("DRC cold fill batch trace recorded");
+        (serde_json::to_value(report).unwrap(), trace)
+    };
+    let (drc_1, drc_1_trace) = run_cold_drc(1);
+    assert_eq!(drc_1_trace.max_zone_group, 1);
+    assert_eq!(drc_1_trace.off_thread_zones, 0);
+    assert_eq!(drc_1_trace.max_inner_workers, 1);
+    let (drc_4, _) = run_cold_drc(4);
+    assert_eq!(drc_4, drc_1);
 }
 
 #[test]
@@ -1935,6 +2078,8 @@ fn shove_through_a_pour_rebuilds_its_clearance_and_keeps_the_plane_connection() 
         mode: Mode::Shove,
         merge_same_net: false,
         fixed: Vec::new(),
+        replacements: Vec::new(),
+        via_moves: Vec::new(),
     };
     let q = s.clearance_query_with_rules(target, &json!({})).unwrap();
     let plan = s.plan_route(&q, &request, Mode::Shove.default_probe_budget(), &|| false).unwrap();
@@ -2280,7 +2425,7 @@ fn unconnected_island_area_limit_removes_only_small_unconnected_islands() {
 }
 
 const REFERENCE_INTENT_ERROR: &str =
-    "reference_intent requires board format 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 97, 98, 99, 100 or 101";
+    "reference_intent requires board format 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 97, 98, 99, 100, 101 or 102";
 
 /// Only a zone with the unconnected-island area limit needs board format 73. Clearing the limit
 /// or undoing it restores the earlier bytes. Earlier headers refuse the field, format 73
@@ -2339,11 +2484,11 @@ fn unconnected_island_area_limit_selects_its_board_format() {
     let error = decode_documents(&with_header(&limited, "pcbcraft-board/73", "pcbcraft-board/82")).err().unwrap();
     assert!(error.contains("board format 82 requires a zone minimum width"), "{error}");
     // Format 83 is the readable reference-intent header; without reference records it refuses
-    // on its own gate, so the newer-release probe uses 102.
+    // on its own gate, so the newer-release probe uses 103.
     let error = decode_documents(&with_header(&limited, "pcbcraft-board/73", "pcbcraft-board/83")).err().unwrap();
     assert!(error.contains(REFERENCE_INTENT_ERROR), "{error}");
-    let error = decode_documents(&with_header(&limited, "pcbcraft-board/73", "pcbcraft-board/102")).err().unwrap();
-    assert!(error.contains("saved by a newer PCBCraft in format pcbcraft-board/102"), "{error}");
+    let error = decode_documents(&with_header(&limited, "pcbcraft-board/73", "pcbcraft-board/103")).err().unwrap();
+    assert!(error.contains("saved by a newer PCBCraft in format pcbcraft-board/103"), "{error}");
     // Format 81 also requires a multi-layer zone, which this board lacks.
     let error = decode_documents(&with_header(&limited, "pcbcraft-board/73", "pcbcraft-board/81")).err().unwrap();
     assert!(error.contains("board format 81 requires a zone on several copper layers"), "{error}");
@@ -2391,9 +2536,9 @@ fn unconnected_island_area_limit_with_a_multi_layer_zone_selects_format_81() {
         documents.insert(path.clone(), text(&both).replacen("\"format\": \"pcbcraft-board/81\"", &format!("\"format\": \"{to}\""), 1).into_bytes());
         documents
     };
-    assert!(decode_documents(&with_header("pcbcraft-board/73")).err().unwrap().contains("a zone layers list requires board format 70, 75 or 79–101"));
+    assert!(decode_documents(&with_header("pcbcraft-board/73")).err().unwrap().contains("a zone layers list requires board format 70, 75 or 79–102"));
     assert!(decode_documents(&with_header("pcbcraft-board/70")).err().unwrap().contains(
-        "min_unconnected_island_area_nm2 requires board format 73, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100 or 101"
+        "min_unconnected_island_area_nm2 requires board format 73, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101 or 102"
     ));
     // Format 79 refuses this board earlier, for lacking matching groups or a mask entry.
     assert!(decode_documents(&with_header("pcbcraft-board/79")).is_err());
@@ -2402,11 +2547,11 @@ fn unconnected_island_area_limit_with_a_multi_layer_zone_selects_format_81() {
     let error = decode_documents(&with_header("pcbcraft-board/82")).err().unwrap();
     assert!(error.contains("board format 82 requires a zone minimum width"), "{error}");
     // Format 83 is the readable reference-intent header and refuses on its own gate; the
-    // newer-release probe sits above the reader ceiling at 102.
+    // newer-release probe sits above the reader ceiling at 103.
     let error = decode_documents(&with_header("pcbcraft-board/83")).err().unwrap();
     assert!(error.contains(REFERENCE_INTENT_ERROR), "{error}");
-    let error = decode_documents(&with_header("pcbcraft-board/102")).err().unwrap();
-    assert!(error.contains("saved by a newer PCBCraft in format pcbcraft-board/102; this version reads formats up to pcbcraft-board/101"), "{error}");
+    let error = decode_documents(&with_header("pcbcraft-board/103")).err().unwrap();
+    assert!(error.contains("saved by a newer PCBCraft in format pcbcraft-board/103; this version reads formats up to pcbcraft-board/102"), "{error}");
 
     // Back to one layer: format 73 and its earlier bytes.
     s.apply(super::super::zones::SET_ZONE, &json!({"zone":zone,"layers":[copper_layers(&s)[0]],"expected_revision":s.revision()})).unwrap();
@@ -2475,28 +2620,29 @@ fn minimum_width_with_an_unconnected_island_area_limit_selects_format_82() {
         let error = with_header(&both, header);
         assert!(
             error.contains(
-                "min_unconnected_island_area_nm2 requires board format 73, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100 or 101"
+                "min_unconnected_island_area_nm2 requires board format 73, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101 or 102"
             ),
             "{header}: {error}"
         );
     }
     let error = with_header(&both, "pcbcraft-board/73");
-    assert!(error.contains("minimum width requires board format 69, 75, 80 or 82–101"), "{error}");
+    assert!(error.contains("minimum width requires board format 69, 75, 80 or 82–102"), "{error}");
     // Format 81 refuses this board first for lacking a multi-layer zone; it never accepts a width.
     assert!(!with_header(&both, "pcbcraft-board/81").is_empty());
     // Format 80 accepts the width but requires a driving relation and refuses the limit.
     assert!(
-        with_header(&both, "pcbcraft-board/80")
-            .contains("driving relations require board format 80, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 97, 98, 99, 100 or 101")
+        with_header(&both, "pcbcraft-board/80").contains(
+            "driving relations require board format 80, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 97, 98, 99, 100, 101 or 102"
+        )
     );
     assert!(with_header(&width_only, "pcbcraft-board/82").contains("board format 82 requires a zone with min_unconnected_island_area_nm2"));
     assert!(with_header(&limit_only, "pcbcraft-board/82").contains("board format 82 requires a zone minimum width"));
     // Format 83 is the readable reference-intent header and refuses on its own gate; the
-    // newer-release probe sits above the reader ceiling at 102.
+    // newer-release probe sits above the reader ceiling at 103.
     let error = with_header(&both, "pcbcraft-board/83");
     assert!(error.contains(REFERENCE_INTENT_ERROR), "{error}");
-    let error = with_header(&both, "pcbcraft-board/102");
-    assert!(error.contains("saved by a newer PCBCraft in format pcbcraft-board/102; this version reads formats up to pcbcraft-board/101"), "{error}");
+    let error = with_header(&both, "pcbcraft-board/103");
+    assert!(error.contains("saved by a newer PCBCraft in format pcbcraft-board/103; this version reads formats up to pcbcraft-board/102"), "{error}");
 
     // A multi-layer zone keeps format 82; without the width it is format 81.
     let zone = view(&s).zones()[0].id;
@@ -2510,9 +2656,9 @@ fn minimum_width_with_an_unconnected_island_area_limit_selects_format_82() {
     let reopened = decode_documents(&layered).unwrap();
     assert_eq!(reopened.board.zones[0].layers, layers);
     assert_eq!(encode_documents(reopened).unwrap(), layered);
-    assert!(with_header(&layered, "pcbcraft-board/81").contains("minimum width requires board format 69, 75, 80 or 82–101"));
+    assert!(with_header(&layered, "pcbcraft-board/81").contains("minimum width requires board format 69, 75, 80 or 82–102"));
     assert!(with_header(&layered, "pcbcraft-board/75").contains(
-        "min_unconnected_island_area_nm2 requires board format 73, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100 or 101"
+        "min_unconnected_island_area_nm2 requires board format 73, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101 or 102"
     ));
     set_zone_options(&mut s, limited.clone()).unwrap();
     assert_eq!(format(&save(&s)), "pcbcraft-board/81");
@@ -3321,6 +3467,46 @@ fn a_pad_reached_by_one_spoke_is_reported_with_found_and_required_counts() {
     assert_eq!(hemmed_airwires, airwires, "the single spoke still joins the pad");
 }
 
+/// The minimum-width trim can turn the spoke toward the part's other pad into a dead end. It
+/// must not stand in for a real spoke: the design check still names one of two (#2098).
+#[test]
+fn a_spoke_that_the_trim_leaves_dead_is_neither_filled_nor_counted() {
+    use super::super::drc::Kind;
+    let mut s = fixture(Connection::Thermal, 0);
+    let (pad, at, blocks) = thermal_spoke_blocks(&s);
+    for block in blocks {
+        block_thermal_spoke(&mut s, block);
+    }
+    let (zone, options, probe) = {
+        let v = view(&s);
+        let geometry = BoardGeometry::new(v);
+        let objects = obstacles(v, &geometry).unwrap();
+        let own = objects.iter().find(|o| o.object.name == pad).unwrap().object.contour.bounds();
+        // The other pad of the part, beside this one, on another net.
+        let gap_to = |b: [f64; 4]| (b[0] - own[2]).max(own[0] - b[2]);
+        let level = |b: [f64; 4]| b[1] < at.y_nm as f64 && b[3] > at.y_nm as f64;
+        let bounds = objects.iter().filter(|o| o.pad && o.object.name != pad).map(|o| o.object.contour.bounds());
+        let other = bounds.filter(|b| level(*b)).min_by(|a, b| gap_to(*a).total_cmp(&gap_to(*b))).unwrap();
+        let clearance = v.effective_rules().values.clearance_nm;
+        // 0.1 mm of copper is left between the thermal gap and the other pad's clearance.
+        let thermal_gap_nm = gap_to(other) as i64 - clearance - 100_000;
+        assert!(thermal_gap_nm > 0, "the pads are {} apart", gap_to(other));
+        let options = Options { thermal_gap_nm, spoke_width_nm: 300_000, min_width_nm: 250_000, ..v.zones()[0].options.clone() };
+        let east = other[0] > own[2];
+        let x_nm = if east { own[2] as i64 + thermal_gap_nm / 2 } else { own[0] as i64 - thermal_gap_nm / 2 };
+        (v.zones()[0].id, options, [x_nm, at.y_nm])
+    };
+    s.apply(crate::board::zones::SET_ZONE, &json!({"zone":zone,"options":options,"expected_revision":s.revision()})).unwrap();
+    let v = view(&s);
+    let fill = compute(v).unwrap();
+    assert!(fill.zones[0].islands.iter().all(|island| island.region.contains(probe).unwrap() != Some(true)), "no stub at {probe:?}");
+    let report = v.check_design(v.effective_rules().values);
+    let found: Vec<_> =
+        report.violations.iter().filter(|violation| violation.kind == Kind::ThermalSpokes && violation.items.contains(&pad)).collect();
+    assert_eq!(found.len(), 1, "{:?}", report.counts);
+    assert_eq!(found[0].message, format!("Pad {pad} reaches the zone with 1 of 2 required thermal spokes."));
+}
+
 /// With a minimum width, every thermal pad is recounted against the trimmed copper. A spoke
 /// exactly as wide as the minimum survives the trim, so the pad keeps its one spoke and the
 /// finding still names one of two, with the pad still joined.
@@ -3631,6 +3817,14 @@ fn a_hatched_zone_connects_and_checks_like_a_solid_one() {
         let mut older = saved.clone();
         older.insert(path.clone(), String::from_utf8_lossy(&saved[&path]).replacen("pcbcraft-board/95", "pcbcraft-board/88", 1).into_bytes());
         assert!(crate::persistence::decode_documents(&older).unwrap_err().contains("board format"));
+        // A non-default removal limit takes format 102 while preserving the hatched zone.
+        let mut with_limit = (*s.snapshot().unwrap()).clone();
+        std::sync::Arc::make_mut(&mut with_limit.board).removal_limit = Some(4);
+        let with_limit = crate::persistence::encode_documents(std::sync::Arc::new(with_limit)).unwrap();
+        assert!(String::from_utf8_lossy(&with_limit[&path]).contains("pcbcraft-board/102"));
+        let reopened_limit = crate::persistence::decode_documents(&with_limit).unwrap();
+        assert_eq!(reopened_limit.board.removal_limit, Some(4));
+        assert_eq!(crate::persistence::encode_documents(reopened_limit).unwrap(), with_limit);
         // Hatched zones coexist with drill and slot limits under format 98 and return to 95 on reset.
         let board = s.project().unwrap().board_target().unwrap().board;
         let with_limits = crate::board::rules::Values { min_non_plated_drill_nm: 300_000, ..Default::default() };

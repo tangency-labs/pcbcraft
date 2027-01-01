@@ -1891,6 +1891,80 @@ mod substitution {
         assert_eq!(inspect(&mut s)[0]["overrides"], json!([]));
     }
 
+    /// A project saved before negative resistances were refused, with a negative value override in
+    /// one variant, still opens and saves unchanged. Base and the other
+    /// variant export; the affected variant, and the matrix of all variants, are refused naming the
+    /// variant and the part. Correcting or clearing the override brings them back.
+    #[test]
+    fn a_saved_negative_override_opens_blocks_only_its_variant_and_can_be_corrected() {
+        let (mut s, component) = fixture();
+        create(&mut s, FULL, "Full");
+        apply(&mut s, SET_VARIANT_OVERRIDES, json!({"variant":LITE,"overrides":{component.clone(): {"value": "1 kOhm"}}}));
+        let reference = s.project().unwrap().components().next().unwrap().reference();
+        let mut saved = encode_documents(s.snapshot().unwrap()).unwrap();
+        let path = format!("variants/{LITE}.json");
+        let document = String::from_utf8(saved[&path].clone()).unwrap();
+        assert_eq!(document.matches("\"1000 Ohm\"").count(), 1, "{document}");
+        saved.insert(path, document.replace("\"1000 Ohm\"", "\"-1000 Ohm\"").into_bytes());
+
+        let opened = decode_documents(&saved).unwrap();
+        assert_eq!(encode_documents(opened.clone()).unwrap(), saved, "an unchanged save keeps every byte");
+        for corrected in [json!({"value": "1 kOhm"}), Value::Null] {
+            let mut s = Session::default();
+            s.open_snapshot(opened.clone());
+            assert_eq!(inspect(&mut s)[0]["overrides"][0]["fields"]["value"], "-1000 Ohm");
+            for build in [Value::Null, json!(FULL)] {
+                s.execute(crate::EXPORT_BOM, &json!({"variant":build,"format":"csv"})).unwrap();
+                export(&mut s, build).unwrap();
+            }
+            let refusals = [
+                s.execute(crate::BOM, &json!({"variant":LITE})).unwrap_err(),
+                s.execute(crate::EXPORT_BOM, &json!({"variant":LITE,"format":"csv"})).unwrap_err(),
+                export(&mut s, json!(LITE)).unwrap_err(),
+                s.execute(crate::EXPORT_VARIANT_MATRIX, &json!({})).unwrap_err(),
+            ];
+            for refusal in refusals {
+                let refusal = refusal.to_string();
+                for part in ["Variant Lite", reference, &component, "-1000 Ohm", "cannot be negative", SET_VARIANT_OVERRIDES] {
+                    assert!(refusal.contains(part), "{part}: {refusal}");
+                }
+            }
+            apply(&mut s, SET_VARIANT_OVERRIDES, json!({"variant":LITE,"overrides":{component.clone(): corrected}}));
+            assert_eq!(rows(&mut s).len(), 1);
+            export(&mut s, json!(LITE)).unwrap();
+            s.execute(crate::EXPORT_VARIANT_MATRIX, &json!({})).unwrap();
+        }
+    }
+
+    /// A negative Base value saved by an earlier version opens, exports and saves unchanged, and
+    /// can be corrected.
+    #[test]
+    fn a_saved_negative_base_value_opens_and_can_be_corrected() {
+        let (mut s, component) = fixture();
+        let edit = |s: &mut Session, value: &str| {
+            let revision = s.revision();
+            s.execute("part.set_fields", &json!({"edits":[{"component":component,"value":value}],"expected_revision":revision})).map(|_| ())
+        };
+        edit(&mut s, "4321 Ohm").unwrap();
+        let saved: Documents = encode_documents(s.snapshot().unwrap())
+            .unwrap()
+            .into_iter()
+            .map(|(path, bytes)| match String::from_utf8(bytes) {
+                Ok(text) => (path, text.replace("\"4321", "\"-4321").into_bytes()),
+                Err(error) => (path, error.into_bytes()),
+            })
+            .collect();
+        let opened = decode_documents(&saved).unwrap();
+        assert_eq!(encode_documents(opened.clone()).unwrap(), saved, "an unchanged save keeps every byte");
+        let mut s = Session::default();
+        s.open_snapshot(opened);
+        assert!(s.project().unwrap().components().next().unwrap().value().starts_with("-4321"));
+        export(&mut s, Value::Null).unwrap();
+        assert!(edit(&mut s, "-5 Ohm").unwrap_err().to_string().contains("cannot be negative"));
+        edit(&mut s, "4321 Ohm").unwrap();
+        export(&mut s, Value::Null).unwrap();
+    }
+
     /// A substitute whose pinned library records collide with records already pinned in the
     /// project (same library, ID and revision with a different body) is refused before
     /// publishing and on dry run, leaving revision, undo history and native save intact.
@@ -2183,4 +2257,20 @@ fn fallback_names_and_shared_short_ids_remain_distinct() {
     assert!(names(&export(&mut s, json!(FULL)).unwrap())[0].ends_with("-Lite_build-BOM.csv"));
     apply(&mut s, DELETE_VARIANT, json!({"variant":other}));
     assert!(names(&export(&mut s, json!(LITE)).unwrap())[0].ends_with("-board-BOM.csv"));
+}
+
+#[test]
+fn export_variant_preserves_typed_command_errors() {
+    let mut f = valued();
+    create(&mut f.s, LITE, "Lite");
+    let project = f.s.project().unwrap();
+    assert_eq!(project.export_variant("Lite").unwrap().id, LITE);
+    assert_eq!(project.export_variant(&LITE.to_string()).unwrap().id, LITE);
+    assert!(matches!(project.export_variant("Missing"), Err(CommandError::InvalidParams(message)) if message.contains("Missing")));
+
+    let r3_symbol = f.symbols[4].clone();
+    let r3 = component_of(&f.s, &r3_symbol);
+    populate(&mut f.s, LITE, json!({r3: false}));
+    apply(&mut f.s, DELETE_SYMBOL, json!({"symbol": r3_symbol}));
+    assert!(matches!(f.s.project().unwrap().export_variant("Lite"), Err(CommandError::Unavailable(message)) if message.contains("Lite")));
 }

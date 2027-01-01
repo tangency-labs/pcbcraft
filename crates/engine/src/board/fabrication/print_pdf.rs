@@ -471,8 +471,9 @@ impl BoardView<'_> {
         let layers = self.layers();
         let (pages, recipe) = resolve(self.target.board, &layers, set)?;
         let mut plots: Vec<Plot> = Vec::new();
-        let fabrication =
-            self.plotted_fabrication(Selection::output_setup(Some(&recipe)), None, Some(&mut plots)).map_err(CommandError::Unavailable)?;
+        let fabrication = self
+            .plotted_fabrication(Selection::output_setup(Some(&recipe)), super::Build::default(), Some(&mut plots))
+            .map_err(CommandError::Unavailable)?;
         let outline = fabrication.outline.ok_or_else(|| CommandError::Unavailable(super::OUTLINE_REQUIRED.into()))?;
         let copper_faces = self.setup().map_or([None, None], aperture_copper_faces);
         let pdf = |error: PdfError| CommandError::Unavailable(error.to_string());

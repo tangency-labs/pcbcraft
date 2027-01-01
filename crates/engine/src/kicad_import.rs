@@ -21,6 +21,7 @@
 pub mod board;
 mod buses;
 mod drawings;
+mod flag_stubs;
 pub mod hierarchy;
 mod net_classes;
 mod notes;
@@ -46,6 +47,11 @@ use std::sync::Arc;
 
 /// Replace the open project with one imported from a KiCad schematic's text. Undoable.
 pub const IMPORT: &str = "project.import_kicad_schematic";
+
+/// Replace the open project with one imported from KiCad files that the host read: a project
+/// file with its companions, a root schematic with its child sheets, or a standalone board.
+/// Hosts offer it under this name, and recovery records use it. Undoable.
+pub const IMPORT_FILES: &str = "file.import_kicad";
 
 /// The largest schematic text accepted, in bytes. Smaller than the reader's own bound so that
 /// the escaped JSON parameter fits every transport's 16 MiB message limit.
@@ -305,6 +311,33 @@ fn at(p: Point) -> Value {
     json!({"x_nm": p.x_nm, "y_nm": p.y_nm})
 }
 
+impl Session {
+    /// Adopt a finished import of KiCad files as one undo step and return the new revision.
+    /// The host reads and converts the files; the session takes the project as the importer
+    /// built it, so it is the project the same importer gives the desktop and the command line.
+    /// When the open project is the same document, as after importing the same files before, the
+    /// adopted copy keeps the session's reserved ID watermark, so a later save cannot give a
+    /// retired ID out again; an unrelated project is adopted unchanged. Either way the snapshot
+    /// is marked as a project replacement, as the other imports mark theirs, so a host that
+    /// saves in place asks for Save As until Undo returns to the opened project.
+    /// A read-only session refuses with `out_of_scope` and keeps its project. Nothing else can
+    /// fail, so a host that could not read or convert the files never reaches this call and the
+    /// open project, its revision and its history stay as they were.
+    pub fn adopt_kicad_import(&mut self, imported: &Imported) -> Result<u64, CommandError> {
+        if self.scope() != crate::SessionScope::Edit {
+            return Err(CommandError::OutOfScope { command: IMPORT_FILES });
+        }
+        let highest = imported.project.highest_id();
+        self.adopt_change(Arc::clone(&imported.project), highest);
+        // After the publish, so Undo restores the flag the opened project had.
+        self.project_replaced = true;
+        self.erc = None;
+        // The paths stay out of recovery records; the adopted project carries the result.
+        self.report_committed(IMPORT_FILES, &json!({}));
+        Ok(self.revision())
+    }
+}
+
 /// Import `text` as a new project named `name`. Fails, with every reason found, when the file
 /// can't be read or imported exactly; nothing outside the returned value changes either way.
 /// New IDs are seeded by `name` and `text`, so the same input gives the same project.
@@ -531,10 +564,38 @@ fn import_sheet(
         return Err(Blocked::Refused(refusals, report));
     }
 
+    // Without its flag, a wire that only led to one would dangle, and its label would name nothing.
+    let entry_ends = bus_plan.entry_wire_ends();
+    let pruned = if flags.is_empty() {
+        None
+    } else {
+        let mut held: BTreeSet<Point> = entry_ends.iter().chain(&interface_pins).copied().collect();
+        held.extend(interface_labels.iter().map(|(_, at)| *at));
+        held.extend(moved.iter().flat_map(|pin| [pin.from, pin.to]));
+        for symbol in &schematic.symbols {
+            held.extend(pins_of(symbol, &pins)?.into_iter().map(|(_, at)| at));
+        }
+        let mut ends = BTreeSet::new();
+        for flag in &flags {
+            ends.extend(pins_of(flag, &pins)?.into_iter().map(|(_, at)| at));
+        }
+        flag_stubs::prune(&schematic, &segments, &ends, &held, &interface_labels)
+    };
+    // The nets are checked against the sheet as read, so leaving out a stub can never change them.
+    let (source, source_segments) = (&schematic, &segments);
+    let (schematic, segments) = match &pruned {
+        Some(pruned) => {
+            report.add("wire stubs that only led to a power flag left out", pruned.stubs);
+            report.add("labels that only named a left-out power flag's wire left out", pruned.labels);
+            (&pruned.schematic, &pruned.segments)
+        }
+        None => (&schematic, &segments),
+    };
+
     let mut builder = Builder::new(name, &converted, scope)?;
-    let placed = builder.place(&schematic, &converted, &pins, &poses, placement, &mut report, progress)?;
-    hierarchy::check_stubs(&schematic, moved, &placed, &interface_pins, &interface_labels)?;
-    builder.wire(&schematic, &segments, &placed, &converted, &pins, &bus_plan.entry_wire_ends(), &mut report, progress)?;
+    let placed = builder.place(schematic, &converted, &pins, &poses, placement, &mut report, progress)?;
+    hierarchy::check_stubs(schematic, moved, &placed, &interface_pins, &interface_labels)?;
+    builder.wire(schematic, segments, &placed, &converted, &pins, &entry_ends, &mut report, progress)?;
     progress(Progress::CheckSchematic);
     let room = crate::sheet_text::MAX_TEXTS.saturating_sub(builder.project()?.texts().len());
     builder.notes(&notes::notes(&schematic.texts, &schematic.text_boxes, room, &mut report))?;
@@ -543,23 +604,23 @@ fn import_sheet(
     builder.buses(&bus_plan, &mut report)?;
     builder.page(schematic.paper.as_ref(), &mut report)?;
     let project = builder.session.snapshot().ok_or_else(|| CommandError::InvalidParams("the imported project is missing".into()))?;
-    let project = select_functions(project, &schematic, &placed, &pins, &mut functions, &mut report);
+    let project = select_functions(project, schematic, &placed, &pins, &mut functions, &mut report);
     let groups = if hierarchical {
         let sheet = builder.project()?;
         // The expected nets come from the authored wiring, without the stubs of moved pins.
         let without_stubs;
         let authored = if moved.is_empty() {
-            &segments
+            source_segments
         } else {
-            let wires = &schematic.wires[..schematic.wires.len().saturating_sub(moved.len())];
+            let wires = &source.wires[..source.wires.len().saturating_sub(moved.len())];
             without_stubs = wiring::segments(&wires.iter().map(|w| w.points.clone()).collect::<Vec<_>>())
                 .map_err(|_| CommandError::InvalidParams("a source wire is diagonal".into()))?;
             &without_stubs
         };
-        hierarchy::source_nets(&schematic, authored, &placed, &converted, &sheet, &interface_labels, moved)?
+        hierarchy::source_nets(source, authored, &placed, &converted, &sheet, &interface_labels, moved)?
     } else {
-        check_nets(&schematic, &segments, &placed, &converted, &project)?;
-        hierarchy::source_nets(&schematic, &segments, &placed, &converted, &project, &[], &[])?
+        check_nets(source, source_segments, &placed, &converted, &project)?;
+        hierarchy::source_nets(source, source_segments, &placed, &converted, &project, &[], &[])?
     };
     Ok((Imported { project, report }, groups))
 }

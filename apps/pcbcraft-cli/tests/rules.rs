@@ -85,6 +85,34 @@ fn rules_move_to_another_project() {
     assert_eq!(fs::read(path("target.pc")).unwrap(), target, "the input is never changed");
 }
 
+/// A template is a separate, read-only export. It cannot be treated as a bound rule set.
+#[test]
+fn rules_export_template_uses_slots_and_preserves_inputs() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = |name: &str| dir.path().join(name);
+    let mut source = project(Some(250_000));
+    class(&mut source, "Private power");
+    let original = save(&source, &path("source.pc"));
+    let args = ["rules", "export", "source.pc", "template.json", "--template"];
+    let result = run(dir.path(), &args);
+    assert!(result.status.success(), "{}", text(&result.stderr));
+    let bytes = fs::read(path("template.json")).unwrap();
+    assert!(!text(&bytes).contains("Private power"));
+    let template: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(template, source.execute("rules.export_template", &json!({})).unwrap()["template"]);
+    assert_eq!(template["net_classes"], json!([{"rules":{"clearance_nm":300_000}}]));
+    assert_eq!(template["board"]["values"]["clearance_nm"], 250_000);
+    assert!(!run(dir.path(), &args).status.success());
+    assert_eq!(fs::read(path("template.json")).unwrap(), bytes);
+    let import = run(dir.path(), &["rules", "import", "source.pc", "template.json", "out.pc"]);
+    assert_eq!(import.status.code(), Some(1));
+    assert!(!path("out.pc").exists());
+    let duplicate = run(dir.path(), &["rules", "export", "source.pc", "bad.json", "--template", "--template"]);
+    assert_eq!(duplicate.status.code(), Some(2));
+    assert!(!path("bad.json").exists());
+    assert_eq!(fs::read(path("source.pc")).unwrap(), original);
+}
+
 /// A looser limit is kept and listed, unless `--looser` is given.
 #[test]
 fn a_looser_limit_needs_the_option() {
@@ -350,4 +378,100 @@ fn rules_diff_lists_each_changed_rule_once() {
     let bad = run(dir.path(), &["rules", "diff", "before.json", "bad.json"]);
     assert!(!bad.status.success());
     assert!(text(&bad.stderr).contains("bad.json"), "{}", text(&bad.stderr));
+}
+
+/// `pcbcraft-cli rules export|preview|import --csv` round-trips board rules, classes, scoped rules
+/// and active class memberships, refuses invalid files and unresolved nets without touching inputs,
+/// and rejects conflicting export flags.
+#[test]
+fn rules_csv_export_preview_and_import_round_trip_with_memberships() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = |name: &str| dir.path().join(name);
+
+    let add_net = |session: &mut Session, name: &str, x_nm: i64| -> String {
+        let params = json!({"name":name,"style":"local","x_nm":x_nm,"y_nm":0,"expected_revision":session.revision()});
+        session.apply("schematic.place_net_label", &params).unwrap();
+        let registry = session.project().unwrap().inspect_net_registry().unwrap();
+        registry["nets"].as_array().unwrap().iter().find(|net| net["name"] == name).unwrap()["id"].as_str().unwrap().to_owned()
+    };
+
+    let mut source = project(Some(250_000));
+    class(&mut source, "Power");
+    let power_id = source.project().unwrap().net_classes().definitions[0].id.to_string();
+    let source_net = add_net(&mut source, "VCC", 0);
+    let target_obj = json!({
+        "kind":"persistent",
+        "project":source.project().unwrap().id(),
+        "scope":source.project().unwrap().net_scope(),
+        "net":source_net
+    });
+    source.apply("nets.set_classes", &json!({"target":target_obj,"classes":[power_id],"expected_revision":source.revision()})).unwrap();
+    save(&source, &path("source.pc"));
+
+    let mut target = project(None);
+    let target_net = add_net(&mut target, "VCC", 0);
+    let target_bytes = save(&target, &path("target.pc"));
+
+    // Conflicting or duplicate flags fail with usage exit code 2.
+    let conflict = run(dir.path(), &["rules", "export", "source.pc", "bad.csv", "--template", "--csv"]);
+    assert_eq!(conflict.status.code(), Some(2));
+    assert!(!path("bad.csv").exists());
+
+    // Export CSV.
+    let export = run(dir.path(), &["rules", "export", "source.pc", "rules.csv", "--csv"]);
+    assert!(export.status.success(), "{}", text(&export.stderr));
+    let csv = fs::read_to_string(path("rules.csv")).unwrap();
+    assert!(csv.contains("pcbcraft-rules-csv/1"), "{csv}");
+    assert!(csv.contains(&format!("class_membership,{source_net},,,{power_id}")), "{csv}");
+
+    // Importing directly into target (whose net UUID differs) is refused with exit code 3.
+    let preview_refused = run(dir.path(), &["rules", "preview", "target.pc", "rules.csv", "--csv"]);
+    assert_eq!(preview_refused.status.code(), Some(3), "{}", text(&preview_refused.stderr));
+    assert!(text(&preview_refused.stdout).contains(&source_net), "{}", text(&preview_refused.stdout));
+    let import_refused = run(dir.path(), &["rules", "import", "target.pc", "rules.csv", "out.pc", "--csv"]);
+    assert_eq!(import_refused.status.code(), Some(3), "{}", text(&import_refused.stderr));
+    assert!(!path("out.pc").exists());
+    assert_eq!(fs::read(path("target.pc")).unwrap(), target_bytes);
+
+    // Membership-only CSV referencing an active destination net and a missing class is refused
+    // with a diagnostic naming both the net and the missing class (not board rules).
+    let target_board = target.project().unwrap().board_target().unwrap().board;
+    let missing_class = "00000000-0000-0000-0000-000000008888";
+    let missing_class_csv = format!(
+        "record_type,id,name,field,value,length_nm,priority,enabled_live,enabled_full,scope_boards,scope_net_classes,scope_nets\r\n\
+         meta,{target_board},Memberships,format,pcbcraft-rules-csv/1,,,,,,,\r\n\
+         meta,,,sections,class_memberships,,,,,,,\r\n\
+         class_membership,{target_net},,,{missing_class},,,,,,,\r\n"
+    );
+    fs::write(path("missing-class.csv"), &missing_class_csv).unwrap();
+    let missing_class_preview = run(dir.path(), &["rules", "preview", "target.pc", "missing-class.csv", "--csv"]);
+    assert_eq!(missing_class_preview.status.code(), Some(3), "{}", text(&missing_class_preview.stderr));
+    let missing_class_out = text(&missing_class_preview.stdout);
+    assert!(missing_class_out.contains(&format!("Class membership for net {target_net} names net class {missing_class}")), "{missing_class_out}");
+    assert!(!missing_class_out.to_lowercase().contains("board"), "{missing_class_out}");
+
+    // Invalid CSV fails with exit code 1 and leaves target untouched.
+    fs::write(path("bad.csv"), "not,a,valid,csv\r\n").unwrap();
+    let bad = run(dir.path(), &["rules", "import", "target.pc", "bad.csv", "out.pc", "--csv"]);
+    assert_eq!(bad.status.code(), Some(1), "{}", text(&bad.stderr));
+    assert!(!path("out.pc").exists());
+
+    // Retarget the membership net UUID to the active destination net; preview & import succeed.
+    let retargeted = csv.replace(&source_net, &target_net);
+    fs::write(path("retargeted.csv"), &retargeted).unwrap();
+    let preview = run(dir.path(), &["rules", "preview", "target.pc", "retargeted.csv", "--csv"]);
+    assert!(preview.status.success(), "{}", text(&preview.stderr));
+    assert!(text(&preview.stdout).contains(&format!("added: net {target_net}, class {power_id}")), "{}", text(&preview.stdout));
+
+    let import = run(dir.path(), &["rules", "import", "target.pc", "retargeted.csv", "out.pc", "--csv"]);
+    assert!(import.status.success(), "{}", text(&import.stderr));
+    assert_eq!(fs::read(path("target.pc")).unwrap(), target_bytes);
+
+    // Re-exporting from `out.pc` reproduces board clearance, Power class, and net membership.
+    let reexport = run(dir.path(), &["rules", "export", "out.pc", "after.csv", "--csv"]);
+    assert!(reexport.status.success(), "{}", text(&reexport.stderr));
+    let after = fs::read_to_string(path("after.csv")).unwrap();
+    assert!(after.contains("board_value,,,clearance_nm,250000,"), "{after}");
+    assert!(after.contains(&format!("net_class,{power_id},Power,")), "{after}");
+    assert!(after.contains(&format!("class_membership,{target_net},,,{power_id}")), "{after}");
 }

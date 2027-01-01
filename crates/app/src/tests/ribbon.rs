@@ -136,9 +136,12 @@ fn ribbon_reaches_sheet_and_hierarchical_label_workflows_at_both_widths() {
         h.run();
         click(&mut h, "Sheets menu");
         click(&mut h, "Hierarchical label");
-        assert!(matches!(h.state().views.active.schematic.tool, Some(Tool::Hierarchy { kind: crate::hierarchy::Kind::Label, .. })));
+        // As with H, the label's form opens before anything follows the pointer.
+        assert!(matches!(h.state().dialog, Dialog::Hierarchy(_)), "{:?}", h.state().dialog);
+        assert!(h.state().views.active.schematic.tool.is_none());
         h.key_press(Key::Escape);
         h.run();
+        assert!(matches!(h.state().dialog, Dialog::None), "{:?}", h.state().dialog);
         assert!(h.state().views.active.schematic.tool.is_none());
         assert_eq!(h.state().session.inspect(), original);
         assert_eq!(h.state().session.revision(), revision);
@@ -147,10 +150,12 @@ fn ribbon_reaches_sheet_and_hierarchical_label_workflows_at_both_widths() {
         click(&mut h, "Sheets menu");
         click(&mut h, "New sheet");
         assert!(matches!(h.state().dialog, Dialog::Sheet(_)));
+        // The suggested name opens selected, so typing replaces it.
         h.get_by_label("Name").type_text("Power");
         h.run();
         click(&mut h, "OK");
         assert_eq!(h.state().session.project().unwrap().sheets().count(), 2);
+        assert!(h.state().session.project().unwrap().sheets().any(|sheet| sheet.name == "Power"));
         click(&mut h, "Undo");
         assert_eq!(h.state().session.project().unwrap().sheets().count(), 1);
         click(&mut h, "Redo");

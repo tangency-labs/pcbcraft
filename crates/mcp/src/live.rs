@@ -100,6 +100,9 @@ fn check_report_reply_size(id: &str, request: &Value, reply: &Value, max_bytes: 
         pcbcraft_engine::board::fill::INSPECT_FILL => {
             "The zone fill inspection exceeds the 16 MiB live reply limit. Lower `max_points`, or narrow the query with `zones` or `region`."
         }
+        pcbcraft_engine::board::idf::EXPORT_IDF => {
+            "The IDF export exceeds the 16 MiB live reply limit. Save the project and run pcb.export_idf in a headless session."
+        }
         pcbcraft_engine::easyeda_export::EXPORT_SCHEMATIC => {
             "EasyEDA Pro schematic export reply exceeds the 16 MiB live reply limit. Save the project and run schematic.export_easyeda_pro in a headless session."
         }
@@ -638,16 +641,20 @@ fn reads_only(method: &str, params: &Value) -> bool {
 }
 
 /// Whether a read command replaces a review proposal the editor session holds for Apply: the
-/// Board Setup preview, the board update preview, the annotation preview and the library adoption
-/// preview. Sent for an earlier session, one of these would displace the proposal a reviewer is
-/// about to apply in the new one, so it waits for an inspection like an edit. The Cancel commands
-/// stay reads: they need the token of the proposal they cancel, which an earlier session never
-/// held.
+/// Board Setup preview, the IPC-2581 stackup preview, the board update preview, the annotation
+/// preview and the library adoption preview. Sent for an earlier session, one of these would
+/// displace the proposal a reviewer is about to apply in the new one, so it waits for an
+/// inspection like an edit. The Cancel commands stay reads: they need the token of the proposal
+/// they cancel, which an earlier session never held.
 #[cfg(not(target_arch = "wasm32"))]
 fn replaces_pending_review(command: &str) -> bool {
     matches!(
         command,
-        pcbcraft_engine::PREVIEW_BOARD_SETUP | pcbcraft_engine::PREVIEW_UPDATE | pcbcraft_engine::annotation::PREVIEW | PREVIEW_ADOPTION
+        pcbcraft_engine::PREVIEW_BOARD_SETUP
+            | pcbcraft_engine::PREVIEW_STACKUP_IPC2581
+            | pcbcraft_engine::PREVIEW_UPDATE
+            | pcbcraft_engine::annotation::PREVIEW
+            | PREVIEW_ADOPTION
     )
 }
 
@@ -832,7 +839,7 @@ fn check_window_version(editor: &dyn Editor, id: &str, stated: &Value) -> Result
 /// limit returns a tool error without applying the edit. Headless-only engine commands are left out
 /// of the catalog and refused as unavailable before any other check or work.
 pub fn call_editor(editor: &mut dyn Editor, request: &Value) -> Result<Value, Failure> {
-    call_editor_with_package_commit(editor, request, || Ok(()))
+    call_editor_with_reply_limit(editor, request, MAX_REPLY_BYTES)
 }
 
 /// Prepare the replacement before asking the host for permission to publish it.
@@ -880,15 +887,21 @@ fn is_assignment_preview(id: &str, params: &Value) -> bool {
 }
 
 /// Dispatch through the same live policy, letting the host authorize effectful package completion,
-/// group rebinds, bulk component edits, compact Board Setup Apply, and adoption after preparation and reply-size
-/// validation. Adoption previews also ask for authorization because they supersede the pending
-/// review; other previews and no-ops do not invoke the supplied authorization.
+/// group rebinds, bulk component edits, Board Setup Apply (when editing or clearing a staged preview),
+/// Board Setup or IPC-2581 preview publication, and library adoption (including adoption previews) after
+/// preparation and reply-size checks. Dry runs, other previews, and no-ops that neither edit the
+/// project nor change a staged review do not invoke the supplied authorization.
 pub fn call_editor_with_package_commit(
     editor: &mut dyn Editor,
     request: &Value,
     authorize: impl FnOnce() -> Result<(), Failure>,
 ) -> Result<Value, Failure> {
     call_editor_with_commit_limit(editor, request, MAX_REPLY_BYTES, authorize)
+}
+
+/// Dispatch with the receiving transport's framed JSON limit.
+pub(crate) fn call_editor_with_reply_limit(editor: &mut dyn Editor, request: &Value, reply_limit: usize) -> Result<Value, Failure> {
+    call_editor_with_commit_limit(editor, request, reply_limit, || Ok(()))
 }
 
 /// Check an assignment `dry_run` preview against the live reply budget, reporting the exact
@@ -986,6 +999,13 @@ pub(crate) fn call_editor_with_commit_limit(
             }
             if let Some(failure) = editor.refusal_failure(id) {
                 return Err(failure);
+            }
+            if id == pcbcraft_engine::PREVIEW_STACKUP_IPC2581 {
+                check_deferred_version(id, params)?;
+                return editor.session().preview_stackup_ipc2581_with_reply_check(&params["params"], |result| {
+                    check_execute_reply_size(request, result, reply_limit)?;
+                    authorize()
+                });
             }
             if matches!(id, pcbcraft_engine::UNFILL_ZONES | pcbcraft_engine::REFILL_ZONES) {
                 check_deferred_version(id, params)?;
@@ -1313,6 +1333,22 @@ pub(crate) fn call_editor_with_commit_limit_timed(
                 timing.execute_ns = timing.execute_ns.saturating_add(wall_ns.saturating_sub(size_ns));
                 timing.reply_size_check_ns = timing.reply_size_check_ns.saturating_add(size_ns);
                 return result;
+            } else if id == pcbcraft_engine::PREVIEW_STACKUP_IPC2581 {
+                let version = check_deferred_version(id, params);
+                timing.editor_dispatch_ns = timing.editor_dispatch_ns.saturating_add(elapsed_ns(dispatch_start));
+                version?;
+                let exec_start = Instant::now();
+                let mut size_ns = 0;
+                let result = editor.session().preview_stackup_ipc2581_with_reply_check(&params["params"], |reply| {
+                    let size_start = Instant::now();
+                    let checked = check_execute_reply_size(request, reply, reply_limit);
+                    size_ns = elapsed_ns(size_start);
+                    checked?;
+                    authorize()
+                });
+                timing.execute_ns = timing.execute_ns.saturating_add(elapsed_ns(exec_start).saturating_sub(size_ns));
+                timing.reply_size_check_ns = timing.reply_size_check_ns.saturating_add(size_ns);
+                return result;
             } else if id == pcbcraft_engine::PREVIEW_BOARD_SETUP {
                 if let Err(error) = check_deferred_version(id, params) {
                     timing.editor_dispatch_ns = timing.editor_dispatch_ns.saturating_add(elapsed_ns(dispatch_start));
@@ -1409,6 +1445,7 @@ pub(crate) fn call_editor_with_commit_limit_timed(
                     pcbcraft_engine::board::fill::INSPECT_FILL
                         | pcbcraft_engine::board::impedance::SOLVE_ROUTED_NET
                         | pcbcraft_engine::schematic_pdf::EXPORT_PDF
+                        | pcbcraft_engine::board::idf::EXPORT_IDF
                         | pcbcraft_engine::easyeda_export::EXPORT_SCHEMATIC
                         | pcbcraft_engine::EXPORT_TEST_POINT_PLOT
                         | pcbcraft_engine::part_groups::FIND_GROUP_CANDIDATES
@@ -2083,6 +2120,50 @@ mod reply_size_tests {
             let error = run(size - 1).unwrap_err();
             assert_eq!(error.code(), ErrorCode::CapExceeded.as_str());
             assert!(error.message().contains("`sheet`"));
+            assert_eq!(run(size).unwrap(), reply);
+        }
+        assert!(Arc::ptr_eq(&before, &editor.0.snapshot().unwrap()));
+    }
+
+    /// Both socket paths refuse an IDF file pair one byte over the live frame with `cap_exceeded`
+    /// and the headless route, answer it at its exact size, and leave the project untouched.
+    #[test]
+    fn idf_export_reply_limit_includes_the_envelope() {
+        use pcbcraft_engine::{ADD_DRAWING, INITIALIZE_BOARD_SETUP, SET_BOARD_SETUP, board::idf::EXPORT_IDF, board::setup::LayerPurpose};
+
+        let mut editor = TestEditor(Session::default());
+        let apply = |session: &mut Session, command: &str, mut params: Value| {
+            if command != "project.new" {
+                params["expected_revision"] = json!(session.revision());
+            }
+            session.apply(command, &params).unwrap();
+        };
+        apply(&mut editor.0, "project.new", json!({"create_board":true}));
+        apply(&mut editor.0, INITIALIZE_BOARD_SETUP, json!({"copper_layers":2}));
+        let mut setup = editor.0.inspect()["project"]["board"]["setup"].clone();
+        setup["stackup"]["finished_thickness_nm"] = json!(1_600_000);
+        apply(&mut editor.0, SET_BOARD_SETUP, json!({"setup":setup}));
+        let layers = editor.0.snapshot().unwrap().boards().next().unwrap().setup().unwrap().layers().to_vec();
+        let outline = layers.iter().find(|layer| layer.purpose == LayerPurpose::Outline).unwrap().id;
+        let points = json!([{"x_nm":0,"y_nm":0},{"x_nm":20_000_000,"y_nm":0},{"x_nm":20_000_000,"y_nm":10_000_000},{"x_nm":0,"y_nm":10_000_000}]);
+        apply(&mut editor.0, ADD_DRAWING, json!({"layer":outline,"points":points,"closed":true}));
+
+        let request = json!({"method":"engine.execute","params":{"command":EXPORT_IDF,"params":{},"inspect":false}});
+        let before = editor.0.snapshot().unwrap();
+        let reply = editor.0.execute(EXPORT_IDF, &json!({})).unwrap();
+        let size = serde_json::to_vec(&success_reply(&request, reply.clone())).unwrap().len();
+        for timed in [false, true] {
+            let mut run = |limit| {
+                let authorize = || panic!("IDF export requested commit authority");
+                if timed {
+                    call_editor_with_commit_limit_timed(&mut editor, &request, limit, &mut EditorTiming::default(), authorize)
+                } else {
+                    call_editor_with_commit_limit(&mut editor, &request, limit, authorize)
+                }
+            };
+            let error = run(size - 1).unwrap_err();
+            assert_eq!(error.code(), ErrorCode::CapExceeded.as_str(), "timed={timed}");
+            assert!(error.message().contains("pcb.export_idf") && error.message().contains("headless"), "{error}");
             assert_eq!(run(size).unwrap(), reply);
         }
         assert!(Arc::ptr_eq(&before, &editor.0.snapshot().unwrap()));

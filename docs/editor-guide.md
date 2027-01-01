@@ -76,7 +76,9 @@ together in one folder, for example in Git.
 **Capture → Ground** starts an ordinary GND symbol placement. **P** opens the
 **Parts Catalog** at the Power library, including GND, VCC, VCC (bar), +3V3 and
 +5V. The two VCC choices have different drawings and the same initial Value.
-Edit **Value** before placement to name the global rail. Power uses the same
+Edit **Value** before placement to name the global rail. You can also
+[make your own power symbol](libraries/properties-and-library-editors.md#make-a-power-symbol)
+in the Symbol Editor. Power uses the same
 component properties, independent fields and G/M/R tools as other symbols;
 **G** keeps connections while **M** leaves existing wiring in place.
 
@@ -438,6 +440,9 @@ form, the catalog closes and leaves a preview on the canvas; click to place it,
 the sheet, including Power entries with their chosen net name. **Cancel**, **Esc** or the header's **×** closes the large form without
 changing the project. On narrower hosts, a Library selector replaces its
 navigation pane; the smallest forms have Parts and Preview tabs.
+Drag a divider in the results table's header to widen a column and
+double-click it to restore the automatic width; the catalog remembers the
+widths, and each divider is the live target `dialog:column_divider:catalog_parts:{index}`.
 
 **Repeat placement**, enabled by default for new settings, keeps the chosen part or power symbol
 active after each placement, preserving its rotation until **Esc**. With it off,
@@ -463,6 +468,9 @@ A live MCP client reads each window's search text in `inspect_editor` as
 `catalog_query` and sets it with `window.set_catalog_query`, in either
 presentation. The command leaves the catalog as typing in **Search parts**
 does and places nothing; see [editing through live MCP](mcp.md#editing-through-live-mcp).
+It reads each window's library choice as `catalog_collection` and sets it with
+`window.set_catalog_collection`, which leaves the catalog as choosing the library
+there does.
 
 Drag the compact header to float the catalog or release it near an edge to dock.
 Its **…** menu also offers **Float**, **Dock left** and **Dock right**. The chevron
@@ -507,7 +515,10 @@ pins connects it to the preserved wire ends.
 With multiple items selected, **M** moves the selection while disconnecting contacts
 to unselected objects. Selected symbols, wire routes, named-net labels, buses and
 bus entries move together; connections within the selection remain intact, and
-no-connect markers follow their selected owners. Unselected wires stay in place. **G** grabs the group
+no-connect markers follow their selected owners. Unselected wires stay in place.
+Wherever a selected pin, hierarchical label or sheet pin lands exactly on a wire end
+or wire, it joins that wire, so moving a group back onto the wire ends it left
+reconnects it; see [hierarchical sheets](schematic/hierarchical-sheets.md). **G** grabs the group
 while keeping external wires connected, as ordinary group dragging does. Click to
 place, or press **Esc** or right-click to cancel; placement is one undo step.
 A wire that stretches keeps any unselected label or power pin along its route: the
@@ -558,12 +569,23 @@ undriven inputs, conflicting drivers, open-collector or open-emitter nets withou
 [pin-type and interface conflicts](schematic/erc-pin-conflict-table.md),
 and, for part categories with a rating rule, [voltage ratings](schematic/voltage-ratings.md)
 against the declared net voltages. Parts it cannot compare are listed as not checked.
+An input tied to a power symbol, or held through a resistor to one or to a driven net, is not
+reported as undriven. The resistor is recognised as for a pull, below, but one marked
+do-not-populate does not count here.
 For open-collector and open-emitter nets, a pull must be a bundled resistor or a two-pin passive
 symbol with a resistor simulation model connecting the net to a power symbol or a net with a
 `power_out` pin (see the [ERC rule reference](automation/board-commands.md#electrical-rules-check)).
 Resistor arrays and other custom symbols without a resistor simulation model still warn, and rail
 polarity and do-not-populate are not checked; use **Show** to navigate to an open pin and
 **Waive…** to accept the finding.
+ERC warns when local, global or power-symbol names differ only in case (for example `CLK`
+and `clk`) or when local and global labels use the same exact spelling (excluding power
+symbols). Both warnings compare names across sheets after resolving variables, even on
+separate nets, and exclude bus labels and hierarchical labels. To report a global label
+with no same-name global label or power symbol, set **Lone global label** to
+**Warning** or **Error** and choose **Run again** (default **Ignore**; the choice
+is not saved in the project). **Show** selects the first listed label or power
+symbol. The check does not join or rename nets.
 **Waive…** [accepts a finding with a reason](schematic/erc-waivers.md), which takes it out of the count.
 Choose **Show** to navigate to a no-connect, unmatched label or pin-conflict finding.
 **Show pin conflict** opens the sheet and centers on the first participating pin, sheet pin
@@ -747,7 +769,9 @@ corner, and finishing keeps the shortened route in one undo step.
 user preference; the Modify menu offers the same toggle. Turn it off to keep detours and loops during editing, then use **Heal**
 on selected wires when you want cleanup. Commands that draw, place, move or attach
 support the optional `auto_heal` boolean with the same default; `schematic.heal_wires`
-always performs cleanup.
+always performs cleanup. A live MCP client reads the preference in `inspect_editor`
+under `preferences` and sets it with `app.set_preferences`, as `auto_heal_wires`; its
+own commands do not follow the preference and keep their `auto_heal` default.
 Crossings and nearby geometry remain disconnected. **Heal** applies the same cleanup
 to selected wires and connects old endpoints that exactly touch a pin; agents use
 `schematic.heal_wires` with `items` and `expected_revision`. Healing is part of the
@@ -793,7 +817,7 @@ not pick the label, so it shows no hint either. A box that
 selects some objects or a click on empty canvas shows no hint; the next click or
 box, starting a tool or paste, and any filter change clear it. The hint covers selection only: Pins and Pads are never
 named because a click on them inspects, a click that starts a wire from a pin
-shows none, and boxes never name Sheets because boxes do not select sheets. Turning a category off clears its edit selection and cancels
+shows none. Turning a category off clears its edit selection and cancels
 unfinished gestures; explicit placement and drawing tools remain available.
 Each view retains its filters through workspace changes, splitting and detach/dock,
 and saved arrangements keep them in local application settings. The card's
@@ -862,6 +886,45 @@ or the single selected component when the pointer is elsewhere. Opening a link
 changes neither the project nor undo history; text entry, dialogs and active tools
 retain their keyboard input. Local document paths remain plain field values.
 
+### BOM-only parts
+
+The **BOM-only parts** tab of the expanded form attaches hardware such as screws,
+standoffs and heatsinks to the component. It is listed in the
+[bill of materials](manufacturing/bom-and-placement.md#bom-only-parts) without a
+symbol or footprint of its own, and stays out of the netlist and the placement file.
+
+1. Choose **Add BOM-only part** and enter its **Value** and **Quantity**, such as
+   `M3 screw` and `4`. **Manufacturer**, **MPN**, **Datasheet** and **Description** are optional.
+2. Choose **Save BOM-only parts**. If you also edited **General**, then choose **OK** to
+   apply those edits; **OK** asks you to save or reset the BOM-only parts first.
+   If only the BOM-only parts changed, **OK** saves them by itself.
+
+A component holds up to 32 BOM-only parts, each with a whole quantity from 1 to 10,000.
+Identical entries are refused; increase the quantity instead. **Remove** drops an entry
+and **Reset BOM-only parts** restores the saved list. When an entry is refused, your
+entries stay in the form with the reason. Deleting the component removes its BOM-only
+parts, and Undo restores both. The compact **Properties** card shows a summary of the
+saved parts. Agents use `bom_parts` in
+[`part.set_fields`](automation/part-commands.md), which can also
+set custom fields on them.
+
+Saving a project with BOM-only parts uses `pcbcraft-project/88`; removing the last
+BOM-only part and saving again returns to the format required by the remaining
+features. When desktop **Recovery snapshots** is enabled, attaching a BOM-only part
+can record a `/88` recovery state before you save, without changing the saved
+project. After a crash and a return to a `/87` or earlier build, that older build
+may still open the last saved project, yet it cannot recover any unsaved work
+(including unrelated edits) from a recovery entry whose replayed state contains an
+attachment, because recovery decodes the resulting project as a whole. A failed
+recovery leaves the entry intact; choose **Keep for later** rather than **Discard**,
+and recover the entry in a `/88`-capable build or copy its recovery files to a
+separate location before continuing on the older build, because **Keep for later**
+does not protect an unlocked entry from automatic cleanup (more than 14 days old or
+outside the newest 16 entries). See
+[native project storage](formats/native-project-storage.md#bom-only-part-records).
+
+### Library data, field text and attributes
+
 Placing a native part, or choosing or clearing its orderable part, fills these
 fields from the pinned library records in the same undo step. See
 [library data in instance fields](libraries/part-schema.md#library-data-in-instance-fields).
@@ -885,11 +948,19 @@ dragging; release commits its position and angle together, and Escape discards b
 restores automatic placement and default appearance for that field.
 
 The attributes beside placement record population and output/simulation exclusions.
+A part with **Do not populate** stays wired and connected as before, but the canvas draws
+each of its units in dimmed ink with a thin cross over the body and a small **DNP** tag after
+the reference (beside the body's top right corner when the reference is hidden). Selection and
+highlight colours still apply over the dimming. While a variant is previewed, the marks follow
+what that build fits instead. The Properties card shows the part's own *Do not populate* setting
+under the reference and value, and the [schematic PDF](manufacturing/schematic-pdf.md#fitted-parts-and-variants)
+prints the same marks.
 Board
 exclusion prevents new placement. With reviewed board updates enabled, excluding
 an existing placement stages its removal for Apply; otherwise remove its footprint before excluding
 its component. **Exclude from bill of materials** leaves the part out of both
-[BOM files](manufacturing/bom-and-placement.md) and **Exclude from pick-and-place files** out of
+[BOM files](manufacturing/bom-and-placement.md), though its attached
+[BOM-only parts](#bom-only-parts) stay listed, and **Exclude from pick-and-place files** out of
 the placement file only. **Exclude from simulation** leaves the part's model out of
 [Simulation](schematic/simulation.md) while its wires still define their nets. Power symbols
 such as GND and VCC still join their nets with this setting enabled, and GND can still set the
@@ -965,12 +1036,34 @@ project migrates it on the next save. Authored wire routes use format 3. Footpri
 
 With no placement or wiring tool active, **left-drag empty canvas** or **right-drag**
 to select a group. Left-to-right draws a solid **Window** box and selects fully
-enclosed symbol bodies, wire paths and named-net anchors (including power and ground); right-to-left draws a dashed **Crossing**
+enclosed symbol bodies, wire paths, named-net anchors (including power and ground),
+hierarchical labels, sheet pins and hierarchical sheet symbols whose whole outline is inside; right-to-left draws a dashed **Crossing**
 box and selects touched objects. The box shows the hit count. **Shift** adds to
-selection and **Ctrl** toggles items, with either boxes or individual clicks.
+selection and **Ctrl** toggles items, with either boxes or individual clicks;
+this includes sheet symbols, hierarchical labels and sheet pins, and one of them
+picked alone by a plain click joins the next Shift or Ctrl click or box. The
+**Sheets** selection filter governs sheet symbols and sheet pins in boxes, clicks
+and **Select All**, and the **Labels** filter governs hierarchical labels. A box
+that selects a sheet symbol takes its pins with it.
 Drag a selected member to move the group, or press **Delete** to remove it;
 each operation is one undo step. Connected pins on unselected components stay
-attached. **Esc** cancels a drag or clears selection, and a stationary right-click
+attached. A selected sheet symbol moves with its pins, and wires on those pins
+follow as they follow symbol pins; **M** cuts them free instead, as it does for
+symbols. Deleting it removes the wires on its pins and keeps its child as a
+root sheet, as **Remove Sheet Symbol** does, and **Copy** or **Cut** takes it with its
+child sheet. A selected sheet pin moves to the grid point on its sheet outline
+nearest where the group takes it, as a pin drag does, and stays on the outline;
+**Delete** keeps it, since it belongs to its child label. A selected hierarchical
+label moves like a net label, and **Delete** removes it with its pin on the parent
+sheet, as **Delete Hierarchical Label** does; see
+[hierarchical sheets](schematic/hierarchical-sheets.md). **R** turns the group a
+quarter turn counterclockwise and **X** or **Y** mirrors it, each about the group's
+grid-snapped center as one undo step; the ribbon's **Move**, **Rotate**, **Mirror X**
+and **Mirror Y** buttons do the same for a selection of two or more items. Labels
+turn or flip their facing with the group, and pins land back on their sheet outline,
+as in a move. Rotating and mirroring refuse a selection that holds a sheet symbol,
+and **Move to New Sheet** refuses one that holds a sheet symbol, hierarchical label
+or sheet pin. **Esc** cancels a drag or clears selection, and a stationary right-click
 still opens the context menu. Selection alone does not modify the project.
 
 Scroll to zoom or drag with the middle mouse button to pan. Use **Fit** to bring
@@ -1044,8 +1137,15 @@ in the view. See
 [hiding one net's airwires](pcb/board-ratsnest.md#hiding-one-nets-airwires). Each ribbon group's caption, such as
 **Place ⌄**, opens a menu of the same actions.
 
+The arrow beside a net in the schematic Net Inspector folds its pins, or its
+sheets under **Across sheets**. A live MCP client reads the folding rows a
+window's card shows in `inspect_editor` as `net_inspector_rows`, and expands or
+folds one with `window.set_net_inspector_row`; see
+[editing through live MCP](mcp.md#editing-through-live-mcp).
+
 A project supports up to 64 sheets, either at the project root or nested under a parent. Right-click **Sheets** or a sheet row
 to create a sheet, or use **Sheets → New sheet**; a sheet row also offers **Rename Sheet…** and **Delete Sheet…**.
+The name field opens with a free **Sheet N** suggestion or the current name selected, so typing replaces it.
 Deleting a sheet removes its symbols and wires in one undo step. Parts with
 symbols on other sheets keep their footprints. When a part loses its last
 placed symbol, its footprint is removed immediately if it is outside the
@@ -1282,8 +1382,8 @@ removes local appearance and position overrides. A footprint body's **Edit
 silkscreen text** button opens these controls even when its text is hidden.
 To author the default for future placements, edit the definition's reference
 offset in the Footprint Editor. **Layout → Modify → Tidy Reference Text** moves
-the selected footprints' default references that cover pads, other references
-or the board edge to the first clear side of the footprint, in one undo step;
+the selected footprints' default references that cover pads, open vias, other
+references or the board edge to the first clear side of the footprint, in one undo step;
 see [Tidy reference text](pcb/tidy-reference-text.md). With two or more footprints
 selected, **Properties** offers their shared reference text settings (visibility,
 font, height, stroke width, rotation and alignment) with **Mixed** values and
@@ -1555,7 +1655,37 @@ project reopening discards obsolete completions. Desktop checks run on bounded w
 same engine checker in cooperative batches. Live MCP `pcb.check_design` waits for
 its report without blocking editor input, and fails if its source changes or its
 request expires. A headless command still returns its report directly. The card
-lists 1,000 findings at a time; `counts` and `total` always cover every finding.
+lists 1,000 findings at a time; `counts` and `total` cover every matching finding.
+
+Type an exact **Net** name (including case and any sheet qualifier). Expand **Finding
+filters** to choose **Severity** and one or more entries under **Kind**. Use **Add net** for
+additional names. **Apply filters** starts on page one. **Clear filters** restores
+all findings. Warnings indicate incomplete checks, such as a missing board outline;
+other violations are errors. The overall counts and board status include both,
+even when no findings match. **Details** shows the checked revision, rule values and
+overall breakdown. Collapse **Finding filters** to give the list more room.
+
+Active findings start expanded in groups by kind. Each heading shows the severity
+and matching count across pages. A split group repeats its heading on each page,
+for example **Clearance · Error · 3 on this page of 8 matches**. Click the heading
+or tab to it and press **Enter** or **Space** to fold or unfold that kind. **Collapse
+all** and **Expand all** affect every matching kind, even on other pages. Folding
+hides rows without changing the selection, markers, totals or separate waiver lists.
+This board view remembers folds across filters, paging and reruns; they aren't
+saved with the project.
+
+By default DRC opens on the right, or below the board in a narrow workspace.
+Drag the divider to resize it. Use **DRC position** to dock on either side or float
+the card instead. Collapse and expand the card to reclaim space without resetting
+the filters, selected row or list scroll position.
+
+**Next** (**F3**) and **Previous** (**Shift+F3**) select and frame matches just like
+a click. In a browser use **F8** and **Shift+F8**. Change **Next finding** and
+**Previous finding** under Board in the shortcut settings. The position counts
+across pages, wrapping from the last match to the first and vice versa. Stepping
+includes folded findings. Stepping and restoring a selection on rerun open the
+target group and scroll to the row. You can fold it again without losing your place.
+
 When there are more, a row above the list shows the listed range and the total, such
 as "1001–2000 of 2500 findings", with **Previous page** and **Next page** (live
 targets `board_drc:{view}:page:previous` and `:next`). The buttons are disabled at
@@ -1563,8 +1693,9 @@ the first and last page respectively and while a check runs. A
 page runs the same read-only check again for the current board and lists the requested
 part of the same finding order, continuing after the last finding of the page before it,
 so the totals stay the same and late pages need no more memory than early ones; an
-out-of-date result does not page, and **Run again** checks the edited board from its
-first page. The rows and page buttons take keyboard focus with **Tab** and activate with
+out-of-date result does not page. **Run again** keeps the filters and looks for the
+selected finding by type, objects and location, starting on the first page. If it
+has gone, review continues at a remaining match when there is one. The rows and page buttons take keyboard focus with **Tab** and activate with
 **Enter** or **Space**, and the paging row wraps in a narrow pane. `pcb.check_design`
 reads the same pages with `limit` and either `offset` or the `after` cursor (see
 [Headless MCP](automation/headless-mcp.md)).
@@ -1675,6 +1806,19 @@ These attributes change neither the plotted geometry nor the saved board. They d
 intent, not verification of connectivity. Layer exports include the actual net and pin
 names; review what you are sharing before sending files to a fabricator.
 
+In Output Setup, select **Replace Gerber net names** for a one-off ZIP from the
+displayed configuration, or call `pcb.export_fabrication` with `neutral_net_names: true`.
+The option defaults to off and is not saved in recipes. **Publish as folder…**
+is disabled while it is selected because folders use saved recipes. The manifest records
+`neutral_net_names: true` without the mapping. A separate IPC-D-356A test netlist
+still uses design names, and Output Setup warns when both options are checked. Each distinct net name on the
+board's copper is then written as `N1`, `N2`, ... in ascending order of the
+design names, compared by Unicode code point, so the same board always gives the
+same neutral names. Only the `.N` values change: empty `.N` stays empty, copper
+without `.N` stays without it, and geometry, aperture functions, `.C` and `.P` are
+identical to the design export. Reference designators and pin numbers are still
+included.
+
 For pads exported on a layer, round pads use standard circular (`C`) flashes.
 Rectangular (`R`) and obround (`O`) flashes require library-pad and placement rotations
 to each be multiples of 90° and the resolved corners to form a nondegenerate axis-aligned
@@ -1723,10 +1867,26 @@ your browser for the saved ZIP.
 To trace a whole net across schematic and PCB panes, press **Backtick** over a
 schematic wire or a visible PCB pad, track or via. In the schematic's **Net Inspector**,
 click the net name to highlight it. The schematic highlights its wires, labels and
-pins, while visible pads and routed copper on the PCB brighten in their layer colors.
+pins, while visible pads, routed copper, zone outlines and pours on the PCB brighten in their layer colors.
 With **Follow selection** enabled, the receiving pane brings an off-screen
 net into view in the chosen direction. Zoom, keyboard focus and edit selection
 stay with their panes. **Highlight only** leaves both cameras in place.
+
+To select rather than just highlight, right-click a pad, track, arc, via or zone
+edge in PCB Layout and choose **Select Connected Copper**. Like **U**, this follows
+one physically connected copper island—including copper joined through ready zone
+pours—so disconnected runs on the same net stay unselected until connected. If a
+zone's fill is split into multiple disconnected islands, **Select Connected Copper**
+on its edge refuses without changing the selection; pick a pad or route on one island,
+or highlight the net and choose **Select Whole Net**. With a net highlighted,
+right-click empty canvas and choose **Select Whole Net** to select every pad, routed run
+and zone (including unfilled zones) on that net. Either action replaces the pane's
+selection across visible layers and inspects reached pads without selecting their entire
+footprints. An isolated pad selects just that pad. Selection alone never edits the board.
+Enable **Pads** and show the pads' copper layers when the selection includes pads. If a
+target is hidden or filtered, or the selection has more than 256 pads, the previous
+selection stays in place. For larger sets, use `pcb.resolve_connectivity` to list the
+full set. Check selected zones before deleting.
 
 To see where the route changes layers, open the
 [3D Net Inspector](pcb/board-3d-view.md#net-inspector-and-opacity).

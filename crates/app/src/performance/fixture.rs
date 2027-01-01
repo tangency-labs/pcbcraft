@@ -28,10 +28,10 @@ pub(super) fn generate(recipe: &str, generator_revision: &str) -> Result<Artifac
         "channels-v1" => (64, 24, 16, 4),
         "hierarchy-v1" => (64, 4, 16, 0),
         "schematic-limits-v1" => (4096, 4, 16, 0),
-        "envelope-v1" => (super::envelope::DISCRETE_PARTS, 0, 0, 0),
+        "envelope-v1" | "envelope-pour-v1" => (super::envelope::DISCRETE_PARTS, 0, 0, 0),
         _ => {
             return Err(
-                "recipe must be reference-v1, dense-v1, capacity-v1, board-limits-v1, channels-v1, hierarchy-v1, schematic-limits-v1, bga-v1, envelope-v1, curved-outline-v1, populated-3d-v1 or populated-3d-small-v1"
+                "recipe must be reference-v1, dense-v1, capacity-v1, board-limits-v1, channels-v1, hierarchy-v1, schematic-limits-v1, bga-v1, envelope-v1, envelope-pour-v1, curved-outline-v1, populated-3d-v1, populated-3d-small-v1 or distinct-3d-v1"
                     .into(),
             );
         }
@@ -100,7 +100,8 @@ pub(super) fn generate(recipe: &str, generator_revision: &str) -> Result<Artifac
             )?;
         }
     }
-    if matches!(recipe, "bga-v1" | "envelope-v1") {
+    let envelope = matches!(recipe, "envelope-v1" | "envelope-pour-v1");
+    if recipe == "bga-v1" || envelope {
         // One 1,024-ball array at the footprint, symbol and terminal-map limits,
         // placed clear of the discrete parts, tracks and replay probes.
         super::bga::place(&mut session, None)?;
@@ -140,8 +141,20 @@ pub(super) fn generate(recipe: &str, generator_revision: &str) -> Result<Artifac
             json!({"board":board.board,"layer":layers[0],"width_nm":if (path+seed)%3==0 {400_000} else {150_000},"points":points,"layer_changes":changes,"via_diameter_nm":600_000,"via_drill_nm":300_000}),
         )?;
     }
-    if recipe == "envelope-v1" {
+    if envelope {
         super::envelope::populate_board(&mut session, board, [layers[0], layers[1]])?;
+        if recipe == "envelope-pour-v1" {
+            // A small, nonempty front-layer pour crosses the edge of the routed grid. Keep
+            // the original envelope recipe unchanged for comparisons with historical archives.
+            let nets = session.project().ok_or("missing project")?.inspect_net_registry()?;
+            let anchor = nets["nets"][0].get("anchor").ok_or("missing envelope net")?;
+            let points = [(98, 9), (102, 9), (102, 12), (98, 12)].map(|(x, y)| Point { x_nm: x * 1_000_000, y_nm: y * 1_000_000 });
+            apply(
+                &mut session,
+                pcbcraft_engine::board::zones::ADD_ZONE,
+                json!({"board":board.board,"layer":layers[0],"points":points,"target":{"kind":"derived","anchor":anchor}}),
+            )?;
+        }
     }
     if recipe == "channels-v1" {
         // Two parallel horizontal rails with attached branches bound alternating open/narrow
@@ -170,7 +183,7 @@ pub(super) fn generate(recipe: &str, generator_revision: &str) -> Result<Artifac
     }
     let project = session.snapshot().ok_or("missing fixture")?;
     let bytes = encode_packed(project)?;
-    let (trace_id, trace) = if recipe == "envelope-v1" {
+    let (trace_id, trace) = if envelope {
         (super::replay::ENVELOPE_TRACE_ID.into(), Step::envelope())
     } else {
         (super::replay::STANDARD_TRACE_ID.into(), Step::standard())

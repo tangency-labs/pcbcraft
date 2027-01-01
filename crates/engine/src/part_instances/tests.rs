@@ -9,6 +9,7 @@ use crate::{
 use serde_json::json;
 
 mod alternates;
+mod bom_parts;
 mod capacity;
 mod fields;
 mod library_fields;
@@ -770,4 +771,62 @@ fn manufacturer_selection_rejects_conflicting_pinned_dependencies() {
     );
     assert!(result.unwrap_err().to_string().contains("pinned part revision"));
     assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
+}
+
+/// Designator recovery must respect a native Part's cleared package while still recovering a compatible Part.
+#[test]
+fn designator_relink_skips_native_part_without_package() {
+    use crate::board::update::{APPLY_UPDATE, PREVIEW_UPDATE};
+
+    let mut session = fixture(true);
+    let place = |session: &mut Session, x_nm: i64, reference: &str| {
+        let mut params = placement(session, false);
+        params["x_nm"] = json!(x_nm);
+        apply(session, PLACE_PART, params);
+        let project = session.project().unwrap();
+        let (&id, part) = project.components.last_key_value().unwrap();
+        let value = part.value().to_owned();
+        let symbol = project.symbols().iter().find(|symbol| symbol.component == id).unwrap().id();
+        apply(session, crate::SET_SYMBOL_FIELDS, json!({"symbol":symbol,"reference":reference,"value":value}));
+        (id, symbol)
+    };
+    let preview = |session: &mut Session, relink| {
+        session.execute(PREVIEW_UPDATE, &json!({"expected_revision":session.revision(),"relink_by_designator":relink})).unwrap()
+            ["board_update_preview"]
+            .clone()
+    };
+    let (old_missing, old_missing_symbol) = place(&mut session, 0, "R1");
+    let (old_valid, old_valid_symbol) = place(&mut session, 10_000_000, "R2");
+    let first = preview(&mut session, false);
+    apply(&mut session, APPLY_UPDATE, json!({"plan_token":first["plan_token"]}));
+
+    for symbol in [old_missing_symbol, old_valid_symbol] {
+        apply(&mut session, crate::DELETE_SYMBOL, json!({"symbol":symbol}));
+    }
+    let (missing, _) = place(&mut session, 0, "R1");
+    let (valid, _) = place(&mut session, 10_000_000, "R2");
+    apply(&mut session, SET_PART, json!({"component":format!("component-{missing}"),"package":null}));
+
+    let report = preview(&mut session, true);
+    assert_eq!(
+        report["changes"]["components"],
+        json!([
+            {"kind":"added","component":missing},
+            {"kind":"removed","component":old_missing},
+            {"kind":"relinked","previous_part_instance":old_valid,"component":valid}
+        ])
+    );
+    assert_eq!(report["changes"]["blockers"], json!([{"kind":"missing_package","component":missing}]));
+    apply(&mut session, APPLY_UPDATE, json!({"plan_token":report["plan_token"],"exclude_changes":[report["change_choices"][1]["id"]]}));
+
+    let docs = encode_documents(session.snapshot().unwrap()).unwrap();
+    let project = decode_documents(&docs).unwrap();
+    assert!(project.components[&missing].part.as_ref().unwrap().package.is_none());
+    assert!(!project.package_assignments().contains_key(&missing));
+    assert!(project.package_assignments().contains_key(&valid));
+    let baseline = project.board.baseline.as_ref().unwrap();
+    assert!(baseline.components.contains_key(&old_missing));
+    assert!(!baseline.components.contains_key(&missing));
+    assert!(baseline.components.contains_key(&valid));
+    assert!(!baseline.components.contains_key(&old_valid));
 }

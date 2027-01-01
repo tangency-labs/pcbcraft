@@ -567,13 +567,16 @@ pub(super) struct SchematicState {
     pub(super) whole_wire_drag: bool,
     pub(super) tool: Option<Tool>,
     pub(super) wire_draft: Draft,
-    pub(super) rotate_requested: bool,
+    /// A requested quarter turn of the hovered or selected symbol, field or group.
+    pub(super) rotate_requested: Option<pcbcraft_engine::schematic::QuarterTurn>,
     /// A requested screen-axis reflection of the hovered or selected symbol.
     pub(super) mirror_requested: Option<pcbcraft_engine::schematic::MirrorAxis>,
     pub(super) edit_requested: bool,
     pub(super) text_edit: Option<crate::inline_text::Edit>,
     pub(super) datasheet_requested: bool,
     pub(super) move_requested: bool,
+    /// Enter was pressed this frame while an item followed the pointer; the canvas places it.
+    pub(super) place_requested: bool,
     /// Status-bar hint after the last click or box reached only objects the filters exclude.
     pub(super) filter_hint: Option<String>,
 }
@@ -584,6 +587,24 @@ impl SchematicState {
     /// uses the group commands.
     pub(super) fn selected_bus(&self) -> Option<crate::bus::Item> {
         self.selection.single_bus().map(crate::bus::Item::Bus).or_else(|| self.selection.single_bus_entry().map(crate::bus::Item::Entry))
+    }
+
+    /// The sheet symbol, hierarchical label or sheet pin that is the whole item selection, if
+    /// one is, so the ribbon's Move picks it up as its own Move does.
+    pub(super) fn lone_hierarchy_selection(&self) -> Option<(crate::hierarchy::Kind, u64)> {
+        use crate::hierarchy::Kind;
+        self.selection
+            .single_sheet()
+            .map(|id| (Kind::Sheet, id))
+            .or_else(|| self.selection.single_hierarchical_label().map(|id| (Kind::Label, id)))
+            .or_else(|| self.selection.single_sheet_pin().map(|id| (Kind::SheetPin, id)))
+    }
+
+    /// The sheet symbol, hierarchical label or sheet pin that Rotate and Mirror act on: the one
+    /// picked by a plain click, otherwise the one that is the whole item selection after a box or
+    /// a Ctrl/Shift click, if either.
+    pub(super) fn hierarchy_target(&self) -> Option<(crate::hierarchy::Kind, u64)> {
+        self.selected_hierarchy.or_else(|| self.lone_hierarchy_selection())
     }
 }
 
@@ -1013,6 +1034,7 @@ pub(super) struct BoardState {
     pub(super) properties_menu: Option<(ViewInput, crate::board_canvas::PropertiesTarget)>,
     /// The track, arc, via or footprint the context menu was opened on, for Select matching.
     pub(super) matching_menu: Option<(ViewInput, String)>,
+    pub(super) connectivity_menu: Option<(ViewInput, pcbcraft_engine::board::connectivity_selection::Target)>,
     /// The net under the last right click, offered by the context menu's ratsnest rows.
     pub(super) ratsnest_menu: Option<(ViewInput, crate::board_canvas::RatsnestTarget)>,
     /// The pad or via under the last right click, for the context menu's test point rows.
@@ -1104,11 +1126,13 @@ impl BoardState {
         {
             return Ok(cache.connectivity.clone());
         }
-        let pcbcraft_engine::board::track::CopperPresentation { copper, names, net_memberships, net_ids, pad_nets, .. } =
-            board.copper_presentation(include_ids)?;
+        let presentation = board.copper_presentation(include_ids)?;
+        let zone_nets = board.zones().iter().filter_map(|zone| Some((zone.net, presentation.zone_membership(zone.net)?))).collect();
+        let pcbcraft_engine::board::track::CopperPresentation { copper, names, net_memberships, net_ids, pad_nets, .. } = presentation;
         let connectivity = Arc::new(crate::board_appearance::Connectivity {
             copper,
             nets: names,
+            zone_nets,
             net_memberships,
             net_ids,
             pad_nets,
@@ -2042,6 +2066,7 @@ impl EditorView {
             || board.tracks.has_pending_edit()
             || board.dimension.first_name().is_some()
             || self.panels.iter().any(pcbcraft_chrome::workspace::panels::Panel::is_dragging)
+            || board.drc.panel.is_dragging()
             || self.library.as_ref().is_some_and(crate::library_workspace::State::is_resizing)
             || self.schematic.clipboard.active()
             || self.schematic.text_edit.is_some()
@@ -2086,12 +2111,13 @@ impl EditorView {
         self.schematic.tool = None;
         self.schematic.wire_draft = Draft::default();
         self.schematic.preview_cache.clear();
-        self.schematic.rotate_requested = false;
+        self.schematic.rotate_requested = None;
         self.schematic.mirror_requested = None;
         self.schematic.edit_requested = false;
         self.schematic.text_edit = None;
         self.schematic.datasheet_requested = false;
         self.schematic.move_requested = false;
+        self.schematic.place_requested = false;
     }
 
     /// Invalidate captured input and stop wheel animation on focus or host transitions,
@@ -2105,12 +2131,15 @@ impl EditorView {
         for panel in &mut self.panels {
             panel.cancel_drag();
         }
+        self.board.drc.panel.cancel_drag();
         if let Some(library) = &mut self.library {
             library.cancel_resize();
         }
         // A filter, workspace or document change makes the last gesture's hint stale.
         self.schematic.filter_hint = None;
         self.board.filter_hint = None;
+        // A Draw wire press this pane has not consumed must not fire when it regains focus.
+        self.schematic.wire_draft.click_requested = None;
         self.input_epoch += 1;
     }
 

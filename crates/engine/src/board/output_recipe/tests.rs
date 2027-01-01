@@ -348,7 +348,7 @@ fn recipe_refuses_native_project_overflow_without_publishing() {
     for execute in [true, false] {
         let error =
             if execute { session.execute(SET_OUTPUT_RECIPE, &request).unwrap_err() } else { session.apply(SET_OUTPUT_RECIPE, &request).unwrap_err() };
-        assert!(matches!(&error, CommandError::InvalidParams(reason) if reason.contains("encoded document exceeds its size limit")), "{error:?}");
+        assert!(matches!(&error, CommandError::InvalidParams(reason) if crate::limits::reports_document_overflow(reason)), "{error:?}");
         assert!(Arc::ptr_eq(&session.snapshot().unwrap(), &before));
         assert_eq!(session.revision(), revision);
         assert_eq!((session.undo.len(), session.redo.len()), history);

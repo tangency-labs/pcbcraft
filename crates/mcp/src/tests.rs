@@ -1,5 +1,6 @@
 #[cfg(not(target_arch = "wasm32"))]
 mod arcs;
+mod stack_exchange;
 
 use std::io::Cursor;
 
@@ -17,6 +18,7 @@ mod library_updates;
 mod pin_contacts;
 #[cfg(not(target_arch = "wasm32"))]
 mod preroute;
+mod skills;
 
 use pcbcraft_engine::{CONNECT_PINS, PLACE_RESISTOR, PLACE_SYMBOL, Session};
 use serde_json::{Value, json};
@@ -611,7 +613,18 @@ fn erc_run_and_report_are_shared_with_mcp() {
     assert_eq!(ran["erc_report"]["rules"][6]["rule"], "voltage_rating");
     assert_eq!(ran["erc_report"]["rules"][7]["rule"], "capacitor_polarity");
     crate::backend::call_session(&mut s, "engine.execute", &json!({"command":"project.rename","params":{"name":"Changed"},"inspect":false})).unwrap();
-    assert_eq!(call(&mut s, erc::REPORT), json!({"revision":s.revision(),"status":"stale","report_revision":revision,"rerun":erc::RUN}));
+    assert_eq!(
+        call(&mut s, erc::REPORT),
+        json!({
+            "revision": s.revision(),
+            "status": "stale",
+            "report_revision": revision,
+            "strict": false,
+            "severities": {"lone_global_label": "ignore"},
+            "rerun": erc::RUN,
+            "rerun_params": {"strict": false, "severities": {"lone_global_label": "ignore"}},
+        })
+    );
 }
 
 /// Hierarchy pairing findings are returned through the shared `schematic.run_erc` and
@@ -650,6 +663,55 @@ fn erc_commands_report_hierarchy_pairing_findings_through_mcp() {
     assert_eq!(finding["name"], "EN");
     assert_eq!(finding["child"]["sheet"]["path"], "Power");
     assert!(finding.get("parent").is_none());
+}
+
+/// Multiple-net-names findings (`SDA` wired to `I2C_DATA`) are returned through `schematic.run_erc`
+/// and `schematic.erc_report` with both names, both anchor positions, resolved display name
+/// `I2C_DATA`, and `resolution: "bytewise_smallest_name"`, without editing the project.
+#[test]
+fn erc_commands_report_multiple_net_names_resolution_through_mcp() {
+    use pcbcraft_engine::{CONNECT_PINS, PLACE_SYMBOL, erc, net_labels};
+
+    let mut s = Session::default();
+    s.apply("project.new", &json!({"create_board": false})).unwrap();
+    for x_nm in [0, 20 * 1_270_000] {
+        s.apply(PLACE_SYMBOL, &json!({"definition": "resistor", "x_nm": x_nm, "y_nm": 0, "expected_revision": s.revision()})).unwrap();
+    }
+    let symbols = s.project().unwrap().symbols();
+    let (left, right) = (symbols[0].id(), symbols[1].id());
+    let (left_at, right_at) = (symbols[0].pins()[1], symbols[1].pins()[0]);
+    s.apply(
+        CONNECT_PINS,
+        &json!({"from": {"symbol": left, "terminal": "2"}, "to": {"symbol": right, "terminal": "1"}, "expected_revision": s.revision()}),
+    )
+    .unwrap();
+    for (name, at) in [("SDA", left_at), ("I2C_DATA", right_at)] {
+        s.apply(net_labels::ADD, &json!({"name": name, "style": "local", "x_nm": at.x_nm, "y_nm": at.y_nm, "expected_revision": s.revision()}))
+            .unwrap();
+    }
+
+    let call = |s: &mut Session, command: &str| {
+        crate::backend::call_session(s, "engine.execute", &json!({"command": command, "params": {}, "inspect": false})).unwrap()
+    };
+    let before = s.snapshot().unwrap();
+    let revision = s.revision();
+    let ran = call(&mut s, erc::RUN);
+    assert_eq!(s.revision(), revision);
+    assert!(std::sync::Arc::ptr_eq(&before, &s.snapshot().unwrap()));
+    assert_eq!(call(&mut s, erc::REPORT), ran);
+    let rule = ran["erc_report"]["rules"].as_array().unwrap().iter().find(|entry| entry["rule"] == "multiple_net_names").unwrap();
+    assert_eq!(rule["total_findings"], 1);
+    let finding = &rule["result"]["multiple_net_names_check"]["findings"][0];
+    assert_eq!(finding["severity"], "warning");
+    assert_eq!(finding["net_name"], "I2C_DATA");
+    assert_eq!(finding["resolution"], "bytewise_smallest_name");
+    assert_eq!(finding["names"], json!(["I2C_DATA", "SDA"]));
+    let anchors = finding["anchors"].as_array().unwrap();
+    assert_eq!(anchors.len(), 2);
+    assert_eq!(anchors[0]["name"], "I2C_DATA");
+    assert_eq!(anchors[0]["at"], json!({"x_nm": right_at.x_nm, "y_nm": right_at.y_nm}));
+    assert_eq!(anchors[1]["name"], "SDA");
+    assert_eq!(anchors[1]["at"], json!({"x_nm": left_at.x_nm, "y_nm": left_at.y_nm}));
 }
 
 /// `schematic.power_tree` returns deterministic byte-identical JSON through MCP matching
@@ -848,6 +910,73 @@ fn mcp_project_replacement_discards_previous_erc_report() {
 
     exec(&mut s, kicad_import::IMPORT, json!({"name":"Imported","text":MINIMAL_KICAD_SCH}));
     assert_eq!(exec(&mut s, erc::REPORT, json!({})), json!({"revision":s.revision(),"status":"not_run","rerun":erc::RUN}));
+}
+
+/// MCP keeps case-folded names distinct from exact local/global matches on different sheets.
+#[test]
+fn erc_label_name_findings_are_visible_without_mcp_inspection() {
+    use pcbcraft_engine::{erc, net_labels, schematic::GRID_NM, sheets::CREATE_SHEET};
+    let mut s = Session::default();
+    s.apply("project.new", &json!({})).unwrap();
+    s.apply(CREATE_SHEET, &json!({"name":"Second","expected_revision":s.revision()})).unwrap();
+    let sheets = s.project().unwrap().sheets().map(|sheet| sheet.target.id()).collect::<Vec<_>>();
+    for (sheet, name, style, x) in [(sheets[0], "É/N", "local", 0), (sheets[1], "é/n", "global", 0), (sheets[1], "É/N", "global", 10 * GRID_NM)] {
+        s.apply(net_labels::ADD, &json!({"sheet":sheet,"name":name,"style":style,"x_nm":x,"y_nm":0,"expected_revision":s.revision()})).unwrap();
+    }
+    let before = s.snapshot().unwrap();
+    let revision = s.revision();
+    let inspected = s.inspect();
+    let call = |s: &mut Session, command: &str| {
+        crate::backend::call_session(s, "engine.execute", &json!({"command":command,"params":{},"inspect":false})).unwrap()
+    };
+    let ran = call(&mut s, erc::RUN);
+    let rule = ran["erc_report"]["rules"].as_array().unwrap().iter().find(|entry| entry["rule"] == "label_names").unwrap();
+    let report = &rule["result"]["label_names"];
+    assert_eq!(report["total_findings"], 2);
+    let findings = report["findings"].as_array().unwrap();
+    assert_eq!(findings.len(), 2);
+    assert_eq!(findings[0]["key"], "case_only_names/%C3%A9%2Fn");
+    assert_eq!(findings[0]["total_names"], 2);
+    assert_eq!(findings[1]["key"], "local_global_same_name/%C3%89%2FN");
+    assert_eq!(findings[1]["total_names"], 1);
+    let placements = &findings[1]["names"][0]["placements"];
+    assert_eq!(placements[0]["source"], "local");
+    assert_eq!(placements[1]["source"], "global");
+    assert_ne!(placements[0]["sheet"], placements[1]["sheet"]);
+    assert_eq!(call(&mut s, erc::REPORT), ran);
+    assert_eq!(call(&mut s, erc::RUN), ran);
+    assert!(std::sync::Arc::ptr_eq(&before, &s.snapshot().unwrap()));
+    assert_eq!(s.revision(), revision);
+    assert_eq!(s.inspect(), inspected, "no undo step or other session-visible change");
+}
+
+/// MCP can raise lone global label severity without inspection, then read the same report;
+/// the shared engine rejects an array instead of the advertised severity object.
+#[test]
+fn erc_lone_global_label_severity_is_shared_with_mcp() {
+    use pcbcraft_engine::{erc, net_labels};
+    let mut s = Session::default();
+    s.apply("project.new", &json!({})).unwrap();
+    let sheet = s.project().unwrap().sheet_target().id();
+    s.apply(net_labels::ADD, &json!({"sheet":sheet,"name":"SPARE","style":"global","x_nm":0,"y_nm":0,"expected_revision":s.revision()})).unwrap();
+    let snapshot = s.snapshot().unwrap();
+    let revision = s.revision();
+    let inspected = s.inspect();
+    let call = |s: &mut Session, command, params| {
+        crate::backend::call_session(s, "engine.execute", &json!({"command":command,"params":params,"inspect":false}))
+    };
+    let ran = call(&mut s, erc::RUN, json!({"severities":{"lone_global_label":"warning"}})).unwrap();
+    let rule = ran["erc_report"]["rules"].as_array().unwrap().iter().find(|entry| entry["rule"] == "label_names").unwrap();
+    let level = &rule["result"]["label_names"]["findings"][0];
+    assert_eq!(level["key"], "lone_global_label/SPARE");
+    assert_eq!(level["severity"], "warning");
+    assert_eq!(call(&mut s, erc::REPORT, json!({})).unwrap(), ran);
+    let refused = call(&mut s, erc::RUN, json!({"severities":["warning"]})).unwrap_err();
+    assert!(refused.message().contains("`severities` must map lone_global_label to ignore, warning or error"));
+    assert_eq!(call(&mut s, erc::REPORT, json!({})).unwrap(), ran);
+    assert!(std::sync::Arc::ptr_eq(&snapshot, &s.snapshot().unwrap()));
+    assert_eq!(s.revision(), revision);
+    assert_eq!(s.inspect(), inspected, "MCP has not added an Undo step");
 }
 
 /// The same public command accepts wire-end identity and returns termination findings even
@@ -1401,7 +1530,7 @@ fn reviewed_board_updates_share_headless_and_live_authority_rules() {
         Backend,
         live::{Editor, call_editor},
     };
-    use pcbcraft_engine::{APPLY_UPDATE, ASSIGN_FOOTPRINT, PREVIEW_UPDATE};
+    use pcbcraft_engine::{APPLY_UPDATE, ASSIGN_FOOTPRINT, DELETE_SYMBOL, INITIALIZE_UPDATE_BASELINE, PREVIEW_UPDATE, SET_SYMBOL_FIELDS};
     struct OpenEditor {
         session: Session,
         blocked: bool,
@@ -1425,10 +1554,29 @@ fn reviewed_board_updates_share_headless_and_live_authority_rules() {
     }
     let mut setup = Session::default();
     setup.apply("project.new", &json!({"create_board":true})).unwrap();
-    setup.apply(PLACE_RESISTOR, &json!({"x_nm":0,"y_nm":0,"expected_revision":setup.revision()})).unwrap();
-    let component = setup.inspect()["project"]["components"][0]["id"].clone();
+    let connect = |setup: &mut Session| {
+        let symbols = setup.project().unwrap().symbols();
+        let (a, b) = (symbols[0].id(), symbols[1].id());
+        setup
+            .apply(CONNECT_PINS, &json!({"from":{"symbol":a,"terminal":"1"},"to":{"symbol":b,"terminal":"1"},"expected_revision":setup.revision()}))
+            .unwrap();
+    };
     let definition = setup.project().unwrap().footprint_catalog().into_iter().find(|definition| definition.id == "resistor-0402").unwrap();
-    setup.apply(ASSIGN_FOOTPRINT, &json!({"component":component,"library":definition.library,"definition":definition.id,"definition_revision":definition.revision,"mapping":{"1":"1","2":"2"},"expected_revision":setup.revision()})).unwrap();
+    for x_nm in [0, 10_000_000] {
+        setup.apply(PLACE_RESISTOR, &json!({"x_nm":x_nm,"y_nm":0,"expected_revision":setup.revision()})).unwrap();
+        let component = setup.project().unwrap().components().last().unwrap().id();
+        setup.apply(ASSIGN_FOOTPRINT, &json!({"component":component,"library":definition.library,"definition":definition.id,"definition_revision":definition.revision,"mapping":{"1":"1","2":"2"},"expected_revision":setup.revision()})).unwrap();
+    }
+    connect(&mut setup);
+    setup.apply(INITIALIZE_UPDATE_BASELINE, &json!({"expected_revision":setup.revision()})).unwrap();
+    for (x_nm, reference) in [(0, "R1"), (10_000_000, "R2")] {
+        let old = setup.project().unwrap().symbols()[0].id();
+        setup.apply(DELETE_SYMBOL, &json!({"symbol":old,"expected_revision":setup.revision()})).unwrap();
+        setup.apply(PLACE_RESISTOR, &json!({"x_nm":x_nm,"y_nm":0,"expected_revision":setup.revision()})).unwrap();
+        let new = setup.project().unwrap().symbols()[1].id();
+        setup.apply(SET_SYMBOL_FIELDS, &json!({"symbol":new,"reference":reference,"value":"1k","expected_revision":setup.revision()})).unwrap();
+    }
+    connect(&mut setup);
     let snapshot = setup.snapshot().unwrap();
     let mut headless = Headless::with_project(snapshot.clone());
     let mut session = Session::default();
@@ -1437,9 +1585,15 @@ fn reviewed_board_updates_share_headless_and_live_authority_rules() {
     let before = headless.call("project.inspect", json!({})).unwrap();
     let revision = before["revision"].clone();
     assert_eq!(editor.session.revision(), revision.as_u64().unwrap());
-    let params = json!({"command":PREVIEW_UPDATE,"params":{"expected_revision":revision},"inspect":false});
+    let params = json!({"command":PREVIEW_UPDATE,"params":{"expected_revision":revision,"relink_by_designator":true},"inspect":false});
     let headless_report = headless.call("engine.execute", params.clone()).unwrap()["board_update_preview"].clone();
     let live_report = call_editor(&mut editor, &json!({"method":"engine.execute","params":params})).unwrap()["board_update_preview"].clone();
+    assert_eq!(headless_report["changes"]["components"].as_array().unwrap().len(), 2);
+    assert_eq!(headless_report["changes"]["components"][0]["kind"], "relinked");
+    assert_eq!(headless_report["changes"]["components"][1]["kind"], "relinked");
+    let rename = &headless_report["change_choices"][2]["id"];
+    assert!(rename.is_number());
+    assert_eq!(rename, &headless_report["change_choices"][3]["id"]);
     assert_eq!(headless_report["changes"], live_report["changes"]);
     assert_eq!(headless_report["change_choices"], live_report["change_choices"]);
     assert_eq!(headless_report["source"]["content_digest"], live_report["source"]["content_digest"]);
@@ -1448,21 +1602,29 @@ fn reviewed_board_updates_share_headless_and_live_authority_rules() {
     let foreign = json!({"method":"engine.execute","params":{"command":APPLY_UPDATE,"params":{"plan_token":headless_report["plan_token"],"expected_revision":revision}}});
     assert!(call_editor(&mut editor, &foreign).is_err());
     let own = json!({"method":"engine.execute","params":{"command":APPLY_UPDATE,"params":{
-        "plan_token":live_report["plan_token"],"expected_revision":revision,"exclude_changes":[]}}});
+        "plan_token":live_report["plan_token"],"expected_revision":revision,"exclude_changes":[rename]}}});
     editor.blocked = true;
     assert!(call_editor(&mut editor, &own).unwrap_err().message().contains("dialog"));
     editor.blocked = false;
     let adopted = call_editor(&mut editor, &own).unwrap();
-    assert_eq!(adopted["project"]["board"]["accepted_baseline"]["component_count"], 1);
+    assert_eq!(adopted["project"]["board"]["accepted_baseline"]["component_count"], 2);
     assert!(adopted["board_update_preview"].is_null());
     let adopted = headless
         .call(
             "engine.execute",
             json!({"command":APPLY_UPDATE,"params":{
-            "plan_token":headless_report["plan_token"],"expected_revision":revision,"exclude_changes":[]}}),
+            "plan_token":headless_report["plan_token"],"expected_revision":revision,"exclude_changes":[rename]}}),
         )
         .unwrap();
-    assert_eq!(adopted["project"]["board"]["accepted_baseline"]["component_count"], 1);
+    assert_eq!(adopted["project"]["board"]["accepted_baseline"]["component_count"], 2);
+    let params = json!({"command":PREVIEW_UPDATE,"params":{"expected_revision":adopted["revision"]},"inspect":false});
+    let residual = headless.call("engine.execute", params.clone()).unwrap();
+    let live = call_editor(&mut editor, &json!({"method":"engine.execute","params":params})).unwrap();
+    let changes = &residual["board_update_preview"]["changes"];
+    assert_eq!(changes, &live["board_update_preview"]["changes"]);
+    assert_eq!(changes["components"], json!([]));
+    assert_eq!(changes["removed_nets"], headless_report["changes"]["removed_nets"]);
+    assert_eq!(changes["added_nets"], headless_report["changes"]["added_nets"]);
     assert!(
         headless
             .call(
@@ -1471,6 +1633,37 @@ fn reviewed_board_updates_share_headless_and_live_authority_rules() {
             )
             .is_err()
     );
+}
+
+/// A configured board requires identical removal confirmation through MCP and the native review.
+#[test]
+fn removal_confirmation_matches_the_native_review() {
+    use crate::Backend;
+    let mut setup = Session::default();
+    setup.apply("project.new", &json!({"create_board":true})).unwrap();
+    setup.apply(PLACE_RESISTOR, &json!({"x_nm":0,"y_nm":0,"expected_revision":setup.revision()})).unwrap();
+    let component = setup.project().unwrap().components().next().unwrap().id();
+    let definition = setup.project().unwrap().footprint_catalog().into_iter().find(|definition| definition.id == "resistor-0402").unwrap();
+    setup.apply(pcbcraft_engine::ASSIGN_FOOTPRINT, &json!({"component":component,"library":definition.library,"definition":definition.id,"definition_revision":definition.revision,"mapping":{"1":"1","2":"2"},"expected_revision":setup.revision()})).unwrap();
+    setup.apply(pcbcraft_engine::INITIALIZE_UPDATE_BASELINE, &json!({"expected_revision":setup.revision()})).unwrap();
+    let symbol = setup.project().unwrap().symbols()[0].id();
+    setup.apply(pcbcraft_engine::DELETE_SYMBOL, &json!({"symbol":symbol,"expected_revision":setup.revision()})).unwrap();
+    let mut headless = Headless::with_project(setup.snapshot().unwrap());
+    let revision = headless.call("project.inspect", json!({})).unwrap()["revision"].clone();
+    headless.call("engine.execute", json!({"command":"pcb.set_removal_limit","params":{"limit":0,"expected_revision":revision}})).unwrap();
+    setup.apply(pcbcraft_engine::SET_REMOVAL_LIMIT, &json!({"limit":0,"expected_revision":setup.revision()})).unwrap();
+    setup.apply(pcbcraft_engine::PREVIEW_UPDATE, &json!({"expected_revision":setup.revision()})).unwrap();
+    let native = setup.cached_board_update().unwrap();
+    let revision = headless.call("project.inspect", json!({})).unwrap()["revision"].clone();
+    let result = headless.call("engine.execute", json!({"command":"pcb.preview_update","params":{"expected_revision":revision}})).unwrap();
+    let report = &result["board_update_preview"];
+    assert_eq!(report["removal_safety"], json!(native.removal_safety));
+    assert_eq!(report["removal_safety"]["parts"][0]["part_id"], component);
+    assert_eq!(report["removal_safety"]["parts"][0]["reference"], "R1");
+    let mut apply = json!({"command":"pcb.apply_update","params":{"expected_revision":revision,"plan_token":report["plan_token"]}});
+    assert!(headless.call("engine.execute", apply.clone()).unwrap_err().message().contains("confirm_removals"));
+    apply["params"]["confirm_removals"] = json!(true);
+    headless.call("engine.execute", apply).unwrap();
 }
 
 /// Headless clients discover Board Outline layers and create/update/delete their graphics through
@@ -1954,7 +2147,9 @@ fn native_source_search_and_placement_share_the_mcp_session() {
         }}),
     );
     assert_ne!(placed["isError"], true, "{placed}");
-    let placed = body(&placed);
+    let mut placed = body(&placed);
+    let symbol = placed.as_object_mut().unwrap().remove("symbol_id").unwrap();
+    assert_eq!(placed["project"]["sheets"][0]["schematic"]["symbols"][0]["id"], symbol);
     assert_ne!(call(&mut s, "execute", json!({"command":"library.remove_source","params":{"source":"workshop-source"}}))["isError"], true);
     assert_eq!(body(&call(&mut s, "inspect_project", json!({}))), placed);
 }
@@ -2401,7 +2596,8 @@ fn discovery_reports_the_api_version_and_catalog_revision() {
     let revision = catalog_revision(commands.as_array().unwrap());
     assert_eq!(
         about,
-        json!({"command_api_version": COMMAND_API_VERSION, "catalog_revision": revision, "capabilities": CAPABILITIES, "scope":"edit"})
+        json!({"command_api_version": COMMAND_API_VERSION, "catalog_revision": revision, "capabilities": CAPABILITIES, "scope":"edit",
+               "skill_reference": [{"skill":"pcbcraft-schematic"}]})
     );
     assert!(about["capabilities"].as_array().unwrap().contains(&json!("command_api")));
     let filtered = call(&mut s, "list_commands", json!({"filter": "undo"}));
@@ -2749,6 +2945,15 @@ fn library_check_is_read_only_and_matches_engine_report() {
         assert_eq!(report["findings"][0]["subject"]["source"]["kind"], "draft");
         assert_eq!(report["blocks_publish"], false);
     }
+    // Explicitly select one ordinary surface pad to exercise paste options on a draft
+    // without relying on the largest-pad heuristic or a particular bundled footprint.
+    let paste_params = json!({"documents":{},"item":item,"paste":{"exposed_pads":{(item.id.clone()):["1"]}},
+        "stage":"publish","severity":{"paste.pad.coverage":"error"}});
+    let direct = editor.execute(check::CHECK, &paste_params).unwrap();
+    assert_eq!(direct["totals"]["paste.pad.coverage"], 1);
+    assert_eq!(direct["blocks_publish"], true);
+    let result = call(&mut s, "execute", json!({"command":check::CHECK,"params":paste_params}));
+    assert_eq!(body(&result), direct);
     assert_eq!(body(&call(&mut s, "inspect_project", json!({}))), before);
 }
 
@@ -3417,6 +3622,129 @@ fn zone_and_drawing_creation_return_ids_live_and_headless() {
         }
         let undone = call("project.inspect", json!({}));
         assert!(ids(&undone, "zones").is_empty() && ids(&undone, "drawings").is_empty(), "{undone}");
+    }
+}
+
+/// `schematic.create_sheet` returns `sheet_id` and `sheet_symbol_id`, and
+/// `schematic.add_hierarchical_label`, `schematic.place_text` and `schematic.place_symbol` return
+/// `label_id`, `text_id` and `symbol_id`, through both the live editor and headless MCP, with or
+/// without inspection. The IDs name the objects that inspection shows and address them in the
+/// next command; a later reply does not repeat them. `schematic.place_resistor` and the text and
+/// label edits that share those handlers gain no ID.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn schematic_creation_returns_ids_live_and_headless() {
+    use crate::{
+        Backend, Failure,
+        live::{Editor, call_editor},
+    };
+    use pcbcraft_engine::{DELETE_SYMBOL, hierarchy, sheet_text};
+
+    struct OpenEditor(Session);
+    impl Editor for OpenEditor {
+        fn session(&mut self) -> &mut Session {
+            &mut self.0
+        }
+        fn refusal(&self, _command: &str) -> Option<String> {
+            None
+        }
+        fn window_commands(&self) -> Vec<Value> {
+            Vec::new()
+        }
+        fn inspect(&self) -> Value {
+            Value::Null
+        }
+        fn run_window_command(&mut self, _id: &str, _params: &Value) -> Result<(), Failure> {
+            Err("not a window command".into())
+        }
+    }
+
+    let mut setup = Session::default();
+    setup.apply("project.new", &json!({})).unwrap();
+    let snapshot = setup.snapshot().unwrap();
+    let mut headless = Headless::with_project(snapshot.clone());
+    let mut live = OpenEditor(Session::default());
+    live.0.open_snapshot(snapshot);
+    /// One MCP backend: a method and its params in, the successful result out.
+    type Call<'a> = &'a mut dyn FnMut(&str, Value) -> Value;
+    let backends: [Call; 2] = [&mut |method, params| headless.call(method, params).unwrap(), &mut |method, params| {
+        call_editor(&mut live, &json!({"method":method,"params":params})).unwrap()
+    }];
+    for call in backends {
+        let root = call("project.inspect", json!({}))["project"]["sheets"][0]["id"].clone();
+        let mut execute = |command: &str, mut params: Value, inspect: bool| {
+            params["expected_revision"] = call("project.inspect", json!({}))["revision"].clone();
+            let reply = call("engine.execute", json!({"command":command,"params":params,"inspect":inspect}));
+            (reply, call("project.inspect", json!({})))
+        };
+        // The fields a reply adds beyond a plain inspection, after checking that it reports the
+        // same revision. An inspected reply carries every inspection field as well.
+        let added = |reply: &Value, inspection: &Value| -> Vec<String> {
+            assert_eq!(reply["revision"], inspection["revision"]);
+            let mut keys: Vec<String> = reply.as_object().unwrap().keys().filter(|key| inspection.get(key.as_str()).is_none()).cloned().collect();
+            keys.sort();
+            keys
+        };
+        let sheet_of = |inspection: &Value, id: &Value| -> Value {
+            inspection["project"]["sheets"].as_array().unwrap().iter().find(|sheet| sheet["id"] == *id).unwrap()["schematic"].clone()
+        };
+        let item = |schematic: &Value, key: &str, id: &Value| -> Value {
+            schematic[key].as_array().into_iter().flatten().find(|item| item["id"] == *id).cloned().unwrap_or(Value::Null)
+        };
+        for inspect in [false, true] {
+            let name = format!("Child {inspect}");
+            let (sheet, after) = execute(hierarchy::CREATE_CHILD, json!({"sheet":root,"name":name,"x_nm":0,"y_nm":0}), inspect);
+            assert_eq!(added(&sheet, &after), ["sheet_id", "sheet_symbol_id"], "create_sheet, inspect: {inspect}");
+            let block = item(&sheet_of(&after, &root), "sheet_symbols", &sheet["sheet_symbol_id"]);
+            assert_eq!(block["child"], sheet["sheet_id"], "inspect: {inspect}");
+            // The child of the earlier pass still exists, so the name tells this pass's pair from it.
+            let created = after["project"]["sheets"].as_array().unwrap().iter().find(|record| record["id"] == sheet["sheet_id"]).unwrap();
+            assert_eq!((&created["name"], &block["name"]), (&json!(name), &json!(name)), "inspect: {inspect}");
+
+            let (label, after) =
+                execute(hierarchy::ADD_LABEL, json!({"sheet":sheet["sheet_id"],"name":"IN","direction":"input","x_nm":0,"y_nm":0}), inspect);
+            assert_eq!(added(&label, &after), ["label_id"], "add_hierarchical_label, inspect: {inspect}");
+            assert_eq!(item(&sheet_of(&after, &sheet["sheet_id"]), "hierarchical_labels", &label["label_id"])["name"], "IN", "inspect: {inspect}");
+
+            let (text, after) = execute(sheet_text::ADD, json!({"sheet":root,"text":"hello","x_nm":0,"y_nm":50_000_000}), inspect);
+            assert_eq!(added(&text, &after), ["text_id"], "place_text, inspect: {inspect}");
+            assert_eq!(item(&sheet_of(&after, &root), "texts", &text["text_id"])["text"], "hello", "inspect: {inspect}");
+
+            let at = json!({"sheet":root,"definition":"resistor","x_nm":50_800_000,"y_nm":50_800_000});
+            let (symbol, after) = execute(PLACE_SYMBOL, at, inspect);
+            assert_eq!(added(&symbol, &after), ["symbol_id"], "place_symbol, inspect: {inspect}");
+            assert_eq!(item(&sheet_of(&after, &root), "symbols", &symbol["symbol_id"])["kind"], "resistor", "inspect: {inspect}");
+
+            // A resistor placement and edits through the same handlers keep their earlier replies.
+            for (command, params) in [
+                (PLACE_RESISTOR, json!({"sheet":root,"x_nm":76_200_000,"y_nm":50_800_000})),
+                (sheet_text::SET, json!({"sheet":root,"id":text["text_id"],"text":"edited","x_nm":0,"y_nm":50_000_000})),
+                (
+                    hierarchy::EDIT_LABEL,
+                    json!({"sheet":sheet["sheet_id"],"id":label["label_id"],"name":"OUT","direction":"output","x_nm":0,"y_nm":0}),
+                ),
+            ] {
+                let (reply, after) = execute(command, params, inspect);
+                assert!(added(&reply, &after).is_empty(), "{command}, inspect: {inspect}");
+            }
+            // The IDs address the objects in the next command, and a later reply does not repeat them.
+            let mut after = after;
+            for (command, params) in [
+                (hierarchy::MOVE_SHEET, json!({"sheet":root,"id":sheet["sheet_symbol_id"],"x_nm":25_400_000,"y_nm":0})),
+                (hierarchy::DELETE_LABEL, json!({"sheet":sheet["sheet_id"],"id":label["label_id"]})),
+                (sheet_text::DELETE, json!({"sheet":root,"id":text["text_id"]})),
+                (DELETE_SYMBOL, json!({"sheet":root,"symbol":symbol["symbol_id"]})),
+            ] {
+                let (reply, inspection) = execute(command, params, inspect);
+                assert!(added(&reply, &inspection).is_empty(), "{command}, inspect: {inspect}");
+                after = inspection;
+            }
+            let parent = sheet_of(&after, &root);
+            assert_eq!(item(&parent, "sheet_symbols", &sheet["sheet_symbol_id"])["at"], json!({"x_nm":25_400_000,"y_nm":0}));
+            assert_eq!(item(&sheet_of(&after, &sheet["sheet_id"]), "hierarchical_labels", &label["label_id"]), Value::Null);
+            assert_eq!(item(&parent, "texts", &text["text_id"]), Value::Null);
+            assert_eq!(item(&parent, "symbols", &symbol["symbol_id"]), Value::Null);
+        }
     }
 }
 
@@ -4309,6 +4637,7 @@ fn a_restarted_session_keeps_its_pending_reviews_until_an_inspection() {
     let publish = |port: u16, token: &str| std::fs::write(&file, json!({"port": port, "token": token}).to_string()).unwrap();
     let previews = [
         pcbcraft_engine::PREVIEW_BOARD_SETUP,
+        pcbcraft_engine::PREVIEW_STACKUP_IPC2581,
         pcbcraft_engine::PREVIEW_UPDATE,
         pcbcraft_engine::annotation::PREVIEW,
         pcbcraft_engine::library::sources::PREVIEW_ADOPTION,
@@ -4686,6 +5015,53 @@ fn design_check_report_survives_suppressed_project_inspection() {
     assert_eq!(body(&call(&mut server, "inspect_project", json!({}))), before);
 }
 
+/// Filters survive lean MCP responses, and malformed arrays fail before checking.
+/// Native jobs return the same v1 or v2 report as a blocking check.
+#[test]
+fn design_check_filters_are_available_through_mcp() {
+    let mut server = server();
+    let created = body(&call(&mut server, "execute", json!({"command":"project.new","params":{"create_board":true}})));
+    let run = |server: &mut _, params| call(server, "execute", json!({"command":pcbcraft_engine::CHECK_DESIGN,"params":params,"inspect":false}));
+    let filter = json!({"severities":["error"],"kinds":["clearance"],"nets":["N1"]});
+    let response = body(&run(&mut server, filter.clone()));
+    assert_eq!(response["revision"], created["revision"]);
+    assert_eq!(response["design_check"]["filter"], filter);
+    assert_eq!(response["design_check"]["total"], 0);
+    // An empty board has neither copper nor a drawn outline to check.
+    let unfiltered = body(&run(&mut server, json!({})));
+    assert_eq!(unfiltered["design_check"]["total"], 0);
+    assert!(unfiltered["design_check"].get("filter").is_none());
+    assert!(unfiltered["design_check"].get("overall").is_none());
+    let unrestricted = body(&run(&mut server, json!({"nets":[]})));
+    assert_eq!(response["design_check"]["overall"], unrestricted["design_check"]["overall"]);
+    #[cfg(not(target_arch = "wasm32"))]
+    for (params, expected) in [(json!({}), &unfiltered), (json!({"nets":[]}), &unrestricted), (filter, &response)] {
+        let tool = crate::design_check::METHOD;
+        let start = body(&call(&mut server, tool, json!({"action":"start","params":params})));
+        let mut done = Value::Null;
+        for _ in 0..32 {
+            done = body(&call(&mut server, tool, json!({"action":"poll","job":start["job"]})));
+            if done["state"] == "completed" {
+                break;
+            }
+        }
+        assert_eq!(done["state"], "completed");
+        assert_eq!(done["design_check"], expected["design_check"]);
+    }
+    assert_eq!(response["design_check"]["overall"]["passed"], true);
+    for params in [
+        json!({"severities":["unknown"]}),
+        json!({"severities":"warning"}),
+        json!({"kinds":["unknown"]}),
+        json!({"kinds":"short"}),
+        json!({"nets":[" "]}),
+        json!({"nets":[null]}),
+        json!({"nets":["N\n1"]}),
+    ] {
+        assert_eq!(run(&mut server, params)["isError"], true);
+    }
+}
+
 /// The read-only assembly orientation report also survives suppressed project inspection.
 #[test]
 fn assembly_check_report_survives_suppressed_project_inspection() {
@@ -4826,7 +5202,7 @@ fn fabrication_recipe_export_writes_captured_headers_through_mcp() {
     let response = call(
         &mut server,
         "execute",
-        json!({"command":pcbcraft_engine::EXPORT_FABRICATION,"params":{"board":board.board,"recipe":recipe},"inspect":false}),
+        json!({"command":pcbcraft_engine::EXPORT_FABRICATION,"params":{"board":board.board,"recipe":recipe,"neutral_net_names":false},"inspect":false}),
     );
     assert_ne!(response["isError"], true, "{response}");
     let result = body(&response);
@@ -4886,6 +5262,122 @@ fn fabrication_recipe_export_writes_captured_headers_through_mcp() {
         json!({"command":pcbcraft_engine::EXPORT_FABRICATION,"params":{"board":board.board,"recipe":"22222222-2222-4222-8222-222222222222"},"inspect":false}),
     );
     assert_eq!(missing["isError"], true, "{missing}");
+    let neutral_recipe = call(
+        &mut server,
+        "execute",
+        json!({"command":pcbcraft_engine::EXPORT_FABRICATION,"params":{"board":board.board,"recipe":recipe,"neutral_net_names":true},"inspect":false}),
+    );
+    assert_eq!(neutral_recipe["isError"], true, "{neutral_recipe}");
+    assert!(neutral_recipe.to_string().contains("neutral_net_names is not supported when running a saved output recipe"), "{neutral_recipe}");
+    assert_eq!(body(&call(&mut server, "inspect_project", json!({}))), before);
+}
+
+/// Positive recipe-free `neutral_net_names: true` export through MCP renames copper `.N` values
+/// to `N1`, `N2`, ... while keeping manifest hashes, origin, drill chart and project state sound;
+/// command discovery explicitly excludes `recipe` when `neutral_net_names` is `true`.
+#[test]
+fn fabrication_neutral_net_names_succeeds_and_discovery_schema_forbids_recipe_combination() {
+    let mut setup = Session::default();
+    setup.apply("project.new", &json!({"create_board":true})).unwrap();
+    setup.apply(pcbcraft_engine::INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":setup.revision()})).unwrap();
+    let project = setup.project().unwrap();
+    let board = project.board_target().unwrap();
+    let outline_layer = project
+        .board_view(board)
+        .unwrap()
+        .layers()
+        .into_iter()
+        .find(|layer| layer.purpose == pcbcraft_engine::board::setup::LayerPurpose::Outline)
+        .unwrap()
+        .id;
+    setup
+        .apply(
+            pcbcraft_engine::ADD_DRAWING,
+            &json!({"board":board.board,"layer":outline_layer,"closed":true,
+                "points":[{"x_nm":0,"y_nm":0},{"x_nm":10_000_000,"y_nm":0},{"x_nm":10_000_000,"y_nm":10_000_000},{"x_nm":0,"y_nm":10_000_000}],
+                "expected_revision":setup.revision()}),
+        )
+        .unwrap();
+    for (idx, name) in ["SIG_B", "SIG_A"].into_iter().enumerate() {
+        let y = (idx as i64) * 5_000_000;
+        setup
+            .apply(
+                pcbcraft_engine::net_labels::ADD,
+                &json!({"name":name,"style":"global","x_nm":-50_000_000,"y_nm":y,"expected_revision":setup.revision()}),
+            )
+            .unwrap();
+        let target = setup.project().unwrap().inspect_net_registry().unwrap()["nets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|net| net["name"] == name)
+            .map(|net| json!({"kind":"derived","anchor":net["anchor"]}))
+            .unwrap();
+        setup
+            .apply(
+                pcbcraft_engine::ADD_VIA,
+                &json!({"at":{"x_nm":(idx as i64 + 1) * 2_000_000,"y_nm":5_000_000},"target":target,"expected_revision":setup.revision()}),
+            )
+            .unwrap();
+    }
+
+    let mut server = Server::new(Box::new(Headless::with_project(setup.snapshot().unwrap())));
+    let described = body(&call(&mut server, "describe_command", json!({"command":pcbcraft_engine::EXPORT_FABRICATION})));
+    assert_eq!(described["params"]["if"], json!({"required":["recipe"]}));
+    assert_eq!(described["params"]["then"], json!({"properties":{"configuration":{"type":"null"}}}));
+    assert_eq!(
+        described["params"]["allOf"],
+        json!([{
+            "if": {"properties": {"neutral_net_names": {"const": true}}, "required": ["neutral_net_names"]},
+            "then": {"properties": {"recipe": false}}
+        }])
+    );
+
+    let before = body(&call(&mut server, "inspect_project", json!({})));
+    let design_resp = call(
+        &mut server,
+        "execute",
+        json!({"command":pcbcraft_engine::EXPORT_FABRICATION,"params":{"board":board.board,"neutral_net_names":false},"inspect":false}),
+    );
+    assert_ne!(design_resp["isError"], true, "{design_resp}");
+    let design = body(&design_resp);
+
+    let neutral_resp = call(
+        &mut server,
+        "execute",
+        json!({"command":pcbcraft_engine::EXPORT_FABRICATION,"params":{"board":board.board,"neutral_net_names":true},"inspect":false}),
+    );
+    assert_ne!(neutral_resp["isError"], true, "{neutral_resp}");
+    let neutral = body(&neutral_resp);
+    assert_eq!(neutral["revision"], before["revision"]);
+    assert!(neutral.get("project").is_none());
+    assert_eq!(neutral["fabrication"]["origin"], design["fabrication"]["origin"]);
+    assert_eq!(neutral["fabrication"]["drill_chart"], design["fabrication"]["drill_chart"]);
+
+    let files = neutral["fabrication"]["files"].as_array().unwrap();
+    let design_files = design["fabrication"]["files"].as_array().unwrap();
+    assert_eq!(files.len(), design_files.len());
+    let manifest_files = neutral["fabrication"]["manifest"]["files"].as_array().unwrap();
+    let design_manifest_files = design["fabrication"]["manifest"]["files"].as_array().unwrap();
+    assert_eq!(manifest_files.len(), files.len());
+    for ((file, entry), design_entry) in files.iter().zip(manifest_files).zip(design_manifest_files) {
+        let name = file["name"].as_str().unwrap();
+        let contents = file["contents"].as_str().unwrap();
+        assert_eq!(entry["name"], name);
+        assert_eq!(entry["size_bytes"], contents.len());
+        if name.ends_with(".gbr") && contents.contains("%TF.FileFunction,Copper,") {
+            assert_ne!(entry["sha256"], design_entry["sha256"], "neutral copper hash should reflect renamed .N fields");
+        } else {
+            assert_eq!(entry["sha256"], design_entry["sha256"], "non-copper output {name} must stay byte-identical");
+        }
+    }
+    let expected = setup.execute(pcbcraft_engine::EXPORT_FABRICATION, &json!({"board":board.board,"neutral_net_names":true})).unwrap();
+    assert_eq!(neutral["fabrication"], expected["fabrication"]);
+
+    let copper_text: String =
+        files.iter().filter(|f| f["name"].as_str().unwrap().ends_with(".gbr")).map(|f| f["contents"].as_str().unwrap()).collect();
+    assert!(copper_text.contains("%TO.N,N1*%\n") && copper_text.contains("%TO.N,N2*%\n"));
+    assert!(!copper_text.contains("%TO.N,SIG_A*%\n") && !copper_text.contains("%TO.N,SIG_B*%\n"));
     assert_eq!(body(&call(&mut server, "inspect_project", json!({}))), before);
 }
 
@@ -6309,6 +6801,157 @@ fn tuning_a_track_length_matches_over_headless_and_live() {
     assert_eq!(undone["project"]["boards"][0]["tracks"], before["project"]["boards"][0]["tracks"]);
 }
 
+/// Headless and live dispatch both list `pcb.propose_parallel_run_fix`, preview without mutating,
+/// and apply the same spacing proposal in one revision. The headless edit clears the
+/// `parallel_run` DRC finding, and one Undo restores its original tracks.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn proposing_a_parallel_run_fix_matches_over_headless_and_live() {
+    use crate::{
+        Backend,
+        live::{Editor, call_editor},
+    };
+    struct OpenEditor(Session);
+    impl Editor for OpenEditor {
+        fn session(&mut self) -> &mut Session {
+            &mut self.0
+        }
+        fn refusal(&self, _command: &str) -> Option<String> {
+            None
+        }
+        fn window_commands(&self) -> Vec<Value> {
+            vec![]
+        }
+        fn inspect(&self) -> Value {
+            json!({})
+        }
+        fn run_window_command(&mut self, _id: &str, _params: &Value) -> Result<(), crate::Failure> {
+            Err("not a window operation".into())
+        }
+    }
+    const MM: i64 = 1_000_000;
+    let mut setup = Session::default();
+    setup.apply("project.new", &json!({"create_board":true})).unwrap();
+    let places = [(5, 5), (55, 5), (5, 25), (55, 25)];
+    for index in 0..places.len() {
+        let rev = setup.revision();
+        setup.apply(pcbcraft_engine::PLACE_RESISTOR, &json!({"x_nm":index as i64 * 10 * MM,"y_nm":0,"expected_revision":rev})).unwrap();
+    }
+    let symbols: Vec<_> = setup.project().unwrap().symbols().iter().map(|s| s.id()).collect();
+    let components: Vec<Value> = setup.inspect()["project"]["components"].as_array().unwrap().iter().map(|c| c["id"].clone()).collect();
+    let definition = setup.project().unwrap().footprint_catalog().into_iter().find(|d| d.id == "resistor-0402").unwrap();
+    for (component, (x, y)) in components.iter().zip(places) {
+        let rev = setup.revision();
+        setup
+            .apply(
+                pcbcraft_engine::board::assignment::ASSIGN_FOOTPRINT,
+                &json!({"component":component,"library":definition.library,"definition":definition.id,
+                    "definition_revision":definition.revision,"mapping":{"1":"1","2":"2"},"expected_revision":rev}),
+            )
+            .unwrap();
+        let rev = setup.revision();
+        setup
+            .apply(
+                pcbcraft_engine::board::assignment::PLACE_ASSIGNED_FOOTPRINT,
+                &json!({"component":component,"x_nm":x * MM,"y_nm":y * MM,"expected_revision":rev}),
+            )
+            .unwrap();
+    }
+    for (from, to) in [(0, 1), (2, 3)] {
+        let rev = setup.revision();
+        setup
+            .apply(
+                pcbcraft_engine::CONNECT_PINS,
+                &json!({"from":{"symbol":symbols[from],"terminal":"2"},"to":{"symbol":symbols[to],"terminal":"1"},"expected_revision":rev}),
+            )
+            .unwrap();
+    }
+    let rev = setup.revision();
+    setup
+        .apply(pcbcraft_engine::INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"resolve_existing_footprints":true,"expected_revision":rev}))
+        .unwrap();
+    let rev = setup.revision();
+    setup.apply(pcbcraft_engine::board::update::INITIALIZE_BASELINE, &json!({"expected_revision":rev})).unwrap();
+    let board = setup.project().unwrap().board_target().unwrap();
+    let view = setup.project().unwrap().board_view(board).unwrap();
+    let layer = view
+        .layers()
+        .into_iter()
+        .find(|l| l.purpose == pcbcraft_engine::board::setup::LayerPurpose::Copper && l.side == Some(pcbcraft_engine::board::setup::Side::Front))
+        .unwrap()
+        .id;
+    let pad = |y_mm: i64| {
+        let f = setup
+            .project()
+            .unwrap()
+            .board_view(board)
+            .unwrap()
+            .footprints()
+            .find(|f| f.position == pcbcraft_engine::schematic::Point { x_nm: 5 * MM, y_nm: y_mm * MM })
+            .unwrap();
+        f.pads.iter().find(|p| p.number == "2").unwrap().center
+    };
+    let pads = [(5, 14_800_000_i64, pad(5)), (25, 15_200_000_i64, pad(25))];
+    for (row_mm, y_nm, p) in pads {
+        let rev = setup.revision();
+        setup
+            .apply(
+                pcbcraft_engine::ADD_TRACKS,
+                &json!({"board":board.board,"layer":layer,"width_nm":250_000,"points":[
+                    p, {"x_nm":8 * MM,"y_nm":row_mm * MM}, {"x_nm":8 * MM,"y_nm":y_nm}, {"x_nm":48 * MM,"y_nm":y_nm}
+                ],"expected_revision":rev}),
+            )
+            .unwrap();
+    }
+    let rules = pcbcraft_engine::board::rules::Values { clearance_nm: 100_000, ..Default::default() };
+    let rev = setup.revision();
+    setup
+        .apply(
+            pcbcraft_engine::SET_RULES,
+            &json!({"board":board.board,"rules":rules,
+                "parallel_runs":[{"classes":[null,null],"layers":"same","gap_nm":200_000,"length_nm":20 * MM}],
+                "expected_revision":rev}),
+        )
+        .unwrap();
+    let finding =
+        setup.check_design(&json!({})).unwrap()["violations"].as_array().unwrap().iter().find(|v| v["kind"] == "parallel_run").unwrap().clone();
+    let items = finding["items"].clone();
+    let snapshot = setup.snapshot().unwrap();
+    let mut headless = Headless::with_project(snapshot.clone());
+    let mut live = Session::default();
+    live.open_snapshot(snapshot);
+    let mut editor = OpenEditor(live);
+
+    let listed = |commands: Value| commands.as_array().unwrap().iter().any(|c| c["id"] == pcbcraft_engine::PROPOSE_PARALLEL_RUN_FIX);
+    assert!(listed(headless.call("engine.commands", json!({})).unwrap()));
+    assert!(listed(call_editor(&mut editor, &json!({"method":"engine.commands","params":{}})).unwrap()));
+
+    let before = headless.call("project.inspect", json!({})).unwrap();
+    let preview_req = json!({"command":pcbcraft_engine::PROPOSE_PARALLEL_RUN_FIX,
+        "params":{"board":board.board,"tracks":items,"dry_run":true,"expected_revision":before["revision"]},"inspect":false});
+    let h_prev = headless.call("engine.execute", preview_req.clone()).unwrap();
+    let l_prev = call_editor(&mut editor, &json!({"method":"engine.execute","params":preview_req})).unwrap();
+    assert_eq!(h_prev, l_prev);
+    assert_eq!(h_prev["revision"], before["revision"]);
+    assert_eq!(h_prev["propose_parallel_run_fix"]["proposal"]["moved_length_nm"], 20 * MM);
+    assert_eq!(h_prev["propose_parallel_run_fix"]["proposal"]["target_gap_nm"], 200_000);
+
+    let apply_req = json!({"command":pcbcraft_engine::PROPOSE_PARALLEL_RUN_FIX,
+        "params":{"board":board.board,"tracks":items,"dry_run":false,"expected_revision":before["revision"]},"inspect":false});
+    let h_app = headless.call("engine.execute", apply_req.clone()).unwrap();
+    let l_app = call_editor(&mut editor, &json!({"method":"engine.execute","params":apply_req})).unwrap();
+    assert_eq!(h_app["revision"], l_app["revision"]);
+    assert_eq!(h_app["revision"], json!(before["revision"].as_u64().unwrap() + 1));
+    assert_eq!(h_app["propose_parallel_run_fix"]["proposal"], l_app["propose_parallel_run_fix"]["proposal"]);
+    assert!(h_app.get("project").is_none(), "inspect: false returns the report alone");
+
+    let drc = headless.call("engine.execute", json!({"command":pcbcraft_engine::CHECK_DESIGN,"params":{},"inspect":false})).unwrap();
+    assert!(!drc["design_check"]["violations"].as_array().unwrap().iter().any(|v| v["kind"] == "parallel_run"), "{drc}");
+
+    let undone = headless.call("engine.execute", json!({"command":"edit.undo","params":{}})).unwrap();
+    assert_eq!(undone["project"]["boards"][0]["tracks"], before["project"]["boards"][0]["tracks"]);
+}
+
 /// Headless and live dispatch both list `pcb.route_pair` and answer a preview and an apply with
 /// the same pair report when inspection is suppressed; one Undo removes both tracks.
 #[cfg(not(target_arch = "wasm32"))]
@@ -6518,6 +7161,42 @@ fn copper_lock_commands_and_protected_edits_share_mcp_inspection() {
     }
     let undone = body(&call(&mut server, "execute", json!({"command":"edit.undo","params":{}})));
     assert_eq!(undone["project"]["boards"][0]["tracks"][0]["locked"], false);
+}
+
+/// The headless MCP adapter preserves the part report with inspection disabled,
+/// including an empty preview and stale/unknown-target refusals without an edit.
+#[test]
+fn unroute_part_retains_its_report_with_inspection_disabled() {
+    let mut setup = Session::default();
+    setup.apply("project.new", &json!({"create_board":true})).unwrap();
+    setup.apply(pcbcraft_engine::PLACE_RESISTOR, &json!({"x_nm":0,"y_nm":0,"expected_revision":setup.revision()})).unwrap();
+    let symbol = setup.project().unwrap().symbols()[0].id();
+    setup
+        .apply(
+            pcbcraft_engine::PLACE_FOOTPRINT,
+            &json!({"symbol":symbol,"definition":"resistor-0402","mapping":{"1":"1","2":"2"},
+        "x_nm":0,"y_nm":0,"expected_revision":setup.revision()}),
+        )
+        .unwrap();
+    let project = setup.snapshot().unwrap();
+    let board = project.board_target().unwrap();
+    let footprint = project.board_view(board).unwrap().footprint_ids().next().unwrap();
+    let mut server = Server::new(Box::new(Headless::with_project(project)));
+    let before = body(&call(&mut server, "inspect_project", json!({})));
+    let mut request = json!({"command":pcbcraft_engine::UNROUTE_PART,"inspect":false,"params":{
+        "board":board.board,"footprint":footprint,"expected_revision":before["revision"],"dry_run":true}});
+    let report = body(&call(&mut server, "execute", request.clone()));
+    assert_eq!(
+        report,
+        json!({"revision":before["revision"],"footprint":footprint,"dry_run":true,"removed_by_net":[],"kept_by_net":[],"lock_blocked":[]})
+    );
+    request["params"]["footprint"] = json!("footprint-999");
+    let missing = call(&mut server, "execute", request.clone());
+    assert_eq!(missing["structuredContent"]["error"]["code"], "not_found");
+    request["params"]["expected_revision"] = json!(before["revision"].as_u64().unwrap() + 1);
+    let stale = call(&mut server, "execute", request);
+    assert_eq!(stale["structuredContent"]["error"]["code"], "stale_revision");
+    assert_eq!(body(&call(&mut server, "inspect_project", json!({}))), before);
 }
 
 /// Suppressing project inspection must not discard the command's own dry-run report.
@@ -8015,7 +8694,7 @@ fn workflow_guide_names_catalog_commands_that_its_bounded_describe_calls_fetch()
     assert_eq!(read["result"]["contents"][0]["uri"], uri, "{read}");
     assert_eq!(read["result"]["contents"][0]["mimeType"], "text/markdown");
     let guide = read["result"]["contents"][0]["text"].as_str().unwrap();
-    for topic in ["part", "wir", "footprint", "board", "rout", "check"] {
+    for topic in ["part", "wir", "footprint", "board", "rout", "check", "removal_safety", "confirm_removals", "exclude_changes"] {
         assert!(guide.to_lowercase().contains(topic), "guide covers {topic}: {guide}");
     }
 

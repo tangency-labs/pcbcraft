@@ -281,7 +281,7 @@ fn read_resolved<T>(
     if !metadata.is_file() {
         return Err("Project path is not a regular file or directory.".to_owned());
     }
-    let bytes = read_bytes(File::open(path).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+    let bytes = read_bytes(File::open(path).map_err(|e| e.to_string())?).map_err(|e| format!("{}: {e}", path.display()))?;
     if Encoding::detect(&bytes) == Encoding::Json {
         if name == ENTRY_POINT || name == "project.pc" {
             return split(parent);
@@ -289,6 +289,11 @@ fn read_resolved<T>(
         return Err(pcbcraft_engine::persistence::UNSUPPORTED_PROJECT_LAYOUT.to_owned());
     }
     decode_packed(&bytes).map(|packed| (packed.project, None))
+}
+
+/// Report the observed document prefix using the engine's byte-limit diagnostic form.
+fn document_size_error(maximum: usize, count: usize) -> String {
+    format!("limit document_bytes ({maximum}) exceeded: count {count}")
 }
 
 #[cfg(all(test, target_os = "linux"))]
@@ -472,6 +477,108 @@ mod tests {
         assert!(reopened_after_undo.output_recipes().is_empty());
         assert_eq!(reopened_after_undo.net_classes(), session.project().unwrap().net_classes());
         assert_eq!(load(&root).unwrap(), sizing_only);
+    }
+
+    /// Native folder and packed archive Save/Open keep sizing targets (/86), panel recipes (/87)
+    /// and BOM-only parts (/88) intact together, advancing to project/88 only while BOM-only parts
+    /// are present and stepping back to project/87 on Undo.
+    #[test]
+    fn sizing_panel_and_bom_only_folder_and_packed_save_reopen() {
+        use pcbcraft_engine::{PLACE_SYMBOL, SET_OUTPUT_RECIPE, net_classes, nets, part_instances};
+        use serde_json::{Value, json};
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("sizing-panel-bom-board");
+        let archive = dir.path().join("sizing-panel-bom-board.pc");
+        let mut session = Session::default();
+        session.apply("project.new", &json!({"name":"Sizing panel BOM","create_board":true})).unwrap();
+        session.apply(PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":0,"y_nm":0,"expected_revision":session.revision()})).unwrap();
+        session.apply(net_classes::CREATE, &json!({"name":"Power","rules":{},"expected_revision":session.revision()})).unwrap();
+        let (board, component_id, target) = {
+            let project = session.project().unwrap();
+            let board = project.board_target().unwrap().board;
+            let component_id = project.components().next().unwrap().id();
+            let class_id = project.net_classes().definitions[0].id;
+            (board, component_id, json!({"kind":"net_class","project":project.id(),"class":class_id}))
+        };
+        session
+            .apply(
+                nets::intent::SET,
+                &json!({
+                    "version":1,
+                    "target":target,
+                    "intent":{
+                        "maximum_continuous_current":{"value":"2.5","unit":"A"},
+                        "allowed_temperature_rise":{"value":"15","unit":"K"}
+                    },
+                    "expected_revision":session.revision()
+                }),
+            )
+            .unwrap();
+        let sizing_only = encode_documents(session.snapshot().unwrap()).unwrap();
+        let entry: Value = serde_json::from_slice(&sizing_only[ENTRY_POINT]).unwrap();
+        assert_eq!(entry["format"], "pcbcraft-project/86");
+        save(&root, None, &sizing_only, &mut |_| Ok(())).unwrap();
+
+        let id = "00000000-0000-0000-0000-000000000188";
+        session
+            .apply(
+                SET_OUTPUT_RECIPE,
+                &json!({"recipe":id,"expected_revision":session.revision(),"content":{
+                    "name":"Panel","board":board,"units":"mm","file_stem":"panel","gerber_layers":[],"drill":true,
+                    "panel":{"rows":2,"columns":2,"spacing_nm":1_000_000,"rotations":[0,90],
+                        "rails_nm":[4_000_000,0,0,0],"fiducials":[[2_000_000,2_000_000,1_000_000]],
+                        "tooling_holes":[[6_000_000,2_000_000,2_000_000]]}
+                }}),
+            )
+            .unwrap();
+        let sizing_and_panel = encode_documents(session.snapshot().unwrap()).unwrap();
+        let entry: Value = serde_json::from_slice(&sizing_and_panel[ENTRY_POINT]).unwrap();
+        assert_eq!(entry["format"], "pcbcraft-project/87");
+        save(&root, Some(&sizing_only), &sizing_and_panel, &mut |_| Ok(())).unwrap();
+
+        session
+            .apply(
+                part_instances::SET_FIELDS,
+                &json!({
+                    "expected_revision":session.revision(),
+                    "edits":[{
+                        "component":component_id,
+                        "bom_parts":[{
+                            "value":"M3 screw",
+                            "quantity":4,
+                            "manufacturer":"McMaster-Carr",
+                            "mpn":"91292A113"
+                        }]
+                    }]
+                }),
+            )
+            .unwrap();
+        let combined = encode_documents(session.snapshot().unwrap()).unwrap();
+        let entry: Value = serde_json::from_slice(&combined[ENTRY_POINT]).unwrap();
+        assert_eq!(entry["format"], "pcbcraft-project/88");
+        save(&root, Some(&sizing_and_panel), &combined, &mut |_| Ok(())).unwrap();
+
+        let reopened_folder = open(&root.join(ENTRY_POINT)).unwrap();
+        assert_eq!(reopened_folder.net_classes(), session.project().unwrap().net_classes());
+        assert_eq!(reopened_folder.output_recipes(), session.project().unwrap().output_recipes());
+        assert_eq!(reopened_folder.components().next().unwrap().bom_parts, session.project().unwrap().components().next().unwrap().bom_parts);
+        assert_eq!(encode_documents(reopened_folder).unwrap(), combined);
+
+        fs::write(&archive, encode_packed(session.snapshot().unwrap()).unwrap()).unwrap();
+        let reopened_packed = open(&archive).unwrap();
+        assert_eq!(reopened_packed.net_classes(), session.project().unwrap().net_classes());
+        assert_eq!(reopened_packed.output_recipes(), session.project().unwrap().output_recipes());
+        assert_eq!(reopened_packed.components().next().unwrap().bom_parts, session.project().unwrap().components().next().unwrap().bom_parts);
+        assert_eq!(encode_documents(reopened_packed).unwrap(), combined);
+
+        session.apply("edit.undo", &Value::Null).unwrap();
+        let undone = encode_documents(session.snapshot().unwrap()).unwrap();
+        save(&root, Some(&combined), &undone, &mut |_| Ok(())).unwrap();
+        let reopened_after_undo = open(&root.join(ENTRY_POINT)).unwrap();
+        assert!(reopened_after_undo.components().next().unwrap().bom_parts.is_empty());
+        assert_eq!(reopened_after_undo.net_classes(), session.project().unwrap().net_classes());
+        assert_eq!(reopened_after_undo.output_recipes(), session.project().unwrap().output_recipes());
+        assert_eq!(load(&root).unwrap(), sizing_and_panel);
     }
 
     /// Native folder Save/Open of a project with no board reads its registered variant
@@ -855,10 +962,26 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("oversized");
         save(&root, None, &encode_documents(project()).unwrap(), &mut |_| Ok(())).unwrap();
-        fs::write(root.join("board.json"), vec![b' '; pcbcraft_engine::persistence::MAX_DOCUMENT_BYTES + 1]).unwrap();
+        let maximum = pcbcraft_engine::persistence::MAX_DOCUMENT_BYTES;
+        fs::write(root.join("board.json"), vec![b' '; maximum + 1]).unwrap();
         let error = open(&root).unwrap_err();
-        assert!(error.ends_with("board.json: exceeds size limit"), "{error}");
+        assert!(error.ends_with(&format!("board.json: limit document_bytes ({maximum}) exceeded: count {}", maximum + 1)), "{error}");
         assert!(!error.contains(r"\\?\"), "{error}");
+    }
+
+    #[test]
+    fn direct_oversized_split_entry_open_and_preview_name_the_document() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap();
+        let maximum = pcbcraft_engine::persistence::MAX_DOCUMENT_BYTES;
+        for name in [ENTRY_POINT, "project.pc"] {
+            let path = dir.path().join(name);
+            File::create(&path).unwrap().set_len((maximum + 4096) as u64).unwrap();
+            let chosen = plain_path_if_equivalent(root.join(name));
+            let expected = format!("{}: limit document_bytes ({maximum}) exceeded: count {}", chosen.display(), maximum + 1);
+            assert_eq!(open(&path).unwrap_err(), expected);
+            assert_eq!(preview(&path).unwrap_err(), expected);
+        }
     }
 
     /// A mapped network drive canonicalizes to `\\?\UNC\server\share\…`, which dunce keeps.

@@ -429,6 +429,14 @@ fn failed_reply(failure: &Failure) -> Value {
     json!({"error": failure.message(), "code": failure.code(), "details": failure.details()})
 }
 
+/// Wrap a completed worker fabrication report by move so file contents are not copied on the editor.
+fn wrap_fabrication_result(revision: u64, fabrication: Value) -> Value {
+    let mut result = serde_json::Map::with_capacity(2);
+    result.insert("revision".into(), Value::from(revision));
+    result.insert("fabrication".into(), fabrication);
+    Value::Object(result)
+}
+
 /// How long the socket worker holds each kind of request for the editor.
 #[derive(Clone, Copy, Debug)]
 struct Waits {
@@ -454,6 +462,12 @@ enum CheckKind {
     Models,
     Swaps,
     RoutedImpedance,
+}
+
+fn is_neutral_fabrication(body: &Value) -> bool {
+    body["method"] == "engine.execute"
+        && body["params"]["command"] == pcbcraft_engine::EXPORT_FABRICATION
+        && body["params"]["params"].get("neutral_net_names").and_then(Value::as_bool) == Some(true)
 }
 
 impl CheckKind {
@@ -565,6 +579,7 @@ fn is_netlist_comparison(body: &Value) -> bool {
 /// may still publish, so its expiry reply is `no_reply`.
 fn is_deferred_job(body: &Value) -> bool {
     CheckKind::from_request(body).is_some()
+        || is_neutral_fabrication(body)
         || is_copper_job(body)
         || is_package_completion(body)
         || is_pair_job(body)
@@ -894,6 +909,14 @@ impl Work for RemoteCheckJob {
             Self::RoutedImpedance(job) => Work::cancellation(job.as_ref()),
         }
     }
+}
+
+/// One deferred read-only opt-in neutral fabrication export. Another deferred export is
+/// refused while this slot is occupied, rather than queuing unbounded work.
+#[derive(Debug, Default)]
+pub(super) struct RemoteFabrication {
+    queue: crate::board_drc::jobs::Queue<pcbcraft_engine::board::fabrication::FabricationExportJob>,
+    request: Option<(Request, bool, u16)>,
 }
 
 pub(super) fn is_adoption(body: &Value) -> bool {
@@ -1694,6 +1717,79 @@ impl PcbApp {
             pending.request.answer(result);
         }
         if queue.busy() {
+            ctx.request_repaint_after(Duration::from_millis(8));
+        }
+    }
+
+    /// Offload opt-in neutral fabrication export so full-board net numbering and copper
+    /// generation never block the editor thread; unchanged flag-off exports keep their path.
+    pub(super) fn defer_fabrication(&self, body: &Value) -> bool {
+        is_neutral_fabrication(body)
+    }
+
+    /// Validate parameters and editor policy, then capture an immutable board job off the editor.
+    pub(super) fn start_remote_fabrication(&mut self, ctx: &egui::Context, request: Request, chat: bool) {
+        use pcbcraft_mcp::live::Editor as _;
+        if request.expired() {
+            request.answer(Err(Failure::new(ErrorCode::Cancelled, "Fabrication export request expired")));
+            return;
+        }
+        if self.remote_fabrication.queue.busy() {
+            request.answer(Err(Failure::new(ErrorCode::Busy, "A fabrication export is already running; retry after it completes")));
+            return;
+        }
+        if let Some(failure) = (LiveEditor { app: self, ctx }).refusal_failure(pcbcraft_engine::EXPORT_FABRICATION) {
+            request.answer(Err(failure));
+            return;
+        }
+        if let Err(failure) = check_deferred_version(pcbcraft_engine::EXPORT_FABRICATION, &request.body()["params"]) {
+            request.answer(Err(failure));
+            return;
+        }
+        let params = &request.body()["params"]["params"];
+        match self.session.prepare_fabrication_export(params) {
+            Ok(job) => {
+                let port = self.live_control.as_ref().map_or(0, LiveControl::port);
+                self.remote_fabrication.queue.submit(crate::board_drc::jobs::Request { id: 0, job });
+                self.remote_fabrication.request = Some((request, chat, port));
+                ctx.request_repaint();
+            }
+            Err(error) => request.answer(Err(error.into())),
+        }
+    }
+
+    /// Retire expired, revoked or stale fabrication exports without blocking edits or window input.
+    pub(super) fn poll_remote_fabrication(&mut self, ctx: &egui::Context) {
+        let valid = self.remote_fabrication.request.as_ref().is_some_and(|(request, chat, port)| {
+            !request.expired()
+                && if *chat {
+                    self.assistant.turn_open() && self.assistant.generation() == Some(request.generation())
+                } else {
+                    self.live_control.as_ref().is_some_and(|live| live.port() == *port && live.current() == request.generation())
+                }
+        });
+        if !valid || !self.remote_fabrication.queue.authority_current(&self.session) {
+            self.remote_fabrication.queue.cancel();
+            if let Some((request, _, _)) = self.remote_fabrication.request.take() {
+                request.answer(Err(obsolete(valid, "Fabrication export canceled or request expired", self.session.revision())));
+            }
+        }
+        if let Some(completion) = self.remote_fabrication.queue.poll()
+            && let Some((request, _, _)) = self.remote_fabrication.request.take()
+        {
+            let result = if !completion.source.is_current(&self.session) {
+                Err(Failure::new(ErrorCode::StaleRevision, "Project changed during fabrication export; retry against the current revision")
+                    .with_details(serde_json::Map::from_iter([("current_revision".into(), self.session.revision().into())])))
+            } else {
+                completion.report.map_err(|message| snapshot_worker_failure(completion.schedule_failure, message)).and_then(|report| match report {
+                    Some(Ok(fabrication)) => Ok(wrap_fabrication_result(completion.source.revision(), fabrication)),
+                    Some(Err(error)) => Err(error.into()),
+                    None => Err(Failure::new(ErrorCode::Cancelled, "Fabrication export canceled")),
+                })
+            };
+            request.answer(result);
+        }
+        if self.remote_fabrication.queue.busy() {
             ctx.request_repaint_after(Duration::from_millis(8));
         }
     }
@@ -2567,6 +2663,10 @@ impl PcbApp {
         let Some(mut request) = self.handle_check_job(ctx, request, true) else { return };
         if self.defer_design_check(ctx, request.body()) {
             self.start_remote_check(ctx, request, true);
+            return;
+        }
+        if self.defer_fabrication(request.body()) {
+            self.start_remote_fabrication(ctx, request, true);
             return;
         }
         if self.defer_copper(request.body()) {
@@ -3513,6 +3613,230 @@ mod checker_tests {
         assert_eq!(revoked["error"], "Design check canceled or request expired");
         assert_eq!(app.session.revision(), rev + 1);
         assert!(!app.remote_check.queue.busy());
+    }
+}
+
+#[cfg(test)]
+mod fabrication_tests {
+    use super::*;
+    use pcbcraft_engine::board::setup::{LayerPurpose, Side};
+
+    /// Build a large-input routed board (>1,000 tracks plus two named nets) so incremental
+    /// neutral fabrication requires multiple 256-unit batches and cannot finish in one tick.
+    fn large_neutral_fixture() -> (PcbApp, egui::Context, uuid::Uuid) {
+        let ctx = egui::Context::default();
+        let mut app = PcbApp::default();
+        app.session.apply("project.new", &json!({"create_board":true})).unwrap();
+        app.session.apply(pcbcraft_engine::INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":app.session.revision()})).unwrap();
+        app.live_control = Some(LiveControl::start(&ctx).unwrap());
+        let project = app.session.project().unwrap();
+        let target = project.board_target().unwrap();
+        let view = project.board_view(target).unwrap();
+        let front = view.layers().into_iter().find(|l| l.purpose == LayerPurpose::Copper && l.side == Some(Side::Front)).unwrap().id;
+        let outline_layer = view.layers().into_iter().find(|l| l.purpose == LayerPurpose::Outline).unwrap().id;
+        let board = target.board;
+        app.session
+            .apply(
+                pcbcraft_engine::ADD_DRAWING,
+                &json!({"board":board,"layer":outline_layer,"closed":true,
+                    "points":[{"x_nm":-5_000_000,"y_nm":-5_000_000},{"x_nm":30_000_000,"y_nm":-5_000_000},
+                              {"x_nm":30_000_000,"y_nm":10_000_000},{"x_nm":-5_000_000,"y_nm":10_000_000}],
+                    "expected_revision":app.session.revision()}),
+            )
+            .unwrap();
+        for (row, name) in [(0_i64, "SIG_B"), (1_i64, "SIG_A")] {
+            let y = row * 1_000_000;
+            app.session
+                .apply(
+                    pcbcraft_engine::net_labels::ADD,
+                    &json!({"name":name,"style":"global","x_nm":-50_000_000,"y_nm":y,"expected_revision":app.session.revision()}),
+                )
+                .unwrap();
+            let net_target = app.session.project().unwrap().inspect_net_registry().unwrap()["nets"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|net| net["name"] == name)
+                .map(|net| json!({"kind":"derived","anchor":net["anchor"]}))
+                .unwrap();
+            app.session
+                .apply(pcbcraft_engine::ADD_VIA, &json!({"at":{"x_nm":0,"y_nm":y},"target":net_target,"expected_revision":app.session.revision()}))
+                .unwrap();
+        }
+        for row in 0..4_i64 {
+            let y = row * 1_000_000;
+            let points: Vec<_> = (0..=255_i64).map(|i| json!({"x_nm":i * 100_000,"y_nm":y})).collect();
+            let rev = app.session.revision();
+            app.session
+                .apply(pcbcraft_engine::ADD_TRACKS, &json!({"board":board,"layer":front,"width_nm":150_000,"points":points,"expected_revision":rev}))
+                .unwrap();
+        }
+        assert_eq!(app.session.project().unwrap().boards().next().unwrap().tracks().len(), 4 * 255);
+        (app, ctx, board)
+    }
+
+    fn neutral_request(app: &PcbApp, board: uuid::Uuid, expired: bool) -> (Request, Receiver<Value>, Arc<RequestAuthority>) {
+        let (reply, receive) = mpsc::sync_channel(1);
+        let authority = Arc::new(RequestAuthority::default());
+        let deadline = if expired { Instant::now() - Duration::from_secs(1) } else { Instant::now() + Duration::from_secs(30) };
+        let body = json!({
+            "method": "engine.execute",
+            "params": {"command": pcbcraft_engine::EXPORT_FABRICATION, "params": {"board": board, "neutral_net_names": true}, "inspect": false}
+        });
+        (
+            Request {
+                body,
+                deadline,
+                reply,
+                generation: app.live_control.as_ref().unwrap().current(),
+                authority: Arc::clone(&authority),
+                timing: None,
+                warnings: Vec::new(),
+            },
+            receive,
+            authority,
+        )
+    }
+
+    /// Opt-in live neutral fabrication captures the immutable board without completing on the
+    /// editor thread, yields across bounded batches, matches synchronous execute, rejects
+    /// overlapping requests with busy, and cancels mid-flight on disconnect, expiry, revoke or edit.
+    #[test]
+    fn deferred_neutral_fabrication_runs_incrementally_and_honors_cancellation() {
+        let (mut app, ctx, board) = large_neutral_fixture();
+
+        // Only opt-in `neutral_net_names: true` takes the deferred path; flag-off keeps its path.
+        assert!(app.defer_fabrication(&json!({"method":"engine.execute","params":{"command":pcbcraft_engine::EXPORT_FABRICATION,"params":{"board":board,"neutral_net_names":true}}})));
+        assert!(!app.defer_fabrication(
+            &json!({"method":"engine.execute","params":{"command":pcbcraft_engine::EXPORT_FABRICATION,"params":{"board":board}}})
+        ));
+        assert!(!app.defer_fabrication(&json!({"method":"engine.execute","params":{"command":pcbcraft_engine::EXPORT_FABRICATION,"params":{"board":board,"neutral_net_names":false}}})));
+        assert!(!app.defer_fabrication(&json!({"method":"engine.execute","params":{"command":pcbcraft_engine::EXPORT_FABRICATION,"params":{"board":board,"neutral_net_names":"true"}}})));
+
+        // Start returns immediately without generating synchronously; one poll advances one bounded batch.
+        let expected = app.session.execute(pcbcraft_engine::EXPORT_FABRICATION, &json!({"board":board,"neutral_net_names":true})).unwrap();
+        let (first, reply, _) = neutral_request(&app, board, false);
+        app.start_remote_fabrication(&ctx, first, false);
+        assert!(app.remote_fabrication.queue.busy());
+        assert!(reply.try_recv().is_err(), "export must not finish synchronously on start");
+        app.poll_remote_fabrication(&ctx);
+        assert!(app.remote_fabrication.queue.busy(), "large-input export must yield across bounded batches");
+        assert!(reply.try_recv().is_err(), "one bounded poll must not finish a >1000-track export");
+
+        // A second concurrent deferred export is refused with busy without disturbing the active one.
+        let (second, busy_reply, _) = neutral_request(&app, board, false);
+        app.start_remote_fabrication(&ctx, second, false);
+        assert_eq!(busy_reply.try_recv().unwrap()["code"], "busy");
+
+        // A hidden window must finish the same export without another painted frame.
+        let mut polls = 1usize;
+        let wire = loop {
+            app.native_project_tick(&ctx, Duration::ZERO);
+            polls += 1;
+            if let Ok(wire) = reply.try_recv() {
+                break wire;
+            }
+            assert!(polls < 500, "deferred neutral export did not complete");
+        };
+        assert!(polls > 3, "expected multiple bounded polls, got {polls}");
+        assert!(!app.remote_fabrication.queue.busy());
+        assert_eq!(wire["result"], expected);
+        let top_text = wire["result"]["fabrication"]["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|file| file["name"].as_str().unwrap().ends_with("-F_Cu.gbr") || file["name"].as_str().unwrap().ends_with("-Top.gbr"))
+            .unwrap()["contents"]
+            .as_str()
+            .unwrap();
+        assert!(top_text.contains("%TO.N,N1*%") && top_text.contains("%TO.N,N2*%"));
+        assert!(!top_text.contains("%TO.N,SIG_A*%") && !top_text.contains("%TO.N,SIG_B*%"));
+
+        // Mid-flight peer disconnect (authority cancel) cancels immediately.
+        let (r, reply, authority) = neutral_request(&app, board, false);
+        app.start_remote_fabrication(&ctx, r, false);
+        app.poll_remote_fabrication(&ctx);
+        assert!(app.remote_fabrication.queue.busy());
+        authority.cancel();
+        app.poll_remote_fabrication(&ctx);
+        let canceled = reply.try_recv().unwrap();
+        assert_eq!(canceled["code"], "cancelled", "{canceled}");
+        assert!(!app.remote_fabrication.queue.busy());
+
+        // Mid-flight concurrent edit rejects with stale_revision carrying current_revision.
+        let (r, reply, _) = neutral_request(&app, board, false);
+        app.start_remote_fabrication(&ctx, r, false);
+        app.poll_remote_fabrication(&ctx);
+        let rev = app.session.revision();
+        app.session.apply(pcbcraft_engine::PLACE_RESISTOR, &json!({"x_nm":0,"y_nm":0,"expected_revision":rev})).unwrap();
+        app.poll_remote_fabrication(&ctx);
+        let stale = reply.try_recv().unwrap();
+        assert_eq!(stale["code"], "stale_revision", "{stale}");
+        assert_eq!(stale["details"], json!({"current_revision": rev + 1}));
+        assert!(!app.remote_fabrication.queue.busy());
+
+        // Expired deadline before start returns cancelled immediately.
+        let (r, reply, _) = neutral_request(&app, board, true);
+        app.start_remote_fabrication(&ctx, r, false);
+        let expired = reply.try_recv().unwrap();
+        assert_eq!(expired["code"], "cancelled", "{expired}");
+        assert!(!app.remote_fabrication.queue.busy());
+
+        // Recipe + neutral_net_names: true is refused immediately with invalid_params.
+        let (reply_tx, recipe_reply) = mpsc::sync_channel(1);
+        let bad = Request {
+            body: json!({
+                "method": "engine.execute",
+                "params": {"command": pcbcraft_engine::EXPORT_FABRICATION, "params": {"board": board, "recipe": uuid::Uuid::from_u128(99), "neutral_net_names": true}}
+            }),
+            deadline: Instant::now() + Duration::from_secs(30),
+            reply: reply_tx,
+            generation: app.live_control.as_ref().unwrap().current(),
+            authority: Arc::new(RequestAuthority::default()),
+            timing: None,
+            warnings: Vec::new(),
+        };
+        app.start_remote_fabrication(&ctx, bad, false);
+        let refused = recipe_reply.try_recv().unwrap();
+        assert_eq!(refused["code"], "invalid_params", "{refused}");
+        assert!(!app.remote_fabrication.queue.busy());
+
+        // Revoked live_control mid-flight cancels cleanly.
+        let (r, reply, _) = neutral_request(&app, board, false);
+        app.start_remote_fabrication(&ctx, r, false);
+        app.poll_remote_fabrication(&ctx);
+        app.live_control = None;
+        app.poll_remote_fabrication(&ctx);
+        let revoked = reply.try_recv().unwrap();
+        assert_eq!(revoked["code"], "cancelled", "{revoked}");
+        assert!(!app.remote_fabrication.queue.busy());
+    }
+
+    /// Wrapping a completed worker fabrication report and forming the live reply must move the
+    /// owned `Value` rather than re-serializing every file string on the editor thread.
+    #[test]
+    fn wrap_fabrication_result_moves_file_contents_without_copying() {
+        let contents = "G04 fabrication payload*\n".repeat(128);
+        let before = contents.as_ptr();
+        let mut file = serde_json::Map::with_capacity(2);
+        file.insert("name".into(), Value::from("board-Top.gbr"));
+        file.insert("contents".into(), Value::String(contents));
+        let mut fabrication = serde_json::Map::with_capacity(1);
+        fabrication.insert("files".into(), Value::Array(vec![Value::Object(file)]));
+        let fabrication = Value::Object(fabrication);
+        assert!(std::ptr::eq(fabrication["files"][0]["contents"].as_str().unwrap().as_ptr(), before));
+
+        let wrapped = wrap_fabrication_result(42, fabrication);
+        assert_eq!(wrapped["revision"], json!(42));
+        assert!(std::ptr::eq(wrapped["fabrication"]["files"][0]["contents"].as_str().unwrap().as_ptr(), before));
+
+        let request = json!({
+            "method": "engine.execute",
+            "params": {"command": pcbcraft_engine::EXPORT_FABRICATION, "params": {"neutral_net_names": true}}
+        });
+        let wire = success_reply(&request, wrapped);
+        assert_eq!(wire["result"]["revision"], json!(42));
+        assert!(std::ptr::eq(wire["result"]["fabrication"]["files"][0]["contents"].as_str().unwrap().as_ptr(), before));
     }
 }
 
@@ -4677,7 +5001,9 @@ mod copper_tests {
     /// editor thread only publishes them.
     #[test]
     fn route_pair_and_bundle_previews_and_applies_run_on_the_copper_worker() {
-        for command in [pcbcraft_engine::ROUTE_PAIR, pcbcraft_engine::ROUTE_BUNDLE, pcbcraft_engine::TUNE_PAIR_LENGTH] {
+        for command in
+            [pcbcraft_engine::ROUTE_PAIR, pcbcraft_engine::ROUTE_BUNDLE, pcbcraft_engine::TUNE_PAIR_LENGTH, pcbcraft_engine::PROPOSE_PARALLEL_RUN_FIX]
+        {
             for dry_run in [true, false] {
                 let body = json!({"method":"engine.execute","params":{"command":command,"params":{"dry_run":dry_run}}});
                 assert!(is_copper_job(&body), "{command}, dry_run {dry_run}");
@@ -6449,6 +6775,7 @@ pub(crate) mod timing_tests {
         while !done.load(Ordering::Acquire) {
             assert!(Instant::now() < deadline, "live MCP client thread did not finish in time");
             app.poll_remote_check(ctx);
+            app.poll_remote_fabrication(ctx);
             app.poll_remote_copper(ctx);
             app.poll_remote_pair(ctx);
             app.poll_remote_package_completion(ctx);

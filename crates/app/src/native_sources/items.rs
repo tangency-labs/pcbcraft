@@ -164,6 +164,7 @@ impl PcbApp {
             || self.session.libraries().generation() != draft.generation
             || self.library_sources.busy()
             || self.library_mutation_busy()
+            || self.library_sources.kept_last_loaded(self.session.libraries(), &draft.source)
             || !self.library_sources.registered.iter().any(|r| r.source == draft.source && r.path == draft.path && r.writable)
         {
             return Err("Library changed or deletion token is stale; review deletion again.".into());
@@ -438,6 +439,41 @@ pub(crate) mod tests {
         assert_eq!(h.state().library_sources.statuses["deletable-item"], "Refresh failed");
         assert_eq!(h.state().message.as_deref(), Some("Trash uncertain"));
         assert!(Arc::ptr_eq(&snapshot, &h.state().session.snapshot().unwrap()));
+    }
+    /// Recheck an already reviewed item as well as new requests after a failed read.
+    #[test]
+    #[allow(clippy::panic)]
+    fn failed_refresh_blocks_item_deletion_until_reloaded() {
+        let (_temp, mut app, key) = fixture();
+        let ctx = egui::Context::default();
+        let prepare = |app: &mut PcbApp| app.begin_library_item_delete(&ctx, "deletable-item", &key);
+        prepare(&mut app).unwrap();
+        finish(&mut app, &ctx);
+        let Dialog::DeleteLibraryItem(draft) = std::mem::take(&mut app.dialog) else { panic!() };
+        app.refresh_test_folder(&ctx, true);
+        assert!(prepare(&mut app).is_err());
+        assert!(app.confirm_library_item_delete(&ctx, &draft, draft.plan.token()).is_err());
+        assert!(!app.library_sources.mutating());
+        app.refresh_test_folder(&ctx, false);
+        prepare(&mut app).unwrap();
+        finish(&mut app, &ctx);
+        assert!(matches!(app.dialog, Dialog::DeleteLibraryItem(_)));
+    }
+    /// A deletion that rereads the folder ends an earlier failed read: the source is reported
+    /// available again, so Delete library is offered without another Refresh.
+    #[test]
+    fn completion_after_a_failed_read_reports_the_library_available_again() {
+        let (_temp, mut app, _key) = fixture();
+        let ctx = egui::Context::default();
+        app.refresh_test_folder(&ctx, true);
+        let path = app.library_sources.registered[0].path.clone();
+        let loaded = Arc::new(pcbcraft_storage::library::load(std::path::Path::new(&path)).unwrap());
+        let (send, receive) = mpsc::channel();
+        send.send(Ok(Outcome::ItemFinished { source: "deletable-item".into(), path, result: Ok(loaded), error: None })).unwrap();
+        app.library_sources.mutation = Some(Job { receive });
+        app.poll_library_mutation(&ctx);
+        assert!(!app.library_sources.kept_last_loaded(app.session.libraries(), "deletable-item"));
+        assert_eq!(app.library_sources.statuses["deletable-item"], "Available");
     }
     /// A writable folder library with one published original symbol, selected in Browse.
     #[allow(clippy::unwrap_used)]
