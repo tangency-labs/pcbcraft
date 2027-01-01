@@ -108,8 +108,8 @@ Each pane's navigation bar publishes `canvas_navigation:VIEW_ID:ACTION`, where
 `ACTION` is `zoom_out`, `zoom_in`, `fit` or `zoom_selection`; a button folded
 into **More** keeps its name and appears once **More**
 (`canvas_navigation:VIEW_ID:more`) is open. **Zoom to selection** exists only on
-schematic and PCB canvases and is reported as disabled while the view has no
-selection. A click acts on that view's camera without focusing its pane.
+schematic, PCB and 3D Render canvases and is reported as disabled while the view
+has no selection; a 3D Render pane counts the parts it outlines. A click acts on that view's camera without focusing its pane.
 
 In PCB Layout, `board_layer:VIEW_ID:LAYER_ID:activate` sets the active layer,
 `board_layer:VIEW_ID:LAYER_ID:visibility` toggles its visibility, and
@@ -117,7 +117,8 @@ In PCB Layout, `board_layer:VIEW_ID:LAYER_ID:activate` sets the active layer,
 Use the physical layer ID from board inspection, including when two layers
 have similar display names. The Layers card also publishes
 `board_layers:VIEW_ID:setup`, `net_names`, `net_colors`, `show_all`,
-`isolate_active`, `dim_inactive`, and `ratsnest` when accepted connectivity is available.
+`isolate_active`, `dim_inactive`, and `ratsnest` and `force_vectors` when accepted
+connectivity is available.
 Groups expose `board_layers:VIEW_ID:group:KEY`, for example `group:copper`.
 
 In Board Setup, use `board_setup:page:KEY` to open a page. Open
@@ -132,15 +133,19 @@ On Physical stackup, copper rows use
 `board_setup:stackup:copper:LAYER_ID` and dielectric rows use
 `board_setup:stackup:dielectric:STRATUM_ID`. Append `:select` to open row
 details or `:thickness` to edit the thickness. The selected row exposes
-its available detail fields. Layer memberships use
+`:tolerance` for copper or dielectric thickness tolerance. Finished board values use
+`board_setup:stackup:finished_thickness` and `board_setup:stackup:finished_tolerance`.
+Layer memberships use
 `board_setup:stackup:group:GROUP_ID:member:LAYER_ID`. Silkscreen fields use
 `board_setup:silkscreen:text_height`, `stroke_width`, and `pad_clearance`.
 
 The technical layer form uses `board_setup:new_layer:name`, `purpose`,
 `side`, and `add` under the same prefix. Open the choosers for keys such as
 `purpose:mechanical` and `side:back`. Profiles publishes
-`board_setup:profiles:name`, `import`, and `export`. These handles reach
-the profile controls in PCBcraft. The file picker belongs to the OS.
+`board_setup:profiles:name`, `import`, and `export`, plus
+`board_setup:profiles:ipc2581:name`, `import`, `export`, `discard` (while
+an IPC-2581 preview is staged) and `refresh` (when that review is stale). These handles reach the profile and IPC-2581
+controls in PCBcraft. The file picker belongs to the OS.
 
 On Materials, use `board_setup:materials:add` or choose a named starter
 family such as `board_setup:materials:starter:fr4`. Saved material actions
@@ -163,10 +168,33 @@ with `connection`, `thermal_gap_nm` and `spoke_width_nm` as settings; open the
 connection value to reach `:value:thermal`, `:value:solid` and `:value:none`.
 Net and voltage choices use their
 electrical identities. Discover the exact handles with `ui.handles` after
-opening each chooser. From the standalone Rules modal, `net_classes:VIEW_ID:pairs`
+opening each chooser. `net_classes:VIEW_ID:class:delete` deletes the chosen class; when
+nets use it, `class:rebind` with `class:rebind:CLASS_ID` rows, `class:delete:confirm` and
+`class:delete:cancel` appear under the same prefix. The standalone Rules window is resized with
+`dialog:rules:resize:left`, `right`, `bottom`, `bottom_left` and `bottom_right`, and
+`dialog:rules:cancel` is its Cancel button, or Close when nothing is unsaved.
+From the standalone Rules modal, `net_classes:VIEW_ID:pairs`
 opens Differential pairs, which exposes `differential_pairs:VIEW_ID:filter`,
 `pair`, `new`, `remove`, `mark_reviewed`, `name`, `positive`, `negative`, and
 `discard`, with chooser rows keyed by pair or persistent net UUID.
+
+Matching groups opens from `toolbar:Checks:Matching Groups` on the PCB Analyze
+tab, or `net_classes:VIEW_ID:matching_groups` in Rules. It exposes
+`matching_groups:VIEW_ID:group:GROUP_ID` rows, `new`, `remove`, `name`,
+`filter`, `add_net`, `add_pair`, `member:MEMBER_KEY` rows of the selected
+members, `remove_member`, `tolerance`, `basis`, `reference`, `skew:enabled`,
+`skew`, `discard` and the report's `report:MEMBER_KEY` rows, plus
+`dialog:matching_groups:primary` (Apply) and `dialog:matching_groups:cancel`.
+`reference` is drawn only on the reference basis or while the draft names a
+reference, and `skew:enabled` and `skew` only while the draft lists a pair.
+Member keys are `net:UUID`, `pair:UUID` or
+`path:FOOTPRINT:PAD:FOOTPRINT:PAD`; `add_net:NET_UUID` and `add_pair:PAIR_UUID`
+are the chooser rows, `basis:longest` and `basis:reference` the basis choices,
+and `reference:none` or `reference:MEMBER_KEY` the reference choices.
+The group rows, `new`, `remove` and the `report:` rows are in the left column
+and the setup controls in the right; each column scrolls on its own, so a
+`ui.scroll` reveals a control only when its target is in the same column. The
+window opens scrolled to the top.
 
 Routing sizes use `routing_size:VIEW_ID:width` and
 `routing_size:VIEW_ID:via` in the Layout ribbon, and while the route tool is armed
@@ -182,7 +210,7 @@ A net key is its saved UUID or its JSON derived target. Choose
 `button:Use net` to confirm. With no choice selected, the action is disabled.
 
 New Zone exposes `new_zone:net` with choices under `new_zone:net:NET_KEY`,
-`new_zone:rectangle`, and `button:Draw`. Selected zones use
+`new_zone:rectangle`, and `new_zone:draw`. Selected zones use
 `zone_properties:VIEW_ID:ZONE_ID:KEY`. Discover visible fields with
 `ui.handles`. Examples include `priority`, `layers`, `connection`,
 `clearance_override`, `remove_unconnected_islands`, and
@@ -218,10 +246,19 @@ Over a pad, copper or airwire with a persistent net, the `board` menu also has
 `ratsnest:hide` or `ratsnest:show`, `ratsnest:only` and `ratsnest:all`, for
 example `canvas_menu:VIEW_ID:board:ratsnest:only`; `all` is disabled while the
 view's filter is in its default state, with no net hidden and no show-only choice.
+Over a pad or via it has `test_point:mark`, or `test_point:remove` for one that is
+[marked](../pcb/test-points.md#mark-a-single-pad-or-via).
 In PCB Layout the Net Inspector publishes `net_inspector:VIEW_ID:net:NET` for each
 row and, once the board has accepted connectivity, `net_inspector:VIEW_ID:ratsnest:NET`
 for its ratsnest eye, keyed by persistent net UUID, and
 `net_inspector:VIEW_ID:ratsnest:all` while the filter is not in its default state.
+The Comments card publishes `comments:VIEW_ID:comment:COMMENT` for each listed comment,
+`filter:open`, `filter:resolved`, `filter:all`, `markers` and `add` under the same
+`comments:VIEW_ID:` prefix, `new_text`, `author`, `create` and `cancel` while a comment is
+written, and `reply_text`, `reply`, `resolve` and `delete` for the chosen thread. A bubble on
+the canvas is `comment_marker:VIEW_ID:COMMENT`. When several comments are on one point, their bubble
+is `comment_markers:VIEW_ID:COMMENT`, named after the oldest, and its menu rows have the
+`comment_marker` names.
 Net labels, text, and hierarchy objects expose the same view and object
 scoping. Hierarchy menus use `canvas_menu:VIEW_ID:schematic:hierarchy:OBJECT`,
 where `OBJECT` is `sheet-symbol-N`, or `label-N` for a hierarchical label and
@@ -232,8 +269,17 @@ In schematic Properties, use `properties:VIEW_ID:KIND:OBJECT_ID` to discover
 fields for a symbol, text note, net label, or sheet. Sheet parameter fields
 include `:parameter:sheet:value:NAME` or `:parameter:project:value:NAME`
 under the sheet prefix.
+Dismissible workspace cards publish `panel:TITLE:close` on the header ×, including
+when collapsed. Use the displayed title, such as `panel:Browser:close` or
+`panel:Net Inspector:close`. This leaves existing body actions available when expanded.
 Shared workspace card headers have `panel:TITLE:collapse`,
 `:position`, and `:drag` targets. Open Position to discover its docking actions.
+Browser uses these controls and retains `browser:VIEW_ID:collapse` for compatibility.
+Net Inspector, Comments and Pour Inspector use these too. Pour Inspector
+collapses through `panel:Pour Inspector:collapse` or the legacy
+`pour_inspector:VIEW_ID:collapse` handle and keeps its rows, overview
+and close under `pour_inspector:VIEW_ID:`. Resizable panels add `:expand` and
+`:reset_size` to the Position menu where they apply.
 Wire appearance and bulk class edits use `net_properties:VIEW_ID:` followed
 by the typed net selection. Discover the current prefix with `ui.handles`
 after selecting the nets. Definition editors use
@@ -241,9 +287,20 @@ after selecting the nets. Definition editors use
 `definition_properties:VIEW_ID:UNIT:OBJECT` for fields. The root
 metadata uses `definition` as the object key.
 
+In **Analyze → ERC**, `erc_report:report:REVISION:label:INDEX:show` navigates to the
+first placement of a visible, unwaived label-name finding. `INDEX` is zero-based
+within `result.label_names.findings` for that report. `erc_report:lone_global_label`
+selects the lone global label severity for the next run through
+`erc_report:lone_global_label:ignore`, `erc_report:lone_global_label:warning`, or
+`erc_report:lone_global_label:error`; the choice applies on `erc_report:run_again`.
+
 Review footers have `board_update:primary`, `board_update:close`,
 `annotation_review:primary`, and `annotation_review:close` targets.
-Update PCB report actions include the current report identity. Output Setup
+Update PCB report actions include the current report identity. Report group
+headings use `REPORT:group:errors`, `:warnings`, `:changes` and `:details`.
+Rows use `REPORT:row:INDEX:choice`, `REPORT:row:INDEX:probe` and
+`REPORT:row:INDEX:action`. The `REPORT:copy` target copies all groups.
+Output Setup
 recipe fields and actions use `output_setup:VIEW_ID:BOARD_ID:RECIPE_ID`,
 with `new` for the unsaved recipe.
 Footprint assignment exposes `footprint_assignment:assign`,
@@ -264,7 +321,10 @@ mapping options use the table's zero-based source column index.
 Part documents use `part_document:DOCUMENT_ID`. Reference rows add
 `:symbol`, `:category` or `:generic_part`, then `:browse` or `:clear`.
 A package's controls use `:package:PACKAGE_ID`, with `:footprint:browse`
-and `:details`. Its 3D model row adds `:model` with `:browse`, `:clear`,
+and `:details`. Each pad's terminal menu adds `:pad:PAD`; open it to discover
+its choices as `:pad:PAD:option:KEY`, where `KEY` is the terminal ID,
+`unassigned` or `unconnected`. A menu with more than twelve choices also
+publishes its filter field as `:pad:PAD:filter`. Its 3D model row adds `:model` with `:browse`, `:clear`,
 `:no_body`, the alignment fields `:offset_x` to `:rotation_z`, `:apply`
 and `:reset`. The reference chooser publishes `part_reference_picker:search`,
 `:older`, `:primary` and `:cancel`, and each result row as
@@ -307,7 +367,11 @@ name, such as `copper:mounting:mode` or `opening:mounting_mask:width`.
 Custom dimensions appear after choosing Custom. The pad modal also exposes
 `cancel`. The inline footprint inspector uses
 `footprint_transform:VIEW_ID:FOOTPRINT_ID:KEY` for pose controls and
-`silkscreen`.
+`silkscreen`. For one selected capacitor, its **Placement constraints**, in the schematic
+and in PCB Layout, publish
+`properties:decoupling:VIEW_ID:KEY` with `pin`, `limit` and `clear`. Open `pin`
+before clicking `pin:component-N:PIN` for a pin of part `component-N`; see
+[decoupling distance](../pcb/decoupling.md#in-properties).
 
 Selected tracks and vias expose the editable fields under
 `copper_properties:VIEW_ID:SELECTION_KEY`. Discover the current selection
@@ -320,7 +384,10 @@ clicking a choice: `via_protection:board_default` or
 value such as `via_protection:filled_capped`. Selected circular arcs add
 `arc_width` and `arc_layer`; open `arc_layer` before clicking
 `arc_layer:LAYER_ID` for a copper layer. After changing the selection,
-discover its handles again.
+discover its handles again. A single selected via or pad also has a
+[test point](../pcb/test-points.md#mark-a-single-pad-or-via) side for each purpose under
+`test_point:VIEW_ID:VIA_ID` or `test_point:VIEW_ID:FOOTPRINT_ID:PAD`, such as
+`assembly`; open it before clicking a choice such as `assembly:top`.
 
 In PCB Layout, **Analyze → Checks → Voltage Drop** is available through
 `toolbar:Checks:Voltage Drop`. The trial publishes named controls under
@@ -483,7 +550,9 @@ A direct live connection receives the same fields with the PNG as `png_base64`
 and its `mime_type`.
 
 Requests are refused at once for an unknown or detached window, a minimized
-window, a view that is not visible in the window or has no model canvas (Parts
+window, a view that is closed or never existed (`There is no open view N.
+Inspect the editor for the current view IDs.`, as the `view.*` commands reply),
+a view that is not visible in the window or has no model canvas (Parts
 Library browsing, a 3D render pane or a Manufacturing pane: capture the whole
 window instead), and a `max_side` out of range. Up to four screenshots can be
 in progress at once, counting pictures still being encoded for callers that have

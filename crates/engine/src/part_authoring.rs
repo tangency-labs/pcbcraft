@@ -3,7 +3,7 @@ use crate::{
     authoring::publishing::{self, Publication},
     board::definition::Source,
     library::{
-        parts::{CURRENT_PART_FORMAT, ManufacturerPart, ModelBinding, PartDefinition, Reference},
+        parts::{CURRENT_PART_FORMAT, ManufacturerPart, ModelBinding, PartDefinition, PinMapEdit, PinMapPreview, Reference},
         sources::{Catalog, Documents, Kind, MAX_FILE_BYTES, NativeSource},
     },
 };
@@ -34,6 +34,7 @@ impl Record {
             fixed_parameters: BTreeMap::new(),
             packages: BTreeMap::new(),
             terminal_ratings: BTreeMap::new(),
+            capacitor_polarity: None,
             description: None,
             keywords: Vec::new(),
             links: Vec::new(),
@@ -113,7 +114,7 @@ impl Record {
         }
         Ok(())
     }
-    /// Give a generic draft the format its writer uses: format 7 with a model binding, otherwise format 6.
+    /// Give a generic draft the format required by its current features.
     fn use_current_format(&mut self) {
         if let Self::Part(part) = self {
             part.use_authored_format();
@@ -235,6 +236,24 @@ impl Session {
         }
         self.redo.clear();
         Ok(())
+    }
+    /// Validate a single package remap against the captured draft and its exact loaded drawings.
+    /// Return one bounded replacement and a readable delta, without changing history or source.
+    pub fn prepare_pin_map(&self, expected: u64, catalog: &Catalog, edit: &PinMapEdit) -> Result<(Record, PinMapPreview), String> {
+        self.check(expected)?;
+        edit.validate()?;
+        let Record::Part(part) = &self.record else { return Err("Only a generic part owns a package pin map.".into()) };
+        let package = part.packages.get(&edit.package).ok_or("Unknown package.")?;
+        let symbol =
+            part.symbol.as_ref().and_then(|r| catalog.symbol(&r.library, &r.id, r.revision)).ok_or("The exact package symbol is unavailable.")?;
+        let r = &package.footprint;
+        let footprint = catalog.footprint(&r.library, &r.id, r.revision).ok_or("The exact package footprint is unavailable.")?;
+        let (package, preview) = package.prepare_pin_map(&symbol, &footprint, edit)?;
+        let mut part = part.clone();
+        part.packages.insert(edit.package.clone(), package);
+        let candidate = Record::Part(part);
+        candidate.bounded()?;
+        Ok((candidate, preview))
     }
     /// Undo and redo address this session, independently of project history.
     pub fn history(&mut self, expected: u64, redo: bool) -> Result<(), String> {
@@ -431,6 +450,9 @@ fn same_symbol_lineage(old: Option<&Reference>, new: Option<&Reference>) -> bool
 /// A terminal number can be reassigned in the next revision, even between two power inputs.
 /// Refuse the switch until the user explicitly removes the old ranges for re-entry.
 fn require_supply_range_reentry(part: &PartDefinition) -> Result<(), String> {
+    if part.capacitor_polarity.is_some() {
+        return Err("Clear capacitor polarity before changing symbol revisions, then re-enter the terminal roles.".into());
+    }
     if part.terminal_ratings.is_empty() {
         Ok(())
     } else {
@@ -529,6 +551,7 @@ impl Record {
                     require_supply_range_reentry(p)?;
                 } else {
                     p.terminal_ratings.clear();
+                    p.capacitor_polarity = None;
                 }
                 p.symbol = reference;
                 if p.symbol.is_none() {

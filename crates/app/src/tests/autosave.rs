@@ -136,10 +136,13 @@ fn snapshots_never_touch_the_project_and_the_timed_save_is_opt_in() {
     assert!(h.state().files.dirty(&h.state().session));
     assert_eq!(std::fs::read(document).unwrap(), b"external");
 
+    // Drain the last timed snapshot before testing discard. A worker still writing at
+    // the exit deadline intentionally keeps its entry for recovery.
+    h.state().sync_recovery().unwrap();
     // Don't Save approval removes this run's entry, even though the project is dirty.
     h.state_mut().waiting = Some(crate::unsaved::Waiting::Discarding(crate::unsaved::Then::Close));
     h.state_mut().finish_waiting(&ctx);
-    assert!(h.state().close_allowed);
+    assert!(h.state().close_discard_approved());
     eframe::App::on_exit(h.state_mut());
     let left: Vec<_> = std::fs::read_dir(&recovery).unwrap().map(|entry| entry.unwrap().file_name()).collect();
     assert_eq!(left, vec![std::ffi::OsString::from(".entries.lock")]);
@@ -578,7 +581,7 @@ fn interrupted_preferences_do_not_enable_timed_save() {
     h.state_mut().files.open_path_for_test(&root.join("project.json"), rev);
     run_at(&mut h, 1.0);
     place(&mut h, 0);
-    let mut preferences = crate::preferences::PreferencesWindow::new(h.state().preferences.clone());
+    let mut preferences = crate::preferences::PreferencesWindow::new(h.state().preferences.clone(), &h.state().keymap);
     preferences.saving = Some((5, 1));
     h.state_mut().dialog = Dialog::Preferences(preferences);
     let ctx = h.ctx.clone();

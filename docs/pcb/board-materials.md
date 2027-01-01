@@ -45,17 +45,94 @@ No electrical value, supplier property or manufacturing qualification is inferre
 [solder mask](#solder-mask-entries) entries for an outer-layer microstrip estimate.
 The [read-only `pcb.calculate_impedance` interface](../capabilities/pcb.md) shares
 the [report envelope](impedance.md#report), not every estimate field, and can
-resolve inputs from pinned reports, but does not yet register a numeric solver.
-Other impedance calculations and manufacturing-profile/rule editors remain follow-up work.
-Portable manufacturer/process profiles are a separate resource: the
-[fabrication profile document and codec](../formats/fabrication-profiles.md) exist,
-`pcb.set_fabrication_profile` pins immutable profile revisions in the project catalog
-(`pcbcraft-project/79`), and `pcb.pin_fabrication_profile` pins one exact
-`(profile, revision, digest)` on a board (`pcbcraft-board/94`); offered-stackup adoption,
-rule-floor resolution, re-pin rule diff previews and profile-backed DRC checks remain
-planned. See
+resolve inputs from pinned reports for [single-ended stripline](#single-ended-stripline),
+[outer-layer microstrip](#outer-layer-microstrip)
+and [edge-coupled stripline](#edge-coupled-stripline).
+`edge_coupled_microstrip` remains unsupported until follow-up work builds on the
+single-ended microstrip model (#1235); other impedance calculations and
+manufacturing-profile/rule editors remain follow-up work.
+The standalone [fabrication profile document and codec](../formats/fabrication-profiles.md)
+are available. Attaching, adopting and pinning profiles on a board remain planned. See
 [project settings and fabrication profiles](../design/pcb-representation.md#project-settings-and-fabrication-profiles)
 for their import, pinning and update contract.
+
+## Single-ended stripline
+
+`pcb.calculate_impedance` estimates `estimate.z0_ohms` from `width_nm` (`forward`), or
+returns `estimate.width_nm` and the achieved impedance for a `target_z0_milliohm`
+(`inverse_width`). For example, use an inner trace of 35,000 nm copper in a uniform
+Dk 4.2 laminate between adjacent planes, with 150,000 nm of dielectric on each side
+(`symmetric_stripline`) or 150,000 and 250,000 nm (`asymmetric_stripline`). Try a
+300,000 nm width. Buried traces omit `inputs.cover` and `cross_section.cover`;
+`method.cover_rule` is `not applicable: buried`.
+
+The lossless TEM model uses [Cohn's centred stripline](https://doi.org/10.1109/TMTT.1954.1124875)
+and, for offset traces, the [two half-capacitance approximation](https://www.aavico.com/academy/toolkits/stripline-impedance):
+the harmonic mean of the two centred impedances. For each dielectric height `h` and
+positive finished copper thickness `t`, the reflected spacing is `B = 2h + t`.
+Below `W/B = 0.35` the strip's two edges interact, so the model uses the narrower effective
+width `We/B = W/B − (0.35 − W/B)² / (1 + 12 t/B)` of I. J. Bahl and R. Garg, "A Designer's
+Guide to Stripline Circuits", Microwaves, January 1978, pp. 90–96, as restated in
+[Steer, section 3.7](https://eng.libretexts.org/Bookshelves/Electrical_Engineering/Electronics/Microwave_and_RF_Design_II_-_Transmission_Lines_(Steer)/03:_Planar_Transmission_Lines/3.07:_Stripline).
+The two forms meet at 0.35 without a step. For example, 50 Ω at Dk 4.2 between planes
+150,000 nm away needs a width of about 100,600 nm in 35,000 nm copper, where `W/B` is 0.30.
+
+Both sides must satisfy `0.05 ≤ W/B ≤ 2` and `t/B ≤ 0.25`, with `1 ≤ Dk ≤ 128`
+and far/near height at most 2. Outside this envelope or the reachable target range,
+`status` is `unsupported` and `method.validity.in_range` is false. A whole-nanometer
+width missing the target by more than 0.1% also returns no estimate, but is in range.
+This residual is not an accuracy guarantee. Cohn's centred accuracy statement does not
+bound offset error. Against an independent 2-D boundary-element solution at `t/B` from
+0.0005 to 0.25, the largest deviation was under 1.5% centred and 2.5% offset, both below
+`W/B = 0.35`; the offset one is at a far/near height of 2 with thin copper. At `W/B` 0.35
+and above it was 1.2% and 1.1%. These are samples, not a bound. Neither
+geometry has a guaranteed numeric error limit; the result
+is an unverified estimate, not a field solution or proof of plane continuity.
+
+## Outer-layer microstrip
+
+For `surface_microstrip`, `pcb.calculate_impedance` uses the model of
+[`pcb.estimate_impedance`](impedance.md#method), inside the same
+[validated scope](impedance.md#validated-scope). `forward` takes `width_nm`, and
+`inverse_width` returns the whole-nanometer width for a `target_z0_milliohm`. Both return
+`estimate.z0_ohms`, `estimate.effective_dk` and `estimate.delay_ps_per_mm`, the figures
+`pcb.estimate_impedance` gives for that width. The cover comes from the request, the side's
+solder mask or `uncoated`.
+
+A section outside the scope, a target no width in it reaches, and a stackup request whose
+reference layer has only hatched zones return `unsupported` with `method.validity.in_range`
+false. Hatched zones are refused before a missing input is asked for. As for stripline, a
+target missed by more than 0.1% at whole nanometers returns no estimate but is in range. A `cross_section` can't say whether its plane is hatched, so the
+refusal for a hatched plane returns none to try again, and one returned earlier isn't checked
+for it.
+
+## Edge-coupled stripline
+
+`pcb.calculate_impedance` estimates `estimate.even_ohms`, `estimate.odd_ohms` and
+`estimate.zdiff_ohms = 2 × estimate.odd_ohms` for two identical centred inner traces
+(`edge_coupled_stripline`) from `width_nm` and edge-to-edge `gap_nm` (`forward`), or
+solves `estimate.gap_nm` at fixed `width_nm` for `target_zdiff_milliohm` (`inverse_gap`).
+Any `gap_nm` supplied in `inverse_gap` mode is ignored as a search bound, and
+`inverse_width` is refused as `unsupported`. Buried pairs omit `inputs.cover` and
+`cross_section.cover`; `method.cover_rule` is `not applicable: buried`.
+
+The lossless TEM model uses [Cohn's coupled-strip conformal solution](https://doi.org/10.1109/TMTT.1955.1124973),
+pp. 29–38, eqs. (2)–(6), (18) and (20), anchored to [Cohn's centred single-strip wide-strip impedance](https://doi.org/10.1109/TMTT.1954.1124875)
+for finite copper thickness. Adjacent dielectric heights on both sides must be equal
+and positive (`h`), finished signal copper thickness (`t`) must be positive, and
+`1 ≤ Dk ≤ 18`. With `B = 2h + t`, the envelope requires `0.35 ≤ W/B ≤ 1.5`,
+`0.05 ≤ S/B ≤ 2`, `t/B ≤ 0.15` and `S ≥ 5t`. Offset coupled stripline (unequal
+heights) and sections outside this envelope return `status: "unsupported"` with
+`method.validity.in_range: false` and no `estimate`. In `inverse_gap` mode, the
+achievable interval is defined by the forward differential impedances at the minimum
+and maximum valid gaps rounded to integer milliohms; targets outside that interval
+return `unsupported` with `in_range: false`, while a whole-nanometer gap missing an
+in-bracket target by more than 0.1% returns `unsupported` with `in_range: true`.
+No uniform physical error bound is asserted; every result remains an unverified
+estimate, not a field solution or proof of plane continuity.
+
+`edge_coupled_microstrip` is unsupported until follow-up work builds on `#1235`'s
+single-ended microstrip model.
 
 ## Review a setup edit
 
@@ -279,9 +356,9 @@ the Board setup copper-count control refuse to drop a copper layer carrying thes
 facts; the complete setup command instead accepts an explicit replacement, subject
 to ordinary topology and occupancy validation. The two-layer starting
 stackups replace copper thickness, so they clear its tolerance, basis and base copper
-and keep roles and the board thickness. The Board setup form edits copper roles
-and preserves base copper, copper thickness qualifiers and finished board thickness
-when applying other edits.
+and keep roles and the board thickness. **Physical stackup** edits copper roles,
+per-row thickness tolerances, finished board thickness and its tolerance. It keeps
+base copper, thickness basis and unedited dimensions when applying other edits.
 
 ## Solder mask entries
 
@@ -391,16 +468,36 @@ Layer UUIDs and revision-checked candidates are the boundary for future external
 parametric/simulation adapters, not a live SolidCraft or FieldCraft connection.
 No rule-scope selector consumes these groups yet.
 
+## Stackup XML exchange
+
+[IPC-2581 stackup exchange](../stackup-ipc2581.md) exposes read-only revision C
+export and revision B/C import review through shared commands and live/headless
+MCP. Import adoption uses the same setup preview token and Apply command, not a
+second stack or mutation route. Existing exactly matching sourced reports can be
+retained; external Dk/Df/Tg without a stated basis are transient, with a warning.
+Such values are reported, not stored. Strict schema and external-file qualification
+remain not run; a synthetic round trip is not conformance proof.
+
 ## Silkscreen and portable setup profiles
 
 Silkscreen settings define the default height and stroke of generated reference
-text and the spacing rule for ink near solder-mask openings. PCB Layout, the 3D
-workspace and Gerber export preserve the full authored artwork. Run Design Rule
-Check to find legend that overlaps or comes within the configured clearance of
-an opening on the same face. The checker uses the resolved opening geometry,
-including mask expansions, explicit aperture overrides, mask artwork, mechanical
-slot openings and every via face that its [protection](via-protection.md) leaves
-open; such a finding names the via by UUID.
+text, the spacing rule for ink near solder-mask openings, and the optional
+reference-designator readability rule (`Off`, `Bottom or right`, or
+`Bottom or left`). When readability is enabled, rotated reference designators
+flip 180° in place so they remain readable from the chosen reading edges
+identically across the 2D board view, 3D workspace, Gerber silkscreen export,
+DRC checks and assembly drawings, without changing stored part or text rotations.
+For parts without generated lettering, PCB Layout uses the part angle alone
+for the editor-only label when the rule is on. Assembly labels also include the
+footprint’s label rotation. The editor-only label stays horizontal with the rule
+off and never adds ink to Gerber output.
+PCB Layout, the 3D workspace and Gerber export preserve the full authored
+artwork. Run Design Rule Check to find legend that overlaps or comes within
+the configured clearance of an opening on the same face. The checker uses the
+resolved opening geometry, including mask expansions, explicit aperture
+overrides, mask artwork, mechanical slot openings and every via face that its
+[protection](via-protection.md) leaves open; such a finding names the via by
+UUID.
 
 The Profiles page exports named `.pcsetup.json` snapshots as
 `pcbcraft-setup-profile/6`. Stack extensions, solder mask entries, thermal and

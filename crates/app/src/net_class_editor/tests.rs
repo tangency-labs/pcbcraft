@@ -1,6 +1,6 @@
 //! Real Rules controls use the same revision-checked engine commands as external clients.
 use super::*;
-use crate::tests::click;
+use crate::tests::{click, click_footer_close};
 use egui_kittest::{
     Harness,
     kittest::{NodeT, Queryable},
@@ -50,6 +50,169 @@ fn pcb_rules_entry_does_not_require_a_physical_board() {
     assert!(h.state().session.project().unwrap().board_target().is_none());
 }
 
+/// New class is ready for typing; Cancel drops only what is unsaved, and Close, the title bar's X
+/// or Escape ends the window.
+#[test]
+fn new_class_takes_the_focus_and_cancel_keeps_rules_open() {
+    let mut h = harness(1200.);
+    h.state_mut().begin_rules();
+    h.run();
+    assert!(h.query_by_role_and_label(egui::Role::Button, "Cancel").is_none(), "nothing to cancel yet");
+    click(&mut h, "New class");
+    let name = h.get_by_role_and_label(egui::Role::TextInput, "Class name");
+    assert!(name.accesskit_node().is_focused());
+    name.type_text("Draft");
+    h.run();
+    let before = h.state().session.snapshot().unwrap();
+    click(&mut h, "Cancel");
+    let Dialog::Rules(edit) = &h.state().dialog else { panic!("Cancel keeps Rules open") };
+    assert!(edit.draft.is_none());
+    assert!(Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
+
+    click(&mut h, "New class");
+    h.get_by_role_and_label(egui::Role::TextInput, "Class name").type_text("Signal");
+    h.run();
+    click(&mut h, "Save class");
+    let id = h.state().session.project().unwrap().net_classes().definitions[0].id;
+    replace(&mut h, "Class name", "Renamed");
+    click(&mut h, "Cancel");
+    let Dialog::Rules(edit) = &h.state().dialog else { panic!("Cancel keeps Rules open") };
+    assert_eq!(edit.selected_class, Some(id));
+    assert_eq!(h.get_by_role_and_label(egui::Role::TextInput, "Class name").value().as_deref(), Some("Signal"));
+    click_footer_close(&mut h);
+    assert!(matches!(h.state().dialog, Dialog::None));
+
+    h.state_mut().begin_rules();
+    h.run();
+    click(&mut h, "New class");
+    h.key_press(egui::Key::Escape);
+    h.run();
+    assert!(matches!(h.state().dialog, Dialog::None), "Escape closes the window with a draft open");
+}
+
+/// An unused class goes at once; a used one first asks where its nets go. Both are one Undo step,
+/// and a duplicate name is pointed out without blocking Save.
+#[test]
+fn classes_are_deleted_and_their_nets_moved() {
+    let mut h = harness(1200.);
+    let app = h.state_mut();
+    for x in [0, 25_400_000] {
+        app.run(pcbcraft_engine::PLACE_RESISTOR, &json!({"x_nm":x,"y_nm":0,"expected_revision":app.session.revision()}));
+    }
+    let symbols: Vec<_> = app.session.project().unwrap().symbols().iter().map(|symbol| symbol.id()).collect();
+    app.run(
+        pcbcraft_engine::CONNECT_PINS,
+        &json!({"from":{"symbol":symbols[0],"terminal":"1"},"to":{"symbol":symbols[1],"terminal":"1"},"expected_revision":app.session.revision()}),
+    );
+    app.run(net_classes::CREATE, &json!({"name":"RGMII","rules":{},"expected_revision":app.session.revision()}));
+    let project = app.session.snapshot().unwrap();
+    let first = project.net_classes().definitions[0].id;
+    let target = project.net_class_target_for_endpoint(project.sheet_target(), project.wires()[0].endpoints()[0]).unwrap().unwrap();
+    app.run(pcbcraft_engine::nets::SET_CLASSES, &json!({"target":target,"classes":[first],"expected_revision":app.session.revision()}));
+    assert!(app.message.is_none(), "{:?}", app.message);
+    app.begin_rules();
+    h.run();
+    let enabled = |h: &Harness<'_, PcbApp>, label: &str| !h.get_by_role_and_label(egui::Role::Button, label).accesskit_node().is_disabled();
+    assert!(!enabled(&h, "Delete class…"), "no class is chosen");
+
+    let note = "Another class has this name. A short ID tells them apart in lists.";
+    click(&mut h, "New class");
+    replace(&mut h, "Class name", "RGMII");
+    assert!(h.query_by_label(note).is_some());
+    assert!(enabled(&h, "Save class") && !enabled(&h, "Delete class…"));
+    click(&mut h, "Save class");
+    let class_ids = |h: &Harness<'_, PcbApp>| -> Vec<Uuid> {
+        h.state().session.project().unwrap().net_classes().definitions.iter().map(|class| class.id).collect()
+    };
+    let second = class_ids(&h).into_iter().find(|id| *id != first).unwrap();
+    click(&mut h, "Delete class…");
+    assert_eq!(class_ids(&h), [first], "an unused class is deleted without a question");
+    let Dialog::Rules(edit) = &mut h.state_mut().dialog else { panic!("rules") };
+    assert!(edit.error.is_none() && edit.selected_class.is_none());
+    edit.load_class(Some(first));
+    h.run();
+    assert!(h.query_by_label(note).is_none());
+
+    // Nothing else can take the nets over, so the class stays.
+    click(&mut h, "Delete class…");
+    assert!(h.query_by_label_contains("1 net uses this class").is_some());
+    assert!(h.query_by_role_and_label(egui::Role::Button, "Move and delete").is_none());
+    click(&mut h, "Keep class");
+    assert!(h.query_by_label_contains("1 net uses this class").is_none());
+    click_footer_close(&mut h);
+
+    h.state_mut().run("edit.undo", &json!({}));
+    assert_eq!(class_ids(&h).len(), 2);
+    h.state_mut().begin_rules();
+    let Dialog::Rules(edit) = &mut h.state_mut().dialog else { panic!("rules") };
+    edit.load_class(Some(first));
+    h.run();
+    click(&mut h, "Delete class…");
+    assert!(!enabled(&h, "Move and delete"));
+    let Dialog::Rules(edit) = &mut h.state_mut().dialog else { panic!("rules") };
+    edit.removal.as_mut().unwrap().rebind = Some(second);
+    h.run();
+    let revision = h.state().session.revision();
+    click(&mut h, "Move and delete");
+    assert_eq!(h.state().session.revision(), revision + 1);
+    assert_eq!(class_ids(&h), [second]);
+    let bound = h.state().session.project().unwrap().inspect_net_classes(&target).unwrap();
+    assert_eq!(bound["resolution"]["classes"], json!([second]));
+    let Dialog::Rules(edit) = &h.state().dialog else { panic!("rules") };
+    assert_eq!(edit.selected_class, Some(second));
+    h.state_mut().run("edit.undo", &json!({}));
+    assert_eq!(class_ids(&h).len(), 2);
+}
+
+/// A class another class's clearance names cannot be deleted; the form shows why and keeps it.
+#[test]
+fn a_refused_class_deletion_is_explained_in_the_form() {
+    let mut h = harness(1200.);
+    let app = h.state_mut();
+    app.run(net_classes::CREATE, &json!({"name":"Quiet","rules":{},"expected_revision":app.session.revision()}));
+    let quiet = app.session.project().unwrap().net_classes().definitions[0].id;
+    let params = json!({"name":"Noisy","rules":{},"clearance_to":{quiet.to_string():1_000_000},"expected_revision":app.session.revision()});
+    app.run(net_classes::CREATE, &params);
+    assert!(app.message.is_none(), "{:?}", app.message);
+    let before = app.session.snapshot().unwrap();
+    app.begin_rules();
+    let Dialog::Rules(edit) = &mut app.dialog else { panic!("rules") };
+    edit.load_class(Some(quiet));
+    h.run();
+    click(&mut h, "Delete class…");
+    let Dialog::Rules(edit) = &h.state().dialog else { panic!("rules") };
+    assert!(edit.error.is_some() && edit.selected_class == Some(quiet));
+    assert!(Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
+}
+
+/// Dragging a corner grip enlarges the window, and it reopens at that size.
+#[test]
+fn rules_window_is_resized_by_its_corner_and_remembers_the_size() {
+    let mut h = harness(1200.);
+    h.state_mut().automation.observing = true;
+    h.state_mut().begin_rules();
+    h.run();
+    let shown = |h: &Harness<'_, PcbApp>| h.get_all_by_role_and_label(egui::Role::Button, "Close").last().unwrap().rect();
+    let before = shown(&h);
+    let ctx = h.ctx.clone();
+    let query = json!({"window":0,"prefix":"dialog:rules:resize:bottom_right"});
+    let handles = h.state_mut().automation_command(&ctx, "ui.handles", &query).unwrap();
+    let grip = &handles["handles"][0];
+    let from = egui::pos2(grip["x"].as_f64().unwrap() as f32, grip["y"].as_f64().unwrap() as f32);
+    let to = from + egui::vec2(90., 60.);
+    let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+    for event in [egui::Event::PointerMoved(from), button(from, true), egui::Event::PointerMoved(to), button(to, false)] {
+        h.event(event);
+        h.run();
+    }
+    let after = shown(&h);
+    assert!(after.right() > before.right() + 40. && after.bottom() > before.bottom() + 25., "{before:?} -> {after:?}");
+    click_footer_close(&mut h);
+    h.state_mut().begin_rules();
+    h.run();
+    assert!((shown(&h).center() - after.center()).length() < 2., "{after:?} -> {:?}", shown(&h));
+}
+
 /// Mixed-unit GUI edits match canonical MCP updates without a board, including exact untouched
 /// values, stale MCP rejection, cancellation and native history.
 #[test]
@@ -64,8 +227,6 @@ fn class_form_controls_create_edit_cancel_and_exact_units() {
         replace(&mut h, "Class name", "Cancelled");
         click(&mut h, "Cancel");
         assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
-        h.state_mut().begin_rules();
-        h.run();
         click(&mut h, "New class");
         replace(&mut h, "Class name", "Power");
         assert_eq!(h.get_by_role_and_label(egui::Role::TextInput, "Copper clearance value").value().as_deref(), Some("Not specified"));
@@ -112,7 +273,7 @@ fn class_form_controls_create_edit_cancel_and_exact_units() {
         assert_eq!(canonical.call("project.inspect", json!({})).unwrap(), canonical_saved);
         let saved = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
         assert_eq!(encode_documents(decode_documents(&saved).unwrap()).unwrap(), saved);
-        click(&mut h, "Cancel");
+        click_footer_close(&mut h);
         h.state_mut().run("edit.undo", &json!({}));
         h.run();
         assert_eq!(h.state().session.project().unwrap().net_classes().get(id).unwrap().name, "Power");
@@ -186,7 +347,7 @@ fn selected_wire_assignments_share_inspection_and_history() {
     let target = edit.target.clone().unwrap();
     let saved = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
     assert_eq!(h.state().session.project().unwrap().inspect_net_classes(&target).unwrap()["bindings"][0]["class"], json!(class));
-    click(&mut h, "Cancel");
+    click_footer_close(&mut h);
     h.state_mut().run("edit.undo", &json!({}));
     h.run();
     assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
@@ -230,7 +391,7 @@ fn net_color_returns_to_pending_rules_for_the_same_persistent_net() {
     let Dialog::Rules(edit) = &h.state().dialog else { panic!("rules") };
     assert!(edit.target.is_none());
     assert!(h.query_by_label("Net color…").is_none());
-    click(&mut h, "Cancel");
+    click_footer_close(&mut h);
     assert!(Arc::ptr_eq(&project, &h.state().session.snapshot().unwrap()));
 
     let app = h.state_mut();
@@ -335,7 +496,7 @@ fn two_classes_reach_pcb_update_split_and_native_reopen() {
         click(&mut h, "Save class");
         let Dialog::Rules(edit) = &h.state().dialog else { panic!("rules") };
         let id = edit.selected_class.unwrap();
-        click(&mut h, "Cancel");
+        click_footer_close(&mut h);
         h.state_mut().views.active.schematic.selection.wires = BTreeSet::from([wires[index].clone()]);
         h.state_mut().begin_net_rules();
         h.run();
@@ -349,7 +510,7 @@ fn two_classes_reach_pcb_update_split_and_native_reopen() {
         let inspected = h.state().session.project().unwrap().inspect_net_classes(&target).unwrap();
         assert_eq!(inspected["resolution"]["classes"], json!([id]));
         expected.push((target, inspected));
-        click(&mut h, "Cancel");
+        click_footer_close(&mut h);
     }
     // Update actual component metadata while preserving the previously accepted board.
     let app = h.state_mut();
@@ -362,7 +523,7 @@ fn two_classes_reach_pcb_update_split_and_native_reopen() {
     click(&mut h, "Update PCB");
     assert_eq!(h.state().message, None);
     if !matches!(h.state().dialog, Dialog::None) {
-        click(&mut h, "Close");
+        click_footer_close(&mut h);
     }
     click(&mut h, "View");
     click(&mut h, "Split editor views");
@@ -529,12 +690,16 @@ fn working_voltage_page_authors_inspects_and_flags_review() {
     assert!(status_shown(&h, "Requirement source: Not declared"));
     click(&mut h, "Declare working voltage");
     replace(&mut h, "Working voltage value", "48");
+    replace(&mut h, "Continuous current", "1.25");
+    replace(&mut h, "Allowed rise", "10");
     let revision = h.state().session.revision();
     click(&mut h, "Save working voltage");
     assert_eq!(h.state().session.revision(), revision + 1);
     let report = h.state().session.project().unwrap().inspect_electrical_intent(&target).unwrap();
     let earth = json!({"magnitude":{"value":"48","unit":"V"},"basis":"dc","reference":{"kind":"earth"}});
     assert_eq!(report["intent"]["working_voltage"], earth);
+    assert_eq!(report["intent"]["maximum_continuous_current"], json!({"value":"1.25","unit":"A"}));
+    assert_eq!(report["intent"]["allowed_temperature_rise"], json!({"value":"10","unit":"K"}));
     assert_eq!(report["requirement"], json!({"source":"authored_on_net","verification":"unverified","review":"current","reasons":[]}));
     assert!(status_shown(&h, "Requirement source: Entered on this net"));
     assert!(status_shown(&h, "Verification: Unverified: no ERC, DRC or solver checks this value yet"));
@@ -543,7 +708,7 @@ fn working_voltage_page_authors_inspects_and_flags_review() {
     use pcbcraft_mcp::Backend;
     let shared = canonical.call("engine.execute", json!({"command":intent::INSPECT,"inspect":false,"params":{"version":1,"target":target}})).unwrap();
     assert_eq!((&shared["intent"], &shared["requirement"]), (&report["intent"], &report["requirement"]));
-    click(&mut h, "Cancel");
+    click_footer_close(&mut h);
 
     let reference = h.state().session.project().unwrap().inspect_net_registry().unwrap()["nets"]
         .as_array()
@@ -559,7 +724,13 @@ fn working_voltage_page_authors_inspects_and_flags_review() {
     app.run(intent::SET, &json!({"version":1,"expected_revision":app.session.revision(),"target":target,"intent":{"working_voltage":declared}}));
     app.run(net_labels::DELETE, &json!({"id":labels[1],"expected_revision":app.session.revision()}));
     assert!(app.message.is_none());
+    let reviewed = app.session.project().unwrap().inspect_electrical_intent(&target).unwrap();
+    assert_eq!(reviewed["requirement"]["reasons"], json!(["reference_retired"]));
+    app.views.active.schematic.selection.net_labels.insert(labels[0].clone());
     app.begin_net_rules();
+    h.run();
+    // Editing the lower sizing fields can leave this scroll area below the tabs.
+    h.get_by_role_and_label(egui::Role::Button, "Working voltage").scroll_to_me();
     h.run();
     h.get_by_role_and_label(egui::Role::Button, "Working voltage").click();
     h.run();
@@ -575,7 +746,7 @@ fn working_voltage_page_authors_inspects_and_flags_review() {
     let saved = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
     let reopened = decode_documents(&saved).unwrap().inspect_electrical_intent(&target).unwrap();
     assert_eq!(reopened, report);
-    click(&mut h, "Cancel");
+    click_footer_close(&mut h);
     h.state_mut().run("edit.undo", &json!({}));
     h.run();
     assert_eq!(h.state().session.project().unwrap().inspect_electrical_intent(&target).unwrap()["intent"]["working_voltage"], declared);
@@ -622,7 +793,7 @@ fn working_voltage_page_reaches_and_clears_a_former_net() {
     assert_eq!(h.state().session.revision(), revision + 1);
     let report = h.state().session.project().unwrap().inspect_electrical_intent(&target).unwrap();
     assert_eq!((&report["intent"]["working_voltage"], &report["requirement"]), (&Value::Null, &Value::Null));
-    click(&mut h, "Cancel");
+    click_footer_close(&mut h);
     h.state_mut().run("edit.undo", &json!({}));
     h.run();
     assert_eq!(h.state().session.project().unwrap().inspect_electrical_intent(&target).unwrap()["intent"]["working_voltage"], declared);
@@ -732,4 +903,106 @@ fn working_voltage_references_offer_only_named_nets() {
     let Dialog::Rules(edit) = &h.state().dialog else { panic!("rules") };
     assert!(edit.owners.iter().any(|owner| owner.net == Some(unnamed) && !owner.historical));
     assert_eq!(edit.references.iter().map(|(id, _)| *id).collect::<Vec<_>>(), vec![named]);
+}
+
+/// An active net that kept its UUID through a split can confirm unchanged sizing targets in
+/// Rules even when its retained voltage reference is also retired. Saving clears `net_split`
+/// so derived track-width resolution recovers, while leaving `reference_retired` active until
+/// the voltage reference itself is addressed. Historical owners still cannot confirm unchanged
+/// declarations even if their reference split.
+#[test]
+fn working_voltage_page_confirms_split_sizing_while_reference_is_retired() {
+    use pcbcraft_engine::{CONNECT_PINS, DELETE_WIRE, INITIALIZE_BOARD_SETUP, PLACE_RESISTOR, SET_BOARD_SETUP, design_rules, net_labels, nets};
+    assert!(!split_review(&json!({"requirement":{"reasons":[]}}), false));
+    assert!(!split_review(&json!({"requirement":{"reasons":["reference_retired"]}}), false));
+    assert!(!split_review(&json!({"requirement":{"reasons":["net_retired","reference_split"]}}), true));
+    assert!(split_review(&json!({"requirement":{"reasons":["net_split"]}}), false));
+    assert!(split_review(&json!({"requirement":{"reasons":["reference_split"]}}), false));
+    assert!(split_review(&json!({"requirement":{"reasons":["net_split","reference_split"]}}), false));
+    assert!(split_review(&json!({"requirement":{"reasons":["net_split","reference_retired"]}}), false));
+
+    let mut h = harness(1200.);
+    let app = h.state_mut();
+    app.run("project.new", &json!({"create_board":true}));
+    app.run(INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":app.session.revision()}));
+    let board = app.session.project().unwrap().board_target().unwrap().board;
+    let mut setup = serde_json::to_value(app.session.project().unwrap().board_setup().unwrap()).unwrap();
+    let layer = setup["stackup"]["strata"][0]["layer"].clone();
+    setup["stackup"]["layer_groups"] = json!([]);
+    setup["stackup"]["strata"][0]["base_copper"] = json!({"thickness_nm":35_000});
+    app.run(SET_BOARD_SETUP, &json!({"board":board,"setup":setup,"expected_revision":app.session.revision()}));
+
+    let mut pins = Vec::new();
+    for index in 0..4 {
+        app.run(PLACE_RESISTOR, &json!({"x_nm":index * 25_400_000,"y_nm":0,"expected_revision":app.session.revision()}));
+        pins.push(json!({"symbol":app.session.project().unwrap().symbols().last().unwrap().id(),"terminal":"1"}));
+    }
+    app.run(CONNECT_PINS, &json!({"from":pins[0],"to":pins[1],"expected_revision":app.session.revision()}));
+    let before_middle = app.session.project().unwrap().wires().len();
+    app.run(CONNECT_PINS, &json!({"from":pins[1],"to":pins[2],"expected_revision":app.session.revision()}));
+    let middle = app.session.project().unwrap().wires()[before_middle].id();
+    app.run(CONNECT_PINS, &json!({"from":pins[2],"to":pins[3],"expected_revision":app.session.revision()}));
+    app.run(nets::PROMOTE, &json!({"anchor":pins[0],"expected_revision":app.session.revision()}));
+    app.run(net_labels::ADD, &json!({"name":"TEST_RETURN","style":"local","x_nm":0,"y_nm":50_800_000,"expected_revision":app.session.revision()}));
+    assert!(app.message.is_none());
+
+    let project = app.session.project().unwrap();
+    let ref_label = project.net_labels()[0].object_id();
+    let registry = project.inspect_net_registry().unwrap();
+    let rows = registry["nets"].as_array().unwrap();
+    let ref_net = rows.iter().find(|row| row["name"] == "TEST_RETURN").unwrap()["id"].clone();
+    let owner_row = rows.iter().find(|row| row["id"].is_string() && row["id"] != ref_net).unwrap();
+    let owner_net = owner_row["id"].clone();
+    let owner_label = format!("Net · {}", owner_row["name"].as_str().unwrap());
+    let target = json!({"kind":"net","address":{"project":project.id(),"scope":registry["scope"],"net":owner_net}});
+    let declared = json!({
+        "working_voltage": {
+            "magnitude": {"value": "48", "unit": "V"},
+            "basis": "dc",
+            "reference": {"kind": "net", "address": {"project": project.id(), "scope": registry["scope"], "net": ref_net}}
+        },
+        "maximum_continuous_current": {"value": "3", "unit": "A"},
+        "allowed_temperature_rise": {"value": "10", "unit": "K"}
+    });
+    app.run(intent::SET, &json!({"version":1,"expected_revision":app.session.revision(),"target":target,"intent":declared}));
+    app.run(DELETE_WIRE, &json!({"wire":middle,"expected_revision":app.session.revision()}));
+    app.run(net_labels::DELETE, &json!({"id":ref_label,"expected_revision":app.session.revision()}));
+    assert!(app.message.is_none());
+
+    let before = app.session.project().unwrap().inspect_electrical_intent(&target).unwrap();
+    assert_eq!(before["requirement"]["reasons"], json!(["net_split", "reference_retired"]));
+    let width_query = json!({"resolve":{"board":board,"net":owner_net,"layer":layer,"kind":"min_track_width_nm","mode":"full"}});
+    let blocked_width = app.session.execute(design_rules::INSPECT, &width_query).unwrap();
+    assert!(blocked_width["value_nm"].is_null());
+    assert_eq!(blocked_width["derived"]["status"], "needs_review");
+
+    app.begin_rules();
+    h.run();
+    click(&mut h, "Working voltage");
+    h.get_by_role_and_label(egui::Role::ComboBox, "Declared on").click();
+    h.run();
+    click(&mut h, &owner_label);
+    assert!(h.query_by_label("Needs review").is_some());
+    assert!(h.query_by_label("This net was split; another branch now has its own identity.").is_some());
+    assert!(h.query_by_label("The reference net no longer exists in the design.").is_some());
+    assert!(h.query_by_label("After checking it, choose Save working voltage to record the split review.").is_some());
+    assert!(!h.get_by_role_and_label(egui::Role::Button, "Save working voltage").accesskit_node().is_disabled());
+
+    let revision = h.state().session.revision();
+    click(&mut h, "Save working voltage");
+    assert_eq!(h.state().session.revision(), revision + 1);
+    let after = h.state().session.project().unwrap().inspect_electrical_intent(&target).unwrap();
+    assert_eq!(after["intent"], declared);
+    assert_eq!(after["requirement"]["review"], "needs_review");
+    assert_eq!(after["requirement"]["reasons"], json!(["reference_retired"]));
+
+    let resolved_width = h.state_mut().session.execute(design_rules::INSPECT, &width_query).unwrap();
+    assert!(resolved_width["value_nm"].as_i64().is_some());
+    assert_eq!(resolved_width["derived"]["status"], "unverified");
+
+    assert!(h.query_by_label("Needs review").is_some());
+    assert!(h.query_by_label("The reference net no longer exists in the design.").is_some());
+    assert!(h.query_by_label("This net was split; another branch now has its own identity.").is_none());
+    assert!(h.query_by_label("After checking it, choose Save working voltage to record the split review.").is_none());
+    assert!(h.get_by_role_and_label(egui::Role::Button, "Save working voltage").accesskit_node().is_disabled());
 }

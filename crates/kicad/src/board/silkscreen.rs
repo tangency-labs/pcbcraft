@@ -1,6 +1,6 @@
 //! Board-level silkscreen polygons, retaining face, path and authored stroke independently.
 
-use super::{Node, Point, nm, optional_word, point, unique};
+use super::{Edge, Node, Point, nm, optional_word, outline, point, unique};
 
 /// One polygon drawn directly on a copper-facing silkscreen layer.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -9,6 +9,16 @@ pub struct SilkPolygon {
     pub filled: bool,
     pub stroke_nm: Option<i64>,
     pub points: Vec<Point>,
+}
+
+/// One line, arc, rectangle or circle drawn directly on a silkscreen layer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SilkShape {
+    pub bottom: bool,
+    pub filled: bool,
+    /// The authored outline width; `None` only for a filled shape without an outline.
+    pub stroke_nm: Option<i64>,
+    pub edge: Edge,
 }
 
 /// Editable standalone text written with KiCad's regular stroke style.
@@ -142,6 +152,26 @@ pub(super) fn polygon(node: &Node<'_>, bottom: bool) -> Option<SilkPolygon> {
         points.pop();
     }
     (3..=2048).contains(&points.len()).then_some(SilkPolygon { bottom, filled, stroke_nm, points })
+}
+
+/// Read a line, arc, rectangle or circle with a solid or default stroke. Returns `None` for a
+/// dashed or hatched style, rounded rectangle corners, a filled line or arc, and geometry that
+/// can't be read, such as the centre-and-angle arcs of older files.
+pub(super) fn shape(node: &Node<'_>, bottom: bool) -> Option<SilkShape> {
+    if unique(node, "layer").ok()??.args().len() != 1 || node.child("radius").is_some_and(|radius| radius.number(0) != Some(0.)) {
+        return None;
+    }
+    let filled = match optional_word(node, "fill").ok()? {
+        Some("yes" | "solid") => true,
+        None | Some("no" | "none") => false,
+        _ => return None,
+    };
+    let edge = outline::read(node, 0).ok()?;
+    if filled && matches!(edge, Edge::Line(..) | Edge::Arc(..)) {
+        return None;
+    }
+    let width = stroke_width(node, filled)?;
+    Some(SilkShape { bottom, filled, stroke_nm: (width != 0).then_some(width), edge })
 }
 
 /// Read a supported solid outline, including a fill with no outline stroke.

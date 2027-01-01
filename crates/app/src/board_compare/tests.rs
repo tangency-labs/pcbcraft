@@ -65,6 +65,28 @@ fn click(h: &mut App, handle: &str) {
     h.run_steps(2);
 }
 
+/// The card opens without a picker. Only a saved source needs a file.
+#[test]
+fn schematic_sources_do_not_change_the_open_board() {
+    let (mut h, _folder, copy) = board_and_copy();
+    let (ctx, view) = (h.ctx.clone(), h.state().views.active.id());
+    let snapshot = h.state().session.snapshot().unwrap();
+    h.state_mut().compare_board(&ctx, view, None).unwrap();
+    click(&mut h, "board_compare:source");
+    click(&mut h, "board_compare:source:outstanding");
+    let pending = settle(&mut h);
+    assert_eq!(pending["source"], "outstanding");
+    assert!(pending["path"].is_null());
+    assert!(pending["comparison"]["counts"].is_object() || pending["error"].as_str().is_some_and(|error| error.contains("baseline")));
+    click(&mut h, "board_compare:source");
+    click(&mut h, "board_compare:source:saved");
+    h.state_mut().views.active.board.compare.read(&ctx, Some(copy), None).unwrap();
+    let saved = settle(&mut h);
+    assert_eq!(saved["source"], "saved");
+    assert!(saved["comparison"]["counts"].is_object() || saved["error"].as_str().is_some_and(|error| error.contains("baseline")));
+    assert!(Arc::ptr_eq(&snapshot, &h.state().session.snapshot().unwrap()));
+}
+
 /// A copy of the open board has no changes. Each later edit shows up without opening the copy
 /// again, Undo takes it away, and neither version is changed by the comparison.
 #[test]
@@ -97,6 +119,68 @@ fn the_card_follows_the_board_as_it_is_edited() {
     let state = settle(&mut h);
     assert_eq!(state["comparison"]["counts"], json!({"added":0,"removed":0,"changed":0}), "{state}");
     assert_eq!(std::fs::read(&copy).unwrap(), saved);
+}
+
+/// The Browser and direct requests must not propose changes from hidden current positions.
+#[test]
+fn board_batch_renumber_waits_for_the_current_board() {
+    use egui_kittest::kittest::Queryable;
+
+    let (mut h, _folder, copy) = board_and_copy();
+    open(&mut h, &copy).unwrap();
+    settle(&mut h);
+    h.state_mut().views.active.board.compare.shown = Shown::Earlier;
+    h.run();
+    let view = h.state().views.active.id();
+    assert!(h.state_mut().begin_board_renumber(view).is_err());
+    assert!(matches!(h.state().dialog, Dialog::None));
+
+    let project = h.state().session.project().unwrap();
+    let board = project.board_view(project.board_target().unwrap()).unwrap();
+    h.get_by_label(&format!("Board {}", board.name())).click_secondary();
+    h.run();
+    let targets = automation::targets(&h.ctx);
+    let item = targets.iter().find(|item| item.name.ends_with(":renumber_references")).unwrap();
+    assert!(!item.enabled);
+}
+
+/// Hold the report back to exercise the replacement interval without racing a worker.
+#[test]
+fn board_batch_renumber_blocks_pending_and_restored_earlier_reports() {
+    use egui_kittest::kittest::{NodeT, Queryable};
+
+    let (mut h, _folder, copy) = board_and_copy();
+    edit(&mut h, SET_FOOTPRINT_TRANSFORM, |board| {
+        let first = board.footprints().min_by_key(|fp| fp.position.x_nm).unwrap();
+        json!({"footprint":first.id,"x_nm":0,"y_nm":4_000_000,"rotation":0,"side":"front"})
+    });
+    open(&mut h, &copy).unwrap();
+    settle(&mut h);
+    let view = h.state().views.active.id();
+    let revision = h.state().session.revision();
+    let compare = &mut h.state_mut().views.active.board.compare;
+    compare.shown = Shown::Earlier;
+    let report = compare.report.take().unwrap();
+    assert!(!compare.shows_earlier());
+    assert!(h.state_mut().begin_board_renumber(view).is_err());
+    assert!(matches!(h.state().dialog, Dialog::None));
+
+    h.state_mut().views.active.board.compare.shown = Shown::Current;
+    h.state_mut().begin_board_renumber(view).unwrap();
+    h.run();
+    assert!(!h.get_by_label("Apply").accesskit_node().is_disabled());
+    h.state_mut().views.active.board.compare.shown = Shown::Earlier;
+    for next in [None, Some(report)] {
+        h.state_mut().views.active.board.compare.report = next;
+        h.run();
+        assert!(h.get_by_label("Apply").accesskit_node().is_disabled());
+        assert!(h.query_by_label("Preview again").is_none());
+        assert_eq!(h.state().session.revision(), revision);
+    }
+    edit(&mut h, DELETE_TRACKS, |board| json!({"tracks":[board.tracks()[0].id]}));
+    settle(&mut h);
+    assert!(h.query_by_label("Preview again").is_none());
+    assert!(h.get_by_label("Apply").accesskit_node().is_disabled());
 }
 
 /// Choosing a row brings its object into view. While the canvas shows the earlier version,
@@ -180,6 +264,39 @@ fn a_tool_works_on_the_current_board() {
     click(&mut h, "board_compare:shown");
     click(&mut h, "board_compare:shown:earlier");
     assert_eq!(shown(&h), Shown::Earlier);
+}
+
+/// The Test Points form shows its points on the current board, so opening it leaves the earlier one.
+#[test]
+fn test_points_open_on_the_current_board() {
+    let (mut h, _folder, copy) = board_and_copy();
+    open(&mut h, &copy).unwrap();
+    settle(&mut h);
+    h.state_mut().views.active.board.compare.shown = Shown::Earlier;
+    h.run();
+    h.state_mut().begin_choose_test_points();
+    h.run();
+    assert!(matches!(h.state().dialog, crate::Dialog::TestPoints(_)));
+    assert_eq!(h.state().views.active.board.compare.shown, Shown::Current);
+}
+
+/// A place chosen in a report of the current board returns the canvas to that board, so the
+/// objects can be seen and are selected.
+#[test]
+fn a_reported_place_is_shown_on_the_current_board() {
+    let (mut h, _folder, copy) = board_and_copy();
+    open(&mut h, &copy).unwrap();
+    settle(&mut h);
+    h.state_mut().views.active.board.compare.shown = Shown::Earlier;
+    h.run();
+    let app = h.state_mut();
+    let target = app.views.active.board.target.unwrap();
+    let track = app.session.project().unwrap().board_view(target).unwrap().tracks()[0].clone();
+    app.focus_reported_items(track.start, target, &[track.id.to_string()]);
+    h.run();
+    let board = &h.state().views.active.board;
+    assert_eq!(board.compare.shown, Shown::Current);
+    assert!(board.tracks.selected.contains(&track.id));
 }
 
 /// The Modify tools and their keys act on the selection of the current board, so they wait
@@ -384,4 +501,121 @@ fn the_card_names_the_copy_by_its_folder_and_file() {
     let copy = Path::new("backup").join("monday").join("board.pc");
     assert_eq!(short_path(&copy), Path::new("monday").join("board.pc").display().to_string());
     assert_eq!(short_path(Path::new("board.pc")), "board.pc");
+}
+
+/// Ordinary desktop saves must retain pre-upgrade accepted footprint pins until a later board
+/// acceptance replaces the live baseline.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn saved_design_retains_original_accepted_pins_across_desktop_save() {
+    use pcbcraft_engine::{
+        APPLY_UPDATE, ASSIGN_FOOTPRINT, INITIALIZE_UPDATE_BASELINE, PLACE_ASSIGNED_FOOTPRINT, PLACE_RESISTOR, PLACE_SYMBOL, PREVIEW_UPDATE,
+        library::sources,
+        persistence::{encode_documents, encode_packed, encode_packed_documents},
+    };
+    let mut base = Session::default();
+    base.apply("project.new", &json!({"create_board":true})).unwrap();
+    let symbol = base.libraries().symbol("starter", "led", 2).unwrap();
+    let digest = sources::symbol_digest(&symbol).unwrap();
+    base.apply(
+        PLACE_SYMBOL,
+        &json!({"library":"starter","definition":"led","definition_revision":2,"definition_digest":digest,
+            "x_nm":0,"y_nm":0,"expected_revision":base.revision()}),
+    )
+    .unwrap();
+    let id = base.project().unwrap().components().next().unwrap().id();
+    base.apply(
+        ASSIGN_FOOTPRINT,
+        &json!({"component":id,"library":"starter","definition":"led-0402","definition_revision":4,
+            "mapping":{"1":"2","2":"1"},"expected_revision":base.revision()}),
+    )
+    .unwrap();
+    base.apply(PLACE_ASSIGNED_FOOTPRINT, &json!({"component":id,"x_nm":0,"y_nm":0,"expected_revision":base.revision()})).unwrap();
+    base.apply(INITIALIZE_UPDATE_BASELINE, &json!({"expected_revision":base.revision()})).unwrap();
+    let original = base.snapshot().unwrap();
+
+    // Build a saved copy with altered content at the original `starter:led-0402 v4` pin.
+    let mut docs = encode_documents(original.clone()).unwrap();
+    let pin_path = "library/footprints/starter/led-0402.r4.json";
+    let mut footprint: Value = serde_json::from_slice(docs.get(pin_path).unwrap()).unwrap();
+    let width = footprint["pads"][0]["width_nm"].as_i64().unwrap();
+    footprint["pads"][0]["width_nm"] = json!(width + 100_000);
+    docs.insert(pin_path.to_owned(), serde_json::to_vec(&footprint).unwrap());
+
+    let folder = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(folder.path()).unwrap();
+    let legacy = root.join("legacy.pc");
+    let changed = root.join("changed.pc");
+    std::fs::write(&legacy, encode_packed(original).unwrap()).unwrap();
+    std::fs::write(&changed, encode_packed_documents(docs).unwrap()).unwrap();
+
+    let mut h = crate::tests::fill_harness();
+    h.set_size(egui::vec2(1600., 1050.));
+    h.state_mut().automation.observing = true;
+    let ctx = h.ctx.clone();
+    let finish_file = |h: &mut App| {
+        for _ in 0..500 {
+            h.run_steps(1);
+            if !h.state().files.busy() {
+                h.run_steps(2);
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        panic!("file worker did not finish");
+    };
+
+    let revision = h.state().session.revision();
+    h.state_mut().files.open_path(legacy, revision, &ctx).unwrap();
+    finish_file(&mut h);
+    assert!(h.state().files.design_upgrade().is_some(), "opening migrated legacy pins");
+    {
+        let app = h.state_mut();
+        app.views.active.switch(crate::editor_view::Workspace::Board, &app.session);
+    }
+    h.run();
+
+    // Perform an ordinary desktop Save; `self.saved` is replaced without a new board acceptance.
+    h.state_mut().save_project_file(None, &ctx);
+    finish_file(&mut h);
+    assert!(!h.state().files.dirty(&h.state().session));
+    assert!(h.state().files.design_upgrade().is_some(), "ordinary save must retain pre-upgrade pins");
+
+    // Rebuilding a Saved schematic comparison after Save still checks the original `starter` pin.
+    let view = h.state().views.active.id();
+    h.state_mut().compare_board(&ctx, view, None).unwrap();
+    click(&mut h, "board_compare:source");
+    click(&mut h, "board_compare:source:saved");
+    h.state_mut().views.active.board.compare.read(&ctx, Some(changed), None).unwrap();
+    let after_save = settle(&mut h);
+    assert_eq!(after_save["comparison"]["counts"]["Footprint definitions"], 1, "{after_save}");
+    let rows = h.state().views.active.board.compare.review.as_ref().unwrap().category_rows("Footprint definitions");
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].0, "starter:led-0402 v4", "{rows:?}");
+    assert!(rows[0].1.contains("\"different_content\""), "{rows:?}");
+
+    // A subsequent board acceptance publishes a new baseline and retires the opening pin override.
+    {
+        let session = &mut h.state_mut().session;
+        let rev = session.revision();
+        session.apply(PLACE_RESISTOR, &json!({"x_nm":20_000_000,"y_nm":0,"expected_revision":rev})).unwrap();
+        let added = session.project().unwrap().components().last().unwrap().id();
+        let rev = session.revision();
+        session
+            .apply(
+                ASSIGN_FOOTPRINT,
+                &json!({"component":added,"library":"basic-components","definition":"resistor-0402","definition_revision":4,
+                    "mapping":{"1":"1","2":"2"},"expected_revision":rev}),
+            )
+            .unwrap();
+        let rev = session.revision();
+        let preview = session.execute(PREVIEW_UPDATE, &json!({"expected_revision":rev})).unwrap();
+        let token = preview["board_update_preview"]["plan_token"].clone();
+        let rev = session.revision();
+        session.apply(APPLY_UPDATE, &json!({"plan_token":token,"expected_revision":rev})).unwrap();
+    }
+    let after_accept = settle(&mut h);
+    assert!(after_accept["comparison"]["counts"]["Footprint definitions"].as_u64().unwrap() >= 1, "{after_accept}");
+    let rows = h.state().views.active.board.compare.review.as_ref().unwrap().category_rows("Footprint definitions");
+    assert!(rows.iter().all(|(label, _)| !label.starts_with("starter:")), "{rows:?}");
 }

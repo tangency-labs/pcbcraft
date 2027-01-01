@@ -15,6 +15,9 @@ const ORDERS: &[(&str, &str)] = &[
 ];
 const ORIGINS: &[(&str, &str)] = &[("part_center", "Part center"), ("designator", "Designator anchor")];
 
+/// Wide enough for the longest order and reference point beside the dropdown's arrow.
+const CHOICE_WIDTH: f32 = 180.0;
+
 /// Which parts the review previews.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Scope {
@@ -91,7 +94,7 @@ pub(super) struct Edit {
     applied: Option<usize>,
     error: Option<String>,
     stale: bool,
-    filters: form::Filters,
+    groups: form::Groups,
 }
 
 impl Edit {
@@ -160,7 +163,7 @@ impl Edit {
 /// Draw one dropdown through shared Craft controls and say whether its value changed.
 fn choose(ui: &mut egui::Ui, label: &str, index: &mut usize, choices: &[(&str, &str)]) -> bool {
     let old = *index;
-    controls::Choice::from_label(label).selected_text(choices.get(old).map_or("", |choice| choice.1)).show_ui(ui, |ui| {
+    controls::Choice::from_label(label).width(CHOICE_WIDTH).selected_text(choices.get(old).map_or("", |choice| choice.1)).show_ui(ui, |ui| {
         for (i, (_, name)) in choices.iter().enumerate() {
             if ui.selectable_value(index, i, *name).changed() {
                 ui.close();
@@ -232,7 +235,7 @@ impl PcbApp {
             applied: None,
             error: None,
             stale: false,
-            filters: form::Filters::default(),
+            groups: form::Groups::default(),
         };
         edit.sync_sheets(project);
         self.preview_annotation(&mut edit);
@@ -410,7 +413,7 @@ impl PcbApp {
             ui.add_space(space);
             if let Some(review) = &edit.review {
                 let messages: Vec<_> = review.report.iter().collect();
-                if form::report(ui, &messages, &mut edit.filters, false, true, "annotation_review:report").copy {
+                if form::report(ui, &messages, &mut edit.groups, false, true, None, "annotation_review:report").copy {
                     ui.ctx().copy_text(review.report.iter().map(|message| message.text.as_str()).collect::<Vec<_>>().join("\n"));
                 }
             }
@@ -500,7 +503,7 @@ fn review(project: &Project, reply: &Value, renumber: bool, reset_duplicates: bo
     };
     let listed = |sheets: Vec<&str>| if sheets.is_empty() { String::new() } else { format!(" · {}", sheets.join(", ")) };
     let sheet = |row: &Value| listed(sheet_names(row));
-    let message = |kind, text| form::Message { kind, text, probe: false, action: None };
+    let message = |kind, text| form::Message { kind, text, probe: false, action: None, choice: None };
     let mut report = Vec::new();
     let errors = preview["errors"].as_array().map(Vec::as_slice).unwrap_or_default();
     let mut rows_by_part: BTreeMap<&str, (usize, &Value)> = BTreeMap::new();
@@ -517,7 +520,7 @@ fn review(project: &Project, reply: &Value, renumber: bool, reset_duplicates: bo
         rows_by_part.get(id).copied()
     };
     let claimant_sheets = |ids: &[Value]| -> (Vec<&str>, bool) {
-        let mut matched: Vec<(usize, &Value)> = ids.iter().filter_map(|id| id.as_str().and_then(&lookup)).collect();
+        let mut matched: Vec<(usize, &Value)> = ids.iter().filter_map(|id| id.as_str().and_then(lookup)).collect();
         let outside_scope = matched.is_empty();
         matched.sort_unstable_by_key(|&(index, _)| index);
         let mut seen = BTreeSet::new();
@@ -569,7 +572,7 @@ fn review(project: &Project, reply: &Value, renumber: bool, reset_duplicates: bo
                     let sheet = error["sheet"].as_str().and_then(|id| names.get(id).copied()).unwrap_or("This sheet");
                     format!("{sheet}: the requested start would use {}, which is already reserved.", text(error, "reference"))
                 }
-                Some("no_available_reference") => match error["part_instance"].as_str().and_then(&lookup) {
+                Some("no_available_reference") => match error["part_instance"].as_str().and_then(lookup) {
                     Some((_, row)) => format!("No free number for {}{}.", text(row, "current"), sheet(row)),
                     None => "No free number for a part.".into(),
                 },

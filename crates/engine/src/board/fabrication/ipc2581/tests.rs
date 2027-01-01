@@ -146,6 +146,66 @@ fn the_bom_marks_parts_that_are_not_fitted() {
     assert_eq!(report["counts"]["components"], 3);
 }
 
+/// Four screws share one mechanical BOM line and do not replace their owner's placement.
+#[test]
+fn attached_screws_have_quantity_without_a_placement() {
+    let mut s = round_trip_fixture().unwrap();
+    let owner = s.project().unwrap().components().next().unwrap().id();
+    let edit = json!({"component":owner,"reference":"J1","bom_parts":[{"value":"M3 screw","mpn":"M3-8","quantity":4}]});
+    s.execute(crate::part_instances::SET_FIELDS, &json!({"expected_revision":s.revision(),"edits":[edit]})).unwrap();
+    let report = export(&mut s);
+    let document = Document::parse(text(&report)).unwrap();
+    check_references(&document);
+    let items = all(&document, "BomItem");
+    let screws = items.iter().find(|item| item.attribute("OEMDesignNumberRef") == Some("M3-8")).unwrap();
+    assert_eq!(screws.attribute("quantity"), Some("4"));
+    assert_eq!(screws.attribute("category"), Some("MECHANICAL"));
+    assert_eq!(screws.attribute("pinCount"), None);
+    assert_eq!(child(*screws, "RefDes").attribute("packageRef"), None);
+    let components = all(&document, "Component");
+    assert_eq!(components.len(), 3);
+    assert!(components.iter().all(|component| component.attribute("part") != Some("M3-8")));
+}
+
+/// An excluded-from-board part with a BOM-only attachment that shares its reference with another
+/// part is refused before writing the BOM, and exports cleanly once the duplicate is repaired.
+#[test]
+fn duplicate_reference_on_excluded_attachment_owner_is_refused() {
+    use crate::schematic::fields::{Attributes, Metadata};
+    let mut s = round_trip_fixture().unwrap();
+    s.apply(crate::PLACE_RESISTOR, &json!({"x_nm":-50_800_000,"y_nm":0,"expected_revision":s.revision()})).unwrap();
+    let added_symbol = s.project().unwrap().symbols.last().unwrap().id();
+    let metadata = Metadata { attributes: Attributes { exclude_from_board: true, ..Attributes::default() }, ..Metadata::default() };
+    s.apply(crate::SET_SYMBOL_FIELDS, &json!({"symbol":added_symbol,"reference":"J1","metadata":metadata,"expected_revision":s.revision()})).unwrap();
+    let owner = s.project().unwrap().components().find(|part| part.reference() == "J1").unwrap().id();
+    let edit = json!({"component":owner,"bom_parts":[{"value":"M3 screw","mpn":"M3-8","quantity":4}]});
+    s.execute(crate::part_instances::SET_FIELDS, &json!({"expected_revision":s.revision(),"edits":[edit]})).unwrap();
+
+    // Rewrite the excluded attachment owner's reference to collide with placed R1 on disk.
+    let mut docs = crate::persistence::encode_documents(s.snapshot().unwrap()).unwrap();
+    let mut entry: Value = serde_json::from_slice(&docs[crate::persistence::ENTRY_POINT]).unwrap();
+    let components = entry["components"].as_array_mut().unwrap();
+    let excluded = components.iter_mut().find(|component| component["reference"] == "J1").unwrap();
+    excluded["reference"] = json!("R1");
+    docs.insert(crate::persistence::ENTRY_POINT.into(), serde_json::to_vec(&entry).unwrap());
+    let loaded = crate::persistence::decode_documents(&docs).unwrap();
+    let mut duplicated = Session::default();
+    duplicated.open_snapshot(loaded);
+
+    let err = duplicated.execute(EXPORT_IPC2581, &json!({})).unwrap_err();
+    assert!(matches!(&err, CommandError::Unavailable(message) if message.contains("Duplicate references in the selected output: R1.")), "{err:?}");
+
+    // Repairing the duplicate unblocks IPC-2581 export and preserves the attached hardware line.
+    let preview = duplicated.execute(crate::annotation::PREVIEW, &json!({"options":{"reset_duplicates":true}})).unwrap();
+    let token = preview["token"].as_str().unwrap().to_owned();
+    duplicated.apply(crate::annotation::APPLY, &json!({"token":token})).unwrap();
+    let report = export(&mut duplicated);
+    let document = Document::parse(text(&report)).unwrap();
+    check_references(&document);
+    let screws = all(&document, "BomItem").into_iter().find(|item| item.attribute("OEMDesignNumberRef") == Some("M3-8")).unwrap();
+    assert_eq!(screws.attribute("quantity"), Some("4"));
+}
+
 /// Every placement has the ID of the BOM entry that lists its reference: for equal values in
 /// different packages, for MPNs that only differ in a character the format cannot hold, and for a
 /// part left out of the BOM.
@@ -524,23 +584,43 @@ fn poured_copper_has_cut_outs_and_nets() {
     assert_eq!(child(profile, "Polygon").children().filter(Node::is_element).count(), 9, "eight corners and the way back");
 }
 
+/// Vertices in the joined footprint outline of [`joined_ring_fixture`].
+const RING_STEPS: usize = 260;
+
+/// A board whose footprint draws a ring of [`RING_STEPS`] vertices as two outline paths, inside
+/// the drawn four-corner Board Outline. Also returns the ring's vertices in footprint coordinates.
+fn joined_ring_fixture() -> (Session, Vec<Point>) {
+    use crate::authoring::Action;
+    let ring = |step: usize| {
+        let (sin, cos) = (std::f64::consts::TAU * (step % RING_STEPS) as f64 / RING_STEPS as f64).sin_cos();
+        Point { x_nm: (5e6 * cos) as i64, y_nm: (5e6 * sin) as i64 + 15_000_000 }
+    };
+    let half = |from: usize| (from..=from + RING_STEPS / 2).map(ring).collect::<Vec<_>>();
+    let land = || (crate::board::definition::PadShape::Circle, 1_000_000, 1_000_000, 0, 0);
+    let (at, pitch) = (Point { x_nm: 10_000_000, y_nm: 10_000_000 }, Point { x_nm: 4_000_000, y_nm: 0 });
+    let s = build_footprint_fixture(&[land(), land()], (0, false), (Point { x_nm: 0, y_nm: 0 }, pitch), (at, None), None, &[], |editor| {
+        let outline = Action::SetFootprintOutline { outline_cutouts: Vec::new(), outline_segments: Some(vec![half(0), half(RING_STEPS / 2)]) };
+        editor.execute(editor.revision(), outline).unwrap();
+    });
+    (s, (0..RING_STEPS).map(ring).collect())
+}
+
+/// The area a closed loop of points encloses, whichever way it runs.
+fn loop_area_nm2(points: &[Point]) -> f64 {
+    let doubled: i128 = points
+        .iter()
+        .zip(points.iter().cycle().skip(1))
+        .map(|(a, b)| i128::from(a.x_nm) * i128::from(b.y_nm) - i128::from(b.x_nm) * i128::from(a.y_nm))
+        .sum();
+    doubled.abs() as f64 / 2.
+}
+
 /// Footprint outline paths can join into a contour of more than 256 vertices. It is written whole,
 /// first as a cut-out of the board and, without the drawn outline, as the board itself.
 #[test]
 fn a_joined_outline_of_more_than_256_vertices_is_written() {
-    use crate::authoring::Action;
-    const STEPS: usize = 260;
-    let ring = |step: usize| {
-        let (sin, cos) = (std::f64::consts::TAU * (step % STEPS) as f64 / STEPS as f64).sin_cos();
-        Point { x_nm: (5e6 * cos) as i64, y_nm: (5e6 * sin) as i64 + 15_000_000 }
-    };
-    let half = |from: usize| (from..=from + STEPS / 2).map(ring).collect::<Vec<_>>();
-    let land = || (crate::board::definition::PadShape::Circle, 1_000_000, 1_000_000, 0, 0);
-    let (at, pitch) = (Point { x_nm: 10_000_000, y_nm: 10_000_000 }, Point { x_nm: 4_000_000, y_nm: 0 });
-    let mut s = build_footprint_fixture(&[land(), land()], (0, false), (Point { x_nm: 0, y_nm: 0 }, pitch), (at, None), None, &[], |editor| {
-        let outline = Action::SetFootprintOutline { outline_cutouts: Vec::new(), outline_segments: Some(vec![half(0), half(STEPS / 2)]) };
-        editor.execute(editor.revision(), outline).unwrap();
-    });
+    const STEPS: usize = RING_STEPS;
+    let (mut s, _) = joined_ring_fixture();
     let points = |report: &Value, tag| {
         let document = Document::parse(text(report)).unwrap();
         let profile = all(&document, "Profile")[0];
@@ -554,6 +634,24 @@ fn a_joined_outline_of_more_than_256_vertices_is_written() {
     assert_eq!(points(&export(&mut s), "Polygon"), STEPS + 1);
 }
 
+/// Board statistics measure a joined contour of more than 256 vertices, first as a cut-out of
+/// the board and, without the drawn outline, as the board itself.
+#[test]
+fn statistics_measure_a_joined_outline_of_more_than_256_vertices() {
+    let (mut s, ring) = joined_ring_fixture();
+    let area = |s: &mut Session| {
+        let reply = s.execute(crate::board::statistics::STATISTICS, &json!({})).unwrap();
+        let area = reply["statistics"]["area_nm2"].clone();
+        area["value"].as_f64().unwrap_or_else(|| panic!("{area}"))
+    };
+    let close = |got: f64, expected: f64| assert!((got - expected).abs() < 1e-9 * expected, "{got} against {expected}");
+    let drawn = s.project().unwrap().boards().next().unwrap().drawings();
+    let drawn = drawn.iter().find(|drawing| drawing.closed && drawing.points.len() == 4).unwrap().clone();
+    close(area(&mut s), loop_area_nm2(&drawn.points) - loop_area_nm2(&ring));
+    s.apply(crate::DELETE_DRAWING, &json!({"drawing":drawn.id,"expected_revision":s.revision()})).unwrap();
+    close(area(&mut s), loop_area_nm2(&ring));
+}
+
 /// Two outlines apart from each other are not one board.
 #[test]
 fn a_board_in_two_pieces_is_refused() {
@@ -563,4 +661,47 @@ fn a_board_in_two_pieces_is_refused() {
     s.apply(crate::ADD_DRAWING, &json!({"layer":layer,"points":points,"closed":true,"stroke_nm":100_000,"expected_revision":s.revision()})).unwrap();
     let error = s.execute(EXPORT_IPC2581, &json!({})).unwrap_err().to_string();
     assert!(error.contains("2 separate pieces"), "{error}");
+}
+
+/// The size written for pin 1 of a component's package, from its circle, oval or rectangle.
+fn pin_one_width(document: &Document<'_>, component: Node<'_, '_>) -> f64 {
+    let package = all(document, "Package").into_iter().find(|package| package.attribute("name") == component.attribute("packageRef")).unwrap();
+    let pin = package.children().find(|child| child.has_tag_name((NAMESPACE, "Pin")) && child.attribute("number") == Some("1")).unwrap();
+    let shape = pin.children().find(|child| ["Circle", "Oval", "RectCenter"].iter().any(|tag| child.has_tag_name((NAMESPACE, *tag)))).unwrap();
+    number(shape, if shape.has_tag_name((NAMESPACE, "Circle")) { "diameter" } else { "width" })
+}
+
+/// A part whose pad was changed with Pad Properties gets a package of its own, named after the
+/// part, whose pin has the changed size; the parts that share its definition keep the library pin.
+#[test]
+fn a_changed_pad_gives_its_part_its_own_package() {
+    use crate::board::padstack::SET_PAD_PROPERTIES;
+    let mut s = round_trip_fixture().unwrap();
+    let (id, edited, mut changed) = {
+        let project = s.project().unwrap();
+        let view = project.board_view(project.board_target().unwrap()).unwrap();
+        let footprint = view.footprints().last().unwrap();
+        let (id, edited) = (footprint.id.clone(), footprint.reference.to_string());
+        let changed = view.pad_properties(&id, "1").unwrap().effective.clone();
+        (id, edited, changed)
+    };
+    changed.width_nm += 400_000;
+    changed.height_nm += 400_000;
+    let width = changed.width_nm as f64 / 1e6;
+    let before = export(&mut s);
+    let document = Document::parse(text(&before)).unwrap();
+    assert!(all(&document, "Component").into_iter().all(|component| (pin_one_width(&document, component) - width).abs() > 1e-6));
+
+    s.apply(SET_PAD_PROPERTIES, &json!({"footprint":id,"pad":"1","properties":changed,"expected_revision":s.revision()})).unwrap();
+    let report = export(&mut s);
+    let document = Document::parse(text(&report)).unwrap();
+    check_references(&document);
+    let components = all(&document, "Component");
+    let widened: Vec<_> = components.iter().filter(|component| (pin_one_width(&document, **component) - width).abs() < 1e-6).collect();
+    let [component] = widened.as_slice() else { panic!("one component has the changed pin: {}", widened.len()) };
+    let reference = component.attribute("refDes").unwrap();
+    assert_eq!(reference, edited, "the widened pin belongs to the edited part");
+    assert!(component.attribute("packageRef").unwrap().ends_with(&format!("({reference})")));
+    let sharing = components.iter().filter(|other| other.attribute("packageRef") == component.attribute("packageRef")).count();
+    assert_eq!(sharing, 1);
 }

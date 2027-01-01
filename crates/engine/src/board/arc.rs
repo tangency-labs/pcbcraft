@@ -35,7 +35,7 @@ pub const UNSUPPORTED: &str = "this operation does not support boards with circu
 /// - a board cannot hold teardrops and circular tracks together.
 pub(crate) fn lacks_support(command: &str) -> bool {
     use super::{power, teardrop, track};
-    matches!(command, track::MERGE_TRACKS | track::UNROUTE_CONNECTION | power::VOLTAGE_DROP_CONTEXT | teardrop::EDIT_TEARDROPS)
+    matches!(command, track::MERGE_TRACKS | track::UNROUTE_CONNECTION | track::UNROUTE_PART | power::VOLTAGE_DROP_CONTEXT | teardrop::EDIT_TEARDROPS)
 }
 
 /// Direction from start to end in board coordinates (X right, Y down).
@@ -341,6 +341,11 @@ impl<'a> BoardView<'a> {
     /// Refuse incomplete conductive results while teardrop intents are present.
     pub fn require_no_teardrops(self) -> Result<(), String> {
         if self.teardrops().is_empty() { Ok(()) } else { Err(super::teardrop::UNSUPPORTED.into()) }
+    }
+    /// Refuse `operation` on a board with blind or buried vias, where it only knows through vias.
+    /// The message names the first such via.
+    pub fn require_through_vias(self, operation: &str) -> Result<(), String> {
+        super::via_span::require_through(self.vias(), operation)
     }
 }
 impl Session {

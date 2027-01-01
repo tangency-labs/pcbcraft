@@ -38,7 +38,77 @@ Library supports the normal split, open-beside, detach, dock and window paths,
 including beside a Symbol Editor. Like definition editor panes, Library panes
 are runtime workspaces excluded from saved project arrangements.
 
-**Add library** offers a library folder or a `pcbcraft-library-bundle/1` bundle.
+**Add library** opens a native library folder or a `pcbcraft-library-bundle/1` bundle.
+On desktop, click **+** beside **Sources** in the Library Browser, or use
+**Add connection** beside **Add library** on the ribbon. Choose **Git**.
+Paste a credential-free HTTPS URL or absolute path and choose **Test & preview**,
+or **Browse…** to a local repository. Private repositories need no release or
+index. Install Git and configure authentication in your environment first;
+terminal prompts are disabled. Git URL rewrites are refused; use the destination
+address directly. HTTPS certificate verification is required.
+
+The picker starts at the repository's default branch and looks for `library.json`.
+One library opens directly in preview. For several, choose by name and path.
+Use **Revision** to change branch or tag, or **Back → Advanced** for a manual
+ref (`refs/heads/main` or `refs/tags/release`) and optional subfolder. If the
+repository has too many manifests, enter `.` to preview only the root library
+or enter its subfolder to target a nested library. If a revision lookup fails,
+**Test & preview** retries that revision, or you can choose another from the list.
+Preview reads manifests, not item records. It shows the name, origin, path, commit and
+what travels with a shared project (including a local path if used).
+
+**Connect** fetches the selected library, checks the revision, validates the
+records against the catalog and verifies the offline snapshot before registration.
+If the revision changed, preview again. Errors keep your inputs for correction;
+**Cancel** leaves existing sources unchanged. Never put secrets in the address.
+
+The Library workspace and Parts Catalog read the same verified native records.
+After saving, selecting the Git connection in **Parts Library** shows its origin,
+current resolved revision and offline availability, with **Refresh** and
+**Disconnect** actions in the Sources ribbon. If **Refresh** detects local edits to
+the cached snapshot, the already-loaded catalog stays in memory while the header
+reports that its cache cannot reopen offline until a later verification succeeds.
+On placement, the project records
+each definition's origin, exact commit, folder, file and fingerprints. **Refresh**
+fetches a new offer, not a project edit. Review project updates separately. The
+last snapshot reopens from the personal OS cache without contacting the remote.
+
+Offline startup tries saved sources in registration order. Already loaded libraries
+keep priority. Deferred snapshots are tried together, then individually to find
+usable sources without an independently usable rival. If neither step loads
+anything, restore walks the deferred source IDs in ascending text order, skipping
+any snapshot that disputes one already picked. It tries those picks together.
+If none load, it tries the same rule in descending order. For example, two usable
+rivals left in the queue favor the earlier ID. If that choice leaves a missing
+footprint and nothing loads, the reverse order can restore a mutually dependent
+pair instead. Only validated batches load; this does not find every possible set.
+
+For **D** deferred snapshots, at most **D** passes run: another pass requires a
+successful load. Each pass tries at most four batches (all, uncontested individual
+picks, ascending, descending), each with at most one retry after dropping failures
+and their rivals, plus one individual probe per snapshot. That means at most
+**9 × D²** staging attempts and as many snapshot validations per restore call.
+No choices or changes to project pins are saved.
+
+A source that stays unavailable keeps its cache and shows why. A conflict names the
+record. It also names the other source when the restore can tell which one holds it,
+but not when the source would break a record that already resolves. Refresh or disconnect it, or remove the source that disputes it. Each registration remembers up to 8,192 distinct
+revision fingerprints, including records omitted by later commits. A full history
+refuses new revisions rather than forgetting old ones. A moved tag, unverifiable branch advance, changed
+revision, local cache edit or failed fetch does not replace a working library.
+**Disconnect** unregisters it without modifying a checkout or previously placed
+project items. Only native JSON records
+are fetched into the snapshot, not external model or image payloads.
+Before a fetch, cleanup can reclaim unused snapshots. It keeps the registrations
+read at startup and any submitted for saving during this session. If desktop
+instances overlap, cleanup waits until a later launch with no other instance.
+
+Use **Cancel fetch** during acquisition to stop Git and its transport helpers. Live MCP clients with an enabled local connection and credential use `app.library_source`
+with the required `view` ID (from `inspect_editor`), `action: git`, `origin`, `reference` and optional `folder` to register a Git source directly without the GUI preview (bounded by the desktop account's Git access and the connector's transport checks); `action: refresh` (with `view` and `source`) and `action: cancel_git` (with `view`) also require `view` to refresh a registered connection or stop the active fetch. Follow `inspect_editor.library_git`
+and `library.list_sources`. One worker reads at most 128 levels of Git history,
+with a 120-second Git deadline and 256 MiB pack budget. Branch updates beyond
+that history window are refused rather than guessed.
+
 A folder contains `library.json` and optional flat `symbols/`, `footprints/`,
 `categories/`, `parts/`, `manufacturer-parts/`, `models/`, and `lifecycle-assertions/` directories. A
 `models/assets/` folder beside the [model records](../design/3d-model-records.md)
@@ -46,6 +116,29 @@ holds their geometry files and is not read as documents. On desktop its
 registration is saved in personal settings and reloaded in the background at
 startup. **Refresh** rereads the selected folder; **Relocate** chooses its new
 location. Missing sources remain listed with their names and errors.
+
+If a registered folder cannot be read during **Refresh** or **Relocate**, for
+example while a network share is offline or access is denied, or its content
+no longer loads as a library, the library stays
+as it was last loaded in this session: its items can still be searched,
+previewed and placed, and the source shows the error followed by **Showing the
+library as last loaded. Refresh to try again.** The project and its Undo history
+are not changed. **Refresh** after the folder returns loads its current content
+and clears the error; **Relocate** points the source at its new location.
+The last loaded copy is read-only. You cannot publish to it, delete its items
+or delete the library until a refresh or relocation succeeds. Restoring the
+folder alone is not enough. A refused or discarded retry keeps the notice,
+even if another library changed during the read.
+
+If a publication or 3D model import was interrupted, you can still verify
+files that already match the captured revision exactly. Verification cannot
+create missing files while the last loaded copy is read-only. Refresh the
+folder successfully, then retry to finish the same revision.
+
+A live `library.load_source` that replaces the entry under the same source ID
+does not inherit the old warning or the restriction. A reader that disconnects
+before reporting a result still withdraws the source unless it was already
+showing its last loaded copy. A folder missing at startup has no copy to show.
 
 On desktop, choosing an empty folder in **Add library** offers **Create a library
 here** instead of an error: the **New library** form opens with that folder
@@ -270,11 +363,12 @@ and `pcb.apply_footprint_revision`, naming `pcb.initialize_board_setup`, because
 placed pad stack needs a copper stackup. A geometry-identical revision
 has no pad rows.
 
-A `loose_ends` row means an existing straight or circular track cap or through via touches
-the old pad on shared copper but would no longer touch its same-number
+A `loose_ends` row means a straight track, circular track cap or through via touches
+the old pad on shared copper but would lose that contact with its same-number
 counterpart. Each row labels the copper ID and end (`track_start`, `track_end`,
-`arc_start`, `arc_end` or `via`), its existing board
-position and its track layer, if applicable. `gap_nm` measures separation between
+`arc_start`, `arc_end` or `via`), its existing board position and its track layer,
+if applicable. When neither straight track end touched the old pad, a lost
+`track_shaft` contact instead lists the old pad center and the track layer. `gap_nm` measures separation between
 filled outer contours, not pad center displacement. It is null if the pad is
 removed or no longer shares a copper layer. This native approximation ignores
 bores in pads and vias: a cap inside a bore may count as old contact without
@@ -322,6 +416,28 @@ an obsolete request before editing. Run the board design checks after applying;
 this command does not repair routing. One Undo restores the prior package and
 mapping. Neither preview nor Apply writes to a library source.
 
+To apply several reviewed revisions on one board at once, use
+`pcb.apply_footprint_revisions` with `board`, `expected_revision` and `updates`:
+1 to 1024 objects, each with the `part_instance`, `acceptance`, `mapping` and
+optional `unconnected_pads` that `pcb.apply_footprint_revision` takes for that
+instance, from an unfiltered preview at the current revision. Each part instance
+may appear once. Every update is checked against the same project, with the same
+rules as the single command; if any is refused, nothing is applied and the error
+starts with `Update N (part-instance):` and keeps that update's error code. A
+malformed update, such as a `mapping` of the wrong shape or one terminal mapped to
+more than 128 pads, is refused the same way, with the single command's reason,
+before any work starts. A copper short between the replaced footprints and their
+surroundings (`affected_short`) is found only on the combined result, and its details
+name the nets, not footprints. The error then names the update whose replaced
+footprint carries one of those nets, or reads `Update 1 (…) and Update 2 (…)
+together:` when several do, and `The batch's updates together:` when none does.
+When all pass, the replacements are one edit, and one Undo
+reverts the whole batch. In the live editor the batch is prepared a few updates at
+a time on a worker, so a cancelled or expired request stops between updates and
+leaves the project and its Undo history unchanged.
+The desktop app has no menu command for footprint revisions, one or many; both
+commands run through MCP, the live editor or headless sessions.
+
 A board relation that names this footprint pins its old revision. Apply
 checks relations the same way as other board edits, but the preview's
 `acceptance` covers only the package change. If a relation would need a remap
@@ -336,6 +452,110 @@ a relation, including another one. Apply then returns `unavailable` with
 instead of relations. Nothing changes; resolve the short before you apply again.
 The desktop worker runs the same check before it checks save limits.
 
+## Project-only footprint variants
+
+To customize one part instance without changing any external library or sibling
+instances, select a placed footprint linked to that instance in Layout and choose
+**Edit copy**. A board-only footprint also opens in the Footprint Editor, but has
+no part instance to apply to. Edit the linked copy's physical geometry while
+keeping the exact pad identities, then choose **Apply to part instance** in the
+Footprint Editor's Library menu or Library ribbon tab (or run
+`app.library_apply_local_footprint` in live MCP, or `library.preview_local_footprint`
+/ `library.apply_local_footprint` in headless or live MCP).
+
+**Edit copy** records the exact source library, footprint ID and revision in the
+`forked_footprint` field of the draft. Preview and Apply reject that draft if the
+instance now uses another footprint, even at the current project revision. They
+also reject a draft without `forked_footprint`, such as one that was not started
+with **Edit copy**. The draft stays open. Renaming the instance does not invalidate the copy. Reopening
+the project, even from an identical saved copy, requires a new **Edit copy**.
+If this draft has an unconfirmed external publication, use **Publish** again to
+verify the captured revision before applying the draft to the part instance.
+
+If the part instance was deleted but its footprint is still on the board pending
+**Update PCB**, you can edit a copy but cannot apply it to the deleted instance.
+The editor previews the change before applying. If pads will lose contact with
+routing, review the listed loose ends and choose **Apply anyway** to leave that
+copper disconnected or **Cancel** to keep editing. The live window command
+`app.library_apply_local_footprint` refuses edits that need this review without
+opening a dialog. Use the Footprint Editor to review them. Preview and Apply both refuse
+changes that exceed the project's document limit.
+
+On success, **Apply to part instance** closes the draft and leaves Home,
+returning to the original Layout pane even if it is detached. If that pane
+closed, the editor prefers a surviving Layout pane, then a pane showing the
+draft. If neither exists, it switches another open pane to Layout.
+
+Applying a variant pins a fresh immutable footprint under `project-<project-uuid>`
+at revision `1` with origin provenance recorded in `source.reference` and updates
+the targeted part instance in one project undo step. For native part instances,
+an orderable manufacturer part selection must be cleared first; applying then
+derives a Project-only generic part revision that preserves
+the symbol, category, fixed parameters, terminal mappings and unrelated packages
+while pointing the selected package to the local footprint. Both records appear
+under **Project-only** in the Library browser, survive offline folder and archive
+round trips, and cannot be published back to external `project-*` destinations.
+An independent **Edit copy** inside the Footprint Editor clears the local target
+so ordinary external publishing stays separate. Locked placements, footprints with
+pad test-point marks or board-local pad overrides, and placements whose pinned package or terminal map disagrees
+with the current assignment or accepted baseline must be unlocked, cleared, or
+reconciled before previewing or applying a local variant.
+
+## Project-only symbol variants
+
+To customize the schematic symbol of some part instances without changing any
+external library or the other instances, right-click a placed symbol on the
+schematic and choose **Edit Symbol in This Project…** (also in the symbol's
+Properties). It opens a copy in the Symbol Editor, targeted at that part instance,
+or at every selected part instance when all of them share the same symbol. Edit
+the drawing, pin names and pin appearance; electrical types, connection points
+and the terminals of each unit cannot change. Choose **Apply to part instance**
+in the Symbol Editor's Library menu or Library ribbon tab, or run
+`app.library_apply_local_symbol` in live MCP. `library.preview_local_symbol` and
+`library.apply_local_symbol` take the same `instances` set and authoring `item`
+in headless or live MCP. Closing the draft without applying it changes nothing.
+
+The copy records the exact source library, symbol ID and revision in the
+`forked_symbol` field of the draft. Preview and Apply require `forked_symbol` to
+match the symbol pinned on every selected instance and refuse detached drafts or
+stale drafts whose instances now use another symbol, leaving the draft open.
+Start a new copy from the symbol now placed. Saving a standalone draft with
+**Save Library Copy…** or **Download Library Item…** omits `forked_symbol` so
+saved `.pcitem.json` drafts stay readable by older editors under their existing
+`pcbcraft-library-item/*` formats; reopening a saved file never recreates a
+project apply target, and direct MCP Preview/Apply refuse that detached copy.
+
+Apply pins a fresh immutable symbol under `project-<project-uuid>` at revision
+`1` in saved symbol format 13, with the origin's library, ID and revision recorded
+in `provenance.origin`. The origin licence comes from the pinned symbol, not
+editable draft metadata; legacy symbols without a recorded licence can still be
+customized in-project (retaining their pinned attribution and inferred simulation
+model), while standalone exports still require a recorded licence. For older
+shipped symbols whose simulation model was inferred from their library address,
+the copy saves that binding explicitly so later edits still simulate offline;
+Preview and Apply refuse drafts that add, remove or change the pinned symbol's
+effective simulation model. Apply updates the selected instances and their placed
+units in one project undo step, and returns to the schematic. A symbol-only
+instance with a footprint keeps its terminal map, which must still cover the
+copy. For native part instances, an orderable manufacturer part selection names
+the original part and must be cleared first; an edit that renames a terminal in a
+way that breaks an existing assembly variant substitution is also refused until
+that substitution is cleared or updated. Apply then derives one Project-only
+generic part revision per original part that keeps the category, fixed
+parameters, package footprints and terminal mappings while pointing the part's
+symbol reference to the local symbol. Both records appear under **Project-only**
+in the Library browser, survive offline folder and archive round trips, and
+cannot be published back to external `project-*` destinations. Any refusal leaves
+the project unchanged.
+
+**Format compatibility:** Saving a project after applying a Project-only symbol
+variant writes `pcbcraft-symbol/13` for the pinned variant, so builds that stop
+at symbol format 12 refuse to open the saved project (including unaffected sheets
+and instances) rather than discarding provenance. There is no downgrade path for
+a saved format-13 project: if an older build must take over later, keep a
+pre-edit project copy before saving (restoring that copy will not include later
+edits) or open the project with a build that supports symbol format 13.
+
 ## Adopt compatible revisions
 
 With a project open, choose **Project → Updates** on the Parts Library ribbon, or
@@ -348,16 +568,35 @@ such as a color change, undo that edit first. A project or source change clears 
 open the review again to see the current state. A pending library folder
 operation temporarily prevents review and adoption in the desktop and live
 MCP editor; the pane then shows that refusal in place of the review button.
-Previews are read-only and also run in read-only headless sessions.
+On desktop, revision discovery, reload, Preview and Apply prepare against a
+captured project and catalog on a worker. In the browser, the same work-metered
+preparation resumes on later frames; headless sessions drain it synchronously.
+The browser checks for cancellation between steps, not during a step. Grouping
+imported records, rebuilding the project’s temporary catalog, pinning Git
+provenance, embedding new models and encoding a large document can each
+delay a frame. **Cancel preparation**, going to Home, collapsing or hiding
+the review pane, or leaving the review discards its pending action without
+editing the project or replacing the last completed list or preview. Returning
+from Home or restoring a collapsed pane does not restart or publish a canceled
+Apply. Preview and Apply both verify native save document-count and byte limits
+before publishing; Preview does not edit the project and also runs in read-only
+headless sessions.
 
 `library.preview_adoption` reviews the latest loaded symbol or generic-part root
-for the chosen `instances` (a nonempty list of distinct `component-N` IDs).
+for the chosen `instances` (a nonempty list of distinct `component-N` IDs;
+`N` is a canonical positive decimal integer no greater than 18446744073709551615).
 Use the `expected_revision` from project inspection. The result lists the exact
 old and new pins, candidate digest, changed text and whether the drawing changed
-(`drawing_changed`) per instance without making an edit. Pass the returned `preview` fingerprint with the same parameters to
-`library.apply_adoption`. It refuses a different change set and otherwise makes
-one revision-checked edit with one Undo step. Both return the change record to
-live and headless MCP even with `inspect: false`.
+(`drawing_changed`) per instance without making an edit. Pass the returned `preview` token with the same parameters to
+`library.apply_adoption` in the same session. Starting a different review, an
+intervening project edit (including Undo), adoption of new saved project
+metadata, or a source change requires a new preview. A different selection also
+requires its own preview. If apply refuses a stale preview, get a new preview
+rather than updating the revision of the old request. A successful apply consumes
+the token and makes one edit with one Undo step. Both commands return the change
+record to live and headless MCP even with `inspect: false`. Live requests must
+still be authorized when their prepared result is ready. A canceled, refused or
+oversized live response neither replaces the last preview nor makes an edit.
 
 For plain symbols, an update may bring a new drawing, name or default value. The
 drawing includes the body, text, and each pin's lead, marker and label layout, and may
@@ -366,13 +605,76 @@ connections must match exactly: units, terminal IDs, the pins each unit shows,
 connection points, electrical types, alternate functions (in any order) and power behavior. Otherwise
 the update is refused and names the pin or unit that differs. Changed pin names,
 reference prefix, default fields, category, simulation model or attribution are refused too.
-Generic-part updates allow
-a new name with identical selected dependencies and requirements. Explicit
-manufacturer selections still pin the old generic part revision: use a separate
-review for those. Standalone footprint updates, redrawn symbols of generic parts,
-changed pin connections or names, and changed package maps are not adopted by these commands. A conflict, unresolved
+Generic-part updates allow only a new name, a newer, redrawn revision of the
+part's own symbol, which follows the same rules as a plain symbol, and new 3D models or
+alignments for its packages; its dependencies and
+requirements otherwise stay identical. Each changed model is listed in `fields` as `model` with its
+`package`, and the project pins and stores it as it does for a newly placed part. The update is refused
+when a changed model's record is neither pinned by the part nor loaded, or when the project uses other
+content at that record's address; a record the part already pins is kept as it is. A model that was not
+loaded when the part was placed, and now is, is listed too. A different, older, added or removed
+symbol or any other part change is refused. The change record then also carries
+the new symbol's `symbol_digest`, so Apply refuses a different drawing loaded at
+the same address after the preview. `models_digest` does the same for newly pinned model records. Explicit manufacturer selections still
+pin the old generic part revision: use a separate review for those. Standalone
+footprint updates, changed pin connections or names (in a plain symbol or a part's
+redrawn symbol) and changed package maps are not adopted by these commands. A conflict, unresolved
 candidate or ineligible selection refuses the entire batch; there is no fallback
 to a different revision.
+
+A source can supply an immutable note for a revision with both the `.pcrelease.json` suffix
+and the [`pcbcraft-library-release/1` format](../schemas/library-release-v1.schema.json).
+An ordinary native record remains valid with that filename suffix. The wrapper in the item's
+normal directory contains the native record's UTF-8 text and `{reason, note}`. The native reader
+still validates the enclosed item. Notes are one line of 1–1,024 Unicode scalars: no controls,
+line or paragraph separators, or leading or trailing whitespace or U+FEFF. Changing the reason
+or note at the same source address conflicts just like changing native content.
+A project's own copy of a revision carries no note, so it matches a source record with the
+same content whatever note that record has. Notes are always read from the registered source
+record, so a revision the project already pins still shows its publisher's note. Project-scoped
+KiCad-imported revisions update only from the project's own saved copies and never take notes
+from a registered source.
+Updates shows the publisher's notes oldest first, from just after the placed revision through
+the proposed revision. Each note names its revision. Only loaded, unambiguous records with notes
+are listed. A compatibility refusal includes the proposed revision's note beside the reason.
+If the whole selection fails a pin or save check, the refusal lists notes by target, once per
+noted revision. Live and headless commands include the first 1,024 such notes and say how many
+were omitted. Preview smaller selections to read the remaining notes, or use the desktop Updates
+pane for the full list. A refusal does not create a review to page through.
+
+Preview and Apply return a zero-based `history` index on each change row into the report's
+shared `publisher_notes` arrays (no per-row copy of the note). Instances sharing a target share
+one history; read entries with `revision` greater than that row's `from.revision`, where the
+target's own note (if present) is the entry with `revision == to.revision`. The desktop shows up
+to eight changes per page and eight notes at a time per row, with controls to read the rest.
+
+Live and headless commands return up to 1,024 `publisher_notes` entries across all histories
+per reply, including target notes. For a longer review, **before applying**, repeat
+`library.preview_adoption` with the same `instances` and `expected_revision`, supplying both the
+returned `preview` token and `note_offset` set to `next_note_offset`. Append entries to the
+corresponding history by index, including when a page has an empty array for that history. Stop
+when `next_note_offset` is absent. Pages keep the same review token and check the complete
+history, not just the visible entries. Paged previews include `note_offset` and `note_count`
+(total shared entries). Start over if the review becomes stale.
+
+Apply takes the original selection, revision and token without `note_offset`. If the history fits
+in one page, Apply returns it in full. Otherwise, Apply reports `note_count` and `target_note_count`
+(distinct adopted revisions with a note) and returns only the first 1,024 target notes in preview
+traversal order, in their original history slots. Keep the preview pages for skipped revisions
+and any remaining targets: Apply consumes the token. The usual live reply limit still applies to
+the complete frame, including change rows and warnings.
+
+The notes are the publisher's statements, not evidence that the checker was run. The
+checker-gated authoring path and reporting are not part of this source slice.
+**Save Library Copy** still saves the draft without running publication checks.
+
+**Format compatibility:** Sources that publish only ordinary native records keep the same
+cached Git snapshots and history digests as earlier builds. Once a Git registration caches a
+snapshot containing a `pcbcraft-library-release/1` record, older builds that do not support
+release records refuse to reopen or refresh that cached snapshot rather than discarding records
+or resetting history; the refusal leaves the cache and placed project items untouched. Keep a
+compatible build to preserve that registration's saved revision history, or disconnect it if
+rolling back to an older build with a plain-native branch.
 
 ## Lifecycle assertions
 
@@ -459,7 +761,11 @@ module records.
 ## Check library items
 
 `library.check` explains footprint and package-map defects that strict loading,
-the editors and publication refuse. It also warns when terminals that do not
+the editors and publication refuse, and checks footprint lands, courtyards,
+silkscreen overlaps and pin-1 markers against the published standards
+(annular-ring, paste area-ratio, courtyard enclosure, silkscreen clearance and
+pin-1 identification limits by default). It also checks exposed-pad paste coverage
+against a configurable project band and warns when terminals that do not
 belong together share a symbol pin position, which loads and publishes. It takes transported `documents` (the same
 relative-path map as `library.load_source`), an optional footprint authoring
 `item` and an optional generic part draft `record`. It needs no open project,
@@ -467,9 +773,14 @@ writes no file, changes no project, source registration or history, and runs in
 read-only headless MCP sessions with either `inspect` setting. Live editor MCP
 and the in-app Assistant do not offer the synchronous command.
 
+For a `.pcrelease.json` release record, the checker reads the enclosed symbol,
+footprint or part and reports findings against the original file path. An invalid
+reason or note is a file error, not a clean report. When the enclosed part still
+declares its address, `library.resolve_part` can report that error too.
+
 In the desktop **Parts Library**, open **Manage**, select a registered native
 folder, and choose **Check library**. The report lists the rule, exact item and
-pad, terminal or symbol contact, measured count and limit. Hover over a clipped row for its
+pad, fabrication item, hole, terminal or symbol contact, measured value, limit and standard clause when present. Hover over a clipped row for its
 full text. The desktop reads the folder on a worker and uses the same checker
 with default options. **Cancel check** discards the result and stops between
 bounded operations; an OS file read already in progress must return first. A
@@ -499,13 +810,13 @@ Every footprint format this build reads is accepted, including footprints with
 plated slots, opposite-side copper (`pcbcraft-footprint/8`), per-layer pad
 stacks (`pcbcraft-footprint/9`), polygon pads (`pcbcraft-footprint/10`), assembly label settings
 (`pcbcraft-footprint/21`), courtyard height metadata (`pcbcraft-footprint/22`),
-filled silkscreen artwork (`pcbcraft-footprint/23`), rule areas that allow pad nets (`pcbcraft-footprint/24`)
-and hole tolerances and press-fit (`pcbcraft-footprint/25`). Format `pcbcraft-footprint/7` and later accept
+filled silkscreen artwork (`pcbcraft-footprint/23`), rule areas that allow pad nets (`pcbcraft-footprint/24`),
+hole tolerances and press-fit (`pcbcraft-footprint/25`), and castellated pads (`pcbcraft-footprint/26`). Format `pcbcraft-footprint/7` and later accept
 any supported mix of holes and optional orientation metadata;
 `pcbcraft-footprint/6` refuses orientation metadata, formats 8 and 9 must
-match their authored pad-stack fields, only `pcbcraft-footprint/21` to `/25`
+match their authored pad-stack fields, only `pcbcraft-footprint/21` to `/26`
 accept `assembly_label` (with optional per-layer pad stacks), and only
-`pcbcraft-footprint/22` to `/25` accept courtyard height bands and `courtyard_required`. An older format
+`pcbcraft-footprint/22` to `/26` accept courtyard height bands and `courtyard_required`. An older format
 must match the authored holes. Part documents and
 drafts must meet the [native format requirements](part-schema.md#native-format-requirements),
 including the format-specific rules for symbols, ratings and descriptive metadata.
@@ -514,21 +825,24 @@ that is too long or a reversed supply range, reports the specific content error.
 Transported parts must also have a valid native header, including a positive
 revision; this check does not impose that requirement on draft records.
 Every authored pad is kept in its authored order, with no
-deduplication; slotted pads are pads, and non-plated holes are not. Exact symbol and footprint
+deduplication; slotted pads are pads, and non-plated holes are kept separately
+in their authored order and are not pads. Exact symbol and footprint
 references resolve in the transported documents first and then in the loaded
 catalog. A map entry for an unknown symbol terminal is refused, as is any mapping
 or unconnected-pad list on a package without a symbol. Missing assignments for
 real terminals still produce findings. Invalid JSON, unknown fields and
 repeated keys in the files the check reads are `invalid_params` errors, never a
 clean report. Invalid assignments, an unsupported or mismatched format, an
-unresolved reference, more than 1024 pads in one footprint, or more than 64
-packages in one part or 1024 terminals or pads in one package also return
+unresolved reference, more than 1024 pads in one footprint, more than 128
+non-plated holes, 64 technical rectangles, 256 artwork objects, 512 separate
+layer artwork objects or 64 silkscreen paths in one footprint, or more than 64 packages in one part or 1024 terminals
+or pads in one package also return
 `invalid_params`, as does any document over the 1 MiB file limit.
 
 One check also has an aggregate limit of 1,073,741,824 work units (32 work units
 per byte of the 32 MiB native source limit). Work units account for captured
-entries and text, counting every mapping occurrence and each traversal of the
-symbol terminals. A footprint is indexed by pad number once per exact capture.
+entries and text, counting every mapping occurrence, each traversal of the
+symbol terminals and the geometry preparation and overlap checks. A footprint is indexed by pad number once per exact capture.
 Each resolved symbol is decoded once, and its terminal list is shared by the
 packages that reference it. Symbol-backed packages also account for each distinct
 pad they check for coverage. The checker charges and packs the assignments of one
@@ -537,10 +851,9 @@ A part's identity (its reference, file path and symbol reference) is charged
 once per part, not once per package. The densest element, a mapping entry with
 one-character terminal and pad, costs 21.6 work units per byte, so a library's
 own text costs at most 22 work units per byte, about 738 million units at
-32 MiB. Any library that loads natively therefore fits in one check, including
-desktop **Check library** on a registered folder, with at least 335 million
-units left for the catalog definitions it references (roughly 900 distinct
-1,024-pad footprints). In release builds, full 32 MiB libraries used at most
+32 MiB, before the geometry checks and referenced catalog definitions. A complex
+set of footprints can exhaust the work budget even when its source bytes fit.
+In earlier release measurements, full 32 MiB libraries used at most
 18.71 work units per byte (packages mapping each of 1,024 terminals to its own
 pad) and 6.61 with the longest IDs and file names the formats allow. On the Linux
 release fixtures, the dense mapping check added 91 MiB of peak resident memory,
@@ -571,17 +884,34 @@ findings are listed.
 
 The result has `capture_digest`, the SHA-256 of the canonical capture, the
 `stage` that ran, `findings`, `counts` of findings per severity (`error`,
-`warning`, `info`), `blocks_publish`, `truncated`, `omitted` and `totals`, the
-number of findings of each rule that ran. A report with no findings, listed or
-omitted, is clean. Findings are sorted by rule and exact
-identity, independent of document or authored order. Each finding has `rule`, its `severity` in this run, a
-`subject` (`kind` is `footprint`, `pad`, `terminal`, `package_pad` or `contact`, with its exact
-footprint, part or symbol reference and a `source` whose `kind` is `document` with its
-`path`, `draft` or `catalog`; a `contact` also has the symbol `unit`, the shared
-position `at_nm` and the `terminals` there, each with its pin number `terminal`, its
-`name` (or null) and its `electrical_type`),
-the authored pad `occurrences` it involves (`index` and 1-based `ordinal`), the
-`measured` count, the `limit` and its `basis` in these documents.
+`warning`, `info`), `blocks_publish`, `truncated`, `omitted`, `totals` (the
+number of findings of each rule that ran), and when paste rules run, any
+default `assumptions` and `exposed_pad_basis` (`"largest_pad_heuristic"` or
+`"explicit"`). A report with no findings, listed or omitted, is clean. Findings
+are sorted by rule and exact identity, independent of the order in which
+documents are read. Hole identity includes its index in the authored footprint:
+reordering holes can change which measurement is listed first. Each finding has
+`rule`, its `severity` in this run, a `subject` (`kind` is `footprint`, `pad`,
+`terminal`, `package_pad`, `hole` or `contact`, with its exact footprint, part
+or symbol reference and a `source` whose `kind` is `document` with its `path`,
+`draft` or `catalog`; a `hole` has its authored index and the surrounding pad
+`number`; a `contact` also has the symbol `unit`, the shared position `at_nm`
+and the `terminals` there, each with its pin number `terminal`, its `name` (or
+null) and its `electrical_type`),
+the authored pad `occurrences` it involves (`index` and 1-based `ordinal`), any
+protruding `fabrication` items (`kind` is `graphic` or `artwork`; `index` is the
+zero-based position in `graphics` or `artwork`, respectively, counting all purposes;
+for drafts, count outlines or artwork separately in primitive-ID order), the
+`measured` value, the `limit` (`value`, `unit` and `comparator`: `min` for an
+inclusive minimum, `max` for an inclusive maximum or `exclusive_min` for a
+strict minimum) and its `basis`. Units are `count`, `nm`, `per_mille`
+(thousandths) or `ppm` (parts per million). `measured.value` is an integer
+unless paste coverage exceeds the unsigned 64-bit range. In that case it is
+an object such as `{"status":"overflow","decimal":"25000000000000000000"}`
+with the exact ppm count, as in `pcb.inspect_pad_openings`. A `project_rule` basis names the
+document and section here; a `standard` basis names the standard's `doc`,
+`edition`, `clause`, `table` when there is one and the `condition` the limit
+applies to.
 
 | Rule | Reports |
 | --- | --- |
@@ -591,22 +921,90 @@ the authored pad `occurrences` it involves (`index` and 1-based `ordinal`), the
 | `package.pad.not_in_footprint` | A package names a pad number its footprint does not have. |
 | `package.pad.repeated` | A package assigns the same pad number more than once. |
 | `symbol.contact.mixed` | Terminals share one pin position in a unit of a transported symbol (`pcbcraft-symbol/7` and later) but do not belong together: they have different names or different electrical types, for example a `power_out` with a `power_in`. The measured count is the number of groups the contact joins. Terminals with the same name and electrical type form one group and stay silent whatever their pin numbers, such as GND pins 1, 2 and 3; unnamed terminals of one type form one group of their own. |
-| `footprint.courtyard.missing` | A footprint with `courtyard_required: true` and at least one pad draws no courtyard outline. |
+| `pad.annular_ring.plated` | A plated through-hole land leaves less than 0.050 mm of copper around its circular drill or slot on an external face (IPC-2221A 2003, 9.1.2, Table 9-2, external supported hole). |
+| `hole.annular_ring.non_plated` | A land whose copper contains the centre of a non-plated hole leaves less than 0.150 mm around it (IPC-2221A 2003, 9.1.2, Table 9-2, external unsupported hole). |
+| `pad.paste.area_ratio` | A resolved paste aperture on either side of a pad has an area ratio at or below the configured threshold (default 0.66, IPC-7525 May 2000, 3.2.1.1). One finding per pad reports the lowest failing ratio. |
+| `footprint.courtyard.missing` | A footprint with pads has no closed, positive-area courtyard outline, whether or not `courtyard_required` is set (IPC-7351 2005, 3.1.5.4). |
+| `footprint.courtyard.enclosure` | A nominal external copper land or fabrication outline protrudes beyond the courtyard. One finding lists the affected pads and fabrication items with their worst signed margin (IPC-7351 2005, 3.1.5.4). |
+| `pad.silkscreen.overlap` | Exposed mounting-side copper overlaps footprint silkscreen ink (IPC-2221A 2003, 4.6). |
+| `footprint.pin1.missing` | A footprint with at least three pads and a unique pin `1` or `A1` has neither a distinct land shape nor an unambiguous orientation mark (IPC-2221A 2003, 10.2.4). |
+| `paste.pad.coverage` | An exposed surface pad's mounting-side paste coverage, rounded to whole ppm, is outside the configured band (project default 50–80%, `500_000`–`800_000` ppm). Automatic selection ignores through-hole and `all_copper` pads; naming one in `paste.exposed_pads` returns `invalid_params`. |
+
+The checker compares before rounding down reported rings to whole nanometres
+and ratios to thousandths. An annular ring exactly at its minimum passes;
+the paste area ratio must exceed its limit (`exclusive_min` in the report).
+A plated ring is the shortest distance from the drill edge or the slot outline
+(including its ends) to each external land outline (including format-8
+`opposite_copper` and format-9 external copper overrides). A non-plated ring is
+the copper from the hole edge to the nearest point of the land outline,
+including rounded corners and the land's rotation; holes whose centre is not
+strictly inside any land have no ring. Rings follow the native copper contour,
+including its integer-projected corners. The minimum comparison uses squared
+distances for half-nanometre contour radii, without rounding near tangency; for
+analytic regions, arcs or a rotated rounded rectangle with a fractional contour
+radius it uses that native floating-point contour without a tolerance. Paste
+area ratio uses the pad's resolved paste apertures on a 0.125 mm foil by
+default (a thickness inside the IPC-7525 Table 1 ranges for 0.5 mm pitch QFP,
+0402, 0201 and fine-pitch BGA apertures): windowed paste openings
+(`pcbcraft-footprint/15` and `/21` through `/26`), per-side paste overrides
+(`pcbcraft-footprint/9` and later), process paste margins and ratios
+(`pcbcraft-footprint/14` and later, inherited from footprint process defaults),
+or the mounting land on an ordinary surface pad. Explicitly omitted or closed
+paste apertures produce no area-ratio finding.
+
+[Exposed-pad coverage](footprint-schema.md#paste-coverage) uses the pad's own
+mounting-side openings (zero if omitted). The checker rounds the percentage
+in ppm to the nearest integer, ties up, before comparison, without capping it
+at 100%. If separate mounting-side paste artwork or a paste-only pad touches
+that copper, the checker skips coverage for that land. For selection and the
+coverage denominator it unites the mounting land with its pad-owned mounting-side
+copper artwork. Overlaps count once. If that union fails or is disconnected,
+the base land counts only for ranking. The checker does not substitute the
+runner-up if the largest pad cannot be measured. Default and process-derived
+paste still use the base land. Lands without the positive size the format
+requires are not measured; strict loading reports them.
+
+The courtyard check uses the union of positive-area technical rectangles,
+artwork rectangles, circles and closed polylines, and measures all native land
+shapes (rectangles, rounded rectangles, circles, ovals, polygons, compound,
+chamfered and trapezoid lands). It skips enclosure if the courtyard is missing.
+A negative reported margin indicates a protrusion; a zero margin is allowed
+because the footprint does not specify an IPC-7351 density level. For compound
+outlines the measured margin is an estimate. Silkscreen uses each artwork's
+stroke and fill, and a nominal 0.15 mm stroke where a legacy path or rectangle
+has no authored width. Circles and arcs are measured without converting them to
+line segments; text strokes use the drawing paths. The
+checker clips mounting copper to the pad's explicit mask opening or applies
+its mask margin (inherited from the footprint unless overridden). Closed or
+omitted openings expose no copper. Board-specific expansions are not used. Pin-1 marks are
+inferred from a distinct mounting land shape (after copper overrides; omitted lands do not establish distinctness) or a local silkscreen or fabrication mark
+nearest to pin 1; this does not recognize a symbol, glyph or annotation as pin
+1 by its spelling.
 
 Every rule has a severity (`error`, `warning` or `info`), the stages it runs at
-(`edit`, `publish` and `place`) and whether it is required. Every rule runs at
-every stage. The five footprint and package rules are required errors.
+(`edit`, `publish` and `place`) and whether it is required. The five map and
+repetition rules above are required errors and the eight geometry, paste and
+marking rules are optional warnings, so they do not block publication at
+their default severity; every rule runs at every stage.
 `symbol.contact.mixed` is an optional warning, because such a symbol loads and
 publishes; symbols resolved only from the loaded catalog are not checked for it.
-`footprint.courtyard.missing` is also an optional warning. The optional `stage` parameter
+The optional `stage` parameter
 (default `edit`) runs only the rules for that stage. `blocks_publish` is true
 when a finding is an error from a rule that also runs at `publish`.
+
+The optional `paste` parameter tunes `paste.pad.coverage` and
+`pad.paste.area_ratio` for one run without changing the capture digest:
+`coverage_min_ppm` (default `500_000`), `coverage_max_ppm` (default `800_000`),
+`stencil_thickness_nm` (default `125_000`, 10 µm–1 mm), `area_ratio_min_per_mille`
+(default `660`), and `exposed_pads` (optional map from footprint ID or
+`library/id` to pad numbers, overriding the largest-pad heuristic; unknown
+footprints or pads return `invalid_params`).
 
 The optional `severity` parameter maps rule IDs to a severity for this run, for
 example `{"package.pad.repeated": "warning"}`. Discovery lists each registered
 rule and its allowed override values. An unknown rule or `info` for a required
-rule returns `invalid_params`. The five required rules accept `error` or
-`warning`; `symbol.contact.mixed` and `footprint.courtyard.missing` also accept `info`. Overrides change only the report, never the capture digest,
+rule returns `invalid_params`; required rules accept `error` or `warning`, and
+optional rules accept `error`, `warning` or `info`. Overrides change only the report, never the capture digest,
 loading or publication. An override applies to every finding of the rule in that run;
 a single intentional contact cannot be acknowledged on its own yet. Rules are registered by ID; user-written rules are not
 supported yet.
@@ -634,7 +1032,7 @@ Select a symbol or footprint in a writable library and choose **Edit** to open
 that exact revision in its existing editor. **Edit copy** creates a derivative
 under a fresh item identity and is also available for read-only libraries.
 **New → Symbol / Footprint** starts an independent draft. Generic-part authoring,
-comparison, export and Git/remote connections remain separate work.
+comparison, export and remote catalog connections remain separate work.
 Both definition editors use the shared editor zoom range up to 102400%, with the
 same pointer anchoring and pan controls as PCB layout. Fit uses the available
 canvas around panels without magnifying its screen margin with tiny artwork.
@@ -680,6 +1078,15 @@ confirmation is uncertain, Publish verifies or resumes that same captured
 revision before allowing another publication. Newer edits remain unsaved.
 Publication and source refresh never change placed definitions or project history.
 
+Categories use the same publication path. `library.prepare_category_publication`
+creates a category or prepares its next revision from a complete category record
+and the destination's documents, refusing a stale `base_revision`. It returns the
+new document, such as `categories/resistor-r2.json`, with a review of the changed
+fields and the parts that pin the base revision; those parts keep their pin and
+are not rewritten. It has no desktop control yet. See
+[creating and revising a category](part-schema.md#creating-and-revising-a-category)
+for its checks.
+
 **Save Library Copy** saves an unfinished `.pcitem.json` draft outside the catalog;
 it does not publish it. Published records have no companion editor file. Opening
 a published item reconstructs repeatable session primitive IDs in native record
@@ -691,7 +1098,9 @@ remain available; publishing and native library creation are desktop-only.
 GUI source loading and MCP use the same validated catalog transaction. Native
 folder reads and desktop bundle parsing run on a single background worker;
 MCP supplies already transported UTF-8 document text rather than asking the
-engine to read a path.
+engine to read a path. A headless session can instead start with library folders,
+including their 3D model files: see
+[loading library folders](../automation/headless-mcp.md#load-library-folders).
 
 | Command | Parameters and result |
 | --- | --- |
@@ -700,7 +1109,8 @@ engine to read a path.
 | `library.search` | Optional `query` and `kind` (`symbol`, `footprint`, `category`, `part`, `manufacturer_part` or `model`). Returns current unambiguous items, their exact keys, formats, provenance and content digests. |
 | `library.remove_source` | `source`. Removes an external catalog source without changing pinned definitions; bundled sources are read-only. Use `app.library_source` in the live editor to also forget a personal registration. |
 | `library.read_symbol` | Either `library`, `definition` and `definition_revision`, or a placed `symbol` ID. Returns one symbol definition's pins, drawings and default fields; see [reading a symbol definition](#reading-a-symbol-definition). |
-| `library.prepare_model_import` | Destination `documents`, model `metadata` and `step_base64`. Returns a validated model record and its asset identity without writing; headless only. See [importing a 3D model](#importing-a-3d-model). |
+| `library.prepare_category_publication` | `category` (a complete category record), destination `documents` and, to revise, `base_revision`. Returns the new category document, its `revision`, a `fields` review and the destination parts that pin the base revision, without writing. See [creating and revising a category](part-schema.md#creating-and-revising-a-category). |
+| `library.prepare_model_import` | Destination `documents`, model `metadata` and `step_base64`. Returns a validated model record, its asset identity and an inspection of what the reader saw (solid count, units, model-frame bounding box) without writing; headless only. See [importing a 3D model](#importing-a-3d-model). |
 
 Part search also matches authored description and keyword text, but not link
 labels or URLs; see [descriptive metadata](part-schema.md#descriptive-metadata-and-search)
@@ -708,7 +1118,8 @@ for the normalization and bounds.
 
 With `inspect: false`, `library.load_source` and `library.remove_source` return
 only the unchanged project revision; the read commands (`library.list_sources`,
-`library.search`, `library.read_symbol`, `library.prepare_model_import` and the
+`library.search`, `library.read_symbol`, `library.prepare_category_publication`,
+`library.prepare_model_import` and the
 focused headless `library.preview_pin_remap` query with its candidate/current-evidence
 report) keep their results.
 The live `app.library_pin_remap` window command instead follows normal editor
@@ -728,7 +1139,7 @@ reader. Project commands and editing remain independent of the reader.
 
 Native part/category definitions and exact dependency resolution are described
 in [part-schema.md](part-schema.md). Native part selection pins its complete dependency closure into project
-instances. Reviewed project updates, additional library authoring tools, Git/providers and
+instances. Reviewed project updates, additional library authoring tools, remote providers and
 external-format imports remain separate work. The native source, assignment and
 offline handoff behavior is the bounded library MVP in #92.
 
@@ -802,18 +1213,70 @@ It takes the destination `documents` (including `library.json`, as for
   solid, or one with any refused solid is refused. Any refused solid is
   reported first: the error counts them and names the first refused entity
   and its geometry code. Only a file with no solid and no refused solid
-  reports that it contains no solid.
+  reports that it contains no solid. This is the reader the 3D views use, so a
+  solid with an edge it can fit to a surface within the accuracy the file states,
+  such as a pin cut at an angle, is accepted. A file that states a very fine
+  accuracy can [still be refused](../design/geometry-kernel.md#known-limits-and-open-work).
 - **Revisions.** A new ID is `r1`. A known ID gets the next revision and, as
   for other publications, needs a `base_revision` no older than the latest
-  revision, or `allow_older`. Content identical to the latest revision is refused
+  revision, or `allow_older`. Without either, the import is refused with an
+  error that names the latest revision, the `base_revision` to pass and the
+  revision the import would become; `app.library_import_model` refuses it
+  before starting its worker, against the loaded catalog, so the call itself
+  fails. Content identical to the latest revision is refused
   as already published; older revisions are not compared.
 - **Result.** `address`, the record in `documents` under its generated path
   (`models/<stem>-r<N>.json`; a later revision keeps the existing record's
-  stem, and a taken name gets a `-N` suffix, so use the returned key rather
-  than building it from `name`),
+  stem when the new file name fits the 128-character limit, and otherwise
+  takes the stem made from `name`; a taken name gets a `-N` suffix, so use
+  the returned key rather than building it from `name`),
   `asset` with its `path` (`models/assets/<sha256>.step`), `sha256` and
-  `size_bytes`, and `saved: false`. The bytes are not echoed; the result is
-  kept with `inspect: false`.
+  `size_bytes`, `inspection`, and `saved: false`. The bytes are not echoed; the
+  result is kept with `inspect: false`.
+- **Inspection.** `inspection` reports what the STEP reader saw, from the one
+  read that validates the file, so the body can be checked before a package
+  binds it:
+
+  ```json
+  {
+    "solid_count": 1,
+    "body_count": 1,
+    "length_units": [{ "millimetres_per_unit": 25.4, "name": "inch" }],
+    "bounding_box": {
+      "min_nm": { "x_nm": -1500000, "y_nm": -800000, "z_nm": 0 },
+      "max_nm": { "x_nm": 1500000, "y_nm": 800000, "z_nm": 1100000 }
+    },
+    "bounding_box_problem": null
+  }
+  ```
+
+  | Field | Meaning |
+  | --- | --- |
+  | `solid_count` | Bodies as the file places them: a part an assembly places twice counts twice |
+  | `body_count` | Distinct bodies read. A surface model gives one body for each closed shell and one for its remaining shells |
+  | `length_units` | Each distinct length unit the bodies were read in, smallest first, as millimetres per unit. `name` is `micrometre`, `millimetre`, `centimetre`, `inch`, `foot` or `metre`, and `null` for any other scale |
+  | `bounding_box` | The axis-aligned box of every placed body in the [model frame](../design/3d-model-records.md#model-frame), in nanometres |
+  | `bounding_box_problem` | `null` with a box. When the kernel cannot bound a body, or a coordinate of the box lies more than 1 km from zero, the box is `null` and this names the reason; the import is still prepared. Each of `x_nm`, `y_nm` and `z_nm` is checked on its own, first in the file's frame and then in the model frame |
+
+  The box is always in nanometres, whatever unit the file uses. It follows the
+  file's assembly placements and then the record's source frame, so `up_axis`
+  and `origin_offset` in `metadata` move it: a body that should sit on the
+  board reports `min_nm.z_nm` of 0, and a centred body reports opposite `x_nm`
+  and `y_nm` corners. It bounds the curved faces, not only the vertices, and
+  each coordinate is within a nanometre. A package binding's alignment is not
+  applied; it belongs to the package, not the model.
+
+  Limits: the unit is the one the reader applied. A file that states no length
+  unit, or one the reader cannot resolve, is read as millimetres and reported
+  as `millimetre`, so compare the box with the expected body size. The reader
+  may fit an edge trim within the accuracy the file states, so a box can differ
+  from the CAD tool's by that amount. Colours, pin 1 and the body's shape are
+  not reported. The measuring work is bounded: a placement that only moves a
+  body, turns it by quarter turns or mirrors it is measured from the body's own
+  box, and at most 1,000 other placements, each of which moves its body first,
+  are measured. A file with more of those reports no box and says so. The
+  measuring finishes before the reply, so a large model delays the commands
+  that follow it in the same session.
 
 It runs in headless and read-only sessions. An open editor refuses it with
 `unavailable`, because reading STEP would block the editor.
@@ -832,8 +1295,24 @@ at most 64 MiB + 1 byte, runs the same preparation, writes the asset and then
 the record, and refreshes the catalog, so `library.search` with `kind: "model"`
 lists the model. The outcome is reported in `library_editors.notice`, and an
 uncertain write in `library_editors.publication.unconfirmed` (document `0`).
+By default the command replies as soon as the worker starts, and calling it
+again before it finishes is refused with "Finish the current library operation
+first." Pass `wait: true` to have the reply wait for the outcome instead: it
+returns `model_import` with `state: "saved"`, the saved `model` (`source`,
+`library`, `id`, `revision`, `name`, `sha256`, `size_bytes`) and the `notice`,
+or fails with the refusal or write error as its message. The editor holds such
+a reply for up to 10 minutes, so start `pcbcraft-cli mcp` with a `--wait` at
+least that long (the configuration the editor copies uses 630 seconds); the
+default 5-second client wait gives up first. A waiting request answered before
+the import finishes, because it expired, its client disconnected or it reached
+its reply time, fails with code `no_reply`: the import carries on and may still
+save the model, so follow it up as below rather than assuming nothing changed.
+Without `wait`, poll `inspect_editor` until `library_editors.publication.busy`
+is false, then read `library_editors.notice`.
 While it is unconfirmed, `app.library_verify_model_import` (no parameters)
-verifies it: it writes or confirms that same captured revision, never another.
+verifies that same captured revision. It can write missing files only after
+the destination has loaded successfully. A failed refresh allows confirmation
+of existing files only.
 In the desktop app, **New › 3D model** becomes **Verify unconfirmed 3D model
 import** for this, and **Review edits** in the close prompt runs it too when no
 part or library document is unsaved. Importing the captured request again (same
@@ -852,10 +1331,11 @@ diagnostics rather than silently choosing another revision.
 | Command | Parameters and result |
 | --- | --- |
 | `library.resolve_part` | `library`, `definition`, `definition_revision`. Returns the exact part, symbol, category and package footprints after semantic validation. |
+| `library.part_pin_map` | `library`, `definition`, `definition_revision`, `package`. Returns the [validated terminal rows and unconnected pads](part-schema.md#part-fields) without changing the project. |
 | `library.parse_quantity` | `quantity`, `value`. Normalizes compatible unit-aware input into exact canonical base-unit JSON. |
 | `library.compare_parts` | `candidates` (exactly two `part` or `manufacturer_part` keys, each with a category), optional typed `requirements` and optional `present` (field IDs that must have a value). Returns the shared `category` (or `null`), each candidate's `categories` entry, each candidate's part, manufacturer, MPN and packages, then one row per field of either category with `defined`, both values, `same`, the requirement and a `pass`, `fail` or `unknown` result per candidate. |
 
-All three are read-only shared engine operations and need no open project.
+These are read-only shared engine operations and need no open project.
 A comparison covers loaded sources only, and each candidate needs a category.
 The candidates may come from different libraries and categories. Rows list the
 first candidate's category fields, then the second's other fields. `defined`
@@ -900,6 +1380,24 @@ choices; `type` is 0 All, 1 Symbol, 2 Footprint, 3 Generic part, 4 Orderable par
 `app.library_source` uses the same source actions as the ribbon: `add`, `refresh`,
 `relocate`, `remove`, `delete`, `export`, and desktop `new` (a metadata form and folder picker). Add and relocate open a host picker only when `path` is absent (below); export always opens one, and Delete retains
 the ordinary confirmation. Source folder I/O never runs on the editor thread.
+Each action addresses a Library workspace `view`, except `refresh` with an
+explicit `source`: omit `view` and it reloads that registered folder from disk
+without a Library pane, so a script can pick up library files it wrote and then
+preview or apply the new footprint revisions. That reload needs a local folder
+registered on this desktop, with or without `wait`, so it never opens a folder
+picker. It never fetches a Git connection: refreshing one needs its Library pane
+`view`. Without `view`, refresh takes only `source`. The published parameter
+schema says the same, so a generated client needs `view` for every other action
+and for a refresh without `source`. The command returns when the
+reload starts on a worker; pass `wait: true` (below) to have it return when the
+reload has finished, or follow it in `inspect_editor`, which needs no open
+project: `library_sources.reading` names the local folder source being read
+(`null` when none), and `library_sources.sources` gives each registered local
+folder's status (`Loading…`, `Available`, or why it didn't load). Wait until
+`reading` is no longer your source, then read its status. In a project,
+`library.available_revisions` is refused while the reload runs and then lists the
+new revisions; `library.search` is not refused and can still return the old
+catalog.
 
 On the desktop, `new`, `add` and `relocate` accept an absolute `path` instead of
 the picker, so an agent can finish the step without a person. `new` with `path`
@@ -918,6 +1416,25 @@ a longer `path` is refused when the command is admitted, and a longer folder fro
 a picker is refused before it registers, because saved registrations keep at most
 4096 bytes. The library is
 registered when `inspect_editor` shows it as a source.
+
+`refresh` rereads the folder on a worker and replies as soon as the read starts.
+Pass `wait: true` with it to have the reply wait for the reload instead: the
+usual reply then also carries `library_source` with the `source`, its `name`,
+`state: "available"` and its `symbols`, `footprints`, `models` and `parts`
+counts plus the number of `problems`, or the command fails (code `unavailable`)
+with the source's load error. While the library stays in use as last loaded, that
+error ends with the note the source row shows. `wait` applies only to `refresh` of a local folder
+registered on this desktop, which never opens a picker; it is refused before
+anything starts for other actions, including `git` and `cancel_git`, and for a
+Git connection, whose refresh can be cancelled and keep its old snapshot. The editor holds such a
+reply for up to 10 minutes, so start `pcbcraft-cli mcp` with a `--wait` at least
+that long (the configuration the editor copies uses 630 seconds); the default
+5-second client wait gives up first. The reply reports the outcome of the read
+this refresh started, with the counts that read loaded, even if another read of
+the source starts or finishes after it. A waiting request answered before the
+reload finishes, because it expired, its client disconnected or it reached its
+reply time, fails with code `no_reply`: the reload carries on and may still
+update the source. Follow it in `inspect_editor.library_sources` as above.
 
 `app.library_catalog_edit` addresses a Parts Library `view` and opens its selected
 exact symbol/footprint/part/orderable, or switches to the open document when that
@@ -970,7 +1487,13 @@ an optional category and its primary quantity field. Fixed parameters use the ca
 an entered value, Reset value restores it, and applying an empty field removes
 that fixed requirement. Each package selects an exact footprint revision. When a symbol is present,
 explicitly assign every physical pad to a symbol terminal or to Unconnected.
-Several pads can belong to one terminal. Selecting a mapping row highlights its
+Several pads can belong to one terminal. When a pad's menu lists more than twelve
+choices, it opens with a filter field: type part of a terminal number or name to
+narrow the list. Matches at the start of a number or name come first, then
+matches inside one. Up and Down move the highlight, Enter assigns the
+highlighted terminal, and Escape clears the typed text before it closes the
+menu. Unassigned and Unconnected stay at the top and match their own names.
+Selecting a mapping row highlights its
 pad and corresponding terminal, including a terminal on another symbol unit.
 Units are read-only here and remain editable in the Symbol Editor. Package
 details bind the package to an exact 3D model revision, mark it as having no
@@ -1027,7 +1550,8 @@ corrected before it can publish. This flow changes reusable source definitions;
 reviewed adoption by already placed project instances belongs to #312.
 
 Live MCP exposes `app.part_new`, `app.part_orderable`, `app.part_edit`,
-`app.part_history`, `app.part_reference` and `app.part_focus`, using explicit
+`app.part_history`, `app.part_reference`, `app.part_pin_map` and
+`app.part_focus`, using explicit
 document IDs and captured revisions from `inspect_editor.library_editors.part_documents`.
 `app.library_publish`, `app.library_catalog_edit` and `app.library_close` also
 accept these documents. `library.prepare_part_publication` prepares validated
@@ -1045,6 +1569,33 @@ is chosen. Category and generic-part
 changes clear only their dependent values. Re-selecting the same exact address
 is a no-op. `library.search` accepts `include_older: true` to browse the same
 available, unambiguous exact revisions through MCP; default search stays latest-only.
+
+In a generic part document, expand **Terminal pin map** to review the logical
+terminal, name, electrical type, and mapped pads. Select a row to see its
+full pad list below the table and prefill the terminal ID. Specify the current
+pad and replacement pad. **Swap pads** exchanges ownership; if the
+replacement was unconnected, the old pad becomes unconnected. **Mark old pad
+unconnected** takes a pad only if its previous terminal still has a land.
+**Preview remap** shows the changes without editing. **Apply remap** uses one
+part-document history step. Apply or reset any unapplied fields before previewing
+or applying a remap. A focused metadata field whose value is already saved in the
+draft does not block either action. Apply or cancel a pending remap before saving
+a project-local part so uncommitted remap inputs are not discarded. Use
+**Pin mapping** to build or repair an incomplete map. Publishing a reusable
+definition is separate from editing it; already placed parts do not change
+without a reviewed adoption.
+
+In live MCP, run `app.part_pin_map` with `document`, `expected_revision`,
+`action: "preview"`, and `edit: {package, terminal, old_pad, new_pad, released}`
+(`released` is `"swap"` or `"unconnected"`). Read the `pin_map_review.preview`
+delta in that part document's editor inspection. Use `action: "apply"` with the
+same edit and revision, or `action: "cancel"` without `edit`. Preview refuses to
+overwrite pending remap input or a retained review for another edit (including a
+different package); apply or cancel the pending remap first. Previewing an edit
+that matches the current pending input is allowed without cancelling and
+replaces any retained review in the same package (for example after editing the
+replacement pad, or if the draft or loaded definitions change); when no pending
+input is present, re-previewing the same retained review edit is also allowed.
 
 Categories are optional typed specification definitions. The bundled starter
 collections do not contain categories; an empty chooser reports that none are

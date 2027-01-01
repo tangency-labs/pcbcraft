@@ -1013,39 +1013,6 @@ fn large_offered_stackups_profile_json(material_counts: &[usize], trim_first_las
     })
 }
 
-/// Eight maximal profiles fit exactly; another small record cannot publish even though both
-/// the revision and identity tables still have space.
-#[test]
-fn catalog_byte_ceiling_precedes_publication() {
-    let mut counts = vec![20; MAX_OFFERED_STACKUPS];
-    counts[0] = 22;
-    let excess = canonical_bytes(&large_offered_stackups_profile_json(&counts, 0)).len() - MAX_PROFILE_BYTES;
-    let value = large_offered_stackups_profile_json(&counts, excess);
-    let record = FabricationProfile::decode(&serde_json::to_vec(&value).unwrap()).unwrap();
-    assert_eq!(record.encode().unwrap().len(), MAX_PROFILE_BYTES);
-    let mut s = crate::Session::default();
-    s.apply("project.new", &json!({"create_board":true})).unwrap();
-    let mut project = s.snapshot().unwrap();
-    let catalog = std::sync::Arc::make_mut(&mut std::sync::Arc::make_mut(&mut project).fabrication_profiles);
-    for index in 1..=MAX_CATALOG_BYTES / MAX_PROFILE_BYTES {
-        let mut profile = record.clone();
-        profile.id = Uuid::from_u128(index as u128);
-        catalog.heads.push(ProfileHead { profile: profile.id, revision: 1, removed: false });
-        catalog.revisions.push(std::sync::Arc::new(profile));
-    }
-    catalog.validate(None).unwrap();
-    s.open_snapshot(project);
-    let before = s.snapshot().unwrap();
-    let history = (s.revision(), s.undo.len(), s.redo.len());
-    let mut extra = value;
-    extra.as_object_mut().unwrap().remove("offered_stackups");
-    extra["id"] = json!(Uuid::from_u128(99));
-    let error = s.apply(SET_FABRICATION_PROFILE, &json!({"expected_revision":s.revision(),"profile":extra["id"],"content":extra})).unwrap_err();
-    assert!(matches!(error, crate::CommandError::InvalidParams(m) if m.contains("8 MiB")));
-    assert!(std::sync::Arc::ptr_eq(&s.snapshot().unwrap(), &before));
-    assert_eq!((s.revision(), s.undo.len(), s.redo.len()), history);
-}
-
 /// Import, validation, construction and canonical export agree on the 1 MiB canonical size bound:
 /// a compact input at exact 1,048,576 canonical bytes imports and exports unchanged, while compact
 /// inputs expanding to 1,048,577 bytes (trailing newline boundary) or well past 1 MiB are refused.

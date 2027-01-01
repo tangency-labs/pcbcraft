@@ -14,21 +14,8 @@ use serde::{Deserialize, Serialize, de::DeserializeSeed as _};
 use std::{collections::BTreeSet, io::Write};
 use uuid::Uuid;
 
-mod command_schema;
-mod pinning;
-#[cfg(test)]
-mod pinning_tests;
-pub mod preparation;
-#[cfg(test)]
-pub(crate) use pinning_tests::install_test_profile;
 #[cfg(test)]
 mod tests;
-
-pub use pinning::{
-    Adoption, Catalog, MAX_CATALOG_BYTES, MAX_PROFILES, MAX_REVISIONS, PIN_FABRICATION_PROFILE, ProfileHead, RevisionWatermark,
-    SET_FABRICATION_PROFILE,
-};
-pub(crate) use pinning::{CatalogEncoding, CatalogValidation, command_uuid, content_schema, parse_command_content, parse_pin, pin_schema};
 
 /// Maximum portable fabrication profile payload in bytes, enforced on incoming input before
 /// parsing and on canonical pretty-printed JSON export (including its trailing newline).
@@ -705,16 +692,18 @@ impl FabricationProfile {
 }
 
 /// Streaming `Write` adapter that stops once written bytes would exceed `limit`.
-struct BoundedWriter<W> {
-    inner: W,
+pub(crate) struct BoundedWriter<W> {
+    /// The wrapped writer, for the caller to take back.
+    pub(crate) inner: W,
     written: usize,
     limit: usize,
-    exceeded: bool,
+    /// Whether a write was refused because it would pass the limit.
+    pub(crate) exceeded: bool,
 }
 
 impl<W: Write> BoundedWriter<W> {
     /// Wrap `inner` with an inclusive byte ceiling of `limit`.
-    fn new(inner: W, limit: usize) -> Self {
+    pub(crate) fn new(inner: W, limit: usize) -> Self {
         Self { inner, written: 0, limit, exceeded: false }
     }
 }
@@ -1018,7 +1007,7 @@ fn present<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(deserializer: 
 
 /// Portable records are keyed JSON objects; refuse the positional sequence a derived struct decoder
 /// also accepts. Decoding the key stream directly keeps Serde's missing and unknown field checks.
-fn keyed<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(deserializer: D) -> Result<T, D::Error> {
+pub(crate) fn keyed<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(deserializer: D) -> Result<T, D::Error> {
     struct KeyedVisitor<T>(std::marker::PhantomData<T>);
     impl<'de, T: Deserialize<'de>> serde::de::Visitor<'de> for KeyedVisitor<T> {
         type Value = T;
@@ -1042,12 +1031,12 @@ pub(crate) fn present_keyed<'de, D: serde::Deserializer<'de>, T: Deserialize<'de
 }
 
 /// Decode a list in which every record element must be a keyed object.
-fn keyed_list<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(deserializer: D) -> Result<Vec<T>, D::Error> {
+pub(crate) fn keyed_list<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(deserializer: D) -> Result<Vec<T>, D::Error> {
     Vec::<Keyed<T>>::deserialize(deserializer).map(|items| items.into_iter().map(|Keyed(item)| item).collect())
 }
 
 /// A document root or list element that must be decoded through [`keyed`].
-struct Keyed<T>(T);
+pub(crate) struct Keyed<T>(pub(crate) T);
 
 impl<'de, T: Deserialize<'de>> Deserialize<'de> for Keyed<T> {
     /// Refuse a positional encoding of the wrapped record.
@@ -1057,7 +1046,7 @@ impl<'de, T: Deserialize<'de>> Deserialize<'de> for Keyed<T> {
 }
 
 /// Check raw shape before typed validation can turn a positional record into a keyed one.
-fn check_json_shape(bytes: &[u8]) -> Result<(), String> {
+pub(crate) fn check_json_shape(bytes: &[u8]) -> Result<(), String> {
     let mut de = serde_json::Deserializer::from_slice(bytes);
     JsonShape::Profile.deserialize(&mut de).map_err(|e| e.to_string())?;
     de.end().map_err(|e| e.to_string())

@@ -47,13 +47,9 @@ fn params(session: &Session, assertion: &Assertion) -> Value {
 
 /// Load a native source into a synthetic project, then place one exact revision through the shared command.
 fn placed() -> (Session, Documents, Assertion, Assertion) {
-    placed_with_board(false)
-}
-
-fn placed_with_board(board: bool) -> (Session, Documents, Assertion, Assertion) {
     let (documents, draft, released) = source();
     let mut session = Session::default();
-    session.apply("project.new", &json!({"create_board":board})).unwrap();
+    session.apply("project.new", &json!({})).unwrap();
     session.execute(LOAD, &json!({"source":"fixture","documents":documents})).unwrap();
     let key = &draft.target;
     let symbol = session.libraries().item(key).unwrap().symbol().unwrap();
@@ -65,17 +61,6 @@ fn placed_with_board(board: bool) -> (Session, Documents, Assertion, Assertion) 
         )
         .unwrap();
     (session, documents, draft, released)
-}
-
-#[test]
-fn catalogued_project_retains_adopted_lifecycle_document() {
-    let (mut session, _, draft, _) = placed_with_board(true);
-    session.execute(ADOPT, &params(&session, &draft)).unwrap();
-    let before = encode_documents(session.snapshot().unwrap()).unwrap();
-    crate::board::fabrication_profile::install_test_profile(&mut session);
-    let after = encode_documents(session.snapshot().unwrap()).unwrap();
-    assert_eq!(after["library/lifecycle.json"], before["library/lifecycle.json"]);
-    assert_eq!(encode_documents(decode_documents(&after).unwrap()).unwrap(), after);
 }
 
 /// A preview does not mutate; each adoption is one undo step and the offline round trip preserves exact state and bytes.

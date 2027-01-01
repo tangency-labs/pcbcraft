@@ -273,8 +273,9 @@ validation; a watermark is not a distributed allocator.
 
 ### Merging allocation metadata
 
-Automatic parallel-branch additions to one design project are unsupported in
-the first slices, until schema-aware identity reconciliation exists. This is a
+An ordinary text merge of parallel additions to one design project is unsupported.
+[`pcbcraft-cli merge`](../automation/command-line-merge.md) reconciles the
+identities as described below. This is a
 limitation of native design-file collaboration, not of working on the application
 repository. Disjoint edits to existing records can still merge when validation
 passes, but concurrent new-object allocation may require replay and is not a
@@ -291,10 +292,9 @@ Update all typed references to the remapped objects in the same merge transactio
 including instance mappings, variants, anchors and physical baselines. Merely
 choosing the larger counter or retaining both records is insufficient.
 
-Run schema-aware identity reconciliation before project adoption. If that tool
-is not available in an initial slice, refuse colliding merged documents and
-report the conflicting objects; recover by replaying one branch's additions
-through the shared commands on the other branch's validated snapshot. Do not
+Run `pcbcraft-cli merge` before project adoption. It knows every field that
+holds an object number and refuses a number in a field it does not know, so add new
+fields to `project_merge/identity.rs` together with the format that introduces them. Do not
 hand-edit IDs or apply a global text replacement to project JSON. Historical
 exports retain their original source snapshot and are never rewritten to pretend
 that their IDs were allocated after the merge. Conflict recovery needs tests for

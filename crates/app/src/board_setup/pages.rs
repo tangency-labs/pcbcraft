@@ -59,6 +59,29 @@ impl Edit {
             if section == 0 {
                 let [height, stroke, clearance] = &mut self.silkscreen;
                 form::silkscreen(ui, [&mut height.text, &mut stroke.text, &mut clearance.text]);
+                properties::section(ui, "Designator readability");
+                form::card(ui, |ui| {
+                    form::field(ui, "Keep readable", |ui| {
+                        let trigger = pcbcraft_chrome::controls::Choice::from_id_salt("silkscreen_text_readability")
+                            .selected_text(readability_label(self.text_readability))
+                            .show_ui(ui, |ui| {
+                                for (mode, key) in [
+                                    (pcbcraft_engine::board::silkscreen::TextReadability::Off, "off"),
+                                    (pcbcraft_engine::board::silkscreen::TextReadability::BottomOrRight, "bottom_or_right"),
+                                    (pcbcraft_engine::board::silkscreen::TextReadability::BottomOrLeft, "bottom_or_left"),
+                                ] {
+                                    let option = ui.selectable_value(&mut self.text_readability, mode, readability_label(mode));
+                                    automation::publish(ui, &option, format!("board_setup:silkscreen:text_readability:{key}"));
+                                }
+                            })
+                            .response;
+                        trigger.widget_info(|| egui::WidgetInfo::labeled(egui::Role::ComboBox, true, "Keep readable"));
+                        automation::publish(ui, &trigger, "board_setup:silkscreen:text_readability");
+                    });
+                    ui.label(
+                        "Flips rotated reference designators 180° in place for display, Gerber silkscreen and assembly drawings without changing part rotation.",
+                    );
+                });
             } else {
                 let (style, preview) =
                     match self.silk_style().and_then(|style| pcbcraft_engine::board::silkscreen::preview(style).map(|p| (style, p))) {
@@ -234,7 +257,7 @@ impl Edit {
         }
     }
 
-    /// Finished thickness is derived from all strata. Fitting changes only unlocked dielectric
+    /// Laminate thickness is derived from all strata. Fitting changes only unlocked dielectric
     /// gaps and refuses missing copper, nonpositive remaining thickness or contradictory tolerance.
     pub(super) fn fit(&mut self) -> Result<(), String> {
         let candidate = &self.candidate;
@@ -321,6 +344,12 @@ impl Edit {
         if let Some(error) = Self::stratum_details(ui, candidate, self.selected_stratum, self.unit) {
             self.error = Some(error);
         }
+        properties::section(ui, "Finished board");
+        form::card(ui, |ui| {
+            form::named_text(ui, "Finished board thickness", &mut candidate.finished.text, "board_setup:stackup:finished_thickness");
+            form::named_text(ui, "Finished board tolerance", &mut candidate.finished_tolerance.text, "board_setup:stackup:finished_tolerance");
+            ui.label("Enter the fabricator’s finished dimensions, not the laminate sum. Leave unknown values blank.");
+        });
         Self::solder_masks(ui, candidate, self.unit);
         Self::layer_groups(ui, candidate);
         properties::section(ui, "Adjust dielectric thickness");
@@ -521,8 +550,8 @@ impl Edit {
                             automation::publish(ui, &trigger, format!("{handle}:role"));
                         });
                     }
+                    form::named_text(ui, "Thickness tolerance", &mut candidate.tolerance[i].text, format!("{handle}:tolerance"));
                     if let Stratum::Dielectric { .. } = stratum {
-                        form::named_text(ui, "Thickness tolerance", &mut candidate.tolerance[i].text, format!("{handle}:tolerance"));
                         form::named_text(ui, "Material label", &mut candidate.material_labels[i], format!("{handle}:material_label"));
                         let mut kind = match candidate.constructions[i] {
                             Some(Construction::Core { .. }) => 1,

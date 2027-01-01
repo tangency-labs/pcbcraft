@@ -1,9 +1,17 @@
-//! Native offscreen viewport adapter shared by read-only board and model previews.
+//! Offscreen viewport adapter shared by read-only board and model previews.
 use eframe::egui_wgpu::{self, RenderState, wgpu};
 use egui::{Rect, Ui};
 use solidcore_record::Vec3;
 use solidcraft_viewport::{Camera, vec::Bounds};
-use solidcraft_viewport_gpu::view::{Frame, GpuTarget, Renderer, SceneSlot};
+use solidcraft_viewport_gpu::view::{Frame, SceneSlot};
+#[cfg(not(target_arch = "wasm32"))]
+use solidcraft_viewport_gpu::view::{GpuTarget, Renderer};
+#[cfg(target_arch = "wasm32")]
+mod browser;
+#[cfg(any(test, target_arch = "wasm32"))]
+mod transparency;
+#[cfg(target_arch = "wasm32")]
+use browser::Renderer;
 use std::sync::{Arc, Mutex};
 
 /// Convert the shared camera vector to the GPU vertex layout.
@@ -15,18 +23,78 @@ pub(crate) type Pipeline = Arc<Mutex<Renderer>>;
 
 /// Build a renderer with its own offscreen depth buffer. Each pane has a separate picture and
 /// camera, because the shared callback resource supports only one prepared frame per render pass.
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn pipeline(rs: &RenderState) -> Pipeline {
-    let window = GpuTarget { format: rs.target_format, depth: None, samples: 1, tess: false, oit: false, edges: false };
+    Arc::new(Mutex::new(renderer(&rs.device, rs.target_format)))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn renderer(device: &wgpu::Device, format: wgpu::TextureFormat) -> Renderer {
+    let window = GpuTarget { format, depth: None, samples: 1, tess: false, oit: false, edges: false };
     let scene = GpuTarget { depth: Some(wgpu::TextureFormat::Depth24Plus), ..window };
-    Arc::new(Mutex::new(Renderer::with_window_target(&rs.device, scene, window, None)))
+    Renderer::with_window_target(device, scene, window, None)
+}
+
+/// Shown in a preview pane when the browser cannot create its renderer.
+#[cfg(target_arch = "wasm32")]
+pub(crate) const UNAVAILABLE: &str = "3D rendering is unavailable in this browser.";
+
+/// Build a pane's renderer inside error scopes. wgpu stops the whole app on an uncaptured
+/// device error, so a browser that rejects the preview shaders must report it to the pane.
+#[cfg(target_arch = "wasm32")]
+pub(crate) async fn try_pipeline(rs: &RenderState) -> Result<Pipeline, String> {
+    let scopes =
+        [wgpu::ErrorFilter::Validation, wgpu::ErrorFilter::Internal, wgpu::ErrorFilter::OutOfMemory].map(|filter| rs.device.push_error_scope(filter));
+    let renderer = Renderer::new(&rs.device, rs.target_format);
+    // Popping takes effect at once, innermost first, so later frames stay outside these scopes.
+    let captured = scopes.into_iter().rev().map(|scope| scope.pop()).collect::<Vec<_>>();
+    // The log carries a stable code, never the browser's error text. Codes follow the pop order.
+    let mut failure = None;
+    for (code, error) in ["out_of_memory", "internal", "validation"].into_iter().zip(captured) {
+        if error.await.is_some() {
+            failure.get_or_insert(code);
+        }
+    }
+    match failure {
+        Some(code) => {
+            log::warn!("preview: renderer unavailable; code={code}");
+            Err(UNAVAILABLE.into())
+        }
+        None => Ok(Arc::new(Mutex::new(renderer))),
+    }
 }
 
 /// Pass a pane's camera and the current mesh to the shared offscreen renderer.
-pub(crate) fn paint(ui: &Ui, rect: Rect, camera: &Camera, bounds: &Bounds, key: u64, slot: &SceneSlot, pipeline: &Pipeline) {
+pub(crate) fn paint(
+    ui: &Ui,
+    rect: Rect,
+    camera: &Camera,
+    bounds: &Bounds,
+    key: u64,
+    slot: &SceneSlot,
+    pipeline: &Pipeline,
+    #[cfg(target_arch = "wasm32")] navigating: bool,
+) {
+    #[cfg(not(target_arch = "wasm32"))]
+    let frame = frame(rect, ui.ctx().pixels_per_point(), camera, bounds, key, slot);
+    #[cfg(target_arch = "wasm32")]
+    let frame = frame(rect, ui.ctx().pixels_per_point(), camera, bounds, key, slot, navigating);
+    ui.painter().add(egui_wgpu::Callback::new_paint_callback(rect, Callback { pipeline: pipeline.clone(), frame }));
+}
+
+pub(crate) fn frame(
+    rect: Rect,
+    scale: f32,
+    camera: &Camera,
+    bounds: &Bounds,
+    key: u64,
+    slot: &SceneSlot,
+    #[cfg(target_arch = "wasm32")] navigating: bool,
+) -> Frame {
     let projection = camera.view_proj_bounds(f64::from(rect.width() / rect.height()), bounds);
     let eye = vector(camera.eye());
     let empty = Arc::new(Mutex::new(None));
-    let frame = Frame {
+    Frame {
         product_lights: None,
         product: false,
         upload_error: None,
@@ -44,7 +112,7 @@ pub(crate) fn paint(ui: &Ui, rect: Rect, camera: &Camera, bounds: &Bounds, key: 
         view_proj: projection.to_f32(),
         turned_depth: None,
         back: vector(camera.back()),
-        size_px: (rect.size() * ui.ctx().pixels_per_point()).into(),
+        size_px: (rect.size() * scale).into(),
         // Read-only previews do not apply section planes.
         clip: [[0.0; 4]; solidcraft_viewport::MAX_SECTION_PLANES],
         clip_hatch: [0; solidcraft_viewport::MAX_SECTION_PLANES],
@@ -62,7 +130,10 @@ pub(crate) fn paint(ui: &Ui, rect: Rect, camera: &Camera, bounds: &Bounds, key: 
         edge_px: solidcraft_viewport_gpu::view::EDGE_PX,
         occlusion: false,
         // The shared viewport falls back to native resolution when the target budget is exceeded.
+        #[cfg(not(target_arch = "wasm32"))]
         ssaa: 2.0,
+        #[cfg(target_arch = "wasm32")]
+        ssaa: if navigating { 1.0 } else { 2.0 },
         hover_tint: [0.0; 3],
         selection_tint: [0.0; 3],
         hatch: Default::default(),
@@ -70,8 +141,7 @@ pub(crate) fn paint(ui: &Ui, rect: Rect, camera: &Camera, bounds: &Bounds, key: 
         moving: None,
         motions: Default::default(),
         ground: None,
-    };
-    ui.painter().add(egui_wgpu::Callback::new_paint_callback(rect, Callback { pipeline: pipeline.clone(), frame }));
+    }
 }
 
 struct Callback {

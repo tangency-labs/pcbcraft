@@ -109,6 +109,8 @@ pub struct PadView {
     /// Tolerance and press-fit of the plated drill or slot, from the footprint definition.
     pub finished_hole: Option<super::finished_hole::FinishedHole>,
     pub through_hole: bool,
+    /// Circular plated through-hole pad marked castellated (half-cut at board outline).
+    pub castellated: bool,
     /// Snapshot-local connectivity label, matching Net Inspector; not a persisted net identity.
     pub net: Option<String>,
     /// Accepted board membership, or whole-project connectivity index on a legacy board.
@@ -220,6 +222,23 @@ impl PadLand {
     /// Placed analytic material, with all openings and curves retained.
     pub fn analytic_material(&self) -> Option<&pcbcraft_geometry::planar::Regions> {
         self.analytic.as_ref().map(|land| land.regions.as_ref())
+    }
+
+    /// Unite pad-owned outlines with this land in the same coordinate frame. Apertures
+    /// still inherit the original land, not the additional copper.
+    pub(super) fn copper_union<'a>(&self, outlines: impl Iterator<Item = &'a [Point]>) -> Result<pcbcraft_geometry::planar::Regions, String> {
+        use pcbcraft_geometry::planar::Regions;
+
+        let mut material = vec![if let Some(material) = self.analytic_material() {
+            material.clone()
+        } else {
+            self.contour().planar_region(|p| [p.x_nm, p.y_nm], 0).map_err(|e| e.to_string())?
+        }];
+        for outline in outlines {
+            let points: Vec<_> = outline.iter().map(|p| [p.x_nm, p.y_nm]).collect();
+            material.push(Regions::polygon(&points).map_err(|e| e.to_string())?);
+        }
+        Regions::union_all(&material).map_err(|e| e.to_string())
     }
 
     /// Lazily tessellate placed analytic copper once for the layout's 500 nm tolerance.
@@ -411,6 +430,8 @@ pub struct GraphicView {
     /// Triangles of a solid fill as indices into `points`, for filled closed silkscreen artwork;
     /// empty for an outline. A repeated closing point at the end of `points` is never indexed.
     pub triangles: Vec<[u32; 3]>,
+    /// The exact circle or arc that `points` samples.
+    pub curve: Option<crate::library_graphics::Curve>,
 }
 
 /// One disposable board presentation cache shared by history and sheet projections. Changing
@@ -453,6 +474,8 @@ pub struct UserGraphicView {
     pub closed: bool,
     pub stroke_nm: i64,
     pub triangles: Vec<[u32; 3]>,
+    /// The exact circle or arc that `points` samples.
+    pub curve: Option<crate::library_graphics::Curve>,
 }
 
 /// Resolve the same bounded placement value for path generation and the artwork byte budget.
@@ -610,6 +633,11 @@ impl<'a> BoardView<'a> {
     pub(crate) fn project(self) -> &'a Project {
         self.project
     }
+
+    /// Read-only view of the project's defined net classes.
+    pub fn net_classes(self) -> &'a crate::net_classes::Catalog {
+        self.project.net_classes()
+    }
     /// Display name of the addressed board; identity never depends on this label.
     pub fn name(self) -> &'a str {
         match &self.project.board.ownership {
@@ -647,6 +675,11 @@ impl<'a> BoardView<'a> {
     /// technical graphics. Pending-removal placements retain their IDs until an authored edit.
     pub fn footprint_ids(self) -> impl ExactSizeIterator<Item = String> + 'a {
         self.project.board.footprints().iter().map(|footprint| format!("footprint-{}", footprint.id))
+    }
+
+    /// The stored position of one canonical placement, without resolving its geometry.
+    pub(crate) fn footprint_position(self, id: &str) -> Option<crate::schematic::Point> {
+        self.placement(id).map(|footprint| footprint.reference_point())
     }
 
     /// Read the stored lock of a canonical placement without resolving geometry or net membership.
@@ -705,7 +738,7 @@ impl<'a> BoardView<'a> {
 
     /// [`Self::footprints_for_copper`] for some of this board's placements. They share one
     /// accepted-net index, which is not built when there are none.
-    pub(super) fn copper_of<'s>(self, placements: impl Iterator<Item = &'a super::Footprint> + 's) -> impl Iterator<Item = FootprintView<'a>> + 's
+    pub(crate) fn copper_of<'s>(self, placements: impl Iterator<Item = &'a super::Footprint> + 's) -> impl Iterator<Item = FootprintView<'a>> + 's
     where
         'a: 's,
     {
@@ -785,7 +818,7 @@ impl<'a> BoardView<'a> {
     }
 
     /// Find a canonical placement without resolving geometry or accepted-net membership.
-    pub(super) fn placement(self, id: &str) -> Option<&'a super::Footprint> {
+    pub(crate) fn placement(self, id: &str) -> Option<&'a super::Footprint> {
         let ordinal = crate::schematic::wiring::parse_id(id, "footprint-")?;
         if id != format!("footprint-{ordinal}") {
             return None;
@@ -810,6 +843,93 @@ impl<'a> BoardView<'a> {
             .and(self.project.board.baseline.as_deref())
             .map(|baseline| (baseline, AcceptedTerminals::Traversal(baseline.terminal_net_index())));
         self.resolve_with(placements, accepted, artwork)
+    }
+
+    /// Resolve one placement using a caller-supplied accepted terminal index, avoiding a
+    /// synchronous whole-board baseline scan during cooperative edits.
+    pub(super) fn resolve_footprint_with_accepted(
+        self,
+        footprint: &'a super::Footprint,
+        accepted: Option<&BTreeMap<(u64, &'a str), usize>>,
+    ) -> Option<FootprintView<'a>> {
+        let accepted = self.project.board.baseline.as_deref().zip(accepted).map(|(baseline, index)| (baseline, AcceptedTerminals::Borrowed(index)));
+        self.resolve_with(std::iter::once(footprint), accepted, ProjectionArtwork::All).next()
+    }
+
+    /// Resolve one physical definition pad's copper geometry (including overrides and padstack
+    /// layers) without consulting board-wide net indices or generating footprint graphics.
+    pub(super) fn resolve_copper_pad(
+        self,
+        footprint: &super::Footprint,
+        definition: &super::definition::FootprintDefinition,
+        pad: &super::definition::RectPad,
+    ) -> Option<PadView> {
+        let number = crate::schematic::PinNumber::new(&pad.number)?;
+        let effective = footprint.pad_overrides.get(&pad.number).unwrap_or(pad);
+        let center = footprint.point(pad.center);
+        Some(self.resolve_pad_view(footprint, Some(definition), (number, center, Some(effective)), (None, None), ProjectionArtwork::PadCopper))
+    }
+
+    /// Merge pad-owned copper artwork onto one footprint's resolved copper pads without
+    /// generating silkscreen graphics or rebuilding board-wide net indices.
+    pub(super) fn attach_footprint_pad_copper(
+        self,
+        footprint: &super::Footprint,
+        definition: &super::definition::FootprintDefinition,
+        pads: &mut [PadView],
+    ) -> Result<(), String> {
+        let Some(reference) = footprint.reference_on(self.project) else { return Ok(()) };
+        let value = footprint.display_value(self.project);
+        let paths = user_graphics(self.project, footprint, Some(definition), reference, &value, ProjectionArtwork::PadCopper);
+        attach_pad_copper_to_pads(reference, pads, &paths)
+    }
+
+    /// Resolve one pad's physical copper geometry and derived aperture stack.
+    fn resolve_pad_view(
+        self,
+        footprint: &super::Footprint,
+        definition: Option<&super::definition::FootprintDefinition>,
+        (pad, center, physical): (crate::schematic::PinNumber, Point, Option<&super::definition::RectPad>),
+        (net, net_membership): (Option<String>, Option<usize>),
+        artwork: ProjectionArtwork,
+    ) -> PadView {
+        let copper = physical.map(|p| rectangle_points(footprint, p.center, p.width_nm, p.height_nm, p.rotation));
+        let analytic = physical.and_then(|p| p.land().analytic_at(center, footprint.rotation, footprint.bottom));
+        let copper_layers = physical.map(|pad| CopperLayers::resolve(self.setup(), pad.copper, footprint.bottom));
+        let stack = physical
+            .and_then(|physical| {
+                let membership = copper_layers.as_ref()?;
+                let stack = resolve_pad_stack_with_artwork(footprint, physical, membership, artwork);
+                if matches!(artwork, ProjectionArtwork::PadCopper) {
+                    return stack;
+                }
+                let definition = definition?;
+                let authored = footprint.library_pad(Some(definition), physical).process;
+                let process = authored.unwrap_or_default().inherit(definition.process.unwrap_or_default());
+                with_derived_apertures(stack, footprint, physical, membership, process)
+            })
+            .map(Box::new);
+        PadView {
+            number: pad.as_str().to_owned(),
+            center,
+            copper,
+            size_nm: physical.map_or((0, 0), |p| (p.width_nm, p.height_nm)),
+            copper_layers,
+            stack,
+            cardinal: physical.is_some_and(|pad| pad.rotation.is_multiple_of(90)),
+            shape: physical.map_or(super::definition::PadShape::Rectangle, |p| {
+                if p.shape.is_polygon() { p.land().place(p.center, &|point| footprint.point(point)).shape } else { p.shape.clone() }
+            }),
+            analytic,
+            corner_radius_nm: physical.map_or(0, |p| p.corner_radius_nm),
+            drill_nm: physical.and_then(|p| p.drill_nm),
+            plated_slot: physical.and_then(|p| p.plated_slot).and_then(|slot| slot.resolve(center, footprint.rotation, footprint.bottom)),
+            finished_hole: physical.and_then(|p| footprint.library_pad(definition, p).finished_hole),
+            through_hole: physical.is_some_and(|p| p.copper == super::definition::CopperBinding::AllCopper),
+            castellated: physical.is_some_and(|p| p.castellated),
+            net,
+            net_membership,
+        }
     }
 
     /// Resolve placements against `accepted`, the baseline and its terminal index, or against
@@ -856,22 +976,6 @@ impl<'a> BoardView<'a> {
                 pads: footprint
                     .projected_pads(definition)
                     .map(|(pad, center, physical)| {
-                        let copper = physical.map(|p| rectangle_points(footprint, p.center, p.width_nm, p.height_nm, p.rotation));
-                        let analytic = physical.and_then(|p| p.land().analytic_at(center, footprint.rotation, footprint.bottom));
-                        let copper_layers = physical.map(|pad| CopperLayers::resolve(self.setup(), pad.copper, footprint.bottom));
-                        let stack = physical
-                            .and_then(|physical| {
-                                let membership = copper_layers.as_ref()?;
-                                let stack = resolve_pad_stack_with_artwork(footprint, physical, membership, artwork);
-                                if matches!(artwork, ProjectionArtwork::PadCopper) {
-                                    return stack;
-                                }
-                                let definition = definition?;
-                                let authored = footprint.library_pad(Some(definition), physical).process;
-                                let process = authored.unwrap_or_default().inherit(definition.process.unwrap_or_default());
-                                with_derived_apertures(stack, footprint, physical, membership, process)
-                            })
-                            .map(Box::new);
                         let graph = || self.project.borrowed_electrical_connectivity();
                         let net_membership = pins
                             .get(pad.as_str())
@@ -888,28 +992,7 @@ impl<'a> BoardView<'a> {
                         });
                         let local = self.project.board.local_nets.pad(super::Pad { board: None, footprint: footprint.id, number: pad });
                         let (net_membership, net) = local.map_or((net_membership, net), |(member, name)| (Some(member), Some(name.to_owned())));
-                        PadView {
-                            number: pad.as_str().to_owned(),
-                            center,
-                            copper,
-                            size_nm: physical.map_or((0, 0), |p| (p.width_nm, p.height_nm)),
-                            copper_layers,
-                            stack,
-                            cardinal: physical.is_some_and(|pad| pad.rotation.is_multiple_of(90)),
-                            shape: physical.map_or(super::definition::PadShape::Rectangle, |p| {
-                                if p.shape.is_polygon() { p.land().place(p.center, &|point| footprint.point(point)).shape } else { p.shape.clone() }
-                            }),
-                            analytic,
-                            corner_radius_nm: physical.map_or(0, |p| p.corner_radius_nm),
-                            drill_nm: physical.and_then(|p| p.drill_nm),
-                            plated_slot: physical
-                                .and_then(|p| p.plated_slot)
-                                .and_then(|slot| slot.resolve(center, footprint.rotation, footprint.bottom)),
-                            finished_hole: physical.and_then(|p| footprint.library_pad(definition, p).finished_hole),
-                            through_hole: physical.is_some_and(|p| p.copper == super::definition::CopperBinding::AllCopper),
-                            net,
-                            net_membership,
-                        }
+                        self.resolve_pad_view(footprint, definition, (pad, center, physical), (net, net_membership), artwork)
                     })
                     .collect(),
                 non_plated_holes: self.project.board.definition_for(footprint).into_iter().flat_map(|d| footprint.non_plated_holes(d)).collect(),
@@ -993,8 +1076,28 @@ impl<'a> BoardView<'a> {
         let placements = self.project.board.footprints();
         let Ok(index) = placements.binary_search_by_key(&id, |footprint| footprint.id) else { return Vec::new() };
         let mut placement = placements[index].clone();
+        placement.x_nm = view.position.x_nm;
+        placement.y_nm = view.position.y_nm;
+        placement.rotation = view.rotation;
+        placement.bottom = view.bottom;
         placement.reference_text = view.reference_text.clone();
         reference_graphics(self.project, &placement, &view.reference, offset)
+    }
+
+    /// Project disposable user and technical artwork for a footprint at a preview pose, applying
+    /// the board's text readability setting to live reference designators. The view must belong to
+    /// this board.
+    pub fn user_graphics_preview(self, view: &FootprintView<'_>) -> Vec<UserGraphicView> {
+        let Some(id) = crate::schematic::wiring::parse_id(&view.id, "footprint-").filter(|_| view.board == self.target) else { return Vec::new() };
+        let placements = self.project.board.footprints();
+        let Ok(index) = placements.binary_search_by_key(&id, |footprint| footprint.id) else { return Vec::new() };
+        let mut placement = placements[index].clone();
+        placement.x_nm = view.position.x_nm;
+        placement.y_nm = view.position.y_nm;
+        placement.rotation = view.rotation;
+        placement.bottom = view.bottom;
+        let definition = self.project.board.definition_for(&placement);
+        user_graphics(self.project, &placement, definition, &view.reference, &view.value, ProjectionArtwork::All)
     }
 
     /// Project schematic component selection into this board's placement IDs. Wires and missing
@@ -1065,30 +1168,29 @@ impl<'a> BoardView<'a> {
 /// Compile each pad's additional copper with its placed land before it reaches
 /// routing, connectivity, clearance or fabrication. Keep original lands for apertures.
 fn attach_pad_copper(placed: &mut FootprintView<'_>) -> Result<(), String> {
+    attach_pad_copper_to_pads(&placed.reference, &mut placed.pads, &placed.user_graphics)
+}
+
+/// Unite pad-owned copper artwork with its owner's land on each layer and keep the original land
+/// for apertures. Artwork without a pad owner is ignored. Every owner must be in `pads` and have
+/// a land on the artwork's layer, and the union must be valid and form one connected region;
+/// otherwise the error names `reference` and the pad. All unions are resolved before the first
+/// write, so an error leaves `pads` unchanged.
+fn attach_pad_copper_to_pads(reference: &str, pads: &mut [PadView], user_graphics: &[UserGraphicView]) -> Result<(), String> {
     use super::user_artwork::CopperOwner;
-    use pcbcraft_geometry::planar::Regions;
 
     let mut overlays = std::collections::BTreeMap::<_, Vec<_>>::new();
-    for path in &placed.user_graphics {
+    for path in user_graphics {
         if let Some(CopperOwner::Pad { number }) = &path.copper_owner {
             overlays.entry((number.as_str(), path.layer)).or_default().push(path);
         }
     }
     let mut resolved = Vec::new();
     for ((number, layer), outlines) in overlays {
-        let error = |reason: &str| format!("Copper artwork on {} pad {number}: {reason}", placed.reference);
-        let index = placed.pads.iter().position(|pad| pad.number == number).ok_or_else(|| error("the owner pad is missing."))?;
-        let base = placed.pads[index].copper_land_on(layer).ok_or_else(|| error("the owner pad has no land on this copper layer."))?;
-        let mut material = vec![if let Some(material) = base.analytic_material() {
-            material.clone()
-        } else {
-            base.contour().planar_region(|p| [p.x_nm, p.y_nm], 0).map_err(|e| error(&e.to_string()))?
-        }];
-        for outline in outlines {
-            let points: Vec<_> = outline.points.iter().map(|p| [p.x_nm, p.y_nm]).collect();
-            material.push(Regions::polygon(&points).map_err(|e| error(&e.to_string()))?);
-        }
-        let united = Regions::union_all(&material).map_err(|e| error(&e.to_string()))?;
+        let error = |reason: &str| format!("Copper artwork on {reference} pad {number}: {reason}");
+        let index = pads.iter().position(|pad| pad.number == number).ok_or_else(|| error("the owner pad is missing."))?;
+        let base = pads[index].copper_land_on(layer).ok_or_else(|| error("the owner pad has no land on this copper layer."))?;
+        let united = base.copper_union(outlines.into_iter().map(|outline| outline.points.as_slice())).map_err(|e| error(&e))?;
         if united.region_count() != 1 {
             return Err(error("the artwork and pad land must form one connected copper region."));
         }
@@ -1097,7 +1199,7 @@ fn attach_pad_copper(placed: &mut FootprintView<'_>) -> Result<(), String> {
         resolved.push((index, layer, base, copper));
     }
     for (index, layer, base, copper) in resolved {
-        let stack = placed.pads[index].stack.get_or_insert_with(Default::default);
+        let stack = pads[index].stack.get_or_insert_with(Default::default);
         stack.aperture_copper.push((layer, base));
         if let Some((_, land)) = stack.copper.iter_mut().find(|(id, _)| *id == layer) {
             *land = Some(copper);
@@ -1162,6 +1264,7 @@ fn user_graphics(
                     points.pop();
                 }
                 Some(UserGraphicView {
+                    curve: None,
                     layer,
                     copper_owner: Some(owner.clone()),
                     points: points.into_iter().map(|point| footprint.point(point)).collect(),
@@ -1174,27 +1277,35 @@ fn user_graphics(
     }
     let (artwork, fields) = resolved_user_text(project, footprint, definition);
     let value = resolved_artwork_value(project, footprint, value);
-    let mut graphics: Vec<_> = super::user_artwork::paths(&artwork, &fields, Some((reference, &value)), |layer| resolve(layer).is_some())
-        .filter_map(|(local_layer, path)| {
-            Some(UserGraphicView {
-                layer: resolve(local_layer)?,
-                copper_owner: match local_layer {
-                    super::user_artwork::LayerRef::Copper { owner, .. } => Some(owner.clone()),
-                    _ => None,
-                },
-                points: path.points.into_iter().map(|point| footprint.point(point)).collect(),
-                closed: path.closed,
-                stroke_nm: path.stroke_nm,
-                triangles: path.triangles,
+    let readability = super::user_artwork::PlacedReadability {
+        footprint_rotation: footprint.rotation,
+        bottom: footprint.bottom,
+        policy: project.board.silkscreen.unwrap_or_default().text_readability,
+    };
+    let mut graphics: Vec<_> =
+        super::user_artwork::placed_paths(&artwork, &fields, (reference, &value), readability, |layer| resolve(layer).is_some())
+            .filter_map(|(local_layer, path)| {
+                Some(UserGraphicView {
+                    curve: path.curve.map(|curve| crate::library_graphics::Curve { center: footprint.point(curve.center), ..curve }),
+                    layer: resolve(local_layer)?,
+                    copper_owner: match local_layer {
+                        super::user_artwork::LayerRef::Copper { owner, .. } => Some(owner.clone()),
+                        _ => None,
+                    },
+                    points: path.points.into_iter().map(|point| footprint.point(point)).collect(),
+                    closed: path.closed,
+                    stroke_nm: path.stroke_nm,
+                    triangles: path.triangles,
+                })
             })
-        })
-        .collect();
+            .collect();
     if (!definition.outline_cutouts.is_empty() || !definition.outline_segments.is_empty())
         && let Some(layer) =
             project.boards().next().and_then(|board| board.layers().into_iter().find(|layer| layer.purpose == super::setup::LayerPurpose::Outline))
     {
         let paths = definition.outline_cutouts.iter().map(|ring| (ring, true)).chain(definition.outline_segments.iter().map(|line| (line, false)));
         graphics.extend(paths.map(|(points, closed)| UserGraphicView {
+            curve: None,
             layer: layer.id,
             copper_owner: None,
             points: points.iter().map(|&point| footprint.point(point)).collect(),
@@ -1244,6 +1355,7 @@ fn build_graphics(project: &Project, footprint: &super::Footprint, reference: &s
         .graphics
         .iter()
         .map(|g| GraphicView {
+            curve: None,
             purpose: g.purpose,
             side,
             points: rectangle_points(footprint, g.center, g.width_nm, g.height_nm, g.rotation).to_vec(),
@@ -1267,6 +1379,7 @@ fn build_graphics(project: &Project, footprint: &super::Footprint, reference: &s
                 points.push(first);
             }
             result.push(GraphicView {
+                curve: artwork.graphic.curve().map(|curve| crate::library_graphics::Curve { center: footprint.point(curve.center), ..curve }),
                 purpose: artwork.purpose,
                 side,
                 points: points.into_iter().map(|p| footprint.point(p)).collect(),
@@ -1284,6 +1397,7 @@ fn build_graphics(project: &Project, footprint: &super::Footprint, reference: &s
         }
     }
     result.extend(definition.silkscreen.iter().map(|path| GraphicView {
+        curve: None,
         purpose: super::definition::GraphicPurpose::Silkscreen,
         side,
         points: path.points.iter().map(|&point| footprint.point(point)).collect(),
@@ -1324,15 +1438,18 @@ fn reference_graphics(project: &Project, footprint: &super::Footprint, reference
     let stroke_nm = super::reference::Resolved::new(Some(definition), reference, style, appearance.as_ref()).size.stroke_width_nm;
     let side = if footprint.bottom { super::setup::Side::Back } else { super::setup::Side::Front };
     definition
-        .reference_paths_with(
+        .reference_paths_placed(
             reference,
             style,
             offset,
             appearance.as_ref(),
             definition.pads.iter().map(|pad| footprint.pad_overrides.get(&pad.number).unwrap_or(pad)),
+            footprint.rotation,
+            footprint.bottom,
         )
         .into_iter()
         .map(|path| GraphicView {
+            curve: None,
             purpose: super::definition::GraphicPurpose::Silkscreen,
             side,
             points: path.into_iter().map(|point| footprint.point(point)).collect(),
@@ -1456,6 +1573,7 @@ pub(crate) struct ProjectionIndex(Option<Arc<super::update::TerminalNets>>);
 /// resumable job across batches.
 enum AcceptedTerminals<'s> {
     Traversal(BTreeMap<(u64, &'s str), usize>),
+    Borrowed(&'s BTreeMap<(u64, &'s str), usize>),
     Kept(&'s super::update::TerminalNets),
 }
 
@@ -1464,6 +1582,7 @@ impl AcceptedTerminals<'_> {
     fn net(&self, component: u64, terminal: &str) -> Option<usize> {
         match self {
             Self::Traversal(index) => index.get(&(component, terminal)).copied(),
+            Self::Borrowed(index) => index.get(&(component, terminal)).copied(),
             Self::Kept(nets) => nets.get(component, terminal),
         }
     }

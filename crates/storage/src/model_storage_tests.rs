@@ -16,7 +16,7 @@ const BODY: &[u8] = b"ISO-10303-21;\n/* body */\nEND-ISO-10303-21;\n";
 
 /// Write the example parts library to `root` with its part bound to a model whose exact bytes
 /// sit under `models/assets/`, as model import publishes them.
-fn library_folder(root: &Path) {
+fn library_folder(root: &Path, body: &[u8]) {
     let example = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/native-parts");
     for path in ["library.json", "symbols/resistor.json", "footprints/resistor-0603.json", "categories/resistor.json"] {
         fs::create_dir_all(root.join(path).parent().unwrap()).unwrap();
@@ -27,25 +27,22 @@ fn library_folder(root: &Path) {
     part["packages"]["0603"]["model"] = json!({"kind":"library","definition":{"library":"parts-demo","id":"resistor-body","revision":1}});
     fs::create_dir_all(root.join("parts")).unwrap();
     fs::write(root.join("parts/resistor.json"), part.to_string()).unwrap();
-    let sha256 = format!("{:x}", Sha256::digest(BODY));
+    let sha256 = format!("{:x}", Sha256::digest(body));
     let record: ModelRecord = serde_json::from_value(json!({"format":"pcbcraft-model/1","library":"parts-demo","id":"resistor-body",
         "revision":1,"name":"Resistor body","license":"CC0-1.0","source":{"kind":"original","reference":"pcbcraft","locator":"tests"},
-        "redistribution":"allowed","geometry":{"kind":"step","sha256":sha256,"size_bytes":BODY.len()}}))
+        "redistribution":"allowed","geometry":{"kind":"step","sha256":sha256,"size_bytes":body.len()}}))
     .unwrap();
     fs::create_dir_all(root.join("models/assets")).unwrap();
     fs::write(root.join("models/resistor-body.json"), record.encode().unwrap()).unwrap();
-    fs::write(root.join(format!("models/assets/{sha256}.step")), BODY).unwrap();
+    fs::write(root.join(format!("models/assets/{sha256}.step")), body).unwrap();
 }
 
-/// Embed reads the bytes from the library folder; the project folder saves them as
-/// `assets/<sha256>.step` and reopens with them after the library is gone.
-#[test]
-fn embedded_model_bytes_come_from_the_library_folder_and_reopen_offline() {
-    let temp = tempfile::tempdir().unwrap();
-    library_folder(&temp.path().join("lib"));
+/// Create a project with one placed part embedding the supplied model.
+pub(crate) fn embedded_project(root: &Path, body: &[u8]) -> Session {
+    library_folder(root, body);
     let mut session = Session::default();
     session.apply("project.new", &json!({"name":"Embedded","create_board":true})).unwrap();
-    session.install_library_source("native-parts", Arc::new(library::load(&temp.path().join("lib")).unwrap())).unwrap();
+    session.install_library_source("native-parts", Arc::new(library::load(root).unwrap())).unwrap();
     let reference = pcbcraft_engine::library::parts::Reference { library: "parts-demo".into(), id: "resistor".into(), revision: 1 };
     let digest = pcbcraft_engine::library::sources::part_digest(session.libraries().resolve_part(&reference).unwrap());
     let revision = session.revision();
@@ -58,6 +55,15 @@ fn embedded_model_bytes_come_from_the_library_folder_and_reopen_offline() {
         .unwrap();
     let revision = session.revision();
     session.apply("project.set_model_storage", &json!({"expected_revision":revision,"default":"embed"})).unwrap();
+    session
+}
+
+/// Embed reads the bytes from the library folder; the project folder saves them as
+/// `assets/<sha256>.step` and reopens with them after the library is gone.
+#[test]
+fn embedded_model_bytes_come_from_the_library_folder_and_reopen_offline() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut session = embedded_project(&temp.path().join("lib"), BODY);
     let documents = encode_documents(session.snapshot().unwrap()).unwrap();
     let asset = format!("assets/{:x}.step", Sha256::digest(BODY));
     assert_eq!(documents.get(&asset).map(Vec::as_slice), Some(BODY));

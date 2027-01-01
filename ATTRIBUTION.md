@@ -2,6 +2,23 @@
 
 PCBCraft's own code is MIT OR Apache-2.0. This file lists what came from elsewhere. Add to it in the same PR whenever you bring something in: source, revision, license, and what changed.
 
+## Browser board viewport
+
+The browser's board shaders and render passes in `crates/app/src/native_viewport/`
+adapt the plain triangle lighting, vertex layout, depth bias and supersampling
+resolve from SolidCraft's `crates/viewport-gpu/shaders/viewport.wgsl` and
+`crates/viewport-gpu/src/view.rs` at `dd93d97dabb9425838c3523bcd2a2a827ea37c09`
+(MIT OR Apache-2.0). The browser draws the shared board mesh without preparing
+the studio lighting tables used for material finishes.
+
+## Electronics icons
+
+The five SVGs in `crates/chrome/assets/electronics` are original artwork by
+@travle1 and Codex for the [Electronics preview](https://github.com/travle1/solidcraft/blob/deab64b67ad0518819d02b0777b48cda2cbafeb2/attribution/pending/electronics-preview.md)
+(MIT OR Apache-2.0). PCBcraft registers the unchanged workspace and copper tool
+masters from `crates/look/icons/design/svg/{workspace,model}` through the pinned
+toolkit's icon extension because its standard set lacks these electronics symbols.
+
 ## Split view presentation
 
 The focused canvas, compact view label and inset peer cards adapt the layout
@@ -45,21 +62,45 @@ log composes the shared list frame and scroll area because the release's
 `report_list` owns table columns. Ribbon overflow adapts the shared `Item` model
 while keeping host command identities and icon painters.
 
-## Centralized keyboard shortcut registry
+## Pan, Orbit & Zoom navigation modes
 
-The non-UI keymap core in `crates/app/src/keymap.rs` (sparse override model,
-`MAX_KEYS` cap, canonical chord parsing and formatting, Windows AltGr
-normalization, workspace-scoped conflict rules, reserved-key guards, binding
-mutations, and sparse JSON persistence) is ported from
-[SolidCraft](https://github.com/tangency-labs/solidcraft)
-(`crates/ui-egui/src/keymap.rs`) at commit
+The toggleable pointer-motion Pan, Orbit, and Zoom navigation modes in
+`crates/app/src/nav_mode.rs`, their shortcut and `Escape` dispatch in
+`crates/app/src/lib.rs`, their per-view toggle state on `EditorView`, their
+2D/3D camera integration in `crates/app/src/canvas_camera.rs` and
+`crates/app/src/render_workspace/native.rs`, their `view.pan_mode`,
+`view.orbit_mode`, and `view.zoom_mode` window commands in
+`crates/app/src/window_commands.rs`, and their headless test coverage in
+`crates/app/tests/nav_modes.rs` are ported from
+[SolidCraft](https://github.com/tangency-labs/solidcraft) PR `#17749` (merge
+`5289c54ad9c645cd8babc68cdd191de520ed05a7`, unchanged at
+`03d0ab931e0c443e036e8c33328d01dd95cb34a1`, Copyright (c) 2026 SolidCraft
+contributors, MIT OR Apache-2.0). PCBCraft adapts the modes across Schematic,
+PCB Layout, Symbol/Footprint Library Editor, Fabrication/Manufacturing preview,
+and 3D Render panes, honors PCBCraft's `Preferences::navigation` zoom
+direction, speed, and anchor settings, keeps Orbit Mode a no-op on 2D canvases,
+leaves all default shortcuts unassigned, and copies no `LICENSE-BRAND` artwork
+or SVGs.
+
+## Centralized keyboard shortcut registry and editor UI
+
+The keymap core and interactive Preferences → Shortcuts editor in
+`crates/app/src/keymap.rs` (sparse override model, `MAX_KEYS` cap, canonical
+chord parsing and formatting, Windows AltGr normalization, workspace-scoped
+conflict rules, reserved-key guards, binding mutations, sparse JSON persistence,
+`Recorder` click-to-record state machine, and grouped `keymap::page` UI) and
+its Preferences snapshot/footer lifecycle in `crates/app/src/preferences.rs`
+are ported from [SolidCraft](https://github.com/tangency-labs/solidcraft)
+(`crates/ui-egui/src/keymap.rs` and `crates/ui-egui/src/prefs.rs`) at commit
 `7cfef2ea6af42414ab48dc1e182523439ec364c3` (Copyright (c) 2026 SolidCraft
 contributors, MIT OR Apache-2.0), using the already-pinned `solidcraft-ui-kit`
-`chord_label` formatter (`de3c68956eebed3aa0ac0ba26e91492fa6adaea8`). PCBCraft
-adapts the scopes to `Everywhere`, `Schematic`, `Board`, and `LibraryEditor`,
-supplies its own shortcut catalog and `pcbcraft.shortcuts` storage key, omits
-SolidCraft's CAD keyboard profiles, profile import/export, and interactive
-recorder UI, and copies no `LICENSE-BRAND` artwork or SVGs.
+exports (now the v0.62.0 release pin above,
+`dd93d97dabb9425838c3523bcd2a2a827ea37c09`) through
+`crates/chrome/src/shortcuts.rs`. PCBCraft adapts the scopes to `Everywhere`,
+`Schematic`, `Board`, and `LibraryEditor`, supplies its own shortcut catalog
+and `pcbcraft.shortcuts` storage key, omits SolidCraft's CAD keyboard profiles,
+profile import/export, and CAD-only options, and copies no `LICENSE-BRAND`
+artwork or SVGs.
 
 ## Blacksmith sponsorship banner
 
@@ -89,6 +130,18 @@ No SolidCraft brand assets, icons or dependency pin changes were imported.
 PCBcraft uses the segment intersection, spatial index and parallel offset APIs of [Cavalier Contours 0.9.0](https://github.com/jbuckmccready/cavalier_contours) (MIT OR Apache-2.0) to intersect and offset straight lines and circular arcs. PCBcraft owns the material classification, contour assembly and SolidCore fallback in its geometry adapter.
 
 Native copper fills use [Rayon 1.12.0](https://github.com/rayon-rs/rayon) (MIT OR Apache-2.0) to share a bounded worker pool across independent geometry calculations.
+
+## STEP length units of a read body
+
+The rule in `crates/geometry/src/kernel.rs` that finds which representation
+context a read STEP body takes its length unit from (`representation` and
+`length_units`) follows the private item index of the STEP reader in
+[SolidCraft](https://github.com/tangency-labs/solidcraft)
+(`solidcore/crates/solidcore-step/src/topology.rs`) at the pinned commit
+`dd93d97dabb9425838c3523bcd2a2a827ea37c09` (Copyright (c) 2026 SolidCraft
+contributors, MIT OR Apache-2.0), so the unit PCBcraft reports is the unit that
+reader applied. The unit factor itself comes from the reader's public
+`units::context`.
 
 ## Mouse drag navigation
 
@@ -360,6 +413,7 @@ flat-bar treatment; no external source, artwork or dependency was added.
 | `crates/mcp/src/backend.rs`, `crates/mcp/src/tools.rs` | same paths | Kept the `Backend` seam and tool annotations. Wrote new tools over PCBCraft's commands. |
 | `apps/pcbcraft-web/` | `apps/solidcraft-web/` | Kept the Trunk setup, page layout and web runner start. Dropped offline use, installing, files and URL launch options. |
 | `apps/pcbcraft-web/index.html` loading screen, `dismiss_loading` in `apps/pcbcraft-web/src/main.rs` | `assets/styles/web/loading.css`, `dismiss_loading` in `apps/solidcraft-web/src/main.rs` at `de3c68956eebed3aa0ac0ba26e91492fa6adaea8` | Kept the fade-out class, the minimum time before dismissal and the timed removal. Inlined PCBCraft's own animated logo; SolidCraft's artwork is not used. |
+| `crates/engine/src/board/dxf/writer.rs` | `crates/io/src/dxf_out.rs` at `dd93d97dabb9425838c3523bcd2a2a827ea37c09` | Kept the AutoCAD 2000 file skeleton: classes, symbol tables, blocks and objects. Entities, layers, units and number formatting are PCBCraft's own. |
 | `.github/workflows/`, `deny.toml`, `rustfmt.toml`, `clippy.toml` | same paths | Cut down to what PCBCraft needs. `deny.toml` adds the license allow list. |
 | `crates/storage/src/recovery.rs` | `crates/engine/src/recovery.rs` at `73bdb6cdd39efc3899fb54e7217289a630a89efe` | Kept the per-user recovery folder rules, the override variable and the `<id>` entry with its held lock. Added the edit journal; dropped the legacy folder copy and reopen marker. |
 
@@ -568,7 +622,7 @@ mark adapted its original `assets/original/pcbcraft.svg`. The current logo in
 `assets/branding/pcbcraft.svg` is original PCBcraft vector artwork selected by
 @travle1 on December 7, 2026, under MIT OR Apache-2.0. It depicts three rounded
 green/gold boards without traces. The title bar embeds that master; the desktop
-SVG, 256 px PNG and macOS ICNS are generated from it. No external artwork or
+SVG, 256 px PNG, macOS ICNS and Windows ICO are generated from it. No external artwork or
 SolidCraft brand mark is included. See [the asset guide](assets/branding/README.md).
 The right-side utilities follow SolidCraft's `toolbar.rs::app_bar`. The File
 popup follows PCBcraft Next's `src/desktop/controls.rs` and `src/desktop/mod.rs`.
@@ -769,6 +823,14 @@ collapsing card header in Next's `src/desktop/panels.rs` at the same revision.
 Applying that control to the Parts card, preserving its search/view/position,
 and expanding it on **A** are upstream additions.
 
+## Windows executable icon
+
+`apps/pcbcraft/build.rs` follows SolidCraft's `apps/solidcraft/build.rs` at revision
+`dd93d97dabb9425838c3523bcd2a2a827ea37c09` (MIT OR Apache-2.0, SolidCraft contributors):
+it writes a one-line `.rc` naming the icon and compiles it into the desktop executable
+with the `embed-resource` build dependency (MIT), only for Windows targets. The icon is
+PCBcraft's own logo; no SolidCraft artwork, stack size or version resource is included.
+
 ## Box selection and group editing
 
 The drag-selection behavior in `crates/app/src/schematic_canvas/selection.rs`,
@@ -878,6 +940,17 @@ leave-wiring-in-place behavior follow the published [KiCad 9 Schematic Editor ma
 The shortcut routing and tests are original upstream code; no KiCad
 implementation source or artwork was used.
 
+## Chip land pattern presets
+
+`libraries/land-pattern-presets/chip.json` is original data under MIT OR Apache-2.0.
+Its dimension limits are facts read from two manufacturer documents:
+Panasonic's *Fixed Resistors* products catalog, 2026.12 (printed page 7: ERJ2G, ERJ3G
+and ERJ6G; page 43: ERJP08), and Yageo's X5R 4 V to 50 V general purpose and high
+capacitance data sheet, V.32, September 16, 2026 (page 3, Table 1: dimension codes CB, DB,
+EA and FB). Each preset records its document, edition, page and table row. No
+manufacturer artwork or PDF, EDA library value or IPC dimension table was used; the
+manufacturers' documents retain their own rights.
+
 ## Original starter SMD footprints and NPN symbol
 
 `libraries/basic-components/footprints/*.json`, `libraries/basic-components/symbols/npn.json`,
@@ -970,7 +1043,10 @@ and `c553365a2197a689e749389a6fbf707a38df9b61` (`move.svg`, `mirror.svg`,
 `list.svg`, `configuration_table.svg`), MIT OR Apache-2.0, copyright 2026 SolidCraft
 contributors. Both projects' license texts and SolidCraft's NOTICE are retained
 beside the assets, included in About's Toolbar licenses, and copied into the web
-build's `ribbon-notices/` directory. Save, Undo and Redo remain in upstream's app bar with their existing menu glyphs. This is a bounded UI/artwork adaptation; the chrome module remains
+build's `ribbon-notices/` directory. `mirror-vertical.svg` is a derivative of
+`mirror.svg` made in this repository, its path coordinates transposed so the
+pair mirrors across a horizontal axis for Mirror Y; it keeps the same licence and
+is recorded in `provenance.json`. Save, Undo and Redo remain in upstream's app bar with their existing menu glyphs. This is a bounded UI/artwork adaptation; the chrome module remains
 replaceable by the shared Craft UI layer.
 
 SVG rendering adds `egui_extras` 0.36.2 with only its `svg` feature, using
@@ -1290,6 +1366,14 @@ the notice's SHA-256 is
 `6a73f9541c2de74158c0e7cf6b0a58ef774f5a780bf191f2d7ec9cc53efe2bf2`.
 This preserves the emoji coverage supplied by egui before 0.37 moved it to
 platform providers. Fonts are data, and no egui 0.36 code dependency is retained.
+
+The shortcut symbol fallback uses John Slegers’ Emoji Icon Font from
+`epaint_default_fonts` 0.37.0 in the pinned SolidCraft revision
+`dd93d97dabb9425838c3523bcd2a2a827ea37c09`. The unmodified
+`emoji-icon-font.ttf` (SHA-256
+`f426bec371f484646d002717e2c555a95cd5145e635d83a48bbef83f3abf18ca`)
+is provided by the crate. Its [MIT notice](crates/chrome/assets/fonts/emoji-icon-font-mit-license.txt)
+is also available in the About dialog.
 
 Shared Preferences dropdowns draw their chevron from `solidcraft-look`'s
 embedded icon set at the same pinned revision, under the licence recorded above.
@@ -2257,7 +2341,7 @@ SolidCraft contributors). PCBcraft implements the workflow independently
 against its own release assets and desktop shell.
 
 The Linux AppImage packager and runtime use [Backhand 0.25.5](https://github.com/wcampbell0x2a/backhand/tree/bf678c7f923799a57d972cf695daf69d8c6ddafb)
-(MIT OR Apache-2.0) for the SquashFS payload, with its LZ4 feature enabled.
+(MIT OR Apache-2.0) for the SquashFS payload, with its gzip feature enabled.
 The AppImage includes the runtime and app dependency notices in
 `usr/share/doc/pcbcraft/THIRD-PARTY-LICENSES.txt`.
 
@@ -2288,6 +2372,29 @@ copper preparation and existing Craft menu/field/painter adapters. The demonstra
 fixture is built through PCBcraft authoring/library/project commands. No external
 EDA implementation, artwork, dependency or native format was added; curved board
 drawing authoring reuses the model merged in #1097.
+
+## EasyEDA Pro board reader and import
+
+`crates/easyeda` and `crates/engine/src/easyeda_import.rs` implement the EasyEDA Pro
+`.epru` reader and native board conversion from the public EasyEDA Pro format
+reference and JSON schemas at <https://prodocs.easyeda.com/en/format/> and from
+black-box inspection of a user-supplied `.epro2`/`.epru` sample. No EasyEDA
+implementation source, headers, tests or source-derived fixtures were read or
+copied. The `.epru` sample is not embedded in the repository. The `zip` crate is
+already used by PCBcraft under its MIT/Apache-2.0 license; no new third-party code
+was added for this reader beyond that dependency registration. The schematic import
+(`crates/easyeda/src/sch.rs`, `crates/engine/src/easyeda_import/schematic.rs`) follows the
+same sources, studied black-box on two user-supplied multi-page `.epro2` projects that are
+not committed; it reuses PCBcraft's own KiCad-import wire planning and symbol helpers.
+
+## EasyEDA Pro schematic export
+
+`crates/engine/src/easyeda_export.rs` writes EasyEDA Pro `.epru`/`.epro2` schematic
+documents from the public format reference at <https://prodocs.easyeda.com/en/format/>
+and black-box inspection of user-supplied `.epro2` files (record shapes, units, axes and
+pin rotation). No EasyEDA or other EDA implementation source, headers, tests or
+source-derived fixtures were read or copied, the samples are not committed, and all test
+fixtures are synthetic. No new dependencies were added.
 
 ## Shared Craft plugin host
 

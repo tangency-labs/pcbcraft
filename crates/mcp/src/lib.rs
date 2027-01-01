@@ -9,21 +9,25 @@
 
 mod backend;
 mod compact;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod design_check;
 mod failure;
 mod guide;
 pub mod live;
 mod server;
+mod skills;
 pub mod timing;
 mod tools;
 
 pub use backend::{
-    Backend, COMPARE_BOARD, Catalog, Headless, ReadCopy, SAVE, SAVE_AS, Save, SaveAs, SavedProject, WINDOW_NAMESPACES, is_window_command,
+    Backend, COMPARE_BOARD, COMPARE_DESIGN, Catalog, Headless, IMPORT_KICAD, ImportKicad, LOCAL_VERSIONS, LocalVersions, ProjectVersions,
+    RESTORE_LOCAL_VERSION, RESTORE_VERSION, ReadCopy, SAVE, SAVE_AS, Save, SaveAs, SavedProject, VERSIONS, WINDOW_NAMESPACES, is_window_command,
 };
 pub use compact::{COMPACT_LIST_BUDGET, compact_list_commands};
 pub use failure::Failure;
 pub use server::{PROTOCOL_VERSION, SUPPORTED_VERSIONS, Server};
 pub use timing::{TIMING_ENV, TimingSink};
-pub use tools::{MAX_DESCRIBE_COMMANDS, call_tool, tool_definitions};
+pub use tools::{EXECUTE_BATCH, MAX_BATCH_STEPS, MAX_DESCRIBE_COMMANDS, call_tool, tool_definitions};
 
 #[cfg(test)]
 #[cfg(not(target_arch = "wasm32"))]

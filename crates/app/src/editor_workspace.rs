@@ -11,12 +11,55 @@ use pcbcraft_chrome::{editor, grid, shell, workspace};
 use pcbcraft_engine::{
     Session, SheetTarget,
     board::{
-        correspondence::{Source, Status},
+        clipboard::BoardSelection,
+        correspondence::{Counterparts, Source, Status},
         view::{BoardTarget, BoardView},
     },
     schematic::Point,
     selection::Selection,
 };
+
+/// The exact endpoints of one resolver result: its terminals, then its lands. An unavailable
+/// mapping keeps its source side in the result, which is not a counterpart, so it gives none.
+fn exact_endpoints(found: Counterparts) -> impl Iterator<Item = Source> {
+    let resolved = found.status == Status::Resolved;
+    found.terminals.into_iter().map(Source::Terminal).chain(found.pads.into_iter().map(Source::Pad)).filter(move |_| resolved)
+}
+
+/// One receiving view's counterpart report and its encoded size, or `None` as soon as it would
+/// take more than `share` bytes, so an oversized report is not built to its end. An address
+/// that several inspected targets share is highlighted once.
+#[cfg(not(target_arch = "wasm32"))]
+fn counterpart_report(view: &EditorView, source: &EditorView, session: &Session, share: usize) -> Option<(serde_json::Value, usize)> {
+    let size = |value: &serde_json::Value| serde_json::to_vec(value).map_or(usize::MAX, |bytes| bytes.len());
+    let (mut targets, mut exact, mut seen, mut used) = (Vec::new(), Vec::new(), std::collections::HashSet::new(), 0_usize);
+    for target in &source.inspection {
+        let found = session.resolve_counterparts(*target, session.revision());
+        let status = found.status;
+        let (terminals, pads): (Vec<_>, Vec<_>) = exact_endpoints(found).partition(|endpoint| matches!(endpoint, Source::Terminal(_)));
+        let entry = serde_json::json!({
+            "source": target.inspect(),
+            "status": status,
+            "terminals": crate::inspection_selection::inspect(&terminals),
+            "pads": crate::inspection_selection::inspect(&pads),
+        });
+        used = used.saturating_add(size(&entry));
+        if used > share {
+            return None;
+        }
+        targets.push(entry);
+        // Targets of one logical terminal share their endpoints; the address is their identity.
+        exact.extend(terminals.into_iter().chain(pads).filter(|endpoint| seen.insert(endpoint.inspect().to_string())));
+    }
+    let highlighted = crate::inspection_selection::shown_among(view, session, exact);
+    let report = serde_json::json!({
+        "source_view": source.id().0,
+        "targets": targets,
+        "highlighted": crate::inspection_selection::inspect(&highlighted),
+    });
+    let used = size(&report);
+    (used <= share).then_some((report, used))
+}
 
 /// A physical click whose widget ownership cannot be inferred from egui's shared drag.
 #[derive(Clone, Copy)]
@@ -76,6 +119,7 @@ pub(super) struct EditorViews {
 #[derive(Debug)]
 struct ReportProbe {
     source: ViewInput,
+    drc_finding: Option<(u64, usize)>,
     board: BoardTarget,
     schematic: HashMap<SheetTarget, (Point, Arc<Selection>)>,
     first_sheet: Option<SheetTarget>,
@@ -104,9 +148,21 @@ impl<T> Deref for PaintHighlight<T> {
     }
 }
 
+/// Only an edit selection can reveal components in 3D. Even removing the last inspected
+/// pin or pad is an inspection event, not a new selection of the retained components.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FollowEvent {
+    Selection,
+    Inspection,
+    Net,
+}
+
 /// A reveal addresses one live recipient and expires on input/revision or policy changes.
 #[derive(Debug)]
 struct PendingReveal {
+    // Manual navigation while a replacement preview loads supersedes the selection.
+    render_camera: Option<solidcraft_viewport::Camera>,
+    waiting_for_preview: bool,
     source: ViewInput,
     target: ViewInput,
     policy: SelectionFollow,
@@ -232,6 +288,20 @@ impl EditorViews {
         self.pending_reveal.len()
     }
 
+    /// The document displayed by the pane holding `id`: `id` itself, or the pane's active
+    /// document while `id` is one of its cached tabs. `None` for a view no window holds.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn displayed(&self, id: ViewId) -> Option<ViewId> {
+        self.hosts.get(&self.owner(id)?)?.layout.group(id)?.visible_views().first().copied()
+    }
+
+    /// Drop the reveal still waiting for `id`'s next paint, so a camera command that reaches
+    /// the view first is not overridden when the view paints.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn drop_pending_reveal(&mut self, id: ViewId) {
+        self.pending_reveal.remove(&id);
+    }
+
     /// Every cached document in the pane holding a view, and the one that pane displays.
     #[cfg(test)]
     pub(super) fn pane(&self, id: ViewId) -> (Vec<ViewId>, ViewId) {
@@ -258,6 +328,11 @@ impl EditorViews {
     /// Inline drafts own text input until accepted or cancelled, including in a native host.
     pub(super) fn editing_text(&self) -> bool {
         self.active.schematic.text_edit.is_some() || self.rest.values().any(|view| view.schematic.text_edit.is_some())
+    }
+
+    /// Protect unfinished input in the active view and in other native hosts.
+    pub(super) fn has_pending_input(&self, session: &Session) -> bool {
+        self.active.has_pending_input(session) || self.rest.values().any(|view| view.has_pending_input(session))
     }
 
     /// Visit every view, including hidden panes, for shared-project invalidation and preferences.
@@ -467,6 +542,7 @@ impl EditorViews {
         self.hosts.insert(host, ViewHost { layout: group, ..ViewHost::new(focused) });
         self.suspend();
         self.bind_main();
+        self.cancel_hidden_adoption(false);
         Some(host)
     }
 
@@ -540,6 +616,7 @@ impl EditorViews {
         self.suspend();
         self.bind_main();
         self.prune_closed();
+        self.cancel_hidden_adoption(false);
         true
     }
 
@@ -611,6 +688,7 @@ impl EditorViews {
             self.rest.remove(&member);
         }
         self.prune_closed();
+        self.cancel_hidden_adoption(false);
     }
 
     /// Remove selection/navigation references to closed views and choose a surviving primary
@@ -673,8 +751,73 @@ impl EditorViews {
         if self.net_probe.is_some() && !self.net_probe_current(session) {
             self.net_probe = None;
         }
+        self.drop_stale_report_probe(session);
+    }
+
+    /// Clear a captured report probe whose source or DRC report is no longer current.
+    pub(super) fn drop_stale_report_probe(&mut self, session: &Session) -> bool {
         if self.report_probe.as_ref().is_some_and(|probe| !self.probe_is_current(probe, session)) {
             self.report_probe = None;
+            return true;
+        }
+        false
+    }
+
+    /// Explicit component navigation addresses all open documents, including parked board tabs.
+    pub(super) fn reveal_component(&mut self, key: &str, session: &Session) {
+        let Some(project) = session.project() else { return };
+        let mut all = Selection::default();
+        all.symbols.extend(project.all_symbols().filter(|unit| unit.component_id() == key).map(|unit| unit.id()));
+        self.selection_source = None;
+        self.report_probe = None;
+        self.pending_reveal.clear();
+        let visible: Vec<_> = self.hosts.values().flat_map(|host| host.layout.visible_views()).collect();
+        for id in visible {
+            let Some(view) = self.view(id) else { continue };
+            if view.workspace == Workspace::Schematic
+                && let Some(current) = view.snapshot(session)
+            {
+                let mut local = all.clone();
+                local.retain(&current);
+                if local.is_empty()
+                    && let Some(sheet) = project.first_sheet_for_symbols(&all)
+                {
+                    self.show_sheet_in_pane(id, sheet, session);
+                }
+            }
+        }
+        for view in std::iter::once(self.active.as_mut()).chain(self.rest.values_mut().map(Box::as_mut)) {
+            match view.target() {
+                Some(DocumentTarget::Sheet(_)) => {
+                    let Some(current) = view.snapshot(session) else { continue };
+                    let mut local = all.clone();
+                    local.retain(&current);
+                    view.inspection.clear();
+                    view.schematic.selected_hierarchy = None;
+                    view.schematic.selected_leg = None;
+                    // Frame a real unit after layout, not empty space between distant units.
+                    if let Some(id) = local.symbols.iter().next() {
+                        let bounds = view.camera.selection_bounds(&current, &Selection::one_symbol(id.clone()));
+                        view.camera.request_frame(bounds);
+                    }
+                    view.filters.retain(&mut local, Some(&current));
+                    view.schematic.selection = local;
+                }
+                Some(DocumentTarget::Board(target)) => {
+                    let Some(board) = project.board_view(target) else { continue };
+                    view.inspection.clear();
+                    view.board.reference = Default::default();
+                    view.board.tracks.selected.clear();
+                    view.board.zones.select(None);
+                    view.board.drawing.select(None);
+                    let mut selection = BoardSelection { footprints: board.footprints_for_selection(&all), ..Default::default() };
+                    let bounds = view.camera.board_selection_bounds(board, &selection);
+                    view.camera.request_frame(bounds);
+                    view.filters.retain_unlocked_footprints(board, &mut selection.footprints);
+                    view.board.selection = if view.filters.footprints { selection.footprints } else { Default::default() };
+                }
+                _ => {}
+            }
         }
     }
 
@@ -686,7 +829,6 @@ impl EditorViews {
         }
         self.active.inspection.clear();
         self.active.schematic.selected_hierarchy = None;
-        self.active.schematic.selected_bus = None;
         self.active.schematic.selection = selection;
         self.selection_changed(session, policy);
     }
@@ -747,7 +889,7 @@ impl EditorViews {
         let Some(source) = self.active.input(session) else {
             return;
         };
-        self.schedule_follow(source, session, policy, false);
+        self.schedule_follow(source, session, policy, FollowEvent::Selection);
     }
 
     /// Cancel the transient probe and any camera moves it queued.
@@ -759,14 +901,18 @@ impl EditorViews {
     /// Queue a net probe through the same directional policy and view lifetime as selection.
     pub(super) fn schedule_net_follow(&mut self, id: ViewId, session: &Session, policy: SelectionFollow) {
         self.pending_reveal.clear();
-        if let Some(source) = self.view(id).and_then(|view| view.input(session)) {
-            self.schedule_follow(source, session, policy, true);
+        if let Some(source) = self
+            .view(id)
+            .and_then(|view| if view.render.is_some() { view.layer_color_input(session).map(|(input, _)| input) } else { view.input(session) })
+        {
+            self.schedule_follow(source, session, policy, FollowEvent::Net);
         }
     }
 
-    /// Queue a single reveal for each eligible visible pane. Net probes only follow across
-    /// workspaces, while ordinary selection also follows between views of the same workspace.
-    fn schedule_follow(&mut self, source: ViewInput, session: &Session, policy: SelectionFollow, net: bool) {
+    /// Queue one reveal per eligible visible pane. Editor net probes cross workspaces.
+    /// Render probes and ordinary selections can also reach editors in the same workspace.
+    fn schedule_follow(&mut self, source: ViewInput, session: &Session, policy: SelectionFollow, event: FollowEvent) {
+        let net = event == FollowEvent::Net;
         let from_primary = self.in_primary_pane(source.view());
         for id in self.hosts.values().flat_map(|host| host.layout.visible_views()) {
             let allowed = match policy {
@@ -777,14 +923,19 @@ impl EditorViews {
             };
             if id != source.view()
                 && allowed
-                && let Some(view) = self.view(id).filter(|view| {
-                    self.view(source.view())
-                        .is_some_and(|origin| origin.shares_project(view, session) && (!net || origin.workspace != view.workspace))
-                })
-                && let Some(target) = view.input(session)
+                && let Some(view) = self.view(id)
+                && let Some(target) = if cfg!(not(target_arch = "wasm32")) && view.render.is_some() {
+                    // Read-only board token, not permission to edit through the auxiliary pane.
+                    view.layer_color_input(session).filter(|_| event == FollowEvent::Selection).map(|(input, _)| input)
+                } else {
+                    view.input(session).filter(|_| {
+                        self.view(source.view()).is_some_and(|origin| !net || origin.render.is_some() || origin.workspace != view.workspace)
+                    })
+                }
             {
                 let inspection = !net && self.view(source.view()).is_some_and(|view| !view.inspection.is_empty());
-                self.pending_reveal.insert(id, PendingReveal { source, target, policy, net, inspection });
+                let render_camera = view.render.as_ref().map(|state| state.reveal_camera());
+                self.pending_reveal.insert(id, PendingReveal { render_camera, waiting_for_preview: false, source, target, policy, net, inspection });
             }
         }
     }
@@ -799,11 +950,18 @@ impl EditorViews {
                 .is_some_and(|pane| pane.views().contains(&id))
     }
 
-    /// Project an Update PCB row's part instances. The schematic side remains useful before
-    /// placement, or the PCB side alone when a placed part is pending removal.
-    pub(super) fn probe_update_parts(&mut self, source: ViewId, board: BoardTarget, parts: &BTreeSet<u64>, session: &Session) {
+    /// Project an Update PCB row's schematic and physical part instances separately, so a
+    /// pre-Apply relink highlights the live schematic symbol beside its prior PCB footprint.
+    pub(super) fn probe_update_parts(
+        &mut self,
+        source: ViewId,
+        board: BoardTarget,
+        schematic_parts: &BTreeSet<u64>,
+        board_parts: &BTreeSet<u64>,
+        session: &Session,
+    ) {
         let Some(view) = session.project().and_then(|project| project.board_view(board)) else { return };
-        self.show_report_probe(source, board, parts, view.footprints_for_parts(parts), view, session, true);
+        self.show_report_probe(source, board, schematic_parts, view.footprints_for_parts(board_parts), view, session, None);
     }
 
     /// Project a current finding. The marker, not the owning placement, locates the fault. The
@@ -811,9 +969,15 @@ impl EditorViews {
     /// views still reveal the linked parts.
     pub(super) fn probe_drc_finding(&mut self, source: ViewId, board: BoardTarget, index: usize, session: &Session) {
         let Some(view) = session.project().and_then(|project| project.board_view(board)) else { return };
-        let Some(items) = self.view(source).and_then(|view| view.board.drc.finding_items(session, board, index)) else { return };
+        let Some((generation, items)) = self.view(source).and_then(|view| {
+            let generation = view.board.drc.finding_generation(session, board, index)?;
+            let items = view.board.drc.finding_items(session, board, index)?;
+            Some((generation, items))
+        }) else {
+            return;
+        };
         let (parts, footprints) = Self::resolve_drc_items(items, view);
-        self.show_report_probe(source, board, &parts, footprints, view, session, false);
+        self.show_report_probe(source, board, &parts, footprints, view, session, Some((generation, index)));
     }
 
     /// Recognize DRC footprint and pad addresses, not track/via IDs, text or coordinates.
@@ -832,7 +996,7 @@ impl EditorViews {
 
     /// Resolve a report once. Work scales with the clicked row's addresses plus at most one
     /// pass over native symbols, not that pass multiplied by the number of open views. With
-    /// `reveal_boards` false, board views highlight the report without panning to it.
+    /// a DRC finding, board views highlight the report without panning to it.
     #[allow(clippy::too_many_arguments)]
     fn show_report_probe(
         &mut self,
@@ -842,7 +1006,7 @@ impl EditorViews {
         footprints: BTreeSet<String>,
         project: BoardView<'_>,
         session: &Session,
-        reveal_boards: bool,
+        drc_finding: Option<(u64, usize)>,
     ) {
         let Some(input) = self.view(source).and_then(|view| view.input(session)) else { return };
         if self.owner(source).is_none() {
@@ -865,11 +1029,12 @@ impl EditorViews {
             }
         }
         let schematic = by_sheet.into_iter().map(|(sheet, (at, selection))| (sheet, (at, Arc::new(selection)))).collect();
-        let board_anchor = footprints.first().filter(|_| reveal_boards).and_then(|id| project.footprint_anchor(id));
+        let board_anchor = footprints.first().filter(|_| drc_finding.is_none()).and_then(|id| project.footprint_anchor(id));
         self.selection_source = None;
         self.pending_reveal.clear();
         self.report_probe = Some(ReportProbe {
             source: input,
+            drc_finding,
             board,
             schematic,
             first_sheet,
@@ -887,9 +1052,17 @@ impl EditorViews {
         }
     }
 
-    /// Do not paint a captured report after an edit, reopen or change of source document.
+    /// Do not paint a captured report after an edit, reopen, report replacement or change of source document.
     fn probe_is_current(&self, probe: &ReportProbe, session: &Session) -> bool {
-        self.owner(probe.source.view()).is_some() && self.view(probe.source.view()).is_some_and(|view| view.accepts(probe.source, session))
+        let source = probe.source.view();
+        self.owner(source).is_some()
+            && self.view(source).is_some_and(|view| {
+                // Fill authority can change without advancing the view's revision.
+                view.accepts(probe.source, session)
+                    && probe
+                        .drc_finding
+                        .is_none_or(|(generation, index)| view.board.drc.finding_generation(session, probe.board, index) == Some(generation))
+            })
     }
 
     /// A report applies only to a live project pane in its captured opening.
@@ -924,7 +1097,7 @@ impl EditorViews {
         self.report_probe = None;
         self.pending_reveal.clear();
         if let Some(source) = self.view(id).and_then(|view| view.input(session)) {
-            self.schedule_follow(source, session, policy, false);
+            self.schedule_follow(source, session, policy, FollowEvent::Inspection);
         }
     }
 
@@ -937,12 +1110,38 @@ impl EditorViews {
     /// Only identities the resolver returns are used, so an unavailable mapping gives nothing
     /// and no owner or other pad stands in.
     fn inspection_resolved<'a>(&'a self, id: ViewId, session: &'a Session) -> impl Iterator<Item = Source> + 'a {
-        self.probe_inspection(id, session).iter().flat_map(|target| {
-            let found = session.resolve_counterparts(*target, session.revision());
-            // An unavailable mapping keeps its source side in the result: it is not a counterpart.
-            let resolved = found.status == Status::Resolved;
-            found.terminals.into_iter().map(Source::Terminal).chain(found.pads.into_iter().map(Source::Pad)).filter(move |_| resolved)
-        })
+        self.probe_inspection(id, session).iter().flat_map(|target| exact_endpoints(session.resolve_counterparts(*target, session.revision())))
+    }
+
+    /// What each of `views` receives from the latest inspection source, for `inspect_editor`, in
+    /// their order: `null` for a view that is not a schematic or PCB editor pane or receives
+    /// nothing, else the `source_view`, one entry per inspected target with the resolver's
+    /// `status` and its exact `terminals` and `pads` on any sheet or board, and the `highlighted`
+    /// addresses that view paints. Both come from the endpoints the canvases use, so an
+    /// unavailable target lists no address. The reports share `share` encoded bytes: once they
+    /// would pass it, building stops and every report keeps its `source_view` and says `truncated`.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn inspect_counterparts(&self, views: &[ViewId], session: &Session, share: usize) -> Vec<serde_json::Value> {
+        let marker = |source: u64| serde_json::json!({"source_view": source, "truncated": true});
+        let mut left = Some(share);
+        let mut reports: Vec<_> = views
+            .iter()
+            .map(|id| {
+                let received = self.view(*id).filter(|view| !view.auxiliary()).zip(self.probe_source(*id, session));
+                let Some((view, (source, _))) = received.filter(|(_, (source, _))| !source.inspection.is_empty()) else {
+                    return serde_json::Value::Null;
+                };
+                let whole = left.and_then(|bytes| counterpart_report(view, source, session, bytes));
+                left = whole.as_ref().zip(left).map(|((_, used), bytes)| bytes.saturating_sub(*used));
+                whole.map_or_else(|| marker(source.id().0), |(report, _)| report)
+            })
+            .collect();
+        if left.is_none() {
+            for report in reports.iter_mut().filter(|report| !report.is_null()) {
+                *report = marker(report["source_view"].as_u64().unwrap_or_default());
+            }
+        }
+        reports
     }
 
     /// Exact pin/pad counterparts of the latest source's inspection that view `id` shows: its
@@ -1025,33 +1224,164 @@ impl EditorViews {
         let Some((source, workspace)) = self.probe_source(id, session) else {
             return Default::default();
         };
-        match workspace {
-            Workspace::Schematic => session
-                .project()
-                .and_then(|p| p.board_view(self.view(id)?.board.target?))
-                .map_or_else(Default::default, |board| board.footprints_for_selection(&source.schematic.selection)),
-            Workspace::Board if self.view(id).is_some_and(|target| target.board.target == source.board.target) => source.board.probe_footprints(),
-            Workspace::Board => Default::default(),
+        footprints_on(source, workspace, self.view(id).and_then(|view| view.board.target), session)
+    }
+
+    /// Footprints 3D pane `id` highlights on the board it shows, by the rules a PCB Layout view of
+    /// that board paints with: a current report's counterparts on that board, otherwise the latest
+    /// PCB Layout selection on that board or the latest schematic selection projected onto it.
+    /// The pane holds no project input, so its board must instead still be in this opening.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn render_highlight(&self, id: ViewId, session: &Session) -> BTreeSet<String> {
+        let Some(target) = self.view(id).and_then(|view| view.render.as_ref()?.target()) else {
+            return BTreeSet::new();
+        };
+        if self.owner(id).is_none() || session.project().and_then(|project| project.board_view(target)).is_none() {
+            return BTreeSet::new();
         }
+        if let Some(probe) = self.report_probe.as_ref().filter(|probe| self.probe_is_current(probe, session)) {
+            return if probe.board == target { (*probe.footprints).clone() } else { BTreeSet::new() };
+        }
+        let Some((source_id, workspace)) = self.selection_source else {
+            return BTreeSet::new();
+        };
+        match self.view(source_id) {
+            Some(source) if source_id != id && self.owner(source_id).is_some() && source.input(session).is_some() => {
+                footprints_on(source, workspace, Some(target), session)
+            }
+            _ => BTreeSet::new(),
+        }
+    }
+
+    /// The PCB Layout view a 3D pane selects in: the latest selection source when it shows the
+    /// pane's board, otherwise a visible PCB Layout view of that board, otherwise a cached one.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn render_layout_view(&self, id: ViewId, session: &Session) -> Result<ViewId, String> {
+        let target = self.view(id).and_then(|view| view.render.as_ref()?.target()).ok_or("Choose a board for this 3D view first.")?;
+        let shows = |candidate: ViewId| {
+            self.owner(candidate).is_some()
+                && self.view(candidate).is_some_and(|view| {
+                    view.render.is_none() && view.workspace == Workspace::Board && view.board.target == Some(target) && view.input(session).is_some()
+                })
+        };
+        let source = self.selection_source.map(|(view, _)| view);
+        let visible = self.hosts.values().flat_map(|host| host.layout.visible_views());
+        let cached = std::iter::once(self.active.id()).chain(self.rest.keys().copied());
+        source
+            .into_iter()
+            .chain(visible)
+            .chain(cached)
+            .find(|&candidate| shows(candidate))
+            .ok_or_else(|| "Open PCB Layout for this board to select its parts from 3D.".to_owned())
+    }
+
+    /// Modified picks extend the receiving layout's edit selection, not a report, schematic
+    /// cross-probe or selected reference that happens to highlight a body in 3D.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn render_edit_selection(&self, id: ViewId, session: &Session) -> Result<&BTreeSet<String>, String> {
+        let layout = self.render_layout_view(id, session)?;
+        Ok(&self.view(layout).ok_or("The addressed view closed")?.board.selection)
+    }
+
+    /// Select footprints from 3D pane `id` in the PCB Layout view of its board, through the same
+    /// checks and selection change as `view.select_footprints` addressed to that view. This is view
+    /// state only: the project and its history are unchanged. Returns the view that selected.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn select_from_render(
+        &mut self,
+        id: ViewId,
+        wanted: BTreeSet<String>,
+        session: &Session,
+        policy: SelectionFollow,
+    ) -> Result<ViewId, String> {
+        let layout = self.render_layout_view(id, session)?;
+        self.check_footprint_selection(layout, &wanted, session)?;
+        let previous = self.active.id();
+        self.bind(layout);
+        self.active.cancel_gesture();
+        self.select_board(wanted, session, policy);
+        // The pane where the click originated must not follow its own selection.
+        self.pending_reveal.remove(&id);
+        self.bind(previous);
+        Ok(layout)
+    }
+
+    /// Refuse footprints that view `id`'s board, Selection filters or locked-part setting leave
+    /// out, before any selection changes.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn check_footprint_selection(&self, id: ViewId, wanted: &BTreeSet<String>, session: &Session) -> Result<(), String> {
+        let state = self.view(id).ok_or("The addressed view closed")?;
+        let board = state.board.target.and_then(|target| session.project()?.board_view(target));
+        if wanted.iter().any(|id| board.and_then(|board| board.footprint_locked(id)).is_none()) {
+            return Err("Some of those footprints aren't on this view's board. Inspect the project for current IDs.".to_owned());
+        }
+        if !wanted.is_empty() && !state.filters.footprints {
+            return Err("Footprint selection is disabled in this view".into());
+        }
+        if !state.filters.include_locked && wanted.iter().any(|id| board.and_then(|board| board.footprint_locked(id)) == Some(true)) {
+            return Err("Locked footprint selection is disabled in this view".into());
+        }
+        Ok(())
     }
 
     /// Consume a reveal once, after the target host supplies geometry. Stale inputs, changed
     /// policies, closed hosts and a pruned source inspection discard it, and each target uses
     /// its own coordinate system.
     fn reveal_for(&mut self, id: ViewId, session: &Session, policy: SelectionFollow, appearance: &crate::board_appearance::Appearance) -> bool {
-        let Some(pending) = self.pending_reveal.remove(&id) else {
+        let target = self.view(id).and_then(|view| view.input(session));
+        let Some(pending) = self.take_reveal(id, session, policy, target) else {
             return false;
         };
-        if pending.policy != policy
-            || self.owner(id).is_none()
-            || self.owner(pending.source.view()).is_none()
-            || !self.view(pending.source.view()).is_some_and(|view| view.accepts(pending.source, session))
-            || pending.inspection && self.view(pending.source.view()).is_some_and(|view| view.inspection.is_empty())
-            || !self.view(id).is_some_and(|view| view.accepts(pending.target, session))
+        if pending.net { self.reveal_net(id, session, pending, appearance) } else { self.reveal_highlight(id, session, policy) }
+    }
+
+    /// Consume only a current read-only board reveal; render panes have no editor input.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn take_render_reveal(&mut self, id: ViewId, session: &Session, policy: SelectionFollow) -> bool {
+        let target = self.view(id).and_then(|view| view.layer_color_input(session)).map(|(input, _)| input);
+        let Some(pending) = self.take_reveal(id, session, policy, target) else { return false };
+        let Some(state) = self.view(id).and_then(|view| view.render.as_ref()) else { return false };
+        // An additive edit can restore its inspection after scheduling the selection.
+        // Do not defer or pan to the retained components in place of exact counterparts.
+        if pending.net
+            || pending.inspection
+            || self.view(pending.source.view()).is_some_and(|source| !source.inspection.is_empty())
+            || state.cancel_reveal()
         {
             return false;
         }
-        if pending.net { self.reveal_net(id, session, pending, appearance) } else { self.reveal_highlight(id, session, policy) }
+        if !state.preview_current(session) {
+            // Only the preview worker needs to wake us. Revalidate the same token on its next paint.
+            self.pending_reveal.insert(id, PendingReveal { waiting_for_preview: true, ..pending });
+            return false;
+        }
+        true
+    }
+
+    /// A preview worker wakes its own pane. Only unvisited recipients need a cross-host wake.
+    pub(super) fn reveal_needs_repaint(&self) -> bool {
+        self.pending_reveal.values().any(|pending| !pending.waiting_for_preview)
+    }
+
+    /// Discard a queued pan if its source, recipient, policy or inspection has changed.
+    fn take_reveal(&mut self, id: ViewId, session: &Session, policy: SelectionFollow, target: Option<ViewInput>) -> Option<PendingReveal> {
+        let pending = self.pending_reveal.remove(&id)?;
+        if pending.policy != policy
+            || pending
+                .render_camera
+                .is_some_and(|pose| self.view(id).and_then(|v| v.render.as_ref()).is_none_or(|state| state.reveal_camera() != pose))
+            || self.owner(id).is_none()
+            || self.owner(pending.source.view()).is_none()
+            || !self.view(pending.source.view()).is_some_and(|view| {
+                view.accepts(pending.source, session)
+                    || (pending.net && view.render.is_some() && view.layer_color_input(session).is_some_and(|(input, _)| input == pending.source))
+            })
+            || pending.inspection && self.view(pending.source.view()).is_some_and(|view| view.inspection.is_empty())
+            || target != Some(pending.target)
+        {
+            return None;
+        }
+        Some(pending)
     }
 
     /// Bring a matching net into the receiving pane. If the current schematic sheet has
@@ -1229,7 +1559,10 @@ impl EditorViews {
             && let Some(source) = self.view(source).and_then(|view| view.input(session))
             && let Some(target) = self.view(shown).and_then(|view| view.input(session))
         {
-            self.pending_reveal.insert(shown, PendingReveal { source, target, policy, net: false, inspection: inspecting });
+            self.pending_reveal.insert(
+                shown,
+                PendingReveal { render_camera: None, waiting_for_preview: false, source, target, policy, net: false, inspection: inspecting },
+            );
         }
         true
     }
@@ -1257,6 +1590,9 @@ impl EditorViews {
                     self.rest.remove(&shown);
                     return None;
                 }
+                // A fresh sheet inherits this pane's preview, not the source sheet's edit state.
+                let preview = self.view(id)?.schematic.variant_preview.clone();
+                self.view_mut(shown)?.schematic.variant_preview = preview;
                 let host = self.hosts.get_mut(&owner)?;
                 host.layout.insert_tab(id, shown);
                 if let Some(collapsed) = &mut host.collapsed {
@@ -1280,6 +1616,7 @@ impl EditorViews {
         if self.active.id() == id {
             self.bind(shown);
         }
+        self.cancel_hidden_adoption(false);
         Some(shown)
     }
 
@@ -1333,14 +1670,34 @@ impl EditorViews {
         if let Some(host) = self.hosts.get(&self.host) {
             self.bind(host.focused);
         }
+        self.cancel_hidden_adoption(false);
         Some(id)
     }
 
     /// Cancel every local preview when a modal or Home takes input ownership.
     pub(super) fn cancel_gestures(&mut self) {
+        self.cancel_gestures_with(EditorView::cancel_gesture);
+    }
+
+    pub(super) fn cancel_gestures_with(&mut self, cancel: fn(&mut EditorView)) {
         self.pending_reveal.clear();
         for view in self.all_mut() {
-            view.cancel_gesture();
+            cancel(view);
+        }
+    }
+
+    /// Cancel pending library preparation on any view not currently visible in a shown host.
+    /// Home hides the main editor layout while independent native windows stay visible; collapsing
+    /// a split or switching a pane's document hides its parked or cached views immediately.
+    pub(super) fn cancel_hidden_adoption(&mut self, home: bool) {
+        let visible: BTreeSet<ViewId> =
+            self.hosts.iter().filter(|(host, _)| !(home && **host == self.main)).flat_map(|(_, host)| host.layout.visible_views()).collect();
+        for view in self.all_mut() {
+            if !visible.contains(&view.id())
+                && let Some(library) = view.library.as_mut()
+            {
+                library.cancel_adoption();
+            }
         }
     }
 
@@ -1366,6 +1723,7 @@ impl EditorViews {
             }
         }
         self.bind(id);
+        self.cancel_hidden_adoption(false);
         true
     }
 
@@ -1451,6 +1809,7 @@ impl EditorViews {
             host.rects.clear();
         }
         self.suspend();
+        self.cancel_hidden_adoption(false);
     }
 }
 
@@ -1841,23 +2200,44 @@ impl PcbApp {
         let focused_pane = self.preferences.panel_placement == crate::preferences::PanelPlacement::FocusedPane;
         let panel_rects: Vec<_> = panes.iter().filter(|(id, _)| !focused_pane || *id == self.views.active.id()).map(|(_, rect)| *rect).collect();
         let panel_bounds = if focused_pane { panel_rects.first().copied().unwrap_or(area) } else { area };
-        let area = editor::panel_area(panel_bounds, &panel_rects, headers, ui.spacing().item_spacing.y);
-        let board_panel = board.then(|| self.board_panels(ui, area));
-        let mut pick = if board || !project_focus { None } else { self.editor_panels(ui, area) };
-        let mut slot_panels = self.views.active.panels.clone();
-        if self.net_inspector.open {
-            slot_panels[crate::workspace_panels::PROPERTIES] =
-                pcbcraft_chrome::workspace::panels::Panel::new(pcbcraft_chrome::workspace::panels::Position::Right);
+        let panel_canvas = editor::panel_area(panel_bounds, &panel_rects, headers, ui.spacing().item_spacing.y);
+        let mut area = panel_canvas;
+        if board && let Some(height) = self.views.active.board.drc.lower_strip(panel_canvas) {
+            area.max.y -= height;
         }
-        let slots = crate::workspace_panels::areas(
-            area,
-            self.browser.rect(),
-            &slot_panels,
-            [false, self.properties_open || self.net_inspector.open, self.views.active.filters_open, false],
-            true,
+        self.refresh_comments();
+        use crate::workspace_panels::BROWSER;
+        for panel in &mut self.views.active.panels {
+            panel.begin_column(project_focus);
+        }
+        let defer_browser = project_focus && self.browser.open && crate::workspace_panels::deferred_browser(&self.views.active.panels);
+        let board_panel = board.then(|| self.board_panels(ui, area, defer_browser));
+        let mut pick = if board || !project_focus { None } else { self.editor_panels(ui, area, defer_browser) };
+        // Every side card has its own dock slot. The board's were laid out by `board_panels`.
+        let slot_panels = self.views.active.panels.clone();
+        let catalog = if project_focus && !board { self.parts.dock_side().map(|side| (side, self.parts.rect())) } else { None };
+        let slots = board_panel.as_ref().map_or_else(
+            || {
+                crate::workspace_panels::areas(
+                    area,
+                    if defer_browser { area } else { self.browser.rect() },
+                    &slot_panels,
+                    [false, self.properties_open, self.views.active.filters_open, false, self.net_inspector.open, self.comments.open, false],
+                    true,
+                    [0.; 2],
+                    catalog,
+                )
+            },
+            |drawn| drawn.slots,
         );
-        let properties_area = slots[crate::workspace_panels::PROPERTIES];
-        let filters_area = board_panel.as_ref().map_or(slots[crate::workspace_panels::FILTERS], |(_, slot)| *slot);
+        let mut cards = board_panel.as_ref().map_or([Rect::NOTHING; crate::workspace_panels::PANEL_COUNT], |drawn| drawn.cards);
+        let compact = self.preferences.panel_style == pcbcraft_chrome::workspace::PanelStyle::Compact;
+        // In a shared stack, following a same-side neighbour could skip an opposite-side slot.
+        let shared = crate::workspace_panels::shared_stack(area, !board, defer_browser);
+        // A card's slot, closed up beneath the cards drawn above it in Compact style.
+        let dock = |index: usize, cards: &[Rect; crate::workspace_panels::PANEL_COUNT]| {
+            crate::workspace_panels::follow(slots[index], crate::workspace_panels::above(&slot_panels, index, cards), compact && !shared)
+        };
         #[cfg(not(target_arch = "wasm32"))]
         let assistant = if self.views.host != self.views.main { Rect::NOTHING } else { self.assistant.covered_rect(workspace) };
         #[cfg(target_arch = "wasm32")]
@@ -1865,16 +2245,24 @@ impl PcbApp {
             let _ = workspace;
             Rect::NOTHING
         };
-        let mut covered = board_panel.map_or_else(
+        let mut covered = board_panel.as_ref().map_or_else(
             || if project_focus { vec![self.browser.rect(), self.parts.rect()] } else { vec![Rect::NOTHING; 2] },
-            |(panels, _)| panels.to_vec(),
+            |drawn| drawn.covered.to_vec(),
         );
         covered.push(assistant);
-        let compact = self.preferences.panel_style == pcbcraft_chrome::workspace::PanelStyle::Compact;
-        let mut properties_rect = Rect::NOTHING;
         if project_focus && !board {
-            let inspector_area = properties_area;
-            if let Some((sheet, endpoint)) = self.net_inspector.show(ui, self.views.active.snapshot(&self.session), inspector_area)
+            use crate::workspace_panels::{COMMENTS, NETS, PROPERTIES};
+            self.drop_stale_graphic_draft();
+            cards[PROPERTIES] = if self.views.active.is_simulation() && !self.views.active.any_selected() {
+                Rect::NOTHING
+            } else {
+                self.selection_properties(ui, area, dock(PROPERTIES, &cards))
+            };
+            let snapshot = self.views.active.snapshot(&self.session);
+            let nets_dock = dock(NETS, &cards);
+            let picked = self.net_inspector.show(ui, snapshot, &mut self.views.active.panels[NETS], area, nets_dock);
+            cards[NETS] = self.net_inspector.rect;
+            if let Some((sheet, endpoint)) = picked
                 && !self.home
                 && !self.project_action_pending()
                 && matches!(self.dialog, Dialog::None)
@@ -1893,23 +2281,24 @@ impl PcbApp {
                     .err();
                 self.repaint_editors(ui.ctx());
             }
-            self.drop_stale_graphic_draft();
-            properties_rect = if self.net_inspector.open {
-                self.net_inspector.rect
-            } else if self.views.active.is_simulation() && !self.views.active.any_selected() {
-                Rect::NOTHING
-            } else {
-                self.selection_properties(ui, area, properties_area)
-            };
-            covered.push(properties_rect);
+            let enabled = self.comments_enabled();
+            let view = self.views.active.id();
+            let comments_dock = dock(COMMENTS, &cards);
+            let (author, unit) = (&mut self.preferences.comment_author, self.preferences.units);
+            self.comments.show(ui, view, &mut self.views.active.panels[COMMENTS], area, comments_dock, author, unit, enabled);
+            cards[COMMENTS] = self.comments.rect;
+            covered.extend([cards[PROPERTIES], cards[NETS], cards[COMMENTS]]);
         }
-        // Compact columns close up beneath the Properties or Net Inspector card drawn above.
-        let filters_area = if board {
-            filters_area
-        } else {
-            use crate::workspace_panels::{FILTERS, PROPERTIES, follow, on_side};
-            follow(filters_area, [on_side(&slot_panels, PROPERTIES, slot_panels[FILTERS].position(), properties_rect)], compact)
-        };
+        // Pour Inspector stacks below the board's other cards and above Selection filters.
+        if board && project_focus && self.views.active.board.pour_inspector.open {
+            use crate::workspace_panels::POURS;
+            // Consumes Up/Down stepping before the board pane's nudge handler runs in the same frame.
+            cards[POURS] = self.pour_inspector_panel(ui, area, dock(POURS, &cards));
+            covered.push(cards[POURS]);
+        }
+        // Filters always follow the last visible card. The panel frame adds the style's gap.
+        let filters = crate::workspace_panels::FILTERS;
+        let filters_area = crate::workspace_panels::follow(slots[filters], crate::workspace_panels::above(&slot_panels, filters, &cards), !shared);
         // Filters are drawn before DRC so a Compact DRC card can start below a right-docked
         // Selection filters card, which stacks directly under Properties.
         let filters_rect = if project_focus && self.views.active.filters_open {
@@ -1919,20 +2308,71 @@ impl PcbApp {
         } else {
             Rect::NOTHING
         };
+        cards[crate::workspace_panels::FILTERS] = filters_rect;
+        if defer_browser {
+            let side = slot_panels[BROWSER].position();
+            let mut slot = slots[BROWSER];
+            if !shared {
+                slot.min.y = area.top();
+            }
+            for i in crate::workspace_panels::order(&slot_panels).into_iter().take_while(|&i| i != BROWSER) {
+                if slot_panels[i].position() == side && cards[i].is_positive() {
+                    slot.min.y = slot.top().max(cards[i].bottom());
+                }
+            }
+            if let Some((edge, rect)) = catalog
+                && side == edge
+            {
+                slot.min.y = slot.top().max(rect.bottom());
+            }
+            covered[0] = if board {
+                self.board_browser(ui, area, slot)
+            } else {
+                if let Some(action) = self.schematic_browser(ui, area, slot) {
+                    pick = Some(action);
+                }
+                self.browser.rect()
+            };
+        }
+        cards[BROWSER] = covered[0];
+        let mut docked_tree = None;
+        if project_focus && !board {
+            let rect = self.power_tree_card(ui, area, &covered);
+            covered.push(rect);
+            if self.power_tree.is_docked() && rect.is_positive() {
+                docked_tree = Some(rect);
+            }
+        }
+        // Everything appended after the movable cards is reserved workspace UI.
+        let reserved_start = covered.len();
+
         #[cfg(not(target_arch = "wasm32"))]
         let mut reference_focus = None;
         #[cfg(not(target_arch = "wasm32"))]
         let mut compare_focus = None;
-        if board && let Some((panels, _)) = board_panel {
-            use crate::workspace_panels::{FILTERS, ROUTER, follow, on_side};
+        let mut fold_relayout = false;
+        if board && board_panel.is_some() {
             use pcbcraft_chrome::workspace::panels::Position;
-            // The DRC card floats on the right below Properties, leaving Layers and Properties clear.
-            let mut drc_area = area;
-            let router = on_side(&self.views.active.panels, ROUTER, Position::Right, panels[3]);
-            drc_area.min.y = drc_area.min.y.max(panels[2].bottom().max(router.bottom()) + if compact { 0. } else { 8. });
-            // In Compact it also follows a right-docked Selection filters card instead of overlapping it.
-            let drc_area = follow(drc_area, [on_side(&self.views.active.panels, FILTERS, Position::Right, filters_rect)], compact);
-            let revision = self.session.revision();
+            // Respect the same window-edge vs focused-pane preference as the other cards.
+            let drc = &mut self.views.active.board.drc;
+            let previous_card = drc.rect;
+            let same_canvas = drc.canvas == panel_canvas;
+            let folded_last_pass = drc.manual_fold;
+            drc.canvas = panel_canvas;
+            let below_cards = |mut canvas: Rect, side: Position| {
+                let bottom = slot_panels
+                    .iter()
+                    .zip(cards)
+                    .filter(|(panel, rect)| panel.position() == side && side != Position::Floating && rect.is_positive())
+                    .map(|(_, rect)| rect.bottom())
+                    .reduce(f32::max);
+                if let Some(bottom) = bottom {
+                    canvas.min.y = bottom + if compact { 0. } else { 8. };
+                }
+                canvas
+            };
+            let drc_area = below_cards(panel_canvas, drc.panel.position());
+            let target = self.views.active.board.target;
             let view = self.views.active.id();
             if self.views.active.board.drc.refresh_hidden_layers_hint(
                 &self.session,
@@ -1941,11 +2381,31 @@ impl PcbApp {
             ) {
                 ui.ctx().request_repaint();
             }
-            match self.views.active.board.drc.show(ui, drc_area, revision, self.preferences.units, view) {
+            let drc = &mut self.views.active.board.drc;
+            let action = drc.show(ui, drc_area, &self.session, target, self.preferences.units, view);
+            // A manual fold can change a side card's natural height (on the next pass for
+            // bulk buttons below the list). Keep the new Fit area, not a new camera position.
+            fold_relayout = (drc.manual_fold || folded_last_pass)
+                && matches!(action, crate::board_drc::Action::None)
+                && same_canvas
+                && previous_card.min == drc.rect.min
+                && previous_card.right() == drc.rect.right()
+                && previous_card.bottom() != drc.rect.bottom();
+            match action {
                 crate::board_drc::Action::Focus { at, board, index } => {
                     self.focus_drc_finding(at, board, index);
                     self.repaint_editors(ui.ctx());
                 }
+                crate::board_drc::Action::FocusItems { at, board, items } => {
+                    self.focus_reported_items(at, board, &items);
+                    // The card that listed the waived finding owns a frame that still waits, so
+                    // closing, rerunning or invalidating it cancels the frame.
+                    let deferred = self.views.active.board.target == Some(board) && self.views.active.camera.has_pending_frame();
+                    self.views.active.board.drc.set_deferred_frame_hint(deferred);
+                    self.repaint_editors(ui.ctx());
+                }
+                crate::board_drc::Action::Waive { index } => self.open_waive(index),
+                crate::board_drc::Action::RemoveWaiver { board, waiver } => self.remove_waiver(board, waiver),
                 crate::board_drc::Action::Rerun => self.run_drc(),
                 crate::board_drc::Action::Page { trail } => self.page_drc(trail),
                 crate::board_drc::Action::Cancel { cancel_deferred_frame: true }
@@ -1956,12 +2416,19 @@ impl PcbApp {
             }
             covered.push(self.views.active.board.drc.rect);
             #[cfg(not(target_arch = "wasm32"))]
+            let verification_area = if self.views.active.board.reference_check.open || self.views.active.board.compare.open {
+                // Reference Copper and Compare dock on the right regardless of DRC's saved position.
+                crate::workspace_panels::verification_area(area, below_cards(area, Position::Right), &covered)
+            } else {
+                area
+            };
+            #[cfg(not(target_arch = "wasm32"))]
             if self.views.active.board.reference_check.open
                 && let Some(board) = self.views.active.board.target.and_then(|target| self.session.project()?.board_view(target))
             {
                 let selection = Self::reference_check_selection(&self.views.active, board);
                 if let Some(location) =
-                    self.views.active.board.reference_check.show(ui, drc_area, &self.session, board, selection, self.preferences.units)
+                    self.views.active.board.reference_check.show(ui, verification_area, &self.session, board, selection, self.preferences.units)
                 {
                     self.views.active.board.set_layer(&location.layer.to_string(), true, Some(true));
                     reference_focus = Some((self.views.active.id(), location.frame_bounds_nm(board)));
@@ -1971,20 +2438,22 @@ impl PcbApp {
             }
             #[cfg(not(target_arch = "wasm32"))]
             if self.views.active.board.compare.open {
-                compare_focus = self.compare_card(ui, drc_area).map(|bounds| (self.views.active.id(), bounds));
+                compare_focus = self.compare_card(ui, verification_area).map(|bounds| (self.views.active.id(), bounds));
                 covered.extend(self.views.active.board.compare.rect);
             }
 
             if self.views.active.board.voltage_drop.open {
                 // Keep the trial next to the board without covering Width, Layers or DRC.
-                let trial_area = workspace::catalog::uncovered(area, &covered);
+                let trial_area = crate::workspace_panels::verification_space(area, &covered).unwrap_or(area);
                 covered.push(self.voltage_drop_card(ui, trial_area, self.views.active.id()));
             }
         }
         #[cfg(not(target_arch = "wasm32"))]
         if self.views.active.is_simulation() {
             let mut simulation_area = area;
-            for obstacle in [self.browser.rect(), self.parts.rect(), properties_rect, filters_rect] {
+            let properties_rect = cards[crate::workspace_panels::PROPERTIES];
+            let (nets, comments) = (cards[crate::workspace_panels::NETS], cards[crate::workspace_panels::COMMENTS]);
+            for obstacle in [self.browser.rect(), self.parts.rect(), properties_rect, nets, comments, filters_rect] {
                 if obstacle.is_positive() && obstacle.left() < area.left() + (area.width() * 0.4).min(270.0) {
                     simulation_area.min.y = simulation_area.top().max(obstacle.bottom());
                 }
@@ -1998,6 +2467,30 @@ impl PcbApp {
                 simulation_area = Rect::from_min_max(egui::pos2(beside.min(area.right()), area.top()), area.max);
             }
             covered.push(self.simulation_controls(ui, simulation_area));
+        }
+        if project_focus {
+            crate::workspace_panels::insert_card(ui, area, &mut self.views.active.panels, &cards, catalog);
+            let parts = if board { Rect::NOTHING } else { self.parts.rect() };
+            let reserved = std::iter::once(assistant).chain(covered[reserved_start..].iter().copied());
+            for (i, panel) in self.views.active.panels.iter_mut().enumerate() {
+                let others = cards.iter().enumerate().filter(|(j, _)| *j != i).map(|(_, r)| *r).chain([parts]).chain(reserved.clone());
+                panel.settle_drop(area, cards[i], others);
+            }
+            if !board {
+                self.parts.settle_drop(area, cards.iter().copied().chain(reserved));
+            }
+        }
+        // Floating cards still block canvas input and Fit, but never anchor canvas controls.
+        let mut docked = crate::workspace_panels::docked_cards(&slot_panels, &cards).to_vec();
+        docked.extend(docked_tree);
+        if let Some((_, rect)) = catalog {
+            docked.push(rect);
+        }
+        if board
+            && self.views.active.board.drc.panel.position() != pcbcraft_chrome::workspace::panels::Position::Floating
+            && self.views.active.board.drc.rect.is_positive()
+        {
+            docked.push(self.views.active.board.drc.rect);
         }
         let mut previous_render_cards = None;
         if let Some(host) = self.views.hosts.get_mut(&self.views.host) {
@@ -2095,7 +2588,6 @@ impl PcbApp {
                 // Workspace painters may fill their maximum rectangle. Keep the shared
                 // pane header outside their clip, including Library and definition panes.
                 ui.set_clip_rect(ui.clip_rect().intersect(ui.available_rect_before_wrap()));
-                #[cfg(not(target_arch = "wasm32"))]
                 if self.views.view(id).is_some_and(|view| view.render.is_some()) {
                     self.render_pane(ui, id, (!focused_pane).then_some(area), &covered);
                     return;
@@ -2121,13 +2613,13 @@ impl PcbApp {
                     return;
                 }
                 let canvas = ui.available_rect_before_wrap();
-                // A sheet or board gets the navigation bar, centred clear of the floating cards. It
+                // A sheet or board gets the navigation bar, centred between docked cards. It
                 // counts as a card itself, so Fit and Zoom to selection frame above it.
                 let navigation = self
                     .views
                     .view(id)
                     .is_some_and(|view| view.workspace == Workspace::Schematic || view.board.target.is_some())
-                    .then(|| pcbcraft_chrome::canvas_navigation::layout(workspace::catalog::uncovered(canvas, &covered), true));
+                    .then(|| pcbcraft_chrome::canvas_navigation::layout(workspace::catalog::uncovered(canvas, &docked), true));
                 let covered = [covered.as_slice(), &[navigation.as_ref().map_or(Rect::NOTHING, |bar| bar.rect)]].concat();
                 let uncovered = workspace::catalog::uncovered(canvas, &covered);
                 if let Some(view) = self.views.view_mut(id) {
@@ -2140,7 +2632,31 @@ impl PcbApp {
                         if invalidated {
                             view.cancel_board_pending_frame();
                         }
+                        let drc = &mut view.board.drc;
+                        // Match Camera::set_uncovered: a stationary floating card can leave the same
+                        // clear strip on screen while a resize moves the canvas projection origin.
+                        let relative = uncovered.translate(-canvas.center().to_vec2());
+                        let changed = drc.uncovered.replace(relative).is_some_and(|old| old != relative);
+                        // A queued Fit or center takes precedence over automatic DRC framing.
+                        let pending = view.camera.navigation_pending();
                         let settled = view.camera.set_uncovered(canvas, uncovered);
+                        // Reframe only when layout changes; ordinary pan and zoom stay under user control.
+                        if changed
+                            && !fold_relayout
+                            && !pending
+                            && uncovered.is_positive()
+                            && let Some(index) = drc.focused()
+                            && let Some(target) = view.board.target
+                            && let Some(items) = drc.finding_items(&self.session, target, index)
+                            && let Some(board) = self.session.project().and_then(|p| p.board_view(target))
+                        {
+                            let bounds = view.camera.board_finding_bounds(board, items);
+                            if bounds.is_finite() {
+                                view.camera.frame_bounds(bounds);
+                            } else if let Some((at, _)) = drc.markers(Some(target), &self.session).into_iter().find(|(_, focus)| *focus) {
+                                view.camera.center_on(at);
+                            }
+                        }
                         let cleared = !view.camera.has_pending_frame() && view.board.drc.clear_deferred_frame_hint();
                         if invalidated || settled || cleared {
                             ui.ctx().request_repaint();
@@ -2158,11 +2674,14 @@ impl PcbApp {
                         view.camera.frame_bounds(bounds);
                     }
                     #[cfg(not(target_arch = "wasm32"))]
+                    // Selecting a change expands its details on the next frame. Keep the
+                    // object centered as the card and uncovered canvas settle.
                     if let Some((owner, bounds)) = compare_focus
                         && owner == id
                         && let Some(view) = self.views.view_mut(id)
+                        && view.camera.request_frame(bounds)
                     {
-                        view.camera.frame_bounds(bounds);
+                        ui.ctx().request_repaint();
                     }
                     self.board_pane(ui, id);
                 } else if self.views.active.id() == id {
@@ -2222,6 +2741,7 @@ impl PcbApp {
                                     ui,
                                     &project,
                                     &sources,
+                                    &view.schematic.variant_preview,
                                     self.session.revision(),
                                     view.id(),
                                     &mut view.camera,
@@ -2232,7 +2752,6 @@ impl PcbApp {
                                     view.schematic.selected_leg.as_ref(),
                                     view.schematic.whole_wire_drag,
                                     view.schematic.selected_hierarchy,
-                                    view.schematic.selected_bus,
                                     &highlight,
                                     net.as_deref(),
                                     &view.inspection,
@@ -2240,6 +2759,8 @@ impl PcbApp {
                                     view.filters,
                                     false,
                                     navigation_enabled,
+                                    &mut view.nav_toggle,
+                                    false,
                                     navigation,
                                     self.preferences.schematic_display(),
                                     self.preferences.auto_heal_wires,
@@ -2250,6 +2771,8 @@ impl PcbApp {
                                     None,
                                     &self.keymap,
                                     None,
+                                    false,
+                                    &Default::default(),
                                 );
                                 #[cfg(not(target_arch = "wasm32"))]
                                 if let Some(flow) = &view.simulation {
@@ -2259,6 +2782,14 @@ impl PcbApp {
                         });
                     });
                 }
+                self.comment_markers(ui, id);
+                if let Some(view) = self.views.view(id)
+                    && view.workspace == Workspace::Schematic
+                    && !view.schematic.variant_preview.is_empty()
+                    && let Some(project) = view.snapshot(&self.session)
+                {
+                    schematic_canvas::variant_preview::paint(ui, canvas, uncovered, &project, &view.camera, &view.schematic.variant_preview);
+                }
                 if let Some(bar) = &navigation
                     && let Some(view) = self.views.view(id)
                 {
@@ -2267,6 +2798,7 @@ impl PcbApp {
                     if let Some(command) = pane_navigation(ui, self.navigation_blocked(), id, bar, &name, view.any_selected(), sheet) {
                         self.navigate_view(ui.ctx(), id, command);
                     }
+                    self.note_navigation_bar(bar.rect);
                 }
                 // The boardless introduction supplies its own context and occupies the canvas;
                 // an overlaid breadcrumb would collide with its scrollable content in short panes.
@@ -2275,38 +2807,21 @@ impl PcbApp {
                     && !empty_board
                     && let Some(path) = self.views.active.sheet_path(&self.session)
                 {
-                    let count = if self.views.active.workspace == Workspace::Board {
-                        format!(
-                            "{} footprints",
-                            self.session
-                                .project()
-                                .and_then(|project| project.board_view(self.views.active.board.target?))
-                                .map_or(0, |board| board.footprint_ids().len())
-                        )
+                    let [left, right] = crate::workspace_panels::heading_edges(&slot_panels, &cards, catalog);
+                    if self.views.active.workspace == Workspace::Board {
+                        // Properties shows the footprint count; the heading names the board only.
+                        let scheme = pcbcraft_chrome::canvas_scheme::active();
+                        workspace::canvas_heading(ui.painter(), canvas, left, right, &path, "", [scheme.text; 2], Some(scheme.background));
                     } else {
-                        self.session.project().map_or_else(String::new, |project| {
+                        let count = self.session.project().map_or_else(String::new, |project| {
                             let index = project
                                 .sheets()
                                 .position(|sheet| Some(DocumentTarget::Sheet(sheet.target)) == self.views.active.target())
                                 .unwrap_or(0);
                             format!("{} / {}", index + 1, project.sheets().len())
-                        })
-                    };
-                    if self.views.active.workspace == Workspace::Board {
-                        let scheme = pcbcraft_chrome::canvas_scheme::active();
-                        workspace::canvas_heading(
-                            ui.painter(),
-                            canvas,
-                            covered[0],
-                            covered[2],
-                            &path,
-                            &count,
-                            [scheme.text; 2],
-                            Some(scheme.background),
-                        );
-                    } else {
+                        });
                         let backing = self.preferences.schematic_display().appearance.canvas;
-                        workspace::sheet_heading(ui.painter(), canvas, covered[0], &path, &count, backing);
+                        workspace::sheet_heading(ui.painter(), canvas, left, right, &path, &count, backing);
                     }
                 }
             });
@@ -2318,6 +2833,7 @@ impl PcbApp {
                 painter.set(slot, egui::Shape::Vec(self.view_background_shapes(&painter, id, area, text_area)));
             }
         }
+        self.apply_comment_action(ui.ctx());
         if let Some((painter, slot, ground)) = background {
             // Generate the focused grid only in the margins, gutters and header bands.
             let mut shapes = Vec::new();
@@ -2331,26 +2847,26 @@ impl PcbApp {
             ui.ctx().request_repaint();
         }
         self.sync_library_focus();
-        if !self.views.pending_reveal.is_empty() {
+        if self.views.reveal_needs_repaint() {
             // A selection in the later-painted pane must wake the earlier target host.
             self.repaint_editors(ui.ctx());
         }
     }
 
-    /// Draw shared floating panels inside the host's header-free area. Return a Browser pick
-    /// with its originating view address so centering can use that pane's actual uncovered canvas.
-    fn editor_panels(&mut self, ui: &mut Ui, area: Rect) -> Option<(crate::ViewInput, crate::project_browser::Action)> {
+    /// Keep Browser navigation attached to the originating sheet at either end of its dock.
+    fn schematic_browser(&mut self, ui: &mut Ui, area: Rect, browser_area: Rect) -> Option<(crate::ViewInput, crate::project_browser::Action)> {
         let source = self.views.active.input(&self.session)?;
-        let browser_area = self.parts.browser_area(area).intersect(area);
-        let browser_area =
-            if self.properties_open && !self.parts.open { pcbcraft_chrome::properties::browser_area(browser_area) } else { browser_area };
         let can_close_project = self.can_close_document();
+        let target = self.views.active.target()?;
+        let browser = &mut self.views.active.panels[crate::workspace_panels::BROWSER];
         let pick = self.browser.show(
             ui,
+            browser,
+            area,
             browser_area,
             &self.session,
             source.view(),
-            self.views.active.target()?,
+            target,
             &self.views.active.schematic.selection,
             &self.views.active.board.selection,
             self.views.active.filters,
@@ -2358,9 +2874,45 @@ impl PcbApp {
             &self.views.active.board.hidden_layers,
             can_close_project,
         );
+        pick.map(|action| (source, action))
+    }
+
+    /// Draw shared floating panels inside the host's header-free area. Return a Browser pick
+    /// with its originating view address so centering can use that pane's actual uncovered canvas.
+    fn editor_panels(&mut self, ui: &mut Ui, area: Rect, defer_browser: bool) -> Option<(crate::ViewInput, crate::project_browser::Action)> {
+        let source = self.views.active.input(&self.session)?;
+        use pcbcraft_chrome::workspace::panels::Position;
+        let side = self.views.active.panels[crate::workspace_panels::BROWSER].position();
+        let browser_area = if self.parts.dock_side() == Some(side) { self.parts.browser_area(area).intersect(area) } else { area };
+        let mut browser_area =
+            if self.properties_open && !self.parts.open { pcbcraft_chrome::properties::browser_area(browser_area) } else { browser_area };
+        use crate::workspace_panels::{COMMENTS, FILTERS, NETS, PROPERTIES};
+
+        let adjacent = [
+            (PROPERTIES, self.properties_open),
+            (COMMENTS, self.comments.open),
+            (NETS, self.net_inspector.open),
+            (FILTERS, self.views.active.filters_open),
+        ];
+        let shared = adjacent.iter().any(|&(i, open)| open && self.views.active.panels[i].position() == side);
+        if shared && side != pcbcraft_chrome::workspace::panels::Position::Floating {
+            browser_area.max.y = pcbcraft_chrome::board::browser_bottom(browser_area);
+        }
+        let pick = if defer_browser { None } else { self.schematic_browser(ui, area, browser_area).map(|(_, action)| action) };
         // Panels belong to individual hosts; apply personal criteria to each bound chooser.
         self.parts.set_filter(self.library_preferences.filter.clone());
-        let catalog_pick = self.parts.show(ui, area, self.browser.rect(), source, self.session.libraries(), self.session.project());
+        // Leave half the space below Browser for the inspectors sharing each dock.
+        let docks = [Position::Left, Position::Right].map(|edge| {
+            let mut slot = area;
+            if !defer_browser && side == edge && self.browser.rect().is_positive() {
+                slot.min.y = self.browser.rect().bottom();
+            }
+            if (defer_browser && side == edge) || adjacent.iter().any(|&(i, open)| open && self.views.active.panels[i].position() == edge) {
+                slot.max.y = slot.center().y;
+            }
+            slot
+        });
+        let catalog_pick = self.parts.show(ui, area, docks, source, self.session.libraries(), self.session.project());
         if let Some(filter) = self.parts.take_filter_edit() {
             self.library_preferences.filter = filter;
         }
@@ -2386,6 +2938,20 @@ impl PcbApp {
             }
         }
         pick.map(|pick| (source, pick))
+    }
+}
+
+/// The footprints on the board `target` that a selection in `source`, made in its `workspace`,
+/// corresponds to: a schematic selection's placed footprints on that board, or a board
+/// selection's footprints when it was made on that same board.
+fn footprints_on(source: &EditorView, workspace: Workspace, target: Option<BoardTarget>, session: &Session) -> BTreeSet<String> {
+    match workspace {
+        Workspace::Schematic => session
+            .project()
+            .and_then(|p| p.board_view(target?))
+            .map_or_else(Default::default, |board| board.footprints_for_selection(&source.schematic.selection)),
+        Workspace::Board if target == source.board.target => source.board.probe_footprints(),
+        Workspace::Board => Default::default(),
     }
 }
 
@@ -2465,7 +3031,7 @@ mod tests {
         views.switch_workspace(pcb, Workspace::Board, &session);
         for (name, items, expected) in cases {
             let (parts, footprints) = EditorViews::resolve_drc_items(&items, board_view);
-            views.show_report_probe(pcb, board, &parts, footprints, board_view, &session, true);
+            views.show_report_probe(pcb, board, &parts, footprints, board_view, &session, None);
             let expected_symbols: BTreeSet<_> = expected.iter().map(|&i| symbols[i].clone()).collect();
             let expected_placements: BTreeSet<_> = expected.iter().map(|&i| ids[i].clone()).collect();
             assert_eq!(views.schematic_paint_highlight(schematic, &session).symbols, expected_symbols, "{name}");
@@ -2510,7 +3076,7 @@ mod tests {
         let peer = views.open_beside(schematic).unwrap();
         let pcb = views.open_beside(peer).unwrap();
         views.switch_workspace(pcb, Workspace::Board, &session);
-        views.probe_update_parts(schematic, board, &part_numbers, &session);
+        views.probe_update_parts(schematic, board, &part_numbers, &part_numbers, &session);
         let report = views.report_probe.as_ref().unwrap();
         assert_eq!(report.symbols_visited, UNITS);
         let (_, symbol_set) = &report.schematic[&project.sheet_target()];
@@ -2524,5 +3090,106 @@ mod tests {
             let PaintHighlight::Shared(highlight) = views.board_paint_highlight(pcb, &session) else { panic!("must reuse report placements") };
             assert!(Arc::ptr_eq(&highlight, &report.footprints));
         }
+    }
+
+    /// Filtering out the focused DRC finding so another finding moves into row 0 without editing
+    /// the board must clear the linked pane's stale highlight until the new finding is probed.
+    #[test]
+    fn drc_report_replacement_clears_stale_linked_pane_highlight_at_same_index() {
+        let mut session = Session::default();
+        session.apply("project.new", &json!({"create_board":true})).unwrap();
+        // Place R1 outside the board outline (OutsideBoard) and R2/R3 overlapping inside
+        // (CourtyardOverlap) so filtering between the two kinds moves a different finding into row 0.
+        let mut symbols = Vec::new();
+        for (sym_x, fp_x, fp_y) in [(0, -50_000_000, 20_000_000), (15_000_000, 15_000_000, 20_000_000), (30_000_000, 16_950_000, 20_000_000)] {
+            let revision = session.revision();
+            session.apply(pcbcraft_engine::PLACE_RESISTOR, &json!({"x_nm":sym_x,"y_nm":0,"expected_revision":revision})).unwrap();
+            let symbol = session.project().unwrap().symbols().last().unwrap().id();
+            let revision = session.revision();
+            let params = json!({
+                "symbol": symbol,
+                "definition": "resistor-0402",
+                "mapping": {"1": "2", "2": "1"},
+                "x_nm": fp_x,
+                "y_nm": fp_y,
+                "expected_revision": revision,
+            });
+            session.apply(pcbcraft_engine::PLACE_FOOTPRINT, &params).unwrap();
+            symbols.push(symbol);
+        }
+        let revision = session.revision();
+        session
+            .apply(
+                pcbcraft_engine::INITIALIZE_BOARD_SETUP,
+                &json!({"copper_layers":2,"resolve_existing_footprints":true,"expected_revision":revision}),
+            )
+            .unwrap();
+        let revision = session.revision();
+        session.apply(pcbcraft_engine::board::update::INITIALIZE_BASELINE, &json!({"expected_revision":revision})).unwrap();
+        let outline = session
+            .project()
+            .unwrap()
+            .boards()
+            .next()
+            .unwrap()
+            .layers()
+            .into_iter()
+            .find(|layer| layer.purpose == pcbcraft_engine::board::setup::LayerPurpose::Outline)
+            .unwrap()
+            .id;
+        let points =
+            [(0, 0), (40, 0), (40, 40), (0, 40)].map(|(x, y)| pcbcraft_engine::schematic::Point { x_nm: x * 1_000_000, y_nm: y * 1_000_000 });
+        let revision = session.revision();
+        session.apply(pcbcraft_engine::ADD_DRAWING, &json!({"layer":outline,"points":points,"closed":true,"expected_revision":revision})).unwrap();
+
+        let board = session.project().unwrap().board_target().unwrap();
+        let footprints: Vec<_> = session.project().unwrap().board_view(board).unwrap().footprint_ids().collect();
+        assert_eq!(footprints.len(), 3);
+
+        let mut views = EditorViews::default();
+        views.bind_opened_project(&session);
+        let schematic = views.active.id();
+        let pcb = views.open_beside(schematic).unwrap();
+        views.switch_workspace(pcb, Workspace::Board, &session);
+
+        // Run unfiltered DRC on the board pane and wait for completion.
+        let run_and_poll = |views: &mut EditorViews, session: &Session| {
+            let started = std::time::Instant::now();
+            while views.view_mut(pcb).unwrap().board.drc.poll(session, Some(board)) {
+                assert!(started.elapsed() < std::time::Duration::from_secs(10), "DRC did not finish");
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        };
+        views.view_mut(pcb).unwrap().board.drc.run(&session, board).unwrap();
+        run_and_poll(&mut views, &session);
+
+        // Unfiltered row 0 is R1's OutsideBoard finding; probe it and check linked highlights.
+        let first_report = views.view(pcb).unwrap().board.drc.report().unwrap();
+        assert_eq!(first_report.violations[0].kind, pcbcraft_engine::board::drc::Kind::OutsideBoard);
+        views.probe_drc_finding(pcb, board, 0, &session);
+        assert_eq!(views.schematic_paint_highlight(schematic, &session).symbols, BTreeSet::from([symbols[0].clone()]));
+        assert_eq!(views.board_paint_highlight(pcb, &session).clone(), BTreeSet::from([footprints[0].clone()]));
+
+        // Filter to CourtyardOverlap so R2/R3 becomes row 0 without editing the board.
+        let mut filter = pcbcraft_engine::board::drc::Filter::default();
+        filter.kinds.insert(pcbcraft_engine::board::drc::Kind::CourtyardOverlap);
+        let rev_before = session.revision();
+        views.view_mut(pcb).unwrap().board.drc.run_filtered(&session, board, filter).unwrap();
+        run_and_poll(&mut views, &session);
+        assert_eq!(session.revision(), rev_before, "filtering must not edit the board");
+
+        let second_report = views.view(pcb).unwrap().board.drc.report().unwrap();
+        assert_eq!(second_report.violations[0].kind, pcbcraft_engine::board::drc::Kind::CourtyardOverlap);
+
+        // Before probing the new row 0, the linked pane must no longer keep R1's stale highlight.
+        assert!(views.schematic_paint_highlight(schematic, &session).symbols.is_empty());
+        assert!(views.board_paint_highlight(pcb, &session).is_empty());
+        assert!(views.drop_stale_report_probe(&session));
+        assert!(views.report_probe.is_none());
+
+        // Probing the new row 0 binds the linked pane to R2/R3.
+        views.probe_drc_finding(pcb, board, 0, &session);
+        assert_eq!(views.schematic_paint_highlight(schematic, &session).symbols, BTreeSet::from([symbols[1].clone(), symbols[2].clone()]));
+        assert_eq!(views.board_paint_highlight(pcb, &session).clone(), BTreeSet::from([footprints[1].clone(), footprints[2].clone()]));
     }
 }

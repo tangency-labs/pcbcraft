@@ -6,11 +6,10 @@ optional self-contained stackups with pinned material definitions. Optional fabr
 tier metadata are descriptive only; identity comes from `(id, revision)`, never from a manufacturer
 name or a file path.
 
-This document defines the portable profile schema (`pcbcraft-fabrication-profile/1`), validation
-rules, canonical JSON import/export (`pcbcraft_engine::board::fabrication_profile::FabricationProfile`),
-project-level immutable pinning (`pcbcraft-project/79`) and single-board profile pinning
-(`pcbcraft-board/94`). Rule-floor resolution, re-pin rule diff previews and DRC rule attribution belong to
-later slices. A board can be [checked against a profile](../manufacturing/fabrication-profile-check.md); see the
+This slice defines the portable document schema, validation rules and canonical JSON import/export
+(`pcbcraft_engine::board::fabrication_profile::FabricationProfile`). A board can be
+[checked against a profile](../manufacturing/fabrication-profile-check.md). Project attachment, board
+adoption and rule-floor resolution belong to later slices; see the
 [PCB representation design](../design/pcb-representation.md#project-settings-and-fabrication-profiles).
 
 ## Canonical units and strict decoding
@@ -108,21 +107,3 @@ later slices. A board can be [checked against a profile](../manufacturing/fabric
   unique `name`, optional `min_finished_thickness_nm`/`max_finished_thickness_nm` bounds and an
   embedded `BoardSetup` whose materials are pinned inside the profile. When the embedded stackup
   declares `finished_thickness_nm`, it must lie within any declared offered thickness bounds.
-
-## Project pinning and board adoption
-
-- `pcb.set_fabrication_profile` pins immutable `pcbcraft-fabrication-profile/1` revisions into the
-  project catalog (`project.fabrication_profiles`) or retires a profile identity (`content: null`)
-  without invalidating any board's active pin. The catalog enforces at most `64` distinct profile
-  identities (`MAX_PROFILES`), `64` retained revisions (`MAX_REVISIONS`) and `8 MiB` of combined
-  canonical JSON (`MAX_CATALOG_BYTES`), in addition to the `16 MiB` native document limit.
-- `pcb.pin_fabrication_profile` pins one exact `(profile, revision)` from the project catalog on
-  the addressed board (or clears the pin with `pin: null`) in a single command and undo step. An
-  optional `digest` field verifies the 64-character lowercase SHA-256 of the pinned revision's
-  canonical JSON export. The board stores `{profile, revision, digest}` (`Adoption`), never mutates
-  design rules, copper geometry, materials or output recipes, and never silently floats to a newer
-  revision.
-- Saving a project with a nonempty `fabrication_profiles` catalog writes `pcbcraft-project/79`,
-  and saving a board with a pinned `fabrication_profile` writes `pcbcraft-board/94`. Projects and
-  boards that do not use fabrication profiles continue writing their existing formats byte-identically.
-  On open, the loader verifies every active head, board pin reference and canonical SHA-256 digest.

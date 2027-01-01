@@ -1,5 +1,5 @@
 //! View-local input for outline dimension labels. A draft never owns accepted geometry.
-use super::{layout, sketch};
+use super::{layout, layout_curved, sketch};
 use crate::{board_canvas::Interaction, board_drawing::Command, canvas_camera::Camera, editor_view::ViewInput, path_edit::Handle};
 use egui::{Key, Rect, Response, Ui, vec2};
 use pcbcraft_chrome::{
@@ -107,8 +107,11 @@ impl Editor {
         self.picked = self.picked.filter(|(s, _)| Some(*s) == source);
         let handle = dragging.or_else(|| self.picked.map(|(_, h)| h));
         let edge = if let Some(Handle::Edge(i)) = handle { Some(i) } else { None };
-        let placed =
-            if drawing.closed && drawing.arcs.is_empty() { layout(&drawing.points, edge, unit, screen, measure) } else { Default::default() };
+        let placed = match (drawing.closed, drawing.arcs.is_empty()) {
+            (false, _) => Default::default(),
+            (true, true) => layout(&drawing.points, edge, unit, screen, measure),
+            (true, false) => layout_curved(drawing, unit, screen, measure),
+        };
         let mut targets = Vec::new();
         let mut add = |field, a, b, chip: Rect, text: String| {
             let frame = sketch::linear(a, b);
@@ -197,6 +200,8 @@ impl Editor {
                 return;
             }
             if !drawing.arcs.is_empty() {
+                // Nothing is edited beside this vertex, so the size labels take clicks again.
+                self.picked = None;
                 self.draft = None;
                 return;
             }
@@ -267,9 +272,13 @@ impl Draft {
         let anchor = Anchor::Start;
         let (edit, mut params) = match self.field {
             Field::Fillet(i) => return super::solver::fillet(view, drawing, i, value).map(Preview::Shape),
-            Field::Length | Field::Radius => return super::solver::resize(drawing, 0, value).map(Preview::Shape),
-            Field::Edge(i) if !drawing.closed => return super::solver::resize(drawing, i, value).map(Preview::Shape),
+            Field::Length | Field::Radius => return super::solver::resize(view, drawing, 0, value).map(Preview::Shape),
+            Field::Edge(i) if !drawing.closed => return super::solver::resize(view, drawing, i, value).map(Preview::Shape),
             Field::Diameter => return super::solver::circle(view, drawing, value).map(Preview::Shape),
+            Field::Width | Field::Height if !drawing.arcs.is_empty() => {
+                let axis = usize::from(self.field == Field::Height);
+                return view.preview_outline_size(drawing.id, axis, value, anchor).map(Preview::Shape).map_err(|e| e.to_string());
+            }
             Field::Width => (DimensionEdit::Width { size_nm: value, anchor }, json!({"value_nm":value})),
             Field::Height => (DimensionEdit::Height { size_nm: value, anchor }, json!({"value_nm":value})),
             Field::Edge(edge) => (DimensionEdit::EdgeLength { edge, length_nm: value, anchor }, json!({"edge":edge,"value_nm":value})),
@@ -310,10 +319,7 @@ impl Draft {
         automation::publish(&child, &response, format!("outline_input:{}:{}:{key}", self.source.view().0, self.drawing));
         if self.focus {
             self.focus = false;
-            response.request_focus();
-            let mut state = egui::TextEdit::load_state(ui.ctx(), response.id).unwrap_or_default();
-            state.cursor.set_char_range(Some(egui::text::CCursorRange::select_all_str(&self.text)));
-            state.store(ui.ctx(), response.id);
+            controls::focus_and_select_all(ui, &response, &self.text);
         }
         if response.has_focus() {
             ui.memory_mut(|m| {

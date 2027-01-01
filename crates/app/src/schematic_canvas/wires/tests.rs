@@ -2,6 +2,7 @@ mod attachment;
 mod detachment;
 mod healing;
 mod joining;
+mod landing;
 mod redraws;
 mod segments;
 mod snapping;
@@ -554,14 +555,14 @@ fn drag_preview_is_rebuilt_only_when_its_inputs_change() {
     let key = |x| symbol_key(x, true);
     let build = || {
         builds.set(builds.get() + 1);
-        Some(pcbcraft_engine::Project::clone(&project))
+        Some(crate::schematic_canvas::landing::Candidate::plain(pcbcraft_engine::Project::clone(&project)))
     };
 
     let first = cache.get(&project, revision, key(1), build).unwrap();
     let again = cache.get(&project, revision, key(1), build).unwrap();
     assert_eq!(builds.get(), 1, "the same snapped inputs must reuse the candidate");
     assert_eq!(cache.hits(), 1);
-    assert!(std::ptr::eq(first.wires(), again.wires()));
+    assert!(std::ptr::eq(first.project.wires(), again.project.wires()));
 
     cache.get(&project, revision, key(2), build);
     assert_eq!(builds.get(), 2, "a new snapped position builds a new candidate");
@@ -844,6 +845,30 @@ fn saved_wire_width_scales_with_zoom_and_selection_has_no_white_outline() {
         }
     }
     assert_eq!(h.state().session.inspect()["project"], before);
+}
+
+/// A component pin contributes one connection, so the second wire adds exactly one dot.
+#[test]
+fn junction_dot_at_pin_needs_two_wires() {
+    let ink = egui::Color32::from_rgb(40, 180, 110);
+    let mut h = styled_harness_with(ink);
+    let project = h.state().session.project().unwrap();
+    let pin = project.wires()[0].endpoints()[0];
+    let at = project.endpoint_position(pin).unwrap();
+    let dots = |h: &Harness<'_, PcbApp>| {
+        let center = screen(h, at);
+        h.output().shapes.iter().filter(|shape| matches!(&shape.shape, egui::Shape::Circle(dot) if dot.center == center && dot.fill == ink)).count()
+    };
+    assert_eq!(dots(&h), 0);
+    let session = &mut h.state_mut().session;
+    session
+        .apply(
+            DRAW_WIRE,
+            &json!({"from":pin.inspect(),"to":{"x_nm":at.x_nm,"y_nm":at.y_nm+6*GRID_NM},"bends":[],"expected_revision":session.revision()}),
+        )
+        .unwrap();
+    h.run();
+    assert_eq!(dots(&h), 1);
 }
 
 /// A connected T stays visible in proportion to its wire, including a wide styled net.
@@ -1206,4 +1231,37 @@ fn wire_click_takes_precedence_over_a_symbol_body_box() {
     }
     assert!(h.state().views.active.schematic.selection.single_symbol().is_some());
     assert_eq!(h.state().session.inspect()["project"], before);
+}
+
+#[test]
+fn hatched_routes_keep_contrast_on_uniform_canvas_and_custom_paper() {
+    use pcbcraft_chrome::paper::Appearance;
+    let ctx = egui::Context::default();
+    pcbcraft_chrome::install(&ctx);
+    let dark = pcbcraft_chrome::Tokens::dark().canvas;
+    let custom = egui::Color32::from_rgb(38, 42, 50);
+    for (color, paper) in [(dark, None), (custom, Some(custom))] {
+        let surface = Appearance { canvas: dark, surround: egui::Color32::WHITE, paper };
+        for width in [1.5, 4.5] {
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                super::hatched_route(ui.painter(), &[egui::pos2(40., 40.), egui::pos2(220., 40.)], egui::Stroke::new(width, color), surface);
+            });
+            output.textures_delta.clear();
+            let contrast = output.shapes.iter().any(|s| match &s.shape {
+                egui::Shape::Path(path) => path.stroke.width > width && matches!(path.stroke.color, egui::epaint::ColorMode::Solid(c) if c != color),
+                _ => false,
+            });
+            let hatches = output
+                .shapes
+                .iter()
+                .filter(|s| match &s.shape {
+                    egui::Shape::LineSegment { stroke, .. } => {
+                        stroke.color == color && (stroke.width - pcbcraft_chrome::preview_style::HATCH_STROKE_WIDTH).abs() < 0.01
+                    }
+                    _ => false,
+                })
+                .count();
+            assert!(contrast && hatches > 1, "{color:?} width {width}: contrast={contrast}, hatches={hatches}");
+        }
+    }
 }

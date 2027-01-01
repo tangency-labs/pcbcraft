@@ -101,6 +101,11 @@ impl Variant {
         self.choice(part).unwrap_or(!part.metadata.attributes.do_not_populate)
     }
 
+    /// Whether `part` is fitted in `variant`, or in Base when no variant is given.
+    pub(crate) fn fits(variant: Option<&Self>, part: &PartInstance) -> bool {
+        variant.map_or(!part.metadata.attributes.do_not_populate, |build| build.fitted(part))
+    }
+
     /// Component IDs of choices, overrides and substitutions whose part no longer exists in
     /// `project`, in ordinal order.
     pub fn stale(&self, project: &Project) -> Vec<String> {
@@ -157,6 +162,31 @@ impl Variant {
             override_into(&mut effective, part, key, value);
         }
         Ok(Cow::Owned(effective))
+    }
+
+    /// A stored value override of `part` as this build's BOM shows it: a quantity of the listed
+    /// selection (the substitute, else Base's) in its display form, any other text as stored.
+    /// Reads the selection only, so a table can call it for every cell it draws.
+    pub(crate) fn shown_value<'v>(&self, part: &PartInstance, value: &'v str) -> Cow<'v, str> {
+        let selection = self.substitutions.get(&part.ordinal).or(part.part.as_ref());
+        selection.and_then(|selection| selection.display_primary_input(value)).map_or(Cow::Borrowed(value), Cow::Owned)
+    }
+
+    /// `project` with every part as this build lists it ([`Self::effective`]), so that text which
+    /// refers to a part, such as `${VALUE}` or `${R1:VALUE}`, resolves to this build's values.
+    /// Only the part table differs; the authored project is not changed. The copy shares the
+    /// project's derived caches, which is sound because a build keeps every reference, terminal
+    /// and pad of Base; use it to resolve text, not to edit. A variant without overrides or
+    /// substitutions returns a plain copy.
+    ///
+    /// :raises: as [`Self::effective`], for the first part that cannot be listed.
+    pub(crate) fn applied(&self, project: &Project) -> Result<Project, String> {
+        if self.overrides.is_empty() && self.substitutions.is_empty() {
+            return Ok(project.clone());
+        }
+        let components =
+            project.components.iter().map(|(id, part)| Ok((*id, self.effective(part)?.into_owned()))).collect::<Result<BTreeMap<_, _>, String>>()?;
+        Ok(Project { components: Arc::new(components), ..project.clone() })
     }
 
     /// The native document: the header, then one choice per line in component order, so a
@@ -308,7 +338,7 @@ impl Variant {
 /// example a new custom field past the 64-field limit once the removed fields are gone, or a
 /// value field validation refuses), so the substitution is refused rather than listed without
 /// that field.
-fn substitute_into(part: &mut PartInstance, substitute: &Selection) -> Result<(), String> {
+pub(crate) fn substitute_into(part: &mut PartInstance, substitute: &Selection) -> Result<(), String> {
     part.alternates.clear();
     let record = substitute.manufacturer.as_ref();
     let ordering = [("manufacturer", record.map(|record| &record.manufacturer)), ("manufacturer_part_number", record.map(|record| &record.mpn))];
@@ -439,41 +469,11 @@ fn base_package(project: &Project, assignments: &BTreeMap<u64, Assignment>, part
     })
 }
 
-/// The first way `substitute` differs from the Base part's accepted package (see
-/// [`base_package`]; `assignments` are the project's effective package choices), checked in
-/// order: the package (its footprint key, then its footprint content, which must equal the
-/// footprint pinned in the project), the terminal functions (each terminal's name and electrical
-/// type, and the alternate function selected on the Base part, which the substitute must declare
-/// with the same type), then the terminal-to-pad map and unconnected pads. None means
-/// mapping-compatible; electrical suitability is not checked.
-pub(crate) fn mismatch(project: &Project, assignments: &BTreeMap<u64, Assignment>, part: &PartInstance, substitute: &Selection) -> Option<String> {
-    let accepted = match base_package(project, assignments, part) {
-        Ok(accepted) => accepted,
-        Err(reason) => return Some(reason),
-    };
+/// The first way `substitute`'s symbol terminals differ from `part`'s live terminals: each
+/// terminal's name and electrical type, and any alternate function selected on `part`, which the
+/// substitute must declare with the same electrical type.
+pub(crate) fn terminal_mismatch(project: &Project, part: &PartInstance, substitute: &Selection) -> Option<String> {
     let choices = project.pin_functions.owner(part.ordinal);
-    let Some(id) = &substitute.package else { return Some("package: the substitute names no package".into()) };
-    let Some(package) = substitute.resolved.definition.packages.get(id) else {
-        return Some(format!("package: the substitute has no package {id}"));
-    };
-    let footprint = &package.footprint;
-    if (footprint.library.as_str(), footprint.id.as_str(), footprint.revision)
-        != (accepted.library.as_str(), accepted.definition.as_str(), accepted.definition_revision)
-    {
-        return Some(format!(
-            "package: the substitute's package {id} uses footprint {}/{} revision {}, Base uses {}/{} revision {}",
-            footprint.library, footprint.id, footprint.revision, accepted.library, accepted.definition, accepted.definition_revision
-        ));
-    }
-    // The same key can resolve to other content (a library source removed and added again), so
-    // the substitute's footprint must equal the one the project pinned and the board uses.
-    let pinned = project.assignment_definition(&accepted.key());
-    if pinned.is_none() || substitute.resolved.footprints.get(id) != pinned {
-        return Some(format!(
-            "package: the substitute's footprint {}/{} revision {} differs in content from the footprint pinned in this project",
-            footprint.library, footprint.id, footprint.revision
-        ));
-    }
     let symbol = match substitute.resolved.schematic_symbol() {
         Ok(symbol) => symbol,
         Err(error) => return Some(format!("terminal function: {error}")),
@@ -525,6 +525,46 @@ pub(crate) fn mismatch(project: &Project, assignments: &BTreeMap<u64, Assignment
     }
     if let Some(extra) = symbol.pins.iter().find(|pin| !part.definition.pins.iter().any(|base| base.number == pin.number)) {
         return Some(format!("terminal function: the substitute adds terminal {} ({})", extra.number, extra.electrical_type.as_str()));
+    }
+    None
+}
+
+/// The first way `substitute` differs from the Base part's accepted package (see
+/// [`base_package`]; `assignments` are the project's effective package choices), checked in
+/// order: the package (its footprint key, then its footprint content, which must equal the
+/// footprint pinned in the project), the terminal functions (each terminal's name and electrical
+/// type, and the alternate function selected on the Base part, which the substitute must declare
+/// with the same type), then the terminal-to-pad map and unconnected pads. None means
+/// mapping-compatible; electrical suitability is not checked.
+pub(crate) fn mismatch(project: &Project, assignments: &BTreeMap<u64, Assignment>, part: &PartInstance, substitute: &Selection) -> Option<String> {
+    let accepted = match base_package(project, assignments, part) {
+        Ok(accepted) => accepted,
+        Err(reason) => return Some(reason),
+    };
+    let Some(id) = &substitute.package else { return Some("package: the substitute names no package".into()) };
+    let Some(package) = substitute.resolved.definition.packages.get(id) else {
+        return Some(format!("package: the substitute has no package {id}"));
+    };
+    let footprint = &package.footprint;
+    if (footprint.library.as_str(), footprint.id.as_str(), footprint.revision)
+        != (accepted.library.as_str(), accepted.definition.as_str(), accepted.definition_revision)
+    {
+        return Some(format!(
+            "package: the substitute's package {id} uses footprint {}/{} revision {}, Base uses {}/{} revision {}",
+            footprint.library, footprint.id, footprint.revision, accepted.library, accepted.definition, accepted.definition_revision
+        ));
+    }
+    // The same key can resolve to other content (a library source removed and added again), so
+    // the substitute's footprint must equal the one the project pinned and the board uses.
+    let pinned = project.assignment_definition(&accepted.key());
+    if pinned.is_none() || substitute.resolved.footprints.get(id) != pinned {
+        return Some(format!(
+            "package: the substitute's footprint {}/{} revision {} differs in content from the footprint pinned in this project",
+            footprint.library, footprint.id, footprint.revision
+        ));
+    }
+    if let Some(reason) = terminal_mismatch(project, part, substitute) {
+        return Some(reason);
     }
     let terminals: BTreeSet<&str> = accepted.mapping.keys().chain(package.mapping.keys()).map(String::as_str).collect();
     for terminal in terminals {
@@ -603,12 +643,34 @@ impl Project {
         &self.assembly_variants
     }
 
-    /// The variant `params["variant"]` selects: none for an absent or null value (Base). An
-    /// unknown variant, one with stale entries, or one whose substitute no longer matches its
-    /// Base part's accepted package is refused.
+    /// Resolve a build for export by exact name or stable ID, applying the same stale-entry
+    /// and package compatibility checks as the assembly files.
+    ///
+    /// # Errors
+    /// Returns [`CommandError::InvalidParams`] for an unknown selector and
+    /// [`CommandError::Unavailable`] for a stale or incompatible build.
+    pub fn export_variant(&self, selector: &str) -> Result<&Variant, CommandError> {
+        let unknown = || CommandError::InvalidParams(format!("Unknown assembly variant: {selector:?}"));
+        let variant = self
+            .assembly_variants()
+            .iter()
+            .find(|variant| variant.name == selector)
+            .or_else(|| self.assembly_variants().iter().find(|variant| variant.id.to_string() == selector))
+            .ok_or_else(unknown)?;
+        self.usable_variant(variant.id)
+    }
+
+    /// The variant `params["variant"]` selects: none for an absent or null value (Base), else
+    /// the one [`Self::usable_variant`] returns.
     pub(crate) fn selected_variant(&self, params: &Value) -> Result<Option<&Variant>, CommandError> {
         let Some(value) = params.get("variant").filter(|value| !value.is_null()) else { return Ok(None) };
-        let id = variant_id(value)?;
+        self.usable_variant(variant_id(value)?).map(Some)
+    }
+
+    /// The variant `id` when its build can be listed and drawn. An unknown variant, one with
+    /// stale entries, or one whose substitute no longer matches its Base part's accepted package
+    /// is refused.
+    pub fn usable_variant(&self, id: Uuid) -> Result<&Variant, CommandError> {
         let variant = self.assembly_variants.iter().find(|variant| variant.id == id).ok_or_else(|| missing(id))?;
         let stale = variant.stale(self);
         if !stale.is_empty() {
@@ -676,7 +738,7 @@ impl Project {
                 )));
             }
         }
-        Ok(Some(variant))
+        Ok(variant)
     }
 }
 

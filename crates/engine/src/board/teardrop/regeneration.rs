@@ -353,7 +353,7 @@ impl Regeneration {
                 // authored pad clearance raises the requirement for that pad.
                 let spacing = self.geometry.spacing_memberships(obstacle.source);
                 let required_nm =
-                    self.rules.as_ref().map_or(probe.clearance, |rules| probe.clearance.max(rules.clearance(spacing))).max(item.local_clearance_nm);
+                    self.rules.as_ref().map_or(probe.clearance, |rules| rules.between(&probe.members, spacing)).max(item.local_clearance_nm);
                 let block = |rule| RuleBlock {
                     rule,
                     other_object: obstacle.added.map_or_else(|| item.name.clone(), |id| id.to_string()),
@@ -399,7 +399,7 @@ impl Regeneration {
                 | ShapeError::WidthLimit
                 | ShapeError::UnrepresentableContour,
             ) => (),
-            Err(error) => return Err(CommandError::InvalidParams(format!("invalid teardrop {}: {error:?}", intent.id))),
+            Err(error) => return Err(CommandError::InvalidParams(format!("invalid teardrop {}: {}", intent.id, super::reason_name(error)))),
         }
         Ok(())
     }
@@ -427,8 +427,11 @@ fn too_close(probe: &Contour, obstacle: &Contour, gap: f64, required_nm: i64) ->
 /// Report the stable blocking object without publishing any candidate copper.
 fn blocked(id: Uuid, block: RuleBlock) -> CommandError {
     CommandError::InvalidParams(format!(
-        "teardrop {id} blocked by {:?} at {} (gap {} nm; required {} nm)",
-        block.rule, block.other_object, block.actual_nm, block.required_nm
+        "teardrop {id} blocked by {} at {} (gap {} nm; required {} nm)",
+        super::reason_name(block.rule),
+        block.other_object,
+        block.actual_nm,
+        block.required_nm
     ))
 }
 

@@ -72,8 +72,10 @@ commands](../automation/board-commands.md#intentional-no-connect-targets)).
 including when MCP requests `inspect:false`; both commands use project-owned
 terminal or junction addresses. GUI and MCP share the same engine edits and
 check implementation. The check is also the first rule of the ERC rule registry:
-`schematic.run_erc` evaluates it unchanged, with the same finding keys, and
+`schematic.run_erc` evaluates it with the same finding keys, and
 `schematic.check_no_connects` evaluates only that rule with its original response.
+`schematic.run_erc` leaves out findings that an [ERC waiver](erc-waivers.md) accepts;
+`schematic.check_no_connects` ignores waivers and reports them.
 The second rule, `bus`, checks bus names and bus entries; see
 [bus wires and entries](net-labels.md#bus-wires-and-entries).
 
@@ -110,7 +112,9 @@ the session's ERC report, the same one MCP reads, and hides its rows once the
 schematic changes until it is rerun. It does not claim the complete type-conflict or
 power-driver checks tracked by #47, or incremental scheduling under #245/#243.
 Marking a wire end suppresses only that endpoint's `dangling_wire` warning;
-`no_connect_not_dangling` reports retained connected ends from older projects. Normal netlist inspection
+`no_connect_not_dangling` reports a marked end that is connected anyway: retained ends from older
+projects that gained another wire, and ends a label, power port or sheet pin sits exactly on.
+The canvas draws those marks in the conflict colour from the same decision. Normal netlist inspection
 and physical board DRC continue to describe the actual connectivity.
 There are at most 1,024 marker records per part and 4,096 per project. All
 transactions, including compound pastes, validate these limits before publication.

@@ -80,7 +80,7 @@ fn unconnected_findings_name_their_net() {
             .collect();
         terminals.sort();
         terminals.dedup();
-        assert_eq!(finding.nets, vec![ShortNet { net: line.net, name: name.clone(), terminals }]);
+        assert_eq!(finding.nets, vec![ShortNet { net: line.net, name: name.clone(), terminals, pads: Vec::new(), network: None }]);
         let shown = &json!(finding)["nets"][0];
         assert_eq!((shown["net"].as_u64(), shown["name"].as_str()), (Some(line.net as u64), Some(name.as_str())));
     }
@@ -128,6 +128,34 @@ fn unconnected_findings_name_legacy_nets_by_their_terminal() {
     assert_eq!(json!(job_report(&s)), json!(report));
 }
 
+/// Hatch lines narrower than the minimum track width, as import or a later rule change can
+/// leave them, are a track width finding on the zone; lines at the minimum pass.
+#[test]
+fn hatch_lines_below_the_minimum_track_width_are_reported() {
+    let mut s = routed_fixture();
+    outline(&mut s);
+    let front = copper_layers(&s)[0];
+    let pad = {
+        let line = view(&s).ratsnest().unwrap().lines[0].clone();
+        format!("{}:{}", line.from.footprint, line.from.pad.number.as_str())
+    };
+    let target = view(&s).net_class_target_for_copper(&pad).unwrap().unwrap();
+    let hatch = crate::board::zones::Hatch { line_width_nm: 200_000, gap_nm: 500_000, angle_mdeg: 0 };
+    let options = crate::board::zones::Options { hatch: Some(hatch), ..Default::default() };
+    let p = |x: i64, y: i64| json!({"x_nm":x,"y_nm":y});
+    s.apply(
+        crate::board::zones::ADD_ZONE,
+        &json!({"layer":front,"target":target,"points":[p(0,0),p(5_000_000,0),p(5_000_000,5_000_000),p(0,5_000_000)],"options":options,"expected_revision":s.revision()}),
+    )
+    .unwrap();
+    let zone = view(&s).zones()[0].id.to_string();
+    let on_zone = |report: &Report| report.violations.iter().filter(|v| v.kind == Kind::TrackWidth && v.items == [zone.clone()]).count();
+    assert_eq!(on_zone(&check(&s)), 0, "0.2 mm meets the 0.15 mm minimum");
+    let strict = view(&s).check_design(Rules { min_track_width_nm: 250_000, ..Rules::default() });
+    assert_eq!(on_zone(&strict), 1);
+    assert!(strict.violations.iter().any(|v| v.message.starts_with("Hatch lines are 0.200 mm wide")), "{:#?}", strict.violations);
+}
+
 /// A thin track through the 0.45 mm gap between two nets' lands is 0.175 mm from each, below a
 /// 0.2 mm clearance, so both pairs are reported; a 0.15 mm rule accepts it.
 #[test]
@@ -149,6 +177,362 @@ fn clearance_between_different_nets_is_measured_edge_to_edge() {
     let relaxed = view(&s).check_design(Rules { clearance_nm: 150_000, ..Rules::default() });
     assert_eq!(count(&relaxed, Kind::Clearance), 0);
     assert_eq!(count(&report, Kind::TrackWidth), 1, "0.1 mm is below the 0.15 mm minimum");
+}
+
+/// Two tracks between pairs of pads produce two matching and two other clearances,
+/// alongside width and unrouted findings. Both checker paths partition the same two rows.
+#[test]
+fn filtered_clearance_pages_match_across_reruns() {
+    let mut s = routed_fixture();
+    let label = s.project().unwrap().net_labels()[0].clone();
+    s.apply(
+        crate::net_labels::SET,
+        &json!({"id":label.object_id(),"name":"N1","style":"global","x_nm":label.at.x_nm,"y_nm":label.at.y_nm,"expected_revision":s.revision()}),
+    )
+    .unwrap();
+    super::short_tests::accept_update(&mut s);
+    outline(&mut s);
+    let front = copper_layers(&s)[0];
+    let centers: Vec<_> = view(&s)
+        .footprints()
+        .filter(|f| f.pads.iter().all(|p| p.net.is_some()) && f.pads[0].net != f.pads[1].net)
+        .map(|f| ((f.pads[0].center.x_nm + f.pads[1].center.x_nm) / 2, f.pads[0].center.y_nm))
+        .collect();
+    assert_eq!(centers.len(), 2);
+    for (x, y) in centers {
+        s.apply(ADD_TRACKS, &json!({"layer":front,"width_nm":100_000,"points":[{"x_nm":x,"y_nm":y - 2_000_000},{"x_nm":x,"y_nm":y + 2_000_000}],"expected_revision":s.revision()})).unwrap();
+    }
+    let run = |params: Value| {
+        let report = s.check_design(&params).unwrap();
+        let mut job = s.design_check_job(&params).unwrap();
+        assert!((0..100_000).any(|_| job.step(3)));
+        assert!(job.completed_source().is_none(), "a filtered total cannot certify a fabrication run");
+        assert_eq!(json!(job.take_report()), report);
+        report
+    };
+    assert_eq!(run(json!({"kinds":["clearance"]}))["total"], 4);
+    let filter = json!({"severities":["error"],"kinds":["clearance"],"nets":["N1"]});
+    let all = run(filter.clone());
+    super::finding_tests::validate_report(&all);
+    assert_eq!(all["filter"], filter);
+    assert_eq!(all["violations"][0]["rule_id"], "clearance_nm");
+    assert_eq!(all["violations"][0]["rule_source"], "sources");
+    let whole = s.check_design(&json!({})).unwrap();
+    assert_eq!(all["overall"]["total"], whole["total"]);
+    assert_eq!(all["overall"]["counts"], whole["counts"]);
+    assert_eq!(all["overall"]["passed"], false);
+    let hidden = run(json!({"severities":["warning"],"kinds":["clearance"],"nets":["N1"]}));
+    super::finding_tests::validate_report(&hidden);
+    assert_eq!(hidden["overall"], all["overall"]);
+    assert_eq!(hidden["total"], 0);
+    assert!(hidden["next"].is_null());
+    assert_eq!(all["counts"], json!({"clearance":2}));
+    assert_eq!(all["total"], 2);
+    assert_eq!(all["violations"].as_array().unwrap().len(), 2);
+    for _ in 0..2 {
+        let mut params = filter.clone();
+        params["limit"] = json!(1);
+        let first = run(params.clone());
+        assert_eq!(first["next_offset"], 1);
+        params["fingerprint"] = first["fingerprint"].clone();
+        params["after"] = first["next"].clone();
+        let last = run(params.clone());
+        assert_eq!(last["overall"], all["overall"]);
+        assert_eq!(last["total"], 2);
+        assert_eq!(last["stale"], false);
+        assert_eq!(last["offset"], 1);
+        assert!(last["next"].is_null());
+        assert_eq!(json!([first["violations"][0], last["violations"][0]]), all["violations"]);
+        params.as_object_mut().unwrap().remove("after");
+        params["offset"] = json!(1);
+        assert_eq!(run(params), last);
+    }
+    let empty = run(json!({"kinds":["clearance"],"nets":["n1"]}));
+    assert_eq!(empty["total"], 0);
+    assert_eq!(empty["violations"], json!([]));
+    assert_eq!(run(json!({"kinds":["clearance","short"],"nets":["missing","N1"]}))["violations"], all["violations"]);
+}
+
+/// A version mismatch must require a restart, even with no fingerprint. The bare v1
+/// parser must reject new cursors too, rather than treating a digest as an item name.
+#[test]
+fn design_check_cursor_versions_refuse_cross_engine_continuations() {
+    use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+    let mut s = routed_fixture();
+    let mut key = (Kind::Unconnected, 0, 0, vec![String::new()], 7);
+    let capacity = MAX_CURSOR_LEN / 4 * 3 - Cursor::payload(&key).unwrap().len();
+    for size in [1, capacity, capacity + 1] {
+        key.3[0] = "x".repeat(size);
+        let row = Violation {
+            origin: Origin::Standard,
+            kind: key.0,
+            message: String::new(),
+            at: Point { x_nm: 0, y_nm: 0 },
+            items: key.3.clone(),
+            clearance: None,
+            nets: vec![],
+            measure: None,
+        };
+        let cursor = Cursor::boundary(&key, &row);
+        assert_eq!(cursor.compact(), size > capacity);
+        let encoded = json!(cursor);
+        let text = encoded.as_str().unwrap();
+        assert!(text.len() <= MAX_CURSOR_LEN);
+        assert_eq!(Cursor::parse(text), Some(cursor));
+        let bytes = URL_SAFE_NO_PAD.decode(text).unwrap();
+        assert!(serde_json::from_slice::<Key>(&bytes).is_err(), "legacy parser accepted a v2 boundary");
+    }
+    key.3[0] = "footprint-1:1".to_owned();
+    for bytes in [serde_json::to_vec(&key).unwrap(), serde_json::to_vec(&(3, &key)).unwrap()] {
+        let params = json!({"after":URL_SAFE_NO_PAD.encode(bytes)});
+        assert!(matches!(s.execute(CHECK_DESIGN, &params), Err(CommandError::InvalidParams(_))));
+        assert!(matches!(s.design_check_job(&params), Err(CommandError::InvalidParams(_))));
+    }
+}
+
+/// Identical coordinates and a long common item prefix must not conflate
+/// two islands, nor two rows distinguished only by discovery order.
+#[test]
+fn compact_unconnected_boundaries_restore_item_and_ordinal_ties() {
+    let s = routed_fixture();
+    let board = view(&s);
+    let stream = |page| {
+        let mut found = Findings::new(page);
+        found.filter.get_or_insert_default().kinds.insert(Kind::Unconnected);
+        for (ordinal, suffix) in ["b", "a", "a", "c"].into_iter().enumerate() {
+            let mut items: Vec<_> = (0..400).map(|i| Uuid::from_u128(i).to_string()).collect();
+            items.push(suffix.into());
+            found.push(Violation {
+                origin: Origin::Standard,
+                kind: Kind::Unconnected,
+                message: ordinal.to_string(),
+                at: Point { x_nm: 0, y_nm: 0 },
+                items,
+                clearance: None,
+                nets: vec![],
+                measure: None,
+            });
+        }
+        found
+    };
+    let offset_page = stream(Page { offset: 1, ..Page::default() }).finish(board, board.effective_rules(), None);
+    assert_eq!(offset_page.tie_index(0), Some(1));
+    assert_eq!(offset_page.tie_index(1), Some(0));
+    let mut page = Page { limit: 1, ..Page::default() };
+    for (offset, expected) in [1, 2, 0, 3].into_iter().enumerate() {
+        let mut found = stream(page);
+        if offset > 0 {
+            assert!(found.listed.is_empty());
+            found = stream(found.replay().unwrap());
+        }
+        let report = found.finish(board, board.effective_rules(), None);
+        assert_eq!(report.offset, offset);
+        assert_eq!(report.tie_index(0), Some(usize::from(offset == 1)));
+        assert_eq!(report.violations[0].message, expected.to_string());
+        assert_eq!(report.next.is_none(), offset == 3);
+        page = report.next.map_or_else(Page::default, |next| Page::from_params(&json!({"limit":1,"after":next})).unwrap());
+    }
+}
+
+/// The short's UUIDs alone would overflow the wire limit. The continuation must
+/// recover its full key, not compare a digest or truncated prefix against item IDs.
+#[test]
+fn filtered_large_short_cursor_replays_in_command_and_job() {
+    use super::short_tests::{Bridge, bridged_split_with};
+    let s = bridged_split_with(Bridge::Track, |s, start| {
+        let layer = copper_layers(s)[0];
+        for chunk in 0..2 {
+            let points: Vec<_> = (0..=200)
+                .map(|i| {
+                    let step = chunk * 200 + i;
+                    Point { x_nm: start.x_nm + (step % 2) * 500_000, y_nm: start.y_nm + step * 500_000 }
+                })
+                .collect();
+            s.apply(ADD_TRACKS, &json!({"layer":layer,"width_nm":50_000,"points":points,"expected_revision":s.revision()})).unwrap();
+        }
+    });
+    let mut params = json!({"kinds":["short","track_width"],"min_track_width_nm":300_000});
+    let all = s.check_design(&params).unwrap();
+    let rows = all["violations"].as_array().unwrap();
+    assert_eq!(rows[0]["kind"], "short");
+    assert!(rows[0]["items"].as_array().unwrap().len() >= 400);
+    params["limit"] = json!(1);
+    let first = s.check_design(&params).unwrap();
+    assert!(first["next"].as_str().unwrap().len() <= MAX_CURSOR_LEN);
+    params["after"] = first["next"].clone();
+    params["limit"] = json!(MAX_LISTED);
+    let rest = s.check_design(&params).unwrap();
+    assert_eq!(rest["offset"], 1);
+    assert_eq!(rest["violations"], json!(&rows[1..]));
+    assert!(rest["next"].is_null());
+    let mut job = s.design_check_job(&params).unwrap();
+    while !job.step(4096) {}
+    assert_eq!(json!(job.take_report()), rest);
+}
+
+/// A width row names only a via-free track, but either accepted shorted membership matches.
+#[test]
+fn exact_net_matches_both_memberships_of_a_via_free_track() {
+    use super::short_tests::{Bridge, bridged_split};
+    let mut session = bridged_split(Bridge::Track);
+    let board = view(&session);
+    assert!(board.vias().is_empty());
+    assert_eq!(board.tracks().len(), 1);
+    let track = board.tracks()[0].id;
+    let revision = session.revision();
+    let short = session.check_design(&json!({"kinds":["short"]})).unwrap();
+    let names: BTreeSet<_> = short["violations"][0]["nets"].as_array().unwrap().iter().map(|n| n["name"].as_str().unwrap()).collect();
+    assert_eq!(names.len(), 2, "fixture must have two distinct accepted names");
+    let base = json!({"kinds":["track_width"],"min_track_width_nm":300_000});
+    let unfiltered = session.execute(CHECK_DESIGN, &base).unwrap();
+    let expected = &unfiltered["design_check"];
+    assert_eq!(expected["total"], 1);
+    assert_eq!(expected["violations"][0]["items"], json!([track]));
+    assert!(expected["violations"][0].get("nets").is_none());
+    for (name, total) in names.into_iter().map(|name| (name, 1)).chain([("THIS_NET_DOES_NOT_EXIST", 0)]) {
+        let mut params = base.clone();
+        params["nets"] = json!([name]);
+        let report = session.execute(CHECK_DESIGN, &params).unwrap();
+        assert_eq!(report["design_check"]["total"], total);
+        if total == 1 {
+            assert_eq!(report["design_check"]["violations"], expected["violations"]);
+        }
+        let mut job = session.design_check_job(&params).unwrap();
+        assert!((0..10_000).any(|_| job.step(1)));
+        assert_eq!(json!(job.take_report()), report["design_check"]);
+    }
+    assert_eq!(session.revision(), revision);
+}
+
+/// An explicitly unfilled zone on a board with a single active net.
+fn unfilled_zone(name: &str) -> Session {
+    use crate::board::{fill::UNFILL_ZONES, zones::ADD_ZONE};
+    let mut s = Session::default();
+    s.apply("project.new", &json!({"create_board":true})).unwrap();
+    s.apply(crate::INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":s.revision()})).unwrap();
+    s.apply(crate::net_labels::ADD, &json!({"name":name,"style":"local","x_nm":0,"y_nm":0,"expected_revision":s.revision()})).unwrap();
+    let nets = s.project().unwrap().inspect_net_registry().unwrap();
+    let target = &nets["nets"][0]["anchor"];
+    let layer = copper_layers(&s)[0];
+    let points = [[0, 0], [10_000_000, 0], [10_000_000, 10_000_000], [0, 10_000_000]].map(|[x_nm, y_nm]| Point { x_nm, y_nm });
+    s.apply(ADD_ZONE, &json!({"layer":layer,"target":{"kind":"derived","anchor":target},"points":points,"expected_revision":s.revision()})).unwrap();
+    s.execute(UNFILL_ZONES, &json!({})).unwrap();
+    s
+}
+
+/// Zone checks and width checks run in opposite orders in the two checkers. A mixed
+/// filtered page must still resume in either checker, regardless of the job's step budget.
+#[test]
+fn filtered_mixed_kind_cursors_cross_between_command_and_job() {
+    let mut s = unfilled_zone("ZoneNet");
+    let layer = copper_layers(&s)[0];
+    let points = [20_000_000, 25_000_000].map(|x_nm| Point { x_nm, y_nm: 0 });
+    s.apply(ADD_TRACKS, &json!({"layer":layer,"width_nm":50_000,"points":points,"expected_revision":s.revision()})).unwrap();
+    s.execute(crate::board::fill::UNFILL_ZONES, &json!({})).unwrap();
+    let job_report = |params: &Value, budget| {
+        let mut job = s.design_check_job(params).unwrap();
+        assert!((0..2000).any(|_| job.step(budget)));
+        json!(job.take_report().unwrap())
+    };
+    let mut params = json!({"kinds":["zone_fill_unavailable","track_width"],"limit":1});
+    let first = s.check_design(&params).unwrap();
+    let stepped = job_report(&params, 1);
+    assert_eq!(first["violations"][0]["kind"], "zone_fill_unavailable");
+    assert!(first["next"].is_string());
+    assert_eq!(first, stepped);
+    params["after"] = first["next"].clone();
+    params["fingerprint"] = first["fingerprint"].clone();
+    let last = job_report(&params, 256);
+    params["after"] = stepped["next"].clone();
+    params["fingerprint"] = stepped["fingerprint"].clone();
+    assert_eq!(s.check_design(&params).unwrap(), last);
+    assert_eq!(last["stale"], false);
+    assert_eq!(last["offset"], 1);
+    assert_eq!(last["total"], 2);
+    assert_eq!(last["violations"].as_array().unwrap().len(), 1);
+    assert_eq!(last["violations"][0]["kind"], "track_width");
+    assert!(last["next"].is_null());
+}
+
+/// A zone-only unavailable finding uses its active UUID even with no assigned via. Both
+/// checker paths reject the wrong case and never rebind a retired UUID to the same text.
+#[test]
+fn exact_net_matches_unfilled_zone_without_vias() {
+    use crate::board::fill::UNFILL_ZONES;
+    let name = "ZoneNet";
+    let mut s = unfilled_zone(name);
+    let zone = &view(&s).zones()[0];
+    let (id, net) = (zone.id, zone.net);
+    assert!(view(&s).vias().is_empty());
+    let check = |s: &Session, params: Value, total: usize| {
+        let expected = s.check_design(&params).unwrap();
+        assert_eq!(expected["total"], total, "{expected}");
+        if total == 1 {
+            assert_eq!(expected["violations"][0]["items"], json!([id]));
+        }
+        for budget in [1, 256] {
+            let mut job = s.design_check_job(&params).unwrap();
+            assert!(job.browser_zone_request().is_none());
+            assert!((0..2000).any(|_| job.step(budget)));
+            assert_eq!(json!(job.take_report()), expected);
+        }
+    };
+    let filter = |name| json!({"kinds":["zone_fill_unavailable"],"nets":[name]});
+    check(&s, json!({"kinds":["zone_fill_unavailable"]}), 1);
+    check(&s, filter(name), 1);
+    check(&s, filter("zonenet"), 0);
+
+    let label = s.project().unwrap().net_labels()[0].object_id();
+    s.apply(crate::net_labels::DELETE, &json!({"id":label,"expected_revision":s.revision()})).unwrap();
+    s.apply(crate::net_labels::ADD, &json!({"name":name,"style":"local","x_nm":0,"y_nm":0,"expected_revision":s.revision()})).unwrap();
+    s.execute(UNFILL_ZONES, &json!({})).unwrap();
+    assert_eq!(view(&s).zone_net_state(net), "retired");
+    check(&s, json!({"kinds":["zone_fill_unavailable"]}), 1);
+    check(&s, filter(name), 0);
+}
+
+/// A gap 4 nm below the 0.2 mm clearance, just past the 3 nm rounding slack, reads `0.199 mm`,
+/// not the rule value rounded up (#1871). The track sits 24 996 nm nearer the second pad than in
+/// the edge-to-edge test, so the first pad's gap grows from 175 000 nm to 199 996 nm.
+#[test]
+fn a_gap_just_below_the_clearance_never_reads_as_the_rule() {
+    let mut s = routed_fixture();
+    outline(&mut s);
+    let front = copper_layers(&s)[0];
+    let (a, b) = two_net_pads(&s);
+    let x = (a.x_nm + b.x_nm) / 2 + (b.x_nm - a.x_nm).signum() * 24_996;
+    s.apply(
+        ADD_TRACKS,
+        &json!({"layer":front,"width_nm":100_000,"points":[{"x_nm":x,"y_nm":a.y_nm - 2_000_000},{"x_nm":x,"y_nm":a.y_nm + 2_000_000}],"expected_revision":s.revision()}),
+    )
+    .unwrap();
+    let report = check(&s);
+    let messages: Vec<_> = report.violations.iter().filter(|v| v.kind == Kind::Clearance).map(|v| v.message.as_str()).collect();
+    assert!(messages.iter().any(|m| m.starts_with("Clearance 0.199 mm is below the 0.200 mm rule")), "{messages:#?}");
+    assert!(!messages.iter().any(|m| m.contains("Clearance 0.200 mm")), "{messages:#?}");
+}
+
+/// A 199 100 nm gap against a 199 400 nm rule reads `0.1991 mm` against `0.1994 mm`: the rule
+/// keeps its exact value and the gap gains the decimal it needs, instead of both reading
+/// `0.199 mm` (#1871). The track sits 24 100 nm off centre, so the gaps are 199 100 nm and
+/// 150 900 nm.
+#[test]
+fn a_rule_between_micrometres_reads_exactly_beside_the_gap() {
+    let mut s = routed_fixture();
+    outline(&mut s);
+    let front = copper_layers(&s)[0];
+    let (a, b) = two_net_pads(&s);
+    let x = (a.x_nm + b.x_nm) / 2 + (b.x_nm - a.x_nm).signum() * 24_100;
+    s.apply(
+        ADD_TRACKS,
+        &json!({"layer":front,"width_nm":100_000,"points":[{"x_nm":x,"y_nm":a.y_nm - 2_000_000},{"x_nm":x,"y_nm":a.y_nm + 2_000_000}],"expected_revision":s.revision()}),
+    )
+    .unwrap();
+    let report = view(&s).check_design(Rules { clearance_nm: 199_400, ..Rules::default() });
+    let messages: Vec<_> = report.violations.iter().filter(|v| v.kind == Kind::Clearance).map(|v| v.message.as_str()).collect();
+    assert!(messages.iter().any(|m| m.starts_with("Clearance 0.1991 mm is below the 0.1994 mm rule")), "{messages:#?}");
+    assert!(messages.iter().any(|m| m.starts_with("Clearance 0.1509 mm is below the 0.1994 mm rule")), "{messages:#?}");
+    assert!(!messages.iter().any(|m| m.contains("0.199 mm")), "{messages:#?}");
 }
 
 /// A routed connection between pads of one net is not a clearance finding, and routing it
@@ -259,6 +643,8 @@ fn check_design_command_reports_without_editing() {
     assert!(s.execute(CHECK_DESIGN, &json!({"board":uuid::Uuid::from_u128(9)})).is_err());
 }
 
+/// Verify a fabrication profile tightens only weaker hard minimums for one check without mutating
+/// saved board rules or undo history, and matches direct and resumable check outputs.
 #[test]
 fn fabrication_profile_raises_only_weaker_design_minimums_for_one_check() {
     let mut s = routed_fixture();
@@ -284,6 +670,7 @@ fn fabrication_profile_raises_only_weaker_design_minimums_for_one_check() {
                        "holes":{"min_via_land_diameter_nm":600_000,"min_annular_ring_nm":120_000}}});
     let mut params = json!({"board":board,"fabrication_profile":profile});
     let report = &s.execute(CHECK_DESIGN, &params).unwrap()["design_check"];
+    super::finding_tests::validate_report(report);
     assert_eq!(report["counts"]["clearance"], 1);
     let gap = report["violations"].as_array().unwrap().iter().find(|v| v["kind"] == "clearance").unwrap();
     assert!(gap["message"].as_str().unwrap().contains("0.120 mm"), "{gap}");
@@ -312,9 +699,103 @@ fn fabrication_profile_raises_only_weaker_design_minimums_for_one_check() {
     let stronger = Rules { clearance_nm: 200_000, ..rules };
     s.apply(crate::SET_RULES, &json!({"board":board,"rules":stronger,"expected_revision":s.revision()})).unwrap();
     let report = s.check_design(&json!({"board":board,"fabrication_profile":profile})).unwrap();
+    super::finding_tests::validate_report(&report);
     assert_eq!(report["rules"]["clearance_nm"], 200_000);
     assert_eq!(report["sources"]["clearance_nm"]["kind"], "board");
     assert_eq!(report["counts"]["clearance"], 2);
+}
+
+/// Verify valid profile trace minimums (including >10 mm) behave consistently on default and
+/// authored boards for direct and resumable checks, while authored boards still reject
+/// contradictory via bounds and ignore unused routing preferences.
+#[test]
+fn fabrication_profile_revalidates_combined_hard_limits_for_authored_boards() {
+    let profile_id = Uuid::from_u128(8);
+    let profile_with = |copper: Value, holes: Value| {
+        json!({
+            "format": crate::board::fabrication_profile::CURRENT_FORMAT,
+            "id": profile_id,
+            "revision": 1,
+            "name": "Bounds check",
+            "version_date": "2026-12-21",
+            "provenance": {"document": "Synthetic capability table"},
+            "units": {"length": "nm", "ratio": "1"},
+            "constraints": {"copper": copper, "holes": holes},
+        })
+    };
+
+    let mut s = routed_fixture();
+    outline(&mut s);
+    track_mm(&mut s, (0.0, 20.0), (5.0, 20.0));
+    let board = view(&s).target.board;
+    let wide_trace = profile_with(json!({"min_trace_width_nm": 12_000_000}), json!({}));
+    let wide_trace_params = json!({"board": board, "fabrication_profile": wide_trace});
+    let default_wide = &s.execute(CHECK_DESIGN, &wide_trace_params).unwrap()["design_check"];
+    super::finding_tests::validate_report(default_wide);
+    assert_eq!(default_wide["rules"]["min_track_width_nm"], 12_000_000);
+    assert_eq!(
+        default_wide["sources"]["min_track_width_nm"],
+        json!({"kind": "fabrication_profile", "profile": profile_id, "revision": 1, "entry": "copper.min_trace_width_nm"})
+    );
+    assert_eq!(default_wide["counts"]["track_width"], 1);
+    let mut job = s.design_check_job(&wide_trace_params).unwrap();
+    while !job.step(7) {}
+    assert_eq!(json!(job.take_report().unwrap()), *default_wide);
+
+    // Unauthored board keeps the diagnostic exception even when profile minimums exceed a maximum.
+    let too_wide_land = profile_with(json!({}), json!({"min_via_land_diameter_nm": 700_000}));
+    let diagnostic = json!({"board": board, "max_via_diameter_nm": 600_000, "fabrication_profile": too_wide_land});
+    let report = &s.execute(CHECK_DESIGN, &diagnostic).unwrap()["design_check"];
+    super::finding_tests::validate_report(report);
+    assert_eq!(report["rules"]["min_via_diameter_nm"], 700_000);
+    assert_eq!(report["rules"]["max_via_diameter_nm"], 600_000);
+    assert!(s.design_check_job(&diagnostic).is_ok());
+
+    // Authored board matches the default board for a 12 mm profile trace minimum while rejecting
+    // contradictory via bounds on both direct and resumable paths.
+    let authored = Rules {
+        min_track_width_nm: 150_000,
+        preferred_track_width_nm: 200_000,
+        min_via_diameter_nm: 450_000,
+        max_via_diameter_nm: 600_000,
+        preferred_via_diameter_nm: 500_000,
+        min_via_drill_nm: 300_000,
+        max_via_drill_nm: 400_000,
+        preferred_via_drill_nm: 300_000,
+        min_annular_ring_nm: 100_000,
+        ..Rules::default()
+    };
+    s.apply(crate::SET_RULES, &json!({"board": board, "rules": authored, "expected_revision": s.revision()})).unwrap();
+
+    let authored_wide = &s.execute(CHECK_DESIGN, &wide_trace_params).unwrap()["design_check"];
+    super::finding_tests::validate_report(authored_wide);
+    assert_eq!(authored_wide["rules"]["min_track_width_nm"], 12_000_000);
+    assert_eq!(authored_wide["sources"]["min_track_width_nm"], default_wide["sources"]["min_track_width_nm"]);
+    assert_eq!(authored_wide["counts"]["track_width"], default_wide["counts"]["track_width"]);
+    let mut job = s.design_check_job(&wide_trace_params).unwrap();
+    while !job.step(7) {}
+    assert_eq!(json!(job.take_report().unwrap()), *authored_wide);
+
+    for profile in [
+        too_wide_land,
+        profile_with(json!({}), json!({"min_via_land_diameter_nm": 12_000_000})),
+        profile_with(json!({}), json!({"min_annular_ring_nm": 160_000})),
+    ] {
+        let params = json!({"board": board, "fabrication_profile": profile});
+        assert!(matches!(s.execute(CHECK_DESIGN, &params), Err(CommandError::InvalidParams(_))));
+        assert!(matches!(s.design_check_job(&params), Err(CommandError::InvalidParams(_))));
+    }
+
+    // Tightening past unused routing preferences stays valid when hard bounds remain feasible.
+    let past_preferences =
+        profile_with(json!({"min_trace_width_nm": 250_000}), json!({"min_via_land_diameter_nm": 550_000, "min_annular_ring_nm": 120_000}));
+    let ok_params = json!({"board": board, "fabrication_profile": past_preferences});
+    let report = &s.execute(CHECK_DESIGN, &ok_params).unwrap()["design_check"];
+    super::finding_tests::validate_report(report);
+    assert_eq!(report["rules"]["min_track_width_nm"], 250_000);
+    assert_eq!(report["rules"]["min_via_diameter_nm"], 550_000);
+    assert_eq!(report["rules"]["min_annular_ring_nm"], 120_000);
+    assert!(s.design_check_job(&ok_params).is_ok());
 }
 
 /// Add a closed square Board Outline drawing with its lower corner at (`x`, `y`) mm and return
@@ -387,6 +868,8 @@ fn copper_at_a_cut_out_edge_keeps_the_edge_findings() {
     let across = outline_findings(&report, &across);
     assert_eq!(across.len(), 1, "{report:#?}");
     assert_eq!((across[0].kind, across[0].message.as_str()), (Kind::EdgeClearance, "Copper crosses the Board Outline"));
+    assert_eq!(json!(across[0])["measure"]["crosses"], true);
+    super::finding_tests::validate_report(&json!(report));
     assert!(outline_findings(&report, &near).is_empty(), "1 mm from the cut-out clears the 0.3 mm rule: {report:#?}");
     let strict = view(&s).check_design(Rules { edge_clearance_nm: 1_000_000, ..Rules::default() });
     let near = outline_findings(&strict, &near);
@@ -572,6 +1055,648 @@ fn ambiguous_meeting_outlines_report_ambiguity_with_drawing_ids() {
         ids.sort();
         assert_eq!(ambiguous[0].items, ids, "({x},{y},{size}): {report:#?}");
     }
+}
+/// Build a validated library footprint holding plated circular drills, a plated slot, an SMD pad,
+/// non-plated circular holes and non-plated mechanical slots, and place it on a board.
+pub(super) fn mixed_holes_board(setup_layers: bool) -> Session {
+    let mut s = Session::default();
+    s.apply("project.new", &json!({"create_board":true})).unwrap();
+    if setup_layers {
+        s.apply(crate::INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":s.revision()})).unwrap();
+    }
+    place_mixed_holes(&mut s, 2_000_000);
+    s
+}
+
+fn place_mixed_holes(s: &mut Session, x_nm: i64) {
+    use crate::{
+        ASSIGN_FOOTPRINT, PLACE_ASSIGNED_FOOTPRINT, PLACE_RESISTOR,
+        board::{
+            definition::{CURRENT_FORMAT, CircularNpth, CopperBinding, FootprintDefinition, PadShape, RectPad, Source},
+            slot::{MechanicalSlot, PlatedSlot},
+        },
+    };
+    let library_id = "mixed-holes-lib";
+    let definition = FootprintDefinition {
+        format: CURRENT_FORMAT.into(),
+        library: library_id.into(),
+        id: "mixed-holes-test".into(),
+        revision: 1,
+        name: "Mixed Holes Fixture".into(),
+        license: "MIT".into(),
+        source: Source { kind: "test".into(), reference: "local".into(), locator: "mixed-holes".into() },
+        pads: vec![
+            // Pad 1: large 6.0 mm plated circular drill (PTH max-limit test).
+            RectPad {
+                number: "1".into(),
+                center: Point { x_nm: 0, y_nm: 0 },
+                width_nm: 7_000_000,
+                height_nm: 7_000_000,
+                rotation: 0,
+                shape: PadShape::Circle,
+                corner_radius_nm: 0,
+                copper: CopperBinding::AllCopper,
+                drill_nm: Some(6_000_000),
+                plated_slot: None,
+                finished_hole: None,
+                castellated: false,
+                machining: Vec::new(),
+                opposite_copper: None,
+                pad_stack: None,
+                process: None,
+            },
+            // Pad 2: 0.3 mm plated circular drill (PTH min-limit and boundary test).
+            RectPad {
+                number: "2".into(),
+                center: Point { x_nm: 10_000_000, y_nm: 0 },
+                width_nm: 1_000_000,
+                height_nm: 1_000_000,
+                rotation: 0,
+                shape: PadShape::Circle,
+                corner_radius_nm: 0,
+                copper: CopperBinding::AllCopper,
+                drill_nm: Some(300_000),
+                plated_slot: None,
+                finished_hole: None,
+                castellated: false,
+                machining: Vec::new(),
+                opposite_copper: None,
+                pad_stack: None,
+                process: None,
+            },
+            // Pad 3: 0.5 mm x 1.5 mm plated slot (measured by width 0.5 mm, not length 1.5 mm).
+            RectPad {
+                number: "3".into(),
+                center: Point { x_nm: 0, y_nm: 10_000_000 },
+                width_nm: 2_200_000,
+                height_nm: 1_200_000,
+                rotation: 0,
+                shape: PadShape::Oval,
+                corner_radius_nm: 0,
+                copper: CopperBinding::AllCopper,
+                drill_nm: None,
+                plated_slot: Some(PlatedSlot::new(500_000, 1_500_000, 0).unwrap()),
+                finished_hole: None,
+                castellated: false,
+                machining: Vec::new(),
+                opposite_copper: None,
+                pad_stack: None,
+                process: None,
+            },
+            // Pad 4: SMD pad with no drill or slot — must never trigger drill range findings.
+            RectPad {
+                number: "4".into(),
+                center: Point { x_nm: 10_000_000, y_nm: 10_000_000 },
+                width_nm: 1_200_000,
+                height_nm: 800_000,
+                rotation: 0,
+                shape: PadShape::Rectangle,
+                corner_radius_nm: 0,
+                copper: CopperBinding::ComponentSide,
+                drill_nm: None,
+                plated_slot: None,
+                finished_hole: None,
+                castellated: false,
+                machining: Vec::new(),
+                opposite_copper: None,
+                pad_stack: None,
+                process: None,
+            },
+        ],
+        non_plated_holes: vec![
+            CircularNpth { center: Point { x_nm: 5_000_000, y_nm: 5_000_000 }, diameter_nm: 400_000, machining: Vec::new(), finished_hole: None },
+            CircularNpth { center: Point { x_nm: 5_000_000, y_nm: 15_000_000 }, diameter_nm: 200_000, machining: Vec::new(), finished_hole: None },
+            CircularNpth { center: Point { x_nm: 15_000_000, y_nm: 5_000_000 }, diameter_nm: 8_000_000, machining: Vec::new(), finished_hole: None },
+        ],
+        mechanical_slots: vec![
+            // Slot 1: 0.6 mm x 2.0 mm non-plated slot (measured by width 0.6 mm, not length 2.0 mm).
+            MechanicalSlot {
+                center: Point { x_nm: 25_000_000, y_nm: 5_000_000 },
+                width_nm: 600_000,
+                length_nm: 2_000_000,
+                rotation_mdeg: 0,
+                mounting_mask: false,
+                opposite_mask: false,
+            },
+            // Slot 2: 0.3 mm x 1.2 mm non-plated slot (NPTH slot min-limit and boundary test).
+            MechanicalSlot {
+                center: Point { x_nm: 25_000_000, y_nm: 15_000_000 },
+                width_nm: 300_000,
+                length_nm: 1_200_000,
+                rotation_mdeg: 90_000,
+                mounting_mask: false,
+                opposite_mask: false,
+            },
+            // Slot 3: 5.0 mm x 8.0 mm non-plated slot (NPTH slot max-limit and boundary test).
+            MechanicalSlot {
+                center: Point { x_nm: 35_000_000, y_nm: 5_000_000 },
+                width_nm: 5_000_000,
+                length_nm: 8_000_000,
+                rotation_mdeg: 0,
+                mounting_mask: false,
+                opposite_mask: false,
+            },
+        ],
+        user_layers: Vec::new(),
+        layer_artwork: Vec::new(),
+        fields: Vec::new(),
+        process: None,
+        net_ties: Vec::new(),
+        jumper_groups: Vec::new(),
+        rule_areas: Vec::new(),
+        assets: Vec::new(),
+        imported_body_models: Vec::new(),
+        reference_images: Vec::new(),
+        outline_cutouts: Vec::new(),
+        outline_segments: Vec::new(),
+        graphics: Vec::new(),
+        artwork: Vec::new(),
+        silkscreen: Vec::new(),
+        reference: None,
+        reference_offset: None,
+        assembly_label: None,
+        orientation: None,
+        courtyard_required: false,
+    };
+    let manifest = json!({"format":crate::library::LIBRARY_FORMAT,"id":library_id,"name":"Mixed Holes Lib","license":"MIT"});
+    s.execute(
+        "library.load_source",
+        &json!({"source":"mixed-holes-test","documents":{
+            "library.json":manifest.to_string(),
+            "footprints/mixed.json":serde_json::to_string(&definition).unwrap(),
+        }}),
+    )
+    .unwrap();
+    s.apply(PLACE_RESISTOR, &json!({"x_nm":0,"y_nm":0,"expected_revision":s.revision()})).unwrap();
+    let component = s.project().unwrap().components().next().unwrap().id();
+    s.apply(
+        ASSIGN_FOOTPRINT,
+        &json!({"component":component,"library":library_id,"definition":"mixed-holes-test","definition_revision":1,"mapping":{"1":["1","3","4"],"2":"2"},"expected_revision":s.revision()}),
+    )
+    .unwrap();
+    s.apply(PLACE_ASSIGNED_FOOTPRINT, &json!({"component":component,"x_nm":x_nm,"y_nm":3_000_000,"expected_revision":s.revision()})).unwrap();
+}
+
+#[test]
+fn a_merged_drill_waiver_follows_the_renumbered_footprint() {
+    use crate::persistence::{decode_documents, encode_documents};
+    let mut s = Session::default();
+    s.apply("project.new", &json!({"create_board":true})).unwrap();
+    s.apply(crate::INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":s.revision()})).unwrap();
+    let base = encode_documents(s.snapshot().unwrap()).unwrap();
+    let board = s.project().unwrap().board_target().unwrap().board;
+    let params = json!({"board":board,"min_non_plated_drill_nm":300_000});
+    let hole = |report: &Value| report["violations"].as_array().unwrap().iter().find(|v| v["kind"] == "non_plated_drill").unwrap().clone();
+    let add = |x_nm: i64, reference: &str, waive: bool| {
+        let mut copy = Session::default();
+        copy.open_snapshot(decode_documents(&base).unwrap());
+        place_mixed_holes(&mut copy, x_nm);
+        let symbol = copy.project().unwrap().symbols()[0].id();
+        copy.apply(crate::SET_SYMBOL_FIELDS, &json!({"symbol":symbol,"reference":reference,"value":"10k","expected_revision":copy.revision()}))
+            .unwrap();
+        let finding = hole(&copy.check_design(&params).unwrap());
+        if waive {
+            let accept = json!({"board":board,"finding":finding,"reason":"Agreed","expected_revision":copy.revision()});
+            copy.apply(super::waivers::WAIVE_FINDING, &accept).unwrap();
+        }
+        (encode_documents(copy.snapshot().unwrap()).unwrap(), finding)
+    };
+    let (ours, first) = add(2_000_000, "R50", false);
+    let (theirs, second) = add(52_000_000, "R60", true);
+    assert_eq!(first["items"], second["items"]);
+    assert_ne!(first["at"], second["at"]);
+    let merged = crate::project_merge::merge(&base, &ours, &theirs, None).unwrap();
+    s.open_snapshot(decode_documents(&merged.documents).unwrap());
+    let report = s.check_design(&params).unwrap();
+    assert_eq!(hole(&report), first);
+    let waived = &report["waived"][0]["finding"];
+    assert_eq!(waived["at"], second["at"]);
+    assert_ne!(waived["items"], first["items"]);
+}
+
+#[test]
+fn merged_drill_limit_preserves_a_cleared_pad_override() {
+    use crate::{
+        SET_RULES,
+        board::{padstack::SET_PAD_PROPERTIES, rules::Values},
+        persistence::{decode_documents, encode_documents, test_board_path},
+    };
+    let mut s = mixed_holes_board(true);
+    let board = view(&s).target.board;
+    let fp = view(&s).footprints().next().unwrap().id.clone();
+    let mut revised = view(&s).pad_properties(&fp, "4").unwrap().default.clone();
+    revised.height_nm += 100_000;
+    let base = encode_documents(s.snapshot().unwrap()).unwrap();
+    for properties in [json!(revised), Value::Null] {
+        let params = json!({"footprint":fp,"pad":"4","properties":properties,"expected_revision":s.revision()});
+        s.apply(SET_PAD_PROPERTIES, &params).unwrap();
+    }
+    let cleared = encode_documents(s.snapshot().unwrap()).unwrap();
+    s.open_snapshot(decode_documents(&base).unwrap());
+    let rules = Values { min_non_plated_drill_nm: 300_000, ..Values::default() };
+    s.apply(SET_RULES, &json!({"board":board,"rules":rules,"expected_revision":s.revision()})).unwrap();
+    let limits = encode_documents(s.snapshot().unwrap()).unwrap();
+    let merged = crate::project_merge::merge(&base, &cleared, &limits, None).unwrap().documents;
+    let record: Value = serde_json::from_slice(&merged[&test_board_path(&merged)]).unwrap();
+    assert_eq!(record["format"], "pcbcraft-board/98");
+    assert_eq!(record["pad_override_format"], true);
+    s.open_snapshot(decode_documents(&merged).unwrap());
+    s.apply(SET_RULES, &json!({"board":board,"rules":null,"expected_revision":s.revision()})).unwrap();
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), cleared);
+}
+
+#[test]
+fn merged_drill_resets_omit_the_last_two_waivers() {
+    use super::waivers::{REMOVE_WAIVER, WAIVE_FINDING};
+    use crate::{
+        SET_RULES,
+        board::rules::Values,
+        persistence::{decode_documents, encode_documents, test_board_path},
+    };
+    let mut s = mixed_holes_board(true);
+    let board = view(&s).target.board;
+    let set = |s: &mut Session, rules: Values| {
+        s.apply(SET_RULES, &json!({"board":board,"rules":rules,"expected_revision":s.revision()})).unwrap();
+    };
+    let core = Values { clearance_nm: 240_000, ..Values::default() };
+    set(&mut s, core);
+    let plain = encode_documents(s.snapshot().unwrap()).unwrap();
+    set(&mut s, Values { min_non_plated_drill_nm: 300_000, max_plated_drill_nm: 5_000_000, ..core });
+    let report = s.check_design(&json!({"board":board})).unwrap();
+    for kind in ["non_plated_drill", "plated_drill"] {
+        let finding = report["violations"].as_array().unwrap().iter().find(|v| v["kind"] == kind).unwrap();
+        let accept = json!({"board":board,"finding":finding,"reason":"Agreed","expected_revision":s.revision()});
+        s.apply(WAIVE_FINDING, &accept).unwrap();
+    }
+    let base = encode_documents(s.snapshot().unwrap()).unwrap();
+    let reset = |kind: Kind, rules: Values| {
+        let mut copy = Session::default();
+        copy.open_snapshot(decode_documents(&base).unwrap());
+        let id = copy.project().unwrap().board.waivers.iter().find(|w| w.kind == kind).unwrap().id;
+        copy.apply(REMOVE_WAIVER, &json!({"board":board,"waiver":id,"expected_revision":copy.revision()})).unwrap();
+        set(&mut copy, rules);
+        encode_documents(copy.snapshot().unwrap()).unwrap()
+    };
+    let ours = reset(Kind::NonPlatedDrill, Values { max_plated_drill_nm: 5_000_000, ..core });
+    let theirs = reset(Kind::PlatedDrill, Values { min_non_plated_drill_nm: 300_000, ..core });
+    let mut merged = crate::project_merge::merge(&base, &ours, &theirs, None).unwrap().documents;
+    let path = test_board_path(&merged);
+    let mut record: Value = serde_json::from_slice(&merged[&path]).unwrap();
+    assert!(record.get("waivers").is_none());
+    assert_eq!(record["rules"]["format"], "pcbcraft-rules/1");
+    assert_eq!(encode_documents(decode_documents(&merged).unwrap()).unwrap(), plain);
+    record["waivers"] = json!([]);
+    merged.insert(path, serde_json::to_vec(&record).unwrap());
+    assert!(decode_documents(&merged).unwrap_err().contains("waivers require board format"));
+}
+
+#[test]
+fn reopened_drill_waivers_accept_improvements_but_not_the_opposite_bound() {
+    use crate::{
+        board::padstack::SET_PAD_PROPERTIES,
+        persistence::{decode_documents, encode_documents},
+    };
+    for (accepted, improved, opposite) in [(300_000, 350_000, 500_000), (500_000, 450_000, 300_000)] {
+        let mut s = mixed_holes_board(true);
+        let board = view(&s).target.board;
+        let fp = view(&s).footprints().next().unwrap().id.clone();
+        let items = json!([format!("{fp}:2")]);
+        let set_drill = |s: &mut Session, diameter| {
+            let mut properties = view(s).pad_properties(&fp, "2").unwrap().default.clone();
+            properties.drill_nm = Some(diameter);
+            let params = json!({"footprint":fp,"pad":"2","properties":properties,"expected_revision":s.revision()});
+            s.apply(SET_PAD_PROPERTIES, &params).unwrap();
+        };
+        if accepted != 300_000 {
+            set_drill(&mut s, accepted);
+        }
+        let params = json!({"board":board,"min_plated_drill_nm":400_000,"max_plated_drill_nm":400_000});
+        let report = s.check_design(&params).unwrap();
+        let finding = report["violations"].as_array().unwrap().iter().find(|v| v["kind"] == "plated_drill" && v["items"] == items).unwrap();
+        assert_eq!(finding["measure"], json!({"value":accepted,"limit":400_000}));
+        let accept = json!({"board":board,"finding":finding,"reason":"Agreed","expected_revision":s.revision()});
+        s.apply(super::waivers::WAIVE_FINDING, &accept).unwrap();
+        let saved = encode_documents(s.snapshot().unwrap()).unwrap();
+        s.open_snapshot(decode_documents(&saved).unwrap());
+        set_drill(&mut s, improved);
+        let report = s.check_design(&params).unwrap();
+        assert_eq!(report["waived"][0]["finding"]["measure"]["value"], improved);
+        assert_eq!(report["counts"]["plated_drill"], 1); // Only pad 1.
+        set_drill(&mut s, opposite);
+        let report = s.check_design(&params).unwrap();
+        assert_eq!(report["stale_waivers"][0]["status"], "limit_changed");
+        assert_eq!(report["counts"]["plated_drill"], 2);
+        assert!(report.get("waived").is_none());
+    }
+}
+
+/// A waived request-only limit needs the new board vocabulary even without a saved rule.
+#[test]
+fn hole_limit_waivers_select_board_98_without_saved_limits() {
+    use crate::persistence::{decode_documents, encode_documents, test_board_path};
+    let mut s = mixed_holes_board(true);
+    let board = s.project().unwrap().board_target().unwrap().board;
+    let params = json!({"board":board,"min_non_plated_drill_nm":300_000});
+    let report = s.check_design(&params).unwrap();
+    let finding = report["violations"].as_array().unwrap().iter().find(|v| v["kind"] == "non_plated_drill").unwrap();
+    assert_eq!(finding["measure"], json!({"value":200_000,"limit":300_000}));
+    let accept = json!({"board":board,"finding":finding,"reason":"Agreed","expected_revision":s.revision()});
+    s.apply(super::waivers::WAIVE_FINDING, &accept).unwrap();
+    assert_eq!(s.check_design(&params).unwrap()["waived"][0]["finding"], *finding);
+    let mut saved = encode_documents(s.snapshot().unwrap()).unwrap();
+    let path = test_board_path(&saved);
+    let mut record: serde_json::Value = serde_json::from_slice(&saved[&path]).unwrap();
+    assert_eq!(record["format"], "pcbcraft-board/98");
+    assert_eq!(encode_documents(decode_documents(&saved).unwrap()).unwrap(), saved);
+    record["format"] = json!("pcbcraft-board/97");
+    saved.insert(path, serde_json::to_vec(&record).unwrap());
+    assert!(decode_documents(&saved).unwrap_err().contains("drill and slot limits require pcbcraft-board/98"));
+}
+
+/// Piece done test and per-hole-kind drill range enforcement:
+/// - 0.4 mm NPTH under 0.5 mm min and 0.12 mm via under 0.15 mm min each produce 1 finding (no duplicate via finding).
+/// - 0.2 mm NPTH < 0.3 mm min, 6 mm PTH > 5 mm max, plated slot measured by width (not length), NPTH max.
+/// - Exact min/max boundary equality passes; SMD pads are never flagged; check is read-only.
+/// - Direct check and incremental CheckJob agree across budgets; rotated/bottom transforms and unconfigured stackup work.
+#[test]
+fn per_hole_kind_drill_size_ranges_done_test_boundaries_and_parity() {
+    use crate::{SET_RULES, board::rules::set_rules_params, persistence::encode_documents};
+    let mut s = mixed_holes_board(true);
+    let board = s.project().unwrap().board_target().unwrap().board;
+    let fp = view(&s).footprints().next().unwrap().id.clone();
+    // Add a 0.12 mm drill via (0.4 mm diameter => 0.14 mm annular ring >= 0.1 mm default).
+    s.apply(
+        ADD_VIA,
+        &json!({"board":board,"at":{"x_nm":18_000_000,"y_nm":18_000_000},"via_diameter_nm":400_000,"via_drill_nm":120_000,"expected_revision":s.revision()}),
+    )
+    .unwrap();
+    let via_id = s.project().unwrap().board.vias[0].id.to_string();
+
+    // Default rules pass every supported hole size without findings.
+    let default_report = check(&s);
+    for kind in [Kind::ViaDrill, Kind::PlatedDrill, Kind::PlatedSlotWidth, Kind::NonPlatedDrill, Kind::NonPlatedSlotWidth] {
+        assert_eq!(count(&default_report, kind), 0, "unexpected {kind:?} on default rules");
+    }
+
+    // Done test: 0.4 mm NPTH under 0.5 mm min and 0.12 mm via under 0.15 mm min each give 1 finding
+    // (on a board with 0.4 mm and 0.2 mm NPTH we check both exact NPTH findings, and separately a
+    // single 0.4 mm NPTH case via request override 0.3 mm vs 0.5 mm).
+    let before_docs = encode_documents(s.snapshot().unwrap()).unwrap();
+    let before_rev = s.revision();
+    let report = s
+        .check_design(&json!({
+            "board": board,
+            "min_via_drill_nm": 150_000,
+            "min_non_plated_drill_nm": 500_000,
+        }))
+        .unwrap();
+    // Read-only: revision and persisted bytes are untouched.
+    assert_eq!(s.revision(), before_rev);
+    assert_eq!(before_docs, encode_documents(s.snapshot().unwrap()).unwrap());
+    // Exactly 1 ViaDrill finding (reused existing check, no duplicate) and 2 NPTH findings (0.4 mm and 0.2 mm).
+    assert_eq!(report["counts"]["via_drill"], 1);
+    assert_eq!(report["counts"]["non_plated_drill"], 2);
+    let violations = report["violations"].as_array().unwrap();
+    let via_finding = violations.iter().find(|v| v["kind"] == "via_drill").unwrap();
+    assert_eq!(via_finding["items"], json!([via_id]));
+    assert_eq!(via_finding["at"], json!({"x_nm": 18_000_000, "y_nm": 18_000_000}));
+    let npth_1 = violations.iter().find(|v| v["items"] == json!([format!("{fp}:npth:1")])).unwrap();
+    assert_eq!(npth_1["kind"], "non_plated_drill");
+    assert_eq!(npth_1["at"], json!({"x_nm": 7_000_000, "y_nm": 8_000_000}));
+    assert!(
+        npth_1["message"].as_str().unwrap().contains("0.400 mm") && npth_1["message"].as_str().unwrap().contains("0.500 mm minimum"),
+        "{}",
+        npth_1["message"]
+    );
+
+    // Issue #1279: 0.2 mm NPTH < 0.3 mm min (0.4 mm NPTH passes!), 6 mm PTH > 5 mm max,
+    // plated slot checked by width (0.5 mm) not length (1.5 mm), NPTH max 6 mm flags 8 mm NPTH,
+    // and non-plated slots checked by width (0.6 mm passes 0.5..=4.0 mm even though length is 2.0 mm;
+    // 0.3 mm < 0.5 mm min and 5.0 mm > 4.0 mm max fail).
+    let authored = Rules {
+        min_via_drill_nm: 150_000,
+        min_plated_drill_nm: 300_000,
+        max_plated_drill_nm: 5_000_000,
+        min_plated_slot_width_nm: 500_000,
+        max_plated_slot_width_nm: 1_000_000,
+        min_non_plated_drill_nm: 300_000,
+        max_non_plated_drill_nm: 6_000_000,
+        min_non_plated_slot_width_nm: 500_000,
+        max_non_plated_slot_width_nm: 4_000_000,
+        ..Rules::default()
+    };
+    s.apply(SET_RULES, &set_rules_params(board, s.revision(), Some(authored))).unwrap();
+    let report = view(&s).check_design(authored);
+    // Pad 2 (0.3 mm == min) passes; Pad 1 (6.0 mm > 5.0 mm max) fails -> 1 PlatedDrill.
+    assert_eq!(count(&report, Kind::PlatedDrill), 1, "{report:#?}");
+    let pth = report.violations.iter().find(|v| v.kind == Kind::PlatedDrill).unwrap();
+    assert_eq!(pth.items, vec![format!("{fp}:1")]);
+    assert_eq!(pth.at, Point { x_nm: 2_000_000, y_nm: 3_000_000 });
+    assert!(pth.message.contains("6.000 mm") && pth.message.contains("5.000 mm maximum"), "{}", pth.message);
+    // Pad 3 slot (0.5 mm width == min, <= 1.0 mm max even though length is 1.5 mm) passes -> 0 PlatedSlotWidth.
+    assert_eq!(count(&report, Kind::PlatedSlotWidth), 0, "{report:#?}");
+    // NPTH 1 (0.4 mm inside 0.3..6 mm) passes; NPTH 2 (0.2 mm < 0.3 mm) and NPTH 3 (8 mm > 6 mm) fail -> 2 NonPlatedDrill.
+    assert_eq!(count(&report, Kind::NonPlatedDrill), 2, "{report:#?}");
+    let npth_low = report.violations.iter().find(|v| v.items == vec![format!("{fp}:npth:2")]).unwrap();
+    assert_eq!(npth_low.kind, Kind::NonPlatedDrill);
+    assert!(npth_low.message.contains("0.200 mm") && npth_low.message.contains("0.300 mm minimum"), "{}", npth_low.message);
+    let npth_high = report.violations.iter().find(|v| v.items == vec![format!("{fp}:npth:3")]).unwrap();
+    assert_eq!(npth_high.kind, Kind::NonPlatedDrill);
+    assert!(npth_high.message.contains("8.000 mm") && npth_high.message.contains("6.000 mm maximum"), "{}", npth_high.message);
+    // Non-plated slot 1 (0.6 mm width, 2.0 mm length) passes 0.5..=4.0 mm; slot 2 (0.3 mm < 0.5 mm)
+    // and slot 3 (5.0 mm > 4.0 mm) fail -> 2 NonPlatedSlotWidth.
+    assert_eq!(count(&report, Kind::NonPlatedSlotWidth), 2, "{report:#?}");
+    let np_slot_low = report.violations.iter().find(|v| v.items == vec![format!("{fp}:np_slot:2")]).unwrap();
+    assert_eq!(np_slot_low.kind, Kind::NonPlatedSlotWidth);
+    assert_eq!(np_slot_low.at, Point { x_nm: 27_000_000, y_nm: 18_000_000 });
+    assert!(np_slot_low.message.contains("0.300 mm") && np_slot_low.message.contains("0.500 mm minimum"), "{}", np_slot_low.message);
+    let np_slot_high = report.violations.iter().find(|v| v.items == vec![format!("{fp}:np_slot:3")]).unwrap();
+    assert_eq!(np_slot_high.kind, Kind::NonPlatedSlotWidth);
+    assert_eq!(np_slot_high.at, Point { x_nm: 37_000_000, y_nm: 8_000_000 });
+    assert!(np_slot_high.message.contains("5.000 mm") && np_slot_high.message.contains("4.000 mm maximum"), "{}", np_slot_high.message);
+    // Verify non-plated slot 1 (0.6 mm width, 2.0 mm length) passes max 1.0 mm (checked by width, not length).
+    let np_slot_width_not_length = s.check_design(&json!({"board": board, "max_non_plated_slot_width_nm": 1_000_000})).unwrap();
+    let np_slot_items: Vec<_> = np_slot_width_not_length["violations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|v| v["kind"] == "non_plated_slot_width")
+        .map(|v| v["items"].clone())
+        .collect();
+    assert!(!np_slot_items.contains(&json!([format!("{fp}:np_slot:1")])), "0.6 mm x 2.0 mm slot should pass 1.0 mm max width: {np_slot_items:?}");
+    // SMD pad 4 is never flagged.
+    let smd_key = format!("{fp}:4");
+    assert!(report.violations.iter().all(|v| !v.items.iter().any(|i| i == &smd_key)));
+
+    // Plated slot below minimum (0.5 mm < 0.6 mm min).
+    let slot_small = s.check_design(&json!({"board": board, "min_plated_slot_width_nm": 600_000})).unwrap();
+    assert_eq!(slot_small["counts"]["plated_slot_width"], 1);
+    let slot_v = slot_small["violations"].as_array().unwrap().iter().find(|v| v["kind"] == "plated_slot_width").unwrap();
+    assert_eq!(slot_v["items"], json!([format!("{fp}:3")]));
+    assert!(
+        slot_v["message"].as_str().unwrap().contains("0.500 mm") && slot_v["message"].as_str().unwrap().contains("0.600 mm minimum"),
+        "{}",
+        slot_v["message"]
+    );
+
+    // Exact boundary equality passes for every hole kind.
+    let exact = Rules {
+        min_via_drill_nm: 120_000,
+        max_via_drill_nm: 120_000,
+        preferred_via_drill_nm: 120_000,
+        min_plated_drill_nm: 300_000,
+        max_plated_drill_nm: 6_000_000,
+        min_plated_slot_width_nm: 500_000,
+        max_plated_slot_width_nm: 500_000,
+        min_non_plated_drill_nm: 200_000,
+        max_non_plated_drill_nm: 8_000_000,
+        min_non_plated_slot_width_nm: 300_000,
+        max_non_plated_slot_width_nm: 5_000_000,
+        ..Rules::default()
+    };
+    s.apply(SET_RULES, &set_rules_params(board, s.revision(), Some(exact))).unwrap();
+    let clean = view(&s).check_design(exact);
+    for kind in [Kind::ViaDrill, Kind::PlatedDrill, Kind::PlatedSlotWidth, Kind::NonPlatedDrill, Kind::NonPlatedSlotWidth] {
+        assert_eq!(count(&clean, kind), 0, "boundary equality failed for {kind:?}: {clean:#?}");
+    }
+
+    // Reset board rules to defaults before testing slot max (plated 0.5 mm > 0.4 mm max;
+    // non-plated 0.6 mm & 5.0 mm > 0.4 mm max) + direct/CheckJob parity.
+    s.apply(SET_RULES, &set_rules_params(board, s.revision(), None)).unwrap();
+    let over_slot_params = json!({"board": board, "max_plated_slot_width_nm": 400_000, "max_non_plated_slot_width_nm": 400_000});
+    let over_slot = s.check_design(&over_slot_params).unwrap();
+    assert_eq!(over_slot["counts"]["plated_slot_width"], 1);
+    assert_eq!(over_slot["counts"]["non_plated_slot_width"], 2);
+    for budget in [1, 3, 256] {
+        let mut job = s.design_check_job(&over_slot_params).unwrap();
+        while !job.step(budget) {}
+        assert_eq!(json!(job.take_report().unwrap()), over_slot, "budget={budget}");
+    }
+
+    // Rotated 90° and back-mirrored footprint reports transformed board coordinates for both circular NPTH and mechanical slots.
+    s.apply(
+        SET_FOOTPRINT_TRANSFORM,
+        &json!({"footprint":fp,"x_nm":2_000_000,"y_nm":3_000_000,"rotation":90,"side":"back","expected_revision":s.revision()}),
+    )
+    .unwrap();
+    let rotated = s.check_design(&json!({"board": board, "min_non_plated_drill_nm": 500_000, "min_non_plated_slot_width_nm": 700_000})).unwrap();
+    let fp_view = view(&s).footprints().next().unwrap();
+    let expected_npth_pos = fp_view.non_plated_holes[0].center;
+    let rotated_npth = rotated["violations"].as_array().unwrap().iter().find(|v| v["items"] == json!([format!("{fp}:npth:1")])).unwrap();
+    assert_eq!(rotated_npth["at"], json!(expected_npth_pos));
+    let [cap_a, cap_b] = fp_view.mechanical_slots[0].cap_centres();
+    let expected_np_slot_pos = Point { x_nm: (cap_a.x_nm + cap_b.x_nm) / 2, y_nm: (cap_a.y_nm + cap_b.y_nm) / 2 };
+    let rotated_np_slot = rotated["violations"].as_array().unwrap().iter().find(|v| v["items"] == json!([format!("{fp}:np_slot:1")])).unwrap();
+    assert_eq!(rotated_np_slot["at"], json!(expected_np_slot_pos));
+
+    // Unconfigured stackup board still checks PTH, plated slot, circular NPTH, and non-plated slot drill sizes.
+    let unconfigured = mixed_holes_board(false);
+    let u_board = unconfigured.project().unwrap().board_target().unwrap().board;
+    let u_report = unconfigured
+        .check_design(&json!({
+            "board": u_board,
+            "max_plated_drill_nm": 5_000_000,
+            "min_plated_slot_width_nm": 600_000,
+            "min_non_plated_drill_nm": 500_000,
+            "min_non_plated_slot_width_nm": 500_000,
+            "max_non_plated_slot_width_nm": 4_000_000,
+        }))
+        .unwrap();
+    assert_eq!(u_report["counts"]["plated_drill"], 1);
+    assert_eq!(u_report["counts"]["plated_slot_width"], 1);
+    assert_eq!(u_report["counts"]["non_plated_drill"], 2);
+    assert_eq!(u_report["counts"]["non_plated_slot_width"], 2);
+}
+
+/// Net-class plated drill and plated slot width limits tighten per net without altering other
+/// nets, and contradictory net-class plated drill limits report `NetClassConflict` on drilled pads.
+#[test]
+fn net_class_plated_drill_and_slot_limits_and_conflicts() {
+    use crate::{
+        net_classes,
+        nets::{self, Anchor, AnchorKind, ClassTarget},
+    };
+    let mut s = mixed_holes_board(true);
+    let board = s.project().unwrap().board_target().unwrap().board;
+    let fp = view(&s).footprints().next().unwrap().id.clone();
+    let pin = s.project().unwrap().symbols()[0].pins()[1]; // mapped to pad "2" (0.3 mm PTH)
+    let p0 = s.project().unwrap().symbols()[0].pins()[0]; // mapped to pads "1", "3" (slot), "4" (SMD)
+    s.apply(crate::net_labels::ADD, &json!({"name":"PWR","style":"global","x_nm":pin.x_nm,"y_nm":pin.y_nm,"expected_revision":s.revision()}))
+        .unwrap();
+    s.apply(crate::net_labels::ADD, &json!({"name":"SHIELD","style":"global","x_nm":p0.x_nm,"y_nm":p0.y_nm,"expected_revision":s.revision()}))
+        .unwrap();
+    let project = s.project().unwrap();
+    let component = *project.components.keys().next().unwrap();
+    let anchor = Anchor {
+        kind: AnchorKind::Terminal,
+        project: project.id,
+        scope: project.net_scope(),
+        occurrence: Uuid::nil(),
+        object: component,
+        terminal: "2".into(),
+    };
+    s.apply(net_classes::CREATE, &json!({"name":"PowerDrills","rules":{"min_plated_drill_nm":500_000},"expected_revision":s.revision()})).unwrap();
+    let high = s.project().unwrap().net_classes().definitions.iter().find(|c| c.name == "PowerDrills").unwrap().id;
+    s.apply(nets::SET_CLASSES, &json!({"target":ClassTarget::Derived{anchor:anchor.clone()},"classes":[high],"expected_revision":s.revision()}))
+        .unwrap();
+    let report = s.check_design(&json!({"board": board})).unwrap();
+    // Pad 2 (0.3 mm) is on PWR -> flagged by net class 0.5 mm min; Pad 1 (6 mm) passes.
+    assert_eq!(report["counts"]["plated_drill"], 1, "{report:#}");
+    let finding = report["violations"].as_array().unwrap().iter().find(|v| v["kind"] == "plated_drill").unwrap();
+    assert_eq!(finding["items"], json!([format!("{fp}:2")]));
+    assert!(
+        finding["message"].as_str().unwrap().contains("0.300 mm") && finding["message"].as_str().unwrap().contains("0.500 mm minimum"),
+        "{}",
+        finding["message"]
+    );
+
+    // Add a second class capping max_plated_drill_nm at 0.4 mm -> conflict (min 0.5 > max 0.4) on Pad 2.
+    s.apply(net_classes::CREATE, &json!({"name":"SmallDrills","rules":{"max_plated_drill_nm":400_000},"expected_revision":s.revision()})).unwrap();
+    let low = s.project().unwrap().net_classes().definitions.iter().find(|c| c.name == "SmallDrills").unwrap().id;
+    s.apply(nets::SET_CLASSES, &json!({"target":ClassTarget::Derived{anchor},"classes":[high, low],"expected_revision":s.revision()})).unwrap();
+    let conflict_report = s.check_design(&json!({"board": board})).unwrap();
+    assert_eq!(conflict_report["counts"]["net_class_conflict"], 1, "{conflict_report:#}");
+    let conflict = conflict_report["violations"].as_array().unwrap().iter().find(|v| v["kind"] == "net_class_conflict").unwrap();
+    assert_eq!(conflict["items"], json!([format!("{fp}:2")]));
+
+    // Plated slot width limit via net class on terminal "1" flags only pad "3" (plated slot), not pad "1" (PTH) or pad "4" (SMD).
+    let slot_anchor = Anchor {
+        kind: AnchorKind::Terminal,
+        project: s.project().unwrap().id,
+        scope: s.project().unwrap().net_scope(),
+        occurrence: Uuid::nil(),
+        object: component,
+        terminal: "1".into(),
+    };
+    // A 0.2 mm via cannot fit the built-in drill plus two rings. No via consumes that policy here.
+    assert!(view(&s).vias().is_empty());
+    s.apply(net_classes::CREATE, &json!({"name":"TinyVia","rules":{"max_via_diameter_nm":200_000},"expected_revision":s.revision()})).unwrap();
+    let tiny = s.project().unwrap().net_classes().definitions.iter().find(|c| c.name == "TinyVia").unwrap().id;
+    let target = ClassTarget::Derived { anchor: slot_anchor };
+    s.apply(nets::SET_CLASSES, &json!({"target":target,"classes":[tiny],"expected_revision":s.revision()})).unwrap();
+    let no_via = s.check_design(&json!({"board":board})).unwrap();
+    assert_eq!(no_via["counts"]["net_class_conflict"], 1, "{no_via:#}");
+    let only = no_via["violations"].as_array().unwrap().iter().find(|v| v["kind"] == "net_class_conflict").unwrap();
+    assert_eq!(only["items"], json!([format!("{fp}:2")]));
+
+    s.apply(net_classes::CREATE, &json!({"name":"SlotLimits","rules":{"min_plated_slot_width_nm":600_000},"expected_revision":s.revision()}))
+        .unwrap();
+    let slot_class = s.project().unwrap().net_classes().definitions.iter().find(|c| c.name == "SlotLimits").unwrap().id;
+    s.apply(nets::SET_CLASSES, &json!({"target":target,"classes":[slot_class],"expected_revision":s.revision()})).unwrap();
+    let slot_report = s.check_design(&json!({"board": board})).unwrap();
+    assert_eq!(slot_report["counts"]["plated_slot_width"], 1, "{slot_report:#}");
+    let slot_finding = slot_report["violations"].as_array().unwrap().iter().find(|v| v["kind"] == "plated_slot_width").unwrap();
+    assert_eq!(slot_finding["items"], json!([format!("{fp}:3")]));
+
+    let incompatible = s.check_design(&json!({"board":board,"max_plated_slot_width_nm":500_000})).unwrap();
+    assert_eq!(incompatible["counts"]["net_class_conflict"], 2, "{incompatible:#}");
+    assert!(
+        incompatible["violations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| { v["kind"] == "net_class_conflict" && v["items"] == json!([format!("{fp}:3")]) })
+    );
 }
 
 /// The report of the resumable job, stepped in small batches.
@@ -1178,8 +2303,8 @@ fn sharp_rectangular_pad_distinguishes_arc_tangency_from_interior_crossing() {
 
 /// Circular copper arcs are checked analytically against curved Board Outline edges (both sync
 /// `check_design` and resumable `design_check_job`): a mid-sweep approach with endpoints far from
-/// a circular cut-out respects exact clearance equality, 1 nm violation, exact tangency at zero
-/// edge clearance, 1 nm penetration as crossing, and cut-out containment naming the cut-out.
+/// a circular cut-out respects exact clearance equality, a 1 nm deficit passing within the 3 nm
+/// rounding slack and a 4 nm deficit failing, exact tangency at zero edge clearance, 1 nm penetration as crossing, and cut-out containment naming the cut-out.
 #[test]
 fn circular_copper_arc_checked_against_curved_board_outline() {
     use crate::persistence::{decode_documents, encode_documents};
@@ -1241,13 +2366,18 @@ fn circular_copper_arc_checked_against_curved_board_outline() {
     let reopened = decode_documents(&saved).unwrap();
     assert_eq!(encode_documents(reopened).unwrap(), saved);
 
-    // 1 nm below required clearance (gap = 299_999 nm): fails EdgeClearance, not crossing.
+    // 1 nm below required clearance (gap = 299_999 nm) is within the whole-nanometre rounding
+    // slack and passes; 4 nm below (gap = 299_996 nm) fails EdgeClearance, not crossing.
     set_left_semicircle(&mut s, 28_399_999);
+    for report in [check(&s), job_report(&s)] {
+        assert_eq!(report.total, 0, "{report:#?}");
+    }
+    set_left_semicircle(&mut s, 28_399_996);
     for report in [check(&s), job_report(&s)] {
         assert_eq!(count(&report, Kind::OutsideBoard), 0, "{report:#?}");
         assert_eq!(count(&report, Kind::EdgeClearance), 1, "{report:#?}");
         assert_eq!(report.violations[0].items, vec![arc_name.clone()]);
-        assert_eq!(report.violations[0].message, "Copper is 0.300 mm from the board edge, below the 0.300 mm rule");
+        assert_eq!(report.violations[0].message, "Copper is 0.299 mm from the board edge, below the 0.300 mm rule");
     }
 
     // Exact tangency (gap = 0 nm): passes at edge_clearance_nm = 0, fails clearance (not crossing) at 0.3 mm.

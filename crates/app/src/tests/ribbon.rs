@@ -7,7 +7,7 @@ use super::*;
 #[test]
 fn view_ribbon_buttons_have_consistent_sizes() {
     for workspace in [Workspace::Schematic, Workspace::Board] {
-        for width in [1400.0, 420.0] {
+        for width in [1500.0, 420.0] {
             let mut app = PcbApp::default();
             app.start_new_project_in(workspace);
             let mut h = Harness::builder().with_size(egui::vec2(width, 850.0)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
@@ -19,6 +19,7 @@ fn view_ribbon_buttons_have_consistent_sizes() {
                 ("Toggle Browser", "Browser"),
                 ("Open Parts Catalog", "Parts Catalog"),
                 ("Toggle Net Inspector", "Nets"),
+                ("Toggle Comments", "Comments"),
                 ("Toggle Properties", "Properties"),
                 ("Toggle Selection filters", "Selection filters"),
             ];
@@ -135,9 +136,12 @@ fn ribbon_reaches_sheet_and_hierarchical_label_workflows_at_both_widths() {
         h.run();
         click(&mut h, "Sheets menu");
         click(&mut h, "Hierarchical label");
-        assert!(matches!(h.state().views.active.schematic.tool, Some(Tool::Hierarchy { kind: crate::hierarchy::Kind::Label, .. })));
+        // As with H, the label's form opens before anything follows the pointer.
+        assert!(matches!(h.state().dialog, Dialog::Hierarchy(_)), "{:?}", h.state().dialog);
+        assert!(h.state().views.active.schematic.tool.is_none());
         h.key_press(Key::Escape);
         h.run();
+        assert!(matches!(h.state().dialog, Dialog::None), "{:?}", h.state().dialog);
         assert!(h.state().views.active.schematic.tool.is_none());
         assert_eq!(h.state().session.inspect(), original);
         assert_eq!(h.state().session.revision(), revision);
@@ -146,10 +150,12 @@ fn ribbon_reaches_sheet_and_hierarchical_label_workflows_at_both_widths() {
         click(&mut h, "Sheets menu");
         click(&mut h, "New sheet");
         assert!(matches!(h.state().dialog, Dialog::Sheet(_)));
+        // The suggested name opens selected, so typing replaces it.
         h.get_by_label("Name").type_text("Power");
         h.run();
         click(&mut h, "OK");
         assert_eq!(h.state().session.project().unwrap().sheets().count(), 2);
+        assert!(h.state().session.project().unwrap().sheets().any(|sheet| sheet.name == "Power"));
         click(&mut h, "Undo");
         assert_eq!(h.state().session.project().unwrap().sheets().count(), 1);
         click(&mut h, "Redo");
@@ -244,7 +250,7 @@ fn pcb_tasks_are_grouped_on_separate_tabs() {
     }
     click(&mut h, "Route menu");
     h.get_by_label("Pair");
-    assert!(h.get_by_label("Tune").accesskit_node().is_disabled());
+    h.get_by_label("Tune length");
     for tool in ["Zone", "Pour copper", "Remove pours"] {
         assert!(h.query_by_label(tool).is_none(), "{tool} does not belong in Route");
     }

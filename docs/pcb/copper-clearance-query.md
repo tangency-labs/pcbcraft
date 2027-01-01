@@ -145,6 +145,10 @@ uses the diagonal projections of the sweep.
 
 Copper contact includes exact tangency (`gap <= 0`), independently of a strict
 clearance violation (`gap < clearance`). Equality with required clearance passes.
+The query and the tools that use it keep this strict comparison. The design
+check reports a positive gap only when it is more than 3 nm short of the rule,
+the [rounding slack](board-rules.md#rounding-slack) for whole-nanometre
+coordinates; contact the query rejects is always reported.
 Containment may return zero rather than penetration depth. Degenerate query
 segments represent round points; authored zero-length tracks remain rejected.
 Rotated pad cores retain their existing nearest-nanometer projection, while odd
@@ -161,8 +165,17 @@ exhaustive shared-layer pairs on original command-built fixtures. They cover all
 supported pad shapes, rotations/reflections, fractional radii, equality and nearby
 values, through vias, differing layers, equal-name distinct nets, connected copper,
 conflicting islands, unset membership, long diagonals, coordinate limits and stale
-source authority. Existing DRC contour and scoped short-rejection regressions
-remain part of the same board suite. The tests run natively and as WebAssembly
+source authority. A live-versus-full DRC equivalence harness runs `CopperCheck`
+and `PlacementCheck` together across scripted and randomized board-edit sequences
+(including moves, rotations, flips, drawings, via protection, via nets, net
+classes, multi-layer copper, zones, circular arcs, multi-page over-cap reports,
+rule edits, and undo/redo). After each accepted edit or query change, the harness
+compares supported live reports with the corresponding findings and metadata from
+synchronous full DRC. With zones or circular arcs it checks copper refusal and
+preservation of the prior report while placement stays live. At selected steps it
+also compares the resumable and synchronous checks’ fingerprints and ordered
+findings for the seven live kinds. Existing DRC contour and scoped short-rejection
+regressions remain part of the same board suite. The tests run natively and as WebAssembly
 under WASI; the browser target is checked separately. This does not establish
 browser interaction performance or native-window endurance.
 

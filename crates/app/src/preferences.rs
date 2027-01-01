@@ -3,6 +3,11 @@
 //! puts back what was there when the window opened or at the last Apply.
 
 use egui::Ui;
+
+type Overrides = std::collections::BTreeMap<String, Vec<String>>;
+/// Confirmed preferences, last preferences seen by the window (to preserve outside changes),
+/// and shortcut overrides at open or last Apply, never the live shortcut draft.
+pub(crate) type Rollback = (Preferences, Preferences, Overrides);
 use pcbcraft_chrome::canvas_scheme::{self, CanvasScheme};
 use pcbcraft_chrome::{
     canvas_scheme_picker, grid,
@@ -113,11 +118,398 @@ pub enum PanelPlacement {
     FocusedPane,
 }
 
+/// Customizable click modifier used during interactive PCB routing.
+/// Bare `Ctrl` (grid-snap bypass) and bare `Shift` (place-next-section) are intentionally
+/// excluded so routing modifiers never collide with them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RouteClickModifier {
+    /// Option (macOS) / Alt (Linux, Windows).
+    Alt,
+    /// Option+Shift (macOS) / Alt+Shift (Linux, Windows).
+    AltShift,
+    /// Command (⌘), macOS only. On Linux and Windows egui reports no separate Command/Super
+    /// modifier (`command` mirrors Ctrl and `mac_cmd` stays false), so this choice can never
+    /// match there; the pickers offer it only on macOS. It still deserializes everywhere so a
+    /// preferences file synced from a Mac loads unchanged.
+    #[serde(alias = "super", alias = "meta")]
+    Command,
+    /// Ctrl+Alt.
+    CtrlAlt,
+    /// Ctrl+Shift.
+    CtrlShift,
+}
+
+impl RouteClickModifier {
+    pub const ALL: [Self; 5] = [Self::Alt, Self::AltShift, Self::Command, Self::CtrlAlt, Self::CtrlShift];
+
+    /// Whether this modifier can be pressed on the platform (`mac` = macOS). Only `Command`
+    /// is platform-bound: off macOS egui never reports it apart from Ctrl.
+    pub fn available(self, mac: bool) -> bool {
+        mac || self != Self::Command
+    }
+
+    /// Keep an unavailable synced selection visible, but disabled.
+    fn picker_options(self, mac: bool) -> impl Iterator<Item = (Self, bool)> {
+        Self::ALL.into_iter().filter_map(move |option| {
+            let available = option.available(mac);
+            (available || option == self).then_some((option, available))
+        })
+    }
+
+    /// Whether `modifiers` matches this click modifier unambiguously.
+    pub fn matches(self, m: egui::Modifiers) -> bool {
+        let cmd_only = m.mac_cmd || (m.command && !m.ctrl);
+        match self {
+            Self::Alt => m.alt && !m.shift && !m.ctrl && !cmd_only,
+            Self::AltShift => m.alt && m.shift && !m.ctrl && !cmd_only,
+            Self::Command => cmd_only && !m.alt && !m.shift && !m.ctrl,
+            Self::CtrlAlt => m.ctrl && m.alt && !m.shift && !cmd_only,
+            Self::CtrlShift => m.ctrl && m.shift && !m.alt && !cmd_only,
+        }
+    }
+
+    /// Name the gesture modifiers using the platform's Option/Alt convention.
+    pub fn label(self, mac: bool) -> &'static str {
+        match (self, mac) {
+            (Self::Alt, true) => "Option",
+            (Self::Alt, false) => "Alt",
+            (Self::AltShift, true) => "Option+Shift",
+            (Self::AltShift, false) => "Alt+Shift",
+            (Self::Command, true) => "⌘ (Cmd)",
+            (Self::Command, false) => "⌘ (Cmd, macOS only)",
+            (Self::CtrlAlt, true) => "Ctrl+Option",
+            (Self::CtrlAlt, false) => "Ctrl+Alt",
+            (Self::CtrlShift, _) => "Ctrl+Shift",
+        }
+    }
+
+    /// Stable automation key for this click modifier.
+    fn key(self) -> &'static str {
+        match self {
+            Self::Alt => "alt",
+            Self::AltShift => "alt_shift",
+            Self::Command => "command",
+            Self::CtrlAlt => "ctrl_alt",
+            Self::CtrlShift => "ctrl_shift",
+        }
+    }
+
+    /// Include the mouse button in the platform-specific routing hint.
+    pub fn click_label(self, mac: bool) -> String {
+        format!("{} + Left Click", self.label(mac))
+    }
+}
+
+/// Letter key for customizable editor shortcuts.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ShortcutKey {
+    A,
+    B,
+    C,
+    D,
+    E,
+    F,
+    G,
+    H,
+    I,
+    J,
+    K,
+    #[default]
+    L,
+    M,
+    N,
+    O,
+    P,
+    Q,
+    R,
+    S,
+    T,
+    U,
+    V,
+    W,
+    X,
+    Y,
+    Z,
+}
+
+impl ShortcutKey {
+    pub const ALL: [Self; 26] = [
+        Self::A,
+        Self::B,
+        Self::C,
+        Self::D,
+        Self::E,
+        Self::F,
+        Self::G,
+        Self::H,
+        Self::I,
+        Self::J,
+        Self::K,
+        Self::L,
+        Self::M,
+        Self::N,
+        Self::O,
+        Self::P,
+        Self::Q,
+        Self::R,
+        Self::S,
+        Self::T,
+        Self::U,
+        Self::V,
+        Self::W,
+        Self::X,
+        Self::Y,
+        Self::Z,
+    ];
+
+    /// Translate the stored letter into its logical egui key.
+    pub fn egui_key(self) -> egui::Key {
+        match self {
+            Self::A => egui::Key::A,
+            Self::B => egui::Key::B,
+            Self::C => egui::Key::C,
+            Self::D => egui::Key::D,
+            Self::E => egui::Key::E,
+            Self::F => egui::Key::F,
+            Self::G => egui::Key::G,
+            Self::H => egui::Key::H,
+            Self::I => egui::Key::I,
+            Self::J => egui::Key::J,
+            Self::K => egui::Key::K,
+            Self::L => egui::Key::L,
+            Self::M => egui::Key::M,
+            Self::N => egui::Key::N,
+            Self::O => egui::Key::O,
+            Self::P => egui::Key::P,
+            Self::Q => egui::Key::Q,
+            Self::R => egui::Key::R,
+            Self::S => egui::Key::S,
+            Self::T => egui::Key::T,
+            Self::U => egui::Key::U,
+            Self::V => egui::Key::V,
+            Self::W => egui::Key::W,
+            Self::X => egui::Key::X,
+            Self::Y => egui::Key::Y,
+            Self::Z => egui::Key::Z,
+        }
+    }
+
+    /// Uppercase letter displayed in the shortcut picker.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::A => "A",
+            Self::B => "B",
+            Self::C => "C",
+            Self::D => "D",
+            Self::E => "E",
+            Self::F => "F",
+            Self::G => "G",
+            Self::H => "H",
+            Self::I => "I",
+            Self::J => "J",
+            Self::K => "K",
+            Self::L => "L",
+            Self::M => "M",
+            Self::N => "N",
+            Self::O => "O",
+            Self::P => "P",
+            Self::Q => "Q",
+            Self::R => "R",
+            Self::S => "S",
+            Self::T => "T",
+            Self::U => "U",
+            Self::V => "V",
+            Self::W => "W",
+            Self::X => "X",
+            Self::Y => "Y",
+            Self::Z => "Z",
+        }
+    }
+}
+
+/// Customizable keyboard shortcut persisted with personal preferences.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CustomShortcut {
+    pub ctrl_or_cmd: bool,
+    pub shift: bool,
+    pub alt: bool,
+    pub key: ShortcutKey,
+}
+
+impl Default for CustomShortcut {
+    fn default() -> Self {
+        Self { ctrl_or_cmd: false, shift: false, alt: true, key: ShortcutKey::L }
+    }
+}
+
+impl CustomShortcut {
+    /// Build logical modifiers, mapping Ctrl/Cmd to the platform command key.
+    pub fn modifiers(self) -> egui::Modifiers {
+        let mut m = egui::Modifiers::NONE;
+        if self.ctrl_or_cmd {
+            m |= egui::Modifiers::COMMAND;
+        }
+        if self.shift {
+            m |= egui::Modifiers::SHIFT;
+        }
+        if self.alt {
+            m |= egui::Modifiers::ALT;
+        }
+        m
+    }
+
+    /// Combine the configured logical key and modifiers for egui.
+    pub fn egui_shortcut(self) -> egui::KeyboardShortcut {
+        egui::KeyboardShortcut::new(self.modifiers(), self.key.egui_key())
+    }
+
+    /// Render the shortcut using the current platform's key names.
+    pub fn format(self, ctx: &egui::Context) -> String {
+        ctx.format_shortcut(&self.egui_shortcut())
+    }
+
+    /// Remove matching presses and report whether any were consumed, preserving other
+    /// chords, releases and AltGr text events for subsequent handlers.
+    pub(super) fn consume_exact(self, input: &mut egui::InputState) -> bool {
+        // Keep AltGr text and other chords on the same letter for their own handlers.
+        let mut chords = crate::keymap::chord_keys(input).into_iter();
+        let mut consumed = false;
+        input.events.retain(|event| {
+            if !matches!(event, egui::Event::Key { .. }) {
+                return true;
+            }
+            let take =
+                chords.next().is_some_and(|chord| chord.pressed && chord.key == self.key.egui_key() && chord.raw.matches_exact(self.modifiers()));
+            consumed |= take;
+            !take
+        });
+        consumed
+    }
+
+    /// The canonical keymap chord of this binding (`Alt+L`, `Ctrl+Shift+K`).
+    pub fn chord(self) -> String {
+        let modifiers = egui::Modifiers { ctrl: self.ctrl_or_cmd, command: self.ctrl_or_cmd, shift: self.shift, alt: self.alt, mac_cmd: false };
+        crate::keymap::key_name(self.key.egui_key(), modifiers)
+    }
+
+    /// Warn when a custom binding overlaps a shortcut that can run on the board (the keymap's
+    /// board and global actions, or the fixed routing keys).
+    pub fn conflict_warning(self, keymap: &crate::keymap::Keymap) -> Option<String> {
+        let chord = self.chord();
+        if crate::keymap::is_reserved(&chord)
+            || (cfg!(target_arch = "wasm32") && eframe::web_shortcuts::reserved(self.key.egui_key(), self.modifiers()))
+        {
+            return Some(format!("{chord} is reserved."));
+        }
+        if cfg!(target_arch = "wasm32") && !eframe::web_shortcuts::delivered(self.key.egui_key(), self.modifiers()) {
+            return Some(format!("{chord} is unavailable in browser."));
+        }
+        if let Some(id) =
+            keymap.commands_for(&chord).into_iter().find(|id| crate::keymap::scopes_clash(crate::keymap::scope(id), crate::keymap::Scope::Board))
+        {
+            let label = crate::keymap::find_spec(id).map_or(id, |spec| spec.label);
+            return Some(format!("Conflicts with {chord} ({label})."));
+        }
+        (!self.ctrl_or_cmd && !self.shift && !self.alt && self.key == ShortcutKey::V)
+            .then(|| "Conflicts with V (place via while routing).".to_owned())
+    }
+}
+
+/// Interactive PCB routing preferences persisted via `eframe::Storage`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RoutingPreferences {
+    /// Clicking a same-net pad, via, track endpoint, or mid-segment track body snaps and finishes immediately.
+    pub auto_finish_on_contact: bool,
+    /// Modifier held with Left Click to place all previewed sections onto a same-net contact and keep routing.
+    pub continue_past_contact_modifier: RouteClickModifier,
+    /// Automatically remove redundant same-net loops when finishing a route (Altium default: ON).
+    pub auto_remove_loops: bool,
+    /// Remove loops when holding `remove_loops_modifier` on a route-finishing click (OFF by default).
+    pub modifier_loop_removal: bool,
+    /// Modifier key held during placement to trigger loop removal when automatic loop removal is off.
+    pub remove_loops_modifier: RouteClickModifier,
+    /// Enable the post-placement "Remove loops from last route" shortcut (OFF by default).
+    pub post_placement_loop_removal: bool,
+    /// Customizable shortcut for "Remove loops from last route" (Settings → Shortcuts).
+    pub post_placement_shortcut: CustomShortcut,
+    /// Remove redundant internal vias inside a removed loop span (ON by default).
+    pub remove_loops_with_vias: bool,
+}
+
+impl Default for RoutingPreferences {
+    fn default() -> Self {
+        Self {
+            auto_finish_on_contact: true,
+            continue_past_contact_modifier: RouteClickModifier::Alt,
+            auto_remove_loops: true,
+            modifier_loop_removal: false,
+            remove_loops_modifier: RouteClickModifier::AltShift,
+            post_placement_loop_removal: false,
+            post_placement_shortcut: CustomShortcut::default(),
+            remove_loops_with_vias: true,
+        }
+    }
+}
+
+impl RoutingPreferences {
+    /// Whether any of the three global loop-removal mechanisms is enabled.
+    pub fn any_loop_removal_enabled(self) -> bool {
+        self.auto_remove_loops || self.modifier_loop_removal || self.post_placement_loop_removal
+    }
+
+    /// Whether loop cleanup can run (via any global trigger or a per-net `RemoveLoops` override),
+    /// making the `Remove loops with vias` sub-option applicable.
+    pub fn via_loop_removal_applicable(self, per_net_remove_loops: bool) -> bool {
+        self.any_loop_removal_enabled() || per_net_remove_loops
+    }
+
+    /// Return a warning if the placement loop-removal modifier collides with the continue-past-contact modifier.
+    pub fn modifier_collision(self) -> Option<&'static str> {
+        (self.remove_loops_modifier == self.continue_past_contact_modifier)
+            .then_some("Collides with the Continue past contact modifier; choose a distinct modifier.")
+    }
+
+    /// Update the continue-past-contact modifier only when it does not collide with `remove_loops_modifier`.
+    pub fn set_continue_past_contact_modifier(&mut self, value: RouteClickModifier) -> bool {
+        if value == self.remove_loops_modifier {
+            return false;
+        }
+        self.continue_past_contact_modifier = value;
+        true
+    }
+
+    /// Update the modifier-during-placement key only when it does not collide with `continue_past_contact_modifier`.
+    pub fn set_remove_loops_modifier(&mut self, value: RouteClickModifier) -> bool {
+        if value == self.continue_past_contact_modifier {
+            return false;
+        }
+        self.remove_loops_modifier = value;
+        true
+    }
+
+    /// Repair a saved collision without changing the continue-past-contact binding.
+    fn sanitize(&mut self) {
+        if self.remove_loops_modifier == self.continue_past_contact_modifier {
+            self.remove_loops_modifier = if self.continue_past_contact_modifier == RouteClickModifier::AltShift {
+                RouteClickModifier::Alt
+            } else {
+                RouteClickModifier::AltShift
+            };
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Preferences {
     /// Optional desktop stock directory. Permission to copy files is never remembered.
     pub kicad_step_directory: String,
+    /// More folders to search for KiCad models, after [`Self::kicad_step_directory`]. Older
+    /// builds ignore them and keep using the first folder.
+    pub kicad_more_model_directories: Vec<String>,
     /// System, Dark or Light. With a [`Self::theme_file`] this is that theme's base, which older
     /// builds read as the plain palette.
     pub theme: ThemeChoice,
@@ -166,6 +558,9 @@ pub struct Preferences {
     /// Display style for every PCB view. Off is the default, including for older saved settings.
     /// Schematic views retain their dot grid; snap spacing stays independent in each view.
     pub board_grid_style: grid::Style,
+    /// Distinguish unconfirmed click-to-place previews with screen-space diagonal hatching across
+    /// PCB Layout, Schematic Editor, and Footprint & Symbol Editors. Off by default.
+    pub hatch_unconfirmed_previews: bool,
     /// The schematic snap spacing last chosen in any schematic view, in nanometres. Every
     /// schematic view starts from it when the app starts; after that each view keeps its own
     /// spacing through focus changes, splitting and reopening files. It is never saved in the
@@ -184,6 +579,8 @@ pub struct Preferences {
     /// Clean up touched wire routes after editing. Explicit Heal is available in either mode.
     /// This is a user preference, never part of a project or its undo history.
     pub auto_heal_wires: bool,
+    /// Interactive PCB routing preferences (contact finishing, loop removal, and post-placement shortcut).
+    pub routing: RoutingPreferences,
     /// Keep the wires attached to a symbol when the editor deletes that symbol: each ends at the
     /// former pin with a free end. On by default; off removes them with the symbol. Wires selected
     /// for deletion are removed either way. The editor passes this as `keep_wires`; MCP callers
@@ -194,6 +591,9 @@ pub struct Preferences {
     /// The unit lengths and coordinates are shown in, and that numbers typed without a unit are
     /// read in. It changes only what is shown, never stored geometry or the project.
     pub units: Unit,
+    /// The name shown with the person's review comments, remembered from the last one written.
+    /// It is never filled in from the computer's account.
+    pub comment_author: String,
     /// How the workspace shell is framed: Floating keeps the ribbon, workspace tile and
     /// edge-anchored cards as separate cards with gaps and shadows, while Compact joins them to
     /// the window edge and each other. Cards placed over the canvas always float, and each view
@@ -213,10 +613,18 @@ pub struct Preferences {
     /// Check for stable releases at startup and periodically in official desktop packages.
     #[cfg(not(target_arch = "wasm32"))]
     pub check_updates_automatically: bool,
+    /// Offer to add a running Linux AppImage to the application menu at startup. Don’t Ask Again
+    /// and removing the entry turn it off; Help still opens the menu entry dialog.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub offer_appimage_menu_entry: bool,
     /// Show the smoothed frame-rate overlay in the bottom-right corner of the main workspace.
     pub show_frame_rate: bool,
     /// Expand the frame-time graph, histogram and renderer info above the frame-rate readout.
     pub frame_rate_details: bool,
+    /// Open or focus the Manufacturing workspace with the saved ZIP once a fabrication output run
+    /// finishes saving on desktop. On by default; saved with personal preferences, never in
+    /// projects, output recipes or exported packages.
+    pub open_manufacturing_after_export: bool,
 }
 
 impl Default for Preferences {
@@ -224,6 +632,7 @@ impl Default for Preferences {
         Self {
             theme: ThemeChoice::default(),
             kicad_step_directory: String::new(),
+            kicad_more_model_directories: Vec::new(),
             theme_file: None,
             custom_themes: Vec::new(),
             canvas_scheme: None,
@@ -241,22 +650,28 @@ impl Default for Preferences {
             schematic_canvas_color_dark: None,
             board_grid_visible: true,
             board_grid_style: grid::Style::Off,
+            hatch_unconfirmed_previews: false,
             schematic_grid_nm: grid::SCHEMATIC_SPACING_DEFAULT_NM,
             board_grid_nm: grid::BOARD_SPACING_DEFAULT_NM,
             schematic_grid_snap: true,
             board_grid_snap: true,
             auto_heal_wires: true,
+            routing: RoutingPreferences::default(),
             keep_wires_on_delete: true,
             selection_follow: SelectionFollow::default(),
             units: Unit::default(),
+            comment_author: String::new(),
             panel_style: PanelStyle::default(),
             panel_placement: PanelPlacement::default(),
             autosave_minutes: DEFAULT_SNAPSHOT_MINUTES,
             save_to_project_minutes: 0,
             #[cfg(not(target_arch = "wasm32"))]
             check_updates_automatically: true,
+            #[cfg(not(target_arch = "wasm32"))]
+            offer_appimage_menu_entry: true,
             show_frame_rate: false,
             frame_rate_details: false,
+            open_manufacturing_after_export: true,
         }
     }
 }
@@ -323,6 +738,18 @@ pub(crate) fn valid_interval(minutes: u8) -> bool {
 }
 
 impl Preferences {
+    /// Every remembered KiCad model folder, in search order.
+    pub(crate) fn kicad_model_directories(&self) -> Vec<String> {
+        std::iter::once(&self.kicad_step_directory).chain(&self.kicad_more_model_directories).filter(|path| !path.is_empty()).cloned().collect()
+    }
+
+    /// Remember the KiCad model folders in search order; none restores automatic discovery.
+    pub(crate) fn set_kicad_model_directories(&mut self, directories: Vec<String>) {
+        let mut directories = directories.into_iter();
+        self.kicad_step_directory = directories.next().unwrap_or_default();
+        self.kicad_more_model_directories = directories.collect();
+    }
+
     /// Effective drawing opacity for a workspace, preserving the chosen opacity while hidden.
     pub(crate) fn grid_opacity(&self, board: bool) -> u8 {
         let visible = if board { self.board_grid_visible } else { self.schematic_grid_visible };
@@ -344,6 +771,7 @@ impl Preferences {
             opacity: self.grid_opacity(false),
             outside_paper: self.schematic_grid_outside_paper,
             appearance: self.paper(),
+            hatch_unconfirmed_previews: self.hatch_unconfirmed_previews,
         }
     }
 
@@ -429,6 +857,7 @@ impl Preferences {
         if !valid_interval(preferences.save_to_project_minutes) {
             preferences.save_to_project_minutes = defaults.save_to_project_minutes;
         }
+        preferences.routing.sanitize();
         if preferences.theme_file.is_some() && preferences.active_theme_file().is_none() {
             log::warn!("preferences: theme {:?} is not available; using its base", preferences.theme_file);
             preferences.theme_file = None;
@@ -681,6 +1110,7 @@ pub(crate) struct PreferencesWindow {
     /// What Cancel restores: the settings when the window opened, or at the last Apply, with
     /// changes made outside the window since (see [`adopt_outside_changes`]).
     kept: Preferences,
+    kept_keymap: Overrides,
     /// The settings as this window left them last frame, to tell the app's own changes apart.
     seen: Preferences,
     /// Saving values are inert until Apply or OK; a close can replace this dialog.
@@ -698,6 +1128,9 @@ pub(crate) struct PreferencesWindow {
     /// The name typed for saving the scheme in use, and why the last save was refused.
     scheme_name: String,
     scheme_error: Option<String>,
+    /// Whether any saved per-net override forces automatic loop removal (`RemoveLoops`), refreshed
+    /// by the host before showing the window so `Remove loops with vias` stays editable.
+    pub(crate) per_net_loop_removal: bool,
     /// Identifies this opening of the window, so a theme file picked for it is used only while
     /// it stays open, never by a later Preferences window.
     session: u64,
@@ -735,6 +1168,7 @@ const SCHEMATIC: &str = "preferences:page:Schematic";
 const LIBRARIES: &str = "preferences:page:Libraries";
 const NAVIGATION: &str = "preferences:page:Navigation";
 const SHORTCUTS: &str = "preferences:page:Shortcuts";
+const PCB_EDITOR: &str = "preferences:page:PCB Editor";
 /// Recovery snapshots and timed saves to the project folder. Desktop only: the browser keeps
 /// no recovery store and saves by download.
 #[cfg(not(target_arch = "wasm32"))]
@@ -763,6 +1197,7 @@ fn pages<'a>() -> Vec<Page<PageData<'a>>> {
         page("prefs_appearance", "Appearance", Some("Look"), APPEARANCE, appearance, |data| restore_page_defaults(data.preferences, APPEARANCE)),
         page("prefs_layout", "Views", None, VIEWS, views, |data| restore_page_defaults(data.preferences, VIEWS)),
         page("prefs_sketch", "Schematic", Some("Work"), SCHEMATIC, schematic, |data| restore_page_defaults(data.preferences, SCHEMATIC)),
+        page("prefs_layout", "PCB Editor", None, PCB_EDITOR, pcb_editor, |data| restore_page_defaults(data.preferences, PCB_EDITOR)),
         page("library", "Libraries", None, LIBRARIES, library_page, |data| data.libraries.defaults()),
     ];
     // Saving values stay a draft until Apply or OK, so their defaults go into the draft.
@@ -775,7 +1210,11 @@ fn pages<'a>() -> Vec<Page<PageData<'a>>> {
     pages.push(page("prefs_navigation", "Navigation", Some("Input"), NAVIGATION, navigation, |data| {
         restore_page_defaults(data.preferences, NAVIGATION);
     }));
-    pages.push(page("prefs_shortcuts", "Shortcuts", None, SHORTCUTS, shortcuts_page, |_| {}));
+    pages.push(page("prefs_shortcuts", "Shortcuts", None, SHORTCUTS, shortcuts_page, |data| {
+        data.keymap.stop_capture();
+        data.keymap.reset_all();
+        restore_page_defaults(data.preferences, SHORTCUTS);
+    }));
     #[cfg(not(target_arch = "wasm32"))]
     pages.push(page("prefs_assistant", "AI", Some("Extend"), AI, ai_page, |_| {}));
     #[cfg(not(target_arch = "wasm32"))]
@@ -793,7 +1232,7 @@ fn opened_at(handle: &str) -> settings::State<()> {
     state
 }
 
-/// The settings a page draws, and the keymap shown on the read-only Shortcuts page.
+/// The settings a page draws, and the keymap shown on the interactive Shortcuts page.
 pub(crate) struct PageData<'a> {
     pub preferences: &'a mut Preferences,
     /// Whether the settings, the library filters and the saving draft were as at opening or the
@@ -809,7 +1248,10 @@ pub(crate) struct PageData<'a> {
     /// The ID of a scheme Save as kept, whose colours Cancel then restores to the saved ones.
     saved_scheme: Option<String>,
     libraries: &'a mut crate::placement_filters::Editor,
-    pub keymap: &'a crate::keymap::Keymap,
+    pub keymap: &'a mut crate::keymap::Keymap,
+    was_searching: bool,
+    shortcuts_shown: bool,
+    per_net_loop_removal: bool,
     pending_scale: &'a mut Option<u16>,
     #[cfg(not(target_arch = "wasm32"))]
     saving: &'a mut Option<(u8, u8)>,
@@ -833,6 +1275,21 @@ impl settings::Host for PageData<'_> {
         self.window
     }
 
+    fn keys_captured(&self) -> bool {
+        self.keymap.capturing()
+    }
+
+    fn page_left(&mut self) {
+        self.keymap.stop_capture();
+    }
+
+    /// Opening a Shortcuts result clears the local filter so it cannot hide the reveal target.
+    fn result_opened(&mut self, page: usize) {
+        if matches!(pages().get(page), Some(Page::Host(page)) if page.handle == SHORTCUTS) {
+            self.keymap.clear_filter();
+        }
+    }
+
     fn take_snapshot(&self) {}
 
     fn matches(&self, _: &()) -> bool {
@@ -846,11 +1303,12 @@ impl settings::Host for PageData<'_> {
 
 impl PreferencesWindow {
     /// Open on Appearance, remembering the current settings for Cancel.
-    pub(crate) fn new(preferences: Preferences) -> Self {
+    pub(crate) fn new(preferences: Preferences, keymap: &crate::keymap::Keymap) -> Self {
         Self {
             state: opened_at(APPEARANCE),
             seen: preferences.clone(),
             kept: preferences,
+            kept_keymap: keymap.custom.clone(),
             #[cfg(not(target_arch = "wasm32"))]
             saving: None,
             pending_scale: None,
@@ -860,6 +1318,7 @@ impl PreferencesWindow {
             scheme_file: None,
             scheme_name: String::new(),
             scheme_error: None,
+            per_net_loop_removal: false,
             session: {
                 static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
                 NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
@@ -874,8 +1333,13 @@ impl PreferencesWindow {
 
     /// What Cancel restores and the settings as this window last left them, for the app to
     /// cancel the window with [`cancel_replaced`] when another dialog replaces it.
-    pub(crate) fn rollback(&self) -> (Preferences, Preferences) {
-        (self.kept.clone(), self.seen.clone())
+    pub(crate) fn rollback(&self) -> Rollback {
+        (self.kept.clone(), self.seen.clone(), self.kept_keymap.clone())
+    }
+
+    /// Overrides confirmed at open or last Apply, used for persistence until confirmation.
+    pub(crate) fn kept_keymap(&self) -> &Overrides {
+        &self.kept_keymap
     }
 
     /// The imported theme Cancel puts back, if one: a late file from another window must not
@@ -904,35 +1368,41 @@ impl PreferencesWindow {
     }
 
     /// Open placement discovery settings while retaining the originating catalog's browsing state.
-    pub(crate) fn at_libraries(preferences: Preferences) -> Self {
-        Self { state: opened_at(LIBRARIES), return_to_catalog: true, ..Self::new(preferences) }
+    pub(crate) fn at_libraries(preferences: Preferences, keymap: &crate::keymap::Keymap) -> Self {
+        Self { state: opened_at(LIBRARIES), return_to_catalog: true, ..Self::new(preferences, keymap) }
     }
     /// Open on Views from the View ribbon, with the same Apply and Cancel behavior.
-    pub(crate) fn at_views(preferences: Preferences) -> Self {
-        Self { state: opened_at(VIEWS), ..Self::new(preferences) }
+    pub(crate) fn at_views(preferences: Preferences, keymap: &crate::keymap::Keymap) -> Self {
+        Self { state: opened_at(VIEWS), ..Self::new(preferences, keymap) }
+    }
+
+    /// Open on PCB Editor / Routing preferences.
+    #[cfg(test)]
+    pub(crate) fn at_pcb_editor(preferences: Preferences) -> Self {
+        Self { state: opened_at(PCB_EDITOR), ..Self::new(preferences, &crate::keymap::Keymap::default()) }
     }
 
     /// Open on the Shortcuts page, for Help › Keyboard Shortcuts.
-    pub(crate) fn at_shortcuts(preferences: Preferences) -> Self {
-        Self { state: opened_at(SHORTCUTS), ..Self::new(preferences) }
+    pub(crate) fn at_shortcuts(preferences: Preferences, keymap: &crate::keymap::Keymap) -> Self {
+        Self { state: opened_at(SHORTCUTS), ..Self::new(preferences, keymap) }
     }
 
     /// Open on the AI page, for the Assistant's own Settings button.
     #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn at_ai(preferences: Preferences) -> Self {
-        Self { state: opened_at(AI), ..Self::new(preferences) }
+    pub(crate) fn at_ai(preferences: Preferences, keymap: &crate::keymap::Keymap) -> Self {
+        Self { state: opened_at(AI), ..Self::new(preferences, keymap) }
     }
 
     /// Draw the window. OK keeps the changes; Cancel, Esc and × restore the kept settings;
     /// Apply keeps them and stays open; Restore page defaults resets the open page only.
-    /// `keymap` drives the read-only Shortcuts page. The AI page saves its
+    /// `keymap` drives the interactive Shortcuts page. The AI page saves its
     /// own settings as they change, so Cancel doesn't undo them, and asking to add an agent
     /// returns [`Outcome::AddAgent`] with this window left as it was.
     pub(crate) fn show(
         &mut self,
         ctx: &egui::Context,
         preferences: &mut Preferences,
-        keymap: &crate::keymap::Keymap,
+        keymap: &mut crate::keymap::Keymap,
         library_preferences: &mut crate::placement_filters::Settings,
         catalog: &pcbcraft_engine::library::sources::Catalog,
         #[cfg(not(target_arch = "wasm32"))] assistant: &mut crate::assistant::Assistant,
@@ -946,7 +1416,8 @@ impl PreferencesWindow {
         let saving_dirty = self.saving.is_some_and(|draft| draft != (preferences.autosave_minutes, preferences.save_to_project_minutes));
         #[cfg(target_arch = "wasm32")]
         let saving_dirty = false;
-        let unchanged = *preferences == self.kept && !libraries.dirty() && !saving_dirty;
+        let unchanged = keymap.custom == self.kept_keymap && *preferences == self.kept && !libraries.dirty() && !saving_dirty;
+        let was_searching = !self.state.filter.trim().is_empty();
         let mut data = PageData {
             preferences,
             unchanged,
@@ -958,6 +1429,9 @@ impl PreferencesWindow {
             saved_scheme: None,
             libraries,
             keymap,
+            was_searching,
+            shortcuts_shown: false,
+            per_net_loop_removal: self.per_net_loop_removal,
             pending_scale: &mut self.pending_scale,
             #[cfg(not(target_arch = "wasm32"))]
             saving: &mut self.saving,
@@ -967,10 +1441,20 @@ impl PreferencesWindow {
             request: None,
         };
         let button = settings::window(ctx, "Preferences", &mut data, &pages);
+        let is_searching = !data.window.filter.trim().is_empty();
+        if button.is_some() || !data.shortcuts_shown || (data.was_searching && !is_searching) {
+            if data.keymap.capturing() {
+                ctx.request_repaint();
+            }
+            data.keymap.stop_capture();
+        }
+        if button.is_some() || (unchanged && data.keymap.custom != self.kept_keymap) {
+            ctx.request_repaint();
+        }
         #[cfg(not(target_arch = "wasm32"))]
-        let PageData { preferences, import_theme, scheme_file, saved_scheme, libraries, pending_scale, saving, request, .. } = data;
+        let PageData { preferences, keymap, import_theme, scheme_file, saved_scheme, libraries, pending_scale, saving, request, .. } = data;
         #[cfg(target_arch = "wasm32")]
-        let PageData { preferences, import_theme, scheme_file, saved_scheme, libraries, pending_scale, .. } = data;
+        let PageData { preferences, keymap, import_theme, scheme_file, saved_scheme, libraries, pending_scale, .. } = data;
         self.seen = preferences.clone();
         self.import_theme |= import_theme;
         self.scheme_file = scheme_file.or(self.scheme_file);
@@ -985,6 +1469,7 @@ impl PreferencesWindow {
         if let Some(crate::assistant::SettingsRequest::Add(form)) = request
             && button.is_none()
         {
+            keymap.stop_capture();
             return Outcome::AddAgent(form);
         }
         if matches!(button, Some(settings::Button::Apply | settings::Button::Ok)) {
@@ -1009,9 +1494,11 @@ impl PreferencesWindow {
             Some(settings::Button::Ok) => Outcome::Closed,
             Some(settings::Button::Apply) => {
                 self.kept = preferences.clone();
+                self.kept_keymap.clone_from(&keymap.custom);
                 Outcome::Open
             }
             Some(settings::Button::Cancel) => {
+                keymap.custom.clone_from(&self.kept_keymap);
                 cancel(&self.kept, preferences);
                 Outcome::Closed
             }
@@ -1142,6 +1629,7 @@ fn restore_page_defaults(preferences: &mut Preferences, handle: &str) {
             preferences.schematic_canvas_color_dark = defaults.schematic_canvas_color_dark;
             preferences.board_grid_visible = defaults.board_grid_visible;
             preferences.board_grid_style = defaults.board_grid_style;
+            preferences.hatch_unconfirmed_previews = defaults.hatch_unconfirmed_previews;
             preferences.units = defaults.units;
             preferences.panel_style = defaults.panel_style;
             preferences.panel_placement = defaults.panel_placement;
@@ -1156,6 +1644,12 @@ fn restore_page_defaults(preferences: &mut Preferences, handle: &str) {
             preferences.auto_heal_wires = defaults.auto_heal_wires;
             preferences.keep_wires_on_delete = defaults.keep_wires_on_delete;
         }
+        PCB_EDITOR => {
+            let shortcut = preferences.routing.post_placement_shortcut;
+            preferences.routing = defaults.routing;
+            preferences.routing.post_placement_shortcut = shortcut;
+        }
+        SHORTCUTS => preferences.routing.post_placement_shortcut = defaults.routing.post_placement_shortcut,
         #[cfg(not(target_arch = "wasm32"))]
         SAVING => {
             preferences.autosave_minutes = defaults.autosave_minutes;
@@ -1229,6 +1723,178 @@ fn schematic(ui: &mut Ui, data: &mut PageData<'_>) {
         settings::hint(
             ui,
             "When you delete a symbol, wires attached to it stay and end where its pins were, ready for a replacement. Selected wires are still deleted.",
+        );
+    });
+}
+
+/// Combo box for one routing click modifier. Offers only the modifiers the platform can press
+/// (`RouteClickModifier::picker_options`); the one the other picker uses is shown disabled. A current
+/// value the platform cannot press (a macOS-only choice loaded from a synced preferences file)
+/// stays listed, disabled, with a warning so it is never silently non-functional.
+#[allow(clippy::too_many_arguments)]
+fn route_modifier_picker(
+    ui: &mut Ui,
+    id_salt: &str,
+    handle: &str,
+    name: &str,
+    current: RouteClickModifier,
+    forbidden: RouteClickModifier,
+    forbidden_note: &str,
+    mac: bool,
+) -> RouteClickModifier {
+    let mut chosen = current;
+    let combo = egui::ComboBox::from_id_salt(id_salt).selected_text(current.click_label(mac)).show_ui(ui, |ui| {
+        for (option, available) in current.picker_options(mac) {
+            let collides = option == forbidden;
+            let text = if collides { format!("{} ({forbidden_note})", option.click_label(mac)) } else { option.click_label(mac) };
+            ui.add_enabled_ui(available && !collides, |ui| {
+                let response = ui.selectable_value(&mut chosen, option, text);
+                pcbcraft_chrome::automation::publish(ui, &response, format!("{handle}:{}", option.key()));
+            });
+        }
+    });
+    pcbcraft_chrome::shell::keep_dropdown_above(ui, &combo.response);
+    combo.response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::ComboBox, ui.is_enabled(), name));
+    pcbcraft_chrome::automation::publish(ui, &combo.response, handle);
+    if !current.available(mac) {
+        ui.label(pcbcraft_chrome::shell::error("Only available on macOS; choose another modifier on this platform."));
+    }
+    chosen
+}
+
+/// Interactive PCB routing preferences: contact finishing, continue-past-contact modifier, and
+/// three independent loop-removal controls that remain editable regardless of each other's state.
+fn pcb_editor(ui: &mut Ui, data: &mut PageData<'_>) {
+    let mac = ui.ctx().os() == egui::os::OperatingSystem::Mac;
+    let routing = &mut data.preferences.routing;
+    settings::heading(ui, "PCB Editor", "Interactive routing contact behavior and loop removal.");
+    settings::section(ui, "Routing", |ui| {
+        settings::row_with_keywords(
+            ui,
+            "Automatically finish on contact",
+            &["routing", "contact", "finish", "snap", "mid-segment", "pad", "via"],
+            |ui| {
+                let response = settings::checkbox(ui, "Enabled", "Automatically finish on contact", &mut routing.auto_finish_on_contact);
+                pcbcraft_chrome::automation::publish(ui, &response, "preferences:routing:auto_finish_on_contact");
+            },
+        );
+        settings::hint(
+            ui,
+            "When on, clicking a same-net pad, via, track endpoint, or mid-segment track body snaps onto it and finishes the route immediately. When off, clicking drops vertices there and keeps routing until double-click, Enter, or Finish.",
+        );
+        settings::row_with_keywords(
+            ui,
+            "Continue past contact modifier",
+            &["routing", "continue", "contact", "modifier", "alt", "option", "click"],
+            |ui| {
+                let current = routing.continue_past_contact_modifier;
+                let chosen = route_modifier_picker(
+                    ui,
+                    "preferences_routing_continue_modifier",
+                    "preferences:routing:continue_past_contact_modifier",
+                    "Continue past contact modifier",
+                    current,
+                    routing.remove_loops_modifier,
+                    "used by loop removal",
+                    mac,
+                );
+                if chosen != current {
+                    routing.set_continue_past_contact_modifier(chosen);
+                }
+            },
+        );
+        settings::hint(
+            ui,
+            "Hold this modifier with Left Click to place all previewed sections onto a same-net contact and keep routing without ending early. Ctrl (grid snap off) and Shift (place next section) are reserved.",
+        );
+    });
+    settings::section(ui, "Loop removal", |ui| {
+        let toggle = data.keymap.display_or_empty(crate::keymap::BOARD_TOGGLE_LOOP_REMOVAL);
+        settings::row_with_keywords(
+            ui,
+            "Automatic loop removal",
+            &["routing", "shaping", "auto-clean", "cleanup", "loop", "loops", "remove", &toggle, "altium"],
+            |ui| {
+                let response = settings::checkbox(ui, "Enabled", "Automatic loop removal", &mut routing.auto_remove_loops);
+                pcbcraft_chrome::automation::publish(ui, &response, "preferences:routing:auto_remove_loops");
+            },
+        );
+        let mut hint = String::from(
+            "Auto-clean up tracks removes the redundant old span when a track reconnects to the same net. Loops closed while off remain intact.",
+        );
+        if !toggle.is_empty() {
+            hint.push_str(&format!(" Press {toggle} while routing or shaping to toggle it."));
+        }
+        settings::hint(ui, &hint);
+        settings::row_with_keywords(
+            ui,
+            "Remove loops when holding modifier during placement",
+            &["routing", "loop", "loops", "modifier", "placement", "click"],
+            |ui| {
+                let response =
+                    settings::checkbox(ui, "Enabled", "Remove loops when holding modifier during placement", &mut routing.modifier_loop_removal);
+                pcbcraft_chrome::automation::publish(ui, &response, "preferences:routing:modifier_loop_removal");
+            },
+        );
+        settings::row_with_keywords(
+            ui,
+            "Loop-removal placement modifier",
+            &["routing", "loop", "modifier", "placement", "cmd", "alt", "shift"],
+            |ui| {
+                let current = routing.remove_loops_modifier;
+                let chosen = route_modifier_picker(
+                    ui,
+                    "preferences_routing_loop_modifier",
+                    "preferences:routing:remove_loops_modifier",
+                    "Loop-removal placement modifier",
+                    current,
+                    routing.continue_past_contact_modifier,
+                    "used by continue past contact",
+                    mac,
+                );
+                if chosen != current {
+                    routing.set_remove_loops_modifier(chosen);
+                }
+            },
+        );
+        if let Some(warning) = routing.modifier_collision() {
+            ui.label(pcbcraft_chrome::shell::error(warning));
+        }
+        settings::hint(
+            ui,
+            "Whenever automatic loop removal is off (globally, via the routing toggle, or by per-net override), holding this modifier on a route-finishing click removes redundant loops. Ctrl (grid snap off), Shift (place next section), and the Continue past contact modifier are reserved.",
+        );
+        settings::row_with_keywords(
+            ui,
+            "Post-placement \"Remove loops from last route\" shortcut",
+            &["routing", "loop", "loops", "post-placement", "shortcut", "last route"],
+            |ui| {
+                ui.horizontal(|ui| {
+                    let response = settings::checkbox(
+                        ui,
+                        "Enabled",
+                        "Post-placement \"Remove loops from last route\" shortcut",
+                        &mut routing.post_placement_loop_removal,
+                    );
+                    pcbcraft_chrome::automation::publish(ui, &response, "preferences:routing:post_placement_loop_removal");
+                    settings::key_chip(ui, &routing.post_placement_shortcut.format(ui.ctx()));
+                });
+            },
+        );
+        settings::hint(
+            ui,
+            "When enabled before placing a route, remembers the last route placed without loop removal until the next board edit or undo, so the shortcut removes its redundant loop as one separate undo step. Customize the key in Preferences → Shortcuts.",
+        );
+        let vias_enabled = routing.via_loop_removal_applicable(data.per_net_loop_removal);
+        settings::row_with_keywords(ui, "Remove loops with vias", &["routing", "loop", "loops", "vias", "remove_vias"], |ui| {
+            ui.add_enabled_ui(vias_enabled, |ui| {
+                let response = settings::checkbox(ui, "Enabled", "Remove loops with vias", &mut routing.remove_loops_with_vias);
+                pcbcraft_chrome::automation::publish(ui, &response, "preferences:routing:remove_loops_with_vias");
+            });
+        });
+        settings::hint(
+            ui,
+            "Also removes redundant internal vias along a replaced loop span. Active whenever any loop-removal option above or a per-net Remove loops override is enabled.",
         );
     });
 }
@@ -1361,6 +2027,12 @@ fn appearance(ui: &mut Ui, data: &mut PageData<'_>) {
             grid::opacity_control(ui, &mut preferences.grid_opacity_percent);
         });
         settings::hint(ui, "Only the grid fades. Snapping still follows the grid at 0%.");
+        settings::row_with_keywords(ui, "Hatch previews", &["preview", "hatch", "placed", "routing", "drawing", "appearance"], |ui| {
+            settings::checkbox(ui, "Enabled", "Hatch previews", &mut preferences.hatch_unconfirmed_previews).on_hover_text(
+                "Placed geometry stays solid. The next click places the hatched preview. \
+                 Hold Shift while routing to place only the first section and leave the dimmed sections for later.",
+            );
+        });
         settings::row_with_keywords(ui, "Units", &["mil", "mm", "millimetres", "millimeters", "metric", "imperial", "inch"], |ui| {
             settings::segmented(ui, &mut preferences.units, &[(Unit::Mil, "mil"), (Unit::Mm, "mm")]);
         });
@@ -1630,6 +2302,7 @@ pub(crate) fn navigation_shortcut_rows(ctx: &egui::Context, navigation: Navigati
 pub(crate) fn supplementary_shortcut_rows(
     ctx: &egui::Context,
     navigation: Navigation,
+    routing: RoutingPreferences,
     keymap: &crate::keymap::Keymap,
     section: &str,
 ) -> Vec<(&'static str, String)> {
@@ -1647,7 +2320,9 @@ pub(crate) fn supplementary_shortcut_rows(
                 (None, Some(back)) => back,
                 (None, None) => "Unassigned".to_owned(),
             };
-            vec![
+            let mac = ctx.os() == egui::os::OperatingSystem::Mac;
+            let finish = if routing.auto_finish_on_contact { "Click a same-net contact, double-click or Enter" } else { "Double-click or Enter" };
+            let mut rows = vec![
                 ("Delete selected items", "Del or Backspace".to_owned()),
                 ("Cancel placement", "Esc or right click".to_owned()),
                 ("Bypass the routing grid", "Hold Ctrl".to_owned()),
@@ -1659,42 +2334,86 @@ pub(crate) fn supplementary_shortcut_rows(
                 ("Place next section", "Shift+Click".to_owned()),
                 ("Place via and switch layer while routing", "V".to_owned()),
                 ("Via to front or back copper while routing", via_layers),
-                ("Finish track", "Click a pad, double-click or Enter".to_owned()),
+                ("Finish track", finish.to_owned()),
+                ("Continue routing past same-net contact", routing.continue_past_contact_modifier.click_label(mac)),
                 ("Remove last track vertex", "Backspace".to_owned()),
-            ]
+            ];
+            if routing.modifier_loop_removal {
+                rows.push(("Remove loops when finishing", routing.remove_loops_modifier.click_label(mac)));
+            }
+            rows
         }
         _ => Vec::new(),
     }
 }
 
-/// The keys PCBCraft answers to, driven directly from [`crate::keymap::Keymap`]. Read-only in
-/// Part 1; interactive rebinding lands in Part 2.
+pub(crate) const BROWSER_SHORTCUT_HELP: &str = "In a browser, use L then Scope → Global, Analyze → Measure, and Capture → Modify → Find and Replace… instead. \
+     The address bar, browser tools and AltGr text input can take those shortcuts.";
+
+/// Read-only default bindings per platform, so the browser column never offers a chord the
+/// page cannot receive.
+fn platform_defaults(ui: &mut Ui) {
+    ui.collapsing("Platform defaults and limits", |ui| {
+        ui.label("Windows and Linux use Ctrl. macOS uses Cmd. Browsers accept Ctrl or Cmd when the page receives the key.");
+        ui.label(BROWSER_SHORTCUT_HELP);
+        ui.label("AltGr types characters such as @, € and ł. Layouts, system shortcuts and browser extensions can change delivery.");
+        ui.label("These are simulated defaults, not hardware results. Library Editors means Symbol and Footprint; courtyard is Footprint only.");
+        let defaults = crate::keymap::Keymap::default();
+        for spec in crate::keymap::SHORTCUTS.iter().filter(|spec| !spec.defaults.is_empty()) {
+            let desktop = defaults.labels(spec.id, false, false).collect::<Vec<_>>().join(" / ");
+            let mac = defaults.labels(spec.id, true, false).collect::<Vec<_>>().join(" / ");
+            let browser = if defaults.labels(spec.id, false, true).next().is_none() {
+                "unavailable"
+            } else if spec.id == crate::keymap::FILE_SAVE {
+                "library export only"
+            } else {
+                "same keys"
+            };
+            ui.label(format!("{} · {} — Windows/Linux: {desktop}; Mac: {mac}; browser: {browser}", spec.section, spec.label));
+        }
+    });
+}
+
+/// Stop recording when the visible page leaves global search. Probes only count matches;
+/// they must not clear the local filter or interrupt a recording.
 fn shortcuts_page(ui: &mut Ui, data: &mut PageData<'_>) {
-    settings::heading(ui, "Shortcuts", "The keys PCBCraft answers to. They can't be changed yet.");
+    let searching = settings::is_searching(ui);
+    if !settings::is_probing(ui) {
+        data.shortcuts_shown = true;
+        if data.was_searching && !searching {
+            data.was_searching = false;
+            if data.keymap.capturing() {
+                ui.ctx().request_repaint();
+            }
+            data.keymap.stop_capture();
+        }
+    }
+    let query = settings::search_query(ui);
+    if !searching {
+        settings::heading(ui, "Shortcuts", "Click a shortcut to rebind it. Esc cancels recording.");
+        platform_defaults(ui);
+    }
+    let mut matched = data.keymap.page(ui, searching, &query);
+    // Fixed keys follow the local filter too; global search filters them through the rows.
+    let filter = if searching { String::new() } else { data.keymap.local_filter() };
+    let shortcut = &mut data.preferences.routing.post_placement_shortcut;
+    if "board routing".contains(&filter)
+        || crate::POST_PLACEMENT_SHORTCUT_ACTION.to_lowercase().contains(&filter)
+        || shortcut.format(ui.ctx()).to_lowercase().contains(&filter)
+    {
+        matched = true;
+        settings::section(ui, "Board routing", |ui| post_placement_shortcut_row(ui, shortcut, data.keymap));
+    }
     for &section in crate::keymap::SECTIONS {
-        let entries: Vec<_> = crate::keymap::entries_in_section(section).collect();
-        let extra = supplementary_shortcut_rows(ui.ctx(), data.preferences.navigation, data.keymap, section);
-        if entries.is_empty() && extra.is_empty() {
+        let mut extra = supplementary_shortcut_rows(ui.ctx(), data.preferences.navigation, data.preferences.routing, data.keymap, section);
+        if !filter.is_empty() && !section.to_lowercase().contains(&filter) {
+            extra.retain(|(action, keys)| action.to_lowercase().contains(&filter) || keys.to_lowercase().contains(&filter));
+        }
+        if extra.is_empty() {
             continue;
         }
-        settings::section(ui, section, |ui| {
-            for spec in &entries {
-                let chords = data.keymap.display_all_for(spec.id);
-                let mut keywords: Vec<&str> = Vec::with_capacity(chords.len() + 1);
-                keywords.push(spec.id);
-                for chord in &chords {
-                    keywords.push(chord.as_str());
-                }
-                settings::row_with_keywords(ui, spec.label, &keywords, |ui| {
-                    if chords.is_empty() {
-                        settings::key_chip(ui, "Unassigned");
-                    } else {
-                        for chord in &chords {
-                            settings::key_chip(ui, chord);
-                        }
-                    }
-                });
-            }
+        matched = true;
+        settings::section(ui, &format!("{section} (fixed keys)"), |ui| {
             for (action, keys) in &extra {
                 settings::row_with_keywords(ui, action, &[keys.as_str()], |ui| {
                     settings::key_chip(ui, keys);
@@ -1702,6 +2421,56 @@ fn shortcuts_page(ui: &mut Ui, data: &mut PageData<'_>) {
             }
         });
     }
+    if !searching && !matched {
+        ui.label("No matching shortcuts");
+    }
+}
+
+/// The editable "Remove loops from last route" row of the Board shortcuts: its chord is a
+/// personal routing preference, warned about when a board or global shortcut already holds it.
+fn post_placement_shortcut_row(ui: &mut Ui, shortcut: &mut CustomShortcut, keymap: &crate::keymap::Keymap) {
+    let mac = ui.ctx().os() == egui::os::OperatingSystem::Mac;
+    let formatted = shortcut.format(ui.ctx());
+    let action = crate::POST_PLACEMENT_SHORTCUT_ACTION;
+    settings::row_with_keywords(ui, action, &[formatted.as_str(), "loop", "loops", "remove", "post-placement", "last route"], |ui| {
+        ui.vertical(|ui| {
+            ui.horizontal(|ui| {
+                settings::key_chip(ui, &formatted);
+                let cmd_label = if mac { "⌘" } else { "Ctrl" };
+                let cmd = settings::checkbox(ui, cmd_label, "Post-placement shortcut Command or Ctrl", &mut shortcut.ctrl_or_cmd);
+                pcbcraft_chrome::automation::publish(ui, &cmd, "preferences:shortcuts:remove_loops_cmd");
+                let shift = settings::checkbox(ui, "Shift", "Post-placement shortcut Shift", &mut shortcut.shift);
+                pcbcraft_chrome::automation::publish(ui, &shift, "preferences:shortcuts:remove_loops_shift");
+                let alt_label = if mac { "Option" } else { "Alt" };
+                let alt = settings::checkbox(ui, alt_label, "Post-placement shortcut Alt or Option", &mut shortcut.alt);
+                pcbcraft_chrome::automation::publish(ui, &alt, "preferences:shortcuts:remove_loops_alt");
+                let key_combo = egui::ComboBox::from_id_salt("preferences_shortcuts_remove_loops_key")
+                    .width(56.0)
+                    .selected_text(shortcut.key.name())
+                    .show_ui(ui, |ui| {
+                        for key in ShortcutKey::ALL {
+                            let response = ui.selectable_value(&mut shortcut.key, key, key.name());
+                            pcbcraft_chrome::automation::publish(
+                                ui,
+                                &response,
+                                format!("preferences:shortcuts:remove_loops_key:{}", key.name().to_ascii_lowercase()),
+                            );
+                        }
+                    });
+                pcbcraft_chrome::shell::keep_dropdown_above(ui, &key_combo.response);
+                key_combo.response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::ComboBox, ui.is_enabled(), "Post-placement shortcut key"));
+                pcbcraft_chrome::automation::publish(ui, &key_combo.response, "preferences:shortcuts:remove_loops_key");
+                let reset = pcbcraft_chrome::controls::small_button(ui, "Reset");
+                pcbcraft_chrome::automation::publish(ui, &reset, "preferences:shortcuts:remove_loops_reset");
+                if reset.clicked() {
+                    *shortcut = CustomShortcut::default();
+                }
+            });
+            if let Some(warning) = shortcut.conflict_warning(keymap) {
+                ui.label(pcbcraft_chrome::shell::error(warning));
+            }
+        });
+    });
 }
 
 /// Personal discovery controls apply only after the shared Preferences footer confirms them.
@@ -1712,6 +2481,13 @@ fn library_page(ui: &mut Ui, data: &mut PageData<'_>) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn browser_measure_help_names_the_analyze_tab() {
+        // Board ribbon index 2 dispatches to board_analyze_tab.
+        let path = format!("{} → Measure", crate::BOARD_RIBBON_TABS[2]);
+        assert!(super::BROWSER_SHORTCUT_HELP.contains(&path));
+    }
+
     /// Showing a grid from outside the window keeps it showing after Cancel, even when the
     /// window had already chosen the style the grid now shows in.
     #[test]
@@ -1779,6 +2555,7 @@ mod tests {
     fn saved_settings_come_back() {
         let preferences = Preferences {
             kicad_step_directory: "/models".into(),
+            kicad_more_model_directories: vec!["/parts".into()],
             theme: ThemeChoice::Light,
             theme_file: None,
             custom_themes: Vec::new(),
@@ -1804,34 +2581,55 @@ mod tests {
             schematic_canvas_color_dark: Some([35, 40, 50]),
             board_grid_visible: true,
             board_grid_style: grid::Style::Dots,
+            hatch_unconfirmed_previews: true,
             schematic_grid_nm: 25 * grid::NM_PER_MIL,
             board_grid_nm: 10 * grid::NM_PER_MIL,
             schematic_grid_snap: false,
             board_grid_snap: false,
             auto_heal_wires: false,
+            routing: RoutingPreferences {
+                auto_finish_on_contact: false,
+                continue_past_contact_modifier: RouteClickModifier::Command,
+                auto_remove_loops: false,
+                modifier_loop_removal: true,
+                remove_loops_modifier: RouteClickModifier::CtrlAlt,
+                post_placement_loop_removal: true,
+                post_placement_shortcut: CustomShortcut { ctrl_or_cmd: true, shift: true, alt: false, key: ShortcutKey::K },
+                remove_loops_with_vias: false,
+            },
             keep_wires_on_delete: true,
             selection_follow: SelectionFollow::SecondaryFollowsPrimary,
             units: Unit::Mm,
+            comment_author: "Ada".into(),
             panel_style: PanelStyle::Compact,
             panel_placement: PanelPlacement::FocusedPane,
             autosave_minutes: 10,
             save_to_project_minutes: 1,
             #[cfg(not(target_arch = "wasm32"))]
             check_updates_automatically: false,
+            #[cfg(not(target_arch = "wasm32"))]
+            offer_appimage_menu_entry: false,
             show_frame_rate: true,
             frame_rate_details: true,
+            open_manufacturing_after_export: false,
         };
         for style in [grid::Style::Off, grid::Style::Dots, grid::Style::Lines] {
             let preferences = Preferences { board_grid_style: style, ..preferences.clone() };
             assert_eq!(Preferences::parse(&preferences.to_text()), preferences);
         }
         assert_eq!(Preferences::parse("{}").panel_placement, PanelPlacement::FocusedPane);
+        assert!(!Preferences::default().hatch_unconfirmed_previews);
+        assert!(!Preferences::parse("{}").hatch_unconfirmed_previews);
+        assert!(Preferences::parse(r#"{"hatch_unconfirmed_previews":true}"#).hatch_unconfirmed_previews);
         // Settings saved before the keep-wires choice get its default, and a saved Off stays Off.
         assert!(Preferences::default().keep_wires_on_delete && Preferences::parse("{}").keep_wires_on_delete);
         let removing = Preferences { keep_wires_on_delete: false, ..Preferences::default() };
         assert_eq!(Preferences::parse(&removing.to_text()), removing);
         #[cfg(not(target_arch = "wasm32"))]
         assert!(Preferences::parse("{}").check_updates_automatically);
+        // Settings saved before the AppImage menu offer still offer it once.
+        #[cfg(not(target_arch = "wasm32"))]
+        assert!(Preferences::parse("{}").offer_appimage_menu_entry);
         // Settings saved before units existed show mils, as the grid did then.
         assert_eq!(Preferences::parse("{\"grid_opacity_percent\":40}").units, Unit::Mil);
         // Settings saved before paper keep the grid outside it, as the canvas did then.
@@ -2140,7 +2938,7 @@ mod tests {
         let dark_bench = r##"{"format":"solidcraft-theme/1","name":"Bench","base":"dark","colors":{"panel":"#202020"}}"##;
         let mut preferences = Preferences::default();
         preferences.import_theme(BENCH).unwrap();
-        let window = PreferencesWindow::new(preferences.clone());
+        let window = PreferencesWindow::new(preferences.clone(), &Default::default());
         preferences.select_theme("dark").unwrap();
         let before = preferences.clone();
         assert!(preferences.keep_theme_besides(dark_bench, window.kept_theme()).is_err());
@@ -2166,7 +2964,7 @@ mod tests {
         let mut preferences = Preferences::default();
         let plain = apply(&preferences);
         assert_eq!(plain, pcbcraft_chrome::Tokens::dark());
-        let mut window = PreferencesWindow::new(preferences.clone());
+        let mut window = PreferencesWindow::new(preferences.clone(), &Default::default());
         preferences.select_theme("nord").unwrap();
         let nord = apply(&preferences);
         assert_ne!(nord.panel, plain.panel, "the chrome follows the theme");
@@ -2200,8 +2998,17 @@ mod tests {
     /// Restoring a page resets its settings and preserves settings owned by other pages.
     #[test]
     fn page_defaults_reset_only_that_page() {
+        let custom_routing = RoutingPreferences {
+            auto_finish_on_contact: false,
+            auto_remove_loops: false,
+            modifier_loop_removal: true,
+            post_placement_loop_removal: true,
+            remove_loops_with_vias: false,
+            ..RoutingPreferences::default()
+        };
         let mut preferences = Preferences {
             kicad_step_directory: String::new(),
+            kicad_more_model_directories: Vec::new(),
             theme: ThemeChoice::Light,
             theme_file: None,
             custom_themes: Vec::new(),
@@ -2220,22 +3027,28 @@ mod tests {
             schematic_canvas_color_dark: Some([35, 40, 50]),
             board_grid_visible: false,
             board_grid_style: grid::Style::Lines,
+            hatch_unconfirmed_previews: true,
             schematic_grid_nm: 10 * grid::NM_PER_MIL,
             board_grid_nm: 25 * grid::NM_PER_MIL,
             schematic_grid_snap: true,
             board_grid_snap: true,
             auto_heal_wires: false,
+            routing: custom_routing,
             keep_wires_on_delete: true,
             selection_follow: SelectionFollow::Both,
             units: Unit::Mm,
+            comment_author: "Ada".into(),
             panel_style: PanelStyle::Compact,
             panel_placement: PanelPlacement::FocusedPane,
             autosave_minutes: 10,
             save_to_project_minutes: 10,
             #[cfg(not(target_arch = "wasm32"))]
             check_updates_automatically: false,
+            #[cfg(not(target_arch = "wasm32"))]
+            offer_appimage_menu_entry: false,
             show_frame_rate: true,
             frame_rate_details: true,
+            open_manufacturing_after_export: false,
         };
         #[cfg(not(target_arch = "wasm32"))]
         let (expected_autosave, expected_save_to_project) = {
@@ -2266,10 +3079,17 @@ mod tests {
             Preferences {
                 schematic_grid_nm: 10 * grid::NM_PER_MIL,
                 board_grid_nm: 25 * grid::NM_PER_MIL,
+                // The name on comments is typed beside them, not on a page.
+                comment_author: "Ada".into(),
                 auto_heal_wires: false,
+                routing: custom_routing,
                 keep_wires_on_delete: true,
                 autosave_minutes: expected_autosave,
                 save_to_project_minutes: expected_save_to_project,
+                open_manufacturing_after_export: false,
+                // No page reset brings back a declined AppImage menu offer.
+                #[cfg(not(target_arch = "wasm32"))]
+                offer_appimage_menu_entry: false,
                 ..Preferences::default()
             }
         );
@@ -2279,8 +3099,28 @@ mod tests {
             Preferences {
                 schematic_grid_nm: 10 * grid::NM_PER_MIL,
                 board_grid_nm: 25 * grid::NM_PER_MIL,
+                comment_author: "Ada".into(),
+                routing: custom_routing,
                 autosave_minutes: expected_autosave,
                 save_to_project_minutes: expected_save_to_project,
+                open_manufacturing_after_export: false,
+                #[cfg(not(target_arch = "wasm32"))]
+                offer_appimage_menu_entry: false,
+                ..Preferences::default()
+            }
+        );
+        restore_page_defaults(&mut preferences, PCB_EDITOR);
+        assert_eq!(
+            preferences,
+            Preferences {
+                schematic_grid_nm: 10 * grid::NM_PER_MIL,
+                board_grid_nm: 25 * grid::NM_PER_MIL,
+                comment_author: "Ada".into(),
+                autosave_minutes: expected_autosave,
+                save_to_project_minutes: expected_save_to_project,
+                open_manufacturing_after_export: false,
+                #[cfg(not(target_arch = "wasm32"))]
+                offer_appimage_menu_entry: false,
                 ..Preferences::default()
             }
         );
@@ -2303,6 +3143,184 @@ mod tests {
         assert_eq!(Preferences::parse(r#"{"language":"x-he"}"#).language, LanguageChoice::System);
         assert_eq!(Preferences::parse(r#"{"language":"unknown-lang"}"#).language, LanguageChoice::System);
         assert_eq!(Preferences::parse(r#"{"theme":"Light","language":123}"#), Preferences::default());
+    }
+
+    /// Check legacy defaults and persistence, including repair of conflicting gestures.
+    #[test]
+    fn routing_preferences_round_trip_and_sanitize_modifier_collisions() {
+        let defaults = Preferences::default();
+        assert!(defaults.routing.auto_finish_on_contact);
+        assert_eq!(defaults.routing.continue_past_contact_modifier, RouteClickModifier::Alt);
+        assert!(defaults.routing.auto_remove_loops);
+        assert!(!defaults.routing.modifier_loop_removal);
+        assert_eq!(defaults.routing.remove_loops_modifier, RouteClickModifier::AltShift);
+        assert!(!defaults.routing.post_placement_loop_removal);
+        assert_eq!(defaults.routing.post_placement_shortcut, CustomShortcut::default());
+        assert!(defaults.routing.remove_loops_with_vias);
+
+        let mut custom = Preferences {
+            routing: RoutingPreferences {
+                auto_finish_on_contact: false,
+                continue_past_contact_modifier: RouteClickModifier::Command,
+                auto_remove_loops: false,
+                modifier_loop_removal: true,
+                remove_loops_modifier: RouteClickModifier::Alt,
+                post_placement_loop_removal: true,
+                post_placement_shortcut: CustomShortcut { ctrl_or_cmd: true, shift: true, alt: false, key: ShortcutKey::K },
+                remove_loops_with_vias: false,
+            },
+            ..Preferences::default()
+        };
+        assert_eq!(Preferences::parse(&custom.to_text()).routing, custom.routing);
+
+        // Collision prevention: setting one modifier to match the other rejects the collision,
+        // and deserializing a hand-edited collision auto-sanitizes to a non-colliding fallback.
+        assert!(!custom.routing.set_remove_loops_modifier(RouteClickModifier::Command));
+        assert_eq!(custom.routing.remove_loops_modifier, RouteClickModifier::Alt);
+        let colliding = r#"{"routing":{"continue_past_contact_modifier":"alt","remove_loops_modifier":"alt"}}"#;
+        let sanitized = Preferences::parse(colliding);
+        assert!(sanitized.routing.modifier_collision().is_none());
+        assert_ne!(sanitized.routing.continue_past_contact_modifier, sanitized.routing.remove_loops_modifier);
+    }
+
+    /// Every modifier state egui-winit can report for a physical Alt/Ctrl/Shift/Super combination:
+    /// on macOS `command` and `mac_cmd` follow Super (⌘); elsewhere `command` mirrors Ctrl and
+    /// `mac_cmd` is always false.
+    fn platform_modifier_states(mac: bool) -> Vec<egui::Modifiers> {
+        let mut states = Vec::new();
+        for bits in 0..16u8 {
+            let (alt, ctrl, shift, super_) = (bits & 1 != 0, bits & 2 != 0, bits & 4 != 0, bits & 8 != 0);
+            states.push(egui::Modifiers { alt, ctrl, shift, mac_cmd: mac && super_, command: if mac { super_ } else { ctrl } });
+        }
+        states
+    }
+
+    /// Match platform-reachable modifier states while retaining synced Mac-only choices.
+    #[test]
+    fn route_click_modifier_pickers_offer_only_reachable_modifiers_per_platform() {
+        for mac in [false, true] {
+            let states = platform_modifier_states(mac);
+            let offered: Vec<_> = RouteClickModifier::Alt.picker_options(mac).collect();
+            for option in RouteClickModifier::ALL {
+                let reachable = states.iter().any(|&m| option.matches(m));
+                assert_eq!(reachable, option.available(mac), "{option:?} on mac={mac}");
+                assert_eq!(offered.contains(&(option, true)), reachable, "{option:?} on mac={mac}");
+                // Each reachable modifier is unambiguous: no state matches two options.
+                for &m in &states {
+                    let hits = RouteClickModifier::ALL.iter().filter(|o| o.matches(m)).count();
+                    assert!(hits <= 1, "{m:?} on mac={mac}");
+                }
+            }
+        }
+        assert_eq!(RouteClickModifier::Alt.picker_options(true).count(), RouteClickModifier::ALL.len());
+        assert!(!RouteClickModifier::Alt.picker_options(false).any(|(o, _)| o == RouteClickModifier::Command));
+        // Neither default needs macOS, and a Mac-synced Command choice still loads elsewhere.
+        let defaults = RoutingPreferences::default();
+        assert!(defaults.continue_past_contact_modifier.available(false));
+        assert!(defaults.remove_loops_modifier.available(false));
+        let synced = Preferences::parse(r#"{"routing":{"continue_past_contact_modifier":"command"}}"#);
+        assert_eq!(synced.routing.continue_past_contact_modifier, RouteClickModifier::Command);
+        assert_eq!(RouteClickModifier::Command.label(false), "⌘ (Cmd, macOS only)");
+        let options: Vec<_> = synced.routing.continue_past_contact_modifier.picker_options(false).collect();
+        assert_eq!(options, RouteClickModifier::ALL.map(|o| (o, o != RouteClickModifier::Command)));
+    }
+
+    /// Automatic does not disable manual triggers; only their combined state gates vias.
+    #[test]
+    fn pcb_editor_loop_checkboxes_stay_editable_and_gate_remove_vias() {
+        use egui_kittest::{
+            Harness,
+            kittest::{NodeT, Queryable},
+        };
+
+        struct Host {
+            window: PreferencesWindow,
+            preferences: Preferences,
+            keymap: crate::keymap::Keymap,
+            library: crate::placement_filters::Settings,
+            per_net_loop_removal: bool,
+            #[cfg(not(target_arch = "wasm32"))]
+            assistant: crate::assistant::Assistant,
+        }
+        let preferences = Preferences::default();
+        let host = Host {
+            window: PreferencesWindow::at_pcb_editor(preferences.clone()),
+            preferences,
+            keymap: Default::default(),
+            library: Default::default(),
+            per_net_loop_removal: false,
+            #[cfg(not(target_arch = "wasm32"))]
+            assistant: Default::default(),
+        };
+        let mut h = Harness::builder().with_context_setup(pcbcraft_chrome::install).with_size(egui::vec2(1000., 760.)).build_ui_state(
+            |ui, host: &mut Host| {
+                let ctx = ui.ctx();
+                let catalog = pcbcraft_engine::library::sources::Catalog::default();
+                host.window.per_net_loop_removal = host.per_net_loop_removal;
+                #[cfg(not(target_arch = "wasm32"))]
+                let _ = host.window.show(ctx, &mut host.preferences, &mut host.keymap, &mut host.library, &catalog, &mut host.assistant);
+                #[cfg(target_arch = "wasm32")]
+                let _ = host.window.show(ctx, &mut host.preferences, &mut host.keymap, &mut host.library, &catalog);
+            },
+            host,
+        );
+        h.run();
+
+        // All three loop-removal checkboxes must remain enabled/editable even when Automatic is ON.
+        let auto = h.get_by_role_and_label(egui::Role::CheckBox, "Automatic loop removal");
+        let modifier = h.get_by_role_and_label(egui::Role::CheckBox, "Remove loops when holding modifier during placement");
+        let post = h.get_by_role_and_label(egui::Role::CheckBox, "Post-placement \"Remove loops from last route\" shortcut");
+        let vias = h.get_by_role_and_label(egui::Role::CheckBox, "Remove loops with vias");
+        assert!(!auto.accesskit_node().is_disabled());
+        assert!(!modifier.accesskit_node().is_disabled());
+        assert!(!post.accesskit_node().is_disabled());
+        assert!(!vias.accesskit_node().is_disabled());
+
+        // Turn Automatic OFF: all three remain editable, and Remove loops with vias disables once all three are off.
+        h.get_by_role_and_label(egui::Role::CheckBox, "Automatic loop removal").click();
+        h.run();
+        assert!(!h.state().preferences.routing.auto_remove_loops);
+        assert!(h.get_by_role_and_label(egui::Role::CheckBox, "Remove loops with vias").accesskit_node().is_disabled());
+
+        // Enabling ONLY modifier re-enables Remove loops with vias.
+        h.get_by_role_and_label(egui::Role::CheckBox, "Remove loops when holding modifier during placement").click();
+        h.run();
+        assert!(h.state().preferences.routing.modifier_loop_removal);
+        assert!(!h.get_by_role_and_label(egui::Role::CheckBox, "Remove loops with vias").accesskit_node().is_disabled());
+
+        // Disabling modifier and enabling ONLY post-placement also enables Remove loops with vias.
+        let modifier_box = h.get_by_role_and_label(egui::Role::CheckBox, "Remove loops when holding modifier during placement");
+        modifier_box.scroll_to_me();
+        modifier_box.click();
+        h.run();
+        let post_box = h.get_by_role_and_label(egui::Role::CheckBox, "Post-placement \"Remove loops from last route\" shortcut");
+        post_box.scroll_to_me();
+        post_box.click();
+        h.run();
+        assert!(h.state().preferences.routing.post_placement_loop_removal);
+        let vias_box = h.get_by_role_and_label(egui::Role::CheckBox, "Remove loops with vias");
+        vias_box.scroll_to_me();
+        assert!(!vias_box.accesskit_node().is_disabled());
+
+        // Turn post-placement OFF so all three global triggers are off: Remove loops with vias
+        // disables without per-net overrides, then re-enables when a per-net RemoveLoops rule exists.
+        let post_box = h.get_by_role_and_label(egui::Role::CheckBox, "Post-placement \"Remove loops from last route\" shortcut");
+        post_box.scroll_to_me();
+        post_box.click();
+        h.run();
+        assert!(!h.state().preferences.routing.post_placement_loop_removal);
+        let vias_box = h.get_by_role_and_label(egui::Role::CheckBox, "Remove loops with vias");
+        vias_box.scroll_to_me();
+        assert!(vias_box.accesskit_node().is_disabled());
+
+        h.state_mut().per_net_loop_removal = true;
+        h.run();
+        let vias_box = h.get_by_role_and_label(egui::Role::CheckBox, "Remove loops with vias");
+        vias_box.scroll_to_me();
+        assert!(!vias_box.accesskit_node().is_disabled());
+        vias_box.click();
+        h.run();
+        assert!(!h.state().preferences.routing.remove_loops_with_vias);
     }
 
     const MINE: &str = r##"{"format":"pcbcraft-canvas-scheme/1","name":"Mine","base":"light","colors":{"background":"#fafaf0"}}"##;
@@ -2434,7 +3452,7 @@ mod tests {
     fn cancel_and_page_defaults_restore_the_canvas_scheme() {
         let mut preferences = Preferences::default();
         preferences.save_canvas_scheme("Bench", true).unwrap();
-        let window = PreferencesWindow::new(preferences.clone());
+        let window = PreferencesWindow::new(preferences.clone(), &Default::default());
         preferences.set_canvas_scheme_colors(&[("background".into(), egui::Color32::WHITE)]).unwrap();
         preferences.import_canvas_scheme(MINE).unwrap();
         cancel(&window.kept, &mut preferences);
@@ -2442,7 +3460,7 @@ mod tests {
         assert_eq!(preferences.resolved_canvas_scheme(true).background, canvas_scheme::classic().background, "the edit went back");
         assert!(preferences.custom_canvas_schemes.iter().any(|s| s.id == "mine"), "the import stays");
 
-        let window = PreferencesWindow::new(preferences.clone());
+        let window = PreferencesWindow::new(preferences.clone(), &Default::default());
         preferences.remove_canvas_scheme("bench").unwrap();
         cancel(&window.kept, &mut preferences);
         assert_eq!(preferences.canvas_scheme_id(), canvas_scheme::FOLLOW);
@@ -2457,7 +3475,7 @@ mod tests {
     #[test]
     fn cancel_keeps_new_and_late_schemes_but_undoes_their_edits() {
         let mut preferences = Preferences::default();
-        let mut window = PreferencesWindow::new(preferences.clone());
+        let mut window = PreferencesWindow::new(preferences.clone(), &Default::default());
         let id = preferences.save_canvas_scheme("Bench", true).unwrap();
         window.keep_scheme_for_cancel(&preferences, &id);
         preferences.set_canvas_scheme_colors(&[("background".into(), egui::Color32::WHITE)]).unwrap();
@@ -2467,7 +3485,7 @@ mod tests {
         assert_eq!(preferences.resolved_canvas_scheme(true).background, canvas_scheme::classic().background, "its edit went back");
 
         preferences.keep_canvas_scheme_file(MINE).unwrap();
-        let mut window = PreferencesWindow::new(preferences.clone());
+        let mut window = PreferencesWindow::new(preferences.clone(), &Default::default());
         let replaced = MINE.replace("#fafaf0", "#000000");
         assert!(preferences.keep_canvas_scheme_file_besides(&replaced, Some("mine")).is_err(), "the confirmed scheme is protected");
         let id = preferences.keep_canvas_scheme_file_besides(&replaced, window.kept_canvas_scheme()).unwrap();
@@ -2491,7 +3509,7 @@ mod tests {
     fn cancel_keeps_a_scheme_the_command_saves_but_undoes_later_edits() {
         let ctx = egui::Context::default();
         let mut app = crate::PcbApp::default();
-        app.dialog = crate::Dialog::Preferences(PreferencesWindow::new(app.preferences.clone()));
+        app.dialog = crate::Dialog::Preferences(PreferencesWindow::new(app.preferences.clone(), &app.keymap));
         let save = serde_json::json!({"canvas_scheme_save": "Bench", "canvas_scheme_colors": {"background": "#112233"}});
         app.run_window_command(&ctx, "app.set_preferences", &save).unwrap();
         let edit = serde_json::json!({"canvas_scheme_colors": {"background": "#ffffff"}});
@@ -2509,7 +3527,7 @@ mod tests {
         let ctx = egui::Context::default();
         let mut app = crate::PcbApp::default();
         app.preferences.import_canvas_scheme(MINE).unwrap();
-        app.dialog = crate::Dialog::Preferences(PreferencesWindow::new(app.preferences.clone()));
+        app.dialog = crate::Dialog::Preferences(PreferencesWindow::new(app.preferences.clone(), &app.keymap));
         let replace = serde_json::json!({"canvas_scheme_import": MINE.replace("#fafaf0", "#000000")});
         app.run_window_command(&ctx, "app.set_preferences", &replace).unwrap();
         cancel_open_window(&mut app);
@@ -2532,5 +3550,23 @@ mod tests {
         restore_page_defaults(&mut reset, APPEARANCE);
         assert!(!reset.show_frame_rate && !reset.frame_rate_details);
         assert!(!reset.auto_heal_wires);
+    }
+
+    /// Opening Manufacturing after an output run defaults on for fresh and legacy settings,
+    /// preserves a saved off choice across round trips, and is untouched by Preferences page resets.
+    #[test]
+    fn open_manufacturing_after_export_defaults_on_and_round_trips() {
+        assert!(Preferences::default().open_manufacturing_after_export);
+        assert!(Preferences::parse(r#"{"theme":"Light"}"#).open_manufacturing_after_export);
+
+        let disabled = Preferences { open_manufacturing_after_export: false, ..Preferences::default() };
+        let restored = Preferences::parse(&disabled.to_text());
+        assert!(!restored.open_manufacturing_after_export);
+
+        let mut reset = disabled;
+        for page in [APPEARANCE, NAVIGATION, VIEWS, SCHEMATIC] {
+            restore_page_defaults(&mut reset, page);
+            assert!(!reset.open_manufacturing_after_export);
+        }
     }
 }

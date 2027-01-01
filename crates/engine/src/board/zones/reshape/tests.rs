@@ -180,7 +180,8 @@ fn merging_needs_one_net_and_names_different_settings() {
     refused(&mut s, MERGE_ZONES, json!({"zones":[left, foreign]}), "different nets");
     refused(&mut s, MERGE_ZONES, json!({"zones":[left, back]}), "different copper layers");
 
-    let options = json!({"priority":3,"thermal_gap_nm":300_000,"spoke_width_nm":400_000,"connection":"thermal","min_island_area_nm2":0});
+    let min_width = zone(&s, left).options.min_width_nm;
+    let options = json!({"priority":3,"thermal_gap_nm":300_000,"spoke_width_nm":400_000,"connection":"thermal","min_island_area_nm2":0,"min_width_nm":min_width});
     run(&mut s, SET_ZONE, json!({"zone":right,"options":options})).unwrap();
     refused(&mut s, MERGE_ZONES, json!({"zones":[left, right]}), "(priority, spoke_width_nm)");
     refused(&mut s, MERGE_ZONES, json!({"zones":[left, right],"keep":apart}), "one of the merged zones");
@@ -215,6 +216,20 @@ fn subtracting_leaves_cutouts_or_pieces() {
     let square = i128::from(MM * MM) * 2;
     assert_eq!((area(&zone(&s, id)), area(&zone(&s, other))), (110 * square, 76 * square));
     assert_eq!((zone(&s, id).holes.len(), zone(&s, other).holes.len()), (0, 1));
+}
+
+/// A shape smaller than the 1 µm² zone minimum can still notch a zone's edge: the shape is never
+/// stored, and the zone it leaves is checked as usual.
+#[test]
+fn a_shape_below_the_zone_minimum_notches_the_edge() {
+    let mut s = board();
+    let outline = mm(&[(0, 0), (10, 0), (10, 10), (0, 10)]);
+    let id = add(&mut s, 0, &outline);
+    let at = |x_nm, y_nm| Point { x_nm, y_nm };
+    let notch = [at(-250, 5_000), at(250, 5_000), at(250, 6_000), at(-250, 6_000)];
+    run(&mut s, SUBTRACT_FROM_ZONE, json!({"zone":id,"points":notch})).unwrap();
+    let cut = zone(&s, id);
+    assert!(cut.holes.is_empty() && cut.points.len() > 4, "{:?}", cut.points);
 }
 
 /// Copies are separate zones on the named layers; a zone on several layers splits into one per

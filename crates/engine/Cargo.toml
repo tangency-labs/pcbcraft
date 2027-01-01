@@ -11,14 +11,18 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+pcbcraft-altium-ascii = { path = "../altium-ascii" }
 base64 = "=0.22.1"
 pcbcraft-kicad = { workspace = true }
+pcbcraft-easyeda = { workspace = true }
 pcbcraft-units = { workspace = true }
 pcbcraft-text = { workspace = true }
 pcbcraft-geometry = { workspace = true }
 serde = { workspace = true, features = ["rc"] }
 serde_json = { workspace = true, features = ["raw_value"] }
 sha2 = "=0.10.9"
+quick-xml = "=0.41.0"
+xml-stream = { package = "xml-rs", version = "=0.8.29" }
 zip = { version = "=9.1.3", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 getrandom = "=0.3.4"
 png = "=0.18.1"
@@ -57,5 +61,7 @@ copper-test-diagnostics = []
 command-phase-timing = []
 # Lets host crates' tests shrink the catalog data budget; never enabled in a normal build.
 test-budget = []
+# Shared Craft plugin host contracts and transaction adapter (no Wasmtime); used by ordered batches and plugins.
+plugin-host = ["dep:craft-plugin"]
 # Shared Craft plugin contracts and native WASM runtime (docs/RFC/plugin-host.md); off by default.
-plugins = ["dep:craft-plugin", "dep:craft-plugin-wasm"]
+plugins = ["plugin-host", "dep:craft-plugin-wasm"]

@@ -15,6 +15,10 @@ use serde_json::{Map, Value};
 use std::{cmp::Ordering, collections::BTreeMap, fmt};
 use uuid::Uuid;
 
+pub mod design;
+
+pub mod electrical;
+
 /// Maximum number of detailed changes returned by one comparison. Totals are always complete.
 pub const MAX_REPORTED_CHANGES: usize = 256;
 
@@ -105,6 +109,8 @@ pub enum BoardData {
     Setup,
     Rules,
     MatchingGroups,
+    /// Accepted design check findings.
+    Waivers,
     PourKeepouts,
     ViaProtection,
     SilkscreenStyle,
@@ -114,12 +120,11 @@ pub enum BoardData {
     /// Plane defaults and reference profiles.
     ReferenceIntent,
     AssemblyProfiles,
-    /// Exact fabrication profile revision and digest pinned to the board.
-    FabricationProfile,
     /// Nets that exist only on the board.
     BoardNets,
     /// The schematic connections the board last accepted.
     AcceptedConnections,
+    RemovalLimit,
     PackageChoices,
     /// The same library footprint revision with different contents.
     FootprintDefinitions,
@@ -245,6 +250,7 @@ fn other_data(before: &Board, after: &Board, renamed: bool) -> Vec<BoardData> {
     let Board {
         relations,
         dimension_follow,
+        removal_limit,
         reference_intent,
         local_nets,
         pour_keepouts,
@@ -258,9 +264,9 @@ fn other_data(before: &Board, after: &Board, renamed: bool) -> Vec<BoardData> {
         rules,
         placement_origin,
         assembly_profiles,
-        fabrication_profile,
         via_protection,
         matching_groups,
+        waivers,
         definitions,
         // Reported as objects.
         zones: _,
@@ -290,6 +296,7 @@ fn other_data(before: &Board, after: &Board, renamed: bool) -> Vec<BoardData> {
         (setup != &after.setup, BoardData::Setup),
         (rules != &after.rules, BoardData::Rules),
         (matching_groups != &after.matching_groups, BoardData::MatchingGroups),
+        (waivers != &after.waivers, BoardData::Waivers),
         (pour_keepouts != &after.pour_keepouts, BoardData::PourKeepouts),
         (via_protection != &after.via_protection, BoardData::ViaProtection),
         (silkscreen != &after.silkscreen, BoardData::SilkscreenStyle),
@@ -297,9 +304,9 @@ fn other_data(before: &Board, after: &Board, renamed: bool) -> Vec<BoardData> {
         (relations != &after.relations || dimension_follow != &after.dimension_follow, BoardData::PlacementDimensions),
         (reference_intent != &after.reference_intent, BoardData::ReferenceIntent),
         (assembly_profiles != &after.assembly_profiles, BoardData::AssemblyProfiles),
-        (fabrication_profile != &after.fabrication_profile, BoardData::FabricationProfile),
         (local_nets != &after.local_nets, BoardData::BoardNets),
         (baseline != &after.baseline, BoardData::AcceptedConnections),
+        (removal_limit != &after.removal_limit, BoardData::RemovalLimit),
         (choices_differ, BoardData::PackageChoices),
         (definitions_differ, BoardData::FootprintDefinitions),
         (drawing_layers_differ, BoardData::DrawingLayers),

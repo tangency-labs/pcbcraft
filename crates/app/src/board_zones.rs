@@ -9,7 +9,7 @@ use pcbcraft_chrome::{automation, controls, properties, shell};
 use pcbcraft_engine::board::{
     view::BoardView,
     zones::{
-        Connection, Options, Zone,
+        Connection, DEFAULT_MIN_WIDTH_NM, Hatch, Options, Zone,
         reshape::{COPY_ZONE, MERGE_ZONES, SPLIT_ZONE, differing_settings},
     },
 };
@@ -52,16 +52,18 @@ impl PcbApp {
     /// Arm one existing polygon/rectangle gesture after a valid captured net selection.
     pub(super) fn zone_dialog(&mut self, ctx: &egui::Context, mut edit: Edit) {
         let (mut submit, mut cancel) = (false, false);
-        let closing = shell::dialog(ctx, "zone_setup", "New Zone", |ui| {
+        let body = |ui: &mut egui::Ui, edit: &mut Edit| {
             let refs: Vec<_> = edit.choices.iter().map(|choice| (choice.key(), choice.label.clone())).collect();
             properties::named_choice(ui, "Net", egui::Id::unique("zone_net"), &mut edit.selected, &refs, "new_zone:net");
             ui.horizontal(|ui| {
                 let rectangle = controls::checkbox(ui, &mut edit.rectangle, "Rectangle");
                 automation::publish(ui, &rectangle, "new_zone:rectangle");
             });
-            ui.horizontal(|ui| {
-                submit = controls::button(ui, "Draw").clicked();
-                cancel = controls::named_button(ui, true, "Cancel", crate::dialog_target!("zone", "cancel")).clicked();
+        };
+        let closing = shell::form_dialog_width(ctx, "zone_setup", "New Zone", 340.0, &mut edit, body, |ui, _| {
+            controls::footer_row(ui, |ui| {
+                submit = controls::footer_action(ui, true, "Draw", true, "new_zone:draw").clicked();
+                cancel = controls::footer_action(ui, true, "Cancel", false, crate::dialog_target!("zone", "cancel")).clicked();
             });
         });
         if closing || cancel {
@@ -118,10 +120,11 @@ pub(super) fn menu(
     match zones.as_slice() {
         [] => return None,
         [zone] => {
-            if MenuItem::new("Split zone").tool_icon(ToolIcon::Slice).show(ui) {
+            let tied = zone.outline_tie.is_some();
+            if MenuItem::new("Split zone").tool_icon(ToolIcon::Slice).enabled(!tied).show(ui) {
                 action = Some(MenuAction::Draw(zone.id, Reshape::Split));
             }
-            if MenuItem::new("Subtract shape from zone").tool_icon(ToolIcon::Shared("cut")).show(ui) {
+            if MenuItem::new("Subtract shape from zone").tool_icon(ToolIcon::Shared("cut")).enabled(!tied).show(ui) {
                 action = Some(MenuAction::Draw(zone.id, Reshape::Subtract));
             }
             if zone.layers.len() > 1 && MenuItem::new("Split zone by layer").tool_icon(ToolIcon::Shared("split_body")).show(ui) {
@@ -143,8 +146,9 @@ pub(super) fn menu(
         }
         several => {
             let ids: Vec<_> = several.iter().map(|zone| zone.id).collect();
+            let tied = several.iter().any(|zone| zone.outline_tie.is_some());
             let differing = differing_settings(several);
-            let item = MenuItem::new("Merge zones").tool_icon(ToolIcon::Shared("combine"));
+            let item = MenuItem::new("Merge zones").tool_icon(ToolIcon::Shared("combine")).enabled(!tied);
             if differing.is_empty() {
                 if item.show(ui) {
                     action = run(MERGE_ZONES, json!({"zones":ids}));
@@ -263,14 +267,37 @@ pub(super) fn properties(
     let mut changed = net_changed;
     let (layers, layers_changed) = layer_choice(ui, view, zone, &handle);
     changed |= layers_changed;
+    let mut outline_tie_edit: Option<Value> = None;
+    if let Some(tie) = zone.outline_tie {
+        properties::section(ui, "Board Outline tie");
+        ui.label(format!("Follows Board Outline ({} pullback)", pcbcraft_chrome::units::edit_label(tie.pullback_nm, unit)));
+        ui.label("Outline pullback");
+        let (next_pullback, _) = crate::board_panels::properties::pullback_length(
+            ui,
+            ("Outline pullback", &format!("{handle}:outline_pullback")),
+            tie.pullback_nm,
+            unit,
+            (revision, false),
+        );
+        if let Some(pullback_nm) = next_pullback {
+            outline_tie_edit = Some(json!({"pullback_nm": pullback_nm}));
+        }
+        if controls::named_button(ui, true, "Break outline tie", format!("{handle}:break_outline_tie")).clicked() {
+            outline_tie_edit = Some(Value::Null);
+        }
+    }
     let mut options = zone.options.clone();
-    edit_options(ui, &mut options, &handle, unit, (revision, false));
+    let board_min_nm = view.effective_rules().values.min_track_width_nm;
+    edit_options(ui, &mut options, &handle, unit, (revision, false), board_min_nm);
     class_thermal_note(ui, view, zone, &handle, unit);
-    changed |= options != zone.options;
+    changed |= options != zone.options || outline_tie_edit.is_some();
     changed.then(|| {
         let mut params = json!({"zone":zone.id,"layers":layers,"options":options});
         if let Some(choice) = choices.iter().find(|choice| choice.key() == net) {
             params["target"] = json!(choice.target);
+        }
+        if let Some(tie) = outline_tie_edit {
+            params["outline_tie"] = tie;
         }
         (pcbcraft_engine::board::zones::SET_ZONE, params)
     })
@@ -343,8 +370,16 @@ fn layer_choice(ui: &mut egui::Ui, view: BoardView<'_>, zone: &Zone, handle: &st
 /// Edit ordinary zone options without issuing a command. Explicit forms keep hidden text and
 /// use the returned pending/invalid status to prevent review of settings not yet committed by the fields.
 /// Turning on Remove unconnected islands clears `min_unconnected_island_area_nm2` and hides its
-/// field, since every unconnected island is then removed.
-pub(super) fn edit_options(ui: &mut egui::Ui, options: &mut Options, handle: &str, unit: pcbcraft_chrome::units::Unit, source: (u64, bool)) -> bool {
+/// field, since every unconnected island is then removed. `board_min_nm` is the board's minimum
+/// track width, which a newly chosen hatch starts at or above so that the engine accepts it.
+pub(super) fn edit_options(
+    ui: &mut egui::Ui,
+    options: &mut Options,
+    handle: &str,
+    unit: pcbcraft_chrome::units::Unit,
+    source: (u64, bool),
+    board_min_nm: i64,
+) -> bool {
     use crate::board_panels::properties::{discard_zone_length, zone_length};
     ui.label("Priority");
     let (priority, mut pending) = scalar(
@@ -430,7 +465,8 @@ pub(super) fn edit_options(ui: &mut egui::Ui, options: &mut Options, handle: &st
         pending |= waiting;
     }
     pending |= minimum_width(ui, handle, &mut options.min_width_nm, unit, source);
-    // Valid but probably unintended settings, such as a width that removes every spoke.
+    pending |= hatch(ui, handle, options, unit, source, board_min_nm);
+    // Valid but probably unintended settings, such as a width that widens every spoke.
     for warning in options.warnings() {
         controls::warning(ui, &format!("{handle}:minimum_width_warning"), warning.message());
     }
@@ -443,7 +479,7 @@ const MINIMUM_COPPER_WIDTH: &str = "Minimum copper width";
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) fn discard_options_input(ui: &egui::Ui, handle: &str) {
     use crate::board_panels::properties::discard_zone_length;
-    for (label, suffix) in [("Priority", "priority"), ("Minimum island area", "minimum_island_area")] {
+    for (label, suffix) in [("Priority", "priority"), ("Minimum island area", "minimum_island_area"), ("Hatch angle", "hatch_angle")] {
         ui.data_mut(|data| data.remove::<Scalar>(ui.scope_id().with((label, format!("{handle}:{suffix}").as_str()))));
     }
     for (label, suffix) in [
@@ -452,12 +488,14 @@ pub(super) fn discard_options_input(ui: &egui::Ui, handle: &str) {
         ("Spoke width", "spoke_width"),
         ("Unconnected island area limit", "unconnected_island_area_limit"),
         (MINIMUM_COPPER_WIDTH, "minimum_width"),
+        ("Hatch line width", "hatch_line_width"),
+        ("Hatch gap", "hatch_gap"),
     ] {
         discard_zone_length(ui, (label, &format!("{handle}:{suffix}")));
     }
 }
 
-/// The optional fill minimum width: a checkbox enables it with a 0.1 mm starting value, and
+/// The optional fill minimum width: a checkbox enables it with the value of new zones, and
 /// the length field then edits it within the shared dimension bounds. Clearing the checkbox
 /// stores 0, which turns the option off and discards any draft text. Returns whether the
 /// length field holds text that is not yet committed.
@@ -475,10 +513,58 @@ fn minimum_width(ui: &mut egui::Ui, handle: &str, width_nm: &mut i64, unit: pcbc
         *width_nm = 0;
         return false;
     }
-    let current = if *width_nm == 0 { 100_000 } else { *width_nm };
+    let current = if *width_nm == 0 { DEFAULT_MIN_WIDTH_NM } else { *width_nm };
     let (next, waiting) = zone_length(ui, (MINIMUM_COPPER_WIDTH, &key), current, unit, source);
     *width_nm = next.unwrap_or(current);
     waiting
+}
+
+/// The fill style: solid, or a grid with its line width, gap and angle. Choosing Hatched starts
+/// with 0.25 mm lines, or the zone's or the board's (`board_min_nm`) minimum width when either
+/// is wider, and 0.5 mm gaps. Choosing Solid forgets the grid and any draft text. Returns whether
+/// a field holds uncommitted text.
+fn hatch(ui: &mut egui::Ui, handle: &str, options: &mut Options, unit: pcbcraft_chrome::units::Unit, source: (u64, bool), board_min_nm: i64) -> bool {
+    use crate::board_panels::properties::{discard_zone_length, zone_length};
+    let lengths = [("Hatch line width", "hatch_line_width"), ("Hatch gap", "hatch_gap")];
+    let mut style = if options.hatch.is_some() { "hatched" } else { "solid" }.to_owned();
+    properties::named_choice(
+        ui,
+        "Fill",
+        ui.make_persistent_id((handle, "fill_style")),
+        &mut style,
+        &[("solid", "Solid".into()), ("hatched", "Hatched".into())],
+        &format!("{handle}:fill_style"),
+    );
+    if style == "solid" {
+        if options.hatch.take().is_some() {
+            for (label, field) in lengths {
+                discard_zone_length(ui, (label, &format!("{handle}:{field}")));
+            }
+            ui.data_mut(|data| data.remove::<Scalar>(ui.scope_id().with(("Hatch angle", format!("{handle}:hatch_angle").as_str()))));
+        }
+        return false;
+    }
+    let start = Hatch { line_width_nm: options.min_width_nm.max(board_min_nm).max(250_000), gap_nm: 500_000, angle_mdeg: 0 };
+    let hatch = options.hatch.get_or_insert(start);
+    let mut pending = false;
+    for ((label, field), value) in lengths.into_iter().zip([&mut hatch.line_width_nm, &mut hatch.gap_nm]) {
+        ui.label(label);
+        let (next, waiting) = zone_length(ui, (label, &format!("{handle}:{field}")), *value, unit, source);
+        *value = next.unwrap_or(*value);
+        pending |= waiting;
+    }
+    ui.label("Hatch angle (°)");
+    let (angle, waiting) = scalar(
+        ui,
+        ("Hatch angle", &format!("{handle}:hatch_angle")),
+        u64::from(hatch.angle_mdeg.unsigned_abs()),
+        (3, 89_999, "Enter an angle from 0 to under 90 degrees."),
+        source,
+    );
+    if let Some(angle) = angle {
+        hatch.angle_mdeg = angle as i32;
+    }
+    pending | waiting
 }
 
 /// Scalars commit on focus loss; stale revisions and Escape discard text without a transaction.
@@ -543,6 +629,9 @@ fn scalar(
         ui.label(shell::error(invalid_message));
     }
     let pending = draft.edited && draft.text != shown;
+    if !retain_hidden && response.has_focus() && pending {
+        crate::board_panels::mark_property_edit(ui);
+    }
     let keep = pending || response.has_focus();
     ui.data_mut(|d| {
         if keep {
@@ -568,6 +657,7 @@ mod tests {
             points: Vec::new(),
             holes: Vec::new(),
             options: Options { thermal_gap_nm, ..Options::default() },
+            outline_tie: None,
         };
         let zones = [zone(1, 300_000), zone(2, 300_040), zone(3, 300_000), zone(4, 400_000)];
         let zones: Vec<_> = zones.iter().collect();

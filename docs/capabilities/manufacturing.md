@@ -27,33 +27,59 @@
 - **IPC-2581 revision C** through [`pcb.export_ipc2581`](../manufacturing/ipc-2581.md): one XML file
   with the board's layers, drilling, nets, placements and bill of materials, for Base or one
   assembly variant. There is no Output Setup entry for it yet.
-- **Fabrication profile check** through [`pcb.check_capability`](../manufacturing/fabrication-profile-check.md):
+- **Fabrication profile check** from **Analyze → Reports → Fab Check** in PCB Layout and through
+  [`pcb.check_capability`](../manufacturing/fabrication-profile-check.md):
   a board against one fabricator's limits, without using or changing the board's rules.
+- **Fabrication drawing** from **Output Setup** and through [`pcb.export_fabrication_drawing`](../manufacturing/fabrication-drawing.md):
+  one vector PDF with the outline at a stated scale, its overall size, a symbol at every hole, the
+  drill table and the stackup from Board Setup.
 - **Assembly drawings** from **Output Setup** and through [`pcb.export_assembly_drawing`](../manufacturing/assembly-drawings.md):
-  one vector PDF with a page per side with parts, showing the board outline, that side's fabrication
-  outlines, reference designators as searchable text and notes from one chosen User layer. The bottom
-  page is mirrored and titled as the view from below.
+  one vector PDF with a page per side with parts, showing the board outline, each part's mounting-side
+  fabrication outline (or its courtyard, or else its pad, hole and slot bounds), reference designators as
+  searchable text and notes from one chosen User layer. The bottom page is mirrored and titled as the
+  view from below. Parts that Base or a chosen assembly variant does not fit are crossed out.
+- [**DXF export**](../manufacturing/dxf-export.md) from PCB Layout's **Manufacture** tab and through
+  `pcb.export_dxf`: the Board Outline, copper, mask, silkscreen, courtyard and drawing layers and the
+  holes as DXF layers for mechanical CAD, in millimeters or inches, with exact arcs.
 - [`pcb.check_fabrication_connectivity`](../manufacturing/fabrication-mcp.md#check-connectivity-against-the-schematic)
   reads a fabrication package's copper plots, board profile and drill files and compares the
   pads they connect with the board's accepted nets. It reports opens, shorts and pads missing
   from the copper, or incomplete evidence when a required file is missing, the schematic and
-  board are out of sync, or the geometry is unsupported. Electrical contact comes from the
-  geometry; Gerber X2 pin attributes only identify the pads. The desktop app's Manufacturing
+  board are out of sync, the package is a panel of several copies, or the geometry is
+  unsupported. Electrical contact comes from the geometry; Gerber X2 pin attributes only identify the pads. The desktop app's Manufacturing
   workspace runs the same check on an open package with **Check connectivity**; the browser
   disables it.
+- **Gerber Viewer** under **Quick tools** on Home opens a PCBcraft fabrication ZIP in the
+  Manufacturing review without a project. Single Gerber or drill files and ZIPs without a
+  PCBcraft manifest are not supported yet.
 - The embedded manifest records member byte sizes and SHA-256. Desktop saves one ZIP and the browser
   requests one download. [Fabrication through MCP](../manufacturing/fabrication-mcp.md) returns file
-  text, the resolved origin and member integrity metadata.
+  text, the resolved origin and member integrity metadata. The [pad-opening query](../manufacturing/fabrication-mcp.md#inspect-a-pads-openings)
+  reports resolved mask and paste openings (including windowed paste), provenance, analytic area
+  and paste coverage for one placed pad and board side without generating files.
 - **BOM table** from **Analyze → Reports → BOM** in both design workspaces, with or without a
   board: per part or grouped, for Base or a variant, sortable, and saved as CSV, TSV, XLSX or
   HTML; agents read the same rows with `project.bom` and the files with `project.export_bom`.
   Ranked [alternate parts](../automation/part-commands.md#alternate-parts) of a component get
-  their own columns after its MPN.
+  their own columns after its MPN. [BOM-only parts](../manufacturing/bom-and-placement.md#bom-only-parts)
+  attached to a component, such as screws, get their own rows with their quantity.
   **Compare** lists what changed since another build or a BOM file saved earlier, with
   quantities, changed parts and renumbered designators apart (`project.compare_bom`).
   **Problems** lists missing and conflicting part numbers, wrong footprints and empty required
   fields, and goes to the part (`project.check_bom`).
   See [BOM and placement files](../manufacturing/bom-and-placement.md).
+- **Board statistics** from **Analyze → Reports → Statistics** in PCB Layout: board size and area,
+  thickness, holes by size, parts per side, object counts and the smallest track, drill, annular
+  ring and clearance, saved as CSV or JSON; agents use `pcb.board_statistics`. The clearance
+  leaves out zone copper. See [Board statistics](../pcb/board-statistics.md).
+- **Board mass** from **Analyze → Reports → Mass** in PCB Layout: laminate, copper on each layer and
+  the **Mass** field of each part, for Base or an assembly variant; agents use `pcb.board_mass`.
+  See [Board mass](../pcb/board-mass.md).
+- **Fabrication and assembly ZIPs through MCP**: `pcb.export_fabrication` and `pcb.export_assembly`
+  take `format: "zip"` and return the archive the desktop export saves, as base64 with its
+  suggested filename, in the open editor and in a headless session. See
+  [the fabrication ZIP](../manufacturing/fabrication-mcp.md#get-the-fabrication-zip) and
+  [the assembly ZIP](../manufacturing/bom-and-placement.md#mcp).
 - **BOM and placement ZIP** from the BOM table's **Export assembly ZIP**
   and [`pcb.export_assembly`](../manufacturing/bom-and-placement.md): a per-part BOM, a grouped
   BOM and a placement CSV in one ZIP with a manifest, honoring do-not-populate and the BOM,
@@ -61,8 +87,13 @@
   pending removals and package or pad-map changes.
 - **Assembly variants** from **Analyze → Reports → Variants** and the `project.*_variant`
   commands: up to 128 named builds per project, no board needed, each choosing fitted or not
-  fitted per part over Base, picked as the build in the BOM table. See
-  [assembly variants](../manufacturing/bom-and-placement.md#assembly-variants).
+  fitted per part over Base, picked as the build in the BOM table and supported in
+  `pcb.export_assembly` and `pcb.export_fabrication`. Fabrication records the variant UUID
+  in the manifest and omits unfitted parts only from X3 assembly layers. Silkscreen
+  and other bare-board files are unchanged, and so is paste unless `skip_unfitted_paste`
+  asks for a stencil without the unfitted parts. See
+  [assembly variants](../manufacturing/bom-and-placement.md#assembly-variants) and
+  [fabrication through MCP](../manufacturing/fabrication-mcp.md#generate-fabrication-files).
 - A named placement origin can be board zero, the outline's lower-left corner or a fixed point.
 - Immutable [assembly profiles](../automation/board-commands.md#assembly-output-profiles) pin
   bottom-side conventions and per-definition rotation and centroid corrections. The commands
@@ -75,6 +106,12 @@
   warns about declared polarized packages with neither an orientation mark nor a stated zero
   orientation. Footprint editor authoring, placement export and design-check waivers are not part
   of this check.
+
+- [IPC-2581 stackup exchange](../stackup-ipc2581.md) supports revision C export and
+  revision B/C import review through Board setup **Profiles** and MCP. Adoption
+  uses ordinary setup Apply. External Dk/Df/Tg without a stated basis are reported,
+  not stored. Strict schema validation and external-board qualification have not
+  been run. This is not full-board IPC-2581 import/export.
 
 ## Remaining scope
 
@@ -97,8 +134,17 @@ including text from KiCad import, uses the same strokes in Layout and Gerbers, a
 Silkscreen, mask and paste artwork is included in the matching fabrication layer; documentation-layer
 graphics remain native board content. [Gerber X2 copper exports](../editor-guide.md#pcb-layout)
 include net and component ownership attributes and identify pins on outer copper.
-The Gerber profile plots each closed Board Outline path as a separate loop,
-including cutouts. Export omits open outline paths.
+A recipe-free [`pcb.export_fabrication`](../manufacturing/fabrication-mcp.md) call
+can use neutral net names (`N1`, `N2`, …) without changing geometry or component
+and pin attributes. Output Setup offers **Replace Gerber net names** for a
+single ZIP. Both paths keep design names by default.
+The Gerber profile plots each closed Board Outline contour as a separate loop,
+including cutouts. Without footprint outline paths, Gerber omits open paths and
+plots curved outline edges as native arcs. Any footprint outline path, even a
+closed cutout, rules out curves in open or closed Board Outline drawings. With
+an open footprint outline segment, all open outline paths must join into closed
+loops. Gerber plots those loops, but export fails if even an unrelated outline
+path has an unmatched endpoint. Manufacturing ZIP review displays curves as short strokes.
 For exported pads, Gerber retains C flashes for round pads. R/O flashes require individually quarter-turn library and placement rotations
 and nondegenerate resolved axis rectangles; R also requires a midpoint at the integer pad
 center, and O requires matching width/height parity for integral capsule endpoints. Other
@@ -122,3 +168,13 @@ Gerber and drill package from unsaved settings or from a saved recipe. Run a sav
 identify the captured project and creation time in their Gerber headers and record
 provenance and DRC freshness (`clean`, `failed`, or `stale`) metadata. The
 Manufacturing reviewer recognizes packages with selected outputs and checks the files they include.
+
+On supported local Linux filesystems, save the recipe and choose **Output Setup → Publish as folder…**.
+Choose a parent folder outside the open project. The app
+[publishes the captured run](../design/multiboard-assembly-and-outputs.md#publishing-a-captured-run-as-a-folder)
+to `<chosen folder>/<file stem>`. If a package is already there, you can confirm **Replace**.
+Only an intact package for the same project, board and recipe can be replaced.
+
+On Windows and macOS the action is disabled because the app cannot publish a folder atomically
+while protecting file permissions. The web app omits the action. **Generate ZIP** remains available
+on all platforms.

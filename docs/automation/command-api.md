@@ -66,7 +66,7 @@ one round trip) when inspecting multiple commands, or `describe_command` for an
 individual command's full descriptor. Builds from before the `detail` option was added reject that
 argument, so omit it when requesting full descriptors from those builds. A
 second text part reads
-`{"command_api_version": 4, "catalog_revision": "<64 hex digits>", "capabilities": ["command_api", "error_codes", "version_check", "deprecation_warnings"]}`,
+`{"command_api_version": 5, "catalog_revision": "<64 hex digits>", "capabilities": ["command_api", "error_codes", "version_check", "deprecation_warnings"]}`,
 plus `scope` in a headless session. The result's `structuredContent` holds the
 same fields and the listed commands under `commands`, so a client that reads
 only `structuredContent` gets the same list as the first text part. Both lists
@@ -155,8 +155,13 @@ Without references or unevaluated keywords, the rules are:
   optional, enum values added, a type widened (`integer` to `number`
   included), a bound loosened, a `pattern`, `format`, `const`, `multipleOf`
   or `uniqueItems` dropped, `additionalProperties`, `items` or `propertyNames`
-  loosened, `anyOf` alternatives appended, a `$defs` or `definitions` entry
-  added, `examples` changed, or an equal-length `prefixItems` child loosened;
+  loosened, `anyOf` alternatives appended, an `anyOf` added where one
+  alternative is only a `required` list of names the old schema already
+  required (every old call matches it), `dependentRequired` added or extended
+  on a closed object while keeping existing entries unchanged and triggering
+  only on parameter names absent from the old schema's `properties`, a `$defs`
+  or `definitions` entry added, `examples` changed, or an equal-length
+  `prefixItems` child loosened;
 - breaking otherwise: a command or parameter removed, a parameter newly
   required, enum values removed, a type narrowed or added, a bound tightened or
   added, a `pattern`, `format`, `const` or `multipleOf` added or changed, a
@@ -201,6 +206,14 @@ meaning still needs review, and it cannot tell whether a raise was the right
 decision; a review must still read
 every change to `command-contracts.json`.
 
+For [class-to-class clearance](../formats/net-classes.md#class-to-class-clearance),
+`net_classes.create` and `net_classes.update` accept optional `clearance_to`,
+and pair results include `class_pairs` only when an entry applies.
+`net_classes.remove` refuses to remove a class named by another class's
+`clearance_to` even with `rebind`, which rebinds net assignments and parallel run limits. Because
+the refusal applies only to these new references, the command API
+version does not change.
+
 A field added to a command's result is compatible: clients ignore result
 fields they do not know, and existing fields keep their meaning. For example,
 `pcb.add_tracks` returns `track_ids` (the route's segments in path order),
@@ -208,7 +221,9 @@ fields they do not know, and existing fields keep their meaning. For example,
 legs split from shoved tracks by `replacements`), and with `corner_radius_nm` also
 `reduced_corners` and, once published, `arc_ids`; `pcb.add_via` returns `via_id`, `pcb.add_zone` returns
 `zone_id` and `pcb.add_drawing` returns `drawing_id`, beside the
-`revision` it already returned; see [headless MCP](headless-mcp.md). This needs
+`revision` it already returned. The schematic commands that create a sheet, a
+hierarchical label, a text note or a symbol return its ID in the same way; see
+[headless MCP](headless-mcp.md). This needs
 no change to the snapshot or to `COMMAND_API_VERSION`.
 
 ### Stating a version
@@ -267,6 +282,13 @@ can receive `version_mismatch` even on unrelated commands such as `edit.undo`.
 Refresh `list_commands`, check the schemas for the commands you use and update
 the pin to the version the editor reports.
 
+### Version 5
+
+`pcb.apply_update` now refuses selected part removals above the board's limit
+without `confirm_removals: true`. Check the [selected removal list](../pcb/single-board-update.md#confirming-removals)
+from `pcb.preview_update` before confirming. The default limit is 10; change it
+with `pcb.set_removal_limit`. Refresh discovery before updating a version pin.
+
 ### Deprecated commands and parameters
 
 Mark a command or top-level parameter deprecated for at least one release
@@ -289,6 +311,52 @@ without warnings keep their previous execution reply shape. The
 `deprecation_warnings` capability indicates support. No production command or
 parameter is deprecated yet.
 
+## TypeScript clients
+
+Import [`CommandSignatures`](../schemas/pcbcraft_commands.d.ts) as a type.
+The keys are command IDs, not MCP tool names. Use the single options object
+as `params` for `execute`, even for an empty schema (`{}`). For example,
+from the repository root:
+
+```ts
+import type { CommandSignatures } from "./docs/schemas/pcbcraft_commands";
+
+type ListComments = CommandSignatures["comment.list"];
+const params: Parameters<ListComments>[0] = { resolved: false };
+const request = { name: "execute", arguments: { command: "comment.list", params } };
+```
+
+Pass `request` to your MCP client's tool caller. `ReturnType<ListComments>`
+describes the command payload, not the transport promise or MCP envelope.
+It is `unknown` when the snapshot supplies no response schema. The file
+provides no runtime implementation. Use strict null checks and
+`exactOptionalPropertyTypes` to distinguish omitted fields from `null`.
+
+Check `list_commands` and `describe_command` for the connected session first.
+The snapshot includes project and window commands; window commands require a
+live editor, and the build and session permissions may further restrict calls.
+The types describe structure, not runtime validation of bounds, patterns,
+conditional requirements or arbitrary `oneOf` exclusivity.
+
+Open records such as `pcb.waive_finding`'s `finding` accept both interface
+values without a string index signature and object literals with extra fields.
+Neither form can omit required fields. An unconstrained record with no declared
+fields uses TypeScript's `object`; this also admits arrays and functions, so
+send a JSON object. Maps with a declared value type still use `Record`.
+
+After updating `docs/schemas/command-contracts.json`, run
+`python scripts/generate_command_types.py` from the repository root and commit
+both files. To check for drift without rewriting the file, run
+`python -B scripts/generate_command_types.py --check`. CI's `library-schemas`
+job discovers `test_current_catalog` in `scripts/test_command_types.py`, which
+compares the generated bytes with the committed declaration.
+
+Check the client examples separately with TypeScript 5.9.3:
+
+```sh
+tsc --strict --exactOptionalPropertyTypes --noEmit scripts/test_command_types.ts
+```
+
 ## Error codes
 
 A tool call that fails after its arguments were accepted is still a result with
@@ -310,9 +378,9 @@ a malformed reply from another editor may omit the facts it describes.
 | Code | Meaning |
 | --- | --- |
 | `unknown_command` | No command has the requested id. |
-| `invalid_params` | The parameters are a non-null scalar or array, name a parameter the command does not describe, leave out a required one, have the wrong type or range, or fail the command's own checks. Some command checks name the rule in `details.reason`, such as the [matching-group refusals](../formats/matching-groups.md#refusals). When a board edit (adding, moving or pasting copper, moving footprints or changing a pad) is refused because it would connect two nets, `details` says where: `nets` (the two net names), `edited` (`id` and `kind` of the edited track, via, arc or pad, plus `segment` for a `pcb.add_tracks` track or `vertex` for its via), `obstacle` (`id` and `kind` of the copper it touches), `layer` (the copper layer ID, or `null` when the contact spans several layers) and `at` (a point on both objects' copper, or `null` when none was found). The nets in `details` and in the message are the two that this touch joins. A join that cannot be traced to one touch, or lies in a very large copper island, keeps empty `details`. A `pcb.reshape_tracks` drag in `highlight`, `shove` or `shove_vias` mode that also violates clearance reports its clearance `blockers` instead. A `pcb.add_via` without `target` inside zones of several nets has `details.reason` `choose_via_net` and the active nets in `details.choices` (see [via net assignments](../pcb/via-net-assignments.md)). Other refusals have empty details. |
+| `invalid_params` | The parameters are a non-null scalar or array, name a parameter the command does not describe, leave out a required one, have the wrong type or range, or fail the command's own checks. Some command checks name the rule in `details.reason`, such as the [matching-group refusals](../formats/matching-groups.md#refusals). When a board edit (adding, moving or pasting copper, moving footprints or changing a pad) is refused because it would connect two nets, `details` says where: `nets` (the two net names), `edited` (`id` and `kind` of the edited track, via, arc or pad, plus `segment` for a `pcb.add_tracks` track or `vertex` for its via), `obstacle` (`id` and `kind` of the copper it touches), `layer` (the copper layer ID, or `null` when the contact spans several layers) and `at` (a point on both objects' copper, or `null` when none was found). The nets in `details` and in the message are the two that this touch joins. A join that cannot be traced to one touch, or lies in a very large copper island, keeps empty `details`. A `pcb.reshape_tracks` drag in `highlight`, `shove` or `shove_vias` mode that also violates clearance reports its clearance `blockers` instead. A `pcb.add_via` without `target` inside zones of several nets has `details.reason` `choose_via_net` and the active nets in `details.choices` (see [via net assignments](../pcb/via-net-assignments.md)). When net assignments or part memberships block `net_classes.remove` or `part_groups.remove`, `details.references` lists those records. A `pcb.route_radius` or `pcb.route_circular_guide` request whose centerline radius is below half the track width has `details.reason` `radius_too_small` with `width_nm`, `radius_nm` and `min_radius_nm` (see [radius routing](../pcb/radius-routing.md)). Other refusals have empty details. |
 | `unavailable` | The command cannot run in the current state: no project is open, nothing to undo, a dialog or file operation is open in the editor, and similar; also a headless-only command sent to an open editor. When the refusal is because the open editor is held, `details.blocker` is `dialog`, `file_operation` or `project_action`, and a dialog adds `details.dialog` (`kind`, `title`, `window`, `dismiss`, as `inspect_editor` reports it). A refusal for an earlier reason, such as an inline text edit in progress, has no `details.blocker`. |
-| `stale_revision` | The request was prepared against an earlier revision. `details.current_revision` gives the current one. For annotation, `details.part_instances` names affected parts; preview again instead of retrying a stale token. |
+| `stale_revision` | The request was prepared against an earlier revision. `details.current_revision` gives the current one. The one exception is the refusal of a connection-file bridge after an editor restart: it carries `details.session_changed` set to `true` and no revision, and it lasts until `inspect_project` or `inspect_editor` succeeds; a read of `pcbcraft://project` counts as one, `inspect_project_page` does not ([live MCP](../mcp.md#start-a-local-connection-from-the-command-line)). For annotation, `details.part_instances` names affected parts; preview again instead of retrying a stale token. |
 | `not_found` | An ID names nothing in the project, such as a deleted wire, symbol, net label, sheet or footprint. Some commands report an ID that is not of the expected form the same way, others as `invalid_params`. |
 | `cap_exceeded` | The edit would pass a fixed limit, such as 256 net labels on a sheet, the sheet or wire limit, bends on a wire, or the project's object IDs, or a live `schematic.complete_packages` report would exceed the 16 MiB reply limit (nothing is edited). |
 | `needs_live_editor` | A window or `ui.` command, or `inspect_editor`, in a session without an open editor. |

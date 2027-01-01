@@ -1,0 +1,18 @@
+[
+  ["a", true],
+  ["Clarify pinout \u03a9", true],
+  ["a\ufeffb", true],
+  ["", false],
+  [" ", false],
+  ["Prototype ", false],
+  [" Prototype", false],
+  ["\ufeffNote", false],
+  ["Note\ufeff", false],
+  ["\u00a0Note", false],
+  ["Note\u00a0", false],
+  ["a\nb", false],
+  ["a\tb", false],
+  ["a\u0000b", false],
+  ["a\u007fb", false],
+  ["a\u0085b", false]
+]

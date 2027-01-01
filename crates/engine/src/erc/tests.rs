@@ -11,16 +11,34 @@ fn stub() -> Session {
     s
 }
 
-/// The registry has the no-connect, bus and hierarchy pairing rules in a fixed order with stable
+/// The registry lists rules in a fixed order with stable
 /// ids and titles, and a run reports the rules in registry order with exact per-rule and overall
 /// totals.
 #[test]
 fn registry_order_is_fixed_and_runs_follow_it() {
     let ids = rules().iter().map(|rule| rule.id).collect::<Vec<_>>();
-    assert_eq!(ids, ["no_connect", "bus", "hierarchy_pairing"]);
+    assert_eq!(
+        ids,
+        [
+            "no_connect",
+            "bus",
+            "hierarchy_pairing",
+            "undriven_input",
+            "multiply_driven",
+            "pin_conflict",
+            "voltage_rating",
+            "capacitor_polarity",
+            "multiple_net_names",
+            "missing_pull",
+            "single_pin_net",
+            "passive_only_net",
+            "label_names",
+        ]
+    );
     assert_eq!(rules()[0].title, "No-connect and unconnected pins");
     assert_eq!(rules()[1].title, "Bus names and entries");
     assert_eq!(rules()[2].title, "Unmatched hierarchical labels");
+    assert_eq!(rules()[5].title, "Pin-type and interface conflicts");
     let s = stub();
     let report = run(s.project().unwrap(), s.revision());
     assert_eq!(report.rules.iter().map(|run| run.rule).collect::<Vec<_>>(), ids);
@@ -33,9 +51,51 @@ fn registry_order_is_fixed_and_runs_follow_it() {
     assert_eq!(report.rules[2].title, rules()[2].title);
     assert_eq!(report.rules[2].total_findings, 0);
     assert!(!report.rules[2].truncated);
-    assert_eq!((report.total_findings, report.total_errors()), (2, 0), "an open pin and a dangling end are warnings");
+    assert_eq!(report.rules[3].title, "Undriven input nets");
+    assert_eq!(report.rules[3].total_findings, 0);
+    assert!(!report.rules[3].truncated);
+    assert_eq!(report.rules[4].title, "Conflicting drivers");
+    assert_eq!(report.rules[4].total_findings, 0);
+    assert_eq!(report.rules[5].title, rules()[5].title);
+    assert_eq!(report.rules[5].total_findings, 0);
+    assert!(!report.rules[5].truncated);
+    assert_eq!(report.rules[6].title, "Voltage ratings");
+    assert_eq!(report.rules[6].total_findings, 0);
+    assert!(!report.rules[6].truncated);
+    assert_eq!(report.rules[7].title, "Capacitor polarity");
+    assert_eq!(report.rules[7].total_findings, 0);
+    assert!(!report.rules[7].truncated);
+    assert_eq!(report.rules[8].title, "Nets with several names");
+    assert_eq!(report.rules[8].total_findings, 0);
+    assert!(!report.rules[8].truncated);
+    assert_eq!(report.rules[9].title, "Missing pull resistors");
+    assert_eq!(report.rules[9].total_findings, 0);
+    assert!(!report.rules[9].truncated);
+    let single = report.single_pin_net().unwrap();
+    assert_eq!(single.total_findings, 1);
+    let finding = &single.findings[0];
+    assert!(finding.key.starts_with("single_pin_net/"));
+    assert_eq!(finding.pins[0].target.part, s.project().unwrap().symbols()[0].component_id());
+    assert_eq!(finding.pins[0].appearances[0].sheet, s.project().unwrap().sheet_target());
+    assert!(!report.passive_only_net().unwrap().enabled);
+    assert_eq!(report.rules[12].title, "Label name conflicts");
+    assert_eq!(report.rules[12].total_findings, 0);
+    assert!(!report.rules[12].truncated);
+    assert_eq!((report.total_findings, report.total_errors()), (3, 0), "an open pin, a dangling end and a single-pin net");
     assert_eq!(report.project, s.project().unwrap().id());
     assert_eq!(report.revision, s.revision());
+}
+
+#[test]
+fn connected_marker_does_not_hide_a_single_pin_net_after_reopening() {
+    let mut s = stub();
+    let part = s.project().unwrap().symbols()[0].component_id();
+    s.apply(crate::no_connect::SET, &json!({"target":{"part":part,"terminal":"1"},"marked":true,"expected_revision":s.revision()})).unwrap();
+    let reopened = crate::persistence::decode_documents(&encode_documents(s.snapshot().unwrap()).unwrap()).unwrap();
+    let report = run_with_strict(&reopened, 42, true);
+    assert!(report.no_connect().unwrap().findings.iter().any(|item| item.rule == "no_connect_connected"));
+    assert_eq!(report.single_pin_net().unwrap().total_findings, 1);
+    assert_eq!(report.passive_only_net().unwrap().total_findings, 0);
 }
 
 /// Two runs on one revision give byte-identical JSON, through the function and the command.
@@ -50,6 +110,23 @@ fn runs_on_one_revision_are_byte_identical() {
     assert_eq!(ran, again);
     let reply: Value = serde_json::from_slice(&ran).unwrap();
     assert_eq!(serde_json::to_vec(&reply["erc_report"]).unwrap(), serde_json::to_vec(&serde_json::from_slice::<Value>(&first).unwrap()).unwrap());
+}
+
+/// Oversized details outside the conflict rule must also fit the complete frame.
+#[test]
+fn erc_budget_counts_escaped_strings_and_retains_totals_across_detail_lists() {
+    let s = stub();
+    let mut report = run(s.project().unwrap(), s.revision());
+    if let RuleResult::NoConnectCheck(check) = &mut report.rules[0].result {
+        check.findings[0].key = "\n".repeat(budget::MAX_FRAME_BYTES / 2);
+    }
+    budget::fit(&mut report, budget::MAX_FRAME_BYTES);
+    let check = report.no_connect().unwrap();
+    assert!(check.truncated && report.rules[0].truncated);
+    assert!(check.findings.is_empty() && check.wire_findings.is_empty());
+    assert_eq!((check.total_findings, report.rules[0].total_findings, report.total_findings), (2, 2, 3));
+    let frame = json!({"result": budget::current(&report)});
+    assert!(serde_json::to_vec(&frame).unwrap().len() <= budget::MAX_FRAME_BYTES);
 }
 
 /// Findings in the ERC report keep the keys the focused check has always produced:
@@ -134,7 +211,7 @@ fn a_run_is_read_only_and_goes_stale_after_an_edit() {
     let ran = s.execute(RUN, &json!({})).unwrap();
     assert_eq!(ran["status"], "current");
     assert_eq!(ran["erc_report"]["revision"], revision);
-    assert_eq!(ran["erc_report"]["total_findings"], 2);
+    assert_eq!(ran["erc_report"]["total_findings"], 3);
     assert_eq!(s.revision(), revision);
     assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
     assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), bytes);
@@ -143,7 +220,15 @@ fn a_run_is_read_only_and_goes_stale_after_an_edit() {
     assert_eq!(s.erc_report().unwrap().1, Status::Current);
 
     s.apply("project.rename", &json!({"name":"Changed"})).unwrap();
-    let stale = json!({"revision":s.revision(),"status":"stale","report_revision":revision,"rerun":RUN});
+    let stale = json!({
+        "revision": s.revision(),
+        "status": "stale",
+        "report_revision": revision,
+        "strict": false,
+        "severities": {"lone_global_label": "ignore"},
+        "rerun": RUN,
+        "rerun_params": {"strict": false, "severities": {"lone_global_label": "ignore"}},
+    });
     assert_eq!(s.execute(REPORT, &json!({})).unwrap(), stale);
     assert_eq!(s.erc_report().unwrap().1, Status::Stale);
     assert!(s.execute(REPORT, &json!({})).unwrap().get("erc_report").is_none());
@@ -163,13 +248,69 @@ fn a_run_is_read_only_and_goes_stale_after_an_edit() {
     assert_ne!(s.revision(), after_edit, "Redo must not reuse the original edit revision");
     assert_eq!(
         s.execute(REPORT, &json!({})).unwrap(),
-        json!({"revision":s.revision(),"status":"stale","report_revision":after_undo,"rerun":RUN}),
+        json!({
+            "revision": s.revision(),
+            "status": "stale",
+            "report_revision": after_undo,
+            "strict": false,
+            "severities": {"lone_global_label": "ignore"},
+            "rerun": RUN,
+            "rerun_params": {"strict": false, "severities": {"lone_global_label": "ignore"}},
+        }),
         "Redo keeps the last run but no longer exposes its findings"
     );
 
     s.open_snapshot(before);
     assert!(s.erc_report().is_none());
     assert_eq!(s.execute(REPORT, &json!({})).unwrap()["status"], "not_run");
+}
+
+/// A strict run that becomes stale reports `strict: true` and `rerun_params: {"strict": true}`
+/// so a caller following the stale handoff preserves passive-only checking on rerun.
+#[test]
+fn stale_strict_report_preserves_strict_mode_for_rerun() {
+    let mut s = Session::default();
+    s.apply("project.new", &json!({})).unwrap();
+    s.apply(PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":0,"y_nm":0,"expected_revision":s.revision()})).unwrap();
+    s.apply(PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":25_400_000,"y_nm":0,"expected_revision":s.revision()})).unwrap();
+    let symbols: Vec<_> = s.project().unwrap().symbols().iter().map(|sym| sym.id()).collect();
+    s.apply(
+        crate::CONNECT_PINS,
+        &json!({"from":{"symbol":symbols[0],"terminal":"1"},"to":{"symbol":symbols[1],"terminal":"1"},"expected_revision":s.revision()}),
+    )
+    .unwrap();
+
+    let strict_rev = s.revision();
+    let ran = s.execute(RUN, &json!({"strict": true})).unwrap();
+    assert_eq!(ran["status"], "current");
+    assert_eq!(ran["erc_report"]["strict"], true);
+    assert_eq!(s.erc_report().unwrap().0.passive_only_net().unwrap().total_findings, 1);
+
+    s.apply("project.rename", &json!({"name":"Edited"})).unwrap();
+    let stale = s.execute(REPORT, &json!({})).unwrap();
+    assert_eq!(
+        stale,
+        json!({
+            "revision": s.revision(),
+            "status": "stale",
+            "report_revision": strict_rev,
+            "strict": true,
+            "severities": {"lone_global_label": "ignore"},
+            "rerun": RUN,
+            "rerun_params": {"strict": true, "severities": {"lone_global_label": "ignore"}},
+        })
+    );
+    assert!(stale.get("erc_report").is_none());
+
+    let rerun_cmd = stale["rerun"].as_str().unwrap();
+    let rerun_params = &stale["rerun_params"];
+    let refreshed = s.execute(rerun_cmd, rerun_params).unwrap();
+    assert_eq!(refreshed["status"], "current");
+    assert_eq!(refreshed["erc_report"]["revision"], s.revision());
+    assert_eq!(refreshed["erc_report"]["strict"], true);
+    let passive = s.erc_report().unwrap().0.passive_only_net().unwrap().clone();
+    assert!(passive.enabled);
+    assert_eq!(passive.total_findings, 1);
 }
 
 /// Closing a project discards its stored ERC report so a subsequent `project.new` starts in `not_run`.
@@ -234,14 +375,25 @@ fn undo_across_project_replacement_hides_other_projects_erc_report() -> Result<(
 
     s.apply("edit.redo", &json!({}))?;
     assert_eq!(s.project().unwrap().id(), second_id);
-    assert_eq!(s.execute(REPORT, &json!({}))?, json!({"revision":s.revision(),"status":"stale","report_revision":second_rev,"rerun":RUN}));
+    assert_eq!(
+        s.execute(REPORT, &json!({}))?,
+        json!({
+            "revision": s.revision(),
+            "status": "stale",
+            "report_revision": second_rev,
+            "strict": false,
+            "severities": {"lone_global_label": "ignore"},
+            "rerun": RUN,
+            "rerun_params": {"strict": false, "severities": {"lone_global_label": "ignore"}},
+        })
+    );
     Ok(())
 }
 
-/// Both commands need an open project and refuse parameters, like the focused check, and a
+/// Both commands need an open project and refuse unknown or invalid parameters. A
 /// refused run leaves the kept report exactly as it was.
 #[test]
-fn erc_commands_need_a_project_and_take_no_parameters() {
+fn erc_commands_need_a_project_and_validate_parameters() {
     let mut s = Session::default();
     for id in [RUN, REPORT] {
         let err = s.execute(id, &json!({})).unwrap_err();
@@ -252,6 +404,8 @@ fn erc_commands_need_a_project_and_take_no_parameters() {
         let err = s.execute(id, &json!({"extra":true})).unwrap_err();
         assert!(matches!(err, CommandError::InvalidParams(ref m) if m.contains("has no parameter `extra`")), "{id}: {err:?}");
     }
+    assert!(s.execute(RUN, &json!({"strict":1})).is_err());
+    assert!(s.execute(REPORT, &json!({"strict":true})).is_err());
     assert!(s.erc_report().is_none(), "a refused run keeps no report");
     s.execute(RUN, &json!({})).unwrap();
     let (kept, _) = s.erc_report().unwrap();
@@ -334,4 +488,95 @@ fn run_erc_reports_unmatched_hierarchical_label_and_clears_when_placed() {
     let after = s.execute(RUN, &json!({})).unwrap();
     assert_eq!(after["erc_report"]["total_findings"], 0);
     assert_eq!(after["erc_report"]["rules"][2]["total_findings"], 0);
+}
+
+/// Shared ERC stays deterministic and keeps exact totals under detail capping at the full
+/// 64-sheet, 4,096-symbol schematic capacity with a single 4,096-pin global net.
+#[test]
+fn run_at_schematic_limits_preserves_exact_totals_and_determinism() {
+    use crate::{CONNECT_PINS, clipboard, net_labels, selection::Selection, sheets::CREATE_SHEET};
+
+    let mut s = Session::default();
+    s.apply("project.new", &json!({"name":"ERC schematic limits"})).unwrap();
+    let root = s.project().unwrap().sheet_target();
+    for i in 0..64i64 {
+        let params = json!({
+            "sheet": root.id(),
+            "definition": "resistor",
+            "x_nm": (i % 32) * 12_700_000,
+            "y_nm": (i / 32) * 12_700_000,
+            "expected_revision": s.revision(),
+        });
+        s.apply(PLACE_SYMBOL, &params).unwrap();
+    }
+    let root_symbols: Vec<_> = s.project().unwrap().symbols().iter().map(|symbol| symbol.id()).collect();
+    for pair in root_symbols.windows(2) {
+        let params = json!({
+            "sheet": root.id(),
+            "from": {"symbol": pair[0], "terminal": "1"},
+            "to": {"symbol": pair[1], "terminal": "1"},
+            "expected_revision": s.revision(),
+        });
+        s.apply(CONNECT_PINS, &params).unwrap();
+    }
+    let copied = {
+        let project = s.project().unwrap();
+        let items = Selection {
+            symbols: project.symbols().iter().map(|symbol| symbol.id()).collect(),
+            wires: project.wires().iter().map(|wire| wire.id()).collect(),
+            ..Selection::default()
+        };
+        s.execute(clipboard::COPY, &json!({"items": items, "expected_revision": s.revision()})).unwrap()["clipboard"].as_str().unwrap().to_owned()
+    };
+    for sheet_num in 2..=64 {
+        s.apply(CREATE_SHEET, &json!({"name": format!("Sheet {sheet_num}"), "expected_revision": s.revision()})).unwrap();
+    }
+    let sheets: Vec<_> = s.project().unwrap().sheets().map(|sheet| sheet.target).collect();
+    assert_eq!(sheets.len(), 64);
+    for &sheet in &sheets[1..] {
+        let params = json!({"text": copied, "sheet": sheet.sheet.to_string(), "x_nm": 0, "y_nm": 0, "expected_revision": s.revision()});
+        s.apply(clipboard::PASTE, &params).unwrap();
+    }
+    for &sheet in &sheets {
+        let pin1 = {
+            let project = s.project().unwrap();
+            let view = project.for_sheet(sheet).unwrap();
+            view.terminal_position(view.symbols()[0].terminals()[0]).unwrap()
+        };
+        let params = json!({
+            "sheet": sheet.id(),
+            "name": "PERF_SHARED",
+            "style": "global",
+            "x_nm": pin1.x_nm,
+            "y_nm": pin1.y_nm,
+            "expected_revision": s.revision(),
+        });
+        s.apply(net_labels::ADD, &params).unwrap();
+    }
+
+    let project = s.snapshot().unwrap();
+    let revision = s.revision();
+    assert_eq!(project.sheets().len(), 64);
+    assert_eq!(project.all_symbols().count(), 4096);
+    assert_eq!(project.components().count(), 4096);
+    assert_eq!(project.borrowed_electrical_connectivity().nets.iter().map(Vec::len).max(), Some(4096));
+
+    let first = run(&project, revision);
+    let second = run(&project, revision);
+    assert_eq!(serde_json::to_vec(&first).unwrap(), serde_json::to_vec(&second).unwrap());
+    assert_eq!(first.total_findings, 4096);
+    let strict = run_with_strict(&project, revision, true);
+    let passive = strict.passive_only_net().unwrap();
+    assert_eq!(passive.total_findings, 1);
+    assert_eq!(passive.findings[0].total_pins, 4096);
+    assert_eq!(passive.findings[0].pins.len(), 64);
+    assert!(passive.findings[0].pins_truncated);
+    assert_eq!(first.total_errors(), 0);
+    assert_eq!(first.rules.len(), rules().len());
+    assert_eq!(first.rules[0].rule, "no_connect");
+    assert_eq!(first.rules[0].total_findings, 4096);
+    assert!(first.rules[0].truncated);
+    let check = first.no_connect().unwrap();
+    assert_eq!(check.findings.len(), 256);
+    assert!(check.wire_findings.is_empty());
 }

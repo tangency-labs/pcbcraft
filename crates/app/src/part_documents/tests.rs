@@ -83,6 +83,322 @@ fn native_part_and_orderable_publication_reopen_and_stale_edits() {
     assert_eq!(source.items().len(), 2);
     assert!(source.problems().is_empty());
 }
+/// The shipped forms read one fixture without writing either native source or project state.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn published_and_placed_properties_display_dated_fixture_read_only() {
+    use egui_kittest::{Harness, kittest::Queryable};
+    use pcbcraft_engine::{part_instances::PLACE_PART, supply_fixtures::Snapshot};
+
+    let (mut app, temp, id) = fixture();
+    let ctx = egui::Context::default();
+    app.publish_library_item(&ctx, id, 2, "workshop", false).unwrap();
+    finish(&mut app, &ctx);
+    let generic = app.library_editors.parts[&id].session.record().reference();
+    let orderable = app.new_orderable_document(&ctx, generic.clone()).unwrap();
+    let mut record = app.library_editors.parts[&orderable].session.record().clone();
+    let Record::Orderable(m) = &mut record else { panic!() };
+    m.manufacturer = "Synthetic maker".into();
+    m.mpn = "FIXTURE-001".into();
+    app.replace_part_document(orderable, 1, record).unwrap();
+    app.publish_library_item(&ctx, orderable, 2, "workshop", false).unwrap();
+    finish(&mut app, &ctx);
+    let saved_doc = &app.library_editors.parts[&orderable].session;
+    assert!(!saved_doc.dirty());
+    let exact = saved_doc.record().reference();
+    let doc_revision = saved_doc.revision();
+    let files = ["parts", "manufacturer-parts"].map(|dir| {
+        let path = std::fs::read_dir(temp.path().join("workshop").join(dir)).unwrap().next().unwrap().unwrap().path();
+        let bytes = std::fs::read(&path).unwrap();
+        (path, bytes)
+    });
+    let catalog = app.session.libraries();
+    let part_digest = pcbcraft_engine::library::sources::part_digest(catalog.resolve_part(&generic).unwrap());
+    let manufacturer_digest = pcbcraft_engine::library::sources::manufacturer_digest(&catalog.manufacturer_part(&exact).unwrap());
+    app.run(
+        PLACE_PART,
+        &json!({"library":generic.library,"definition":generic.id,"definition_revision":generic.revision,"definition_digest":part_digest,
+        "manufacturer":exact,"manufacturer_digest":manufacturer_digest,"x_nm":0,"y_nm":0,"expected_revision":app.session.revision()}),
+    );
+    assert!(app.message.is_none(), "{:?}", app.message);
+    let archive = temp.path().join("fixture.pc");
+    app.files.save_to(&app.session, crate::SaveFormat::Archive, archive.clone(), &ctx).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while app.files.busy() && Instant::now() < deadline {
+        app.project_file_tick(&ctx);
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert!(!app.files.busy() && !app.files.dirty(&app.session), "{:?}", app.message);
+    let archive_bytes = std::fs::read(&archive).unwrap();
+    let project = app.session.snapshot().unwrap();
+    let symbol = project.symbols()[0].id();
+    let revision = app.session.revision();
+
+    app.session.set_supply_fixtures(Some(BTreeMap::new())).unwrap();
+    let observation = Snapshot::new("2026-11-12", "Illustrative stockroom", Some("USD 0.25"), Some(0), Some("Active")).unwrap();
+    let partial = Snapshot::new("2026-11-12", "Illustrative stockroom", None, Some(0), None).unwrap();
+    let expected = ["USD 0.25", "0", "Active"].map(|row| format!("{row} · 2026-11-12 · Illustrative stockroom (synthetic fixture)"));
+    // The form renders outside `app.frame`, so install the interface fonts the frame would.
+    let mut h = Harness::builder()
+        .with_size(egui::vec2(1200., 900.))
+        .with_context_setup(pcbcraft_chrome::install)
+        .build_ui_state(move |ui, app: &mut PcbApp| app.part_document_form(ui, orderable), app);
+    h.run();
+    assert!(h.query_all_by_label("No supply data").next().is_none());
+    crate::tests::click(&mut h, "Supply snapshot");
+    h.get_by_label("No supply data");
+    h.state_mut().session.set_supply_fixtures(Some(BTreeMap::from([(exact.clone(), partial)]))).unwrap();
+    h.run();
+    h.get_by_label(&expected[1]);
+    assert_eq!(h.query_all_by_label("Unknown").count(), 2);
+    h.state_mut().session.set_supply_fixtures(Some(BTreeMap::from([(exact.clone(), observation.clone())]))).unwrap();
+    h.run();
+    for label in &expected {
+        h.get_by_label(label);
+    }
+    assert_eq!(h.state().library_editors.parts[&orderable].session.revision(), doc_revision);
+    assert!(!h.state().library_editors.parts[&orderable].dirty());
+    h.state_mut().library_editors.parts.get_mut(&orderable).unwrap().pending.insert("spec:temp".into(), "pending".into());
+    h.run();
+    assert!(h.query_by_label("Supply snapshot").is_none());
+    h.state_mut().library_editors.parts.get_mut(&orderable).unwrap().pending.clear();
+    h.run();
+    h.get_by_label("Supply snapshot");
+
+    let app = std::mem::take(h.state_mut());
+    let mut h = Harness::builder().with_size(egui::vec2(1200., 900.)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    let ctx = h.ctx.clone();
+    h.state_mut().enter_workspace(&ctx, "schematic", pcbcraft_chrome::workspace::Placement::Here).unwrap();
+    h.run();
+    assert!(h.state().views.active.library.is_none());
+    h.state_mut().select(pcbcraft_engine::selection::Selection::one_symbol(symbol));
+    h.state_mut().edit_selected(crate::SymbolAction::EditFields);
+    assert!(matches!(h.state().dialog, crate::Dialog::EditFields(_)));
+    h.run();
+    crate::tests::click(&mut h, "Library");
+    crate::tests::click(&mut h, "Supply snapshot");
+    for label in &expected {
+        h.get_by_label(label);
+    }
+    let result = &h.state().session.inspect()["project"]["components"][0]["supply_snapshot"];
+    assert_eq!(result, &json!({"date":"2026-11-12","source":"Illustrative stockroom","price":"USD 0.25","stock":0,"lifecycle":"Active"}));
+    assert_eq!(h.state().session.revision(), revision);
+    assert!(!h.state().files.dirty(&h.state().session));
+    assert!(Arc::ptr_eq(&project, &h.state().session.snapshot().unwrap()));
+    assert_eq!(std::fs::read(&archive).unwrap(), archive_bytes);
+    for (path, bytes) in &files {
+        assert_eq!(std::fs::read(path).unwrap(), *bytes);
+    }
+    let selection = h.state().views.active.schematic.selection.clone();
+    let verify = |app: &PcbApp| {
+        assert_eq!(app.views.active.schematic.selection, selection);
+        assert_eq!(app.session.revision(), revision);
+        assert!(Arc::ptr_eq(&project, &app.session.snapshot().unwrap()));
+        assert!(!app.files.dirty(&app.session));
+        assert!(!app.library_editors.parts[&orderable].dirty());
+        assert_eq!(std::fs::read(&archive).unwrap(), archive_bytes);
+        for (path, bytes) in &files {
+            assert_eq!(std::fs::read(path).unwrap(), *bytes);
+        }
+    };
+    h.state_mut().session.set_supply_fixtures(Some(BTreeMap::from([(exact.clone(), review_supply())]))).unwrap();
+    verify(h.state());
+    h.run();
+    h.get_by_label("Manufacturer lifecycle: Discontinued");
+    verify(h.state());
+    h.state_mut().session.refresh_supply_fixture(&exact, None, 6).unwrap();
+    h.run();
+    h.get_by_label("Refresh failed · stale · 6 h old · synthetic fixture");
+    verify(h.state());
+    h.state_mut().session.refresh_supply_fixture(&exact, None, 2).unwrap();
+    h.run();
+    h.get_by_label("Refresh failed · no retained observation");
+    verify(h.state());
+    h.state_mut().session.refresh_supply_fixture(&exact, Some(review_supply()), 1).unwrap();
+    h.run();
+    h.get_by_label("Refresh successful · 0 h old · synthetic fixture");
+    verify(h.state());
+    h.state_mut().session.set_supply_fixtures(None).unwrap();
+    h.run();
+    assert!(h.query_by_label("Supply snapshot").is_none());
+    assert!(h.state().session.inspect()["project"]["components"][0].get("supply_snapshot").is_none());
+
+    // An edited orderable draft hides the published observation without rewriting files.
+    let mut app = std::mem::take(h.state_mut());
+    app.session.set_supply_fixtures(Some(BTreeMap::from([(exact, observation)]))).unwrap();
+    let mut edited = app.library_editors.parts[&orderable].session.record().clone();
+    let Record::Orderable(m) = &mut edited else { panic!() };
+    m.mpn = "FIXTURE-002".into();
+    app.replace_part_document(orderable, doc_revision, edited).unwrap();
+    let mut h = Harness::builder()
+        .with_size(egui::vec2(1200., 900.))
+        .with_context_setup(pcbcraft_chrome::install)
+        .build_ui_state(move |ui, app: &mut PcbApp| app.part_document_form(ui, orderable), app);
+    h.run();
+    assert!(h.query_by_label("Supply snapshot").is_none());
+    assert_eq!(std::fs::read(archive).unwrap(), archive_bytes);
+    for (path, bytes) in files {
+        assert_eq!(std::fs::read(path).unwrap(), bytes);
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn review_supply() -> pcbcraft_engine::supply_fixtures::Snapshot {
+    use pcbcraft_engine::supply_fixtures::{Offer, PriceBreak, Snapshot};
+    let offer = |name: &str, packaging: &str, stock, currency: &str, prices: &[(u32, &str)]| Offer {
+        supplier: name.into(),
+        packaging: Some(packaging.into()),
+        source: format!("{name} feed"),
+        sku: Some(format!("{name}-42")),
+        minimum_order: Some(1),
+        stock,
+        availability: None,
+        currency: Some(currency.into()),
+        breaks: prices.iter().map(|&(quantity, price)| PriceBreak { quantity, unit_price: price.into() }).collect(),
+    };
+    Snapshot::from_offers(
+        "2026-11-12T09:30:00Z",
+        "Maker",
+        Some("Discontinued"),
+        vec![
+            offer("North", "Cut tape", Some(42), "USD", &[(1, "0.50"), (10, "0.42")]),
+            offer("West", "Reel", Some(0), "EUR", &[(10, "0.40"), (100, "0.32")]),
+            offer("South", "Tube", None, "CAD", &[(25, "0.71")]),
+            Offer { sku: None, minimum_order: None, packaging: None, currency: None, ..offer("East", "", None, "", &[]) },
+        ],
+        Some(8),
+    )
+    .unwrap()
+}
+
+/// Review the production Properties section at both widths, including simultaneous disclosures.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn supply_snapshot_review_normal_and_narrow() {
+    use egui_kittest::{Harness, kittest::Queryable};
+    for width in [360., 200.] {
+        let mut app = PcbApp::default();
+        let exact = Reference { library: "workshop".into(), id: "fixture".into(), revision: 1 };
+        app.session.set_supply_fixtures(Some(BTreeMap::from([(exact.clone(), review_supply())]))).unwrap();
+        app.session.refresh_supply_fixture(&exact, None, 6).unwrap();
+        let mut h = Harness::builder()
+            .with_size(egui::vec2(width, 2400.))
+            .with_context_setup(pcbcraft_chrome::install)
+            .build_ui_state(move |ui, app: &mut PcbApp| crate::properties::supply_snapshot::show(ui, &app.session, Some(&exact)), app);
+        h.run();
+        assert!(h.query_by_label("North · Cut tape").is_none());
+        crate::tests::click(&mut h, "Supply snapshot");
+        for label in [
+            "Refresh failed · stale · 6 h old · synthetic fixture",
+            "Manufacturer lifecycle: Discontinued",
+            "North · Cut tape",
+            "Stock: 42 · Availability unknown",
+            "USD 0.42 each at 10+",
+            "West · Reel",
+            "Stock: 0 · Availability unknown",
+            "EUR 0.40 each at 10+",
+            "South · Tube",
+            "CAD 0.71 each at 25+",
+            "East · Packaging unknown",
+            "Unit price unknown",
+        ] {
+            let rect = h.get_by_label(label).rect();
+            assert!(rect.left() >= 0. && rect.right() <= width, "{width}: {label} {rect:?}");
+        }
+        assert!(h.query_by_label("SKU: North-42").is_none());
+        for i in 1..=4 {
+            crate::tests::click(&mut h, &format!("Offer {i} details"));
+        }
+        for label in [
+            "SKU: North-42",
+            "USD 0.50 each at 1+",
+            "EUR 0.32 each at 100+",
+            "SKU: Unknown",
+            "Minimum order: Unknown",
+            "South feed · 2026-11-12T09:30:00Z",
+        ] {
+            let rect = h.get_by_label(label).rect();
+            assert!(rect.left() >= 0. && rect.right() <= width, "{width}: {label} {rect:?}");
+        }
+        for shape in &h.output().shapes {
+            if let egui::Shape::Text(text) = &shape.shape {
+                assert!(!text.galley.elided && text.pos.x + text.galley.size().x <= width + 1., "{width}: {}", text.galley.job.text);
+            }
+        }
+    }
+}
+
+/// Long accepted fixture text truncates inside a narrow form while keeping the full observation
+/// accessible and readable in a single hover tooltip.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn long_supply_snapshot_rows_truncate_with_full_text_tooltip() {
+    use egui_kittest::{Harness, kittest::Queryable};
+    use pcbcraft_engine::supply_fixtures::Snapshot;
+
+    let (mut app, _temp, id) = fixture();
+    let ctx = egui::Context::default();
+    app.publish_library_item(&ctx, id, 2, "workshop", false).unwrap();
+    finish(&mut app, &ctx);
+    let generic = app.library_editors.parts[&id].session.record().reference();
+    let orderable = app.new_orderable_document(&ctx, generic).unwrap();
+    let mut record = app.library_editors.parts[&orderable].session.record().clone();
+    let Record::Orderable(m) = &mut record else { panic!() };
+    m.manufacturer = "Synthetic maker".into();
+    m.mpn = "FIXTURE-LONG".into();
+    app.replace_part_document(orderable, 1, record).unwrap();
+    app.publish_library_item(&ctx, orderable, 2, "workshop", false).unwrap();
+    finish(&mut app, &ctx);
+    let exact = app.library_editors.parts[&orderable].session.record().reference();
+
+    let price = format!("USD 0.25 {}", "p".repeat(111));
+    let source = format!("Catalog {}", "s".repeat(112));
+    let lifecycle = format!("Active {}", "l".repeat(113));
+    assert_eq!(price.len(), 120);
+    assert_eq!(source.len(), 120);
+    assert_eq!(lifecycle.len(), 120);
+    let snapshot = Snapshot::new("2026-11-12", &source, Some(&price), Some(42), Some(&lifecycle)).unwrap();
+    app.session.set_supply_fixtures(Some(BTreeMap::from([(exact, snapshot)]))).unwrap();
+
+    let expected = [price.as_str(), "42", lifecycle.as_str()].map(|value| format!("{value} · 2026-11-12 · {source} (synthetic fixture)"));
+    let form_width = 480.0;
+    let mut h = Harness::builder()
+        .with_size(egui::vec2(form_width, 700.))
+        .with_context_setup(pcbcraft_chrome::install)
+        .build_ui_state(move |ui, app: &mut PcbApp| app.part_document_form(ui, orderable), app);
+    h.run();
+    h.ctx.global_style_mut(|style| {
+        style.interaction.tooltip_delay = 0.0;
+        style.interaction.show_tooltips_only_when_still = false;
+    });
+    crate::tests::click(&mut h, "Supply snapshot");
+
+    for label in &expected {
+        let row = h.get_by_label(label.as_str()).rect();
+        assert!(row.left() >= 0.0 && row.right() <= form_width, "truncated row {row:?} must stay within {form_width}px");
+        assert!(
+            h.output()
+                .shapes
+                .iter()
+                .any(|shape| matches!(&shape.shape, egui::Shape::Text(text) if text.galley.job.text == *label && text.galley.elided)),
+            "expected elided row galley for {label:?}"
+        );
+
+        h.hover_at(row.center());
+        h.run_steps(3);
+        assert_eq!(h.query_all_by_label(label.as_str()).count(), 2, "hovering an elided supply row should show one full-text tooltip");
+        assert!(
+            h.output()
+                .shapes
+                .iter()
+                .any(|shape| matches!(&shape.shape, egui::Shape::Text(text) if text.galley.job.text == *label && !text.galley.elided)),
+            "expected un-elided tooltip text for {label:?}"
+        );
+        h.hover_at(egui::pos2(0.0, 0.0));
+        h.run_steps(2);
+    }
+}
+
 /// Invalid mappings and unapplied input protect prior native bytes, history and close decisions.
 #[test]
 fn invalid_mapping_and_pending_input_never_replace_published_records() {
@@ -591,6 +907,176 @@ fn mapping_menu_edits_are_explicit_and_undoable() {
     assert!(h.state().library_editors.parts[&id].session.revision() > revision);
     assert!(h.state().library_editors.parts[&id].session.record().validate(h.state().session.libraries()).is_err());
     assert_eq!(h.state().session.inspect(), before);
+}
+
+/// A part whose 16-pad grid footprint maps each pad to the same-numbered named terminal, with
+/// the eleventh terminal named VDDIO; enough options for the pad menus to offer a filter.
+fn filterable_pin_map_fixture() -> (PcbApp, u64, Vec<String>) {
+    use pcbcraft_engine::authoring::{Action, ArrayNumbering, Item, Kind as AuthoringKind, Session as AuthoringSession};
+    use pcbcraft_engine::schematic::Point;
+    let mut authoring = AuthoringSession::new(Item::new(AuthoringKind::Footprint).unwrap(), false).unwrap();
+    authoring.execute(0, Action::Delete { objects: vec![2, 3] }).unwrap();
+    authoring
+        .execute(
+            1,
+            Action::Array {
+                objects: vec![1],
+                columns: 4,
+                rows: 4,
+                column_step: Point { x_nm: 800_000, y_nm: 0 },
+                row_step: Point { x_nm: 0, y_nm: 800_000 },
+                numbering: Some(ArrayNumbering::BallGrid { skip_jedec: true }),
+            },
+        )
+        .unwrap();
+    let mut native_fp = authoring.snapshot().export_native().unwrap();
+    native_fp["library"] = json!("filter-fixture");
+    native_fp["id"] = json!("grid-16");
+    native_fp["revision"] = json!(1);
+    let footprint_text = serde_json::to_string_pretty(&native_fp).unwrap();
+    let footprint: pcbcraft_engine::board::definition::FootprintDefinition = serde_json::from_value(native_fp).unwrap();
+    let mut pads: Vec<String> = footprint.pads.iter().map(|pad| pad.number.clone()).collect();
+    pcbcraft_engine::authoring::natural_sort(&mut pads);
+    assert_eq!(pads.len(), 16);
+    let pins: Vec<_> = pads
+        .iter()
+        .enumerate()
+        .map(|(index, id)| json!({"terminal":id,"at_nm":[(index as i64 % 4 - 2) * 2_540_000,(index as i64 / 4 - 2) * 2_540_000]}))
+        .collect();
+    let terminals: Vec<_> = pads
+        .iter()
+        .enumerate()
+        .map(|(index, id)| {
+            let name = if index == 10 { "VDDIO".to_owned() } else { format!("IO{index}") };
+            json!({"id":id,"name":name,"electrical_type":"passive"})
+        })
+        .collect();
+    let symbol_json = json!({"format":"pcbcraft-symbol/4","id":"grid-16","revision":1,"name":"Grid 16","reference_prefix":"U",
+        "default_value":"GRID16","terminals":terminals,"units":[{"id":"u1","drawing":[{"type":"rect","min_nm":[-7_620_000,-7_620_000],"max_nm":[7_620_000,7_620_000]}],"pins":pins}]});
+    let manifest = pcbcraft_engine::authoring::publishing::new_library("filter-fixture", "Filter fixture", "MIT OR Apache-2.0").unwrap();
+    let documents = BTreeMap::from([
+        ("library.json".into(), manifest),
+        ("symbols/grid-16.json".into(), serde_json::to_string_pretty(&symbol_json).unwrap()),
+        ("footprints/grid-16.json".into(), footprint_text),
+    ]);
+    let source = pcbcraft_engine::library::sources::NativeSource::load(&documents).unwrap();
+    assert!(source.problems().is_empty(), "{:?}", source.problems());
+    let mut app = PcbApp::default();
+    app.session.apply("project.new", &json!({})).unwrap();
+    app.session.install_library_source("filter-fixture", Arc::new(source)).unwrap();
+    let symbol = Reference { library: "filter-fixture".into(), id: "grid-16".into(), revision: 1 };
+    let id = app.new_part_document(&egui::Context::default(), Some(symbol)).unwrap();
+    let mut record = app.library_editors.parts[&id].session.record().clone();
+    let Record::Part(part) = &mut record else { panic!() };
+    part.packages.insert(
+        "grid".into(),
+        Package {
+            name: "Grid".into(),
+            footprint: Reference { library: "filter-fixture".into(), id: "grid-16".into(), revision: 1 },
+            mapping: pads.iter().map(|pad| (pad.clone(), vec![pad.clone()])).collect(),
+            unconnected_pads: Vec::new(),
+            model: None,
+        },
+    );
+    app.replace_part_document(id, 1, record).unwrap();
+    if let Some(doc) = app.library_editors.parts.get_mut(&id) {
+        doc.package = Some("grid".into());
+    }
+    (app, id, pads)
+}
+
+/// The filter field stays in view while the arrows scroll the rows, the row Enter would pick is
+/// reported as selected, and the menu regains its height when a filter is cleared.
+#[test]
+fn a_long_pad_menu_keeps_its_filter_in_view_and_regains_its_height() {
+    use egui_kittest::{Harness, kittest::Queryable};
+    let (app, _, pads) = filterable_pin_map_fixture();
+    let mut h = Harness::builder().with_max_steps(64).with_size(egui::vec2(1800., 1300.)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    h.run();
+    h.get_by_label(&format!("Terminal for pad {}", pads[0])).click();
+    h.run();
+    let field = |h: &Harness<'_, PcbApp>| h.get_by_role_and_label(egui::Role::TextInput, "Filter terminals").rect();
+    let height = |h: &Harness<'_, PcbApp>| {
+        let popup = h.ctx.layer_id_at(field(h).center()).expect("the filter field is on the popup");
+        egui::containers::AreaState::load(&h.ctx, popup.id).and_then(|area| area.size).expect("the popup has a size").y
+    };
+    let (top, full) = (field(&h).top(), height(&h));
+
+    for _ in 0..pads.len() {
+        h.key_press(egui::Key::ArrowDown);
+        h.run();
+    }
+    assert!((field(&h).top() - top).abs() < 1., "the filter field must not scroll away: {top} -> {}", field(&h).top());
+    let selected = |h: &Harness<'_, PcbApp>, index: usize| {
+        let name = if index == 10 { "VDDIO".to_owned() } else { format!("IO{index}") };
+        h.get_by_role_and_label(egui::Role::RadioButton, &format!("{} · {name}", pads[index])).accesskit_node().is_selected()
+    };
+    assert_eq!(selected(&h, pads.len() - 1), Some(true), "the highlighted row is reported as selected");
+    assert_ne!(selected(&h, 0), Some(true), "the current terminal is checked, not selected");
+
+    h.get_by_role_and_label(egui::Role::TextInput, "Filter terminals").type_text("zz");
+    h.run();
+    assert!(height(&h) < full - 100., "no matches shrink the popup: {full} -> {}", height(&h));
+    h.key_press(egui::Key::Escape);
+    h.run();
+    assert!((height(&h) - full).abs() < 1., "clearing the filter restores the popup's height: {full} -> {}", height(&h));
+}
+
+/// With the filter field's right-click menu open, Escape closes that menu and keeps the text.
+#[test]
+fn escape_closes_the_filter_fields_own_menu_before_it_clears_the_text() {
+    use egui_kittest::{Harness, kittest::Queryable};
+    let (app, _, pads) = filterable_pin_map_fixture();
+    let mut h = Harness::builder().with_max_steps(64).with_size(egui::vec2(1800., 1300.)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    h.run();
+    h.get_by_label(&format!("Terminal for pad {}", pads[0])).click();
+    h.run();
+    h.get_by_role_and_label(egui::Role::TextInput, "Filter terminals").type_text("vdd");
+    h.run();
+    h.get_by_role_and_label(egui::Role::TextInput, "Filter terminals").click_secondary();
+    h.run();
+    assert!(h.query_by_label_contains("Paste").is_some(), "the field's own menu is open");
+    h.key_press(egui::Key::Escape);
+    h.run();
+    assert!(h.query_by_label_contains("Paste").is_none(), "the first Escape closes the field's own menu");
+    assert_eq!(h.get_by_role_and_label(egui::Role::TextInput, "Filter terminals").value().as_deref(), Some("vdd"));
+}
+
+/// A long pad menu filters as the user types: Escape clears typed text before it closes the
+/// menu, and Enter assigns the pad to the first matching terminal.
+#[test]
+fn typing_in_a_long_pad_menu_filters_terminals_and_enter_assigns_the_match() {
+    use egui_kittest::{Harness, kittest::Queryable};
+    let (app, id, pads) = filterable_pin_map_fixture();
+    let (pad, target) = (pads[0].clone(), pads[10].clone());
+    let mut h = Harness::builder().with_max_steps(64).with_size(egui::vec2(1800., 1300.)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    h.run();
+    h.get_by_label(&format!("Terminal for pad {pad}")).click();
+    h.run();
+    assert!(egui::Popup::is_any_open(&h.ctx), "pad menu did not open");
+    let filter = h.get_by_role_and_label(egui::Role::TextInput, "Filter terminals");
+    assert!(h.ctx.text_edit_focused(), "the filter field must take the keyboard when the menu opens");
+    let current = format!("{pad} · IO0");
+    let current = h.get_by_role_and_label(egui::Role::RadioButton, &current);
+    assert!(current.is_focused(), "assistive technology must be led to the row Enter would pick");
+    filter.type_text("zz");
+    h.run();
+    assert!(h.query_by_label("No matches").is_some(), "an unmatched filter must say so");
+    h.key_press(egui::Key::Escape);
+    h.run();
+    assert!(egui::Popup::is_any_open(&h.ctx), "Escape with typed text must clear it, not close the menu");
+    assert_eq!(h.get_by_role_and_label(egui::Role::TextInput, "Filter terminals").value().as_deref().unwrap_or(""), "");
+    h.get_by_role_and_label(egui::Role::TextInput, "Filter terminals").type_text("vddio");
+    h.run();
+    assert!(h.query_by_role_and_label(egui::Role::RadioButton, &format!("{pad} · IO0")).is_none(), "non-matching rows must be hidden");
+    assert!(h.query_by_role_and_label(egui::Role::RadioButton, &format!("{target} · VDDIO")).is_some(), "the match must be listed");
+    h.key_press(egui::Key::Enter);
+    h.run();
+    assert!(!egui::Popup::is_any_open(&h.ctx), "Enter must pick the match and close the menu");
+    let Record::Part(part) = h.state().library_editors.parts[&id].session.record() else { panic!() };
+    let mapping = &part.packages["grid"].mapping;
+    assert!(mapping[&target].contains(&pad), "pad {pad} must map to {target}: {mapping:?}");
+    assert!(!mapping.get(&pad).is_some_and(|pads| pads.contains(&pad)), "pad {pad} must leave its old terminal: {mapping:?}");
 }
 
 /// A physical-only definition uses the same durable publisher and can own an MPN without
@@ -2043,4 +2529,54 @@ fn placed_package_opens_a_copy_without_changing_the_project() {
     let Record::Part(part) = draft.session.record() else { panic!() };
     assert_ne!(part.id, selection.resolved.definition.id);
     assert_eq!(app.session.revision(), before);
+}
+
+/// Restoring the directory alone cannot authorize a publication from an open editor.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn failed_refresh_blocks_publication_until_reloaded() {
+    let (mut app, _temp, id) = fixture();
+    let ctx = egui::Context::default();
+    let revision = app.library_editors.parts[&id].session.revision();
+    app.refresh_test_folder(&ctx, true);
+    assert!(app.publish_library_item(&ctx, id, revision, "workshop", false).is_err());
+    assert!(!app.library_editors.publisher.busy());
+    assert!(app.inspect_library_destinations().as_array().unwrap().is_empty());
+    app.refresh_test_folder(&ctx, false);
+    app.publish_library_item(&ctx, id, revision, "workshop", false).unwrap();
+    finish(&mut app, &ctx);
+    assert!(!app.library_editors.parts[&id].dirty());
+}
+
+/// An uncertain part can confirm existing bytes, but cannot supply a missing record during a failed refresh.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn failed_refresh_limits_part_recovery_to_confirmation() {
+    use crate::library_editors::publishing::{Capture, Request};
+    use pcbcraft_engine::authoring::publishing::Publication;
+    let (mut app, temp, id) = fixture();
+    let ctx = egui::Context::default();
+    let root = temp.path().join("workshop");
+    let manifest = pcbcraft_storage::library::publishing::read_manifest(&root).unwrap();
+    let prepared = app.library_editors.parts[&id].session.prepare(app.session.libraries(), &manifest, 0, false, false).unwrap();
+    let record = root.join(prepared.documents().keys().next().unwrap());
+    let captured = prepared.reference();
+    app.library_editors.publisher.recovery = Some(Request {
+        document: id,
+        source: "workshop".into(),
+        path: root.to_str().unwrap().into(),
+        generation: app.session.libraries().generation(),
+        prepared: Capture::Part(Arc::new(prepared)),
+    });
+    app.refresh_test_folder(&ctx, true);
+    app.publish_library_item(&ctx, id, 2, "other", false).unwrap();
+    finish(&mut app, &ctx);
+    assert!(!record.exists());
+    assert_eq!(app.library_editors.publisher.unconfirmed(), Some(id));
+    // Simulate the original write becoming visible before the next verification.
+    pcbcraft_storage::library::publishing::publish(&root, &app.library_editors.publisher.recovery.as_ref().unwrap().prepared).unwrap();
+    app.publish_library_item(&ctx, id, 2, "other", false).unwrap();
+    finish(&mut app, &ctx);
+    assert_eq!(app.library_editors.parts[&id].session.published(), Some(captured));
+    assert!(app.library_editors.publisher.recovery.is_none());
 }

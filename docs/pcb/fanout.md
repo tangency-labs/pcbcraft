@@ -2,8 +2,16 @@
 
 `pcb.fanout_pads` connects surface pads to their inner-layer planes. For each
 pad it adds one straight stub on the pad's layer, from the pad centre to a new
-through via, in one Undo step. It is a shared command, available in headless
-and live MCP; there is no canvas tool yet.
+through via, in one Undo step. PCB Layout and live and headless MCP use the
+same command.
+
+In PCB Layout, select pads or one footprint, right-click the canvas and choose
+**Fan out to planes**. The dry run shows the proposed stubs and vias on the
+board and lists the pads it could not connect. Move the dialog aside to see
+the copper. **Cancel** discards the preview. **Apply** validates the proposal
+again and adds the proposed copper only if the board and proposal still match.
+Refill and check connectivity afterwards: placement checks zone outlines,
+not filled islands.
 
 In the live editor the command runs in the background copper-edit job. It plans
 one candidate via spot per work unit, so cancelling a long request stops between
@@ -80,6 +88,10 @@ After planning, the edit goes through the same contact and net-class checks as
 `execute` returns `revision` and `fanout`, even with project inspection
 disabled:
 
+- `proposal_hash`: the SHA-256 digest shown in the canvas review. It covers the
+  board ID, all-or-nothing policy, ordered placements without created IDs, and
+  refused pad addresses, net IDs and reasons. It excludes transient obstacle
+  IDs, so the same proposal has the same digest on preview and apply.
 - `fanned`: one row per pad with its `pad`, `net`, `net_id`, `direction`,
   `via` (`at`, `diameter_nm`, `drill_nm`) and `stub` (`layer`, `start`, `end`,
   `width_nm`). When the edit is applied, each row also has `via_id` and
@@ -109,5 +121,65 @@ do not change.
 The board needs a closed Board Outline and at least one inner copper layer. An
 unknown footprint or pad is refused as `not_found` before anything is planned.
 
-Not covered yet: via grids inside exposed pads, checking that the via lands in
-filled plane copper, and hole-to-hole spacing beyond the copper clearance.
+Enabled hole-to-copper and hole-to-hole rules apply to existing drills and to
+the vias of earlier pads in the same request, as Check design measures them. A
+blind or buried via's hole counts only on the layers it passes.
+
+Not covered yet: via grids inside exposed pads, and checking that the via lands
+in filled plane copper.
+
+## Escape picked signal pads
+
+Use `pcb.escape_pads` in the live editor command interface or headless MCP to
+start signal routes rather than connect to planes. Supply individual addresses,
+not a footprint or a net filter. For example, preview two balls in this order
+using your board UUID and current revision:
+
+```json
+{
+  "board": "12345678-1234-4234-8234-123456789abc",
+  "expected_revision": 42,
+  "pads": [{"footprint":"footprint-7","pad":"B16"}, {"footprint":"footprint-7","pad":"A20"}],
+  "dry_run": true,
+  "via_diameter_nm": 400000,
+  "via_drill_nm": 200000
+}
+```
+
+Each pick needs its own signal assignment, which can be a board-local net.
+A no-connect marker or unused package land without a local assignment is
+reported as `unconnected`; other picks without a net are `unassigned`.
+Neither reserves space. Enabled hole-to-copper and hole-to-hole rules apply
+to existing drills and earlier escapes as well as to the new route.
+
+The planner first tries to get beyond the pad array on the pad layer. If
+blocked, it tries a stub and through via with a short exit track on another
+copper layer. Neither exit uses a layer marked `plane`. Each accepted route
+occupies space before the next pick is planned. The planner also checks and
+reserves one track width of onward travel for later picks in this batch. This
+extra clearance probe is not drawn. Supplied via dimensions must always be in
+range. The drill-to-diameter and design-rule checks run only when the planner
+tries a via. The planner reserves track and via slots, board file bytes and
+project document bytes in pick order. If a candidate exceeds a byte limit,
+the planner tries alternatives before reporting `capacity` for that pick.
+A refused pick leaves the remaining space available to later picks.
+`direction`, `max_reach_nm`,
+`width_nm` and via sizes work as above; reach limits the extra distance to
+leave the array or place the via, not the exit track. Surface reach is measured
+along the chosen direction from the last copper contact to the pad array’s
+bounding box. A flush exit needs zero reach. There is no package-wide
+optimization or guarantee of a complete route to the destination.
+
+Review `escape.escaped` and `escape.refused`. For each success, `exit_layer`
+and `endpoint` identify the last track end; use them as `layer` and the first
+point of `pcb.add_tracks`. A refusal names the pad and reason, with the first
+blocking rule when available. If no surface direction fits `max_reach_nm`
+and no other routing layer is available, `beyond_reach` reports the minimum
+reach needed to leave the array. For an earlier pick, `blocked.other_object`
+names its footprint and pad and distinguishes a planned track or via from a
+reserved continuation. That continuation protects space to route onward;
+it is not copper added to the board. Existing obstacles retain their board
+identifiers. Resubmit the same parameters at the **same**
+revision with `dry_run: false` to apply the successful rows in one Undo step.
+An intervening edit requires a fresh review. Set `all_or_nothing: true` for
+both calls to prevent applying a partial batch.

@@ -63,6 +63,11 @@ class OutputRecipeSchemaTests(unittest.TestCase):
             contracts["commands"]["pcb.export_fabrication"]["params"],
             format_checker=Draft202012Validator.FORMAT_CHECKER,
         )
+        cls.placement_columns_schema = properties["placement_columns"]
+        cls.export_assembly_validator = Draft202012Validator(
+            contracts["commands"]["pcb.export_assembly"]["params"],
+            format_checker=Draft202012Validator.FORMAT_CHECKER,
+        )
 
     def test_published_name_schema_matches_runtime_cases(self):
         """Published name pattern and length limits accept valid names and reject invalid ones."""
@@ -155,6 +160,109 @@ class OutputRecipeSchemaTests(unittest.TestCase):
         for params in rejected:
             with self.subTest(rejected=params):
                 self.assertFalse(self.export_validator.is_valid(params))
+
+    def test_published_export_fabrication_schema_excludes_recipe_with_neutral_net_names(self):
+        """Published `pcb.export_fabrication` rejects recipe + neutral_net_names=true while keeping false and inline valid."""
+        board = "01234567-89ab-4cde-8fab-0123456789ab"
+        recipe_id = "11111111-1111-4111-8111-111111111111"
+        configuration = {
+            "name": "Prototype",
+            "board": board,
+            "units": "mm",
+            "file_stem": "prototype",
+            "gerber_layers": [],
+            "drill": True,
+        }
+        accepted = [
+            {"neutral_net_names": False},
+            {"neutral_net_names": True},
+            {"board": board, "neutral_net_names": True},
+            {"configuration": None, "neutral_net_names": True},
+            {"configuration": configuration, "neutral_net_names": True},
+            {"configuration": configuration, "neutral_net_names": False},
+            {"recipe": recipe_id, "neutral_net_names": False},
+            {"recipe": recipe_id, "configuration": None, "neutral_net_names": False},
+        ]
+        rejected = [
+            {"recipe": recipe_id, "neutral_net_names": True},
+            {"board": board, "recipe": recipe_id, "neutral_net_names": True},
+            {"recipe": recipe_id, "configuration": None, "neutral_net_names": True},
+            {"recipe": recipe_id, "configuration": configuration, "neutral_net_names": False},
+            {"recipe": recipe_id, "configuration": configuration, "neutral_net_names": True},
+            {"neutral_net_names": None},
+            {"neutral_net_names": "true"},
+        ]
+        for params in accepted:
+            with self.subTest(accepted=params):
+                self.assertTrue(self.export_validator.is_valid(params))
+        for params in rejected:
+            with self.subTest(rejected=params):
+                self.assertFalse(self.export_validator.is_valid(params))
+
+    def test_published_placement_columns_schema_matches_runtime_cases(self):
+        """Published `placement_columns` in recipes and `pcb.export_assembly` accepts JLC layouts and rejects bad shapes."""
+        jlc = [
+            {"field": "reference", "title": "Designator"},
+            {"field": "x_mm", "title": "Mid X"},
+            {"field": "y_mm", "title": "Mid Y"},
+            {"field": "side", "title": "Layer"},
+            {"field": "rotation_deg", "title": "Rotation"},
+        ]
+        self.assertTrue(self.export_assembly_validator.is_valid({"placement_columns": jlc, "dry_run": True}))
+        configuration = {
+            "name": "Combined outputs",
+            "board": "01234567-89ab-4cde-8fab-0123456789ab",
+            "units": "mm",
+            "file_stem": "combined",
+            "gerber_layers": [],
+            "drill": True,
+            "test_netlist": True,
+            "placement_columns": jlc,
+        }
+        self.assertTrue(self.content_validator.is_valid(configuration))
+        self.assertTrue(self.export_validator.is_valid({"configuration": configuration}))
+        configuration["placement_columns"] = []
+        self.assertFalse(self.content_validator.is_valid(configuration))
+        self.assertFalse(self.export_validator.is_valid({"configuration": configuration}))
+        for invalid in [
+            {"placement_columns": []},
+            {"placement_columns": None},
+            {"placement_columns": [{"field": "unknown"}]},
+            {"placement_columns": [{"field": "reference", "title": ""}]},
+            {"placement_columns": [{"field": "reference", "title": " Designator"}]},
+            {"placement_columns": [{"field": "reference", "title": "A" * 65}]},
+            {"placement_columns": [{"field": "reference", "extra": 1}]},
+            {"placement_columns": [{"field": "reference"}, {"field": "reference"}]},
+            {"recipe": "00000000-0000-0000-0000-000000000000"},
+            {"dry_run": "yes"},
+        ]:
+            with self.subTest(rejected=invalid):
+                self.assertFalse(self.export_assembly_validator.is_valid(invalid))
+
+    def test_published_placement_columns_schema_refuses_repeated_fields(self):
+        """A field listed twice is refused even with different titles, as the engine refuses it."""
+        recipe_columns = Draft202012Validator(self.placement_columns_schema)
+        export_columns = Draft202012Validator(
+            self.export_assembly_validator.schema["properties"]["placement_columns"]
+        )
+        fields = self.placement_columns_schema["items"]["properties"]["field"]["enum"]
+        self.assertEqual(len(fields), 8)
+        for validator in (recipe_columns, export_columns):
+            self.assertTrue(validator.is_valid([{"field": "reference"}, {"field": "x_mm", "title": "Mid X"}]))
+            self.assertTrue(validator.is_valid([{"field": field} for field in fields]))
+            for field in fields:
+                for layout in [
+                    [{"field": field}, {"field": field, "title": "Second"}],
+                    [{"field": field, "title": "First"}, {"field": field, "title": "Second"}],
+                    [{"field": field, "title": "First"}, {"field": "reference" if field != "reference" else "value"}, {"field": field}],
+                ]:
+                    with self.subTest(field=field, rejected=layout):
+                        self.assertFalse(validator.is_valid(layout))
+        self.assertFalse(
+            self.export_assembly_validator.is_valid(
+                {"placement_columns": [{"field": "reference"}, {"field": "reference", "title": "Ref2"}]}
+            )
+        )
 
     @unittest.skipUnless(shutil.which("node"), "Node.js is needed for the JavaScript pattern check")
     def test_published_patterns_match_ecmascript_regex(self):

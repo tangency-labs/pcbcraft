@@ -9,6 +9,9 @@
 - [New from Template…](../editor-guide.md#new-project-from-a-template) starts an independent project from any
   saved one on desktop.
 - rename, open, save/save-as folders or `.pc`.
+- `pcbcraft-cli merge` combines two edited copies of a project from their common base, by hand or
+  as a Git merge driver for `.pc` packages. It lists conflicts and can settle them for one side. See
+  [Merge two copies of a project](../automation/command-line-merge.md).
 - Desktop `pcbcraft <path>` opens a project folder, `project.json` or `.pc` at startup and a failed
   open keeps Home usable.
 - Home shows populated board previews for Sensor node, Dual LED flasher and STM32 LED Controller.
@@ -24,20 +27,35 @@
 - [Startup and headless recovery
   decisions](../formats/native-project-storage.md#opening-abandoned-work) open an unsaved copy or
   explicitly discard an abandoned entry.
+- Browser [recovery of unsaved
+  work](../formats/native-project-storage.md#browser-recovery-of-unsaved-work): each tab keeps a copy
+  of its unsaved project in browser storage, and the next start offers Recover or Discard. A
+  download does not remove it; a full or unavailable store, or a browser without Web Locks, stops
+  recording with one notice.
+- Desktop [saved-version
+  history](../formats/native-project-storage.md#local-history-of-saved-versions) with headless list,
+  restore and export.
+- Desktop Version History has a Local History tab, which lists the saved versions above without Git
+  and restores one as a separate copy, and a Git History tab, which lists the Git commits and tags
+  that changed the project and restores one as an undoable edit, also [without a
+  window](../automation/headless-mcp.md#restore-a-version-from-git).
+- Live and [headless MCP](../automation/headless-mcp.md#restore-a-version-from-local-history) list the
+  local saved versions and write one as a separate copy, in its stored format or as a project folder.
 - Opt-in timed Save for a dirty project with a destination (off by default).
 - Shared undo/redo.
 - Supported split document schemas remain readable under the [current project
   layout](../formats/native-project-storage.md#compatibility-and-fixtures). Each split JSON
   document can be up to 18 MiB in a project folder or `.pc` archive.
+- When a rectangular array would exceed the footprint `pads` or symbol `terminals` limit,
+  the editor reports the inclusive maximum and the requested total, including existing items.
+  Ball grids and circular pad arrays also report the full pad total. Other operations, such as
+  via arrays and wire healing, may report only the limit or the step that failed. For individual
+  JSON `document_bytes` refusals on bounded reads, the count can be the observed prefix rather
+  than the full file size. A refused edit does not publish a partial project or change its revision.
 - Explicit CLI conversion copies the previous split layout to a new folder or package without
   changing the source.
 - [stable single-use sheet occurrences](../formats/sheet-occurrence-storage.md) survive hierarchy edits,
   first-board creation, undo and save/reopen.
-
-### Remaining scope
-
-- Browser recovery and local saved-version history; recovery tracking:
-  [#69](https://github.com/tangency-labs/pcbcraft/issues/69).
 
 ## Navigation
 
@@ -87,7 +105,8 @@
   available.
 - Schematic and PCB inspection targets in per-window split layouts.
 - Multiple native editor windows with the integrated title bar, window dragging, maximize and
-  restore, and edge and corner resizing, including while project dialogs block editing.
+  restore, and edge and corner resizing, including while project dialogs block editing. On macOS
+  the system's own close, minimize and zoom buttons sit at the left end of the title bar.
 - Splitting inside them, tab placement/close actions, independent cameras and selections, shared
   edits/undo/save, bidirectional component counterpart highlights and [optional directed following
   across schematic sheets](../design/board-workspace-plan.md#correspondence-and-cross-probing) for PCB
@@ -114,11 +133,25 @@
   `.kicad_sch` through `project.import_kicad_schematic` in headless MCP and
   `pcbcraft-cli import-kicad`: symbols, units, pins, references, values, fields, power symbols,
   wires, labels and no-connects.
+- Headless MCP imports a KiCad project with its companions, a root schematic with its child
+  sheets or a standalone board from disk with
+  [`file.import_kicad`](../automation/headless-mcp.md#import-a-kicad-project), with the
+  conversion report in the reply.
 - The import is exact or refused with reasons (including KiCad 10 jumper pin groups and parts
   shown in another body style than the normal one), checked against the nets the file describes.
 
 - Desktop and CLI [KiCad project import](../schematic/kicad-import.md) open schematic
   hierarchies, projects with matching boards, and standalone routed boards.
+- [EasyEDA Pro board import](../formats/easyeda-pro-reader.md) reads `.epru` row
+  databases and `.epro2` archives through `pcbcraft-cli import-easyeda` and the desktop
+  Home and File import actions. The CLI writes to an unused destination and directs a
+  caller to verify or recover a destination left by a failed write, or choose a new path.
+  File imports accept up to 64 MiB. Headless MCP (`project.import_easyeda_board`) accepts
+  `.epru` UTF-8 text or a base64 `.epro2` archive up to 8 MiB, and the live window command
+  `file.import_easyeda` starts the desktop import. Supported
+  pads, routed copper, outline, silkscreen and process artwork import as a standalone
+  native board with explicit reporting or refusal for unsupported data. A file with only
+  schematic pages imports as one sheet per page (symbols, wires, power symbols).
 
 ### Remaining scope
 
@@ -146,8 +179,18 @@ Desktop saves write to the chosen folder/archive. App version 0.1.0 uses
 breaking older project layouts (see [release notes](../../CHANGELOG.md)).
 Browser uploads use current archives; downloads produce `.pc` and do not clear the dirty state
 because the browser cannot confirm a durable write, so the page's leave warning
-stays on until the project is replaced. The desktop Assistant and
+and the tab's recovery copy stay until the project is replaced. Browser recovery
+copies live in one browser profile's local storage, typically about 5 MB per site;
+they are not shared between browsers or devices, and clearing site data removes
+them. Recovery needs the Web Locks API, which browsers offer only on HTTPS or
+`localhost` pages. The desktop Assistant and
 local MCP listener are not available in the browser build.
+
+Preferences → Appearance works the same in the browser build as on the desktop: the same theme
+cards, filters and previews, live switching with Cancel, Apply and OK, and theme file import and
+removal. The browser keeps the choice and the imported themes in the profile's local storage for
+the site, so they return after a reload. **System** follows the browser's light or dark setting.
+A theme or color scheme file that is too large is refused with the same message in both.
 
 The board walkthrough, polished demo and fresh-user onboarding acceptance in [#90](https://github.com/tangency-labs/pcbcraft/issues/90)
 remain pending their dependencies. Documentation command checks and automated UI
@@ -157,8 +200,8 @@ Schematic, PCB layout, symbol and footprint editors share manual zoom up to
 102400%, with pointer-anchored wheel/pinch navigation and content-specific Fit.
 
 Home thumbnails prefer an available 3D board preview, then populated PCB layout,
-then schematic. The browser uses layout and schematic fallbacks while its 3D
-renderer remains unavailable. Preview preparation uses the existing bounded cache. Desktop 3D images are also
+then schematic. Browser Home thumbnails still use layout and schematic previews
+even when the 3D workspace is available. Preview preparation uses the existing bounded cache. Desktop 3D images are also
 cached in the user’s OS cache directory across app restarts. Changed document
 content or preview recipes regenerate the image. The disk cache keeps up to
 128 images and never writes into the project.

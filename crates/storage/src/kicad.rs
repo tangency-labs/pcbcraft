@@ -3,14 +3,15 @@
 mod model_dirs;
 mod model_refs;
 pub use model_dirs::configured_model_directories;
-pub use model_refs::restore_links;
+pub use model_refs::{MAX_DIRECTORIES, restore_links};
 
 /// Link external files by default. Only explicit embedding copies STEP bytes.
-/// An unset stock directory uses KiCad preferences, then the matching environment variable.
+/// The chosen directories are searched in order for stock, relative and absolute references.
+/// Stock models they don't hold use KiCad preferences, then the matching environment variable.
 #[derive(Clone, Debug, Default)]
 pub struct ModelOptions {
     pub embed: bool,
-    pub directory: Option<std::path::PathBuf>,
+    pub directories: Vec<std::path::PathBuf>,
 }
 
 use pcbcraft_engine::kicad_import::Imported;
@@ -42,7 +43,7 @@ fn convert_schematic(
             return Err("sheet source is outside the project directory or is not a regular file".into());
         }
         let mut bytes = Vec::new();
-        std::fs::File::open(path).and_then(|source| source.take(remaining as u64 + 1).read_to_end(&mut bytes)).map_err(|error| error.to_string())?;
+        open_sheet(folder, &path).and_then(|source| source.take(remaining as u64 + 1).read_to_end(&mut bytes)).map_err(|error| error.to_string())?;
         files += 1;
         total += bytes.len();
         String::from_utf8(bytes).map_err(|_| "sheet source is not UTF-8 text".to_owned())
@@ -112,7 +113,7 @@ pub fn import_with_progress(
         let read = |error: std::io::Error| format!("{}: {error}", source.display());
         const MAX_PROJECT_BYTES: u64 = 4 << 20;
         let mut bytes = Vec::new();
-        File::open(source).map_err(read)?.take(MAX_PROJECT_BYTES + 1).read_to_end(&mut bytes).map_err(read)?;
+        open_regular(source).map_err(read)?.take(MAX_PROJECT_BYTES + 1).read_to_end(&mut bytes).map_err(read)?;
         if bytes.len() as u64 > MAX_PROJECT_BYTES {
             progress(ImportStage::Refused { code: ErrorCode::CapExceeded, reason: "source_size" });
             return Err("KiCad project settings exceed 4 MiB".into());
@@ -143,11 +144,46 @@ pub fn import_with_progress(
             return Err("A standalone KiCad board does not take a companion path".into());
         }
         let name = source.file_stem().map(|stem| stem.to_string_lossy()).unwrap_or_else(|| "Imported".into());
-        return load_board(source, embed, progress, |text, resolve, update| {
+        let mut imported = load_board(source, embed, progress, |text, resolve, update| {
             pcbcraft_engine::kicad_import::board::import_standalone_with_progress(&name, text, resolve, update)
-        });
+        })?;
+        note_default_rules(&mut imported, source, None);
+        return Ok(imported);
     }
-    import_paired(source, board, None, embed, progress)
+    let mut imported = import_paired(source, board, None, embed, progress)?;
+    if let Some(board) = board {
+        note_default_rules(&mut imported, board, Some(source));
+    }
+    Ok(imported)
+}
+
+/// Report that a board imported without its project file has PCBcraft's default rules, since
+/// DRC could otherwise pass spacing that the source's rules refuse.
+///
+/// The note names the project file next to `board` with the same name. It advises importing that
+/// file only if this takes the same `board` and `schematic`, since a project file always brings
+/// its own companions, by their lowercase extensions. A board chosen as `Main.KICAD_PCB` can
+/// therefore be another file than the project's. The files are only looked up, never opened:
+/// the choice of source stays with the user.
+fn note_default_rules(imported: &mut Imported, board: &Path, schematic: Option<&Path>) {
+    let project = board.with_extension("kicad_pro");
+    let companion = board.with_extension("kicad_sch");
+    let hint = match project.file_name().map(|name| name.to_string_lossy()) {
+        Some(name) if project.is_file() => {
+            let same =
+                |chosen: &Path, taken: &Path| matches!((chosen.canonicalize(), taken.canonicalize()), (Ok(chosen), Ok(taken)) if chosen == taken);
+            let same_board = same(board, &project.with_extension("kicad_pcb"));
+            if same_board && companion.is_file() && schematic.is_none_or(|chosen| same(chosen, &companion)) {
+                format!("; import \"{name}\" to use its rules")
+            } else {
+                format!("; \"{name}\" next to the board was not read")
+            }
+        }
+        _ => String::new(),
+    };
+    imported
+        .report
+        .note(&format!("KiCad board rules and net classes not read without a .kicad_pro, so the board has PCBCraft's default rules{hint}"));
 }
 
 /// Check only the selected entry-point extension; file content is validated separately.
@@ -219,13 +255,164 @@ fn load_board(
     Ok(imported)
 }
 
+/// Opens a child sheet for reading by its resolved path, which the caller checked to lie in
+/// `folder`. On Unix the check and the read can't come apart: every entry from the folder down
+/// is opened as itself, never through a link, and the opened file must be regular, so a sheet
+/// or a folder replaced by a link after the check is refused instead of being read from
+/// outside the folder. The open doesn't wait for a pipe. On Linux the folders need search
+/// permission only; other Unix systems also need permission to list them. Elsewhere the
+/// resolved path is opened as it is.
+fn open_sheet(folder: &Path, resolved: &Path) -> std::io::Result<File> {
+    #[cfg(unix)]
+    {
+        use rustix::fs::{Mode, OFlags};
+        let outside =
+            || std::io::Error::new(std::io::ErrorKind::InvalidInput, "sheet source is outside the project directory or is not a regular file");
+        let inside = resolved.strip_prefix(folder).map_err(|_| outside())?;
+        // Where the platform has a search-only handle, a folder the process may enter but not
+        // list still leads to its sheets, as it does for an open by path.
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        let folder_entry = OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        let folder_entry = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        let sheet_entry = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+        let mut at = rustix::fs::open(folder, folder_entry, Mode::empty())?;
+        let mut names = inside.components().peekable();
+        while let Some(name) = names.next() {
+            let flags = if names.peek().is_some() { folder_entry } else { sheet_entry };
+            at = rustix::fs::openat(&at, name.as_os_str(), flags, Mode::empty())?;
+        }
+        let file = File::from(at);
+        if file.metadata()?.is_file() { Ok(file) } else { Err(outside()) }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = folder;
+        File::open(resolved)
+    }
+}
+
+/// Opens KiCad project settings or a board for reading. Only a regular file is read: a folder,
+/// pipe or device is refused with `not a regular file`, because reading one could wait without
+/// end and hold up the session that asked for the import. A symbolic link to a regular file is
+/// followed. On Unix the open doesn't wait for a pipe's writer and the check is made on the
+/// opened file, so a file replaced after a check is refused too.
+fn open_regular(path: &Path) -> std::io::Result<File> {
+    #[cfg(unix)]
+    let file = {
+        use rustix::fs::{Mode, OFlags};
+        File::from(rustix::fs::open(path, OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC, Mode::empty())?)
+    };
+    #[cfg(not(unix))]
+    let file = File::open(path)?;
+    if file.metadata()?.is_file() { Ok(file) } else { Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "not a regular file")) }
+}
+
 /// A diagnostic-only board check never looks up model files.
 fn read_board(board: &Path) -> Result<String, String> {
     use pcbcraft_engine::kicad_import::board::MAX_TEXT_BYTES;
     let read = |error: std::io::Error| format!("{}: {error}", board.display());
     let mut text = String::new();
-    File::open(board).map_err(read)?.take(MAX_TEXT_BYTES as u64 + 1).read_to_string(&mut text).map_err(read)?;
+    open_regular(board).map_err(read)?.take(MAX_TEXT_BYTES as u64 + 1).read_to_string(&mut text).map_err(read)?;
     Ok(text)
+}
+
+/// Read the KiCad symbol library at `path` for import, as an index of its symbols that converts
+/// each only when asked for, and return it with the path that names the library: a `.kicad_sym`
+/// file, or a `.kicad_symdir` folder, which a file inside it also stands for.
+///
+/// An unpacked library reads its regular `.kicad_sym` files only, in name order; symlinks and
+/// other entries are skipped, and an entry whose type can't be read, or a symbol file whose name isn't UTF-8,
+/// refuses the library. It may hold at most
+/// [`MAX_FILES`](pcbcraft_engine::library::sources::MAX_FILES) of them, and the file, or the
+/// folder's files together, at most
+/// [`MAX_BYTES`](pcbcraft_engine::kicad_import::symbol_library::import::MAX_BYTES). A file that
+/// can't be opened or isn't UTF-8, or a library over either limit, refuses the whole library;
+/// a file that isn't a valid symbol file refuses only its own symbol. A packed library must be
+/// a regular file: a link, folder, pipe or device is refused before it is opened. Every file
+/// is opened without following a link and without waiting ([`open_symbol_file`]) and read only
+/// when the opened file is regular, so one replaced by a link or pipe after it was checked is
+/// refused too. Nothing is written or locked. Call from a worker.
+pub fn load_symbol_library(
+    path: &Path,
+) -> Result<(pcbcraft_engine::kicad_import::symbol_library::import::KicadSymbolLibrary, std::path::PathBuf), String> {
+    use pcbcraft_engine::{
+        kicad_import::symbol_library::import::{KicadSymbolLibrary, MAX_BYTES},
+        library::sources::MAX_FILES,
+    };
+    let inside = path.parent().filter(|parent| parent.extension().is_some_and(|extension| extension == "kicad_symdir") && path.is_file());
+    let root = inside.unwrap_or(path);
+    let too_large = || format!("{}: a KiCad symbol library may hold at most {} MiB", root.display(), MAX_BYTES >> 20);
+    let read = |file: &Path, remaining: usize| -> Result<String, String> {
+        let mut bytes = Vec::new();
+        let source = open_symbol_file(file).map_err(|error| format!("{}: {error}", file.display()))?;
+        if !source.metadata().map_err(|error| format!("{}: {error}", file.display()))?.is_file() {
+            return Err(format!("{}: a KiCad symbol library file must be a regular file", file.display()));
+        }
+        source.take(remaining as u64 + 1).read_to_end(&mut bytes).map_err(|error| format!("{}: {error}", file.display()))?;
+        if bytes.len() > remaining {
+            return Err(too_large());
+        }
+        String::from_utf8(bytes).map_err(|_| format!("{}: not UTF-8 text", file.display()))
+    };
+    let source = if root.extension().is_some_and(|extension| extension == "kicad_symdir") {
+        let mut names = Vec::new();
+        for entry in std::fs::read_dir(root).map_err(|error| format!("{}: {error}", root.display()))? {
+            let entry = entry.map_err(|error| format!("{}: {error}", root.display()))?;
+            let regular = entry.file_type().map_err(|error| format!("{}: {error}", entry.path().display()))?.is_file();
+            let file = entry.path();
+            if regular && file.extension().is_some_and(|extension| extension == "kicad_sym") {
+                let name = entry.file_name().into_string().map_err(|_| format!("{}: the file name is not UTF-8", file.display()))?;
+                if names.len() == MAX_FILES {
+                    return Err(format!("{}: a KiCad symbol library folder may hold at most {MAX_FILES} symbol files", root.display()));
+                }
+                names.push(name);
+            }
+        }
+        names.sort();
+        let mut files = Vec::with_capacity(names.len());
+        let mut remaining = MAX_BYTES;
+        for file in names {
+            let text = read(&root.join(&file), remaining)?;
+            remaining -= text.len();
+            files.push((file, text));
+        }
+        KicadSymbolLibrary::unpacked(files)?
+    } else {
+        // Like a native folder, only a regular file is read: opening a pipe or device could wait
+        // forever and hold the app's only library read.
+        if !std::fs::symlink_metadata(root).map_err(|error| format!("{}: {error}", root.display()))?.is_file() {
+            return Err(format!("{}: a KiCad symbol library must be a regular file", root.display()));
+        }
+        KicadSymbolLibrary::packed(read(root, MAX_BYTES)?)?
+    };
+    Ok((source, root.to_path_buf()))
+}
+
+/// Opens a KiCad symbol library file read-only as the entry itself: a symbolic link isn't
+/// followed (Unix `O_NOFOLLOW`; on Windows the reparse point is opened), so the caller's
+/// regular-file check on the opened file refuses it, and on Unix a pipe or device doesn't make
+/// the open wait.
+fn open_symbol_file(path: &Path) -> std::io::Result<File> {
+    #[cfg(unix)]
+    {
+        use rustix::fs::{Mode, OFlags};
+        rustix::fs::open(path, OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC, Mode::empty())
+            .map(File::from)
+            .map_err(std::io::Error::from)
+    }
+    #[cfg(not(unix))]
+    {
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            // FILE_FLAG_OPEN_REPARSE_POINT
+            options.custom_flags(0x00200000);
+        }
+        options.open(path)
+    }
 }
 
 #[cfg(test)]
@@ -560,6 +747,78 @@ mod tests {
         }
     }
 
+    /// A board imported without its project file reports that it has default rules, whether it is
+    /// chosen alone or beside a schematic. A chosen project file, or a schematic without a board,
+    /// adds no such note. The note advises importing the project file next to the board only when
+    /// that takes the same board and schematic. A project file takes the board with a lowercase
+    /// extension, so one chosen as `Main.KICAD_PCB` gets no such advice where that is another file.
+    #[test]
+    fn a_board_without_its_project_file_reports_the_default_rules() {
+        const NOTE: &str = "KiCad board rules and net classes not read without a .kicad_pro, so the board has PCBCraft's default rules";
+        let source = tempfile::tempdir().unwrap();
+        let folder = source.path();
+        let file = |name: &str| folder.join(name);
+        let write = |name: &str, text: &str| std::fs::write(file(name), text).unwrap();
+        let schematic = r#"(kicad_sch (version 20231120) (paper "A4") (lib_symbols)
+        (uuid "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee") (sheet_instances (path "/" (page "1"))))"#;
+        let board = r#"(kicad_pcb (version 20241229) (layers (0 "F.Cu" signal) (2 "B.Cu" signal)))"#;
+        let settings = r#"{"net_settings": {"classes": [{"name": "Default", "clearance": 0.5}]}}"#;
+        let import = |source: &str, board: Option<&str>| {
+            let imported = import_project(&file(source), board.map(file).as_deref()).unwrap();
+            let project = &imported.project;
+            let clearance =
+                project.board_target().and_then(|target| project.board_view(target)).map(|board| board.effective_rules().values.clearance_nm);
+            let notes: Vec<_> =
+                imported.report.notes().map(|(note, _)| note).filter(|note| note.starts_with("KiCad board rules")).map(str::to_owned).collect();
+            (notes, clearance)
+        };
+        let default = Some(pcbcraft_engine::board::rules::Values::default().clearance_nm);
+        let noted = |hint: &str| (vec![format!("{NOTE}{hint}")], default);
+
+        write("Main.kicad_pcb", board);
+        write("Other.kicad_sch", schematic);
+        assert_eq!(import("Main.kicad_pcb", None), noted(""));
+        assert_eq!(import("Other.kicad_sch", Some("Main.kicad_pcb")), noted(""));
+        assert_eq!(import("Other.kicad_sch", None), (vec![], None));
+
+        // Without its own schematic, the project file can't be imported.
+        write("Main.kicad_pro", settings);
+        let unread = noted("; \"Main.kicad_pro\" next to the board was not read");
+        assert_eq!(import("Main.kicad_pcb", None), unread);
+        assert_eq!(import("Other.kicad_sch", Some("Main.kicad_pcb")), unread);
+
+        // With it, the project file brings the same files, unless another schematic was chosen.
+        write("Main.kicad_sch", schematic);
+        let advice = noted("; import \"Main.kicad_pro\" to use its rules");
+        assert_eq!(import("Main.kicad_pcb", None), advice);
+        assert_eq!(import("Main.kicad_sch", Some("Main.kicad_pcb")), advice);
+        assert_eq!(import("./Main.kicad_sch", Some("Main.kicad_pcb")), advice);
+        assert_eq!(import("Other.kicad_sch", Some("Main.kicad_pcb")), unread);
+
+        // A project file beside the schematic would bring another board than the chosen one.
+        write("Routed.kicad_pcb", board);
+        assert_eq!(import("Main.kicad_sch", Some("Routed.kicad_pcb")), noted(""));
+        assert_eq!(import("Main.kicad_pro", None), (vec![], Some(500_000)));
+
+        // Where names differ by case, the project file doesn't take a board chosen with an
+        // uppercase extension: it finds no board, or another one.
+        std::fs::create_dir(file("case")).unwrap();
+        write("case/Main.KICAD_PCB", board);
+        write("case/Main.kicad_pro", settings);
+        write("case/Main.kicad_sch", schematic);
+        if file("case/Main.kicad_pcb").exists() {
+            return; // The file system ignores case, so both names are the same board.
+        }
+        for other_board in [false, true] {
+            if other_board {
+                write("case/Main.kicad_pcb", board);
+            }
+            assert_eq!(import("case/Main.KICAD_PCB", None), unread, "other board: {other_board}");
+            assert_eq!(import("case/Main.kicad_sch", Some("case/Main.KICAD_PCB")), unread, "other board: {other_board}");
+        }
+        assert_eq!(import("case/Main.kicad_pcb", None), advice);
+    }
+
     /// A board that matches its schematic's parts isn't refused for them while the schematic is
     /// refused: footprints owned by parts, their nets, routing and zones raise nothing, and the
     /// refusal says the board has nothing of its own to fix (#1029).
@@ -616,6 +875,85 @@ mod tests {
         }
     }
 
+    /// A pipe chosen as the project settings or as a board is refused at once and never read:
+    /// reading it would wait for a writer and hold up the session that asked for the import.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_pipe_as_project_settings_or_board_is_refused_without_waiting() {
+        use rustix::fs::{CWD, Mode, mkfifoat};
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["Piped.kicad_pro", "Piped.kicad_pcb"] {
+            let pipe = dir.path().join(name);
+            mkfifoat(CWD, &pipe, Mode::RUSR | Mode::WUSR).unwrap();
+            let (send, receive) = std::sync::mpsc::channel();
+            let source = pipe.clone();
+            std::thread::spawn(move || send.send(import_project(&source, None).map(|_| ())));
+            let outcome = receive.recv_timeout(std::time::Duration::from_secs(10));
+            assert!(outcome.is_ok(), "{name}: the import waited on a pipe");
+            assert_eq!(outcome.unwrap().unwrap_err(), format!("{}: not a regular file", pipe.display()));
+        }
+    }
+
+    /// A child sheet, or a folder on the way to it, that is replaced by a link after its path was
+    /// checked is not read through the link: the read stays inside the schematic's folder.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_sheet_replaced_by_a_link_after_the_check_is_not_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path().canonicalize().unwrap();
+        let (folder, outside) = (dir.join("design"), dir.join("outside"));
+        std::fs::create_dir_all(folder.join("sub")).unwrap();
+        std::fs::create_dir(&outside).unwrap();
+        for sheet in [folder.join("top.kicad_sch"), folder.join("sub").join("child.kicad_sch")] {
+            std::fs::write(&sheet, "inside").unwrap();
+            let mut text = String::new();
+            open_sheet(&folder, &sheet).unwrap().read_to_string(&mut text).unwrap();
+            assert_eq!(text, "inside");
+        }
+        std::fs::write(outside.join("child.kicad_sch"), "outside").unwrap();
+
+        std::fs::rename(folder.join("sub"), folder.join("moved")).unwrap();
+        std::os::unix::fs::symlink(&outside, folder.join("sub")).unwrap();
+        assert!(open_sheet(&folder, &folder.join("sub").join("child.kicad_sch")).is_err(), "a linked folder was followed");
+
+        std::fs::remove_file(folder.join("top.kicad_sch")).unwrap();
+        std::os::unix::fs::symlink(outside.join("child.kicad_sch"), folder.join("top.kicad_sch")).unwrap();
+        assert!(open_sheet(&folder, &folder.join("top.kicad_sch")).is_err(), "a linked sheet was followed");
+        assert!(open_sheet(&folder, &outside.join("child.kicad_sch")).is_err(), "a path outside the folder was opened");
+    }
+
+    /// A sheet in folders the process may enter but not list still opens, as it did when sheets
+    /// were opened by path.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_sheet_in_search_only_folders_still_opens() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().canonicalize().unwrap().join("design");
+        let sheet = folder.join("sub").join("child.kicad_sch");
+        std::fs::create_dir_all(folder.join("sub")).unwrap();
+        std::fs::write(&sheet, "inside").unwrap();
+        let folders = [folder.join("sub"), folder.clone()];
+        for path in &folders {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o111)).unwrap();
+        }
+        let opened = open_sheet(&folder, &sheet).map(|_| ()).map_err(|error| error.kind());
+        for path in folders.iter().rev() {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        assert_eq!(opened, Ok(()));
+    }
+
+    /// A packed library that isn't a regular file is refused before it is opened.
+    #[test]
+    fn a_packed_symbol_library_must_be_a_regular_file() {
+        let root = tempfile::tempdir().unwrap();
+        let folder = root.path().join("Not a file.kicad_sym");
+        std::fs::create_dir(&folder).unwrap();
+        let error = load_symbol_library(&folder).unwrap_err();
+        assert!(error.ends_with("a KiCad symbol library must be a regular file"), "{error}");
+    }
+
     /// Reopening must reject a same-size replacement without losing the link.
     #[test]
     fn stock_links_verify_before_rendering_and_never_enter_the_archive() {
@@ -634,7 +972,7 @@ mod tests {
             (model "${KICAD10_3DMODEL_DIR}/body 1.step") (model "${KICAD10_3DMODEL_DIR}/missing.step")))"#,
         )
         .unwrap();
-        let options = ModelOptions { embed: false, directory: Some(stock.clone()) };
+        let options = ModelOptions { embed: false, directories: vec![stock.clone()] };
         let imported = import_with_models(&board, None, None, Some(&options)).unwrap();
         assert!(imported.report.notes().any(|(note, n)| note.contains("resolved through a KiCad") && n == 1));
         assert!(imported.report.notes().any(|(note, n)| note.contains("without resolving") && n == 1));
@@ -651,7 +989,7 @@ mod tests {
         let reopen = || {
             let mut project = decode_packed(&archive).unwrap().project;
             assert!(project.placed_models().is_empty());
-            restore_links(&mut project, &board, Some(&stock));
+            restore_links(&mut project, &board, std::slice::from_ref(&stock));
             assert_eq!(encode_packed(project.clone()).unwrap(), archive);
             project
         };
@@ -685,7 +1023,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(import_project(&board, None).unwrap().project.placed_models()[0].placements.len(), 1);
-        let options = ModelOptions { embed: true, directory: Some(stock) };
+        let options = ModelOptions { embed: true, directories: vec![stock] };
         let schematic = folder.join("Board.kicad_sch");
         let manifest = folder.join("Board.kicad_pro");
         std::fs::write(&manifest, "{}").unwrap();
@@ -713,5 +1051,26 @@ mod tests {
         assert_eq!(first.alignment.unwrap().rotation_mdeg.unwrap().z, 90_000);
         assert_eq!(first.scale_ppm.unwrap().x, 2_000_000);
         assert_eq!(encode_documents(project).unwrap().keys().filter(|k| k.starts_with("assets/")).count(), 1);
+    }
+
+    /// A KiCad library file is opened as the entry itself: a symbolic link to a valid library
+    /// isn't read through, so a file replaced by a link after its type check is refused.
+    #[test]
+    fn a_symbol_file_opened_as_a_link_is_not_followed() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("elsewhere.kicad_sym");
+        std::fs::write(&target, "(kicad_symbol_lib (version 20251024))").unwrap();
+        let link = dir.path().join("chosen.kicad_sym");
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(&target, &link);
+        #[cfg(windows)]
+        let linked = std::os::windows::fs::symlink_file(&target, &link);
+        if linked.is_err() {
+            // Creating links needs a privilege on Windows; nothing to check without one.
+            return;
+        }
+        let regular = open_symbol_file(&link).and_then(|file| file.metadata()).map(|metadata| metadata.is_file());
+        assert!(!matches!(regular, Ok(true)), "a link was followed");
+        assert!(open_symbol_file(&target).unwrap().metadata().unwrap().is_file());
     }
 }

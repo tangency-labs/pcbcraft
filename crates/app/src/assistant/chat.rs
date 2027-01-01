@@ -4,7 +4,7 @@
 //! endpoint; every request from that endpoint passes [`gate`] before the editor runs it, and the
 //! ones that need the person's answer wait here as [`Approval`]s.
 
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use craft_agents::{
     acp::{self, McpBridge, ModelInfo},
@@ -57,7 +57,8 @@ pub(super) enum State {
 /// One entry in the conversation.
 #[derive(Clone, Debug, PartialEq)]
 pub(super) enum Item {
-    User(String),
+    /// The person's message and when it was sent.
+    User(String, SystemTime),
     /// Streamed text; `thought` is the agent's reasoning, shown dimmed. `parsed` holds the
     /// reply's Markdown once drawn, so it is parsed once rather than every frame; it is cleared
     /// whenever more text arrives and goes with the item when old items are dropped.
@@ -67,6 +68,8 @@ pub(super) enum Item {
         parsed: std::cell::OnceCell<Vec<craft_agents::markdown::Block>>,
         /// The reply reached [`MAX_TEXT`]: the rest was dropped, and the panel says so.
         cut: bool,
+        /// When the first part arrived. Later parts of the same reply leave it alone.
+        at: SystemTime,
     },
     Tool {
         id: String,
@@ -79,6 +82,21 @@ pub(super) enum Item {
     /// A confirmed local edit, distinct from messages supplied by the agent.
     Edit(String),
     Notice(String),
+    /// How a task ended and how long it ran, kept in the conversation after it.
+    Task {
+        outcome: Outcome,
+        elapsed: Duration,
+    },
+}
+
+/// How a task ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Outcome {
+    Completed,
+    /// The person stopped it, or the agent ended it early.
+    Stopped,
+    /// The agent exited, lost its session, needs sign-in, or its request failed.
+    Failed,
 }
 
 /// Keep the original title and identify calls whose name comes from PCBcraft's tool catalog.
@@ -110,9 +128,19 @@ impl std::fmt::Debug for Approval {
 pub(crate) enum Source {
     /// The agent asked before running something of its own; answered with one of its options.
     Agent { key: u64, options: Vec<PermissionOption> },
-    /// A request from the chat's endpoint, held until allowed or denied. `command` names it for
-    /// "always allow".
-    Tool { request: Request, command: String },
+    /// A request from the chat's endpoint, held until allowed or denied. `command` names the
+    /// command in notices and denials; `scope` is the key remembered for "always allow".
+    Tool { request: Request, command: String, scope: String },
+}
+
+/// Remembered approval scope for `part_groups.remove` when it rebinds memberships to another
+/// group, kept apart from plain removal so an older "Always allow" for `part_groups.remove`
+/// cannot silently authorize a bulk membership rewrite.
+pub(crate) const PART_GROUP_REBIND_APPROVAL: &str = "part_groups.remove#rebind";
+
+/// The remembered-approval key for an `engine.execute` command and its `params`.
+pub(crate) fn approval_scope<'a>(command: &'a str, params: &Value) -> &'a str {
+    if pcbcraft_engine::part_groups::is_rebind(command, params) { PART_GROUP_REBIND_APPROVAL } else { command }
 }
 
 /// The person's answer to an approval.
@@ -134,17 +162,18 @@ pub(crate) enum Verdict {
 
 /// Decide whether a live request from the chat runs at once or waits for the person. Reading
 /// always runs. Under Ask every command waits; under Edits project and view commands run while
-/// saving, replacing the project and closing windows wait; All runs everything. A command the
+/// saving, replacing the project and closing windows wait; All runs everything. A scope the
 /// person always allowed for this agent runs too, as does a headless-only command, which the
 /// editor refuses at once rather than after asking. The editor's own refusals still apply after.
-pub(crate) fn gate(mode: Mode, method: &str, command: Option<&str>, always: impl Fn(&str) -> bool) -> Verdict {
+pub(crate) fn gate(mode: Mode, method: &str, command: Option<&str>, params: &Value, always: impl Fn(&str) -> bool) -> Verdict {
     let Some(command) = command.filter(|_| method == "engine.execute") else {
         return Verdict::Run;
     };
     if matches!(command, "ui.inspect" | "ui.handles" | "ui.at" | "ui.project" | "ui.window" | "ui.screenshot" | "ui.cancel") {
         return Verdict::Run;
     }
-    if always(command) || pcbcraft_engine::headless_only(command) {
+    let scope = approval_scope(command, params);
+    if always(scope) || pcbcraft_engine::headless_only(command) {
         return Verdict::Run;
     }
     match mode {
@@ -191,6 +220,9 @@ pub(super) struct Chat {
     /// Whether a message is being answered. Tool calls run only then: once the person stops the
     /// reply or starts a new chat, calls already on their way are refused, not run.
     turn_open: bool,
+    /// When the task being answered began. Only a message that starts a task sets it, so a
+    /// message sent into a running task leaves the timer alone.
+    pub(super) task_started: Option<Instant>,
 }
 
 impl std::fmt::Debug for Chat {
@@ -355,6 +387,7 @@ impl Chat {
         }
         self.token_dir = None;
         self.bridge_name = None;
+        self.end_task(Outcome::Stopped);
         self.turn_open = false;
         self.config.clear();
         self.models = None;
@@ -372,6 +405,7 @@ impl Chat {
 
     /// Clear the conversation; a connected agent starts a fresh session.
     pub(super) fn new_conversation(&mut self) {
+        self.task_started = None;
         self.items.clear();
         self.close_turn("A new chat started.");
         self.deny_all("A new chat started.");
@@ -385,9 +419,10 @@ impl Chat {
     pub(super) fn send(&mut self, text: &str) -> bool {
         let Some(backend) = self.backend.as_mut().filter(|_| self.state == State::Ready) else { return false };
         backend.prompt(&[PromptPart::Text(text.to_owned())]);
-        self.push(Item::User(text.to_owned()));
+        self.push(Item::User(text.to_owned(), SystemTime::now()));
         self.state = State::Running;
         self.turn_open = true;
+        self.task_started = Some(Instant::now());
         // This reply's requests are a generation of their own: nothing from before runs in it.
         if let Some(control) = &self.control {
             control.next_generation();
@@ -398,6 +433,7 @@ impl Chat {
     /// Stop the message being answered. Held tool calls are denied with it, and calls still on
     /// their way are refused when they arrive (see [`Self::turn_open`]).
     pub(super) fn stop(&mut self) {
+        self.end_task(Outcome::Stopped);
         self.close_turn("Stopped.");
         if let Some(backend) = self.backend.as_mut() {
             backend.cancel();
@@ -423,6 +459,19 @@ impl Chat {
     /// Whether a message is being answered, so its tool calls may run.
     pub(super) fn turn_open(&self) -> bool {
         self.turn_open
+    }
+
+    /// How long the task being answered has run so far.
+    pub(super) fn elapsed(&self) -> Option<Duration> {
+        self.task_started.map(|started| started.elapsed())
+    }
+
+    /// Record how the running task ended and how long it took. A task ends once: a Stop followed
+    /// by the agent's own end, or an end with no task running, adds nothing.
+    fn end_task(&mut self, outcome: Outcome) {
+        if let Some(started) = self.task_started.take() {
+            self.push(Item::Task { outcome, elapsed: started.elapsed() });
+        }
     }
 
     /// The endpoint's current request generation; only requests stamped with it may run.
@@ -502,10 +551,11 @@ impl Chat {
     }
 
     /// Hold a request until the person answers. `title` and `detail` describe it.
-    pub(super) fn hold(&mut self, request: Request, command: String, detail: String) {
+    pub(super) fn hold(&mut self, request: Request, command: String, scope: String, detail: String) {
         let id = self.next_id();
         let since = Instant::now();
-        self.approvals.push(Approval { id, title: format!("Allow `{command}`?"), detail, source: Source::Tool { request, command }, since });
+        let title = if scope == PART_GROUP_REBIND_APPROVAL { format!("Allow `{command}` (rebind members)?") } else { format!("Allow `{command}`?") };
+        self.approvals.push(Approval { id, title, detail, source: Source::Tool { request, command, scope }, since });
     }
 
     /// Take the approval answered with `id`, for the editor to act on.
@@ -535,7 +585,7 @@ impl Chat {
             .map(|approval| approval.id)
             .collect();
         for id in overdue {
-            if let Some(Approval { source: Source::Tool { request, command }, .. }) = self.take_approval(id) {
+            if let Some(Approval { source: Source::Tool { request, command, .. }, .. }) = self.take_approval(id) {
                 let minutes = APPROVAL_WAIT.as_secs() / 60;
                 request.answer(Err(pcbcraft_mcp::Failure::new(
                     pcbcraft_engine::error_codes::ErrorCode::Cancelled,
@@ -603,6 +653,7 @@ impl Chat {
                 }
             }
             Event::AuthRequired { methods } => {
+                self.end_task(Outcome::Failed);
                 self.close_turn("The chat needs sign-in.");
                 self.state = State::SignIn(methods);
             }
@@ -624,9 +675,17 @@ impl Chat {
                 Err(error) => self.push(Item::Notice(error)),
             },
             Event::TurnEnded { reason } => {
-                if !reason.is_empty() && reason != "end_turn" {
+                let outcome = match reason.as_str() {
+                    "" | "end_turn" => Outcome::Completed,
+                    // The agent's own failure, not a stop: its request failed or it wants sign-in.
+                    "error" | "auth" => Outcome::Failed,
+                    _ => Outcome::Stopped,
+                };
+                // A failure brings its own message or the sign-in prompt; only a stop says why here.
+                if outcome == Outcome::Stopped {
                     self.push(Item::Notice(format!("Stopped: {reason}")));
                 }
+                self.end_task(outcome);
                 self.close_turn("The chat turn ended.");
                 if self.state == State::Running {
                     self.state = State::Ready;
@@ -634,6 +693,7 @@ impl Chat {
             }
             Event::SetupFailed(reason) => {
                 // The agent may keep running; end it so the panel offers Retry, as on exit.
+                self.end_task(Outcome::Failed);
                 self.disconnect();
                 self.state = State::Failed(format!("The agent could not start a session: {reason}"));
             }
@@ -641,6 +701,7 @@ impl Chat {
             Event::Exited { tail } => {
                 let reason = tail.last().cloned().unwrap_or_else(|| "The agent stopped.".to_owned());
                 self.backend = None;
+                self.end_task(Outcome::Failed);
                 self.disconnect();
                 self.state = State::Failed(reason);
             }
@@ -649,7 +710,7 @@ impl Chat {
 
     /// Append streamed text to the agent's current reply or thought, or start a new one.
     fn stream(&mut self, thought: bool, text: &str) {
-        if let Some(Item::Agent { thought: current, text: reply, parsed, cut }) = self.items.last_mut()
+        if let Some(Item::Agent { thought: current, text: reply, parsed, cut, .. }) = self.items.last_mut()
             && *current == thought
         {
             // Once cut, the reply takes nothing more, so it never skips a part and goes on.
@@ -662,7 +723,7 @@ impl Chat {
             return;
         }
         let (part, cut) = capped(text, MAX_TEXT);
-        self.push(Item::Agent { thought, text: part.to_owned(), parsed: Default::default(), cut });
+        self.push(Item::Agent { thought, text: part.to_owned(), parsed: Default::default(), cut, at: SystemTime::now() });
     }
 
     /// Record or update a tool call, keeping the original title and its origin for display.
@@ -717,7 +778,7 @@ impl Chat {
     /// Add an item, dropping the oldest beyond the limit.
     pub(super) fn push(&mut self, mut item: Item) {
         // Notices carry agent and endpoint messages; they are bounded like replies.
-        if let Item::Notice(text) | Item::Edit(text) | Item::User(text) = &mut item {
+        if let Item::Notice(text) | Item::Edit(text) | Item::User(text, _) = &mut item {
             let (part, short) = capped(text, MAX_TEXT);
             if short {
                 *text = format!("{part}…");
@@ -866,7 +927,7 @@ mod tests {
         let mut chat = Chat::default();
         chat.turn_open = true;
         let (request, reply) = crate::live_control::Request::local(serde_json::Value::Null, Instant::now() + APPROVAL_WAIT, 0);
-        chat.hold(request, pcbcraft_engine::SET_BOARD_SETUP.into(), String::new());
+        chat.hold(request, pcbcraft_engine::SET_BOARD_SETUP.into(), pcbcraft_engine::SET_BOARD_SETUP.into(), String::new());
         chat.event(Event::TurnEnded { reason: "end_turn".into() }, Mode::Ask, true);
         assert!(!chat.turn_open());
         assert!(chat.approvals.is_empty());
@@ -923,10 +984,11 @@ mod tests {
     #[test]
     fn the_gate_follows_the_permission_mode() {
         let never = |_: &str| false;
+        let empty = Value::Null;
         for method in ["project.inspect", "editor.inspect", "engine.commands", "project.cross_probe"] {
-            assert_eq!(gate(Mode::Ask, method, None, never), Verdict::Run, "{method}");
+            assert_eq!(gate(Mode::Ask, method, None, &empty, never), Verdict::Run, "{method}");
         }
-        let run = |mode, command| gate(mode, "engine.execute", Some(command), never);
+        let run = |mode, command| gate(mode, "engine.execute", Some(command), &empty, never);
         for command in ["schematic.delete_wire", "edit.undo", "view.split", "app.set_preferences", "project.rename"] {
             assert_eq!(run(Mode::Edits, command), Verdict::Run, "{command}");
             assert_eq!(run(Mode::Ask, command), Verdict::Ask, "{command}");
@@ -947,13 +1009,61 @@ mod tests {
             assert_eq!(run(Mode::Edits, command), Verdict::Ask, "{command}");
             assert_eq!(run(Mode::All, command), Verdict::Run, "{command}");
         }
-        assert_eq!(gate(Mode::Ask, "engine.execute", Some("file.save"), |command| command == "file.save"), Verdict::Run);
+        assert_eq!(gate(Mode::Ask, "engine.execute", Some("file.save"), &empty, |scope| scope == "file.save"), Verdict::Run);
         for command in ["ui.inspect", "ui.handles", "ui.at", "ui.project", "ui.window", "ui.screenshot", "ui.cancel"] {
             assert_eq!(run(Mode::Ask, command), Verdict::Run);
         }
         // The editor refuses a headless-only command at once; asking first would be for nothing.
         for mode in [Mode::Ask, Mode::Edits] {
             assert_eq!(run(mode, pcbcraft_engine::kicad_import::IMPORT), Verdict::Run);
+        }
+    }
+
+    /// A remembered plain `part_groups.remove` grant does not authorize a bulk membership rebind
+    /// under Ask, and a remembered rebind grant does not authorize plain removal.
+    #[test]
+    fn part_group_rebind_has_its_own_approval_scope() {
+        use pcbcraft_engine::part_groups::REMOVE;
+        use serde_json::json;
+
+        let plain = json!({"group": "00000000-0000-4000-8000-000000000001", "expected_revision": 1});
+        let preview = json!({"group": "00000000-0000-4000-8000-000000000001", "dry_run": true, "expected_revision": 1});
+        let preview_rebind = json!({
+            "group": "00000000-0000-4000-8000-000000000001",
+            "rebind": "00000000-0000-4000-8000-000000000002",
+            "dry_run": true,
+            "expected_revision": 1,
+        });
+        let rebind = json!({
+            "group": "00000000-0000-4000-8000-000000000001",
+            "rebind": "00000000-0000-4000-8000-000000000002",
+            "expected_revision": 1,
+        });
+        let rebind_dry_false = json!({
+            "group": "00000000-0000-4000-8000-000000000001",
+            "rebind": "00000000-0000-4000-8000-000000000002",
+            "dry_run": false,
+            "expected_revision": 1,
+        });
+        let rebind_null = json!({"group": "00000000-0000-4000-8000-000000000001", "rebind": null, "expected_revision": 1});
+        let rebind_bad_dry = json!({
+            "group": "00000000-0000-4000-8000-000000000001",
+            "rebind": "00000000-0000-4000-8000-000000000002",
+            "dry_run": "true",
+            "expected_revision": 1,
+        });
+
+        for params in [&plain, &preview, &preview_rebind] {
+            assert_eq!(approval_scope(REMOVE, params), REMOVE);
+            assert_eq!(gate(Mode::Ask, "engine.execute", Some(REMOVE), params, |scope| scope == REMOVE), Verdict::Run);
+            assert_eq!(gate(Mode::Ask, "engine.execute", Some(REMOVE), params, |scope| scope == PART_GROUP_REBIND_APPROVAL), Verdict::Ask);
+        }
+        for params in [&rebind, &rebind_dry_false, &rebind_null, &rebind_bad_dry] {
+            assert_eq!(approval_scope(REMOVE, params), PART_GROUP_REBIND_APPROVAL);
+            assert_eq!(gate(Mode::Ask, "engine.execute", Some(REMOVE), params, |scope| scope == REMOVE), Verdict::Ask);
+            assert_eq!(gate(Mode::Ask, "engine.execute", Some(REMOVE), params, |scope| scope == PART_GROUP_REBIND_APPROVAL), Verdict::Run);
+            assert_eq!(gate(Mode::Edits, "engine.execute", Some(REMOVE), params, |_| false), Verdict::Run);
+            assert_eq!(gate(Mode::All, "engine.execute", Some(REMOVE), params, |_| false), Verdict::Run);
         }
     }
 
@@ -973,6 +1083,67 @@ mod tests {
         chat.stream(false, " world");
         assert_eq!(parsed(&chat), None, "new text is parsed again when drawn");
         assert!(matches!(chat.items.as_slice(), [Item::Agent { text, .. }] if text == "**Hello** world"));
+    }
+
+    /// A reply shows when it began: text that streams in later does not move its time.
+    #[test]
+    fn a_streamed_reply_keeps_the_time_of_its_first_part() {
+        let mut chat = Chat::default();
+        chat.stream(false, "Hello");
+        if let Some(Item::Agent { at, .. }) = chat.items.last_mut() {
+            *at = SystemTime::UNIX_EPOCH;
+        }
+        chat.stream(false, " world");
+        assert!(matches!(chat.items.as_slice(), [Item::Agent { text, at, .. }] if text == "Hello world" && *at == SystemTime::UNIX_EPOCH));
+    }
+
+    /// A task's time is recorded once, when it first ends, and a new chat starts without one.
+    #[test]
+    fn a_task_records_its_duration_once() {
+        let mut chat = Chat::default();
+        assert_eq!(chat.elapsed(), None);
+        chat.task_started = Instant::now().checked_sub(Duration::from_secs(75));
+        assert!(chat.elapsed().is_some_and(|elapsed| elapsed >= Duration::from_secs(75)));
+        chat.stop();
+        chat.event(Event::TurnEnded { reason: "cancelled".to_owned() }, Mode::Ask, false);
+        let tasks: Vec<_> = chat
+            .items
+            .iter()
+            .filter_map(|item| if let Item::Task { outcome, elapsed } = item { Some((*outcome, elapsed.as_secs())) } else { None })
+            .collect();
+        assert!(matches!(tasks.as_slice(), [(Outcome::Stopped, 75..=135)]), "{tasks:?}");
+        assert_eq!(chat.elapsed(), None);
+        chat.task_started = Some(Instant::now());
+        chat.new_conversation();
+        assert!(chat.items.is_empty() && chat.elapsed().is_none());
+    }
+
+    /// A request error or a sign-in demand ends the task as failed, and the sign-in event that
+    /// follows adds nothing; an answer the agent cut short is still a stop. Only a stop gets the
+    /// stop notice.
+    #[test]
+    fn error_and_sign_in_endings_are_recorded_as_failed() {
+        let outcomes = |reason: &str| {
+            let mut chat = Chat::default();
+            chat.task_started = Some(Instant::now());
+            chat.event(Event::TurnEnded { reason: reason.to_owned() }, Mode::Ask, false);
+            chat.event(Event::AuthRequired { methods: Vec::new() }, Mode::Ask, false);
+            chat.items.iter().filter_map(|item| if let Item::Task { outcome, .. } = item { Some(*outcome) } else { None }).collect::<Vec<_>>()
+        };
+        assert_eq!(outcomes("error"), [Outcome::Failed]);
+        assert_eq!(outcomes("auth"), [Outcome::Failed]);
+        assert_eq!(outcomes("max_tokens"), [Outcome::Stopped]);
+        assert_eq!(outcomes(""), [Outcome::Completed]);
+        let stop_notices = |reason: &str| {
+            let mut chat = Chat::default();
+            chat.task_started = Some(Instant::now());
+            chat.event(Event::TurnEnded { reason: reason.to_owned() }, Mode::Ask, false);
+            chat.items.iter().filter(|item| matches!(item, Item::Notice(notice) if notice.starts_with("Stopped"))).count()
+        };
+        assert_eq!(stop_notices("error"), 0);
+        assert_eq!(stop_notices("auth"), 0);
+        assert_eq!(stop_notices("max_tokens"), 1);
+        assert_eq!(stop_notices("end_turn"), 0);
     }
 
     /// Replies are capped in bytes on a character boundary, from their first chunk on, and once
@@ -1023,6 +1194,21 @@ mod tests {
             .flatten()
             .find_map(|r| r["uri"].as_str().filter(|uri| uri.starts_with("pcbcraft://guides/")));
         assert!(guide.is_some_and(|uri| acp::SYSTEM_NOTE.contains(uri)), "{listed}");
+    }
+
+    /// The note must point to actual skill names in this build, even for tools-only agents.
+    #[test]
+    fn the_assistant_note_names_the_bundled_skills() {
+        let mut server = pcbcraft_mcp::Server::new(Box::new(pcbcraft_mcp::Headless::default()));
+        let listed = server
+            .handle(serde_json::json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
+            "params":{"name":"skill_reference","arguments":{}}}))
+            .unwrap_or_default();
+        let skills = listed["result"]["structuredContent"]["skills"].as_array().unwrap();
+        assert!(!skills.is_empty() && acp::SYSTEM_NOTE.contains("skill_reference"));
+        for skill in skills {
+            assert!(acp::SYSTEM_NOTE.contains(skill["name"].as_str().unwrap()));
+        }
     }
 
     /// The token file holds the secret, is the user's alone and goes when its folder is dropped.

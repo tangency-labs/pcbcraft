@@ -172,13 +172,6 @@ fn command_adds_eight_reports_two_and_round_trips_intent() {
     wrong_version.insert(path, serde_json::to_vec(&board_json).unwrap());
     assert!(matches!(decode_documents(&wrong_version), Err(error) if error.contains("teardrops require board format 37")));
     assert_eq!(view(&session).require_linear_copper().unwrap_err(), crate::board::teardrop::UNSUPPORTED);
-    let before = session.snapshot().unwrap();
-    let history = (session.revision(), session.undo.len(), session.redo.len());
-    let err =
-        session.apply(crate::PIN_FABRICATION_PROFILE, &json!({"board":target.board,"pin":null,"expected_revision":session.revision()})).unwrap_err();
-    assert!(matches!(err, CommandError::Unavailable(m) if m == crate::board::teardrop::UNSUPPORTED));
-    assert!(std::sync::Arc::ptr_eq(&before, &session.snapshot().unwrap()));
-    assert_eq!((session.revision(), session.undo.len(), session.redo.len()), history);
     let query = session.query_board_objects(target, "true").unwrap_err();
     assert_eq!(query, crate::board::query::Error::UnsupportedTeardrops);
     assert_eq!(query.to_string(), crate::board::teardrop::UNSUPPORTED);

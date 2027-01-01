@@ -1,14 +1,17 @@
 //! Generic and orderable part documents live inside the existing Parts Library workspace.
 pub(crate) mod form;
 pub(crate) mod picker;
+pub(crate) mod pin_map;
 mod publishing;
 #[cfg(test)]
 pub(crate) mod tests;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests_pin_map;
 use crate::{Dialog, PcbApp};
-use pcbcraft_chrome::{controls, properties};
+use pcbcraft_chrome::{controls, filter_choice::FilterOption, properties};
 use pcbcraft_engine::{
     library::{
-        parts::Reference,
+        parts::{PinMapEdit, Reference},
         sources::{Catalog, Key, Kind},
     },
     part_authoring::{Record, ReferenceField, Session},
@@ -33,7 +36,10 @@ struct PackageMapCache {
     pads: Vec<String>,
     removed: BTreeSet<String>,
     pad_terminal: BTreeMap<String, String>,
-    options: Vec<(String, String)>,
+    /// Terminal ID of each menu option: empty for Unassigned and `__nc` for Unconnected.
+    option_terminals: Vec<String>,
+    /// Menu options in the same order, matched by terminal number and name when filtering.
+    options: Vec<FilterOption>,
     option_labels: BTreeMap<String, String>,
 }
 
@@ -82,17 +88,19 @@ impl PackageMapCache {
         for pad in &package.unconnected_pads {
             pad_terminal.entry(pad.clone()).or_insert_with(|| "__nc".into());
         }
-        let mut options = vec![(String::new(), "Unassigned".into()), ("__nc".into(), "Unconnected".into())];
-        options.extend(
-            symbol
-                .pins()
-                .iter()
-                .map(|pin| (pin.number.clone(), format!("{}{}", pin.number, pin.name.as_ref().map(|name| format!(" · {name}")).unwrap_or_default()))),
-        );
-        if let Some(rest) = options.get_mut(2..) {
-            rest.sort_by(|a, b| pcbcraft_engine::authoring::natural_cmp(&a.0, &b.0));
+        let mut pins: Vec<_> = symbol.pins().iter().map(|pin| (pin.number.as_str(), pin.name.as_deref())).collect();
+        pins.sort_by(|a, b| pcbcraft_engine::authoring::natural_cmp(a.0, b.0));
+        // Live target keys: terminal IDs are 1 to 8 characters, so these two names cannot clash.
+        let mut option_terminals = vec![String::new(), "__nc".to_owned()];
+        let mut options =
+            vec![FilterOption::new("unassigned", "Unassigned", ["Unassigned"]), FilterOption::new("unconnected", "Unconnected", ["Unconnected"])];
+        for (number, name) in pins {
+            let label = format!("{number}{}", name.map(|name| format!(" · {name}")).unwrap_or_default());
+            options.push(FilterOption::new(number, label, std::iter::once(number).chain(name)));
+            option_terminals.push(number.to_owned());
         }
-        let option_labels: BTreeMap<String, String> = options.iter().cloned().collect();
+        let option_labels: BTreeMap<String, String> =
+            option_terminals.iter().cloned().zip(options.iter().map(|option| option.label().to_owned())).collect();
         Self {
             session_revision,
             package_id: package_id.to_owned(),
@@ -103,6 +111,7 @@ impl PackageMapCache {
             pads,
             removed,
             pad_terminal,
+            option_terminals,
             options,
             option_labels,
         }
@@ -120,6 +129,10 @@ pub(crate) struct Document {
     pub(crate) project: Option<uuid::Uuid>,
     focus_package: bool,
     selected_pad: Option<String>,
+    /// Read-only navigation: selected package and terminal, independent of a pending remap.
+    pin_map_selection: Option<(String, String)>,
+    pin_map_input: PinMapEdit,
+    pin_map_review: Option<pin_map::Review>,
     error: Option<String>,
     symbol_camera: crate::library_preview::Camera,
     footprint_camera: crate::library_preview::Camera,
@@ -141,15 +154,22 @@ impl Document {
             project: None,
             focus_package: false,
             selected_pad: None,
+            pin_map_selection: None,
+            pin_map_input: PinMapEdit::default(),
+            pin_map_review: None,
             error: None,
             symbol_camera: Default::default(),
             footprint_camera: Default::default(),
             package_map_cache: None,
         })
     }
-    /// Invalid typed input participates in close/deletion protection even before it is applied.
+    /// Whether transient pin-map remap input or a retained preview is pending.
+    pub(crate) fn has_pending_pin_map(&self) -> bool {
+        self.pin_map_input != PinMapEdit::default() || self.pin_map_review.is_some()
+    }
+    /// Unapplied fields and remap input participate in close/deletion protection even before it is applied.
     pub(crate) fn dirty(&self) -> bool {
-        self.session.dirty() || self.has_unapplied()
+        self.session.dirty() || self.has_unapplied() || self.has_pending_pin_map()
     }
     /// Change history only after unresolved input is handled. Clear applied editing buffers
     /// after success so they cannot hide the restored record or block another history action.
@@ -391,6 +411,14 @@ impl PcbApp {
             "app.part_edit" => {
                 let record = serde_json::from_value(params["record"].clone()).map_err(|e| e.to_string())?;
                 self.replace_part_document(document()?, revision()?, record)?;
+            }
+            "app.part_pin_map" => {
+                let id = document()?;
+                let draft = self.draft_catalog(self.library_editors.parts.get(&id).and_then(|doc| doc.project));
+                let doc = self.library_editors.parts.get_mut(&id).ok_or("Unknown part document.")?;
+                let catalog = draft.as_deref().unwrap_or_else(|| self.session.libraries());
+                doc.pin_map_action(revision()?, catalog, pin_map::Action::from_params(params)?)?;
+                doc.error = None;
             }
             "app.part_reference" => {
                 let field: ReferenceField = serde_json::from_value(params["field"].clone()).map_err(|e| e.to_string())?;

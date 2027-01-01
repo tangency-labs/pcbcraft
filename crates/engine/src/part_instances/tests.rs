@@ -9,6 +9,7 @@ use crate::{
 use serde_json::json;
 
 mod alternates;
+mod bom_parts;
 mod capacity;
 mod fields;
 mod library_fields;
@@ -17,6 +18,7 @@ mod model_storage;
 mod models;
 mod retained;
 mod supply_range;
+mod supply_snapshot;
 mod table;
 mod tolerance;
 mod units;
@@ -88,7 +90,7 @@ fn apply(session: &mut Session, command: &str, mut params: Json) {
     session.apply(command, &params).unwrap();
 }
 /// A complete native part may be placed without a physical board or with one already registered.
-fn fixture(board: bool) -> Session {
+pub(crate) fn fixture(board: bool) -> Session {
     let mut session = Session::default();
     session.apply("project.new", &json!({"create_board":board})).unwrap();
     let mut documents = documents();
@@ -101,10 +103,10 @@ fn fixture(board: bool) -> Session {
     session
 }
 /// Freeze a source-backed placement selection using the same digest exposed by library inspection.
-fn placement(session: &Session, manufacturer: bool) -> Json {
+pub(crate) fn placement(session: &Session, manufacturer: bool) -> Json {
     let reference = Reference { library: "parts-demo".into(), id: "resistor".into(), revision: 1 };
     let resolved = session.libraries.resolve_part(&reference).unwrap();
-    let mut params = json!({"library":"parts-demo","definition":"resistor","definition_revision":1,"definition_digest":sources::part_digest(resolved),"x_nm":0,"y_nm":0});
+    let mut params = json!({"library":"parts-demo","definition":"resistor","definition_revision":1,"definition_digest":sources::part_digest(resolved),"x_nm":0,"y_nm":0,"connect_pins":false});
     if manufacturer {
         let record = session.libraries.manufacturers_for(&reference).pop().unwrap();
         params["manufacturer"] = json!(record.reference());
@@ -158,18 +160,56 @@ fn native_part_selection_is_atomic_offline_and_shared_by_its_package() {
     }
 }
 
-/// Part placement and package edits use their real native inner assignments, not a second relation preparation.
+/// A blocked package change must retain the absence of live intent across partial Apply and save/reopen.
 #[test]
-fn a_nest_native_part_placement_and_package_edit_prepare_only_outer() {
-    use crate::board::{
-        relations::{
-            commands::LIST,
-            probes::trace,
-            tests::{Observe, add, assert_stage, origin, pick, run},
-        },
-        update,
+fn selective_board_update_does_not_restore_cleared_part_package() {
+    use crate::board::update::{APPLY_UPDATE, PREVIEW_UPDATE};
+
+    let mut session = fixture(true);
+    let params = placement(&session, false);
+    apply(&mut session, PLACE_PART, params);
+    let old = session.project().unwrap().components().next().unwrap().id();
+    let old_id: u64 = old.strip_prefix("component-").unwrap().parse().unwrap();
+    let preview = |session: &mut Session| {
+        session.execute(PREVIEW_UPDATE, &json!({"expected_revision":session.revision()})).unwrap()["board_update_preview"].clone()
     };
-    use std::sync::Arc;
+    let first = preview(&mut session);
+    apply(&mut session, APPLY_UPDATE, json!({"plan_token":first["plan_token"]}));
+    let project = session.project().unwrap();
+    assert!(project.board.footprints().is_empty());
+    assert_eq!(project.footprint_assignments()[0]["pending_update"], false);
+
+    apply(&mut session, SET_PART, json!({"component":old,"package":null}));
+    assert!(session.project().unwrap().footprint_assignments().is_empty());
+    let mut params = placement(&session, false);
+    params["x_nm"] = json!(10_000_000);
+    apply(&mut session, PLACE_PART, params);
+    let independent = session.project().unwrap().components().last().unwrap().id();
+    let partial = preview(&mut session);
+    let blocker = json!([{"kind":"missing_package","component":old_id}]);
+    assert_eq!(partial["changes"]["blockers"], blocker);
+    apply(&mut session, APPLY_UPDATE, json!({"plan_token":partial["plan_token"],"exclude_changes":[]}));
+
+    let project = session.snapshot().unwrap();
+    let assignments = project.footprint_assignments();
+    assert_eq!(assignments.len(), 1);
+    assert_eq!(assignments[0]["component"], independent);
+    assert_eq!(assignments[0]["pending_update"], false);
+    assert!(project.board.baseline.as_ref().unwrap().components[&old_id].package.is_some());
+    assert_eq!(preview(&mut session)["changes"]["blockers"], blocker);
+
+    let docs = encode_documents(project).unwrap();
+    let reopened = decode_documents(&docs).unwrap();
+    assert_eq!(encode_documents(reopened.clone()).unwrap(), docs);
+    assert_eq!(reopened.footprint_assignments(), assignments);
+    session.open_snapshot(reopened);
+    let pending = preview(&mut session);
+    assert_eq!(pending["changes"]["blockers"], blocker);
+    assert_eq!(pending["changes"]["components"], json!([{"kind":"package","component":old_id}]));
+}
+
+/// A resolved part carries both packages even when only one is assigned.
+fn two_package_session() -> Session {
     let mut s = Session::default();
     s.apply("project.new", &json!({"create_board":true})).unwrap();
     let mut docs = documents();
@@ -182,6 +222,59 @@ fn a_nest_native_part_placement_and_package_edit_prepare_only_outer() {
     part["packages"]["alternate"]["mapping"] = json!({"1":["2"],"2":["1"]});
     docs.insert("parts/resistor.json".into(), part.to_string());
     s.execute(sources::LOAD, &json!({"source":"native-parts","documents":docs})).unwrap();
+    s
+}
+
+/// Only the unused package embeds the board's accepted pin in the selected save.
+#[test]
+fn design_compares_unassigned_package_dependencies_after_reopen() {
+    use crate::board::{diff::design, update};
+    let mut s = two_package_session();
+    let mut params = placement(&s, false);
+    params["package"] = json!("0603");
+    apply(&mut s, PLACE_PART, params);
+    let mut docs = encode_documents(s.snapshot().unwrap()).unwrap();
+    let id = s.project().unwrap().components().next().unwrap().id();
+    apply(&mut s, SET_PART, json!({"component":id,"package":"alternate"}));
+    apply(&mut s, crate::PLACE_ASSIGNED_FOOTPRINT, json!({"component":id,"x_nm":0,"y_nm":0}));
+    apply(&mut s, update::INITIALIZE_BASELINE, json!({}));
+    let board = s.snapshot().unwrap();
+    let compare = |docs: &crate::persistence::Documents| {
+        let saved = decode_documents(docs).unwrap();
+        assert!(saved.board.definitions.keys().all(|key| key.1 != "resistor-alt"));
+        design::compare(&board, &saved, board.board_target().unwrap()).unwrap().library
+    };
+    assert_eq!(compare(&docs).total, 0);
+    let path = "library/footprints/parts-demo/resistor-alt.r1.json";
+    let mut fp: Json = serde_json::from_slice(&docs[path]).unwrap();
+    fp["name"] = json!("Revised alternate");
+    docs.insert(path.into(), serde_json::to_vec(&fp).unwrap());
+    assert!(matches!(compare(&docs).rows[0].exact_pin, design::ExactPin::DifferentContent));
+    docs.remove(path);
+    fp["revision"] = json!(2);
+    docs.insert("library/footprints/parts-demo/resistor-alt.r2.json".into(), serde_json::to_vec(&fp).unwrap());
+    let part = docs.get_mut("library/parts/parts-demo/resistor.r1.json").unwrap();
+    let mut record: Json = serde_json::from_slice(part).unwrap();
+    record["packages"]["alternate"]["footprint"]["revision"] = json!(2);
+    *part = serde_json::to_vec(&record).unwrap();
+    let newer = compare(&docs);
+    assert!(matches!(newer.rows[0].exact_pin, design::ExactPin::Missing));
+    assert_eq!(newer.rows[0].newest_saved_revision, Some(2));
+}
+
+/// Part placement and package edits use their real native inner assignments, not a second relation preparation.
+#[test]
+fn a_nest_native_part_placement_and_package_edit_prepare_only_outer() {
+    use crate::board::{
+        relations::{
+            commands::LIST,
+            probes::trace,
+            tests::{Observe, add, assert_stage, origin, pick, run},
+        },
+        update,
+    };
+    use std::sync::Arc;
+    let mut s = two_package_session();
     let mut params = placement(&s, false);
     params["package"] = json!("0603");
     apply(&mut s, PLACE_PART, params.clone());
@@ -524,6 +617,80 @@ fn native_part_clipboard_is_portable() {
     assert!(before.components().next().is_none());
 }
 
+/// A native destination can insert a `.pcblock` without its source catalog. Save and reopen
+/// retain the existing schematic and all new pins, fields, and package choices.
+#[test]
+fn offline_reusable_block_survives_native_save_and_reopen() {
+    use crate::{
+        clipboard::blocks::{CAPTURE, INSERT},
+        persistence::{MAX_DOCUMENT_BYTES, MAX_DOCUMENTS, MAX_DOCUMENTS_BYTES},
+    };
+
+    let mut source = fixture(false);
+    for x in [0, 25_400_000] {
+        let mut params = placement(&source, true);
+        params["x_nm"] = json!(x);
+        apply(&mut source, PLACE_PART, params);
+    }
+    let first = source.project().unwrap().symbols()[0].id();
+    let second = source.project().unwrap().symbols()[1].id();
+    apply(&mut source, crate::CONNECT_PINS, json!({"from":{"symbol":first,"terminal":"1"},"to":{"symbol":second,"terminal":"1"}}));
+    let request = json!({"name":"Native resistor pair","expected_revision":source.revision()});
+    let result = source.execute(CAPTURE, &request).unwrap();
+    let text = result["block"].as_str().unwrap();
+    assert!(text.len() <= crate::clipboard::MAX_BYTES);
+    let original = source.snapshot().unwrap();
+    let original_part = original.components().next().unwrap();
+    let original_assignment = original.package_assignments().get(&original_part.ordinal).unwrap();
+    drop(source);
+
+    let mut destination = Session::default();
+    destination.apply("project.new", &json!({"create_board":false})).unwrap();
+    for x in [0, 25_400_000] {
+        apply(&mut destination, crate::PLACE_RESISTOR, json!({"x_nm":x,"y_nm":0}));
+    }
+    let first = destination.project().unwrap().symbols()[0].id();
+    let second = destination.project().unwrap().symbols()[1].id();
+    apply(&mut destination, crate::CONNECT_PINS, json!({"from":{"symbol":first,"terminal":"1"},"to":{"symbol":second,"terminal":"1"}}));
+    let destination_docs = encode_documents(destination.snapshot().unwrap()).unwrap();
+    let mut offline = Session { libraries: Arc::new(sources::Catalog::default()), ..Session::default() };
+    offline.open_snapshot(decode_documents(&destination_docs).unwrap());
+    let before = offline.snapshot().unwrap();
+    let highest = before.allocation_high_water();
+    let old_symbols: Vec<_> = before.symbols().iter().map(|sym| (sym.id(), before.reference(sym), before.value(sym))).collect();
+    let old_wires: Vec<_> = before.wires().iter().map(|wire| wire.id()).collect();
+    apply(&mut offline, INSERT, json!({"text":text,"x_nm":0,"y_nm":25_400_000}));
+    let saved = encode_documents(offline.snapshot().unwrap()).unwrap();
+    assert!(saved.len() <= MAX_DOCUMENTS);
+    assert!(saved.values().all(|document| document.len() <= MAX_DOCUMENT_BYTES));
+    assert!(saved.values().map(Vec::len).sum::<usize>() <= MAX_DOCUMENTS_BYTES);
+    offline.open_snapshot(decode_documents(&saved).unwrap());
+    let reopened = offline.snapshot().unwrap();
+    assert_eq!(encode_documents(reopened.clone()).unwrap(), saved);
+    assert_eq!(reopened.symbols().iter().map(|sym| (sym.id(), reopened.reference(sym), reopened.value(sym))).collect::<Vec<_>>(), old_symbols);
+    assert_eq!(reopened.wires().iter().map(|wire| wire.id()).collect::<Vec<_>>(), old_wires);
+    let placed: Vec<_> = reopened.all_symbols().filter(|symbol| symbol.definition.library == "parts-demo").collect();
+    assert_eq!(placed.len(), 2);
+    let mut references = std::collections::BTreeSet::new();
+    for symbol in &placed {
+        let component = reopened.component(symbol).unwrap();
+        assert!(component.ordinal > highest);
+        assert!(references.insert(component.reference()));
+        assert!(!old_symbols.iter().any(|(_, reference, _)| reference == component.reference()));
+        assert_eq!(component.value(), original_part.value());
+        assert_eq!(component.definition, original_part.definition);
+        let part = component.part.as_ref().unwrap();
+        assert_eq!(part.package, original_part.part.as_ref().unwrap().package);
+        assert_eq!(part.manufacturer.as_ref().unwrap().mpn, "TEST-R100M-0603");
+        let assignment = &reopened.package_assignments()[&component.ordinal];
+        assert_eq!(assignment.key(), original_assignment.key());
+        assert_eq!(assignment.mapping, original_assignment.mapping);
+        assert!(reopened.assignment_definition(&assignment.key()).is_some());
+    }
+    let connectivity = reopened.electrical_connectivity();
+    assert_eq!(connectivity.net_index_for(placed[0].terminals()[0]).unwrap(), connectivity.net_index_for(placed[1].terminals()[0]).unwrap());
+}
+
 /// Native selections preserve a legacy flat layout until first-save migration, then retain every pinned record.
 #[test]
 fn native_part_selection_survives_first_save_storage_migration() {
@@ -604,4 +771,62 @@ fn manufacturer_selection_rejects_conflicting_pinned_dependencies() {
     );
     assert!(result.unwrap_err().to_string().contains("pinned part revision"));
     assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
+}
+
+/// Designator recovery must respect a native Part's cleared package while still recovering a compatible Part.
+#[test]
+fn designator_relink_skips_native_part_without_package() {
+    use crate::board::update::{APPLY_UPDATE, PREVIEW_UPDATE};
+
+    let mut session = fixture(true);
+    let place = |session: &mut Session, x_nm: i64, reference: &str| {
+        let mut params = placement(session, false);
+        params["x_nm"] = json!(x_nm);
+        apply(session, PLACE_PART, params);
+        let project = session.project().unwrap();
+        let (&id, part) = project.components.last_key_value().unwrap();
+        let value = part.value().to_owned();
+        let symbol = project.symbols().iter().find(|symbol| symbol.component == id).unwrap().id();
+        apply(session, crate::SET_SYMBOL_FIELDS, json!({"symbol":symbol,"reference":reference,"value":value}));
+        (id, symbol)
+    };
+    let preview = |session: &mut Session, relink| {
+        session.execute(PREVIEW_UPDATE, &json!({"expected_revision":session.revision(),"relink_by_designator":relink})).unwrap()
+            ["board_update_preview"]
+            .clone()
+    };
+    let (old_missing, old_missing_symbol) = place(&mut session, 0, "R1");
+    let (old_valid, old_valid_symbol) = place(&mut session, 10_000_000, "R2");
+    let first = preview(&mut session, false);
+    apply(&mut session, APPLY_UPDATE, json!({"plan_token":first["plan_token"]}));
+
+    for symbol in [old_missing_symbol, old_valid_symbol] {
+        apply(&mut session, crate::DELETE_SYMBOL, json!({"symbol":symbol}));
+    }
+    let (missing, _) = place(&mut session, 0, "R1");
+    let (valid, _) = place(&mut session, 10_000_000, "R2");
+    apply(&mut session, SET_PART, json!({"component":format!("component-{missing}"),"package":null}));
+
+    let report = preview(&mut session, true);
+    assert_eq!(
+        report["changes"]["components"],
+        json!([
+            {"kind":"added","component":missing},
+            {"kind":"removed","component":old_missing},
+            {"kind":"relinked","previous_part_instance":old_valid,"component":valid}
+        ])
+    );
+    assert_eq!(report["changes"]["blockers"], json!([{"kind":"missing_package","component":missing}]));
+    apply(&mut session, APPLY_UPDATE, json!({"plan_token":report["plan_token"],"exclude_changes":[report["change_choices"][1]["id"]]}));
+
+    let docs = encode_documents(session.snapshot().unwrap()).unwrap();
+    let project = decode_documents(&docs).unwrap();
+    assert!(project.components[&missing].part.as_ref().unwrap().package.is_none());
+    assert!(!project.package_assignments().contains_key(&missing));
+    assert!(project.package_assignments().contains_key(&valid));
+    let baseline = project.board.baseline.as_ref().unwrap();
+    assert!(baseline.components.contains_key(&old_missing));
+    assert!(!baseline.components.contains_key(&missing));
+    assert!(baseline.components.contains_key(&valid));
+    assert!(!baseline.components.contains_key(&old_valid));
 }

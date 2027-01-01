@@ -2,7 +2,14 @@
 use super::*;
 use crate::{
     ADD_TRACKS, ASSIGN_FOOTPRINT, CONNECT_PINS, INITIALIZE_BOARD_SETUP, PLACE_ASSIGNED_FOOTPRINT, PLACE_RESISTOR, SET_FOOTPRINT_TRANSFORM,
-    board::{drc::tests::outline, track::tests::view, update::INITIALIZE_BASELINE},
+    board::{
+        drc::tests::outline,
+        geometry::Contour,
+        padstack::LandGeometry,
+        teardrop::{EDIT_TEARDROPS, Length, Parameters, Record},
+        track::{SET_COPPER_LOCKED, tests::view},
+        update::INITIALIZE_BASELINE,
+    },
     nets::{Anchor, AnchorKind, ClassTarget},
 };
 use serde_json::json;
@@ -73,7 +80,7 @@ fn references(session: &Session) -> Vec<String> {
 
 /// The two-footprint board gives every key section: header, layers in stack order, the outline
 /// as a Y-up boundary, the default via and rules, one shared image placed twice, its rounded
-/// pads as polygon padstacks, the LINK net, and an empty wiring section. An existing track is
+/// pads as polygon padstacks, the LINK net, and an empty wiring section. An unlocked track is
 /// reported rather than silently left out, and the command edits nothing.
 #[test]
 fn a_two_footprint_board_writes_every_key_section() {
@@ -110,15 +117,15 @@ fn a_two_footprint_board_writes_every_key_section() {
         dsn.contains(&format!("    (component resistor-0402\n      (place {r1} 0 -2000 front 0)\n      (place {r2} 8000 -2000 front 0)\n    )\n")),
         "{dsn}"
     );
-    // 0402 lands are 0.6 mm squares with 0.15 mm corners: a 0.3 mm core with a 0.3 mm aperture.
+    // 0402 lands are 0.6 mm squares with 0.15 mm corners, outlined with zero aperture.
     assert!(
         dsn.contains("    (image resistor-0402\n      (pin RoundRect_600x600 \"1\" -525 0)\n      (pin RoundRect_600x600 \"2\" 525 0)\n    )\n"),
         "{dsn}"
     );
     let padstack = dsn.split("    (padstack RoundRect_600x600\n").nth(1).expect("the pad padstack is written");
     let shape = padstack.lines().next().unwrap();
-    assert!(shape.starts_with("      (shape (polygon Top 300 "), "{shape}");
-    for corner in ["-150 150", "150 150", "150 -150", "-150 -150"] {
+    assert!(shape.starts_with("      (shape (polygon Top 0 "), "{shape}");
+    for corner in ["-300 212.1", "300 212.1", "300 -212.1", "-300 -212.1"] {
         assert!(shape.contains(corner), "{shape} lacks {corner}");
     }
     assert!(!padstack.split("    )\n").next().unwrap().contains("Bottom"), "front-side SMD pads are on front copper only");
@@ -133,6 +140,69 @@ fn a_two_footprint_board_writes_every_key_section() {
     assert!(dsn.ends_with("  (wiring)\n)\n"), "{dsn}");
     let track = report["findings"].as_array().unwrap().iter().find(|finding| finding["kind"] == "track").expect("the track is reported");
     assert_eq!(track["count"], 1);
+}
+
+/// The outline of a rounded or stroked pad covers all of its copper, apart from coordinate
+/// rounding, and passes a round corner by at most 8.5 % of the radius.
+#[test]
+fn rounded_and_stroked_pads_are_outlined_around_their_copper() {
+    let at = |x_nm, y_nm| Point { x_nm, y_nm };
+    let rounded = |width_nm, height_nm, corner_radius_nm, rotation| LandGeometry {
+        width_nm,
+        height_nm,
+        rotation,
+        shape: PadShape::RoundedRectangle,
+        corner_radius_nm,
+    };
+    let stroked = |points: &[Point], rotation| LandGeometry {
+        width_nm: 1_000_000,
+        height_nm: 1_000_000,
+        rotation,
+        shape: PadShape::Polygon { points: points.into(), stroke_nm: 200_000 },
+        corner_radius_nm: 0,
+    };
+    let pads = [
+        rounded(900_000, 950_000, 225_000, 0),
+        rounded(900_000, 950_000, 225_000, 30),
+        // The ends are round. Turned, their corner points round to different nanometres.
+        rounded(1_600_000, 300_000, 150_000, 6),
+        stroked(&[at(-300_000, 200_000), at(0, -400_000), at(300_000, 200_000)], 0),
+        stroked(&[at(300_000, 200_000), at(0, -400_000), at(-300_000, 200_000)], 17),
+        // The tips turn by so nearly 180 degrees that the angle alone does not give the direction.
+        stroked(&[at(99_999_999, 99_999_998), at(0, 0), at(-100_000_000, -99_999_999)], 0),
+        stroked(&[at(-100_000_000, -99_999_999), at(0, 0), at(99_999_999, 99_999_998)], 0),
+        // A turn can round a one nanometre edge the wrong way, so that the corners are not convex.
+        stroked(&[at(-269_530, -51_005), at(-260_231, -131_512), at(-260_232, -131_512), at(224_145, -32_167)], 0),
+    ];
+    for pad in pads {
+        let land = pad.place(at(0, 0), &|point| point);
+        let written = land_shape(&land, at(0, 0), "Top").unwrap();
+        let numbers = written.strip_prefix("(polygon Top 0 ").and_then(|rest| rest.strip_suffix(')')).expect(&written);
+        let numbers: Vec<f64> = numbers.split(' ').map(|number| number.parse().unwrap()).collect();
+        let vertices: Vec<_> = numbers.chunks(2).map(|xy| grid([xy[0] * 1_000., -xy[1] * 1_000.])).collect();
+        let (core, radius) = land.rounded_core();
+        for vertex in &vertices {
+            let past = -land.contour().boundary_margin_nm(*vertex);
+            assert!(past <= 0.085 * radius + 100., "{vertex:?} is {past} nm past the copper of {pad:?}");
+        }
+        let outline = Contour::polygon(vertices.into(), 0);
+        for (corner, degree) in core.iter().flat_map(|corner| (0..360).map(move |degree| (corner, f64::from(degree)))) {
+            let (sin, cos) = degree.to_radians().sin_cos();
+            let copper = grid([corner.x_nm as f64 + radius * cos, corner.y_nm as f64 + radius * sin]);
+            let covered = outline.boundary_margin_nm(copper);
+            assert!(covered >= -100., "{copper:?} is {} nm outside {written} for {pad:?}", -covered);
+        }
+    }
+}
+
+/// Two corners a nanometre apart can meet when the pad turns, which leaves a stroked line.
+#[test]
+fn a_stroked_pad_whose_corners_meet_is_a_path() {
+    let points = [(1, 0), (2, 0), (0, 1_000_000)].map(|(x_nm, y_nm)| Point { x_nm, y_nm });
+    let shape = PadShape::Polygon { points: points.into(), stroke_nm: 200_000 };
+    let geometry = LandGeometry { width_nm: 1_200_000, height_nm: 1_200_000, rotation: 45, shape, corner_radius_nm: 0 };
+    let origin = Point { x_nm: 0, y_nm: 0 };
+    assert_eq!(land_shape(&geometry.place(origin, &|point| point), origin, "Top").unwrap(), "(path Top 200 0 0 707.1 -707.1)");
 }
 
 /// The same board gives the same bytes: twice in one session and again after reopening its
@@ -389,4 +459,89 @@ fn names_are_quoted_and_unique() {
     assert_eq!(names.allocate("a\tb", "Class"), "a_b");
     assert_eq!(names.allocate("", "Class"), "Class");
     assert_eq!(names.allocate("Class", "Class"), "Class_2");
+}
+
+/// The `(wiring ...)` section's entries.
+fn wiring(dsn: &str) -> Vec<&str> {
+    dsn.split("  (wiring\n").nth(1).map_or_else(Vec::new, |section| section.lines().take_while(|line| *line != "  )").collect())
+}
+
+/// Route LINK from the first resistor's pad 1 to a via and back up to the second one's pad 1, and
+/// add a loose track. Returns the board, the two LINK tracks, the via and the loose track.
+fn routed_link(s: &mut Session) -> (Uuid, [Uuid; 2], Uuid, Uuid) {
+    let board = view(s).target.board;
+    let front = view(s).setup().unwrap().layers().iter().find(|layer| layer.name == "Top").unwrap().id;
+    let pads: Vec<_> = view(s).footprints().map(|footprint| footprint.pads.iter().find(|pad| pad.number == "1").unwrap().center).collect();
+    let (a, b) = (pads[0], pads[1]);
+    let corner = Point { x_nm: a.x_nm, y_nm: a.y_nm + 6_000_000 };
+    let mut route = |points: Vec<Point>| {
+        let before: BTreeSet<_> = view(s).tracks().iter().map(|track| track.id).collect();
+        apply(s, ADD_TRACKS, json!({"board":board,"layer":front,"width_nm":200_000,"points":points}));
+        let added: Vec<_> = view(s).tracks().iter().map(|track| track.id).filter(|id| !before.contains(id)).collect();
+        let [added] = added[..] else { panic!("one track") };
+        added
+    };
+    let link = [route(vec![a, corner]), route(vec![corner, b])];
+    let loose = route(vec![Point { x_nm: 0, y_nm: 20_000_000 }, Point { x_nm: 10_000_000, y_nm: 20_000_000 }]);
+    apply(s, crate::ADD_VIA, json!({"board":board,"at":corner,"via_diameter_nm":700_000,"via_drill_nm":350_000}));
+    (board, link, view(s).vias()[0].id, loose)
+}
+
+/// Locked tracks and vias on an exported net are fixed wiring with that net; the via gets a
+/// padstack of its own size that the router is not offered for new vias. Unlocked copper stays
+/// out, and a locked track on no net is reported.
+#[test]
+fn locked_copper_is_written_as_fixed_wiring() {
+    let mut s = two_resistors();
+    let (board, link, via, loose) = routed_link(&mut s);
+    let unlocked = export(&mut s);
+    assert!(text(&unlocked).ends_with("  (wiring)\n)\n"));
+    assert_eq!((&findings(&unlocked, "track")[0]["count"], &findings(&unlocked, "via")[0]["count"]), (&json!(3), &json!(1)));
+    assert!(findings(&unlocked, "locked_copper").is_empty());
+
+    apply(&mut s, SET_COPPER_LOCKED, json!({"board":board,"tracks":[link[0], loose],"vias":[via],"locked":true}));
+    let report = export(&mut s);
+    let dsn = text(&report);
+    let track = view(&s).tracks().iter().find(|track| track.id == link[0]).unwrap().clone();
+    let origin = Point { x_nm: 0, y_nm: 0 };
+    let at = xy(view(&s).vias()[0].at, origin);
+    assert_eq!(
+        wiring(&dsn),
+        [
+            format!("    (wire (path Top 200 {} {}) (net LINK) (type fix))", xy(track.start, origin), xy(track.end, origin)),
+            format!("    (via Via_700_350 {at} (net LINK) (type fix))"),
+        ],
+        "{dsn}"
+    );
+    assert!(dsn.ends_with("(type fix))\n  )\n)\n"), "{dsn}");
+    assert_eq!(dsn.matches("    (padstack Via_700_350\n      (shape (circle Top 700))\n      (shape (circle Bottom 700))\n").count(), 1, "{dsn}");
+    let offered = dsn.lines().find(|line| line.starts_with("    (via Via_") && !line.contains("(net ")).unwrap();
+    assert!(!offered.contains("Via_700_350"), "{offered}");
+    assert_eq!((&report["counts"]["fixed_tracks"], &report["counts"]["fixed_vias"]), (&json!(1), &json!(1)));
+    assert_eq!(findings(&report, "track")[0]["count"], 1, "the unlocked half of the route");
+    assert!(findings(&report, "via").is_empty());
+    assert_eq!(findings(&report, "locked_copper")[0]["count"], 1, "the loose track");
+
+    let mut reopened = Session::default();
+    reopened.open_snapshot(s.snapshot().unwrap());
+    assert_eq!(export(&mut reopened), report);
+}
+
+/// A board with teardrops still exports. The nets of its locked copper cannot be resolved, so that
+/// copper is reported.
+#[test]
+fn locked_copper_beside_teardrops_is_reported() {
+    let mut s = two_resistors();
+    let (board, link, via, _) = routed_link(&mut s);
+    apply(&mut s, SET_COPPER_LOCKED, json!({"board":board,"tracks":[link[1]],"locked":true}));
+    assert_eq!(export(&mut s)["counts"]["fixed_tracks"], 1);
+    let parameters = Parameters { length: Length::Percent(20), max_length_nm: None, width_pct: 100, max_width_nm: None };
+    let record = Record { id: Uuid::from_u128(201), via, track: link[0], parameters };
+    s.execute(EDIT_TEARDROPS, &json!({"board":board,"expected_revision":s.revision(),"edits":{"add":[record],"remove":[]}})).unwrap();
+    assert_eq!(view(&s).teardrops().len(), 1);
+    let report = export(&mut s);
+    assert!(text(&report).ends_with("  (wiring)\n)\n"));
+    let locked = findings(&report, "locked_copper");
+    assert_eq!((locked.len(), &locked[0]["count"]), (1, &json!(1)));
+    assert!(locked[0]["message"].as_str().unwrap().contains("teardrop"), "{}", locked[0]);
 }

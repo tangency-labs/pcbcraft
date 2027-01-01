@@ -2,7 +2,7 @@
 //! radius, or the largest clear radius found; a corner without room for any stays sharp. So a
 //! corner radius never refuses a route that is accepted with sharp corners.
 
-use super::{CLEARANCE_SLACK_NM, Corner, Planned, Radius, Remainders, check_radius, dot, norm, plan_arc, rounded, shorten, vector};
+use super::{Corner, Planned, Radius, Remainders, check_radius, comes_nearer, dot, norm, off_line, plan_arc, rounded, shorten, vector};
 use crate::{
     CommandError, Project,
     board::{
@@ -41,6 +41,9 @@ pub(in crate::board) struct RouteCorners {
     /// Corners that did not get the requested radius, in path order: vertex index,
     /// position and applied radius, with 0 for a corner that stays sharp.
     pub(in crate::board) reduced: Vec<(usize, Point, i64)>,
+    /// The arcs among `arcs` at a joint with a track that the route continues: the route vertex
+    /// it replaces, 0 or the last one, the arc, and that track.
+    pub(in crate::board) joints: Vec<(usize, Uuid, Uuid)>,
 }
 
 /// The board around the route, for judging one corner's arc.
@@ -78,9 +81,21 @@ pub(in crate::board) fn round_route(
     reserve_guide: bool,
     query: Option<Arc<ClearanceQuery>>,
 ) -> Result<(Option<Project>, RouteCorners), CommandError> {
+    round_segments(source, candidate, &route_segments(candidate, route), radius_nm, reserve_guide, query)
+}
+
+/// [`round_route`] for `segments` of `candidate` in path order. A segment may run against the
+/// direction it is stored in; the stored direction stays.
+fn round_segments(
+    source: &Source,
+    candidate: &Project,
+    segments: &[Track],
+    radius_nm: i64,
+    reserve_guide: bool,
+    query: Option<Arc<ClearanceQuery>>,
+) -> Result<(Option<Project>, RouteCorners), CommandError> {
     let mut result = RouteCorners::default();
-    let segments = route_segments(candidate, route);
-    let mut corners = corners(&segments, &mut result.reduced);
+    let mut corners = corners(segments, &mut result.reduced);
 
     corners.retain(|c| {
         if check_radius(c.width_nm, radius_nm as f64, Some(c.at)).is_ok() {
@@ -96,7 +111,7 @@ pub(in crate::board) fn round_route(
     if !candidate.board.teardrops.is_empty() {
         return Err(CommandError::Unavailable(crate::board::teardrop::UNSUPPORTED.into()));
     }
-    let own: BTreeSet<String> = route.iter().map(Uuid::to_string).collect();
+    let own: BTreeSet<String> = segments.iter().map(|track| track.id.to_string()).collect();
     let query = query.ok_or_else(|| CommandError::Unavailable("Missing rounded route contacts".into()))?;
     let surroundings = Surroundings::new(source, candidate, &own, query)?;
     // Held corners consume no tangent length. Release their share before fitting neighbors.
@@ -110,22 +125,22 @@ pub(in crate::board) fn round_route(
     });
     // A branch along a shared leg can rule out even the smallest arc. Release
     // that bend's share before sizing its neighbors, as for held vertices.
-    let mut largest = fitting_radii(&segments, &corners, radius_nm);
+    let mut largest = fitting_radii(segments, &corners, radius_nm);
     let mut blocked = BTreeSet::new();
     for (corner, &limit) in corners.iter().zip(&largest) {
-        if limit > 0 && limit < radius_nm && surroundings.largest_arc(corner, &segments, limit)?.is_none() {
+        if limit > 0 && limit < radius_nm && surroundings.largest_arc(corner, segments, limit)?.is_none() {
             blocked.insert(corner.outgoing.0);
             result.reduced.push((corner.outgoing.0, corner.at, 0));
         }
     }
     if !blocked.is_empty() {
         corners.retain(|c| !blocked.contains(&c.outgoing.0));
-        largest = fitting_radii(&segments, &corners, radius_nm);
+        largest = fitting_radii(segments, &corners, radius_nm);
     }
     let capacity = crate::board::arc::MAX_ARCS.saturating_sub(candidate.board.arcs.len() + usize::from(reserve_guide));
     let mut planned: Vec<Planned> = Vec::new();
     for (corner, largest) in corners.iter().zip(largest) {
-        let plan = if planned.len() < capacity { surroundings.largest_arc(corner, &segments, largest)? } else { None };
+        let plan = if planned.len() < capacity { surroundings.largest_arc(corner, segments, largest)? } else { None };
         let radius = plan.as_ref().map_or(0, |plan| plan.radius_nm as i64);
         if radius < radius_nm {
             result.reduced.push((corner.outgoing.0, corner.at, radius));
@@ -136,13 +151,23 @@ pub(in crate::board) fn round_route(
     if planned.is_empty() {
         return Ok((None, result));
     }
-    let (left, dropped) = shorten(&segments, &planned, Radius::Nm(radius_nm), Remainders::Preserve, |track| format!("track {}", track.id))?;
+    let (left, dropped) = shorten(segments, &planned, Radius::Nm(radius_nm), Remainders::Preserve, |track| format!("track {}", track.id))?;
     result.removed = dropped.keys().map(|&index| segments[index].id).collect();
     result.arcs = planned.iter().map(|plan| (plan.arc.id, segments[plan.corner.incoming.0].id)).collect();
     let mut next = candidate.clone();
     let board = Arc::make_mut(&mut next.board);
     board.tracks.retain(|track| !result.removed.contains(&track.id));
-    for track in left {
+    let reversed: BTreeSet<Uuid> = segments
+        .iter()
+        .filter(|segment| {
+            candidate.board.tracks.iter().any(|track| track.id == segment.id && track.start == segment.end && track.end == segment.start)
+        })
+        .map(|segment| segment.id)
+        .collect();
+    for mut track in left {
+        if reversed.contains(&track.id) {
+            std::mem::swap(&mut track.start, &mut track.end);
+        }
         if let Ok(index) = board.tracks.binary_search_by_key(&track.id, |track| track.id) {
             board.tracks[index] = track;
         }
@@ -151,6 +176,105 @@ pub(in crate::board) fn round_route(
     board.arcs.sort_by_key(|arc| arc.id);
     crate::board::arc::validate(&next, &next.board.arcs).map_err(CommandError::InvalidParams)?;
     Ok((Some(next), result))
+}
+
+/// A joint between a new route and the straight track that it continues, with the segments to
+/// round it on, in path order.
+struct Joint {
+    segments: Vec<Track>,
+    /// The track before the route's first segment, when it is part of `segments`.
+    before: Option<Uuid>,
+}
+
+/// The joints at the ends of `route` that an arc of `radius_nm` could replace. A joint counts when
+/// exactly one track outside the route ends there, and that track is straight, unlocked, as wide
+/// as the route's segment and not in `fixed`. A route of one segment has both its joints in one
+/// entry, since the two arcs share that segment.
+fn joints(candidate: &Project, route: &[Uuid], fixed: &BTreeSet<Uuid>, radius_nm: i64) -> Vec<Joint> {
+    let segments = route_segments(candidate, route);
+    let (Some(first), Some(last)) = (segments.first(), segments.last()) else { return Vec::new() };
+    let own: BTreeSet<Uuid> = route.iter().copied().collect();
+    // The one track that ends at `at`, running away from it.
+    let neighbor = |at: Point, segment: &Track| -> Option<Track> {
+        let ends_here = |layer: Uuid, start: Point, end: Point| layer == segment.layer && (start == at || end == at);
+        if candidate.board.arcs.iter().any(|arc| ends_here(arc.layer, arc.start, arc.end)) {
+            return None;
+        }
+        let mut found = candidate.board.tracks.iter().filter(|track| !own.contains(&track.id) && ends_here(track.layer, track.start, track.end));
+        let (Some(track), None) = (found.next(), found.next()) else { return None };
+        if track.locked || track.width_nm != segment.width_nm || fixed.contains(&track.id) {
+            return None;
+        }
+        let mut track = track.clone();
+        if track.start != at {
+            std::mem::swap(&mut track.start, &mut track.end);
+        }
+        Some(track)
+    };
+    let before = neighbor(first.start, first).map(|mut track| {
+        std::mem::swap(&mut track.start, &mut track.end);
+        track
+    });
+    let after = neighbor(last.end, last).filter(|track| before.as_ref().is_none_or(|before| before.id != track.id));
+    let id = before.as_ref().map(|track| track.id);
+    let mut found = Vec::new();
+    if segments.len() == 1 {
+        found.push(Joint { segments: before.into_iter().chain([first.clone()]).chain(after).collect(), before: id });
+    } else {
+        found.extend(before.map(|track| Joint { segments: vec![track, first.clone()], before: id }));
+        found.extend(after.map(|track| Joint { segments: vec![last.clone(), track], before: None }));
+    }
+    found.retain(|joint| {
+        corners(&joint.segments, &mut Vec::new()).iter().any(|corner| check_radius(corner.width_nm, radius_nm as f64, Some(corner.at)).is_ok())
+    });
+    found
+}
+
+/// Whether [`round_joints`] has a joint to look at.
+pub(in crate::board) fn has_joint(candidate: &Project, route: &[Uuid], fixed: &BTreeSet<Uuid>, radius_nm: i64) -> bool {
+    candidate.board.teardrops.is_empty() && !joints(candidate, route, fixed, radius_nm).is_empty()
+}
+
+/// Round the joints between `route` and the tracks it continues on `candidate`, by the rules of
+/// [`round_route`], and add the arcs to `result`. `last_vertex` is the index of the route's last
+/// vertex. Tracks in `fixed` keep their shape. A joint that cannot take an arc stays as it is and
+/// is not reported. Returns `None` when no joint was rounded.
+///
+/// # Errors
+/// When the board's copper, rules or rule areas cannot be resolved.
+pub(in crate::board) fn round_joints(
+    source: &Source,
+    candidate: &Project,
+    route: &[Uuid],
+    fixed: &BTreeSet<Uuid>,
+    (radius_nm, last_vertex): (i64, usize),
+    query: &Arc<ClearanceQuery>,
+    result: &mut RouteCorners,
+) -> Result<Option<Project>, CommandError> {
+    let mut next: Option<Project> = None;
+    for joint in joints(candidate, route, fixed, radius_nm) {
+        let (rounded, found) = round_segments(source, next.as_ref().unwrap_or(candidate), &joint.segments, radius_nm, false, Some(query.clone()))?;
+        let Some(rounded) = rounded else { continue };
+        // Two arcs can use up the only segment of a route.
+        result.removed.extend(found.removed);
+        let is_before = |id: Option<Uuid>| id.is_some() && id == joint.before;
+        for (arc, arriving) in found.arcs {
+            if is_before(Some(arriving)) {
+                result.arcs.insert(0, (arc, arriving));
+                result.joints.push((0, arc, arriving));
+            } else {
+                result.arcs.push((arc, arriving));
+                result.joints.extend(joint.segments.last().map(|track| (last_vertex, arc, track.id)));
+            }
+        }
+        for (corner, at, radius) in found.reduced.into_iter().filter(|(_, _, radius)| *radius > 0) {
+            let vertex = if is_before(joint.segments.get(corner.wrapping_sub(1)).map(|track| track.id)) { 0 } else { last_vertex };
+            result.reduced.push((vertex, at, radius));
+        }
+        next = Some(rounded);
+    }
+    result.reduced.sort_unstable_by_key(|entry| entry.0);
+    Ok(next)
 }
 
 /// A route as it is drawn before the board is asked: each segment as far as it stays straight, or
@@ -349,7 +473,8 @@ impl<'a> Surroundings<'a> {
 
     /// Whether an arc keeps what its sharp corner had: every joint and contact, and the distance
     /// to other copper, to the board edge and from areas that forbid tracks, each unless the
-    /// corner already fell short of it.
+    /// corner already fell short of it. The distances are measured on the arc and shortened legs
+    /// as they will be stored, with integer ends, so an accepted arc passes the design check.
     fn accepts(&self, plan: &Planned, segments: &[Track]) -> Result<bool, CommandError> {
         let corner = &plan.corner;
         let (incoming, outgoing) = (&segments[corner.incoming.0], &segments[corner.outgoing.0]);
@@ -390,23 +515,35 @@ impl<'a> Surroundings<'a> {
                 }
             }
         }
-        let probe = self.query.probe_membership_excluding(&arc, &layers, &nets, |index| self.own.contains(&objects[index].name))?;
-        let edge = probe.probe_rules.as_ref().map_or(self.rules, |applied| applied.hard_values(self.rules)).edge_clearance_nm;
-        let nearer = probe.decisions.iter().any(|decision| {
-            let before = legs.iter().map(|leg| leg.gap(&objects[decision.second].contour)).fold(f64::INFINITY, f64::min);
-            (decision.clearance_violation || decision.conflicting_nets) && before > decision.gap_nm + CLEARANCE_SLACK_NM
-        });
-        if nearer {
-            return Ok(false);
+        // The arc, and each remaining leg whose new integer end left the segment's line, as
+        // they will be stored.
+        let mut pieces = vec![arc.clone()];
+        for (track, from, to, tangent) in
+            [(incoming, incoming.start, plan.arc.start, plan.arc.start), (outgoing, plan.arc.end, outgoing.end, plan.arc.end)]
+        {
+            if from != to && off_line(track, tangent) {
+                pieces.push(Contour::segment(from, to, track.width_nm)?);
+            }
         }
-        if !self.outline.allows_copper(&arc, edge) {
-            let worse = self.outline.edges.iter().map(std::slice::from_ref).any(|line| {
-                let (gap, crosses) = edge_gap(line, &arc);
-                let [(a, over_a), (b, over_b)] = [0, 1].map(|leg| edge_gap(line, &legs[leg]));
-                (crosses && !over_a && !over_b) || gap < edge as f64 && a.min(b) > gap + CLEARANCE_SLACK_NM
+        for piece in &pieces {
+            let probe = self.query.probe_membership_excluding(piece, &layers, &nets, |index| self.own.contains(&objects[index].name))?;
+            let edge = probe.probe_rules.as_ref().map_or(self.rules, |applied| applied.hard_values(self.rules)).edge_clearance_nm;
+            let nearer = probe.decisions.iter().any(|decision| {
+                let before = legs.iter().map(|leg| leg.gap(&objects[decision.second].contour)).fold(f64::INFINITY, f64::min);
+                (decision.clearance_violation || decision.conflicting_nets) && comes_nearer(before, decision.gap_nm, decision.clearance_nm as f64)
             });
-            if worse {
+            if nearer {
                 return Ok(false);
+            }
+            if !self.outline.allows_copper(piece, edge) {
+                let worse = self.outline.edges.iter().map(std::slice::from_ref).any(|line| {
+                    let (gap, crosses) = edge_gap(line, piece);
+                    let [(a, over_a), (b, over_b)] = [0, 1].map(|leg| edge_gap(line, &legs[leg]));
+                    (crosses && !over_a && !over_b) || gap < edge as f64 && comes_nearer(a.min(b), gap, edge as f64)
+                });
+                if worse {
+                    return Ok(false);
+                }
             }
         }
         // An area the sharp corner enters refuses the route by itself.

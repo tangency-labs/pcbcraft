@@ -21,6 +21,7 @@ pub(super) struct Connectivity {
     pub(super) nets: BTreeMap<Uuid, String>,
     pub(super) net_ids: Vec<Option<Uuid>>,
     pub(super) net_memberships: Vec<Option<usize>>,
+    pub(super) zone_nets: BTreeMap<Uuid, usize>,
     /// Each pad's own accepted persistent net and membership, independent of the copper that
     /// touches it, so a shorted island does not hide its pads' nets. Empty without IDs.
     pub(super) pad_nets: BTreeMap<(String, String), (Uuid, usize)>,
@@ -62,6 +63,15 @@ impl Connectivity {
         self.pad_nets.get(&key).copied().or_else(|| self.island_identity(*self.copper.pads.get(&key)?))
     }
 
+    /// Accepted net membership of a pad at its physical board address, even for unnamed nets.
+    pub(super) fn pad_membership(&self, footprint: &str, number: &str) -> Option<usize> {
+        let key = (footprint.to_owned(), number.to_owned());
+        self.pad_nets
+            .get(&key)
+            .map(|&(_, membership)| membership)
+            .or_else(|| self.net_memberships.get(*self.copper.pads.get(&key)?).copied().flatten())
+    }
+
     /// The persistent net and accepted membership of a routed track, via or arc.
     pub(super) fn copper_identity(&self, id: &Uuid) -> Option<(Uuid, usize)> {
         self.island_identity(self.copper.island_for(id)?)
@@ -80,6 +90,17 @@ impl Connectivity {
     /// The persistent net of an airwire; see [`Self::airwire_identity`].
     pub(super) fn airwire_net(&self, line: &pcbcraft_engine::board::ratsnest::Airwire) -> Option<Uuid> {
         self.airwire_identity(line).map(|(net, _)| net)
+    }
+
+    /// Persistent net UUID for an accepted net membership index, matching [`Self::airwire_net`]
+    /// so visibility checks can skip building live MST airwires for hidden nets.
+    pub(super) fn membership_net(&self, membership: usize) -> Option<Uuid> {
+        self.pad_nets.values().find_map(|&(net, pad_membership)| (pad_membership == membership).then_some(net)).or_else(|| {
+            self.net_memberships
+                .iter()
+                .zip(&self.net_ids)
+                .find_map(|(island_membership, id)| (*island_membership == Some(membership)).then_some(*id).flatten())
+        })
     }
 
     /// Every persistent net with pads on this board, with its accepted membership and pad count.
@@ -124,9 +145,9 @@ impl NetColors<'_> {
 }
 
 /// The contact a route started from. A trace or via without a logical net can still have an island.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum RouteContact {
-    Pad(Option<String>),
+    Pad { net: Option<String>, membership: Option<usize>, footprint: String, number: String },
     Copper(Uuid),
 }
 
@@ -148,7 +169,7 @@ impl<'a> CopperFocus<'a> {
     /// Prefer the current route's net or island, then fall back to the explicit net highlight.
     pub(super) fn new(connectivity: &'a Connectivity, route: Option<&'a RouteContact>, net: Option<usize>) -> Option<Self> {
         let route = match route {
-            Some(RouteContact::Pad(net)) => net.as_deref().map(FocusTarget::Net),
+            Some(RouteContact::Pad { net, .. }) => net.as_deref().map(FocusTarget::Net),
             Some(RouteContact::Copper(id)) => {
                 connectivity.nets.get(id).map(|net| FocusTarget::Net(net)).or_else(|| connectivity.copper.island_for(id).map(FocusTarget::Island))
             }
@@ -166,6 +187,11 @@ impl<'a> CopperFocus<'a> {
         }
     }
 
+    /// Only explicit net probes identify a whole pour; do not infer one from a route label.
+    pub(super) fn contains_zone(self, net: Uuid) -> bool {
+        matches!(self.target, FocusTarget::Membership(member) if self.connectivity.zone_nets.get(&net) == Some(&member))
+    }
+
     /// Whether this pad belongs to the emphasized net or island.
     pub(super) fn contains_pad(self, footprint: &str, number: &str, label: Option<&str>, membership: Option<usize>) -> bool {
         match self.target {
@@ -178,6 +204,7 @@ impl<'a> CopperFocus<'a> {
 
 // Preserve the first palette's local-storage key so existing copper overrides survive.
 pub(super) const STORAGE_KEY: &str = "pcbcraft.copper-colors.v1";
+pub(super) const LOOP_STORAGE_KEY: &str = "pcbcraft.net-loop-overrides.v1";
 const MAX_COLORS: usize = 4096;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -194,6 +221,27 @@ struct NetOverride {
     board: BoardTarget,
     net: Uuid,
     rgb: [u8; 3],
+}
+
+/// Per-net loop-removal override stored per board and persistent net identity.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum NetLoopOverride {
+    /// Follow the global automatic loop-removal setting (and Shift+D toggle).
+    #[default]
+    Default,
+    /// Remove redundant loops on this net even when global automatic loop removal is off.
+    RemoveLoops,
+    /// Keep intentional loops on this net (for example power/ground rings) even when automatic loop removal is on.
+    AllowLoops,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NetLoopRule {
+    board: BoardTarget,
+    net: Uuid,
+    mode: NetLoopOverride,
 }
 
 /// Colors resolved once for one canvas pass, including the current theme and personal overrides.
@@ -278,9 +326,13 @@ pub(super) struct Appearance {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     net_colors: Vec<NetOverride>,
     #[serde(skip)]
+    net_loops: Vec<NetLoopRule>,
+    #[serde(skip)]
     lookup: BTreeMap<(BoardTarget, String), [u8; 3]>,
     #[serde(skip)]
     net_lookup: BTreeMap<BoardTarget, BTreeMap<Uuid, egui::Color32>>,
+    #[serde(skip)]
+    net_loop_lookup: BTreeMap<BoardTarget, BTreeMap<Uuid, NetLoopOverride>>,
     #[serde(skip)]
     pub(super) dirty: bool,
 }
@@ -328,6 +380,35 @@ impl Appearance {
             })
             .unwrap_or_default()
     }
+    /// Keep the strict v1 color record readable by older versions and give rules their own budget.
+    pub(super) fn with_loop_storage(mut self, text: Option<String>) -> Self {
+        let mut keys = BTreeSet::new();
+        self.net_loops = text
+            .filter(|text| text.len() <= 1_048_576)
+            .and_then(|text| serde_json::from_str::<Vec<NetLoopRule>>(&text).ok())
+            .filter(|rules| {
+                rules.len() <= MAX_COLORS
+                    && rules.iter().all(|item| {
+                        !item.board.project.is_nil()
+                            && !item.board.board.is_nil()
+                            && !item.net.is_nil()
+                            && item.mode != NetLoopOverride::Default
+                            && keys.insert((item.board, item.net))
+                    })
+            })
+            .unwrap_or_default();
+        self.net_loop_lookup.clear();
+        for item in &self.net_loops {
+            self.net_loop_lookup.entry(item.board).or_default().insert(item.net, item.mode);
+        }
+        self
+    }
+
+    /// Serialize routing overrides separately so a full color store still fits.
+    pub(super) fn loop_storage_text(&self) -> Option<String> {
+        serde_json::to_string(&self.net_loops).ok()
+    }
+
     /// Serialization writes only local appearance; colors never enter project documents/archives.
     pub(super) fn storage_text(&self) -> Option<String> {
         serde_json::to_string(self).ok()
@@ -374,6 +455,50 @@ impl Appearance {
     /// Return only the addressed board's custom net palette when this view displays it.
     pub(super) fn net_palette(&self, board: BoardTarget, enabled: bool) -> Option<&BTreeMap<Uuid, egui::Color32>> {
         self.net_lookup.get(&board).filter(|palette| enabled && !palette.is_empty())
+    }
+
+    /// Return the per-net loop-removal override for this board and persistent net identity.
+    pub(super) fn net_loop_override(&self, board: BoardTarget, net: Uuid) -> NetLoopOverride {
+        self.net_loop_lookup.get(&board).and_then(|map| map.get(&net)).copied().unwrap_or(NetLoopOverride::Default)
+    }
+
+    /// Whether any saved per-net override forces automatic loop removal (`RemoveLoops`).
+    pub(super) fn has_any_remove_loops_override(&self) -> bool {
+        self.net_loops.iter().any(|item| item.mode == NetLoopOverride::RemoveLoops)
+    }
+
+    /// Whether the given board has any per-net override forcing automatic loop removal (`RemoveLoops`).
+    pub(super) fn has_remove_loops_override(&self, board: BoardTarget) -> bool {
+        self.net_loop_lookup.get(&board).is_some_and(|map| map.values().any(|&mode| mode == NetLoopOverride::RemoveLoops))
+    }
+
+    /// Set or clear a per-net loop-removal override for this board and persistent net identity.
+    /// Refuse only new entries at capacity, before dirtying either representation.
+    pub(super) fn set_net_loop_override(&mut self, board: BoardTarget, net: Uuid, mode: NetLoopOverride) -> Result<(), String> {
+        if board.project.is_nil() || board.board.is_nil() || net.is_nil() {
+            return Ok(());
+        }
+        let current = self.net_loop_override(board, net);
+        if current == mode {
+            return Ok(());
+        }
+        if current == NetLoopOverride::Default && self.net_loops.len() >= MAX_COLORS {
+            return Err(format!("Loop rule not saved. Reset another net to Follow global to free one of {MAX_COLORS} slots."));
+        }
+        if let Some(index) = self.net_loops.iter().position(|item| item.board == board && item.net == net) {
+            self.net_loops.remove(index);
+        }
+        if mode == NetLoopOverride::Default {
+            if let Some(map) = self.net_loop_lookup.get_mut(&board) {
+                map.remove(&net);
+            }
+        } else {
+            self.net_loops.push(NetLoopRule { board, net, mode });
+            self.net_loops.sort_by_key(|item| (item.board, item.net));
+            self.net_loop_lookup.entry(board).or_default().insert(net, mode);
+        }
+        self.dirty = true;
+        Ok(())
     }
 
     /// Replace or reset a local net override without changing electrical intent or history.
@@ -544,11 +669,18 @@ pub(super) fn hex(color: egui::Color32) -> String {
     format!("#{r:02X}{g:02X}{b:02X}")
 }
 
-/// A disposable color draft captures its view authority. Apply records a local history entry.
+#[derive(Debug)]
+enum DialogTarget {
+    Appearance(ColorAddress),
+    RatsnestClass { board: BoardTarget, class: Uuid },
+}
+
+/// A disposable color draft captures its view authority. Apply records a local history entry
+/// for appearance overrides, or updates the view's per-class ratsnest color in place.
 #[derive(Debug)]
 pub(super) struct Edit {
     source: ViewInput,
-    address: ColorAddress,
+    target: DialogTarget,
     return_rules: Option<Box<crate::net_class_editor::Edit>>,
     label: String,
     rgb: [u8; 3],
@@ -557,14 +689,17 @@ pub(super) struct Edit {
 }
 
 impl Edit {
-    /// The live target prefix `board_color:<view>:<board>:layer:<layer>|net:<net>` of this
-    /// dialog's controls.
+    /// The live target prefix `board_color:<view>:<board>:layer:<layer>|net:<net>|ratsnest_class:<class>`
+    /// of this dialog's controls.
     fn scope(&self) -> String {
-        let key = match &self.address.target {
-            ColorTarget::Layer(layer) => format!("layer:{layer}"),
-            ColorTarget::Net(net) => format!("net:{net}"),
+        let (board, key) = match &self.target {
+            DialogTarget::Appearance(address) => match &address.target {
+                ColorTarget::Layer(layer) => (address.board.board, format!("layer:{layer}")),
+                ColorTarget::Net(net) => (address.board.board, format!("net:{net}")),
+            },
+            DialogTarget::RatsnestClass { board, class } => (board.board, format!("ratsnest_class:{class}")),
         };
-        format!("board_color:{}:{}:{key}", self.source.view().0, self.address.board.board)
+        format!("board_color:{}:{board}:{key}", self.source.view().0)
     }
 
     /// The dialog's Cancel target, which `editor.inspect` reports as its dismiss. Cancelling a
@@ -650,6 +785,52 @@ impl PcbApp {
         Ok(())
     }
 
+    /// Set or clear a per-view ratsnest airwire colour for a net class without editing project
+    /// data, revision or undo history. Setting a colour requires a defined net class; resetting
+    /// with `None` is also accepted for a deleted class still stored in this view's colour map.
+    pub(super) fn set_ratsnest_class_color(&mut self, view: ViewId, class: Uuid, rgb: Option<[u8; 3]>) -> Result<(), String> {
+        let target = self
+            .views
+            .view(view)
+            .filter(|editor| editor.workspace == Workspace::Board)
+            .and_then(|editor| editor.board.target)
+            .ok_or("The addressed view must show a board")?;
+        let board = self.session.project().and_then(|project| project.board_view(target)).ok_or("The view's board is unavailable")?;
+        let defined = board.net_classes().get(class).is_some();
+        let editor = self.views.view_mut(view).ok_or("Unknown view")?;
+        let stored = rgb.is_none() && editor.board.ratsnest_classes.has_color(class);
+        if !defined && !stored {
+            return Err("Unknown net class in this project.".into());
+        }
+        if rgb.is_some() {
+            editor.board.ratsnest_classes.prune_undefined_colors(board.net_classes());
+        }
+        editor.board.ratsnest_classes.set_color(class, rgb)
+    }
+
+    /// Open the shared color picker for a net class's ratsnest airwire colour in this view.
+    pub(super) fn begin_ratsnest_class_color(&mut self, view: ViewId, class: Uuid) {
+        if !matches!(self.dialog, crate::Dialog::None) || self.files.busy() || self.project_action_pending() {
+            return;
+        }
+        let Some(editor) = self.views.view(view) else { return };
+        let Some(source) = editor.input(&self.session) else { return };
+        let Some(DocumentTarget::Board(target)) = editor.target() else { return };
+        let Some(board) = self.session.project().and_then(|project| project.board_view(target)) else { return };
+        let Some(def) = board.net_classes().get(class) else { return };
+        let color = editor.board.ratsnest_classes.class_color(class).unwrap_or_else(|| pcbcraft_chrome::canvas_scheme::active().ratsnest);
+        let [r, g, b, _] = color.to_array();
+        self.dialog = crate::Dialog::BoardColor(Edit {
+            source,
+            target: DialogTarget::RatsnestClass { board: target, class },
+            return_rules: None,
+            label: def.name.clone(),
+            rgb: [r, g, b],
+            hex: hex(color),
+            error: None,
+        });
+    }
+
     /// Open the same themed picker from the ribbon or a swatch without changing the active layer.
     pub(super) fn begin_layer_color(&mut self, view: ViewId, layer: String) {
         if !matches!(self.dialog, crate::Dialog::None) || self.files.busy() || self.project_action_pending() {
@@ -664,7 +845,7 @@ impl PcbApp {
         let [r, g, b, _] = color.to_array();
         self.dialog = crate::Dialog::BoardColor(Edit {
             source,
-            address: ColorAddress { board: board.target, target: ColorTarget::Layer(layer) },
+            target: DialogTarget::Appearance(ColorAddress { board: board.target, target: ColorTarget::Layer(layer) }),
             return_rules: None,
             label: record.name,
             rgb: [r, g, b],
@@ -736,7 +917,7 @@ impl PcbApp {
         let [r, g, b, _] = color.to_array();
         Some(Edit {
             source,
-            address: ColorAddress { board: target, target: ColorTarget::Net(net) },
+            target: DialogTarget::Appearance(ColorAddress { board: target, target: ColorTarget::Net(net) }),
             return_rules: None,
             label,
             rgb: [r, g, b],
@@ -747,9 +928,12 @@ impl PcbApp {
 
     /// Reject a stale draft before applying local sRGB settings or a reset.
     pub(super) fn board_color_dialog(&mut self, ctx: &egui::Context, mut edit: Edit) {
-        let current = self.views.view(edit.source.view()).is_some_and(|view| match edit.address.target {
-            ColorTarget::Layer(_) => view.layer_color_input(&self.session) == Some((edit.source, edit.address.board)),
-            ColorTarget::Net(_) => view.accepts(edit.source, &self.session),
+        let current = self.views.view(edit.source.view()).is_some_and(|view| match &edit.target {
+            DialogTarget::Appearance(address) => match address.target {
+                ColorTarget::Layer(_) => view.layer_color_input(&self.session) == Some((edit.source, address.board)),
+                ColorTarget::Net(_) => view.accepts(edit.source, &self.session),
+            },
+            DialogTarget::RatsnestClass { .. } => view.accepts(edit.source, &self.session),
         });
         if !current {
             if let Some(rules) = edit.return_rules {
@@ -757,9 +941,12 @@ impl PcbApp {
             }
             return;
         }
-        let (title, reset) = match &edit.address.target {
-            ColorTarget::Layer(_) => ("Layer Color", "Reset to default"),
-            ColorTarget::Net(_) => ("Net Color", "Use layer color"),
+        let (title, reset) = match &edit.target {
+            DialogTarget::Appearance(address) => match &address.target {
+                ColorTarget::Layer(_) => ("Layer Color", "Reset to default"),
+                ColorTarget::Net(_) => ("Net Color", "Use layer color"),
+            },
+            DialogTarget::RatsnestClass { .. } => ("Ratsnest Class Color", "Use default color"),
         };
         let scope = edit.scope();
         let action = board::color_dialog(ctx, title, &edit.label, reset, &mut edit.rgb, &mut edit.hex, edit.error.as_deref(), &scope);
@@ -783,21 +970,23 @@ impl PcbApp {
             board::LayerColorAction::Apply => parse_color(&edit.hex).map(Some),
             board::LayerColorAction::Reset => Ok(None),
         };
-        let result = value.and_then(|rgb| match &edit.address.target {
-            ColorTarget::Layer(layer) => {
-                let purpose = self.set_board_layer_color(edit.address.board, layer, rgb)?;
-                #[cfg(not(target_arch = "wasm32"))]
-                if purpose == LayerPurpose::Copper
-                    && rgb.is_some()
-                    && let Some(render) = self.views.view_mut(edit.source.view()).and_then(|view| view.render.as_mut())
-                {
-                    render.show_layout_copper_colors();
+        let result = value.and_then(|rgb| match &edit.target {
+            DialogTarget::Appearance(address) => match &address.target {
+                ColorTarget::Layer(layer) => {
+                    let purpose = self.set_board_layer_color(address.board, layer, rgb)?;
+                    if purpose == LayerPurpose::Copper
+                        && rgb.is_some()
+                        && let Some(render) = self.views.view_mut(edit.source.view()).and_then(|view| view.render.as_mut())
+                    {
+                        render.show_layout_copper_colors();
+                    }
+                    #[cfg(target_arch = "wasm32")]
+                    let _ = purpose;
+                    Ok(())
                 }
-                #[cfg(target_arch = "wasm32")]
-                let _ = purpose;
-                Ok(())
-            }
-            ColorTarget::Net(net) => self.set_board_net_color(edit.source.view(), edit.address.board, *net, rgb),
+                ColorTarget::Net(net) => self.set_board_net_color(edit.source.view(), address.board, *net, rgb),
+            },
+            DialogTarget::RatsnestClass { class, .. } => self.set_ratsnest_class_color(edit.source.view(), *class, rgb),
         });
         match result {
             Ok(()) => {
@@ -910,5 +1099,35 @@ mod tests {
         appearance.set(board.target, &layer.id.to_string(), Some([4, 5, 6])).unwrap();
         assert!(!appearance.dirty);
         assert_eq!(appearance.storage_text(), before);
+    }
+
+    /// Both full stores reopen intact; only insertion needs a free slot.
+    #[test]
+    fn full_color_and_loop_stores_round_trip_independently() {
+        let board = BoardTarget { project: Uuid::from_u128(1), board: Uuid::from_u128(2) };
+        let mut data = Appearance::default();
+        for i in 1..=MAX_COLORS {
+            let net = Uuid::from_u128(i as u128);
+            data.net_colors.push(NetOverride { board, net, rgb: [255; 3] });
+            data.net_loops.push(NetLoopRule { board, net, mode: NetLoopOverride::AllowLoops });
+        }
+        let colors = data.storage_text().unwrap();
+        assert!(!colors.contains("net_loops"));
+        let mut restored = Appearance::from_storage(Some(colors)).with_loop_storage(data.loop_storage_text());
+        assert_eq!(restored.net_lookup[&board].len(), MAX_COLORS);
+        assert_eq!(restored.net_loop_lookup[&board].len(), MAX_COLORS);
+        for rule in data.net_loops {
+            assert_eq!(restored.net_loop_override(board, rule.net), NetLoopOverride::AllowLoops);
+            assert_eq!(restored.net_lookup[&board][&rule.net], egui::Color32::WHITE);
+        }
+        let extra = Uuid::from_u128(MAX_COLORS as u128 + 1);
+        assert!(restored.set_net_loop_override(board, extra, NetLoopOverride::AllowLoops).is_err());
+        assert!(!restored.dirty);
+        assert_eq!(restored.net_loop_override(board, extra), NetLoopOverride::Default);
+        let first = Uuid::from_u128(1);
+        restored.set_net_loop_override(board, first, NetLoopOverride::RemoveLoops).unwrap();
+        restored.set_net_loop_override(board, first, NetLoopOverride::Default).unwrap();
+        restored.set_net_loop_override(board, extra, NetLoopOverride::AllowLoops).unwrap();
+        assert_eq!(restored.net_loop_override(board, extra), NetLoopOverride::AllowLoops);
     }
 }

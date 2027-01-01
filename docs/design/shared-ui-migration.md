@@ -328,6 +328,19 @@ at its settled position. Widgets keep their real screen positions, so
 `ui.handles` targets stay correct after a move. A position option on `ModalHost`
 upstream would let the adapter drop the full-viewport body.
 
+Matching groups uses the shared settings form, labelled choices, length fields
+and the differential pair editor's choosers. Its group and member lists use
+`rule_form::table`, a thin adapter over the pinned selectable table: plain
+label cells that leave clicks to the row, a named live target per row and no
+scroll area of its own. Each of the window's two columns is one
+`rule_form::scroll_column`, which reserves the scrollbar's width beside the
+controls and starts at the top when the window opens. The setup's inputs sit
+in `rule_form::fields`, the toolkit's form scope (`kit::scope`), so text and
+length inputs get the form's control fill and border; the settings form body
+otherwise restores the host style, whose light-theme field fill matches the
+dialog body. The group name uses `rule_form::text_field`, the interface-font
+input the length fields use, rather than the kit's monospace plain-text field.
+
 Ordinary command buttons and checkboxes use the shared toolkit through the
 chrome control adapter, including Assistant permissions/configuration, library
 authoring, Board Setup and clipboard options. Enabled and sized action layouts
@@ -346,9 +359,10 @@ Floating workspace cards and ribbon cards use shared container frames. Panel
 titles, grips, disclosure controls and catalog header actions use toolkit
 presentation with PCBcraft-owned placement and drag state. Editor tabs use the
 shared tab surface and close control while retaining pane focus and native
-window commands. Assistant uses the shared drawer frame, status badges,
-composer and message bubbles. Its protocol, permissions, input limits and
-save/close lifecycle remain in PCBcraft.
+window commands. A panel whose content overflows keeps the theme's floating
+scrollbar and reserves room for it beside the content. Assistant uses the shared
+drawer frame, status badges, composer and message bubbles. Its protocol,
+permissions, input limits and save/close lifecycle remain in PCBcraft.
 
 Ribbon command groups use the shared ribbon renderer and its button metrics;
 PCBcraft supplies qualified electronics glyphs, enabled/selected state and menu

@@ -291,7 +291,9 @@ fn a_refused_split_keeps_the_list_but_only_valid_choices_mark_the_canvas() {
         assert_eq!(chosen(&h), spur);
         assert_eq!(edit(&h).branches.len(), 3);
         assert!(edit(&h).preview.is_none());
-        h.get_by_label("Net identity registry is full.");
+        let expected =
+            format!("limit net_records ({}) exceeded: count {}", pcbcraft_engine::nets::MAX_RECORDS, pcbcraft_engine::nets::MAX_RECORDS + 1);
+        h.get_by_label(&expected);
         assert!(h.get_by_role_and_label(egui::Role::Button, "Detach").accesskit_node().is_disabled());
         assert_eq!(h.state().views.active.schematic.selection.single_wire(), Some(spur.as_str()));
         assert!(h.state().views.active.schematic.selected_leg.is_none());

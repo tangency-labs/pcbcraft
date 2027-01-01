@@ -1,6 +1,6 @@
 //! Read-only output recipe capture and generation, independent of any destination.
 
-use super::{Archive, DrillChart, Manifest, OutlineView, Output, Selection};
+use super::{Archive, DrillCensus, DrillChart, Manifest, OutlineView, Output, Selection};
 use crate::{
     CommandError, Project, Session,
     board::{drc::CompletedCheck, fill::CapturedZoneFill, origin::Resolved, output_recipe::Units, rules, view::BoardTarget},
@@ -13,6 +13,7 @@ use uuid::Uuid;
 use web_time::SystemTime;
 
 mod capture_time;
+pub(super) use capture_time::format_utc;
 
 /// An immutable input for one fabrication run. It holds the source alive even if the
 /// session is edited or closed; dropping it without running produces no output.
@@ -52,7 +53,10 @@ impl DrcFreshness {
         let source = check.source();
         let checked_revision = source.revision();
         let violation_count = check.violation_count();
-        let uses_rule_overrides = source.effective.sources.values().any(|source| matches!(source, rules::Source::Request));
+        let uses_rule_overrides = source.effective.sources.values().any(|source| match source {
+            rules::Source::Builtin | rules::Source::Board { .. } => false,
+            rules::Source::Request | rules::Source::FabricationProfile { .. } => true,
+        });
         if !source.is_current(session) {
             Self::Stale { checked_revision, violation_count, uses_rule_overrides }
         } else if violation_count == 0 {
@@ -88,14 +92,28 @@ pub struct RunRecord {
     /// Freshness and clean/failed/stale summary of the supplied completed DRC for this capture;
     /// never a release authorization or ERC verdict.
     pub drc: DrcFreshness,
+    /// Independent drill read-back for this run, absent when drills were not selected.
+    pub drill_census: Option<DrillCensus>,
     /// Generator version and integrity of exactly the delivered members, as in the default ZIP.
     #[serde(flatten)]
     pub manifest: Manifest,
 }
 
+impl RunRecord {
+    /// Derive the capture identity from its runtime revision and binary logical document digest.
+    pub fn snapshot_fingerprint(revision: u64, digest: &[u8; 32]) -> String {
+        let mut capture = Sha256::new();
+        capture.update(b"pcbcraft:fabrication-capture:1\0");
+        capture.update(revision.to_be_bytes());
+        capture.update(digest);
+        format!("{:x}", capture.finalize())
+    }
+}
+
 /// In-memory fabrication files and their source record, with no publication side effects.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GeneratedRun {
+    pub(super) panel_findings: Vec<String>,
     files: Vec<Output>,
     drill_chart: DrillChart,
     outline: Option<OutlineView>,
@@ -134,7 +152,7 @@ impl GeneratedRun {
     pub(super) fn into_archive(self) -> Result<Archive, String> {
         match self.archive {
             Some(archive) => Ok(archive),
-            None => super::zip_selection(&self.files, true).map(|bytes| Archive { bytes }),
+            None => super::zip_with_manifest(&self.files, &self.record.manifest).map(|bytes| Archive { bytes }),
         }
     }
 }
@@ -183,11 +201,7 @@ impl Session {
             .map_err(|error| CommandError::Unavailable(format!("The fabrication source could not be identified: {error}")))?;
         let snapshot_sha256 = format!("{snapshot_digest:x}");
         let source_revision = snapshot_sha256.chars().take(24).collect();
-        let mut capture = Sha256::new();
-        capture.update(b"pcbcraft:fabrication-capture:1\0");
-        capture.update(editor_revision.to_be_bytes());
-        capture.update(snapshot_digest);
-        let snapshot_id = format!("{:x}", capture.finalize());
+        let snapshot_id = RunRecord::snapshot_fingerprint(editor_revision, &snapshot_digest.into());
         Ok(CapturedRun {
             project,
             target,
@@ -246,6 +260,17 @@ impl CapturedRun {
     /// encodes the selected manufacturing files; it does not read, write or lock a
     /// destination.
     pub fn generate(&self) -> Result<GeneratedRun, String> {
+        self.generate_for_build(super::Build::default(), false)
+    }
+
+    /// Generate files, origin metadata and provenance from this captured snapshot for `build`.
+    /// Uses only the captured project, recipe, board and zone fill, records the validated
+    /// fabrication origin (and separate test-netlist origin when present) in the manifest, and reviews the assembled ZIP when assembly layers are enabled. When
+    /// `neutral_net_names` is true, copper Gerber `.N` attributes use deterministic placeholders
+    /// while preserving the captured recipe's snapshot headers and provenance. Refuses missing
+    /// captured recipe or board state, non-millimeter units, assembly profile selections,
+    /// invalid origin coordinates, or any fabrication/review failure.
+    pub(super) fn generate_for_build(&self, build: super::Build<'_>, neutral_net_names: bool) -> Result<GeneratedRun, String> {
         let recipe =
             self.project.output_recipes().iter().find(|saved| saved.id == self.recipe).ok_or("The captured output recipe is unavailable.")?;
         if recipe.content.units != Units::Mm {
@@ -260,8 +285,18 @@ impl CapturedRun {
         } else {
             super::file_attributes::snapshot_header(&self.project.name, self.project_guid(), self.captured_at_utc(), self.source_revision())?
         };
-        let fabrication = view.fabrication_selection(Selection::recipe(recipe, &header, &self.zone_fill))?;
-        let archive = if recipe.content.assembly_layers { Some(super::review_assembly_archive(&fabrication.files, true)?) } else { None };
+        let fabrication = super::job::finish(view.write_fabrication(
+            Selection::recipe(recipe, &header, &self.zone_fill),
+            build,
+            neutral_net_names,
+            None,
+            |_, _| {},
+        ))?;
+        let mut manifest = Manifest::from_outputs(&fabrication.files, true);
+        build.record(&mut manifest);
+        manifest.neutral_net_names = neutral_net_names;
+        manifest.set_fabrication_origin(fabrication.origin.record()?);
+        let archive = if recipe.content.assembly_layers { Some(super::review_assembly_archive(&fabrication.files, &manifest)?) } else { None };
         let recipe_bytes = serde_json::to_vec(recipe).map_err(|error| error.to_string())?;
         let record = RunRecord {
             target: self.target,
@@ -274,15 +309,29 @@ impl CapturedRun {
             recipe_sha256: format!("{:x}", Sha256::digest(recipe_bytes)),
             origin: fabrication.origin,
             drc: self.drc,
-            manifest: Manifest::from_outputs(&fabrication.files, true),
+            drill_census: fabrication.drill_census,
+            manifest,
         };
-        Ok(GeneratedRun { files: fabrication.files, drill_chart: fabrication.drill_chart, outline: fabrication.outline, record, archive })
+        Ok(GeneratedRun {
+            panel_findings: fabrication.panel_findings,
+            files: fabrication.files,
+            drill_chart: fabrication.drill_chart,
+            outline: fabrication.outline,
+            record,
+            archive,
+        })
     }
 }
 
 /// Hash the logical folder encoding in sorted path order, framing each UTF-8 path and
-/// document by its byte length. Container metadata and filesystem state are not inputs.
-fn snapshot_digest(project: Arc<Project>) -> Result<sha2::digest::Output<Sha256>, String> {
+/// document by its byte length. Container metadata and filesystem state are not inputs, and neither
+/// are review comments: they are no part of any output, so writing one keeps the source revision.
+fn snapshot_digest(mut project: Arc<Project>) -> Result<sha2::digest::Output<Sha256>, String> {
+    if project.owns_comments {
+        let project = Arc::make_mut(&mut project);
+        project.review_comments = Arc::default();
+        project.owns_comments = false;
+    }
     let mut digest = Sha256::new();
     digest.update(b"pcbcraft:fabrication-snapshot:1\0");
     for (path, bytes) in encode_documents(project)? {

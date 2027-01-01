@@ -62,12 +62,23 @@ impl Probe {
     }
 }
 
+/// Prefer the render pane’s board, reject other auxiliary panes and otherwise use the editor target.
+pub(super) fn probe_target(view: &EditorView) -> Option<DocumentTarget> {
+    if let Some(render) = &view.render {
+        render.target().map(DocumentTarget::Board)
+    } else if view.auxiliary() {
+        None
+    } else {
+        view.target()
+    }
+}
+
 impl EditorViews {
     /// Resolve a net or clear the existing probe. Only the addressed source's view state changes.
     /// A failed or stale action preserves the current probe.
     pub(super) fn set_net_probe(&mut self, id: ViewId, session: &Session, source: Option<Source>, policy: SelectionFollow) -> Result<(), String> {
-        let view = self.view(id).filter(|view| self.owner(id).is_some() && !view.auxiliary()).ok_or("The source pane is unavailable.")?;
-        let target = view.target().filter(|target| target.available(session)).ok_or("The source document is unavailable.")?;
+        let view = self.view(id).filter(|_| self.owner(id).is_some()).ok_or("The source pane is unavailable.")?;
+        let target = probe_target(view).filter(|target| target.available(session)).ok_or("The source document is unavailable.")?;
         let Some(source) = source else {
             self.clear_net_probe();
             return Ok(());
@@ -134,15 +145,15 @@ impl EditorViews {
             probe.revision == session.revision()
                 && probe.opening == session.history_root_revision()
                 && self.owner(probe.source).is_some()
-                && self.view(probe.source).is_some_and(|view| !view.auxiliary() && view.target() == Some(probe.target))
+                && self.view(probe.source).is_some_and(|view| probe_target(view) == Some(probe.target))
         })
     }
 
     /// Return a probe only for panes displaying one of its endpoints.
     pub(super) fn net_probe_for(&self, id: ViewId, session: &Session) -> Option<&Probe> {
         let probe = self.net_probe.as_ref().filter(|_| self.net_probe_current(session))?;
-        let view = self.view(id).filter(|view| !view.auxiliary())?;
-        match view.target()? {
+        let view = self.view(id)?;
+        match probe_target(view)? {
             DocumentTarget::Sheet(sheet) => {
                 let project = view.snapshot(session)?;
                 (project.sheet_target() == sheet
@@ -155,6 +166,52 @@ impl EditorViews {
     }
 }
 
+impl crate::PcbApp {
+    /// Replace only the addressed pane's selection, keeping pad inspection separate from
+    /// destructive footprint edits. Refuse rather than silently dropping locked copper.
+    pub(super) fn select_connectivity(&mut self, id: ViewId, target: pcbcraft_engine::board::connectivity_selection::Target) -> Result<(), String> {
+        use pcbcraft_engine::board::correspondence::{PadTarget, Source};
+        if !self.straight_track_view_idle(id) {
+            return Err("Return to an idle PCB Layout pane before selecting connectivity.".into());
+        }
+        let view = self.views.view_mut(id).ok_or("The source pane is unavailable.")?;
+        let board = view.board.target.and_then(|target| self.session.project()?.board_view(target)).ok_or("Board unavailable.")?;
+        let mut selection = board.resolve_connectivity(target)?;
+        // The next canvas frame prunes hidden or excluded edit targets. Never publish a
+        // transient full selection that would silently become a partial one on repaint.
+        let items = &mut selection.items;
+        let hidden = |layer: &uuid::Uuid| view.board.hidden_layers.contains(&layer.to_string());
+        if !view.filters.retain_board(board, items).is_empty()
+            || (!view.filters.tracks && !items.arcs.is_empty())
+            || board.tracks().iter().any(|track| items.tracks.contains(&track.id) && hidden(&track.layer))
+            || board.arc_tracks().iter().any(|arc| items.arcs.contains(&arc.id) && hidden(&arc.layer))
+            || board.zones().iter().any(|zone| items.zones.contains(&zone.id) && zone.layers.iter().all(hidden))
+            || (!items.vias.is_empty()
+                && !board.layers().iter().any(|layer| layer.purpose == pcbcraft_engine::board::setup::LayerPurpose::Copper && !hidden(&layer.id)))
+        {
+            return Err("Show the target's copper layers and enable its edit selection filters first.".into());
+        }
+        if selection.pads.len() > crate::inspection_selection::MAX_TARGETS {
+            return Err("This selection exceeds the 256-pad inspection limit. Use pcb.resolve_connectivity for the complete set.".into());
+        }
+        let count = selection.pads.len();
+        let sources = selection.pads.into_iter().map(|pad| Source::Pad(PadTarget { board: board.target, pad }));
+        let pads = crate::inspection_selection::shown_among(view, &self.session, sources);
+        if count != 0 && (!view.filters.pads || pads.len() != count) {
+            return Err("Enable the Pads selection filter and show the target's pad layers first.".into());
+        }
+        let copper = crate::board_clipboard::copper(items);
+        view.board.selection.clear();
+        view.board.reference = Default::default();
+        view.board.drawing.select(None);
+        view.board.zones.select_many(selection.items.zones);
+        view.board.tracks.selected = copper;
+        view.inspection = pads;
+        self.views.inspection_changed(id, &self.session, self.preferences.selection_follow);
+        Ok(())
+    }
+}
+
 /// Enumerate the real wire spans and point-like endpoints on the addressed sheet.
 pub(super) fn schematic_segments<'a>(project: &'a Project, members: &'a BTreeSet<WireEndpoint>) -> impl Iterator<Item = [Point; 2]> + 'a {
     let wires = project.wires().iter().filter(|wire| members.contains(&wire.endpoints()[0])).flat_map(|wire| {
@@ -164,10 +221,10 @@ pub(super) fn schematic_segments<'a>(project: &'a Project, members: &'a BTreeSet
     wires.chain(members.iter().filter_map(|&end| project.endpoint_position(end).map(|at| [at; 2])))
 }
 
-/// Follow visible board pads, tracks and vias using the same membership and layer visibility
+/// Follow visible board pads, tracks, arcs, vias and zones using the same membership and layer visibility
 /// as the canvas. An unresolved copper calculation still permits visible pad anchors.
 pub(super) fn reveal_board(view: &mut EditorView, board: BoardView<'_>, member: usize, source: ViewInput, appearance: &Appearance) {
-    let connectivity = view.board.copper_connectivity(board, Some(source), false).ok();
+    let connectivity = view.board.copper_connectivity(board, Some(source), !board.zones().is_empty()).ok();
     let belongs = |id| connectivity.as_ref().is_some_and(|data| data.copper_membership(id) == Some(member));
     let colors = FootprintColors::new(appearance, board, view.board.active_layer.as_deref(), &view.board.hidden_layers);
     let pads = board
@@ -181,7 +238,26 @@ pub(super) fn reveal_board(view: &mut EditorView, board: BoardView<'_>, member: 
         .filter(|track| belongs(&track.id) && !view.board.hidden_layers.contains(&track.layer.to_string()))
         .map(|track| [track.start, track.end]);
     let vias = board.vias().iter().filter(|via| belongs(&via.id)).map(|via| [via.at; 2]);
-    view.camera.reveal_net_segments(pads.chain(tracks).chain(vias));
+    // Test visibility and nearest points along the sweep, not across its endpoint chord.
+    let tolerance = 0.25 * pcbcraft_engine::schematic::GRID_NM as f64 / f64::from(view.camera.unit_step());
+    let arcs = board
+        .arc_tracks()
+        .iter()
+        .filter(|arc| belongs(&arc.id) && !view.board.hidden_layers.contains(&arc.layer.to_string()))
+        .filter_map(|arc| pcbcraft_engine::board::arc::geometry::ArcGeometry::from_track(arc).ok())
+        .flat_map(|arc| {
+            let points = arc.display_points(tolerance);
+            (1..points.len()).map(move |i| [points[i - 1], points[i]])
+        });
+    let zones = board
+        .zones()
+        .iter()
+        .filter(|zone| {
+            connectivity.as_ref().and_then(|data| data.zone_nets.get(&zone.net)) == Some(&member)
+                && zone.layers.iter().any(|layer| !view.board.hidden_layers.contains(&layer.to_string()))
+        })
+        .flat_map(|zone| zone.points.iter().zip(zone.points.iter().cycle().skip(1)).map(|(&a, &b)| [a, b]));
+    view.camera.reveal_net_segments(pads.chain(tracks).chain(arcs).chain(vias).chain(zones));
 }
 
 /// Address a probe by objects from project inspection. Indices are scoped to the source
@@ -231,7 +307,7 @@ impl Request {
             return Ok(None);
         }
         let project = session.project().ok_or("Open a project first.")?;
-        let target = view.target().ok_or("The source document is unavailable.")?;
+        let target = probe_target(view).ok_or("The source document is unavailable.")?;
         let source = match (self, target) {
             (Self::Wire { wire }, DocumentTarget::Sheet(_)) => {
                 let sheet = view.snapshot(session).ok_or("The source sheet is unavailable.")?;
@@ -250,8 +326,12 @@ impl Request {
             }
             (Self::Copper { id }, DocumentTarget::Board(target)) => {
                 let board = project.board_view(target).ok_or("The source board is unavailable.")?;
-                let copper = board.copper_presentation(false)?;
-                let index = copper.copper.island_for(&id).ok_or("Unknown track or via in this pane.")?;
+                let zone_net = board.copper_target_zone_net(id)?;
+                let copper = board.copper_presentation(zone_net.is_some())?;
+                if let Some(net) = zone_net {
+                    return Ok(Some(Source::Board(copper.zone_membership(net).ok_or("No active zone net.")?)));
+                }
+                let index = copper.copper.island_for(&id).ok_or("Unknown copper in this pane.")?;
                 Source::Board(copper.net_memberships.get(index).copied().flatten().ok_or("No unambiguous net at the source copper.")?)
             }
             _ => return Err("The net source belongs to a different workspace.".into()),

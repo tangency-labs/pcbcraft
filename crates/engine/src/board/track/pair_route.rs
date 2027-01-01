@@ -21,7 +21,7 @@ pub(super) use sideways::{centre_radius, expand};
 
 pub(super) mod geometry;
 mod sideways;
-pub use sideways::{SidewaysStep, pair_centerline, run_direction, step_ahead};
+pub use sideways::{SidewaysStep, pair_centerline, run_direction, step_ahead, step_ahead_exact};
 pub(crate) use sideways::{schema as sideways_steps_schema, validate as validate_sideways_steps};
 
 /// Route both tracks of a saved differential pair along one centerline, with fan-in from
@@ -104,6 +104,47 @@ pub fn pair_for_membership(view: BoardView<'_>, membership: usize) -> Result<Opt
     Ok(None)
 }
 
+/// A saved differential pair on one board, and why it awaits review, if it does.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SavedPair {
+    /// The pair with its nets as this board resolves them.
+    pub pair: BoardPair,
+    /// The reason for the review, without which the routing commands refuse the pair.
+    pub review: Option<String>,
+}
+
+/// Every saved pair with a member on one of the board nets `memberships`, in the order they are
+/// saved, for a tool that routes many nets at once. Members resolve as for [`pair_for_membership`],
+/// but all pairs share one lookup. Pairs whose members do not both resolve on this board, or
+/// resolve to the same net, are left out, and so is a pair that shares a net with an earlier one.
+pub fn saved_pairs(view: BoardView<'_>, memberships: &[usize]) -> Vec<SavedPair> {
+    let project = view.project();
+    if project.differential_pairs().is_empty() {
+        return Vec::new();
+    }
+    let counterparts = view.net_counterparts();
+    let resolve = |net: Uuid| {
+        let target = ClassTarget::Persistent { project: project.id, scope: project.net_scope(), net };
+        let found = crate::board::power::resolve_net_membership_using(project, &target, |index| counterparts.schematic_to_board(index));
+        found.ok().map(|(membership, _)| membership)
+    };
+    let mut found: Vec<SavedPair> = Vec::new();
+    for pair in project.differential_pairs() {
+        let (Some(positive), Some(negative)) = (resolve(pair.positive), resolve(pair.negative)) else { continue };
+        let asked = memberships.contains(&positive) || memberships.contains(&negative);
+        let taken = found.iter().any(|other| other.pair.role(positive).is_some() || other.pair.role(negative).is_some());
+        if !asked || taken || positive == negative {
+            continue;
+        }
+        let review = match &pair.state {
+            PairState::NeedsReview { reason } => Some(reason.clone()),
+            PairState::Active {} => None,
+        };
+        found.push(SavedPair { pair: BoardPair { id: pair.id, name: pair.name.clone(), positive, negative }, review });
+    }
+    found
+}
+
 /// One member of the pair as this route resolves it.
 struct Member {
     /// `positive` or `negative`, for refusals and the report.
@@ -133,33 +174,34 @@ fn pad_on_net(
     layer: Uuid,
     (role, membership, net_name): (&str, usize, &str),
 ) -> Result<(Point, Value, PadContour), CommandError> {
-    let name = crate::board::power::pad_name(params, key)?;
-    let (footprint_id, number) = name.split_once(':').unwrap_or((&name, ""));
+    let input = params.get(key).ok_or_else(|| CommandError::InvalidParams(format!("A {key} pad is required.")))?;
+    let (_, at) = land_address(input).ok_or_else(|| {
+        CommandError::InvalidParams(format!("The {key} pad needs a footprint and pad number, and may have a point \"at\" on its copper."))
+    })?;
+    let (footprint_id, number) = (input["footprint"].as_str().unwrap_or_default(), input["pad"].as_str().unwrap_or_default());
+    let name = format!("{footprint_id}:{number}");
     let footprint = view
         .footprints()
         .find(|footprint| footprint.id == footprint_id)
         .ok_or_else(|| CommandError::NotFound(format!("{key}: unknown footprint {footprint_id}")))?;
     let reference = if footprint.reference.is_empty() { footprint_id.to_owned() } else { footprint.reference.to_string() };
-    let mut lands = footprint.pads.iter().filter(|pad| pad.number == number);
-    let pad = lands.next().ok_or_else(|| CommandError::NotFound(format!("{key}: {reference} has no pad {number}")))?;
-    if lands.next().is_some() {
-        return Err(CommandError::InvalidParams(format!(
-            "{key}: pad {number} of {reference} has multiple lands. Pair routing requires a pad number with one land."
-        )));
-    }
+    let pad = land_on(&footprint, number, at, layer)
+        .map_err(|problem| CommandError::InvalidParams(format!("{key}: pad {number} of {reference} {problem}")))?
+        .ok_or_else(|| CommandError::NotFound(format!("{key}: {reference} has no pad {number}")))?;
+    // Lands that share a number share the object's name too, so the one under the contact is meant.
+    let contact = pad.contact_on(layer);
     let object = query
         .objects()
         .iter()
-        .find(|object| object.kind == clearance::ObjectKind::Pad && object.name == name && object.layers.contains(&layer))
+        .filter(|object| object.kind == clearance::ObjectKind::Pad && object.name == name && object.layers.contains(&layer))
+        .max_by_key(|object| contact.is_some_and(|at| object.contour.touches(&PadContour::capsule(at, at, 0.))))
         .ok_or_else(|| CommandError::InvalidParams(format!("{key}: pad {number} of {reference} has no copper on the route's layer")))?;
     if object.intended_nets.as_slice() != [membership] {
         let on = object.net.as_deref().map_or_else(|| "no net".to_owned(), |net| format!("net {net}"));
         return Err(CommandError::InvalidParams(format!("{key}: pad {number} of {reference} is on {on}, not the pair's {role} net {net_name}")));
     }
     // The copper of this very pad: another one with the same number has its own outline.
-    let at = pad
-        .contact_on(layer)
-        .ok_or_else(|| CommandError::InvalidParams(format!("{key}: pad {number} of {reference} has no copper a track can end on")))?;
+    let at = contact.ok_or_else(|| CommandError::InvalidParams(format!("{key}: pad {number} of {reference} has no copper a track can end on")))?;
     Ok((at, params[key].clone(), pad.copper_land_on(layer).map_or_else(|| object.contour.clone(), |land| land.contour())))
 }
 
@@ -243,6 +285,23 @@ pub(super) fn join(pieces: &[&[Point]]) -> Vec<Point> {
     points
 }
 
+/// `track` without its legs shorter than `least_nm` at the ends `(start, end)` names, keeping
+/// at least one leg; the fan at that end then joins the first longer leg's end. A track of
+/// fewer than three points comes back unchanged.
+fn without_stubs(track: &[Point], (start, end): (bool, bool), least_nm: f64) -> Vec<Point> {
+    if track.len() < 3 {
+        return track.to_vec();
+    }
+    let (mut first, mut last) = (0, track.len() - 1);
+    while start && last - first > 1 && geometry::distance(track[first], track[first + 1]) < least_nm {
+        first += 1;
+    }
+    while end && last - first > 1 && geometry::distance(track[last - 1], track[last]) < least_nm {
+        last -= 1;
+    }
+    track[first..=last].to_vec()
+}
+
 /// Where a fan may converge, as `start_converge` and `end_converge` name it: next to the pads, or
 /// next to the coupled run.
 pub const PAIR_CONVERGE: [&str; 2] = ["pads", "pair"];
@@ -261,6 +320,8 @@ fn fan_for(
     onward: geometry::Vector,
     clear: impl Fn(&[Point]) -> Result<bool, CommandError>,
 ) -> Result<Vec<Point>, CommandError> {
+    // The board editor shows these refusals too, so the parameter reads as words there.
+    let named = key.replace('_', " ");
     let mut ways = geometry::fans(pad, join, onward);
     if let Some(converge) = converge
         && let Some(index) = ways.iter().position(|way| geometry::converges_at_pad(way, onward) == (converge == "pads"))
@@ -272,7 +333,7 @@ fn fan_for(
     {
         let place = if converge == "pads" { "next to the pads" } else { "next to the coupled run" };
         return Err(CommandError::InvalidParams(format!(
-            "{key}: the fan cannot converge {place} here, because that way would turn back; choose the other convergence or move the join"
+            "{named}: the fan cannot converge {place} here, because that way would turn back; choose the other convergence or move the join"
         )));
     }
     let mut order: Vec<usize> = (0..ways.len()).collect();
@@ -284,7 +345,7 @@ fn fan_for(
     }
     ways.into_iter().next().ok_or_else(|| {
         CommandError::InvalidParams(format!(
-            "{key}: the pad or via lies behind the pair's end of the centerline, so its fan-in would turn back; start or end the centerline farther from it"
+            "{named}: the pad or via lies behind the pair's end of the centerline, so its fan-in would turn back; start or end the centerline farther from it"
         ))
     })
 }
@@ -302,7 +363,7 @@ fn obstacle(
         let contour = PadContour::capsule(pair[0], pair[1], radius);
         let probe = query.probe_membership(&contour, &[layer], &[membership], None)?;
         let edge_clearance = probe.probe_rules.as_ref().map_or(rules, |applied| applied.hard_values(rules)).edge_clearance_nm;
-        if let Some(decision) = probe.decisions.iter().find(|decision| decision.conflicting_nets || decision.clearance_violation) {
+        if let Some(decision) = super::tune::blocking(query, &probe.decisions, &[membership]) {
             let object = &query.objects()[decision.second];
             return Ok(Some(format!(
                 "would {}, inside the {} nm clearance; route the centerline around it",
@@ -324,8 +385,10 @@ fn obstacle(
 fn measured(candidate: &Project, board: Uuid, target: &Value, member: &Member) -> Value {
     let mut query = json!({"board": board, "target": target});
     if let Some((_, end)) = &member.end {
-        query["from"] = member.start.1.clone();
-        query["to"] = end.clone();
+        // The query addresses pads by number alone, without the point that names one land.
+        let pad = |address: &Value| json!({"footprint": address["footprint"], "pad": address["pad"]});
+        query["from"] = pad(&member.start.1);
+        query["to"] = pad(end);
     }
     match route_length::measure_routes(candidate, &query) {
         Ok(report) => {
@@ -368,6 +431,56 @@ impl Section {
     fn side(&self, side: Side) -> Side {
         if self.flipped { side.other() } else { side }
     }
+}
+
+/// The side of the negative pad that the positive pad lies on, looking along `d`. `None` when
+/// the two pads do not clearly sit side by side across `d`: less than `min_nm` apart sideways,
+/// or farther apart along `d` than across it, where the fans need not cross either way.
+fn lane_order(positive: Point, negative: Point, d: geometry::Vector, min_nm: f64) -> Option<Side> {
+    let step = ((positive.x_nm - negative.x_nm) as f64, (positive.y_nm - negative.y_nm) as f64);
+    let (across, along) = (geometry::dot(step, geometry::left_normal(d)), geometry::dot(step, d));
+    if across.abs() < min_nm || across.abs() < along.abs() {
+        return None;
+    }
+    Some(if across > 0. { Side::Left } else { Side::Right })
+}
+
+/// Refuse end pads in the opposite lane order to the start pads, where the two tracks would have
+/// to cross. The start pads fix the positive track's side of the first run; through the sections
+/// (reversed after a via pair that turns straight back, see [`Section::side`]) that gives its side
+/// of the last run, which the end pads must match. Passes when end pads are not given, when
+/// either pad pair is not clearly side by side (see [`lane_order`]), or when the orders agree.
+/// `members` is positive then negative.
+fn check_lane_order(members: &[Member], sections: &[Section], min_nm: f64) -> Result<(), CommandError> {
+    let ([positive, negative], Some(first), Some(last)) = (members, sections.first(), sections.last()) else {
+        return Ok(());
+    };
+    let (Some((positive_end, _)), Some((negative_end, _))) = (&positive.end, &negative.end) else {
+        return Ok(());
+    };
+    let (start_line, end_line) = (&first.centerline, &last.centerline);
+    let (Some(&[a, b]), Some(&[c, d])) = (start_line.first_chunk::<2>(), end_line.last_chunk::<2>()) else {
+        return Ok(());
+    };
+    let start = lane_order(positive.start.0, negative.start.0, geometry::direction(a, b), min_nm);
+    let end = lane_order(*positive_end, *negative_end, geometry::direction(c, d), min_nm);
+    let (Some(start), Some(end)) = (start, end) else {
+        return Ok(());
+    };
+    let arriving = last.side(start);
+    if arriving == end {
+        return Ok(());
+    }
+    Err(CommandError::InvalidParams(format!(
+        "the end pads are in the opposite lane order to the start pads: looking along the route, the {} track ({}) arrives on the {} of the {} track ({}), but its end pad lies on the {} of the {} end pad, so the two tracks would have to cross. Moving the centerline cannot fix this; check that end_positive and end_negative name the right pads, route to the pads at the other end of the pair, or leave out the end pads and add the crossover by hand, with a via on one track",
+        positive.role,
+        positive.name,
+        arriving.name(),
+        negative.role,
+        negative.name,
+        end.name(),
+        negative.role
+    )))
 }
 
 /// One via pair where the route changes copper layer.
@@ -520,7 +633,8 @@ fn shared_bends<'a>(planned: &[Planned], run: impl Fn(usize, usize) -> &'a Vec<P
 /// is not a copper layer; `width_nm` is below the board minimum; `gap_nm` is zero or below the
 /// clearance between the pair's nets; only one end pad is given; a pad is missing, has no
 /// copper on its layer (`layer` at the start, the last change's layer at the end), or is not on
-/// its member's net; the centerline is malformed (see [`geometry::check_turns`]) or a bend
+/// its member's net; the end pads lie in the opposite lane order to the start pads, so the
+/// tracks would cross (see [`check_lane_order`]); the centerline is malformed (see [`geometry::check_turns`]) or a bend
 /// is too tight for the pitch; a layer change is misplaced, goes to a layer no via spans (see
 /// [`through_span`]), turns off the arrival axis, or has too little straight centerline
 /// either side for its via pitch; a change at the last point is combined with end pads; a fan
@@ -704,6 +818,7 @@ fn candidate_with_via_bends(source: &Source, params: &Value, round_vias: bool, r
         }
         sections.push(Section { layer: section_layer, vertices, centerline: trimmed, from_via, to_via, flipped });
     }
+    check_lane_order(&members, &sections, width_nm as f64)?;
 
     // Offset both sides of every section; a bend too tight on either side refuses the pair.
     let half_pitch = pitch_nm as f64 / 2. + if corner_radius_nm.is_some() { ARC_ROUNDING_NM } else { 0. };
@@ -894,7 +1009,11 @@ fn candidate_with_via_bends(source: &Source, params: &Value, round_vias: bool, r
     for (member_index, (member, side)) in members.iter().zip(sides).enumerate() {
         let mut plan = Planned { sections: Vec::with_capacity(sections.len()), points: Vec::new(), coupled_nm: 0., fan_in_nm: 0., fan_out_nm: 0. };
         for (index, section) in sections.iter().enumerate() {
-            let coupled = run(index, side);
+            // Moving the coupled start or end for a pad's fan can leave a leg of a few nanometres
+            // before the next bend. The fan joins the run past it, so the turn-back check sees the
+            // run's real direction and no stub hides a corner sharper than 90°.
+            let at_pads = (index == 0 && section.from_via.is_none(), section.to_via.is_none() && member.end.is_some());
+            let coupled = &without_stubs(run(index, side), at_pads, width_nm as f64);
             let tail = coupled.len() - 1;
             let clear = |points: &[Point]| {
                 Ok(obstacle((view, &query, &outline), rules, (section.layer, member.membership, width_nm as f64 / 2.), points)?.is_none())
@@ -1036,7 +1155,7 @@ fn candidate_with_via_bends(source: &Source, params: &Value, round_vias: bool, r
                 let gap = a.gap(b);
                 if gap + 1e-3 < between as f64 {
                     let at = a.gap_midpoint(b);
-                    let how = if gap <= 0. { "touch".to_owned() } else { format!("come {gap:.0} nm apart") };
+                    let how = if gap <= 0. { "touch".to_owned() } else { format!("come {} nm apart", crate::board::gap_text::whole_nm(gap)) };
                     let what = if a_layer.is_none() || b_layer.is_none() { "copper (a via is involved)" } else { "tracks" };
                     return Err(CommandError::InvalidParams(format!(
                         "the positive and negative {what} would {how} near ({}, {}), inside the {between} nm clearance between them; move the centerline's ends, the pads' approach or the via pair",
@@ -1054,16 +1173,14 @@ fn candidate_with_via_bends(source: &Source, params: &Value, round_vias: bool, r
                 let probe = query.probe_membership(contour, &layers, &[member.membership], None)?;
                 let edge_clearance = probe.probe_rules.as_ref().map_or(rules, |applied| applied.hard_values(rules)).edge_clearance_nm;
                 let kind = if item_layer.is_some() { "track" } else { "via" };
-                for decision in probe.decisions {
-                    if decision.conflicting_nets || decision.clearance_violation {
-                        let object = &query.objects()[decision.second];
-                        return Err(CommandError::InvalidParams(format!(
-                            "the {} {kind} would {}, inside the {} nm clearance; route the centerline around it",
-                            member.role,
-                            super::tune::approach(decision.gap_nm, &super::tune::describe(view, object)),
-                            decision.clearance_nm
-                        )));
-                    }
+                if let Some(decision) = super::tune::blocking(&query, &probe.decisions, &[member.membership]) {
+                    let object = &query.objects()[decision.second];
+                    return Err(CommandError::InvalidParams(format!(
+                        "the {} {kind} would {}, inside the {} nm clearance; route the centerline around it",
+                        member.role,
+                        super::tune::approach(decision.gap_nm, &super::tune::describe(view, object)),
+                        decision.clearance_nm
+                    )));
                 }
                 if !outline.allows_copper(contour, edge_clearance) {
                     return Err(CommandError::InvalidParams(format!(
@@ -1132,6 +1249,7 @@ fn candidate_with_via_bends(source: &Source, params: &Value, round_vias: bool, r
                 net_assignment: None,
                 locked: false,
                 protection: None,
+                span: None,
                 at: via.centers[index],
                 diameter_nm: via_diameter_nm,
                 drill_nm: via_drill_nm,
@@ -1248,6 +1366,7 @@ fn candidate_with_via_bends(source: &Source, params: &Value, round_vias: bool, r
     Ok(CandidateEdit {
         candidate: Some(next),
         added,
+        displaced: Default::default(),
         route: RouteIndex::new(),
         replacements: None,
         report: Some(report),
@@ -1306,7 +1425,7 @@ fn check_new_drills(
         for (name, contour) in existing.iter().map(|(name, contour)| (format!("hole {name}"), contour)).chain(earlier) {
             let gap = drill.gap(contour);
             if gap <= 0. || gap < limit as f64 {
-                let how = if gap <= 0. { "overlap or touch".to_owned() } else { format!("come {gap:.0} nm from") };
+                let how = if gap <= 0. { "overlap or touch".to_owned() } else { format!("come {} nm from", crate::board::gap_text::whole_nm(gap)) };
                 let rule = if limit > 0 { format!(", inside the {limit} nm hole-to-hole rule") } else { String::new() };
                 return Err(CommandError::InvalidParams(format!(
                     "the new {role} via drill at ({}, {}) would {how} {name}{rule}; move the via pair",

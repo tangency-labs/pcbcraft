@@ -2,6 +2,7 @@
 use super::*;
 use egui_kittest::{Harness, kittest::Queryable};
 
+mod auto_heal_preference;
 #[cfg(target_os = "linux")]
 mod native;
 #[cfg(target_os = "linux")]
@@ -130,7 +131,7 @@ fn named_bus_tools_draw_buses_and_place_entries() {
     assert!(h.state().views.active.schematic.tool.is_none());
 
     // The Modify ribbon turns and reflects a selected entry through the same command.
-    h.state_mut().views.active.schematic.selected_bus = Some(crate::bus::Item::Entry(entries[0].id));
+    h.state_mut().views.active.schematic.selection = crate::bus::Item::Entry(entries[0].id).selection();
     // Repaint so the ribbon publishes Rotate and Mirror as enabled for the selection.
     h.run();
     for (handle, direction) in [
@@ -205,6 +206,256 @@ fn library_workspace_retains_shared_automation_host() {
     h.get_by_label("Choose folder…");
     h.get_by_label("Choose bundle…");
     assert_eq!(h.state().session.inspect(), before);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn git_picker_fixture() -> tempfile::TempDir {
+    let root = tempfile::tempdir().unwrap();
+    let remote = root.path().join("upstream");
+    std::fs::create_dir(&remote).unwrap();
+    let empty_config = root.path().join("empty.gitconfig");
+    std::fs::write(&empty_config, "").unwrap();
+    let git = |dir: &std::path::Path, args: &[&str], stdin: &str| {
+        use std::io::Write;
+        let mut command = std::process::Command::new("git");
+        for (key, _) in std::env::vars_os() {
+            if key.to_string_lossy().to_ascii_uppercase().starts_with("GIT_") {
+                command.env_remove(key);
+            }
+        }
+        let mut child = command
+            .current_dir(dir)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_SYSTEM", &empty_config)
+            .env("GIT_CONFIG_GLOBAL", &empty_config)
+            .arg("-c")
+            .arg(format!("core.excludesFile={}", empty_config.display()))
+            .args(args)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.as_mut().unwrap().write_all(stdin.as_bytes()).unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    };
+    git(&remote, &["init", "--quiet", "--template="], "");
+    let manifest = include_str!("../../../../examples/native-parts/library.json")
+        .replace("\"parts-demo\"", "\"git-live-demo\"")
+        .replace("\"Native Parts Demo\"", "\"Live Handle Git Parts\"");
+    let symbol = include_str!("../../../../examples/native-parts/symbols/resistor.json").replace("\"parts-demo\"", "\"git-live-demo\"");
+    let footprint = include_str!("../../../../examples/native-parts/footprints/resistor-0603.json").replace("\"parts-demo\"", "\"git-live-demo\"");
+    let category = include_str!("../../../../examples/native-parts/categories/resistor.json").replace("\"parts-demo\"", "\"git-live-demo\"");
+    let part = include_str!("../../../../examples/native-parts/parts/resistor.json")
+        .replace("\"parts-demo\"", "\"git-live-demo\"")
+        .replace("\"Generic resistor\"", "\"Live Git resistor\"");
+    for (rel, text) in [
+        ("library.json", manifest),
+        ("symbols/resistor.json", symbol),
+        ("footprints/resistor-0603.json", footprint),
+        ("categories/resistor.json", category),
+        ("parts/resistor.json", part),
+    ] {
+        let path = remote.join("native").join(rel);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+    git(&remote, &["add", "native"], "");
+    let tree = git(&remote, &["write-tree"], "");
+    let author = "Fixture <fixture@example.invalid> 1700000000 +0000";
+    let commit = git(
+        &remote,
+        &["hash-object", "-w", "-t", "commit", "--stdin"],
+        &format!("tree {tree}\nauthor {author}\ncommitter {author}\n\nInitial fixture\n"),
+    );
+    git(&remote, &["update-ref", "refs/heads/stable", &commit], "");
+    git(&remote, &["symbolic-ref", "HEAD", "refs/heads/stable"], "");
+    std::fs::copy(remote.join("native/library.json"), remote.join("library.json")).unwrap();
+    std::fs::create_dir(remote.join("symbols")).unwrap();
+    std::fs::write(remote.join("symbols/broken.json"), "{").unwrap();
+    git(&remote, &["add", "library.json", "symbols"], "");
+    let tagged_tree = git(&remote, &["write-tree"], "");
+    let tagged = git(
+        &remote,
+        &["hash-object", "-w", "-t", "commit", "--stdin"],
+        &format!("tree {tagged_tree}\nauthor {author}\ncommitter {author}\n\nTwo libraries\n"),
+    );
+    git(&remote, &["update-ref", "refs/tags/two", &tagged], "");
+    root
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn add_connection_switching_git_libraries_clears_the_failed_selection_error() {
+    use pcbcraft_engine::library::sources::Kind;
+
+    let root = git_picker_fixture();
+    let remote = root.path().join("upstream");
+    let cache = root.path().join("snapshots");
+    let mut h = ready();
+    h.state_mut().set_git_cache_lease(Some(crate::native_sources::git::CacheLease::open(cache).unwrap()));
+    let ctx = h.ctx.clone();
+    let view = h.state().views.active.id().0;
+    h.state_mut().run_window_command(&ctx, "app.set_workspace", &json!({"view":view,"workspace":"library"})).unwrap();
+    h.run();
+    click_handle(&mut h, "library:add_connection");
+    click_handle(&mut h, "add_connection:provider:git");
+    click_handle(&mut h, "add_connection:git:advanced");
+    replace_named_text(&mut h, "add_connection:git:origin", remote.to_str().unwrap());
+    replace_named_text(&mut h, "add_connection:git:reference", "refs/tags/two");
+    // Wait for the click, not a settled UI: discovery and Connect repaint while Git runs.
+    let start_job = |h: &mut Harness<'_, PcbApp>, handle: &str| {
+        command(h, "ui.click", json!({"window":0,"target":{"handle":handle}})).unwrap();
+        assert_eq!(finish(h)["state"], "completed");
+        std::time::Instant::now()
+    };
+    let start = start_job(&mut h, "add_connection:test");
+    loop {
+        h.step();
+        let handles = command(&mut h, "ui.handles", json!({"window":0,"prefix":"field:"})).unwrap();
+        if handles["handles"].as_array().unwrap().iter().any(|t| t["name"] == "field:Library" && t["enabled"] == true) {
+            break;
+        }
+        assert!(start.elapsed().as_secs() < 10, "waiting for library choices");
+    }
+    h.run();
+    click_handle(&mut h, "field:Library");
+    h.get_by_label("Live Handle Git Parts — /").click();
+    h.run();
+    let start = start_job(&mut h, "add_connection:save");
+    while h.query_by_label_contains("symbols/broken.json").is_none() {
+        assert!(start.elapsed().as_secs() < 10, "waiting for the root library error");
+        h.step();
+    }
+    assert!(h.state().library_sources.registered.is_empty());
+    click_handle(&mut h, "field:Library");
+    h.get_by_label("Live Handle Git Parts — native").click();
+    h.run();
+    assert!(h.query_by_label_contains("symbols/broken.json").is_none());
+    let start = start_job(&mut h, "add_connection:save");
+    while !matches!(h.state().dialog, crate::Dialog::None) {
+        assert!(start.elapsed().as_secs() < 10, "waiting for the selected library to connect");
+        h.step();
+    }
+    assert_eq!(h.state().library_sources.registered.len(), 1);
+    assert_eq!(h.state().session.libraries().search("Live Git resistor", Some(Kind::Part)).len(), 1);
+}
+
+/// Add connection + and its Git setup dialog publish stable live MCP handles for the ribbon trigger,
+/// provider choice, form inputs, preview/save buttons and scoped dismiss target, and complete a full
+/// connect/cancel/save cycle through `ui.handles` and named input.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn add_connection_git_flow_uses_live_handles_and_named_input() {
+    use pcbcraft_engine::library::sources::Kind;
+
+    let root = git_picker_fixture();
+    let remote = root.path().join("upstream");
+    let cache = root.path().join("snapshots");
+
+    let mut h = ready();
+    h.state_mut().set_git_cache_lease(Some(crate::native_sources::git::CacheLease::open(cache).unwrap()));
+    let ctx = h.ctx.clone();
+    let view = h.state().views.active.id().0;
+    h.state_mut().run_window_command(&ctx, "app.set_workspace", &json!({"view":view,"workspace":"library"})).unwrap();
+    h.run();
+
+    let has_enabled = |h: &mut Harness<'_, PcbApp>, prefix: &str, name: &str| {
+        let handles = command(h, "ui.handles", json!({"window":0,"prefix":prefix})).unwrap();
+        handles["handles"].as_array().unwrap().iter().any(|t| t["name"] == name && t["enabled"] == true)
+    };
+    let origin = remote.to_str().unwrap().to_owned();
+    let test_and_wait = |h: &mut Harness<'_, PcbApp>| {
+        command(h, "ui.click", json!({"window":0,"target":{"handle":"add_connection:test"}})).unwrap();
+        assert_eq!(finish(h)["state"], "completed");
+        let start = std::time::Instant::now();
+        while h.state().library_sources.busy() || h.query_by_label("Connect").is_none() {
+            assert!(start.elapsed() < std::time::Duration::from_secs(10), "timed out waiting for Git preview");
+            h.step();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        h.run();
+    };
+
+    // 1. Discover Add connection + and its Git provider row through ui.handles.
+    assert!(has_enabled(&mut h, "toolbar:Sources:", "toolbar:Sources:Add connection"));
+    click_handle(&mut h, "library:add_connection");
+    assert!(has_enabled(&mut h, "menu:", "menu:Git"));
+    assert!(has_enabled(&mut h, "add_connection:provider:", "add_connection:provider:git"));
+    click_handle(&mut h, "add_connection:provider:git");
+
+    // Switching from the sole default library to a two-library tag requires a choice.
+    // Test must not silently return to the default branch, and Back must still work.
+    replace_named_text(&mut h, "add_connection:git:origin", &origin);
+    test_and_wait(&mut h);
+    click_handle(&mut h, "field:Revision");
+    h.get_by_label("Tag: two").click();
+    let start = std::time::Instant::now();
+    loop {
+        h.step();
+        if has_enabled(&mut h, "field:", "field:Library") {
+            break;
+        }
+        assert!(start.elapsed().as_secs() < 10, "waiting for the tag's library choices");
+    }
+    assert!(!has_enabled(&mut h, "add_connection:", "add_connection:test"));
+    assert!(!has_enabled(&mut h, "add_connection:", "add_connection:save"));
+    click_handle(&mut h, "add_connection:back");
+
+    // 2. Dialog report and all Git form controls expose stable live MCP targets.
+    assert_eq!(
+        inspected_dialog(&h),
+        json!({"kind": "add_connection", "title": "Add connection", "window": 0, "dismiss": "dialog:add_connection:cancel"})
+    );
+    assert!(has_enabled(&mut h, "add_connection:", "add_connection:git:browse"));
+    click_handle(&mut h, "add_connection:git:advanced");
+    for target in
+        ["add_connection:git:origin", "add_connection:git:reference", "add_connection:git:folder", "add_connection:back", "add_connection:test"]
+    {
+        assert!(has_enabled(&mut h, "add_connection:", target), "missing target {target}");
+    }
+    assert!(has_enabled(&mut h, "dialog:add_connection:", "dialog:add_connection:cancel"));
+
+    // 3. Back returns to ChooseProvider, which exposes the same stable Git provider target.
+    click_handle(&mut h, "add_connection:back");
+    assert!(has_enabled(&mut h, "add_connection:provider:", "add_connection:provider:git"));
+    assert!(has_enabled(&mut h, "button:", "button:Git"));
+    click_handle(&mut h, "add_connection:provider:git");
+
+    // 4. Fill form inputs via named input, preview, then cancel via the scoped dismiss handle.
+    click_handle(&mut h, "add_connection:git:advanced");
+    replace_named_text(&mut h, "add_connection:git:origin", &origin);
+    replace_named_text(&mut h, "add_connection:git:reference", "refs/heads/stable");
+    replace_named_text(&mut h, "add_connection:git:folder", "native");
+    test_and_wait(&mut h);
+    assert!(has_enabled(&mut h, "add_connection:", "add_connection:save"));
+    assert!(has_enabled(&mut h, "add_connection:", "add_connection:back"));
+    click_handle(&mut h, "dialog:add_connection:cancel");
+    assert!(inspected_dialog(&h).is_null());
+    assert!(h.state().library_sources.registered.is_empty());
+
+    // 5. Re-open, fill via named input, preview, and Save asynchronously via add_connection:save.
+    click_handle(&mut h, "toolbar:Sources:Add connection");
+    click_handle(&mut h, "add_connection:provider:git");
+    click_handle(&mut h, "add_connection:git:advanced");
+    replace_named_text(&mut h, "add_connection:git:origin", &origin);
+    replace_named_text(&mut h, "add_connection:git:reference", "refs/heads/stable");
+    replace_named_text(&mut h, "add_connection:git:folder", "native");
+    test_and_wait(&mut h);
+    command(&mut h, "ui.click", json!({"window":0,"target":{"handle":"add_connection:save"}})).unwrap();
+    assert_eq!(finish(&mut h)["state"], "completed");
+    let start = std::time::Instant::now();
+    while h.state().library_sources.busy() || !matches!(h.state().dialog, crate::Dialog::None) {
+        assert!(start.elapsed() < std::time::Duration::from_secs(10), "timed out waiting for Git save");
+        h.step();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    h.run();
+    assert!(inspected_dialog(&h).is_null());
+    assert_eq!(h.state().library_sources.registered.len(), 1);
+    assert_eq!(h.state().session.libraries().search("Live Git resistor", Some(Kind::Part)).len(), 1);
 }
 
 #[test]
@@ -352,14 +603,31 @@ const DISMISS_OPENERS: &[(&str, Opener)] = &[
     ("local_mcp", |h| h.state_mut().dialog = crate::Dialog::LocalMcp { error: None, copied: false }),
     ("preferences", |h| {
         let app = h.state_mut();
-        app.dialog = crate::Dialog::Preferences(crate::preferences::PreferencesWindow::at_shortcuts(app.preferences.clone()));
+        app.dialog = crate::Dialog::Preferences(crate::preferences::PreferencesWindow::at_shortcuts(app.preferences.clone(), &app.keymap));
     }),
     ("new_library", |h| h.state_mut().dialog = crate::Dialog::NewLibrary(Default::default())),
+    #[cfg(not(target_arch = "wasm32"))]
+    ("add_connection", |h| h.state_mut().open_connection_flow(None)),
     ("report_issue", |h| h.state_mut().open_report()),
     ("component_table", |h| h.state_mut().open_component_table()),
     ("variants", |h| h.state_mut().open_variants()),
     ("bom", |h| h.state_mut().open_bom()),
     ("no_connect_check", |h| h.state_mut().run_erc()),
+    ("rating_rules", |h| {
+        let app = h.state_mut();
+        if let Some(source) = app.views.active.input(&app.session) {
+            app.begin_rating_rules(source);
+        }
+    }),
+    ("waive_erc_finding", |h| {
+        let app = h.state_mut();
+        app.run(pcbcraft_engine::erc::RUN, &json!({}));
+        if let (Some(source), Some((report, _))) = (app.views.active.input(&app.session), app.session.erc_report()) {
+            let finding = pcbcraft_engine::erc::waivers::FindingId { key: "unconnected_pin/component-1/1".into(), sheet: None };
+            let draft = crate::erc_waivers::Draft::new(source, &report, finding, "R1 pin 1 · Unconnected pin".into());
+            app.dialog = crate::Dialog::WaiveErc(Box::new(draft));
+        }
+    }),
     ("sheet", |h| {
         let app = h.state_mut();
         app.begin_sheet_edit(app.views.active.id(), pcbcraft_engine::sheets::CREATE_SHEET, None);
@@ -367,12 +635,18 @@ const DISMISS_OPENERS: &[(&str, Opener)] = &[
     ("text", |h| h.state_mut().begin_text()),
     ("net_label", |h| h.state_mut().begin_net_label(pcbcraft_engine::net_labels::Style::Local)),
     ("kicad_import", |h| h.state_mut().dialog = crate::Dialog::KiCadImport(crate::kicad_import_ui::Status::Failed("Unreadable file".into()))),
+    ("easyeda_import", |h| h.state_mut().dialog = crate::Dialog::EasyEDAImport(crate::easyeda_import_ui::Status::Failed("Unreadable file".into()))),
     ("rules", |h| h.state_mut().begin_rules()),
     ("board_rules", |h| h.state_mut().begin_board_rules()),
     ("differential_pairs", |h| {
         let app = h.state_mut();
         let source = app.views.active.input(&app.session).unwrap();
         app.begin_pairs_from(source).unwrap();
+    }),
+    ("matching_groups", |h| {
+        let app = h.state_mut();
+        let source = app.views.active.input(&app.session).unwrap();
+        app.begin_matching_groups_from(source).unwrap();
     }),
     ("annotate", |h| {
         let app = h.state_mut();
@@ -381,6 +655,10 @@ const DISMISS_OPENERS: &[(&str, Opener)] = &[
     ("board_update", |h| {
         let app = h.state_mut();
         app.begin_board_update(app.views.active.id()).unwrap();
+    }),
+    ("board_renumber", |h| {
+        let app = h.state_mut();
+        app.begin_board_renumber(app.views.active.id()).unwrap();
     }),
     // Last: Board setup opens from the PCB workspace, so this leaves the view on the board.
     ("board_setup", |h| {
@@ -430,6 +708,12 @@ fn each_opened_dialog_reports_a_unique_dismiss_target_that_closes_it_without_edi
         assert_eq!(named, 1, "{kind}: {handles}");
         let before = document_state(&h);
         click_handle(&mut h, &dismiss);
+        // Both forms open from the ERC dialog and go back to it.
+        if matches!(*kind, "rating_rules" | "waive_erc_finding") {
+            assert_eq!(inspected_dialog(&h)["kind"], "no_connect_check");
+            h.state_mut().dialog = crate::Dialog::None;
+            h.run();
+        }
         assert!(inspected_dialog(&h).is_null(), "{kind} stayed open: {}", inspected_dialog(&h));
         assert_eq!(document_state(&h), before, "{kind}");
     }
@@ -1319,7 +1603,10 @@ fn named_input_moves_a_sheet_pin_by_its_menu_and_by_a_drag() {
     let handles = command(&mut h, "ui.handles", json!({"window":0,"prefix":scope})).unwrap();
     let handles = handles["handles"].as_array().unwrap();
     assert!(handles.iter().any(|target| target["name"] == format!("{scope}Move") && target["enabled"] == true), "{handles:?}");
-    assert!(handles.iter().all(|target| target["name"] == format!("{scope}Move")), "a sheet pin offers Move only: {handles:?}");
+    // A pin on the right edge offers Move and the mirror that moves it, X (#2124).
+    let names = [format!("{scope}Move"), format!("{scope}Mirror X")];
+    assert!(handles.iter().any(|target| target["name"] == names[1] && target["enabled"] == true), "{handles:?}");
+    assert!(handles.iter().all(|target| names.iter().any(|name| target["name"] == *name)), "a right-edge pin offers Move and Mirror X: {handles:?}");
     let revision = h.state().session.revision();
     click_handle(&mut h, &format!("{scope}Move"));
     let to = at(&mut h, 16 * G, 8 * G);
@@ -1337,6 +1624,19 @@ fn named_input_moves_a_sheet_pin_by_its_menu_and_by_a_drag() {
     assert_eq!(project.endpoint_position(end), Some(Point { x_nm: 6 * G, y_nm: 0 }));
     assert_eq!(project.sheet_symbols()[0].at, Point { x_nm: 0, y_nm: 0 }, "the sheet stays");
     assert_eq!(h.state().session.revision(), revision + 2);
+
+    // On the top edge the menu offers Mirror Y, which moves the pin to the bottom edge.
+    let stub = at(&mut h, 6 * G, G / 2);
+    command(&mut h, "ui.click", json!({"window":0,"button":"right","target":stub})).unwrap();
+    assert_eq!(finish(&mut h)["state"], "completed");
+    h.run();
+    let handles = command(&mut h, "ui.handles", json!({"window":0,"prefix":scope})).unwrap();
+    let handles = handles["handles"].as_array().unwrap();
+    assert!(handles.iter().any(|target| target["name"] == format!("{scope}Mirror Y") && target["enabled"] == true), "{handles:?}");
+    assert!(!handles.iter().any(|target| target["name"] == format!("{scope}Mirror X")), "{handles:?}");
+    click_handle(&mut h, &format!("{scope}Mirror Y"));
+    assert_eq!(h.state().session.project().unwrap().endpoint_position(end), Some(Point { x_nm: 6 * G, y_nm: 10 * G }));
+    assert_eq!(h.state().session.revision(), revision + 3);
 }
 
 /// Wait for a named click's accepted UI pass before inspecting or sending more input.
@@ -1349,7 +1649,7 @@ fn click_handle(h: &mut Harness<'_, PcbApp>, handle: &str) {
 
 /// A DRC finding row is a live target scoped to its view. A named click selects and frames the
 /// reported track as a pointer click does, without editing the project; once an edit makes the
-/// result out of date the row stays listed but its target is disabled.
+/// result out of date the row and its target disappear.
 #[test]
 fn named_drc_finding_selects_and_frames_its_track() {
     use pcbcraft_engine::schematic::Point;
@@ -1411,8 +1711,7 @@ fn named_drc_finding_selects_and_frames_its_track() {
     h.state_mut().run(pcbcraft_engine::ADD_TRACKS, &json!({"layer":top,"width_nm":250_000,"points":moved,"expected_revision":revision}));
     h.run();
     let handles = command(&mut h, "ui.handles", json!({"window":0,"prefix":format!("board_drc:{view}:")})).unwrap();
-    assert!(handles["handles"].as_array().unwrap().iter().any(|target| target["name"] == handle && target["enabled"] == false), "{handles}");
-    assert!(command(&mut h, "ui.at", json!({"window":0,"handle":handle})).unwrap_err().contains("disabled"));
+    assert!(!handles["handles"].as_array().unwrap().iter().any(|target| target["name"] == handle), "{handles}");
 }
 
 /// Wait for the focused view's DRC card to finish its queued check through ordinary frames.
@@ -1431,8 +1730,9 @@ fn finish_card_check(h: &mut Harness<'_, PcbApp>) {
 /// live targets disabled at the ends; each page lists the same findings as `pcb.check_design`
 /// with that offset, with the engine's total. Row targets use the global finding position, so
 /// `finding:1000` on the second page focuses that finding. Enter on a focused page button pages
-/// like a click. An edit disables every paging and row target and a direct page request is
-/// refused, and nothing ever edits the project.
+/// like a click. An edit removes every paging and row target and a direct page request is
+/// refused, and nothing ever edits the project. Collapse preserves the scrolled selection;
+/// after filtering out warnings, Shift+F3 and F3 wrap across the remaining pages.
 #[test]
 fn named_drc_pages_list_every_finding_with_global_row_targets() {
     use pcbcraft_engine::{board::drc::MAX_LISTED, schematic::Point};
@@ -1511,6 +1811,23 @@ fn named_drc_pages_list_every_finding_with_global_row_targets() {
     assert_eq!(h.state().message, None);
     assert_eq!(h.state().views.active.board.tracks.selected, tracks);
 
+    h.key_press_modifiers(egui::Modifiers::SHIFT, egui::Key::F3);
+    h.run();
+    finish_card_check(&mut h);
+    assert_eq!(listed(&h).0, 0);
+    assert!(h.query_by_label(&format!("{MAX_LISTED} of {total}")).is_some());
+    let last_row = format!("{prefix}finding:{}", MAX_LISTED - 1);
+    assert_eq!(enabled(&mut h, &last_row), Some(true));
+    click_handle(&mut h, "board_drc:collapse");
+    click_handle(&mut h, "board_drc:collapse");
+    assert_eq!(enabled(&mut h, &last_row), Some(true), "reopening preserves the scrolled page");
+    assert_eq!(h.state().views.active.board.drc.focused(), Some(MAX_LISTED - 1));
+    h.key_press(egui::Key::F3);
+    h.run();
+    finish_card_check(&mut h);
+    assert_eq!(listed(&h).0, MAX_LISTED);
+    assert_eq!(h.state().views.active.board.tracks.selected, tracks);
+
     click_handle(&mut h, &previous);
     finish_card_check(&mut h);
     assert_eq!(listed(&h), (0, total, Some(MAX_LISTED), first["violations"].clone()));
@@ -1524,19 +1841,42 @@ fn named_drc_pages_list_every_finding_with_global_row_targets() {
     assert_eq!(listed(&h).0, MAX_LISTED, "Enter on the focused Next page button pages");
     assert_eq!(state(&h), before, "paging and focusing edit nothing");
 
+    // Exclude the missing-outline warning. Start over at the first match, then wrap
+    // backwards and forwards across the filtered pages without using a page button.
+    h.get_by_label("Finding filters").click();
+    h.run();
+    h.get_by_label("Error").click();
+    h.run();
+    h.get_by_label("Apply filters").click();
+    h.run();
+    finish_card_check(&mut h);
+    let filtered = h.state().session.check_design(&json!({"board":board,"severities":["error"]})).unwrap();
+    let matches = filtered["total"].as_u64().unwrap() as usize;
+    assert!(matches > MAX_LISTED && matches < total);
+    assert_eq!(listed(&h), (0, matches, Some(MAX_LISTED), filtered["violations"].clone()));
+    h.key_press_modifiers(egui::Modifiers::SHIFT, egui::Key::F3);
+    h.run();
+    finish_card_check(&mut h);
+    assert_eq!(listed(&h).0, MAX_LISTED);
+    assert!(h.query_by_label(&format!("{matches} of {matches}")).is_some());
+    h.key_press(egui::Key::F3);
+    h.run();
+    finish_card_check(&mut h);
+    assert_eq!(listed(&h).0, 0);
+    assert!(h.query_by_label(&format!("1 of {matches}")).is_some());
+
     let revision = h.state().session.revision();
     let ends = [Point { x_nm: 0, y_nm: 60_000_000 }, Point { x_nm: 5_000_000, y_nm: 60_000_000 }];
     h.state_mut().run(pcbcraft_engine::ADD_TRACKS, &json!({"layer":top,"width_nm":250_000,"points":ends,"expected_revision":revision}));
     h.run();
-    assert_eq!(enabled(&mut h, &previous), Some(false), "an out-of-date result cannot page");
-    assert_eq!(enabled(&mut h, &next), Some(false));
-    assert_eq!(enabled(&mut h, &format!("{prefix}finding:{MAX_LISTED}")), Some(false));
-    assert!(command(&mut h, "ui.at", json!({"window":0,"handle":previous})).unwrap_err().contains("disabled"));
+    assert_eq!(enabled(&mut h, &previous), None);
+    assert_eq!(enabled(&mut h, &next), None);
+    assert_eq!(enabled(&mut h, &format!("{prefix}finding:{MAX_LISTED}")), None);
     let edited = state(&h);
     h.state_mut().page_drc(Vec::new());
     assert_eq!(h.state().message.as_deref(), Some(crate::board_drc::OUT_OF_DATE));
     assert!(!h.state().views.active.board.drc.pending(), "a refused page queues no check");
-    assert_eq!(listed(&h).0, MAX_LISTED, "the displayed page stays");
+    assert!(h.state().views.active.board.drc.report().is_none());
     assert_eq!(state(&h), edited);
 }
 
@@ -1611,7 +1951,7 @@ fn named_drc_finding_honours_selection_filters_for_editing() {
         let before = h.state().session.inspect();
         click_handle(&mut h, &format!("board_drc:{view}:finding:{index}"));
         assert!(corners().all(|at| shown(&h, at)), "both outlines are framed");
-        let markers = h.state().views.active.board.drc.markers(Some(board));
+        let markers = h.state().views.active.board.drc.markers(Some(board), &h.state().session);
         assert_eq!(markers.iter().filter(|(_, focused)| *focused).count(), 1, "the finding stays highlighted");
         assert!(markers[index].1);
         let selected = h.state().views.active.board.drawing.selection();
@@ -1976,7 +2316,7 @@ fn named_board_actions_refill_zones() {
             click_handle(&mut h, "tab:Layout");
             if from_menu {
                 click_handle(&mut h, "toolbar:Route:menu");
-                assert!(command(&mut h, "ui.at", json!({"window":0,"handle":"toolbar:Route:menu:Tune"})).unwrap_err().contains("disabled"));
+                assert!(command(&mut h, "ui.at", json!({"window":0,"handle":"toolbar:Route:menu:Tune length"})).is_ok());
                 command(&mut h, "ui.key", json!({"window":0,"key":"Escape"})).unwrap();
                 assert_eq!(finish(&mut h)["state"], "completed");
                 h.run();
@@ -2134,6 +2474,94 @@ fn named_board_setup_stages_layers_and_materials_until_apply() {
         assert_eq!(h.state().session.revision(), revision + 1);
         h.state_mut().session.apply("edit.undo", &json!({})).unwrap();
         assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+    }
+}
+
+/// IPC-2581 stackup controls on Profiles publish stable live targets and obey disabled/discard state.
+#[test]
+fn named_board_setup_ipc2581_controls_publish_live_targets() {
+    use pcbcraft_engine::{
+        EXPORT_STACKUP_IPC2581, INITIALIZE_BOARD_SETUP, SET_BOARD_SETUP, board::materials::Material, persistence::encode_documents,
+    };
+
+    for (width, compact, theme) in [(1600., false, crate::ThemeChoice::Dark), (700., true, crate::ThemeChoice::Light)] {
+        let mut h = ready_board();
+        h.set_size(egui::vec2(width, 1050.));
+        h.state_mut().preferences.theme = theme;
+        {
+            let session = &mut h.state_mut().session;
+            session
+                .apply(INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"resolve_existing_footprints":true,"expected_revision":session.revision()}))
+                .unwrap();
+            let mut setup = json!(session.project().unwrap().board_setup().unwrap());
+            let material = Material::new("Synthetic laminate".into()).unwrap();
+            let reference = material.reference();
+            setup["materials"] = json!([material]);
+            for (index, stratum) in setup["stackup"]["strata"].as_array_mut().unwrap().iter_mut().enumerate() {
+                if index.is_multiple_of(2) {
+                    stratum["thickness_nm"] = json!(35_001);
+                    stratum["thickness_tolerance_nm"] = json!(100);
+                    stratum["role"] = json!("signal");
+                    stratum["base_copper"] = json!({"weight_milli_oz":1001});
+                } else {
+                    stratum["thickness_nm"] = json!(200_003);
+                    stratum["thickness_tolerance_nm"] = json!(1001);
+                    stratum["construction"] = json!({"kind":"core","material":reference});
+                }
+            }
+            setup["stackup"]["finished_thickness_nm"] = json!(270_005);
+            setup["stackup"]["finished_thickness_tolerance_nm"] = json!(100_001);
+            let rev = session.revision();
+            session.apply(SET_BOARD_SETUP, &json!({"setup":setup,"expected_revision":rev})).unwrap();
+        }
+        let xml = {
+            let session = &mut h.state_mut().session;
+            let exported =
+                session.execute(EXPORT_STACKUP_IPC2581, &json!({"timestamp":"2026-01-01T00:00:00Z","expected_revision":session.revision()})).unwrap();
+            exported["ipc2581"]["xml"].as_str().unwrap().to_owned()
+        };
+        let revision = h.state().session.revision();
+        let before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+        let view = h.state().views.active.id().0;
+        h.run();
+
+        click_handle(&mut h, &format!("board_layers:{view}:setup"));
+        if compact {
+            click_handle(&mut h, "board_setup:page");
+        }
+        click_handle(&mut h, "board_setup:page:profiles");
+
+        let handles = command(&mut h, "ui.handles", json!({"window":0,"prefix":"board_setup:profiles:ipc2581:"})).unwrap();
+        let names: Vec<_> = handles["handles"].as_array().unwrap().iter().filter_map(|row| row["name"].as_str()).collect();
+        for expected in ["name", "import", "export"] {
+            let handle = format!("board_setup:profiles:ipc2581:{expected}");
+            assert!(names.contains(&handle.as_str()), "{handles}");
+            assert!(command(&mut h, "ui.at", json!({"window":0,"handle":handle})).is_ok());
+        }
+        assert!(!names.contains(&"board_setup:profiles:ipc2581:discard"), "{handles}");
+
+        replace_named_text(&mut h, "board_setup:profiles:ipc2581:name", "stackup");
+        assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+
+        h.state_mut().deliver_ipc2581_import_for_test(xml);
+        h.run();
+        assert!(h.state().session.board_setup_preview().is_some());
+        assert!(command(&mut h, "ui.at", json!({"window":0,"handle":"board_setup:profiles:ipc2581:export"})).unwrap_err().contains("disabled"));
+
+        let discard = "board_setup:profiles:ipc2581:discard";
+        if command(&mut h, "ui.at", json!({"window":0,"handle":discard})).is_err() {
+            command(&mut h, "ui.scroll", json!({"window":0,"target":{"handle":"board_setup:profiles:ipc2581:name"},"delta_x":0,"delta_y":-640}))
+                .unwrap();
+            assert_eq!(finish(&mut h)["state"], "completed");
+            h.run();
+        }
+        click_handle(&mut h, discard);
+        assert!(h.state().session.board_setup_preview().is_none());
+        assert!(command(&mut h, "ui.at", json!({"window":0,"handle":discard})).is_err());
+        assert!(command(&mut h, "ui.at", json!({"window":0,"handle":"board_setup:profiles:ipc2581:export"})).is_ok());
+        assert_eq!(h.state().session.revision(), revision);
+        assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+        click_handle(&mut h, "button:Cancel");
     }
 }
 
@@ -2990,6 +3418,7 @@ fn named_definition_library_menu_reaches_pin_table_and_publish() {
 /// automation handles for its inputs, presets and close action.
 #[test]
 fn named_definition_library_menu_reaches_land_pattern_checker() {
+    use egui_kittest::kittest::NodeT as _;
     let mut h = ready();
     let ctx = h.ctx.clone();
     h.state_mut().run_window_command(&ctx, "app.library_new", &json!({"kind":"footprint"})).unwrap();
@@ -2997,6 +3426,14 @@ fn named_definition_library_menu_reaches_land_pattern_checker() {
     click_handle(&mut h, "menu:Library");
     click_handle(&mut h, "definition_library:land_pattern");
     assert!(matches!(h.state().dialog, crate::Dialog::LibraryLandPattern(_)));
+    // The first check runs on a worker and its report resizes the dialog; settle before naming targets.
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while h.get_by_label("Run check").accesskit_node().is_disabled() {
+        assert!(std::time::Instant::now() < until, "no checker reply");
+        std::thread::yield_now();
+        h.step();
+    }
+    h.run();
     let handles = command(&mut h, "ui.handles", json!({"window":0,"prefix":"land_pattern:"})).unwrap();
     let names: Vec<&str> = handles["handles"].as_array().unwrap().iter().filter_map(|row| row["name"].as_str()).collect();
     let close = names.iter().copied().find(|name| name.ends_with(":close")).expect("close handle");
@@ -3026,6 +3463,41 @@ fn named_pin_types_toggle_switches_the_labels() {
     assert_eq!(h.state().library_editors.shows_pin_types(document), Some(false));
     click_handle(&mut h, "toolbar:View:Pin types");
     assert_eq!(h.state().library_editors.shows_pin_types(document), Some(true));
+}
+
+/// Pin-table symbol generation publishes a named target that starts disabled and creates units on click.
+#[test]
+fn named_pin_table_generate_creates_symbol_units_and_reports_disabled_when_blocked() {
+    let mut h = ready();
+    let ctx = h.ctx.clone();
+    h.state_mut().run_window_command(&ctx, "app.library_new", &json!({"kind":"symbol"})).unwrap();
+    h.run();
+    let doc_id = h.state().library_editors.active.unwrap();
+    let revision_before = h.state().library_editors.document_revision(doc_id).unwrap();
+    click_handle(&mut h, "menu:Library");
+    click_handle(&mut h, "definition_library:pin_table");
+    let handles = command(&mut h, "ui.handles", json!({"window":0,"prefix":"pin_table:"})).unwrap();
+    let text = handles["handles"].as_array().unwrap().iter().filter_map(|row| row["name"].as_str()).find(|name| name.ends_with(":text")).unwrap();
+    let scope = text.strip_suffix(":text").unwrap();
+    let generate = format!("{scope}:generate");
+    assert!(command(&mut h, "ui.at", json!({"window":0,"handle":generate})).unwrap_err().contains("disabled"));
+    click_handle(&mut h, text);
+    for (idx, line) in ["Number,Name,Type,Unit,Side", "1,VCC,power_in,power,top", "2,SDA,bidirectional,io,left"].into_iter().enumerate() {
+        if idx > 0 {
+            command(&mut h, "ui.key", json!({"window":0,"key":"Enter"})).unwrap();
+            assert_eq!(finish(&mut h)["state"], "completed");
+        }
+        command(&mut h, "ui.text", json!({"window":0,"text":line})).unwrap();
+        assert_eq!(finish(&mut h)["state"], "completed");
+    }
+    h.run();
+    assert!(command(&mut h, "ui.at", json!({"window":0,"handle":generate})).is_ok());
+    click_handle(&mut h, &generate);
+    assert!(matches!(h.state().dialog, crate::Dialog::None));
+    assert_eq!(h.state().library_editors.document_revision(doc_id), Some(revision_before + 1));
+    let inspected = h.state().library_editors.inspect();
+    let doc = inspected["documents"].as_array().unwrap().iter().find(|row| row["document"].as_u64() == Some(doc_id)).unwrap();
+    assert_eq!(doc["state"]["item"]["unit_order"], json!(["power", "io"]));
 }
 
 /// The pin table's row menu opens from a named secondary click on a cell, and its named items
@@ -3154,6 +3626,85 @@ fn named_update_pcb_creates_board_and_can_close_review() {
     h.run();
     click_handle(&mut h, "board_update:primary");
     assert!(h.state().session.project().unwrap().board_target().is_some());
+    click_handle(&mut h, "board_update:close");
+    assert!(matches!(h.state().dialog, crate::Dialog::None));
+}
+
+/// Update PCB exposes selectable row checkboxes and disabled blocked choices by report-scoped handles.
+#[test]
+fn named_update_pcb_selective_choices_toggle_and_respect_blockers() {
+    let mut h = ready();
+    let package = h.state().session.project().unwrap().footprint_catalog().into_iter().find(|p| p.id == "resistor-0402").unwrap();
+    let assign = |h: &mut Harness<'_, PcbApp>, component: String| {
+        let revision = h.state().session.revision();
+        h.state_mut()
+            .session
+            .apply(
+                pcbcraft_engine::ASSIGN_FOOTPRINT,
+                &json!({"component":component,"library":package.library,"definition":package.id,"definition_revision":package.revision,"mapping":{"1":"1","2":"2"},"expected_revision":revision}),
+            )
+            .unwrap();
+    };
+    let r1 = h.state().session.project().unwrap().components().next().unwrap().id();
+    assign(&mut h, r1.clone());
+    let mut r2 = String::new();
+    for (x_nm, assigned) in [(10_000_000_i64, true), (20_000_000_i64, false)] {
+        let revision = h.state().session.revision();
+        h.state_mut().session.apply(pcbcraft_engine::PLACE_RESISTOR, &json!({"x_nm":x_nm,"y_nm":0,"expected_revision":revision})).unwrap();
+        if assigned {
+            r2 = h.state().session.project().unwrap().components().last().unwrap().id();
+            assign(&mut h, r2.clone());
+        }
+    }
+    let app = h.state_mut();
+    app.views.sync(&app.session);
+    h.run();
+
+    let view = h.state().views.active.id();
+    h.state_mut().begin_board_update(view).unwrap();
+    h.run();
+    click_handle(&mut h, "board_update:primary");
+
+    let handles = command(&mut h, "ui.handles", json!({"window":0,"prefix":"board_update:report:"})).unwrap();
+    let rows = handles["handles"].as_array().unwrap();
+    let enabled_choices: Vec<String> = rows
+        .iter()
+        .filter(|row| row["name"].as_str().is_some_and(|name| name.ends_with(":choice")) && row["enabled"] == true)
+        .filter_map(|row| row["name"].as_str().map(str::to_owned))
+        .collect();
+    let blocked_choices: Vec<String> = rows
+        .iter()
+        .filter(|row| row["name"].as_str().is_some_and(|name| name.ends_with(":choice")) && row["enabled"] == false)
+        .filter_map(|row| row["name"].as_str().map(str::to_owned))
+        .collect();
+    assert_eq!(enabled_choices.len(), 2, "{handles}");
+    assert!(blocked_choices.is_empty(), "{handles}");
+    let probe = |index: usize| enabled_choices[index].replace(":choice", ":probe");
+    click_handle(&mut h, &probe(0));
+    h.get_by_label_contains("R1   ·   ");
+    click_handle(&mut h, &probe(1));
+    h.get_by_label_contains("R2   ·   ");
+    assert!(h.query_by_label_contains("R1   ·   ").is_none());
+
+    click_handle(&mut h, &enabled_choices[1]);
+    click_handle(&mut h, "board_update:place_new");
+    click_handle(&mut h, "board_update:primary");
+
+    let assignments = h.state().session.project().unwrap().footprint_assignments();
+    let accepted: Vec<_> = assignments
+        .iter()
+        .filter(|a| a["placed"] == false && a["pending_update"] != true && a["pending_removal"] != true)
+        .filter_map(|a| a["component"].as_str())
+        .collect();
+    let pending: Vec<_> = assignments.iter().filter(|a| a["pending_update"] == true).filter_map(|a| a["component"].as_str()).collect();
+    assert_eq!(accepted, [r1.as_str()]);
+    assert_eq!(pending, [r2.as_str()]);
+
+    let applied_handles = command(&mut h, "ui.handles", json!({"window":0,"prefix":"board_update:report:"})).unwrap();
+    assert!(
+        applied_handles["handles"].as_array().unwrap().iter().all(|row| !row["name"].as_str().is_some_and(|name| name.ends_with(":choice"))),
+        "{applied_handles}"
+    );
     click_handle(&mut h, "board_update:close");
     assert!(matches!(h.state().dialog, crate::Dialog::None));
 }
@@ -3336,6 +3887,80 @@ fn named_via_protection_choice_sets_and_restores_the_board_default() {
         assert_eq!(h.state().session.revision(), revision + 3);
         h.state_mut().session.apply("edit.undo", &Value::Null).unwrap();
         assert_eq!(protection(&h), Some(ViaProtection::FilledCapped));
+    }
+}
+
+/// The Test point field of a selected via and pad sets and clears one purpose per undo step
+/// through named targets. Marking a pad keeps it selected and keeps its unapplied fields, and the
+/// field never widens the Properties panel.
+#[test]
+fn named_test_point_choices_edit_the_selected_via_and_pad() {
+    use pcbcraft_engine::{
+        ADD_VIA,
+        board::{
+            Pad,
+            correspondence::{PadTarget, Source},
+            test_points::{Flags, Sides},
+        },
+    };
+    for (width, theme) in [(1600., crate::ThemeChoice::Dark), (760., crate::ThemeChoice::Light)] {
+        let mut h = crate::tests::fill_harness();
+        h.set_size(egui::vec2(width, 1050.));
+        h.state_mut().preferences.theme = theme;
+        h.state_mut().browser.open = false;
+        let ctx = h.ctx.clone();
+        h.state_mut().live_control = Some(crate::live_control::LiveControl::start(&ctx).unwrap());
+        h.state_mut().automation.observing = true;
+        let session = &mut h.state_mut().session;
+        session.apply(ADD_VIA, &json!({"at":{"x_nm":2_540_000,"y_nm":20_000_000},"expected_revision":session.revision()})).unwrap();
+        let board = session.project().unwrap().boards().next().unwrap();
+        let (target, via) = (board.target, board.vias()[0].id);
+        let footprint = board.footprints().next().unwrap();
+        let (part, number) = (footprint.id.clone(), footprint.pads[0].number.clone());
+        let view = h.state().views.active.id();
+        h.state_mut().views.active.board.properties_collapsed = false;
+        h.state_mut().views.active.board.layers_collapsed = true;
+        h.state_mut().views.active.board.tracks.selected = [via].into();
+        h.run();
+        let via_marks = |h: &Harness<'_, PcbApp>| h.state().session.project().unwrap().boards().next().unwrap().vias()[0].test_points;
+        let scope = format!("test_point:{}:{via}", view.0);
+        let revision = h.state().session.revision();
+        click_handle(&mut h, &format!("{scope}:assembly"));
+        click_handle(&mut h, &format!("{scope}:assembly:bottom"));
+        assert_eq!(via_marks(&h), Flags { assembly: Some(Sides::Bottom), fabrication: None });
+        // The via has no protection value, so the solder mask covers it.
+        h.get_by_label("A marked side has no open copper.");
+        click_handle(&mut h, &format!("{scope}:fabrication"));
+        click_handle(&mut h, &format!("{scope}:fabrication:both"));
+        assert_eq!(via_marks(&h), Flags { assembly: Some(Sides::Bottom), fabrication: Some(Sides::Both) });
+        assert_eq!(h.state().session.revision(), revision + 2);
+        h.state_mut().run("edit.undo", &json!({}));
+        assert_eq!(via_marks(&h), Flags { assembly: Some(Sides::Bottom), fabrication: None });
+
+        h.state_mut().views.active.filters.pads = true;
+        let pad = Source::Pad(PadTarget { board: target, pad: Pad::parse(&part, &number).unwrap().on_board(target.board) });
+        h.state_mut().select_inspection(view, vec![pad], "replace").unwrap();
+        h.run();
+        let pad_mark = |h: &Harness<'_, PcbApp>| {
+            let board = h.state().session.project().unwrap().boards().next().unwrap();
+            board.pad_test_points(&part).and_then(|marks| marks.get(&number).copied())
+        };
+        let scope = format!("test_point:{}:{part}:{number}", view.0);
+        // The pad's own fields can leave the second choice below the card's visible body.
+        h.get_by_role_and_label(egui::accesskit::Role::ComboBox, "Test point, bare board").scroll_to_me();
+        h.run();
+        click_handle(&mut h, &format!("{scope}:fabrication"));
+        click_handle(&mut h, &format!("{scope}:fabrication:top"));
+        assert_eq!(pad_mark(&h), Some(Flags { assembly: None, fabrication: Some(Sides::Top) }));
+        assert_eq!(h.state().views.active.inspection, [pad], "the pad stays selected");
+        click_handle(&mut h, &format!("{scope}:fabrication"));
+        click_handle(&mut h, &format!("{scope}:fabrication:none"));
+        assert_eq!((pad_mark(&h), h.state().message.clone()), (None, None));
+        let handles = command(&mut h, "ui.handles", json!({"window":0,"prefix":format!("{scope}:")})).unwrap();
+        let limit = pcbcraft_chrome::workspace::panels::card_width(h.ctx.content_rect(), false);
+        for handle in handles["handles"].as_array().unwrap() {
+            assert!(handle["rect"][2].as_f64().unwrap() as f32 <= limit, "{handle}");
+        }
     }
 }
 
@@ -3791,6 +4416,81 @@ fn named_differential_pairs_create_and_remove_through_live_targets() {
     assert!(h.state().session.project().unwrap().differential_pairs().is_empty());
 }
 
+/// Differential pair suggestion review exposes stable named targets for opening, custom suffixes,
+/// paging, and returning to the pair form without changing revision or project state.
+#[test]
+fn named_differential_pair_review_through_live_targets() {
+    let mut h = ready();
+    let sheet = h.state().session.project().unwrap().sheet_target().id();
+    for (index, name) in
+        ["CLK_P", "CLK_N", "MISS_P", "S0.POS", "S1.POS", "S2.POS", "S3.POS", "S4.POS", "S5.POS", "S6.POS", "S7.POS", "S8.POS"].into_iter().enumerate()
+    {
+        let rev = h.state().session.revision();
+        h.state_mut().run(
+            pcbcraft_engine::net_labels::ADD,
+            &json!({"sheet":sheet,"name":name,"style":"local","x_nm":index * 2_540_000,"y_nm":25_400_000,"expected_revision":rev}),
+        );
+        assert!(h.state().message.is_none());
+        if index < 3 {
+            let label = h.state().session.project().unwrap().net_labels().last().unwrap().object_id();
+            let rev = h.state().session.revision();
+            h.state_mut().run(pcbcraft_engine::nets::PROMOTE, &json!({"sheet":sheet,"anchor":{"net_label":label},"expected_revision":rev}));
+            assert!(h.state().message.is_none());
+        }
+    }
+    h.run();
+    let before = h.state().session.snapshot().unwrap();
+    let revision = h.state().session.revision();
+    let view = h.state().views.active.id().0;
+    let scope = format!("differential_pairs:{view}");
+    let review_scope = format!("{scope}:review");
+    let wait_review = |h: &mut Harness<'_, PcbApp>| {
+        for _ in 0..128 {
+            if h.query_by_label("Building pair review list…").is_none() {
+                break;
+            }
+            h.step();
+        }
+        h.run();
+        assert!(h.query_by_label("Building pair review list…").is_none());
+    };
+
+    click_handle(&mut h, "tab:Analyze");
+    click_handle(&mut h, "toolbar:Electrical:Rules");
+    click_handle(&mut h, &format!("net_classes:{view}:pairs"));
+    let pair_targets = command(&mut h, "ui.handles", json!({"window":0,"prefix":format!("{scope}:")})).unwrap();
+    assert!(pair_targets["handles"].as_array().unwrap().iter().any(|row| row["name"] == review_scope && row["enabled"] == true));
+    click_handle(&mut h, &review_scope);
+
+    let review_targets = command(&mut h, "ui.handles", json!({"window":0,"prefix":format!("{review_scope}:")})).unwrap();
+    for suffix in ["back", "custom"] {
+        let handle = format!("{review_scope}:{suffix}");
+        assert!(review_targets["handles"].as_array().unwrap().iter().any(|row| row["name"] == handle && row["enabled"] == true), "{handle}");
+    }
+    click_handle(&mut h, "button:Build review list");
+    wait_review(&mut h);
+    h.get_by_label("Suggested pairs: 1 · Skipped nets: 1");
+
+    click_handle(&mut h, &format!("{review_scope}:custom"));
+    replace_named_text(&mut h, &format!("{review_scope}:positive_suffix"), ".POS");
+    replace_named_text(&mut h, &format!("{review_scope}:negative_suffix"), ".NEG");
+    click_handle(&mut h, "button:Build review list");
+    wait_review(&mut h);
+    h.get_by_label("Page 1 of 2");
+    assert!(command(&mut h, "ui.at", json!({"window":0,"handle":format!("{review_scope}:previous_page")})).unwrap_err().contains("disabled"));
+    click_handle(&mut h, &format!("{review_scope}:next_page"));
+    h.get_by_label("Page 2 of 2");
+    assert!(command(&mut h, "ui.at", json!({"window":0,"handle":format!("{review_scope}:next_page")})).unwrap_err().contains("disabled"));
+    click_handle(&mut h, &format!("{review_scope}:previous_page"));
+    h.get_by_label("Page 1 of 2");
+
+    click_handle(&mut h, &format!("{review_scope}:back"));
+    assert!(command(&mut h, "ui.at", json!({"window":0,"handle":review_scope})).is_ok());
+    click_handle(&mut h, "button:Cancel");
+    assert_eq!(h.state().session.revision(), revision);
+    assert!(std::sync::Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
+}
+
 /// The Item tab's Edit action is a named target; pressing it twice for the same published
 /// symbol shows the open document the second time instead of failing.
 #[test]
@@ -3845,6 +4545,7 @@ fn named_item_edit_switches_to_the_open_symbol_the_second_time() {
 #[test]
 fn named_fabrication_menu_keeps_saved_recipe_identities_distinct() {
     let mut h = ready_board();
+    h.state_mut().preferences.open_manufacturing_after_export = false;
     let revision = h.state().session.revision();
     h.state_mut()
         .run(pcbcraft_engine::INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"resolve_existing_footprints":true,"expected_revision":revision}));
@@ -3925,7 +4626,7 @@ fn named_fabrication_menu_keeps_saved_recipe_identities_distinct() {
 fn named_theme_cards_choose_a_theme_and_follow_cancel_and_apply() {
     pcbcraft_chrome::theme::install_themes();
     let mut h = ready();
-    h.state_mut().dialog = crate::Dialog::Preferences(crate::preferences::PreferencesWindow::new(h.state().preferences.clone()));
+    h.state_mut().dialog = crate::Dialog::Preferences(crate::preferences::PreferencesWindow::new(h.state().preferences.clone(), &h.state().keymap));
     h.run();
     let handles = command(&mut h, "ui.handles", json!({"window":0,"prefix":"preferences:theme"})).unwrap();
     let names: Vec<_> = handles["handles"].as_array().unwrap().iter().filter_map(|entry| entry["name"].as_str()).collect();
@@ -3961,7 +4662,7 @@ fn named_theme_cards_choose_a_theme_and_follow_cancel_and_apply() {
     assert_eq!(pcbcraft_chrome::Tokens::get(), plain);
 
     // A dark-based built-in theme, kept with Apply.
-    h.state_mut().dialog = crate::Dialog::Preferences(crate::preferences::PreferencesWindow::new(h.state().preferences.clone()));
+    h.state_mut().dialog = crate::Dialog::Preferences(crate::preferences::PreferencesWindow::new(h.state().preferences.clone(), &h.state().keymap));
     h.run();
     click_handle(&mut h, &dark_card);
     click_handle(&mut h, "preferences:apply");
@@ -4020,7 +4721,7 @@ fn canvas_schemes_repaint_the_board_from_mcp_and_their_cards() {
         }
         panic!("{name} never came into view");
     };
-    h.state_mut().dialog = crate::Dialog::Preferences(crate::preferences::PreferencesWindow::new(h.state().preferences.clone()));
+    h.state_mut().dialog = crate::Dialog::Preferences(crate::preferences::PreferencesWindow::new(h.state().preferences.clone(), &h.state().keymap));
     h.run();
     reveal(&mut h, "preferences:canvas_scheme:dark");
     let handles = command(&mut h, "ui.handles", json!({"window":0,"prefix":"preferences:canvas_scheme"})).unwrap();
@@ -4046,7 +4747,7 @@ fn canvas_schemes_repaint_the_board_from_mcp_and_their_cards() {
     assert_eq!(h.state().preferences.canvas_scheme_id(), "realistic");
     assert!(shows(&h, &realistic, &dark));
 
-    h.state_mut().dialog = crate::Dialog::Preferences(crate::preferences::PreferencesWindow::new(h.state().preferences.clone()));
+    h.state_mut().dialog = crate::Dialog::Preferences(crate::preferences::PreferencesWindow::new(h.state().preferences.clone(), &h.state().keymap));
     h.run();
     reveal(&mut h, "preferences:canvas_scheme:follow");
     click_handle(&mut h, "preferences:canvas_scheme:follow");
@@ -4134,6 +4835,139 @@ fn named_model_binding_is_chosen_aligned_and_cleared_through_ui_handles() {
     assert_eq!(binding(&h), None);
 }
 
+/// Terminal pin-map rows, Released pad choice options, and remap controls publish stable live
+/// targets under the part document's package scope while keeping row accessibility metadata.
+#[test]
+fn named_pin_map_terminal_rows_and_released_pad_controls_work_through_ui_handles() {
+    use pcbcraft_engine::library::parts::{Package, Reference};
+    let mut h = ready();
+    h.set_size(egui::vec2(1600.0, 1400.0));
+    let ctx = h.ctx.clone();
+    let symbol = h.state().session.libraries().latest_symbol("basic-components", "connector").unwrap();
+    let symbol = Reference { library: symbol.library.clone(), id: symbol.id.clone(), revision: symbol.revision() };
+    let id = h.state_mut().new_part_document(&ctx, Some(symbol)).unwrap();
+    let mut record = h.state().library_editors.parts[&id].session.record().clone();
+    let pcbcraft_engine::part_authoring::Record::Part(part) = &mut record else { panic!() };
+    part.packages.insert(
+        "header".into(),
+        Package {
+            model: None,
+            name: "Header".into(),
+            footprint: Reference { library: "basic-components".into(), id: "header-1x02-254".into(), revision: 3 },
+            mapping: std::collections::BTreeMap::from([("1".into(), vec!["1".into()]), ("2".into(), vec!["2".into()])]),
+            unconnected_pads: Vec::new(),
+        },
+    );
+    let revision = h.state().library_editors.parts[&id].session.revision();
+    h.state_mut().replace_part_document(id, revision, record).unwrap();
+    h.run();
+
+    let names = |h: &mut Harness<'_, PcbApp>, prefix: &str| -> Vec<String> {
+        let handles = command(h, "ui.handles", json!({"window":0,"prefix":prefix})).unwrap();
+        handles["handles"].as_array().unwrap().iter().filter_map(|row| row["name"].as_str().map(str::to_owned)).collect()
+    };
+
+    let pin_map = format!("part_document:{id}:package:header:pin_map");
+    let released = format!("{pin_map}:released");
+    click_handle(&mut h, &pin_map);
+    let shown = names(&mut h, &format!("{pin_map}:"));
+    for handle in [
+        format!("{pin_map}:terminal:1"),
+        format!("{pin_map}:terminal:2"),
+        format!("{pin_map}:terminal_id"),
+        format!("{pin_map}:old_pad"),
+        format!("{pin_map}:new_pad"),
+        released.clone(),
+        format!("{pin_map}:preview"),
+    ] {
+        assert!(shown.contains(&handle), "missing {handle} in {shown:?}");
+    }
+    h.get_by_label("Select terminal 1");
+    h.get_by_label("Select terminal 2");
+
+    click_handle(&mut h, &format!("{pin_map}:terminal:2"));
+    assert!(h.query_all_by_label("Pads for terminal 2: 2").next().is_some());
+    assert!(!h.state().library_editors.parts[&id].has_pending_pin_map());
+
+    click_handle(&mut h, &format!("{pin_map}:terminal:1"));
+    assert!(h.query_all_by_label("Pads for terminal 1: 1").next().is_some());
+    assert!(!h.state().library_editors.parts[&id].has_pending_pin_map());
+
+    click_handle(&mut h, &released);
+    let choices = names(&mut h, &format!("{released}:"));
+    for choice in [format!("{released}:swap"), format!("{released}:unconnected")] {
+        assert!(choices.contains(&choice), "missing {choice} in {choices:?}");
+    }
+    click_handle(&mut h, &format!("{released}:unconnected"));
+    assert!(h.state().library_editors.parts[&id].has_pending_pin_map());
+    assert!(names(&mut h, &format!("{pin_map}:")).contains(&format!("{pin_map}:cancel")));
+
+    click_handle(&mut h, &released);
+    click_handle(&mut h, &format!("{released}:swap"));
+    replace_named_text(&mut h, &format!("{pin_map}:new_pad"), "2");
+    click_handle(&mut h, &format!("{pin_map}:preview"));
+    assert!(h.state().library_editors.parts[&id].pin_map_review().is_some());
+    assert!(h.query_all_by_label("Terminal 1: 1 → 2").next().is_some());
+    assert!(names(&mut h, &format!("{pin_map}:")).contains(&format!("{pin_map}:apply")));
+
+    click_handle(&mut h, &format!("{pin_map}:apply"));
+    assert!(!h.state().library_editors.parts[&id].has_pending_pin_map());
+    let pcbcraft_engine::part_authoring::Record::Part(part) = h.state().library_editors.parts[&id].session.record() else { panic!() };
+    assert_eq!(part.packages["header"].mapping["1"], ["2"]);
+    assert_eq!(part.packages["header"].mapping["2"], ["1"]);
+
+    click_handle(&mut h, &released);
+    click_handle(&mut h, &format!("{released}:unconnected"));
+    assert!(h.state().library_editors.parts[&id].has_pending_pin_map());
+    click_handle(&mut h, &format!("{pin_map}:cancel"));
+    assert!(!h.state().library_editors.parts[&id].has_pending_pin_map());
+}
+
+/// Each pad's terminal menu in the part editor is a live target, and so is each of its choices,
+/// keyed by terminal ID or `unassigned` and `unconnected`; a named pick edits the mapping.
+#[test]
+fn named_pad_terminal_menu_and_choices_work_through_ui_handles() {
+    use pcbcraft_engine::library::parts::{Package, Reference};
+    let mut h = ready();
+    h.set_size(egui::vec2(1600.0, 1400.0));
+    let ctx = h.ctx.clone();
+    let symbol = h.state().session.libraries().latest_symbol("basic-components", "connector").unwrap();
+    let symbol = Reference { library: symbol.library.clone(), id: symbol.id.clone(), revision: symbol.revision() };
+    let id = h.state_mut().new_part_document(&ctx, Some(symbol)).unwrap();
+    let mut record = h.state().library_editors.parts[&id].session.record().clone();
+    let pcbcraft_engine::part_authoring::Record::Part(part) = &mut record else { panic!() };
+    part.packages.insert(
+        "header".into(),
+        Package {
+            model: None,
+            name: "Header".into(),
+            footprint: Reference { library: "basic-components".into(), id: "header-1x02-254".into(), revision: 3 },
+            mapping: std::collections::BTreeMap::from([("1".into(), vec!["1".into()]), ("2".into(), vec!["2".into()])]),
+            unconnected_pads: Vec::new(),
+        },
+    );
+    let revision = h.state().library_editors.parts[&id].session.revision();
+    h.state_mut().replace_part_document(id, revision, record).unwrap();
+    h.run();
+    let names = |h: &mut Harness<'_, PcbApp>, prefix: &str| -> Vec<String> {
+        let handles = command(h, "ui.handles", json!({"window":0,"prefix":prefix})).unwrap();
+        handles["handles"].as_array().unwrap().iter().filter_map(|row| row["name"].as_str().map(str::to_owned)).collect()
+    };
+
+    let pad = format!("part_document:{id}:package:header:pad:1");
+    assert!(names(&mut h, &pad).contains(&pad), "missing {pad}");
+    click_handle(&mut h, &pad);
+    let options = names(&mut h, &format!("{pad}:option:"));
+    for key in ["unassigned", "unconnected", "1", "2"] {
+        let handle = format!("{pad}:option:{key}");
+        assert!(options.contains(&handle), "missing {handle} in {options:?}");
+    }
+    click_handle(&mut h, &format!("{pad}:option:unconnected"));
+    let pcbcraft_engine::part_authoring::Record::Part(part) = h.state().library_editors.parts[&id].session.record() else { panic!() };
+    assert_eq!(part.packages["header"].unconnected_pads, ["1"]);
+    assert!(!part.packages["header"].mapping.contains_key("1"));
+}
+
 /// Route › Pair is a live target: the Route menu row arms the tool, its width and gap are named
 /// ribbon fields that take typed values, the pair canvas menu names its Finish and Switch layer
 /// rows, and its Cancel disarms the tool without editing the project.
@@ -4174,6 +5008,50 @@ fn named_route_pair_tool_and_its_size_fields() {
     assert!(command(&mut h, "ui.at", json!({"window":0,"handle":switch_layer})).unwrap_err().contains("disabled"));
     click_handle(&mut h, &format!("canvas_menu:{view}:route_pair:Cancel"));
     assert!(!h.state().views.active.board.tracks.pair.tool);
+    assert_eq!(h.state().session.revision(), revision);
+}
+
+/// Route › Tune length is a live menu target. Its spacing field and bump-side choice take the
+/// place of the track and via sizes and are live targets, as are its canvas menu rows; the
+/// options change the tool without editing the project, and Cancel leaves the tool.
+#[test]
+fn named_tune_tool_and_its_options() {
+    let mut h = crate::tests::fill_harness();
+    h.set_size(egui::vec2(1600., 850.));
+    let ctx = h.ctx.clone();
+    h.state_mut().live_control = Some(crate::live_control::LiveControl::start(&ctx).unwrap());
+    h.state_mut().automation.observing = true;
+    h.run();
+    click_handle(&mut h, "tab:Layout");
+    let view = h.state().views.active.id().0;
+    let revision = h.state().session.revision();
+    click_handle(&mut h, "toolbar:Route:menu");
+    click_handle(&mut h, "toolbar:Route:menu:Tune length");
+    assert!(h.state().views.active.board.tracks.tune.tool);
+
+    let prefix = format!("routing_size:{view}:tune_");
+    let handles = command(&mut h, "ui.handles", json!({"window":0,"prefix":prefix})).unwrap();
+    let names: Vec<_> = handles["handles"].as_array().unwrap().iter().filter_map(|target| target["name"].as_str()).collect();
+    for field in ["spacing", "sides"] {
+        assert!(names.contains(&format!("{prefix}{field}").as_str()), "{handles}");
+    }
+    replace_named_text(&mut h, &format!("{prefix}spacing"), "0.3 mm");
+    command(&mut h, "ui.key", json!({"window":0,"key":"Enter"})).unwrap();
+    assert_eq!(finish(&mut h)["state"], "completed");
+    h.run();
+    assert_eq!(h.state().views.active.board.tracks.tune.spacing_nm, Some(300_000));
+    click_handle(&mut h, &format!("{prefix}sides"));
+    click_handle(&mut h, &format!("{prefix}sides:both"));
+    assert!(h.state().views.active.board.tracks.tune.both_sides);
+
+    command(&mut h, "ui.click", json!({"window":0,"button":"right","target":{"handle":format!("canvas:{view}")}})).unwrap();
+    assert_eq!(finish(&mut h)["state"], "completed");
+    h.run();
+    // Without a track in several matching groups there is no other group to switch to.
+    let next = format!("canvas_menu:{view}:route_tune:Next matching group");
+    assert!(command(&mut h, "ui.at", json!({"window":0,"handle":next})).unwrap_err().contains("disabled"));
+    click_handle(&mut h, &format!("canvas_menu:{view}:route_tune:Cancel"));
+    assert!(!h.state().views.active.board.tracks.tune.tool);
     assert_eq!(h.state().session.revision(), revision);
 }
 
@@ -4259,4 +5137,342 @@ pub(crate) fn exercise_diagnostic_controls(h: &mut Harness<'_, PcbApp>) {
     h.run();
     assert!(listed["handles"].as_array().unwrap().iter().any(|t| t["name"] == format!("{PREFIX}:clear") && t["enabled"] == false));
     click_handle(h, &format!("{PREFIX}:review"));
+}
+
+/// Pour Inspector exposes its shared panel header (`panel:Pour Inspector:collapse`) and
+/// view-scoped named automation handles (row targets and close) that support live discovery, collapse (keeping the collapse/expand
+/// header target live while collapsed), expansion, row selection with canvas highlighting, and
+/// close purely through named UI input without mutating the board.
+#[test]
+fn named_pour_inspector_discovery_collapse_expand_select_and_close() {
+    use crate::board_panels::pour_inspector::{
+        PourKey,
+        tests::{painted_pour_highlights, two_pour_three_piece_fixture},
+    };
+    use pcbcraft_engine::persistence::encode_documents;
+
+    let (mut h, top, zone_a, zone_b) = two_pour_three_piece_fixture();
+    let ctx = h.ctx.clone();
+    h.state_mut().live_control = Some(crate::live_control::LiveControl::start(&ctx).unwrap());
+    h.state_mut().automation.observing = true;
+    h.run();
+
+    let revision = h.state().session.revision();
+    let undo_before = h.state().session.available("edit.undo");
+    let dirty_before = h.state().files.dirty(&h.state().session);
+    let docs_before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+
+    // Open Pour Inspector via named ribbon input (View -> Panels -> Pours).
+    click_handle(&mut h, "tab:View");
+    if command(&mut h, "ui.at", json!({"window":0,"handle":"toolbar:Panels:Pours"})).is_ok() {
+        click_handle(&mut h, "toolbar:Panels:Pours");
+    } else {
+        click_handle(&mut h, "toolbar:Panels:menu");
+        assert!(command(&mut h, "ui.at", json!({"window":0,"handle":"toolbar:Panels:menu:Pours"})).is_ok());
+        click_handle(&mut h, "toolbar:Panels:menu:Pours");
+    }
+    assert!(h.state().views.active.board.pour_inspector.open);
+    assert!(!h.state().views.active.board.pour_inspector.collapsed);
+
+    let view = h.state().views.active.id().0;
+    let prefix = format!("pour_inspector:{view}:");
+    // The shared panel header owns collapse, like the other side cards.
+    let collapse = "panel:Pour Inspector:collapse".to_owned();
+    let overview = format!("{prefix}overview");
+    let row_a = format!("{prefix}row:{zone_a}:{top}");
+    let row_b = format!("{prefix}row:{zone_b}:{top}");
+    let close = format!("{prefix}close");
+
+    let list_handles = |h: &mut Harness<'_, PcbApp>| -> Vec<(String, bool)> {
+        let mut handles = Vec::new();
+        for prefix in [prefix.as_str(), "panel:Pour Inspector:"] {
+            let out = command(h, "ui.handles", json!({"window":0,"prefix":prefix})).unwrap();
+            handles.extend(
+                out["handles"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|entry| (entry["name"].as_str().unwrap().to_owned(), entry["enabled"].as_bool().unwrap())),
+            );
+        }
+        handles
+    };
+
+    // The overview is visible, but cannot center until a row is selected.
+    let expanded = list_handles(&mut h);
+    assert!(expanded.contains(&(overview.clone(), false)));
+    for handle in [&collapse, &row_a, &row_b, &close] {
+        assert!(expanded.iter().any(|(name, enabled)| name == handle && *enabled), "expected live enabled {handle} in {expanded:?}");
+        assert!(command(&mut h, "ui.at", json!({"window":0,"handle":handle})).is_ok(), "{handle}");
+    }
+
+    // Collapse via named header handle: header target stays live while collapsed, body hides.
+    click_handle(&mut h, &format!("{prefix}collapse"));
+    assert!(h.state().views.active.board.pour_inspector.collapsed);
+    let collapsed = list_handles(&mut h);
+    assert!(
+        collapsed.iter().any(|(name, enabled)| name == &collapse && *enabled),
+        "collapse/expand header target must stay live while collapsed: {collapsed:?}"
+    );
+    assert!(command(&mut h, "ui.at", json!({"window":0,"handle":collapse})).is_ok());
+    for hidden in [&overview, &row_a, &row_b, &close] {
+        assert!(!collapsed.iter().any(|(name, _)| name == hidden), "{hidden} should be folded while collapsed");
+        assert!(command(&mut h, "ui.at", json!({"window":0,"handle":hidden})).is_err(), "{hidden} should not resolve while collapsed");
+    }
+
+    // Expand via the same live named header handle: body targets return.
+    click_handle(&mut h, &collapse);
+    assert!(!h.state().views.active.board.pour_inspector.collapsed);
+    let reopened = list_handles(&mut h);
+    assert!(reopened.contains(&(overview.clone(), false)));
+    for handle in [&collapse, &row_a, &row_b, &close] {
+        assert!(reopened.iter().any(|(name, enabled)| name == handle && *enabled), "expected {handle} after expand: {reopened:?}");
+    }
+
+    // Select each pour by named row handle and verify canvas highlight moves cleanly.
+    click_handle(&mut h, &row_a);
+    assert_eq!(h.state().views.active.board.pour_inspector.active_highlight(), Some(PourKey { zone: zone_a, layer: top }));
+    let highlights_a = painted_pour_highlights(&h);
+    assert_eq!(highlights_a.len(), 1);
+
+    click_handle(&mut h, &row_b);
+    assert_eq!(h.state().views.active.board.pour_inspector.active_highlight(), Some(PourKey { zone: zone_b, layer: top }));
+    let highlights_b = painted_pour_highlights(&h);
+    assert_eq!(highlights_b.len(), 1);
+    assert!(highlights_b[0].center().x > highlights_a[0].center().x);
+
+    assert!(list_handles(&mut h).contains(&(overview.clone(), true)));
+    let zoom = h.state().views.active.camera.zoom();
+    click_handle(&mut h, &overview);
+    let center = h.state().views.active.camera.center();
+    assert!(center.x_nm.abs_diff(31_000_000) < 100 && center.y_nm.abs_diff(10_000_000) < 100, "{center:?}");
+    assert_eq!(h.state().views.active.camera.zoom(), zoom);
+
+    // Close by named handle: closes panel, clears canvas highlight, removes all panel handles.
+    click_handle(&mut h, &close);
+    assert!(!h.state().views.active.board.pour_inspector.open);
+    assert_eq!(h.state().views.active.board.pour_inspector.active_highlight(), None);
+    assert!(painted_pour_highlights(&h).is_empty());
+    assert!(list_handles(&mut h).is_empty());
+    assert!(command(&mut h, "ui.at", json!({"window":0,"handle":collapse})).is_err());
+
+    // Board document, revision, undo history and dirty state remain completely untouched.
+    assert_eq!(h.state().session.revision(), revision);
+    assert_eq!(h.state().session.available("edit.undo"), undo_before);
+    assert_eq!(h.state().files.dirty(&h.state().session), dirty_before);
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), docs_before);
+}
+
+/// The 3D workspace's Models panel starts hidden. **Check models** in the ribbon opens it and
+/// checks the board on the background queue; the panel lists each footprint without a usable
+/// body, marks the result stale after an edit, and collapses through the window command. Close
+/// gives the space back to the canvas, and the ribbon reopens it with the last result without
+/// checking again.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn models_panel_opens_from_the_ribbon_checks_and_closes() {
+    let mut h = crate::tests::harness();
+    h.set_size(egui::vec2(1600.0, 1000.0));
+    crate::tests::resistor_with_board_at_origin(&mut h);
+    let ctx = h.ctx.clone();
+    {
+        let app = h.state_mut();
+        let symbol = app.session.project().unwrap().symbols()[0].id();
+        let params = json!({"symbol":symbol,"definition":"header-1x02-254","mapping":{"1":"1","2":"2"},"x_nm":0,"y_nm":0,"expected_revision":app.session.revision()});
+        app.session.apply(pcbcraft_engine::PLACE_FOOTPRINT, &params).unwrap();
+        app.place_render(&ctx, pcbcraft_chrome::workspace::Placement::Beside).unwrap();
+        app.live_control = Some(crate::live_control::LiveControl::start(&ctx).unwrap());
+        app.automation.observing = true;
+    }
+    h.run();
+    let check = pcbcraft_chrome::render_workspace::CHECK_MODELS_HANDLE;
+    let ribbon = "toolbar:Models:Check models";
+    let open =
+        |h: &Harness<'_, PcbApp>| h.state().inspect_render_state(h.state().views.active.render.as_ref().unwrap())["models_open"] == json!(true);
+    let listed = |h: &mut Harness<'_, PcbApp>, handle: &str| command(h, "ui.at", json!({"window":0,"handle":handle})).is_ok();
+    assert!(!open(&h), "the panel should start hidden");
+    assert!(!listed(&mut h, check));
+    assert!(listed(&mut h, ribbon), "the ribbon does not offer Check models");
+
+    click_handle(&mut h, ribbon);
+    assert!(open(&h));
+    for _ in 0..200 {
+        if h.query_by_label("R1  unbound").is_some() {
+            break;
+        }
+        tick(&mut h);
+    }
+    assert!(h.query_by_label("R1  unbound").is_some(), "the check did not list the footprint");
+    assert!(h.query_by_label_contains("Check again").is_some());
+    assert!(listed(&mut h, check));
+    assert!(h.query_by_label_contains("changed since").is_none());
+
+    let app = h.state_mut();
+    app.session
+        .apply(pcbcraft_engine::PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":10_000_000,"y_nm":0,"expected_revision":app.session.revision()}))
+        .unwrap();
+    h.run();
+    assert!(h.query_by_label_contains("changed since").is_some(), "an edit did not mark the result stale");
+
+    let view = h.state().views.active.id().0;
+    h.state_mut().run_window_command(&ctx, "view.set_render_card", &json!({"view":view,"card":"models","collapsed":true})).unwrap();
+    h.run();
+    assert!(h.query_by_label_contains("Check again").is_none(), "the collapsed panel still shows its body");
+
+    click_handle(&mut h, "panel:Models:close");
+    assert!(!open(&h), "Close did not hide the panel");
+    assert!(!listed(&mut h, check));
+    assert!(!listed(&mut h, "panel:Models:close"));
+
+    click_handle(&mut h, ribbon);
+    assert!(open(&h), "the ribbon did not reopen the panel");
+    // Reopening shows the kept result at once, still marked stale, without starting a check.
+    assert!(h.query_by_label("R1  unbound").is_some(), "the reopened panel lost its result");
+    assert!(h.query_by_label_contains("changed since").is_some());
+    assert!(h.query_by_label_contains("models read").is_none(), "reopening started another check");
+    assert!(h.query_by_label_contains("Check again").is_some());
+}
+
+/// The routing modifier pickers in Preferences → PCB Editor and the post-placement shortcut key
+/// picker + Reset button in Preferences → Shortcuts publish live MCP targets for the selectors
+/// and their options, keeping colliding modifier options disabled.
+#[test]
+fn routing_modifier_and_post_placement_shortcut_pickers_are_named_live_targets() {
+    use crate::preferences::{CustomShortcut, PreferencesWindow, RouteClickModifier, ShortcutKey};
+
+    let mut h = ready_board();
+    h.set_size(egui::vec2(1400.0, 1000.0));
+
+    // 1. Preferences → PCB Editor: select both routing click modifiers by live named handles.
+    h.state_mut().dialog = crate::Dialog::Preferences(PreferencesWindow::at_pcb_editor(h.state().preferences.clone()));
+    h.run();
+    let routing_handles = command(&mut h, "ui.handles", json!({"window":0,"prefix":"preferences:routing:"})).unwrap();
+    let routing_names: Vec<_> =
+        routing_handles["handles"].as_array().unwrap().iter().filter_map(|e| e["name"].as_str().map(str::to_string)).collect();
+    assert!(routing_names.contains(&"preferences:routing:continue_past_contact_modifier".to_string()), "{routing_names:?}");
+    assert!(routing_names.contains(&"preferences:routing:remove_loops_modifier".to_string()), "{routing_names:?}");
+
+    click_handle(&mut h, "preferences:routing:continue_past_contact_modifier");
+    let continue_opts = command(&mut h, "ui.handles", json!({"window":0,"prefix":"preferences:routing:continue_past_contact_modifier:"})).unwrap();
+    let continue_list: Vec<_> = continue_opts["handles"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|e| Some((e["name"].as_str()?.to_string(), e["enabled"].as_bool()?)))
+        .collect();
+    assert!(continue_list.contains(&("preferences:routing:continue_past_contact_modifier:ctrl_alt".into(), true)), "{continue_list:?}");
+    assert!(
+        continue_list.contains(&("preferences:routing:continue_past_contact_modifier:alt_shift".into(), false)),
+        "colliding loop-removal modifier must be published as disabled: {continue_list:?}"
+    );
+    click_handle(&mut h, "preferences:routing:continue_past_contact_modifier:ctrl_alt");
+
+    click_handle(&mut h, "preferences:routing:remove_loops_modifier");
+    let loop_opts = command(&mut h, "ui.handles", json!({"window":0,"prefix":"preferences:routing:remove_loops_modifier:"})).unwrap();
+    let loop_list: Vec<_> =
+        loop_opts["handles"].as_array().unwrap().iter().filter_map(|e| Some((e["name"].as_str()?.to_string(), e["enabled"].as_bool()?))).collect();
+    assert!(loop_list.contains(&("preferences:routing:remove_loops_modifier:alt".into(), true)), "{loop_list:?}");
+    assert!(
+        loop_list.contains(&("preferences:routing:remove_loops_modifier:ctrl_alt".into(), false)),
+        "newly chosen continue-past-contact modifier must now be disabled here: {loop_list:?}"
+    );
+    click_handle(&mut h, "preferences:routing:remove_loops_modifier:alt");
+    click_handle(&mut h, "preferences:ok");
+    assert_eq!(h.state().preferences.routing.continue_past_contact_modifier, RouteClickModifier::CtrlAlt);
+    assert_eq!(h.state().preferences.routing.remove_loops_modifier, RouteClickModifier::Alt);
+
+    // 2. Preferences → Shortcuts: change the post-placement shortcut key via live targets, then Reset.
+    h.state_mut().dialog = crate::Dialog::Preferences(PreferencesWindow::at_shortcuts(h.state().preferences.clone(), &h.state().keymap));
+    h.run();
+    let reveal_shortcuts = |h: &mut Harness<'_, PcbApp>, handle: &str| {
+        if command(h, "ui.at", json!({"window":0,"handle":handle})).is_ok() {
+            return;
+        }
+        for _ in 0..30 {
+            if command(h, "ui.at", json!({"window":0,"handle":handle})).is_ok() {
+                return;
+            }
+            command(h, "ui.scroll", json!({"window":0,"target":{"x":780.0,"y":500.0},"delta_x":0,"delta_y":-180})).unwrap();
+            assert_eq!(finish(h)["state"], "completed");
+            h.run();
+        }
+        panic!("{handle} never came into view");
+    };
+    reveal_shortcuts(&mut h, "preferences:shortcuts:remove_loops_key");
+    assert!(command(&mut h, "ui.at", json!({"window":0,"handle":"preferences:shortcuts:remove_loops_reset"})).is_ok());
+    click_handle(&mut h, "preferences:shortcuts:remove_loops_key");
+    click_handle(&mut h, "preferences:shortcuts:remove_loops_key:g");
+    click_handle(&mut h, "preferences:ok");
+    assert_eq!(h.state().preferences.routing.post_placement_shortcut.key, ShortcutKey::G);
+
+    // Reopen Shortcuts and click Reset by named target.
+    h.state_mut().dialog = crate::Dialog::Preferences(PreferencesWindow::at_shortcuts(h.state().preferences.clone(), &h.state().keymap));
+    h.run();
+    reveal_shortcuts(&mut h, "preferences:shortcuts:remove_loops_reset");
+    click_handle(&mut h, "preferences:shortcuts:remove_loops_reset");
+    click_handle(&mut h, "preferences:ok");
+    assert_eq!(h.state().preferences.routing.post_placement_shortcut, CustomShortcut::default());
+}
+
+/// The ERC dialog's lone global label selector is a live target: named input opens it, picks a
+/// severity and reruns through `erc_report:run_again`, and the new report carries that severity
+/// and a navigable lone-label row without editing the project.
+#[test]
+fn named_erc_lone_label_severity_selector_reruns_with_the_chosen_level() {
+    use pcbcraft_engine::{erc, net_labels};
+
+    let mut h = ready();
+    let sheet = h.state().session.project().unwrap().sheet_target().id();
+    let revision = h.state().session.revision();
+    h.state_mut()
+        .session
+        .apply(
+            net_labels::ADD,
+            &json!({"sheet":sheet,"name":"SPARE","style":"global","x_nm":20_320_000,"y_nm":20_320_000,"expected_revision":revision}),
+        )
+        .unwrap();
+    h.run();
+    let rev = h.state().session.revision();
+    let snapshot = h.state().session.snapshot().unwrap();
+
+    click_handle(&mut h, "tab:Analyze");
+    click_handle(&mut h, "toolbar:Electrical:ERC");
+    assert!(matches!(h.state().dialog, crate::Dialog::NoConnects(_)));
+    let ignored = h.state().session.erc_report().unwrap().0;
+    assert_eq!(ignored.severities.lone_global_label, erc::Severity::Ignore);
+    assert!(ignored.label_names().is_none_or(|report| report.findings.is_empty()));
+    assert!(command(&mut h, "ui.at", json!({"window":0,"handle":format!("erc_report:report:{rev}:label:0:show")})).is_err());
+
+    let handles = command(&mut h, "ui.handles", json!({"window":0,"prefix":"erc_report:lone_global_label"})).unwrap();
+    assert!(
+        handles["handles"].as_array().unwrap().iter().any(|target| target["name"] == "erc_report:lone_global_label" && target["enabled"] == true),
+        "{handles}"
+    );
+    click_handle(&mut h, "erc_report:lone_global_label");
+    let choices = command(&mut h, "ui.handles", json!({"window":0,"prefix":"erc_report:lone_global_label:"})).unwrap();
+    let names: Vec<&str> = choices["handles"].as_array().unwrap().iter().filter_map(|target| target["name"].as_str()).collect();
+    for level in ["ignore", "warning", "error"] {
+        let expected = format!("erc_report:lone_global_label:{level}");
+        assert!(names.contains(&expected.as_str()), "missing {expected} in {names:?}");
+    }
+    click_handle(&mut h, "erc_report:lone_global_label:warning");
+    assert!(std::sync::Arc::ptr_eq(&ignored, &h.state().session.erc_report().unwrap().0), "choosing a level alone must not replace the report");
+
+    click_handle(&mut h, "erc_report:run_again");
+    assert!(matches!(h.state().dialog, crate::Dialog::NoConnects(_)));
+    let raised = h.state().session.erc_report().unwrap().0;
+    assert_eq!(raised.severities.lone_global_label, erc::Severity::Warning);
+    let lone = raised.label_names().unwrap();
+    assert_eq!(lone.findings.len(), 1);
+    assert_eq!(lone.findings[0].rule, erc::label_names::LONE_GLOBAL);
+    assert_eq!(lone.findings[0].severity, "warning");
+    let live_read = command(&mut h, erc::REPORT, json!({})).unwrap();
+    assert_eq!(live_read["status"], "current");
+    assert_eq!(live_read["erc_report"]["severities"]["lone_global_label"], "warning", "{live_read}");
+
+    click_handle(&mut h, &format!("erc_report:report:{rev}:label:0:show"));
+    assert!(matches!(h.state().dialog, crate::Dialog::None));
+    assert!(h.state().views.active.schematic.selection.single_net_label().is_some());
+    assert_eq!(h.state().session.revision(), rev);
+    assert!(std::sync::Arc::ptr_eq(&snapshot, &h.state().session.snapshot().unwrap()));
 }

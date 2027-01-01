@@ -4,11 +4,11 @@ use crate::{
     Dialog, PcbApp, ViewInput,
     schematic_canvas::{Camera, Click, Tool},
 };
-use egui::{Key, Modifiers, Painter, Pos2, Rect, Response, Ui};
+use egui::{Key, Painter, Pos2, Rect, Response, Ui};
 use pcbcraft_chrome::{MenuItem, Tokens, shell, units};
 use pcbcraft_engine::{
     Project, SheetTarget,
-    schematic::{GRID_NM, MirrorAxis, Point, TextAlign},
+    schematic::{GRID_NM, MirrorAxis, Point, QuarterTurn, TextAlign},
     selection::Selection,
     sheet_text::{self as engine, Text},
 };
@@ -20,7 +20,7 @@ use std::sync::Arc;
 pub(super) enum Action {
     Properties,
     Move,
-    Rotate,
+    Rotate(QuarterTurn),
     Mirror(MirrorAxis),
     Delete,
 }
@@ -184,6 +184,7 @@ fn stroke_paths(painter: &egui::Painter, paths: &[Vec<Point>], to_screen: impl F
 }
 
 /// Paint committed notes and the placement preview with the stroke font used everywhere else.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn paint(
     painter: &Painter,
     rect: Rect,
@@ -192,20 +193,34 @@ pub(super) fn paint(
     tool: Option<&Tool>,
     pointer: Option<Point>,
     selected: &Selection,
+    hatch_unconfirmed_previews: bool,
+    preview_selection: bool,
 ) {
     let tokens = Tokens::drawing();
     let scale = camera.unit_step() / GRID_NM as f32;
-    let draw = |text: &Text, ink| {
+    let draw = |text: &Text, ink, hatched: bool| {
         let projected = text.resolved(project);
         let lettering = lettering(painter.ctx(), &projected);
         let width = (lettering.stroke_nm as f32 * scale).max(pcbcraft_chrome::authoring::MIN_DRAWING_STROKE);
+        if hatched {
+            let mut text_bounds = Rect::NOTHING;
+            for path in &lettering.paths {
+                for &pt in path {
+                    text_bounds = text_bounds.union(Rect::from_pos(camera.screen(pt, rect)));
+                }
+            }
+            if text_bounds.is_finite() {
+                pcbcraft_chrome::preview_style::hatched_rect(painter, text_bounds.expand(3.0), ink, false);
+            }
+        }
         stroke_paths(painter, &lettering.paths, |p| camera.screen(p, rect), width, ink);
     };
     for text in project.texts() {
-        draw(text, if selected.texts.contains(&text.object_id()) { tokens.accent } else { tokens.text });
+        let is_selected = selected.texts.contains(&text.object_id());
+        draw(text, if is_selected { tokens.accent } else { tokens.text }, hatch_unconfirmed_previews && preview_selection && is_selected);
     }
     if let (Some(Tool::Text { text, .. }), Some(at)) = (tool, pointer) {
-        draw(&Text { at, ..text.clone() }, tokens.accent);
+        draw(&Text { at, ..text.clone() }, tokens.accent, hatch_unconfirmed_previews);
     }
 }
 
@@ -226,6 +241,7 @@ pub(super) fn input(
     pointer: Option<Point>,
     filters: crate::selection_filters::Filters,
     keymap: &crate::keymap::Keymap,
+    place: bool,
 ) -> Option<Option<Click>> {
     let routed = enabled.then(|| crate::editor_workspace::routed_secondary(ui, rect)).flatten();
     if let Some(Tool::Text { text, .. }) = tool {
@@ -236,10 +252,10 @@ pub(super) fn input(
         {
             return Some(Some(Click::TextCancel));
         }
-        if keymap.consume(ui.ctx(), crate::keymap::SCHEMATIC_ROTATE) {
-            return Some(Some(Click::TextRotate));
+        if let Some(turn) = keymap.consume_schematic_turn(ui.ctx()) {
+            return Some(Some(Click::TextRotate(turn)));
         }
-        if response.clicked()
+        if (response.clicked() || place)
             && let Some(at) = pointer
         {
             return Some(Some(Click::TextCommit(Text { at, ..text.clone() })));
@@ -278,7 +294,7 @@ pub(super) fn input(
         return None;
     }
     let hit_at = |p| at(ui.ctx(), project, camera, rect, p, filters).cloned();
-    let hit = response.hover_pos().or_else(|| response.interact_pointer_pos()).and_then(&hit_at);
+    let hit = response.hover_pos().or_else(|| response.interact_pointer_pos()).and_then(hit_at);
     if secondary_click {
         let context_hit = if let Some(p) = routed { hit_at(p) } else { hit.clone() };
         ui.data_mut(|data| match &context_hit {
@@ -298,14 +314,30 @@ pub(super) fn input(
                 for (name, icon, key, action) in [
                     ("Properties…", ToolIcon::Settings, keymap.display_or_empty(crate::keymap::SCHEMATIC_EDIT), Action::Properties),
                     ("Move", ToolIcon::Move, keymap.display_or_empty(crate::keymap::SCHEMATIC_MOVE), Action::Move),
-                    ("Rotate", ToolIcon::Rotate, keymap.display_or_empty(crate::keymap::SCHEMATIC_ROTATE), Action::Rotate),
+                    (
+                        "Rotate",
+                        ToolIcon::Rotate,
+                        keymap.display_or_empty(crate::keymap::SCHEMATIC_ROTATE),
+                        Action::Rotate(QuarterTurn::Counterclockwise),
+                    ),
+                    (
+                        "Rotate Clockwise",
+                        ToolIcon::Rotate,
+                        keymap.display_or_empty(crate::keymap::SCHEMATIC_ROTATE_CW),
+                        Action::Rotate(QuarterTurn::Clockwise),
+                    ),
                     (
                         "Mirror X",
                         ToolIcon::Mirror,
                         keymap.display_or_empty(crate::keymap::SCHEMATIC_MIRROR_X),
                         Action::Mirror(MirrorAxis::Horizontal),
                     ),
-                    ("Mirror Y", ToolIcon::Mirror, keymap.display_or_empty(crate::keymap::SCHEMATIC_MIRROR_Y), Action::Mirror(MirrorAxis::Vertical)),
+                    (
+                        "Mirror Y",
+                        ToolIcon::MirrorVertical,
+                        keymap.display_or_empty(crate::keymap::SCHEMATIC_MIRROR_Y),
+                        Action::Mirror(MirrorAxis::Vertical),
+                    ),
                     ("Delete Text", ToolIcon::Delete, "Del".to_owned(), Action::Delete),
                 ] {
                     let row = MenuItem::new(name).tool_icon(icon).shortcut(&key);
@@ -326,7 +358,8 @@ pub(super) fn input(
     for (action_id, action) in [
         (crate::keymap::SCHEMATIC_EDIT, Action::Properties),
         (crate::keymap::SCHEMATIC_MOVE, Action::Move),
-        (crate::keymap::SCHEMATIC_ROTATE, Action::Rotate),
+        (crate::keymap::SCHEMATIC_ROTATE_CW, Action::Rotate(QuarterTurn::Clockwise)),
+        (crate::keymap::SCHEMATIC_ROTATE, Action::Rotate(QuarterTurn::Counterclockwise)),
         (crate::keymap::SCHEMATIC_MIRROR_X, Action::Mirror(MirrorAxis::Horizontal)),
         (crate::keymap::SCHEMATIC_MIRROR_Y, Action::Mirror(MirrorAxis::Vertical)),
     ] {
@@ -334,7 +367,7 @@ pub(super) fn input(
             return Some(Some(Click::TextAction(text, action)));
         }
     }
-    if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Delete) || i.consume_key(Modifiers::NONE, Key::Backspace)) {
+    if keymap.consume_schematic_delete(ui.ctx()) {
         return Some(Some(Click::TextAction(text, Action::Delete)));
     }
     if hovered && response.double_clicked() {
@@ -390,8 +423,8 @@ impl PcbApp {
                     disconnect: true,
                 });
             }
-            Action::Rotate => {
-                text.rotation = (text.rotation + 90) % 360;
+            Action::Rotate(turn) => {
+                text.rotation = turn.degrees(text.rotation);
                 self.commit_text(source, text);
             }
             Action::Mirror(axis) => self.run(
@@ -483,7 +516,7 @@ impl PcbApp {
         let enabled = matches!(self.dialog, Dialog::None);
         let collapsed = self.views.active.schematic.properties.collapsed;
         let width = pcbcraft_chrome::workspace::panels::card_width(canvas, true);
-        let (rect, collapse) = self.views.active.panels[crate::workspace_panels::PROPERTIES].show(
+        let (rect, collapse, close) = self.views.active.panels[crate::workspace_panels::PROPERTIES].show_dismissible(
             ui,
             egui::Id::unique(("selection_properties", self.views.host)),
             "Properties",
@@ -517,6 +550,9 @@ impl PcbApp {
                 more = response.clicked();
             },
         );
+        if close {
+            self.properties_open = false;
+        }
         if collapse {
             self.views.active.schematic.properties.collapsed = !collapsed;
         }
@@ -534,6 +570,8 @@ impl PcbApp {
             edit.focused = false;
             self.dialog = Dialog::Text(Box::new(edit.clone()));
         }
+        self.views.active.schematic.properties.changed_inspector =
+            (edit.read().as_ref() != Ok(&current.text)).then(|| (edit.source, self.views.active.schematic.selection.clone()));
         self.views.active.schematic.properties.text_draft = Some(edit);
         Some(rect)
     }

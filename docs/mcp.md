@@ -18,6 +18,18 @@ Mixed copper belongs to plane and signal. Preview reports
 members of removed copper by proposed group UUID, even for newly added groups.
 See [layer groups](pcb/board-materials.md#layer-groups).
 
+`pcb.export_stackup_ipc2581` returns revision C stack-only XML and named unmapped
+fields. It requires a caller-supplied UTC `timestamp` and does not write a file.
+`pcb.preview_stackup_ipc2581` takes revision B/C `xml` and `expected_revision`, with
+optional `board`, `stackup` selector and populated-board consent. Its result
+includes the normalized `setup`, `warnings`, transient `reported_properties` and
+`board_setup_preview`, also with `inspect: false`. Apply that exact candidate with
+`pcb.set_board_setup` and its token; Cancel uses the ordinary setup-preview command.
+Unqualified external Dk/Df/Tg values are reported, not stored. Both commands are
+reads and also run in a `--read-only` session; that session still refuses the
+`pcb.set_board_setup` adoption. See the
+[exchange contract and qualification limits](stackup-ipc2581.md).
+
 The built-in Assistant instructions and the server instructions sent to external
 MCP clients ask agents working in a live editor to keep the area they are editing
 visible, unless the user requests otherwise. Agents are asked to inspect the
@@ -60,6 +72,23 @@ the same `"allowed": false` annotations and API/scope metadata, and reports
 unknown, headless-only or live-only IDs per entry (`{"id", "error"}`) without
 failing unrelated valid IDs.
 
+## Design skills
+
+PCBcraft bundles the same design guidance for the built-in Assistant and
+external agents. The server advertises the relevant skill calls at initialization and in the tool descriptions. Clients that start with `list_commands` can pass an entry from `structuredContent.skill_reference` directly to the `skill_reference` tool. The same arguments appear in the second text part for text-only clients. Call `skill_reference` with `{}` to discover the available
+skills. Request one by name, for example
+`{"skill":"pcbcraft-schematic"}`. Clients with MCP resource support can also
+read the corresponding Markdown directly.
+
+| Skill | MCP resource | When to use it |
+| --- | --- | --- |
+| [pcbcraft-schematic](../skills/pcbcraft-schematic/SKILL.md) | `pcbcraft://skills/pcbcraft-schematic` | Organize a hierarchy, draw connected sheets and check the result on paper and electrically. |
+
+Both interfaces read text embedded at build time and work without an open
+project. They accept no file paths. The server instructions direct agents to
+the relevant skill, but clients choose whether to follow it. Reading a skill
+runs no design commands and grants no editing permissions.
+
 For a new design, the MCP resource `pcbcraft://guides/schematic-to-pcb` is a short
 Markdown guide from parts to a checked board: placing parts, wiring, footprint
 assignment, board setup, the board update, placement, routing and checks. Each step
@@ -68,6 +97,8 @@ fetch their parameters: as few calls as keep each reply within the 40,000-charac
 list budget. The server instructions and the built-in Assistant instructions point
 agents to it. Its command IDs come from the engine catalog, and a test fails if one
 of them is renamed or removed.
+
+## Project compatibility
 
 Projects from the previous split layout can be copied into the current format
 with `pcbcraft-cli convert SOURCE DESTINATION` before starting MCP. A `.pc`
@@ -81,11 +112,18 @@ Open **Assistant** from the chat icon next to Preferences or press
 drag the inside edge to resize, or use **Pop out Assistant** to move the chat
 into its own window. **Dock Assistant** returns it to the workspace. The minimized strip shows
 when the agent is working or waiting for your approval.
+While a task runs, the status counts its time in the panel and on the minimized strip, also while
+it waits for your approval. When the
+task completes, is stopped or fails, the conversation keeps how long it ran.
 Minimize folds the panel into the bottom-right strip. Close hides the panel
 and keeps the conversation available when you reopen it.
 
 Right-click the draft to cut or copy selected text, or paste at the cursor.
 Right-click a message or reply to copy its full text, including Markdown formatting.
+Each message and reply shows the local time it was sent or began and has a **Copy** button,
+which Tab reaches and Enter or Space presses. **Copy** takes the same full text as the
+right-click action, without times, status labels or controls. Drag across text to copy only
+that part.
 
 [![The native Assistant panel with the agent chooser and Connect button.](book/images/assistant.png)](book/images/assistant.png)
 
@@ -147,7 +185,8 @@ grants access to this window until you disable the connection or close the app.
 
 The editor answers most requests within two seconds. Work it runs on a background
 worker while the window keeps responding gets up to ten minutes: `pcb.check_design`,
-prepared copper edits, `pcb.apply_footprint_revision` and `schematic.complete_packages`.
+prepared copper edits, `pcb.apply_footprint_revision`, `pcb.apply_footprint_revisions` and
+`schematic.complete_packages`.
 The copied configuration passes `--wait 630`, so the client outlasts that wait. If such a job
 has not started applying its result when the wait ends, the reply is `cancelled` with the wait
 in `details.wait_s`, and nothing changed. A job that was already applying its result when the
@@ -218,6 +257,24 @@ Disable connection** revokes the credential and removes the file. Closing the
 editor normally does the same. If a crash leaves a stale file, remove it before
 reusing the path.
 
+The bridge follows the file and outlives the editor. While the file is gone, every
+tool answers `unavailable`; the bridge never starts, closes or raises a window.
+When a new launch publishes the same path, the bridge reads the new port and
+credential. Until `inspect_project` or `inspect_editor` succeeds, it refuses
+everything but reads with `stale_revision`, because the new session may hold a
+different project or revision. This refusal carries `details.session_changed`
+set to `true` and no `current_revision`: a revision of the earlier session means
+nothing in the new one. A preview that replaces a pending review
+(`pcb.preview_board_setup`, `pcb.preview_stackup_ipc2581`, `pcb.preview_update`,
+`annotate.preview`, `library.preview_adoption`) waits for the inspection like an edit, so a request
+made for the earlier session cannot displace a proposal under review in the new one. A read of the
+`pcbcraft://project` resource is a project inspection too. Send the inspection on its own and build the next edit from its
+answer; an edit placed after it in the same batch runs without that check. An
+edit or save cut off by the restart ends in
+`no_reply` or `connection_failed` and is never sent again: inspect the project to
+see whether it ran. The previous launch's credential stops working when that
+editor closes.
+
 ### Editing through live MCP
 
 For a quick check, open `crates/app/tests/fixtures/split/two-resistors/project.json`. Use
@@ -235,13 +292,29 @@ the screen's `horizontal` (left-to-right) or `vertical` (top-to-bottom) axis,
 composes with its quarter-turn rotation, keeps attached wires on their terminals,
 and is one undoable revision-checked edit. Applying the same axis twice restores
 the original pose; inspection publishes `mirrored` on each affected symbol.
+Rotating or mirroring in place keeps an attached wire on a net label or power pin
+it passed, by keeping its old route to that point. An in-place rotation or mirror
+that would lay an attached wire along another net's wire or across another
+net's pin is refused unchanged; reroute the wire first.
 `schematic.mirror_items` mirrors an `items` selection (the shape `schematic.move_items`
 takes) across `axis` as one revision-checked undo step. The pivot is the center of
-the selected symbol origins, net-label anchors and wire vertices, snapped so grid
-points stay on the grid; mirroring twice on the same axis restores the group. An
+the box around the selected symbol origins, net-label and hierarchical label anchors, text
+note anchors, drawing points, wire vertices, bus points, bus entry ends and sheet pins whose
+sheet is not selected, snapped so grid points stay on the grid. Mirroring twice on the same
+axis restores the group, with two exceptions, which can also shift the second mirror's
+center: a selected sheet pin that landed elsewhere than its reflected position (off its sheet
+outline, or snapped to the grid), and a selected wire with an end that is not selected, whose
+route changes as only its other end moves. An
 empty selection, an unknown ID or an item on another sheet is refused unchanged.
+`schematic.rotate_items` turns the same kind of selection a quarter turn
+counterclockwise, or clockwise with `clockwise: true` (which `schematic.rotate_symbol` takes
+too), as R and Shift+R turn one symbol, about that center snapped to a grid point
+(or to a point half a step off the grid on both axes), so grid points stay on the
+grid. Both take hierarchical labels, which turn or flip their facing, and sheet pins,
+which land back on their sheet outline; both refuse sheet symbols. See
+[hierarchical sheets](schematic/hierarchical-sheets.md).
 `schematic.move_symbol`, `schematic.rotate_symbol`, `schematic.mirror_symbol`,
-`schematic.move_items` and `schematic.mirror_items` add a `net_changes` report of
+`schematic.move_items`, `schematic.rotate_items` and `schematic.mirror_items` add a `net_changes` report of
 the nets they split, join or rename and the persistent net IDs they retire or add, at most
 64 KiB with total counts and a `truncated` flag. `dry_run: true` returns that report without changing the project.
 See [net changes from schematic moves](automation/headless-mcp.md#net-changes-from-schematic-moves).
@@ -256,6 +329,10 @@ landings and connectivity changes; a move that joins, splits or renames a net ne
 `allow_connectivity_change: true`. See
 [align and distribute symbols](schematic/align-distribute.md).
 
+`schematic.replace_text` replaces text in labels, notes and part fields on one sheet or all of
+them. `dry_run: true` lists every change and the nets that would join or split. See
+[find and replace text](schematic/find-and-replace.md).
+
 `schematic.place_fields` moves reference and value text that covers something to the first
 clear spot around its symbol, for the given `symbols` or the whole sheet, and lists text it
 cannot clear. `dry_run: true` previews it. See [place symbol fields](schematic/place-fields.md).
@@ -263,6 +340,10 @@ cannot clear. `dry_run: true` previews it. See [place symbol fields](schematic/p
 `schematic.label_pins` adds a short wire and a local, global or hierarchical label to the pins of
 one symbol, named from the pins or a given list, and lists the pins it leaves alone and names
 that join nets. `dry_run: true` previews it. See [label pins](schematic/label-pins.md).
+
+`schematic.swap_units` exchanges two units of one component that its symbol declares equivalent and
+lists every pin and pad that changes. `dry_run: true` previews it. See
+[swap units](schematic/swap-units.md).
 
 `schematic.route_wire` joins two pins with a new wire routed on the grid around symbol
 bodies, labels, other pins and wires, and reports every crossing and whether two named nets
@@ -287,7 +368,9 @@ are integer nanometres; GUI unit suffixes are converted before the same command
 validation runs. Position changes retain attached wires and use the ordinary
 exact-contact rules, with optional `auto_heal`. A failed field or contact check
 leaves the whole project and history unchanged. Optional `metadata` replaces the
-component's standard/custom fields and attributes; optional `field_layout`
+component's standard/custom fields and attributes. Its `fields` map uses stable IDs as
+keys, not names: `datasheet`, `description`, `manufacturer`, `manufacturer_part_number`,
+or a non-nil lowercase UUID that the client generates for a new custom field. Optional `field_layout`
 replaces only the addressed unit's text appearance. Omission preserves either
 map. Inspection publishes component metadata and each symbol's field layout;
 positions remain symbol-local nanometres. With the `inspect_project` option
@@ -325,6 +408,9 @@ the paper's `top_left_nm` and `bottom_right_nm`.
 `sheet.set_template` gives a sheet a frame template (`template`
 `{library, name, revision}` from `template.list`) or a plain border (`template:
 null`); the paper stays put. `template.list` needs no open project.
+`comment.add`, `comment.reply`, `comment.set_resolved`, `comment.delete` and
+`comment.list` keep [review comments](review-comments.md) pinned to parts, pins,
+nets, tracks, zones or spots.
 `simulation.set_setup` replaces one sheet’s saved Simulation settings in both
 desktop and headless sessions. Pass the sheet UUID, the current
 `expected_revision` and a `configuration` object containing `setup`, `probes`
@@ -353,13 +439,14 @@ editor and the agent share one undo history and the status bar names each edit
 [last-label warning](schematic/net-labels.md#removing-the-last-label) there.
 `project.new` waits until the open
 project's unsaved changes are saved or discarded in the editor. Headless-only
-commands, such as the [KiCad schematic import](schematic/kicad-import.md), are not in the
-live `list_commands` and fail with `unavailable` there. Commands normally
+commands, such as the [KiCad schematic import](schematic/kicad-import.md) and the
+[EasyEDA Pro board import](formats/easyeda-pro-reader.md), are not in the live
+`list_commands` and fail with `unavailable` there. Commands normally
 wait while an inline text edit, dialog or file operation is open. Addressed
 `app.library_pin_remap` apply/cancel may resolve its own remap dialog; a new live
 preview and other gated document/presentation commands still refuse that dialog.
 Inspection remains available; separate `ui.*` automation uses its own input lifecycle.
-`file.abandon` can release a stalled open, KiCad import or template copy without waiting for the file job.
+`file.abandon` can release a stalled open, KiCad or EasyEDA import or template copy without waiting for the file job.
 `inspect_editor` reports `text_editing`, `dialog_open` and `file_operation` so
 clients can identify the state holding input. Its `dialog` field is null when no
 dialog is open, otherwise `{"kind", "title", "window", "dismiss"}`: a stable
@@ -368,14 +455,16 @@ dialog's `title` when it is fixed, the `window` ID (as in `windows[].id`) that
 draws it, and `dismiss`, a named UI target that cancels or closes the dialog
 without applying it. `title` is omitted for dialogs whose heading depends on their
 state. Every dialog reports `dismiss` except `add_library`, an anchored action menu
-that Escape (`ui.key`) or a click outside closes, `kicad_import` while it loads and
-`project_template` while it makes the copy: UI input or the form's Cancel waits for the
-file job, so those reports give `abandon_operation`, the `file.operation.id` to pass to
-`file.abandon` instead, and `project_template` reports `dismiss` again once the form is
+that Escape (`ui.key`) or a click outside closes, `kicad_import` or `easyeda_import` while
+they load and `project_template` while it makes the copy: UI input or the form's Cancel waits
+for the file job, so those reports give `abandon_operation`, the `file.operation.id` to pass
+to `file.abandon` instead, and `project_template` reports `dismiss` again once the form is
 editable. The target exists only while
-the dialog is drawn; the completed and failed import reports name
+the dialog is drawn; the completed and failed KiCad import reports name
 `file:import:kicad:close` and also give `close_command`, `file.close_import_report`, which
-closes them without UI input when the editor window lacks the focus `ui.click` needs. Simple app-owned dialogs, such as Rename Project, About, the paste
+closes them without UI input when the editor window lacks the focus `ui.click` needs. EasyEDA
+import reports name `file:import:easyeda:close` and give `close_command`,
+`file.close_easyeda_import_report`. Simple app-owned dialogs, such as Rename Project, About, the paste
 options, Rules, Board Rules and Board setup, name their buttons
 `dialog:<kind>:<action>` (for example `dialog:rename_project:cancel` and
 `dialog:rename_project:ok`) beside the generic `button:<label>` names. Dialogs bound
@@ -451,8 +540,17 @@ definition pinned in the open project. It keeps its reply with `inspect:false`
 and changes nothing; see
 [reading a symbol definition](libraries/native-library-sources.md#reading-a-symbol-definition).
 
+`library.prepare_category_publication` creates a category or prepares its next
+revision, such as one that adds `pcbcraft:tolerance`, from a complete category
+record and the destination's documents. It refuses a stale `base_revision` and
+any change that would break a part pinning the base revision, keeps its reply
+with `inspect:false` and writes nothing; see
+[creating and revising a category](libraries/part-schema.md#creating-and-revising-a-category).
+
 `library.prepare_model_import` prepares a 3D model record and its asset
-identity from STEP bytes sent as `step_base64` (at most 8 MiB decoded). It
+identity from STEP bytes sent as `step_base64` (at most 8 MiB decoded). Its
+reply includes an `inspection` of what the reader saw: the solid count, the
+file's length units and the bounding box in the model frame. It
 keeps its reply with `inspect:false`, never echoes the bytes and writes nothing.
 It is headless only; an open editor refuses it as `unavailable` and names the
 window command `app.library_import_model`, which imports a file of up to 64 MiB
@@ -471,66 +569,129 @@ occurrence IDs. Inspect the project again after every successful save, even when
 the revision is unchanged. `file.open` replaces the project and `file.close`
 unloads it, ending its undo history. The separate
 `ui.` input commands described below can invoke authored edits. Call `inspect_editor` for the window,
-view and arrangement IDs they take, with each view's workspace, selection, zoom, center and grid:
+view and arrangement IDs they take, with each view's workspace, selection, zoom, center and grid.
+A pane lists every document it keeps, such as each schematic sheet it has shown; each view's
+`displayed_view` is the ID of the one its pane displays now:
 
 | Commands | Matching control |
 |---|---|
 | `view.focus`, `view.split`, `view.open_beside`, `view.close`, `view.open_window`, `view.detach`, `view.dock` | Project and definition pane headers and **View → Split / Detach / New window**. `view.open_beside` takes optional `beside` and `side` to open source `view` inside a destination pane. `view.open_window` opens a new window laid out like the one holding `view`, with the same panes, split and cameras as independent views, focused on `view`'s pane or on the window's focused pane when `view` is a cached document; a pane header's **Open in new window** opens that pane alone. `view.dock` accepts source `view`, destination `beside` and optional `side` (`top`, `bottom`, `left`, `right`) for an explicit move within or across windows; `scope: "window"` splits the entire destination window. |
 | `view.fit`, `view.center`, `view.zoom` | **Fit** works in 3D Render and keeps the current orientation. Centering and percentage zoom apply to 2D canvases. |
-| `view.zoom_to_selection` | **View → Zoom to selection**: frames the view's selected schematic or board objects; fails when the view has nothing selected |
+| `view.zoom_to_selection` | **View → Zoom to selection**: frames the view's selected schematic or board objects, or in 3D Render the parts the pane outlines (its board's PCB Layout or schematic selection); fails when the view has nothing selected |
+| `view.reveal_counterpart` | **Analyze → Reveal highlighted counterpart**, for any schematic or PCB view by ID: pans the view to the counterpart it highlights from another view's selection, inspected pin or pad, or report row. A schematic view may show the first sheet that holds a match, as another view ID that the addressed view's `displayed_view` then names. A cached document's ID addresses the document its pane displays. Zoom, focus, selections and history stay as they were. With no counterpart nothing moves and the command still succeeds; an inspected pin or pad without one puts its state in `message` |
 | `view.open_sheet` | A sheet row in the Browser; takes the view ID and sheet UUID |
 | `app.set_workspace` | Choose a workspace in an addressed pane, here, beside it or in a native window. Use `render` for the desktop board preview. |
 | `app.set_render_board` | **Browse…** in 3D Render. Takes the view ID and a board UUID from the open project. |
 | `view.set_render_orientation` | Set the compass to `isometric`, `top`, `bottom`, `front`, `back`, `left` or `right`. Call `view.fit` afterwards to reframe the board. |
-| `view.set_render_card` | Collapse or expand the `browser`, `layers` or `visibility_filters` card in the addressed render pane. |
+| `view.set_render_card` | Collapse or expand the `browser`, `layers`, `visibility_filters` or `models` card in the addressed render pane. |
+| `view.set_render_opacity` | Set `percent` from 0 to 100 in a 3D `view` for one `layer` UUID or one geometry `filter`. Layer and filter percentages multiply. Inspect `render.inspection` for the requested net, category percentages and layer overrides. `render.net_emphasis` reports `off`, `pending`, `applied` or `unavailable` independently of preview readiness. |
 | `view.set_layer`, `view.set_render_visibility` | Show or hide a board layer by UUID, or set the render pane's substrate, geometry filters and layout copper color option. In 3D Render, `view.set_layer` takes `visible` and refuses drawing-layer activation. |
 | `app.board_image` | Enable GPU ray tracing (`render`) or return to the raster preview (`preview` or `cancel`). `inspect_editor` reports the pane's `ray_tracing` status and current `ray_tracing_progress` message. Wait for `ready` before capturing a ray-traced frame. |
 | `view.set_workspace` | Project view placement: schematic or PCB layout, here, beside or in a new window |
+| `window.set_browser_node` | The disclosure arrow of one Browser row, by window ID. Takes `node`, the row's address, and `open`: `true` expands the row and `false` folds it. `inspect_editor` reports the folding rows each window's Browser shows, top to bottom, as `browser_nodes` entries `{node, open}`. It lists at most 64 rows of a window and counts the rest in `browser_nodes_omitted`. An address is the row's `ui.handles` name after `browser:<view>:`, such as `sheets`, `symbols:<sheet UUID>` or `footprints:<board UUID>`, so the command also reaches a shown row past that limit. The Browser must be open and expanded in a schematic or PCB Layout view and must show the row: an unknown address, a row of the other workspace and a row under a folded parent are refused and nothing changes. This also holds for a minimized or covered window, which draws nothing: a fold takes the rows below it out of `browser_nodes` at once, an expanded row lists the rows below it after the window's next draw, and a change of workspace, document, project content or the Pins or Pads filter leaves no rows until that draw. Keyboard focus, the selection, the project and its history stay as they were |
 | `app.library_new`, `app.library_fork_selected`, `app.library_edit_selected`, `app.library_edit`, `app.library_focus`, `app.library_view`, `app.library_open`, `app.library_save`, `app.library_close` | Definition creation/forking, editing the library item of a selected placed part, revision-checked edits, document focus, per-pane authoring ribbon/panels/navigation and open/save/export/close |
 | `app.library_pin_remap` | Library **Remap pins…**: preview explicit numbers/current pinned evidence, then apply/cancel the captured review; definition-only, no placed adoption |
 | `pcb.choose_test_points` | Mark existing pads and vias as test points for `purpose` (`assembly` or `fabrication`) on one `side`, so that each net has `per_net` of them (default 1). `spacing_nm` and `land_nm` are required; `part_clearance_nm`, `edge_clearance_nm` and `nets` are optional. Existing marks are kept. One undo step; the result has `test_points` with the added points and the nets left short with reasons. `dry_run: true` changes nothing. See [choosing test points](pcb/test-points.md) |
 | `pcb.align_footprints` | Align by bounds (`left`, `right`, `top`, `bottom`, `center_x`, `center_y`) or distribute along X or Y (`distribute_x`, `distribute_y`). Omit `pitch_nm` for equal gaps by bounds with the physical outermost footprints and span fixed; supply it for exact origin spacing. See [set-pitch distribution](pcb/set-pitch-distribution.md#set-pitch-distribution) and [fixed reference alignment](pcb/align-to-reference-footprint.md). Track ends follow moving pads in the same undo step; without `pitch_nm` the result lists them in `dragged_tracks` and lists courtyard overlaps with neighbours as warnings in `courtyard_overlaps`. `dry_run: true` returns those reports, also with `pitch_nm`, without changing anything |
 | `pcb.arrange_on_circle` | Place 2 to 512 `footprints` at even angles around `center` at `radius_nm`, over the full circle or `step_mdeg` apart from `start_mdeg`, and with `facing` turn them to the center or outward. See [arrange footprints on a circle](pcb/arrange-on-circle.md#through-mcp). One undo step; `dry_run: true` returns the places, dragged tracks and courtyard overlaps without changing anything |
 | `pcb.swap_footprints` | Exchange the position, rotation and side of the two `footprints`. Track ends follow moving pads in the same undo step and are listed in `dragged_tracks`; courtyard overlaps with neighbours are warnings in `courtyard_overlaps`. A locked part or a new short is refused. `dry_run: true` returns the reports without changing anything |
-| `pcb.match_block_targets` | Read-only. Give the placed `footprints` of a source block (at most 256). Returns other copies of that block on the board by matching accepted parts and connectivity. A target includes decided source-to-target pairs, `undecided` source footprints without distinguishing connectivity (for example an unconnected part or a decoupling capacitor on shared rails), and groups of pairs the connectivity could exchange (for example two equal resistors in parallel). Needs accepted board connectivity. See [matching repeated blocks](pcb/match-repeated-blocks.md) |
+| `pcb.match_block_targets` | Read-only. Give the placed `footprints` of a source block (at most 256). Returns other copies of that block on the board by matching accepted parts and connectivity. A target includes decided source-to-target pairs, `undecided` source footprints without distinguishing connectivity (for example an unconnected part or a decoupling capacitor on shared rails) with a `suggested` counterpart where the copy is drawn alike in the schematic, and groups of pairs the connectivity could exchange (for example two equal resistors in parallel). Needs accepted board connectivity. See [matching repeated blocks](pcb/match-repeated-blocks.md) |
 | `pcb.copy_block_layout` | Place and route matching blocks like a source block, in one undo step. `items` holds the source footprints and the tracks, vias and arcs to copy; each of the `targets` pairs source and target `parts`, with an optional `at` and `rotation`. `replace_routing: true` first deletes copper on nets that only the target uses. Returns `block_layout` with moved parts, added, removed, skipped and detached copper, and clearance findings; parts that differ and copper that would join two nets are refused. `dry_run: true` returns the report without changing anything. See [copying the layout](pcb/match-repeated-blocks.md#copy-the-layout) |
 | `pcb.place_near_pad` | Move a footprint next to a pad of another footprint: its courtyard sits `gap_nm` beyond the anchor footprint's courtyard `left`, `right`, `above` or `below`, or the nearest free side with `auto`, with its pad in the anchor pad's net membership (or its origin when no pad shares it) level with the anchor pad. Refused with each direction's reason when the spot overlaps another same-side courtyard, a footprint rule area or the board edge. One undo step; the result adds `placement` and, like other moves, `dragged_tracks` and `courtyard_overlaps`. See [placing next to a pad](automation/board-commands.md#placing-a-footprint-next-to-a-pad) |
+| `pcb.set_pad_properties` | Replace one placed pad's properties with a complete pad, or reset them with null. A refusal names the missing properties or the broken rule. See [Placed pad properties](automation/board-commands.md#placed-pad-properties) |
 | `pcb.set_footprint_transform` | Set a footprint center, whole-degree orientation and optional `side` (`front` or `back`) through the same atomic command used by the PCB canvas; inspection reports each footprint's `side`. Track ends follow the pads that move on their layer, and the result lists those tracks in `dragged_tracks` and courtyard overlaps with neighbours in `courtyard_overlaps`, also with `inspect: false` ([footprint moves](automation/board-commands.md#footprint-moves-and-dragged-tracks)). `dry_run: true` returns those reports without changing anything. A live reply over the 16 MiB limit is refused with `cap_exceeded` before the move; retry with `inspect: false`. Edits that join two nets are refused |
 | `pcb.set_footprint_reference_offset` | Move the reference of a placed footprint. `offset` is a local `{x_nm, y_nm}` displacement from the library default. A zero offset restores that default |
-| `pcb.tidy_footprint_references` | Move each addressed footprint's default reference that covers a pad, another reference or the board edge to the first clear side of the footprint (above, below, left, right as seen on the board), in one undo step. Clear, hidden and, unless `include_moved` is true, already-offset references stay put. See [Tidy reference text](pcb/tidy-reference-text.md) |
+| `pcb.tidy_footprint_references` | Move each addressed footprint's default reference that covers a pad, an open via, another reference or the board edge to the first clear side of the footprint (above, below, left, right as seen on the board), in one undo step. Clear, hidden and, unless `include_moved` is true, already-offset references stay put. See [Tidy reference text](pcb/tidy-reference-text.md) |
 | `pcb.set_footprint_reference_text` | Set sparse placement-local `appearance` fields for printed text, font, paired size/stroke, local rotation, alignment and visibility, with an optional `offset`. Null appearance resets inheritance. The component's reference and schematic use the separate shared reference edit |
+| `pcb.set_footprint_reference_settings` | Change or reset shared reference text settings on several footprints in one undo step: `set` takes `visible`, `font`, `height_nm`, `stroke_width_nm`, `rotation` and `align`; `reset` lists `visible`, `font`, `size`, `rotation` or `align`. Only the named settings change, and positions and custom printed text stay. If any footprint cannot take the result, nothing changes and the refusal names each one. See [Edit the reference text of several footprints](pcb/bulk-reference-text.md) |
 | `pcb.delete_footprints` | Delete the addressed board placements atomically; retain schematic components and pinned physical assignments for re-placement |
-| `view.set_grid`, `view.select`, `view.select_footprints` | Status-bar grid spacing (`spacing_nm`) and snapping (`snap`; `false` places at the exact pointer position, while pins, pads, track ends and vias still attract), remembered separately for schematic and PCB views and reported per view as `grid_spacing_nm` and `grid_snap`; click and box selection in a schematic; footprint and Browser selection in a PCB view; optional `element: "reference"` selects one placement's text and Properties |
+| `view.set_grid`, `view.select`, `view.select_footprints` | Status-bar grid spacing (`spacing_nm`) and snapping (`snap`; `false` places at the exact pointer position, while pins, pads, track ends and vias still attract), remembered separately for schematic and PCB views and reported per view as `grid_spacing_nm` and `grid_snap`; click and box selection in a schematic; footprint and Browser selection in a PCB view; optional `element: "reference"` selects one placement's text and Properties. `view.select_footprints` addressed to a 3D Render pane selects in a PCB Layout pane of the board it shows, as clicking the parts there does; `inspect_editor` reports the footprints the pane highlights as `selected_footprints`, even before the preview has drawable geometry. A current report highlight takes precedence over the PCB Layout selection or schematic cross-probe without changing the PCB Layout edit selection |
 | `view.set_selection_filters` | Per-view Selection filters checkboxes, `collapsed` and `open` card state. On PCB views, optional `include_locked: false` excludes locked footprints, tracks and vias from selection (default: `true`); project inspection is unchanged. Selection commands refuse disabled targets |
-| `view.set_panel_position` | `panel`: `layers`, `properties` or `selection_filters`; `position`: `left`, `right` or `floating`, with optional logical `x`/`y` offsets when floating. `inspect_editor` reports each view's `panel_positions`. Properties also supports definition panes. |
+| `view.set_panel_position` | `panel`: `browser`, `layers`, `properties`, `selection_filters`, `net_inspector`, `comments` or `pour_inspector` (PCB Layout only); `position`: `left`, `right` or `floating`, with optional logical `x`/`y` offsets when floating. A floating Browser or inspector also takes `width` and `height` together. `inspect_editor` reports each view's `panel_positions`. Properties also supports definition panes. |
+| `window.set_net_inspector_row` | The arrow of one net row in the schematic Net Inspector, by window ID. Takes `section` (`connected` for a net under **Connected nets**, `across_sheets` for a net under **Across sheets**), `net`, the row's net name as the card shows it, up to 4096 characters, and `open`: `true` expands the row and `false` folds it. `inspect_editor` reports the folding rows each window's card shows, top to bottom, as `net_inspector_rows` entries `{section, net, open, folded}`. It lists at most 64 rows of a window, and the rows of all windows together take at most 1 MiB of a reply; a window counts the rows it shows but does not list in `net_inspector_rows_omitted`. A reply that still does not fit its frame lists no rows and counts them all there. The command also reaches a shown row that is not listed. While a search is active the card lists only the nets it matches and shows each of them open: `open` stays `true`, `folded` tells the recorded fold, and the fold shows once the search is cleared. The rows are those of the project as it is now, also when the card has not drawn since an edit. The card must be open and expanded in a schematic view and must show the row: an unknown name, a net the search hides, a connected net without pins and a net of the other section are refused, and so is a name that two or more shown connected nets share, and nothing changes. A search that hides all but one of the nets with that name leaves a single row, which the command accepts. The PCB Layout form of the card has no folding rows. Keyboard focus, the selection, the project and its history stay as they were |
 | `arrangement.select`, `arrangement.create`, `arrangement.rename`, `arrangement.delete` | **File → Layouts**: **Activate**, **New arrangement**, **Duplicate…**, **Rename…** and **Delete…** |
-| `window.set_panel`, `window.set_ribbon_tab`, `window.close` | Browser/Parts/Nets toggles and card collapse (`open`, `collapsed` or both; `collapsed` folds the focused view's Browser, Properties, Net Inspector or Selection filters card to its header as the card's header button does, and `inspect_editor` reports each window's `panels_collapsed`; the Parts Catalog has no card to collapse), ribbon tabs (Capture, Sheets, Analyze, Libraries and View for schematics; Layout, Draw, Analyze, Manufacture, Libraries and View for PCB; `manage` remains an alias for `sheets`, and PCB `route` remains an alias for `layout`), closing a non-last window |
-| `app.set_preferences`, `app.set_home` | **Preferences** (theme, scale, units, panel style, grid opacity, PCB grid style, schematic grid outside paper, paper background mode, per-theme sheet/canvas colours, PCB canvas colour schemes, selection following, navigation, recovery snapshot and save-to-project intervals) and **Home**. Explicit grid visibility takes precedence over an accompanying Off style or zero opacity |
+| `window.set_catalog_collection` | The Parts Catalog's **Libraries** rows and its **Library** list, by window ID. `collection` is `all` for **All libraries** or `library:<ID>` for one loaded library, with the `library` ID that `library.list_sources` reports. It leaves the catalog as the control does: another library selects among its own parts, and the library the catalog already shows changes nothing. A library the catalog does not list is refused. The catalog must be showing in a schematic view, as the expanded chooser or the compact dock: a call is refused while a Parts Library, Manufacturing or 3D pane or Home covers the view, and while the compact dock is collapsed to its header (`window.set_catalog_mode` expands it). The command also runs while the expanded chooser holds other commands. Search text, category, presentation, keyboard focus, library sources, the project and its history stay as they were, and nothing is placed. `inspect_editor` reports each window's `catalog_collection`, also while its catalog is closed; a library whose source was removed stays reported until another is chosen |
+| `window.set_catalog_mode`, `window.set_catalog_query` | The Parts Catalog's **Dock** and **Expand** controls and its **Search parts** field, by window ID. `window.set_catalog_query` takes `query`, one line of at most 512 UTF-8 bytes (the schema's `maxLength` counts characters, so a text with multibyte characters can pass it and still be refused); an empty text clears the search. It leaves the catalog as typing does: a new text selects among its own results, and the text the field already holds changes nothing. The catalog must be showing in a schematic view, as the expanded chooser or the compact dock: a call is refused while a Parts Library, Manufacturing or 3D pane or Home covers the view, and while the compact dock is collapsed to its header (`window.set_catalog_mode` expands it). The command also runs while the expanded chooser holds other commands. Library, category, presentation, keyboard focus, the project and its history stay as they were, and nothing is placed. `inspect_editor` reports each window's `catalog_mode`, `repeat_placement` and `catalog_query`, also while its catalog is closed |
+| `ui.handles`, `ui.click` | In the PCB Layout Browser, expand `browser:<view>:zones:<board UUID>` and select `browser:<view>:zone:<board UUID>:<zone UUID>`. Each authored zone has one target across all its layers. |
+| `window.set_net_inspector_query` | The Net Inspector's search field, by window ID: **Search nets or pins** in a schematic view, **Search nets** in PCB Layout. Takes `query`, one line of at most 512 UTF-8 bytes with no control character (a tab is one) and no Unicode line or paragraph separator; an empty text clears the search. It leaves the card as typing does: a search opens the nets it matches, and clearing it shows the rows folded as they were. The card must be open and expanded in a schematic or PCB Layout view, and Home must not cover the main window. Keyboard focus, the selection, the highlighted net, the project and its history stay as they were. `inspect_editor` reports each window's `net_inspector_query`, also while its card is closed or folded; the field keeps at most 512 bytes of typed or pasted text, so the reported text stays within the limit |
+| `window.set_panel`, `window.set_ribbon_tab`, `window.close` | Browser/Parts/Nets/Comments/Properties/Selection filters toggles and card collapse (`open`, `collapsed` or both. PCB Layout also accepts `layers` and `pours` for the Layers and Pour Inspector cards. `collapsed` folds the focused view's Browser, Properties, Net Inspector, Comments or Selection filters card to its header as the card's header button does, and `inspect_editor` reports each window's `panels_collapsed`; the Parts Catalog has no card to collapse), ribbon tabs (Capture, Sheets, Analyze, Libraries and View for schematics; Layout, Draw, Analyze, Manufacture, Libraries and View for PCB; `manage` remains an alias for `sheets`, and PCB `route` remains an alias for `layout`), closing a non-last window |
+| `app.set_preferences`, `app.set_home` | **Preferences** (theme, scale, units, panel style, grid opacity, PCB grid style, schematic grid outside paper, paper background mode, per-theme sheet/canvas colours, PCB canvas colour schemes, Auto-heal wires, selection following, navigation, recovery snapshot and save-to-project intervals) and **Home**. Explicit grid visibility takes precedence over an accompanying Off style or zero opacity |
 | `file.save` | **File → Save** for a project that already has a location |
 | `file.close` | **Close Project** returns to Home. If the project is dirty, the editor asks the user whether to save, discard, or cancel. Use `inspect_editor` to check the result. |
 | `file.save_as`, `file.open` | **File → Save As** and **File → Open** with an absolute `path` instead of the picker. Save As takes `format` `folder` or `archive` (`.pc` is added when missing) and refuses an existing file or project folder, while an empty folder becomes the project folder; an Untitled project takes the destination's name. Open accepts a project folder, its entry point or a `.pc` archive and is refused while the project has unsaved changes. Both run in the background through the editor's file workers: keep the `file.operation.id` the reply reports and follow `inspect_editor` until `file.last.id` is at least that ID. Read `file.last.status` only when the IDs are equal; a greater `file.last.id` means a later job replaced the result, so report it as unavailable rather than taking that job's outcome as yours. A failed or abandoned job keeps the current design, unsaved state and history. An unavailable result says nothing about the outcome: the earlier job may have saved or opened, and that is not undone, so inspect the project and `file.location` before going on |
+| `file.versions`, `file.restore_version` | **File → Version History…**. `file.versions` opens it on the Local History tab and reads both tabs' lists; `inspect_editor.versions.tab` is `local` or `git`, and the tabs are the live targets `versions:tab:local` and `versions:tab:git`. Git History is for a project saved in a Git repository. Read it from `inspect_editor.versions` once `busy` is false: `versions` has the `commit`, `date`, `author`, `message` and `tags` of each commit that changed the project, newest first. The list is empty when no commit has the project; `error` is `null` then, and says what went wrong only when the list could not be read. `file.restore_version` takes a full `commit` ID and replaces the project's content with that version as one undo step; close the list first. Keep the `version_restore.operation.id` from the command's reply, which carries the `inspect_editor` result unless `inspect` is `false`, since a quick restore may already have ended by the next `inspect_editor`; then follow it until `version_restore.last.id` equals it: `last.status` is `done` with the new `revision`, `failed` with the `error` (also shown in the list), or `cancelled` when the list was closed, replaced or left behind by a project change before the version was read. A greater `last.id` means a later restore replaced the result. Only commits of the checked-out branch's history are restored. A Git command that runs longer than 60 seconds is killed, and its list or restore fails; a Git process caught in a disk read that the system cannot interrupt ends only when that read returns, and the worker waits until then. The saved files change only with the next save |
+| `file.restore_local_version` | Local History in **File → Version History…**: the versions that earlier saves replaced, kept on this computer by project UUID, also without Git or a repository. After `file.versions`, read `inspect_editor.versions.local` once its `busy` is false: `versions` has each version's `id`, `saved_until` (Unix milliseconds when a later save replaced it), `format` (`folder` or `archive`) and `copy_to`, the destination **Restore as Copy** would use beside the saved project (`null` for an unsaved project); `error` says why the list could not be read. `file.restore_local_version` takes an `id` and an absolute, unused `destination` and writes that version there as a separate project, in the stored format, or as a portable project folder when the optional `as_folder` is `true`; the open project and its files are not changed. Poll `versions.local` until `busy` is false, then read `copied` or `error`. The list rows are the live targets `versions:local:<id>`, and the button is `versions:restore_copy`. A copy whose dialog is closed is still written, but its result is then not reported. A [headless session](automation/headless-mcp.md#restore-a-version-from-local-history) has the same command and lists the versions with `file.local_versions` |
 | `file.open_example` | **Home → Example projects**: open a fresh copy of the bundled example named by its stable `example` ID, `sensor-node`, `dual-led` or `stm32-led-controller`. The copy is unsaved and has no location, like an Untitled project: `file.save` is refused until `file.save_as` gives it one, and the bundled example never changes. Opening the same example again starts from the original. Refuses to replace a project with unsaved changes. Track the background result by `file.operation.id` as with `file.open`; `file.last.operation` is `open_example` and its `path` is `example:<id>`. The Home cards are also the live targets `home:example:sensor-node` and `home:example:dual-led` |
 | `file.new_from_template` | **File → New from Template…**: start a new unsaved project from the project at the absolute `path`, called `name`. The copy has its own project ID and empty Revision and Date; everything else is as in the template, whose files are only read. Set other title block values with `parameter.set`. Refuses to replace a project with unsaved changes. Track the background result by `file.operation.id` as with `file.open`. The form opened by the editor has the live targets `project_template:name`, `project_template:revision`, `project_template:date`, `project_template:company`, `project_template:drawn_by`, `project_template:create` and `project_template:cancel` |
 | `file.import_kicad` | Import an absolute `path` to a `.kicad_pro` with its companions, or to a root `.kicad_sch` and its child sheets, as a new unsaved project. An optional absolute `board` path selects the matching `.kicad_pcb`. Refuses to replace a project with unsaved changes. Track the background result by `file.operation.id` as with `file.open`. The desktop shows the conversion report when the import succeeds |
-| `file.abandon` | **Stop waiting** in the Close Project wait: releases the editor from a running open, KiCad import or New from Template job, such as one stalled on an unresponsive disk. Pass the observed `file.operation.id` as `operation`; a different running job is left alone. Other commands wait while a file job runs, but this one does not. The late result is discarded, the current project is unchanged and `file.last` reports `abandoned`. Saves are refused because they may still be writing; the editor's Close Project wait always offers **Close without waiting**, which warns that unsaved edits are lost and that a first save may leave nothing on disk. At most four abandoned jobs, counting opens, imports and New from Template reads and copies, may still be running before abandoning is refused |
-| `file.close_import_report` | The KiCad import report's **Close**, without UI input or window focus: closes the completed or failed report so other commands can run. The imported project, revision and history are unchanged. Refused when no import report is open; a loading import is stopped with `file.abandon` instead |
+| `file.import_easyeda` | Import an absolute `.epru` row database or `.epro2` project archive board as a new unsaved native project. Refuses to replace unsaved changes. Track the background result by `file.operation.id` as with `file.open`. The desktop shows the EasyEDA conversion report when the import succeeds |
+| `file.abandon` | **Stop waiting** in the Close Project wait: releases the editor from a running open, KiCad or EasyEDA import or New from Template job, such as one stalled on an unresponsive disk. Pass the observed `file.operation.id` as `operation`; a different running job is left alone. Other commands wait while a file job runs, but this one does not. The late result is discarded, the current project is unchanged and `file.last` reports `abandoned`. Saves are refused because they may still be writing; the editor's Close Project wait always offers **Close without waiting**, which warns that unsaved edits are lost and that a first save may leave nothing on disk. At most four abandoned jobs, counting opens, imports and New from Template reads and copies, may still be running before abandoning is refused |
+| `file.close_import_report` | The KiCad import report's **Close**, without UI input or window focus: closes the completed or failed report so other commands can run. The imported project, revision and history are unchanged. Refused when no KiCad import report is open; a loading import is stopped with `file.abandon` instead |
+| `file.close_easyeda_import_report` | The EasyEDA Pro import report's **Close**, without UI input or window focus. The imported project, revision and history are unchanged. Refused when no completed or failed EasyEDA import report is open |
 
 Use `view.highlight_net` with a view ID, its `history_root_revision`, the
 current `expected_revision`, and a `target` from the addressed document.
 A schematic target is `{"kind":"wire","wire":"wire-5"}` or
-`{"kind":"net","index":0}` using the sheet's inspected net order. A PCB
+`{"kind":"net","index":0}` using the sheet's inspected net order. A PCB or 3D Render
 target is `{"kind":"pad","footprint":"footprint-4","pad":"1"}` or
-`{"kind":"copper","id":"<track or via UUID>"}`. Use `{"kind":"clear"}`
+`{"kind":"copper","id":"<track, arc, via or zone UUID>"}`. Use `{"kind":"clear"}`
 to clear the probe. `inspect_editor.views[].highlighted_net` reports the
 source view, display name, and counterpart state for panes showing the net.
 The command uses the same probe handler and **Follow selection** preference as
 the canvas. It preserves zoom, focus, edit selection, revision and history.
+
+Use `pcb.resolve_connectivity` in the CLI, headless MCP or live editor with
+`board`, `expected_revision` and a PCB `target` as above, or `{"kind":"net","index":0}`
+using the board membership index, not schematic net order. It returns `board`,
+`revision`, `membership`, qualified `pads` and UUID arrays `tracks`, `arcs`, `vias`
+and `zones`. Pad and routed copper targets follow one physical connected copper
+island—matching the editor's **U** action and including zones joined through the current
+ready fill (run `pcb.refill_zones` first in headless sessions when pours should bridge
+runs)—so disconnected runs on the same net stay excluded until physically joined. A
+zone UUID resolves its single connected component (or just the zone when it has no
+retained fill islands), and is refused when its fill spans multiple disconnected
+components; pick a pad or route, or use a `net` target instead. Net targets explicitly
+resolve the whole net across all pads, routed copper and zones (including unfilled zones). Isolated unassigned pads and islands
+without a unique resolved membership return `membership: null`, whereas an unassigned pad
+touching a uniquely assigned island returns that island's `membership` (and assigned
+isolated pads keep their `membership`). Unknown or ambiguous copper UUIDs are refused.
+Export these results without editing.
+To replace a live PCB pane's selection instead, use `view.select_connectivity`
+with `view`, `target`, `expected_revision` and `history_root_revision`. Pads are
+inspection targets, not whole-footprint edit selections. `inspect_editor` reports
+`inspection_selection` and `board.edit_selection` per view. Show the required
+copper layers and enable the corresponding selection filters, including **Pads**
+for pad inspection and locked items when needed. Hidden or filtered targets and
+selections over the 256-pad inspection limit leave the selection unchanged. The read
+command `pcb.resolve_connectivity` has no such inspection limit.
+
+After `view.select_inspection` or a canvas pick of a pin or pad,
+`inspect_editor.views[].inspection_counterparts` reports what each other
+schematic or PCB view receives: the source view, every inspected target with
+the resolver's status and its exact pin and pad addresses, and the addresses
+that view paints. Reports that together pass 1 MiB are replaced by a
+`truncated` marker, and a reply that would not fit with them leaves them out.
+See [pin and pad counterparts](schematic/pin-pad-selection.md#live-commands).
 
 Closing the last window stays in the editor, which asks about unsaved changes.
 Headless sessions refuse window commands with a reason. The exceptions are
 `file.save`, which an editable `pcbcraft-cli mcp --project` session runs to write
 its snapshot back to that project, and `file.save_as`, which writes it as a new
 project; see [saving a headless session](automation/headless-mcp.md#save-a-headless-session).
+
+An editable headless session also runs `file.import_kicad` with the same `path` and
+`board` parameters as the live command in the table above. It reads a `.kicad_pro`
+with its companions, a root `.kicad_sch` with its child sheets or a standalone
+`.kicad_pcb`, and returns when the import is done, with the new `revision` and the
+conversion `report`. No dialog, operation ID or follow-up call is involved:
+
+```json
+{"command":"file.import_kicad","params":{"path":"/absolute/path/Amplifier.kicad_pro"}}
+```
+
+A refused import leaves the open project unchanged. See
+[importing a KiCad project in headless MCP](automation/headless-mcp.md#import-a-kicad-project)
+for the inputs, the reply and the refusals.
 
 The native live connection also exposes `ui.handles`, `ui.at`, `ui.project`,
 `ui.window`, `ui.resize`, `ui.screenshot` and queued pointer, keyboard, text and
@@ -549,6 +710,65 @@ during the call. Enabling `save_to_project_minutes` lets the editor later save
 an eligible dirty project to its existing location on that schedule without
 another command.
 
+`auto_heal_wires` is the **Auto-heal wires** toggle of **Preferences → Schematic**
+and the schematic Modify menu; `inspect_editor` reports it under `preferences`.
+It is the value the editor's own tools pass. A project command a client sends
+keeps its own optional `auto_heal`, which defaults to `true` whatever the
+preference is.
+
+### Inspecting large projects
+
+Use `inspect_project_page` in a live connection or in headless MCP. Send an
+object with a `kind` field. For example, `{"kind":"terminal","page_size":5000}` returns up to 5,000
+schematic terminal addresses across the project sheets. Each item has a sheet
+UUID and an `endpoint` object containing `symbol` and `terminal`. For
+`cross_probe`, pass `item.endpoint` as `terminal`; do not include the sheet
+in that object. For a schematic edit, use the endpoint in the command's
+terminal field and pass the sheet UUID separately when required. For
+`resolve_counterparts`, use `source: {"kind":"terminal", "project":..., "sheet":...,
+"symbol":..., "terminal":...}` with the page's `project`, the item's `sheet`,
+and the two endpoint fields. Pass the page's `revision` as `expected_revision`.
+
+`kind: "track"` and `kind: "via"` return the same routed board track and via
+records as `inspect_project`, with physical copper-island connectivity resolved
+(`net`, `net_id`, `net_status`, and `connected_to_pad`, or `geometry_error`, plus
+`assignment_mode`, `net_state`, `protection`, and `effective_protection` on
+vias). These are collection filters, not general query expressions.
+
+`page_size` defaults to 1,000 and accepts 1 through 5,000. The byte limit can
+make a page shorter. For the first page, omit `cursor` from the MCP tool call;
+MCP rejects an explicit null `cursor`. The direct `project.inspect_page`
+method also accepts null for the first page. Continue with the same `kind` and
+pass the reply's `next_cursor` object as `cursor`; a null `next_cursor` means
+the collection is exhausted. Treat the cursor as opaque and reuse it only in
+the session that issued it. If an edit, undo, redo, project reopen, close or
+save metadata change invalidates it, restart without a cursor. Reads do not
+change the revision or undo history. A copper fill can complete or be removed
+without advancing the revision. As in whole-project inspection, routed rows
+use ready zone fill when available and authored copper and pads otherwise, so
+`connected_to_pad` can change. If that changes the requested track or via
+records, the continuation returns `invalid_params`; discard the earlier pages
+and restart without a cursor. Terminal pages do not depend on fill.
+
+The existing `inspect_project` snapshot tool and `pcbcraft://project` resource
+keep their prior behavior and limits (unlimited in headless MCP, 16 MiB live
+reply limit in the desktop editor). Call `inspect_project_page` with
+`{"kind":"summary"}` to retrieve that same JSON in bounded 256 KiB binary
+(512 KiB hex) chunks, including wire and junction IDs, without hitting large
+reply limits. Omit `page_size` for summary chunks. Decode each `chunk_hex`
+string into bytes, append them in order, and parse the combined bytes as UTF-8
+JSON only after `next_cursor` is null. A chunk can end inside a UTF-8 character
+or JSON string. The session caches the serialized summary and SHA-256 once per
+opening, revision, ready copper fill, board-update preview, and undo/redo
+availability. Continuations slice the cached bytes instead of rebuilding and
+re-hashing the summary on every call. If the summary changes between chunks,
+discard what you collected and start again. This can happen at the same revision
+when a fill changes connectivity, a new board-update preview appears, or a local
+edit changes undo availability.
+The 1 MiB limit covers each `inspect_project_page` reply, not `inspect_project`,
+`pcbcraft://project`, a JSON-RPC batch containing many calls, or an arbitrarily
+large caller-provided request ID. Other command results are unchanged.
+
 ## Net wire appearance
 
 `nets.inspect_appearance` reports a logical net’s effective schematic wire
@@ -565,7 +785,7 @@ The edit promotes an eligible derived net in the same Undo step and rejects stal
 revisions. The commands work in live and headless sessions and share the command
 path used by schematic Properties. The overrides are persisted against the
 [logical net registry](formats/native-project-storage.md#net-wire-appearance).
-These are additions to command API version 1.
+These commands were introduced as compatible additions in command API version 1.
 
 Use `nets.set_properties` to edit up to 64 distinct current logical nets in one
 Undo step. Send `targets`, `expected_revision` and a `changes` object with an
@@ -577,7 +797,9 @@ definitions. An invalid or repeated electrical target rejects the entire edit.
 
 `pcb.analyze_track_capacity` checks every routed track of one addressed net
 against a requested current and an allowed temperature rise with the published
-IPC-2221 relationship. The request takes a scoped net target, persistent or
+IPC-2221 relationship by default. Select `method.name: ipc2152_v1` and supply
+parsed JSON in `method.chart_file` for chart lookup instead. Missing data never
+falls back to the formula. The request takes a scoped net target, persistent or
 derived as the net-class chooser accepts, a current in exact amperes and a
 temperature rise in exact kelvin. The versioned reply reports one row per segment — width, finished
 copper thickness with basis, outer or inner class, typed capacity and status —
@@ -587,9 +809,28 @@ shared segment-and-finding listing budget truncates a very large net. Vias, pads
 named as not checked, unknown copper thickness stays unknown, and branch
 currents are not resolved, so every segment is checked against the full
 requested current. The command is read-only, works headless and live, and
-keeps its report with `inspect: false`. See
+keeps its report with `inspect: false`. Charts whose live request (including
+the envelope and token) exceeds the 64 KiB (65,536-byte) first-frame limit are
+refused before reaching the editor with `connection_failed`; run headless
+analysis on a saved copy instead of splitting the chart, because splitting
+changes the lookup. See
 [Track current capacity](pcb/track-capacity.md) for the method, sources and
 net resolution.
+
+`pcb.analyze_current_necks` scans every net with authored maximum continuous
+current and allowed temperature rise, net intent over class intent, and
+reports routed straight and arc tracks, entered pads and filled zone pours
+narrower than the IPC-2221A width that intent requires on their layer.
+Findings carry `actual_width_nm` and `required_width_nm` with the item and its
+location. Conflicting class targets, incomplete intent, split nets, missing
+board copper, unavailable zone fill and unknown copper thickness are per-net
+statuses, never passes. Ambiguous routes, unsupported pad shapes and projected
+pad artwork count as unchecked; failed pad artwork projection refuses the check.
+A zone can be checked by net ID without a routed pad or
+via. Vias are named as not checked. The command takes only
+an optional `board`, is read-only, and keeps its report with `inspect: false`.
+See
+[Current necks](pcb/track-capacity.md#current-necks).
 
 `pcb.analyze_voltage_drop` accumulates the DC drop from a source pad to load
 pads over one addressed net's routed tree, with request-local currents and
@@ -609,6 +850,16 @@ region narrow it, and `limit` bounds the findings and net rows with totals
 reported. The read-only report is identical headless and live and kept with
 `inspect: false`; see [Route quality report](pcb/route-quality.md).
 
+`pcb.board_statistics` reports what a fabrication quote asks for: board size
+and area, thickness, holes by size, parts per side, object counts and the
+smallest track, drill, annular ring and clearance with their location and
+objects. `format` (`csv` or `json`) adds the report as file text; see
+[Board statistics](pcb/board-statistics.md).
+
+`pcb.board_mass` estimates the mass of the bare board, its parts and the
+assembled board for Base or one assembly variant. Parts without a mass are
+listed and mark the total incomplete; see [Board mass](pcb/board-mass.md).
+
 `pcb.measure_routes` reports one addressed net's routed length: total and per
 copper layer, track, arc and via counts, and via barrel lengths per layer pair
 from the stackup. Given `from` and `to` pads of the net, it also reports the
@@ -616,8 +867,11 @@ routed path between them with its per-layer lengths, the vias it crosses and
 the stubs that leave it. A track ending inside a pad is measured from its own
 end, arcs by swept length, and barrels separately with a `with_vias_nm` total.
 Parallel routes and pads joined through a pour are `ambiguous`, unrouted pads
-`not_connected`. The read-only report is identical headless and live and kept
-with `inspect: false`; see [Route length](pcb/route-length.md).
+`not_connected`. Given a saved differential `pair`, it also reports the pair's
+skew and each bend both conductors take together, with its inner and outer
+length and the skew it adds; `target` then defaults to the positive net. The
+read-only report is identical headless and live and kept with
+`inspect: false`; see [Route length](pcb/route-length.md).
 
 `pcb.round_track_corners` replaces corners between selected straight segments
 with tangent arcs of `radius_nm` or `radius_widths`, concentric for both
@@ -634,7 +888,9 @@ pair member's mean side length with its intra-pair skew, the target (the longest
 deviation and whether it is within tolerance, each pair's skew against the
 group's optional `max_pair_skew_nm`, and the group's `pass`, `fail` or
 `incomplete` status. Members that cannot be measured keep a status and reasons.
-The read-only report is identical headless and live for the same board and
+A path member's row also lists each crossed net's routed length in `segments`
+and, in `tuning`, the length it still needs and the track `pcb.tune_track_length`
+meanders by default. The read-only report is identical headless and live for the same board and
 zone fill state, and kept with `inspect: false`. Zone contacts come from the
 current fill, so check that `pcb.inspect_zone_fill` reports `ready` first; see
 [Evaluating groups](formats/matching-groups.md#evaluating-groups).
@@ -663,6 +919,8 @@ kept with `inspect: false`; see [Impedance estimate](pcb/impedance.md).
 45° corners that adds `add_length_nm`, or brings the net or a pad-to-pad path
 to `target_length_nm`, or a matching-group `member` to its `group`'s target as
 `pcb.matching_group_report` computes it, in one undo step through `pcb.replace_track_path`.
+`track` names the segment; for a signal path member it may be left out to tune
+the path's default segment, the one the group report names.
 `side` is seen looking from the segment's start point to its end point on
 screen, and `from_nm`/`to_nm` keep the bumps within part of the segment. Bumps
 that would break clearance, the spacing to same-net copper the segment does not
@@ -685,13 +943,23 @@ and after. Refusals match `pcb.tune_track_length`; see
 
 `pcb.export_specctra_dsn` writes the board as a Specctra `.dsn` design for an
 external autorouter: copper layers, the outline as the boundary, placed
-footprints with their pads as padstacks, nets, the default rules and one
-`(class ...)` block per distinct set of net-class rules, in micrometres with Y
-flipped up. Existing copper, zones, holes and pads it cannot write are listed in
+footprints with their pads as padstacks, nets, the default rules, one
+`(class ...)` block per distinct set of net-class rules, and locked tracks and vias
+as fixed wiring, in micrometres with Y flipped up. Unlocked copper, zones, holes and pads it cannot write are listed in
 `findings`, never dropped silently. It edits nothing, gives the same bytes for
 the same board, and keeps its reply with `inspect: false`; see
 [Specctra DSN export](formats/specctra-dsn-export.md).
 
+`pcb.export_idf` writes the board as IDF 3.0 board (`.emn`) and library
+(`.emp`) files for mechanical tools, in millimetres from the placement origin
+with Y up: the outline with cutouts and thickness, drilled holes, keepouts from
+footprint rule areas, and each part's placement with side and rotation. A
+part's outline is its courtyard and its height comes from the courtyard's
+recorded height band; a part without a recorded height is listed in `findings`
+and left out, never given an invented height. Bottom-side rotations follow the
+IDF rule (flip about the part's Y axis, then turn in its own frame). It edits
+nothing, gives the same bytes for the same board and project name, and keeps
+its reply with `inspect: false`; see [IDF export](formats/idf-export.md).
 `pcb.export_ipc2581` writes the board as one IPC-2581 revision C file with its
 layers, stackup, copper, mask, paste, legend, holes, nets, placements and BOM,
 for Base or the assembly variant `variant` names. It is refused where the Gerber
@@ -701,6 +969,15 @@ or BOM export is, edits nothing and lists what the file renames or leaves out in
 `pcb.check_capability` checks the board against the limits of a fabrication profile, without
 using or changing the board's rules; see
 [Check a board against a fabrication profile](manufacturing/fabrication-profile-check.md).
+
+`rules.export_set` returns a board's limits, the net classes and the scoped design rules as one
+document. `rules.preview_set_import` compares such a document with the open project,
+`rules.import_set` applies it in one undo step, and `rules.diff` compares two documents directly
+without opening a project; see [Rule sets](formats/rule-sets.md). `rules.export_csv`,
+`rules.preview_csv_import` and `rules.import_csv` provide the same preview-and-apply workflow in
+versioned CSV (`pcbcraft-rules-csv/1`) including active net-class memberships. To share rules without object
+names or IDs, use `rules.export_template` and save its [template](formats/rule-sets.md#templates-without-object-names)
+object instead. Its slots are not bound to a project, so it cannot be imported as a rule set.
 
 `pcb.route_pair` routes both tracks of a saved differential pair along one
 centerline at multiples of 45°, `width_nm` wide and `gap_nm` apart edge to edge,
@@ -720,10 +997,23 @@ with via barrels and each net's routed length; see
 [Differential pairs](pcb/route-planning.md#differential-pairs).
 
 `pcb.route_bundle` routes 2 to 32 nets side by side along one centerline, `gap_nm`
-apart, in one undo step. `starts` lists a pad, via or track end for each net and
+apart, in one undo step. `pair_gap_nm` gives the two nets of each saved differential pair
+a gap of their own, `wide_gap_nm` goes on both sides of the nets in `wide_starts`, and
+`keep_start_spacing` keeps the spacing of the starts until the tracks close up for their ends. `starts` lists a pad, via or track end for each net and
 `ends` optionally the matching far ends. Tracks keep the order of their starts; an
 order that would make two nets cross is refused and names them. See
 [Several nets side by side](pcb/route-planning.md#several-nets-side-by-side).
+
+`pcb.resolve_bus_connections` resolves a schematic bus (by `{"name", "sheet"?}`
+or `{"sheet", "label"}`) to its board member connections (airwires) and pads in
+written bus order. Each airwire endpoint carries `{"footprint", "pad", "at"}`
+so callers can orient `starts` and `ends` consistently, then project each chosen
+endpoint to `{"footprint", "pad"}` (dropping `at`, which `pcb.route_bundle`
+rejects) for `pcb.route_bundle`. Members without a matched board net stay in the
+list with an explicit `status` (`matched`, `pending_update`, `unavailable` or
+`no_net`), and nets outside the bus are never included. It is read-only, works
+headless and live, and keeps its result with `inspect: false`. See
+[Select a bus for routing](pcb/route-planning.md#select-a-bus-for-routing).
 
 ## Board regions
 
@@ -736,6 +1026,40 @@ revision it belongs to, so a page from an older revision is refused with
 `stale_revision`. The command is read-only, works headless and live, and keeps
 its result with `inspect: false`. See
 [region inspection](automation/board-commands.md#region-inspection).
+
+## Design check progress and cancellation
+
+Call `design_check_job` with `{"action":"start"}` to start the same read-only
+`pcb.check_design` that `execute` runs. Put optional command arguments, such as
+`board`, in `params`. Both headless MCP and the connected desktop editor return
+`state: "running"`, a `job` ticket, and `progress` with `stage`, `completed`,
+and `total`. The counters describe work in that stage, not overall percent or
+time remaining. Keep the ticket private to the client that started the check.
+
+Call with `{"action":"poll","job":"<ticket>"}` for progress or the final
+`state: "completed"` response with `revision` and `design_check`. A headless
+poll keeps checking for up to a quarter of a second, finishing the batch it is
+in, then returns progress; the desktop runs the check on its checker worker and
+answers each `start`, `poll` and `cancel` call within the ordinary command wait.
+Call with `{"action":"cancel","job":"<ticket>"}` to discard unfinished work
+or an uncollected report. Cancellation returns the tool error `cancelled` and
+no report. It does not edit the design, add an undo entry or write project files.
+
+There is one ticketed check per headless server or desktop editor. A second
+start returns `busy` until the first is collected, canceled, retired or expires, and the
+worker has released its slot. Tickets expire after 60 seconds without polling,
+and a finished report can be collected only once. An edit or reopen invalidates
+the captured check; polling its ticket returns `stale_revision` rather than an
+old report. Revoking the desktop endpoint or stopping the Assistant turn also
+discards its ticket. Blocking `execute` checks keep their request format and
+deferred wait. In the desktop editor, a running or uncollected ticketed check
+makes blocking board checks return `busy` until it is collected, cancelled,
+retired or expires. The editor retires invalidated checks, including after a
+fill change invalidates the captured source. Once the worker drains, another
+check can start without waiting for the old owner to poll. The editor keeps
+up to 64 recent stale tickets until collection, revocation or the original
+inactivity deadline; older evicted tickets return `not_found`.
+Copper pours and exports do not use this tool.
 
 ## Sheet inspection
 
@@ -754,12 +1078,39 @@ headless and live, and keeps its result with `inspect: false`. See
 
 `pcb.placement_report` sums up the airwires the ratsnest draws: total airwire
 length and count, crossings between airwires overall and per pair of nets, and
-per-net and per-footprint lengths with the longest airwires and their pads, and the
+per-net, per-net-class and per-footprint lengths with the longest airwires and their pads, and the
 distance from each capacitor pad on a supply net to the nearest same-net pad of each IC. An
 optional `footprints` list limits it to airwires touching those parts, and
 `limit` caps the rows of every ranked list. A dense board can leave crossings as a lower bound,
 flagged by `crossings_complete: false`. It is read-only, runs headless and live, and keeps its
 report with `inspect: false`. See [Placement report](pcb/board-ratsnest.md#placement-report).
+
+`pcb.placement_forces` lists, per placed footprint, the move that makes its airwires to
+other parts shortest: its `position`, `target`, `vector`, `length_nm` and the airwire length
+before and after. `footprints` and `limit` work as for the placement report. It is read-only,
+runs headless and live, and keeps its report with `inspect: false`. See
+[Force vectors](pcb/board-ratsnest.md#force-vectors).
+
+## Swap proposals
+
+`pcb.propose_swaps` previews pin and gate exchanges allowed by each placed part's
+pinned symbol. It estimates savings using a minimum spanning tree over each net's
+placed pad islands, not routed length. Each proposal shows the terminal assignments,
+affected nets and saving after the preceding proposals. Check `complete` and the
+`omitted` counts for search and output limits. Set `include_routed` to `true` to
+include estimates for routed pins. The command is read-only, headless or live; it
+never changes copper.
+
+On desktop, live swap proposals have a separate queue and one worker slot per
+process. They do not occupy the board-check queue or either shared snapshot
+worker slot, so a proposal does not block starting a ticketed design check.
+Connectivity checks, copper preparation and estimation run on a snapshot, even
+for one footprint or one row. A disconnect or timeout requests cancellation;
+connectivity reconstruction already in progress can finish before cancellation
+takes effect. Another swap request can return `busy` until the first read drains.
+A changed project or invalidated fill can return `stale_revision`. Retry against
+the current board. See
+[Swap proposals](pcb/board-ratsnest.md#swap-proposals).
 
 ## Desktop diagnostic logs
 
@@ -884,7 +1235,10 @@ Each completed call appends one JSON object with:
 - `details`: the granular sub-phase breakdown, including separate
   `deferred_queue_wait_ns` and `deferred_run_ns` values for deferred background
   jobs (`pcb.check_design`, prepared copper edits, footprint revisions, pair
-  edits, `schematic.complete_packages` and `ui.screenshot`).
+  edits, `schematic.complete_packages` and `ui.screenshot`), plus
+  `batch_begin_ns`, `batch_steps_ns`, `batch_commit_ns` and
+  `stdio_queue_wait_ns` (plus per-step `steps` entries) for
+  `engine.execute_batch`.
 - `clamped_ns`: nanoseconds by which the measured sub-phases exceeded
   `total_ns` and were scaled down to fit. Phases are disjoint, so this is 0
   unless two of them overlapped; `timing-summary` reports any such calls.
@@ -899,6 +1253,24 @@ totals with:
 ```sh
 pcbcraft-cli timing-summary mcp-timing.jsonl
 ```
+
+## Ordered batches
+
+Headless MCP sessions offer `engine.execute_batch` to run 1 to 256 allowlisted
+commands in order inside one transaction (live editor sessions do not expose it
+in this release and refuse direct calls with `unavailable`). Every step runs
+through the shared plugin-host transaction adapter (`SessionHost`): edits adopt
+as one **Undo** / **Redo** step, a reads-only batch adds no history
+(`committed: false`), and the first refused step rolls back the entire batch and
+marks later steps `not_run`. Set `dry_run: true` to preview net changes by kind
+without publication. CLI stdio accepts JSON-RPC 2.0 `notifications/cancelled` for the request
+ID between commands and before publication, returning the stop index and steps.
+`annotate.preview` inside a batch is display-only (no approval token) and
+`annotate.apply` is excluded; any `model_not_embedded` publication warnings are
+carried in `warnings` just as in `execute`.
+Per-step results are bounded to 4 KiB and the total
+batch reply payload to 256 KiB. See
+[Ordered batches in Headless MCP](automation/headless-mcp.md#ordered-batches).
 
 ## MCP reference
 
@@ -920,5 +1292,13 @@ exact circular-arc edges with `edge`, `center` and `direction`. MCP rejects
 repeated `arcs` arguments and repeated members of an arc or its center, in both
 single requests and JSON-RPC batches. A closed path
 without arcs needs at least three vertices; a closed curved path needs at least
-two. `pcb.export_fabrication` refuses boards containing curved drawings rather
-than exporting straight chords.
+two. `pcb.export_fabrication` plots closed outlines, mask, paste, adhesive and silkscreen
+curves as native Gerber arcs (`G02`/`G03` with `G75*`). Export omits documentation-only
+layers and, without footprint outline paths, open Board Outline paths. Any footprint
+outline path, even a closed cutout, rules out curves in open or closed Board Outline
+drawings. With an open footprint outline segment, all open outline paths must join
+into closed loops. Gerber plots those loops, but export fails if even an
+unrelated outline path has an unmatched endpoint. If two endpoints of a plotted arc
+are less than 2 µm apart, export fails without returning partial files.
+`app.open_fabrication_package` displays exported circular strokes as short
+segments; the Gerber files themselves retain their circular interpolation.

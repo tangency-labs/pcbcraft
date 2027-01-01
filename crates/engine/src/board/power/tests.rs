@@ -1,5 +1,12 @@
 use super::*;
 
+#[test]
+fn voltage_drop_pin_voltage_pairs_each_endpoint() {
+    let sink = sink_voltage(5., 0.12, 0.25);
+    assert_eq!(sink["optimistic"], json!({"value":"4.88","unit":"V"}));
+    assert_eq!(sink["pessimistic"], json!({"value":"4.75","unit":"V"}));
+}
+
 /// Relative tolerance for the hand-derived expected values. It covers the
 /// rounding of a manual derivation while still catching a wrong constant
 /// or exponent, which shifts results far more than half a percent.
@@ -10,6 +17,251 @@ const TOLERANCE: f64 = 0.005;
 /// 1 mil = 25 400 nm.
 fn close(actual: f64, expected: f64) -> bool {
     (actual - expected).abs() <= expected.abs() * TOLERANCE
+}
+
+/// Exercise the report independently of the solver: a branch can carry more
+/// current relative to capacity in the thick-plating run than in the thin one.
+#[test]
+fn via_utilization_keeps_the_plating_run_in_rows_and_findings() {
+    use voltage_drop::graph::{EdgeKind, GraphEdge, RoutedGraph};
+
+    let object = Uuid::from_u128(1);
+    let graph = RoutedGraph {
+        node_count: 2,
+        edges: vec![GraphEdge {
+            from: 0,
+            to: 1,
+            pessimistic_ohm: 0.002,
+            optimistic_ohm: 0.001,
+            object,
+            kind: EdgeKind::ViaBarrel,
+            layer: Uuid::from_u128(2),
+            barrel_to: Some(Uuid::from_u128(3)),
+        }],
+        pads: BTreeMap::new(),
+        via_drills_nm: BTreeMap::from([(object, 300_000)]),
+        refusals: vec![],
+        reasons: vec![],
+    };
+    let voltage_drop::BarrelCapacity::Range { pessimistic_a, optimistic_a } = voltage_drop::via_barrel_capacity_bounds_a(300_000, 10.0) else {
+        panic!("expected a feasible barrel");
+    };
+    let flow = |amps| voltage_drop::Flow { edge_currents_a: vec![amps], load_drops_v: vec![], has_cycle: false };
+    for (ratio, status) in [(0.8, "straddles"), (1.1, "exceeded")] {
+        let (rows, findings) = build_via_current_table(&graph, &flow(pessimistic_a * ratio), &flow(optimistic_a * 1.5), 10.0, [0, 1]);
+        assert_eq!(rows[0]["status"], status);
+        let utilization = &rows[0]["utilization"];
+        assert!(close(utilization["optimistic"].as_f64().unwrap(), 1.5));
+        assert!(close(utilization["pessimistic"].as_f64().unwrap(), ratio));
+        assert_eq!(&findings[0]["detail"]["utilization"], utilization);
+        assert!(findings[0]["message"].as_str().unwrap().contains("150% of optimistic"));
+    }
+}
+
+#[test]
+fn mixed_plating_can_overload_a_via_below_limit_in_both_uniform_scenarios() {
+    use voltage_drop::graph::{EdgeKind, GraphEdge, RoutedGraph};
+    use voltage_drop::{Barrel, BarrelCapacity, Load, NetworkEdge, solve_network};
+
+    let [small, large, top, bottom] = [1, 2, 3, 4].map(Uuid::from_u128);
+    let drills = BTreeMap::from([(small, 300_000), (large, 1_260_000)]);
+    let mut edges = Vec::new();
+    for (&object, &drill) in &drills {
+        let Barrel::Range { pessimistic_ohm, optimistic_ohm } = voltage_drop::via_barrel_bounds_ohm(drill, 1_600_000, 10.) else {
+            panic!("expected a feasible barrel");
+        };
+        edges.push(GraphEdge {
+            from: 0,
+            to: 1,
+            object,
+            kind: EdgeKind::ViaBarrel,
+            layer: top,
+            barrel_to: Some(bottom),
+            pessimistic_ohm,
+            optimistic_ohm,
+        });
+    }
+    let graph = RoutedGraph { node_count: 2, edges, pads: BTreeMap::new(), via_drills_nm: drills, refusals: vec![], reasons: vec![] };
+    let BarrelCapacity::Range { pessimistic_a, optimistic_a } = voltage_drop::via_barrel_capacity_bounds_a(300_000, 10.) else {
+        panic!("expected a feasible barrel");
+    };
+    // At 20 µm the small via carries 1/5 of the total. Set it just below its limit.
+    let solve = |small_thick: bool, large_thick: bool, ratio: f64| {
+        let mut branches = Vec::new();
+        for (edge, thick) in graph.edges.iter().zip([small_thick, large_thick]) {
+            let resistance_ohm = if thick { edge.optimistic_ohm } else { edge.pessimistic_ohm };
+            branches.push(NetworkEdge { from: 0, to: 1, is_via: true, resistance_ohm });
+        }
+        solve_network(2, &branches, 0, &[Load { node: 1, current_a: 5. * pessimistic_a * ratio }]).unwrap()
+    };
+    assert!(solve(true, false, 0.99).edge_currents_a[0] > optimistic_a);
+    for (ratio, status) in [(0.99, "no_observed_overload"), (1.1, "over_one_scenario"), (2., "over_both_scenarios")] {
+        let thin = solve(false, false, ratio);
+        let thick = solve(true, true, ratio);
+        let (rows, findings) = build_via_current_table(&graph, &thin, &thick, 10., [0, 1]);
+        let row = rows.iter().find(|row| row["object"] == json!(small)).unwrap();
+        assert_eq!(row["status"], status);
+        let finding = findings.iter().find(|f| f["items"][0] == json!(small));
+        if ratio < 1. {
+            assert!(finding.is_none());
+        } else {
+            let finding = finding.unwrap();
+            assert_eq!(finding["detail"]["status"], status);
+            assert!(finding["message"].as_str().unwrap().contains("scenario"));
+        }
+    }
+}
+
+#[test]
+fn unloaded_inner_stub_preserves_parallel_share_but_a_load_splits_the_transition() {
+    use voltage_drop::graph::{EdgeKind, GraphEdge, RoutedGraph};
+    let [via, other, stub, top, inner, bottom] = [1, 2, 3, 4, 5, 6].map(Uuid::from_u128);
+    let edge = |object, from, to, layer, barrel_to: Option<Uuid>| GraphEdge {
+        from,
+        to,
+        object,
+        kind: if barrel_to.is_some() { EdgeKind::ViaBarrel } else { EdgeKind::Track },
+        layer,
+        barrel_to,
+        pessimistic_ohm: 1.,
+        optimistic_ohm: 0.6,
+    };
+    let graph = RoutedGraph {
+        node_count: 4,
+        edges: vec![
+            edge(stub, 1, 3, inner, None),
+            edge(via, 0, 1, top, Some(inner)),
+            edge(via, 1, 2, inner, Some(bottom)),
+            edge(other, 0, 2, top, Some(bottom)),
+        ],
+        pads: BTreeMap::new(),
+        via_drills_nm: BTreeMap::from([(via, 300_000), (other, 300_000)]),
+        refusals: vec![],
+        reasons: vec![],
+    };
+    let flow = |tap| voltage_drop::Flow { edge_currents_a: vec![tap, 1. + tap, 1., 2.], load_drops_v: vec![], has_cycle: true };
+    let table = |tap| {
+        let loads = [voltage_drop::Load { node: 2, current_a: 3. }, voltage_drop::Load { node: 3, current_a: tap }];
+        build_via_current_table(&graph, &flow(tap), &flow(tap), 10., share_terminals(0, &loads))
+    };
+    let (rows, _) = table(0.);
+    assert_eq!(rows.len(), 2);
+    for row in rows {
+        assert_eq!(row["parallel_vias"], 2);
+        assert_eq!(row["from_layer"], json!(top));
+        assert_eq!(row["to_layer"], json!(bottom));
+        let expected = if row["object"] == json!(via) { 1. / 3. } else { 2. / 3. };
+        for run in ["optimistic", "pessimistic"] {
+            assert!(close(row["share"][run].as_f64().unwrap(), expected));
+        }
+    }
+    let (rows, _) = table(9.);
+    let tapped = rows.iter().find(|row| row["object"] == json!(via)).unwrap();
+    assert_eq!(tapped["parallel_vias"], 1);
+    assert_eq!(tapped["to_layer"], json!(inner));
+    assert_eq!(tapped["status"], "over_both_scenarios");
+}
+
+/// The middle contact feeds both ends. Two lower barrels compete with a
+/// fixed-resistance bypass, so only the thick run peaks on the lower segment.
+#[test]
+fn via_peak_moves_between_transitions_with_plating() {
+    use voltage_drop::graph::{EdgeKind, GraphEdge, RoutedGraph};
+    use voltage_drop::{Load, NetworkEdge, solve_network};
+
+    let via = Uuid::from_u128(1);
+    let other = Uuid::from_u128(2);
+    let layers = [3, 4, 5].map(Uuid::from_u128);
+    let barrel = |object, from: usize, to: usize| GraphEdge {
+        from,
+        to,
+        object,
+        kind: EdgeKind::ViaBarrel,
+        layer: layers[from],
+        barrel_to: Some(layers[to]),
+        pessimistic_ohm: 1.,
+        optimistic_ohm: 20. * 320. / (35. * 335.),
+    };
+    let graph = RoutedGraph {
+        node_count: 3,
+        edges: vec![
+            barrel(via, 0, 1),
+            barrel(via, 1, 2),
+            barrel(other, 1, 2),
+            GraphEdge {
+                from: 1,
+                to: 2,
+                object: Uuid::from_u128(6),
+                kind: EdgeKind::Track,
+                layer: layers[1],
+                barrel_to: None,
+                pessimistic_ohm: 0.5,
+                optimistic_ohm: 0.5,
+            },
+        ],
+        pads: BTreeMap::new(),
+        via_drills_nm: BTreeMap::from([(via, 300_000), (other, 300_000)]),
+        refusals: vec![],
+        reasons: vec![],
+    };
+    let solve = |thin: bool| {
+        let edges: Vec<_> = graph
+            .edges
+            .iter()
+            .map(|edge| NetworkEdge {
+                from: edge.from,
+                to: edge.to,
+                is_via: edge.kind == EdgeKind::ViaBarrel,
+                resistance_ohm: if thin { edge.pessimistic_ohm } else { edge.optimistic_ohm },
+            })
+            .collect();
+        solve_network(3, &edges, 1, &[Load { node: 0, current_a: 1.98 }, Load { node: 2, current_a: 7.8 }]).unwrap()
+    };
+    let (rows, findings) = build_via_current_table(&graph, &solve(true), &solve(false), 10., [0, 1, 2]);
+    let row = rows.iter().find(|row| row["object"] == json!(via)).unwrap();
+    assert_eq!(row["status"], "over_both_scenarios");
+    assert_eq!(row["from_layer"], json!(layers[0]));
+    assert_eq!(row["parallel_vias"], 1);
+    assert_eq!(row["optimistic_transition"], json!({"from_layer": layers[1], "to_layer": layers[2], "parallel_vias": 2}));
+    assert_eq!(row["share"], json!({"optimistic": 0.5, "pessimistic": 1.0}));
+    let detail = &findings.iter().find(|f| f["items"][0] == json!(via)).unwrap()["detail"];
+    assert!(close(detail["current_a"]["pessimistic"].as_f64().unwrap(), 1.98));
+    assert!(close(detail["current_a"]["optimistic"].as_f64().unwrap(), 2.5229));
+    assert_eq!(detail["optimistic_transition"], row["optimistic_transition"]);
+}
+
+/// Equal barrels in series with unequal tracks push more current through
+/// the shorter track as plating thickens. Its optimistic drop is larger.
+#[test]
+fn unequal_track_paths_keep_each_edge_drop_with_its_current() {
+    use voltage_drop::graph::{EdgeKind, GraphEdge};
+    use voltage_drop::{Load, NetworkEdge, solve_network};
+
+    let track = GraphEdge {
+        from: 0,
+        to: 1,
+        object: Uuid::from_u128(1),
+        kind: EdgeKind::Track,
+        layer: Uuid::from_u128(2),
+        barrel_to: None,
+        pessimistic_ohm: 0.002,
+        optimistic_ohm: 0.002,
+    };
+    let solve = |barrel| {
+        let edges = [
+            NetworkEdge { from: 0, to: 1, resistance_ohm: 0.002, is_via: false },
+            NetworkEdge { from: 0, to: 2, resistance_ohm: 0.004, is_via: false },
+            NetworkEdge { from: 1, to: 3, resistance_ohm: barrel, is_via: true },
+            NetworkEdge { from: 2, to: 3, resistance_ohm: barrel, is_via: true },
+        ];
+        solve_network(4, &edges, 0, &[Load { node: 3, current_a: 1. }]).unwrap().edge_currents_a[0]
+    };
+    let row = edge_row(&track, solve(0.002), solve(0.001));
+    for (run, expected) in [("pessimistic", 0.6), ("optimistic", 0.625)] {
+        let value = |field: &str| row[field][run]["value"].as_str().unwrap().parse::<f64>().unwrap();
+        assert!((value("current_a") - expected).abs() < 1e-12);
+        assert!((value("drop_v") - expected * 0.002).abs() < 1e-12);
+    }
 }
 
 /// A 0.5 mm wide, 35 µm thick outer trace at a 10 K rise carries about
@@ -189,6 +441,55 @@ pub(crate) mod command {
         assert_eq!(report["findings_omitted"], 0);
     }
 
+    /// Invented values exercise chart selection, exact comparison and the read-only command path.
+    #[test]
+    fn ipc2152_chart_uses_only_supplied_coverage() {
+        let mut session = routed_net();
+        let before = crate::persistence::encode_documents(session.snapshot().unwrap()).unwrap();
+        let default = query(&mut session, "1");
+        let mut params = json!({
+            "target":default["track_capacity"]["net"]["target"], "current":{"value":"1","unit":"A"},
+            "temperature_rise":{"value":"10","unit":"K"}, "method":{"name":"ipc2221_v1"}
+        });
+        assert_eq!(session.execute(TRACK_CAPACITY, &params).unwrap(), default);
+        params["method"] = json!({"name":"ipc2152_v1"});
+        assert!(session.execute(TRACK_CAPACITY, &params).unwrap_err().to_string().contains("chart_file"));
+        params["method"]["chart_file"] = json!({"source":"invented", "rise_k":"10", "rows":[
+            {"layer_class":"outer","thickness_nm":35000,"width_nm":210000,"capacity_a":"2.123"},
+            {"layer_class":"outer","thickness_nm":35000,"width_nm":190000,"capacity_a":"1"}
+        ]});
+        let reply = session.execute(TRACK_CAPACITY, &params).unwrap();
+        let report = &reply["track_capacity"];
+        assert_eq!(report["method"]["name"], "ipc2152_v1");
+        assert_eq!(report["method"]["sources"], json!(["invented"]));
+        assert_eq!(report["segments"][0]["capacity"]["value"], "1");
+        assert_eq!(report["segments"][0]["status"], "within");
+        params["current"]["value"] = json!("1.000000000000000001");
+        let reply = session.execute(TRACK_CAPACITY, &params).unwrap();
+        assert_eq!(reply["track_capacity"]["segments"][0]["status"], "exceeded");
+        assert_eq!(reply["track_capacity"]["finding_total"], 1);
+        assert_eq!(
+            reply["track_capacity"]["findings"][0]["message"],
+            "Requested 1.000000000000000001 A exceeds the 1 A user-supplied IPC-2152 chart capacity of a routed track."
+        );
+        for (key, value) in [("layer_class", json!("inner")), ("thickness_nm", json!(12345)), ("width_nm", json!(199999))] {
+            let mut uncovered = params.clone();
+            uncovered["method"]["chart_file"]["rows"][0][key] = value;
+            let reply = session.execute(TRACK_CAPACITY, &uncovered).unwrap();
+            let segment = &reply["track_capacity"]["segments"][0];
+            assert_eq!(segment["status"], "outside_chart");
+            assert!(segment["capacity"].is_null());
+        }
+        for (key, value) in [("capacity_a", json!("0")), ("capacity_a", json!("0.9")), ("width_nm", json!(190000)), ("layer_class", json!("other"))] {
+            let mut invalid = params.clone();
+            invalid["method"]["chart_file"]["rows"][0][key] = value;
+            assert!(session.execute(TRACK_CAPACITY, &invalid).is_err());
+        }
+        params["method"]["chart_file"]["rise_k"] = json!("10.000000000000000001");
+        assert!(session.execute(TRACK_CAPACITY, &params).is_err());
+        assert_eq!(before, crate::persistence::encode_documents(session.snapshot().unwrap()).unwrap());
+    }
+
     /// A current above the capacity produces an exceeded status and one
     /// finding that names the segment.
     #[test]
@@ -202,6 +503,9 @@ pub(crate) mod command {
         assert_eq!(findings.len(), 1);
         assert_eq!(findings[0]["kind"], json!("track_capacity"));
         assert_eq!(findings[0]["items"][0], segment["id"]);
+        // The default method keeps its original wording: the requested current and a four-decimal capacity.
+        let capacity: f64 = segment["capacity"]["value"].as_str().unwrap().parse().unwrap();
+        assert_eq!(findings[0]["message"], format!("Requested 1 A exceeds the {capacity:.4} A IPC-2221 capacity of a routed track."));
         let detail = &findings[0]["detail"];
         assert_eq!(detail["capacity"]["unit"], json!("A"));
         assert_eq!(detail["layer_class"], json!("outer"));
@@ -347,6 +651,7 @@ pub(crate) mod command {
         let finding_text = finding["detail"]["capacity"]["value"].as_str().unwrap();
         let finding_parsed: f64 = finding_text.parse().unwrap();
         assert!((finding_parsed - 0.7446092505049391).abs() < 1e-9, "finding capacity was {finding_parsed}");
+        assert_eq!(finding["message"], "Requested 0.7447 A exceeds the 0.7446 A IPC-2221 capacity of a routed track.");
     }
 
     /// A board with active teardrops refuses the analysis: the copper presentation
@@ -532,6 +837,190 @@ pub(crate) mod command {
                 &json!({"target":target,"source":source,"loads":load_values,
                     "temperature_rise":{"value":"10","unit":"K"},"max_drop":{"value":"0.01","unit":"V"}}),
             )
+        }
+
+        #[test]
+        fn voltage_drop_source_is_local_and_overrides_only_dc_intent() {
+            let (mut session, source, load, target, _) = routed_path();
+            let request = json!({"target":target,"source":source,"loads":[{"target":load,"current":{"value":"0.5","unit":"A"}}],
+                "temperature_rise":{"value":"10","unit":"K"}});
+            let mut address = target.clone();
+            address.as_object_mut().unwrap().remove("kind");
+            for basis in [None, Some("peak_ac"), Some("dc")] {
+                if let Some(basis) = basis {
+                    let intent = json!({"working_voltage":{"magnitude":{"value":"5","unit":"V"},"basis":basis,"reference":{"kind":"earth"}}});
+                    let args = json!({"version":1,"expected_revision":session.revision(),"target":{"kind":"net","address":address},"intent":intent});
+                    session.apply(crate::nets::intent::SET, &args).unwrap();
+                }
+                let snapshot = session.snapshot().unwrap();
+                let history = (session.revision(), session.undo.len(), session.redo.len());
+                let baseline = session.execute(VOLTAGE_DROP, &request).unwrap();
+                let report = &baseline["voltage_drop"];
+                assert_eq!(report["status"], "calculated");
+                if basis == Some("dc") {
+                    assert_eq!(report["source_voltage"], json!({"value":"5","unit":"V","provenance":"net_intent"}));
+                    assert_pin_voltage(report, 5.);
+                } else {
+                    assert!(report.get("source_voltage").is_none());
+                    assert!(report["loads"][0].get("sink_voltage_v").is_none());
+                }
+                let mut trial = request.clone();
+                trial["source_voltage"] = json!({"value":"0","unit":"V"});
+                let mut result = session.execute(VOLTAGE_DROP, &trial).unwrap();
+                let report = &mut result["voltage_drop"];
+                assert_eq!(report["source_voltage"]["provenance"], "request");
+                assert_pin_voltage(report, 0.);
+                if basis != Some("dc") {
+                    report.as_object_mut().unwrap().remove("source_voltage");
+                    report["loads"][0].as_object_mut().unwrap().remove("sink_voltage_v");
+                    assert_eq!(serde_json::to_vec(&result).unwrap(), serde_json::to_vec(&baseline).unwrap());
+                }
+                assert_eq!(session.execute(VOLTAGE_DROP, &request).unwrap(), baseline);
+                assert!(std::sync::Arc::ptr_eq(&snapshot, &session.snapshot().unwrap()));
+                assert_eq!((session.revision(), session.undo.len(), session.redo.len()), history);
+            }
+        }
+
+        fn assert_pin_voltage(report: &Value, source: f64) {
+            let rows = report["loads"].as_array().unwrap();
+            assert!(!rows.is_empty());
+            for row in rows {
+                for endpoint in ["optimistic", "pessimistic"] {
+                    let volts = |key: &str| row[key][endpoint]["value"].as_str().unwrap().parse::<f64>().unwrap();
+                    assert_eq!(volts("sink_voltage_v"), source - volts("drop_v"));
+                }
+            }
+        }
+
+        /// The routed fixture with a fourth resistor whose first terminal joins ACCEPTED, so
+        /// the net has one source pad and three sink pads in a row at the same height.
+        fn four_pad_net() -> crate::Session {
+            use crate::board::assignment::{ASSIGN_FOOTPRINT, PLACE_ASSIGNED_FOOTPRINT};
+            let mut session = crate::board::ratsnest::tests::fixture();
+            let before: Vec<String> = session.project().unwrap().symbols.iter().map(|symbol| symbol.id()).collect();
+            session.apply(crate::PLACE_RESISTOR, &json!({"x_nm":30_000_000,"y_nm":0,"expected_revision":session.revision()})).unwrap();
+            let (symbol, component) = session
+                .project()
+                .unwrap()
+                .symbols
+                .iter()
+                .find(|symbol| !before.contains(&symbol.id()))
+                .map(|symbol| (symbol.id(), symbol.component_id()))
+                .unwrap();
+            let definition = crate::board::definition::basic_components("resistor-0402").unwrap();
+            session
+                .apply(
+                    ASSIGN_FOOTPRINT,
+                    &json!({"component":component,"library":definition.library,"definition":definition.id,
+                    "definition_revision":definition.revision,"mapping":{"1":"2","2":"1"},"expected_revision":session.revision()}),
+                )
+                .unwrap();
+            session
+                .apply(
+                    PLACE_ASSIGNED_FOOTPRINT,
+                    &json!({"component":component,"x_nm":-8_000_000,"y_nm":2_000_000,"expected_revision":session.revision()}),
+                )
+                .unwrap();
+            session
+                .apply(
+                    crate::CONNECT_PINS,
+                    &json!({"from":{"symbol":before[0],"terminal":"1"},"to":{"symbol":symbol,"terminal":"1"},"expected_revision":session.revision()}),
+                )
+                .unwrap();
+            session
+                .apply(
+                    crate::INITIALIZE_BOARD_SETUP,
+                    &json!({"copper_layers":2,"resolve_existing_footprints":true,"expected_revision":session.revision()}),
+                )
+                .unwrap();
+            session.apply(crate::board::update::INITIALIZE_BASELINE, &json!({"expected_revision":session.revision()})).unwrap();
+            session
+        }
+
+        /// Three sink pins tap one uniform strip through equal stubs. Each row pairs its drop
+        /// with its pin voltage, and the drops grow with distance from the source as the strip
+        /// current steps down from three loads to one, each within 2 % of the analytic value.
+        #[test]
+        fn three_sink_pins_along_a_uniform_strip() {
+            let mut session = four_pad_net();
+            let board = view(&session).target.board;
+            let layer = copper_layers(&session)[0];
+            known_thickness(&mut session, board);
+            let (_, pads, target) = net_pads(&session);
+            assert_eq!(pads.len(), 4);
+            let centers: Vec<crate::schematic::Point> = pads.iter().map(|(_, _, center)| *center).collect();
+            assert!(centers.iter().all(|center| center.y_nm == centers[0].y_nm), "pads share one row: {centers:?}");
+            let low = centers[0].y_nm - 3_000_000;
+            let foot = |at: crate::schematic::Point| crate::schematic::Point { x_nm: at.x_nm, y_nm: low };
+            // The strip runs below the pad row from the source's stub to the far sink's stub.
+            session
+                .apply(
+                    ADD_TRACKS,
+                    &json!({"board":board,"layer":layer,"points":[centers[0],foot(centers[0]),foot(centers[3]),centers[3]],
+                        "width_nm":200_000,"expected_revision":session.revision()}),
+                )
+                .unwrap();
+            for &center in &centers[1..3] {
+                session
+                    .apply(
+                        ADD_TRACKS,
+                        &json!({"board":board,"layer":layer,"points":[foot(center),center],"width_nm":200_000,"expected_revision":session.revision()}),
+                    )
+                    .unwrap();
+            }
+
+            let source = pads[0].1.clone();
+            let sinks: Vec<Value> = pads[1..].iter().map(|(_, pad, _)| pad.clone()).collect();
+            let loads: Vec<Value> = sinks.iter().map(|pad| json!({"target":pad,"current":{"value":"0.5","unit":"A"}})).collect();
+            let mut request = json!({"target":target,"source":source,"loads":loads,
+                "temperature_rise":{"value":"10","unit":"K"},"source_voltage":{"value":"5","unit":"V"}});
+            let history = (session.revision(), session.undo.len(), session.redo.len());
+            let reply = session.execute(VOLTAGE_DROP, &request).unwrap();
+            let report = &reply["voltage_drop"];
+            assert_eq!(report["status"], "calculated", "reasons: {}", report["reasons"]);
+            assert_eq!(report["source_voltage"], json!({"value":"5","unit":"V","provenance":"request"}));
+            let rows = report["loads"].as_array().unwrap();
+            assert_eq!(rows.len(), 3);
+            assert_pin_voltage(report, 5.);
+
+            // The source stub carries all three loads, each strip span one load fewer than
+            // the last, and every sink stub its own load.
+            let rho = 1.724e-8 * 1.0393;
+            let ohms = |nm: i64| rho * (nm as f64) * 1e-9 / (0.0002 * 0.000035);
+            let stub = ohms(centers[0].y_nm - low);
+            let mut strip = 1.5 * stub;
+            let mut analytic = Vec::with_capacity(3);
+            for (index, span) in centers.windows(2).enumerate() {
+                strip += 0.5 * (3 - index) as f64 * ohms(span[1].x_nm - span[0].x_nm);
+                analytic.push(strip + 0.5 * stub);
+            }
+
+            let mut previous = (0., 5.);
+            for ((row, pad), expected) in rows.iter().zip(&sinks).zip(analytic.iter().copied()) {
+                assert_eq!(row["target"]["footprint"].as_str(), pad["footprint"].as_str());
+                assert_eq!(row["target"]["pad"].as_str(), pad["pad"].as_str());
+                let volts = |key: &str, endpoint: &str| row[key][endpoint]["value"].as_str().unwrap().parse::<f64>().unwrap();
+                for endpoint in ["optimistic", "pessimistic"] {
+                    let drop = volts("drop_v", endpoint);
+                    assert!((drop - expected).abs() <= 0.02 * expected, "{endpoint} drop was {drop}, analytic {expected}");
+                    let pin = volts("sink_voltage_v", endpoint);
+                    assert!((pin - (5. - expected)).abs() <= 0.02 * expected, "{endpoint} pin was {pin}, analytic {}", 5. - expected);
+                }
+                let (drop, pin) = (volts("drop_v", "pessimistic"), volts("sink_voltage_v", "pessimistic"));
+                assert!(drop > previous.0 && pin < previous.1, "farther sinks drop more: {drop} V after {} V", previous.0);
+                previous = (drop, pin);
+            }
+
+            // A negative rail is a signed supply: the same drops, measured down from -5 V.
+            request["source_voltage"] = json!({"value":"-5","unit":"V"});
+            let negative = session.execute(VOLTAGE_DROP, &request).unwrap();
+            let report = &negative["voltage_drop"];
+            assert_eq!(report["source_voltage"], json!({"value":"-5","unit":"V","provenance":"request"}));
+            assert_pin_voltage(report, -5.);
+            for (row, other) in rows.iter().zip(report["loads"].as_array().unwrap()) {
+                assert_eq!(row["drop_v"], other["drop_v"]);
+            }
+            assert_eq!((session.revision(), session.undo.len(), session.redo.len()), history);
         }
 
         /// Discovery shows how to supply canonical inputs. Refusals identify the value to
@@ -1156,7 +1645,7 @@ pub(crate) mod command {
             assert_eq!(report["status"], "calculated", "reasons: {}", report["reasons"]);
             let rho = 1.724e-8 * 1.0393;
             let tracks = rho * ((2. * (a.y_nm as f64) + (b.x_nm - a.x_nm) as f64) * 1e-9) / (0.0002 * 0.000035);
-            let barrel = |plating: f64| rho * 1.55e-3 / (std::f64::consts::PI * plating * (300e-6 - plating));
+            let barrel = |plating: f64| rho * 1.55e-3 / (std::f64::consts::PI * plating * (300e-6 + plating));
             let expected_low = 0.5 * (tracks + 2. * barrel(35e-6));
             let expected_high = 0.5 * (tracks + 2. * barrel(20e-6));
             let low: f64 = report["loads"][0]["drop_v"]["optimistic"]["value"].as_str().unwrap().parse().unwrap();
@@ -1164,8 +1653,80 @@ pub(crate) mod command {
             assert!((low - expected_low).abs() < 1e-12, "low was {low}, expected {expected_low}");
             assert!((high - expected_high).abs() < 1e-12, "high was {high}, expected {expected_high}");
             assert!(high > low);
+            assert_eq!(report["method"]["via"]["barrel_formula"], "R = rho * h / (pi * t * (d + t))");
             let kinds: Vec<&str> = report["edges"].as_array().unwrap().iter().map(|edge| edge["kind"].as_str().unwrap()).collect();
             assert!(kinds.contains(&"via_barrel"));
+            assert_eq!(report["islands"], json!([]));
+
+            // From the isolated pad, both layers form one island. Each barrel
+            // belongs to it once, even though it has two layer contacts.
+            let reply = drop_query(&mut session, &target, &pads[1].1, &[(load, "0.5")]).unwrap();
+            let islands = reply["voltage_drop"]["islands"].as_array().unwrap();
+            assert_eq!(islands.len(), 2);
+            let board = view(&session);
+            let mut objects: Vec<_> = board.tracks().iter().map(|track| track.id).collect();
+            objects.extend(board.vias().iter().map(|via| via.id));
+            objects.sort();
+            assert_eq!(islands[1]["objects"], json!(objects));
+        }
+
+        /// A minimum-size 50 um finished hole via is not rejected by an inward-plating
+        /// cutoff and reports both resistance drop and barrel capacity from A = pi*t*(d+t).
+        #[test]
+        fn minimum_finished_hole_via_is_calculated() {
+            let mut session = routed_fixture();
+            let board = view(&session).target.board;
+            let layers = copper_layers(&session);
+            known_thickness(&mut session, board);
+            let (_, pads, target) = net_pads(&session);
+            let (source, load) = (pads[0].1.clone(), pads[2].1.clone());
+            let (a, b) = (pads[0].2, pads[2].2);
+            let mid_a = crate::schematic::Point { x_nm: a.x_nm, y_nm: 0 };
+            let mid_b = crate::schematic::Point { x_nm: b.x_nm, y_nm: 0 };
+            for at in [mid_a, mid_b] {
+                session
+                    .apply(
+                        crate::ADD_VIA,
+                        &json!({"board":board,"at":at,"via_diameter_nm":200_000,"via_drill_nm":50_000,"expected_revision":session.revision()}),
+                    )
+                    .unwrap();
+            }
+            session
+                .apply(
+                    ADD_TRACKS,
+                    &json!({"board":board,"layer":layers[0],"points":[a,mid_a],"width_nm":200_000,"expected_revision":session.revision()}),
+                )
+                .unwrap();
+            session
+                .apply(
+                    ADD_TRACKS,
+                    &json!({"board":board,"layer":layers[1],"points":[mid_a,mid_b],"width_nm":200_000,"expected_revision":session.revision()}),
+                )
+                .unwrap();
+            session
+                .apply(
+                    ADD_TRACKS,
+                    &json!({"board":board,"layer":layers[0],"points":[mid_b,b],"width_nm":200_000,"expected_revision":session.revision()}),
+                )
+                .unwrap();
+            let reply = drop_query(&mut session, &target, &source, &[(load.clone(), "0.5")]).unwrap();
+            let report = &reply["voltage_drop"];
+            assert_eq!(report["status"], "calculated", "reasons: {}", report["reasons"]);
+            let rho = 1.724e-8 * 1.0393;
+            let tracks = rho * ((2. * (a.y_nm as f64) + (b.x_nm - a.x_nm) as f64) * 1e-9) / (0.0002 * 0.000035);
+            let barrel = |plating: f64| rho * 1.55e-3 / (std::f64::consts::PI * plating * (50e-6 + plating));
+            let expected_low = 0.5 * (tracks + 2. * barrel(35e-6));
+            let expected_high = 0.5 * (tracks + 2. * barrel(20e-6));
+            let low: f64 = report["loads"][0]["drop_v"]["optimistic"]["value"].as_str().unwrap().parse().unwrap();
+            let high: f64 = report["loads"][0]["drop_v"]["pessimistic"]["value"].as_str().unwrap().parse().unwrap();
+            assert!((low - expected_low).abs() < 1e-12, "low was {low}, expected {expected_low}");
+            assert!((high - expected_high).abs() < 1e-12, "high was {high}, expected {expected_high}");
+            let vias = report["vias"].as_array().unwrap();
+            assert_eq!(vias.len(), 2);
+            let cap_pess: f64 = vias[0]["capacity_a"]["pessimistic"]["value"].as_str().unwrap().parse().unwrap();
+            let cap_opt: f64 = vias[0]["capacity_a"]["optimistic"]["value"].as_str().unwrap().parse().unwrap();
+            assert!((cap_pess - 0.53162921).abs() < 1e-6, "pessimistic capacity was {cap_pess}");
+            assert!((cap_opt - 0.91821432).abs() < 1e-6, "optimistic capacity was {cap_opt}");
         }
 
         /// A load with no copper path from the source is unsupported, not zero.
@@ -1176,6 +1737,34 @@ pub(crate) mod command {
             let report = &reply["voltage_drop"];
             assert_eq!(report["status"], "unsupported");
             assert!(report["reasons"][0].as_str().unwrap().contains("not reachable"));
+            let pin = |pad: &Value| format!("{}:{}", pad["footprint"].as_str().unwrap(), pad["pad"].as_str().unwrap());
+            // The unrequested outer pin belongs to the same U-shaped island.
+            let (_, pads, _) = net_pads(&session);
+            let mut pins = [pin(&pads[0].1), pin(&pads[2].1)];
+            pins.sort();
+            let objects: std::collections::BTreeSet<_> = view(&session).tracks().iter().map(|track| track.id).collect();
+            let routed = |source: bool| json!({"source":source,"pins":pins,"objects":objects,"fills":[]});
+            let isolated = |source: bool| json!({"source":source,"pins":[pin(&spare)],"objects":[],"fills":[]});
+            assert_eq!(report["islands"], json!([routed(true), isolated(false)]));
+
+            let reply = drop_query(&mut session, &target, &spare, &[(source, "0.5")]).unwrap();
+            assert_eq!(reply["voltage_drop"]["islands"], json!([isolated(true), routed(false)]));
+        }
+
+        /// Include the source, the load and the island with no requested load.
+        #[test]
+        fn disconnected_unrequested_pad_is_also_reported() {
+            let mut session = routed_fixture();
+            let board = view(&session).target.board;
+            known_thickness(&mut session, board);
+            let (_, pads, target) = net_pads(&session);
+            let reply = drop_query(&mut session, &target, &pads[0].1, &[(pads[1].1.clone(), "0.5")]).unwrap();
+            let islands = reply["voltage_drop"]["islands"].as_array().unwrap();
+            assert_eq!(islands.len(), 3);
+            for (index, (_, pad, _)) in pads.iter().enumerate() {
+                let pin = format!("{}:{}", pad["footprint"].as_str().unwrap(), pad["pad"].as_str().unwrap());
+                assert!(islands.iter().any(|island| island["pins"] == json!([pin]) && island["source"] == (index == 0)));
+            }
         }
 
         /// A second parallel route between the same pads refuses to split current.
@@ -1250,6 +1839,11 @@ pub(crate) mod command {
 
         /// A zone-fed net with its board outline, poured zone and pads resolved.
         pub(crate) fn zone_fed_net() -> (crate::Session, Value, Value, Value) {
+            zone_strips(&[(200_000, 17_000_000)])
+        }
+
+        /// Pour horizontal strips across the fixture's row of pads.
+        fn zone_strips(strips: &[(i64, i64)]) -> (crate::Session, Value, Value, Value) {
             let mut session = routed_fixture();
             let board = view(&session).target.board;
             let layer = copper_layers(&session)[0];
@@ -1267,17 +1861,44 @@ pub(crate) mod command {
                         "closed":true,"expected_revision":session.revision()}),
                 )
                 .unwrap();
-            session
-                .apply(
-                    crate::board::zones::ADD_ZONE,
-                    &json!({"board":board,"layer":layer,"points":[
-                        {"x_nm":200_000,"y_nm":1_000_000},{"x_nm":17_000_000,"y_nm":1_000_000},
-                        {"x_nm":17_000_000,"y_nm":3_000_000},{"x_nm":200_000,"y_nm":3_000_000}],
-                        "net":net_uuid,"expected_revision":session.revision()}),
-                )
-                .unwrap();
+            for &(left, right) in strips {
+                session
+                    .apply(
+                        crate::board::zones::ADD_ZONE,
+                        &json!({"board":board,"layer":layer,"points":[
+                            {"x_nm":left,"y_nm":1_000_000},{"x_nm":right,"y_nm":1_000_000},
+                            {"x_nm":right,"y_nm":3_000_000},{"x_nm":left,"y_nm":3_000_000}],
+                            "net":net_uuid,"expected_revision":session.revision()}),
+                    )
+                    .unwrap();
+            }
             session.apply(REFILL_ZONES, &json!({"board":board})).unwrap();
             (session, source, load, target)
+        }
+
+        /// The strips share only fill, not a pad or any routed object. The third pad is isolated.
+        #[test]
+        fn overlapping_fills_join_pins_before_reachability_and_island_reporting() {
+            let (mut session, left, isolated, target) = zone_strips(&[(200_000, 5_000_000), (4_000_000, 10_000_000)]);
+            let (_, pads, _) = net_pads(&session);
+            let middle = &pads[1].1;
+            let layer = copper_layers(&session)[0];
+            let mut zones: Vec<_> = view(&session).zones().iter().map(|zone| zone.id).collect();
+            zones.sort();
+            assert_eq!(zones.len(), 2);
+            let fills: Vec<_> = zones.iter().map(|id| (*id, layer, 0)).collect();
+            let pin = |pad: &Value| format!("{}:{}", pad["footprint"].as_str().unwrap(), pad["pad"].as_str().unwrap());
+            let mut pins = [pin(&left), pin(middle)];
+            pins.sort();
+
+            let reply = drop_query(&mut session, &target, &isolated, &[(left.clone(), "0.5")]).unwrap();
+            let strips = |source: bool| json!({"source":source,"pins":pins,"objects":zones,"fills":fills});
+            let spare = |source: bool| json!({"source":source,"pins":[pin(&isolated)],"objects":[],"fills":[]});
+            assert_eq!(reply["voltage_drop"]["islands"], json!([spare(true), strips(false)]));
+            let reply = drop_query(&mut session, &target, &left, &[(isolated.clone(), "0.5")]).unwrap();
+            assert_eq!(reply["voltage_drop"]["islands"], json!([strips(true), spare(false)]));
+            let reply = drop_query(&mut session, &target, &left, &[(middle.clone(), "0.5")]).unwrap();
+            assert_eq!(reply["voltage_drop"]["status"], "calculated");
         }
 
         /// A zone-fed path is one equipotential node: the drop is exactly zero and
@@ -1760,5 +2381,337 @@ pub(crate) mod command {
             assert_eq!(report["edges"].as_array().unwrap().len(), 1000);
             assert_eq!(report["edges_omitted"], 1002);
         }
+
+        /// Build a single layer-change fixture with the load footprint flipped to the
+        /// back layer and 4 symmetric parallel vias connecting Top and Bottom.
+        fn parallel_four_via_fixture(drills_nm: [i64; 4]) -> (crate::Session, Value, Value, Value, Vec<uuid::Uuid>) {
+            let mut session = routed_fixture();
+            let board = view(&session).target.board;
+            let layers = copper_layers(&session);
+            known_thickness(&mut session, board);
+            let (_, pads_before, _) = net_pads(&session);
+            let load_fp_name = pads_before[2].1["footprint"].as_str().unwrap().to_owned();
+            let load_fp = view(&session).footprints().find(|fp| fp.id == load_fp_name).unwrap();
+            let (fx, fy, frot) = (load_fp.position.x_nm, load_fp.position.y_nm, load_fp.rotation);
+            session
+                .apply(
+                    crate::SET_FOOTPRINT_TRANSFORM,
+                    &json!({
+                        "board": board,
+                        "footprint": load_fp_name,
+                        "x_nm": fx,
+                        "y_nm": fy,
+                        "rotation": frot,
+                        "side": "back",
+                        "expected_revision": session.revision()
+                    }),
+                )
+                .unwrap();
+            let (_, pads, target) = net_pads(&session);
+            let (source, load) = (pads[0].1.clone(), pads[2].1.clone());
+            let (a, b) = (pads[0].2, pads[2].2);
+            let hub = crate::schematic::Point { x_nm: a.x_nm.midpoint(b.x_nm), y_nm: 0 };
+            let offsets = [(-2_000_000, -2_000_000), (2_000_000, -2_000_000), (-2_000_000, 2_000_000), (2_000_000, 2_000_000)];
+            let mut via_ids = Vec::with_capacity(4);
+            for ((dx, dy), drill_nm) in offsets.into_iter().zip(drills_nm) {
+                let at = crate::schematic::Point { x_nm: hub.x_nm + dx, y_nm: hub.y_nm + dy };
+                let before: std::collections::BTreeSet<_> = view(&session).vias().iter().map(|v| v.id).collect();
+                session
+                    .apply(
+                        crate::ADD_VIA,
+                        &json!({
+                            "board": board,
+                            "at": at,
+                            "via_diameter_nm": drill_nm + 400_000,
+                            "via_drill_nm": drill_nm,
+                            "expected_revision": session.revision()
+                        }),
+                    )
+                    .unwrap();
+                let added = view(&session).vias().iter().find(|v| !before.contains(&v.id)).unwrap().id;
+                via_ids.push(added);
+            }
+            // Top tree: source pad -> hub, plus 4 equal spokes from hub to each via.
+            session
+                .apply(
+                    ADD_TRACKS,
+                    &json!({"board":board,"layer":layers[0],"points":[a,hub],"width_nm":500_000,"expected_revision":session.revision()}),
+                )
+                .unwrap();
+            // Bottom tree: hub -> load pad, plus 4 equal spokes from hub to each via.
+            session
+                .apply(
+                    ADD_TRACKS,
+                    &json!({"board":board,"layer":layers[1],"points":[hub,b],"width_nm":500_000,"expected_revision":session.revision()}),
+                )
+                .unwrap();
+            for (dx, dy) in offsets {
+                let at = crate::schematic::Point { x_nm: hub.x_nm + dx, y_nm: hub.y_nm + dy };
+                for layer in [layers[0], layers[1]] {
+                    session
+                        .apply(
+                            ADD_TRACKS,
+                            &json!({"board":board,"layer":layer,"points":[hub,at],"width_nm":500_000,"expected_revision":session.revision()}),
+                        )
+                        .unwrap();
+                }
+            }
+            (session, source, load, target, via_ids)
+        }
+
+        /// A 10 A net changing layer through 4 equal vias splits into 2.5 A +/- 2% per
+        /// via within barrel limits; removing 3 vias leaves the remaining via carrying
+        /// 10 A and flagged against its barrel limit. Also verifies the 2 A 4-via share sum.
+        #[test]
+        fn parallel_four_via_array_10a_and_single_via_over_limit() {
+            let (mut session, source, load, target, via_ids) = parallel_four_via_fixture([800_000; 4]);
+            let rev_before = session.revision();
+
+            // Issue #1270 check: 2 A through 4 equal vias reports 4 shares summing to 2 A.
+            let reply_2a = drop_query(&mut session, &target, &source, &[(load.clone(), "2")]).unwrap();
+            assert_eq!(session.revision(), rev_before, "voltage drop analysis must be read-only");
+            let report_2a = &reply_2a["voltage_drop"];
+            assert_eq!(report_2a["status"], "calculated", "reasons: {}", report_2a["reasons"]);
+            assert_eq!(report_2a["version"], 2, "calculated v1 promises bounds, not scenarios");
+            assert_eq!(report_2a["uniform_plating_scenarios_only"], true);
+            let request = json!({"target":target,"source":source,"loads":[{"target":load,"current":{"value":"2","unit":"A"}}],
+                "temperature_rise":{"value":"10","unit":"K"},"source_voltage":{"value":"5","unit":"V"}});
+            let supplied = session.execute(VOLTAGE_DROP, &request).unwrap();
+            assert_pin_voltage(&supplied["voltage_drop"], 5.);
+            assert_eq!(supplied["voltage_drop"]["loads"][0]["drop_v"], report_2a["loads"][0]["drop_v"]);
+            let vias_2a = report_2a["vias"].as_array().unwrap();
+            assert_eq!(vias_2a.len(), 4);
+            let sum_2a: f64 = vias_2a.iter().map(|v| v["current_a"]["pessimistic"]["value"].as_str().unwrap().parse::<f64>().unwrap()).sum();
+            let share_sum_2a: f64 = vias_2a.iter().map(|v| v["share"]["pessimistic"].as_f64().unwrap()).sum();
+            assert!((sum_2a - 2.0).abs() < 1e-6, "sum was {sum_2a}");
+            assert!((share_sum_2a - 1.0).abs() < 1e-9, "share sum was {share_sum_2a}");
+
+            // Done test part 1: 10 A through 4 equal 0.8 mm vias -> 2.5 A +/- 2% each, no overload in either run.
+            let reply_10a = drop_query(&mut session, &target, &source, &[(load.clone(), "10")]).unwrap();
+            assert_eq!(session.revision(), rev_before);
+            let report_10a = &reply_10a["voltage_drop"];
+            assert_eq!(report_10a["status"], "calculated", "reasons: {}", report_10a["reasons"]);
+            let low = report_10a["loads"][0]["drop_v"]["optimistic"]["value"].as_str().unwrap().parse::<f64>().unwrap();
+            assert!(low > 0.01, "both scenarios exceed the requested budget");
+            assert!(report_10a["findings"].as_array().unwrap().iter().all(|f| f["kind"] != "voltage_drop"));
+            let vias = report_10a["vias"].as_array().unwrap();
+            assert_eq!(vias.len(), 4);
+            assert_eq!(report_10a["via_total"], 4);
+            assert_eq!(report_10a["vias_omitted"], 0);
+            for via in vias {
+                let pess: f64 = via["current_a"]["pessimistic"]["value"].as_str().unwrap().parse().unwrap();
+                let opt: f64 = via["current_a"]["optimistic"]["value"].as_str().unwrap().parse().unwrap();
+                assert!((pess - 2.5).abs() <= 2.5 * 0.02, "pessimistic current was {pess}");
+                assert!((opt - 2.5).abs() <= 2.5 * 0.02, "optimistic current was {opt}");
+                assert_eq!(via["parallel_vias"], 4);
+                assert!((via["share"]["pessimistic"].as_f64().unwrap() - 0.25).abs() < 1e-6);
+                assert_eq!(via["status"], "no_observed_overload");
+            }
+            let via_findings_4: Vec<_> = report_10a["findings"].as_array().unwrap().iter().filter(|f| f["kind"] == "via_current").collect();
+            assert!(via_findings_4.is_empty(), "4 equal 0.8 mm vias at 2.5 A should not be flagged: {via_findings_4:?}");
+
+            // Done test part 2: remove 3 vias; the remaining via carries 10 A and is flagged.
+            let board = view(&session).target.board;
+            session
+                .apply(
+                    crate::board::clipboard::DELETE,
+                    &json!({"board": board, "items": {"vias": &via_ids[1..]}, "expected_revision": session.revision()}),
+                )
+                .unwrap();
+            let reply_1 = drop_query(&mut session, &target, &source, &[(load.clone(), "10")]).unwrap();
+            let report_1 = &reply_1["voltage_drop"];
+            assert_eq!(report_1["status"], "calculated", "reasons: {}", report_1["reasons"]);
+            assert_eq!(report_1["version"], 1);
+            assert_eq!(report_1["uniform_plating_scenarios_only"], false);
+            let vias_1 = report_1["vias"].as_array().unwrap();
+            assert_eq!(vias_1.len(), 1);
+            let sole = &vias_1[0];
+            assert_eq!(sole["object"].as_str().unwrap(), via_ids[0].to_string());
+            let sole_cur: f64 = sole["current_a"]["pessimistic"]["value"].as_str().unwrap().parse().unwrap();
+            assert!((sole_cur - 10.0).abs() < 1e-6, "sole via current was {sole_cur}");
+            assert_eq!(sole["parallel_vias"], 1);
+            assert!((sole["share"]["pessimistic"].as_f64().unwrap() - 1.0).abs() < 1e-9);
+            assert_eq!(sole["status"], "exceeded");
+            assert!(sole["utilization"]["optimistic"].as_f64().unwrap() > 2.0);
+            assert!(sole["utilization"]["pessimistic"].as_f64().unwrap() > 3.0);
+            let via_findings_1: Vec<_> = report_1["findings"].as_array().unwrap().iter().filter(|f| f["kind"] == "via_current").collect();
+            assert_eq!(via_findings_1.len(), 1);
+            assert_eq!(via_findings_1[0]["items"], json!([via_ids[0].to_string()]));
+            assert_eq!(via_findings_1[0]["detail"]["status"], "exceeded");
+        }
+
+        /// Unequal parallel vias divide current by conductance, sort by descending
+        /// pessimistic utilization, and distinguish straddling from exceeded status.
+        #[test]
+        fn unequal_parallel_vias_sort_by_utilization_and_flag_straddling() {
+            // One 0.3 mm drill via and three 0.8 mm drill vias sharing a 7 A transition.
+            let (mut session, source, load, target, via_ids) = parallel_four_via_fixture([300_000, 800_000, 800_000, 800_000]);
+            let reply = drop_query(&mut session, &target, &source, &[(load.clone(), "7")]).unwrap();
+            let report = &reply["voltage_drop"];
+            assert_eq!(report["status"], "calculated", "reasons: {}", report["reasons"]);
+            let vias = report["vias"].as_array().unwrap();
+            assert_eq!(vias.len(), 4);
+            // Total current sums to 7 A under both plating bounds.
+            let sum_pess: f64 = vias.iter().map(|v| v["current_a"]["pessimistic"]["value"].as_str().unwrap().parse::<f64>().unwrap()).sum();
+            let sum_opt: f64 = vias.iter().map(|v| v["current_a"]["optimistic"]["value"].as_str().unwrap().parse::<f64>().unwrap()).sum();
+            assert!((sum_pess - 7.0).abs() < 1e-6, "pessimistic sum {sum_pess}");
+            assert!((sum_opt - 7.0).abs() < 1e-6, "optimistic sum {sum_opt}");
+            // Sorted by descending pessimistic utilization.
+            for pair in vias.windows(2) {
+                assert!(pair[0]["utilization"]["pessimistic"].as_f64().unwrap() >= pair[1]["utilization"]["pessimistic"].as_f64().unwrap());
+            }
+            // A 0.3 mm drill carries less absolute current than each 0.8 mm drill.
+            let small = vias.iter().find(|v| v["object"] == via_ids[0].to_string()).unwrap();
+            let large = vias.iter().find(|v| v["object"] == via_ids[1].to_string()).unwrap();
+            let small_i: f64 = small["current_a"]["pessimistic"]["value"].as_str().unwrap().parse().unwrap();
+            let large_i: f64 = large["current_a"]["pessimistic"]["value"].as_str().unwrap().parse().unwrap();
+            assert!(large_i > small_i, "expected 0.8 mm via ({large_i}) to carry more than 0.3 mm via ({small_i})");
+
+            // Now test straddling on a single 0.3 mm finished hole via (capacity 1.600 – 2.482 A at 10 K) at 1.7 A.
+            let board = view(&session).target.board;
+            session
+                .apply(
+                    crate::board::clipboard::DELETE,
+                    &json!({"board": board, "items": {"vias": &via_ids[1..]}, "expected_revision": session.revision()}),
+                )
+                .unwrap();
+            let reply_straddle = drop_query(&mut session, &target, &source, &[(load.clone(), "1.7")]).unwrap();
+            let report_straddle = &reply_straddle["voltage_drop"];
+            let sole = &report_straddle["vias"][0];
+            assert_eq!(sole["status"], "straddles");
+            let via_findings: Vec<_> = report_straddle["findings"].as_array().unwrap().iter().filter(|f| f["kind"] == "via_current").collect();
+            assert_eq!(via_findings.len(), 1);
+            assert_eq!(via_findings[0]["detail"]["status"], "straddles");
+        }
+
+        /// Two separate layer transitions on the same net (Top->Bottom via 4 vias, then
+        /// Bottom->Top via 2 vias) report independent parallel group sizes and shares.
+        #[test]
+        fn separate_layer_transitions_keep_independent_parallel_shares() {
+            let mut session = routed_fixture();
+            let board = view(&session).target.board;
+            let layers = copper_layers(&session);
+            known_thickness(&mut session, board);
+            let (_, pads, target) = net_pads(&session);
+            let (source, load) = (pads[0].1.clone(), pads[2].1.clone());
+            let (a, b) = (pads[0].2, pads[2].2);
+            let hub_y = a.y_nm.min(b.y_nm) - 8_000_000;
+            let hub_a = crate::schematic::Point { x_nm: a.x_nm - 4_000_000, y_nm: hub_y };
+            let hub_b = crate::schematic::Point { x_nm: b.x_nm + 4_000_000, y_nm: hub_y };
+            let off4 = [(-1_500_000, -1_500_000), (1_500_000, -1_500_000), (-1_500_000, 1_500_000), (1_500_000, 1_500_000)];
+            let off2 = [(-1_500_000, -1_500_000), (1_500_000, -1_500_000)];
+            for (dx, dy) in off4 {
+                let at = crate::schematic::Point { x_nm: hub_a.x_nm + dx, y_nm: hub_a.y_nm + dy };
+                session
+                    .apply(
+                        crate::ADD_VIA,
+                        &json!({"board":board,"at":at,"via_diameter_nm":900_000,"via_drill_nm":500_000,"expected_revision":session.revision()}),
+                    )
+                    .unwrap();
+                for layer in [layers[0], layers[1]] {
+                    session
+                        .apply(
+                            ADD_TRACKS,
+                            &json!({"board":board,"layer":layer,"points":[hub_a,at],"width_nm":400_000,"expected_revision":session.revision()}),
+                        )
+                        .unwrap();
+                }
+            }
+            for (dx, dy) in off2 {
+                let at = crate::schematic::Point { x_nm: hub_b.x_nm + dx, y_nm: hub_b.y_nm + dy };
+                session
+                    .apply(
+                        crate::ADD_VIA,
+                        &json!({"board":board,"at":at,"via_diameter_nm":900_000,"via_drill_nm":500_000,"expected_revision":session.revision()}),
+                    )
+                    .unwrap();
+                for layer in [layers[0], layers[1]] {
+                    session
+                        .apply(
+                            ADD_TRACKS,
+                            &json!({"board":board,"layer":layer,"points":[hub_b,at],"width_nm":400_000,"expected_revision":session.revision()}),
+                        )
+                        .unwrap();
+                }
+            }
+            let bend_a = crate::schematic::Point { x_nm: hub_a.x_nm, y_nm: a.y_nm - 4_000_000 };
+            let bend_b = crate::schematic::Point { x_nm: hub_b.x_nm, y_nm: b.y_nm - 4_000_000 };
+            session
+                .apply(
+                    ADD_TRACKS,
+                    &json!({"board":board,"layer":layers[0],"points":[a,bend_a,hub_a],"width_nm":400_000,"expected_revision":session.revision()}),
+                )
+                .unwrap();
+            session
+                .apply(
+                    ADD_TRACKS,
+                    &json!({"board":board,"layer":layers[1],"points":[hub_a,hub_b],"width_nm":400_000,"expected_revision":session.revision()}),
+                )
+                .unwrap();
+            session
+                .apply(
+                    ADD_TRACKS,
+                    &json!({"board":board,"layer":layers[0],"points":[hub_b,bend_b,b],"width_nm":400_000,"expected_revision":session.revision()}),
+                )
+                .unwrap();
+
+            let reply = drop_query(&mut session, &target, &source, &[(load.clone(), "4")]).unwrap();
+            let report = &reply["voltage_drop"];
+            assert_eq!(report["status"], "calculated", "reasons: {}", report["reasons"]);
+            let vias = report["vias"].as_array().unwrap();
+            assert_eq!(vias.len(), 6);
+            let group2: Vec<_> = vias.iter().filter(|v| v["parallel_vias"] == 2).collect();
+            let group4: Vec<_> = vias.iter().filter(|v| v["parallel_vias"] == 4).collect();
+            assert_eq!(group2.len(), 2);
+            assert_eq!(group4.len(), 4);
+            for v in group2 {
+                let i: f64 = v["current_a"]["pessimistic"]["value"].as_str().unwrap().parse().unwrap();
+                assert!((i - 2.0).abs() < 1e-3, "2-via group current was {i}");
+                assert!((v["share"]["pessimistic"].as_f64().unwrap() - 0.5).abs() < 1e-3);
+            }
+            for v in group4 {
+                let i: f64 = v["current_a"]["pessimistic"]["value"].as_str().unwrap().parse().unwrap();
+                assert!((i - 1.0).abs() < 1e-3, "4-via group current was {i}");
+                assert!((v["share"]["pessimistic"].as_f64().unwrap() - 0.25).abs() < 1e-3);
+            }
+        }
     }
+}
+
+/// Both classes round-trip an exact width, meet the target at the first sufficient nanometre,
+/// and reject zero rise, zero thickness and an unrepresentable width.
+#[test]
+fn inverse_width_is_minimal_for_both_layer_classes() {
+    for class in [CopperClass::Outer, CopperClass::Inner] {
+        let exact = ipc2221_capacity_a(500_000, 35_000, 10.0, class);
+        assert_eq!(width_min(exact, 10.0, 35_000, class), Some(500_000));
+        let width = width_min(1.0, 10.0, 35_000, class).unwrap();
+        assert!(ipc2221_capacity_a(width, 35_000, 10.0, class) >= 1.0);
+        assert!(ipc2221_capacity_a(width - 1, 35_000, 10.0, class) < 1.0);
+        assert_eq!(width_min(1.0, 0.0, 35_000, class), None);
+        assert_eq!(width_min(1.0, 10.0, 0, class), None);
+        assert_eq!(width_min(1e30, 10.0, 35_000, class), None);
+    }
+}
+
+/// 3 A at a 10 K rise on outer copper needs about 74.2 mil² (k = 0.048):
+/// 3 / (0.048 × 10^0.44) ≈ 22.69, and 22.69^(1/0.725) ≈ 74.16. Over 35 µm
+/// (1.378 mil) of stated copper that is about 53.8 mil, 1.367 mm; over a
+/// fictional 46 µm minimum finished thickness it is about 40.95 mil, 1.040 mm.
+#[test]
+fn three_amps_at_ten_kelvin_on_outer_copper_matches_the_hand_derivation() {
+    let within_one_percent = |actual: i64, expected: f64| (actual as f64 - expected).abs() <= expected * 0.01;
+    let mil = pcbcraft_units::NM_PER_MIL as f64;
+    let stated = width_min(3.0, 10.0, 35_000, CopperClass::Outer).unwrap();
+    assert!(within_one_percent(stated, 1_367_000.), "width over 35 µm was {stated} nm");
+    let area_mil_sq = stated as f64 / mil * (35_000. / mil);
+    assert!((area_mil_sq - 74.2).abs() < 0.1, "cross-section was {area_mil_sq} mil²");
+    let finished = width_min(3.0, 10.0, 46_000, CopperClass::Outer).unwrap();
+    assert_eq!(finished, 1_040_134, "width over 46 µm was {finished} nm");
+    // Thicker copper needs a narrower track for the same cross-section.
+    assert!(finished < stated);
+    // Inner copper has half the coefficient, so it needs 2^(1/0.725) ≈ 2.60 times the area.
+    let inner = width_min(3.0, 10.0, 35_000, CopperClass::Inner).unwrap();
+    let ratio = inner as f64 / stated as f64;
+    assert!((ratio - 2f64.powf(AREA_EXPONENT.recip())).abs() < 1e-3, "inner to outer ratio was {ratio}");
 }

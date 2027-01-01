@@ -52,6 +52,14 @@ pub enum Restriction {
     Footprints,
 }
 
+/// Check a footprint's local rule areas: the count and point totals, distinct valid IDs, names,
+/// restrictions, layers, offsets within the footprint range, and simple rings. Rings follow
+/// the simple-polygon rules of [`zones::projected_material`] but not the 1 µm² minimum of
+/// stored board zones, so a saved footprint revision that met the earlier rules still opens.
+///
+/// # Errors
+///
+/// Names the geometry limit, the invalid area, or the ring rule a boundary or hole breaks.
 pub(crate) fn validate(areas: &[RuleArea]) -> Result<(), String> {
     let mut ids = BTreeSet::new();
     if areas.len() > MAX_AREAS || areas.iter().map(point_count).sum::<usize>() > zones::MAX_TOTAL_POINTS {
@@ -78,7 +86,9 @@ pub(crate) fn validate(areas: &[RuleArea]) -> Result<(), String> {
         {
             return Err(format!("Invalid footprint rule area {:?}.", area.id));
         }
-        zones::material(&area.boundary, &area.holes)?;
+        // Footprint-local rings keep the simple-polygon rules without the zone minimum area, so a
+        // saved footprint revision that met them still opens.
+        zones::projected_material(&area.boundary, &area.holes)?;
     }
     Ok(())
 }
@@ -149,6 +159,53 @@ pub(crate) fn validate_placement(board: &super::Board, footprint: &super::Footpr
     Ok(())
 }
 
+/// The name a placed area carries in keepout geometry and in messages.
+fn placed_name(footprint: &super::Footprint, area: &RuleArea) -> String {
+    format!("Footprint {} rule area {}", footprint.id, area.name.as_deref().unwrap_or(&area.id))
+}
+
+/// Refuse a placement whose turned rule areas are no longer valid rings once each vertex is
+/// rounded to a whole nanometre.
+///
+/// A quarter turn is exact and a move shifts every vertex alike, so only a footprint that is
+/// new, turned, flipped or given other rule areas since `before` is checked. A placement that
+/// `before` already holds is left alone: a board saved without this check still opens, takes
+/// other edits and can be repaired by turning the footprint.
+///
+/// # Errors
+///
+/// Names the footprint, the area, the angle and the side, with the ring rule that failed.
+pub(crate) fn refuse_collapsed_placements(before: &super::Board, after: &super::Board) -> Result<(), String> {
+    // Most edits keep the placement order, so the index by ID is built only when it is needed.
+    let mut by_id: Option<BTreeMap<u64, &super::Footprint>> = None;
+    for (index, footprint) in after.footprints().iter().enumerate().filter(|(_, footprint)| !footprint.rotation.is_multiple_of(90)) {
+        let Some(definition) = after.definition_for(footprint).filter(|definition| !definition.rule_areas.is_empty()) else { continue };
+        let earlier = before.footprints().get(index).filter(|earlier| earlier.id == footprint.id).or_else(|| {
+            by_id.get_or_insert_with(|| before.footprints().iter().map(|earlier| (earlier.id, earlier)).collect()).get(&footprint.id).copied()
+        });
+        if earlier.is_some_and(|earlier| {
+            earlier.rotation == footprint.rotation
+                && earlier.bottom == footprint.bottom
+                && before.definition_for(earlier).is_some_and(|earlier| earlier.rule_areas == definition.rule_areas)
+        }) {
+            continue;
+        }
+        let project = |ring: &[Point]| ring.iter().map(|point| footprint.point(*point)).collect::<Vec<_>>();
+        for area in &definition.rule_areas {
+            let holes: Vec<_> = area.holes.iter().map(|ring| project(ring)).collect();
+            zones::projected_material(&project(&area.boundary), &holes).map_err(|why| {
+                let side = if footprint.bottom { "back" } else { "front" };
+                let name = placed_name(footprint, area);
+                format!(
+                    "{name} cannot be placed at {} degrees on the {side}: its turned outline is not valid after rounding to whole nanometres ({why})",
+                    footprint.rotation
+                )
+            })?;
+        }
+    }
+    Ok(())
+}
+
 /// Keep authored selectors bound to the same physical layers through a stackup edit.
 pub(super) fn validate_topology_change(
     board: &super::Board,
@@ -197,7 +254,7 @@ pub(super) fn placed(view: BoardView<'_>, includes: impl Fn(&RuleArea) -> bool) 
             if vertices > zones::MAX_TOTAL_POINTS {
                 return Err("Placed footprint rule areas exceed the board keepout geometry limit.".into());
             }
-            let name = format!("Footprint {} rule area {}", footprint.id, area.name.as_deref().unwrap_or(&area.id));
+            let name = placed_name(footprint, area);
             let layers = area
                 .layers
                 .iter()
@@ -229,7 +286,7 @@ pub(super) fn placed(view: BoardView<'_>, includes: impl Fn(&RuleArea) -> bool) 
 pub(super) struct PlacedArea {
     pub area: PourKeepout,
     pub owner: String,
-    disallow: Vec<Restriction>,
+    pub(super) disallow: Vec<Restriction>,
     pub exception: Exception,
 }
 
@@ -258,15 +315,20 @@ impl Exception {
 pub(super) struct Hit<'a> {
     pub owner: &'a str,
     pub name: &'a str,
-    /// The nets the area does allow, in words, when it names pads.
-    pub allows: Option<&'a str>,
+    exception: &'a Exception,
 }
 
 impl Hit<'_> {
     /// The area in words for a message, such as `Footprint 3 rule area ANT, which allows only the
     /// net of pad 1`.
     pub fn text(&self) -> String {
-        self.allows.map_or_else(|| self.name.to_owned(), |nets| format!("{}, which allows only {nets}", self.name))
+        self.exception.text.as_deref().map_or_else(|| self.name.to_owned(), |nets| format!("{}, which allows only {nets}", self.name))
+    }
+
+    /// Name the offending area and any pad-net exception in the command error.
+    fn refusal(&self, what: &str) -> crate::CommandError {
+        let except = self.exception.text.as_deref().map(|nets| format!(" except on {nets}")).unwrap_or_default();
+        crate::CommandError::InvalidParams(format!("This {what} would enter {} (owner {}), which forbids {what}s{except}.", self.name, self.owner))
     }
 }
 
@@ -283,6 +345,23 @@ struct CopperKeepout {
     exception: Exception,
     region: pcbcraft_geometry::planar::Regions,
     bounds: [f64; 4],
+}
+
+impl CopperKeepout {
+    /// A rounded split can overlap by less than a nanometre. For straight tracks,
+    /// measure the capsule against the material (including holes) without having
+    /// to construct a sliver with sub-nanometre edges. Keep the existing Boolean
+    /// for numerical tangencies, unsupported distance queries and other shapes.
+    fn intersects(&self, contour: &super::geometry::Contour, restriction: Restriction) -> Result<bool, String> {
+        if restriction == Restriction::Tracks
+            && contour.track_centerline().is_some()
+            && let Ok(gap) = contour.gap_to_region(&self.region)
+            && gap.abs() > super::arc::geometry::CONTACT_TOLERANCE_NM
+        {
+            return Ok(gap < 0.);
+        }
+        super::fill::intersects_copper(&self.region, contour, 0)
+    }
 }
 
 impl CopperKeepouts {
@@ -305,7 +384,7 @@ impl CopperKeepouts {
         let mut parsed = Vec::with_capacity(areas.len());
         for placed in areas {
             let area = placed.area;
-            let region = zones::material(&area.points, &area.holes).map_err(|e| format!("{}: {e}", area.name))?;
+            let region = zones::projected_material(&area.points, &area.holes).map_err(|e| format!("{}: {e}", area.name))?;
             let bounds = region.bounds_nm().ok_or_else(|| format!("{} has no material", area.name))?;
             parsed.push(CopperKeepout {
                 owner: placed.owner,
@@ -352,8 +431,8 @@ impl CopperKeepouts {
             {
                 return None;
             }
-            match super::fill::intersects_copper(&area.region, contour, 0) {
-                Ok(true) => Some(Ok(Hit { owner: &area.owner, name: &area.name, allows: area.exception.text.as_deref() })),
+            match area.intersects(contour, restriction) {
+                Ok(true) => Some(Ok(Hit { owner: &area.owner, name: &area.name, exception: &area.exception })),
                 Ok(false) => None,
                 Err(error) => Some(Err(format!("{}: {error}", area.name))),
             }
@@ -396,6 +475,65 @@ impl<'a> AddedCopper<'a> {
         }
     }
 
+    /// Check one contour against the candidate's placed restrictions. Only resolve nets
+    /// if an intersected area offers a pad-net exception.
+    fn refuse_contour(
+        &self,
+        keepouts: &CopperKeepouts,
+        id: uuid::Uuid,
+        contour: &super::geometry::Contour,
+        layers: &[uuid::Uuid],
+        restriction: Restriction,
+        what: &str,
+    ) -> Result<(), crate::CommandError> {
+        use crate::CommandError;
+        let mut hit = keepouts.matches(contour, layers, restriction, &[], None).next();
+        if matches!(&hit, Some(Ok(hit)) if hit.exception.text.is_some()) {
+            hit = keepouts.matches(contour, layers, restriction, self.nets(id)?, None).next();
+        }
+        match hit {
+            Some(Ok(hit)) => Err(hit.refusal(what)),
+            Some(Err(error)) => Err(CommandError::Unavailable(error)),
+            None => Ok(()),
+        }
+    }
+
+    /// Check one straight track, including a freshly split tail, with this board's track keepouts.
+    pub(super) fn refuse_track(&self, keepouts: &CopperKeepouts, track: &super::track::Track) -> Result<(), crate::CommandError> {
+        let contour = super::geometry::Contour::segment(track.start, track.end, track.width_nm)?;
+        self.refuse_contour(keepouts, track.id, &contour, &[track.layer], Restriction::Tracks, "track")
+    }
+
+    /// An exact subsegment's capsule adds no copper. Its only possible new violation
+    /// is losing a pad-net exception. Check each overlapping area independently:
+    /// an existing violation in one cannot mask a lost exception in another.
+    /// If rounding breaks containment, apply the full new-track check instead.
+    pub(super) fn refuse_split_tail(
+        &self,
+        keepouts: &CopperKeepouts,
+        tail: &super::track::Track,
+        before: &AddedCopper<'_>,
+        original: &super::track::Track,
+    ) -> Result<(), crate::CommandError> {
+        if tail.layer != original.layer
+            || tail.width_nm != original.width_nm
+            || ![tail.start, tail.end].into_iter().all(|p| super::geometry::point_on_segment(p, original.start, original.end))
+        {
+            return self.refuse_track(keepouts, tail);
+        }
+        if !keepouts.0.iter().any(|area| !area.exception.nets.is_empty()) {
+            return Ok(());
+        }
+        let contour = super::geometry::Contour::segment(tail.start, tail.end, tail.width_nm)?;
+        for hit in keepouts.matches(&contour, &[tail.layer], Restriction::Tracks, &[], None) {
+            let hit = hit.map_err(crate::CommandError::Unavailable)?;
+            if !hit.exception.nets.is_empty() && hit.exception.allows(before.nets(original.id)?) && !hit.exception.allows(self.nets(tail.id)?) {
+                return Err(hit.refusal("track"));
+            }
+        }
+        Ok(())
+    }
+
     /// Like [`refuse_added_copper`], for the objects in `added`.
     ///
     /// # Errors
@@ -417,32 +555,18 @@ impl<'a> AddedCopper<'a> {
             return Ok(());
         }
         let keepouts = CopperKeepouts::forbidding(view, &kinds).map_err(CommandError::Unavailable)?;
-        let refuse = |id: uuid::Uuid, contour: &Contour, layers: &[uuid::Uuid], restriction, what: &str| {
-            // Without any net first: copper clear of every area needs no connectivity.
-            let mut hit = keepouts.matches(contour, layers, restriction, &[], None).next();
-            if matches!(&hit, Some(Ok(hit)) if hit.allows.is_some()) {
-                hit = keepouts.matches(contour, layers, restriction, self.nets(id)?, None).next();
-            }
-            match hit {
-                Some(Ok(Hit { owner, name, allows })) => {
-                    let except = allows.map(|nets| format!(" except on {nets}")).unwrap_or_default();
-                    Err(CommandError::InvalidParams(format!("This {what} would enter {name} (owner {owner}), which forbids {what}s{except}.")))
-                }
-                Some(Err(error)) => Err(CommandError::Unavailable(error)),
-                None => Ok(()),
-            }
-        };
         for track in tracks {
-            refuse(track.id, &Contour::segment(track.start, track.end, track.width_nm)?, &[track.layer], Restriction::Tracks, "track")?;
+            self.refuse_track(&keepouts, track)?;
         }
         for arc in arcs {
-            refuse(arc.id, &Contour::circular(arc)?, &[arc.layer], Restriction::Tracks, "track")?;
+            self.refuse_contour(&keepouts, arc.id, &Contour::circular(arc)?, &[arc.layer], Restriction::Tracks, "track")?;
         }
         if !vias.is_empty() {
             let copper: Vec<_> =
                 view.layers().into_iter().filter(|layer| layer.purpose == super::setup::LayerPurpose::Copper).map(|layer| layer.id).collect();
             for via in vias {
-                refuse(via.id, &Contour::segment(via.at, via.at, via.diameter_nm)?, &copper, Restriction::Vias, "via")?;
+                let reached = via.span_layers().unwrap_or_else(|| copper.clone());
+                self.refuse_contour(&keepouts, via.id, &Contour::segment(via.at, via.at, via.diameter_nm)?, &reached, Restriction::Vias, "via")?;
             }
         }
         Ok(())
@@ -462,4 +586,4 @@ impl Restriction {
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

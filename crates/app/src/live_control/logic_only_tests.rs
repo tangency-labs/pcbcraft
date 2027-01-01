@@ -45,6 +45,29 @@ fn logic_only_pass_answers_edits_and_refuses_ui_input() {
     assert_eq!(app.session.revision(), revision + 1);
 }
 
+/// A netlist comparison asked for while hidden runs on its worker and is answered without a
+/// painted frame, leaving the project unchanged and the comparison slot free for the next one.
+#[test]
+fn logic_only_pass_answers_deferred_netlist_comparison() {
+    let ctx = egui::Context::default();
+    let mut app = PcbApp::default();
+    app.session.apply("project.new", &json!({"create_board":true})).unwrap();
+    let revision = app.session.revision();
+    app.session.apply(PLACE_RESISTOR, &json!({"x_nm":0,"y_nm":0,"expected_revision":revision})).unwrap();
+    app.live_control = Some(LiveControl::start(&ctx).unwrap());
+
+    let revision = app.session.revision();
+    let before = app.session.snapshot().unwrap();
+    for _ in 0..2 {
+        let answer = execute_unpainted(&mut app, &ctx, pcbcraft_engine::netlist::COMPARE_NETLIST, json!({"inputs":["open","open"]})).unwrap();
+        assert_eq!(answer["comparison"]["matches"], true, "{answer}");
+        assert_eq!(answer["revision"], revision, "{answer}");
+        assert!(!app.remote_netlist_comparison.busy());
+    }
+    assert_eq!(app.session.revision(), revision);
+    assert!(Arc::ptr_eq(&before, &app.session.snapshot().unwrap()));
+}
+
 /// Tick only logic-only passes until `done`, as eframe does for a hidden window.
 fn tick_unpainted(app: &mut PcbApp, ctx: &egui::Context, done: impl Fn(&PcbApp) -> bool) {
     let deadline = Instant::now() + Duration::from_secs(8);
@@ -91,4 +114,37 @@ fn logic_only_pass_publishes_zone_refill() {
     assert_eq!(answer["zone_fill"]["result"]["state"], "pending", "{answer}");
     tick_unpainted(app, &ctx, |app| app.session.zone_fill_status(target).unwrap()["zone_fill"]["result"]["state"] != "pending");
     assert_eq!(app.session.zone_fill_status(target).unwrap()["zone_fill"]["result"]["state"], "ready");
+}
+
+/// Deferred library adoption commands complete and clear their slot on logic-only passes so a
+/// hidden or minimized window still answers discovery, preview and apply without hanging or sticking `busy`.
+#[test]
+fn logic_only_pass_answers_library_adoption_commands() {
+    use pcbcraft_engine::library::sources::{APPLY_ADOPTION, AVAILABLE_REVISIONS, PREVIEW_ADOPTION};
+    let ctx = egui::Context::default();
+    let mut app = PcbApp::default();
+    app.session.apply("project.new", &json!({})).unwrap();
+    crate::library_workspace::place_reviewable_symbol(&mut app, true);
+    app.live_control = Some(LiveControl::start(&ctx).unwrap());
+
+    let revision = app.session.revision();
+    let instance = app.session.snapshot().unwrap().components().next().unwrap().id();
+
+    let available = execute_unpainted(&mut app, &ctx, AVAILABLE_REVISIONS, json!({})).unwrap();
+    assert_eq!(available["outdated_instances"], json!([instance]), "{available}");
+
+    let preview = execute_unpainted(&mut app, &ctx, PREVIEW_ADOPTION, json!({"instances":[instance],"expected_revision":revision})).unwrap();
+    assert_eq!(preview["applied"], false, "{preview}");
+    assert!(preview["changes"][0].get("change").is_none(), "{preview}");
+    assert_eq!(preview["changes"][0]["history"], 0, "{preview}");
+    assert_eq!(preview["publisher_notes"][0][0]["note"], "Correct the shared symbol title", "{preview}");
+    assert_eq!(app.session.revision(), revision);
+
+    let applied =
+        execute_unpainted(&mut app, &ctx, APPLY_ADOPTION, json!({"instances":[instance],"expected_revision":revision,"preview":preview["preview"]}))
+            .unwrap();
+    assert_eq!(applied["applied"], true, "{applied}");
+    assert_eq!(applied["publisher_notes"], preview["publisher_notes"], "{applied}");
+    assert_eq!(app.session.revision(), revision + 1);
+    assert!(!app.remote_adoption.busy());
 }

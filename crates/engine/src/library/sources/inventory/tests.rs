@@ -195,7 +195,7 @@ fn missing_packaged_step_keeps_project_model_identity() {
     let fp = &inventory.entries().find(|e| e.item.footprint().is_some()).unwrap().item;
     let mut session = crate::Session::default();
     session.open_snapshot(project.clone());
-    session.save_import_item(project.id(), session.revision(), Some(&fp.key), Kind::Footprint, fp.canonical.clone()).unwrap();
+    session.save_import_item(project.id(), session.revision(), Some(&fp.key), Kind::Footprint, fp.canonical().clone()).unwrap();
     let mut docs = encode_documents(session.snapshot().unwrap()).unwrap();
     docs.retain(|path, _| !path.ends_with(".step"));
     let loaded = decode_documents(&docs).unwrap();

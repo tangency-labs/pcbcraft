@@ -24,11 +24,14 @@
   standard/custom component fields and population/exclusion attributes, move/delete symbols.
 - edit references, values, component fields and footprint assignments on several components as
   one undo step, with a dry run listing every change (`part.set_fields`).
-- a component table (Analyze → Reports → Fields) with one row per physical component,
+- attach [BOM-only parts](../editor-guide.md#bom-only-parts) such as screws to a component in its
+  Symbol Properties or with `part.set_fields`; they stay out of the netlist and go with the component.
+- a component table (Capture → Modify → Edit Component Fields) with one row per physical component,
   display-only filter and column sort, and a grouped field or footprint edit that is previewed
   before it is applied as one undo step; agents read the same rows with `part.inspect_fields`.
-- mirror a multi-item selection (symbols, wires and net labels) as one undoable edit about the
-  selection center, snapped so pins stay on the grid.
+- rotate a quarter turn or mirror a multi-item selection (symbols, wires, net labels, buses, bus
+  entries, hierarchical labels and sheet pins) as one undoable edit about the selection center,
+  snapped so pins stay on the grid; labels turn their facing and sheet pins stay on their outline.
 - Independently drag reference/value/custom text with per-unit visibility, name display, physical
   size/alignment/rotation, offsets and automatic-layout reset.
 - Local/global net labels with automatic orientation away from snapped pins and upright default
@@ -38,6 +41,8 @@
 - Bus wires and 45° bus entries (Connect → Bus and Bus entry), drawn on the grid, moved, turned
   and deleted through shared GUI/MCP commands, exported to PDF and imported from KiCad. A bus
   joins no net; inspection and ERC report entries whose wire names no single member of the bus.
+  Buses and entries are part of the shared selection, so Select All, boxes, group Move, Mirror,
+  Delete, Copy/Cut/Paste and Move to New Sheet take them along with wires and labels.
   See [bus wires and entries](../schematic/net-labels.md#bus-wires-and-entries).
 - Free text notes on sheets (Capture → Text or T): one line in the symbol stroke font with height,
   quarter-turn rotation and alignment, edited in Properties, moved, rotated, mirrored, deleted,
@@ -56,10 +61,16 @@
 - Modify menu and canvas context menu Align and Distribute line up or space selected symbols on the grid in one undo step,
   moving ground stubs with their symbols, sliding T-junctions along rails and refusing connectivity
   changes unless MCP allows them. See [align and distribute symbols](../schematic/align-distribute.md).
+- **Find and Replace…** and `schematic.replace_text` change text in labels, notes, values and
+  fields on one sheet or all of them. The window first shows the changes and names nets the new
+  text joins or splits; the command does so with `dry_run: true`, and edits at once without it. See [find and replace text](../schematic/find-and-replace.md).
 - **Label Pins…** in the Modify menu and the symbol's context menu, and `schematic.label_pins`, add a
   short wire and a local, global or hierarchical label to many pins of one symbol in one undo step.
   Connected, no-connect and blocked pins are left alone and names that join nets are listed. See
   [label pins](../schematic/label-pins.md).
+- **Swap Unit…** in the symbol's context menu and `schematic.swap_units` exchange two units of one
+  component that its symbol declares equivalent, with a preview of the pins and pads that change,
+  in one undo step. Drawings and wires stay in place. See [swap units](../schematic/swap-units.md).
 - `schematic.place_fields` (MCP) moves reference and value text that covers parts, pins, wires,
   labels or other text to a clear spot around its symbol in one undo step, and reports text with no
   clear spot; `dry_run` previews it. See [place symbol fields](../schematic/place-fields.md).
@@ -67,7 +78,8 @@
   chooser for hidden symbols; agents read the same groups with
   [`schematic.check_overlaps`](../automation/board-commands.md#overlapping-symbols).
 - Directional boxes, modifier selection, Ctrl/Cmd+A Select All on the current sheet respecting
-  Selection filters, and group move/delete for components, wires and named-net anchors.
+  Selection filters, and group move/delete for components, wires, named-net anchors,
+  hierarchical sheet symbols with their pins, hierarchical labels and sheet pins.
 - System clipboard copy/cut/paste and duplicate across panes/windows/instances, pinned native
   definitions and package intent, rotation, reference/net-name options and one-step undo.
 - Explicit plain-text conversion to local/global net-label groups.
@@ -75,6 +87,11 @@
   cut relocation, stable cached previews and pan/zoom.
 - A read-only list of nets that cross sheets, with pages and how each arrives (Net Inspector
   **Across sheets**, `nets.sheet_overview`).
+- Standalone [reusable schematic blocks](../schematic/reusable-blocks.md) (`.pcblock`,
+  `pcbcraft-block/1`) in the engine and headless MCP: `schematic.capture_block` captures a sheet
+  subtree or selection with pinned native definitions for offline use, and `schematic.insert_block`
+  previews (`dry_run: true`) or inserts independent copies with fresh references, isolated local
+  nets, preserved ports/global/power anchors and one-step undo.
 - Optional [page references](../schematic/page-references.md) beside global labels, hierarchical
   labels and sheet pins, on the canvas and as links in the project PDF.
 - A read-only, paged list of one sheet's items, optionally only those in a rectangle and of chosen
@@ -83,6 +100,8 @@
 
 ### Remaining scope
 
+- Desktop UI actions, live-editor execution and linked/repeated reusable block instances remain
+  deferred.
 - Repeated child instances remain deferred.
 - Drawing that inter-sheet flow on the root sheet:
   [#287](https://github.com/tangency-labs/pcbcraft/issues/287).
@@ -107,6 +126,9 @@
 - `schematic.route_wire` (MCP) joins two pins with a wire routed around symbol bodies, labels,
   other pins and wires, reports each crossing it makes and whether it joins two named nets, and
   refuses when no clear route exists near the pins; `dry_run` previews the report.
+- Placing or moving a part connects pins that land exactly on another part's pin, with the pins
+  marked while dragging. Joining two nets asks first (`connect_pins` and `join_nets` in MCP), and
+  so does moving or resizing a sheet symbol, or moving a sheet pin, onto another net.
 - **Join at Crossing** on two selected wires connects them at one ordinary crossing with a
   junction, after a preview of the nets that join (`schematic.join_wires`, with `dry_run`).
 - A selected wire’s **Net appearance** in Properties sets the color and width for all wires on
@@ -153,7 +175,7 @@
 
 ### Remaining scope
 
-- Manual unit swapping is not included.
+- Units do not move between two components by hand.
 
 ## Schematic annotation
 
@@ -161,15 +183,19 @@
 
 - [`annotate.preview` and `annotate.apply`](../schematic/annotation.md) in the engine and live/headless MCP, with
   sheet, project or part-instance scope, Browser page order, selectable within-sheet traversal and part-center or
-  designator-anchor ordering, lock-aware gap filling or full renumbering of unlocked parts, per-sheet start numbers
+  designator-anchor ordering, lock-aware gap filling, full renumbering of unlocked parts or [duplicate-only
+  repair](../schematic/annotation.md#repair-duplicate-references) (`options.reset_duplicates`), per-sheet start numbers
   and literal suffixes, start-collision and duplicate diagnostics, stale-token refusal and one-step undo.
 - **Analyze → Annotate** [review](../schematic/annotation.md#review-in-the-editor) for the project, the current
-  sheet or the parts selected on the canvas, with ordering, reference point, renumbering and per-sheet numbering controls, listing proposed designators
-  and diagnostics and applying them as one undo step.
+  sheet or the parts selected on the canvas, with ordering, reference point, renumbering, duplicate-repair
+  (**Reset duplicates only**, also opened from the duplicate-reference notice) and per-sheet numbering controls,
+  listing proposed designators and diagnostics and applying them as one undo step.
+- [Placed footprints follow new designators](../schematic/annotation.md#what-changes-on-an-existing-pcb)
+  without an Update PCB step.
 
 ### Remaining scope
 
-- Sheet-set scope, duplicate repair, repeated block occurrences, ranges and board-position annotation
+- Sheet-set scope, repeated block occurrences, ranges and board-position annotation
   remain in [#45](https://github.com/tangency-labs/pcbcraft/issues/45).
 
 ## Sheet split and merge
@@ -214,11 +240,30 @@ netlist and physical DRC findings. Marked targets block new wires and endpoint
 attachments through both GUI and MCP until the mark is removed; automatic wire
 hover/start is suppressed throughout their magnetic target area. The on-demand ERC report
 (**Analyze → ERC**, `schematic.run_erc`/`schematic.erc_report`) runs the no-connect check, the
-[bus name and entry check](../schematic/net-labels.md#bus-wires-and-entries) and an
+[bus name and entry check](../schematic/net-labels.md#bus-wires-and-entries), an
 [unmatched hierarchical label check](../schematic/hierarchical-sheets.md) for labels on sheets
-without a parent placement. The symmetric default
-[pin-type conflict table](../schematic/erc-pin-conflict-table.md) is engine data only.
-Independent parent sheet-pin mismatch checks, per-net type-conflict and power-driver evaluation,
+without a parent placement. It also warns once per wired or named net with input pins but no
+[driving pin](../automation/board-commands.md#electrical-rules-check), and checks pairs of physical driver types
+against the [default conflict table](../schematic/erc-pin-conflict-table.md), reporting
+one warning or error per conflicting net. It also warns once per wired or named net with an
+open-collector or open-emitter pin that lacks a push-pull driver, rail connection or recognised
+two-pin pull resistor (a bundled resistor or a two-pin passive symbol with a resistor simulation
+model; arrays, other custom symbols, rail polarity and do-not-populate are not checked). A wired
+or named net that reaches only one pin also raises a warning. Toggle **Strict (passive-only
+nets)** to check nets that connect two or more passive pins and nothing else. Use **Show** to
+navigate to a receiver, conflicting driver, open pin or net pin. The `pin_conflict` rule also
+reports each conflicting type
+pair, including sheet-local interface conflicts, with navigable endpoints. ERC compares
+[part voltage ratings](../schematic/voltage-ratings.md) with declared net voltages. `schematic.waive_erc_finding` accepts
+[one finding with a reason](../schematic/erc-waivers.md) until what that finding depends on changes.
+ERC also warns about local, global and power-symbol names differing only in case, and the same
+exact name used by local and global labels (`label_names`; bus and hierarchical labels are
+excluded). It can also flag a global label used only once: choose Warning or Error for **Lone
+global label** in the ERC dialog and run again, or set the run's severity through MCP (default
+Ignore). **Show** navigates to the first listed placement.
+The read-only [power tree](../schematic/power-tree.md) (**Analyze → Power Tree**, `schematic.power_tree`)
+follows supplies through converters to loads and shows voltage rating findings beside the parts.
+Independent parent sheet-pin mismatch checks, missing power drivers,
 boundary direction checks, duplicate child sheet-name checks, project storage, GUI grid editing
 and incremental scheduling remain follow-up work (#47/#245/#243).
 

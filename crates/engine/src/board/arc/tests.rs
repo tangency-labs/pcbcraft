@@ -248,18 +248,6 @@ fn unsupported_consumers_refuse_curves_instead_of_using_the_chord() {
     assert!(s.copper_preparation(target).is_ok());
     assert!(super::super::movement::MovePlan::new(s.snapshot().unwrap(), target, selection.clone()).is_ok());
     assert!(super::super::clipboard::BoardFragment::capture(s.project().unwrap(), &selection, false).is_ok());
-    let before = s.snapshot().unwrap();
-    let history = (s.revision(), s.undo.len(), s.redo.len());
-    // A profile pin changes no arc geometry. Clearing an absent pin is a no-op, and an
-    // unknown profile is refused for its identity, not for the presence of arcs.
-    s.apply(crate::PIN_FABRICATION_PROFILE, &json!({"board":target.board,"pin":null,"expected_revision":s.revision()})).unwrap();
-    let pin = json!({"profile":uuid::Uuid::from_u128(5),"revision":1});
-    assert_invalid_params(
-        s.apply(crate::PIN_FABRICATION_PROFILE, &json!({"board":target.board,"pin":pin,"expected_revision":s.revision()})).unwrap_err(),
-        "No pinned fabrication profile",
-    );
-    assert!(std::sync::Arc::ptr_eq(&s.snapshot().unwrap(), &before));
-    assert_eq!((s.revision(), s.undo.len(), s.redo.len()), history);
     let original = encode_documents(s.snapshot().unwrap()).unwrap();
     let groups = view(&s).setup().unwrap().layer_groups();
     assert_eq!(

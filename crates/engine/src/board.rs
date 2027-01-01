@@ -13,18 +13,22 @@ pub mod assembly;
 pub mod assembly_profile;
 pub mod assignment;
 pub(crate) mod back_annotation;
+pub mod bus_selection;
+pub mod census;
 pub mod circular_guide;
 pub mod class_rules;
 pub mod class_thermal;
 pub mod clearance;
 pub mod clipboard;
 pub mod compound_pad;
+pub mod connectivity_selection;
 pub mod correspondence;
 mod cutouts;
 pub mod definition;
 pub mod diff;
 pub mod drawing;
 pub mod drc;
+pub mod dxf;
 pub mod fabrication;
 pub mod fabrication_profile;
 pub mod fill;
@@ -32,10 +36,14 @@ pub mod finished_hole;
 pub mod footprint_assets;
 pub(crate) mod footprint_delta;
 pub mod footprint_rule_area;
+pub(crate) mod gap_text;
 pub mod geometry;
+pub mod height;
 pub mod identity;
+pub mod idf;
 pub mod impedance;
 pub mod land_pattern;
+mod layer_copper;
 mod library_migration;
 pub(crate) mod local_nets;
 #[cfg(test)]
@@ -49,6 +57,8 @@ std::thread_local! {
     static PLACEMENT_LOOKUP_PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static PLACEMENT_GEOMETRY_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
+pub mod easyeda_export;
+pub mod mass;
 pub mod matching_groups;
 pub mod matching_objects;
 pub mod materials;
@@ -63,10 +73,15 @@ pub mod pad_groups;
 pub mod pad_process;
 pub mod padstack;
 mod pair_index;
+pub mod panel;
+pub mod parallel;
+pub mod placement_forces;
 pub mod placement_report;
 pub mod plane_zone;
+pub(crate) mod plot;
 pub mod post_machining;
 pub mod power;
+pub mod preroute;
 pub mod projection;
 pub mod query;
 pub mod ratsnest;
@@ -80,6 +95,7 @@ pub mod round_corners;
 pub mod route;
 pub mod route_length;
 pub mod route_quality;
+pub mod routing_proposal;
 pub mod rules;
 pub mod setup;
 #[cfg(test)]
@@ -88,8 +104,12 @@ pub mod silkscreen;
 pub mod slot;
 pub mod spacing_tables;
 pub mod specctra;
+pub mod stack_exchange;
+pub mod statistics;
 pub mod stitch;
+pub mod swap_proposal;
 pub mod teardrop;
+pub mod test_point_report;
 pub mod test_points;
 pub mod track;
 pub(crate) mod transform;
@@ -317,7 +337,7 @@ impl Footprint {
         Some((self.library.clone()?, self.definition.clone(), self.definition_revision))
     }
     /// Enumerate every physical land belonging to a logical terminal; NC pads have no terminal.
-    fn pads_for(&self, pin: &str) -> Vec<PinNumber> {
+    pub(crate) fn pads_for(&self, pin: &str) -> Vec<PinNumber> {
         if let Some(mapping) = &self.mapping {
             return mapping.get(pin).into_iter().flat_map(|pads| pads.pads()).filter_map(|pad| PinNumber::new(pad)).collect();
         }
@@ -542,6 +562,8 @@ fn placed_point(origin: Point, rotation: u16, bottom: bool, local: Point) -> Poi
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Board {
     pub(crate) relations: Option<Arc<relations::Relations>>,
+    /// Absent for the default so older boards retain their original encoding.
+    pub(crate) removal_limit: Option<u32>,
     /// How a turn keeps the placement dimensions; saved only when not the default.
     pub(crate) dimension_follow: relations::Follow,
     /// Board-local defaults, profiles and their reviewed sources are outside the physical stackup.
@@ -562,8 +584,6 @@ pub(crate) struct Board {
     pub(crate) placement_origin: Option<origin::Origin>,
     /// Explicit pinned assembly output profile revisions, sorted by profile identity.
     pub(crate) assembly_profiles: Vec<assembly_profile::Adoption>,
-    /// Single pinned fabrication capability profile revision and digest, if any.
-    pub(crate) fabrication_profile: Option<fabrication_profile::Adoption>,
     /// Copper segments in stable ID order; an empty array is omitted on save.
     pub(crate) tracks: Vec<track::Track>,
     /// Through vias in stable ID order, saved beside tracks.
@@ -576,19 +596,22 @@ pub(crate) struct Board {
     pub(crate) teardrops: Vec<teardrop::Record>,
     /// Authored length-matching groups in UUID order, shared across history snapshots.
     pub(crate) matching_groups: Arc<Vec<matching_groups::MatchingGroup>>,
+    /// Accepted design check findings in UUID order, shared across history snapshots.
+    pub(crate) waivers: Arc<Vec<drc::waivers::Waiver>>,
     pub(crate) definitions: BTreeMap<definition::Key, Arc<definition::FootprintDefinition>>,
     footprints: Vec<Footprint>,
     by_component: BTreeMap<u64, usize>,
 }
 impl Board {
-    /// Return whether two boards have identical physical state. Two authored records are not
-    /// physical copper and are ignored: reference-only `relations`, and `reference_intent`
-    /// (plane defaults and profiles), so editing either alone never counts as a physical change.
+    /// Return whether two boards have identical physical state. Ignore nonphysical records:
+    /// `relations`, `dimension_follow`, `removal_limit`, `reference_intent` (plane defaults
+    /// and profiles) and `waivers`.
     /// Exhaustively destructures `Board` so new physical fields are never missed.
     pub(crate) fn same_physical(&self, other: &Self) -> bool {
         let Self {
             relations: _,
             dimension_follow: _,
+            removal_limit: _,
             reference_intent: _,
             local_nets,
             zones,
@@ -604,13 +627,13 @@ impl Board {
             rules,
             placement_origin,
             assembly_profiles,
-            fabrication_profile,
             tracks,
             vias,
             via_protection,
             arcs,
             teardrops,
             matching_groups,
+            waivers: _,
             definitions,
             footprints,
             by_component,
@@ -629,7 +652,6 @@ impl Board {
             && rules == &other.rules
             && placement_origin == &other.placement_origin
             && assembly_profiles == &other.assembly_profiles
-            && fabrication_profile == &other.fabrication_profile
             && tracks == &other.tracks
             && vias == &other.vias
             && via_protection == &other.via_protection
@@ -921,3 +943,4 @@ pub(crate) fn parse_mapping(value: &Value) -> Option<BTreeMap<String, crate::lib
 pub mod via_nets;
 /// Authored via protection (open, tented, plugged or filled) and its board default.
 pub mod via_protection;
+pub mod via_span;

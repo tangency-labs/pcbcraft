@@ -10,6 +10,7 @@ use std::{
     path::Path,
 };
 
+use pcbcraft_engine::board::easyeda_export::EXPORT_EASYEDA_PRO;
 use pcbcraft_engine::{CHECK_DESIGN, EXPORT_FABRICATION, Project, Session, SessionScope, SheetTarget, erc, schematic::Point};
 use pcbcraft_storage::PreviewFolder;
 use serde_json::{Value, json};
@@ -111,19 +112,34 @@ struct Checked {
     errors: usize,
     warnings: usize,
     lines: Vec<String>,
+    /// Findings that are counted but that the report leaves out, past a rule's listing limit.
+    unlisted: usize,
+    /// Remarks that are not findings, printed after the list however long it is.
+    notes: Vec<String>,
     report: Value,
 }
 
 impl Checked {
-    /// The heading with both counts, then the first [`PRINTED`] findings.
+    /// The heading with both counts, the first [`PRINTED`] findings, then the notes. The rest are
+    /// sent to `--json` as the full report only when it holds every finding; findings it leaves out
+    /// are counted on a line of their own.
     fn summary(&self, title: &str) -> String {
         let mut text = format!("{title}: {}, {}\n", counted(self.errors, "error"), counted(self.warnings, "warning"));
         for line in self.lines.iter().take(PRINTED) {
             let _ = writeln!(text, "  {line}");
         }
         let hidden = (self.errors + self.warnings).saturating_sub(self.lines.len().min(PRINTED));
-        if hidden > 0 {
-            let _ = writeln!(text, "  {hidden} more; use --json for the full report");
+        let in_report = hidden.saturating_sub(self.unlisted);
+        if in_report > 0 && self.unlisted == 0 {
+            let _ = writeln!(text, "  {in_report} more; use --json for the full report");
+        } else if in_report > 0 {
+            let _ = writeln!(text, "  {in_report} more; use --json to list them");
+        }
+        if self.unlisted > 0 {
+            let _ = writeln!(text, "  {} more not listed in detail, even with --json", self.unlisted);
+        }
+        for note in &self.notes {
+            let _ = writeln!(text, "  note: {note}");
         }
         text
     }
@@ -208,6 +224,30 @@ pub fn export(project: &Path, recipe: &OsStr, output: &Path) -> Result<(), Strin
     emit(io::stdout().lock(), &format!("Files of recipe {name} written to {}\n", output.display()))
 }
 
+/// Write the project's board as an EasyEDA Pro `.epru` row database to a new `.epru` file and
+/// list what the file leaves out. Another extension is refused before anything is read.
+/// The shared `pcb.export_easyeda_pro` command runs in a read-only session;
+/// its refusal says which footprint or pad cannot be written exactly, and nothing is written then.
+pub fn export_easyeda(project: &Path, output: &Path) -> Result<(), String> {
+    // The file is `.epru` text, so another name would mislead the reader of it.
+    if !output.extension().is_some_and(|extension| extension.eq_ignore_ascii_case("epru")) {
+        return Err(format!("the EasyEDA Pro board export writes .epru files; {} is not one", output.display()));
+    }
+    let (mut session, folder) = open(&crate::resolve_folder_input(project)?)?;
+    let destination = NewOutput::bind(output, folder.as_ref(), "export output")?;
+    let reply = session.execute(EXPORT_EASYEDA_PRO, &json!({})).map_err(|error| error.to_string())?;
+    let export = &reply["easyeda_pro"];
+    let contents = export["files"][0]["contents"].as_str().ok_or("the export returned no file")?;
+    destination.write_complete(contents.as_bytes())?;
+    let mut text = format!("EasyEDA Pro board written to {}\n", output.display());
+    for finding in export["findings"].as_array().into_iter().flatten() {
+        if let Some(message) = finding["message"].as_str() {
+            text.push_str(&format!("  {message}\n"));
+        }
+    }
+    emit(io::stdout().lock(), &text)
+}
+
 /// Open `path` as a preview in a read-only session, with the split project folder it was read from.
 fn open(path: &Path) -> Result<(Session, Option<PreviewFolder>), String> {
     let (project, folder) =
@@ -268,12 +308,69 @@ fn electrical(session: &mut Session) -> Result<Checked, String> {
     for finding in report.hierarchy_pairing().into_iter().flat_map(|report| &report.findings) {
         add(finding.severity, finding.rule, &finding.name, Some((finding.appearance.sheet, finding.appearance.at)));
     }
+    // One finding covers a net, so the line names the net and its first listed pin gives the place.
+    for finding in report.undriven_input().into_iter().flat_map(|report| &report.findings) {
+        let what = format!("net {}, {} without a driver", finding.net_name, counted(finding.total_receivers, "input pin"));
+        let at = finding.receivers.iter().flat_map(|pin| &pin.appearances).next();
+        add(finding.severity, finding.rule, &what, at.map(|shown| (shown.sheet, shown.at)));
+    }
+    for finding in report.multiply_driven().into_iter().flat_map(|report| &report.findings) {
+        let what = format!("net {}, {}", finding.net_name, counted(finding.total_drivers, "conflicting driver"));
+        let at = finding.drivers.iter().flat_map(|pin| &pin.appearances).next();
+        add(finding.severity.as_str(), finding.rule, &what, at.map(|shown| (shown.sheet, shown.at)));
+    }
+    let polarity = report.capacitor_polarity();
+    for finding in polarity.into_iter().flat_map(|report| &report.findings) {
+        add(finding.severity, finding.rule, &finding.message, finding.appearances.first().map(|shown| (shown.sheet, shown.at)));
+    }
+    // One finding covers a net, so the line names its names and the first anchor gives the place.
+    for finding in report.multiple_net_names().into_iter().flat_map(|report| &report.findings) {
+        let what = format!("net {} ({}) carries {}", finding.net_name, finding.resolution, finding.names.join(", "));
+        add(finding.severity, finding.rule, &what, finding.anchors.first().map(|anchor| (anchor.sheet, anchor.at)));
+    }
+    let ratings = report.voltage_rating();
+    for finding in ratings.into_iter().flat_map(|report| &report.findings) {
+        add(finding.severity, finding.rule, &finding.message, finding.appearances.first().map(|shown| (shown.sheet, shown.at)));
+    }
+    for finding in report.missing_pull().into_iter().flat_map(|report| &report.findings) {
+        let pins = counted(finding.total_open_pins, "open-collector/emitter pin");
+        let what = format!("net {}, {pins} without a pull resistor", finding.net_name);
+        let at = finding.open_pins.iter().flat_map(|pin| &pin.appearances).next();
+        add(finding.severity, finding.rule, &what, at.map(|shown| (shown.sheet, shown.at)));
+    }
+    for finding in report.single_pin_net().into_iter().flat_map(|report| &report.findings) {
+        let what = format!("net {}, only one pin", finding.net_name);
+        let at = finding.pins.iter().flat_map(|pin| &pin.appearances).next();
+        add(finding.severity, finding.rule, &what, at.map(|shown| (shown.sheet, shown.at)));
+    }
+    for finding in report.passive_only_net().into_iter().flat_map(|report| &report.findings) {
+        let pins = counted(finding.total_pins, "passive pin");
+        let what = format!("net {}, {pins} only", finding.net_name);
+        let at = finding.pins.iter().flat_map(|pin| &pin.appearances).next();
+        add(finding.severity, finding.rule, &what, at.map(|shown| (shown.sheet, shown.at)));
+    }
+    for finding in report.label_names().into_iter().flat_map(|report| &report.findings) {
+        let what = finding.names.iter().map(|name| name.name.as_str()).collect::<Vec<_>>().join(", ");
+        let at = finding.names.iter().flat_map(|name| &name.placements).next().map(|at| (at.sheet, at.at));
+        add(finding.severity, finding.rule, &what, at);
+    }
+    let unlisted = report.total_findings.saturating_sub(found.len());
     found.sort_by_key(|(severity, _)| *severity != "error");
+    let unchecked = ratings.map_or(0, |report| report.total_not_checked);
+    let notes = [(report.waived.len(), "finding", " waived"), (unchecked, "part", " not checked for voltage rating")];
+    let mut notes: Vec<_> =
+        notes.into_iter().filter(|(count, ..)| *count > 0).map(|(count, noun, rest)| format!("{}{rest}", counted(count, noun))).collect();
+    if let Some(report) = polarity.filter(|r| r.total_not_checked > 0) {
+        notes.push(format!("{} not checked for polarity", counted(report.total_not_checked, "capacitor")));
+        notes.extend(report.not_checked.iter().take(PRINTED).map(|part| part.message.clone()));
+    }
     let errors = report.total_errors();
     Ok(Checked {
         errors,
         warnings: report.total_findings.saturating_sub(errors),
         lines: found.into_iter().map(|(_, line)| line).collect(),
+        unlisted,
+        notes,
         report: reply["erc_report"].take(),
     })
 }
@@ -313,7 +410,7 @@ fn design(session: &mut Session, complete: bool) -> Result<Checked, String> {
     }
     let lines = violations.iter().take(PRINTED).map(violation_line).collect();
     report["violations"] = Value::Array(violations);
-    Ok(Checked { errors: total, warnings: 0, lines, report })
+    Ok(Checked { errors: total, warnings: 0, lines, unlisted: 0, notes: Vec::new(), report })
 }
 
 /// One design-check finding: its kind, message and board position.
@@ -365,6 +462,25 @@ mod tests {
         for (level, errors_fail, warnings_fail) in [(FailOn::Error, true, false), (FailOn::Warning, true, true), (FailOn::Never, false, false)] {
             assert_eq!((level.reached(1, 0), level.reached(0, 1), level.reached(0, 0)), (errors_fail, warnings_fail, false), "{level:?}");
         }
+    }
+
+    /// The summary sends the rest to `--json` as the full report only when the report lists every
+    /// finding, and counts the ones it leaves out separately.
+    #[test]
+    fn the_summary_does_not_promise_findings_the_report_leaves_out() {
+        let checked = |listed: usize, unlisted: usize| Checked {
+            errors: 0,
+            warnings: listed + unlisted,
+            lines: vec!["warning".into(); listed],
+            unlisted,
+            notes: Vec::new(),
+            report: Value::Null,
+        };
+        assert!(checked(60, 0).summary("ERC").ends_with("  10 more; use --json for the full report\n"));
+        let truncated = checked(256, 1).summary("ERC");
+        assert!(truncated.ends_with("  206 more; use --json to list them\n  1 more not listed in detail, even with --json\n"), "{truncated}");
+        let few = checked(3, 1).summary("ERC");
+        assert!(few.ends_with("  warning\n  1 more not listed in detail, even with --json\n"), "{few}");
     }
 
     #[test]

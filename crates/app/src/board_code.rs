@@ -117,6 +117,9 @@ pub(super) fn properties_form(
     let mut draft = ui.data_mut(|data| data.get_temp::<Draft>(key)).unwrap_or_else(|| Draft::from_code(saved, unit));
     let code = form(ui, &mut draft, view, drawing.points.first().copied(), unit, "board_code_properties");
     properties::named_rotation(ui, &mut draft.rotation_deg, "board_code_properties:rotation");
+    if draft != Draft::from_code(saved, unit) {
+        crate::board_panels::mark_property_edit(ui);
+    }
     let rotation_deg = draft.rotation_deg;
     ui.data_mut(|data| data.insert_temp(key, draft));
     let code = code.map(|code| Code { rotation_deg, ..code }).filter(|code| code != saved);
@@ -127,13 +130,42 @@ pub(super) fn properties_form(
 
 /// Paint the printed squares. `ink` is relative to the code's centre and `screen` projects it.
 pub(super) fn paint(painter: &egui::Painter, ink: &[Square], color: Color32, screen: impl Fn(Point) -> Pos2) {
+    paint_with_state(painter, ink, color, pcbcraft_chrome::preview_style::PreviewState::Solid, screen);
+}
+
+/// Paint the printed squares according to `state`.
+///
+/// - `PreviewState::Solid`: unchanged solid module mesh.
+/// - `PreviewState::CommitHatched`: translucent module mesh (`HATCH_FILL_OPACITY`) with one
+///   viewport-clipped `hatched_rect` over the code's screen bounds, keeping hatch strokes
+///   strictly bounded by `MAX_HATCH_STROKES_PER_PRIMITIVE` across the entire code.
+/// - `PreviewState::DeferredDimmed`: unhatched module mesh through `deferred_painter`.
+pub(super) fn paint_with_state(
+    painter: &egui::Painter,
+    ink: &[Square],
+    color: Color32,
+    state: pcbcraft_chrome::preview_style::PreviewState,
+    screen: impl Fn(Point) -> Pos2,
+) {
+    use pcbcraft_chrome::preview_style::{HATCH_FILL_OPACITY, PreviewState, deferred_painter, hatched_rect};
+    let (target, mesh_color) = match state {
+        PreviewState::Solid => (painter.clone(), color),
+        PreviewState::CommitHatched => (painter.clone(), color.gamma_multiply(HATCH_FILL_OPACITY)),
+        PreviewState::DeferredDimmed => (deferred_painter(painter), color),
+    };
     let mut mesh = Mesh::default();
     mesh.reserve_triangles(2 * ink.len());
     mesh.reserve_vertices(4 * ink.len());
+    let mut bounds = Rect::NOTHING;
     for square in ink {
-        mesh.add_colored_rect(Rect::from_two_pos(screen(square.min), screen(square.max)), color);
+        let rect = Rect::from_two_pos(screen(square.min), screen(square.max));
+        bounds = bounds.union(rect);
+        mesh.add_colored_rect(rect, mesh_color);
     }
-    painter.add(Shape::mesh(mesh));
+    target.add(Shape::mesh(mesh));
+    if state == PreviewState::CommitHatched && bounds.is_positive() {
+        hatched_rect(&target, bounds, color, false);
+    }
 }
 
 /// A code waiting for the click that places it, bound to the view state it was prepared for.
@@ -195,19 +227,19 @@ impl PcbApp {
     }
 
     /// Show the New QR Code form. Place hands the code to the canvas, where a click adds it.
-    pub(super) fn code_dialog(&mut self, ctx: &egui::Context, mut edit: Box<Edit>) {
+    pub(super) fn code_dialog(&mut self, ctx: &egui::Context, edit: Box<Edit>) {
         let current = self.views.view(edit.source.view()).is_some_and(|view| view.control_input(&self.session) == Some(edit.source));
         let Some(project) = self.session.snapshot() else { return };
         let target = self.views.view(edit.source.view()).and_then(|view| view.board.target);
         let Some(view) = target.and_then(|target| project.board_view(target)) else { return };
         let layers = layers(view);
-        let (mut place, mut cancel, mut ready) = (false, false, None);
-        let closing = shell::dialog_width(ctx, "board_code", "New QR Code", 420.0, |ui| {
+        let (mut place, mut cancel) = (false, false);
+        let body = |ui: &mut egui::Ui, (edit, ready): &mut (Box<Edit>, Option<Code>)| {
             let options: Vec<_> = layers.iter().map(|(id, name, _)| (id.as_str(), name.clone())).collect();
             let id = ui.scope_id().with("layer");
             properties::named_choice(ui, "Layer", id, &mut edit.layer, &options, "board_code:layer");
-            ready = form(ui, &mut edit.draft, view, None, edit.unit, "board_code");
-            if let Some(code) = &ready {
+            *ready = form(ui, &mut edit.draft, view, None, edit.unit, "board_code");
+            if let Some(code) = ready {
                 let shown = view.resolved_code(code, None);
                 let ink = shown.ink(ORIGIN);
                 properties::preview(ui, |painter, rect| {
@@ -220,12 +252,15 @@ impl PcbApp {
             if !current {
                 ui.label(shell::error("The board changed. Cancel and open this form again."));
             }
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                place = controls::named_button(ui, current && ready.is_some(), "Place", "board_code:place").clicked();
-                cancel = controls::named_button(ui, true, "Cancel", dialog_target!("board_code", "cancel")).clicked();
+        };
+        let mut state = (edit, None);
+        let closing = shell::form_dialog_width(ctx, "board_code", "New QR Code", 420.0, &mut state, body, |ui, (_, ready)| {
+            controls::footer_row(ui, |ui| {
+                place = controls::footer_action(ui, current && ready.is_some(), "Place", true, "board_code:place").clicked();
+                cancel = controls::footer_action(ui, true, "Cancel", false, dialog_target!("board_code", "cancel")).clicked();
             });
         });
+        let (edit, ready) = state;
         let chosen = layers.iter().find(|(id, ..)| *id == edit.layer).and_then(|(id, _, back)| Some((id.parse().ok()?, *back)));
         if place
             && current
@@ -269,5 +304,61 @@ mod tests {
         }
         let empty = Draft { content: String::new(), ..Draft::from_code(&code, Unit::Mm) };
         empty.code(Unit::Mm).unwrap_err();
+    }
+
+    #[test]
+    fn qr_code_paint_with_state_respects_all_preview_states_and_bounds_hatch_strokes() {
+        use pcbcraft_chrome::preview_style::{
+            DEFERRED_PREVIEW_OPACITY, HATCH_FILL_OPACITY, HATCH_STROKE_WIDTH, MAX_HATCH_STROKES_PER_PRIMITIVE, PreviewState,
+        };
+        let code = Code {
+            symbology: Symbology::Qr,
+            content: "SERIAL-0123456789-ABCDEFGHIJKLMNOPQRSTUVWXYZ-0123456789".into(),
+            error_correction: ErrorCorrection::High,
+            module_nm: 400_000,
+            rotation_deg: 0,
+            mirrored: false,
+            inverted: true,
+        };
+        let ink = code.ink(ORIGIN);
+        assert!(ink.len() > 200, "fixture should have many QR modules");
+        let color = Color32::from_rgb(240, 220, 120);
+        let screen_rect = Rect::from_min_max(Pos2::ZERO, Pos2::new(2000.0, 2000.0));
+        let run = |state: PreviewState, offset: egui::Vec2, scale: f32| {
+            let ctx = egui::Context::default();
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen_rect), ..Default::default() }, |ui| {
+                let painter = ui.painter_at(screen_rect);
+                let project = |pt: Point| screen_rect.center() + offset + egui::vec2(pt.x_nm as f32, pt.y_nm as f32) * scale;
+                paint_with_state(&painter, &ink, color, state, project);
+            });
+            out.textures_delta.clear();
+            out.shapes
+        };
+
+        let is_hatch = |shape: &egui::epaint::ClippedShape| matches!(&shape.shape, Shape::LineSegment { stroke, .. } if (stroke.width - HATCH_STROKE_WIDTH).abs() < 0.05 && stroke.color == color);
+        let hatch_count = |shapes: &[egui::epaint::ClippedShape]| shapes.iter().filter(|shape| is_hatch(shape)).count();
+        let mesh_color = |shapes: &[egui::epaint::ClippedShape]| {
+            shapes.iter().find_map(|shape| match &shape.shape {
+                Shape::Mesh(mesh) => mesh.vertices.first().map(|v| v.color),
+                _ => None,
+            })
+        };
+
+        let solid = run(PreviewState::Solid, egui::Vec2::ZERO, 1.0 / 100_000.0);
+        assert_eq!(hatch_count(&solid), 0);
+        assert_eq!(mesh_color(&solid), Some(color));
+
+        let hatched = run(PreviewState::CommitHatched, egui::Vec2::ZERO, 1.0 / 20_000.0);
+        let strokes = hatch_count(&hatched);
+        assert!(strokes >= 2, "CommitHatched must emit diagonal hatch strokes");
+        assert!(strokes <= MAX_HATCH_STROKES_PER_PRIMITIVE, "hatch strokes ({strokes}) must stay <= {MAX_HATCH_STROKES_PER_PRIMITIVE}");
+        assert_eq!(mesh_color(&hatched), Some(color.gamma_multiply(HATCH_FILL_OPACITY)));
+
+        let offscreen = run(PreviewState::CommitHatched, egui::vec2(5000.0, 5000.0), 1.0 / 100_000.0);
+        assert_eq!(hatch_count(&offscreen), 0, "offscreen QR code must emit zero hatch strokes");
+
+        let deferred = run(PreviewState::DeferredDimmed, egui::Vec2::ZERO, 1.0 / 100_000.0);
+        assert_eq!(hatch_count(&deferred), 0);
+        assert_eq!(mesh_color(&deferred), Some(color.gamma_multiply(DEFERRED_PREVIEW_OPACITY)));
     }
 }

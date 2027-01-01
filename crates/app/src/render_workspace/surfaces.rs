@@ -26,7 +26,8 @@ use super::{
 };
 
 /// Build the selected exterior surfaces over the same outline as the substrate. Each side
-/// gets its own pad openings, artwork and outward-facing triangles.
+/// gets its own pad openings, artwork and outward-facing triangles. The mask also opens over a blind
+/// via on the face it reaches, if its protection leaves that face open.
 pub(super) fn visit(
     board: BoardView<'_>,
     thickness_nm: i64,
@@ -66,6 +67,13 @@ pub(super) fn visit(
         if let Some(mask) = mask {
             let copper_layer = layers.iter().find(|layer| layer.purpose == LayerPurpose::Copper && layer.side == Some(side)).map(|layer| layer.id);
             let mut openings = drills.iter().map(|&(at, diameter)| Regions::circle(at, diameter)).collect::<Result<Vec<_>>>()?;
+            // The substrate has no hole for a blind via, so `drills` does not open the mask over it.
+            let bottom = side == Side::Back;
+            for via in board.vias().iter().filter(|via| via.span.is_some() && board.via_on_face(via, bottom)) {
+                if board.via_protection(via).is_some_and(|protection| protection.opens_mask(bottom)) {
+                    openings.push(Regions::circle(board1_xy(via.at), via.diameter_nm)?);
+                }
+            }
             for footprint in &footprints {
                 if let Some(message) = footprint.pads.iter().find_map(PadView::aperture_error) {
                     return Err(pcbcraft_geometry::GeometryError::new(pcbcraft_geometry::ErrorCode::OperationFailed, message));
@@ -285,7 +293,7 @@ fn visit_mask_over_copper(
         }
     }
     if selection.visibility.vias {
-        for via in board.vias() {
+        for via in board.vias().iter().filter(|via| via.reaches(layer)) {
             tint(Regions::circle(board1_xy(via.at), via.diameter_nm)?)?;
         }
     }
@@ -455,6 +463,52 @@ mod tests {
         assert_eq!(outer_pad_land(pad, false, Side::Front, layer), pad.default_copper_land());
         assert!(outer_pad_land(pad, false, Side::Back, layer).is_none());
         assert_eq!(outer_pad_land(pad, true, Side::Back, layer), pad.default_copper_land());
+    }
+
+    /// An open blind via has no hole through the board, yet the mask is open over it on the face it
+    /// reaches, and its hole counts among the drills seen from the top.
+    #[test]
+    fn an_open_blind_via_opens_the_mask_on_its_own_face() {
+        let mut session = pcbcraft_engine::Session::default();
+        session.apply("project.new", &serde_json::json!({"create_board":true})).unwrap();
+        let mut run = |command: &str, mut params: serde_json::Value| {
+            params["expected_revision"] = session.revision().into();
+            session.apply(command, &params).unwrap();
+            session.project().unwrap().clone()
+        };
+        let project = run(pcbcraft_engine::INITIALIZE_BOARD_SETUP, serde_json::json!({"copper_layers":4}));
+        let setup = project.board_setup().unwrap();
+        let stack: Vec<_> = setup.copper_stack().map(|copper| copper.layer).collect();
+        let outline = setup.layers().iter().find(|layer| layer.purpose == LayerPurpose::Outline).unwrap().id;
+        let corners = [(-5, -5), (5, -5), (5, 5), (-5, 5)].map(|(x, y)| serde_json::json!({"x_nm":x * 1_000_000,"y_nm":y * 1_000_000}));
+        run(pcbcraft_engine::ADD_DRAWING, serde_json::json!({"layer":outline,"points":corners,"closed":true}));
+        let project = run("pcb.add_via", serde_json::json!({"at":{"x_nm":1_000_000,"y_nm":0},"span":{"start":stack[0],"end":stack[1]}}));
+        let via = project.boards().next().unwrap().vias()[0].id;
+        let board = project.board_target().unwrap().board;
+        let covered = |project: &pcbcraft_engine::Project| {
+            let view = project.boards().next().unwrap();
+            assert_eq!(super::super::snapshot::drill_centres(view), [[1_000_000, 0, 0]]);
+            let masks = scene::layers(view)
+                .iter()
+                .enumerate()
+                .filter(|(_, layer)| layer.purpose == LayerPurpose::Mask)
+                .fold(0, |bits, (i, _)| bits | scene::layer_bit(i));
+            let selection =
+                Selection { layers: masks, visibility: pcbcraft_chrome::render_workspace::Visibility::ALL, fill: None, artwork_only: false };
+            let mut faces = [false; 2];
+            visit(view, 1_600_000, copper::RASTER_OFFSET_MM, Detail::STANDARD, selection, |material, _, [a, b, c]| {
+                let side = |p: Vec3, q: Vec3| (q.x - p.x) * (0.001 - p.y) - (q.y - p.y) * (1.001 - p.x);
+                let turns = [side(a, b), side(b, c), side(c, a)];
+                if material == Material::Mask && (turns.iter().all(|turn| *turn >= 0.) || turns.iter().all(|turn| *turn <= 0.)) {
+                    faces[usize::from(a.z < 0.)] = true;
+                }
+            })
+            .unwrap();
+            faces
+        };
+        assert_eq!(covered(&project), [true, true], "no protection is stated, so the mask covers both faces");
+        let project = run("pcb.set_via_protection", serde_json::json!({"board":board,"vias":[via],"protection":"open"}));
+        assert_eq!(covered(&project), [false, true], "the via does not reach the back");
     }
 
     /// Small imported designators retain the strokes nearest a pad for the board DRC to flag.

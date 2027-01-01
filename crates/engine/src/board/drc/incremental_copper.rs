@@ -53,6 +53,15 @@ impl CopperCheck {
     pub fn report(&self) -> &Report {
         &self.report
     }
+
+    /// Preview reuse before updating, preserving discovery order before report pagination.
+    #[cfg(test)]
+    pub(super) fn preview_recheck(&self, query: &ClearanceQuery) -> Option<Findings> {
+        if !self.authority().same_open_board(query.authority()) || query.authority().revision() < self.authority().revision() {
+            return None;
+        }
+        recheck(self, query, supported_view(query).ok()?)
+    }
 }
 
 /// Only canonical linear copper includes every represented object and its connectivity.
@@ -79,7 +88,7 @@ fn full(query: &ClearanceQuery, view: BoardView<'_>) -> Findings {
     let authority = query.authority();
     let mut found = Findings::default();
     for decision in geometry.clearance_pairs(authority.rules().values.clearance_nm, authority.class_rules()) {
-        if let Some(finding) = clearance_finding(query.objects(), decision) {
+        if let Some(finding) = clearance_finding(geometry, decision) {
             found.push(finding);
         }
     }
@@ -235,7 +244,7 @@ fn recheck(prior: &CopperCheck, query: &ClearanceQuery, view: BoardView<'_>) -> 
                 continue;
             }
             if let Some(finding) =
-                geometry.clearance_decision(i.min(j), i.max(j), clearance, None).and_then(|decision| clearance_finding(items, decision))
+                geometry.clearance_decision(i.min(j), i.max(j), clearance, None).and_then(|decision| clearance_finding(geometry, decision))
             {
                 found.push(finding);
             }
@@ -255,7 +264,7 @@ fn collect_shorts<'a>(query: &ClearanceQuery, view: BoardView<'_>, islands: impl
     let geometry = query.geometry();
     let copper = CopperItems { lands: &geometry.lands, tracks: view.tracks(), vias: view.vias(), arcs: &[] };
     let intent = view.project().board_intent_memberships();
-    view.collect_shorts(copper, islands, &intent, |i| (geometry.items[i].name.clone(), geometry.items[i].at), found);
+    view.collect_shorts(copper, islands, &intent, |i| (geometry.items[i].name.clone(), geometry.items[i].at), false, found);
 }
 
 #[cfg(test)]

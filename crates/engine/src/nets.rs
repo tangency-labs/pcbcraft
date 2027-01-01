@@ -2,23 +2,29 @@
 
 mod anchor;
 mod appearance;
+mod bulk_classes;
 pub mod candidates;
 pub use candidates::FIND_CLASS_CANDIDATES;
 mod classes;
 mod commands;
 pub use appearance::{Appearance, DEFAULT_WIDTH_CP, INSPECT_APPEARANCE, MAX_WIDTH_CP, MIN_WIDTH_CP, SET_APPEARANCE};
 pub(crate) use appearance::{appearance_param_schema, validate_appearance_patch};
+pub use bulk_classes::{NetClassBulkJob, PreparedNetClassBulk};
+pub(crate) use bulk_classes::{parse as parse_class_assignments, schema as class_assignments_schema};
 pub(crate) use classes::target_schema as class_target_schema;
-pub use classes::{BoundResolution, ClassBinding, ClassTarget, INSPECT_CLASSES, NetAddress, SET_CLASSES};
+pub use classes::{BoundResolution, ClassBinding, ClassTarget, INSPECT_CLASSES, NetAddress, SET_CLASSES, SET_CLASSES_BULK};
 pub mod display;
 mod graph;
 pub mod intent;
 mod numbering;
 mod overview;
 mod pair_commands;
+mod pair_proposal;
 pub use overview::{CrossSheetNet, SHEET_OVERVIEW, SheetOverview, SheetOverviewBasis, SheetReach, Via};
 mod pairs;
 pub use pair_commands::{CREATE_PAIR, PairEditJob, PairEditSource, PreparedPairEdit, REMOVE_PAIR, UPDATE_PAIR, is_pair_edit, new_pair_id};
+pub use pair_proposal::{MAX_SUFFIX_CHARS, PROPOSE_PAIRS, PairCandidate, PairProposal, PairProposalJob, PairSkipReason, SkippedPairNet};
+pub(crate) use pair_proposal::{suffix_schema as pair_suffix_schema, valid_suffix_text as valid_pair_suffix_text};
 pub(crate) use pairs::name_schema as pair_name_schema;
 pub use pairs::{MAX_PAIR_NAME_CHARS, MAX_PAIRS, Pair, PairState};
 mod properties;
@@ -31,6 +37,7 @@ pub(crate) use successors::NetNames;
 mod validation;
 pub(crate) use anchor::schema as anchor_schema;
 pub use anchor::{Anchor, AnchorKind, Scope, ScopeKind};
+pub(crate) use commands::promotion_project;
 pub use commands::{PROMOTE, RESOLVE_AMBIGUITY};
 pub use properties::{MAX_PROPERTY_TARGETS, PropertyValues, SET_PROPERTIES};
 pub(crate) use properties::{property_changes_schema, property_targets_schema, validate_property_changes, validate_property_targets};
@@ -156,6 +163,11 @@ impl Registry {
     /// Whether any record carries authored values; older project headers refuse them.
     pub(crate) fn has_authored_intent(&self) -> bool {
         self.records.iter().any(|record| !record.authored_intent.is_empty())
+    }
+
+    /// Whether any record carries a current or temperature-rise target, which needs a newer project header.
+    pub(crate) fn has_sizing(&self) -> bool {
+        self.records.iter().any(|record| record.authored_intent.has_sizing())
     }
 
     /// Numbered identities select the newer native envelope; old unnumbered files stay exact.

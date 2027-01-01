@@ -321,6 +321,7 @@ fn add_pad_columns(s: &mut Session, count: i64) {
             plated_slot: None,
             machining: Vec::new(),
             process: None,
+            castellated: false,
             finished_hole: None,
         })
         .collect();
@@ -517,6 +518,20 @@ fn a_net_locality_native_eco_changed_land_short_and_clean_control() {
             let (err, ops) = trace(|| unchanged(&mut s, action));
             assert_eq!(err.details()["reason"], "affected_short");
             assert!(ops.iter().any(|op| matches!(op, Op::Marked {nodes,physical:true,electrical:false} if nodes.contains(&Key::Land(other.clone(), "1".into())) && nodes.contains(&Key::Land(other.clone(), "2".into())))));
+
+            // An unrelated missing package must not hide the choices needed to defer the short.
+            run(&mut s, crate::PLACE_RESISTOR, json!({"x_nm":60_000_000,"y_nm":0})).unwrap();
+            for args in [json!({}), json!({"exclude_changes":[]})] {
+                let report = &run(&mut s, eco::PREVIEW_UPDATE, args).unwrap()["board_update_preview"];
+                let choices = report["change_choices"].as_array().unwrap();
+                let blocked = &choices.iter().find(|row| row["blocked_by"].is_number()).unwrap()["id"];
+                let token = &report["plan_token"];
+                let refusal = unchanged(&mut s, |s| run(s, eco::APPLY_UPDATE, json!({"plan_token":token})));
+                assert_eq!(refusal.to_string(), err.to_string());
+                let explicit = unchanged(&mut s, |s| run(s, eco::PREVIEW_UPDATE, json!({"exclude_changes":[blocked]})));
+                assert_eq!(explicit.details()["reason"], "affected_short");
+                assert_eq!(s.board_update_report().unwrap(), *report);
+            }
         } else {
             let (r, ops) = trace(|| action(&mut s).unwrap());
             assert!(ops.iter().any(|op| matches!(op, Op::Marked { physical: true, .. })));
@@ -832,6 +847,14 @@ fn a_net_locality_metadata_only_copper_edits_commit_in_shorted_relation_island()
         assert_eq!(s.revision(), rev + 1);
         assert_eq!(view(&s).vias()[0].locked, locked);
         assert!(!ops.iter().any(|op| matches!(op, Op::Marked { .. } | Op::FinalPadWork { .. })), "{ops:?}");
+    }
+
+    // The bulk property edit locks both in one step, and never as an affected short.
+    for locked in [true, false] {
+        let rev = s.revision();
+        run(&mut s, crate::SET_PROPERTY, json!({"board":board,"ids":[track_id,via_id],"property":"locked","value":locked})).unwrap();
+        assert_eq!(s.revision(), rev + 1);
+        assert_eq!((view(&s).tracks()[0].locked, view(&s).vias()[0].locked), (locked, locked));
     }
 
     // 3. Via test-point set and clear commit via the fast path with zero island builds or markings.

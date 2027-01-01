@@ -67,6 +67,44 @@ fn wire_properties_author_net_appearance_through_one_form() {
     assert_eq!(pcbcraft_engine::persistence::encode_documents(h.state().session.snapshot().unwrap()).unwrap(), saved);
 }
 
+/// A single wire and a single net label both name their net's classes, and an assignment made
+/// elsewhere appears without reselecting.
+#[test]
+fn single_wire_and_label_properties_list_the_nets_classes() {
+    let mut h = harness();
+    h.run();
+    assert!(h.query_by_label("None assigned").is_some());
+    let app = h.state_mut();
+    let wire = app.session.project().unwrap().wires()[0].id();
+    let at = app.session.project().unwrap().wires()[0].endpoints()[0];
+    let at = app.session.project().unwrap().endpoint_position(at).unwrap();
+    let revision = app.session.revision();
+    app.run(pcbcraft_engine::net_labels::ADD, &json!({"name":"TXD0","style":"local","x_nm":at.x_nm,"y_nm":at.y_nm,"expected_revision":revision}));
+    for name in ["RGMII", "Unused", "Fast"] {
+        app.run(pcbcraft_engine::net_classes::CREATE, &json!({"name":name,"rules":{},"expected_revision":app.session.revision()}));
+    }
+    let project = app.session.snapshot().unwrap();
+    let ids: Vec<_> = project.net_classes().definitions.iter().filter(|class| class.name != "Unused").map(|class| class.id).collect();
+    let endpoint = project.wires()[0].endpoints()[0];
+    let target = project.net_class_target_for_endpoint(project.sheet_target(), endpoint).unwrap().unwrap();
+    app.run(nets::SET_CLASSES, &json!({"target":target,"classes":ids,"expected_revision":app.session.revision()}));
+    assert!(app.message.is_none(), "{:?}", app.message);
+    let label = app.session.project().unwrap().net_labels()[0].id;
+    h.run();
+    assert!(h.query_by_label("Fast, RGMII").is_some());
+
+    h.state_mut().views.active.schematic.selection = Selection::one_net_label(label);
+    h.run();
+    assert!(h.query_by_label("Net label").is_some());
+    assert!(h.query_by_label("Fast, RGMII").is_some());
+    h.state_mut().run("edit.undo", &Value::Null);
+    h.run();
+    assert!(h.query_by_label("None assigned").is_some());
+    h.state_mut().views.active.schematic.selection = Selection::one_wire(wire);
+    h.run();
+    assert!(h.query_by_label("None assigned").is_some());
+}
+
 /// Save both channels through the form, which makes both checkboxes start checked next time.
 fn seed_both_channels(h: &mut Harness<'_, PcbApp>) {
     click(h, "Set wire color");
@@ -443,6 +481,47 @@ fn width_enter_is_scoped_to_selected_net_and_undoes_once() {
     h.run();
     assert!(h.state().session.project().unwrap().wire_appearances().unwrap().is_empty());
     assert_eq!(wire_stroke(&h, 0, &other), other_before);
+}
+
+/// Hiding Properties releases focus alone, not a changed appearance on the same wire.
+#[test]
+fn hidden_properties_release_width_focus_but_keep_appearance_changes() {
+    let mut h = harness();
+    click(&mut h, "Set wire width");
+    set_spin(&mut h, "Wire stroke width", "300");
+    let ctx = h.ctx.clone();
+    for changed in [false, true] {
+        if changed {
+            h.state_mut().set_panel(&ctx, crate::Panel::Properties, true).unwrap();
+            h.run();
+            click(&mut h, "Set wire color");
+        }
+        h.get_by_role_and_label(egui::Role::SpinButton, "Wire stroke width").click();
+        h.run();
+        assert!(h.state().views.active.has_pending_input(&h.state().session));
+        h.state_mut().set_panel(&ctx, crate::Panel::Properties, false).unwrap();
+        h.run();
+        assert_eq!(h.state().views.active.has_pending_input(&h.state().session), changed);
+    }
+}
+
+/// Unparseable text on an existing override owns focus even without a numeric change.
+#[test]
+fn unfinished_wire_width_blocks_review_only_for_its_selection() {
+    let mut h = harness();
+    click(&mut h, "Set wire width");
+    set_spin(&mut h, "Wire stroke width", "300");
+    assert!(!h.state().views.active.has_pending_input(&h.state().session));
+    h.get_by_role_and_label(egui::Role::SpinButton, "Wire stroke width").click();
+    h.run();
+    h.key_press_modifiers(Modifiers::COMMAND, Key::A);
+    h.run();
+    h.get_by_role_and_label(egui::Role::SpinButton, "Wire stroke width").type_text("-");
+    h.run_steps(3);
+    assert!(h.state().views.active.has_pending_input(&h.state().session));
+    h.state_mut().properties_open = false;
+    h.state_mut().select(Selection::default());
+    assert!(!h.state().views.active.has_pending_input(&h.state().session));
 }
 
 /// Changing the selection must create a new field identity, so a text editor's pending input

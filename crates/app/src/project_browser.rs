@@ -35,6 +35,7 @@ enum Node {
     Board(BoardTarget),
     Footprints(BoardTarget),
     BoardNets(BoardTarget),
+    Zones(BoardTarget),
     Layers(BoardTarget),
     Pins(SheetTarget, u64),
     Pads(BoardTarget, u64),
@@ -51,6 +52,7 @@ impl Node {
             Self::Nets(sheet) => format!("nets:{}", sheet.id()),
             Self::Boards => "boards".into(),
             Self::Board(board) => format!("board:{}", board.board),
+            Self::Zones(board) => format!("zones:{}", board.board),
             Self::BoardNets(board) => format!("board_nets:{}", board.board),
             Self::Layers(board) => format!("layers:{}", board.board),
             Self::Footprints(board) => format!("footprints:{}", board.board),
@@ -64,7 +66,7 @@ impl Node {
         match self {
             Self::Sheet(sheet) => active == DocumentTarget::Sheet(sheet),
             Self::Board(board) => active == DocumentTarget::Board(board),
-            Self::Symbols(_) | Self::Nets(_) | Self::BoardNets(_) | Self::Layers(_) | Self::Pins(..) | Self::Pads(..) => false,
+            Self::Symbols(_) | Self::Nets(_) | Self::BoardNets(_) | Self::Zones(_) | Self::Layers(_) | Self::Pins(..) | Self::Pads(..) => false,
             _ => true,
         }
     }
@@ -90,6 +92,12 @@ pub(crate) enum Action {
         board: BoardTarget,
         id: String,
         at: Point,
+        zoom: bool,
+    },
+    /// Select the authored outline once, even when it spans several layers.
+    Zone {
+        board: BoardTarget,
+        id: uuid::Uuid,
         zoom: bool,
     },
     /// Highlight a board net using the membership index from this project snapshot.
@@ -118,6 +126,7 @@ pub(crate) enum Action {
         template: Option<TemplateRef>,
     },
     UpdatePcb,
+    RenumberReferences,
 }
 
 impl Action {
@@ -129,14 +138,15 @@ impl Action {
             Self::Inspection { source: pcbcraft_engine::board::correspondence::Source::Terminal(_), .. } => Some("Show in Schematic"),
             Self::Inspection { .. } => Some("Show in PCB layout"),
             Self::Schematic { .. } => Some("Show in Schematic"),
-            Self::Footprint { .. } => Some("Show in PCB layout"),
+            Self::Footprint { .. } | Self::Zone { .. } => Some("Show in PCB layout"),
             Self::HighlightNet { .. }
             | Self::ActivateLayer { .. }
             | Self::CloseProject
             | Self::ManageSheet { .. }
             | Self::SetPage { .. }
             | Self::SetTemplate { .. }
-            | Self::UpdatePcb => None,
+            | Self::UpdatePcb
+            | Self::RenumberReferences => None,
         }
     }
 
@@ -149,19 +159,24 @@ impl Action {
             }
             Self::Inspection { source: pcbcraft_engine::board::correspondence::Source::Pad(target), .. } => Some(DocumentTarget::Board(target.board)),
             Self::Schematic { sheet, .. } => Some(DocumentTarget::Sheet(*sheet)),
-            Self::Footprint { board, .. } | Self::HighlightNet { board, .. } | Self::ActivateLayer { board, .. } => {
+            Self::Footprint { board, .. } | Self::Zone { board, .. } | Self::HighlightNet { board, .. } | Self::ActivateLayer { board, .. } => {
                 Some(DocumentTarget::Board(*board))
             }
-            Self::CloseProject | Self::ManageSheet { .. } | Self::SetPage { .. } | Self::SetTemplate { .. } | Self::UpdatePcb => None,
+            Self::CloseProject
+            | Self::ManageSheet { .. }
+            | Self::SetPage { .. }
+            | Self::SetTemplate { .. }
+            | Self::UpdatePcb
+            | Self::RenumberReferences => None,
         }
     }
 
     /// The same object pick framed by Zoom to Selection, or `None` for rows that select no
-    /// symbol, net or footprint.
+    /// symbol, net, footprint or zone.
     fn zoomed(&self) -> Option<Self> {
         let mut action = self.clone();
         match &mut action {
-            Self::Schematic { zoom, .. } | Self::Footprint { zoom, .. } => *zoom = true,
+            Self::Schematic { zoom, .. } | Self::Footprint { zoom, .. } | Self::Zone { zoom, .. } => *zoom = true,
             _ => return None,
         }
         Some(action)
@@ -216,6 +231,7 @@ struct BoardItems {
     footprints: Vec<Item>,
     nets: std::sync::OnceLock<Vec<(usize, String)>>,
     layers: std::sync::OnceLock<Vec<(String, String)>>,
+    zones: std::sync::OnceLock<Vec<(uuid::Uuid, String, String)>>,
 }
 
 impl Lists {
@@ -247,6 +263,7 @@ impl Lists {
                 BoardItems {
                     nets: Default::default(),
                     layers: Default::default(),
+                    zones: Default::default(),
                     target: board.target,
                     name: board.name().to_owned(),
                     footprints: footprints.into_iter().map(|(_, item)| item).collect(),
@@ -350,12 +367,23 @@ pub(crate) struct ProjectBrowser {
     /// Whether the card is folded to its header.
     pub(super) collapsed: bool,
     rect: Rect,
+    /// Folding rows the tree drew in its last pass, top to bottom, each with its state and
+    /// depth. The live window commands read them, which the browser build does not have.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    shown: Vec<(Node, bool, usize)>,
+    /// What the last pass drew `shown` for. The rows are those of nothing else.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    drawn: Option<Shows>,
 }
+
+/// What a tree's folding rows depend on besides the project and the folds: the view, its
+/// document, and whether the Pins and the Pads filter add their rows.
+pub(super) type Shows = (ViewId, DocumentTarget, bool, bool);
 
 impl Default for ProjectBrowser {
     /// The Browser starts open, as KiCad's hierarchy navigator and PCBcraft Next's Browser do.
     fn default() -> Self {
-        Self { open: true, toggled: HashMap::new(), lists: None, collapsed: false, rect: Rect::NOTHING }
+        Self { open: true, toggled: HashMap::new(), lists: None, collapsed: false, rect: Rect::NOTHING, shown: Vec::new(), drawn: None }
     }
 }
 
@@ -370,6 +398,65 @@ impl ProjectBrowser {
         Self { open, collapsed, ..Self::default() }
     }
 
+    /// Record `node` as expanded or folded. The record overrides the row's default state until
+    /// the project's root sheet changes.
+    fn fold(&mut self, node: Node, open: bool) {
+        self.toggled.insert(node, open);
+    }
+
+    /// The address and state of each folding row the tree drew in its last pass, top to bottom.
+    /// An address is the row's `ui.handles` name after `browser:<view>:`. A card that is closed
+    /// or folded to its header draws no tree and keeps the rows of its last one. There are none
+    /// when that pass drew something else than the window shows now as `shows` of `project`.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn rows(&self, shows: Shows, project: &Arc<Project>) -> impl ExactSizeIterator<Item = (String, bool)> + '_ {
+        let shown = if self.current(shows, project) { self.shown.as_slice() } else { &[] };
+        shown.iter().map(|&(node, open, _)| (node.key(), open))
+    }
+
+    /// Whether the last pass drew its rows for `shows` of `project`. A change of view, document,
+    /// Pins or Pads filter, or project since then makes them the rows of an earlier tree.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn current(&self, shows: Shows, project: &Arc<Project>) -> bool {
+        self.drawn == Some(shows) && self.lists.as_ref().is_some_and(|lists| Arc::ptr_eq(&lists.project, project))
+    }
+
+    /// Expand or fold the drawn row at `address`, as its disclosure arrow does. Return false
+    /// and change nothing when the last drawn tree has no folding row with that address, or
+    /// drew something else than the window shows now as `shows` of `project`.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn set_row(&mut self, shows: Shows, project: &Arc<Project>, address: &str, open: bool) -> bool {
+        if !self.current(shows, project) {
+            return false;
+        }
+        let Some(node) = self.shown.iter().map(|row| row.0).find(|node| node.key() == address) else {
+            return false;
+        };
+        self.settle(node, open);
+        self.fold(node, open);
+        true
+    }
+
+    /// Give the drawn row of `node` its new state ahead of the next draw. A fold takes the rows
+    /// below the row out of the drawn rows at once, so a live command that arrives before that
+    /// draw neither lists nor changes a hidden row. An expanded row gets the rows below it at
+    /// the next draw.
+    fn settle(&mut self, node: Node, open: bool) {
+        let Some(index) = self.shown.iter().position(|row| row.0 == node) else {
+            return;
+        };
+        let mut rows = self.shown.iter_mut().skip(index);
+        let Some(row) = rows.next() else {
+            return;
+        };
+        row.1 = open;
+        let depth = row.2;
+        if !open {
+            let below = rows.take_while(|row| row.2 > depth).count();
+            self.shown.drain(index + 1..index + 1 + below);
+        }
+    }
+
     /// The actual visible card, including its collapsed header, or no rectangle while hidden.
     pub(crate) fn rect(&self) -> Rect {
         if self.open { self.rect } else { Rect::NOTHING }
@@ -381,7 +468,9 @@ impl ProjectBrowser {
     pub(crate) fn show(
         &mut self,
         ui: &Ui,
+        panel: &mut workspace::panels::Panel,
         canvas: Rect,
+        dock: Rect,
         session: &Session,
         view: ViewId,
         active: DocumentTarget,
@@ -398,10 +487,12 @@ impl ProjectBrowser {
         }
         let snapshot = session.snapshot()?;
         let mut action = None;
-        let (card, toggle) =
-            workspace::browser_card(ui, egui::Id::unique("project_browser"), canvas, self.collapsed, &format!("browser:{}:collapse", view.0), |ui| {
-                action = self.tree(ui, snapshot, view, active, selected, footprints, filters, inspection, hidden, can_close_project);
-            });
+        let (card, toggle, close) = panel.show_browser(ui, egui::Id::unique("project_browser"), view.0, canvas, dock, self.collapsed, |ui| {
+            action = self.tree(ui, snapshot, view, active, selected, footprints, filters, inspection, hidden, None, can_close_project, true);
+        });
+        if close {
+            self.open = false;
+        }
         if toggle {
             self.collapsed = !self.collapsed;
         }
@@ -423,8 +514,13 @@ impl ProjectBrowser {
         filters: crate::selection_filters::Filters,
         inspection: &[pcbcraft_engine::board::correspondence::Source],
         hidden: &BTreeSet<String>,
+        mut zones: Option<&mut crate::board_drawing::State>,
         can_close_project: bool,
+        can_renumber: bool,
     ) -> Option<Action> {
+        let mut shown = std::mem::take(&mut self.shown);
+        shown.clear();
+        self.drawn = Some((view, active, filters.pins, filters.pads));
         if !self.lists.as_ref().is_some_and(|lists| Arc::ptr_eq(&lists.project, &snapshot)) {
             if self.lists.as_ref().is_some_and(|lists| lists.project.sheet_target() != snapshot.sheet_target()) {
                 self.toggled.clear();
@@ -440,9 +536,11 @@ impl ProjectBrowser {
             sheets: &lists.sheets,
             sheet_count: lists.sheets.len(),
             can_close_project,
+            can_renumber,
             folded: None,
             reset: None,
             picked: None,
+            shown,
         };
         if tree.branch(ui, Node::Project, 0, TreeIcon::Folder, &lists.project.name, false, None) {
             if matches!(active, DocumentTarget::Sheet(_)) && tree.branch(ui, Node::Sheets, 1, TreeIcon::Folder, "Sheets", false, None) {
@@ -552,6 +650,9 @@ impl ProjectBrowser {
                     }
                     if let Some(view) = lists.project.board_view(board.target) {
                         tree.board_navigation(ui, board, view);
+                        if let Some(state) = zones.as_deref_mut() {
+                            tree.zone_rows(ui, board, view, state);
+                        }
                     }
                     let node = Node::Footprints(board.target);
                     if !tree.branch(ui, node, 3, TreeIcon::Board, "Footprints", false, None) {
@@ -620,12 +721,17 @@ impl ProjectBrowser {
                 }
             }
         }
-        let Tree { picked, folded, reset, .. } = tree;
+        let Tree { picked, folded, reset, shown, .. } = tree;
+        self.shown = shown;
         if let Some((node, open)) = folded {
-            self.toggled.insert(node, open);
+            self.settle(node, open);
+            self.fold(node, open);
         }
         if let Some(node) = reset {
-            self.toggled.remove(&node);
+            // The row returns to a default only the next draw works out: no rows until then.
+            if self.toggled.remove(&node).is_some() {
+                self.drawn = None;
+            }
         }
         picked
     }
@@ -640,9 +746,12 @@ struct Tree<'a> {
     sheets: &'a [SheetItems],
     sheet_count: usize,
     can_close_project: bool,
+    can_renumber: bool,
     folded: Option<(Node, bool)>,
     reset: Option<Node>,
     picked: Option<Action>,
+    /// Every folding row drawn in this pass, top to bottom, with its state and depth.
+    shown: Vec<(Node, bool, usize)>,
 }
 
 impl Tree<'_> {
@@ -723,6 +832,93 @@ impl Tree<'_> {
         }
     }
 
+    /// Cache authored zone labels with the project snapshot. Selection and hover belong
+    /// to the active pane, while fill availability can change without a new snapshot.
+    fn zone_rows(
+        &mut self,
+        ui: &mut Ui,
+        items: &BoardItems,
+        view: pcbcraft_engine::board::view::BoardView<'_>,
+        state: &mut crate::board_drawing::State,
+    ) {
+        // An empty folder would push down Footprints and reduce the dock space left for Layers.
+        if view.zones().is_empty() {
+            return;
+        }
+        let board = items.target;
+        let node = Node::Zones(board);
+        if !self.branch(ui, node, 3, TreeIcon::Folder, "Zones", false, None) {
+            return;
+        }
+        let rows = items.zones.get_or_init(|| {
+            let names: HashMap<_, _> = view
+                .inspect_zone_nets()
+                .ok()
+                .into_iter()
+                .flat_map(|rows| crate::board_net_choice::net_choices(&rows))
+                .filter_map(|choice| Some((choice.id?, choice.label)))
+                .collect();
+            let layers = crate::board_panels::ordered_layers(view);
+            let mut rows = Vec::new();
+            let mut duplicates = HashMap::new();
+            for (index, zone) in view.zones().iter().enumerate() {
+                let name = names.get(&zone.net).cloned().unwrap_or_else(|| crate::board_appearance::unnamed_net(zone.net));
+                let sides = layers
+                    .iter()
+                    .filter(|layer| zone.on_layer(layer.id))
+                    .map(|layer| crate::board_panels::layer_name(layer, &layers))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let label = format!("{name} · {sides}");
+                let count = duplicates.entry(label.clone()).or_insert(0);
+                *count += 1;
+                let label = if *count == 1 { label } else { format!("{label} ({count})") };
+                let tip = format!("Zone {} · {label} · Priority {}", index + 1, zone.options.priority);
+                rows.push((zone.id, label, tip));
+            }
+            rows
+        });
+        let active = self.active == DocumentTarget::Board(board);
+        let selected = state.selection();
+        let fill = view.filled_zones();
+        let filled: BTreeSet<_> = fill
+            .as_ref()
+            .and_then(|result| result.as_ref().ok())
+            .into_iter()
+            .flat_map(|fill| &fill.zones)
+            .filter(|z| !z.islands.is_empty())
+            .map(|z| z.id)
+            .collect();
+        for (id, label, tip) in rows {
+            let status = match &fill {
+                _ if !view.zone_fill_enabled() => "Unfilled",
+                Some(Ok(_)) if filled.contains(id) => "Filled",
+                Some(Ok(_)) => "No filled copper",
+                Some(Err(_)) => "Fill unavailable",
+                None => "Fill pending",
+            };
+            let row = TreeRow {
+                depth: 4,
+                fold: None,
+                icon: Some(TreeIcon::Tool(ToolIcon::Zone)),
+                label,
+                accessibility_label: Some(tip),
+                tip: &format!("{tip} · {status}"),
+                selected: active && selected.contains(id),
+            };
+            let hovered = self.item(
+                ui,
+                ui.make_persistent_id((node, id)),
+                &row,
+                format!("zone:{}:{id}", board.board),
+                Action::Zone { board, id: *id, zoom: false },
+            );
+            if active && hovered {
+                state.browser_hover = Some(*id);
+            }
+        }
+    }
+
     /// These rows change view state without opening a context menu or selecting geometry.
     fn board_row(&mut self, ui: &mut Ui, key: String, label: &str, tip: &str, action: Action) {
         let access = format!("{tip} {label}");
@@ -756,7 +952,8 @@ impl Tree<'_> {
     /// Select objects on ordinary clicks only in their workspace; explicit opens retain the
     /// existing revision-checked navigation, selection and centering path. In their workspace,
     /// a double click or the context menu's Zoom to Selection selects and frames the object.
-    fn item(&mut self, ui: &mut Ui, id: egui::Id, row: &TreeRow<'_>, key: String, action: Action) {
+    /// Return hover independently of selection so a preview never changes editing targets.
+    fn item(&mut self, ui: &mut Ui, id: egui::Id, row: &TreeRow<'_>, key: String, action: Action) -> bool {
         let handle = format!("browser:{}:{key}", self.view.0);
         let response = workspace::browser_row(ui, id, row, Some(handle.clone()));
         let zoomed = action.zoomed().filter(|_| self.same_workspace(&action));
@@ -774,6 +971,7 @@ impl Tree<'_> {
         } else if response.clicked && self.same_workspace(&action) {
             self.picked = Some(action);
         }
+        response.response.hovered()
     }
 
     /// Explicit folds win; otherwise unfold the path to the active child document.
@@ -789,6 +987,7 @@ impl Tree<'_> {
     #[allow(clippy::too_many_arguments)]
     fn branch(&mut self, ui: &mut Ui, node: Node, depth: usize, icon: TreeIcon, label: &str, selected: bool, pick: Option<Action>) -> bool {
         let open = self.open(node);
+        self.shown.push((node, open, depth));
         let access = matches!(node, Node::Board(_)).then(|| format!("Board {label}"));
         let row = TreeRow { depth, fold: Some(open), icon: Some(icon), label, accessibility_label: access.as_deref(), tip: "", selected };
         let handle = format!("browser:{}:{}", self.view.0, node.key());
@@ -810,6 +1009,15 @@ impl Tree<'_> {
                     && MenuItem::new("Update PCB from schematic…").tool_icon(ToolIcon::Sync).named(&format!("{menu}:update_pcb")).show(ui)
                 {
                     self.picked = Some(Action::UpdatePcb);
+                }
+                if matches!(node, Node::Board(_))
+                    && MenuItem::new("Renumber by position…")
+                        .tool_icon(ToolIcon::Annotate)
+                        .named(&format!("{menu}:renumber_references"))
+                        .enabled(self.can_renumber)
+                        .show(ui)
+                {
+                    self.picked = Some(Action::RenumberReferences);
                 }
                 if matches!(node, Node::Sheets | Node::Sheet(_))
                     && MenuItem::new("New Sheet…")

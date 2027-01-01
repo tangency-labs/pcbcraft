@@ -18,25 +18,31 @@ use crate::{
 mod archive;
 pub(crate) mod assets;
 pub use archive::ArchiveEncoder;
-pub use assets::{MAX_MODEL_ASSET_BYTES, MAX_MODEL_ASSETS_BYTES, is_model_asset_path};
+pub use assets::{MAX_ASSET_BYTES, MAX_MODEL_ASSET_BYTES, MAX_MODEL_ASSETS_BYTES, is_asset_path, is_model_asset_path};
 mod documents;
 #[cfg(test)]
 pub(crate) use documents::{
-    BOARD_ONLY_FORMAT, BOARD_TEXT_FORMAT, CURVED_DRAWING_BOARD_FORMAT, FILLED_DRAWING_BOARD_FORMAT, LOCAL_NETS_BOARD_FORMAT,
-    MATCHING_MULTI_LAYER_BOARD_FORMAT, MIN_WIDTH_MATCHING_GROUP_BOARD_FORMAT, MULTI_LAYER_ZONE_BOARD_FORMAT, PAD_OVERRIDE_BOARD_FORMAT,
-    POUR_KEEPOUT_BOARD_FORMAT, STITCH_GROUP_BOARD_FORMAT, VIA_PROTECTION_BOARD_FORMAT, WINDOWED_PASTE_BOARD_FORMAT, ZONE_HOLES_BOARD_FORMAT,
-    ZONE_MIN_WIDTH_BOARD_FORMAT, historical_documents, take_board_record_writes,
+    BOARD_ONLY_FORMAT, BOARD_TEXT_FORMAT, CURVED_DRAWING_BOARD_FORMAT, FILLED_DRAWING_BOARD_FORMAT, HATCHED_ZONE_BOARD_FORMAT,
+    LOCAL_NETS_BOARD_FORMAT, MATCHING_MULTI_LAYER_BOARD_FORMAT, MIN_WIDTH_MATCHING_GROUP_BOARD_FORMAT, MULTI_LAYER_ZONE_BOARD_FORMAT,
+    PAD_OVERRIDE_BOARD_FORMAT, POUR_KEEPOUT_BOARD_FORMAT, READ_EARLY_RELATION_HEADERS, READABLE_TEXT_BOARD_FORMAT, RELATIONS_BOARD_FORMAT,
+    STITCH_GROUP_BOARD_FORMAT, TIED_PLANE_BOARD_FORMAT, VIA_PROTECTION_BOARD_FORMAT, WINDOWED_PASTE_BOARD_FORMAT, ZONE_HOLES_BOARD_FORMAT,
+    ZONE_MIN_WIDTH_BOARD_FORMAT, check_omitted_entry_bytes, decode_documents_with_relation_policy, design_rules_entry, historical_documents,
+    schematic_directives_entry, take_board_record_writes,
 };
-pub(crate) use documents::{BoardSizeCheck, PairDocumentBudget, PairDocumentProbe, check_board_document_size, document_row_framing_bytes};
+pub(crate) use documents::{
+    BoardSizeCheck, COMMENT_FLAG_FORMATS, PairDocumentBudget, PairDocumentProbe, RouteBudget, RouteProbe, UNUSED_DOCUMENT, check_board_document_size,
+    check_documents_size, document_row_framing_bytes, encode_documents_with_omitted_bytes, newest_format, oldest_written_format, omitted_board_bytes,
+    omitted_entry_bytes, omitted_instances_bytes, simulation_setup_flagged,
+};
 pub mod layout;
 mod part_group_storage;
 pub use documents::{
-    CURRENT_BOARD_FORMAT, CURRENT_INSTANCES_FORMAT, CURRENT_PROJECT_FORMAT, CURRENT_SHEET_FORMAT, Documents, DocumentsEncoder, ENTRY_POINT,
-    FABRICATION_PROFILE_BOARD_FORMAT, FABRICATION_PROFILE_PROJECT_FORMAT, MAX_DOCUMENT_BYTES, MAX_DOCUMENTS, MAX_DOCUMENTS_BYTES, MAX_STORED_BYTES,
-    MODEL_PROJECT_FORMAT, OLDEST_READABLE_PROJECT_FORMAT, SIMULATION_PROJECT_FORMAT, SIMULATION_SETUP_PATH, STORAGE_PROJECT_FORMAT,
-    VARIANT_PROJECT_FORMAT, convert_legacy_documents, decode_documents, document_format, document_limit, encode_documents, has_current_write_formats,
-    is_document_path, migrate_board_layout, project_board_path, project_instances_path, project_layout_root, project_owns_simulation_setup,
-    project_owns_variants, project_registered_board_id,
+    BOM_PARTS_PROJECT_FORMAT, CURRENT_BOARD_FORMAT, CURRENT_INSTANCES_FORMAT, CURRENT_PROJECT_FORMAT, CURRENT_SHEET_FORMAT, Documents,
+    DocumentsEncoder, ENTRY_POINT, MAX_DOCUMENT_BYTES, MAX_DOCUMENTS, MAX_DOCUMENTS_BYTES, MAX_STORED_BYTES, MODEL_PROJECT_FORMAT,
+    OLDEST_READABLE_PROJECT_FORMAT, PAGE_REFERENCE_PROJECT_FORMAT, SIMULATION_PROJECT_FORMAT, SIMULATION_SETUP_PATH, STORAGE_PROJECT_FORMAT,
+    VARIANT_MODEL_STORAGE_PROJECT_FORMAT, VARIANT_PROJECT_FORMAT, convert_legacy_documents, decode_documents, document_format, document_limit,
+    encode_documents, has_current_write_formats, is_document_path, migrate_board_layout, project_board_path, project_instances_path,
+    project_layout_root, project_owns_comments, project_owns_simulation_setup, project_owns_variants, project_registered_board_id,
 };
 mod packed;
 mod power_migration;
@@ -74,6 +80,8 @@ pub fn adopt_paper(project: Arc<Project>) -> Arc<Project> {
 }
 #[cfg(test)]
 mod split_tests;
+#[cfg(test)]
+pub(crate) use split_tests::embedded_substitution;
 
 /// Explain the intentional app 0.1.0 break when a legacy standalone document is opened.
 pub const UNSUPPORTED_PROJECT_LAYOUT: &str = "Unsupported project layout. Open a split project folder, its project.json or project.pc entry point, or a packed project ZIP. Legacy standalone JSON and container-v1 projects remain unsupported.";
@@ -170,10 +178,19 @@ struct Document {
     #[serde(default, deserialize_with = "present")]
     numeric_id_high_water: Option<u64>,
     /// One saved copy per definition the components use: a symbol file plus its `library`.
+    #[serde(deserialize_with = "read_inline_symbol_json")]
     symbol_definitions: Vec<serde_json::Value>,
     components: Vec<ComponentRecord<'static>>,
     sheet: Sheet,
     board: Option<BoardRecords>,
+}
+
+/// Apply the pinned symbol JSON checks to original bytes in historical inline projects too.
+fn read_inline_symbol_json<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Vec<serde_json::Value>, D::Error> {
+    Vec::<&serde_json::value::RawValue>::deserialize(deserializer)?
+        .into_iter()
+        .map(|raw| crate::library::parse_symbol_json(raw.get().as_bytes()).map_err(serde::de::Error::custom))
+        .collect()
 }
 
 /// A format 2 or 3 document, which named starter definitions without saving copies; read only
@@ -245,6 +262,8 @@ struct ComponentRecord<'a> {
     designator_locked: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
     alternates: Option<Vec<crate::part_instances::alternates::Alternate>>,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
+    bom_parts: Option<Vec<crate::part_instances::bom_parts::BomPart>>,
 }
 
 /// A schematic unit stores only its identity, owner and geometry.
@@ -439,6 +458,7 @@ fn migrate_to_4(document: Document2) -> Result<Document, String> {
             pin_functions: None,
             designator_locked: None,
             alternates: None,
+            bom_parts: None,
         });
         used.insert((definition.id.clone(), definition.revision()), definition);
     }
@@ -545,13 +565,29 @@ impl Encoder {
     /// Metadata, text appearance, setup, physical definitions, silkscreen, outlines, layer
     /// drawings, rotation, active footprint and designator locks, test-point marks, board relations,
     /// occurrence IDs, sheet paper, sheet drawings, net classes, part groups, buses and bus
-    /// entries require split documents or an archive; refuse loss.
+    /// entries, simulation setups, ERC waivers, voltage rating rules, matching groups, page references and binary
+    /// assets require split documents or an archive; refuse loss.
     pub fn new(project: Arc<Project>) -> Result<Self, String> {
         if project.sheets.iter().any(|sheet| !sheet.buses.is_empty() || !sheet.bus_entries.is_empty()) {
             return Err("legacy single-file encoding cannot represent buses or bus entries; use split documents or a packed archive".into());
         }
         if !project.simulation_setups.is_empty() {
             return Err("Simulation setups require split documents or a packed archive.".into());
+        }
+        if !project.decoupling.is_empty() {
+            return Err("Decoupling ties require split documents or a packed archive.".into());
+        }
+        if !project.erc_waivers.is_empty() {
+            return Err("ERC waivers require split documents or a packed archive.".into());
+        }
+        if !project.schematic_matching_groups().is_empty() {
+            return Err("Matching groups require split documents or a packed archive.".into());
+        }
+        if !project.rating_rules.is_empty() {
+            return Err("Voltage rating rules require split documents or a packed archive.".into());
+        }
+        if project.owns_comments {
+            return Err("Review comments require split documents or a packed archive.".into());
         }
         if project.page_reference_settings.is_some() {
             return Err("Page references require split documents or a packed archive.".into());
@@ -570,6 +606,9 @@ impl Encoder {
         }
         if project.components.values().any(|part| !part.alternates.is_empty()) {
             return Err("Alternate parts require split documents or a packed archive.".into());
+        }
+        if project.components.values().any(|part| !part.bom_parts.is_empty()) {
+            return Err("BOM-only parts require split documents or a packed archive.".into());
         }
         if !project.net_classes.definitions.is_empty() {
             return Err("Net classes require split documents or a packed archive.".into());
@@ -629,11 +668,11 @@ impl Encoder {
             || !project.board.tracks.is_empty()
             || !project.board.vias.is_empty()
             || project.board.rules.is_some()
+            || !project.design_rules.is_empty()
+            || !project.schematic_directives.is_empty()
             || project.board.placement_origin.is_some()
             || !project.board.assembly_profiles.is_empty()
             || !project.assembly_profiles.is_empty()
-            || project.board.fabrication_profile.is_some()
-            || !project.fabrication_profiles.is_empty()
             || project.board.setup.is_some()
             || !project.board.definitions.is_empty()
             || project
@@ -643,7 +682,7 @@ impl Encoder {
                 .any(|f| f.rotation != 0 || f.bottom || f.locked || f.reference_offset.is_some() || f.reference_text.is_some())
         {
             return Err(
-                "legacy single-file encoding cannot represent board setup, board rules, placement origins, assembly profiles, accepted board baselines, physical footprints, independent assignments, silkscreen settings, outlines, layer drawings, tracks, vias, teardrops, footprint rotation, bottom-side footprints, footprint locks, reference offsets or print overrides; use split documents or a packed archive".to_owned()
+                "legacy single-file encoding cannot represent board setup, board rules, design rules, placement origins, assembly profiles, accepted board baselines, physical footprints, independent assignments, silkscreen settings, outlines, layer drawings, tracks, vias, teardrops, footprint rotation, bottom-side footprints, footprint locks, reference offsets or print overrides; use split documents or a packed archive".to_owned()
             );
         }
         let name = serde_json::to_string(&project.name).map_err(|error| error.to_string())?;
@@ -740,6 +779,7 @@ impl Encoder {
                     pin_functions: None,
                     designator_locked: None,
                     alternates: None,
+                    bom_parts: None,
                 };
                 let more = self.project.components.last_key_value().is_some_and(|(&last, _)| last != id);
                 write_record(&mut self.bytes, &record, more)?;
@@ -831,9 +871,12 @@ fn write_record(bytes: &mut Vec<u8>, record: &impl Serialize, more: bool) -> Res
 pub fn read_bytes(mut input: impl Read) -> io::Result<Vec<u8>> {
     let mut bytes = Vec::new();
     (&mut input).take(4).read_to_end(&mut bytes)?;
-    let limit = Encoding::detect(&bytes).input_limit();
+    let encoding = Encoding::detect(&bytes);
+    let limit = encoding.input_limit();
     input.take((limit + 1 - bytes.len()) as u64).read_to_end(&mut bytes)?;
-    if bytes.len() > limit {
+    if encoding == Encoding::Json {
+        crate::limits::check("document_bytes", limit, bytes.len()).map_err(|message| io::Error::new(io::ErrorKind::InvalidData, message))?;
+    } else if bytes.len() > limit {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "project exceeds the native file size limit"));
     }
     Ok(bytes)
@@ -929,9 +972,9 @@ fn validate_with_hierarchy(
     if name.is_empty() || name.trim() != name || name.chars().count() > MAX_NAME || name.chars().any(char::is_control) {
         return Err("invalid project name".to_owned());
     }
-    if records.len() > MAX_SYMBOLS || sheet.symbols.len() > MAX_SYMBOLS || sheet.wires.len() > MAX_WIRES {
-        return Err("project exceeds the symbol or wire limit".to_owned());
-    }
+    crate::limits::check("part_instances", MAX_SYMBOLS, records.len())?;
+    crate::limits::check("symbols", MAX_SYMBOLS, sheet.symbols.len())?;
+    crate::limits::check("wires", MAX_WIRES, sheet.wires.len())?;
     if symbol_definitions.len() > records.len() {
         return Err("project saves more symbol definitions than it has components".to_owned());
     }
@@ -960,6 +1003,9 @@ fn validate_with_hierarchy(
         }
         if record.alternates.is_some() {
             return Err("Alternate parts require split project format 76.".into());
+        }
+        if record.bom_parts.is_some() {
+            return Err(format!("BOM-only parts require {BOM_PARTS_PROJECT_FORMAT}."));
         }
         if record.no_connects.is_some() {
             return Err("No-connect intent requires the split marker format.".into());
@@ -1003,6 +1049,7 @@ fn validate_with_hierarchy(
                 part: None,
                 no_connects: BTreeMap::new(),
                 alternates: Vec::new(),
+                bom_parts: Vec::new(),
             },
         );
     }
@@ -1189,6 +1236,9 @@ fn validate_with_hierarchy(
         pin_functions: Arc::default(),
         units: Arc::new(units),
         page_reference_settings: None,
+        decoupling: Arc::default(),
+        rating_rules: Arc::default(),
+        erc_waivers: Arc::default(),
         page_references: Arc::default(),
         schematic_packages: Arc::default(),
         board: Arc::new(layout),
@@ -1206,13 +1256,16 @@ fn validate_with_hierarchy(
         net_registry: Arc::default(),
         net_records_proof: Default::default(),
         net_classes: Arc::default(),
+        design_rules: Arc::default(),
+        schematic_directives: Arc::default(),
         parameters: Arc::default(),
         assembly_profiles: Arc::default(),
-        fabrication_profiles: Arc::default(),
         local_library: Arc::default(),
         lifecycle: Arc::default(),
         output_recipes: Arc::default(),
         simulation_setups: Arc::default(),
+        review_comments: Arc::default(),
+        owns_comments: false,
         assembly_variants: Arc::default(),
         part_groups: Arc::default(),
         part_group_memberships: Arc::default(),

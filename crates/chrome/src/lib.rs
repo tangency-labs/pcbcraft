@@ -18,15 +18,18 @@ pub mod canvas_scheme_themes;
 pub mod canvas_text;
 pub mod canvas_warning;
 pub mod catalog;
+pub mod comment_marker;
 pub mod controls;
 pub mod cursor;
 pub mod editor;
 pub mod empty_state;
+pub mod filter_choice;
 pub mod fonts;
 pub mod frame_rate;
 pub mod grid;
 pub mod home;
 pub mod i18n;
+pub mod library_adoption;
 pub mod library_sources;
 pub mod library_workspace;
 pub mod loading_mark;
@@ -36,10 +39,11 @@ pub mod net_label;
 pub mod paper;
 pub mod part_form;
 pub mod pcb_update;
+pub mod pour_inspector;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod preview;
+pub mod preview_style;
 pub mod properties;
-#[cfg(not(target_arch = "wasm32"))]
 pub mod render_workspace;
 mod ribbon_icons;
 pub mod rule_form;
@@ -47,6 +51,8 @@ pub mod selection;
 pub mod selection_filters;
 pub mod settings;
 pub mod shell;
+pub mod shortcuts;
+pub mod supply_tree;
 pub mod theme;
 pub mod theme_picker;
 mod titlebar;
@@ -88,7 +94,6 @@ pub fn install(ctx: &egui::Context) {
     install_text();
     theme::install_themes();
     ribbon_icons::install();
-    #[cfg(not(target_arch = "wasm32"))]
     solidcraft_look::glyphs::install();
     fonts::install(ctx);
 }

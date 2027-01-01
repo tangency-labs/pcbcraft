@@ -1,9 +1,9 @@
 //! Closest material distance for regions bounded by lines and circular arcs.
 
 mod offset;
-use super::{Region2, Regions, Vec2, guard, invalid, nm};
+use super::{Region2, Regions, Vec2, fractional_point_mm, guard, invalid, nm};
 use crate::{ErrorCode, GeometryError, Result};
-use pcbcraft_units::{MAX_LENGTH_NM, NM_PER_MM};
+use pcbcraft_units::NM_PER_MM;
 use solidcore_record::Seg2;
 use std::f64::consts::TAU;
 
@@ -85,6 +85,50 @@ impl Regions {
         })
     }
 
+    /// Whole-nanometre inward offsets to probe for a split, in increasing order. At a
+    /// closing throat an inscribed disk touches opposing boundary features. Their common
+    /// normal joins two vertices, a vertex and its projection, or two edge interiors.
+    /// These are candidates, not proof of a split: another path can keep the face joined.
+    /// Refuse unsupported curves or excessive pair, disk or output counts rather than
+    /// returning a partial set. The caller supplies the largest radius and probe budget.
+    pub fn erosion_contact_radii_nm(&self, maximum: i64, budget: usize) -> Result<Vec<i64>> {
+        let edges = self.boundary_edges()?;
+        let limit = || GeometryError::size_limit(ErrorCode::OperationFailed, "erosion contacts exceed the comparison or probe budget");
+        if edges.len().saturating_mul(edges.len()) > MAX_PAIR_COMPARISONS {
+            return Err(limit());
+        }
+        guard("planar erosion contacts", || {
+            let mut radii = std::collections::BTreeSet::new();
+            let mut remaining = MAX_PAIR_COMPARISONS;
+            let tolerance = roundoff(edges, edges);
+            for (index, &left) in edges.iter().enumerate() {
+                for &right in &edges[index + 1..] {
+                    let [a, b] = left.endpoints();
+                    let [c, d] = right.endpoints();
+                    // Keep vertex pairs even when an arc's other endpoint is closer.
+                    let pairs = nearest_candidates(left, right).into_iter().chain([[a, c], [a, d], [b, c], [b, d]]);
+                    for [p, q] in pairs {
+                        let radius = norm(q - p) * 0.5;
+                        let probe = ((radius - tolerance) * NM_PER_MM as f64).ceil() as i64;
+                        if probe <= 0 || probe > maximum || radii.contains(&probe) {
+                            continue;
+                        }
+                        remaining = remaining.checked_sub(edges.len()).ok_or_else(limit)?;
+                        let center = (p + q) * 0.5;
+                        if edges.iter().any(|edge| edge.point_gap(center) + tolerance < radius) || !strictly_contains(self, center) {
+                            continue;
+                        }
+                        radii.insert(probe);
+                        if radii.len() > budget {
+                            return Err(limit());
+                        }
+                    }
+                }
+            }
+            Ok(radii.into_iter().collect())
+        })
+    }
+
     /// Return the distance to the nearest boundary in nanometres. The sign is
     /// negative inside material, positive outside, and zero at the boundary.
     /// Empty material has no boundary and returns `None`.
@@ -122,6 +166,24 @@ impl Regions {
         })
     }
 
+    /// Distance to the last boundary contact along a ray, including tangencies and
+    /// collinear edges. A miss or a zero direction has no contact.
+    pub fn last_ray_contact_nm(&self, origin_nm: [f64; 2], direction: [i64; 2]) -> Result<Option<f64>> {
+        let origin = fractional_point_mm(origin_nm)?;
+        let delta = fractional_point_mm(direction.map(|v| v as f64))?;
+        if direction == [0, 0] || self.is_empty() {
+            return Ok(None);
+        }
+        guard("planar ray contact", || {
+            let unit = delta / norm(delta);
+            let mut cuts = Vec::new();
+            let edges = self.boundary_edges()?;
+            let tolerance = roundoff(edges, &[BoundaryEdge::Line(origin, origin)]);
+            line_contacts(edges, origin, unit, tolerance, &mut cuts);
+            Ok(cuts.into_iter().filter(|&t| t >= 0.0).max_by(f64::total_cmp).map(|t| t * NM_PER_MM as f64))
+        })
+    }
+
     /// Whether the open segment meets the strict interior of this material.
     /// A zero-length segment has no interior.
     pub fn segment_penetrates(&self, a_nm: [f64; 2], b_nm: [f64; 2]) -> Result<bool> {
@@ -136,21 +198,7 @@ impl Regions {
             let length = norm(delta);
             let unit = delta / length;
             let mut cuts = vec![0.0, length];
-            for &edge in edges {
-                match edge {
-                    BoundaryEdge::Line(c, d) => {
-                        if let Some(t) = line_intersection_distance(a, unit, c, d) {
-                            cuts.push(t);
-                        } else if cross(unit, c - a) == 0.0 && cross(unit, d - a) == 0.0 {
-                            cuts.extend([dot(unit, c - a), dot(unit, d - a)]);
-                        }
-                    }
-                    BoundaryEdge::Arc(arc) => {
-                        let offset = arc.center - a;
-                        cuts.extend(line_arc_contacts(unit, dot(offset, unit), cross(unit, offset), arc, 0.0).into_iter().flatten());
-                    }
-                }
-            }
+            line_contacts(edges, a, unit, 0.0, &mut cuts);
             cuts.retain(|t| (0.0..=length).contains(t));
             cuts.sort_unstable_by(f64::total_cmp);
             Ok(cuts.windows(2).any(|pair| {
@@ -405,13 +453,6 @@ fn strictly_contains(regions: &Regions, point: Vec2) -> bool {
     })
 }
 
-fn fractional_point_mm(point_nm: [f64; 2]) -> Result<Vec2> {
-    if !point_nm.iter().all(|value| value.abs() <= MAX_LENGTH_NM as f64) {
-        return Err(invalid("coordinate exceeds the supported range"));
-    }
-    Ok(Vec2::new(point_nm[0] / NM_PER_MM as f64, point_nm[1] / NM_PER_MM as f64))
-}
-
 fn norm(a: Vec2) -> f64 {
     a.x.hypot(a.y)
 }
@@ -452,6 +493,41 @@ fn edge_gap(left: BoundaryEdge, right: BoundaryEdge, tolerance: f64) -> f64 {
             line_arc_gap(a, b, arc, tolerance).min(endpoint_gap)
         }
         (BoundaryEdge::Arc(a), BoundaryEdge::Arc(b)) => arc_arc_gap(a, b, tolerance).min(endpoint_gap),
+    }
+}
+
+/// Append signed distances along a supporting line to each boundary intersection.
+/// Only ray queries allow rounding near tangencies; penetration needs distinct cuts.
+fn line_contacts(edges: &[BoundaryEdge], a: Vec2, unit: Vec2, tangent_tolerance: f64, cuts: &mut Vec<f64>) {
+    for &edge in edges {
+        match edge {
+            BoundaryEdge::Line(c, d) => {
+                if let Some(t) = line_intersection_distance(a, unit, c, d) {
+                    cuts.push(t);
+                } else if tangent_tolerance == 0.0 && cross(unit, c - a) == 0.0 && cross(unit, d - a) == 0.0 {
+                    cuts.extend([dot(unit, c - a), dot(unit, d - a)]);
+                }
+                // Translation can put a shared vertex just outside both incident
+                // segments' intersection parameters. Test each endpoint in distance units.
+                if tangent_tolerance > 0.0 {
+                    for offset in [c - a, d - a] {
+                        if cross(unit, offset).abs() <= tangent_tolerance {
+                            cuts.push(dot(unit, offset));
+                        }
+                    }
+                }
+            }
+            BoundaryEdge::Arc(arc) => {
+                let offset = arc.center - a;
+                let mut side = cross(unit, offset);
+                // Snap both signs of cancellation error before the chord's square root
+                // can turn a translated tangent into a miss or two separate contacts.
+                if (side.abs() - arc.radius).abs() <= tangent_tolerance {
+                    side = arc.radius.copysign(side);
+                }
+                cuts.extend(line_arc_contacts(unit, dot(offset, unit), side, arc, 0.0).into_iter().flatten());
+            }
+        }
     }
 }
 

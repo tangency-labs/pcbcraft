@@ -11,9 +11,11 @@ use std::{
 };
 
 mod bound;
-pub use bound::{ExternalOutput, PreviewFolder, output_filename};
+pub use bound::{ExternalOutput, PreviewFolder, SessionFolder, output_filename};
 pub mod conversion;
+pub mod easyeda;
 mod folder;
+pub mod history;
 pub mod in_place;
 pub mod kicad;
 pub mod layout;
@@ -28,6 +30,7 @@ mod model_format_tests;
 #[cfg(test)]
 mod model_storage_tests;
 mod trash;
+pub mod versions;
 
 /// Return the plain `C:\…` spelling of a Windows `\\?\C:\…` path when Windows reads that spelling
 /// as the same path, and `path` unchanged otherwise (#154). `std::fs::canonicalize` produces the
@@ -141,6 +144,34 @@ fn retry_after_children(attempt: impl Fn() -> Result<(), TryLockError>) -> Resul
     result
 }
 
+/// An exclusively locked file handle that explicitly unlocks on drop.
+///
+/// Explicit unlock prevents a concurrently forked child retaining our advisory lock after
+/// this handle drops; closing this process's descriptor alone need not release that lock.
+#[derive(Debug)]
+pub struct LockedFile(File);
+
+impl LockedFile {
+    /// Acquire an exclusive non-blocking advisory lock on `file` and wrap it in a guard
+    /// that unlocks on drop.
+    pub(crate) fn try_lock(file: File) -> Result<Self, TryLockError> {
+        try_lock(&file)?;
+        Ok(Self(file))
+    }
+
+    /// Borrow the underlying locked file for metadata or identity checks.
+    pub(crate) fn as_file(&self) -> &File {
+        &self.0
+    }
+}
+
+impl Drop for LockedFile {
+    /// Release the advisory lock before closing the underlying file descriptor.
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
 /// Try to lock `file` exclusively without waiting, as [`File::try_lock`]. Under test, a refusal
 /// is checked again after a running child process ends (see `retry_after_children`).
 pub(crate) fn try_lock(file: &File) -> Result<(), TryLockError> {
@@ -185,15 +216,21 @@ pub fn open_archive_save_lock(path: &Path) -> std::io::Result<File> {
 pub fn open(path: &Path) -> Result<Arc<Project>, String> {
     let (project, folder) = read_project_with(path, |root| Ok((load(root)?, root.to_owned())))?;
     let mut project = pcbcraft_engine::persistence::prepare_opened(project)?;
-    kicad::restore_links(&mut project, folder.as_deref().unwrap_or(path), None);
+    kicad::restore_links(&mut project, folder.as_deref().unwrap_or(path), &[]);
     Ok(project)
 }
 
 /// Read a disposable preview without creating locks, recovering interrupted saves, or writing
 /// project data. Busy, invalid or recovery-pending projects return an error for a placeholder.
 pub fn preview(path: &Path) -> Result<Arc<Project>, String> {
+    pcbcraft_engine::persistence::prepare_opened(preview_saved(path)?)
+}
+
+/// Read with the same nonrecovering policy as [`preview`], retaining saved library
+/// addresses before editor migrations for exact revision comparisons.
+pub fn preview_saved(path: &Path) -> Result<Arc<Project>, String> {
     let (project, _) = read_project_with(path, |root| Ok((folder::preview(root)?, ())))?;
-    pcbcraft_engine::persistence::prepare_opened(project)
+    Ok(project)
 }
 
 /// Preview a project and return the folder the storage reader used, if it was a split project.
@@ -244,7 +281,7 @@ fn read_resolved<T>(
     if !metadata.is_file() {
         return Err("Project path is not a regular file or directory.".to_owned());
     }
-    let bytes = read_bytes(File::open(path).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+    let bytes = read_bytes(File::open(path).map_err(|e| e.to_string())?).map_err(|e| format!("{}: {e}", path.display()))?;
     if Encoding::detect(&bytes) == Encoding::Json {
         if name == ENTRY_POINT || name == "project.pc" {
             return split(parent);
@@ -252,6 +289,11 @@ fn read_resolved<T>(
         return Err(pcbcraft_engine::persistence::UNSUPPORTED_PROJECT_LAYOUT.to_owned());
     }
     decode_packed(&bytes).map(|packed| (packed.project, None))
+}
+
+/// Report the observed document prefix using the engine's byte-limit diagnostic form.
+fn document_size_error(maximum: usize, count: usize) -> String {
+    format!("limit document_bytes ({maximum}) exceeded: count {count}")
 }
 
 #[cfg(all(test, target_os = "linux"))]
@@ -333,14 +375,23 @@ mod tests {
             .apply(
                 SET_OUTPUT_RECIPE,
                 &json!({"recipe":id,"expected_revision":session.revision(),"content":{
-                    "name":"Drill","board":board,"units":"mm","file_stem":"drill","gerber_layers":[],"drill":true
+                    "name":"Drill","board":board,"units":"mm","file_stem":"drill","gerber_layers":[],"drill":true,
+                    "panel":{"rows":2,"columns":3,"spacing_nm":1000000,"rotations":[0,90],"rails_nm":[4000000,0,0,0],
+                        "fiducials":[[2000000,2000000,1000000]],"tooling_holes":[[6000000,2000000,2000000]]}
                 }}),
             )
             .unwrap();
         let authored = encode_documents(session.snapshot().unwrap()).unwrap();
-        save(&root, Some(&empty), &authored, &mut |_| Ok(())).unwrap();
+        let entry: Value = serde_json::from_slice(&authored[ENTRY_POINT]).unwrap();
+        assert_eq!(entry["format"], "pcbcraft-project/87");
+        let error = save(&root, Some(&empty), &authored, &mut |stage| {
+            if stage == "journal" { Err("interrupted panel save".into()) } else { Ok(()) }
+        })
+        .unwrap_err();
+        assert_eq!(error, "interrupted panel save");
         let reopened = open(&root.join(ENTRY_POINT)).unwrap();
         assert_eq!(reopened.output_recipes(), session.project().unwrap().output_recipes());
+        assert_eq!(reopened.output_recipes()[0].content.panel.as_ref().unwrap().rotations, [0, 90]);
         assert_eq!(encode_documents(reopened).unwrap(), authored);
 
         session.apply("edit.undo", &Value::Null).unwrap();
@@ -352,6 +403,182 @@ mod tests {
         let redone = encode_documents(session.snapshot().unwrap()).unwrap();
         save(&root, Some(&undone), &redone, &mut |_| Ok(())).unwrap();
         assert_eq!(load(&root).unwrap(), authored);
+    }
+
+    /// Native folder and packed archive Save/Open keep a project with both a sizing target and a
+    /// panel recipe intact in project/87, while a sizing-target-only project stays readable in project/86.
+    #[test]
+    fn sizing_target_and_panel_folder_and_packed_save_reopen() {
+        use pcbcraft_engine::{SET_OUTPUT_RECIPE, net_classes, nets};
+        use serde_json::{Value, json};
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("sizing-panel-board");
+        let archive = dir.path().join("sizing-panel-board.pc");
+        let mut session = Session::default();
+        session.apply("project.new", &json!({"name":"Sizing panel","create_board":true})).unwrap();
+        session.apply(net_classes::CREATE, &json!({"name":"Power","rules":{},"expected_revision":session.revision()})).unwrap();
+        let project = session.project().unwrap();
+        let board = project.board_target().unwrap().board;
+        let class_id = project.net_classes().definitions[0].id;
+        let target = json!({"kind":"net_class","project":project.id(),"class":class_id});
+        session
+            .apply(
+                nets::intent::SET,
+                &json!({
+                    "version":1,
+                    "target":target,
+                    "intent":{
+                        "maximum_continuous_current":{"value":"2.5","unit":"A"},
+                        "allowed_temperature_rise":{"value":"15","unit":"K"}
+                    },
+                    "expected_revision":session.revision()
+                }),
+            )
+            .unwrap();
+        let sizing_only = encode_documents(session.snapshot().unwrap()).unwrap();
+        let entry: Value = serde_json::from_slice(&sizing_only[ENTRY_POINT]).unwrap();
+        assert_eq!(entry["format"], "pcbcraft-project/86");
+        save(&root, None, &sizing_only, &mut |_| Ok(())).unwrap();
+        let reopened_86 = open(&root.join(ENTRY_POINT)).unwrap();
+        assert_eq!(reopened_86.net_classes(), session.project().unwrap().net_classes());
+        assert_eq!(encode_documents(reopened_86).unwrap(), sizing_only);
+
+        let id = "00000000-0000-0000-0000-000000000187";
+        session
+            .apply(
+                SET_OUTPUT_RECIPE,
+                &json!({"recipe":id,"expected_revision":session.revision(),"content":{
+                    "name":"Panel","board":board,"units":"mm","file_stem":"panel","gerber_layers":[],"drill":true,
+                    "panel":{"rows":2,"columns":2,"spacing_nm":1_000_000,"rotations":[0,90],
+                        "rails_nm":[4_000_000,0,0,0],"fiducials":[[2_000_000,2_000_000,1_000_000]],
+                        "tooling_holes":[[6_000_000,2_000_000,2_000_000]]}
+                }}),
+            )
+            .unwrap();
+        let combined = encode_documents(session.snapshot().unwrap()).unwrap();
+        let entry: Value = serde_json::from_slice(&combined[ENTRY_POINT]).unwrap();
+        assert_eq!(entry["format"], "pcbcraft-project/87");
+        save(&root, Some(&sizing_only), &combined, &mut |_| Ok(())).unwrap();
+        let reopened_folder = open(&root.join(ENTRY_POINT)).unwrap();
+        assert_eq!(reopened_folder.net_classes(), session.project().unwrap().net_classes());
+        assert_eq!(reopened_folder.output_recipes(), session.project().unwrap().output_recipes());
+        assert_eq!(encode_documents(reopened_folder).unwrap(), combined);
+
+        fs::write(&archive, encode_packed(session.snapshot().unwrap()).unwrap()).unwrap();
+        let reopened_packed = open(&archive).unwrap();
+        assert_eq!(reopened_packed.net_classes(), session.project().unwrap().net_classes());
+        assert_eq!(reopened_packed.output_recipes(), session.project().unwrap().output_recipes());
+        assert_eq!(encode_documents(reopened_packed).unwrap(), combined);
+
+        session.apply("edit.undo", &Value::Null).unwrap();
+        let undone = encode_documents(session.snapshot().unwrap()).unwrap();
+        save(&root, Some(&combined), &undone, &mut |_| Ok(())).unwrap();
+        let reopened_after_undo = open(&root.join(ENTRY_POINT)).unwrap();
+        assert!(reopened_after_undo.output_recipes().is_empty());
+        assert_eq!(reopened_after_undo.net_classes(), session.project().unwrap().net_classes());
+        assert_eq!(load(&root).unwrap(), sizing_only);
+    }
+
+    /// Native folder and packed archive Save/Open keep sizing targets (/86), panel recipes (/87)
+    /// and BOM-only parts (/88) intact together, advancing to project/88 only while BOM-only parts
+    /// are present and stepping back to project/87 on Undo.
+    #[test]
+    fn sizing_panel_and_bom_only_folder_and_packed_save_reopen() {
+        use pcbcraft_engine::{PLACE_SYMBOL, SET_OUTPUT_RECIPE, net_classes, nets, part_instances};
+        use serde_json::{Value, json};
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("sizing-panel-bom-board");
+        let archive = dir.path().join("sizing-panel-bom-board.pc");
+        let mut session = Session::default();
+        session.apply("project.new", &json!({"name":"Sizing panel BOM","create_board":true})).unwrap();
+        session.apply(PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":0,"y_nm":0,"expected_revision":session.revision()})).unwrap();
+        session.apply(net_classes::CREATE, &json!({"name":"Power","rules":{},"expected_revision":session.revision()})).unwrap();
+        let (board, component_id, target) = {
+            let project = session.project().unwrap();
+            let board = project.board_target().unwrap().board;
+            let component_id = project.components().next().unwrap().id();
+            let class_id = project.net_classes().definitions[0].id;
+            (board, component_id, json!({"kind":"net_class","project":project.id(),"class":class_id}))
+        };
+        session
+            .apply(
+                nets::intent::SET,
+                &json!({
+                    "version":1,
+                    "target":target,
+                    "intent":{
+                        "maximum_continuous_current":{"value":"2.5","unit":"A"},
+                        "allowed_temperature_rise":{"value":"15","unit":"K"}
+                    },
+                    "expected_revision":session.revision()
+                }),
+            )
+            .unwrap();
+        let sizing_only = encode_documents(session.snapshot().unwrap()).unwrap();
+        let entry: Value = serde_json::from_slice(&sizing_only[ENTRY_POINT]).unwrap();
+        assert_eq!(entry["format"], "pcbcraft-project/86");
+        save(&root, None, &sizing_only, &mut |_| Ok(())).unwrap();
+
+        let id = "00000000-0000-0000-0000-000000000188";
+        session
+            .apply(
+                SET_OUTPUT_RECIPE,
+                &json!({"recipe":id,"expected_revision":session.revision(),"content":{
+                    "name":"Panel","board":board,"units":"mm","file_stem":"panel","gerber_layers":[],"drill":true,
+                    "panel":{"rows":2,"columns":2,"spacing_nm":1_000_000,"rotations":[0,90],
+                        "rails_nm":[4_000_000,0,0,0],"fiducials":[[2_000_000,2_000_000,1_000_000]],
+                        "tooling_holes":[[6_000_000,2_000_000,2_000_000]]}
+                }}),
+            )
+            .unwrap();
+        let sizing_and_panel = encode_documents(session.snapshot().unwrap()).unwrap();
+        let entry: Value = serde_json::from_slice(&sizing_and_panel[ENTRY_POINT]).unwrap();
+        assert_eq!(entry["format"], "pcbcraft-project/87");
+        save(&root, Some(&sizing_only), &sizing_and_panel, &mut |_| Ok(())).unwrap();
+
+        session
+            .apply(
+                part_instances::SET_FIELDS,
+                &json!({
+                    "expected_revision":session.revision(),
+                    "edits":[{
+                        "component":component_id,
+                        "bom_parts":[{
+                            "value":"M3 screw",
+                            "quantity":4,
+                            "manufacturer":"McMaster-Carr",
+                            "mpn":"91292A113"
+                        }]
+                    }]
+                }),
+            )
+            .unwrap();
+        let combined = encode_documents(session.snapshot().unwrap()).unwrap();
+        let entry: Value = serde_json::from_slice(&combined[ENTRY_POINT]).unwrap();
+        assert_eq!(entry["format"], "pcbcraft-project/88");
+        save(&root, Some(&sizing_and_panel), &combined, &mut |_| Ok(())).unwrap();
+
+        let reopened_folder = open(&root.join(ENTRY_POINT)).unwrap();
+        assert_eq!(reopened_folder.net_classes(), session.project().unwrap().net_classes());
+        assert_eq!(reopened_folder.output_recipes(), session.project().unwrap().output_recipes());
+        assert_eq!(reopened_folder.components().next().unwrap().bom_parts, session.project().unwrap().components().next().unwrap().bom_parts);
+        assert_eq!(encode_documents(reopened_folder).unwrap(), combined);
+
+        fs::write(&archive, encode_packed(session.snapshot().unwrap()).unwrap()).unwrap();
+        let reopened_packed = open(&archive).unwrap();
+        assert_eq!(reopened_packed.net_classes(), session.project().unwrap().net_classes());
+        assert_eq!(reopened_packed.output_recipes(), session.project().unwrap().output_recipes());
+        assert_eq!(reopened_packed.components().next().unwrap().bom_parts, session.project().unwrap().components().next().unwrap().bom_parts);
+        assert_eq!(encode_documents(reopened_packed).unwrap(), combined);
+
+        session.apply("edit.undo", &Value::Null).unwrap();
+        let undone = encode_documents(session.snapshot().unwrap()).unwrap();
+        save(&root, Some(&combined), &undone, &mut |_| Ok(())).unwrap();
+        let reopened_after_undo = open(&root.join(ENTRY_POINT)).unwrap();
+        assert!(reopened_after_undo.components().next().unwrap().bom_parts.is_empty());
+        assert_eq!(reopened_after_undo.net_classes(), session.project().unwrap().net_classes());
+        assert_eq!(reopened_after_undo.output_recipes(), session.project().unwrap().output_recipes());
+        assert_eq!(load(&root).unwrap(), sizing_and_panel);
     }
 
     /// Native folder Save/Open of a project with no board reads its registered variant
@@ -401,6 +628,118 @@ mod tests {
         assert!(!root.join(variant_files[0]).parent().unwrap().exists());
     }
 
+    /// A folder save writes each review comment to its own file and removes that file, and the
+    /// emptied folder, with the comment. A comment file merged in from another branch opens with
+    /// the rest, also after this branch deleted its last comment. Before a project has comments, files in `comments/` are the user's: they stay
+    /// untouched, and a first comment is not saved over one with a comment's name.
+    #[test]
+    fn review_comments_save_as_one_file_each() {
+        use pcbcraft_engine::review_comments::{ADD, DELETE};
+        use serde_json::json;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("reviewed-board");
+        let mut session = Session::default();
+        session.apply("project.new", &json!({"name":"Reviewed board"})).unwrap();
+        let empty = encode_documents(session.snapshot().unwrap()).unwrap();
+        save(&root, None, &empty, &mut |_| Ok(())).unwrap();
+        let comments = root.join("comments");
+        fs::create_dir(&comments).unwrap();
+        fs::write(comments.join("README.md"), "notes").unwrap();
+
+        let add = |session: &mut Session| {
+            let params = json!({"at":{"x_nm":0,"y_nm":0},"text":"Check this","author":"Ada","expected_revision":session.revision()});
+            session.execute(ADD, &params).unwrap()["comment"].as_str().unwrap().to_owned()
+        };
+        let id = add(&mut session);
+        let authored = encode_documents(session.snapshot().unwrap()).unwrap();
+        let file = comments.join(format!("{id}.json"));
+        fs::write(&file, "mine").unwrap();
+        assert!(open(&root).unwrap().review_comments().is_empty());
+        let before = tree(&root);
+        let error = save(&root, Some(&empty), &authored, &mut |_| Ok(())).unwrap_err();
+        assert!(error.contains("comments"), "{error}");
+        assert_eq!(tree(&root), before);
+        fs::remove_file(&file).unwrap();
+
+        save(&root, Some(&empty), &authored, &mut |_| Ok(())).unwrap();
+        assert_eq!(load(&root).unwrap(), authored);
+        let mut other = Session::default();
+        other.open_snapshot(decode_documents(&empty).unwrap());
+        let other_id = add(&mut other);
+        let path = format!("comments/{other_id}.json");
+        fs::write(root.join(&path), &encode_documents(other.snapshot().unwrap()).unwrap()[&path]).unwrap();
+        assert_eq!(open(&root).unwrap().review_comments().len(), 2);
+        fs::remove_file(root.join(&path)).unwrap();
+
+        session.execute(DELETE, &json!({"comment":id,"expected_revision":session.revision()})).unwrap();
+        let deleted = encode_documents(session.snapshot().unwrap()).unwrap();
+        save(&root, Some(&authored), &deleted, &mut |_| Ok(())).unwrap();
+        assert!(!file.exists());
+        assert_eq!(fs::read(comments.join("README.md")).unwrap(), b"notes");
+        assert_eq!(load(&root).unwrap(), deleted);
+        fs::write(root.join(&path), &encode_documents(other.snapshot().unwrap()).unwrap()[&path]).unwrap();
+        assert_eq!(open(&root).unwrap().review_comments().len(), 1);
+    }
+
+    /// Save a project whose entry point has `record` as its `field` and so needs `format`, beside a
+    /// `comments` folder of the user's own. That folder stays theirs until the first comment, and
+    /// is the project's from then on, also after the last comment is deleted.
+    fn check_comments_folder_ownership(format: &str, field: &str, record: serde_json::Value) {
+        use pcbcraft_engine::{
+            PLACE_SYMBOL,
+            review_comments::{ADD, DELETE},
+        };
+        use serde_json::{Value, json};
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("board");
+        let header = |documents: &pcbcraft_engine::persistence::Documents| serde_json::from_slice::<Value>(&documents[ENTRY_POINT]).unwrap();
+        let mut session = Session::default();
+        session.apply("project.new", &json!({"name":"Board"})).unwrap();
+        let mut authored = encode_documents(session.snapshot().unwrap()).unwrap();
+        let mut entry = header(&authored);
+        entry["format"] = json!(format);
+        entry[field] = record;
+        authored.insert(ENTRY_POINT.to_owned(), serde_json::to_vec(&entry).unwrap());
+        session.open_snapshot(decode_documents(&authored).unwrap());
+        let saved = |session: &Session| encode_documents(session.snapshot().unwrap()).unwrap();
+        let first = saved(&session);
+        assert_eq!((&header(&first)["format"], header(&first).get("comments")), (&json!(format), None));
+        save(&root, None, &first, &mut |_| Ok(())).unwrap();
+
+        let comments = root.join("comments");
+        let theirs = comments.join("00000000-0000-0000-0000-000000000084.json");
+        fs::create_dir(&comments).unwrap();
+        fs::write(comments.join("README.md"), "notes").unwrap();
+        fs::write(&theirs, "mine").unwrap();
+        let place = json!({"definition":"resistor","x_nm":0,"y_nm":0,"expected_revision":session.revision()});
+        session.apply(PLACE_SYMBOL, &place).unwrap();
+        let unowned = saved(&session);
+        save(&root, Some(&first), &unowned, &mut |_| Ok(())).unwrap();
+        assert!(open(&root).unwrap().review_comments().is_empty());
+        assert_eq!(fs::read(&theirs).unwrap(), b"mine");
+        fs::remove_file(&theirs).unwrap();
+
+        let params = json!({"at":{"x_nm":0,"y_nm":0},"text":"Check this","author":"Ada","expected_revision":session.revision()});
+        let id = session.execute(ADD, &params).unwrap()["comment"].as_str().unwrap().to_owned();
+        let commented = saved(&session);
+        assert_eq!((&header(&commented)["format"], &header(&commented)["comments"]), (&json!(format), &json!(true)));
+        save(&root, Some(&unowned), &commented, &mut |_| Ok(())).unwrap();
+        assert_eq!(load(&root).unwrap(), commented);
+        assert_eq!(open(&root).unwrap().review_comments().len(), 1);
+
+        session.open_snapshot(open(&root).unwrap());
+        session.execute(DELETE, &json!({"comment":id,"expected_revision":session.revision()})).unwrap();
+        let emptied = saved(&session);
+        assert_eq!(header(&emptied)["comments"], json!(true));
+        save(&root, Some(&commented), &emptied, &mut |_| Ok(())).unwrap();
+        let file = comments.join(format!("{id}.json"));
+        assert!(!file.exists());
+        assert_eq!(fs::read(comments.join("README.md")).unwrap(), b"notes");
+        assert_eq!(load(&root).unwrap(), emptied);
+        fs::write(&file, &commented[&format!("comments/{id}.json")]).unwrap();
+        assert_eq!(open(&root).unwrap().review_comments().len(), 1);
+    }
+
     /// Older entry points keep the variants namespace unowned. A first variant save may
     /// claim it only if the folder and its document paths are available.
     #[test]
@@ -441,8 +780,16 @@ mod tests {
         assert_eq!(fs::read(variants.join("README.md")).unwrap(), notes);
     }
 
+    /// A project with decoupling settings owns its `comments` folder only once it has had a comment.
+    #[test]
+    fn a_decoupling_project_owns_comments_from_the_first_one() {
+        check_comments_folder_ownership("pcbcraft-project/80", "decoupling", serde_json::json!({"max_distance_nm":3_000_000}));
+    }
+
     /// An older project whose layout root is named `variants` keeps unrelated files in it and
     /// beside its board: only the variant documents directly in `variants/` are read.
+    ///
+    /// A `comments` layout root holds its board beside the review comments in the same way.
     #[test]
     fn a_variants_layout_root_keeps_registry_only_reads() {
         use serde_json::json;
@@ -459,6 +806,33 @@ mod tests {
         fs::write(root.join("variants/README.md"), "notes").unwrap();
         open(&root).unwrap();
         preview(&root).unwrap();
+
+        let root = dir.path().join("reviewed");
+        let project = std::sync::Arc::new(session.snapshot().unwrap().with_board_folders("comments").unwrap());
+        session.open_snapshot(project);
+        let before = encode_documents(session.snapshot().unwrap()).unwrap();
+        save(&root, None, &before, &mut |_| Ok(())).unwrap();
+        let params = json!({"at":{"x_nm":0,"y_nm":0},"text":"Check this","author":"Ada","expected_revision":session.revision()});
+        session.execute(pcbcraft_engine::review_comments::ADD, &params).unwrap();
+        let after = encode_documents(session.snapshot().unwrap()).unwrap();
+        save(&root, Some(&before), &after, &mut |_| Ok(())).unwrap();
+        assert_eq!(load(&root).unwrap(), after);
+        assert_eq!(open(&root).unwrap().review_comments().len(), 1);
+    }
+
+    /// A project with voltage rating rules owns its `comments` folder only once it has had a comment.
+    #[test]
+    fn a_rating_rules_project_owns_comments_from_the_first_one() {
+        let rule = serde_json::json!({"category":{"library":"rating-test","id":"capacitor"},"field":"fixture:voltage-rating","percent":50});
+        check_comments_folder_ownership("pcbcraft-project/81", "rating_rules", serde_json::json!([rule]));
+    }
+
+    /// A project with waived ERC findings owns its `comments` folder only once it has had a comment.
+    #[test]
+    fn a_waiver_project_owns_comments_from_the_first_one() {
+        let waiver =
+            serde_json::json!({"finding":{"key":"no_connect:component-1:1"},"circuit":"0123456789abcdef0123456789abcdef","reason":"Not used"});
+        check_comments_folder_ownership("pcbcraft-project/82", "erc_waivers", serde_json::json!([waiver]));
     }
 
     /// Capture every name and file byte so previews cannot silently create locks or recover data.
@@ -588,10 +962,26 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("oversized");
         save(&root, None, &encode_documents(project()).unwrap(), &mut |_| Ok(())).unwrap();
-        fs::write(root.join("board.json"), vec![b' '; pcbcraft_engine::persistence::MAX_DOCUMENT_BYTES + 1]).unwrap();
+        let maximum = pcbcraft_engine::persistence::MAX_DOCUMENT_BYTES;
+        fs::write(root.join("board.json"), vec![b' '; maximum + 1]).unwrap();
         let error = open(&root).unwrap_err();
-        assert!(error.ends_with("board.json: exceeds size limit"), "{error}");
+        assert!(error.ends_with(&format!("board.json: limit document_bytes ({maximum}) exceeded: count {}", maximum + 1)), "{error}");
         assert!(!error.contains(r"\\?\"), "{error}");
+    }
+
+    #[test]
+    fn direct_oversized_split_entry_open_and_preview_name_the_document() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap();
+        let maximum = pcbcraft_engine::persistence::MAX_DOCUMENT_BYTES;
+        for name in [ENTRY_POINT, "project.pc"] {
+            let path = dir.path().join(name);
+            File::create(&path).unwrap().set_len((maximum + 4096) as u64).unwrap();
+            let chosen = plain_path_if_equivalent(root.join(name));
+            let expected = format!("{}: limit document_bytes ({maximum}) exceeded: count {}", chosen.display(), maximum + 1);
+            assert_eq!(open(&path).unwrap_err(), expected);
+            assert_eq!(preview(&path).unwrap_err(), expected);
+        }
     }
 
     /// A mapped network drive canonicalizes to `\\?\UNC\server\share\…`, which dunce keeps.

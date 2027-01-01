@@ -308,6 +308,7 @@ impl PartsBrowser {
         self.source = None;
         self.focus = false;
         self.rect = Rect::NOTHING;
+        self.panel.cancel_drag();
         egui::DragAndDrop::clear_payload(ctx);
         ctx.request_repaint();
     }
@@ -321,6 +322,7 @@ impl PartsBrowser {
         if self.mode == Mode::Compact {
             if pressed && self.panel.cancel_drag() {
                 ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+                ctx.request_repaint();
                 return true;
             }
             if pressed && self.focused(ctx) {
@@ -341,7 +343,25 @@ impl PartsBrowser {
     pub(crate) fn rect(&self) -> Rect {
         if self.open && self.mode == Mode::Compact { self.rect } else { Rect::NOTHING }
     }
-    /// Keep a left-docked compact catalog beneath Browser without resizing the canvas.
+    /// Finish a catalog header drop against this view's visible cards.
+    pub(super) fn settle_drop(&mut self, canvas: Rect, cards: impl Iterator<Item = Rect>) {
+        self.panel.settle_drop(canvas, self.rect(), cards);
+    }
+
+    /// Only the compact dock reserves a column. The expanded chooser and floating catalog overlay it.
+    pub(super) fn dock_side(&self) -> Option<pcbcraft_chrome::workspace::panels::Position> {
+        use pcbcraft_chrome::workspace::panels::Position;
+        if !self.open || self.mode != Mode::Compact {
+            return None;
+        }
+        match self.panel.position() {
+            catalog::Position::Left => Some(Position::Left),
+            catalog::Position::Right => Some(Position::Right),
+            catalog::Position::Floating => None,
+        }
+    }
+
+    /// Keep a docked compact catalog beneath Browser without resizing the canvas.
     pub(crate) fn browser_area(&self, canvas: Rect) -> Rect {
         if self.open && self.mode == Mode::Compact { self.panel.browser_area(canvas) } else { canvas }
     }
@@ -349,6 +369,11 @@ impl PartsBrowser {
     /// The expanded catalog owns modal input; compact catalogs leave ordinary canvas tools usable.
     pub(crate) fn is_modal(&self) -> bool {
         self.open && self.mode == Mode::Expanded
+    }
+
+    /// An active compact-header drag owns pointer capture until released or cancelled.
+    pub(crate) fn is_dragging(&self) -> bool {
+        self.open && self.mode == Mode::Compact && self.panel.is_dragging()
     }
 
     /// Repetition is a per-window placement preference shared by parts and named anchors.
@@ -408,7 +433,7 @@ impl PartsBrowser {
         &mut self,
         ui: &Ui,
         canvas: Rect,
-        browser: Rect,
+        docks: [Rect; 2],
         source: ViewInput,
         libraries: &library::sources::Catalog,
         project: Option<&pcbcraft_engine::Project>,
@@ -511,7 +536,7 @@ impl PartsBrowser {
             let picks = self.compare.picks.len();
             let mut action = chrome::FormAction::default();
             let mut panel = std::mem::take(&mut self.panel);
-            let (rect, header) = panel.show(ui, canvas, browser, |ui, short| {
+            let (rect, header) = panel.show(ui, canvas, docks, |ui, short| {
                 self.search(ui);
                 self.library_selector(ui, sources);
                 self.category_selector(ui, &catalog_results, &categories);
@@ -603,12 +628,80 @@ impl PartsBrowser {
         let response = catalog::search(ui, &mut self.query);
         self.focus_ids.push(response.id);
         if response.changed() {
-            self.selected = None;
-            self.reveal_selection = true;
+            self.query_changed();
         }
         if std::mem::take(&mut self.focus) {
             response.request_focus();
         }
+    }
+
+    /// A new search text drops the selected row and its part, so the next paint selects among
+    /// the new results (an exact manufacturer part number first) and scrolls to that row, and a
+    /// text that matches nothing leaves no part of the earlier row behind.
+    fn query_changed(&mut self) {
+        self.selected = None;
+        self.part = None;
+        self.reveal_selection = true;
+    }
+
+    /// Whether the compact dock shows only its header, which hides **Search parts**.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn header_only(&self) -> bool {
+        self.mode == Mode::Compact && self.panel.is_collapsed()
+    }
+
+    /// The search text both presentations show, kept while the catalog is closed.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn query(&self) -> &str {
+        &self.query
+    }
+
+    /// Replace the search text as typing in **Search parts** does. A different text reselects
+    /// as a typed one does; the text the field already holds changes nothing, so a picked row
+    /// stays. Library, category, filters, presentation and keyboard focus are kept, and the
+    /// project is never touched.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn set_query(&mut self, query: &str) {
+        if self.query != query {
+            query.clone_into(&mut self.query);
+            self.query_changed();
+        }
+    }
+
+    /// A new library choice drops the selected row and its part as a new search text does, so
+    /// the next paint selects among that library's results, and a library that holds nothing for
+    /// the search text leaves no part of the earlier row behind. The library the catalog already
+    /// shows changes nothing, so a picked row stays, whichever control or command chose it.
+    fn collection_changed(&mut self, collection: Collection) {
+        if self.collection != collection {
+            self.collection = collection;
+            self.query_changed();
+        }
+    }
+
+    /// The stable key of the library both presentations show, kept while the catalog is closed:
+    /// `all`, or `library:<ID>` for one library, also after its source was removed.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn collection_key(&self) -> String {
+        self.collection.key()
+    }
+
+    /// Choose a library by its key as its **Libraries** row or the **Library** list does, among
+    /// the choices `sources` gives those controls. Another library reselects as a clicked one
+    /// does; the library the catalog already shows changes nothing, so a picked row stays, and
+    /// that holds for a library kept after its source was removed. A key the controls do not
+    /// offer is refused and changes nothing. Search text, category, filters, presentation and
+    /// keyboard focus are kept, and the project is never touched.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn set_collection(&mut self, key: &str, sources: &serde_json::Value) -> Result<(), String> {
+        if self.collection.key() == key {
+            return Ok(());
+        }
+        let Some((collection, _)) = collections(sources).into_iter().find(|(collection, _)| collection.key() == key) else {
+            return Err("`collection` must be `all` or `library:<ID>` of a library the Parts Catalog lists (library.list_sources)".into());
+        };
+        self.collection_changed(collection);
+        Ok(())
     }
 
     /// Library filters use stable source IDs and retain unavailable selections until an explicit
@@ -627,9 +720,7 @@ impl PartsBrowser {
         if let Some(index) = keys.iter().position(|key| *key == value)
             && self.collection != choices[index].0
         {
-            self.collection = choices[index].0.clone();
-            self.selected = None;
-            self.reveal_selection = true;
+            self.collection_changed(choices[index].0.clone());
         }
     }
 
@@ -764,9 +855,7 @@ impl PartsBrowser {
             response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, self.collection == collection, name.as_str()));
             pcbcraft_chrome::automation::publish(ui, &response, format!("catalog:library:{}", collection.key()));
             if response.clicked() {
-                self.collection = collection;
-                self.selected = None;
-                self.reveal_selection = true;
+                self.collection_changed(collection);
             }
         }
     }

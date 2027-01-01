@@ -66,13 +66,13 @@ pub struct OffsetLand {
 
 impl OffsetLand {
     /// Return the local shape center, checking the offset independently of the pad center.
-    pub(super) fn center(&self, pad: Point) -> Option<Point> {
+    pub(crate) fn center(&self, pad: Point) -> Option<Point> {
         super::valid_reference_offset(self.offset)
             .then(|| Point { x_nm: pad.x_nm.saturating_add(self.offset.x_nm), y_nm: pad.y_nm.saturating_add(self.offset.y_nm) })
     }
 
     /// Validate shape and position, including the complete opening when this land surrounds a drill.
-    pub(super) fn valid(&self, pad: Point, drill_nm: Option<i64>) -> bool {
+    pub(crate) fn valid(&self, pad: Point, drill_nm: Option<i64>) -> bool {
         let Some(center) = self.center(pad) else { return false };
         self.geometry.valid(center)
             && drill_nm.is_none_or(|diameter| self.geometry.place(center, &|point| point).contour().boundary_margin_nm(pad) > diameter as f64 / 2.)
@@ -379,6 +379,17 @@ impl LandGeometry {
         })
     }
 
+    /// Graphics are authored in footprint space, unlike the land-local ring queries below.
+    pub(crate) fn footprint_contour(&self, center: Point) -> Option<super::geometry::Contour> {
+        self.valid(center).then(|| self.place(center, &|point| point).contour())
+    }
+
+    /// Validate the actual placement but keep the contour relative to its land center.
+    /// Translating analytic edges in floating point can change an exact minimum ring.
+    pub(super) fn native_contour(&self, center: Point) -> Option<(Point, super::geometry::Contour)> {
+        self.valid(center).then(|| (center, self.place(Point { x_nm: 0, y_nm: 0 }, &|point| point).contour()))
+    }
+
     /// Materialize the exact same integer corner convention as ordinary footprint pads.
     pub(super) fn place(&self, center: Point, transform: &impl Fn(Point) -> Point) -> PadLand {
         self.place_with_pose(center, transform, 0, false)
@@ -503,9 +514,93 @@ impl ResolvedPlatedPadStack {
 /// Shared command for the PCB Layout Pad Properties panel and connected editors.
 pub const SET_PAD_PROPERTIES: &str = "pcb.set_pad_properties";
 
-/// Validate the command's closed payload before the board can be edited.
-pub(crate) fn valid_properties(value: &serde_json::Value) -> bool {
-    serde_json::from_value::<Option<super::definition::RectPad>>(value.clone()).is_ok_and(|pad| pad.is_none_or(|pad| pad.valid()))
+/// What [`SET_PAD_PROPERTIES`] takes as `properties`: the parameter's summary, which command
+/// discovery publishes as its description. It is prose, so the command contract stays as it was; a stricter schema would count as a breaking change.
+pub(crate) const PROPERTIES_SUMMARY: &str = "The complete pad, or null to reset the placed pad to its footprint definition. \
+Lengths are integer nanometers and rotation is whole degrees from 0 to 359; only names ending in _mdeg are millidegrees, so 90 degrees is 90000. \
+Every call replaces all properties, so state each one that should stay. \
+Required: number, center {x_nm, y_nm} and copper (component_side or all_copper), all three the same as in the footprint definition; \
+width_nm, height_nm (1 to 100000000); rotation; \
+shape: \"rectangle\", \"oval\", \"circle\" (equal width and height), \"rounded_rectangle\" (needs corner_radius_nm, at most half the shorter side), \
+{\"polygon\": {points, stroke_nm}}, or a compound, chamfered_rectangle or trapezoid object. \
+A pad with copper all_copper needs drill_nm (round hole) or plated_slot {width_nm, length_nm, rotation_mdeg from 0 to 359999}, which the land must enclose; \
+a component_side pad has neither. \
+Optional: opposite_copper {width_nm, height_nm, rotation, shape, corner_radius_nm}, machining, and pad_stack with copper, mounting_mask, opposite_mask, \
+mounting_paste, opposite_paste, mounting_paste_openings and opposite_paste_openings. Omit an optional property instead of sending null. \
+process and finished_hole come from the footprint definition: they stay in effect when omitted and can't be changed here. \
+A castellated pad takes no replacement. \
+Example: {\"number\":\"1\",\"center\":{\"x_nm\":-825000,\"y_nm\":0},\"width_nm\":800000,\"height_nm\":950000,\"rotation\":0,\"shape\":\"rectangle\",\"copper\":\"component_side\"}";
+
+/// Check the command's closed payload before the board can be edited.
+///
+/// # Errors
+/// Names every missing required property, the first property that can't be read, or the geometry
+/// rule the pad breaks.
+pub(crate) fn check_properties(value: &serde_json::Value) -> Result<(), String> {
+    const REQUIRED: [&str; 7] = ["number", "center", "width_nm", "height_nm", "rotation", "shape", "copper"];
+    if value.is_null() {
+        return Ok(());
+    }
+    let given = value.as_object().ok_or("must be an object with the complete pad, or null to reset it")?;
+    let missing: Vec<_> = REQUIRED.into_iter().filter(|name| !given.contains_key(*name)).collect();
+    if !missing.is_empty() {
+        return Err(format!("must describe the complete pad; missing: {}", missing.join(", ")));
+    }
+    let pad =
+        super::definition::RectPad::deserialize(value).map_err(|error| format!("must describe a pad: {}", unreadable_property(given, &error)))?;
+    if pad.valid() { Ok(()) } else { Err(format!("must describe a valid pad: {}", geometry_problem(&pad))) }
+}
+
+/// Put the name of the first property that can't be read before its error, which alone only
+/// tells the types apart. Each property is read on its own in place of a readable one.
+fn unreadable_property(given: &serde_json::Map<String, serde_json::Value>, whole: &serde_json::Error) -> String {
+    let readable = serde_json::json!({"number":"1","center":{"x_nm":0,"y_nm":0},"width_nm":1,"height_nm":1,"rotation":0,"shape":"rectangle","copper":"component_side"});
+    given
+        .iter()
+        .find_map(|(name, value)| {
+            let mut probe = readable.clone();
+            probe[name] = value.clone();
+            super::definition::RectPad::deserialize(&probe).err().map(|error| format!("{name}: {error}"))
+        })
+        .unwrap_or_else(|| whole.to_string())
+}
+
+/// The rule that a pad refused by [`super::definition::RectPad::valid`] breaks, most basic first.
+fn geometry_problem(pad: &super::definition::RectPad) -> &'static str {
+    let land = pad.land();
+    if !rectangle(pad.center, land.width_nm, land.height_nm, land.rotation) {
+        return "width_nm and height_nm go from 1 to 100000000, center coordinates from -100000000 to 100000000 and rotation from 0 to 359";
+    }
+    if !land.valid(pad.center) {
+        return match land.shape {
+            PadShape::RoundedRectangle => "a rounded_rectangle needs corner_radius_nm from 1 to half the shorter side",
+            PadShape::Circle => "a circle needs equal width_nm and height_nm and no corner_radius_nm",
+            _ => "the shape's own values are out of range, or it has a corner_radius_nm, which only a rounded_rectangle takes",
+        };
+    }
+    match (pad.copper, pad.drill_nm.is_some(), pad.plated_slot.is_some()) {
+        (CopperBinding::ComponentSide, false, false) if pad.opposite_copper.is_some() => return "a component_side pad has no opposite_copper",
+        (CopperBinding::ComponentSide, false, false) => {}
+        (CopperBinding::ComponentSide, ..) => return "a pad with drill_nm or plated_slot needs copper all_copper",
+        (CopperBinding::AllCopper, false, false) => return "a pad with copper all_copper needs drill_nm or plated_slot",
+        (CopperBinding::AllCopper, true, true) => return "a pad has either drill_nm or plated_slot, not both",
+        (CopperBinding::AllCopper, ..) => {}
+    }
+    if !super::post_machining::valid(&pad.machining, pad.drill_nm) {
+        return "machining needs drill_nm, at most one operation per side, a diameter_nm larger than the hole, and depth_nm from 1 to 100000000 or angle_mdeg from 1 to 179999";
+    }
+    if let Some(stack) = &pad.pad_stack {
+        if pad.opposite_copper.is_some() {
+            return "a pad has either pad_stack or opposite_copper, not both";
+        }
+        if let Err(problem) = stack.validate_paste_openings(pad) {
+            return problem;
+        }
+        if !stack.valid(pad.center, pad.copper, pad.drill_nm, pad.plated_slot.is_some()) {
+            return "pad_stack has an empty, duplicate, unsupported or out-of-range entry, or one of its lands doesn't enclose the hole";
+        }
+    }
+    "a land doesn't enclose the hole or pad center, or opposite_copper, process or castellated doesn't fit this pad"
 }
 
 /// Expose the exact pinned default and this placement's effective pad properties together.
@@ -546,6 +641,9 @@ pub(crate) fn validate_footprint(
     }
     for (number, pad) in &footprint.pad_overrides {
         let default = definition.and_then(|d| d.pads.iter().find(|candidate| candidate.number == *number));
+        if pad.castellated || default.is_some_and(|pad| pad.castellated) {
+            return Err(format!("Footprint {} pad {number}: board-local pad overrides do not support castellated pads", footprint.id));
+        }
         if !default.is_some_and(|default| {
             let mut default = default.clone();
             default.process = None;
@@ -623,7 +721,8 @@ pub(super) fn validate_topology_change(board: &super::Board, before: &BoardSetup
 }
 
 impl crate::Session {
-    /// Set or reset a single board-local pad override in one verified, undoable edit.
+    /// Set or reset a single board-local pad override in one verified, undoable edit. A
+    /// replacement keeps the definition's number, center and copper; a refusal names the one that differs.
     pub(crate) fn set_pad_properties(&mut self, params: &serde_json::Value) -> Result<(), crate::CommandError> {
         use crate::CommandError;
         self.check_revision(params)?;
@@ -647,6 +746,10 @@ impl crate::Session {
                 return Err(CommandError::InvalidParams("Edit the hole tolerance and press-fit in the footprint definition.".into()));
             }
             pad.finished_hole = None;
+            let kept = [("number", pad.number == default.number), ("center", pad.center == default.center), ("copper", pad.copper == default.copper)];
+            if let Some((name, _)) = kept.into_iter().find(|(_, same)| !same) {
+                return Err(CommandError::InvalidParams(format!("`properties` must keep the {name} of the pad in the footprint definition")));
+            }
         }
         if replacement.as_ref() == Some(&default) {
             replacement = None;

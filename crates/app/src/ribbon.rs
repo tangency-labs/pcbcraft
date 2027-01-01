@@ -4,6 +4,7 @@
 use crate::{Dialog, PcbApp, Selection, SymbolAction, Tool, Workspace, editor_windows, keymap};
 use pcbcraft_chrome::menu::CheckKind;
 use pcbcraft_chrome::workspace::{self, RibbonTool, ToolIcon as Icon};
+use pcbcraft_engine::schematic::QuarterTurn;
 use serde_json::json;
 
 /// Stable saved slots retain View=1 and the former Manage slot for Sheets.
@@ -73,10 +74,12 @@ enum Action {
     Label,
     Move,
     Rotate,
+    RotateClockwise,
     MirrorHorizontal,
     MirrorVertical,
     Rules,
     Erc,
+    PowerTree,
     Annotate,
     Bom,
     Components,
@@ -85,6 +88,7 @@ enum Action {
     Slice,
     Heal,
     CleanUp,
+    ReplaceText,
     LabelPins,
     AutoHeal,
     OpenLibraryItem,
@@ -242,7 +246,7 @@ const CAPTURE: &[Group] = &[
         tools: &[
             tool_hint_key(Action::Wire, "Wire", Icon::Wire, "Draw wire", keymap::SCHEMATIC_DRAW_WIRE),
             tool_hint_key(Action::NoConnect, "No connect", Icon::NoConnect, "Mark unused pins or wire ends", keymap::SCHEMATIC_NO_CONNECT),
-            tool(Action::Bus, "Bus", Icon::Bus, "Draw bus; name it with a net label whose Scope is Bus", None),
+            tool_hint_key(Action::Bus, "Bus", Icon::Bus, "Draw bus", keymap::SCHEMATIC_DRAW_BUS),
             tool(Action::BusEntry, "Bus entry", Icon::Bus, "Place bus entries; Rotate turns them, Mirror X and Y reflect them", None),
             tool(Action::Label, "Net label", Icon::NetLabel, "", Some(keymap::SCHEMATIC_ADD_LOCAL_LABEL)),
         ],
@@ -266,14 +270,29 @@ const CAPTURE: &[Group] = &[
             tool_hint_key(Action::Move, "Move", Icon::Move, "Move selected object", keymap::SCHEMATIC_MOVE),
             tool(Action::Rotate, "Rotate", Icon::Rotate, "Rotate selected object", Some(keymap::SCHEMATIC_ROTATE)),
             tool_hint_key(Action::MirrorHorizontal, "Mirror X", Icon::Mirror, "Mirror selected symbol left to right", keymap::SCHEMATIC_MIRROR_X),
-            tool_hint_key(Action::MirrorVertical, "Mirror Y", Icon::Mirror, "Mirror selected symbol top to bottom", keymap::SCHEMATIC_MIRROR_Y),
+            tool_hint_key(
+                Action::MirrorVertical,
+                "Mirror Y",
+                Icon::MirrorVertical,
+                "Mirror selected symbol top to bottom",
+                keymap::SCHEMATIC_MIRROR_Y,
+            ),
         ],
         extras: &[
+            tool(Action::RotateClockwise, "Rotate Clockwise", Icon::Rotate, "Rotate selected object clockwise", Some(keymap::SCHEMATIC_ROTATE_CW)),
             tool(Action::Delete, "Delete", Icon::Delete, "Delete selected items", Some(keymap::EDIT_DELETE)),
             tool(Action::Slice, "Slice", Icon::Slice, "Slice selected wire", None),
             tool(Action::Heal, "Heal", Icon::Heal, "Heal selected wires", None),
+            tool(Action::Components, "Edit Component Fields", Icon::Bom, "Review and edit component fields in a table", None),
             tool(Action::LabelPins, "Label Pins…", Icon::NetLabel, "Add a wire and a label to the pins of the selected symbol", None),
             tool(Action::CleanUp, "Clean Up Wires…", Icon::Heal, "Review and redraw selected wires around symbols and labels", None),
+            tool(
+                Action::ReplaceText,
+                "Find and Replace…",
+                Icon::Text,
+                "Replace text in labels, notes and fields, on one sheet or all of them",
+                Some(keymap::SCHEMATIC_FIND_REPLACE),
+            ),
             arrange_tool(Arrange::Left),
             arrange_tool(Arrange::Right),
             arrange_tool(Arrange::Top),
@@ -292,6 +311,7 @@ const ANALYZE: &[Group] = &[
         title: "Electrical",
         tools: &[
             tool(Action::Erc, "ERC", Icon::Erc, "Run electrical rules check", None),
+            tool(Action::PowerTree, "Power Tree", Icon::Power, "Inspect the schematic power tree", None),
             tool(Action::Rules, "Rules", Icon::Rules, "Edit net classes, assignments and board defaults.", None),
             tool(Action::Annotate, "Annotate", Icon::Annotate, "Annotate schematic references", None),
         ],
@@ -300,7 +320,6 @@ const ANALYZE: &[Group] = &[
     Group {
         title: "Reports",
         tools: &[
-            tool(Action::Components, "Fields", Icon::Bom, "Review and edit component fields in a table", None),
             tool(Action::Bom, "BOM", Icon::Bom, crate::assembly_export::BOM_DESCRIPTION, None),
             tool(Action::Variants, "Variants", Icon::Bom, crate::assembly_variants::VARIANTS_DESCRIPTION, None),
         ],
@@ -343,6 +362,7 @@ impl Action {
             self,
             Self::NoConnect
                 | Self::Erc
+                | Self::PowerTree
                 | Self::Components
                 | Self::Bom
                 | Self::Variants
@@ -368,12 +388,14 @@ impl Action {
                 | Self::BusEntry
                 | Self::Move
                 | Self::Rotate
+                | Self::RotateClockwise
                 | Self::MirrorHorizontal
                 | Self::MirrorVertical
                 | Self::Delete
                 | Self::Slice
                 | Self::Heal
                 | Self::CleanUp
+                | Self::ReplaceText
                 | Self::LabelPins
                 | Self::AutoHeal
                 | Self::Sync
@@ -430,7 +452,7 @@ impl Action {
                     && app.views.active.schematic.tool.is_none()
                     && app.views.active.snapshot(&app.session).is_some_and(|project| project.parent_sheet(project.sheet_target()).is_some())
             }
-            Self::Move | Self::Rotate => {
+            Self::Move | Self::Rotate | Self::RotateClockwise => {
                 schematic
                     && app.views.active.schematic.tool.is_none()
                     && (app.views.active.schematic.selection.single_symbol().is_some()
@@ -438,7 +460,22 @@ impl Action {
                         || app.views.active.schematic.selection.single_text().is_some()
                         || (self == Self::Move && app.views.active.schematic.selection.single_graphic().is_some())
                         || (self == Self::Move && app.views.active.schematic.selected_hierarchy.is_some())
-                        || (self == Self::Rotate && matches!(app.views.active.schematic.selected_bus, Some(crate::bus::Item::Entry(_)))))
+                        || (self == Self::Move && app.views.active.schematic.selection.single_sheet().is_some())
+                        || (self == Self::Move && app.views.active.schematic.selection.single_hierarchical_label().is_some())
+                        || (self == Self::Move && app.views.active.schematic.selection.single_sheet_pin().is_some())
+                        // A lone hierarchical label turns, whether picked by a plain click or
+                        // selected alone by a box or a modified click.
+                        || (self != Self::Move
+                            && matches!(app.views.active.schematic.hierarchy_target(), Some((crate::hierarchy::Kind::Label, _))))
+                        // A group moves as M moves it; it turns unless it holds a sheet symbol,
+                        // which has no turned form.
+                        || (app.views.active.schematic.selection.len() > 1
+                            && (self == Self::Move || app.views.active.schematic.selection.sheets.is_empty()))
+                        || match app.views.active.schematic.selected_bus() {
+                            Some(crate::bus::Item::Bus(_)) => self == Self::Move,
+                            Some(crate::bus::Item::Entry(_)) => true,
+                            None => false,
+                        })
             }
             Self::MirrorHorizontal | Self::MirrorVertical => {
                 schematic
@@ -446,20 +483,29 @@ impl Action {
                     && (app.views.active.schematic.selection.single_symbol().is_some()
                         || app.views.active.schematic.selection.single_text().is_some()
                         || app.views.active.schematic.selection.single_graphic().is_some()
-                        || app.views.active.schematic.selection.len() > 1
-                        || matches!(app.views.active.schematic.selected_bus, Some(crate::bus::Item::Entry(_))))
+                        // Sheet symbols have no mirrored form; hierarchical labels and sheet pins
+                        // mirror with the group.
+                        || (app.views.active.schematic.selection.len() > 1 && app.views.active.schematic.selection.sheets.is_empty())
+                        || matches!(app.views.active.schematic.selected_bus(), Some(crate::bus::Item::Entry(_)))
+                        // A lone hierarchical label or sheet pin mirrors on its own.
+                        || app
+                            .views
+                            .active
+                            .schematic
+                            .hierarchy_target()
+                            .is_some_and(|(kind, _)| matches!(kind, crate::hierarchy::Kind::Label | crate::hierarchy::Kind::SheetPin)))
             }
             Self::Delete => {
                 schematic
                     && (!app.views.active.schematic.selection.is_empty()
                         || app.views.active.schematic.selected_hierarchy.is_some()
-                        || app.views.active.schematic.selected_bus.is_some()
                         || app.views.active.schematic.selection.single_net_label().is_some())
             }
             Self::Arrange(arrange) => {
                 schematic && app.views.active.schematic.tool.is_none() && arrange.available(app.views.active.schematic.selection.symbols.len())
             }
             Self::Slice => schematic && app.views.active.schematic.selected_leg.as_ref().is_some_and(|leg| leg.split.is_some()),
+            Self::ReplaceText => schematic && app.session.project().is_some() && app.views.active.schematic.tool.is_none(),
             Self::LabelPins => {
                 schematic && app.views.active.schematic.tool.is_none() && app.views.active.schematic.selection.single_symbol().is_some()
             }
@@ -527,6 +573,7 @@ impl PcbApp {
                         | Action::Duplicate
                         | Action::Move
                         | Action::Rotate
+                        | Action::RotateClockwise
                         | Action::MirrorHorizontal
                         | Action::MirrorVertical
                         | Action::Delete
@@ -651,19 +698,35 @@ impl PcbApp {
             Action::BusEntry => self.begin_bus_entry(),
             Action::NoConnect => self.begin_no_connect(),
             Action::Erc => self.run_erc(),
+            Action::PowerTree => self.open_power_tree(),
             Action::Components => self.open_component_table(),
             Action::Bom => self.open_bom(),
             Action::Variants => self.open_variants(),
-            Action::Move | Action::Rotate => {
-                if action == Action::Rotate
-                    && let Some(crate::bus::Item::Entry(id)) = self.views.active.schematic.selected_bus
+            Action::Move | Action::Rotate | Action::RotateClockwise => {
+                let turn = if action == Action::RotateClockwise { QuarterTurn::Clockwise } else { QuarterTurn::Counterclockwise };
+                // A multi-item selection moves or turns as one group, as M and R do on the canvas.
+                if self.views.active.schematic.selection.len() > 1 {
+                    if action == Action::Move {
+                        self.begin_group_move();
+                    } else {
+                        self.rotate_selected(turn);
+                    }
+                } else if action != Action::Move
+                    && let Some(crate::bus::Item::Entry(id)) = self.views.active.schematic.selected_bus()
                 {
-                    self.turn_bus_entry(id, pcbcraft_engine::buses::Direction::rotated);
-                } else if action == Action::Move
-                    && let Some((kind, id)) = self.views.active.schematic.selected_hierarchy
+                    self.turn_bus_entry(id, |direction| turn.bus(direction));
+                } else if let Some((kind, id)) = self
+                    .views
+                    .active
+                    .schematic
+                    .selected_hierarchy
+                    // Rotate also takes a label selected alone by a box or a modified click.
+                    .or_else(|| self.views.active.schematic.lone_hierarchy_selection().filter(|_| action != Action::Move))
+                    && (action == Action::Move || kind == crate::hierarchy::Kind::Label)
                 {
                     if let Some(source) = self.views.active.input(&self.session) {
-                        self.hierarchy_action(source, kind, id, crate::hierarchy::Action::Move);
+                        let act = if action == Action::Move { crate::hierarchy::Action::Move } else { crate::hierarchy::Action::Rotate(turn) };
+                        self.hierarchy_action(source, kind, id, act);
                     }
                 } else if let Some(label) = self
                     .views
@@ -675,7 +738,7 @@ impl PcbApp {
                         self.net_label_action(
                             source,
                             label,
-                            if action == Action::Move { crate::net_labels::Action::Move } else { crate::net_labels::Action::Rotate },
+                            if action == Action::Move { crate::net_labels::Action::Move } else { crate::net_labels::Action::Rotate(turn) },
                         );
                     }
                 } else if let Some(text) = self
@@ -688,7 +751,7 @@ impl PcbApp {
                         self.text_action(
                             source,
                             text,
-                            if action == Action::Move { crate::sheet_text::Action::Move } else { crate::sheet_text::Action::Rotate },
+                            if action == Action::Move { crate::sheet_text::Action::Move } else { crate::sheet_text::Action::Rotate(turn) },
                         );
                     }
                 } else if action == Action::Move
@@ -701,8 +764,30 @@ impl PcbApp {
                     if let Some(source) = self.views.active.input(&self.session) {
                         self.graphic_action(source, graphic, crate::sheet_graphics::Action::Move);
                     }
+                } else if action == Action::Move
+                    && let Some((kind, id)) = self.views.active.schematic.lone_hierarchy_selection()
+                {
+                    if let Some(source) = self.views.active.input(&self.session) {
+                        // As M does: a sheet or label moves as a selection that leaves attached
+                        // wires in place; a sheet pin keeps its wires.
+                        let origin = self.views.active.snapshot(&self.session).and_then(|p| match kind {
+                            crate::hierarchy::Kind::Sheet => p.sheet_symbols().iter().find(|block| block.id == id).map(|block| block.at),
+                            crate::hierarchy::Kind::Label => p.hierarchical_labels().iter().find(|label| label.id == id).map(|label| label.at),
+                            crate::hierarchy::Kind::SheetPin => None,
+                        });
+                        if let Some(origin) = origin {
+                            let items = self.views.active.schematic.selection.clone();
+                            self.view_click(source, crate::schematic_canvas::Click::MoveItems { items, origin, pickup: true, disconnect: true });
+                        } else {
+                            self.hierarchy_action(source, kind, id, crate::hierarchy::Action::Move);
+                        }
+                    }
+                } else if action == Action::Move
+                    && let Some(item) = self.views.active.schematic.selected_bus()
+                {
+                    self.pick_up_bus_item(item);
                 } else {
-                    self.edit_selected(if action == Action::Move { SymbolAction::DisconnectMove } else { SymbolAction::Rotate });
+                    self.edit_selected(if action == Action::Move { SymbolAction::DisconnectMove } else { SymbolAction::Rotate(turn) });
                 }
             }
             Action::MirrorHorizontal | Action::MirrorVertical => {
@@ -711,8 +796,17 @@ impl PcbApp {
                 } else {
                     pcbcraft_engine::schematic::MirrorAxis::Vertical
                 };
-                if let Some(crate::bus::Item::Entry(id)) = self.views.active.schematic.selected_bus {
+                // A multi-item selection mirrors as one group, as X and Y do on the canvas.
+                if self.views.active.schematic.selection.len() > 1 {
+                    self.mirror_selected(axis);
+                } else if let Some(crate::bus::Item::Entry(id)) = self.views.active.schematic.selected_bus() {
                     self.turn_bus_entry(id, move |direction| direction.mirrored(axis));
+                } else if let Some((kind, id)) = self.views.active.schematic.hierarchy_target()
+                    && kind != crate::hierarchy::Kind::Sheet
+                {
+                    if let Some(source) = self.views.active.input(&self.session) {
+                        self.hierarchy_action(source, kind, id, crate::hierarchy::Action::Mirror(axis));
+                    }
                 } else {
                     self.mirror_selected(axis);
                 }
@@ -731,7 +825,7 @@ impl PcbApp {
                     if let Some(source) = self.views.active.input(&self.session) {
                         self.hierarchy_action(source, kind, id, crate::hierarchy::Action::Delete);
                     }
-                } else if let Some(item) = self.views.active.schematic.selected_bus {
+                } else if let Some(item) = self.views.active.schematic.selected_bus() {
                     self.delete_bus_item(item);
                 } else {
                     self.delete_selection();
@@ -752,6 +846,7 @@ impl PcbApp {
                 }
             }
             Action::CleanUp => self.begin_wire_cleanup(),
+            Action::ReplaceText => self.begin_replace_text(),
             Action::LabelPins => self.begin_label_pins(),
             Action::Arrange(arrange) => self.arrange_symbols(arrange),
             Action::AutoHeal => self.preferences.auto_heal_wires = !self.preferences.auto_heal_wires,
@@ -762,6 +857,30 @@ impl PcbApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The browser help names the ribbon path that replaces Ctrl+Alt+F there.
+    #[test]
+    fn browser_find_and_replace_help_names_the_capture_modify_menu() {
+        let modify = CAPTURE.iter().find(|group| group.title == "Modify").expect("Capture has a Modify group");
+        let tool = modify.tools.iter().chain(modify.extras).find(|tool| tool.action == Action::ReplaceText).expect("Modify offers Find and Replace");
+        let path = format!("{} → {} → {}", crate::RIBBON_TABS[0], modify.title, tool.label);
+        assert!(crate::preferences::BROWSER_SHORTCUT_HELP.contains(&path), "{path}");
+    }
+
+    /// Mirror X and Mirror Y show distinct glyphs, so the top-to-bottom mirror is recognizable.
+    #[test]
+    fn mirror_axes_use_distinct_icons() {
+        let icon = |action: Action| {
+            CAPTURE
+                .iter()
+                .flat_map(|group| group.tools.iter().chain(group.extras))
+                .find(|tool| tool.action == action)
+                .map(|tool| tool.icon)
+                .unwrap_or_else(|| panic!("Capture offers {action:?}"))
+        };
+        assert_eq!(icon(Action::MirrorHorizontal), Icon::Mirror);
+        assert_eq!(icon(Action::MirrorVertical), Icon::MirrorVertical);
+    }
 
     /// Editing and project actions have one tab owner, even when planned controls are disabled.
     #[test]
