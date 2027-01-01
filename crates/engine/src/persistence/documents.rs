@@ -1415,8 +1415,9 @@ pub(crate) fn decode_documents_with_relation_policy(documents: &Documents, read_
     let label_clearance = project
         .net_label_clearance_nm
         .or_else(|| project.net_label_clearance_percent.map(|percent| crate::schematic::GRID_NM * i64::from(percent) / 100));
-    if clearance_format != project.net_label_clearance_nm.is_some()
-        || percent_clearance_format != project.net_label_clearance_percent.is_some()
+    if (!percent_clearance_format && clearance_format != project.net_label_clearance_nm.is_some())
+        || (!percent_clearance_format && project.net_label_clearance_percent.is_some())
+        || (percent_clearance_format && label_clearance.is_none())
         || label_clearance
             .is_some_and(|value| value == crate::net_labels::DEFAULT_CLEARANCE_NM || !crate::net_labels::CLEARANCE_CHOICES_NM.contains(&value))
     {

@@ -584,6 +584,11 @@ fn clearance_is_project_wide_and_default_is_omitted() {
     let migrated_entry: Value = serde_json::from_slice(&migrated[persistence::ENTRY_POINT]).unwrap();
     assert_eq!(migrated_entry["format"], "pcbcraft-project/92");
     assert_eq!(migrated_entry["net_label_clearance_nm"], 254_000);
+    let mut draft_distance = docs.clone();
+    let mut draft_entry: Value = serde_json::from_slice(&draft_distance[persistence::ENTRY_POINT]).unwrap();
+    draft_entry["format"] = json!("pcbcraft-project/91");
+    draft_distance.insert(persistence::ENTRY_POINT.into(), serde_json::to_vec(&draft_entry).unwrap());
+    assert_eq!(persistence::decode_documents(&draft_distance).unwrap().net_label_clearance_nm(), 254_000);
     for bad in [json!(508000), json!(1), json!(null)] {
         entry["net_label_clearance_nm"] = bad;
         docs.insert(persistence::ENTRY_POINT.into(), serde_json::to_vec(&entry).unwrap());
