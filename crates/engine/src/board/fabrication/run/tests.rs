@@ -72,20 +72,25 @@ fn completed_check(session: &Session, params: &Value) -> CompletedCheck {
 }
 
 /// Verify a captured fabrication run sets `uses_rule_overrides` only when a fabrication profile
-/// strictly raises at least one effective design-rule minimum.
+/// strictly raises at least one effective design-rule minimum, which also reports a rule-level
+/// finding for the looser minimum.
 #[test]
 fn captured_fabrication_run_marks_only_profile_limits_that_raised_a_minimum() {
     let (mut session, content) = clean_fixture();
     set_recipe(&mut session, &content);
     let checked_revision = session.revision();
     let clearance = crate::board::drc::DEFAULT_CLEARANCE_NM;
-    for (spacing, uses_rule_overrides) in [(clearance - 1, false), (clearance, false), (clearance + 1, true)] {
+    for (spacing, expected) in [
+        (clearance - 1, DrcFreshness::Clean { checked_revision, uses_rule_overrides: false }),
+        (clearance, DrcFreshness::Clean { checked_revision, uses_rule_overrides: false }),
+        (clearance + 1, DrcFreshness::Failed { checked_revision, violation_count: 1, uses_rule_overrides: true }),
+    ] {
         let profile = json!({"format":crate::board::fabrication_profile::CURRENT_FORMAT,"id":Uuid::from_u128(7),"revision":1,"name":"Standard",
             "version_date":"2026-12-13","provenance":{"document":"Synthetic capability table"},"units":{"length":"nm","ratio":"1"},
             "constraints":{"copper":{"min_copper_spacing_nm":spacing}}});
         let completed = completed_check(&session, &json!({"board":content["board"],"fabrication_profile":profile}));
         let captured = session.capture_fabrication_run(RECIPE, checked_revision, Some(&completed)).unwrap();
-        assert_eq!(captured.drc(), DrcFreshness::Clean { checked_revision, uses_rule_overrides });
+        assert_eq!(captured.drc(), expected);
     }
 }
 
