@@ -166,7 +166,7 @@ pub(crate) struct TuneTool {
     /// A click on the canvas this frame, which [`prepare_preview`] latches onto the request it
     /// builds at the click's position, so a pointer that moved in the same frame does not place
     /// the previous frame's meander.
-    click: bool,
+    click: Option<Pos2>,
     /// A dry run was requested that the preview has not adopted yet, so the host repaints once it
     /// answers even while the pointer is still.
     awaiting: bool,
@@ -218,7 +218,7 @@ impl TuneTool {
         self.refused = None;
         self.side = None;
         self.pending = None;
-        self.click = false;
+        self.click = None;
         self.awaiting = false;
     }
 
@@ -902,7 +902,7 @@ pub(super) fn interact(
     }
     let tune = &mut state.tune;
     // A click not latched by the previous frame's preview is not carried into this one.
-    tune.click = false;
+    tune.click = None;
     tune.source = source.filter(|_| enabled || popup_suspended);
     if tune.target.as_ref().is_some_and(|target| stale(target, tune.source, active)) && !state.preparation.committing() {
         state.preparation.cancel();
@@ -942,7 +942,7 @@ pub(super) fn interact(
     if response.clicked() && !response.double_clicked() {
         // Without a target the click picks the track there. Otherwise the preview builds the request
         // at the click's position later this frame and latches it; the next frame settles it.
-        state.tune.click = true;
+        state.tune.click = crate::canvas_camera::pointer_release(response, PointerButton::Primary).or_else(|| response.interact_pointer_pos());
         ui.ctx().request_repaint();
     }
     out
@@ -1080,14 +1080,16 @@ pub(super) fn prepare_preview(
     connectivity: Option<&Connectivity>,
 ) {
     let rect = response.rect;
-    let mut click = std::mem::take(&mut state.tune.click);
+    // The place of the release counts, also when the pointer moved on in the same frame.
+    let clicked = state.tune.click.take();
+    let mut click = clicked.is_some();
     let pick = std::mem::take(&mut state.tune.pick);
     let aimed = state.tune.aimed.take().map(|aimed| rect.center() + aimed);
     if state.preparation.committing() || state.tune.pending.is_some() {
         return;
     }
     let (Some(source), Some(layer)) = (state.tune.source, active.and_then(|layer| Uuid::parse_str(layer).ok())) else { return };
-    let pointer = menu_anchor(response).or_else(|| response.hover_pos()).filter(|point| rect.contains(*point));
+    let pointer = clicked.or_else(|| menu_anchor(response)).or_else(|| response.hover_pos()).filter(|point| rect.contains(*point));
     let tune = &mut state.tune;
     if tune.target.is_none() {
         find_target((aimed.or(pointer), pick || click), (camera, rect), view, tune, (layer, source), connectivity);
