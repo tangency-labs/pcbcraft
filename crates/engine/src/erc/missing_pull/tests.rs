@@ -403,8 +403,27 @@ fn selected_open_function_counts_on_existing_wiring() {
 #[test]
 fn pull_on_a_child_sheet_is_seen_through_the_hierarchy() {
     let mut session = pin_session();
-    let parent = session.project().unwrap().sheet_target();
     place_pin(&mut session, ElectricalType::OpenCollector, at(0, 0));
+    let report = child_pull(session);
+    assert_eq!(report.total_findings, 0, "the child-sheet pull-up holds the parent net");
+}
+
+#[test]
+fn range_warning_on_parent_reports_unparseable_child_pull() {
+    let mut session = load_pull_spec_session();
+    let parent = session.project().unwrap().sheet_target();
+    let pin = place_from(&mut session, "pull-spec-test", "oc-range-1k-10k", at(0, 0), None);
+    let report = child_pull(session);
+    assert!(report.findings.is_empty());
+    assert_eq!(report.total_findings, 1);
+    let row = &report.range_findings[0];
+    assert_eq!(row.issue, RangeIssue::UnparseableValue, "the bundled resistor defaults to R");
+    assert_eq!(row.appearances[0].sheet, parent);
+    assert_eq!(row.appearances[0].symbol, pin);
+}
+
+fn child_pull(mut session: Session) -> Report {
+    let parent = session.project().unwrap().sheet_target();
     apply(&mut session, CREATE_CHILD, json!({"sheet": parent.id(), "name": "PullSheet", "x_nm": 38_100_000, "y_nm": 0}));
     let child = session.project().unwrap().sheets().nth(1).unwrap().target;
     apply(&mut session, ADD_LABEL, json!({"sheet": child.id(), "name": "SIG", "direction": "input", "x_nm": 0, "y_nm": 0}));
@@ -438,7 +457,7 @@ fn pull_on_a_child_sheet_is_seen_through_the_hierarchy() {
 
     let far = pin_position(&session, Some(child), &resistor, 1);
     place_rail(&mut session, "vcc", far, Some(child));
-    assert_eq!(current(&session).total_findings, 0, "the child-sheet pull-up holds the parent net");
+    current(&session)
 }
 
 /// A high-fan-out open net keeps exact totals when its pin details are capped.
@@ -700,9 +719,20 @@ fn pull_spec_symbol(id: &str, internal_pull: Option<&str>, pull_range: Option<(O
     .to_string()
 }
 
+#[test]
+fn pull_spec_requires_valid_bounds_and_direction() {
+    for bounds in [(None, None), (Some(0), None), (None, Some(0)), (Some(11), Some(10))] {
+        assert!(library::parse_symbol(&pull_spec_symbol("invalid", None, Some(bounds))).is_err());
+    }
+    for bounds in [(Some(1), None), (None, Some(10)), (Some(10), Some(10))] {
+        library::parse_symbol(&pull_spec_symbol("valid", None, Some(bounds))).unwrap();
+    }
+    assert!(library::parse_symbol(&pull_spec_symbol("invalid", Some("sideways"), None)).is_err());
+}
+
 fn load_pull_spec_session() -> Session {
-    let mut session = Session::default();
-    session.apply("project.new", &json!({})).unwrap();
+    // Keep the normal fixture's input, output and power test symbols available too.
+    let mut session = pin_session();
     let library = json!({
         "format": "pcbcraft-library/1",
         "id": "pull-spec-test",
@@ -725,12 +755,7 @@ fn load_pull_spec_session() -> Session {
 /// An active `internal_pull` (`up` or `down`) clears `missing_pull`; `none` or omitted still warns.
 #[test]
 fn internal_pull_clears_missing_pull_finding() {
-    for (symbol_id, expected) in [
-        ("oc-plain", 1),
-        ("oc-internal-none", 1),
-        ("oc-internal-up", 0),
-        ("oc-internal-down", 0),
-    ] {
+    for (symbol_id, expected) in [("oc-plain", 1), ("oc-internal-none", 1), ("oc-internal-up", 0), ("oc-internal-down", 0)] {
         let mut session = load_pull_spec_session();
         let pin = place_from(&mut session, "pull-spec-test", symbol_id, at(0, 0), None);
         let input = place_pin(&mut session, ElectricalType::Input, at(PITCH_NM, 0));
@@ -739,6 +764,8 @@ fn internal_pull_clears_missing_pull_finding() {
         assert_eq!(report.findings.len(), expected, "{symbol_id}");
         assert_eq!(report.range_findings.len(), 0, "{symbol_id}");
         assert_eq!(report.total_findings, expected, "{symbol_id}");
+        let docs = encode_documents(session.snapshot().unwrap()).unwrap();
+        assert_eq!(check(&decode_documents(&docs).unwrap(), session.revision()).total_findings, expected, "{symbol_id}");
     }
 }
 
@@ -775,6 +802,11 @@ fn pull_resistance_range_opt_in_and_value_checks() {
     assert!(finding.message.contains("47 kOhm"), "{}", finding.message);
     assert!(finding.message.contains("1 kOhm to 10 kOhm"), "{}", finding.message);
 
+    assert_eq!(finding.appearances[0].symbol, pin);
+    let result = session.execute(erc::RUN, &json!({})).unwrap();
+    let rule = result["erc_report"]["rules"].as_array().unwrap().iter().find(|r| r["rule"] == RULE_ID).unwrap();
+    assert_eq!(rule["result"]["missing_pull_check"]["range_findings"][0], json!(finding));
+
     // Save/reopen preserves pin pull_resistance_range and the range finding.
     let docs = encode_documents(session.snapshot().unwrap()).unwrap();
     let reopened = decode_documents(&docs).unwrap();
@@ -782,12 +814,48 @@ fn pull_resistance_range_opt_in_and_value_checks() {
     assert_eq!(reopened_report.range_findings.len(), 1);
     assert_eq!(reopened_report.range_findings[0].measured_display.as_deref(), Some("47 kOhm"));
 
+    let project = session.project().unwrap();
+    let target = project.no_connect_target(project.symbols()[0].terminals()[0]).unwrap();
+    apply(&mut session, crate::no_connect::SET, json!({"target": target, "marked": true}));
+    let marked = erc::run(session.project().unwrap(), session.revision());
+    assert_eq!(marked.no_connect().unwrap().markers[0].issues, ["no_connect_connected"]);
+    assert_eq!(marked.missing_pull().unwrap().range_findings[0].key, finding.key);
+    session.apply("edit.undo", &json!({})).unwrap();
+
     // Waive the range finding; changing resistor value to 100k makes the waiver stale.
     let key = finding.key.clone();
     apply(&mut session, erc::waivers::WAIVE, json!({"finding": {"key": key}, "reason": "Reviewed high-Z bus"}));
     let waived = erc::run(session.project().unwrap(), session.revision());
     assert_eq!(waived.missing_pull().unwrap().total_findings, 0);
     assert_eq!(waived.waived.len(), 1);
+    let docs = encode_documents(session.snapshot().unwrap()).unwrap();
+    let reopened = decode_documents(&docs).unwrap();
+    assert_eq!(erc::run(&reopened, session.revision()).waived.len(), 1);
+    // Even with no space for rows, honour waivers and keep exact unwaived totals.
+    let index = PinIndex::new(&reopened);
+    let mut screen = Screen::new(reopened.erc_waivers());
+    let pulls = analyze_pulls(&reopened, &index).external;
+    let (rows, total) = range::findings(&reopened, &index, pulls.clone(), &mut screen, 0);
+    assert!(rows.is_empty());
+    assert_eq!((total, screen.finish().0.len()), (0, 1));
+    assert_eq!(range::findings(&reopened, &index, pulls, &mut Screen::default(), 0).1, 1);
+    for (field, value) in [("pull_resistance_range", json!({"max_ohms": 20_000})), ("internal_pull", json!("up"))] {
+        let mut changed = docs.clone();
+        let path = "library/symbols/pull-spec-test/oc-range-1k-10k.r1.json";
+        let mut saved: Value = serde_json::from_slice(&changed[path]).unwrap();
+        saved["terminals"][0][field] = value;
+        changed.insert(path.into(), serde_json::to_vec(&saved).unwrap());
+        let after = erc::run(&decode_documents(&changed).unwrap(), session.revision());
+        assert_eq!(after.stale_waivers[0].status, erc::waivers::Stale::Changed, "{field}");
+        assert_eq!(after.missing_pull().unwrap().total_findings, 1);
+    }
+    let extra = place_pin(&mut session, ElectricalType::Input, at(0, PITCH_NM));
+    connect(&mut session, &pin, "1", &extra, "1");
+    let changed = erc::run(session.project().unwrap(), session.revision());
+    assert_eq!(changed.stale_waivers.len(), 1);
+    assert_eq!(changed.missing_pull().unwrap().total_findings, 1);
+    session.apply("edit.undo", &json!({})).unwrap();
+    assert_eq!(erc::run(session.project().unwrap(), session.revision()).waived.len(), 1);
     set_value(&mut session, &resistor, "100k");
     let stale = erc::run(session.project().unwrap(), session.revision());
     assert_eq!(stale.missing_pull().unwrap().range_findings.len(), 1);
@@ -802,6 +870,15 @@ fn pull_resistance_range_opt_in_and_value_checks() {
     // Undo restores the 100k out-of-range warning.
     session.apply("edit.undo", &json!({})).unwrap();
     assert_eq!(current(&session).range_findings.len(), 1);
+
+    for value in ["1k", "10k"] {
+        set_value(&mut session, &resistor, value);
+        assert_eq!(current(&session).total_findings, 0, "inclusive bound {value}");
+    }
+    for value in ["0", "999.9999999999999999", "10000.000000000000001"] {
+        set_value(&mut session, &resistor, value);
+        assert_eq!(current(&session).range_findings[0].issue, RangeIssue::OutOfRange, "{value}");
+    }
 
     // Unparseable resistor value on a ranged pin is reported clearly.
     set_value(&mut session, &resistor, "TBD");

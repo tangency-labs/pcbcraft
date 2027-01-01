@@ -155,6 +155,11 @@ impl<'a> Screen<'a> {
         self.probe.is_some() || !self.open.is_empty()
     }
 
+    /// Keys a grouped check must still inspect beyond its detail limit, including a new waiver probe.
+    pub(super) fn watched_keys(&self) -> impl Iterator<Item = &str> {
+        self.open.iter().map(|(waiver, _)| &waiver.finding).chain(self.probe).filter(|id| id.sheet.is_none()).map(|id| id.key.as_str())
+    }
+
     /// Whether a waiver covers this finding, so it must not be counted. `circuit` describes what
     /// the finding depends on. It and `finding` are only worked out for a finding that a waiver
     /// names.

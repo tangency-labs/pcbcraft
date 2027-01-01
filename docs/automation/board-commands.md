@@ -461,7 +461,10 @@ The rules, in this order, are:
   with an `open_collector` or `open_emitter` pin and no pull resistor. An
   `output` or `power_out` pin on the net exempts it, since it drives both
   levels; `tri_state` and `bidirectional` pins do not. A net with a declared
-  supply is held by it. A pull resistor is a part with exactly two `passive`
+  supply is held by it. A symbol terminal declaring `"internal_pull":"up"`
+  or `"internal_pull":"down"` also holds the net; `"none"` and omission do
+  not. An internal pull does not make this net a supply. A pull resistor is
+  a part with exactly two `passive`
   pins and positive resistor identity — either an explicit `simulation` binding
   with `model: "resistor"`, or a bundled `resistor` / `resistor-iec` definition
   from `basic-components` (including legacy `starter` saves) — with one pin on
@@ -474,10 +477,19 @@ The rules, in this order, are:
   fuses and switches), custom symbols without a `resistor` simulation binding,
   and passives with more than two pins (such as resistor arrays) are not
   recognised, regardless of reference prefix or display name. Rail polarity and
-  `do_not_populate` are not checked. Each finding lists up to 64 open pins with
-  sheet positions,
-  `total_open_pins` and `open_pins_truncated`. The report keeps up to 256
-  findings with exact totals.
+  `do_not_populate` are not checked. Each missing-pull finding lists up to 64
+  open pins with sheet positions, `total_open_pins` and `open_pins_truncated`.
+
+  A symbol terminal can also opt into checking **external** pull values with
+  `"pull_resistance_range":{"min_ohms":1000,"max_ohms":10000}`. Give one or
+  both bounds as positive whole ohms; the limits are inclusive. There is no
+  default range. On this example pin, `4.7k` passes and `47k` warns. The
+  optional `range_findings` list reports one `pull_resistance_range` warning
+  per pin and recognised pull outside its range or with a missing/unreadable
+  value. Each row includes the pin and its positions, resistor, authored value,
+  required range and message. Parsed values include exact decimal `measured_ohms`
+  and readable `measured_display`. Parallel pulls are checked individually.
+  The two lists share a limit of 256 rows, missing pulls first, with exact totals.
 - `single_pin_net`: `result.single_pin_net_check` warns when a wire or name
   reaches just one logical component pin. Look for a stub or a misspelled
   label. Unwired, unnamed pins stay with the no-connect check. A power symbol's
