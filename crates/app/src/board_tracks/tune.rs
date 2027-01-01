@@ -116,6 +116,8 @@ pub(crate) struct TuneTool {
     selected: Vec<Uuid>,
     /// The tool's key asks to pick the track under the pointer.
     pub(super) pick: bool,
+    /// Where that key was pressed, from the middle of the canvas, which can have moved since.
+    pub(super) aimed: Option<Vec2>,
     /// The track under the pointer while there is no target, and what a click on it would pick.
     hover: Option<(ViewInput, Uuid, Result<Target, String>)>,
     /// Why the track that was last picked cannot be tuned, while the pointer is on it, or why the
@@ -169,6 +171,7 @@ impl TuneTool {
         self.target = None;
         self.selected.clear();
         self.pick = false;
+        self.aimed = None;
         self.hover = None;
         self.off = None;
         self.choice = 0;
@@ -913,6 +916,7 @@ pub(super) fn prepare_preview(
     let rect = response.rect;
     let mut click = std::mem::take(&mut state.tune.click);
     let pick = std::mem::take(&mut state.tune.pick);
+    let aimed = state.tune.aimed.take().map(|aimed| rect.center() + aimed);
     if state.preparation.committing() || state.tune.pending.is_some() {
         return;
     }
@@ -920,7 +924,7 @@ pub(super) fn prepare_preview(
     let pointer = menu_anchor(response).or_else(|| response.hover_pos()).filter(|point| rect.contains(*point));
     let tune = &mut state.tune;
     if tune.target.is_none() {
-        find_target((pointer, pick || click), (camera, rect), view, tune, (layer, source), connectivity);
+        find_target((aimed.or(pointer), pick || click), (camera, rect), view, tune, (layer, source), connectivity);
         click = false;
     }
     let Some(target) = &tune.target else {

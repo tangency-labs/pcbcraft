@@ -42,6 +42,50 @@ fn shift_x_over_a_pad_picks_it() {
     h.key_press_modifiers(Modifiers::SHIFT, Key::X);
     h.run();
     assert_eq!((group(&h).progress(), h.state().message.as_ref()), ((1, false), None));
+    click_board(&mut h, pad);
+    assert_eq!((group(&h).progress(), h.state().message.as_ref()), ((1, false), None), "a click made there out of habit keeps it");
+    click_board(&mut h, pad);
+    assert_eq!(group(&h).progress(), (0, false), "the next one takes it out");
+}
+
+/// Arming a tool can make the ribbon taller, which moves the board on screen. The first pick of X, 6
+/// and Shift+X is still the pad that was under the pointer when the key was pressed.
+#[test]
+fn a_tool_key_picks_the_pad_it_was_pressed_on_when_the_ribbon_grows() {
+    let mut h = pair_board(true);
+    let canvas = |h: &Harness<'_, PcbApp>| h.state().views.active.camera.painted_rect().unwrap();
+    for (key, modifiers) in [(Key::X, Modifiers::NONE), (Key::Num6, Modifiers::NONE), (Key::X, Modifiers::SHIFT)] {
+        let mut moved = 0;
+        for width in (700..1600).step_by(50) {
+            h.set_size(egui::vec2(width as f32, 900.));
+            h.run();
+            let left = footprint_at(&h, 0);
+            let pad = pad_center(&h, &left, "1");
+            // The ribbon pushes the board down, so aim near the upper edge, which then leaves the pointer.
+            let aimed = at(&h, Point { y_nm: pad.y_nm - 200_000, ..pad });
+            let before = canvas(&h);
+            if !before.contains(aimed) {
+                continue;
+            }
+            h.hover_at(aimed);
+            h.run();
+            h.key_press_modifiers(modifiers, key);
+            h.run();
+            let case = format!("{key:?} {modifiers:?} at {width}: {:?}", h.state().message);
+            let tracks = &h.state().views.active.board.tracks;
+            match (key, modifiers.shift) {
+                (Key::X, false) => assert_eq!(tracks.fixed_route_points(), Some(&[pad][..]), "{case}"),
+                (Key::X, true) => assert_eq!(tracks.bundle.progress(), (1, false), "{case}"),
+                _ => assert!(tracks.pair.routing(), "{case}"),
+            }
+            moved += usize::from((canvas(&h).center() - before.center()).length() > 1.);
+            for _ in 0..2 {
+                h.key_press(Key::Escape);
+                h.run();
+            }
+        }
+        assert!(moved > 0, "{key:?} {modifiers:?}: no width made the ribbon grow");
+    }
 }
 
 /// Pick both pads of the left part.
