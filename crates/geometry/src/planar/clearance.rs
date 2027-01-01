@@ -85,6 +85,50 @@ impl Regions {
         })
     }
 
+    /// Whole-nanometre inward offsets to probe for a split, in increasing order. At a
+    /// closing throat an inscribed disk touches opposing boundary features. Their common
+    /// normal joins two vertices, a vertex and its projection, or two edge interiors.
+    /// These are candidates, not proof of a split: another path can keep the face joined.
+    /// Refuse unsupported curves or excessive pair, disk or output counts rather than
+    /// returning a partial set. The caller supplies the largest radius and probe budget.
+    pub fn erosion_contact_radii_nm(&self, maximum: i64, budget: usize) -> Result<Vec<i64>> {
+        let edges = self.boundary_edges()?;
+        let limit = || GeometryError::size_limit(ErrorCode::OperationFailed, "erosion contacts exceed the comparison or probe budget");
+        if edges.len().saturating_mul(edges.len()) > MAX_PAIR_COMPARISONS {
+            return Err(limit());
+        }
+        guard("planar erosion contacts", || {
+            let mut radii = std::collections::BTreeSet::new();
+            let mut remaining = MAX_PAIR_COMPARISONS;
+            let tolerance = roundoff(edges, edges);
+            for (index, &left) in edges.iter().enumerate() {
+                for &right in &edges[index + 1..] {
+                    let [a, b] = left.endpoints();
+                    let [c, d] = right.endpoints();
+                    // Keep vertex pairs even when an arc's other endpoint is closer.
+                    let pairs = nearest_candidates(left, right).into_iter().chain([[a, c], [a, d], [b, c], [b, d]]);
+                    for [p, q] in pairs {
+                        let radius = norm(q - p) * 0.5;
+                        let probe = ((radius - tolerance) * NM_PER_MM as f64).ceil() as i64;
+                        if probe <= 0 || probe > maximum || radii.contains(&probe) {
+                            continue;
+                        }
+                        remaining = remaining.checked_sub(edges.len()).ok_or_else(limit)?;
+                        let center = (p + q) * 0.5;
+                        if edges.iter().any(|edge| edge.point_gap(center) + tolerance < radius) || !strictly_contains(self, center) {
+                            continue;
+                        }
+                        radii.insert(probe);
+                        if radii.len() > budget {
+                            return Err(limit());
+                        }
+                    }
+                }
+            }
+            Ok(radii.into_iter().collect())
+        })
+    }
+
     /// Return the distance to the nearest boundary in nanometres. The sign is
     /// negative inside material, positive outside, and zero at the boundary.
     /// Empty material has no boundary and returns `None`.

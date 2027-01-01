@@ -220,8 +220,15 @@ fn a_run_is_read_only_and_goes_stale_after_an_edit() {
     assert_eq!(s.erc_report().unwrap().1, Status::Current);
 
     s.apply("project.rename", &json!({"name":"Changed"})).unwrap();
-    let stale =
-        json!({"revision":s.revision(),"status":"stale","report_revision":revision,"strict":false,"rerun":RUN,"rerun_params":{"strict":false}});
+    let stale = json!({
+        "revision": s.revision(),
+        "status": "stale",
+        "report_revision": revision,
+        "strict": false,
+        "severities": {"lone_global_label": "ignore"},
+        "rerun": RUN,
+        "rerun_params": {"strict": false, "severities": {"lone_global_label": "ignore"}},
+    });
     assert_eq!(s.execute(REPORT, &json!({})).unwrap(), stale);
     assert_eq!(s.erc_report().unwrap().1, Status::Stale);
     assert!(s.execute(REPORT, &json!({})).unwrap().get("erc_report").is_none());
@@ -241,7 +248,15 @@ fn a_run_is_read_only_and_goes_stale_after_an_edit() {
     assert_ne!(s.revision(), after_edit, "Redo must not reuse the original edit revision");
     assert_eq!(
         s.execute(REPORT, &json!({})).unwrap(),
-        json!({"revision":s.revision(),"status":"stale","report_revision":after_undo,"strict":false,"rerun":RUN,"rerun_params":{"strict":false}}),
+        json!({
+            "revision": s.revision(),
+            "status": "stale",
+            "report_revision": after_undo,
+            "strict": false,
+            "severities": {"lone_global_label": "ignore"},
+            "rerun": RUN,
+            "rerun_params": {"strict": false, "severities": {"lone_global_label": "ignore"}},
+        }),
         "Redo keeps the last run but no longer exposes its findings"
     );
 
@@ -280,8 +295,9 @@ fn stale_strict_report_preserves_strict_mode_for_rerun() {
             "status": "stale",
             "report_revision": strict_rev,
             "strict": true,
+            "severities": {"lone_global_label": "ignore"},
             "rerun": RUN,
-            "rerun_params": {"strict": true},
+            "rerun_params": {"strict": true, "severities": {"lone_global_label": "ignore"}},
         })
     );
     assert!(stale.get("erc_report").is_none());
@@ -361,12 +377,20 @@ fn undo_across_project_replacement_hides_other_projects_erc_report() -> Result<(
     assert_eq!(s.project().unwrap().id(), second_id);
     assert_eq!(
         s.execute(REPORT, &json!({}))?,
-        json!({"revision":s.revision(),"status":"stale","report_revision":second_rev,"strict":false,"rerun":RUN,"rerun_params":{"strict":false}})
+        json!({
+            "revision": s.revision(),
+            "status": "stale",
+            "report_revision": second_rev,
+            "strict": false,
+            "severities": {"lone_global_label": "ignore"},
+            "rerun": RUN,
+            "rerun_params": {"strict": false, "severities": {"lone_global_label": "ignore"}},
+        })
     );
     Ok(())
 }
 
-/// Both commands need an open project and refuse unknown parameters. A
+/// Both commands need an open project and refuse unknown or invalid parameters. A
 /// refused run leaves the kept report exactly as it was.
 #[test]
 fn erc_commands_need_a_project_and_validate_parameters() {

@@ -1295,7 +1295,15 @@ fn erc_dialog_and_live_mcp_read_the_same_report() {
     let stale = call(&mut h, erc::REPORT, json!({})).unwrap();
     assert_eq!(
         stale,
-        json!({"revision":h.state().session.revision(),"status":"stale","report_revision":revision,"strict":false,"rerun":erc::RUN,"rerun_params":{"strict":false}})
+        json!({
+            "revision": h.state().session.revision(),
+            "status": "stale",
+            "report_revision": revision,
+            "strict": false,
+            "severities": {"lone_global_label": "ignore"},
+            "rerun": erc::RUN,
+            "rerun_params": {"strict": false, "severities": {"lone_global_label": "ignore"}},
+        })
     );
     let source = h.state().views.active.input(&h.state().session).unwrap();
     h.state_mut().dialog = Dialog::NoConnects(Box::new(crate::no_connect::Inspection::new(source)));
@@ -1352,8 +1360,8 @@ fn erc_dialog_without_a_schematic_view_disables_actions_and_stays_open() {
     assert!(Arc::ptr_eq(&shown, &h.state().session.erc_report().unwrap().0));
 }
 
-/// Tab moves through the finding rows in order, then Run again, Strict, Voltage ratings and Close;
-/// Escape closes the dialog and keeps the session's report.
+/// Tab moves through the finding rows in order, then the severity choice, Run again, Strict,
+/// Voltage ratings and Close; Escape closes the dialog and keeps the session's report.
 #[test]
 fn erc_dialog_keyboard_focus_moves_through_rows_then_actions() {
     let mut h = marked_editor();
@@ -1363,19 +1371,15 @@ fn erc_dialog_keyboard_focus_moves_through_rows_then_actions() {
     h.run();
     assert!(h.get_by_label("Show J1 pin 2").is_focused());
     let waive = "Waive…";
-    for next in [
-        waive,
-        "Show J1 pin 3",
-        waive,
-        "Show J1 pin 4",
-        waive,
-        "Show J1 pin 1",
-        "Remove marker",
-        "Run again",
-        "Strict (passive-only nets)",
-        "Voltage ratings…",
-        "Close",
-    ] {
+    for next in [waive, "Show J1 pin 3", waive, "Show J1 pin 4", waive, "Show J1 pin 1", "Remove marker"] {
+        h.key_press(Key::Tab);
+        h.run();
+        assert!(h.get_all_by_label(next).any(|node| node.is_focused()), "Tab reaches {next}");
+    }
+    h.key_press(Key::Tab);
+    h.run();
+    assert!(h.get_by_role_and_label(egui::accesskit::Role::ComboBox, "Lone global label").is_focused());
+    for next in ["Run again", "Strict (passive-only nets)", "Voltage ratings…", "Close"] {
         h.key_press(Key::Tab);
         h.run();
         assert!(h.get_all_by_label(next).any(|node| node.is_focused()), "Tab reaches {next}");
@@ -1962,4 +1966,83 @@ fn erc_dialog_shows_multiple_net_names_resolved_name_and_resolution_rule() {
     click(&mut h, "Show I2C_DATA / SDA");
     let first_label = finding.anchors[0].object.as_str();
     assert_eq!(h.state().views.active.schematic.selection.single_net_label(), first_label.strip_prefix("net-label-").and_then(|id| id.parse().ok()));
+}
+
+/// The dialog starts at Ignore, applies a new severity on Run again, and navigates to the
+/// finding without publishing an edit or replacing the shared report on selection alone.
+#[test]
+fn erc_dialog_reruns_with_the_selected_lone_label_severity() {
+    use pcbcraft_engine::{erc::Severity, net_labels};
+    let mut app = PcbApp::default();
+    app.parts.open = false;
+    app.properties_open = false;
+    app.run("project.new", &json!({}));
+    let sheet = app.session.project().unwrap().sheet_target().id();
+    app.run(net_labels::ADD, &json!({"sheet":sheet,"name":"SPARE","style":"global","x_nm":0,"y_nm":0,"expected_revision":app.session.revision()}));
+    let id = app.session.project().unwrap().net_labels().last().unwrap().id;
+    let revision = app.session.revision();
+    let snapshot = app.session.snapshot().unwrap();
+    let mut h = Harness::builder().with_size(egui::vec2(1400., 900.)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    h.run();
+    open_erc(&mut h);
+    let ignored = h.state().session.erc_report().unwrap().0;
+    assert_eq!(ignored.severities.lone_global_label, Severity::Ignore);
+    h.get_by_label("No problems found.");
+    h.get_by_role_and_label(egui::accesskit::Role::ComboBox, "Lone global label").click();
+    h.run();
+    click(&mut h, "Warning");
+    assert!(Arc::ptr_eq(&ignored, &h.state().session.erc_report().unwrap().0));
+    click(&mut h, "Run again");
+    let raised = h.state().session.erc_report().unwrap().0;
+    assert_eq!(raised.severities.lone_global_label, Severity::Warning);
+    h.get_by_label("SPARE · Global label used only once (warning)");
+    click(&mut h, "Show SPARE");
+    assert_eq!(h.state().views.active.schematic.selection.single_net_label(), Some(id));
+    assert_eq!(h.state().session.revision(), revision);
+    assert!(Arc::ptr_eq(&snapshot, &h.state().session.snapshot().unwrap()));
+}
+
+/// Rerunning ERC after submitting a waiver or saving Voltage Ratings keeps the lone global label
+/// severity that the ERC dialog ran with instead of resetting it to Ignore.
+#[test]
+fn erc_dialog_keeps_lone_label_severity_across_waiver_and_rating_reruns() {
+    use pcbcraft_engine::{erc::Severity, net_labels};
+    let mut h = marked_editor();
+    let sheet = h.state().session.project().unwrap().sheet_target().id();
+    let rev = h.state().session.revision();
+    h.state_mut().run(net_labels::ADD, &json!({"sheet":sheet,"name":"SPARE","style":"global","x_nm":0,"y_nm":10_160_000,"expected_revision":rev}));
+    let ctx = h.ctx.clone();
+    h.state_mut().live_control = Some(crate::live_control::LiveControl::start(&ctx).unwrap());
+    h.state_mut().automation.observing = true;
+    h.run();
+
+    open_erc(&mut h);
+    assert_eq!(h.state().session.erc_report().unwrap().0.severities.lone_global_label, Severity::Ignore);
+    assert!(h.query_by_label("SPARE · Global label used only once (warning)").is_none());
+
+    h.get_by_role_and_label(egui::accesskit::Role::ComboBox, "Lone global label").click();
+    h.run();
+    click(&mut h, "Warning");
+    click(&mut h, "Run again");
+    let raised = h.state().session.erc_report().unwrap().0;
+    assert_eq!(raised.severities.lone_global_label, Severity::Warning);
+    h.get_by_label("SPARE · Global label used only once (warning)");
+
+    let key = raised.no_connect().unwrap().findings[0].key.clone();
+    live_click(&mut h, &format!("dialog:no_connect_check:waive:{key}"));
+    h.event(egui::Event::Text("Spare pin".into()));
+    h.run();
+    live_click(&mut h, "dialog:waive_erc_finding:waive");
+    let after_waive = h.state().session.erc_report().unwrap().0;
+    assert_eq!(after_waive.severities.lone_global_label, Severity::Warning);
+    assert_eq!(after_waive.waived.len(), 1);
+    assert!(after_waive.label_names().unwrap().findings.iter().any(|f| f.key == "lone_global_label/SPARE"));
+    h.get_by_label("SPARE · Global label used only once (warning)");
+
+    click(&mut h, "Voltage ratings…");
+    click(&mut h, "OK");
+    let after_ratings = h.state().session.erc_report().unwrap().0;
+    assert_eq!(after_ratings.severities.lone_global_label, Severity::Warning);
+    assert!(after_ratings.label_names().unwrap().findings.iter().any(|f| f.key == "lone_global_label/SPARE"));
+    h.get_by_label("SPARE · Global label used only once (warning)");
 }

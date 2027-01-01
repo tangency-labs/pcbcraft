@@ -25,6 +25,7 @@ use std::{collections::BTreeSet, io::Write};
 use uuid::Uuid;
 
 mod commands;
+mod csv;
 mod diff;
 mod merge;
 mod plan;
@@ -32,6 +33,7 @@ mod template;
 #[cfg(test)]
 mod tests;
 
+pub use csv::{CSV_FORMAT, CSV_HEADER, ClassMembership, RuleCsvDocument};
 pub use diff::{DiffChange, DiffEntry, DiffMappedBy, DiffMapping, DiffMappingEntry, DiffSummary, FieldDiff, RuleSetDiff, diff};
 pub use merge::{Change, Row, Section};
 pub use plan::{MappedBy, Mapping, MappingEntry, Options, Unresolved};
@@ -55,6 +57,12 @@ pub const PREVIEW: &str = "rules.preview_set_import";
 pub const IMPORT: &str = "rules.import_set";
 /// Compare two rule-set documents without editing anything.
 pub const DIFF: &str = "rules.diff";
+/// Export a board's rules and active class memberships as versioned CSV.
+pub const EXPORT_CSV: &str = "rules.export_csv";
+/// Compare a versioned rules CSV document with the open project without changing it.
+pub const PREVIEW_CSV: &str = "rules.preview_csv_import";
+/// Apply a previewed rules CSV document as one undo step.
+pub const IMPORT_CSV: &str = "rules.import_csv";
 
 /// Stands in for the board record's own ID while a document or a preview is checked. The ID is
 /// never exported or reported, and an import replaces it.

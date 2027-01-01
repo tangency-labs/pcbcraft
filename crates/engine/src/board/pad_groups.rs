@@ -322,6 +322,66 @@ impl DirectPadTies {
         ties
     }
 
+    /// Build only placed groups that pass the local geometry check, yielding per definition,
+    /// placement, tie group, pad, and bridge outline, and reusing a caller-built accepted
+    /// terminal index instead of rebuilding it synchronously.
+    pub(super) async fn capture_cooperative<'a>(view: BoardView<'a>, accepted: Option<&BTreeMap<(u64, &'a str), usize>>) -> Self {
+        use super::work::yield_unit;
+
+        let board = &view.project().board;
+        let mut any_tie_def = false;
+        for definition in board.definitions.values() {
+            yield_unit().await;
+            if !definition.net_ties.is_empty() {
+                any_tie_def = true;
+                break;
+            }
+        }
+        if !any_tie_def {
+            return Self::default();
+        }
+        let layers: Vec<_> =
+            view.layers().into_iter().filter(|layer| layer.purpose == super::setup::LayerPurpose::Copper).map(|layer| layer.id).collect();
+        let mut ties = Self::default();
+        let mut next_group = 0;
+        for footprint in board.footprints() {
+            yield_unit().await;
+            let Some(definition) = board.definition_for(footprint).filter(|definition| !definition.net_ties.is_empty()) else { continue };
+            let Some(placed) = view.resolve_footprint_with_accepted(footprint, accepted) else { continue };
+            for group in &definition.net_ties {
+                yield_unit().await;
+                if connectivity::check_tie(&placed, group, &layers).is_err() {
+                    continue;
+                }
+                let pads = ties.pads.entry(placed.id.clone()).or_default();
+                let mut member_nets = BTreeSet::new();
+                for pad in &placed.pads {
+                    yield_unit().await;
+                    if group.pads.contains(&pad.number) {
+                        pads.insert(pad.number.clone(), (next_group, pad.net_membership));
+                        member_nets.extend(pad.net_membership);
+                    }
+                }
+                let member_nets: Vec<_> = member_nets.into_iter().collect();
+                for (index, path) in placed.user_graphics.iter().enumerate() {
+                    yield_unit().await;
+                    let is_bridge = matches!(&path.copper_owner, Some(super::user_artwork::CopperOwner::NetTie { id }) if *id == group.id);
+                    if is_bridge {
+                        ties.bridges.push(PlacedBridge {
+                            name: format!("{}:net-tie:{}:{}", placed.id, group.id, index + 1),
+                            group: next_group,
+                            member_nets: member_nets.clone(),
+                            layer: path.layer,
+                            points: path.points.clone(),
+                        });
+                    }
+                }
+                next_group += 1;
+            }
+        }
+        ties
+    }
+
     /// Resolve an exact placed pad, for callers that have already established an actual
     /// same-layer copper contact with the other endpoint.
     pub(super) fn member(&self, pad: &(String, String)) -> Option<(usize, usize)> {
