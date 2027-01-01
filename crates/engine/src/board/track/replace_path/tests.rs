@@ -469,3 +469,31 @@ fn circular_path_replacement_preserves_vias_and_arc_contacts() {
         assert_eq!(before, encode_documents(s.snapshot().unwrap()).unwrap());
     }
 }
+
+/// Curved pieces become circular tracks, which do not count against the limit of straight ones: on
+/// a board with every straight track it can hold, one is replaced by a straight and two arcs, and
+/// not by two straights and an arc.
+#[test]
+fn curved_pieces_do_not_count_as_straight_tracks() {
+    let (s, middle, a, b) = detoured();
+    let project = s.project().unwrap();
+    let mut full = view(&s).tracks().to_vec();
+    let spare = full[0].clone();
+    full.extend((full.len()..MAX_TRACKS).map(|id| Track { id: Uuid::from_u128(id as u128 + 1), ..spare.clone() }));
+    full.sort_by_key(|track| track.id);
+    let along = |x_nm| Point { x_nm: a.x_nm + (b.x_nm - a.x_nm).signum() * x_nm, y_nm: a.y_nm };
+    let points = [a, along(1_000_000), along(2_000_000), b];
+    let arc = |segment: usize| json!({"segment":segment,"center":along(segment as i64 * 1_000_000 + 500_000),"direction":"clockwise"});
+    for (arcs, fits) in [(json!([arc(0), arc(1)]), true), (json!([arc(0)]), false)] {
+        let mut tracks = full.clone();
+        let params = json!({"tracks":[middle],"points":points,"arcs":arcs});
+        let replaced = replace_run(project, &mut tracks, &params, true, &mut BTreeSet::new());
+        if fits {
+            assert_eq!(replaced.unwrap().arcs.len(), 2);
+            assert_eq!(tracks.len(), MAX_TRACKS);
+        } else {
+            assert!(replaced.err().unwrap().to_string().contains("tracks"), "one straight too many");
+            assert_eq!(tracks.len(), MAX_TRACKS, "a refusal changes nothing");
+        }
+    }
+}

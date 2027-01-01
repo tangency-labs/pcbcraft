@@ -221,6 +221,12 @@ fn the_request_follows_the_group_and_the_options() {
             "add_length_nm": MOST_ADDED_NM, "at_most": true})
     );
     assert!(request(&copper, None, (5_000., "left", 0), Options::default(), None, (board, 7), true).is_none(), "too close to raise a bump");
+    // Chosen heights come first: the smallest also right on the track, the largest also above 20 mm.
+    let low = Options { min_height_nm: Some(300_000), ..Options::default() };
+    assert_eq!(request(&copper, None, (5_000., "left", 0), low, None, (board, 7), true).unwrap()["amplitude_max_nm"], json!(300_000));
+    let high = Options { max_height_nm: Some(30_000_000), ..Options::default() };
+    let high = request(&copper, Some(&member), (0., "left", 0), high, Some(group), (board, 7), true).unwrap();
+    assert_eq!(high["amplitude_max_nm"], json!(30_000_000));
 }
 
 /// The label gives the net, its length before and after and what is left to the group's target,

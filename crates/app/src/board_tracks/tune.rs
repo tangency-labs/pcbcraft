@@ -144,6 +144,8 @@ pub(crate) struct TuneTool {
     selected: Vec<Uuid>,
     /// The tool's key asks to pick the track under the pointer.
     pub(super) pick: bool,
+    /// Where that key was pressed, from the middle of the canvas, which can have moved since.
+    pub(super) aimed: Option<Vec2>,
     /// The track under the pointer while there is no target, and what a click on it would pick.
     hover: Option<(ViewInput, Uuid, Result<Target, String>)>,
     /// Why the track that was last picked cannot be tuned, while the pointer is on it, or why the
@@ -207,6 +209,7 @@ impl TuneTool {
         self.target = None;
         self.selected.clear();
         self.pick = false;
+        self.aimed = None;
         self.hover = None;
         self.off = None;
         self.choice = 0;
@@ -297,7 +300,7 @@ impl TuneTool {
     /// shown meander, with its label, and stop awaiting it. Does nothing without a target.
     fn adopt(&mut self, params: Value, report: &Value) {
         let Some(target) = &self.target else { return };
-        let (command, _) = command_for(&target.copper, true);
+        let (command, _) = command_for(&target.copper);
         let report = &report[if command == TUNE_PAIR_LENGTH { "tune_pair_length" } else { "tune_track_length" }];
         let paths: Vec<Vec<Point>> = match &target.copper {
             Copper::Track(_) => vec![drawn_path(report)],
@@ -609,7 +612,7 @@ fn pair_target(
 /// is the group's target and the command finds a height within the options' limits that fits
 /// (`layout: "fit"`) at `near_nm` along the track, or as close to it as there is room. Without one, the pointer's distance is the
 /// height, within the same limits, and the meander adds as much as the segment holds at it: `None`
-/// while the pointer is closer than one height step.
+/// while the pointer is closer than one height step and no smallest height is chosen.
 pub(crate) fn request(
     target_copper: &Value,
     member: Option<&Value>,
@@ -621,9 +624,10 @@ pub(crate) fn request(
 ) -> Option<Value> {
     let limit = options.max_height_nm.unwrap_or(i64::MAX);
     let height = if group.is_some() && member.is_some() {
-        limit.min(FIT_LIMIT_NM.max(options.min_height_nm.unwrap_or(0)))
+        options.max_height_nm.unwrap_or(FIT_LIMIT_NM.max(options.min_height_nm.unwrap_or(0)))
     } else {
-        height_nm(offset_nm)?.max(options.min_height_nm.unwrap_or(0)).min(limit)
+        // With a smallest height of its own, a pointer on the track asks for that one.
+        height_nm(offset_nm).or(options.min_height_nm)?.max(options.min_height_nm.unwrap_or(0)).min(limit)
     };
     let mut params = target_copper.clone();
     params["board"] = json!(board);
@@ -675,14 +679,12 @@ fn drawn_path(report: &Value) -> Vec<Point> {
     path
 }
 
-/// The command and the copper part of its parameters for `copper`, with half-circle bumps when
-/// `round` and 45-degree corners otherwise.
-fn command_for(copper: &Copper, round: bool) -> (&'static str, Value) {
-    let corners = if round { "round" } else { "chamfer" };
+/// The command and the copper part of its parameters for `copper`, with half-circle bumps.
+fn command_for(copper: &Copper) -> (&'static str, Value) {
     match copper {
-        Copper::Track(track) => (TUNE_TRACK_LENGTH, json!({"track": track.id, "corners": corners})),
+        Copper::Track(track) => (TUNE_TRACK_LENGTH, json!({"track": track.id, "corners": "round"})),
         Copper::Pair { pair, positive, negative } => {
-            (TUNE_PAIR_LENGTH, json!({"pair": pair, "positive_track": positive.id, "negative_track": negative.id, "corners": corners}))
+            (TUNE_PAIR_LENGTH, json!({"pair": pair, "positive_track": positive.id, "negative_track": negative.id, "corners": "round"}))
         }
     }
 }
@@ -971,7 +973,7 @@ fn settle_click(state: &mut State, out: &mut Interaction) {
     if let Some(params) = params.as_object_mut() {
         params.remove("dry_run");
     }
-    let (command, _) = command_for(&target.copper, true);
+    let (command, _) = command_for(&target.copper);
     out.command = Some(Command::new(target.source, command, params));
 }
 
@@ -1080,6 +1082,7 @@ pub(super) fn prepare_preview(
     let rect = response.rect;
     let mut click = std::mem::take(&mut state.tune.click);
     let pick = std::mem::take(&mut state.tune.pick);
+    let aimed = state.tune.aimed.take().map(|aimed| rect.center() + aimed);
     if state.preparation.committing() || state.tune.pending.is_some() {
         return;
     }
@@ -1087,7 +1090,7 @@ pub(super) fn prepare_preview(
     let pointer = menu_anchor(response).or_else(|| response.hover_pos()).filter(|point| rect.contains(*point));
     let tune = &mut state.tune;
     if tune.target.is_none() {
-        find_target((pointer, pick || click), (camera, rect), view, tune, (layer, source), connectivity);
+        find_target((aimed.or(pointer), pick || click), (camera, rect), view, tune, (layer, source), connectivity);
         click = false;
     }
     if tune.target.is_none() {
@@ -1117,8 +1120,7 @@ pub(super) fn prepare_preview(
     };
     let side = tune.side_for(offset, width_nm);
     let Some(target) = &tune.target else { return };
-    // A board with teardrops takes no arcs.
-    let (command, copper) = command_for(&target.copper, view.teardrops().is_empty());
+    let (command, copper) = command_for(&target.copper);
     let member = target.member.map(|member| json!(member));
     let group = tune.group().map(|group| group.id);
     let options = Options {

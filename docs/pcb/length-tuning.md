@@ -61,8 +61,9 @@ commands from the canvas.
   is a common rule of thumb against that, not a guarantee; check critical nets with a field
   solver or simulation. An explicit `spacing_nm` always wins.
 - `corners` is `chamfer` (default) for rectangular bumps with 45° corners, or `round` for bumps
-  that end in half circles; see [Geometry](#geometry). The canvas tool uses `round`, or `chamfer`
-  on a board with teardrops.
+  that end in half circles; see [Geometry](#geometry). The canvas tool uses `round`. A board with
+  saved teardrops takes no `round` bumps, and its canvas takes no tools until the teardrops are
+  removed, so there only the commands tune, with `chamfer`.
 - `chamfer_nm`, with `corners: "chamfer"` only, is the length of each 45° corner cut along the two legs it joins, from 1 nm to
   half of width plus spacing. Omitted, it is half.
 - `bump_pitch_nm` is the distance from one bump to the next along the segment. With it the bumps
