@@ -776,6 +776,71 @@ fn output_setup_generates_the_assembly_drawing_with_the_chosen_notes_layer() {
     assert!(h.query_by_label("Saved assembly drawing").is_some(), "the status bar names the saved PDF");
 }
 
+/// Save a two-page print set on the harness board through the revision-checked command: top
+/// copper and top silkscreen at 1:1, then bottom copper fitted and mirrored. With `missing`, the
+/// first page also names a layer the board does not have. Returns the print set ID.
+pub(super) fn save_print_set(h: &mut Harness<'_, PcbApp>, missing: Option<uuid::Uuid>) -> uuid::Uuid {
+    use pcbcraft_engine::board::setup::{LayerPurpose, Side};
+    let id = uuid::Uuid::from_u128(0x51);
+    let session = &mut h.state_mut().session;
+    let (board, layers) = {
+        let project = session.project().unwrap();
+        let target = project.board_target().unwrap();
+        (target.board, project.board_view(target).unwrap().layers())
+    };
+    let find = |purpose, side| layers.iter().find(|layer| layer.purpose == purpose && layer.side == Some(side)).unwrap().id;
+    let mut top = vec![find(LayerPurpose::Copper, Side::Front), find(LayerPurpose::Silkscreen, Side::Front)];
+    top.extend(missing);
+    let content = json!({"name":"Review","pages":[
+        {"id":"00000000-0000-4000-8000-0000000000a1","board":board,"mirrored":false,"paper":"a4","orientation":"landscape","presentation":{"mode":"colour","line_weight_nm":180000},"layers":top,"side":"top","scale":"1:1","title_block":{"title":"Top"}},
+        {"id":"00000000-0000-4000-8000-0000000000a2","board":board,"mirrored":true,"paper":"a4","orientation":"landscape","presentation":{"mode":"colour","line_weight_nm":180000},"layers":[find(LayerPurpose::Copper, Side::Back)],"side":"bottom","scale":"fit","title_block":{"title":"Bottom"}}
+    ]});
+    let revision = session.revision();
+    session.apply(pcbcraft_engine::SET_PRINT_SET, &json!({"print_set":id,"content":content,"expected_revision":revision})).unwrap();
+    h.run();
+    id
+}
+
+/// Output Setup lists the board's saved print sets and draws the chosen one through the same
+/// function as the `pcb.export_print_set` command MCP uses, handing the PDF to the export slot
+/// without editing the project. A page naming a missing layer keeps the form open, saves
+/// nothing and shows the engine's reason naming that layer.
+#[test]
+fn output_setup_generates_the_saved_print_set_pdf() {
+    use base64::Engine as _;
+    let mut h = board_harness();
+    assembly_drawing_board(&mut h, true);
+    let set = save_print_set(&mut h, None);
+    let reply = h.state_mut().session.execute(pcbcraft_engine::EXPORT_PRINT_SET, &json!({"print_set":set})).unwrap();
+    let expected = base64::engine::general_purpose::STANDARD.decode(reply["file"]["contents"].as_str().unwrap()).unwrap();
+    let before = pcbcraft_engine::persistence::encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+    click(&mut h, "Choose workspace");
+    click(&mut h, "PCB Layout");
+    click_tab(&mut h, "Manufacture");
+    click_ribbon(&mut h, "Configure fabrication outputs", "Fabrication", "Output Setup");
+    assert!(h.query_by_role_and_label(egui::Role::ComboBox, "Print set").is_some(), "the saved set is offered");
+    click(&mut h, "Generate print set PDF");
+    assert_eq!(h.state().message, None);
+    let (name, bytes) = h.state().fabrication_exports.captured_file.clone().expect("the PDF was handed to the save worker");
+    assert_eq!(name, reply["file"]["name"].as_str().unwrap());
+    assert_eq!(bytes, expected, "the editor draws the command's bytes");
+    assert!(matches!(h.state().dialog, Dialog::None), "a started save closes Output Setup like Generate ZIP");
+    assert_eq!(pcbcraft_engine::persistence::encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before, "generating edits nothing");
+    h.state_mut().fabrication_exports.complete_captured(Ok(crate::board_outputs::Outcome::Saved(name.into()))).unwrap();
+    h.run();
+    assert!(h.query_by_label("Saved print set PDF").is_some(), "the status bar names the saved PDF");
+
+    let missing = uuid::Uuid::from_u128(0xdead_beef);
+    save_print_set(&mut h, Some(missing));
+    h.state_mut().fabrication_exports.captured_file = None;
+    click_ribbon(&mut h, "Configure fabrication outputs", "Fabrication", "Output Setup");
+    click(&mut h, "Generate print set PDF");
+    assert!(h.state().fabrication_exports.captured_file.is_none());
+    assert!(matches!(h.state().dialog, Dialog::OutputSetup(_)));
+    let message = h.state().message.clone().unwrap_or_default();
+    assert!(message.contains(&missing.to_string()), "{message}");
+}
+
 /// The fabrication drawing in Output Setup is the PDF of `pcb.export_fabrication_drawing`.
 #[test]
 fn output_setup_generates_the_fabrication_drawing() {

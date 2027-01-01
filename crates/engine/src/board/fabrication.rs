@@ -39,6 +39,7 @@ mod opening_report;
 mod outline_view;
 mod plot;
 mod pours;
+mod print_pdf;
 mod run;
 mod test_netlist;
 mod via_schedule;
@@ -470,6 +471,16 @@ impl Gerber {
         attributes.clear(&mut self.body);
         if let Some(record) = &mut self.record {
             record.owner = plot::Owner::default();
+        }
+        drawn
+    }
+
+    /// Tag recorded plot items with their source board layer UUID for layer-specific consumers.
+    fn on_layer<T>(&mut self, layer: Uuid, draw: impl FnOnce(&mut Self) -> T) -> T {
+        let previous = self.record.as_mut().and_then(|record| record.layer.replace(layer));
+        let drawn = draw(self);
+        if let Some(record) = &mut self.record {
+            record.layer = previous;
         }
         drawn
     }
@@ -1065,27 +1076,29 @@ fn board_graphics(
     for drawing in view.drawings().into_iter().filter(|drawing| {
         layers.iter().any(|layer| layer.id == drawing.layer && layer.purpose == purpose && layer.side == side && selection.layer(layer.id))
     }) {
-        if drawing.text.is_some() {
-            if let Some(width) = drawing.stroke_nm {
-                for path in view.drawing_text_paths(&drawing) {
-                    gerber.stroke(&path, width, Some(ApertureFunction::Material));
+        gerber.on_layer(drawing.layer, |gerber| {
+            if drawing.text.is_some() {
+                if let Some(width) = drawing.stroke_nm {
+                    for path in view.drawing_text_paths(&drawing) {
+                        gerber.stroke(&path, width, Some(ApertureFunction::Material));
+                    }
+                }
+                return Ok(());
+            }
+            if drawing.code.is_some() {
+                for rect in view.drawing_code_ink(&drawing) {
+                    gerber.region(&rect.corners(), ApertureFunction::Material);
+                }
+                return Ok(());
+            }
+            if drawing.filled {
+                gerber.region(&drawing.points, ApertureFunction::Material);
+                if drawing.stroke_nm.is_none() {
+                    return Ok(());
                 }
             }
-            continue;
-        }
-        if drawing.code.is_some() {
-            for rect in view.drawing_code_ink(&drawing) {
-                gerber.region(&rect.corners(), ApertureFunction::Material);
-            }
-            continue;
-        }
-        if drawing.filled {
-            gerber.region(&drawing.points, ApertureFunction::Material);
-            if drawing.stroke_nm.is_none() {
-                continue;
-            }
-        }
-        gerber.stroke_drawing(drawing, ApertureFunction::Material)?;
+            gerber.stroke_drawing(drawing, ApertureFunction::Material)
+        })?;
     }
     Ok(())
 }
@@ -1108,16 +1121,18 @@ fn footprint_process_graphics(
         .map(|layer| layer.id)
         .collect();
     for graphic in graphics.iter().filter(|graphic| included.contains(&graphic.layer)) {
-        if !graphic.triangles.is_empty() {
-            gerber.region(&graphic.points, ApertureFunction::Material);
-        }
-        if graphic.stroke_nm > 0 {
-            let mut points = graphic.points.clone();
-            if graphic.closed && points.first() != points.last() {
-                points.extend(graphic.points.first().copied());
+        gerber.on_layer(graphic.layer, |gerber| {
+            if !graphic.triangles.is_empty() {
+                gerber.region(&graphic.points, ApertureFunction::Material);
             }
-            gerber.stroke(&points, graphic.stroke_nm, Some(ApertureFunction::Material));
-        }
+            if graphic.stroke_nm > 0 {
+                let mut points = graphic.points.clone();
+                if graphic.closed && points.first() != points.last() {
+                    points.extend(graphic.points.first().copied());
+                }
+                gerber.stroke(&points, graphic.stroke_nm, Some(ApertureFunction::Material));
+            }
+        });
     }
 }
 
@@ -2375,6 +2390,11 @@ impl Session {
     /// copper retry hint, except in a read-only session, which cannot run Pour copper: there the
     /// failure is refused here with its reason only.
     fn pour_missing_fill(&self, view: BoardView<'_>, selection: Selection<'_>) -> Result<(), CommandError> {
+        self.pour_missing_fill_or(view, selection, "No fabrication files were generated.")
+    }
+
+    /// [`Self::pour_missing_fill`], ending a refusal with `nothing`, what the command did not make.
+    fn pour_missing_fill_or(&self, view: BoardView<'_>, selection: Selection<'_>, nothing: &str) -> Result<(), CommandError> {
         // Only a read-only session pours here. An edit session (headless or the live editor) can
         // run Pour copper, which the editor does off its thread; pouring synchronously here would
         // block a live editor until the fill finished.
@@ -2393,7 +2413,7 @@ impl Session {
                 Err(message) => message,
             },
         };
-        Err(CommandError::Unavailable(format!("Copper zones could not be poured: {failure} No fabrication files were generated.")))
+        Err(CommandError::Unavailable(format!("Copper zones could not be poured: {failure} {nothing}")))
     }
 }
 

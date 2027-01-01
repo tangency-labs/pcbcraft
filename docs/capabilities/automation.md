@@ -37,8 +37,9 @@
   `--pin-map` it exits 0 when every mapped pair agrees, even if the exports differ elsewhere,
   1 when a mapped pair differs, and 2 for refused inputs.
 
-- `pcbcraft-cli check` runs ERC and DRC with exit statuses for CI and an optional JSON report, and
-  `pcbcraft-cli export` writes a saved output recipe's ZIP. Both leave the project unchanged. See
+- `pcbcraft-cli check` runs ERC and DRC with exit statuses for CI and an optional JSON report,
+  `pcbcraft-cli export` writes a saved output recipe's ZIP, and `pcbcraft-cli print-set` writes a
+  saved print set's PDF. They leave the project unchanged. See
   [checks and outputs from the command line](../automation/command-line-checks.md).
 
 ### Remaining scope

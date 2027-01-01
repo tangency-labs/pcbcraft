@@ -81,6 +81,8 @@ pub(super) enum Kind {
     Statistics,
     /// The schematic PDF from the File menu.
     Schematic,
+    /// One saved print set PDF from Output Setup.
+    PrintSet,
     /// The EasyEDA Pro schematic file from the File menu.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     EasyedaSchematic,
@@ -107,6 +109,7 @@ impl Kind {
             Self::FabricationDrawing => "fabrication drawing",
             Self::Statistics => "board statistics",
             Self::Schematic => "schematic PDF",
+            Self::PrintSet => "print set PDF",
             Self::EasyedaSchematic => "EasyEDA Pro schematic",
             Self::EasyedaBoard => "EasyEDA Pro board",
             Self::Step => "STEP assembly",
@@ -128,6 +131,7 @@ impl Kind {
             Self::FabricationDrawing => "fabrication drawing export",
             Self::Statistics => "board statistics export",
             Self::Schematic => "schematic PDF export",
+            Self::PrintSet => "print set PDF export",
             Self::EasyedaSchematic => "EasyEDA Pro schematic export",
             Self::EasyedaBoard => "EasyEDA Pro board export",
             Self::Step => "STEP export",
@@ -616,6 +620,7 @@ fn native(
         Kind::FabricationDrawing => ("Save fabrication drawing", "PDF document"),
         Kind::Statistics => ("Save board statistics", "Report file"),
         Kind::Schematic => ("Save schematic PDF", "PDF document"),
+        Kind::PrintSet => ("Save print set PDF", "PDF document"),
         Kind::EasyedaSchematic => ("Save EasyEDA Pro schematic", "EasyEDA Pro file"),
         Kind::EasyedaBoard => ("Save EasyEDA Pro board", "EasyEDA Pro file"),
         Kind::Step => ("Save STEP assembly", "STEP file"),

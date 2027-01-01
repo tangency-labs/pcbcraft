@@ -17115,6 +17115,28 @@
         "type": "object"
       }
     },
+    "pcb.export_print_set": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "board": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "print_set": {
+            "format": "uuid",
+            "not": {
+              "const": "00000000-0000-0000-0000-000000000000"
+            },
+            "type": "string"
+          }
+        },
+        "required": [
+          "print_set"
+        ],
+        "type": "object"
+      }
+    },
     "pcb.export_specctra_dsn": {
       "params": {
         "additionalProperties": false,
@@ -32966,6 +32988,240 @@
           "board",
           "expected_revision",
           "origin"
+        ],
+        "type": "object"
+      }
+    },
+    "pcb.set_print_set": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "content": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "name": {
+                    "maxLength": 80,
+                    "minLength": 1,
+                    "pattern": "^[^\\s\\u0000-\\u001f\\u007f-\\u009f](?:[^\\u0000-\\u001f\\u007f-\\u009f]*[^\\s\\u0000-\\u001f\\u007f-\\u009f])?(?![\\s\\S])",
+                    "type": "string"
+                  },
+                  "pages": {
+                    "items": {
+                      "additionalProperties": false,
+                      "properties": {
+                        "board": {
+                          "format": "uuid",
+                          "not": {
+                            "const": "00000000-0000-0000-0000-000000000000"
+                          },
+                          "type": "string"
+                        },
+                        "id": {
+                          "format": "uuid",
+                          "not": {
+                            "const": "00000000-0000-0000-0000-000000000000"
+                          },
+                          "type": "string"
+                        },
+                        "layers": {
+                          "items": {
+                            "format": "uuid",
+                            "not": {
+                              "const": "00000000-0000-0000-0000-000000000000"
+                            },
+                            "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(?![\\s\\S])",
+                            "type": "string"
+                          },
+                          "maxItems": 32,
+                          "minItems": 1,
+                          "type": "array",
+                          "uniqueItems": true
+                        },
+                        "mirrored": {
+                          "type": "boolean"
+                        },
+                        "orientation": {
+                          "enum": [
+                            "landscape",
+                            "portrait"
+                          ],
+                          "type": "string"
+                        },
+                        "paper": {
+                          "enum": [
+                            "a4",
+                            "a3",
+                            "letter",
+                            "tabloid"
+                          ],
+                          "type": "string"
+                        },
+                        "presentation": {
+                          "additionalProperties": false,
+                          "properties": {
+                            "line_weight_nm": {
+                              "maximum": 1000000,
+                              "minimum": 100000,
+                              "type": "integer"
+                            },
+                            "mode": {
+                              "enum": [
+                                "monochrome",
+                                "colour"
+                              ],
+                              "type": "string"
+                            }
+                          },
+                          "required": [
+                            "mode",
+                            "line_weight_nm"
+                          ],
+                          "type": "object"
+                        },
+                        "scale": {
+                          "pattern": "^(?:fit|[1-9][0-9]{0,2}:[1-9][0-9]{0,2})(?![\\s\\S])",
+                          "type": "string"
+                        },
+                        "side": {
+                          "enum": [
+                            "top",
+                            "bottom"
+                          ],
+                          "type": "string"
+                        },
+                        "title_block": {
+                          "additionalProperties": false,
+                          "properties": {
+                            "notes": {
+                              "oneOf": [
+                                {
+                                  "maxLength": 240,
+                                  "minLength": 1,
+                                  "pattern": "^[^\\s\\u0000-\\u001f\\u007f-\\u009f](?:[^\\u0000-\\u001f\\u007f-\\u009f]*[^\\s\\u0000-\\u001f\\u007f-\\u009f])?(?![\\s\\S])",
+                                  "type": "string"
+                                },
+                                {
+                                  "additionalProperties": false,
+                                  "properties": {
+                                    "property": {
+                                      "maxLength": 80,
+                                      "minLength": 1,
+                                      "pattern": "^[^\\s\\u0000-\\u001f\\u007f-\\u009f](?:[^\\u0000-\\u001f\\u007f-\\u009f]*[^\\s\\u0000-\\u001f\\u007f-\\u009f])?(?![\\s\\S])",
+                                      "type": "string"
+                                    }
+                                  },
+                                  "required": [
+                                    "property"
+                                  ],
+                                  "type": "object"
+                                }
+                              ]
+                            },
+                            "revision": {
+                              "oneOf": [
+                                {
+                                  "maxLength": 32,
+                                  "minLength": 1,
+                                  "pattern": "^[^\\s\\u0000-\\u001f\\u007f-\\u009f](?:[^\\u0000-\\u001f\\u007f-\\u009f]*[^\\s\\u0000-\\u001f\\u007f-\\u009f])?(?![\\s\\S])",
+                                  "type": "string"
+                                },
+                                {
+                                  "additionalProperties": false,
+                                  "properties": {
+                                    "property": {
+                                      "maxLength": 80,
+                                      "minLength": 1,
+                                      "pattern": "^[^\\s\\u0000-\\u001f\\u007f-\\u009f](?:[^\\u0000-\\u001f\\u007f-\\u009f]*[^\\s\\u0000-\\u001f\\u007f-\\u009f])?(?![\\s\\S])",
+                                      "type": "string"
+                                    }
+                                  },
+                                  "required": [
+                                    "property"
+                                  ],
+                                  "type": "object"
+                                }
+                              ]
+                            },
+                            "title": {
+                              "oneOf": [
+                                {
+                                  "maxLength": 80,
+                                  "minLength": 1,
+                                  "pattern": "^[^\\s\\u0000-\\u001f\\u007f-\\u009f](?:[^\\u0000-\\u001f\\u007f-\\u009f]*[^\\s\\u0000-\\u001f\\u007f-\\u009f])?(?![\\s\\S])",
+                                  "type": "string"
+                                },
+                                {
+                                  "additionalProperties": false,
+                                  "properties": {
+                                    "property": {
+                                      "maxLength": 80,
+                                      "minLength": 1,
+                                      "pattern": "^[^\\s\\u0000-\\u001f\\u007f-\\u009f](?:[^\\u0000-\\u001f\\u007f-\\u009f]*[^\\s\\u0000-\\u001f\\u007f-\\u009f])?(?![\\s\\S])",
+                                      "type": "string"
+                                    }
+                                  },
+                                  "required": [
+                                    "property"
+                                  ],
+                                  "type": "object"
+                                }
+                              ]
+                            }
+                          },
+                          "required": [
+                            "title"
+                          ],
+                          "type": "object"
+                        }
+                      },
+                      "required": [
+                        "id",
+                        "board",
+                        "paper",
+                        "orientation",
+                        "mirrored",
+                        "presentation",
+                        "layers",
+                        "side",
+                        "scale",
+                        "title_block"
+                      ],
+                      "type": "object"
+                    },
+                    "maxItems": 32,
+                    "minItems": 1,
+                    "type": "array"
+                  }
+                },
+                "required": [
+                  "name",
+                  "pages"
+                ],
+                "type": "object"
+              }
+            ]
+          },
+          "expected_revision": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "print_set": {
+            "format": "uuid",
+            "not": {
+              "const": "00000000-0000-0000-0000-000000000000"
+            },
+            "type": "string"
+          }
+        },
+        "required": [
+          "expected_revision",
+          "print_set",
+          "content"
         ],
         "type": "object"
       }

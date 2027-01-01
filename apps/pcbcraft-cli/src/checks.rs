@@ -1,6 +1,7 @@
-//! `pcbcraft-cli check` and `pcbcraft-cli export`: the electrical and design rules checks and a
-//! saved output recipe, for scripts and continuous integration. Both open the project as a
-//! preview, without a lock, and run the read-only commands MCP runs, so the results are the same.
+//! `pcbcraft-cli check`, `pcbcraft-cli export` and `pcbcraft-cli print-set`: the electrical and
+//! design rules checks, a saved output recipe and a saved print set, for scripts and continuous
+//! integration. Each opens the project as a preview, without a lock, and runs the read-only
+//! commands MCP runs, so the results are the same.
 
 use std::{
     collections::HashMap,
@@ -224,6 +225,20 @@ pub fn export(project: &Path, recipe: &OsStr, output: &Path) -> Result<(), Strin
     emit(io::stdout().lock(), &format!("Files of recipe {name} written to {}\n", output.display()))
 }
 
+/// Write one saved print set to a new PDF, the document `pcb.export_print_set` returns and the
+/// editor saves. In this read-only session a copper zone fill is poured in memory first; a page
+/// that names a layer the board does not have is refused with the layer's ID.
+pub fn print_set(project: &Path, wanted: &OsStr, output: &Path) -> Result<(), String> {
+    let (session, folder) = open(&crate::resolve_folder_input(project)?)?;
+    let destination = NewOutput::bind(output, folder.as_ref(), "print set output")?;
+    let sets = session.project().ok_or("no project is open")?.print_sets();
+    let (id, name) = find_saved(sets.iter().map(|set| (set.id.to_string(), set.content.name.clone())).collect(), wanted, "print set")?;
+    let printed = session.print_set_document(&json!({"print_set": id})).map_err(|error| error.to_string())?;
+    destination.write(&printed.bytes)?;
+    let pages = counted(printed.pages.len(), "page");
+    emit(io::stdout().lock(), &format!("Print set {name} ({pages}) written to {}\n", output.display()))
+}
+
 /// Write the project's board as an EasyEDA Pro `.epru` row database to a new `.epru` file and
 /// list what the file leaves out. Another extension is refused before anything is read.
 /// The shared `pcb.export_easyeda_pro` command runs in a read-only session;
@@ -260,9 +275,16 @@ fn open(path: &Path) -> Result<(Session, Option<PreviewFolder>), String> {
 /// The ID and name of the saved recipe called `wanted`, by ID or exact name. An unknown name, or
 /// one that several recipes share, is refused with the names and IDs to choose from.
 fn find_recipe(project: &Project, wanted: &OsStr) -> Result<(String, String), String> {
-    let saved = project.output_recipes().iter().map(|recipe| (recipe.id.to_string(), recipe.content.name.clone())).collect::<Vec<_>>();
+    let saved = project.output_recipes().iter().map(|recipe| (recipe.id.to_string(), recipe.content.name.clone())).collect();
+    find_saved(saved, wanted, "output recipe")
+}
+
+/// The ID and name among `saved` IDs and names, each a `noun`, called `wanted` by ID or exact
+/// name. An unknown name, or one that several share, is refused with the names and IDs to
+/// choose from.
+fn find_saved(saved: Vec<(String, String)>, wanted: &OsStr, noun: &str) -> Result<(String, String), String> {
     if saved.is_empty() {
-        return Err("the project has no saved output recipes".into());
+        return Err(format!("the project has no saved {noun}s"));
     }
     if let Some(found) = saved.iter().find(|(id, _)| wanted.eq_ignore_ascii_case(id)) {
         return Ok(found.clone());
@@ -272,8 +294,8 @@ fn find_recipe(project: &Project, wanted: &OsStr) -> Result<(String, String), St
         return Ok(found.clone());
     }
     let (problem, choices) = match named.is_empty() {
-        true => ("no saved output recipe is named", saved.iter().collect()),
-        false => ("several saved output recipes are named", named),
+        true => (format!("no saved {noun} is named"), saved.iter().collect()),
+        false => (format!("several saved {noun}s are named"), named),
     };
     let choices = choices.iter().map(|(id, name)| format!("{name} ({id})")).collect::<Vec<_>>().join(", ");
     Err(format!("{problem} {}; choose one of: {choices}", wanted.to_string_lossy()))

@@ -44,13 +44,13 @@ const MAX_RECIPE_LAYERS: usize = 128;
 const MAX_RECIPE_NAME: usize = 80;
 const MAX_FILE_STEM: usize = 48;
 /// Trimmed, nonempty recipe name without C0/C1 control characters.
-pub(super) const RECIPE_NAME_PATTERN: &str =
+pub(crate) const RECIPE_NAME_PATTERN: &str =
     "^[^\\s\\u0000-\\u001f\\u007f-\\u009f](?:[^\\u0000-\\u001f\\u007f-\\u009f]*[^\\s\\u0000-\\u001f\\u007f-\\u009f])?(?![\\s\\S])";
 /// Lowercase ASCII file stem with interior hyphens only.
 const FILE_STEM_PATTERN: &str = "^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?![\\s\\S])";
 /// Lowercase hyphenated layer UUID, the spelling the engine writes. One spelling per layer lets
 /// the published `uniqueItems` refuse the same duplicates as the decoded runtime check.
-const LAYER_ID_PATTERN: &str = "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(?![\\s\\S])";
+pub(crate) const LAYER_ID_PATTERN: &str = "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(?![\\s\\S])";
 
 /// The desired output units, not the units of authored board coordinates.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -115,7 +115,7 @@ pub struct Content {
 
 /// A record that must be a keyed object, never the positional sequence a derived struct also reads.
 /// The key stream still reaches Serde's missing, duplicate and unknown field checks.
-pub(super) struct Keyed<T>(pub(super) T);
+pub(crate) struct Keyed<T>(pub(crate) T);
 
 impl<'de, T: Deserialize<'de>> Deserialize<'de> for Keyed<T> {
     /// Refuse arrays and other non-map shapes before decoding the typed record.
@@ -139,7 +139,7 @@ impl<'de, T: Deserialize<'de>> Deserialize<'de> for Keyed<T> {
 }
 
 /// Decode one required record from its keyed object form.
-fn keyed<'de, D: de::Deserializer<'de>, T: Deserialize<'de>>(deserializer: D) -> Result<T, D::Error> {
+pub(crate) fn keyed<'de, D: de::Deserializer<'de>, T: Deserialize<'de>>(deserializer: D) -> Result<T, D::Error> {
     Keyed::deserialize(deserializer).map(|Keyed(value)| value)
 }
 
@@ -165,7 +165,7 @@ pub(crate) fn stored_recipes<'de, D: de::Deserializer<'de>>(deserializer: D) -> 
 }
 
 /// Leading or trailing characters rejected by both runtime validation and ECMA-262 `\s`.
-pub(super) fn is_edge_whitespace(ch: char) -> bool {
+pub(crate) fn is_edge_whitespace(ch: char) -> bool {
     ch.is_whitespace() || ch == '\u{feff}'
 }
 

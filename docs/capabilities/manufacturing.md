@@ -41,6 +41,10 @@
 - [**DXF export**](../manufacturing/dxf-export.md) from PCB Layout's **Manufacture** tab and through
   `pcb.export_dxf`: the Board Outline, copper, mask, silkscreen, courtyard and drawing layers and the
   holes as DXF layers for mechanical CAD, in millimeters or inches, with exact arcs.
+- **Print sets** saved with the project through [`pcb.set_print_set`](../manufacturing/print-sets.md)
+  and drawn from **Output Setup**, command search, `pcb.export_print_set` and `pcbcraft-cli print-set`: one vector PDF with a
+  page per entry, each with its own board layers, top view or mirrored bottom view, explicit
+  `drawing:board` ratio or fit, and title block. The same project gives the same bytes.
 - [`pcb.check_fabrication_connectivity`](../manufacturing/fabrication-mcp.md#check-connectivity-against-the-schematic)
   reads a fabrication package's copper plots, board profile and drill files and compares the
   pads they connect with the board's accepted nets. It reports opens, shorts and pads missing

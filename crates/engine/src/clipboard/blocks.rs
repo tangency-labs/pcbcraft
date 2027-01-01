@@ -230,6 +230,7 @@ fn block_scope(fragment: &mut Fragment) -> Result<(), CommandError> {
     project.assembly_profiles = Arc::default();
     project.lifecycle = Arc::default();
     project.output_recipes = Arc::default();
+    project.print_sets = Arc::default();
     project.assembly_variants = Arc::default();
     project.model_storage = Arc::default();
     project.simulation_setups = Arc::default();
@@ -336,6 +337,7 @@ impl BlockDocument {
             return Err(invalid("graphical buses and bus entries require a containing sheet symbol"));
         }
         if !root.output_recipes.is_empty()
+            || !root.print_sets.is_empty()
             || !root.assembly_profiles.is_empty()
             || !root.assembly_variants.is_empty()
             || !root.design_rules().is_empty()

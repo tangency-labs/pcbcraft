@@ -1,8 +1,8 @@
 //! PCBCraft without a window. `pcbcraft-cli mcp` serves MCP on stdin and stdout (including
 //! headless 3D board snapshots via `pcb.render_snapshot` and STEP assemblies via
 //! `pcb.export_step`); `pcbcraft-cli snapshot` writes a PNG of a named 3D view;
-//! `pcbcraft-cli export-step` writes the board assembly as STEP; `pcbcraft-cli check` and
-//! `export` run the checks and a saved output recipe.
+//! `pcbcraft-cli export-step` writes the board assembly as STEP; `pcbcraft-cli check`, `export`
+//! and `print-set` run the checks, a saved output recipe and a saved print set.
 
 use std::{
     ffi::{OsStr, OsString},
@@ -141,6 +141,10 @@ const USAGE: &str = "Usage: pcbcraft-cli mcp [--read-only] [--project FILE_OR_FO
        pcbcraft-cli export PROJECT RECIPE OUTPUT.zip
                         Write the files of a saved output recipe, named by its name or ID, to a new
                         ZIP. Copper zones are poured in memory first. The project is never changed.
+       pcbcraft-cli print-set PROJECT PRINT_SET OUTPUT.pdf
+                        Write a saved print set, named by its name or ID, to a new vector PDF with
+                        one page per entry. Copper zones are poured in memory first. The project
+                        is never changed.
        pcbcraft-cli merge BASE OURS THEIRS OUTPUT [--ours|--theirs]
                         Merge two edited copies of a project from the version both started with, and
                         write the result to OUTPUT, a new folder or .pc package. The inputs are
@@ -237,6 +241,7 @@ pub fn run(args: Vec<OsString>) -> ExitCode {
         }
         [command, project, output] if command == "export-easyeda" => checks::export_easyeda(Path::new(project), Path::new(output)),
         [command, project, recipe, output] if command == "export" => checks::export(Path::new(project), recipe, Path::new(output)),
+        [command, project, print_set, output] if command == "print-set" => checks::print_set(Path::new(project), print_set, Path::new(output)),
         [command, base, ours, theirs, output, options @ ..] if command == "merge" => {
             let Some(prefer) = merge::preference(options) else {
                 return usage_error();

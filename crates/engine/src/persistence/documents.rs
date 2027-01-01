@@ -129,6 +129,9 @@ pub(crate) const DIRECTIVES_PROJECT_FORMAT: &str = "pcbcraft-project/89";
 /// is carried, so earlier readers report a newer file instead of silently dropping those bytes on
 /// save, and projects without substitution-only embedded assets keep their header.
 pub const VARIANT_MODEL_STORAGE_PROJECT_FORMAT: &str = "pcbcraft-project/90";
+/// Project/90 with every one of its records optional, substitution-only embedded models included,
+/// plus saved board print sets.
+pub const PRINT_SET_PROJECT_FORMAT: &str = "pcbcraft-project/91";
 /// Formats after project/79. They own the `comments` folder only when their `comments` field is true.
 pub(crate) const COMMENT_FLAG_FORMATS: &[&str] = &[
     DECOUPLING_PROJECT_FORMAT,
@@ -142,6 +145,7 @@ pub(crate) const COMMENT_FLAG_FORMATS: &[&str] = &[
     BOM_PARTS_PROJECT_FORMAT,
     DIRECTIVES_PROJECT_FORMAT,
     VARIANT_MODEL_STORAGE_PROJECT_FORMAT,
+    PRINT_SET_PROJECT_FORMAT,
 ];
 /// Project-relative file owned by an entry point with authored Simulation settings.
 pub const SIMULATION_SETUP_PATH: &str = "simulation.json";
@@ -531,12 +535,13 @@ pub fn project_owns_variants(entry: &[u8]) -> bool {
                     | BOM_PARTS_PROJECT_FORMAT
                     | DIRECTIVES_PROJECT_FORMAT
                     | VARIANT_MODEL_STORAGE_PROJECT_FORMAT
+                    | PRINT_SET_PROJECT_FORMAT
             ) && header.assembly_variants.is_some())
     })
 }
 
 /// Whether a project of `format` claims the Simulation setup document through its
-/// `simulation_setup` field, true when present: `/75`, `/76` and `/78` to `/90`. `/74` claims it without
+/// `simulation_setup` field, true when present: `/75`, `/76` and `/78` to `/91`. `/74` claims it without
 /// the field, and other formats cannot hold a setup.
 pub(crate) fn simulation_setup_flagged(format: &str) -> bool {
     matches!(
@@ -556,11 +561,12 @@ pub(crate) fn simulation_setup_flagged(format: &str) -> bool {
             | BOM_PARTS_PROJECT_FORMAT
             | DIRECTIVES_PROJECT_FORMAT
             | VARIANT_MODEL_STORAGE_PROJECT_FORMAT
+            | PRINT_SET_PROJECT_FORMAT
     )
 }
 
 /// Whether this entry point claims the Simulation setup member of its folder or archive:
-/// `pcbcraft-project/74` always does, and `/75`, `/76` and `/78` to `/90` do when their
+/// `pcbcraft-project/74` always does, and `/75`, `/76` and `/78` to `/91` do when their
 /// `simulation_setup` field is true.
 pub fn project_owns_simulation_setup(entry: &[u8]) -> bool {
     #[derive(Deserialize)]
@@ -575,7 +581,7 @@ pub fn project_owns_simulation_setup(entry: &[u8]) -> bool {
 }
 
 /// Whether this entry point owns the top-level `comments` folder: `pcbcraft-project/79` always
-/// does, and `/80` to `/90` do when their `comments` field is true. In other projects that folder
+/// does, and `/80` to `/91` do when their `comments` field is true. In other projects that folder
 /// belongs to the user.
 pub fn project_owns_comments(entry: &[u8]) -> bool {
     #[derive(Deserialize)]
@@ -611,6 +617,7 @@ struct EnvelopeNeeds {
     class_thermal: bool,
     alternates: bool,
     page_references: bool,
+    print_sets: bool,
     comments: bool,
     class_hole_limits: bool,
     decoupling: bool,
@@ -633,7 +640,9 @@ struct EnvelopeNeeds {
 
 /// Select the oldest current envelope that represents all authored data.
 fn project_write_format_for(needs: &EnvelopeNeeds) -> &'static str {
-    if needs.variant_model_storage {
+    if needs.print_sets {
+        PRINT_SET_PROJECT_FORMAT
+    } else if needs.variant_model_storage {
         VARIANT_MODEL_STORAGE_PROJECT_FORMAT
     } else if needs.schematic_directives {
         DIRECTIVES_PROJECT_FORMAT
@@ -712,6 +721,7 @@ fn project_write_format(project: &Project) -> &'static str {
         class_hole_limits: project.net_classes.has_hole_limits(),
         alternates: project.components.values().any(|part| !part.alternates.is_empty()),
         page_references: project.page_reference_settings.is_some(),
+        print_sets: !project.print_sets.is_empty(),
         comments: project.owns_comments,
         decoupling: !project.decoupling.is_empty(),
         rating_rules: !project.rating_rules.is_empty(),
@@ -802,7 +812,7 @@ struct ProjectDocument {
     net_classes: Option<crate::net_classes::Catalog>,
     #[serde(default, deserialize_with = "present")]
     design_rules: Option<crate::design_rules::Record>,
-    /// Project/89, which requires it, and project/90: schematic routing directives.
+    /// Project/89, which requires it, and project/90–/91: schematic routing directives.
     #[serde(default, deserialize_with = "present")]
     schematic_directives: Option<Vec<crate::directives::Directive>>,
     #[serde(default, deserialize_with = "present")]
@@ -848,6 +858,9 @@ struct ProjectDocument {
     /// Project/75 and later: true when the Simulation setup document exists, otherwise omitted.
     #[serde(default, deserialize_with = "present")]
     simulation_setup: Option<bool>,
+    /// Project/91 only, which requires a nonempty list: saved print sets.
+    #[serde(default, deserialize_with = "crate::board::print_set::stored_print_sets")]
+    print_sets: Option<Vec<crate::board::print_set::PrintSet>>,
     sheets: Vec<SheetReference>,
     components: Vec<ComponentRecord<'static>>,
 }
@@ -960,7 +973,8 @@ impl ProjectDocument {
             | PANEL_PROJECT_FORMAT
             | BOM_PARTS_PROJECT_FORMAT
             | DIRECTIVES_PROJECT_FORMAT
-            | VARIANT_MODEL_STORAGE_PROJECT_FORMAT => PIN_FUNCTION_LOCK_PROJECT_FORMAT,
+            | VARIANT_MODEL_STORAGE_PROJECT_FORMAT
+            | PRINT_SET_PROJECT_FORMAT => PIN_FUNCTION_LOCK_PROJECT_FORMAT,
             OUTPUT_RECIPE_PROJECT_FORMAT => ASSEMBLY_PROFILE_PROJECT_FORMAT,
             RECIPE_LOCK_PROJECT_FORMAT => DESIGNATOR_LOCK_PROJECT_FORMAT,
             RECIPE_PIN_FUNCTION_PROJECT_FORMAT => PIN_FUNCTION_LOCK_PROJECT_FORMAT,
@@ -1305,6 +1319,7 @@ fn decode_comments(documents: &Documents, owned: bool) -> Result<crate::review_c
 /// Project/88 makes panel recipes optional too and requires BOM-only parts on at least one component.
 /// Project/89 makes BOM-only parts optional too and requires schematic routing directives.
 /// Project/90 makes directives optional too and carries embedded model assets pinned only by assembly variants.
+/// Project/91 makes substitution-only embedded models optional too and requires print sets and a board; matching groups stay in the board document.
 /// They own the comment documents only when their `comments` field is true;
 /// false is refused, and so is the field in project/79 and earlier.
 /// Board format 24 requires explicit via intent and accepts optional extended stack fields
@@ -1377,11 +1392,16 @@ pub(crate) fn decode_documents_with_relation_policy(documents: &Documents, read_
     // Project/89 makes BOM-only parts optional too and requires schematic routing directives.
     // Project/90 makes directives optional too and adopts embedded model assets pinned only by
     // assembly-variant substitutions, which is checked once the parts are loaded.
+    // Project/91 makes substitution-only embedded models optional too and requires `print_sets` and
+    // a registered board; matching groups stay in the board document.
+    let print_set_format = project.format == PRINT_SET_PROJECT_FORMAT;
     let variant_model_storage_format = project.format == VARIANT_MODEL_STORAGE_PROJECT_FORMAT;
+    let optional_variant_model_storage = print_set_format;
     let directives_format = project.format == DIRECTIVES_PROJECT_FORMAT;
-    let optional_bom_parts = directives_format || variant_model_storage_format;
+    let optional_directives = variant_model_storage_format || optional_variant_model_storage;
+    let optional_bom_parts = directives_format || optional_directives;
     let directives = match (optional_bom_parts, project.schematic_directives.take()) {
-        (true, None) if variant_model_storage_format => Vec::new(),
+        (true, None) if optional_directives => Vec::new(),
         (true, Some(list)) if !list.is_empty() => list,
         (true, Some(_)) => return Err(format!("{ENTRY_POINT}: schematic_directives must hold at least one directive.")),
         (false, None) => Vec::new(),
@@ -1391,7 +1411,7 @@ pub(crate) fn decode_documents_with_relation_policy(documents: &Documents, read_
     match (bom_parts_format, project.components.iter().any(|part| part.bom_parts.is_some())) {
         (false, true) if !optional_bom_parts => {
             return Err(format!(
-                "{ENTRY_POINT}: BOM-only parts require {BOM_PARTS_PROJECT_FORMAT}, {DIRECTIVES_PROJECT_FORMAT} or {VARIANT_MODEL_STORAGE_PROJECT_FORMAT}."
+                "{ENTRY_POINT}: BOM-only parts require {BOM_PARTS_PROJECT_FORMAT}, {DIRECTIVES_PROJECT_FORMAT}, {VARIANT_MODEL_STORAGE_PROJECT_FORMAT} or {PRINT_SET_PROJECT_FORMAT}."
             ));
         }
         (true, false) => return Err(format!("{ENTRY_POINT}: {BOM_PARTS_PROJECT_FORMAT} holds BOM-only parts, and that format requires them.")),
@@ -1462,6 +1482,12 @@ pub(crate) fn decode_documents_with_relation_policy(documents: &Documents, read_
         (true, None) if !page_reference_format => None,
         (required, _) => check_project_field(&project.format, "page_references", required, !required).map(|()| None)?,
     };
+    let mut print_sets = match (print_set_format, project.print_sets.take()) {
+        (true, Some(sets)) if !sets.is_empty() => sets,
+        (false, None) => Vec::new(),
+        (true, _) => return Err(format!("{ENTRY_POINT}: {PRINT_SET_PROJECT_FORMAT} requires a nonempty print_sets list.")),
+        (false, Some(_)) => return Err(format!("{ENTRY_POINT}: print_sets require {PRINT_SET_PROJECT_FORMAT}.")),
+    };
     let class_thermal_format = project.format == CLASS_THERMAL_PROJECT_FORMAT;
     let alternates_format = project.format == ALTERNATES_PROJECT_FORMAT;
     let variable_format = open_format || alternates_format || class_thermal_format || project.format == VARIABLE_NET_PROJECT_FORMAT;
@@ -1482,7 +1508,8 @@ pub(crate) fn decode_documents_with_relation_policy(documents: &Documents, read_
             | PANEL_PROJECT_FORMAT
             | BOM_PARTS_PROJECT_FORMAT
             | DIRECTIVES_PROJECT_FORMAT
-            | VARIANT_MODEL_STORAGE_PROJECT_FORMAT,
+            | VARIANT_MODEL_STORAGE_PROJECT_FORMAT
+            | PRINT_SET_PROJECT_FORMAT,
             Some(true),
         ) => true,
         (
@@ -1500,7 +1527,8 @@ pub(crate) fn decode_documents_with_relation_policy(documents: &Documents, read_
             | PANEL_PROJECT_FORMAT
             | BOM_PARTS_PROJECT_FORMAT
             | DIRECTIVES_PROJECT_FORMAT
-            | VARIANT_MODEL_STORAGE_PROJECT_FORMAT,
+            | VARIANT_MODEL_STORAGE_PROJECT_FORMAT
+            | PRINT_SET_PROJECT_FORMAT,
             Some(false),
         ) => {
             return Err(format!("{ENTRY_POINT}: simulation_setup is true or omitted."));
@@ -1529,7 +1557,7 @@ pub(crate) fn decode_documents_with_relation_policy(documents: &Documents, read_
         }
         (true, false) | (false, true) => {
             return Err(format!(
-                "{SIMULATION_SETUP_PATH} and {SIMULATION_SETUP_PROJECT_FORMAT}, or simulation_setup in {CLASS_THERMAL_PROJECT_FORMAT}, {ALTERNATES_PROJECT_FORMAT}, {PAGE_REFERENCE_PROJECT_FORMAT}, {COMMENT_PROJECT_FORMAT}, {DECOUPLING_PROJECT_FORMAT}, {RATING_PROJECT_FORMAT}, {WAIVER_PROJECT_FORMAT}, {PLACEMENT_COLUMNS_PROJECT_FORMAT}, {CLASS_HOLE_PROJECT_FORMAT}, {MATCHING_PROJECT_FORMAT}, {SIZING_PROJECT_FORMAT}, {PANEL_PROJECT_FORMAT}, {BOM_PARTS_PROJECT_FORMAT}, {DIRECTIVES_PROJECT_FORMAT} or {VARIANT_MODEL_STORAGE_PROJECT_FORMAT}, require each other."
+                "{SIMULATION_SETUP_PATH} and {SIMULATION_SETUP_PROJECT_FORMAT}, or simulation_setup in {CLASS_THERMAL_PROJECT_FORMAT}, {ALTERNATES_PROJECT_FORMAT}, {PAGE_REFERENCE_PROJECT_FORMAT}, {COMMENT_PROJECT_FORMAT}, {DECOUPLING_PROJECT_FORMAT}, {RATING_PROJECT_FORMAT}, {WAIVER_PROJECT_FORMAT}, {PLACEMENT_COLUMNS_PROJECT_FORMAT}, {CLASS_HOLE_PROJECT_FORMAT}, {MATCHING_PROJECT_FORMAT}, {SIZING_PROJECT_FORMAT}, {PANEL_PROJECT_FORMAT}, {BOM_PARTS_PROJECT_FORMAT}, {DIRECTIVES_PROJECT_FORMAT}, {VARIANT_MODEL_STORAGE_PROJECT_FORMAT} or {PRINT_SET_PROJECT_FORMAT}, require each other."
             ));
         }
         (false, false) => Default::default(),
@@ -1619,7 +1647,7 @@ pub(crate) fn decode_documents_with_relation_policy(documents: &Documents, read_
     let has_panel = output_recipes.iter().any(|recipe| recipe.content.panel.is_some());
     if (panel_format && !has_panel) || (has_panel && !panel_format && !optional_panel) {
         return Err(format!(
-            "{ENTRY_POINT}: panel recipes require {PANEL_PROJECT_FORMAT}, {BOM_PARTS_PROJECT_FORMAT}, {DIRECTIVES_PROJECT_FORMAT} or {VARIANT_MODEL_STORAGE_PROJECT_FORMAT}, and {PANEL_PROJECT_FORMAT} requires at least one panel recipe."
+            "{ENTRY_POINT}: panel recipes require {PANEL_PROJECT_FORMAT}, {BOM_PARTS_PROJECT_FORMAT}, {DIRECTIVES_PROJECT_FORMAT}, {VARIANT_MODEL_STORAGE_PROJECT_FORMAT} or {PRINT_SET_PROJECT_FORMAT}, and {PANEL_PROJECT_FORMAT} requires at least one panel recipe."
         ));
     }
     let mut has_columns = false;
@@ -1771,6 +1799,11 @@ pub(crate) fn decode_documents_with_relation_policy(documents: &Documents, read_
         let board = registrations.as_ref().and_then(|records| records.first()).map(|record| record.id);
         crate::board::output_recipe::validate_recipes(&output_recipes, board).map_err(|error| format!("{ENTRY_POINT}: {error}"))?;
         output_recipes.sort_by_key(|recipe| recipe.id);
+    }
+    if !print_sets.is_empty() {
+        let board = registrations.as_ref().and_then(|records| records.first()).map(|record| record.id);
+        crate::board::print_set::validate_print_sets(&print_sets, board).map_err(|error| format!("{ENTRY_POINT}: {error}"))?;
+        print_sets.sort_by_key(|set| set.id);
     }
     let board_path = project_board_path(&documents[ENTRY_POINT])?;
     let registered = (part_format && project.boards.is_some())
@@ -1993,19 +2026,19 @@ pub(crate) fn decode_documents_with_relation_policy(documents: &Documents, read_
         stored_registry.is_some_and(crate::nets::Registry::has_sizing) || net_classes.as_ref().is_some_and(crate::net_classes::Catalog::has_sizing);
     if (sizing_format && !sizing) || (sizing && !sizing_format && !optional_sizing) {
         return Err(format!(
-            "Current and temperature-rise targets require {SIZING_PROJECT_FORMAT}, {PANEL_PROJECT_FORMAT}, {BOM_PARTS_PROJECT_FORMAT}, {DIRECTIVES_PROJECT_FORMAT} or {VARIANT_MODEL_STORAGE_PROJECT_FORMAT}, and {SIZING_PROJECT_FORMAT} requires at least one target."
+            "Current and temperature-rise targets require {SIZING_PROJECT_FORMAT}, {PANEL_PROJECT_FORMAT}, {BOM_PARTS_PROJECT_FORMAT}, {DIRECTIVES_PROJECT_FORMAT}, {VARIANT_MODEL_STORAGE_PROJECT_FORMAT} or {PRINT_SET_PROJECT_FORMAT}, and {SIZING_PROJECT_FORMAT} requires at least one target."
         ));
     }
     let class_holes = net_classes.as_ref().is_some_and(crate::net_classes::Catalog::has_hole_limits);
     if (class_hole_format && !class_holes) || (class_holes && !class_hole_format && !matching_format && !optional_groups) {
         return Err(format!(
-            "Class drill and slot limits require {CLASS_HOLE_PROJECT_FORMAT}, {MATCHING_PROJECT_FORMAT}, {SIZING_PROJECT_FORMAT}, {PANEL_PROJECT_FORMAT}, {BOM_PARTS_PROJECT_FORMAT}, {DIRECTIVES_PROJECT_FORMAT} or {VARIANT_MODEL_STORAGE_PROJECT_FORMAT}, and {CLASS_HOLE_PROJECT_FORMAT} requires at least one limit."
+            "Class drill and slot limits require {CLASS_HOLE_PROJECT_FORMAT}, {MATCHING_PROJECT_FORMAT}, {SIZING_PROJECT_FORMAT}, {PANEL_PROJECT_FORMAT}, {BOM_PARTS_PROJECT_FORMAT}, {DIRECTIVES_PROJECT_FORMAT}, {VARIANT_MODEL_STORAGE_PROJECT_FORMAT} or {PRINT_SET_PROJECT_FORMAT}, and {CLASS_HOLE_PROJECT_FORMAT} requires at least one limit."
         ));
     }
     let has_thermal = net_classes.as_ref().is_some_and(crate::net_classes::Catalog::has_thermal);
     if has_thermal && !class_thermal_format && !alternates_format && !open_format {
         return Err(format!(
-            "Class thermal settings require {CLASS_THERMAL_PROJECT_FORMAT}, {ALTERNATES_PROJECT_FORMAT}, {PAGE_REFERENCE_PROJECT_FORMAT}, {COMMENT_PROJECT_FORMAT}, {DECOUPLING_PROJECT_FORMAT}, {RATING_PROJECT_FORMAT}, {WAIVER_PROJECT_FORMAT}, {PLACEMENT_COLUMNS_PROJECT_FORMAT}, {CLASS_HOLE_PROJECT_FORMAT}, {MATCHING_PROJECT_FORMAT}, {SIZING_PROJECT_FORMAT}, {PANEL_PROJECT_FORMAT}, {BOM_PARTS_PROJECT_FORMAT}, {DIRECTIVES_PROJECT_FORMAT} or {VARIANT_MODEL_STORAGE_PROJECT_FORMAT}."
+            "Class thermal settings require {CLASS_THERMAL_PROJECT_FORMAT}, {ALTERNATES_PROJECT_FORMAT}, {PAGE_REFERENCE_PROJECT_FORMAT}, {COMMENT_PROJECT_FORMAT}, {DECOUPLING_PROJECT_FORMAT}, {RATING_PROJECT_FORMAT}, {WAIVER_PROJECT_FORMAT}, {PLACEMENT_COLUMNS_PROJECT_FORMAT}, {CLASS_HOLE_PROJECT_FORMAT}, {MATCHING_PROJECT_FORMAT}, {SIZING_PROJECT_FORMAT}, {PANEL_PROJECT_FORMAT}, {BOM_PARTS_PROJECT_FORMAT}, {DIRECTIVES_PROJECT_FORMAT}, {VARIANT_MODEL_STORAGE_PROJECT_FORMAT} or {PRINT_SET_PROJECT_FORMAT}."
         ));
     }
     if class_thermal_format && !has_thermal {
@@ -2287,6 +2320,7 @@ pub(crate) fn decode_documents_with_relation_policy(documents: &Documents, read_
         local_library: Arc::default(),
         lifecycle: Arc::default(),
         output_recipes: Arc::default(),
+        print_sets: Arc::default(),
         simulation_setups: Arc::default(),
         review_comments: Arc::default(),
         owns_comments: false,
@@ -3459,10 +3493,13 @@ pub(crate) fn decode_documents_with_relation_policy(documents: &Documents, read_
     // opening an older project, a substitute with a different declared size must not mask a Base
     // pin, and a lost Base Embed record on a shared asset recovers and upgrades on the next save.
     if !variant_model_storage_format
+        && !optional_variant_model_storage
         && let Some((path, _)) = substitute_only.iter().find(|(path, size)| payloads.get(path).is_some_and(|bytes| bytes.len() == *size))
         && !base_parts.any(missing_embed_record)
     {
-        return Err(format!("{path}: embedded model assets pinned only by assembly variants require {VARIANT_MODEL_STORAGE_PROJECT_FORMAT}."));
+        return Err(format!(
+            "{path}: embedded model assets pinned only by assembly variants require {VARIANT_MODEL_STORAGE_PROJECT_FORMAT} or {PRINT_SET_PROJECT_FORMAT}."
+        ));
     }
     // An embedded record's asset that is present but was not adopted has bytes that differ
     // from the record: its components report `hash_mismatch`, not `geometry_unavailable`.
@@ -3658,6 +3695,7 @@ pub(crate) fn decode_documents_with_relation_policy(documents: &Documents, read_
     project_data.parameters = Arc::new(project_parameters);
     project_data.assembly_profiles = Arc::new(profile_catalog);
     project_data.output_recipes = Arc::new(output_recipes);
+    project_data.print_sets = Arc::new(print_sets);
     project_data.assembly_variants = Arc::new(assembly_variants);
     if let Some(records) = instance_records {
         project_data.install_sheet_instances(records)?;
@@ -3980,7 +4018,7 @@ trait Versioned {
 }
 
 impl Versioned for ProjectDocument {
-    const NEWEST: &'static str = VARIANT_MODEL_STORAGE_PROJECT_FORMAT;
+    const NEWEST: &'static str = PRINT_SET_PROJECT_FORMAT;
     fn format(&self) -> &str {
         &self.format
     }
@@ -4092,7 +4130,8 @@ fn writes_comments_flag(p: &Project, has_sizing: bool, has_bom_parts: bool, has_
             || has_sizing
             || has_bom_parts
             || !p.schematic_directives.is_empty()
-            || has_variant_model_storage)
+            || has_variant_model_storage
+            || !p.print_sets.is_empty())
 }
 
 /// Whether `project.json` writes `"simulation_setup": true` because a newer format takes precedence over project/74.
@@ -4111,7 +4150,8 @@ fn writes_simulation_setup_flag(p: &Project, has_alternates: bool, has_sizing: b
         || has_sizing
         || has_bom_parts
         || !p.schematic_directives.is_empty()
-        || has_variant_model_storage)
+        || has_variant_model_storage
+        || !p.print_sets.is_empty())
         && !p.simulation_setups.is_empty()
 }
 
@@ -4847,7 +4887,7 @@ impl DocumentsEncoder {
             .iter()
             .map(|sheet| SheetReference { id: sheet.sheet_id, name: sheet.sheet_name.clone(), file: format!("sheets/{}.json", sheet.sheet_id) })
             .collect::<Vec<_>>();
-        // /75, /76 and /78 to /90 own the setup document only through this flag; /74 owns it implicitly.
+        // /75, /76 and /78 to /91 own the setup document only through this flag; /74 owns it implicitly.
         if writes_simulation_setup_flag(
             p,
             self.header.has_alternates,
@@ -5013,6 +5053,7 @@ impl DocumentsEncoder {
                     crate::directives::validate(p, p.schematic_directives())?;
                     let recipes = p.output_recipes();
                     crate::board::output_recipe::validate_recipes(recipes, p.board_target().map(|target| target.board))?;
+                    crate::board::print_set::validate_print_sets(p.print_sets(), p.board_target().map(|target| target.board))?;
                     if p.pin_function_count() > crate::pin_functions::MAX_CHOICES {
                         return Err("Alternate pin function selection limit reached.".into());
                     }
@@ -5072,6 +5113,7 @@ impl DocumentsEncoder {
                         class_hole_limits: p.net_classes.has_hole_limits(),
                         alternates: self.header.has_alternates,
                         page_references: p.page_reference_settings.is_some(),
+                        print_sets: !p.print_sets.is_empty(),
                         comments: p.owns_comments,
                         decoupling: !p.decoupling.is_empty(),
                         rating_rules: !p.rating_rules.is_empty(),
@@ -5147,6 +5189,14 @@ impl DocumentsEncoder {
                         }
                         self.bytes.extend_from_slice(b"\n  ],\n");
                     }
+                    if !p.print_sets.is_empty() {
+                        self.bytes.extend_from_slice(b"  \"print_sets\": [\n");
+                        let mut first = true;
+                        for set in p.print_sets.iter() {
+                            record(&mut self.bytes, &mut first, set)?;
+                        }
+                        self.bytes.extend_from_slice(b"\n  ],\n");
+                    }
                     if !p.assembly_variants().is_empty() {
                         let ids: Vec<_> = p.assembly_variants().iter().map(|variant| variant.id).collect();
                         writeln!(self.bytes, "  \"assembly_variants\": {},", json(&ids)?).map_err(|e| e.to_string())?;
@@ -5157,7 +5207,7 @@ impl DocumentsEncoder {
                     if let Some(settings) = p.page_reference_settings {
                         writeln!(self.bytes, "  \"page_references\": {},", json(&settings)?).map_err(|e| e.to_string())?;
                     }
-                    // /80 to /90 own the `comments` folder only through this flag; /79 owns it implicitly.
+                    // /80 to /91 own the `comments` folder only through this flag; /79 owns it implicitly.
                     if writes_comments_flag(p, self.header.has_sizing, self.header.has_bom_parts, self.header.has_variant_model_storage) {
                         self.bytes.extend_from_slice(COMMENTS_FLAG_FIELD);
                     }

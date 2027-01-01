@@ -112,15 +112,30 @@ impl Page {
 
     /// Save the graphics state and clip later output to the rectangle between two corners, in
     /// PDF points. [`Self::restore`] ends the clip and restores colours set meanwhile.
-    pub(super) fn clip_rect(&mut self, a: [f64; 2], b: [f64; 2]) {
+    pub(crate) fn clip_rect(&mut self, a: [f64; 2], b: [f64; 2]) {
         let [left, bottom] = [a[0].min(b[0]), a[1].min(b[1])];
         let [width, height] = [(a[0] - b[0]).abs(), (a[1] - b[1]).abs()];
         let _ = writeln!(self.ink, "q\n{left:.5} {bottom:.5} {width:.5} {height:.5} re W n");
     }
 
     /// Restore the graphics state saved by [`Self::clip_rect`].
-    pub(super) fn restore(&mut self) {
+    pub(crate) fn restore(&mut self) {
         self.ink.push_str("Q\n");
+    }
+
+    /// Fill closed rings in the current nonstroking ink with the even-odd rule, so a ring inside
+    /// another cuts a hole in it. Nothing is stroked; empty rings are skipped.
+    pub(crate) fn area(&mut self, rings: impl IntoIterator<Item = Vec<[f64; 2]>>) {
+        let mut started = false;
+        for ring in rings {
+            if path(&mut self.ink, ring) {
+                self.ink.push_str("h\n");
+                started = true;
+            }
+        }
+        if started {
+            self.ink.push_str("f*\n");
+        }
     }
 
     /// The page's content stream so far, for tests that check emitted operators.
