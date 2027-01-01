@@ -853,6 +853,9 @@ fn timed_batch_denials_sum_step_durations_and_preflight_stays_zero() {
     assert_eq!(timings, BatchTimings::default());
 }
 
+/// Preview and apply return the same steps and counts, and apply adds one Undo step. Repeating the
+/// batch returns both steps with nothing changed and leaves revision and history alone. A step that
+/// names an unsuitable object rolls back the step before it.
 #[test]
 fn property_edits_batch_into_one_undo_and_preview_by_kind() {
     use crate::board::track::tests::{copper_layers, route, routed_fixture, view};
@@ -883,6 +886,9 @@ fn property_edits_batch_into_one_undo_and_preview_by_kind() {
     let locks = json!([{"id":via,"old":false,"new":true},{"id":tracks[0],"old":false,"new":true}]);
     assert_eq!(preview.steps[0]["result"]["set_property"], json!({"board":board,"property":"width_nm","changes":widths,"dry_run":false}));
     assert_eq!(preview.steps[1]["result"]["set_property"], json!({"board":board,"property":"locked","changes":locks,"dry_run":false}));
+    for step in &preview.steps {
+        assert_eq!(step["result"]["property_edit"], json!({"matched":2,"changed":2,"already_ok":0,"refused":0}));
+    }
 
     params["dry_run"] = json!(false);
     let outcome = execute_batch(&mut session, &params).unwrap();
@@ -891,6 +897,15 @@ fn property_edits_batch_into_one_undo_and_preview_by_kind() {
     assert_eq!(session.undo.len(), before.undo + 1);
     assert!(view(&session).tracks().iter().all(|track| track.width_nm == 400_000));
     assert!(view(&session).vias()[0].locked);
+    let applied = SnapshotState::capture(&session);
+    let repeated = execute_batch(&mut session, &params).unwrap();
+    assert!(!repeated.committed);
+    assert_eq!(repeated.steps.len(), 2);
+    for (index, step) in repeated.steps.iter().enumerate() {
+        assert_eq!(step["index"], index);
+        assert_eq!(step["result"]["property_edit"], json!({"matched":2,"changed":0,"already_ok":2,"refused":0}));
+    }
+    applied.assert_unchanged(&session);
     session.execute("edit.undo", &json!({})).unwrap();
     assert_same_content(&before.project, &session.snapshot().unwrap());
 
@@ -901,8 +916,39 @@ fn property_edits_batch_into_one_undo_and_preview_by_kind() {
     before.assert_unchanged(&session);
 }
 
+/// In both preview and apply, a step above its `max_objects` rolls back the whole batch. The failure
+/// keeps the earlier step's counts, gives the refused selection's counts and marks later steps unrun.
 #[test]
-fn oversized_property_preview_uses_the_step_truncation_marker() {
+fn property_cap_rolls_back_earlier_steps_and_reports_the_failing_selection() {
+    use crate::board::track::tests::{copper_layers, route, routed_fixture, view};
+    let mut session = routed_fixture();
+    let layer = copper_layers(&session)[0];
+    let point = |x_nm| crate::schematic::Point { x_nm, y_nm: 30_000_000 };
+    route(&mut session, layer, &[point(0), point(2_000_000), point(4_000_000)]).unwrap();
+    let ids: Vec<_> = view(&session).tracks().iter().map(|track| track.id).collect();
+    let before = SnapshotState::capture(&session);
+    for dry_run in [true, false] {
+        let params = json!({"dry_run":dry_run,"expected_revision":before.revision,"steps":[
+            {"command":SET_PROPERTY,"args":{"ids":[ids[0]],"property":"locked","value":true}},
+            {"command":SET_PROPERTY,"args":{"ids":ids,"property":"locked","value":true,"max_objects":1}},
+            {"command":"project.rename","args":{"name":"Not run"}}
+        ]});
+        let failure = execute_batch(&mut session, &params).unwrap_err();
+        assert_eq!(failure.code, ErrorCode::CapExceeded);
+        assert_eq!(failure.details["failed_step"], 1);
+        assert_eq!(failure.details["committed"], false);
+        let steps = &failure.details["steps"];
+        assert_eq!(steps[0]["result"]["property_edit"]["changed"], 1);
+        assert_eq!(steps[1]["command"], SET_PROPERTY);
+        assert_eq!(steps[1]["error"]["code"], "cap_exceeded");
+        assert_eq!(steps[1]["error"]["details"], json!({"matched":2,"changed":0,"already_ok":0,"refused":2,"max_objects":1}));
+        assert_eq!(steps[2]["not_run"], true);
+        before.assert_unchanged(&session);
+    }
+}
+
+#[test]
+fn oversized_property_preview_keeps_counts_in_the_step_truncation_marker() {
     use crate::board::track::tests::{copper_layers, route, routed_fixture, view};
     let mut session = routed_fixture();
     let layer = copper_layers(&session)[0];
@@ -915,7 +961,8 @@ fn oversized_property_preview_uses_the_step_truncation_marker() {
     assert!(bytes > MAX_STEP_RESULT_BYTES);
     let outcome = execute_batch(&mut session, &json!({"steps":[{"command":SET_PROPERTY,"args":args}]})).unwrap();
     assert!(!outcome.committed);
-    assert_eq!(outcome.steps[0]["result"], json!({"truncated":true,"bytes":bytes}));
+    let counts = json!({"matched":64,"changed":64,"already_ok":0,"refused":0});
+    assert_eq!(outcome.steps[0]["result"], json!({"truncated":true,"bytes":bytes,"property_edit":counts}));
     assert!(json_byte_len(&outcome.steps[0]["result"]) <= MAX_STEP_RESULT_BYTES);
     before.assert_unchanged(&session);
 }

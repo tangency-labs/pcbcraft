@@ -428,7 +428,7 @@ impl Edit {
                             if let (Some(net), WireEndpoint::Terminal(pin)) = (net, *pin) {
                                 known.connect(net, pin, *at);
                             }
-                            self.merge(end, *pin)?;
+                            self.attach(end, *pin, *at)?;
                         }
                     }
                     query.invalidate();
@@ -442,7 +442,7 @@ impl Edit {
                         connections.get_or_insert_with(|| Connections::new(&self.project, before)).connect(net, pin, point);
                     }
                     let other = self.resolve(anchor)?;
-                    self.merge(other, pin)?;
+                    self.attach(other, pin, point)?;
                     query.invalidate();
                     mutated = true;
                 }
@@ -927,6 +927,13 @@ impl Edit {
             self.preferred.insert(ordinal);
         }
         Ok(node)
+    }
+
+    /// Connect `pin` to the wire end `end` that it meets at `at`. A net label or hierarchical label
+    /// there already connects the pin by touching it, so the wire keeps that end. Any other end
+    /// is merged, which refuses a second fixed identity: a sheet pin does not connect by touch.
+    fn attach(&mut self, end: WireEndpoint, pin: WireEndpoint, at: Point) -> Result<(), CommandError> {
+        if matches!(end, WireEndpoint::NetLabel(_) | WireEndpoint::Label(_)) { self.attachments.check(at) } else { self.merge(end, pin).map(|_| ()) }
     }
 
     /// Merge coincident identities, retaining a pin over a junction and otherwise the older
@@ -1607,7 +1614,8 @@ impl Project {
         }
         let mut edit = Edit::new(self, revision);
         edit.pose_symbol(index, to, rotation, mirrored)?;
-        edit.project = edit.project.kept_anchor_routes(self)?;
+        edit.project = edit.project.carried_labels(self)?.kept_anchor_routes(self)?;
+        edit.keep_label_contacts(self, auto_heal)?;
         // Only a new orientation can swap pins along their wires, so a plain drag skips this pass.
         // It runs before healing, which would merge collinear runs and hide the overlap.
         if turned {
@@ -1621,6 +1629,7 @@ impl Project {
         };
         let moved = posed.healed(self, revision, healing)?;
         moved.check_followed_wires(self, &BTreeSet::new(), healing.landing)?;
+        moved.review_carried_labels(self, &BTreeSet::new(), healing.landing)?;
         Ok(moved)
     }
 }

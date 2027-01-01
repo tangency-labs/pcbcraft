@@ -238,20 +238,29 @@ fn export_step_refuses_a_board_without_an_outline() {
     assert!(!path.exists());
 }
 
-/// Accept each export option once and reject repeated flags.
+/// Accept each export option once and reject repeated flags, except `--library`, which repeats.
 #[test]
 fn export_step_flags_parse_once_each() {
-    let options = |flags: &[&str]| step_options(&flags.iter().map(OsString::from).collect::<Vec<_>>());
-    assert_eq!(options(&[]), Some(StepOptions::default()));
+    let options = |flags: &[&str]| {
+        let flags: Vec<_> = flags.iter().map(OsString::from).collect();
+        step_options(&flags).map(|(options, libraries)| (options, libraries.into_iter().map(Path::to_owned).collect::<Vec<_>>()))
+    };
+    assert_eq!(options(&[]), Some((StepOptions::default(), vec![])));
     assert_eq!(
         options(&["--copper", "--origin-nm", "10", "-6", "1", "--no-components", "--exclude-dnp"]),
-        Some(StepOptions { include_components: false, include_copper: true, exclude_dnp: true, variant: None, origin_nm: [10, -6, 1] })
+        Some((StepOptions { include_components: false, include_copper: true, exclude_dnp: true, variant: None, origin_nm: [10, -6, 1] }, vec![]))
     );
-    assert_eq!(options(&["--variant", "Lite build", "--copper"]).unwrap().variant.as_deref(), Some("Lite build"));
+    // `--library` repeats, and takes the next argument whatever it looks like.
+    assert_eq!(
+        options(&["--library", "a", "--copper", "--library", "--copper"]),
+        Some((StepOptions { include_copper: true, ..StepOptions::default() }, vec![PathBuf::from("a"), PathBuf::from("--copper")]))
+    );
+    assert_eq!(options(&["--variant", "Lite build", "--copper"]).unwrap().0.variant.as_deref(), Some("Lite build"));
     for bad in [
         &["--copper", "--copper"][..],
         &["--dnp"],
         &["--size", "2x2"],
+        &["--library"],
         &["--variant"],
         &["--variant", "A", "--variant", "B"],
         &["--origin-nm", "0", "1"],

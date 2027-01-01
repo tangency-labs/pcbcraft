@@ -847,6 +847,30 @@ fn saved_wire_width_scales_with_zoom_and_selection_has_no_white_outline() {
     assert_eq!(h.state().session.inspect()["project"], before);
 }
 
+/// A component pin contributes one connection, so the second wire adds exactly one dot.
+#[test]
+fn junction_dot_at_pin_needs_two_wires() {
+    let ink = egui::Color32::from_rgb(40, 180, 110);
+    let mut h = styled_harness_with(ink);
+    let project = h.state().session.project().unwrap();
+    let pin = project.wires()[0].endpoints()[0];
+    let at = project.endpoint_position(pin).unwrap();
+    let dots = |h: &Harness<'_, PcbApp>| {
+        let center = screen(h, at);
+        h.output().shapes.iter().filter(|shape| matches!(&shape.shape, egui::Shape::Circle(dot) if dot.center == center && dot.fill == ink)).count()
+    };
+    assert_eq!(dots(&h), 0);
+    let session = &mut h.state_mut().session;
+    session
+        .apply(
+            DRAW_WIRE,
+            &json!({"from":pin.inspect(),"to":{"x_nm":at.x_nm,"y_nm":at.y_nm+6*GRID_NM},"bends":[],"expected_revision":session.revision()}),
+        )
+        .unwrap();
+    h.run();
+    assert_eq!(dots(&h), 1);
+}
+
 /// A connected T stays visible in proportion to its wire, including a wide styled net.
 #[test]
 fn junction_dot_tracks_zoom_and_wire_appearance() {
