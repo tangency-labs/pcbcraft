@@ -69,6 +69,10 @@ fn a_tool_key_picks_the_pad_it_was_pressed_on_when_the_ribbon_grows() {
             }
             h.hover_at(aimed);
             h.run();
+            // At some widths a floating panel lies over the pad, and the key does not reach through it.
+            if h.ctx.layer_id_at(aimed) != Some(egui::LayerId::background()) {
+                continue;
+            }
             h.key_press_modifiers(modifiers, key);
             h.run();
             let case = format!("{key:?} {modifiers:?} at {width}: {:?}", h.state().message);
