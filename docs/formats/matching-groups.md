@@ -314,7 +314,9 @@ does not need a refill to report `ambiguous` for a pour it touches. Without a
 current fill the outline errs towards `ambiguous` where the fill would leave a
 gap, so a member can become `measured` after a refill.
 
-An unmeasured member has `reasons` and `null` lengths, deviation and verdict.
+An unmeasured member has `reasons` and `null` lengths, deviation and verdict. When the place
+that stops the measurement is known, `faults` gives it, as `fault` does in the
+[route report](../pcb/route-length.md); otherwise `faults` is empty.
 
 **Target and deviation.** `deviation_nm` is the member's length minus the
 target.
