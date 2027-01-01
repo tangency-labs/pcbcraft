@@ -64,6 +64,8 @@ impl<'de> Deserialize<'de> for SlotTarget {
                 formatter.write_str("a non-nil UUID string or {\"create\": \"<name>\"}")
             }
 
+            /// Accept a non-nil UUID string as [`SlotTarget::Existing`]. Reject malformed UUIDs
+            /// and the nil UUID.
             fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Self::Value, E> {
                 let id = Uuid::parse_str(value).map_err(|_| E::custom(format!("Invalid target UUID \"{value}\".")))?;
                 if id.is_nil() {
@@ -72,6 +74,8 @@ impl<'de> Deserialize<'de> for SlotTarget {
                 Ok(SlotTarget::Existing(id))
             }
 
+            /// Accept a single-key object `{"create": "<name>"}` as [`SlotTarget::Create`].
+            /// Reject unknown fields, duplicate `create` fields, and maps missing `create`.
             fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
                 let mut create: Option<String> = None;
                 while let Some(key) = map.next_key::<String>()? {
@@ -110,6 +114,8 @@ fn unique_slot_uuids<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Resul
             formatter.write_str("a map of canonical zero-based slots to non-nil UUIDs")
         }
 
+        /// Accept a map of canonical zero-based decimal slot keys to non-nil UUID strings. Reject
+        /// non-canonical or invalid slot keys, malformed or nil UUIDs, and duplicate slots.
         fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
             let mut result = BTreeMap::new();
             while let Some((key, value)) = map.next_entry::<String, String>()? {
@@ -138,6 +144,8 @@ fn unique_slot_targets<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Res
             formatter.write_str("a map of canonical zero-based slots to UUIDs or {\"create\": \"<name>\"}")
         }
 
+        /// Accept a map of canonical zero-based decimal slot keys to [`SlotTarget`] values. Reject
+        /// non-canonical or invalid slot keys, invalid target values, and duplicate slots.
         fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
             let mut result = BTreeMap::new();
             while let Some((key, value)) = map.next_entry::<String, SlotTarget>()? {
