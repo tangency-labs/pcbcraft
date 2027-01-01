@@ -36,7 +36,7 @@ use crate::{
     no_connect,
     schematic::{ElectricalType, InternalPull, PartInstance, PullResistanceRange, SymbolDefinition},
 };
-use pcbcraft_units::Quantity;
+use pcbcraft_units::quantity::Quantity;
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 
