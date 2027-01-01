@@ -86,6 +86,7 @@ fn waiving_and_removing_waiver_preserves_live_monitoring() {
     use pcbcraft_engine::board::drc::{Kind, LiveChecks, waivers::Stale};
 
     let mut h = routable();
+    h.set_size(egui::vec2(1600., 1400.));
     let ctx = h.ctx.clone();
     h.state_mut().live_control = Some(crate::live_control::LiveControl::start(&ctx).unwrap());
     h.state_mut().automation.observing = true;
