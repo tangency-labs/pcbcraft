@@ -1266,9 +1266,13 @@ label moved that way leaves its net, and a symbol moved onto another pin joins t
 net. A connected grab that would pull a selected net label or hierarchical label off an
 unselected wire is refused (select the wire too), and so is its dry run. So is one that
 takes such a label off a pin it sits on and leaves the two on different nets (select the
-part or sheet symbol too). A group rotation or mirror refuses both cases too. The
-report compares the
-project before and after the edit:
+part or sheet symbol too). A group rotation or mirror refuses both cases too.
+A connected move takes along
+an unselected net label or hierarchical label that touches only the moved part's pins. When
+something else holds the label, or the part is rotated or mirrored, the label stays and the
+pin gains a wire back to it, routed clear of other nets; the edit is refused when there is
+no clear route. That wire is removed when the pin returns to the
+label, unless its route was changed by hand. The report compares the project before and after the edit:
 
 ```json
 {"net_changes": {
