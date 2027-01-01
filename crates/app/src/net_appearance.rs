@@ -3,7 +3,11 @@
 use crate::{PcbApp, ViewInput, editor_view::DocumentTarget};
 use pcbcraft_chrome::{automation, controls, settings, shell, theme::Tokens};
 use pcbcraft_engine::{
-    nets::{Appearance, ClassTarget, DEFAULT_WIDTH_CP, MAX_PROPERTY_TARGETS, MAX_WIDTH_CP, MIN_WIDTH_CP, SET_APPEARANCE, SET_PROPERTIES},
+    Project, SheetTarget,
+    nets::{
+        Appearance, ClassTarget, DEFAULT_WIDTH_CP, MAX_PROPERTY_TARGETS, MAX_WIDTH_CP, MIN_WIDTH_CP, PropertyValues, SET_APPEARANCE, SET_PROPERTIES,
+    },
+    schematic::WireEndpoint,
     selection::Selection,
 };
 use serde_json::{Value, json};
@@ -42,6 +46,8 @@ pub(super) struct Inspector {
 struct Edit {
     target: ClassTarget,
     saved: Option<Appearance>,
+    /// Names of the net's assigned classes, in alphabetical order.
+    classes: Vec<String>,
     use_color: bool,
     use_width: bool,
     color: [u8; 3],
@@ -51,13 +57,14 @@ struct Edit {
 
 impl Edit {
     /// Start with saved channel values or the current presentation defaults.
-    fn new(target: ClassTarget, saved: Option<Appearance>) -> Self {
+    fn new(target: ClassTarget, saved: Option<Appearance>, classes: Vec<String>) -> Self {
         let color = saved.and_then(|value| value.color);
         let width = saved.and_then(|value| value.width_cp);
         let ink = Tokens::get().schematic_wire;
         Self {
             target,
             saved,
+            classes,
             use_color: color.is_some(),
             use_width: width.is_some(),
             color: color.unwrap_or([ink.r(), ink.g(), ink.b()]),
@@ -89,8 +96,9 @@ impl Edit {
         patch
     }
 
-    /// Draw the appearance fields alongside the other wire properties.
+    /// Draw the net's classes and its appearance fields alongside the other wire properties.
     fn show(&mut self, ui: &mut egui::Ui, handle: &str) -> Option<Value> {
+        class_row(ui, &self.classes);
         ui.separator();
         ui.label("Net appearance");
         ui.horizontal(|ui| {
@@ -111,12 +119,40 @@ impl Edit {
                 return Some(self.patch());
             }
             if reset {
-                *self = Self::new(self.target.clone(), self.saved);
+                *self = Self::new(self.target.clone(), self.saved, std::mem::take(&mut self.classes));
             }
         } else if self.saved.is_some() && controls::named_button(ui, true, "Use theme defaults", format!("{handle}:defaults")).clicked() {
             return Some(Value::Null);
         }
         None
+    }
+}
+
+/// The names of a net's assigned classes in alphabetical order, since the catalog is ordered by
+/// random IDs. Two classes with one name are told
+/// apart as in the Rules window.
+fn class_names(project: &Project, values: &PropertyValues) -> Vec<String> {
+    let classes = project.net_classes().definitions.iter().filter(|class| values.classes.contains(&class.id));
+    let mut names: Vec<_> = classes.map(|class| crate::net_class_editor::class_label(project, class)).collect();
+    names.sort_by_cached_key(|name| (name.to_lowercase(), name.clone()));
+    names
+}
+
+/// The names of the classes assigned to the net at one schematic endpoint. `None` when the
+/// endpoint has no supported current net or the net graph cannot be read; Net rules explains why.
+pub(super) fn endpoint_class_names(project: &Project, sheet: SheetTarget, endpoint: WireEndpoint) -> Option<Vec<String>> {
+    let target = project.net_class_target_for_endpoint(sheet, endpoint).ok()??;
+    let values = project.net_property_values(&[target]).ok()?;
+    values.first().map(|values| class_names(project, values))
+}
+
+/// List a net's classes without editing them; Net rules, drawn beside this row, does that.
+pub(super) fn class_row(ui: &mut egui::Ui, names: &[String]) {
+    ui.label("Net classes");
+    if names.is_empty() {
+        ui.label(shell::dim("None assigned"));
+    } else {
+        ui.add(egui::Label::new(names.join(", ")).wrap());
     }
 }
 
@@ -217,7 +253,7 @@ impl PcbApp {
                 .net_labels()
                 .iter()
                 .filter(|label| label.style.contact() && selection.net_labels.contains(&label.object_id()))
-                .map(|label| pcbcraft_engine::schematic::WireEndpoint::NetLabel(label.id));
+                .map(|label| WireEndpoint::NetLabel(label.id));
             let mut targets = Vec::new();
             let mut unsupported = false;
             for target in project.net_class_targets_for_endpoints(sheet, wires.chain(labels)).map_err(|error| error.to_string())? {
@@ -238,7 +274,7 @@ impl PcbApp {
             }
             let values = project.net_property_values(&targets).map_err(|error| error.to_string())?;
             if targets.len() == 1 {
-                return Ok(Some(Fields::Single(Edit::new(targets.remove(0), values[0].appearance))));
+                return Ok(Some(Fields::Single(Edit::new(targets.remove(0), values[0].appearance, class_names(project, &values[0])))));
             }
             Ok(Some(Fields::Bulk(bulk::Edit::new(targets, &values, project.net_classes()))))
         })();

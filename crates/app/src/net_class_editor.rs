@@ -949,7 +949,7 @@ fn voltage_page(ui: &mut egui::Ui, edit: &mut Edit, dirty: bool, pick_owner: &mu
 }
 
 /// Duplicate display names receive a short identity only when necessary to distinguish rows.
-fn class_label(project: &Project, class: &Definition) -> String {
+pub(super) fn class_label(project: &Project, class: &Definition) -> String {
     if project.net_classes().definitions.iter().filter(|other| other.name == class.name).count() > 1 {
         format!("{} · {}", class.name, &class.id.to_string()[..8])
     } else {
