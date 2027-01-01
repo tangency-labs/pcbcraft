@@ -1,5 +1,5 @@
 use super::super::tests::{chip_0603, soic8};
-use super::super::{Land, STANDARD_EDITION, calculate};
+use super::super::{GOALS_EDITION, Land, calculate};
 use super::*;
 use crate::authoring::{Action, Item, Kind, Primitive, Session as AuthoringSession};
 use crate::board::definition::{PadShape, basic_components, read_saved};
@@ -91,16 +91,16 @@ fn fixture_footprint_reports_per_land_deviation() -> Result<(), Box<dyn std::err
 }
 
 /// The built-in SOIC-8 against the computed level B lands of `soic8()`: computed lands sit at
-/// X = ±2.367627 mm, 2.180077 mm long and 0.599129 mm wide (see the calculator's done test), so
-/// the 1.55 × 0.60 mm lands at X = ±2.70 mm lie 0.332373 mm further out, 0.630077 mm shorter and
+/// X = ±2.473408 mm, 1.968515 mm long and 0.599129 mm wide (see the calculator's done test), so
+/// the 1.55 × 0.60 mm lands at X = ±2.70 mm lie 0.226592 mm further out, 0.418515 mm shorter and
 /// 0.000871 mm wider.
 #[test]
 fn built_in_soic8_reports_its_difference_from_level_b() {
     let report = deviation(&basic_components("soic8").unwrap(), &calculate(&soic8()).unwrap()).unwrap();
     assert_eq!(report.lands.len(), 8);
     for land in &report.lands {
-        let outward = if land.number.parse::<u8>().unwrap() <= 4 { -332_373 } else { 332_373 };
-        assert_eq!(land, &expected(&land.number, outward, 0, -630_077, 871));
+        let outward = if land.number.parse::<u8>().unwrap() <= 4 { -226_592 } else { 226_592 };
+        assert_eq!(land, &expected(&land.number, outward, 0, -418_515, 871));
     }
     assert!(report.missing.is_empty() && report.extra.is_empty());
 }
@@ -321,7 +321,7 @@ fn shared_command_checks_authoring_item_and_loaded_footprint_read_only() -> Resu
             "tolerance_nm": 171_135
         }),
     )?;
-    assert_eq!(from_library["standard_edition"], STANDARD_EDITION);
+    assert_eq!(from_library["standard_edition"], GOALS_EDITION);
     assert_eq!(from_library["footprint"]["library"], "basic-components");
     assert_eq!(from_library["footprint"]["id"], "resistor-0603");
     assert_eq!(from_library["footprint"]["revision"], 4);
@@ -359,7 +359,9 @@ fn shared_command_checks_authoring_item_and_loaded_footprint_read_only() -> Resu
     )?;
     assert_eq!(from_item["report"], from_soic_lib["report"]);
     assert_eq!(from_item["pattern"], from_soic_lib["pattern"]);
-    assert_eq!(from_item["largest_deviation_nm"], 630_077);
+    assert_eq!(from_item["standard_edition"], "IPC-7351B");
+    assert_eq!(from_item["pattern"]["goals"]["edition"], GOALS_EDITION);
+    assert_eq!(from_item["largest_deviation_nm"], 418_515);
     assert!(from_item.get("tolerance_nm").is_none());
     assert!(from_item.get("within_tolerance").is_none());
     assert_eq!(from_item["saved"], false);

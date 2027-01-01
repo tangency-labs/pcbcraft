@@ -65,7 +65,10 @@ fn assert_land(land: &Land, number: &str, x_nm: f64, y_nm: f64, width_nm: f64, h
 #[test]
 fn level_b_0603_matches_hand_computed_lands() {
     let pattern = calculate(&chip_0603()).unwrap();
-    assert_eq!(pattern.goals, FilletGoals { table: "3-5", toe_nm: 350_000, heel_nm: -50_000, side_nm: 0, courtyard_excess_nm: 250_000 });
+    assert_eq!(
+        pattern.goals,
+        FilletGoals { edition: GOALS_EDITION, table: "3-5", toe_nm: 350_000, heel_nm: -50_000, side_nm: 0, courtyard_excess_nm: 250_000 }
+    );
     assert_near(pattern.outer_nm, 2_429_128.785, "Zmax");
     assert_near(pattern.inner_nm, 586_859.038, "Gmin");
     assert_near(pattern.land_width_nm, 929_128.785, "Xmax");
@@ -74,23 +77,27 @@ fn level_b_0603_matches_hand_computed_lands() {
     assert_land(&pattern.lands[1], "2", 753_996.956, 0., 921_134.873, 929_128.785);
 }
 
-/// IPC-7351 (2005) section 3.1.5 with Table 3-2 level B goals (toe 0.35, heel 0.35, side
+/// IPC-7351B equations with the 2005 Table 3-2 level B goals (toe 0.35, heel 0.35, side
 /// 0.03 mm). The terminal tolerance 0.87 mm exceeds 0.5 mm, so note 1's reduced heel does not
 /// apply although Smin is inside the body. Worked by hand in millimeters:
-/// CL = 0.40, CT = 0.87, CW = 0.20; Smin = 5.80 - 2(1.27) = 3.26;
-/// Stol(RMS) = sqrt(0.40² + 2(0.87²)) = 1.293754; Smax = 4.553754;
+/// CL = 0.40, CT = 0.87, CW = 0.20; Smin = 5.80 - 2(1.27) = 3.26; Smax = 6.20 - 2(0.40) = 5.40;
+/// Stol = 2.14; Stol(RMS) = sqrt(0.40² + 2(0.87²)) = 1.293754;
+/// Smax(RMS) = 5.40 - (2.14 - 1.293754)/2 = 4.976877;
 /// Zmax = 5.80 + 0.70 + sqrt(0.40² + 0.10² + 0.05²) = 6.915331193;
-/// Gmin = 4.553754 - 0.70 - sqrt(1.293754² + 0.10² + 0.05²) = 2.555178084;
+/// Gmin = 4.976877 - 0.70 - sqrt(1.293754² + 0.10² + 0.05²) = 2.978300970;
 /// Xmax = 0.31 + 0.06 + sqrt(0.20² + 0.10² + 0.05²) = 0.599128785;
-/// land length 2.180076555 at X = ±2.367627319, rows at ±0.635 and ±1.905 mm.
+/// land length 1.968515111 at X = ±2.473408041, rows at ±0.635 and ±1.905 mm.
 #[test]
 fn level_b_soic8_matches_hand_computed_lands() {
     let pattern = calculate(&soic8()).unwrap();
-    assert_eq!(pattern.goals, FilletGoals { table: "3-2", toe_nm: 350_000, heel_nm: 350_000, side_nm: 30_000, courtyard_excess_nm: 250_000 });
+    assert_eq!(
+        pattern.goals,
+        FilletGoals { edition: GOALS_EDITION, table: "3-2", toe_nm: 350_000, heel_nm: 350_000, side_nm: 30_000, courtyard_excess_nm: 250_000 }
+    );
     assert_near(pattern.outer_nm, 6_915_331.193, "Zmax");
-    assert_near(pattern.inner_nm, 2_555_178.084, "Gmin");
+    assert_near(pattern.inner_nm, 2_978_300.970, "Gmin");
     assert_near(pattern.land_width_nm, 599_128.785, "Xmax");
-    let (x, length, width) = (2_367_627.319, 2_180_076.555, 599_128.785);
+    let (x, length, width) = (2_473_408.041, 1_968_515.111, 599_128.785);
     let expected = [
         ("1", -x, -1_905_000.),
         ("2", -x, -635_000.),
@@ -104,6 +111,34 @@ fn level_b_soic8_matches_hand_computed_lands() {
     assert_eq!(pattern.lands.len(), expected.len());
     for (land, (number, x, y)) in pattern.lands.iter().zip(expected) {
         assert_land(land, number, x, y, length, width);
+    }
+}
+
+/// The same SOIC limits with other process tolerances, worked by hand before round-off:
+/// F = 0.05, P = 0.025 mm gives Zmax 6.903887, Gmin 2.981916 and a 1.960986 mm land, and
+/// F = P = 0.10 mm gives Zmax 6.924264, Gmin 2.975416 and a 1.974424 mm land.
+#[test]
+fn soic14_heel_follows_the_ipc_7351b_inner_span() {
+    for (fabrication_tolerance_nm, placement_tolerance_nm, outer, inner, length) in
+        [(50_000, 25_000, 6_903_887., 2_981_916., 1_960_986.), (100_000, 100_000, 6_924_264., 2_975_416., 1_974_424.)]
+    {
+        let input = LandPatternInput { pin_count: Some(14), fabrication_tolerance_nm, placement_tolerance_nm, ..soic8() };
+        let pattern = calculate(&input).unwrap();
+        assert_eq!(pattern.lands.len(), 14);
+        assert_near(pattern.outer_nm, outer, "Zmax");
+        assert_near(pattern.inner_nm, inner, "Gmin");
+        for land in &pattern.lands {
+            assert_near(land.width_nm, length, "land length");
+        }
+    }
+}
+
+/// Chips keep the 2005 equations; gull-wing packages use IPC-7351B with the 2005 goal tables.
+#[test]
+fn each_family_names_the_edition_of_its_equations_and_goals() {
+    for (input, edition) in [(chip_0603(), "IPC-7351 (February 2005)"), (soic8(), "IPC-7351B")] {
+        assert_eq!(input.family.standard_edition(), edition);
+        assert_eq!(calculate(&input).unwrap().goals.edition, "IPC-7351 (February 2005)");
     }
 }
 
@@ -148,7 +183,7 @@ fn chip_table_switches_at_the_1608_nominal_length() {
     let shorter = LandPatternInput { nominal_length_nm: Some(1_599_999), ..chip_0603() };
     assert_eq!(
         calculate(&shorter).unwrap().goals,
-        FilletGoals { table: "3-6", toe_nm: 100_000, heel_nm: -50_000, side_nm: 0, courtyard_excess_nm: 150_000 }
+        FilletGoals { edition: GOALS_EDITION, table: "3-6", toe_nm: 100_000, heel_nm: -50_000, side_nm: 0, courtyard_excess_nm: 150_000 }
     );
 }
 
@@ -158,7 +193,10 @@ fn chip_table_switches_at_the_1608_nominal_length() {
 fn stated_chip_size_selects_the_table_for_asymmetric_limits() {
     let asymmetric = LandPatternInput { lead_span: limits(1_500_000, 1_650_000), ..chip_0603() };
     let pattern = calculate(&asymmetric).unwrap();
-    assert_eq!(pattern.goals, FilletGoals { table: "3-5", toe_nm: 350_000, heel_nm: -50_000, side_nm: 0, courtyard_excess_nm: 250_000 });
+    assert_eq!(
+        pattern.goals,
+        FilletGoals { edition: GOALS_EDITION, table: "3-5", toe_nm: 350_000, heel_nm: -50_000, side_nm: 0, courtyard_excess_nm: 250_000 }
+    );
     // Zmax = Lmin + 2 JT + sqrt(CL² + F² + P²) with CL = 0.15 mm: 1.50 + 0.70 + 0.187082869 mm.
     assert_near(pattern.outer_nm, 2_387_082.869, "Zmax");
     let smaller = LandPatternInput { nominal_length_nm: Some(1_000_000), ..asymmetric };
@@ -244,7 +282,7 @@ fn terminals_meeting_inside_the_body_are_refused() {
 /// A heel goal larger than the realistic inner span would make opposite lands meet.
 #[test]
 fn opposite_lands_that_would_meet_are_refused() {
-    let long_feet = LandPatternInput { terminal_length: limits(400_000, 2_800_000), ..soic8() };
+    let long_feet = LandPatternInput { terminal_length: limits(2_800_000, 2_800_000), ..soic8() };
     assert!(calculate(&long_feet).unwrap_err().starts_with("the computed lands do not separate"));
 }
 
@@ -253,12 +291,12 @@ fn opposite_lands_that_would_meet_are_refused() {
 fn opposite_lands_must_separate_after_rounding() {
     let input = |span_nm| LandPatternInput {
         lead_span: limits(span_nm, span_nm),
-        terminal_length: limits(400_000, 500_000),
+        terminal_length: limits(400_002, 500_000),
         body_width: Some(limits(650_000, 700_000)),
         ..soic8()
     };
-    assert_eq!(calculate(&input(1_738_857)).unwrap_err(), "opposite lands do not separate after rounding: 0 nm gap");
-    let lands = calculate(&input(1_738_858)).unwrap().lands;
+    assert_eq!(calculate(&input(1_709_569)).unwrap_err(), "opposite lands do not separate after rounding: 0 nm gap");
+    let lands = calculate(&input(1_709_570)).unwrap().lands;
     let (left, right) = (&lands[0], &lands[7]);
     let left_end = left.center.x_nm + left.width_nm - left.width_nm / 2;
     let right_start = right.center.x_nm - right.width_nm / 2;

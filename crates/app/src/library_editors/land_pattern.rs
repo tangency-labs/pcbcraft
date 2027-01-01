@@ -63,6 +63,7 @@ struct LandRow {
 struct ReportView {
     standard_edition: String,
     table: String,
+    goals_edition: String,
     outer_nm: i64,
     inner_nm: i64,
     land_width_nm: i64,
@@ -80,6 +81,7 @@ impl ReportView {
         let standard_edition = reply["standard_edition"].as_str().ok_or("Missing standard_edition in deviation reply.")?.to_owned();
         let pattern = &reply["pattern"];
         let table = pattern["goals"]["table"].as_str().ok_or("Missing goal table in deviation reply.")?.to_owned();
+        let goals_edition = pattern["goals"]["edition"].as_str().ok_or("Missing goal edition in deviation reply.")?.to_owned();
         let outer_nm = pattern["outer_nm"].as_i64().ok_or("Missing outer_nm in deviation reply.")?;
         let inner_nm = pattern["inner_nm"].as_i64().ok_or("Missing inner_nm in deviation reply.")?;
         let land_width_nm = pattern["land_width_nm"].as_i64().ok_or("Missing land_width_nm in deviation reply.")?;
@@ -106,6 +108,7 @@ impl ReportView {
         Ok(Self {
             standard_edition,
             table,
+            goals_edition,
             outer_nm,
             inner_nm,
             land_width_nm,
@@ -479,7 +482,7 @@ impl Document {
     /// (when no individual primitive is selected).
     pub(super) fn land_pattern_summary_section(&mut self, ui: &mut Ui, scope: &str) {
         properties::section(ui, "Land pattern");
-        ui.label(shell::dim("Compare surface pads · IPC-7351 (February 2005)"));
+        ui.label(shell::dim("Compare surface pads · IPC-7351"));
         if controls::named_button(ui, !self.pending(), "Check land pattern…", format!("{scope}:land_pattern")).clicked() {
             self.land_pattern_requested = true;
         }
@@ -506,7 +509,7 @@ impl PcbApp {
 
         let dismissed = shell::scrolling_dialog_width(ctx, "library_land_pattern", "Check land pattern deviation", DIALOG_WIDTH, |ui| {
             ui.label(shell::dim(
-                "Compare this footprint's surface pads against IPC-7351 (February 2005) lands computed from package limits. Read-only: never modifies pads or undo history.",
+                "Compare this footprint's surface pads against IPC-7351 lands computed from package limits. Read-only: never modifies pads or undo history.",
             ));
             ui.add_space(tokens.space_8);
 
@@ -669,10 +672,15 @@ impl PcbApp {
                     ui.label(shell::error(message));
                 }
                 Some(Ok(report)) => {
+                    // Name the goal table's edition only where it differs from that of the equations.
+                    let table = if report.goals_edition == report.standard_edition {
+                        format!("Table {}", report.table)
+                    } else {
+                        format!("{} Table {}", report.goals_edition, report.table)
+                    };
                     ui.label(format!(
-                        "{} · Table {} · Zmax {} · Gmin {} · Xmax {}",
+                        "{} · {table} · Zmax {} · Gmin {} · Xmax {}",
                         report.standard_edition,
-                        report.table,
                         format_mm(report.outer_nm),
                         format_mm(report.inner_nm),
                         format_mm(report.land_width_nm),
@@ -901,7 +909,7 @@ mod tests {
         if let Dialog::LibraryLandPattern(draft) = &h.state().dialog {
             let report = draft.report().unwrap().as_ref().unwrap();
             assert_eq!(report.lands.len(), 8);
-            assert_eq!(report.largest_deviation_nm, Some(630_077));
+            assert_eq!(report.largest_deviation_nm, Some(418_515));
         }
 
         // Reversed limits fail validation clearly.

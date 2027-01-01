@@ -254,7 +254,8 @@ table…** dialog loads `.bsd`/`.bsdl` files through the same reader.
 
 Footprint **Library → Check land pattern…** (the Library ribbon **Land pattern** action
 and the Footprint Properties **Land pattern** section) and read-only
-`library.check_land_pattern_deviation` compute IPC-7351 (February 2005) lands from
+`library.check_land_pattern_deviation` compute IPC-7351 lands (February 2005 equations
+for chips, IPC-7351B equations for gull-wing packages) from
 package dimension limits and report per-land deviations in the footprint's drawn frame
 (existing minus computed centre and extents, missing/extra pads, and optional
 tolerance pass/fail). Both routes share the same validation, work without an open

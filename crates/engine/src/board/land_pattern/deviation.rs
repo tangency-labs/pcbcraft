@@ -1,7 +1,7 @@
 //! Per-land deviation of an existing footprint from a computed land pattern, and the
 //! shared read-only `library.check_land_pattern_deviation` command handler.
 
-use super::{Land, LandPattern, LandPatternInput, STANDARD_EDITION, calculate, validate};
+use super::{Land, LandPattern, LandPatternInput, calculate, validate};
 use crate::board::assembly_profile::{integer, normalize_number};
 use crate::board::definition::{CopperBinding, FootprintDefinition, MAX_OFFSET_NM, MAX_PADS, PadShape, RectPad};
 use serde::Serialize;
@@ -437,7 +437,7 @@ pub fn check_footprint(
     let largest_deviation_nm = report.lands.iter().map(LandDeviation::largest_nm).max();
     let within_tolerance = tolerance_nm.map(|limit| report.within(limit));
     Ok(LandPatternDeviationCheck {
-        standard_edition: STANDARD_EDITION,
+        standard_edition: input.family.standard_edition(),
         footprint: CheckedFootprint {
             library: definition.library.clone(),
             id: definition.id.clone(),

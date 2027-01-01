@@ -22,7 +22,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::{
-    Land, LandPattern, LandPatternInput, Limits, PackageFamily, STANDARD_EDITION, calculate,
+    Land, LandPattern, LandPatternInput, Limits, PackageFamily, calculate,
     deviation::validate_input_value,
     presets::{self, Preset, PresetReference, PresetRequest},
 };
@@ -106,8 +106,11 @@ fn build(input: &LandPatternInput, request: &FootprintRequest, preset: Option<&P
     primitives.push(rect(GraphicPurpose::Courtyard, 2 * court_x, 2 * court_y));
     primitives.extend(silkscreen(input.family, &pattern.lands, body_x, body_y));
     let density = serde_json::to_value(input.density).map_err(|error| error.to_string())?;
+    let edition = input.family.standard_edition();
+    // Name the goal table's edition only where it differs from that of the equations.
+    let goals_edition = if pattern.goals.edition == edition { String::new() } else { format!("{} ", pattern.goals.edition) };
     let mut source = format!(
-        "Generated from {STANDARD_EDITION} land pattern equations, table {}, density level {}; values before round-off",
+        "Generated from {edition} land pattern equations, {goals_edition}table {}, density level {}; values before round-off",
         pattern.goals.table,
         density.as_str().unwrap_or_default().to_uppercase()
     );
@@ -125,7 +128,7 @@ fn build(input: &LandPatternInput, request: &FootprintRequest, preset: Option<&P
         default_value: request.default_value.as_deref().unwrap_or(&request.name),
     };
     let item = Item::generated_footprint(identity, primitives).map_err(|error| format!("the generated footprint is invalid: {error}"))?;
-    Ok(GeneratedFootprint { standard_edition: STANDARD_EDITION, preset: preset.map(Preset::reference), pattern, item, saved: false })
+    Ok(GeneratedFootprint { standard_edition: input.family.standard_edition(), preset: preset.map(Preset::reference), pattern, item, saved: false })
 }
 
 /// Execute `library.generate_land_pattern_footprint` from validated command parameters. Reads no
