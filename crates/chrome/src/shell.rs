@@ -296,7 +296,7 @@ pub fn resizable_dialog(ctx: &egui::Context, id: &str, title: &str, size: Dialog
 /// `limits.default` at first, kept between `limits.min` and `max`, which wins when the window is
 /// smaller than the minimum. A size the user chose is remembered even while a small window
 /// shows less of it, and dragging continues from the size that is shown.
-fn resized_body(ui: &Ui, limits: DialogSize, growth: egui::Vec2, max: egui::Vec2) -> egui::Vec2 {
+pub(crate) fn resized_body(ui: &Ui, limits: DialogSize, growth: egui::Vec2, max: egui::Vec2) -> egui::Vec2 {
     let key = ui.make_persistent_id("dialog_body_size");
     let chosen = ui.data(|data| data.get_temp::<egui::Vec2>(key)).unwrap_or(limits.default);
     let shown = chosen.max(limits.min).min(max);

@@ -420,6 +420,11 @@ fn draw_wires(sheet: &Project, page: &mut Drawing) {
             }
         }
     }
+    for (pin, _) in sheet.pin_junctions() {
+        if let Some(&at) = ends.get(&pin) {
+            page.circle(at, GRID_NM / 5, Fill::Solid);
+        }
+    }
     for (id, at) in sheet.junctions() {
         if sheet.no_connect_ends.contains(&id) {
             page.no_connect(at);

@@ -1098,7 +1098,9 @@ remain available; publishing and native library creation are desktop-only.
 GUI source loading and MCP use the same validated catalog transaction. Native
 folder reads and desktop bundle parsing run on a single background worker;
 MCP supplies already transported UTF-8 document text rather than asking the
-engine to read a path.
+engine to read a path. A headless session can instead start with library folders,
+including their 3D model files: see
+[loading library folders](../automation/headless-mcp.md#load-library-folders).
 
 | Command | Parameters and result |
 | --- | --- |

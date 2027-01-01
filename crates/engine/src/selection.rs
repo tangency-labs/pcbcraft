@@ -543,11 +543,14 @@ impl Selection {
         } else {
             project.clone()
         };
-        let moved = self.moved(&base, delta)?.kept_anchor_routes(&base)?;
+        let moved = self.moved(&base, delta)?;
+        // Labels that only touch the moved pins come along, before wires settle around fixed ones.
+        let moved = if disconnect { moved } else { moved.carried_labels(&base)? }.kept_anchor_routes(&base)?;
         if !disconnect {
             self.check_selected_label_contacts(&base, &moved, "Grabbing")?;
         }
         let healing = healing.into();
+        let moved = if disconnect { moved } else { moved.kept_label_contacts(&base, revision, healing.auto_heal)? };
         let next = moved.healed(&base, revision, healing)?;
         if !disconnect {
             self.check_labels_on_pins(&base, &next, "Grabbing")?;
@@ -555,6 +558,10 @@ impl Selection {
         next.check_followed_wires(project, &self.wires, healing.landing)?;
         if !self.sheets.is_empty() || !self.sheet_pins.is_empty() {
             next.review_sheet_pins(project, healing.landing)?;
+        }
+        if !disconnect {
+            let selected = self.net_labels.union(&self.hierarchical_labels).cloned().collect();
+            next.review_carried_labels(&base, &selected, healing.landing)?;
         }
         Ok(next)
     }

@@ -168,6 +168,21 @@ impl Project {
         self.junctions.iter().map(|(&id, &point)| (id, point))
     }
 
+    /// Pins contribute one connection of their own. Yield each pin shared by at least two
+    /// wire ends once, with the first attached wire for styling. Match endpoint identities
+    /// so an unrelated route crossing the pin cannot add a dot.
+    pub fn pin_junctions(&self) -> impl Iterator<Item = (WireEndpoint, &Wire)> {
+        let mut pins = BTreeMap::new();
+        for wire in self.wires() {
+            for end in wire.endpoints() {
+                if matches!(end, WireEndpoint::Terminal(_) | WireEndpoint::SheetPin(_)) {
+                    pins.entry(end).and_modify(|(_, shared)| *shared = true).or_insert((wire, false));
+                }
+            }
+        }
+        pins.into_iter().filter_map(|(end, (wire, shared))| shared.then_some((end, wire)))
+    }
+
     /// Resolve the drawn polyline, adapting the end legs when a connected symbol moves or rotates.
     pub fn wire_path(&self, wire: &Wire) -> Vec<Point> {
         let [Some(from), Some(to)] = wire.endpoints.map(|end| self.endpoint_position(end)) else {
@@ -338,10 +353,14 @@ impl Project {
     /// when no detour within the bound is clear, the connection is refused instead. Only pins
     /// and wires reaching into the box around both ends and every detour's bends are checked.
     pub(crate) fn pin_route(&self, terminals: [Terminal; 2]) -> Result<Option<Vec<Point>>, CommandError> {
-        let [Some(a), Some(b)] = terminals.map(|terminal| self.terminal_position(terminal)) else {
+        self.end_route(terminals.map(WireEndpoint::Terminal))
+    }
+
+    /// [`Self::pin_route`] between any two wire ends of this sheet, such as a label and a pin.
+    pub(crate) fn end_route(&self, ends: [WireEndpoint; 2]) -> Result<Option<Vec<Point>>, CommandError> {
+        let [Some(a), Some(b)] = ends.map(|end| self.endpoint_position(end)) else {
             return Err(CommandError::NotFound("terminal does not exist".into()));
         };
-        let ends = terminals.map(WireEndpoint::Terminal);
         let connectivity = crate::phase_timing::timed("connectivity", || self.connectivity());
         let own: BTreeSet<_> = ends.iter().filter_map(|end| connectivity.net_index_for_endpoint(*end)).collect();
         let foreign = |end: WireEndpoint| !ends.contains(&end) && connectivity.net_index_for_endpoint(end).is_none_or(|net| !own.contains(&net));

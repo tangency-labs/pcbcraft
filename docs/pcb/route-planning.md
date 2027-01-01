@@ -879,7 +879,12 @@ The reply has the new arcs in `arc_ids` and, in `reduced_corners`, each corner `
 is smaller than requested, with the `radius_nm` it got, 0 for a sharp one. `track_ids` leaves out a
 segment that the arcs at both its ends use up. `replacements` and `via_moves` work as without a
 radius and are checked against the arcs. A `dry_run` also lists `reduced_corners`. `remove_loops`
-uses the rounded path and keeps its new arcs. A board with teardrops refuses a corner radius on a route with a corner
+uses the rounded path and keeps its new arcs. With `round_joints: true` as well, the places where the
+route meets the track it continues get an arc too, once the replaced copper is gone: a joint counts
+when exactly one track is left there, straight, unlocked, as wide as the route and not moved aside by
+it. That track is shortened, the arc comes first or last in `arc_ids`, and one with a smaller radius
+is in `reduced_corners` as vertex 0 or the last vertex. A joint at a pad, a via or a branch, and one
+without room, stays sharp and is not listed. A board with teardrops refuses a corner radius on a route with a corner
 to round, as it does every arc edit; a straight route is added as drawn. A circular guide accepts `prefix.corner_radius_nm` for the tracks leading into its arc.
 
 In the editor the **Corner radius** field of the route tool gives the radius. The preview draws the
