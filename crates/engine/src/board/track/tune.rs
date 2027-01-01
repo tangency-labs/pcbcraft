@@ -449,14 +449,25 @@ fn whole_piece(pieces: &BTreeMap<Uuid, usize>, track: Uuid) -> Result<(), Comman
     }
 }
 
+/// The first reason `length` is missing. A pair also carries notes about a side that was measured,
+/// so its reason comes from the side that was not; the other reasons are used when neither side
+/// explains it, as for a pair that needs review.
+fn missing_reason(length: &route_length::MemberLength) -> Option<&str> {
+    let side = length.pair.as_ref().and_then(|pair| {
+        let side = ["positive", "negative"].into_iter().map(|side| &pair[side]).find(|side| side["status"] != "measured")?;
+        side["reasons"][0].as_str()
+    });
+    side.or_else(|| length.reasons.first().map(String::as_str))
+}
+
 /// Why `group` has no target: its reference, or for a longest-member target the first unmeasured
-/// member, by name with the first reason its length is missing, and how many other members are
+/// member, by name with the reason its length is missing ([`missing_reason`]), and how many other members are
 /// not measured either.
 fn missing_target(group: &MatchingGroup, lengths: &BTreeMap<Member, route_length::MemberLength>, reference: bool) -> String {
     let describe = |member: &Member| {
         let length = lengths.get(member);
         let label = matching_groups::findings::member_label(member, length);
-        match length.and_then(|length| length.reasons.first()) {
+        match length.and_then(missing_reason) {
             Some(reason) => format!("{label} is not measured ({reason})"),
             None => format!("{label} is not measured"),
         }
