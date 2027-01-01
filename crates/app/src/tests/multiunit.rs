@@ -75,7 +75,9 @@ fn placing_a_multi_unit_part_continues_with_its_next_unit() {
         let (mut h, _) = fixture(1400.0);
         h.state_mut().run("edit.undo", &Value::Null);
         h.state_mut().run("edit.undo", &Value::Null);
-        h.state_mut().run(CREATE_SHEET, &json!({"name":"Second"}));
+        let revision = h.state().session.revision();
+        h.state_mut().run(CREATE_SHEET, &json!({"name":"Second","expected_revision":revision}));
+        assert!(h.state().message.is_none(), "{:?}", h.state().message);
         let target = h.state().session.project().unwrap().sheets().nth(1).unwrap().target;
         let app = h.state_mut();
         app.views.active.open_document(DocumentTarget::Sheet(target), &app.session);
