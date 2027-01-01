@@ -37,7 +37,12 @@ Wire legs referencing the same electrical endpoint, such as a junction or symbol
 terminal, also connect without a named contact; a geometric crossing alone creates
 no connection.
 Connected movement of a local or global label retains touching wires, with fixed
-pins connected by a wire leg. Local names join only within their sheet, including hierarchical
+pins connected by a wire leg. A part that is grabbed takes along each local,
+global or hierarchical label that touches only its pins. A label that something else
+holds, such as another pin or a wire that does not move along, stays and is joined to the
+moved pin by a wire leg, and so is any label on a part that is rotated or mirrored; the
+leg goes away when the pin returns to the label. **M** leaves the labels behind.
+Local names join only within their sheet, including hierarchical
 interfaces. Global labels and definition-declared power terminals join matching
 global names across sheets. Names are case-sensitive, so GND and gnd are distinct.
 A local label joins that connection when a matching global name exists on its sheet.
