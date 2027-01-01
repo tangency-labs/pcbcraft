@@ -654,7 +654,10 @@ impl State {
         }
         match result {
             Finished::Done(Ok(Checked { statuses, overflow })) => {
-                self.check_error = None;
+                // As for the preview: one that failed on the destination is asked again.
+                if self.check_error.take().is_some() {
+                    self.previewing.answered = None;
+                }
                 self.overflow = overflow;
                 self.statuses = question.positions.iter().copied().zip(statuses).collect();
                 for (position, status) in &self.statuses {
@@ -698,7 +701,10 @@ impl State {
             Finished::Done((converted, status)) => {
                 match status {
                     Some(Ok(status)) => {
-                        self.check_error = None;
+                        // The destination can be read again, so a selection that failed on it is asked again.
+                        if self.check_error.take().is_some() {
+                            self.selection.answered = None;
+                        }
                         if !self.copies.contains_key(&position) {
                             self.known.insert(position, status);
                         }
@@ -745,6 +751,7 @@ impl State {
         }
         // The folder changed even when the catalog couldn't take the change in.
         self.known.clear();
+        self.previewing.answered = None;
         self.read_destination_again();
         self.epoch += 1;
     }

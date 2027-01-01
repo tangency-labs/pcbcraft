@@ -211,6 +211,23 @@ fn a_failed_check_forgets_statuses_and_reads_the_destination_again() {
     check(&mut state);
     assert_eq!(state.importable().len(), 2);
     assert_eq!(state.check_error, None);
+
+    // Previewing another symbol finds the folder back; the unchanged selection is checked again too.
+    state.choose(second, false).unwrap();
+    state.read_destination_again();
+    std::fs::rename(&folder, &away).unwrap();
+    check(&mut state);
+    assert!(state.check_error.is_some() && state.importable().is_empty());
+    std::fs::rename(&away, &folder).unwrap();
+    state.current = Some(second);
+    check(&mut state);
+    assert_eq!((state.check_error.as_deref(), state.importable().len()), (None, 1));
+    assert_eq!(state.status(second), Some(Status::New));
+
+    // An import that wrote nothing leaves the destination as it was; the preview keeps its status.
+    state.finish_import("a".into(), &[json!({"name":"R_TEST","id":"r-test","status":"not_written","reason":"locked"})]);
+    check(&mut state);
+    assert_eq!(state.status(second), Some(Status::New));
 }
 
 /// What an import couldn't write keeps its reason beside the check that finds it still new, so
