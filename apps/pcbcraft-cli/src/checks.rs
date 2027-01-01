@@ -10,6 +10,7 @@ use std::{
     path::Path,
 };
 
+use pcbcraft_engine::board::easyeda_export::EXPORT_EASYEDA_PRO;
 use pcbcraft_engine::{CHECK_DESIGN, EXPORT_FABRICATION, Project, Session, SessionScope, SheetTarget, erc, schematic::Point};
 use pcbcraft_storage::PreviewFolder;
 use serde_json::{Value, json};
@@ -223,6 +224,30 @@ pub fn export(project: &Path, recipe: &OsStr, output: &Path) -> Result<(), Strin
     emit(io::stdout().lock(), &format!("Files of recipe {name} written to {}\n", output.display()))
 }
 
+/// Write the project's board as an EasyEDA Pro `.epru` row database to a new `.epru` file and
+/// list what the file leaves out. Another extension is refused before anything is read.
+/// The shared `pcb.export_easyeda_pro` command runs in a read-only session;
+/// its refusal says which footprint or pad cannot be written exactly, and nothing is written then.
+pub fn export_easyeda(project: &Path, output: &Path) -> Result<(), String> {
+    // The file is `.epru` text, so another name would mislead the reader of it.
+    if !output.extension().is_some_and(|extension| extension.eq_ignore_ascii_case("epru")) {
+        return Err(format!("the EasyEDA Pro board export writes .epru files; {} is not one", output.display()));
+    }
+    let (mut session, folder) = open(&crate::resolve_folder_input(project)?)?;
+    let destination = NewOutput::bind(output, folder.as_ref(), "export output")?;
+    let reply = session.execute(EXPORT_EASYEDA_PRO, &json!({})).map_err(|error| error.to_string())?;
+    let export = &reply["easyeda_pro"];
+    let contents = export["files"][0]["contents"].as_str().ok_or("the export returned no file")?;
+    destination.write_complete(contents.as_bytes())?;
+    let mut text = format!("EasyEDA Pro board written to {}\n", output.display());
+    for finding in export["findings"].as_array().into_iter().flatten() {
+        if let Some(message) = finding["message"].as_str() {
+            text.push_str(&format!("  {message}\n"));
+        }
+    }
+    emit(io::stdout().lock(), &text)
+}
+
 /// Open `path` as a preview in a read-only session, with the split project folder it was read from.
 fn open(path: &Path) -> Result<(Session, Option<PreviewFolder>), String> {
     let (project, folder) =
@@ -298,9 +323,36 @@ fn electrical(session: &mut Session) -> Result<Checked, String> {
     for finding in polarity.into_iter().flat_map(|report| &report.findings) {
         add(finding.severity, finding.rule, &finding.message, finding.appearances.first().map(|shown| (shown.sheet, shown.at)));
     }
+    // One finding covers a net, so the line names its names and the first anchor gives the place.
+    for finding in report.multiple_net_names().into_iter().flat_map(|report| &report.findings) {
+        let what = format!("net {} ({}) carries {}", finding.net_name, finding.resolution, finding.names.join(", "));
+        add(finding.severity, finding.rule, &what, finding.anchors.first().map(|anchor| (anchor.sheet, anchor.at)));
+    }
     let ratings = report.voltage_rating();
     for finding in ratings.into_iter().flat_map(|report| &report.findings) {
         add(finding.severity, finding.rule, &finding.message, finding.appearances.first().map(|shown| (shown.sheet, shown.at)));
+    }
+    for finding in report.missing_pull().into_iter().flat_map(|report| &report.findings) {
+        let pins = counted(finding.total_open_pins, "open-collector/emitter pin");
+        let what = format!("net {}, {pins} without a pull resistor", finding.net_name);
+        let at = finding.open_pins.iter().flat_map(|pin| &pin.appearances).next();
+        add(finding.severity, finding.rule, &what, at.map(|shown| (shown.sheet, shown.at)));
+    }
+    for finding in report.single_pin_net().into_iter().flat_map(|report| &report.findings) {
+        let what = format!("net {}, only one pin", finding.net_name);
+        let at = finding.pins.iter().flat_map(|pin| &pin.appearances).next();
+        add(finding.severity, finding.rule, &what, at.map(|shown| (shown.sheet, shown.at)));
+    }
+    for finding in report.passive_only_net().into_iter().flat_map(|report| &report.findings) {
+        let pins = counted(finding.total_pins, "passive pin");
+        let what = format!("net {}, {pins} only", finding.net_name);
+        let at = finding.pins.iter().flat_map(|pin| &pin.appearances).next();
+        add(finding.severity, finding.rule, &what, at.map(|shown| (shown.sheet, shown.at)));
+    }
+    for finding in report.label_names().into_iter().flat_map(|report| &report.findings) {
+        let what = finding.names.iter().map(|name| name.name.as_str()).collect::<Vec<_>>().join(", ");
+        let at = finding.names.iter().flat_map(|name| &name.placements).next().map(|at| (at.sheet, at.at));
+        add(finding.severity, finding.rule, &what, at);
     }
     let unlisted = report.total_findings.saturating_sub(found.len());
     found.sort_by_key(|(severity, _)| *severity != "error");

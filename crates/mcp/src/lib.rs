@@ -15,12 +15,13 @@ mod failure;
 mod guide;
 pub mod live;
 mod server;
+mod skills;
 pub mod timing;
 mod tools;
 
 pub use backend::{
-    Backend, COMPARE_BOARD, Catalog, Headless, ProjectVersions, RESTORE_VERSION, ReadCopy, SAVE, SAVE_AS, Save, SaveAs, SavedProject, VERSIONS,
-    WINDOW_NAMESPACES, is_window_command,
+    Backend, COMPARE_BOARD, COMPARE_DESIGN, Catalog, Headless, IMPORT_KICAD, ImportKicad, LOCAL_VERSIONS, LocalVersions, ProjectVersions,
+    RESTORE_LOCAL_VERSION, RESTORE_VERSION, ReadCopy, SAVE, SAVE_AS, Save, SaveAs, SavedProject, VERSIONS, WINDOW_NAMESPACES, is_window_command,
 };
 pub use compact::{COMPACT_LIST_BUDGET, compact_list_commands};
 pub use failure::Failure;

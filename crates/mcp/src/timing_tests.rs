@@ -764,7 +764,11 @@ fn every_listed_tool_answers_the_same_timed_and_untimed() {
             crate::call_tool(&mut direct, name, &args, None),
             "`{name}` dispatched differently with a recorder"
         );
-        assert!(details.execute_ns >= 1, "`{name}` did not reach the backend through the recorder: {details:?}");
+        if name == "skill_reference" {
+            assert_eq!(details.execute_ns, 0, "bundled skills are local");
+        } else {
+            assert!(details.execute_ns >= 1, "{name} did not reach the backend through the recorder: {details:?}");
+        }
     }
     let records = captured.lock().unwrap().clone();
     assert_eq!(records.len(), tools.len());
@@ -781,6 +785,7 @@ fn headless_workflow_guide_resource_answers_the_same_timed_and_untimed() {
     let transcript = vec![
         json!({"jsonrpc":"2.0","id":1,"method":"resources/list"}),
         json!({"jsonrpc":"2.0","id":2,"method":"resources/read","params":{"uri":"pcbcraft://guides/schematic-to-pcb"}}),
+        json!({"jsonrpc":"2.0","id":3,"method":"resources/read","params":{"uri":"pcbcraft://skills/pcbcraft-schematic"}}),
     ];
     let untimed = run_session(Arc::clone(&project), &transcript, None);
     let (sink, captured) = TimingSink::memory();

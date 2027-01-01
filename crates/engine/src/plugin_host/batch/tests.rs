@@ -853,6 +853,9 @@ fn timed_batch_denials_sum_step_durations_and_preflight_stays_zero() {
     assert_eq!(timings, BatchTimings::default());
 }
 
+/// Preview and apply return the same steps and counts, and apply adds one Undo step. Repeating the
+/// batch returns both steps with nothing changed and leaves revision and history alone. A step that
+/// names an unsuitable object rolls back the step before it.
 #[test]
 fn property_edits_batch_into_one_undo_and_preview_by_kind() {
     use crate::board::track::tests::{copper_layers, route, routed_fixture, view};
@@ -897,7 +900,9 @@ fn property_edits_batch_into_one_undo_and_preview_by_kind() {
     let applied = SnapshotState::capture(&session);
     let repeated = execute_batch(&mut session, &params).unwrap();
     assert!(!repeated.committed);
-    for step in repeated.steps {
+    assert_eq!(repeated.steps.len(), 2);
+    for (index, step) in repeated.steps.iter().enumerate() {
+        assert_eq!(step["index"], index);
         assert_eq!(step["result"]["property_edit"], json!({"matched":2,"changed":0,"already_ok":2,"refused":0}));
     }
     applied.assert_unchanged(&session);
@@ -911,6 +916,8 @@ fn property_edits_batch_into_one_undo_and_preview_by_kind() {
     before.assert_unchanged(&session);
 }
 
+/// In both preview and apply, a step above its `max_objects` rolls back the whole batch. The failure
+/// keeps the earlier step's counts, gives the refused selection's counts and marks later steps unrun.
 #[test]
 fn property_cap_rolls_back_earlier_steps_and_reports_the_failing_selection() {
     use crate::board::track::tests::{copper_layers, route, routed_fixture, view};

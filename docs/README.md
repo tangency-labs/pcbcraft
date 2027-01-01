@@ -49,6 +49,7 @@ before treating an older plan as implemented behavior.
 | Show the other pages of a signal beside its labels | [Page references](schematic/page-references.md) |
 | Review reference designators | [Schematic annotation preview](schematic/annotation.md) |
 | Selection exchange and reuse | [Copy and paste](schematic/clipboard.md) · [Reusable schematic blocks](schematic/reusable-blocks.md) |
+| Follow a supply through converters to its loads | [Power tree](schematic/power-tree.md) |
 | Part voltage ratings against net voltages | [Voltage ratings](schematic/voltage-ratings.md) |
 | Accept an ERC finding with a reason | [Waived ERC findings](schematic/erc-waivers.md) |
 | Intentional unused connections | [No-connect markers](schematic/no-connect-markers.md) · [ERC pin-type conflict table](schematic/erc-pin-conflict-table.md) |
@@ -56,6 +57,7 @@ before treating an older plan as implemented behavior.
 | Line up or space out symbols with their wiring | [Align and distribute symbols](schematic/align-distribute.md) |
 | Find and replace text across sheets | [Find and replace text](schematic/find-and-replace.md) |
 | Add a wire and a label to many pins of a part | [Label pins](schematic/label-pins.md) |
+| Swap two equivalent units of a part | [Swap units](schematic/swap-units.md) |
 | Move reference and value text clear of parts and wires | [Place symbol fields](schematic/place-fields.md) |
 | Free text on sheets | [Text notes](schematic/sheet-text.md), [document text expressions](schematic/text-expressions.md) |
 | Lines and rectangles on sheets | [Sheet drawings](schematic/sheet-graphics.md) |
@@ -69,8 +71,10 @@ before treating an older plan as implemented behavior.
 | QR codes on silkscreen | [QR codes](pcb/qr-codes.md) |
 | Routed length per net, between two pads or through series parts | [Route length](pcb/route-length.md) · [Signal paths](pcb/route-length.md#signal-paths-through-series-parts) |
 | Remove detours and needless corners from routes | [Straighten tracks](pcb/straighten-tracks.md) |
+| Return necked tracks to their preferred width where it fits | [Widen necked tracks](pcb/widen-necks.md) |
 | Lengthen a net with a meander on one segment | [Length tuning](pcb/length-tuning.md) |
 | Lengthen a differential pair, both tracks together | [Length tuning: differential pairs](pcb/length-tuning.md#differential-pairs) |
+| Add a meander from the canvas with the pointer | [Length tuning: Tune length tool](pcb/length-tuning.md#tune-length-tool) |
 | Route both tracks of a differential pair along one centerline | [Differential pairs](pcb/route-planning.md#differential-pairs) |
 | Route a differential pair alongside another net | [Track group walkthrough and practice board](pcb/track-group-spacing.md) |
 | Outer-layer trace impedance, effective Dk and delay | [Impedance estimate](pcb/impedance.md) · [Solder mask entries](pcb/board-materials.md#solder-mask-entries) |
@@ -80,7 +84,7 @@ before treating an older plan as implemented behavior.
 | Round track and differential-pair corners into arcs | [Round track corners](pcb/round-corners.md) |
 | Leave review comments on parts, nets and tracks | [Review comments](review-comments.md) |
 | Select every object like one, such as vias of one size | [Select objects that match](pcb/select-matching.md) |
-| Remove one routed arm | [Unroute one connection](pcb/unroute.md#unroute-one-connection) |
+| Remove routed arms | [Unroute one connection](pcb/unroute.md#unroute-one-connection) · [Unroute a part](pcb/unroute.md#unroute-a-part) |
 | Connect pads to inner-layer planes | [Fan out pads to planes](pcb/fanout.md#fan-out-pads-to-planes) |
 | Switch between saved layer views of a board | [View presets](pcb/view-presets.md) |
 | Space footprints or protect placed copper | [Set-pitch distribution](pcb/set-pitch-distribution.md) · [PCB locks](pcb/locks.md) |
@@ -89,6 +93,7 @@ before treating an older plan as implemented behavior.
 | Place a footprint by a dimension's value | [Placement dimensions](pcb/placement-dimensions.md) |
 | Find copies of a placed block | [Match repeated blocks](pcb/match-repeated-blocks.md) |
 | Move reference text off neighbouring pads | [Tidy reference text](pcb/tidy-reference-text.md) |
+| Resize, restyle or hide the reference text of several footprints | [Edit the reference text of several footprints](pcb/bulk-reference-text.md) |
 | Check retained reference copper under a track | [Reference copper check](pcb/reference-copper-check.md) · [Board reference planes](pcb/reference-planes.md) |
 | Import SVG or DXF artwork or a board outline | [Artwork import](pcb/artwork-import.md) |
 | Copper-zone outline authoring | [Zone drawing, editing and storage](pcb/copper-zone-outlines.md) |
@@ -110,8 +115,12 @@ supported versions and deferred work before extending a format or consumer.
 | Length-matching groups | [Board-scoped groups, commands and storage](formats/matching-groups.md) · [evaluation against routed lengths](formats/matching-groups.md#evaluating-groups) · [Matching groups window](pcb/net-class-editor.md#matching-groups) |
 | KiCad interchange | [Schematic import](schematic/kicad-import.md) · [Symbol libraries](libraries/kicad-symbol-libraries.md): reader and per-symbol conversion, without UI |
 | Altium interchange | [Import one ASCII schematic](altium-import.md) · [Altium ASCII reader](formats/altium-ascii-reader.md): schematic record framing, limits, property value decoders, inventory, single-sheet net membership, loss reporting and a synthetic size benchmark |
+| EasyEDA Pro interchange | [Overview](formats/easyeda-pro-interchange.md) · [EasyEDA Pro board and schematic reader and import](formats/easyeda-pro-reader.md): `.epru`/`.epro2` framing, supported board/footprint and schematic conversion, reported omissions and refusals · [Board export](formats/easyeda-pro-export.md): `pcb.export_easyeda_pro` and `pcbcraft-cli export-easyeda` |
+| EasyEDA Pro schematic export | [Schematic export, observed format and unverified areas](formats/easyeda-pro-schematic-export.md) |
 | Specctra interchange | [DSN export for external autorouters](formats/specctra-dsn-export.md) |
+| IDF interchange | [IDF 3.0 board and library export for mechanical tools](formats/idf-export.md) |
 | Netlist export | [JSON netlist format](formats/netlist-format.md) · [Schema, format 1](schemas/netlist-v1.schema.json) · [Schema, format 2 (board)](schemas/netlist-v2.schema.json) |
+| Physical stack exchange | [IPC-2581 stack-only commands, mappings and qualification limits](stackup-ipc2581.md) |
 | Schematic document output | [Schematic PDF](manufacturing/schematic-pdf.md) |
 | Object identities | [Identity inventory](formats/object-identity.md) |
 | Object queries | [Syntax, diagnostics, and read-only board copper evaluation](design/object-queries.md), without UI |
@@ -119,7 +128,7 @@ supported versions and deferred work before extending a format or consumer.
 | Pin/pad correspondence | [Complete counterparts and unavailable states](formats/pin-pad-correspondence.md) |
 | Dimensional net classes | [Catalog and resolver](formats/net-classes.md) · [Assignments and topology reconciliation](formats/net-class-assignments.md) · [Routing and checking consumers](formats/net-class-consumers.md) · [Authored electrical intent](formats/electrical-intent.md) |
 | Insulation spacing tables | [User-supplied spacing tables](formats/spacing-tables.md) |
-| Rule sets | [Portable board rules, net classes and design rules](formats/rule-sets.md) · [Schema](schemas/rule-set.schema.json) |
+| Rule sets | [Portable board rules, net classes and design rules](formats/rule-sets.md) · [Rule set schema](schemas/rule-set.schema.json) · [Template schema](schemas/rule-template-v1.schema.json) |
 | Part groups | [Catalog, membership and storage](formats/part-groups.md) |
 | Library records | [Symbol schema](libraries/symbol-schema.md) · [Footprint and placement schema](libraries/footprint-schema.md) · [Parts, categories and manufacturer records](libraries/part-schema.md), with [format-5 descriptive metadata](libraries/part-schema.md#descriptive-metadata-and-search) · [Machine-readable schemas](schemas/) |
 | Typed quantities | [Quantities and units](formats/quantity-units.md) |
@@ -128,6 +137,7 @@ supported versions and deferred work before extending a format or consumer.
 | Shared geometry | [Snapshot copper queries](pcb/copper-clearance-query.md) · [Exact circular copper records](pcb/circular-copper-records.md) · [Straight via teardrop records](pcb/teardrop-records.md) · [Walkaround route planning](pcb/route-planning.md) · [Circular guide and radius routing](pcb/radius-routing.md) |
 | Planar regions, solid bodies and STEP | [Geometry kernel and STEP library](design/geometry-kernel.md) · [3D model records, bindings and frames](design/3d-model-records.md) (proposed) · [Model record schema](schemas/model-v1.schema.json) |
 | 3D board views | [Net Inspector, layer opacity, named views and headless PNG snapshots](pcb/board-3d-view.md) |
+| Board assembly STEP | [Board and placed part models as one STEP assembly from the editor, CLI and MCP](pcb/step-export.md) |
 | Shared interface toolkit | [Craft UI migration and current pin](design/shared-ui-migration.md) |
 | Automation contracts | [MCP command API and errors](automation/command-api.md) · [Part commands](automation/part-commands.md) · [Board and connectivity commands](automation/board-commands.md) · [Craft control protocol](../crates/craft-control/README.md) |
 

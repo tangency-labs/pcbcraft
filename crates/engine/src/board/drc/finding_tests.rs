@@ -297,6 +297,7 @@ fn fixtures() -> Vec<Report> {
     reports.push(report(&mut crate::board::fill::tests::one_spoke_board(), json!({})));
     reports.push(report(&mut crate::board::footprint_rule_area::tests::report_board(), json!({})));
     reports.push(report(&mut super::jumper_tests::report_board(), json!({})));
+    reports.push(report(&mut crate::board::matching_groups::report::tests::report_board(), json!({})));
     reports.push(report(&mut super::mask_bridge_tests::report_board(), json!({})));
     reports.push(report(
         &mut super::mask_tests::report_board(),
@@ -331,6 +332,107 @@ fn fixtures() -> Vec<Report> {
     reports
 }
 
+/// Ring navigation must not alter the report, waiver measurement or fingerprint, even
+/// when class rules rather than the board supply the minimum.
+#[test]
+fn ring_land_survives_rule_identification_without_changing_the_wire_finding() {
+    let layer = Uuid::from_u128(23);
+    let rules = Rules::default();
+    for (limit, source) in [(rules.min_annular_ring_nm, "sources"), (rules.min_annular_ring_nm + 1, "class_rules")] {
+        let mut base = Violation {
+            origin: Origin::Standard,
+            kind: Kind::AnnularRing,
+            message: "Plated pad annular ring".into(),
+            at: Point { x_nm: 0, y_nm: 0 },
+            items: vec!["footprint-1:1".into()],
+            clearance: None,
+            nets: Vec::new(),
+            measure: Some(Measure::new(50_000., limit)),
+        };
+        let mut other = Violation { origin: Origin::Land { layer, class: false }, ..base.clone() };
+        base.identify(rules);
+        other.identify(rules);
+        assert_eq!(other.land_layer(), Some(layer));
+        assert_eq!(other.measure.unwrap().layer, None);
+        assert_eq!(json!(other)["rule_source"], source);
+        assert_eq!(json!(base), json!(other));
+        let mut first = Fingerprint::default();
+        let mut second = Fingerprint::default();
+        first.add(&base);
+        second.add(&other);
+        assert_eq!(first, second);
+    }
+}
+
+/// A pad override and a class can each supply the clearance. Equal board limits still
+/// use the board source. No navigation detail may leak into the wire or waiver comparison.
+#[test]
+fn clearance_land_survives_board_pad_and_class_attribution() {
+    let layer = Uuid::from_u128(23);
+    let rules = Rules::default();
+    for (pad, extra, source) in [(false, 0, "sources"), (true, 0, "sources"), (true, 1, "pad"), (false, 1, "class_rules")] {
+        let mut base = Violation {
+            origin: if pad { Origin::Pad(None) } else { Origin::Standard },
+            kind: Kind::Clearance,
+            message: "Copper clearance".into(),
+            at: Point { x_nm: 0, y_nm: 0 },
+            items: vec!["footprint-1:1".into(), "footprint-2:1".into()],
+            clearance: None,
+            nets: Vec::new(),
+            measure: Some(Measure::new(50_000., rules.clearance_nm + extra)),
+        };
+        let origin = if pad { Origin::Pad(Some(layer)) } else { Origin::Land { layer, class: false } };
+        let mut other = Violation { origin, ..base.clone() };
+        base.identify(rules);
+        other.identify(rules);
+        assert_eq!(other.land_layer(), Some(layer));
+        assert_eq!(other.measure.unwrap().layer, None);
+        assert_eq!(json!(other)["rule_source"], source);
+        assert_eq!(json!(other), json!(base));
+    }
+}
+
+/// Matching-group navigation metadata must survive rule identification for all three
+/// matching-group kinds without altering the wire JSON or finding fingerprint.
+#[test]
+fn matching_group_origin_survives_identification_without_changing_the_wire_finding() {
+    use crate::board::matching_groups::Member;
+    let group = Uuid::from_u128(41);
+    let net = Member::Net { net: Uuid::from_u128(42) };
+    let pair = Member::Pair { pair: Uuid::from_u128(43) };
+    let rules = Rules::default();
+    let cases = [
+        (Kind::MatchingGroupLength, Some(net), Some(Measure::new(800_000., 500_000)), "matching_groups"),
+        (Kind::MatchingGroupPairSkew, Some(pair), Some(Measure::new(300_000., 100_000)), "matching_groups"),
+        (Kind::MatchingGroupUnchecked, None, None, "implicit"),
+        (Kind::MatchingGroupUnchecked, Some(net), None, "implicit"),
+    ];
+    for (kind, member, measure, source) in cases {
+        let mut base = Violation {
+            origin: Origin::Standard,
+            kind,
+            message: "Matching group \"Bus: A\" (id 00000000-0000-0000-0000-000000000029): net N1".into(),
+            at: Point { x_nm: 0, y_nm: 0 },
+            items: vec!["footprint-1:1".into()],
+            clearance: None,
+            nets: Vec::new(),
+            measure,
+        };
+        let mut other = Violation { origin: Origin::MatchingGroup { group, member }, ..base.clone() };
+        base.identify(rules);
+        other.identify(rules);
+        assert_eq!(base.matching_group(), None);
+        assert_eq!(other.matching_group(), Some((group, member)));
+        assert_eq!(json!(other)["rule_source"], source);
+        assert_eq!(json!(other), json!(base));
+        let mut first = Fingerprint::default();
+        let mut second = Fingerprint::default();
+        first.add(&base);
+        second.add(&other);
+        assert_eq!(first, second);
+    }
+}
+
 /// A stronger class supplies the actual operand while source references retain both the
 /// weaker baseline and exact class revision; a still-stronger request wins pair clearance.
 #[test]
@@ -360,13 +462,57 @@ fn schema() -> &'static Value {
     static SCHEMA: std::sync::OnceLock<Value> = std::sync::OnceLock::new();
     SCHEMA.get_or_init(|| {
         let schema = serde_json::from_str(include_str!("../../../../../docs/schemas/drc-report-v1.schema.json")).unwrap();
-        draft2020_12::check_schema(&schema);
+        draft2020_12::check_schema(&schema, "https://pcbcraft.dev/schemas/drc-report-v1.schema.json");
         schema
     })
 }
 
+/// The review contract is independently addressable; saved reports still use v1.
+fn review_schema() -> &'static Value {
+    static SCHEMA: std::sync::OnceLock<Value> = std::sync::OnceLock::new();
+    SCHEMA.get_or_init(|| {
+        let schema = serde_json::from_str(include_str!("../../../../../docs/schemas/drc-report-v2.schema.json")).unwrap();
+        draft2020_12::check_schema(&schema, "https://pcbcraft.dev/schemas/drc-report-v2.schema.json");
+        schema
+    })
+}
+
+/// Check the whole envelope using the contract selected by the presence of review fields.
 pub(super) fn validate_report(report: &Value) {
-    draft2020_12::validate(schema(), &json!({"revision":0,"design_check":report})).unwrap();
+    let contract = if report.get("filter").is_some() { review_schema() } else { schema() };
+    draft2020_12::validate(contract, &json!({"revision":0,"design_check":report})).unwrap();
+}
+
+/// Without filter parameters both publishers keep the strict original shape. An explicit
+/// empty list requests the new summary without changing which findings are returned.
+#[test]
+fn design_check_report_versions_agree_in_command_and_job() {
+    let mut session = routed_fixture();
+    let legacy = session.execute(CHECK_DESIGN, &json!({})).unwrap();
+    draft2020_12::validate(schema(), &legacy).unwrap();
+    assert!(draft2020_12::validate(review_schema(), &legacy).is_err());
+    for params in [json!({}), json!({"severities":[]}), json!({"kinds":[]}), json!({"nets":[]}), json!({"nets":["missing"]})] {
+        let response = session.execute(CHECK_DESIGN, &params).unwrap();
+        let mut job = session.design_check_job(&params).unwrap();
+        assert!((0..10_000).any(|_| job.step(16)));
+        let report = job.take_report().unwrap();
+        assert_eq!(json!(report), response["design_check"]);
+        if params == json!({}) {
+            assert_eq!(response, legacy);
+            continue;
+        }
+        draft2020_12::validate(review_schema(), &response).unwrap();
+        assert!(draft2020_12::validate(schema(), &response).is_err());
+        assert_eq!(response["design_check"]["overall"]["counts"], legacy["design_check"]["counts"]);
+        assert_eq!(response["design_check"]["overall"]["total"], legacy["design_check"]["total"]);
+        if !report.review.filter.active() {
+            let mut original = response.clone();
+            let fields = original["design_check"].as_object_mut().unwrap();
+            assert_eq!(fields.remove("filter"), Some(json!({"severities":[],"kinds":[],"nets":[]})));
+            fields.remove("overall");
+            assert_eq!(original, legacy);
+        }
+    }
 }
 
 #[test]
@@ -438,13 +584,16 @@ fn every_kind_has_a_valid_serialized_fixture() {
     );
 }
 
+/// A fractional gap is rounded once for the finding's measure, with the rule set past the 3 nm
+/// rounding slack so that the gap is reported; invalid results are rejected.
 #[test]
 fn fractional_gap_rounds_once_and_invalid_results_are_rejected() {
     let mut s = super::contour_tests::fixture(crate::board::definition::PadShape::Circle, 600_001, 600_001, Point { x_nm: 0, y_nm: 430_000 }, 60_000);
-    let checked = report(&mut s, json!({"clearance_nm":100_000}));
+    // A gap within the 3 nm rounding slack of the rule is not reported, so the rule sits past it.
+    let checked = report(&mut s, json!({"clearance_nm":100_004}));
     let gap = checked.violations.iter().find(|v| v.kind == Kind::Clearance).unwrap();
     assert_eq!(f64::from_bits(gap.clearance.unwrap().gap_nm_bits), 99_999.5);
-    assert_eq!(json!(gap)["measure"], json!({"value":100_000,"limit":100_000}));
+    assert_eq!(json!(gap)["measure"], json!({"value":100_000,"limit":100_004}));
     let mut result = json!({"revision":s.revision(),"design_check":checked});
     result["design_check"]["violations"] = json!([gap]);
     for waived in [false, true] {
@@ -562,23 +711,24 @@ fn pages_preserve_totals_and_fingerprint_with_rule_metadata() {
     }
 }
 
-/// Fail-closed Draft 2020-12 subset evaluator for the checked-in `drc-report-v1.schema.json`.
+/// Fail-closed Draft 2020-12 subset evaluator for the checked-in DRC report schemas.
 /// Any unrecognized keyword panics rather than silently passing.
 mod draft2020_12 {
     use serde_json::Value;
     use uuid::Uuid;
 
     /// Verify schema meta-headers, keyword names, and `$ref` targets before validating instances.
-    pub fn check_schema(root: &Value) {
+    pub fn check_schema(root: &Value, id: &str) {
         let obj = root.as_object().expect("schema root must be an object");
         assert_eq!(obj.get("$schema").and_then(Value::as_str), Some("https://json-schema.org/draft/2020-12/schema"));
-        assert_eq!(obj.get("$id").and_then(Value::as_str), Some("https://pcbcraft.dev/schemas/drc-report-v1.schema.json"));
+        assert_eq!(obj.get("$id").and_then(Value::as_str), Some(id));
         check_node(root, root);
     }
 
     fn resolve_ref<'a>(root: &'a Value, pointer: &str) -> &'a Value {
-        let name = pointer.strip_prefix("#/$defs/").unwrap_or_else(|| panic!("unsupported $ref: {pointer}"));
-        root.get("$defs").and_then(Value::as_object).and_then(|defs| defs.get(name)).unwrap_or_else(|| panic!("missing $ref target: {pointer}"))
+        let defs = root.get("$defs").expect("missing schema definitions");
+        let path = pointer.strip_prefix("#/$defs").filter(|p| p.starts_with('/')).unwrap_or_else(|| panic!("unsupported $ref: {pointer}"));
+        defs.pointer(path).unwrap_or_else(|| panic!("missing $ref target: {pointer}"))
     }
 
     /// Check nested schemas and reject keywords the fixture validator cannot enforce.

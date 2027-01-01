@@ -10,6 +10,7 @@ use std::fmt;
 
 use pcbcraft_chrome::shortcuts::{self, BackingTooltipExt as _};
 use pcbcraft_chrome::{Tokens, automation, settings};
+use pcbcraft_engine::schematic::QuarterTurn;
 use serde_json::{Value, json};
 
 /// Separate eframe storage key for sparse shortcut overrides, leaving `pcbcraft.preferences`
@@ -52,11 +53,16 @@ pub const VIEW_SWITCH_UNITS: &str = "view.switch_units";
 pub const VIEW_GRID_FINER: &str = "view.grid_finer";
 pub const VIEW_GRID_COARSER: &str = "view.grid_coarser";
 pub const VIEW_HIGHLIGHT_NET: &str = "view.highlight_net";
+pub const VIEW_PAN_MODE: &str = "view.pan_mode";
+pub const VIEW_ORBIT_MODE: &str = "view.orbit_mode";
+pub const VIEW_ZOOM_MODE: &str = "view.zoom_mode";
 
 // Schematic
 pub const SCHEMATIC_ADD_SYMBOL: &str = "schematic.add_symbol";
 pub const SCHEMATIC_ADD_POWER: &str = "schematic.add_power";
 pub const SCHEMATIC_DRAW_WIRE: &str = "schematic.draw_wire";
+/// Shortcut action that starts the Bus tool in the schematic editor.
+pub const SCHEMATIC_DRAW_BUS: &str = "schematic.draw_bus";
 pub const SCHEMATIC_ADD_TEXT: &str = "schematic.add_text";
 pub const SCHEMATIC_ADD_LOCAL_LABEL: &str = "schematic.add_local_label";
 pub const SCHEMATIC_ADD_GLOBAL_LABEL: &str = "schematic.add_global_label";
@@ -65,6 +71,7 @@ pub const SCHEMATIC_ADD_SHEET: &str = "schematic.add_sheet";
 pub const SCHEMATIC_MOVE: &str = "schematic.move";
 pub const SCHEMATIC_GRAB: &str = "schematic.grab";
 pub const SCHEMATIC_ROTATE: &str = "schematic.rotate";
+pub const SCHEMATIC_ROTATE_CW: &str = "schematic.rotate_cw";
 pub const SCHEMATIC_MIRROR_X: &str = "schematic.mirror_x";
 pub const SCHEMATIC_MIRROR_Y: &str = "schematic.mirror_y";
 pub const SCHEMATIC_EDIT: &str = "schematic.edit";
@@ -85,6 +92,10 @@ pub const BOARD_POUR_COPPER: &str = "board.pour_copper";
 pub const BOARD_REMOVE_POURS: &str = "board.remove_pours";
 pub const BOARD_FRONT_LAYER: &str = "board.front_layer";
 pub const BOARD_BACK_LAYER: &str = "board.back_layer";
+/// Board action to select and frame the next matching DRC finding, wrapping at the end.
+pub const BOARD_NEXT_FINDING: &str = "board.next_finding";
+/// Board action to step backward through matching DRC findings, wrapping at the start.
+pub const BOARD_PREVIOUS_FINDING: &str = "board.previous_finding";
 pub const BOARD_NEXT_LAYER: &str = "board.next_layer";
 pub const BOARD_PREV_LAYER: &str = "board.prev_layer";
 pub const BOARD_MOVE: &str = "board.move";
@@ -93,6 +104,7 @@ pub const BOARD_ROTATE_CW: &str = "board.rotate_cw";
 pub const BOARD_FLIP: &str = "board.flip";
 pub const BOARD_SELECT_CONNECTED: &str = "board.select_connected";
 pub const BOARD_DRAG_TRACK: &str = "board.drag_track";
+pub const BOARD_TOGGLE_LOOP_REMOVAL: &str = "board.toggle_loop_removal";
 /// Switch between an angle and a step sideways while routing a differential pair.
 pub const BOARD_ROUTE_OFFSET: &str = "board.route_offset";
 /// Make the corner radius larger while routing.
@@ -329,7 +341,11 @@ const fn read_only(id: &'static str, section: &'static str, label: &'static str,
 /// Actions whose default shortcut came after users could save their own, with the scope it applies
 /// in. On load, a saved shortcut of another action that uses such a default keeps it, and the newer
 /// action starts unbound until the chord is free again.
-const NEWER_DEFAULTS: [(&str, Scope); 9] = [
+const NEWER_DEFAULTS: [(&str, Scope); 14] = [
+    (SCHEMATIC_DRAW_BUS, Scope::Schematic),
+    (BOARD_NEXT_FINDING, Scope::Board),
+    (BOARD_PREVIOUS_FINDING, Scope::Board),
+    (BOARD_TOGGLE_LOOP_REMOVAL, Scope::Board),
     (BOARD_ROUTE_PAIR, Scope::Board),
     (BOARD_ROUTE_GROUP, Scope::Board),
     (BOARD_ROUTE_OFFSET, Scope::Board),
@@ -339,6 +355,7 @@ const NEWER_DEFAULTS: [(&str, Scope); 9] = [
     (BOARD_GAP_DOWN, Scope::Board),
     (BOARD_ROUTE_CORNERS, Scope::Board),
     (SCHEMATIC_FIND_REPLACE, Scope::Schematic),
+    (SCHEMATIC_ROTATE_CW, Scope::Schematic),
 ];
 
 pub const SHORTCUTS: &[ShortcutSpec] = &[
@@ -365,10 +382,14 @@ pub const SHORTCUTS: &[ShortcutSpec] = &[
     spec(VIEW_GRID_FINER, "View", "Finer grid", &["N"], Scope::Everywhere),
     spec(VIEW_GRID_COARSER, "View", "Coarser grid", &["Shift+N"], Scope::Everywhere),
     spec(VIEW_HIGHLIGHT_NET, "View", "Highlight net", &["Backtick"], Scope::Everywhere),
+    spec(VIEW_PAN_MODE, "View", "Pan Mode", &[], Scope::Everywhere),
+    spec(VIEW_ORBIT_MODE, "View", "Orbit Mode", &[], Scope::Everywhere),
+    spec(VIEW_ZOOM_MODE, "View", "Zoom Mode", &[], Scope::Everywhere),
     // Schematic
     spec(SCHEMATIC_ADD_SYMBOL, "Schematic", "Add symbol", &["A"], Scope::Schematic),
     spec(SCHEMATIC_ADD_POWER, "Schematic", "Place power/ground", &["P"], Scope::Schematic),
     spec(SCHEMATIC_DRAW_WIRE, "Schematic", "Draw wire", &["W"], Scope::Schematic),
+    spec(SCHEMATIC_DRAW_BUS, "Schematic", "Draw bus", &["B"], Scope::Schematic),
     spec(SCHEMATIC_ADD_TEXT, "Schematic", "Place text", &["T"], Scope::Schematic),
     spec(SCHEMATIC_ADD_LOCAL_LABEL, "Schematic", "Place local label", &["L"], Scope::Schematic),
     spec(SCHEMATIC_ADD_GLOBAL_LABEL, "Schematic", "Place global label", &["Ctrl+L"], Scope::Schematic),
@@ -377,6 +398,7 @@ pub const SHORTCUTS: &[ShortcutSpec] = &[
     spec(SCHEMATIC_MOVE, "Schematic", "Move", &["M"], Scope::Schematic),
     spec(SCHEMATIC_GRAB, "Schematic", "Grab", &["G"], Scope::Schematic),
     spec(SCHEMATIC_ROTATE, "Schematic", "Rotate", &["R"], Scope::Schematic),
+    spec(SCHEMATIC_ROTATE_CW, "Schematic", "Rotate clockwise", &["Shift+R"], Scope::Schematic),
     spec(SCHEMATIC_MIRROR_X, "Schematic", "Mirror X", &["X"], Scope::Schematic),
     spec(SCHEMATIC_MIRROR_Y, "Schematic", "Mirror Y", &["Y"], Scope::Schematic),
     spec(SCHEMATIC_EDIT, "Schematic", "Edit fields", &["E"], Scope::Schematic),
@@ -394,6 +416,9 @@ pub const SHORTCUTS: &[ShortcutSpec] = &[
     spec(BOARD_REMOVE_POURS, "Board", "Remove pours", &["Ctrl+B"], Scope::Board),
     spec(BOARD_FRONT_LAYER, "Board", "Front copper layer", &["PageUp"], Scope::Board),
     spec(BOARD_BACK_LAYER, "Board", "Back copper layer", &["PageDown"], Scope::Board),
+    // Browsers reserve F3 for Find next.
+    spec(BOARD_NEXT_FINDING, "Board", "Next finding", if cfg!(target_arch = "wasm32") { &["F8"] } else { &["F3"] }, Scope::Board),
+    spec(BOARD_PREVIOUS_FINDING, "Board", "Previous finding", if cfg!(target_arch = "wasm32") { &["Shift+F8"] } else { &["Shift+F3"] }, Scope::Board),
     spec(BOARD_NEXT_LAYER, "Board", "Next layer", &["Plus"], Scope::Board),
     spec(BOARD_PREV_LAYER, "Board", "Previous layer", &["Minus"], Scope::Board),
     spec(BOARD_MOVE, "Board", "Move", &["M"], Scope::Board),
@@ -402,6 +427,7 @@ pub const SHORTCUTS: &[ShortcutSpec] = &[
     spec(BOARD_FLIP, "Board", "Flip", &["F"], Scope::Board),
     spec(BOARD_SELECT_CONNECTED, "Board", "Select connected copper", &["U"], Scope::Board),
     spec(BOARD_DRAG_TRACK, "Board", "Drag track segment", &["D"], Scope::Board),
+    spec(BOARD_TOGGLE_LOOP_REMOVAL, "Board", "Toggle automatic loop removal while routing", &["Shift+D"], Scope::Board),
     spec(BOARD_ROUTE_OFFSET, "Board", "Turn or step sideways while routing", &["O"], Scope::Board),
     spec(BOARD_RADIUS_UP, "Board", "Larger corner radius while routing", &["Period"], Scope::Board),
     spec(BOARD_RADIUS_DOWN, "Board", "Smaller corner radius while routing", &["Comma"], Scope::Board),
@@ -1099,6 +1125,16 @@ impl Keymap {
         ctx.input_mut(|input| self.consume_in_input(input, id))
     }
 
+    /// Consume a pressed schematic rotate key: R turns counterclockwise and Shift+R clockwise by
+    /// default. `None` when neither was pressed.
+    pub fn consume_schematic_turn(&self, ctx: &egui::Context) -> Option<QuarterTurn> {
+        if self.consume(ctx, SCHEMATIC_ROTATE_CW) {
+            Some(QuarterTurn::Clockwise)
+        } else {
+            self.consume(ctx, SCHEMATIC_ROTATE).then_some(QuarterTurn::Counterclockwise)
+        }
+    }
+
     /// Like [`Self::consume`], but while `typing` (a text editor owns the keyboard) only command
     /// chords (`Ctrl`/`Cmd` held) are taken: plain, `Shift`, `Alt`, and AltGr chords produce text
     /// and stay with the editor. When not typing this is exactly [`Self::consume`].
@@ -1116,6 +1152,48 @@ impl Keymap {
     /// inactive actions listed in `ignore`.
     pub fn consume_ignoring(&self, ctx: &egui::Context, id: &str, ignore: &[&str]) -> bool {
         ctx.input_mut(|input| self.consume_with(input, id, ConsumeOptions::new(ignore)))
+    }
+
+    /// Consume the first pressed key event matching any action in `ids`, returning
+    /// `(index_in_ids, repeat)` so toggle commands can suppress OS key repeats.
+    pub(crate) fn consume_any_with_repeat(&self, input: &mut egui::InputState, ids: &[&str]) -> Option<(usize, bool)> {
+        self.consume_any_with_repeat_on(input, ids, WINDOWS)
+    }
+
+    fn consume_any_with_repeat_on(&self, input: &mut egui::InputState, ids: &[&str], windows: bool) -> Option<(usize, bool)> {
+        let mut altgr = altgr_at_start(input);
+        let mut matched = None;
+        for (index, event) in input.events.iter().enumerate() {
+            let egui::Event::Key { key, pressed, repeat, modifiers, .. } = event else {
+                continue;
+            };
+            if *key == egui::Key::AltRight {
+                altgr = *pressed;
+            }
+            // A consumed AltRight transition stays behind as a repeat event (see below).
+            if !*pressed || (*repeat && *key == egui::Key::AltRight) {
+                continue;
+            }
+            let raw = *modifiers;
+            if suppress_altgr_key(*key, raw, altgr, windows) {
+                continue;
+            }
+            let normalized = if Modifier::of(*key).is_some() { raw } else { with_altgr(raw, altgr, windows) };
+            let chord_key = ChordKey { key: *key, pressed: true, repeat: *repeat, raw, modifiers: normalized };
+            if let Some(id_index) = ids.iter().position(|id| self.matches_chord_key(id, chord_key)) {
+                matched = Some((index, id_index, *repeat));
+                break;
+            }
+        }
+        let (event_index, id_index, repeat) = matched?;
+        // Keep an AltRight transition as a repeat event, as `consume_with` does, so later scans
+        // keep the AltGr history of earlier keys.
+        if let Some(egui::Event::Key { key: egui::Key::AltRight, repeat: kept, .. }) = input.events.get_mut(event_index) {
+            *kept = true;
+        } else {
+            input.events.remove(event_index);
+        }
+        Some((id_index, repeat))
     }
 
     /// Consume the first pressed key event matching `id` in `input`.
@@ -2399,6 +2477,7 @@ mod tests {
         assert!(!clash(SCHEMATIC_ADD_POWER, LIBRARY_PLACE_PIN_PAD));
         assert!(!clash(BOARD_MOVE, LIBRARY_MOVE));
         assert!(!clash(SCHEMATIC_MOVE, BOARD_MOVE));
+        assert!(!clash(SCHEMATIC_DRAW_BUS, BOARD_POUR_COPPER));
 
         // Same workspace or Everywhere clashes.
         assert!(clash(SCHEMATIC_MOVE, SCHEMATIC_ROTATE));
@@ -2469,6 +2548,17 @@ mod tests {
         assert_eq!(km.bind(BOARD_ROUTE, "J", false), Ok(()));
         km.reset_all();
         assert!(km.custom.is_empty());
+    }
+
+    #[test]
+    fn saved_board_shortcuts_take_priority_over_finding_defaults() {
+        let next = Keymap::default().keys(BOARD_NEXT_FINDING);
+        let previous = Keymap::default().keys(BOARD_PREVIOUS_FINDING);
+        let saved = Keymap::load(&json!({ BOARD_MOVE: next, BOARD_FLIP: previous }));
+        assert_eq!(saved.keys(BOARD_MOVE), next);
+        assert_eq!(saved.keys(BOARD_FLIP), previous);
+        assert!(saved.keys(BOARD_NEXT_FINDING).is_empty());
+        assert!(saved.keys(BOARD_PREVIOUS_FINDING).is_empty());
     }
 
     #[test]
@@ -2619,8 +2709,10 @@ mod tests {
         assert!(!km.matches_key_event(VIEW_GRID_FINER, egui::Key::N, shift));
         assert!(!km.matches_key_event(FILE_SAVE, egui::Key::S, ctrl_shift));
         assert!(!km.matches_key_event(EDIT_SELECT_ALL, egui::Key::A, ctrl_shift));
-        // Non-clashing workspace bindings (Board Shift+R) do not block Schematic R.
-        assert!(km.matches_key_event(SCHEMATIC_ROTATE, egui::Key::R, shift));
+        assert!(!km.matches_key_event(SCHEMATIC_ROTATE, egui::Key::R, shift));
+        assert!(km.matches_key_event(SCHEMATIC_ROTATE_CW, egui::Key::R, shift));
+        // Non-clashing workspace bindings (Board Shift+X) do not block Schematic X.
+        assert!(km.matches_key_event(SCHEMATIC_MIRROR_X, egui::Key::X, shift));
 
         // Ignoring inactive FILE_SAVE_AS preserves the Symbol/Footprint Ctrl+Shift+S Publish alias,
         // while still blocking if another active clashing action is bound to Ctrl+Shift+S.
@@ -3537,6 +3629,33 @@ mod tests {
         assert_eq!(km.keys(BOARD_PREV_LAYER), vec!["Minus"]);
     }
 
+    /// Existing schematic bindings win over Draw bus without disturbing board shortcuts.
+    #[test]
+    fn draw_bus_preserves_saved_b_and_respects_workspace_scope() {
+        let saved = Keymap::load(&json!({SCHEMATIC_MOVE: "B"}));
+        let loaded = Keymap::load(&saved.prefs());
+        assert_eq!(loaded.keys(SCHEMATIC_MOVE), ["B"]);
+        assert!(loaded.keys(SCHEMATIC_DRAW_BUS).is_empty());
+        assert_eq!(loaded.keys(BOARD_POUR_COPPER), ["B"]);
+        let defaults = Keymap::load(&json!({}));
+        assert_eq!(defaults.keys(SCHEMATIC_DRAW_BUS), ["B"]);
+        assert_eq!(defaults.keys(BOARD_POUR_COPPER), ["B"]);
+    }
+
+    /// A newly introduced default must yield to saved bindings in overlapping scopes.
+    #[test]
+    fn loop_toggle_preserves_saved_shortcuts_in_overlapping_scopes() {
+        for id in [BOARD_FLIP, FILE_PREFERENCES] {
+            let saved = Keymap::load(&json!({(id): "Shift+D"}));
+            let loaded = Keymap::load(&saved.prefs());
+            assert_eq!(loaded.keys(id), ["Shift+D"]);
+            assert!(loaded.display_or_empty(BOARD_TOGGLE_LOOP_REMOVAL).is_empty());
+        }
+        for saved in [json!({}), json!({SCHEMATIC_MOVE: "Shift+D"})] {
+            assert_eq!(Keymap::load(&saved).keys(BOARD_TOGGLE_LOOP_REMOVAL), ["Shift+D"]);
+        }
+    }
+
     /// Pair shortcuts leave pre-existing board and schematic assignments intact across reloads.
     #[test]
     fn pair_defaults_preserve_saved_keys() {
@@ -3701,6 +3820,53 @@ mod tests {
         assert!(!keys[1].pressed);
         assert!(!km.consume_in_input_on(&mut input, SCHEMATIC_ADD_TEXT, true, false, &[]));
         assert!(!km.matches_with_mode_on(SCHEMATIC_DRAW_WIRE, &input, MatchMode::Logical, true));
+    }
+
+    #[test]
+    fn nav_mode_leaves_windows_altgr_chords_unconsumed_even_with_raw_ctrl_alt() {
+        let ids = [VIEW_PAN_MODE, VIEW_ORBIT_MODE, VIEW_ZOOM_MODE];
+        let mut km = Keymap::default();
+        assert_eq!(km.bind(VIEW_PAN_MODE, "Ctrl+Alt+F9", true), Ok(()));
+        let ctrl_alt = egui::Modifiers::CTRL | egui::Modifiers::ALT | egui::Modifiers::COMMAND;
+        for already_down in [true, false] {
+            let mut input = input_with(vec![pressed(egui::Key::F9, ctrl_alt)]);
+            if already_down {
+                input.keys_down.insert(egui::Key::AltRight);
+            } else {
+                input.events.insert(0, pressed(egui::Key::AltRight, egui::Modifiers::NONE));
+            }
+            let events = input.events.clone();
+            assert_eq!(km.consume_any_with_repeat_on(&mut input, &ids, true), None);
+            assert_eq!(input.events, events);
+        }
+
+        let mut input = input_with(vec![pressed(egui::Key::F9, ctrl_alt)]);
+        assert_eq!(km.consume_any_with_repeat_on(&mut input, &ids, true), Some((0, false)));
+        assert!(input.events.is_empty());
+    }
+
+    #[test]
+    fn nav_mode_toggle_on_altright_keeps_altgr_history_and_reports_repeats() {
+        let ids = [VIEW_PAN_MODE, VIEW_ORBIT_MODE, VIEW_ZOOM_MODE];
+        let mut km = Keymap::default();
+        assert_eq!(km.bind(VIEW_ZOOM_MODE, "Alt", true), Ok(()));
+        assert_eq!(km.bind(SCHEMATIC_ADD_TEXT, "Ctrl+Alt+Q", false), Ok(()));
+        let mut input = input_with(vec![pressed(egui::Key::Q, egui::Modifiers::NONE), pressed(egui::Key::AltRight, egui::Modifiers::NONE)]);
+        input.keys_down.insert(egui::Key::AltRight);
+        assert_eq!(km.consume_any_with_repeat_on(&mut input, &ids, true), Some((2, false)));
+        // The transition stays for history but can never toggle again.
+        assert_eq!(km.consume_any_with_repeat_on(&mut input, &ids, true), None);
+        let keys = chord_keys_on(&input, true);
+        assert_eq!(keys.len(), 2);
+        assert_eq!(key_name(keys[0].key, keys[0].modifiers), "Q", "the earlier Q stays plain");
+        assert!(!km.consume_in_input_on(&mut input, SCHEMATIC_ADD_TEXT, true, false, &[]));
+
+        assert_eq!(km.bind(VIEW_PAN_MODE, "E", true), Ok(()));
+        let repeated =
+            egui::Event::Key { key: egui::Key::E, physical_key: Some(egui::Key::E), pressed: true, repeat: true, modifiers: egui::Modifiers::NONE };
+        let mut input = input_with(vec![repeated]);
+        assert_eq!(km.consume_any_with_repeat_on(&mut input, &ids, false), Some((0, true)));
+        assert!(input.events.is_empty(), "a matched non-modifier key is removed");
     }
 
     #[test]

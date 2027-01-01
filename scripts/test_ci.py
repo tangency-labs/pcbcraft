@@ -18,27 +18,54 @@ ROOT = Path(__file__).resolve().parent.parent
 
 
 class RustCacheTests(unittest.TestCase):
-    def test_live_cargo_home_is_outside_the_checkout(self):
+    def cache_settings(self, platform, target, lock="package = []"):
+        """Run the cache setup with a fixed compiler and capture its GitHub step files."""
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             workspace = root / "checkout"
             workspace.mkdir()
-            (workspace / "Cargo.lock").write_text("package = []\n", encoding="utf-8")
+            (workspace / "Cargo.lock").write_text(lock, encoding="utf-8")
             environment = {
+                "RUNNER_OS": platform,
+                "PCBCRAFT_CACHE_TARGET": target,
                 "GITHUB_WORKSPACE": str(workspace),
                 "RUNNER_TEMP": str(root / "runner"),
                 "GITHUB_ENV": str(root / "env"),
                 "GITHUB_OUTPUT": str(root / "output"),
             }
             with (
-                patch.dict(os.environ, environment),
+                patch.dict(os.environ, environment, clear=True),
                 patch("subprocess.check_output", return_value=b"rustc fixture"),
                 patch("subprocess.run"),
             ):
                 runpy.run_path(str(ROOT / "scripts/ci/setup_solidcraft_cache.py"))
             config = dict(line.split("=", 1) for line in (root / "env").read_text().splitlines())
-            self.assertFalse(Path(config["CARGO_HOME"]).is_relative_to(workspace))
-            self.assertEqual(Path(config["PCBCRAFT_CARGO_GIT_CHECKOUTS"]), Path(config["CARGO_HOME"]) / "git" / "checkouts")
+            outputs = dict(line.split("=", 1) for line in (root / "output").read_text().splitlines())
+            return workspace, config, outputs
+
+    def test_live_cargo_home_is_outside_the_checkout(self):
+        workspace, config, _ = self.cache_settings("Linux", "native")
+        self.assertFalse(Path(config["CARGO_HOME"]).is_relative_to(workspace))
+        self.assertEqual(Path(config["PCBCRAFT_CARGO_GIT_CHECKOUTS"]), Path(config["CARGO_HOME"]) / "git" / "checkouts")
+
+    def test_windows_native_cache_tracks_registry_dependencies(self):
+        _, config, outputs = self.cache_settings("Windows", "native")
+        self.assertEqual(outputs["wrapper"], "sccache")
+        self.assertEqual(outputs["cache-version"], "v2")
+        self.assertEqual(config["SCCACHE_CACHE_SIZE"], "2G")
+        self.assertGreater(int(config["SCCACHE_IDLE_TIMEOUT"]), 210 * 60)
+        _, _, changed = self.cache_settings("Windows", "native", '[[package]]\nname = "fixture"')
+        self.assertNotEqual(outputs["dependency-pins"], changed["dependency-pins"])
+
+    def test_other_targets_keep_the_solidcraft_only_cache(self):
+        for platform, target in [("Linux", "native"), ("macOS", "native"), ("Windows", "browser"), ("Linux", "browser")]:
+            with self.subTest(platform=platform, target=target):
+                _, config, outputs = self.cache_settings(platform, target)
+                self.assertEqual(Path(outputs["wrapper"]).stem, "cache-rustc")
+                self.assertEqual(outputs["cache-version"], "v1")
+                self.assertEqual(config["SCCACHE_CACHE_SIZE"], "1G")
+                _, _, changed = self.cache_settings(platform, target, '[[package]]\nname = "fixture"')
+                self.assertEqual(outputs["dependency-pins"], changed["dependency-pins"])
 
     def test_source_snapshot_restores_only_portable_cargo_data(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -201,11 +228,11 @@ class NightlyPublicationTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             for platform, extensions in (("linux-x86_64", ("AppImage", "tar.gz", "deb", "rpm")),
-                                         ("windows-x64", ("zip",)), ("macos-aarch64", ("dmg",))):
+                                         ("windows-x64", ("zip",)), ("macos-universal", ("dmg",))):
                 packages = root / "packages" / f"pcbcraft-nightly-built-{platform}"
                 packages.mkdir(parents=True)
                 paths = [packages / f"pcbcraft-0.1.1-{platform}.{extension}" for extension in extensions]
-                if platform != "macos-aarch64" or notarized:
+                if platform != "macos-universal" or notarized:
                     suffix = "tar.gz" if platform == "linux-x86_64" else "zip"
                     paths.append(packages / f"pcbcraft-0.1.1-{platform}-cli.{suffix}")
                 for path in paths:
@@ -248,7 +275,7 @@ class NightlyPublicationTests(unittest.TestCase):
     def test_notarized_mac_cli_is_included_when_available(self):
         result, calls = self.publish(notarized=True)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertTrue(any(name.endswith("-macos-aarch64-cli.zip") for name in calls[-3]))
+        self.assertTrue(any(name.endswith("-macos-universal-cli.zip") for name in calls[-3]))
 
     def test_build_ahead_of_nightly_uploads_then_advances_tag_without_force(self):
         result, calls = self.publish()
@@ -257,7 +284,7 @@ class NightlyPublicationTests(unittest.TestCase):
         upload, move, edit = calls[-3:]
         self.assertEqual(upload[:3], ["release", "upload", "nightly"])
         self.assertTrue(any(name.endswith("-linux-x86_64.AppImage") for name in upload))
-        self.assertFalse(any("macos-aarch64-cli" in name for name in upload))
+        self.assertFalse(any("macos-universal-cli" in name for name in upload))
         for suffix in ("linux-x86_64-cli.tar.gz", "windows-x64-cli.zip"):
             self.assertTrue(any(name.endswith(suffix) for name in upload))
         self.assertEqual(move, ["api", "--method", "PATCH", "repos/tangency-labs/pcbcraft/git/refs/tags/nightly",

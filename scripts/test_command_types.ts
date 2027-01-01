@@ -77,6 +77,50 @@ client["app.library_edit"]({ ...edit, action: { operation: "generate_courtyard",
 client["app.library_edit"]({ ...edit, action: { operation: "edit_pins" } });
 // @ts-expect-error changes must contain records
 client["app.library_edit"]({ ...edit, action: { operation: "edit_pins", changes: [1] } });
+client["app.library_source"]({ action: "refresh", source: "library-1" });
+client["app.library_source"]({ action: "refresh", source: "library-1", wait: true });
+client["app.library_source"]({ view: 3, action: "remove" });
+client["app.library_source"]({ view: 3, action: "refresh" });
+// @ts-expect-error only a refresh that names its source runs without a Library view
+client["app.library_source"]({ action: "remove" });
+// @ts-expect-error a refresh without a view needs its source
+client["app.library_source"]({ action: "refresh" });
+// @ts-expect-error a source alone does not exempt other actions from the view
+client["app.library_source"]({ action: "add", source: "library-1" });
+// @ts-expect-error undefined cannot satisfy a required view branch
+client["app.library_source"]({ action: "remove", view: undefined });
+// @ts-expect-error undefined cannot satisfy a required refresh source branch
+client["app.library_source"]({ action: "refresh", source: undefined });
+const fenceCommon = {
+  board: waiver.board,
+  expected_revision: 1,
+  target: { kind: "persistent" as const, project: waiver.board, scope: { kind: "board" as const, id: waiver.board }, net: waiver.board },
+  offset_nm: 500_000,
+  pitch_nm: 1_000_000,
+  group: waiver.board,
+};
+client["pcb.fence_route"]({ ...fenceCommon, tracks: ["track-1"] });
+const fencePair = {
+  ...fenceCommon,
+  pair: waiver.board,
+  positive_tracks: ["track-p"],
+  negative_tracks: ["track-n"],
+};
+client["pcb.fence_route"](fencePair);
+// @ts-expect-error both track lists still require a pair ID
+client["pcb.fence_route"]({ ...fencePair, pair: undefined });
+// @ts-expect-error the positive chain cannot be undefined
+client["pcb.fence_route"]({ ...fencePair, positive_tracks: undefined });
+// @ts-expect-error the negative chain cannot be undefined
+client["pcb.fence_route"]({ ...fencePair, negative_tracks: undefined });
+// @ts-expect-error at least one route form is required
+client["pcb.fence_route"]({ ...fenceCommon });
+// @ts-expect-error undefined cannot satisfy the required tracks branch
+client["pcb.fence_route"]({ ...fenceCommon, tracks: undefined });
+// @ts-expect-error undefined cannot satisfy the required differential-pair branch
+client["pcb.fence_route"]({ ...fenceCommon, pair: undefined, positive_tracks: undefined, negative_tracks: undefined });
+// @ts-expect-error tracks and pair forms are mutually exclusive
+client["pcb.fence_route"]({ ...fenceCommon, tracks: ["track-1"], pair: waiver.board });
 const variant = { expected_revision: 1, variant: "27b22cbc-faea-4fb3-8cd5-2fa4a5415385" };
 client["project.set_variant_overrides"]({
   ...variant,

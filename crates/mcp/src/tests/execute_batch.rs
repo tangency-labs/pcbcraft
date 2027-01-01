@@ -561,7 +561,9 @@ fn batch_forwards_model_not_embedded_warnings_in_mcp_envelope() {
 }
 
 /// Custom backends that omit Headless error/body size bounds still produce MCP batch replies
-/// within 256 KiB while preserving error/status and step-identity fields.
+/// within 256 KiB while preserving error/status and step-identity fields. Shortened
+/// `pcb.set_property` results keep valid property counts and the original byte size. Malformed
+/// counts, counts on other commands and oversized extra step fields are dropped.
 #[test]
 fn batch_caps_custom_backend_oversized_error_message_details_and_non_step_fields() {
     struct CustomBatchBackend(Option<Result<(Value, Vec<Value>), Failure>>);

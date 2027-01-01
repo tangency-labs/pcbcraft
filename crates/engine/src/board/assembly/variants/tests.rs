@@ -792,6 +792,222 @@ mod substitution {
         (s, component)
     }
 
+    /// Channel part overrides enforce symbol compatibility and typed value checks using pinned
+    /// parts, leaving the saved board and assembly variants byte-for-byte unchanged.
+    #[test]
+    fn channel_overrides_use_pinned_parts_without_changing_the_board_or_variant() {
+        let (mut s, _) = fixture();
+        for (id, x) in [("resistor-alt", 10_000_000), ("resistor-sense", 20_000_000)] {
+            let mut params = request(&s, id, None);
+            params["x_nm"] = json!(x);
+            params["y_nm"] = json!(0);
+            apply(&mut s, crate::part_instances::PLACE_PART, params);
+        }
+        let p = s.project().unwrap();
+        let before = encode_documents(s.snapshot().unwrap()).unwrap();
+        let records = p.repeat_sheet(p.sheet_target(), 2).unwrap();
+        let row = &records.component_instances[3];
+        let mut choices = row.overrides.clone();
+        let parts: Vec<_> = p.components().collect();
+        choices.set_part(parts[2].part.as_ref());
+        assert!(p.with_instance_overrides(&records, row.circuit_use, row.definition, choices.clone()).unwrap_err().contains("symbol"));
+        choices.set_part(parts[1].part.as_ref());
+        choices.value = Some("not a resistance".into());
+        assert!(p.with_instance_overrides(&records, row.circuit_use, row.definition, choices.clone()).is_err());
+        choices.value = Some("220 Ohm".into());
+        let edited = p.with_instance_overrides(&records, row.circuit_use, row.definition, choices.clone()).unwrap();
+        let restored = serde_json::from_value(serde_json::to_value(&edited).unwrap()).unwrap();
+        let inspected = p.instance_properties(&restored, row.circuit_use, row.definition).unwrap();
+        assert!(inspected.overrides.has_part());
+        assert_eq!(inspected.default.part.as_ref().unwrap().resolved.definition.id, "resistor");
+        assert_eq!(inspected.resolved.part.as_ref().unwrap().resolved.definition.id, "resistor-alt");
+        assert_eq!(inspected.resolved.value(), p.instance_netlist(&edited).unwrap().components[3].value);
+        choices.set_part(None);
+        let reset = p.with_instance_overrides(&edited, row.circuit_use, row.definition, choices).unwrap();
+        let inherited = p.instance_properties(&reset, row.circuit_use, row.definition).unwrap();
+        assert!(!inherited.overrides.has_part());
+        assert_eq!(inherited.resolved.part.as_ref().unwrap().resolved.definition.id, "resistor");
+        assert_eq!(inherited.resolved.value(), inspected.resolved.value());
+        assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), before);
+    }
+
+    /// When a project edit makes multiple channel bindings stale at once, unaffected bindings
+    /// remain inspectable and each stale binding can be reset or updated independently.
+    #[test]
+    fn channel_overrides_recover_when_multiple_bindings_become_stale() {
+        use crate::instances::InstanceOverrides;
+        let (mut s, component) = placed_with("resistor", Some("test-resistor-100m"));
+        let p = s.project().unwrap();
+        let records = p.repeat_sheet(p.sheet_target(), 3).unwrap();
+        let [first, second, third] = &records.component_instances[..] else { panic!() };
+        let definition = first.definition;
+        let pinned = p.components().next().unwrap().part.as_ref();
+        let mut kept = InstanceOverrides::default();
+        kept.value = Some("220 Ohm".into());
+        let edited = p.with_instance_overrides(&records, first.circuit_use, definition, kept).unwrap();
+        let mut stale_choice = InstanceOverrides::default();
+        stale_choice.set_part(pinned);
+        let edited = p.with_instance_overrides(&edited, second.circuit_use, definition, stale_choice.clone()).unwrap();
+        let edited = p.with_instance_overrides(&edited, third.circuit_use, definition, stale_choice).unwrap();
+        apply(&mut s, crate::part_instances::SET_PART, json!({"component":component,"manufacturer":null}));
+        let p = s.project().unwrap();
+        assert!(p.instance_netlist(&edited).unwrap_err().contains("Missing pinned instance manufacturer."));
+        assert_eq!(p.instance_properties(&edited, first.circuit_use, definition).unwrap().resolved.value(), "220 Ohm");
+        assert!(p.instance_properties(&edited, second.circuit_use, definition).unwrap_err().contains("Missing pinned instance manufacturer."));
+        assert!(p.instance_properties(&edited, third.circuit_use, definition).unwrap_err().contains("Missing pinned instance manufacturer."));
+        let after_second = p.with_instance_overrides(&edited, second.circuit_use, definition, InstanceOverrides::default()).unwrap();
+        assert!(p.instance_netlist(&after_second).unwrap_err().contains(&format!("component-{}", third.id)));
+        let mut updated = InstanceOverrides::default();
+        updated.value = Some("330 Ohm".into());
+        let after_second = p.with_instance_overrides(&after_second, second.circuit_use, definition, updated).unwrap();
+        assert_eq!(p.instance_properties(&after_second, second.circuit_use, definition).unwrap().resolved.value(), "330 Ohm");
+        let mut bad = InstanceOverrides::default();
+        bad.value = Some("not a resistance".into());
+        assert!(p.with_instance_overrides(&after_second, second.circuit_use, definition, bad).is_err());
+        let recovered = p.with_instance_overrides(&after_second, third.circuit_use, definition, InstanceOverrides::default()).unwrap();
+        let netlist = p.instance_netlist(&recovered).unwrap();
+        assert_eq!(netlist.components[0].value, "220 Ohm");
+        assert_eq!(netlist.components[1].value, "330 Ohm");
+        assert_eq!(netlist.components[2].value, p.components().next().unwrap().value());
+    }
+
+    /// Power symbols refuse part overrides as well as value overrides.
+    #[test]
+    fn channel_overrides_reject_part_override_on_power_symbols() {
+        use crate::instances::InstanceOverrides;
+        let (mut s, _) = fixture();
+        let symbol = s.libraries.symbol("power", "gnd", 1).unwrap();
+        let digest = sources::symbol_digest(&symbol).unwrap();
+        let place =
+            json!({"library":"power","definition":"gnd","definition_revision":1,"definition_digest":digest,"value":"VCC","x_nm":20_000_000,"y_nm":0});
+        apply(&mut s, crate::PLACE_SYMBOL, place);
+        let p = s.project().unwrap();
+        let records = p.repeat_sheet(p.sheet_target(), 2).unwrap();
+        let power =
+            records.component_instances.iter().filter(|row| p.components[&row.definition].definition.power_terminal().is_some()).nth(1).unwrap();
+        let mut choice = InstanceOverrides::default();
+        choice.set_part(p.components().find_map(|c| c.part.as_ref()));
+        let error = p.with_instance_overrides(&records, power.circuit_use, power.definition, choice).unwrap_err();
+        assert!(error.contains("Power symbols"), "{error}");
+    }
+
+    /// A part or manufacturer pinned only by an assembly variant substitution resolves in
+    /// channel overrides (including after save/reopen) without mutating the board or variant,
+    /// while selections absent from both components and variants remain rejected.
+    #[test]
+    fn channel_overrides_resolve_variant_pinned_parts_and_reject_unpinned() {
+        use crate::{instances::InstanceOverrides, part_instances::Selection};
+        use std::{collections::BTreeMap, sync::Arc};
+        let (mut s, component) = fixture();
+        let weighed = request(&s, "resistor-weighed", Some("test-resistor-weighed"));
+        substitute(&mut s, &component, weighed).unwrap();
+        let p = s.project().unwrap();
+        let before = encode_documents(s.snapshot().unwrap()).unwrap();
+        let records = p.repeat_sheet(p.sheet_target(), 2).unwrap();
+        let row = &records.component_instances[1];
+        let variant_selection = p.assembly_variants()[0].substitutions.values().next().unwrap();
+        let mut choices = InstanceOverrides::default();
+        choices.set_part(Some(variant_selection));
+        let edited = p.with_instance_overrides(&records, row.circuit_use, row.definition, choices.clone()).unwrap();
+        let inspected = p.instance_properties(&edited, row.circuit_use, row.definition).unwrap();
+        assert_eq!(inspected.default.part.as_ref().unwrap().resolved.definition.id, "resistor");
+        assert!(inspected.default.part.as_ref().unwrap().manufacturer.is_none());
+        assert_eq!(inspected.resolved.part.as_ref().unwrap().resolved.definition.id, "resistor-weighed");
+        assert_eq!(inspected.resolved.part.as_ref().unwrap().manufacturer.as_ref().unwrap().id, "test-resistor-weighed");
+        assert_eq!(inspected.resolved.value(), p.instance_netlist(&edited).unwrap().components[1].value);
+        let reopened = decode_documents(&before).unwrap();
+        let reopened_inspected = reopened.instance_properties(&edited, row.circuit_use, row.definition).unwrap();
+        assert_eq!(reopened_inspected.resolved.part.as_ref().unwrap().resolved.definition.id, "resistor-weighed");
+        assert_eq!(reopened_inspected.resolved.part.as_ref().unwrap().manufacturer.as_ref().unwrap().id, "test-resistor-weighed");
+        assert_eq!(reopened.instance_netlist(&edited).unwrap(), p.instance_netlist(&edited).unwrap());
+        assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), before);
+
+        let unpinned_ref = Reference { library: "parts-demo".into(), id: "resistor-described".into(), revision: 1 };
+        let unpinned_part = Selection {
+            resolved: Arc::new(s.libraries.resolve_part(&unpinned_ref).unwrap().clone()),
+            package: Some("0603".into()),
+            manufacturer: None,
+            requirements: BTreeMap::new(),
+        };
+        choices.set_part(Some(&unpinned_part));
+        let error = p.with_instance_overrides(&records, row.circuit_use, row.definition, choices.clone()).unwrap_err();
+        assert!(error.contains("Missing pinned instance part."), "{error}");
+
+        let base_ref = Reference { library: "parts-demo".into(), id: "resistor".into(), revision: 1 };
+        let unpinned_mpn = s.libraries.manufacturers_for(&base_ref).into_iter().find(|m| m.id == "test-resistor-alt").unwrap();
+        let mut unpinned_mfg = p.components().next().unwrap().part.clone().unwrap();
+        unpinned_mfg.manufacturer = Some(unpinned_mpn);
+        choices.set_part(Some(&unpinned_mfg));
+        let error = p.with_instance_overrides(&records, row.circuit_use, row.definition, choices.clone()).unwrap_err();
+        assert!(error.contains("Missing pinned instance manufacturer."), "{error}");
+
+        substitute(&mut s, &component, Value::Null).unwrap();
+        let cleared = s.project().unwrap();
+        let error = cleared.instance_properties(&edited, row.circuit_use, row.definition).unwrap_err();
+        assert!(error.contains("Missing pinned instance part."), "{error}");
+        let error = cleared.instance_netlist(&edited).unwrap_err();
+        assert!(error.contains("Missing pinned instance part."), "{error}");
+
+        let mfg = request(&s, "resistor", Some("test-resistor-alt"));
+        substitute(&mut s, &component, mfg).unwrap();
+        let p = s.project().unwrap();
+        let mfg_only = p.with_instance_overrides(&records, row.circuit_use, row.definition, choices).unwrap();
+        let inspected = p.instance_properties(&mfg_only, row.circuit_use, row.definition).unwrap();
+        assert_eq!(inspected.resolved.part.as_ref().unwrap().resolved.definition.id, "resistor");
+        assert_eq!(inspected.resolved.part.as_ref().unwrap().manufacturer.as_ref().unwrap().id, "test-resistor-alt");
+        substitute(&mut s, &component, Value::Null).unwrap();
+        let cleared = s.project().unwrap();
+        let error = cleared.instance_properties(&mfg_only, row.circuit_use, row.definition).unwrap_err();
+        assert!(error.contains("Missing pinned instance manufacturer."), "{error}");
+    }
+
+    /// Removing the last matching pin makes a saved override stale for netlist export, but
+    /// `rename_channels` keeps working independently of part resolution and preserves the override
+    /// until the caller resets it.
+    #[test]
+    fn channel_rename_succeeds_with_stale_override_until_reset() {
+        use crate::instances::{ChannelLabel, ChannelNaming, DesignatorScheme, InstanceOverrides};
+        let (mut s, component) = placed_with("resistor", Some("test-resistor-100m"));
+        let pin = s.project().unwrap().symbols()[0].terminals()[0];
+        let at = s.project().unwrap().terminal_position(pin).unwrap();
+        apply(&mut s, crate::net_labels::ADD, json!({"name":"SIGNAL","style":"local","x_nm":at.x_nm,"y_nm":at.y_nm}));
+        let p = s.project().unwrap();
+        let records = p.repeat_sheet(p.sheet_target(), 2).unwrap();
+        let [first, second] = &records.component_instances[..] else { panic!() };
+        let definition = first.definition;
+        let pinned = p.components().next().unwrap().part.as_ref();
+        let mut stale_choice = InstanceOverrides::default();
+        stale_choice.set_part(pinned);
+        let edited = p.with_instance_overrides(&records, second.circuit_use, definition, stale_choice.clone()).unwrap();
+
+        apply(&mut s, crate::part_instances::SET_PART, json!({"component":component,"manufacturer":null}));
+        let p = s.project().unwrap();
+        let error = p.instance_netlist(&edited).unwrap_err();
+        assert!(error.contains("Missing pinned instance manufacturer."), "{error}");
+
+        let naming = ChannelNaming { designators: DesignatorScheme::Suffix, label: ChannelLabel::Alpha, separator: "_".into() };
+        let renamed = p.rename_channels(&edited, Some(naming)).unwrap();
+        assert_eq!(renamed.designators.len(), 1);
+        assert_eq!(renamed.designators[0].id, second.id);
+        assert_eq!(renamed.designators[0].from, "R2");
+        assert_eq!(renamed.designators[0].to, "R1_B");
+        assert_eq!(renamed.nets.len(), 1);
+        assert_eq!(renamed.nets[0].from, "SIGNAL");
+        assert_eq!(renamed.nets[0].to, "SIGNAL_B");
+        let renamed_row =
+            renamed.records.component_instances.iter().find(|row| row.circuit_use == second.circuit_use && row.definition == definition).unwrap();
+        assert_eq!(renamed_row.overrides, stale_choice);
+
+        let error = p.instance_netlist(&renamed.records).unwrap_err();
+        assert!(error.contains("Missing pinned instance manufacturer."), "{error}");
+
+        let recovered = p.with_instance_overrides(&renamed.records, second.circuit_use, definition, InstanceOverrides::default()).unwrap();
+        let netlist = p.instance_netlist(&recovered).unwrap();
+        assert_eq!(netlist.components.iter().map(|c| c.reference.as_str()).collect::<Vec<_>>(), ["R1", "R1_B"]);
+        assert_eq!(netlist.nets.iter().map(|n| n.name.as_str()).collect::<Vec<_>>(), ["SIGNAL", "SIGNAL_B"]);
+        assert_eq!(netlist.components[1].value, p.components().next().unwrap().value());
+    }
+
     /// The exact pinned request for a part of the demo library, with an optional MPN record.
     fn request(s: &Session, id: &str, manufacturer: Option<&str>) -> Value {
         let reference = Reference { library: "parts-demo".into(), id: id.into(), revision: 1 };
@@ -1084,6 +1300,28 @@ mod substitution {
         apply(&mut s, SET_VARIANT_OVERRIDES, json!({"variant":LITE,"overrides":{component.clone(): null}}));
     }
 
+    /// The matrix lists a typed value override in the display form of its Value column and the
+    /// build's BOM, not in its stored form (#1965), also when only the substitute takes it.
+    #[test]
+    fn the_matrix_shows_a_typed_value_override_in_display_form() {
+        let note = |s: &mut Session, component: &str| {
+            apply(s, SET_VARIANT_OVERRIDES, json!({"variant":LITE,"overrides":{component: {"value": "4.7 kOhm"}}}));
+            assert_eq!(inspect(s)[0]["overrides"][0]["fields"]["value"], "4700 Ohm");
+            assert_eq!(rows(s)[0]["Value"], "4.7 kΩ");
+            s.project().unwrap().variant_matrix().rows[0].1[3].clone()
+        };
+        let (mut s, component) = fixture();
+        assert_eq!(note(&mut s, &component), "Fitted (Base); Value=4.7 kΩ");
+        let csv = s.execute(crate::EXPORT_VARIANT_MATRIX, &json!({})).unwrap()["file"]["contents"].clone();
+        assert!(csv.as_str().unwrap().contains("Fitted (Base); Value=4.7 kΩ\r\n"), "{csv}");
+
+        let (mut s, component) = placed("resistor-fixed");
+        let generic = request(&s, "resistor", None);
+        substitute(&mut s, &component, generic).unwrap();
+        let cell = note(&mut s, &component);
+        assert!(cell.starts_with("Fitted (Base); Value=4.7 kΩ; Substitute: "), "{cell}");
+    }
+
     /// A project whose variant holds field overrides (a typed value and a component field) and
     /// a substitution by another pinned library part saves natively: the variant document lists
     /// both, and the substitute's part record is stored with the project. The folder documents
@@ -1209,6 +1447,8 @@ mod substitution {
             );
         }
         assert!(s.execute(crate::BOM, &json!({})).is_ok());
+        // The matrix, which the Variants table still draws, shows such an override as stored.
+        assert_eq!(s.project().unwrap().variant_matrix().rows[0].1[3], "Fitted (Base); Value=4700 Ohm");
         apply(&mut s, SET_VARIANT_OVERRIDES, json!({"variant":LITE,"overrides":{component.clone(): {"value": null}}}));
         assert_eq!(rows(&mut s).len(), 1);
     }
@@ -1651,6 +1891,80 @@ mod substitution {
         assert_eq!(inspect(&mut s)[0]["overrides"], json!([]));
     }
 
+    /// A project saved before negative resistances were refused, with a negative value override in
+    /// one variant, still opens and saves unchanged. Base and the other
+    /// variant export; the affected variant, and the matrix of all variants, are refused naming the
+    /// variant and the part. Correcting or clearing the override brings them back.
+    #[test]
+    fn a_saved_negative_override_opens_blocks_only_its_variant_and_can_be_corrected() {
+        let (mut s, component) = fixture();
+        create(&mut s, FULL, "Full");
+        apply(&mut s, SET_VARIANT_OVERRIDES, json!({"variant":LITE,"overrides":{component.clone(): {"value": "1 kOhm"}}}));
+        let reference = s.project().unwrap().components().next().unwrap().reference();
+        let mut saved = encode_documents(s.snapshot().unwrap()).unwrap();
+        let path = format!("variants/{LITE}.json");
+        let document = String::from_utf8(saved[&path].clone()).unwrap();
+        assert_eq!(document.matches("\"1000 Ohm\"").count(), 1, "{document}");
+        saved.insert(path, document.replace("\"1000 Ohm\"", "\"-1000 Ohm\"").into_bytes());
+
+        let opened = decode_documents(&saved).unwrap();
+        assert_eq!(encode_documents(opened.clone()).unwrap(), saved, "an unchanged save keeps every byte");
+        for corrected in [json!({"value": "1 kOhm"}), Value::Null] {
+            let mut s = Session::default();
+            s.open_snapshot(opened.clone());
+            assert_eq!(inspect(&mut s)[0]["overrides"][0]["fields"]["value"], "-1000 Ohm");
+            for build in [Value::Null, json!(FULL)] {
+                s.execute(crate::EXPORT_BOM, &json!({"variant":build,"format":"csv"})).unwrap();
+                export(&mut s, build).unwrap();
+            }
+            let refusals = [
+                s.execute(crate::BOM, &json!({"variant":LITE})).unwrap_err(),
+                s.execute(crate::EXPORT_BOM, &json!({"variant":LITE,"format":"csv"})).unwrap_err(),
+                export(&mut s, json!(LITE)).unwrap_err(),
+                s.execute(crate::EXPORT_VARIANT_MATRIX, &json!({})).unwrap_err(),
+            ];
+            for refusal in refusals {
+                let refusal = refusal.to_string();
+                for part in ["Variant Lite", reference, &component, "-1000 Ohm", "cannot be negative", SET_VARIANT_OVERRIDES] {
+                    assert!(refusal.contains(part), "{part}: {refusal}");
+                }
+            }
+            apply(&mut s, SET_VARIANT_OVERRIDES, json!({"variant":LITE,"overrides":{component.clone(): corrected}}));
+            assert_eq!(rows(&mut s).len(), 1);
+            export(&mut s, json!(LITE)).unwrap();
+            s.execute(crate::EXPORT_VARIANT_MATRIX, &json!({})).unwrap();
+        }
+    }
+
+    /// A negative Base value saved by an earlier version opens, exports and saves unchanged, and
+    /// can be corrected.
+    #[test]
+    fn a_saved_negative_base_value_opens_and_can_be_corrected() {
+        let (mut s, component) = fixture();
+        let edit = |s: &mut Session, value: &str| {
+            let revision = s.revision();
+            s.execute("part.set_fields", &json!({"edits":[{"component":component,"value":value}],"expected_revision":revision})).map(|_| ())
+        };
+        edit(&mut s, "4321 Ohm").unwrap();
+        let saved: Documents = encode_documents(s.snapshot().unwrap())
+            .unwrap()
+            .into_iter()
+            .map(|(path, bytes)| match String::from_utf8(bytes) {
+                Ok(text) => (path, text.replace("\"4321", "\"-4321").into_bytes()),
+                Err(error) => (path, error.into_bytes()),
+            })
+            .collect();
+        let opened = decode_documents(&saved).unwrap();
+        assert_eq!(encode_documents(opened.clone()).unwrap(), saved, "an unchanged save keeps every byte");
+        let mut s = Session::default();
+        s.open_snapshot(opened);
+        assert!(s.project().unwrap().components().next().unwrap().value().starts_with("-4321"));
+        export(&mut s, Value::Null).unwrap();
+        assert!(edit(&mut s, "-5 Ohm").unwrap_err().to_string().contains("cannot be negative"));
+        edit(&mut s, "4321 Ohm").unwrap();
+        export(&mut s, Value::Null).unwrap();
+    }
+
     /// A substitute whose pinned library records collide with records already pinned in the
     /// project (same library, ID and revision with a different body) is refused before
     /// publishing and on dry run, leaving revision, undo history and native save intact.
@@ -1943,4 +2257,20 @@ fn fallback_names_and_shared_short_ids_remain_distinct() {
     assert!(names(&export(&mut s, json!(FULL)).unwrap())[0].ends_with("-Lite_build-BOM.csv"));
     apply(&mut s, DELETE_VARIANT, json!({"variant":other}));
     assert!(names(&export(&mut s, json!(LITE)).unwrap())[0].ends_with("-board-BOM.csv"));
+}
+
+#[test]
+fn export_variant_preserves_typed_command_errors() {
+    let mut f = valued();
+    create(&mut f.s, LITE, "Lite");
+    let project = f.s.project().unwrap();
+    assert_eq!(project.export_variant("Lite").unwrap().id, LITE);
+    assert_eq!(project.export_variant(&LITE.to_string()).unwrap().id, LITE);
+    assert!(matches!(project.export_variant("Missing"), Err(CommandError::InvalidParams(message)) if message.contains("Missing")));
+
+    let r3_symbol = f.symbols[4].clone();
+    let r3 = component_of(&f.s, &r3_symbol);
+    populate(&mut f.s, LITE, json!({r3: false}));
+    apply(&mut f.s, DELETE_SYMBOL, json!({"symbol": r3_symbol}));
+    assert!(matches!(f.s.project().unwrap().export_variant("Lite"), Err(CommandError::Unavailable(message)) if message.contains("Lite")));
 }

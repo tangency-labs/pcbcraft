@@ -335,6 +335,24 @@ fn successful_write_with_failed_refresh_is_saved_and_not_republished() {
     assert!(app.publish_library_item(&ctx, id, 0, "workshop-source", false).unwrap_err().contains("already published"));
 }
 
+/// Drop the worker after it sends the capture, before it reports whether the record was written.
+fn disconnect_drawing_publisher(app: &mut PcbApp, ctx: &Context, id: u64, path: String, prepared: engine::Prepared) {
+    let (send, receive) = mpsc::sync_channel(1);
+    app.library_editors.publisher.pending = Some(receive);
+    let request = Request {
+        document: id,
+        source: "workshop-source".into(),
+        path,
+        generation: app.session.libraries().generation(),
+        prepared: Capture::Drawing(prepared),
+    };
+    assert!(send.send(Event::Prepared(request)).is_ok());
+    app.poll_library_publication(ctx);
+    drop(send);
+    app.poll_library_publication(ctx);
+    assert!(app.library_editors.publisher.recovery.is_some());
+}
+
 /// A disconnected writer retains exact retry bytes; verification adopts the existing record once.
 #[test]
 fn disconnected_worker_recovery_does_not_create_a_second_revision() {
@@ -347,20 +365,7 @@ fn disconnected_worker_recovery_does_not_create_a_second_revision() {
     let manifest = pcbcraft_storage::library::publishing::read_manifest(std::path::Path::new(&path)).unwrap();
     let prepared = engine::prepare(app.library_editors.documents[&id].session.snapshot(), &manifest, 0, None, false).unwrap();
     pcbcraft_storage::library::publishing::publish(std::path::Path::new(&path), &prepared).unwrap();
-    let (send, receive) = mpsc::sync_channel(1);
-    app.library_editors.publisher.pending = Some(receive);
-    send.send(Event::Prepared(Request {
-        document: id,
-        source: "workshop-source".into(),
-        path: path.clone(),
-        generation: app.session.libraries().generation(),
-        prepared: Capture::Drawing(prepared),
-    }))
-    .unwrap();
-    app.poll_library_publication(&ctx);
-    drop(send);
-    app.poll_library_publication(&ctx);
-    assert!(app.library_editors.publisher.recovery.is_some());
+    disconnect_drawing_publisher(&mut app, &ctx, id, path.clone(), prepared);
     assert!(!app.library_editors.documents[&id].session.dirty());
     assert!(app.library_editors.document_unsaved(id));
     assert!(app.library_editors.close(id, false).is_err());
@@ -1598,4 +1603,130 @@ fn a_new_model_revision_without_base_revision_is_a_clear_error() {
     live_command(&mut app, &ctx, "app.library_import_model", based).unwrap();
     finish(&mut app, &ctx);
     assert!(temp.path().join("workshop/models/box-body-r2.json").is_file(), "{:?}", app.library_editors.notice);
+}
+
+/// With `wait: true`, the live reply to `app.library_import_model` is held until the import
+/// finishes. It then carries the saved model's identity and digest, and a refusal comes back
+/// as the request's error instead of only in the notice.
+#[test]
+fn waited_model_import_replies_with_the_saved_model_or_the_refusal() {
+    use sha2::{Digest, Sha256};
+    let (mut app, temp) = fixture();
+    let ctx = Context::default();
+    let step = temp.path().join("box.step");
+    std::fs::write(&step, BOX).unwrap();
+    let body = json!({"method":"engine.execute","params":{"command":"app.library_import_model",
+        "params":{"source":"workshop-source","path":step,"metadata":box_metadata(),"wait":true}}});
+    let answer = |app: &mut PcbApp, reply: std::sync::mpsc::Receiver<Value>| {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            app.poll_remote_library_waits(&ctx);
+            if let Ok(answer) = reply.try_recv() {
+                return answer;
+            }
+            assert!(Instant::now() < deadline, "the waited import was never answered");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    };
+    let (reply, _disconnect) = app.begin_test_live_request(&ctx, body.clone());
+    assert!(reply.try_recv().is_err(), "the reply must wait for the import");
+    let saved = answer(&mut app, reply);
+    let import = &saved["result"]["model_import"];
+    assert_eq!(import["state"], "saved", "{saved}");
+    assert_eq!(import["model"]["source"], "workshop-source");
+    assert_eq!(import["model"]["library"], "workshop");
+    assert_eq!(import["model"]["id"], "box-body");
+    assert_eq!(import["model"]["revision"], 1);
+    assert_eq!(import["model"]["sha256"], format!("{:x}", Sha256::digest(BOX)));
+    assert_eq!(import["notice"], "Saved Box body to the library.");
+    assert!(!app.library_editors.publisher.busy());
+    // The same file and metadata again is refused by the worker; the refusal is the error.
+    let (reply, _disconnect) = app.begin_test_live_request(&ctx, body);
+    let refused = answer(&mut app, reply);
+    assert!(refused["error"].as_str().is_some_and(|error| error.contains("already")), "{refused}");
+    assert!(refused.get("result").is_none());
+}
+
+/// The only waiter of an import disconnects and the window stays hidden: the request is answered
+/// `no_reply` (outcome unknown), not `cancelled`, and the import still finishes on the unpainted
+/// passes a hidden window gets, saving the model and clearing `publication.busy` so later library
+/// commands are admitted (review of #1819).
+#[test]
+fn disconnected_waited_import_finishes_on_a_hidden_window() {
+    let (mut app, temp) = fixture();
+    let ctx = Context::default();
+    let step = temp.path().join("box.step");
+    std::fs::write(&step, BOX).unwrap();
+    let body = json!({"method":"engine.execute","params":{"command":"app.library_import_model",
+        "params":{"source":"workshop-source","path":step,"metadata":box_metadata(),"wait":true}}});
+    let (reply, disconnect) = app.begin_test_live_request(&ctx, body);
+    assert!(app.library_editors.publisher.busy(), "the import started");
+    disconnect();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut answer = None;
+    while app.library_editors.publisher.busy() || answer.is_none() {
+        assert!(Instant::now() < deadline, "the import never finished on unpainted passes: {answer:?}");
+        // Only the logic pass runs: no painted frame polls the publication.
+        let now = app.autosave.now();
+        app.native_project_tick(&ctx, now);
+        if let Ok(reply) = reply.try_recv() {
+            answer = Some(reply);
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let answer = answer.unwrap();
+    assert_eq!(answer["code"], "no_reply", "{answer}");
+    assert!(answer["error"].as_str().unwrap().contains("may still save the model"), "{answer}");
+    assert_eq!(app.library_editors.notice.as_deref(), Some("Saved Box body to the library."));
+    assert!(temp.path().join("workshop/models/box-body-r1.json").is_file());
+    assert!(!app.library_editors.publisher.busy());
+}
+
+/// A retry targets the captured folder even if the caller now selects a writable alternative.
+#[test]
+fn failed_refresh_blocks_drawing_recovery() {
+    let (mut app, temp) = fixture();
+    let ctx = Context::default();
+    add_bench_library(&mut app, &temp);
+    let id = app.library_editors.open(Item::new(Kind::Footprint).unwrap(), false).unwrap();
+    let root = temp.path().join("workshop");
+    let manifest = pcbcraft_storage::library::publishing::read_manifest(&root).unwrap();
+    let prepared = engine::prepare(app.library_editors.documents[&id].session.snapshot(), &manifest, 0, None, false).unwrap();
+    let record = root.join(prepared.documents().keys().next().unwrap());
+    disconnect_drawing_publisher(&mut app, &ctx, id, root.to_str().unwrap().into(), prepared);
+    app.refresh_test_folder(&ctx, true);
+    app.publish_library_item(&ctx, id, 0, "bench-source", false).unwrap();
+    finish(&mut app, &ctx);
+    assert!(!record.exists());
+    assert_eq!(app.library_editors.publisher.unconfirmed(), Some(id));
+    assert!(!app.library_mutation_busy());
+    app.refresh_test_folder(&ctx, false);
+    app.publish_library_item(&ctx, id, 0, "workshop-source", false).unwrap();
+    finish(&mut app, &ctx);
+    assert!(record.is_file());
+    assert_eq!(app.session.libraries().source_items("workshop-source").len(), 3);
+    assert!(app.library_editors.publisher.recovery.is_none());
+}
+
+/// Both model commands leave the asset and record absent until the source reloads.
+#[test]
+fn failed_refresh_blocks_model_recovery() {
+    let (mut app, temp) = fixture();
+    let ctx = Context::default();
+    capture_box_import(&mut app, &temp);
+    let step = temp.path().join("box.step");
+    std::fs::write(&step, BOX).unwrap();
+    app.refresh_test_folder(&ctx, true);
+    let import = json!({"source":"workshop-source","path":step,"metadata":box_metadata()});
+    for (command, params) in [("app.library_import_model", import), ("app.library_verify_model_import", json!({}))] {
+        live_command(&mut app, &ctx, command, params).unwrap();
+        finish(&mut app, &ctx);
+        assert_eq!(model_files(&temp, "workshop"), 0, "{command}");
+        assert_eq!(app.library_editors.publisher.unconfirmed(), Some(0));
+    }
+    app.refresh_test_folder(&ctx, false);
+    app.verify_model_import(&ctx).unwrap();
+    finish(&mut app, &ctx);
+    assert_eq!(model_files(&temp, "workshop"), 2);
+    assert!(app.library_editors.publisher.recovery.is_none());
 }

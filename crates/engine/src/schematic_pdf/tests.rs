@@ -190,6 +190,41 @@ fn quarter_turned_fields_sit_beside_the_body() {
     assert!(unturned[0] < 20. * GRID_NM as f64 * PT_PER_NM);
 }
 
+/// In Base a Do not populate part prints in a lighter grey, crossed out, with a `DNP` tag just
+/// after its reference on the same line; fitted parts print as before, without a tag.
+#[test]
+fn do_not_populate_part_prints_dimmed_crossed_and_tagged() {
+    let (mut session, target) = fixture();
+    let fitted = export(session.project().unwrap(), target).unwrap();
+    let fitted_objects = objects(&fitted);
+    assert!(runs(&fitted_objects, 3).iter().all(|(text, _)| text != DNP_TAG), "a fitted part has no tag");
+    assert!(!fitted_objects[3].contains("q\n0.50000 0.50000 0.50000 RG"), "nothing is dimmed");
+
+    let view = session.project().unwrap().for_sheet(target).unwrap();
+    let symbol = view.symbols()[0].clone();
+    let part = view.component(&symbol).unwrap();
+    let reference = part.reference().to_owned();
+    let mut metadata = part.metadata.clone();
+    metadata.attributes.do_not_populate = true;
+    let params = json!({"sheet":target.id(),"symbol":symbol.id(),"reference":reference,"value":part.value(),"metadata":metadata});
+    apply(&mut session, crate::SET_SYMBOL_FIELDS, params);
+
+    let bytes = export(session.project().unwrap(), target).unwrap();
+    let objects = objects(&bytes);
+    let runs = runs(&objects, 3);
+    let tags: Vec<_> = runs.iter().filter(|(text, _)| text == DNP_TAG).map(|(_, at)| *at).collect();
+    assert_eq!(tags.len(), 1, "one tag for the one DNP part: {runs:?}");
+    let shown = runs.iter().find(|(text, _)| *text == reference).unwrap().1;
+    let height = Layout::default().height_nm as f64 * PT_PER_NM;
+    assert!(tags[0][0] > shown[0], "the tag follows the reference: {:?} {shown:?}", tags[0]);
+    assert!((tags[0][1] - shown[1]).abs() < height, "the tag shares the reference's line: {:?} {shown:?}", tags[0]);
+    let content = objects[3];
+    assert!(content.contains("q\n0.50000 0.50000 0.50000 RG\n0.50000 0.50000 0.50000 rg\n"), "the part is dimmed");
+    let width = format!("{:.5} w", CROSS_NM as f64 * PT_PER_NM);
+    assert_eq!(content.matches(&width).count(), 2, "two lines cross out the part");
+    assert!(extract(&objects, 3).contains("Crossed-out parts are not fitted."));
+}
+
 /// A line-only body uses the centered two-grid canvas fallback, not the off-axis line bounds.
 #[test]
 fn zero_area_turned_body_uses_centered_field_fallback() {
@@ -233,11 +268,13 @@ fn saved_net_name_offset_turns_with_contact() {
 fn hierarchy_labels_point_to_their_contacts() {
     let (mut session, target) = fixture();
     let (x, y) = (80 * GRID_NM, 40 * GRID_NM);
-    let labels = [("INPUT_PORT", "input", y, -1.), ("OUTPUT_PORT", "output", y + 4 * GRID_NM, 1.)];
+    let labels = [("INPUT_PORT", "input", y, -1.), ("OUTPUT_PORT", "output", y + 4 * GRID_NM, 1.), ("LEFT_OUTPUT", "output", y + 8 * GRID_NM, -1.)];
     for (name, direction, y, _) in labels {
         apply(&mut session, crate::hierarchy::ADD_LABEL, json!({"sheet":target.id(),"name":name,"direction":direction,"x_nm":x,"y_nm":y}));
     }
-    let bytes = export(session.project().unwrap(), target).unwrap();
+    let mut project = session.project().unwrap().for_sheet(target).unwrap();
+    std::sync::Arc::make_mut(&mut project.sheet_mut().labels)[2].orientation = Some(crate::schematic::PinOrientation::Left);
+    let bytes = export(&project, target).unwrap();
     let objects = objects(&bytes);
     let runs = runs(&objects, 3);
     let contact_x = x as f64 * PT_PER_NM;
@@ -394,7 +431,7 @@ fn unicode_runs_cross_font_dictionaries_without_losing_text() {
 }
 
 /// Read the one-based indirect reference named by a dictionary key.
-fn reference(object: &str, key: &str) -> Option<usize> {
+pub(crate) fn reference(object: &str, key: &str) -> Option<usize> {
     let (_, value) = object.split_once(key)?;
     let (id, _) = value.split_once(" 0 R")?;
     Some(id.parse().unwrap())

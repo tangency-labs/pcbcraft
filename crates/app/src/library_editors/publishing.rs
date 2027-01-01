@@ -256,6 +256,16 @@ pub(crate) struct Publisher {
     /// The summary of the last KiCad symbol import, until the next one starts.
     #[cfg(not(target_arch = "wasm32"))]
     kicad_import: Option<Value>,
+    /// The ticket of the running `app.library_import_model` job, if the running job is one.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) model_job: Option<u64>,
+    /// The last ticket handed out; tickets start at 1.
+    #[cfg(not(target_arch = "wasm32"))]
+    last_model_job: u64,
+    /// The latest finished model import: its ticket and the saved model, or why it was not
+    /// saved. A live request held with `wait: true` takes the outcome whose ticket it holds.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) model_outcome: Option<(u64, Result<Value, String>)>,
 }
 impl Publisher {
     /// Live inspection exposes retry ownership and portable addresses, never host filesystem paths.
@@ -352,9 +362,19 @@ impl PcbApp {
                 .collect::<Vec<_>>()
         )
     }
+    /// Bind the retry to the captured source before starting the worker. The current destination
+    /// selection cannot grant permission to write the original folder.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn publication_verifier(&self, request: Request) -> impl FnOnce() -> Result<Completion, String> + use<> {
+        let confirm_only = self.library_sources.kept_last_loaded(self.session.libraries(), &request.source);
+        move || verify_publication(request, confirm_only)
+    }
+
     /// Only available, registered native folders with nonreserved identities advertise publication.
     pub(crate) fn writable_libraries(&self) -> Vec<(String, String)> {
-        self.library_access().writable()
+        let mut destinations = self.library_access().writable();
+        destinations.retain(|(source, _)| !self.library_sources.kept_last_loaded(self.session.libraries(), source));
+        destinations
     }
 
     /// New items inherit the explicitly selected writable collection; this is a suggestion,
@@ -617,6 +637,9 @@ impl PcbApp {
     }
 
     /// Destination changes prepare an explicit derivative; only host-confirmed writes rebind it.
+    /// If a failed refresh kept the original library, a retry can only confirm files that
+    /// match the captured bytes exactly. Missing files leave the publication unconfirmed
+    /// until the library reloads successfully and the user retries.
     pub(crate) fn publish_library_item_as(
         &mut self,
         ctx: &Context,
@@ -647,7 +670,8 @@ impl PcbApp {
                 if recovery.document != document {
                     return Err("Verify the previous uncertain publication before publishing another item.".into());
                 }
-                let result = self.library_editors.publisher.start(ctx, move |_| verify_publication(recovery));
+                let verify = self.publication_verifier(recovery);
+                let result = self.library_editors.publisher.start(ctx, move |_| verify());
                 if result.is_ok() {
                     self.message = None;
                     self.library_editors.notice = Some("Verifying published revision…".into());
@@ -720,8 +744,25 @@ impl PcbApp {
     /// on the publication worker. While a model import is unconfirmed, only a retry of that
     /// capture (same destination, metadata and file digest) runs, and it verifies the capture;
     /// any other import or uncertain publication refuses until it is verified.
+    ///
+    /// A started import (or verifying retry) gets a ticket in `publisher.model_job`; when it
+    /// finishes, [`Self::poll_library_publication`] records its outcome under that ticket in
+    /// `publisher.model_outcome`, which a live request sent with `wait: true` is answered from.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn import_library_model(&mut self, ctx: &Context, params: &Value) -> Result<(), String> {
+        self.start_library_model_import(ctx, params)?;
+        let publisher = &mut self.library_editors.publisher;
+        publisher.last_model_job += 1;
+        publisher.model_job = Some(publisher.last_model_job);
+        Ok(())
+    }
+
+    /// Start the import worker for [`Self::import_library_model`].
+    /// After a failed refresh, a retry can only confirm an exact match for the captured model
+    /// and its record in the retained library. If either file is missing, the import stays
+    /// unconfirmed until the library reloads successfully and the user retries.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn start_library_model_import(&mut self, ctx: &Context, params: &Value) -> Result<(), String> {
         use pcbcraft_engine::library::model_import;
         if self.library_editors.busy() || self.library_sources.busy() || self.library_mutation_busy() {
             return Err("Finish the current library operation first.".into());
@@ -740,12 +781,13 @@ impl PcbApp {
                 && model_import::Metadata::parse(&params["metadata"]).is_ok_and(|metadata| captured.matches(&metadata));
             let file = params["path"].as_str().filter(|_| retry).ok_or(refusal.clone())?;
             let (file, digest) = (std::path::PathBuf::from(file), captured.record().geometry.sha256.clone());
+            let verify = self.publication_verifier(recovery);
             return self.start_model_verify(ctx, move || {
                 use sha2::{Digest, Sha256};
                 if format!("{:x}", Sha256::digest(read_model(&file)?)) != digest {
                     return Err(refusal);
                 }
-                verify_publication(recovery)
+                verify()
             });
         }
         let source = params["source"].as_str().ok_or("A destination source is required.")?.to_owned();
@@ -798,6 +840,9 @@ impl PcbApp {
 
     /// Verify the unconfirmed model import without preparing another
     /// (`app.library_verify_model_import`, Parts Library › New › 3D model, Review edits).
+    /// While the library is retained after a failed refresh, verification only confirms files
+    /// that match the captured bytes exactly. Missing files leave the import unconfirmed
+    /// until the library reloads successfully and the user retries.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn verify_model_import(&mut self, ctx: &Context) -> Result<(), String> {
         if self.library_editors.busy() || self.library_sources.busy() || self.library_mutation_busy() {
@@ -805,7 +850,8 @@ impl PcbApp {
         }
         let recovery = self.library_editors.publisher.recovery.clone();
         let recovery = recovery.filter(|recovery| matches!(recovery.prepared, Capture::Model(_))).ok_or("No 3D model import is unconfirmed.")?;
-        self.start_model_verify(ctx, move || verify_publication(recovery))
+        let verify = self.publication_verifier(recovery);
+        self.start_model_verify(ctx, verify)
     }
 
     /// Import the chosen `params["symbols"]` of the KiCad symbol library at `params["path"]`, a
@@ -1163,12 +1209,29 @@ impl PcbApp {
                         _ => "Publish again to verify the captured revision before retrying.",
                     };
                     self.library_editors.notice_written = true;
-                    self.library_editors.notice = Some(format!("Library publisher stopped unexpectedly. {again}"));
+                    let notice = format!("Library publisher stopped unexpectedly. {again}");
+                    if let Some(job) = self.library_editors.publisher.model_job.take() {
+                        self.library_editors.publisher.model_outcome = Some((job, Err(notice.clone())));
+                    }
+                    self.library_editors.notice = Some(notice);
                     return;
                 }
             };
             self.library_editors.publisher.pending = None;
             let package = self.library_editors.publisher.package.take();
+            // A finished model import keeps what it saved for a live request waiting on it.
+            let model_job = self.library_editors.publisher.model_job.take();
+            let saved_model = match (&model_job, &result) {
+                (Some(_), Ok(Completion::Published(request, _))) => match &request.prepared {
+                    Capture::Model(prepared) => {
+                        let record = prepared.record();
+                        Some(json!({"source":request.source,"library":record.library,"id":record.id,"revision":record.revision,
+                            "name":record.name,"sha256":record.geometry.sha256,"size_bytes":record.geometry.size_bytes}))
+                    }
+                    _ => None,
+                },
+                _ => None,
+            };
             // Like a save or export result, the publication outcome replaces a shown open error
             // (see `adopt_opened_library`); a cancelled publication writes no notice and keeps it.
             self.library_editors.notice_written = true;
@@ -1315,6 +1378,14 @@ impl PcbApp {
                     }
                 }
             });
+            if let Some(job) = model_job {
+                let notice = self.library_editors.notice.clone().unwrap_or_default();
+                let outcome = match saved_model {
+                    Some(model) => Ok(json!({"state":"saved","model":model,"notice":notice})),
+                    None => Err(notice),
+                };
+                self.library_editors.publisher.model_outcome = Some((job, outcome));
+            }
             self.repaint_editors(ctx);
         }
     }
@@ -1355,7 +1426,7 @@ impl PcbApp {
         self.session.install_library_source(source, parsed).map_err(|e| e.to_string())?;
         self.library_sources.registered.retain(|registration| registration.source != source);
         self.library_sources.registered.push(registration);
-        self.library_sources.statuses.insert(source.into(), "Available".into());
+        self.library_sources.set_available(source);
         Ok(())
     }
 
@@ -1622,13 +1693,22 @@ pub(crate) fn refresh_publication(request: Request) -> Completion {
     Completion::Published(request, refresh)
 }
 
-/// An uncertain save retries confirmation of the same exact bytes, never publication allocation.
+/// Retry the captured revision. A failed refresh allows confirmation of existing bytes only,
+/// because recovery would otherwise publish a missing record.
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn verify_publication(request: Request) -> Result<Completion, String> {
-    match pcbcraft_storage::library::publishing::recover(std::path::Path::new(&request.path), &request.prepared) {
+fn verify_publication(request: Request, confirm_only: bool) -> Result<Completion, String> {
+    use pcbcraft_storage::library::publishing::{Failure, confirm, recover};
+    let path = std::path::Path::new(&request.path);
+    let result = if confirm_only {
+        confirm(path, &request.prepared).map_err(|error| format!("{error} Refresh the library successfully before retrying publication"))
+    } else {
+        recover(path, &request.prepared).map_err(|failure| match failure {
+            Failure::Published(error) | Failure::BeforeWrite(error) => error,
+        })
+    };
+    match result {
         Ok(()) => Ok(refresh_publication(request)),
-        Err(pcbcraft_storage::library::publishing::Failure::Published(error)) => Ok(Completion::Unconfirmed(request, error)),
-        Err(pcbcraft_storage::library::publishing::Failure::BeforeWrite(error)) => Ok(Completion::Unconfirmed(request, error)),
+        Err(error) => Ok(Completion::Unconfirmed(request, error)),
     }
 }
 

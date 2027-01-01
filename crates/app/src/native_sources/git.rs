@@ -125,10 +125,21 @@ fn cache() -> Result<std::path::PathBuf, String> {
     crate::native_cache::directory().map(|p| p.join("git-libraries")).ok_or_else(|| "No personal cache directory".into())
 }
 
+/// A forked child can briefly retain the same open file description before exec.
+/// Release the lock at the end of our critical section even if that copy is still open.
+#[derive(Debug)]
+struct CacheLock(std::fs::File);
+
+impl Drop for CacheLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
 /// Hold from before reading desktop preferences until the final asynchronous save finishes.
 #[derive(Clone, Debug)]
 pub struct CacheLease {
-    _active: Arc<std::fs::File>,
+    _active: Arc<CacheLock>,
     root: std::path::PathBuf,
 }
 
@@ -146,6 +157,7 @@ impl CacheLease {
         std::fs::create_dir_all(&root)?;
         let gate = Self::file(root.join("cleanup.lock"))?;
         gate.lock()?;
+        let _gate = CacheLock(gate);
         let active = Self::file(root.join("active.lock"))?;
         // A second launch invalidates cleanup for the entire overlapping cohort,
         // even after it exits: its saves may have superseded the first list.
@@ -159,12 +171,16 @@ impl CacheLease {
             Self::file(overlap)?;
         }
         active.lock_shared()?;
-        Ok(Self { _active: Arc::new(active), root })
+        Ok(Self { _active: Arc::new(CacheLock(active)), root })
     }
 
     pub(super) fn prune(&self, roots: &[Snapshot], cancel: &AtomicBool) {
         let Ok(gate) = Self::file(self.root.join("cleanup.lock")) else { return };
-        if gate.try_lock().is_ok() && matches!(self.root.join("overlap").try_exists(), Ok(false)) {
+        if gate.try_lock().is_err() {
+            return;
+        }
+        let _gate = CacheLock(gate);
+        if matches!(self.root.join("overlap").try_exists(), Ok(false)) {
             pcbcraft_storage::library::git::prune(&self.root, roots, cancel);
         }
     }
@@ -527,7 +543,7 @@ impl PcbApp {
         self.library_sources.deferred.remove(&source_id);
         self.library_sources.git.cache_unverified.remove(&source_id);
         self.library_sources.failed_names.remove(&source_id);
-        self.library_sources.statuses.insert(source_id.clone(), "Available".into());
+        self.library_sources.set_available(&source_id);
         self.library_sources.registered.retain(|r| r.source != source_id);
         self.library_sources.registered.push(registration);
         self.library_sources.clear_staged_git_preview();
@@ -554,4 +570,24 @@ impl PcbApp {
             });
         }
     }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn inherited_descriptor_does_not_extend_the_cache_lease() -> std::io::Result<()> {
+    let root = tempfile::tempdir()?;
+    let open = || CacheLease::open(root.path().to_owned());
+    let lease = open()?;
+    let writer = lease.clone();
+    // As with fork before exec, this duplicate shares the lock but is not a cache user.
+    let inherited = lease._active.0.try_clone()?;
+    drop(lease);
+    let peer = open()?;
+    let overlap = root.path().join("overlap");
+    assert!(overlap.try_exists()?, "the writer still owns its lease");
+    drop((peer, writer));
+    let _exclusive = open()?;
+    assert!(!overlap.try_exists()?, "the duplicate must not prevent the next cleanup");
+    drop(inherited);
+    Ok(())
 }

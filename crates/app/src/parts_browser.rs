@@ -628,12 +628,80 @@ impl PartsBrowser {
         let response = catalog::search(ui, &mut self.query);
         self.focus_ids.push(response.id);
         if response.changed() {
-            self.selected = None;
-            self.reveal_selection = true;
+            self.query_changed();
         }
         if std::mem::take(&mut self.focus) {
             response.request_focus();
         }
+    }
+
+    /// A new search text drops the selected row and its part, so the next paint selects among
+    /// the new results (an exact manufacturer part number first) and scrolls to that row, and a
+    /// text that matches nothing leaves no part of the earlier row behind.
+    fn query_changed(&mut self) {
+        self.selected = None;
+        self.part = None;
+        self.reveal_selection = true;
+    }
+
+    /// Whether the compact dock shows only its header, which hides **Search parts**.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn header_only(&self) -> bool {
+        self.mode == Mode::Compact && self.panel.is_collapsed()
+    }
+
+    /// The search text both presentations show, kept while the catalog is closed.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn query(&self) -> &str {
+        &self.query
+    }
+
+    /// Replace the search text as typing in **Search parts** does. A different text reselects
+    /// as a typed one does; the text the field already holds changes nothing, so a picked row
+    /// stays. Library, category, filters, presentation and keyboard focus are kept, and the
+    /// project is never touched.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn set_query(&mut self, query: &str) {
+        if self.query != query {
+            query.clone_into(&mut self.query);
+            self.query_changed();
+        }
+    }
+
+    /// A new library choice drops the selected row and its part as a new search text does, so
+    /// the next paint selects among that library's results, and a library that holds nothing for
+    /// the search text leaves no part of the earlier row behind. The library the catalog already
+    /// shows changes nothing, so a picked row stays, whichever control or command chose it.
+    fn collection_changed(&mut self, collection: Collection) {
+        if self.collection != collection {
+            self.collection = collection;
+            self.query_changed();
+        }
+    }
+
+    /// The stable key of the library both presentations show, kept while the catalog is closed:
+    /// `all`, or `library:<ID>` for one library, also after its source was removed.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn collection_key(&self) -> String {
+        self.collection.key()
+    }
+
+    /// Choose a library by its key as its **Libraries** row or the **Library** list does, among
+    /// the choices `sources` gives those controls. Another library reselects as a clicked one
+    /// does; the library the catalog already shows changes nothing, so a picked row stays, and
+    /// that holds for a library kept after its source was removed. A key the controls do not
+    /// offer is refused and changes nothing. Search text, category, filters, presentation and
+    /// keyboard focus are kept, and the project is never touched.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn set_collection(&mut self, key: &str, sources: &serde_json::Value) -> Result<(), String> {
+        if self.collection.key() == key {
+            return Ok(());
+        }
+        let Some((collection, _)) = collections(sources).into_iter().find(|(collection, _)| collection.key() == key) else {
+            return Err("`collection` must be `all` or `library:<ID>` of a library the Parts Catalog lists (library.list_sources)".into());
+        };
+        self.collection_changed(collection);
+        Ok(())
     }
 
     /// Library filters use stable source IDs and retain unavailable selections until an explicit
@@ -652,9 +720,7 @@ impl PartsBrowser {
         if let Some(index) = keys.iter().position(|key| *key == value)
             && self.collection != choices[index].0
         {
-            self.collection = choices[index].0.clone();
-            self.selected = None;
-            self.reveal_selection = true;
+            self.collection_changed(choices[index].0.clone());
         }
     }
 
@@ -789,9 +855,7 @@ impl PartsBrowser {
             response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, self.collection == collection, name.as_str()));
             pcbcraft_chrome::automation::publish(ui, &response, format!("catalog:library:{}", collection.key()));
             if response.clicked() {
-                self.collection = collection;
-                self.selected = None;
-                self.reveal_selection = true;
+                self.collection_changed(collection);
             }
         }
     }

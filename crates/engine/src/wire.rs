@@ -168,6 +168,21 @@ impl Project {
         self.junctions.iter().map(|(&id, &point)| (id, point))
     }
 
+    /// Pins contribute one connection of their own. Yield each pin shared by at least two
+    /// wire ends once, with the first attached wire for styling. Match endpoint identities
+    /// so an unrelated route crossing the pin cannot add a dot.
+    pub fn pin_junctions(&self) -> impl Iterator<Item = (WireEndpoint, &Wire)> {
+        let mut pins = BTreeMap::new();
+        for wire in self.wires() {
+            for end in wire.endpoints() {
+                if matches!(end, WireEndpoint::Terminal(_) | WireEndpoint::SheetPin(_)) {
+                    pins.entry(end).and_modify(|(_, shared)| *shared = true).or_insert((wire, false));
+                }
+            }
+        }
+        pins.into_iter().filter_map(|(end, (wire, shared))| shared.then_some((end, wire)))
+    }
+
     /// Resolve the drawn polyline, adapting the end legs when a connected symbol moves or rotates.
     pub fn wire_path(&self, wire: &Wire) -> Vec<Point> {
         let [Some(from), Some(to)] = wire.endpoints.map(|end| self.endpoint_position(end)) else {
@@ -197,6 +212,35 @@ impl Project {
         Arc::make_mut(&mut self.sheet_mut().junctions).retain(|id, _| is_used(id));
         Arc::make_mut(&mut self.sheet_mut().no_connect_ends).retain(|id| is_used(id));
     }
+}
+
+/// Whether the axis-aligned `stretch` lies within the union of the `had` stretches on its line.
+/// Stretches on one line that overlap or meet end to end count as one, so an overlap that two
+/// legs of an old route covered together stays covered. A diagonal stretch is never covered.
+fn covered((lo, hi): (Point, Point), had: &[(Point, Point)]) -> bool {
+    // A stretch as (horizontal, the fixed coordinate, its span along the line).
+    let line = |(a, b): (Point, Point)| -> Option<(bool, i64, (i64, i64))> {
+        if a.y_nm == b.y_nm {
+            Some((true, a.y_nm, (a.x_nm.min(b.x_nm), a.x_nm.max(b.x_nm))))
+        } else if a.x_nm == b.x_nm {
+            Some((false, a.x_nm, (a.y_nm.min(b.y_nm), a.y_nm.max(b.y_nm))))
+        } else {
+            None
+        }
+    };
+    let Some((horizontal, fixed, (start, end))) = line((lo, hi)) else { return false };
+    let mut spans: Vec<(i64, i64)> =
+        had.iter().filter_map(|&stretch| line(stretch)).filter(|&(h, f, _)| h == horizontal && f == fixed).map(|(_, _, span)| span).collect();
+    spans.sort_unstable();
+    let mut reach: Option<(i64, i64)> = None;
+    for (from, to) in spans {
+        reach = match reach {
+            Some((first, last)) if from <= last => Some((first, last.max(to))),
+            Some((first, last)) if first <= start && end <= last => return true,
+            _ => Some((from, to)),
+        };
+    }
+    reach.is_some_and(|(first, last)| first <= start && end <= last)
 }
 
 /// Whether an exact point touches an orthogonal path, including a corner or a repeated
@@ -309,10 +353,14 @@ impl Project {
     /// when no detour within the bound is clear, the connection is refused instead. Only pins
     /// and wires reaching into the box around both ends and every detour's bends are checked.
     pub(crate) fn pin_route(&self, terminals: [Terminal; 2]) -> Result<Option<Vec<Point>>, CommandError> {
-        let [Some(a), Some(b)] = terminals.map(|terminal| self.terminal_position(terminal)) else {
+        self.end_route(terminals.map(WireEndpoint::Terminal))
+    }
+
+    /// [`Self::pin_route`] between any two wire ends of this sheet, such as a label and a pin.
+    pub(crate) fn end_route(&self, ends: [WireEndpoint; 2]) -> Result<Option<Vec<Point>>, CommandError> {
+        let [Some(a), Some(b)] = ends.map(|end| self.endpoint_position(end)) else {
             return Err(CommandError::NotFound("terminal does not exist".into()));
         };
-        let ends = terminals.map(WireEndpoint::Terminal);
         let connectivity = crate::phase_timing::timed("connectivity", || self.connectivity());
         let own: BTreeSet<_> = ends.iter().filter_map(|end| connectivity.net_index_for_endpoint(*end)).collect();
         let foreign = |end: WireEndpoint| !ends.contains(&end) && connectivity.net_index_for_endpoint(end).is_none_or(|net| !own.contains(&net));
@@ -516,6 +564,82 @@ impl Project {
         Ok(())
     }
 
+    /// Refuse a turned or mirrored candidate in which a wire that follows a moved pin now lies
+    /// along a wire of another net, or runs over a pin of another net partway along its route.
+    /// Connectivity comes from wire ends, so such an overlap looks joined without being joined,
+    /// and healing would later merge the collinear runs and short the nets. Wires listed in
+    /// `moved` move on purpose with a selection and are left to the user, as are new wires,
+    /// wires whose route did not change and contacts the old route already had; an old overlap
+    /// with another net's wire is kept only along the stretch it already covered. Nets are those of
+    /// `before`, so a bare pin, on no net, never refuses. Only wires whose box reaches a changed
+    /// route are routed.
+    pub(crate) fn check_followed_crossings(&self, before: &Project, moved: &BTreeSet<String>) -> Result<(), CommandError> {
+        let nets = before.connectivity();
+        let ends = MovedEnds::between(before, self);
+        let earlier = |ordinal: u64| before.wires.binary_search_by_key(&ordinal, |wire| wire.ordinal()).ok().map(|index| &before.wires[index]);
+        // The collinear stretches two routes share, leg against leg.
+        let shared = |path: &[Point], route: &[Point]| -> Vec<(Point, Point)> {
+            path.windows(2).flat_map(|leg| route.windows(2).filter_map(move |run| heal::overlap(leg, run))).collect()
+        };
+        let mut pins: Option<Vec<(usize, Terminal, Point)>> = None;
+        for wire in self.wires.iter().filter(|wire| !moved.contains(&wire.id())) {
+            let Some(was) = earlier(wire.ordinal()) else { continue };
+            if !ends.may_reroute(Some(was), wire) {
+                continue;
+            }
+            let path = self.wire_path(wire);
+            let old = before.wire_path(was);
+            let (Some(&start), Some(&end), Some(reach)) = (path.first(), path.last(), bounds(path.iter().copied())) else { continue };
+            if path == old {
+                continue;
+            }
+            let Some(net) = wire.endpoints().into_iter().find_map(|end| nets.net_index_for_endpoint(end)) else { continue };
+            let pins = pins.get_or_insert_with(|| {
+                self.symbols
+                    .iter()
+                    .enumerate()
+                    .flat_map(|(index, symbol)| symbol.terminals().into_iter().zip(symbol.pins()).map(move |(pin, at)| (index, pin, at)))
+                    .collect()
+            });
+            let crossed = pins.iter().find(|&&(_, pin, at)| {
+                at != start
+                    && at != end
+                    && boxes_meet((at, at), reach)
+                    && path_contains_point(&path, at)
+                    && nets.net_index_for(pin).is_some_and(|other| other != net)
+                    && !(path_contains_point(&old, at) && before.terminal_position(pin) == Some(at))
+            });
+            if let Some(&(index, pin, _)) = crossed {
+                return Err(CommandError::InvalidParams(format!(
+                    "A wire that follows the moved pins would run over pin {} of {}, which is on another net. Reroute the wire first.",
+                    pin.number(),
+                    self.reference(&self.symbols[index])
+                )));
+            }
+            for other in self.wires.iter().filter(|other| other.ordinal() != wire.ordinal()) {
+                let [Some(from), Some(to)] = other.endpoints().map(|end| self.endpoint_position(end)) else { continue };
+                if !boxes_meet(route_bounds(other, from, to), reach) {
+                    continue;
+                }
+                let Some(other_net) = other.endpoints().into_iter().find_map(|end| nets.net_index_for_endpoint(end)) else { continue };
+                if other_net == net {
+                    continue;
+                }
+                let route = wire_path(other, from, to);
+                // An overlap the old routes already had stays allowed, but only along that stretch:
+                // a new one elsewhere between the same two wires is refused.
+                let had = earlier(other.ordinal()).map(|was| shared(&old, &before.wire_path(was))).unwrap_or_default();
+                if shared(&path, &route).into_iter().any(|stretch| !covered(stretch, &had)) {
+                    return Err(CommandError::InvalidParams(format!(
+                        "A wire that follows the moved pins would lie along a wire of {}, which is on another net. Reroute the wire first.",
+                        nets.net_name(other_net)
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// The name of the first contact net label of `net` (by `nets` of `before`) that the old
     /// route of the followed wire `ordinal` passed and its new `path` misses while the label
     /// stayed where it was. A label that another wire or a pin of the same net still touches
@@ -710,9 +834,7 @@ impl Session {
     pub(crate) fn draw_wire(&mut self, params: &Value) -> Result<(), CommandError> {
         self.check_revision(params)?;
         let project = self.open_project()?;
-        if project.wires.len() >= MAX_WIRES {
-            return Err(CommandError::CapExceeded("the schematic wire limit has been reached".to_owned()));
-        }
+        crate::limits::check("wires", MAX_WIRES, project.wires.len() + 1).map_err(CommandError::CapExceeded)?;
         let parse = |key: &str| Anchor::parse(&params[key]).ok_or_else(|| CommandError::InvalidParams(format!("invalid {key} wire endpoint")));
         let anchors = [parse("from")?, parse("to")?];
         if anchors.into_iter().any(|anchor| anchor.is_bus_label(project)) {
@@ -851,9 +973,7 @@ impl Session {
     /// pruned. Limits on wires, bends and IDs are checked before anything changes.
     fn replace_wire(&mut self, index: usize, pieces: Vec<Piece>) -> Result<(), CommandError> {
         let project = self.open_project()?;
-        if project.wires.len() - 1 + pieces.len() > MAX_WIRES {
-            return Err(CommandError::CapExceeded("the schematic wire limit has been reached".to_owned()));
-        }
+        crate::limits::check("wires", MAX_WIRES, project.wires.len() - 1 + pieces.len()).map_err(CommandError::CapExceeded)?;
         let mut next = if pieces.is_empty() { 0 } else { self.next_object_id()? };
         // At most two new endpoints per piece, then the new wire IDs, which must be the highest.
         if next > MAX_OBJECT_ID - 3 * pieces.len() as u64 {
@@ -1668,5 +1788,31 @@ mod tests {
             assert!(nets.iter().any(|net| net.contains(&right)), "the far pin attaches, auto_heal={auto_heal}: {nets:?}");
             assert!(!nets.iter().any(|net| net.contains(&left) && net.contains(&right)), "the resistor is shorted, auto_heal={auto_heal}: {nets:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod covered_tests {
+    use super::{Point, covered};
+
+    fn at(x_nm: i64, y_nm: i64) -> Point {
+        Point { x_nm, y_nm }
+    }
+
+    /// A stretch is covered by the union of old stretches on its own line, not by ones elsewhere.
+    #[test]
+    fn a_stretch_is_covered_by_the_union_on_its_line() {
+        let had = [(at(-9, 0), at(-4, 0)), (at(-6, 0), at(-2, 0)), (at(0, 5), at(0, 9))];
+        assert!(covered((at(-9, 0), at(-2, 0)), &had));
+        assert!(covered((at(-5, 0), at(-3, 0)), &had));
+        assert!(!covered((at(-10, 0), at(-2, 0)), &had));
+        assert!(!covered((at(-9, 1), at(-2, 1)), &had));
+        assert!(covered((at(0, 5), at(0, 9)), &had));
+        assert!(!covered((at(0, 4), at(0, 9)), &had));
+        let gap = [(at(0, 0), at(3, 0)), (at(4, 0), at(6, 0))];
+        assert!(!covered((at(0, 0), at(6, 0)), &gap));
+        assert!(covered((at(4, 0), at(6, 0)), &gap));
+        let touching = [(at(0, 0), at(3, 0)), (at(3, 0), at(6, 0))];
+        assert!(covered((at(0, 0), at(6, 0)), &touching));
     }
 }

@@ -200,6 +200,214 @@ fn exported_bytes_are_deterministic() {
     assert!(project.board_view(project.board_target().unwrap()).unwrap().rule_set("Bare").unwrap().board.is_none());
 }
 
+/// Template slots preserve cross-references, including wildcards and combined selectors. Nothing
+/// identifying the source project, its classes, nets, board or rules should be needed to read it.
+#[test]
+fn template_preserves_relationships_without_source_objects() {
+    let mut session = source();
+    for (name, x) in [("PrivateClock", 0), ("PrivateData", 25_400_000)] {
+        edit(&mut session, crate::net_labels::ADD, json!({"name":name,"style":"local","x_nm":x,"y_nm":0})).unwrap();
+    }
+    let project = session.project().unwrap();
+    let nets: Vec<_> = project.net_registry.records.iter().filter(|record| matches!(record.state, nets::State::Active {})).map(|r| r.id).collect();
+    assert_eq!(nets.len(), 2);
+    let power_id = named(&session, "Power").id;
+    let signal_id = named(&session, "Signal").id;
+    let power = usize::from(power_id > signal_id);
+    let signal = 1 - power;
+    rule(&mut session, "Private rule", json!({"nets":nets,"net_classes":[power_id]}));
+    rule(&mut session, "Private rule", json!({"nets":[nets[0]]}));
+    rule(&mut session, "Private rule", json!({"nets":[nets[1]]}));
+    let original = export(&mut session);
+    let before = session.snapshot().unwrap();
+    let revision = session.revision();
+    let reply = session.execute(EXPORT_TEMPLATE, &json!({"board":board(&session)})).unwrap();
+    assert_eq!(reply["revision"], revision);
+    let template = &reply["template"];
+    assert_eq!(template["format"], TEMPLATE_FORMAT);
+    assert_eq!(template, &session.execute(EXPORT_TEMPLATE, &json!({})).unwrap()["template"]);
+    assert_eq!(session.revision(), revision);
+    assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
+    assert_eq!(export(&mut session), original);
+
+    let text = template.to_string();
+    for name in ["\"name\"", "\"id\"", "source_board", "Power", "Signal", "Everywhere", "Private", "Template"] {
+        assert!(!text.contains(name), "{text}");
+    }
+    let records = ["net_classes", "scoped_rules"].into_iter().flat_map(|key| original[key].as_array().unwrap());
+    for id in records.map(|record| record["id"].clone()).chain([original["source_board"].clone(), json!(nets[0]), json!(nets[1])]) {
+        assert!(!text.contains(id.as_str().unwrap()), "{text}");
+    }
+    let mut expected_board = original["board"].clone();
+    expected_board["parallel_runs"][0]["classes"] = json!([power, null]);
+    expected_board["parallel_runs"][1]["classes"] = json!([signal, power]);
+    assert_eq!(template["board"], expected_board);
+    let classes = &template["net_classes"];
+    assert_eq!(classes[power]["rules"], original["net_classes"][power]["rules"]);
+    assert_eq!(classes[power]["thermal"], json!({"connection":"solid"}));
+    assert_eq!(classes[power]["clearance_to"], json!({(signal.to_string()):800_000}));
+    assert_eq!(classes[signal], json!({"rules":{"max_via_drill_nm":500_000}}));
+    let rules = template["scoped_rules"].as_array().unwrap();
+    let mut scopes = vec![
+        json!({}),
+        json!({"boards":[0],"net_classes":[0,1]}),
+        json!({"nets":[0,1],"net_classes":[power]}),
+        json!({"nets":[0]}),
+        json!({"nets":[1]}),
+    ];
+    for rule in rules {
+        let scope = scopes.swap_remove(scopes.iter().position(|scope| scope == &rule["scope"]).unwrap());
+        assert_eq!(*rule, json!({"kind":"clearance_nm","scope":scope,"value_nm":250_000,"priority":2,"enabled":{"live":false,"full":true}}));
+    }
+    assert!(scopes.is_empty());
+    let decoded = RuleTemplate::decode(text.as_bytes()).unwrap();
+    let bytes = decoded.encode().unwrap();
+    assert!(bytes.ends_with(b"}\n"));
+    assert_eq!(RuleTemplate::decode(&bytes).unwrap(), decoded);
+    assert!(RuleSet::decode(&bytes).is_err());
+    assert!(session.execute(PREVIEW, &json!({"document":template})).is_err());
+    assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
+}
+
+#[test]
+fn template_omits_default_drill_and_slot_limits_and_preserves_overrides() {
+    let template = source().execute(EXPORT_TEMPLATE, &json!({})).unwrap()["template"].clone();
+    for &field in crate::board::rules::HOLE_DRILL_LIMIT_FIELDS {
+        // Default limits are absent, so insert a key rather than replacing an existing value.
+        assert!(template["board"]["values"].get(field).is_none(), "{field}");
+        let mut document = template.clone();
+        document["board"]["values"][field] = json!(if field.starts_with("min_") { 0 } else { 100_000_000 });
+        assert!(RuleTemplate::decode(document.to_string().as_bytes()).is_err(), "{field}");
+        document["board"]["values"][field] = json!(250_000);
+        let decoded = RuleTemplate::decode(document.to_string().as_bytes()).unwrap();
+        assert_eq!(serde_json::to_value(decoded).unwrap(), document, "{field}");
+    }
+}
+
+#[test]
+fn template_enum_fields_require_strings() {
+    let mut template = source().execute(EXPORT_TEMPLATE, &json!({})).unwrap()["template"].clone();
+    template["net_classes"][0]["thermal"] = json!({"thermal_gap_nm":200_000,"spoke_width_nm":300_000});
+    let decode = |document: &Value| RuleTemplate::decode(document.to_string().as_bytes());
+    assert_eq!(serde_json::to_value(decode(&template).unwrap()).unwrap(), template);
+    template["net_classes"][0]["thermal"]["connection"] = json!("solid");
+    let layers = "/board/parallel_runs/0/layers";
+    let connection = "/net_classes/0/thermal/connection";
+    for (path, name) in [(layers, "same"), (layers, "neighboring"), (connection, "solid"), (connection, "thermal"), (connection, "none")] {
+        let valid = with(&template, path, json!(name));
+        assert_eq!(serde_json::to_value(decode(&valid).unwrap()).unwrap(), valid);
+        let object = with(&template, path, json!({(name):null}));
+        let error = decode(&object).unwrap_err();
+        assert!(error.contains("string"), "{path}: {error}");
+    }
+    for path in [layers, connection] {
+        for value in [json!(null), json!("unknown"), json!(0), json!(false), json!([])] {
+            assert!(decode(&with(&template, path, value)).is_err(), "{path}");
+        }
+    }
+}
+
+#[test]
+fn template_rejects_project_fields_bad_slots_and_invalid_limits() {
+    let mut session = source();
+    let template = session.execute(EXPORT_TEMPLATE, &json!({})).unwrap()["template"].clone();
+    for (path, value) in [
+        ("/format", json!("pcbcraft-rule-template/2")),
+        ("/board/values/clearance_nm", json!(-1)),
+        ("/board/parallel_runs/0/classes", json!([2, null])),
+        ("/net_classes/0", json!({"rules":{},"name":"Power"})),
+        ("/net_classes/0", json!({"rules":{},"thermal":["solid"]})),
+        ("/net_classes/0", json!({"rules":{},"thermal":{"unknown":1}})),
+        ("/net_classes/0", json!({"rules":{},"thermal":{"thermal_gap_nm":null}})),
+        ("/net_classes/0", json!({"rules":{},"thermal":{"spoke_width_nm":null}})),
+        ("/board/hole_spacing", json!({})),
+        ("/board/solder_mask", json!({})),
+        ("/net_classes/0", json!({"rules":{},"clearance_to":{"0":1}})),
+        ("/net_classes/0", json!({"rules":{},"clearance_to":{"2":1}})),
+        ("/net_classes/0", json!({"rules":{},"clearance_to":{"01":100_000}})),
+        ("/net_classes/0", json!({"rules":{},"clearance_to":{"+1":100_000}})),
+        ("/net_classes/0", json!({"rules":{"clearance_nm":-1}})),
+        ("/scoped_rules/0/value_nm", json!(-1)),
+        ("/scoped_rules/0/scope", json!({"boards":null})),
+        ("/scoped_rules/0/scope", json!({"net_classes":[]})),
+        ("/scoped_rules/0/scope", json!({"net_classes":[2]})),
+        ("/scoped_rules/0/scope", json!({"net_classes":[0,0]})),
+        ("/scoped_rules/0/scope", json!({"net_classes":[1,0]})),
+        ("/scoped_rules/0/scope", json!({"nets":[1]})),
+        ("/scoped_rules/0/scope", json!({"nets":[Uuid::from_u128(1)]})),
+    ] {
+        let invalid = with(&template, path, value);
+        assert!(RuleTemplate::decode(invalid.to_string().as_bytes()).is_err(), "{invalid}");
+    }
+    let duplicate_slot = with(&template, "/net_classes/0", json!({"rules":{},"clearance_to":{"1":100_000,"01":200_000}}));
+    assert!(RuleTemplate::decode(duplicate_slot.to_string().as_bytes()).is_err());
+    let mut named = template.clone();
+    named["scoped_rules"][0]["name"] = json!("Local");
+    assert!(RuleTemplate::decode(named.to_string().as_bytes()).is_err());
+    let repeated = template.to_string().replacen('{', "{\"net_classes\":[],", 1);
+    assert!(RuleTemplate::decode(repeated.as_bytes()).is_err());
+    assert!(RuleTemplate::decode(&vec![b' '; MAX_BYTES + 1]).unwrap_err().contains("1 MiB"));
+    let bare = empty().execute(EXPORT_TEMPLATE, &json!({})).unwrap();
+    assert_eq!(bare["template"], json!({"format":TEMPLATE_FORMAT,"net_classes":[],"scoped_rules":[]}));
+}
+
+/// A project whose full rule set exceeds 1 MiB (due to pretty JSON overhead) can still export a
+/// template and round-trip CSV when each stays within 1 MiB, while ordinary JSON export and
+/// oversized CSV export are still refused.
+#[test]
+fn template_exports_when_rule_set_exceeds_limit_but_template_fits() {
+    let mut session = empty();
+    for index in 0..256 {
+        let name = format!("Net{index}");
+        edit(&mut session, crate::net_labels::ADD, json!({"name":name,"style":"local","x_nm":index * 2_540_000,"y_nm":0})).unwrap();
+    }
+    let base_snapshot = session.snapshot().unwrap();
+    let nets: Vec<Uuid> = session
+        .project()
+        .unwrap()
+        .net_registry
+        .records
+        .iter()
+        .filter(|record| matches!(record.state, nets::State::Active {}))
+        .map(|r| r.id)
+        .collect();
+    assert_eq!(nets.len(), 256);
+    for index in 0..81 {
+        rule(&mut session, &format!("Rule {index}"), json!({"nets":nets}));
+    }
+    let export_err = session.execute(EXPORT, &json!({"name":"Oversized"})).unwrap_err();
+    assert!(matches!(export_err, CommandError::InvalidParams(ref msg) if msg.contains("1 MiB")), "{export_err}");
+    let reply = session.execute(EXPORT_TEMPLATE, &json!({})).unwrap();
+    let template_bytes = serde_json::to_vec(&reply["template"]).unwrap();
+    let decoded = RuleTemplate::decode(&template_bytes).unwrap();
+    assert!(decoded.encode().unwrap().len() <= MAX_BYTES);
+    assert_eq!(reply["template"]["scoped_rules"].as_array().unwrap().len(), 81);
+
+    // The same 81-rule board stays well below 1 MiB in CSV, so export, decode, preview and
+    // re-import must all succeed while ordinary JSON export stays refused.
+    let csv_reply = session.execute(EXPORT_CSV, &json!({"name":"Oversized"})).unwrap();
+    let csv = csv_reply["csv"].as_str().unwrap().to_owned();
+    assert!(csv.len() <= MAX_BYTES);
+    let csv_doc = RuleCsvDocument::decode(csv.as_bytes()).unwrap();
+    assert_eq!(csv_doc.encode().unwrap(), csv);
+    assert_eq!(csv_doc.rule_set.scoped_rules.as_ref().unwrap().len(), 81);
+
+    let mut dst = Session::default();
+    dst.open_snapshot(base_snapshot);
+    let review = dst.execute(PREVIEW_CSV, &json!({"csv":csv})).unwrap();
+    assert_eq!((&review["unresolved"], &review["errors"]), (&json!([]), &json!([])));
+    assert!(review["acceptance"].is_string(), "{review}");
+    edit(&mut dst, IMPORT_CSV, json!({"csv":csv,"acceptance":review["acceptance"]})).unwrap();
+    assert_eq!(dst.project().unwrap().design_rules().len(), 81);
+
+    // Adding enough rules to push the canonical CSV past 1 MiB is still refused on CSV export.
+    for index in 81..111 {
+        rule(&mut session, &format!("Rule {index}"), json!({"nets":nets}));
+    }
+    let csv_err = session.execute(EXPORT_CSV, &json!({"name":"Oversized"})).unwrap_err();
+    assert!(matches!(csv_err, CommandError::InvalidParams(ref msg) if msg.contains("1 MiB")), "{csv_err}");
+}
+
 /// Importing the same file again matches every record and adds no undo step.
 #[test]
 fn a_repeated_import_changes_nothing() {
@@ -660,8 +868,10 @@ fn stale_acceptance_and_revision_change_nothing() {
 fn rule_sets_need_a_board() {
     let mut session = Session::default();
     session.apply("project.new", &json!({})).unwrap();
-    assert!(!session.available(EXPORT));
-    assert!(matches!(session.execute(EXPORT, &json!({})), Err(CommandError::Unavailable(_))));
+    for command in [EXPORT, EXPORT_TEMPLATE] {
+        assert!(!session.available(command));
+        assert!(matches!(session.execute(command, &json!({})), Err(CommandError::Unavailable(_))));
+    }
 }
 
 /// The edit's own checks count in the preview. Stored teardrops refuse new board limits, so the
@@ -774,6 +984,53 @@ fn only_scoped_rules_that_limit_something_are_kept() {
         import(&mut session, &missing, json!({"remove_missing":true,"apply_looser_limits":true}));
         assert!(session.project().unwrap().design_rules().is_empty());
     }
+}
+/// A net class named by a schematic directive cannot be removed by `rule_set.import`, and
+/// `rule_set.preview` reports the directive alongside any other class-in-use error.
+#[test]
+fn a_removed_class_referenced_by_a_schematic_directive_is_refused() {
+    let mut session = empty();
+    let dir_class = class(&mut session, "DirectiveClass", json!({}));
+    let other_class = class(&mut session, "OtherClass", json!({}));
+    rule(&mut session, "Other rule", json!({"net_classes":[other_class]}));
+    edit(&mut session, crate::net_labels::ADD, json!({"name":"SIG","style":"local","x_nm":0,"y_nm":0})).unwrap();
+    let project = session.project().unwrap();
+    let project_id = project.id();
+    let net = project.net_registry.records.iter().find(|record| record.primary.object == project.net_labels()[0].id).unwrap().id;
+    let directive = crate::directives::Directive {
+        id: Uuid::from_u128(77),
+        net,
+        entries: vec![crate::directives::Entry::Class { class: dir_class }],
+        topology_changed: false,
+    };
+    let rev = session.revision();
+    session.set_schematic_directives(project_id, rev, vec![directive.clone()]).unwrap();
+
+    let mut classes_only = export(&mut empty());
+    classes_only.as_object_mut().unwrap().remove("scoped_rules");
+    // Both removed classes are reported together so another error never hides the directive user.
+    let review = refused(&mut session, &classes_only, json!({"remove_missing":true}));
+    let errors: Vec<&str> = review["errors"].as_array().unwrap().iter().map(|e| e.as_str().unwrap()).collect();
+    assert_eq!(errors.len(), 2, "{review}");
+    assert!(errors.iter().any(|e| e.contains("\"DirectiveClass\"") && e.contains(&format!("schematic directive {}", directive.id))), "{review}");
+    assert!(errors.iter().any(|e| e.contains("\"OtherClass\"") && e.contains("design rule \"Other rule\"")), "{review}");
+
+    // When only the directive-referenced class would be removed, preview and import still refuse
+    // with the directive message rather than a raw encoder error.
+    let mut keep_other = export(&mut session);
+    keep_other.as_object_mut().unwrap().remove("scoped_rules");
+    keep_other["net_classes"].as_array_mut().unwrap().retain(|c| c["name"] != "DirectiveClass");
+    let review = refused(&mut session, &keep_other, json!({"remove_missing":true}));
+    let errors: Vec<&str> = review["errors"].as_array().unwrap().iter().map(|e| e.as_str().unwrap()).collect();
+    assert_eq!(errors.len(), 1, "{review}");
+    assert!(errors[0].contains("\"DirectiveClass\"") && errors[0].contains(&format!("schematic directive {}", directive.id)), "{review}");
+
+    // Removing the schematic directive allows the unused class to be removed on import.
+    let rev = session.revision();
+    session.set_schematic_directives(project_id, rev, vec![]).unwrap();
+    import(&mut session, &keep_other, json!({"remove_missing":true}));
+    assert_eq!(session.project().unwrap().net_classes().definitions.len(), 1);
+    assert_eq!(session.project().unwrap().net_classes().definitions[0].name, "OtherClass");
 }
 
 /// Unsupported scope selectors and non-portable rule kinds fail decoding by name and never
@@ -907,4 +1164,698 @@ fn rule_set_import_leaves_fabrication_constraints_and_net_intent_unchanged() {
 
     session.apply("edit.undo", &Value::Null).unwrap();
     crate::assert_same_content(&before_import, &session.snapshot().unwrap());
+}
+
+/// Comparing a rule set with itself, or with a copy imported into another board and re-exported
+/// (including classes matched by unique name across different IDs and reordered parallel runs),
+/// produces an empty diff. Works without an open project and in read-only sessions.
+#[test]
+fn diff_of_identical_and_reexported_documents_is_empty() {
+    let mut first = source();
+    let doc_a = export(&mut first);
+
+    let mut bare = Session::default();
+    assert!(bare.available(DIFF));
+    let same = bare.execute(DIFF, &json!({"before":doc_a,"after":doc_a})).unwrap();
+    assert_eq!(same["entries"], json!([]));
+    assert_eq!(same["summary"], json!({"added":0,"changed":0,"removed":0}));
+    assert_eq!(bare.apply(DIFF, &json!({"before":doc_a,"after":doc_a})).unwrap(), 0);
+
+    let mut readonly = Session::with_scope(crate::SessionScope::ReadOnly);
+    let ro = readonly.execute(DIFF, &json!({"before":doc_a,"after":doc_a})).unwrap();
+    assert_eq!(ro["entries"], json!([]));
+
+    // Export from source, import into a target that already has a "Power" class with a different
+    // UUID (matched by unique name), and re-export: diff must still be empty.
+    let mut second = empty();
+    let _existing_power = class(&mut second, "Power", json!({"clearance_nm":100_000}));
+    import(&mut second, &doc_a, json!({"apply_looser_limits":true}));
+    let mut doc_b = export(&mut second);
+    // Swap the class pair order on the parallel run; equivalent limits must not produce a diff.
+    if let Some(runs) = doc_b["board"]["parallel_runs"].as_array_mut() {
+        for run in runs {
+            if let Some(pair) = run["classes"].as_array_mut() {
+                pair.reverse();
+            }
+        }
+    }
+
+    let compared = bare.execute(DIFF, &json!({"before":doc_a,"after":doc_b})).unwrap();
+    assert_eq!(compared["entries"], json!([]), "{compared}");
+    assert_eq!(compared["summary"], json!({"added":0,"changed":0,"removed":0}));
+    assert_eq!(compared["mapping"]["board"]["by"], json!("board"));
+    assert!(
+        compared["mapping"]["net_classes"].as_array().unwrap().iter().any(|entry| entry["name"] == "Power" && entry["by"] == "name"),
+        "{}",
+        compared["mapping"]
+    );
+}
+
+/// Every modified board section, net class, and scoped design rule appears exactly once in
+/// `entries`, even when multiple fields change on the same record, alongside added and removed
+/// records across /1, /2 and /3 formats.
+#[test]
+fn diff_lists_each_changed_rule_once_across_all_sections() {
+    let mut first = source();
+    let doc_a = export(&mut first);
+    let mut doc_b = doc_a.clone();
+
+    // Change multiple board fields at once: clearance, hole_spacing, solder_mask, and parallel_runs.
+    doc_b["board"]["values"]["clearance_nm"] = json!(180_000);
+    doc_b["board"]["values"]["min_track_width_nm"] = json!(140_000);
+    doc_b["board"]["hole_spacing"]["hole_to_hole_nm"] = json!(300_000);
+    doc_b["board"]["hole_spacing"]["hole_to_copper_nm"] = json!(220_000);
+    doc_b["board"].as_object_mut().unwrap().remove("solder_mask");
+    doc_b["board"]["parallel_runs"][0]["gap_nm"] = json!(350_000);
+    doc_b["board"]["parallel_runs"].as_array_mut().unwrap().pop();
+    doc_b["board"]["parallel_runs"].as_array_mut().unwrap().push(json!({
+        "classes": [null, null],
+        "layers": "same",
+        "gap_nm": 400_000,
+        "length_nm": 10_000_000
+    }));
+
+    // Modify multiple fields on the first net class, remove the second, and add a third.
+    let classes_b = doc_b["net_classes"].as_array_mut().unwrap();
+    let power_id = classes_b[0]["id"].as_str().unwrap().to_owned();
+    let signal_id = classes_b[1]["id"].as_str().unwrap().to_owned();
+    classes_b[0]["name"] = json!("Main Power");
+    classes_b[0]["rules"]["clearance_nm"] = json!(350_000);
+    classes_b[0]["rules"]["min_track_width_nm"] = json!(400_000);
+    classes_b[0]["thermal"] = json!({"connection":"thermal","thermal_gap_nm":200_000,"spoke_width_nm":300_000});
+    classes_b.remove(1);
+    let added_class_id = Uuid::from_u128(0x9001).to_string();
+    classes_b.push(json!({
+        "id": added_class_id,
+        "name": "Analog",
+        "rules": {"clearance_nm": 250_000}
+    }));
+
+    // Modify multiple fields on the first scoped rule, remove the second, and add a /3 net-scoped rule.
+    let rules_b = doc_b["scoped_rules"].as_array_mut().unwrap();
+    let first_rule_id = rules_b[0]["id"].as_str().unwrap().to_owned();
+    let removed_rule_id = rules_b[1]["id"].as_str().unwrap().to_owned();
+    rules_b[0]["name"] = json!("Everywhere strict");
+    rules_b[0]["value_nm"] = json!(320_000);
+    rules_b[0]["priority"] = json!(5);
+    rules_b[0]["enabled"] = json!({"live":true,"full":true});
+    rules_b.remove(1);
+    let added_rule_id = Uuid::from_u128(0x9002).to_string();
+    rules_b.push(json!({
+        "id": added_rule_id,
+        "name": "Clock net",
+        "kind": "clearance_nm",
+        "scope": {"nets": [Uuid::from_u128(0x9003).to_string()]},
+        "value_nm": 300_000,
+        "priority": 4,
+        "enabled": {"live": true, "full": true}
+    }));
+    doc_b["format"] = json!(NET_FORMAT);
+
+    let mut session = Session::default();
+    let reply = session.execute(DIFF, &json!({"before":doc_a,"after":doc_b})).unwrap();
+    let entries = reply["entries"].as_array().unwrap();
+    // 1 board (changed) + 3 net_classes (changed, removed, added) + 3 scoped_rules (changed, removed, added) = 7 entries.
+    assert_eq!(entries.len(), 7, "{reply}");
+    assert_eq!(reply["summary"], json!({"added":2,"changed":3,"removed":2}));
+
+    // Every (section, id) pair appears at most once.
+    let keys: BTreeSet<(&str, &str)> = entries.iter().map(|e| (e["section"].as_str().unwrap(), e["id"].as_str().unwrap())).collect();
+    assert_eq!(keys.len(), entries.len(), "duplicate entries in diff: {reply}");
+
+    let board_entry = &entries[0];
+    assert_eq!((board_entry["section"].as_str(), board_entry["change"].as_str()), (Some("board"), Some("changed")));
+    let board_fields: Vec<&str> = board_entry["fields"].as_array().unwrap().iter().map(|f| f["field"].as_str().unwrap()).collect();
+    assert!(board_fields.contains(&"clearance_nm") && board_fields.contains(&"min_track_width_nm"));
+    assert!(board_fields.contains(&"hole_to_hole_nm") && board_fields.contains(&"hole_to_copper_nm"));
+    assert!(board_fields.contains(&"min_mask_sliver_nm"));
+    assert_eq!(board_fields.iter().filter(|&&f| f == "parallel_runs").count(), 3);
+
+    let class_entry = entries.iter().find(|e| e["section"] == "net_classes" && e["id"] == power_id).unwrap();
+    assert_eq!(class_entry["change"], json!("changed"));
+    let class_fields: BTreeSet<&str> = class_entry["fields"].as_array().unwrap().iter().map(|f| f["field"].as_str().unwrap()).collect();
+    assert!(
+        class_fields.contains("name")
+            && class_fields.contains("clearance_nm")
+            && class_fields.contains("min_track_width_nm")
+            && class_fields.contains("thermal")
+    );
+
+    assert_eq!(entries.iter().find(|e| e["section"] == "net_classes" && e["id"] == signal_id).unwrap()["change"], json!("removed"));
+    assert_eq!(entries.iter().find(|e| e["section"] == "net_classes" && e["id"] == added_class_id).unwrap()["change"], json!("added"));
+
+    let rule_entry = entries.iter().find(|e| e["section"] == "scoped_rules" && e["id"] == first_rule_id).unwrap();
+    assert_eq!(rule_entry["change"], json!("changed"));
+    let rule_fields: BTreeSet<&str> = rule_entry["fields"].as_array().unwrap().iter().map(|f| f["field"].as_str().unwrap()).collect();
+    assert_eq!(rule_fields, BTreeSet::from(["name", "value_nm", "priority", "enabled"]));
+    assert_eq!(entries.iter().find(|e| e["section"] == "scoped_rules" && e["id"] == removed_rule_id).unwrap()["change"], json!("removed"));
+    assert_eq!(entries.iter().find(|e| e["section"] == "scoped_rules" && e["id"] == added_rule_id).unwrap()["change"], json!("added"));
+
+    // Board section added / removed cases.
+    let mut without_board = doc_a.clone();
+    without_board.as_object_mut().unwrap().remove("board");
+    let added_board = session.execute(DIFF, &json!({"before":without_board,"after":doc_a})).unwrap();
+    assert_eq!(added_board["entries"].as_array().unwrap().len(), 1);
+    assert_eq!(added_board["entries"][0]["change"], json!("added"));
+    let removed_board = session.execute(DIFF, &json!({"before":doc_a,"after":without_board})).unwrap();
+    assert_eq!(removed_board["entries"].as_array().unwrap().len(), 1);
+    assert_eq!(removed_board["entries"][0]["change"], json!("removed"));
+}
+
+/// Invalid or mismatched-version documents are refused cleanly by `rules.diff`.
+#[test]
+fn diff_refuses_invalid_documents() {
+    let mut first = source();
+    let valid = export(&mut first);
+    let mut bad = valid.clone();
+    bad["format"] = json!("pcbcraft-rule-set/99");
+
+    let mut session = Session::default();
+    for invalid in [Value::Null, json!(false), json!(1), json!("text"), json!([]), bad] {
+        for side in ["before", "after"] {
+            let mut params = json!({"before":valid,"after":valid});
+            params[side] = invalid.clone();
+            let prefix = format!("{side}:");
+            for err in [session.execute(DIFF, &params).unwrap_err(), session.apply(DIFF, &params).unwrap_err()] {
+                assert!(matches!(err, CommandError::InvalidParams(ref msg) if msg.starts_with(&prefix)), "{err}");
+            }
+        }
+    }
+
+    let mut wrong_version = valid.clone();
+    wrong_version["board"]["values"]["min_plated_drill_nm"] = json!(300_000);
+    let err_ver = session.execute(DIFF, &json!({"before":valid,"after":wrong_version})).unwrap_err();
+    assert!(matches!(err_ver, CommandError::InvalidParams(ref msg) if msg.starts_with("after:")), "{err_ver}");
+}
+
+/// Missing and unknown parameters remain catalog errors, not document errors.
+#[test]
+fn diff_preserves_parameter_checks() {
+    let valid = export(&mut source());
+    let mut session = Session::default();
+    for (params, expected) in [
+        (json!({"after":valid}), "`rules.diff` needs `before`"),
+        (json!({"before":valid}), "`rules.diff` needs `after`"),
+        (json!({"before":valid,"after":valid,"extra":true}), "`rules.diff` has no parameter `extra`"),
+    ] {
+        for err in [session.execute(DIFF, &params).unwrap_err(), session.apply(DIFF, &params).unwrap_err()] {
+            assert!(matches!(err, CommandError::InvalidParams(ref msg) if msg == expected), "{err}");
+        }
+    }
+}
+
+/// A class paired by name has another ID in each document. A reference in one document to the ID
+/// the class has only in the other names no class there, so it is a difference in either direction,
+/// alone or next to a reference to the class itself.
+#[test]
+fn diff_keeps_unlisted_class_references_apart_from_classes_paired_by_name() {
+    let [power, high_before, high_after] = [0xa001, 0xb002, 0xa002].map(|id| Uuid::from_u128(id).to_string());
+    let rule_id = Uuid::from_u128(0xc001).to_string();
+    // A document whose "High voltage" class has the ID `high`. The clearances of "Power", one
+    // parallel run limit for each of `runs`, and one rule scope refer to classes.
+    let document = |high: &str, clearances: Value, runs: &[&str], scope: &[&str]| {
+        let runs: Vec<Value> =
+            runs.iter().map(|class| json!({"classes":[class,null],"layers":"same","gap_nm":300_000,"length_nm":20_000_000})).collect();
+        json!({
+            "format":FORMAT, "name":"Shared rules", "source_board":Uuid::from_u128(0xd001),
+            "board":{"values":Values::default(),"parallel_runs":runs},
+            "net_classes":[
+                {"id":power,"name":"Power","rules":{},"clearance_to":clearances},
+                {"id":high,"name":"High voltage","rules":{}}
+            ],
+            "scoped_rules":[{"id":rule_id,"name":"Spacing","kind":"clearance_nm","scope":{"net_classes":scope},
+                "value_nm":250_000,"priority":2,"enabled":{"live":true,"full":true}}]
+        })
+    };
+    // The changed fields, as `(section, field, before, after)`, after checking that the opposite
+    // comparison finds the same number of them.
+    let compare = |before: &Value, after: &Value| {
+        let mut session = Session::default();
+        let mut fields = |before: &Value, after: &Value| {
+            let reply = session.execute(DIFF, &json!({"before":before,"after":after})).unwrap();
+            let paired = reply["mapping"]["net_classes"].as_array().unwrap().iter().any(|entry| entry["by"] == "name");
+            assert!(paired, "{reply}");
+            let mut listed = Vec::new();
+            for entry in reply["entries"].as_array().unwrap() {
+                assert_eq!(entry["change"], "changed", "{reply}");
+                for field in entry["fields"].as_array().unwrap() {
+                    let section = entry["section"].as_str().unwrap().to_owned();
+                    listed.push((section, field["field"].as_str().unwrap().to_owned(), field["before"].clone(), field["after"].clone()));
+                }
+            }
+            listed
+        };
+        let found = fields(before, after);
+        assert_eq!(found.len(), fields(after, before).len(), "{found:?}");
+        found
+    };
+    let (old, new) = (high_before.as_str(), high_after.as_str());
+    let before = document(old, json!({old:400_000}), &[old], &[old]);
+    let field = format!("clearance_to.{old}");
+    let clearance = |from: Value, to: Value| ("net_classes".to_owned(), field.clone(), from, to);
+
+    // References that follow the class to its other ID are no difference.
+    let followed = compare(&before, &document(new, json!({new:400_000}), &[new], &[new]));
+    assert!(followed.is_empty(), "{followed:?}");
+
+    // Only the other document's ID: the reference to the class is gone, and an unlisted one is new.
+    let stale = document(new, json!({old:400_000}), &[new], &[new]);
+    assert_eq!(compare(&before, &stale), [clearance(json!(400_000), Value::Null), clearance(Value::Null, json!(400_000))]);
+    let found = compare(&before, &document(new, json!({new:400_000}), &[old], &[new]));
+    let run = &before["board"]["parallel_runs"][0];
+    let row = |from: &Value, to: &Value| ("board".to_owned(), "parallel_runs".to_owned(), from.clone(), to.clone());
+    assert_eq!(found, [row(run, &Value::Null), row(&Value::Null, run)]);
+    let scope = |ids: &[&str]| ("scoped_rules".to_owned(), "scope".to_owned(), json!({"net_classes":[old]}), json!({"net_classes":ids}));
+    assert_eq!(compare(&before, &document(new, json!({new:400_000}), &[new], &[old])), [scope(&[old])]);
+
+    // Both IDs: each reference is compared on its own, so a lower clearance is not hidden.
+    let both = document(new, json!({new:300_000,old:500_000}), &[new], &[new]);
+    assert_eq!(compare(&before, &both), [clearance(json!(400_000), json!(300_000)), clearance(Value::Null, json!(500_000))]);
+    let both = document(new, json!({new:400_000,old:200_000}), &[new], &[new]);
+    assert_eq!(compare(&before, &both), [clearance(Value::Null, json!(200_000))]);
+    let found = compare(&before, &document(new, json!({new:400_000}), &[new, old], &[new]));
+    assert_eq!(found, [row(&Value::Null, run)]);
+    assert_eq!(compare(&before, &document(new, json!({new:400_000}), &[new], &[new, old])), [scope(&[new, old])]);
+}
+
+/// Add a named local net label and return its label object ID and persistent net UUID.
+fn add_net(session: &mut Session, name: &str, x_nm: i64) -> (String, Uuid) {
+    edit(session, crate::net_labels::ADD, json!({"name":name,"style":"local","x_nm":x_nm,"y_nm":0})).unwrap();
+    let label_id = session.project().unwrap().net_labels().last().unwrap().object_id();
+    let registry = session.project().unwrap().inspect_net_registry().unwrap();
+    let net = registry["nets"].as_array().unwrap().iter().find(|net| net["name"] == name).unwrap();
+    (label_id, Uuid::parse_str(net["id"].as_str().unwrap()).unwrap())
+}
+
+/// Assign a persistent net to an exact set of class UUIDs.
+fn bind_net(session: &mut Session, net: Uuid, classes: &[Uuid]) {
+    let project = session.project().unwrap();
+    let target = json!({"kind":"persistent","project":project.id(),"scope":project.net_scope(),"net":net});
+    edit(session, nets::SET_CLASSES, json!({"target":target,"classes":classes})).unwrap();
+}
+
+/// Active class UUIDs bound to `net`.
+fn net_class_ids(session: &Session, net: Uuid) -> BTreeSet<Uuid> {
+    session.project().unwrap().net_registry.record(net).unwrap().class_bindings.iter().map(|binding| binding.class).collect()
+}
+
+/// Exporting a full board rule set and active class memberships to CSV and importing into another
+/// board reproduces all rules, classes, scoped rules and memberships in one Undo step, preserves
+/// RFC 4180 / CWE-1236 formula-guarded names losslessly, and turns a repeat import into a no-op.
+#[test]
+fn csv_round_trip_exports_and_imports_rules_and_class_memberships() {
+    let mut src = source();
+    // Add an empty class with formula-like punctuation and a drill limit on board + class.
+    let guarded_name = "=Power, \"HV\"";
+    let hv = class(&mut src, guarded_name, json!({"min_plated_drill_nm":200_000}));
+    let empty_class = class(&mut src, "Empty", json!({}));
+    let mut values = saved(&src).values;
+    values.min_plated_drill_nm = 250_000;
+    let extra = json!({
+        "hole_spacing":{"hole_to_hole_nm":250_000,"hole_to_copper_nm":300_000},
+        "solder_mask":{"min_mask_sliver_nm":100_000},
+        "parallel_runs":saved(&src).parallel_runs
+    });
+    set_board(&mut src, values, extra);
+
+    let (_, src_net_a) = add_net(&mut src, "VIN", 0);
+    let (_, src_net_b) = add_net(&mut src, "CLK", 25_400_000);
+    let src_power = named(&src, "Power").id;
+    let src_signal = named(&src, "Signal").id;
+    bind_net(&mut src, src_net_a, &[src_power, hv]);
+    bind_net(&mut src, src_net_b, &[src_signal, empty_class]);
+    let src_board = board(&src);
+    rule(&mut src, "Clock net", json!({"boards":[src_board],"nets":[src_net_b]}));
+
+    let reply = src.execute(EXPORT_CSV, &json!({"name":"=Shared, \"CSV\""})).unwrap();
+    let csv = reply["csv"].as_str().unwrap().to_owned();
+    assert!(csv.ends_with("\r\n"));
+    // Formula-like names are guarded on export with a leading apostrophe.
+    assert!(csv.contains("\"'=Power, \"\"HV\"\"\""), "{csv}");
+    assert!(csv.contains("\"'=Shared, \"\"CSV\"\"\""), "{csv}");
+
+    // Canonical decode + re-encode is byte-for-byte identical, and also accepts UTF-8 BOM + LF.
+    let decoded = RuleCsvDocument::decode(csv.as_bytes()).unwrap();
+    assert_eq!(decoded.encode().unwrap(), csv);
+    let bom_lf = format!("\u{feff}{}", csv.replace("\r\n", "\n"));
+    assert_eq!(RuleCsvDocument::decode(bom_lf.as_bytes()).unwrap(), decoded);
+
+    // Prepare a target project with its own active nets and one pre-existing class matched by name.
+    let mut dst = empty();
+    let (_, dst_net_a) = add_net(&mut dst, "VIN", 0);
+    let (_, dst_net_b) = add_net(&mut dst, "CLK", 25_400_000);
+    let dst_power = class(&mut dst, "Power", json!({"clearance_nm":200_000}));
+    let before_snapshot = dst.snapshot().unwrap();
+    let before_rev = dst.revision();
+
+    // Retarget persistent net IDs in the CSV to the destination project's active nets.
+    let csv_for_dst = csv.replace(&src_net_a.to_string(), &dst_net_a.to_string()).replace(&src_net_b.to_string(), &dst_net_b.to_string());
+
+    // Dry-run preview mutates nothing and returns a valid acceptance digest.
+    let review = dst.execute(PREVIEW_CSV, &json!({"csv":csv_for_dst})).unwrap();
+    assert_eq!(dst.revision(), before_rev);
+    assert!(Arc::ptr_eq(&dst.snapshot().unwrap(), &before_snapshot));
+    assert_eq!((&review["unresolved"], &review["errors"]), (&json!([]), &json!([])));
+    assert!(review["acceptance"].is_string(), "{review}");
+    assert!(review["rows"].as_array().unwrap().iter().any(|row| row["section"] == "class_memberships" && row["change"] == "added"));
+
+    // Import applies everything in one Undo step.
+    edit(&mut dst, IMPORT_CSV, json!({"csv":csv_for_dst,"acceptance":review["acceptance"]})).unwrap();
+    assert_eq!(dst.revision(), before_rev + 1);
+    assert_eq!(saved(&dst).values, saved(&src).values);
+    assert_eq!(saved(&dst).hole_spacing, saved(&src).hole_spacing);
+    assert_eq!(saved(&dst).solder_mask, saved(&src).solder_mask);
+    assert_eq!(named(&dst, guarded_name).rules.get(&Property::MinPlatedDrillNm), Some(&200_000));
+    assert_eq!(named(&dst, "Empty").rules.len(), 0);
+    // "Power" was matched by name, so destination net A joins destination Power + added HV class.
+    assert_eq!(net_class_ids(&dst, dst_net_a), BTreeSet::from([dst_power, hv]));
+    assert_eq!(net_class_ids(&dst, dst_net_b), BTreeSet::from([src_signal, empty_class]));
+
+    // Re-importing the exact same CSV is a no-op with 0 rows and no new Undo step.
+    let rev_after = dst.revision();
+    let again = dst.execute(PREVIEW_CSV, &json!({"csv":csv_for_dst})).unwrap();
+    assert_eq!(again["rows"], json!([]));
+    edit(&mut dst, IMPORT_CSV, json!({"csv":csv_for_dst,"acceptance":again["acceptance"]})).unwrap();
+    assert_eq!(dst.revision(), rev_after);
+
+    // One Undo step restores the exact pre-import snapshot (rules, classes, and memberships).
+    dst.execute("edit.undo", &Value::Null).unwrap();
+    assert!(Arc::ptr_eq(&dst.snapshot().unwrap(), &before_snapshot));
+}
+
+/// CSV import protects tighter existing limits and limiting class memberships unless
+/// `apply_looser_limits` is set, lets `remove_missing` + `apply_looser_limits` drop both a
+/// class and its memberships in one step, preserves inherited origins, and leaves memberships
+/// untouched when the `class_memberships` section is omitted.
+#[test]
+fn csv_import_protects_looser_limits_and_limiting_class_memberships() {
+    let mut session = empty();
+    let limit_class = class(&mut session, "Tight", json!({"clearance_nm":400_000}));
+    let pref_class = class(&mut session, "Style", json!({"preferred_track_width_nm":500_000}));
+    let (_, net_id) = add_net(&mut session, "SIG", 0);
+    let (_, origin_net) = add_net(&mut session, "ORIGIN", 25_400_000);
+    bind_net(&mut session, net_id, &[limit_class, pref_class]);
+    // Simulate an inherited split/merge origin on `limit_class`.
+    let mut inherited = (*session.snapshot().unwrap()).clone();
+    Arc::make_mut(&mut Arc::make_mut(&mut inherited.net_registry).records)
+        .iter_mut()
+        .find(|record| record.id == net_id)
+        .unwrap()
+        .class_bindings
+        .push(crate::nets::ClassBinding { class: limit_class, origin: origin_net });
+    Arc::make_mut(&mut Arc::make_mut(&mut inherited.net_registry).records)
+        .iter_mut()
+        .find(|record| record.id == net_id)
+        .unwrap()
+        .class_bindings
+        .sort();
+    session.open_snapshot(Arc::new(inherited));
+
+    // Export full CSV, then drop all memberships and both classes from the CSV.
+    let exported = session.execute(EXPORT_CSV, &json!({})).unwrap()["csv"].as_str().unwrap().to_owned();
+    let mut doc = RuleCsvDocument::decode(exported.as_bytes()).unwrap();
+
+    // First verify adding an unrelated class preserves the inherited origin on `limit_class`.
+    let extra_class = Uuid::from_u128(0xdead_beef_0001);
+    doc.rule_set.net_classes.as_mut().unwrap().push(ClassRules {
+        id: extra_class,
+        name: "Extra".into(),
+        rules: Rules::new(),
+        clearance_to: Clearances::new(),
+        thermal: Thermal::default(),
+    });
+    doc.class_memberships.as_mut().unwrap().push(ClassMembership { net: net_id, class: extra_class });
+    let add_csv = doc.encode().unwrap();
+    let review = session.execute(PREVIEW_CSV, &json!({"csv":add_csv})).unwrap();
+    edit(&mut session, IMPORT_CSV, json!({"csv":add_csv,"acceptance":review["acceptance"]})).unwrap();
+    let bindings = &session.project().unwrap().net_registry.record(net_id).unwrap().class_bindings;
+    assert!(bindings.contains(&crate::nets::ClassBinding { class: limit_class, origin: origin_net }));
+    assert!(bindings.contains(&crate::nets::ClassBinding { class: extra_class, origin: net_id }));
+
+    // Now test omitting `class_memberships` section: removing `limit_class` must still be refused.
+    let mut no_memberships = RuleCsvDocument::decode(exported.as_bytes()).unwrap();
+    no_memberships.rule_set.net_classes = Some(Vec::new());
+    no_memberships.class_memberships = None;
+    let omitted_csv = no_memberships.encode().unwrap();
+    let review = session.execute(PREVIEW_CSV, &json!({"csv":omitted_csv,"remove_missing":true,"apply_looser_limits":true})).unwrap();
+    assert!(review["acceptance"].is_null(), "{review}");
+    assert!(review["errors"].as_array().unwrap().iter().any(|e| e.as_str().unwrap().contains("Tight")));
+
+    // Now include empty `class_memberships` with `remove_missing: true` and `apply_looser_limits: false`:
+    // `limit_class` membership is kept, `pref_class` and `extra_class` memberships are removed,
+    // and removing `limit_class` is refused because `net_id` still keeps its binding to `limit_class`.
+    let mut clear_all = RuleCsvDocument::decode(exported.as_bytes()).unwrap();
+    clear_all.rule_set.net_classes = Some(Vec::new());
+    clear_all.class_memberships = Some(Vec::new());
+    let clear_csv = clear_all.encode().unwrap();
+    let review = session.execute(PREVIEW_CSV, &json!({"csv":clear_csv,"remove_missing":true,"apply_looser_limits":false})).unwrap();
+    assert!(review["acceptance"].is_null(), "{review}");
+    let rows = review["rows"].as_array().unwrap();
+    assert!(rows.iter().any(|r| r["section"] == "class_memberships" && r["field"] == limit_class.to_string() && r["change"] == "kept"));
+    assert!(rows.iter().any(|r| r["section"] == "class_memberships" && r["field"] == pref_class.to_string() && r["change"] == "removed"));
+    assert!(review["errors"].as_array().unwrap().iter().any(|e| e.as_str().unwrap().contains("Tight")));
+
+    // With both `remove_missing: true` and `apply_looser_limits: true`, both memberships and classes
+    // are removed cleanly in one Undo step.
+    let review = session.execute(PREVIEW_CSV, &json!({"csv":clear_csv,"remove_missing":true,"apply_looser_limits":true})).unwrap();
+    assert!(review["acceptance"].is_string(), "{review}");
+    edit(&mut session, IMPORT_CSV, json!({"csv":clear_csv,"remove_missing":true,"apply_looser_limits":true,"acceptance":review["acceptance"]}))
+        .unwrap();
+    assert!(session.project().unwrap().net_classes().definitions.is_empty());
+    assert!(net_class_ids(&session, net_id).is_empty());
+}
+
+/// Malformed CSV documents, unresolved net/class references, stale/cross-command acceptance codes,
+/// and read-only session import attempts are refused without mutating the project.
+#[test]
+fn csv_import_refuses_bad_files_unresolved_references_and_read_only_writes() {
+    let mut session = empty();
+    let (_, active_net) = add_net(&mut session, "ACTIVE", 0);
+    let (retired_label, retired_net) = add_net(&mut session, "RETIRED", 25_400_000);
+    edit(&mut session, "schematic.delete_net_label", json!({"id":retired_label})).unwrap();
+    let power = class(&mut session, "Power", json!({"clearance_nm":300_000}));
+    bind_net(&mut session, active_net, &[power]);
+    let before = session.snapshot().unwrap();
+    let before_rev = session.revision();
+
+    // Read-only session can export and preview CSV, but cannot import.
+    let mut ro = Session::with_scope(crate::SessionScope::ReadOnly);
+    ro.open_snapshot(before.clone());
+    let exported = ro.execute(EXPORT_CSV, &json!({})).unwrap()["csv"].as_str().unwrap().to_owned();
+    let ro_preview = ro.execute(PREVIEW_CSV, &json!({"csv":exported})).unwrap();
+    assert!(ro_preview["acceptance"].is_string());
+    assert!(matches!(
+        ro.apply(IMPORT_CSV, &json!({"csv":exported,"acceptance":ro_preview["acceptance"],"expected_revision":ro.revision()})),
+        Err(CommandError::OutOfScope { command: IMPORT_CSV })
+    ));
+
+    // JSON acceptance digest cannot be replayed against `rules.import_csv`.
+    let json_doc = session.execute(EXPORT, &json!({})).unwrap()["rule_set"].clone();
+    let json_preview = session.execute(PREVIEW, &json!({"document":json_doc})).unwrap();
+    let err = edit(&mut session, IMPORT_CSV, json!({"csv":exported,"acceptance":json_preview["acceptance"]})).unwrap_err();
+    assert!(matches!(err, CommandError::InvalidParams(_)), "{err:?}");
+
+    // Unresolved missing net, retired net, and unknown class are flagged in preview and refused.
+    let missing_net = Uuid::from_u128(0x9999);
+    let missing_class = Uuid::from_u128(0x8888);
+    for (bad_net, bad_class, expected_field, expected_ref) in
+        [(missing_net, power, "net", missing_net), (retired_net, power, "net", retired_net), (active_net, missing_class, "class", missing_class)]
+    {
+        let mut doc = RuleCsvDocument::decode(exported.as_bytes()).unwrap();
+        doc.class_memberships = Some(vec![ClassMembership { net: bad_net, class: bad_class }]);
+        let csv = doc.encode().unwrap();
+        let review = session.execute(PREVIEW_CSV, &json!({"csv":csv})).unwrap();
+        assert!(review["acceptance"].is_null(), "{review}");
+        let expected_ref = expected_ref.to_string();
+        let entry = review["unresolved"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["section"] == "class_memberships" && entry["field"] == expected_field && entry["reference"] == expected_ref)
+            .unwrap_or_else(|| panic!("missing expected unresolved entry in {review}"));
+        if expected_field == "class" {
+            let msg = entry["message"].as_str().unwrap();
+            assert!(msg.contains("Class membership"), "{msg}");
+            assert!(msg.contains(&active_net.to_string()) && msg.contains(&missing_class.to_string()), "{msg}");
+            assert!(!msg.to_lowercase().contains("board"), "{msg}");
+        }
+    }
+
+    // Membership-only CSV referencing an active net and a missing class reports a membership
+    // diagnostic naming both net and class rather than blaming board rules.
+    let membership_only = RuleCsvDocument {
+        rule_set: RuleSet {
+            format: FORMAT.into(),
+            name: "Memberships only".into(),
+            source_board: board(&session),
+            board: None,
+            net_classes: None,
+            scoped_rules: None,
+        },
+        class_memberships: Some(vec![ClassMembership { net: active_net, class: missing_class }]),
+    }
+    .encode()
+    .unwrap();
+    let review = session.execute(PREVIEW_CSV, &json!({"csv":membership_only})).unwrap();
+    assert!(review["acceptance"].is_null(), "{review}");
+    let entry = review["unresolved"].as_array().unwrap().first().unwrap();
+    assert_eq!(entry["section"], "class_memberships");
+    assert_eq!(entry["field"], "class");
+    assert_eq!(entry["reference"], missing_class.to_string());
+    let msg = entry["message"].as_str().unwrap();
+    assert!(msg.contains("Class membership") && msg.contains(&active_net.to_string()) && msg.contains(&missing_class.to_string()), "{msg}");
+    assert!(!msg.to_lowercase().contains("board"), "{msg}");
+
+    // Malformed CSV inputs fail decoding cleanly without mutating anything.
+    let header = CSV_HEADER.join(",");
+    let board_id = board(&session);
+    let bad_inputs: &[(&str, &str)] = &[
+        ("", "empty"),
+        ("wrong,header\r\n", "header"),
+        (&format!("{header}\r\nmeta,{board_id},Name,format,pcbcraft-rules-csv/99,,,,,,,\r\n"), "unsupported"),
+        (&format!("{header}\r\nmeta,{board_id},Name,format,{CSV_FORMAT},,,,,,,\r\nunknown_row,,,,,,,,,,,\r\n"), "unknown record_type"),
+        (&format!("{header}\r\nmeta,{board_id},Name,format,{CSV_FORMAT},,,,,,,\r\nboard_value,,,clearance_nm,150000,,,,,,,\r\n"), "missing required"),
+        (&format!("{header}\r\nmeta,{board_id},Name,format,{CSV_FORMAT},,,,,,,\r\nclass_membership,not-a-uuid,,,{power},,,,,,,\r\n"), "invalid UUID"),
+        (
+            &format!(
+                "{header}\r\nmeta,{board_id},Name,format,{CSV_FORMAT},,,,,,,\r\nmeta,,,sections,net_classes,,,,,,,\r\nclass_membership,{active_net},,,{power},,,,,,,\r\n"
+            ),
+            "not listed in meta sections",
+        ),
+        (&format!("{header}\r\nmeta,{board_id},Name,format,{CSV_FORMAT},,,,,,,\r\n\"unterminated"), "unterminated"),
+        (
+            &format!(
+                "{header}\r\nmeta,{board_id},Name,format,{CSV_FORMAT},,,,,,,\r\nclass_membership,{active_net},,,{power},,,,,,,\r\nclass_membership,{active_net},,,{power},,,,,,,\r\n"
+            ),
+            "duplicate class_membership",
+        ),
+        (&format!("{header}\r\nmeta,{board_id},Name,format,{CSV_FORMAT},extra,,,,,,\r\n"), "unexpected value"),
+    ];
+    for &(input, expected) in bad_inputs {
+        let err = RuleCsvDocument::decode(input.as_bytes()).unwrap_err();
+        assert!(err.to_lowercase().contains(&expected.to_lowercase()), "input={input:?} err={err}");
+        let cmd_err = session.execute(PREVIEW_CSV, &json!({"csv":input})).unwrap_err();
+        assert!(matches!(cmd_err, CommandError::InvalidParams(_)), "{cmd_err:?}");
+    }
+    assert!(RuleCsvDocument::decode(b"a\0b").unwrap_err().contains("NUL"));
+    assert!(RuleCsvDocument::decode(&vec![b'a'; MAX_BYTES + 1]).unwrap_err().contains("1 MiB"));
+
+    assert_eq!(session.revision(), before_rev);
+    assert!(Arc::ptr_eq(&session.snapshot().unwrap(), &before));
+}
+
+/// Removing a net's membership from an otherwise empty class that is targeted by another class's
+/// pairwise `clearance_to` rule would relax the symmetric pair clearance, so CSV import keeps the
+/// membership by default and removes it only when `apply_looser_limits` is set.
+#[test]
+fn csv_import_protects_membership_targeted_by_incoming_pair_clearance() {
+    let mut session = empty();
+    let class_a = class(&mut session, "Source", json!({}));
+    let class_b = class(&mut session, "Target", json!({}));
+    edit(&mut session, net_classes::UPDATE, json!({"class":class_a,"name":"Source","rules":{},"clearance_to":{(class_b.to_string()):800_000}}))
+        .unwrap();
+    let (_, net_a) = add_net(&mut session, "NET_A", 0);
+    let (_, net_b) = add_net(&mut session, "NET_B", 25_400_000);
+    bind_net(&mut session, net_a, &[class_a]);
+    bind_net(&mut session, net_b, &[class_b]);
+
+    let pair_clearance = |session: &Session| {
+        let a_classes: Vec<Uuid> = net_class_ids(session, net_a).into_iter().collect();
+        let b_classes: Vec<Uuid> = net_class_ids(session, net_b).into_iter().collect();
+        let project = session.project().unwrap();
+        let forward = project.resolve_class_clearance(&a_classes, &b_classes, None).unwrap().clearance_nm;
+        let reverse = project.resolve_class_clearance(&b_classes, &a_classes, None).unwrap().clearance_nm;
+        assert_eq!(forward, reverse);
+        forward
+    };
+    let baseline = session.project().unwrap().resolve_class_clearance(&[], &[], None).unwrap().clearance_nm;
+    assert_eq!(pair_clearance(&session), 800_000);
+    assert!(baseline < 800_000);
+
+    // Membership-only CSV retaining only `net_a -> class_a`, omitting `net_b -> class_b`.
+    let doc = RuleCsvDocument {
+        rule_set: RuleSet {
+            format: FORMAT.into(),
+            name: "Memberships only".into(),
+            source_board: board(&session),
+            board: None,
+            net_classes: None,
+            scoped_rules: None,
+        },
+        class_memberships: Some(vec![ClassMembership { net: net_a, class: class_a }]),
+    };
+    let csv = doc.encode().unwrap();
+    let before = session.snapshot().unwrap();
+    let before_rev = session.revision();
+
+    // Without `apply_looser_limits`, removing `net_b`'s membership in `class_b` is kept.
+    let review = session.execute(PREVIEW_CSV, &json!({"csv":csv,"remove_missing":true,"apply_looser_limits":false})).unwrap();
+    assert!(review["acceptance"].is_string(), "{review}");
+    let has_row = |review: &Value, change: &str| {
+        review["rows"].as_array().unwrap().iter().any(|r| {
+            r["section"] == "class_memberships" && r["id"] == net_b.to_string() && r["field"] == class_b.to_string() && r["change"] == change
+        })
+    };
+    assert!(has_row(&review, "kept"));
+    edit(&mut session, IMPORT_CSV, json!({"csv":csv,"remove_missing":true,"apply_looser_limits":false,"acceptance":review["acceptance"]})).unwrap();
+    assert_eq!(session.revision(), before_rev);
+    assert!(Arc::ptr_eq(&session.snapshot().unwrap(), &before));
+    assert_eq!(net_class_ids(&session, net_b), BTreeSet::from([class_b]));
+    assert_eq!(pair_clearance(&session), 800_000);
+
+    // With `apply_looser_limits`, `net_b`'s membership in `class_b` is removed and the pair
+    // clearance relaxes back to the baseline.
+    let review = session.execute(PREVIEW_CSV, &json!({"csv":csv,"remove_missing":true,"apply_looser_limits":true})).unwrap();
+    assert!(review["acceptance"].is_string(), "{review}");
+    assert!(has_row(&review, "removed"));
+    edit(&mut session, IMPORT_CSV, json!({"csv":csv,"remove_missing":true,"apply_looser_limits":true,"acceptance":review["acceptance"]})).unwrap();
+    assert_eq!(net_class_ids(&session, net_a), BTreeSet::from([class_a]));
+    assert!(net_class_ids(&session, net_b).is_empty());
+    assert_eq!(pair_clearance(&session), baseline);
+}
+
+/// CSV decoding validates the header and each row's column count as rows are streamed, stopping at
+/// the first malformed row without retaining the rest of a 1 MiB file while preserving error text
+/// and 1-based line numbers.
+#[test]
+fn csv_decode_stops_at_first_malformed_row_preserving_errors_and_lines() {
+    let header = CSV_HEADER.join(",");
+    let expected_header_err = format!("Line 1: expected CSV header \"{header}\".");
+    let mut session = empty();
+    let board_id = board(&session);
+
+    // 1 MiB newline-only file stops immediately on line 1 with the header error.
+    let newline_flood = vec![b'\n'; MAX_BYTES];
+    assert_eq!(RuleCsvDocument::decode(&newline_flood).unwrap_err(), expected_header_err);
+    let newline_text = "\n".repeat(MAX_BYTES);
+    let cmd_err = session.execute(PREVIEW_CSV, &json!({"csv":newline_text})).unwrap_err();
+    assert!(matches!(cmd_err, CommandError::InvalidParams(ref msg) if msg.contains(&expected_header_err)), "{cmd_err:?}");
+
+    // Wrong header stops before parsing an unterminated quoted field on line 2.
+    assert_eq!(RuleCsvDocument::decode(b"wrong,header\r\n\"unterminated").unwrap_err(), expected_header_err);
+
+    // Valid header followed by newlines filling 1 MiB stops at line 2 with the column-count error.
+    let mut header_then_newlines = format!("{header}\n").into_bytes();
+    header_then_newlines.resize(MAX_BYTES, b'\n');
+    assert_eq!(RuleCsvDocument::decode(&header_then_newlines).unwrap_err(), "Line 2: expected 12 columns, found 1.");
+
+    // Short data row stops before parsing an unterminated quote on the following line.
+    let short_then_broken = format!("{header}\r\nmeta,{board_id},Name,format,{CSV_FORMAT},,,,,,,\r\nonly,three,cols\r\n\"unterminated");
+    assert_eq!(RuleCsvDocument::decode(short_then_broken.as_bytes()).unwrap_err(), "Line 3: expected 12 columns, found 3.");
+
+    // Too-many-columns row stops before later syntax errors and reports the exact column count.
+    let wide_then_broken = format!("{header}\r\n1,2,3,4,5,6,7,8,9,10,11,12,13\r\n\"unterminated");
+    assert_eq!(RuleCsvDocument::decode(wide_then_broken.as_bytes()).unwrap_err(), "Line 2: expected 12 columns, found 13.");
+
+    // 1 MiB comma-only rows report exact header/column errors without retaining extra cells.
+    let comma_flood = vec![b','; MAX_BYTES];
+    assert_eq!(RuleCsvDocument::decode(&comma_flood).unwrap_err(), expected_header_err);
+    let mut header_then_commas = format!("{header}\n").into_bytes();
+    let comma_count = MAX_BYTES - header_then_commas.len();
+    header_then_commas.resize(MAX_BYTES, b',');
+    assert_eq!(RuleCsvDocument::decode(&header_then_commas).unwrap_err(), format!("Line 2: expected 12 columns, found {}.", comma_count + 1));
+
+    // Multiline quoted fields advance the 1-based line counter before a later malformed row fails.
+    let multiline = format!("{header}\r\nmeta,{board_id},\"Line\nTwo\",format,{CSV_FORMAT},,,,,,,\r\nbad,row\r\n\"unterminated");
+    assert_eq!(RuleCsvDocument::decode(multiline.as_bytes()).unwrap_err(), "Line 4: expected 12 columns, found 2.");
 }

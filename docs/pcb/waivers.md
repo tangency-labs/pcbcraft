@@ -27,7 +27,7 @@ leaves only the stale waiver, with the status `resolved` or `object_missing`:
 | `nets_changed` | The jumper's reported nets, terminals or pad assignments changed, or the old waiver lacks this information. |
 | `object_missing` | An object it names is no longer on the board. |
 | `resolved` | The board no longer has the finding. |
-| `not_checked` | Part of the check could not be done, so the finding may be missing for that reason. |
+| `not_checked` | Part of the check could not be done, so the finding may be missing for that reason. An unmeasured matching group member leaves only matching group checks open, so it does not change other waivers from `resolved`. |
 
 Differences up to 0.0001 mm are rounding. A result closer to the limit stays waived. Waiving a
 finding that has a stale waiver for the same objects replaces that waiver and offers its reason
@@ -47,14 +47,18 @@ PCB update it checks live schematic membership instead; board-only pads use loca
 Changing a remote connection can require fresh approval even if the net name stays the same.
 Changing the source from live to accepted or renumbering a net can also require a new review. Waiving a jumper does not allow conflicting copper to be exported.
 
-Saving a jumper waiver requires `pcbcraft-board/100`. Running DRC alone does not change the
-board format. To return to an older build, remove **both active and stale** jumper waivers
-and save again. The board then uses the format required by its remaining features.
+Saving a jumper waiver requires `pcbcraft-board/100`, `pcbcraft-board/101` when the board also has an outline-tied plane, or `pcbcraft-board/102` when the board also has a non-default Update PCB removal limit. Running DRC alone does not change the board format. To return to a
+build that supports format 100, break all outline ties, reset any non-default Update PCB removal limit to 10, and save again; this keeps your jumper
+waivers and allows `pcbcraft-board/100`. To return to a build older than format 100, remove **both
+active and stale** jumper waivers, break any outline ties, reset any non-default Update PCB removal limit to 10, and save again. The board then uses the
+format required by its remaining features, which may still require a newer format.
 
 ## What cannot be waived
 
 - Findings that say part of the check could not be done, such as `zone_fill_unavailable` or
   `decoupling_unavailable`.
+- [Matching group](../formats/matching-groups.md#design-check-findings) findings. Tune the route
+  or change the group's tolerance instead.
 - A missing or ambiguous board outline, conflicting net-class rules and unresolved zone or via nets.
 - Zone fill that cannot be written to Gerber.
 - Spacing of zone copper under stricter rules than it was filled with. It has no measured value;

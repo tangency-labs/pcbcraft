@@ -6,6 +6,7 @@ use pcbcraft_chrome::{automation, controls, properties, rule_form as form, shell
 use pcbcraft_engine::{
     Project,
     board::{view::BoardTarget, zones},
+    class_references::ClassReference,
     net_classes::{self, ContributionStatus, Definition, Property, Resolution, Rules, Source, Thermal, ThermalSetting},
     nets::{Anchor, ClassBinding, ClassTarget, intent},
 };
@@ -126,6 +127,8 @@ enum Reference {
 /// Editable requirement text. The magnitude stays exact decimal text for the engine to check.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct VoltageFields {
+    current: String,
+    rise: String,
     declared: bool,
     value: String,
     peak_ac: bool,
@@ -141,6 +144,16 @@ struct VoltageDraft {
     report: Value,
 }
 
+/// A class to delete whose net assignments need another class first.
+#[derive(Debug)]
+struct Removal {
+    class: Uuid,
+    /// How many nets use the class and what the first ones are called.
+    uses: String,
+    /// The class that takes over the assignments.
+    rebind: Option<Uuid>,
+}
+
 /// A modal owns one view/revision and immutable inspection snapshot. No idle-frame graph work.
 #[derive(Debug)]
 pub(super) struct Edit {
@@ -150,6 +163,10 @@ pub(super) struct Edit {
     page: Page,
     selected_class: Option<Uuid>,
     draft: Option<ClassDraft>,
+    /// The new class's name field takes the focus when it is next drawn.
+    focus_name: bool,
+    /// Asked to delete a class that nets use, until the nets get another class or it is kept.
+    removal: Option<Removal>,
     nets: Vec<NetChoice>,
     net_index: Option<usize>,
     net_search: String,
@@ -321,7 +338,7 @@ impl Edit {
             nets.push(NetChoice { label, key, target: ClassTarget::Derived { anchor } });
         }
         for record in registry["records"].as_array().into_iter().flatten() {
-            if record["state"]["kind"] == "active" || record["authored_intent"]["voltage"].is_null() {
+            if record["state"]["kind"] == "active" || record["authored_intent"].is_null() {
                 continue;
             }
             let Some(id) = record["id"].as_str().and_then(|id| Uuid::parse_str(id).ok()) else { continue };
@@ -363,6 +380,8 @@ impl Edit {
             page,
             selected_class: None,
             draft: None,
+            focus_name: false,
+            removal: None,
             nets,
             net_index: None,
             net_search: String::new(),
@@ -412,14 +431,19 @@ impl Edit {
         let owner = self.owners.get(index).ok_or("Net or class no longer available.")?;
         let report = self.project.inspect_electrical_intent(&owner.target).map_err(|error| error.to_string())?;
         let saved = &report["intent"]["working_voltage"];
+        let quantity = |name: &str| report["intent"][name]["value"].as_str().unwrap_or_default().to_owned();
+        let current = quantity("maximum_continuous_current");
+        let rise = quantity("allowed_temperature_rise");
         let fields = if saved.is_null() {
-            VoltageFields { declared: false, value: String::new(), peak_ac: false, reference: Reference::Earth }
+            VoltageFields { current, rise, declared: false, value: String::new(), peak_ac: false, reference: Reference::Earth }
         } else {
             let reference = match saved["reference"]["address"]["net"].as_str() {
                 Some(net) => Reference::Net(Uuid::parse_str(net).map_err(|error| error.to_string())?),
                 None => Reference::Earth,
             };
             VoltageFields {
+                current,
+                rise,
                 declared: true,
                 value: saved["magnitude"]["value"].as_str().unwrap_or_default().to_owned(),
                 peak_ac: saved["basis"] == "peak_ac",
@@ -430,22 +454,100 @@ impl Edit {
         self.error = None;
         Ok(())
     }
-    /// Build the `electrical_intent.set` replacement. An undeclared requirement clears it.
+    /// Build the `electrical_intent.set` replacement. Setting `declared = false` clears only
+    /// `working_voltage` while retaining nonblank current and rise targets; clearing all targets
+    /// also requires blank current and temperature-rise fields.
     fn voltage_intent(&self, fields: &VoltageFields) -> Value {
+        let mut intent = json!({"working_voltage": null, "maximum_continuous_current": null, "allowed_temperature_rise": null});
+        for (key, text, unit) in [("maximum_continuous_current", &fields.current, "A"), ("allowed_temperature_rise", &fields.rise, "K")] {
+            if !text.trim().is_empty() {
+                intent[key] = json!({"value":text.trim(),"unit":unit});
+            }
+        }
         if !fields.declared {
-            return json!({"working_voltage": null});
+            return intent;
         }
         let reference = match fields.reference {
             Reference::Earth => json!({"kind":"earth"}),
             Reference::Net(net) => json!({"kind":"net","address":{"project":self.project.id(),"scope":self.scope,"net":net}}),
         };
-        json!({"working_voltage":{"magnitude":{"value":fields.value.trim(),"unit":"V"},"basis":if fields.peak_ac { "peak_ac" } else { "dc" },"reference":reference}})
+        intent["working_voltage"] =
+            json!({"magnitude":{"value":fields.value.trim(),"unit":"V"},"basis":if fields.peak_ac { "peak_ac" } else { "dc" },"reference":reference});
+        intent
     }
     /// Use exact class UUIDs for selection and retain all sparse source integers in the draft.
     fn load_class(&mut self, id: Option<Uuid>) {
         self.draft = Some(ClassDraft::new(id.and_then(|id| self.project.net_classes().get(id)), self.baseline(), self.unit));
         self.selected_class = id;
         self.error = None;
+        self.removal = None;
+    }
+    /// Start deleting a class. An unused one is returned for deletion at once, since Undo brings
+    /// it back; one that nets use, now or in retained history, asks where they should go.
+    fn begin_removal(&mut self, class: Uuid) -> Option<(Uuid, Option<Uuid>)> {
+        const NAMED: usize = 3;
+        let nets: Vec<Uuid> = self
+            .project
+            .net_class_references(class)
+            .into_iter()
+            .filter_map(|reference| match reference {
+                ClassReference::NetAssignment { address } => Some(address.net),
+                ClassReference::PartMembership { .. } => None,
+            })
+            .collect();
+        if nets.is_empty() {
+            return Some((class, None));
+        }
+        let names: Vec<&str> = self.references.iter().filter(|(net, _)| nets.contains(net)).map(|(_, name)| name.as_str()).take(NAMED).collect();
+        let more = nets.len() - names.len();
+        let mut uses = if nets.len() == 1 { "1 net uses this class".to_owned() } else { format!("{} nets use this class", nets.len()) };
+        if !names.is_empty() {
+            uses.push_str(": ");
+            uses.push_str(&names.join(", "));
+            if more > 0 {
+                uses.push_str(&format!(" and {more} more"));
+            }
+        }
+        uses.push('.');
+        self.removal = Some(Removal { class, uses, rebind: None });
+        None
+    }
+    /// Ask which class takes over a used class's nets. Returns the deletion once confirmed.
+    fn removal_fields(&mut self, ui: &mut egui::Ui, current: bool, scope: &str) -> Option<(Uuid, Option<Uuid>)> {
+        let removal = self.removal.as_mut()?;
+        let class = removal.class;
+        let others: Vec<_> = self.project.net_classes().definitions.iter().filter(|other| other.id != class).collect();
+        let (mut confirmed, mut keep) = (false, false);
+        ui.label(&removal.uses);
+        if others.is_empty() {
+            ui.label("Unassign it from its nets, or create another class to move them to, before deleting it.");
+        }
+        ui.horizontal_wrapped(|ui| {
+            if !others.is_empty() {
+                let chosen = removal.rebind.and_then(|id| others.iter().find(|other| other.id == id));
+                let trigger = controls::Choice::from_id_salt("class_rebind")
+                    .width(240.)
+                    .selected_text(chosen.map_or_else(|| "Move them to…".to_owned(), |other| class_label(&self.project, other)))
+                    .show_ui(ui, |ui| {
+                        for other in &others {
+                            let option = ui.selectable_value(&mut removal.rebind, Some(other.id), class_label(&self.project, other));
+                            automation::publish(ui, &option, format!("{scope}:class:rebind:{}", other.id));
+                        }
+                    })
+                    .response
+                    .accessible_name("Class for the moved nets");
+                automation::publish(ui, &trigger, format!("{scope}:class:rebind"));
+                confirmed =
+                    controls::named_button(ui, current && removal.rebind.is_some(), "Move and delete", format!("{scope}:class:delete:confirm"))
+                        .clicked();
+            }
+            keep = controls::named_button(ui, true, "Keep class", format!("{scope}:class:delete:cancel")).clicked();
+        });
+        let decision = confirmed.then_some((class, removal.rebind));
+        if keep {
+            self.removal = None;
+        }
+        decision
     }
     /// Only the active page owns pending edits; navigation cannot discard them implicitly.
     pub(super) fn changed(&self) -> bool {
@@ -468,10 +570,18 @@ impl Edit {
 
 /// Render authored and inherited values in the same aligned form cells. Disabled fields retain
 /// their source value and exact edit text, and the host owns each sparse opinion's checkbox.
-fn class_fields(ui: &mut egui::Ui, draft: &mut ClassDraft, scope: &str) {
+/// `focus_name` moves the focus to the name field once, for a class that was just started.
+/// `duplicate` notes that another class already has the draft's name, which is allowed.
+fn class_fields(ui: &mut egui::Ui, draft: &mut ClassDraft, focus_name: bool, duplicate: bool, scope: &str) {
     ui.label("Class name");
     let name = controls::text(ui, &mut draft.name).accessible_name("Class name");
     automation::publish(ui, &name, format!("{scope}:name"));
+    if focus_name {
+        name.request_focus();
+    }
+    if duplicate {
+        ui.label(shell::dim("Another class has this name. A short ID tells them apart in lists."));
+    }
     for preferred in [false, true] {
         {
             let mut fields: Vec<_> = draft.fields.iter_mut().filter(|field| field.property.is_preference() == preferred).collect();
@@ -767,14 +877,18 @@ fn review_reason(reason: &str) -> &str {
     }
 }
 
-/// Whether every review reason is a split that kept the identities: saving the unchanged
-/// declaration again then records the review and clears the flag.
-fn split_review(report: &Value) -> bool {
+/// Whether an active owner has a pending split review (`net_split` or `reference_split`): saving
+/// the unchanged declaration again records that split review while leaving any non-split
+/// voltage-reference warning active. Historical owners can only be cleared.
+fn split_review(report: &Value, historical: bool) -> bool {
+    if historical {
+        return false;
+    }
     let reasons = report["requirement"]["reasons"].as_array();
-    reasons.is_some_and(|reasons| !reasons.is_empty() && reasons.iter().all(|reason| reason.as_str().is_some_and(|r| r.ends_with("_split"))))
+    reasons.is_some_and(|reasons| reasons.iter().any(|reason| reason.as_str().is_some_and(|r| r.ends_with("_split"))))
 }
 
-/// Author and inspect one working-voltage requirement through `electrical_intent`. The
+/// Author and inspect voltage, current and rise through `electrical_intent`. The
 /// status rows repeat the shared inspection report: where the value came from, that nothing
 /// verifies it yet, and whether its owner or reference needs review. A retained reference
 /// that is no longer current stays selectable so editing the value does not silently drop it.
@@ -894,8 +1008,8 @@ fn voltage_page(ui: &mut egui::Ui, edit: &mut Edit, dirty: bool, pick_owner: &mu
                         ui.label(review_reason(reason));
                     }
                     ui.label("The original declaration and reference are kept until you change them.");
-                    if split_review(&draft.report) {
-                        ui.label("After checking it, choose Save working voltage to record the review.");
+                    if split_review(&draft.report, historical) {
+                        ui.label("After checking it, choose Save working voltage to record the split review.");
                     }
                 });
             }
@@ -904,11 +1018,31 @@ fn voltage_page(ui: &mut egui::Ui, edit: &mut Edit, dirty: bool, pick_owner: &mu
             ui.label(shell::dim("Unsaved working voltage"));
         }
     });
+    form::section(ui, "Current sizing targets", |ui| {
+        for (label, field, unit, id) in
+            [("Continuous current", &mut draft.fields.current, "A", "current"), ("Allowed rise", &mut draft.fields.rise, "K", "rise")]
+        {
+            properties::field(ui, label, |ui| {
+                let value = ui.add_enabled_ui(!historical, |ui| controls::text(ui, field).accessible_name(label)).inner;
+                automation::publish(ui, &value, format!("{scope}:{id}"));
+                ui.label(unit);
+            });
+        }
+        if historical && (!draft.fields.current.is_empty() || !draft.fields.rise.is_empty()) {
+            let clear = controls::button(ui, "Clear all electrical targets");
+            automation::publish(ui, &clear, format!("{scope}:clear_targets"));
+            if clear.clicked() {
+                draft.fields.declared = false;
+                draft.fields.current.clear();
+                draft.fields.rise.clear();
+            }
+        }
+    });
     discard
 }
 
 /// Duplicate display names receive a short identity only when necessary to distinguish rows.
-fn class_label(project: &Project, class: &Definition) -> String {
+pub(super) fn class_label(project: &Project, class: &Definition) -> String {
     if project.net_classes().definitions.iter().filter(|other| other.name == class.name).count() > 1 {
         format!("{} · {}", class.name, &class.id.to_string()[..8])
     } else {
@@ -922,11 +1056,14 @@ pub(super) struct Actions {
     page: Page,
     new_class: bool,
     discard: bool,
+    /// A confirmed deletion: the class, and the one that takes over its nets.
+    delete: Option<(Uuid, Option<Uuid>)>,
     pick_class: Option<Uuid>,
     pick_net: Option<usize>,
     pick_owner: Option<usize>,
     pub(super) board_defaults: bool,
     net_color: Option<(BoardTarget, Uuid, String)>,
+    net_loop_override: Option<(BoardTarget, Uuid, crate::board_appearance::NetLoopOverride)>,
 }
 
 impl Edit {
@@ -948,7 +1085,8 @@ impl Edit {
             Page::Classes => self.draft.as_ref().is_some_and(|d| d.valid(self.unit).is_ok()) && self.changed(),
             Page::Net => self.target.is_some() && self.changed(),
             Page::Voltage => self.voltage.as_ref().is_some_and(|draft| {
-                let confirm = draft.fields.declared && split_review(&draft.report);
+                let historical = self.owners.get(draft.owner).is_some_and(|owner| owner.historical);
+                let confirm = split_review(&draft.report, historical);
                 (self.changed() || confirm) && (!draft.fields.declared || !draft.fields.value.trim().is_empty())
             }),
         }
@@ -960,7 +1098,13 @@ impl Edit {
         self.project = project;
     }
     /// Render into the caller's scroll owner. A host with a board target can open its net palette.
-    pub(super) fn show(&mut self, ui: &mut egui::Ui, current: bool, color_board: Option<BoardTarget>) -> Actions {
+    pub(super) fn show(
+        &mut self,
+        ui: &mut egui::Ui,
+        current: bool,
+        color_board: Option<BoardTarget>,
+        appearance: &crate::board_appearance::Appearance,
+    ) -> Actions {
         let edit = self;
         let page = edit.page;
         let scope = format!("net_classes:{}", edit.source.view().0);
@@ -970,8 +1114,10 @@ impl Edit {
         let mut pick_net = edit.net_index;
         let mut pick_owner = edit.voltage.as_ref().map(|draft| draft.owner);
         let mut new_class = false;
+        let mut delete = None;
         let mut board_defaults = false;
         let mut net_color = None;
+        let mut net_loop_override = None;
         let discard;
         ui.add_enabled_ui(!dirty, |ui| {
             properties::named_tabs(
@@ -990,6 +1136,7 @@ impl Edit {
         }
         match edit.page {
             Page::Classes => {
+                let mut delete_clicked = false;
                 ui.add_enabled_ui(!dirty, |ui| {
                     ui.horizontal_wrapped(|ui| {
                         let trigger = controls::Choice::from_id_salt("class_choice")
@@ -1015,19 +1162,33 @@ impl Edit {
                         let new = controls::button(ui, "New class");
                         automation::publish(ui, &new, format!("{scope}:class:new"));
                         new_class = new.clicked();
+                        let remove = controls::named_button(
+                            ui,
+                            current && edit.selected_class.is_some() && edit.removal.is_none(),
+                            "Delete class…",
+                            format!("{scope}:class:delete"),
+                        );
+                        delete_clicked = remove.clicked();
                         let defaults =
                             ui.add_enabled(edit.project.board_target().is_some(), pcbcraft_chrome::catalog::button("Board defaults…", false));
                         automation::publish(ui, &defaults, format!("{scope}:board_defaults"));
                         board_defaults = defaults.clicked();
                     })
                 });
+                if let Some(class) = edit.selected_class.filter(|_| delete_clicked) {
+                    delete = edit.begin_removal(class);
+                }
+                delete = delete.or(edit.removal_fields(ui, current && !dirty, &scope));
                 let revert = ui.add_enabled_ui(dirty, |ui| controls::button(ui, "Discard class changes")).inner;
                 automation::publish(ui, &revert, format!("{scope}:class:revert"));
                 discard = revert.clicked();
                 if let Some(draft) = &mut edit.draft {
                     // Revert actions may appear while typing; field identity must not depend on them.
                     let key = draft.id.map_or_else(|| "new".into(), |id| id.to_string());
-                    ui.push_id("class_draft_fields", |ui| class_fields(ui, draft, &format!("{scope}:definition:{key}")));
+                    let focus_name = std::mem::take(&mut edit.focus_name);
+                    let classes = &edit.project.net_classes().definitions;
+                    let duplicate = classes.iter().any(|class| Some(class.id) != draft.id && class.name == draft.name.trim());
+                    ui.push_id("class_draft_fields", |ui| class_fields(ui, draft, focus_name, duplicate, &format!("{scope}:definition:{key}")));
                 }
             }
             Page::Net => {
@@ -1056,6 +1217,10 @@ impl Edit {
                     automation::publish(ui, &color, format!("{scope}:net:{net}:color"));
                     if color.clicked() {
                         net_color = Some((board, net, label.to_owned()));
+                    }
+                    let mut mode = appearance.net_loop_override(board, net);
+                    if crate::board_panels::net_loop_override_row(ui, &mut mode, &format!("{scope}:net:{net}:loop_removal")) {
+                        net_loop_override = Some((board, net, mode));
                     }
                 }
                 let revert = ui.add_enabled_ui(dirty, |ui| controls::button(ui, "Revert assignment changes")).inner;
@@ -1105,7 +1270,7 @@ impl Edit {
             ui.label(shell::error(error));
         }
 
-        Actions { page, new_class, discard, pick_class, pick_net, pick_owner, board_defaults, net_color }
+        Actions { page, new_class, discard, delete, pick_class, pick_net, pick_owner, board_defaults, net_color, net_loop_override }
     }
 }
 
@@ -1153,7 +1318,9 @@ impl PcbApp {
         Edit::capture(project, source, page, unit, selected)
     }
     /// Host reusable Rules content in its standalone modal. The same content and command path
-    /// are embedded in Board Setup without replacing that containing modal.
+    /// are embedded in Board Setup without replacing that containing modal. Cancel drops the
+    /// page's unsaved changes and keeps the window open; with nothing unsaved the same button
+    /// says Close and closes it, as the title bar's X and Escape always do.
     pub(super) fn rules_dialog(&mut self, ctx: &egui::Context, mut edit: Box<Edit>) {
         let Some(view) = self.views.view(edit.source.view()) else { return };
         let current = view.accepts(edit.source, &self.session);
@@ -1168,8 +1335,12 @@ impl PcbApp {
         let mut pairs = false;
         let mut matching = false;
         let has_board = edit.project.board_target().is_some();
+        let dirty = edit.changed();
+        let height = pcbcraft_chrome::Tokens::get().control_height;
+        let size = shell::DialogSize { default: egui::vec2(800., height * 20.), min: egui::vec2(480., height * 10.) };
+        let labels = (primary, if dirty { "Cancel" } else { "Close" });
         let action =
-            pcbcraft_chrome::catalog::settings_form_width(ctx, crate::dialog_target!("rules"), "Rules", 800., primary, current && valid, |ui| {
+            pcbcraft_chrome::catalog::settings_form_resizable(ctx, crate::dialog_target!("rules"), "Rules", size, labels, current && valid, |ui| {
                 ui.horizontal(|ui| {
                     let pairs_button = ui.add_enabled_ui(current && !edit.changed(), |ui| controls::button(ui, "Differential pairs…")).inner;
                     automation::publish(ui, &pairs_button, format!("net_classes:{}:pairs", edit.source.view().0));
@@ -1182,11 +1353,12 @@ impl PcbApp {
                 form::body(ui, |ui| {
                     egui::ScrollArea::vertical().id_salt("class_rule_body").auto_shrink([false, false]).show(ui, |ui| {
                         pcbcraft_chrome::workspace::describe_scroll_viewport(ui);
-                        actions = Some(edit.show(ui, current, color_board));
+                        actions = Some(edit.show(ui, current, color_board, &self.board_appearance));
                     });
                 });
             });
-        if action.close {
+        let discard = action.dismissed && dirty;
+        if action.close && !discard {
             return;
         }
         if pairs && current && !edit.changed() {
@@ -1202,6 +1374,7 @@ impl PcbApp {
             }
         }
         if let Some(mut actions) = actions {
+            actions.discard |= discard;
             if actions.board_defaults && current {
                 self.begin_board_rules_from(edit.source);
                 return;
@@ -1210,14 +1383,47 @@ impl PcbApp {
                 self.begin_net_color_for(edit.source, board, net, label, None, Some(edit));
                 return;
             }
+            if let Some((board, net, mode)) = actions.net_loop_override.take() {
+                edit.error = self.board_appearance.set_net_loop_override(board, net, mode).err();
+                if edit.error.is_none() {
+                    self.views.active.board.tracks.invalidate_preview_preparation();
+                }
+                self.repaint_editors(ctx);
+            }
             self.apply_rule_actions(ctx, &mut edit, actions, action.primary);
         }
         self.dialog = Dialog::Rules(edit);
     }
+    /// Delete a class as one Undo step, moving its nets to `rebind`, and reload the form on that
+    /// class. A refusal, such as a class-to-class clearance that names it, stays in the form.
+    fn delete_class(&mut self, ctx: &egui::Context, edit: &mut Edit, class: Uuid, rebind: Option<Uuid>) -> bool {
+        let mut params = json!({"class":class,"expected_revision":edit.source.revision});
+        if let Some(rebind) = rebind {
+            params["rebind"] = json!(rebind);
+        }
+        self.run(net_classes::REMOVE, &params);
+        if let Some(error) = self.message.take() {
+            edit.error = Some(error);
+            return false;
+        }
+        if let Some(source) = self.views.view(edit.source.view()).and_then(|view| view.input(&self.session)) {
+            match self.capture_rules(source, Page::Classes, edit.unit) {
+                Ok(mut refreshed) => {
+                    if rebind.is_some() {
+                        refreshed.load_class(rebind);
+                    }
+                    *edit = refreshed;
+                }
+                Err(error) => edit.error = Some(error),
+            }
+        }
+        self.repaint_editors(ctx);
+        true
+    }
     /// Apply one editor's typed actions through shared commands. A true result means this host
     /// successfully submitted its own command; errors retain the draft and stale sources refuse.
     pub(super) fn apply_rule_actions(&mut self, ctx: &egui::Context, edit: &mut Edit, actions: Actions, submit: bool) -> bool {
-        let Actions { page, new_class, discard, pick_class, pick_net, pick_owner, .. } = actions;
+        let Actions { page, new_class, discard, delete, pick_class, pick_net, pick_owner, .. } = actions;
         if discard {
             match edit.page {
                 Page::Classes => {
@@ -1242,10 +1448,14 @@ impl PcbApp {
             return false;
         }
         let current = self.views.view(edit.source.view()).is_some_and(|view| view.accepts(edit.source, &self.session));
+        if let Some((class, rebind)) = delete {
+            return current && self.delete_class(ctx, edit, class, rebind);
+        }
         let valid = edit.can_apply();
         let mut saved = false;
         if new_class {
             edit.load_class(None);
+            edit.focus_name = true;
         } else if pick_class != edit.selected_class {
             edit.load_class(pick_class);
         }

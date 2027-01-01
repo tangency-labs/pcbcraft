@@ -1,8 +1,8 @@
 //! The rule set commands: export and preview read the project, import publishes one undo step.
 
 use super::{
-    RuleSet, UNSAVED_RULE_ID,
-    plan::{Options, plan},
+    RuleCsvDocument, RuleSet, UNSAVED_RULE_ID,
+    plan::{Options, plan, plan_with_memberships},
 };
 use crate::{CommandError, Project, Session, board::relations::Prepared};
 use serde_json::{Value, json};
@@ -35,6 +35,15 @@ impl Session {
         let name = params.get("name").and_then(Value::as_str).unwrap_or(&project.name);
         let set = view.rule_set(name).map_err(CommandError::InvalidParams)?;
         Ok(json!({"revision":self.revision(),"rule_set":set}))
+    }
+
+    /// Answer [`super::EXPORT_TEMPLATE`] without exposing names or project identifiers.
+    pub(crate) fn export_rule_template(&self, params: &Value) -> Result<Value, CommandError> {
+        let project = self.open_project()?;
+        let target = project.resolve_board(params.get("board").and_then(Value::as_str))?;
+        let view = project.board_view(target).ok_or_else(|| CommandError::Unavailable("board unavailable".into()))?;
+        let template = view.rule_template().map_err(CommandError::InvalidParams)?;
+        Ok(json!({"revision":self.revision(),"template":template}))
     }
 
     /// Answer [`super::PREVIEW`]. Edits nothing. `acceptance` is null when the import would be
@@ -105,6 +114,97 @@ impl Session {
         }
         if params.get("acceptance") != review.get("acceptance") {
             return Err(CommandError::InvalidParams("The rule set preview changed; preview again before importing.".into()));
+        }
+        if let Some(prepared) = prepared {
+            self.publish(prepared);
+        }
+        Ok(())
+    }
+
+    /// Answer [`super::DIFF`]: compare two rule-set documents without opening or editing a project.
+    ///
+    /// # Errors
+    ///
+    /// Fails when either document is invalid or exceeds the rule-set size limit.
+    pub(crate) fn diff_rule_sets(&self, params: &Value) -> Result<Value, CommandError> {
+        let before = RuleSet::from_value(&params["before"]).map_err(|error| CommandError::InvalidParams(format!("before: {error}")))?;
+        let after = RuleSet::from_value(&params["after"]).map_err(|error| CommandError::InvalidParams(format!("after: {error}")))?;
+        let diff = super::diff(&before, &after);
+        Ok(json!({
+            "revision": self.revision(),
+            "mapping": diff.mapping,
+            "entries": diff.entries,
+            "summary": diff.summary,
+        }))
+    }
+
+    /// Answer [`super::EXPORT_CSV`] for the addressed board: board limits, net classes, scoped
+    /// design rules and active net-class memberships as versioned CSV. Edits nothing.
+    pub(crate) fn export_rule_csv(&self, params: &Value) -> Result<Value, CommandError> {
+        let project = self.open_project()?;
+        let target = project.resolve_board(params.get("board").and_then(Value::as_str))?;
+        let view = project.board_view(target).ok_or_else(|| CommandError::Unavailable("board unavailable".into()))?;
+        let name = params.get("name").and_then(Value::as_str).unwrap_or(&project.name);
+        let csv = view.rule_csv(name).and_then(|doc| doc.encode()).map_err(CommandError::InvalidParams)?;
+        Ok(json!({"revision":self.revision(),"csv":csv}))
+    }
+
+    /// Answer [`super::PREVIEW_CSV`]. Edits nothing. `acceptance` is null when the import would
+    /// be refused; `unresolved` and `errors` explain why.
+    pub(crate) fn preview_rule_csv(&self, params: &Value) -> Result<Value, CommandError> {
+        self.review_rule_csv(params, UNSAVED_RULE_ID).map(|(_, review)| review)
+    }
+
+    /// Compare a versioned rules CSV document with the addressed board and project. Returns the
+    /// prepared edit (or `None` when refused or unchanged) alongside the preview report and its
+    /// acceptance digest.
+    fn review_rule_csv(&self, params: &Value, board_rule_id: Uuid) -> Result<(Option<Prepared>, Value), CommandError> {
+        use sha2::{Digest, Sha256};
+        let project = self.open_project()?;
+        let target = project.resolve_board(params.get("board").and_then(Value::as_str))?;
+        let raw = params.get("csv").and_then(Value::as_str).ok_or_else(|| CommandError::InvalidParams("csv: expected a CSV string.".into()))?;
+        let invalid = |error: String| CommandError::InvalidParams(format!("csv: {error}"));
+        let doc = RuleCsvDocument::decode(raw.as_bytes()).map_err(invalid)?;
+        let options = options(params);
+        let mut plan = plan_with_memberships(project, target, &doc.rule_set, doc.class_memberships.as_deref(), options, board_rule_id);
+        let prepared = plan.candidate.take().map(|candidate| self.prepare_rule_set(candidate)).transpose();
+        let prepared = prepared.unwrap_or_else(|error| {
+            plan.errors.push(error.to_string());
+            None
+        });
+        let mut review = json!({
+            "project": project.id(),
+            "opening": self.history_root_revision(),
+            "board": target.board,
+            "revision": self.revision(),
+            "options": options,
+            "mapping": plan.mapping,
+            "rows": plan.rows,
+            "unresolved": plan.unresolved,
+            "errors": plan.errors,
+        });
+        review["acceptance"] = if plan.refused() {
+            Value::Null
+        } else {
+            let mut digest = Sha256::new();
+            digest.update(b"pcbcraft-rules-csv-acceptance/1\0");
+            digest.update(serde_json::to_vec(&review).map_err(|error| CommandError::InvalidParams(error.to_string()))?);
+            digest.update(doc.encode().map_err(invalid)?.as_bytes());
+            json!(format!("{:x}", digest.finalize()))
+        };
+        Ok((prepared, review))
+    }
+
+    /// Apply a previewed rules CSV import as one undo step. A stale revision or acceptance code,
+    /// an unresolved reference or an invalid result changes nothing. A no-op adds no undo step.
+    pub(crate) fn import_rule_csv(&mut self, params: &Value) -> Result<(), CommandError> {
+        self.check_revision(params)?;
+        let (prepared, review) = self.review_rule_csv(params, crate::fresh_id()?)?;
+        if review["acceptance"].is_null() {
+            return Err(CommandError::InvalidParams(reasons(&review)));
+        }
+        if params.get("acceptance") != review.get("acceptance") {
+            return Err(CommandError::InvalidParams("The rule CSV preview changed; preview again before importing.".into()));
         }
         if let Some(prepared) = prepared {
             self.publish(prepared);

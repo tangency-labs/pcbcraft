@@ -142,11 +142,34 @@ pub struct OutlineDimensionPlan {
 }
 
 impl BoardView<'_> {
-    /// Validate an outline edit against this board using the same planner as the command.
-    /// No project data, revision or undo history changes while the editor previews a value.
+    /// Validate an outline edit against this board using the same planner as the command,
+    /// including outline-tied plane checks. No project data, revision or undo history changes
+    /// while the editor previews a value.
     pub fn preview_outline_dimension(self, drawing: Uuid, edit: DimensionEdit) -> Result<OutlineDimensionPlan, CommandError> {
-        plan_outline_dimension(self.project(), self, drawing, edit).map(|(plan, _)| plan)
+        let (plan, data) = plan_outline_dimension(self.project(), self, drawing, edit)?;
+        if !plan.moved.is_empty() {
+            validate_tied_zones(self.project(), data)?;
+        }
+        Ok(plan)
     }
+}
+
+/// Build a disposable candidate project with `data` replacing the board's authored drawings.
+fn candidate_with_drawings(project: &Project, data: Drawings) -> Project {
+    let mut next = project.clone();
+    let board = std::sync::Arc::make_mut(&mut next.board);
+    board.outline = None;
+    board.drawings = Some(data);
+    next
+}
+
+/// Validate outline-tied plane synchronization on a disposable candidate without mutating `project`.
+fn validate_tied_zones(project: &Project, data: Drawings) -> Result<(), CommandError> {
+    if !project.board.zones.iter().any(|zone| zone.outline_tie.is_some()) {
+        return Ok(());
+    }
+    let mut next = candidate_with_drawings(project, data);
+    crate::board::plane_zone::sync_tied_zones(project, &mut next)
 }
 
 /// The integer length of segment `(a, b)`, rounded to the nearest nanometre.
@@ -497,12 +520,12 @@ impl Session {
         };
         let (plan, data) = plan_outline_dimension(project, view, drawing_id, edit)?;
         let changed = !plan.moved.is_empty();
-        if !dry_run && changed {
-            let mut next = project.clone();
-            let board = std::sync::Arc::make_mut(&mut next.board);
-            board.outline = None;
-            board.drawings = Some(data);
-            self.change(next)?;
+        if changed {
+            if dry_run {
+                validate_tied_zones(project, data)?;
+            } else {
+                self.change(candidate_with_drawings(project, data))?;
+            }
         }
         let mut result = json!({
             "revision": self.revision,
@@ -525,14 +548,15 @@ impl Session {
 }
 
 impl BoardView<'_> {
-    /// Project a solved radius onto the existing pair of semicircles, keeping the centre,
-    /// seam direction and winding. The caller commits these points with the original arcs
-    /// through the revision-checked drawing command.
+    /// Project a solved radius onto the existing pair of semicircles, keeping the centre
+    /// and winding. The caller commits these points with the original arcs
+    /// through the revision-checked drawing command. A Board Outline circle may not cross or
+    /// jump past another outline or cutout; circles on other layers have no such neighbours.
     pub fn preview_circle_radius(self, id: Uuid, radius_nm: i64) -> Result<Drawing, String> {
         use crate::board::{circular_guide::drawing_geometry, geometry::arcs_meet};
         let mut data = Drawings::capture(self);
         let layers: BTreeSet<_> = self.layers().into_iter().filter(|l| l.purpose == LayerPurpose::Outline).map(|l| l.id).collect();
-        let item = data.items.iter_mut().find(|d| d.id == id && layers.contains(&d.layer)).ok_or("Select a board outline circle.")?;
+        let item = data.items.iter_mut().find(|d| d.id == id).ok_or("Select a circle.")?;
         let (center, old) = drawing_geometry(item).ok_or("Expected a circle made of two semicircles.")?;
         if !(1..=MAX_CENTER_NM).contains(&radius_nm) {
             return Err("The radius is outside the board coordinate range.".into());
@@ -540,12 +564,22 @@ impl BoardView<'_> {
         for p in &mut item.points {
             *p = offset_along_edge(center, *p, radius_nm).ok_or("The circle extends beyond the board coordinate range.")?;
         }
+        // A technical circle has no profile joints. If rounding a diagonal seam changed
+        // its radius, put the seam on a diameter we can represent exactly instead.
+        let outline = layers.contains(&item.layer);
+        if !outline && crate::board::arc::squared_distance(center, item.points[0]) != i128::from(radius_nm).pow(2) {
+            item.points[0] = Point { x_nm: center.x_nm + radius_nm, ..center };
+            item.points[1] = Point { x_nm: center.x_nm - radius_nm, ..center };
+        }
         let (_, new) = drawing_geometry(item).ok_or("The circle cannot be represented at this size.")?;
         if center.x_nm.abs().max(center.y_nm.abs()) as f64 + new > MAX_CENTER_NM as f64 {
             return Err("The circle extends beyond the board coordinate range.".into());
         }
         let candidate = item.clone();
         data.validate(self.project())?;
+        if !outline {
+            return Ok(candidate);
+        }
         // Check both exact semicircles and reject a change of nesting even if an edit
         // jumps entirely past a neighbouring cutout without touching its final position.
         let others = data.items.iter().filter(|d| d.id != id && layers.contains(&d.layer) && !d.is_anchored());
