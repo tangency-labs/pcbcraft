@@ -1335,6 +1335,11 @@ fn real_ui_menus_enforce_readonly_busy_and_open_addressed_dialogs() {
     let ctx = h.ctx.clone();
     h.state_mut().begin_save_block_active(&ctx);
     assert!(matches!(h.state().dialog, Dialog::None));
+    h.state_mut().select(Selection::one_sheet_pin(1));
+    assert!(!h.state().can_save_block_selection());
+    h.state_mut().begin_save_block_active(&ctx);
+    assert!(matches!(h.state().dialog, Dialog::None));
+    h.state_mut().select(Selection::default());
     h.state_mut().views.active.schematic.selected_hierarchy = Some((crate::hierarchy::Kind::Sheet, sheet_sym_id));
 
     // 1. Ribbon Clipboard extras menu: both enabled in Edit; clicking Save as Block… opens SaveBlock.

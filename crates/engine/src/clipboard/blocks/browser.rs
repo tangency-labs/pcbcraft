@@ -199,6 +199,49 @@ mod tests {
     }
 
     #[test]
+    fn browser_block_preserves_directive_topology_review_on_net_merge() {
+        let (mut session, first, second) = labelled_host();
+        let project = session.project().unwrap().id();
+        let directive_id = Uuid::from_u128(0x500);
+        session
+            .apply(
+                crate::directives::SET,
+                &json!({
+                    "project": project,
+                    "expected_revision": session.revision(),
+                    "directives": [{
+                        "id": directive_id,
+                        "net": first,
+                        "entries": [{"kind": "reference", "net": second}],
+                    }],
+                }),
+            )
+            .unwrap();
+        assert!(!session.project().unwrap().schematic_directives()[0].topology_changed);
+        let original = session.snapshot().unwrap();
+        let mut params = flat_insert(crate::DRAW_WIRE, json!({"from":{"x_nm":0,"y_nm":0},"to":{"x_nm":25_400_000,"y_nm":0},"bends":[]}));
+        params["expected_revision"] = json!(session.revision());
+        let native = session.prepare_insert_block(&params).unwrap().finish().unwrap();
+        let PreparedOutcome::Insert { candidate, .. } = native.outcome else { panic!("expected insertion") };
+        assert!(candidate.schematic_directives()[0].topology_changed);
+        for dry_run in [true, false] {
+            params["dry_run"] = json!(dry_run);
+            let ready = transfer(session.prepare_insert_block(&params).unwrap());
+            if dry_run {
+                assert_eq!(ready.cursor_preview().unwrap().project.schematic_directives(), candidate.schematic_directives());
+            }
+            session.commit_block(ready, false).unwrap();
+        }
+        assert_eq!(session.project().unwrap().schematic_directives(), candidate.schematic_directives());
+        assert!(session.project().unwrap().schematic_directives()[0].topology_changed);
+        let docs = crate::persistence::encode_documents(session.snapshot().unwrap()).unwrap();
+        assert_eq!(crate::persistence::decode_documents(&docs).unwrap().schematic_directives(), candidate.schematic_directives());
+        session.apply("edit.undo", &Value::Null).unwrap();
+        assert_eq!(session.project().unwrap().schematic_directives(), original.schematic_directives());
+        assert!(!session.project().unwrap().schematic_directives()[0].topology_changed);
+    }
+
+    #[test]
     fn browser_block_retargets_via_without_losing_test_points() {
         use crate::nets::State;
         let (mut session, first, second) = labelled_host();

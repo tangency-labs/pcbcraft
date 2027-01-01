@@ -63,6 +63,8 @@ enum Row {
     Net(Box<crate::nets::Record>),
     Pairs,
     Pair(Arc<crate::nets::Pair>),
+    Directives,
+    Directive(crate::directives::Directive),
     Ownership(Option<Vec<Registration>>),
     Zone(usize, Box<crate::board::zones::Zone>),
     ViaAssignment(usize, Uuid, Option<crate::nets::NetAddress>),
@@ -218,6 +220,12 @@ pub(super) fn encode(old: &Project, next: &Project, refused: &[(Reference, Strin
         out.push(Row::Pairs)?;
         for pair in next.net_registry.pairs.iter() {
             out.push(Row::Pair(pair.clone()))?;
+        }
+    }
+    if next.schematic_directives != old.schematic_directives {
+        out.push(Row::Directives)?;
+        for directive in next.schematic_directives.iter() {
+            out.push(Row::Directive(directive.clone()))?;
         }
     }
     if next.board.ownership != old.board.ownership {
@@ -419,6 +427,8 @@ impl Reader {
                 Row::Net(net) => Arc::make_mut(&mut Arc::make_mut(&mut next.net_registry).records).push(*net),
                 Row::Pairs => Arc::make_mut(&mut next.net_registry).pairs = Arc::default(),
                 Row::Pair(pair) => Arc::make_mut(&mut Arc::make_mut(&mut next.net_registry).pairs).push(pair),
+                Row::Directives => next.schematic_directives = Arc::default(),
+                Row::Directive(directive) => Arc::make_mut(&mut next.schematic_directives).push(directive),
                 Row::Ownership(records) => Arc::make_mut(&mut next.board).ownership = Ownership::decode(records, next)?,
                 Row::Zone(i, zone) => *Arc::make_mut(&mut next.board).zones.get_mut(i).ok_or("Missing zone.")? = *zone,
                 Row::ViaAssignment(i, id, assignment) => {

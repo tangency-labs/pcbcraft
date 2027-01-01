@@ -752,7 +752,7 @@ impl PcbApp {
             .map(|(kind, id)| kind.object_id(id))
             .into_iter()
             .collect();
-        if items.is_empty() && objects.is_empty() {
+        if !has_block_selection(&items, self.views.active.schematic.selected_hierarchy) {
             self.message = Some("Select schematic objects or use Save Sheet as Block… in the Project Browser.".into());
             return;
         }
@@ -1539,7 +1539,7 @@ impl PcbApp {
 
 /// A sheet pin belongs to the child sheet and cannot be captured on its own.
 pub(crate) fn has_block_selection(items: &Selection, hierarchy: Option<(crate::hierarchy::Kind, u64)>) -> bool {
-    !items.is_empty() || hierarchy.is_some_and(|(kind, _)| kind != crate::hierarchy::Kind::SheetPin)
+    items.len() > items.sheet_pins.len() || hierarchy.is_some_and(|(kind, _)| kind != crate::hierarchy::Kind::SheetPin)
 }
 
 const PREVIEW_ROW_CAP: usize = 64;
