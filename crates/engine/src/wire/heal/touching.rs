@@ -289,11 +289,7 @@ impl Connections {
     }
 
     /// Note the established nets that the sheet pins of this sheet join where an edit moved them,
-    /// as a moved, resized or reshaped sheet symbol does. A pin joins whatever its net holds after
-    /// the edit: the named contacts at the point where it landed, and those on the wires that
-    /// follow it. Each net that results is compared with the nets of `before`, and each established
-    /// net ([`established_net`]) in it other than the pin's own is noted as joined to that one, at
-    /// the first moved pin in it. A pin that lands on a loose wire, or on its own net, joins nothing.
+    /// as a moved, resized or reshaped sheet symbol does; see [`Self::land_ends`].
     fn land_sheet_pins(&mut self) {
         let old: HashMap<WireEndpoint, Point> =
             self.before.hierarchy_endpoints().filter(|(end, _)| matches!(end, WireEndpoint::SheetPin(_))).collect();
@@ -302,6 +298,15 @@ impl Connections {
             .hierarchy_endpoints()
             .filter(|(end, at)| matches!(end, WireEndpoint::SheetPin(_)) && old.get(end).is_some_and(|old| old != at))
             .collect();
+        self.land_ends(moved);
+    }
+
+    /// Note the established nets that `moved` pins, with their new points, join. A pin joins whatever its net holds after
+    /// the edit: the named contacts at the point where it landed, and those on the wires that
+    /// follow it. Each net that results is compared with the nets of `before`, and each established
+    /// net ([`established_net`]) in it other than the pin's own is noted as joined to that one, at
+    /// the first moved pin in it. A pin that lands on a loose wire, or on its own net, joins nothing.
+    fn land_ends(&mut self, moved: Vec<(WireEndpoint, Point)>) {
         let mut visited = BTreeSet::new();
         let mut found = Vec::new();
         {
@@ -450,6 +455,14 @@ impl Project {
         }
         let mut connections = Connections::new(self, before);
         connections.land_sheet_pins();
+        connections.review(landing)
+    }
+
+    /// Refuse an edit of `before` whose `moved` pins, given with their new points, join established
+    /// nets, unless `landing` accepts that.
+    pub(super) fn review_landed(&self, before: &Project, moved: Vec<(WireEndpoint, Point)>, landing: Landing) -> Result<(), CommandError> {
+        let mut connections = Connections::new(self, before);
+        connections.land_ends(moved);
         connections.review(landing)
     }
 

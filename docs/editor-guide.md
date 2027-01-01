@@ -647,9 +647,10 @@ Its old contacts stay disconnected during departure. Once pulled clear,
 dropping it back onto those contacts reconnects them, including within the same drag.
 Ordinary drags of connected segments still anchor pins and shared junctions.
 **Delete Segment** removes just that leg,
-and **Delete Wire** the whole route. Hovering a row previews what it changes. An unconnected wire end shows a small square, a
-point where three or more wires meet shows a dot sized to the connected wire. Two wires meeting
-end to end read as one line. Agents use `schematic.slice_wire`, `schematic.break_wire` and
+and **Delete Wire** the whole route. Hovering a row previews what it changes. An unconnected wire end shows a small square.
+A junction dot appears where three or more connections meet. A pin counts as one connection,
+so two wires attached to the same pin show a dot. Away from a pin, two wires meeting end to
+end read as one line. Agents use `schematic.slice_wire`, `schematic.break_wire` and
 `schematic.delete_wire_segment` with a point on the wire.
 
 To connect two wires where they cross, select both (click one, Shift-click the other),
@@ -679,7 +680,8 @@ ordinary geometry-only commands omit it. A leg or corner move (`schematic.move_w
 them on purpose. These commands are available in
 headless MCP and through the live desktop connection.
 
-Right-click a junction dot, or a wire leg that ends at a junction where two or more wire
+A dot at a pin does not create a separate junction for **Detach Branch…**.
+Right-click a wire junction away from a pin, or a wire leg that ends at a junction where two or more wire
 ends meet, for **Detach Branch…** (if both ends of the leg qualify, the nearer junction is
 used). If an overlapping wire opens a different menu at the dot, right-click an exposed
 leg of the junction instead. Hovering the row highlights the leg and marks the end that will come free. The
@@ -1577,6 +1579,9 @@ or press **Enter** to finish at the last clicked vertex.
 
 Near the horizontal or vertical line through the centre of the nearest visible pad the route can end
 on, the pointer moves onto that line and the line is shown dashed, so the last run enters the pad straight.
+Near a pad turned at an angle, such as on a part placed at 45°, the lines along and across that pad
+work the same way, and so do those of the turned pad a route started on until its first point is placed.
+Where a line of each crosses near the pointer, the pointer moves to the crossing.
 This works for a route started on a pad. Hold **Ctrl**, or turn **Snap to grid**
 off, to place a point freely.
 

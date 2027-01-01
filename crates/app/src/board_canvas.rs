@@ -1307,10 +1307,10 @@ pub(super) fn show(
         if let Some((_, head, lines)) = &live_route_lines {
             // The dashed alignment line stands in for the airwire from the route's head to the same pad, which
             // would fill its gaps. The head can be a few frames behind the pointer the dashed line ends at.
-            let aligned = state.tracks.alignment(&response).map(|[pad, _]| pad);
+            let aligned = state.tracks.alignment(&response);
             let covered = |line: &&pcbcraft_engine::board::ratsnest::Airwire| {
                 let ends = [line.from.position, line.to.position];
-                aligned.is_some_and(|pad| ends == [pad, *head] || ends == [*head, pad])
+                aligned.iter().any(|&[pad, _]| ends == [pad, *head] || ends == [*head, pad])
             };
             for line in lines.iter().filter(|line| !covered(line)) {
                 let net_id = connectivity.as_deref().and_then(|conn| conn.airwire_net(line));

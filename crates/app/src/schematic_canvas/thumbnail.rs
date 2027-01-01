@@ -18,7 +18,7 @@ struct Symbol {
 pub(crate) struct Thumbnail {
     symbols: Vec<Symbol>,
     wires: Vec<Vec<Pos2>>,
-    /// Where three or more wire ends meet. A crossing without a junction is not listed, so
+    /// Where three or more connections meet, counting a pin once. A crossing without a junction is not listed, so
     /// the two stay distinguishable.
     junctions: Vec<Pos2>,
     /// Local and global net labels, each with whether a wire or pin touches its anchor.
@@ -78,8 +78,13 @@ impl Thumbnail {
             wires.push(path);
         }
         let ends = wires::junction_ends(project);
-        let junctions =
-            project.junctions().filter(|(id, _)| ends.get(id).is_some_and(|(count, _)| *count >= 3)).map(|(_, at)| grid_pos(at)).collect();
+        let junctions = project
+            .junctions()
+            .filter(|(id, _)| ends.get(id).is_some_and(|(count, _)| *count >= 3))
+            .map(|(_, at)| at)
+            .chain(project.pin_junctions().filter_map(|(pin, _)| project.endpoint_position(pin)))
+            .map(grid_pos)
+            .collect();
         let attached = crate::net_labels::attached(project);
         let mut net_labels = Vec::new();
         for label in project.net_labels() {
