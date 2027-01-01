@@ -92,6 +92,8 @@ impl Harness {
                     name: Some(pin.name.into()),
                     electrical_type: pin.electrical_type,
                     alternates,
+                    internal_pull: None,
+                    pull_resistance_range: None,
                     at: Point { x_nm: 0, y_nm: (idx as i64) * 2_540_000 },
                     appearance: Some(crate::schematic::PinAppearance::default()),
                 },
@@ -111,6 +113,8 @@ impl Harness {
                     name: Some(pin.name.into()),
                     electrical_type: pin.electrical_type,
                     alternates,
+                    internal_pull: None,
+                    pull_resistance_range: None,
                     at: Point { x_nm: 0, y_nm: (idx as i64) * 2_540_000 },
                     appearance: Some(crate::schematic::PinAppearance::default()),
                 };
@@ -130,6 +134,8 @@ impl Harness {
                             name: Some(pin.name.into()),
                             electrical_type: pin.electrical_type,
                             alternates,
+                            internal_pull: None,
+                            pull_resistance_range: None,
                             at: Point { x_nm: 0, y_nm: (idx as i64) * 2_540_000 },
                             appearance: Some(crate::schematic::PinAppearance::default()),
                         };
