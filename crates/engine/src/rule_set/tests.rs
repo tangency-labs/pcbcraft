@@ -1965,7 +1965,7 @@ fn template_apply_by_reference_previews_diff_applies_in_one_undo_and_is_idempote
     assert!(Arc::ptr_eq(&dst.snapshot().unwrap(), &after_apply));
 
     // One Undo restores the entire pre-apply project.
-    edit(&mut dst, "edit.undo", json!({})).unwrap();
+    dst.apply("edit.undo", &Value::Null).unwrap();
     crate::assert_same_content(&before_snapshot, &dst.snapshot().unwrap());
 }
 
