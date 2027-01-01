@@ -415,6 +415,29 @@ fn serve_cancellable_stops_and_joins_reader_on_output_error() {
 }
 
 #[test]
+fn property_counts_and_cap_errors_reach_compact_and_batch_clients() {
+    use pcbcraft_engine::{ADD_VIA, INITIALIZE_BOARD_SETUP, SET_PROPERTY};
+    let mut s = server();
+    let mut execute = |command: &str, params: Value| body(&call(&mut s, "execute", json!({"command":command,"params":params,"inspect":false})));
+    let new = execute("project.new", json!({"create_board":true}));
+    let setup = execute(INITIALIZE_BOARD_SETUP, json!({"copper_layers":2,"expected_revision":new["revision"]}));
+    let via = execute(ADD_VIA, json!({"at":{"x_nm":0,"y_nm":0},"expected_revision":setup["revision"]}));
+    let mut args = json!({"ids":[via["via_id"]],"property":"locked","value":true,"max_objects":0,"expected_revision":via["revision"]});
+    let refused = call(&mut s, "execute", json!({"command":SET_PROPERTY,"params":args,"inspect":false}));
+    let error = &refused["structuredContent"]["error"];
+    assert_eq!(error["code"], "cap_exceeded", "{refused}");
+    assert_eq!(error["details"], json!({"matched":1,"changed":0,"already_ok":0,"refused":1,"max_objects":0}));
+    args["max_objects"] = json!(1);
+    let applied = body(&call(&mut s, "execute", json!({"command":SET_PROPERTY,"params":args,"inspect":false})));
+    assert_eq!(applied["property_edit"], json!({"matched":1,"changed":1,"already_ok":0,"refused":0}));
+    args["expected_revision"] = applied["revision"].clone();
+    let repeated = body(&call(&mut s, EXECUTE_BATCH, json!({"steps":[{"command":SET_PROPERTY,"args":args}]})));
+    assert_eq!(repeated["committed"], false);
+    assert_eq!(repeated["revision"], applied["revision"]);
+    assert_eq!(repeated["steps"][0]["result"]["property_edit"], json!({"matched":1,"changed":0,"already_ok":1,"refused":0}));
+}
+
+#[test]
 fn batch_caps_encoded_mcp_success_and_failure_without_losing_step_status() {
     let mut s = server();
     call(&mut s, "execute", json!({"command": "project.new", "params": {}}));
@@ -502,7 +525,9 @@ fn batch_forwards_model_not_embedded_warnings_in_mcp_envelope() {
 }
 
 /// Custom backends that omit Headless error/body size bounds still produce MCP batch replies
-/// within 256 KiB while preserving error/status and step-identity fields.
+/// within 256 KiB while preserving error/status and step-identity fields. Shortened
+/// `pcb.set_property` results keep valid property counts and the original byte size. Malformed
+/// counts, counts on other commands and oversized extra step fields are dropped.
 #[test]
 fn batch_caps_custom_backend_oversized_error_message_details_and_non_step_fields() {
     struct CustomBatchBackend(Option<Result<(Value, Vec<Value>), Failure>>);
@@ -525,6 +550,90 @@ fn batch_caps_custom_backend_oversized_error_message_details_and_non_step_fields
         let mut s = Server::new(Box::new(CustomBatchBackend(Some(outcome))));
         call(&mut s, EXECUTE_BATCH, json!({"steps": [{"command": INSPECT_SHEET}]}))
     };
+
+    // MCP can shorten a property step a second time to fit the escaped response envelope.
+    let counts = json!({"matched":60,"changed":40,"already_ok":20,"refused":0});
+    let steps: Vec<_> = (0..100)
+        .map(|i| {
+            let size = if i == 99 { 5000 } else { 3000 };
+            json!({"index":i,"command":pcbcraft_engine::SET_PROPERTY,"ok":true,"result":{"property_edit":counts,"data":"x".repeat(size)}})
+        })
+        .collect();
+    let limited = run(Ok((json!({"revision":2,"committed":true,"steps":steps}), Vec::new())));
+    assert!(limited.to_string().len() <= MAX_BATCH_REPLY_BYTES);
+    let shortened = body(&limited);
+    for i in [98, 99] {
+        let result = &shortened["steps"][i]["result"];
+        assert_eq!(result["truncated"], true);
+        assert_eq!(result["bytes"], steps[i]["result"].to_string().len());
+        assert_eq!(result["property_edit"], counts);
+    }
+
+    // Final step-entry compaction keeps valid property_edit counts and original byte sizes on
+    // retained pcb.set_property steps while stripping oversized sibling step metadata and refusing
+    // arbitrary third keys or non-property commands.
+    let oversized_property_result = json!({
+        "revision": 2,
+        "set_property": {"board": "b", "property": "width_nm", "changes": "x".repeat(5_000), "dry_run": false},
+        "property_edit": counts
+    });
+    let oversized_property_bytes = oversized_property_result.to_string().len();
+    assert!(oversized_property_bytes > MAX_STEP_RESULT_BYTES);
+    let compacted = run(Ok((
+        json!({
+            "revision": 2,
+            "committed": true,
+            "steps": [
+                {
+                    "index": 0,
+                    "command": pcbcraft_engine::SET_PROPERTY,
+                    "ok": true,
+                    "result": oversized_property_result,
+                    "extra_step_payload": "p".repeat(300_000)
+                },
+                {
+                    "index": 1,
+                    "command": pcbcraft_engine::SET_PROPERTY,
+                    "ok": true,
+                    "result": {"truncated": true, "bytes": 12_345, "property_edit": counts},
+                    "extra_step_payload": "q".repeat(100)
+                },
+                {
+                    "index": 2,
+                    "command": INSPECT_SHEET,
+                    "ok": true,
+                    "result": {"truncated": true, "bytes": 9_999, "property_edit": counts}
+                },
+                {
+                    "index": 3,
+                    "command": pcbcraft_engine::SET_PROPERTY,
+                    "ok": true,
+                    "result": {"truncated": true, "bytes": 9_999, "smuggled": "s".repeat(100)}
+                },
+                {
+                    "index": 4,
+                    "command": pcbcraft_engine::SET_PROPERTY,
+                    "ok": true,
+                    "result": {"truncated": true, "bytes": 9_999, "property_edit": {"matched": 1, "changed": 1, "already_ok": 0, "refused": 0, "extra": 1}}
+                }
+            ]
+        }),
+        Vec::new(),
+    )));
+    assert!(compacted.to_string().len() <= MAX_BATCH_REPLY_BYTES);
+    let compacted_body = body(&compacted);
+    let compacted_steps = compacted_body["steps"].as_array().unwrap();
+    assert_eq!(compacted_steps.len(), 5);
+    assert!(compacted_steps[0].get("extra_step_payload").is_none());
+    assert_eq!(compacted_steps[0]["result"], json!({"truncated": true, "bytes": oversized_property_bytes, "property_edit": counts}));
+    assert!(compacted_steps[1].get("extra_step_payload").is_none());
+    assert_eq!(compacted_steps[1]["result"], json!({"truncated": true, "bytes": 12_345, "property_edit": counts}));
+    for idx in [2, 3, 4] {
+        let result = compacted_steps[idx]["result"].as_object().unwrap();
+        assert_eq!(result.len(), 2, "step {idx} must collapse to a plain two-key marker: {result:?}");
+        assert_eq!(result["truncated"], true);
+        assert!(result["bytes"].is_u64());
+    }
 
     // 1. Oversized top-level error message (heavily escaped quotes) with valid step identities.
     let mut details = serde_json::Map::new();

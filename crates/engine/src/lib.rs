@@ -562,6 +562,8 @@ enum ParamKind {
     BoardProperty,
     /// The value `pcb.set_property` sets: nanometers or a boolean.
     BoardPropertyValue,
+    /// Optional limit on the full selection, including objects already at the requested value.
+    PropertyCap,
     LayerChanges,
     /// Centerline segments of a pair route that step sideways.
     SidewaysSteps,
@@ -1139,7 +1141,7 @@ impl ParamKind {
                 let Some(route) = command(ADD_TRACKS) else { return json!({"not":{}}) };
                 let mut schema = route.parameter_schema(Some("expected_revision"));
                 if let Some(properties) = schema["properties"].as_object_mut() {
-                    for name in ["board", "expected_revision", "dry_run", "remove_loops", "remove_vias"] {
+                    for name in ["board", "expected_revision", "dry_run", "remove_loops", "remove_vias", "round_joints"] {
                         properties.remove(name);
                     }
                 }
@@ -1376,6 +1378,7 @@ impl ParamKind {
             }
             Self::BoardProperty => json!({"type":"string","enum":board::track::property::NAMES}),
             Self::BoardPropertyValue => board::track::property::value_schema(),
+            Self::PropertyCap => json!({"type":"integer","minimum":0,"maximum":board::track::MAX_TRACKS}),
             Self::Closed | Self::Locked => json!({"type":"boolean"}),
             Self::RoutePosture => board::route::posture_schema(),
             Self::DragMode => json!({"type":"string","enum":["shove","shove_vias","walkaround","highlight"]}),
@@ -2078,6 +2081,7 @@ impl ParamKind {
             }
             Self::BoardProperty if value.as_str().is_some_and(|name| board::track::property::NAMES.contains(&name)) => Ok(()),
             Self::BoardPropertyValue if board::track::property::valid_value(value) => Ok(()),
+            Self::PropertyCap if value.as_u64().is_some_and(|n| n <= board::track::MAX_TRACKS as u64) => Ok(()),
             Self::LayerChanges
                 if serde_json::from_value::<Vec<board::track::LayerChange>>(value.clone())
                     .is_ok_and(|changes| changes.len() <= board::track::MAX_PATH_POINTS) =>
@@ -2643,6 +2647,7 @@ impl ParamKind {
             Self::TrackIds => Err("must contain unique non-nil track UUIDs"),
             Self::BoardProperty => Err("must be width_nm, diameter_nm, drill_nm or locked"),
             Self::BoardPropertyValue => Err("must be a size from 10000 to 10000000 nanometers, or true or false"),
+            Self::PropertyCap => Err("must be an integer from 0 to 65536"),
             Self::DrawingPoints => Err("must contain 1–2048 bounded vertices"),
             Self::SplitLine => Err("must contain 2–64 bounded vertices"),
             Self::BoardDrawingText => {
@@ -2655,7 +2660,7 @@ impl ParamKind {
             Self::OutlineCornerStyle if value.as_str().and_then(board::drawing::CornerStyle::parse).is_some() => Ok(()),
             Self::OutlineCornerStyle => Err("must be a supported corner style (chamfer, round or fillet)"),
             Self::CircularRoutePrefix => {
-                if !value.is_object() || ["board", "expected_revision", "dry_run", "remove_loops", "remove_vias"].iter().any(|name| value.get(name).is_some()) {
+                if !value.is_object() || ["board", "expected_revision", "dry_run", "remove_loops", "remove_vias", "round_joints"].iter().any(|name| value.get(name).is_some()) {
                     return Err("must be an ordinary route prefix scoped by the outer board and revision");
                 }
                 {
@@ -6318,6 +6323,12 @@ evaluates one width or gap trial; returns one status, the method block, the cove
                 kind: ParamKind::ViaDrill,
             },
             Param {
+                name: "round_joints",
+                required: false,
+                summary: "With `corner_radius_nm` and `remove_loops`, also round the corner where the route's first or last point ends on exactly one remaining straight track of the same width. That track is shortened in the same undo step. A joint at a pad, a via, a branch or a locked track, or without room, stays sharp. The arcs are listed in `arc_ids`; defaults to false",
+                kind: ParamKind::Flag,
+            },
+            Param {
                 name: "remove_loops",
                 required: false,
                 summary: "Remove redundant old loop spans (splitting straight segments at interior contact points when needed) in the same undo step; keep wider paths, locked copper, displaced copper, copper touching a pour that may carry the island's net, and paths with internal vias that have an explicit net assignment (including board-local nets) or a test-point mark",
@@ -6986,7 +6997,7 @@ evaluates one width or gap trial; returns one status, the method block, the cove
     Command {
         id: SET_PROPERTY,
         title: "Set Object Property",
-        summary: "Set one property on listed tracks and vias in one undo step. Tracks take width_nm; vias take diameter_nm and drill_nm; both take locked. Every listed object must have the property, or nothing changes. Refused if resized copper would join two different nets or a resized object is locked. Returns the old and new value of each changed object; dry_run runs the same checks and changes nothing.",
+        summary: "Set one property on tracks and vias in one undo step. Tracks take width_nm; vias take diameter_nm and drill_nm; both take locked. Every listed object must have the property, or nothing changes. Refused if resized copper would join two different nets or a resized object is locked. Returns property_edit counts and each changed object's old and new values. dry_run runs the same checks without editing.",
         params: &[
             BOARD,
             EXPECTED_REVISION,
@@ -6997,6 +7008,12 @@ evaluates one width or gap trial; returns one status, the method block, the cove
                 required: true,
                 summary: "New value: integer nanometers for a size, true or false for locked",
                 kind: ParamKind::BoardPropertyValue,
+            },
+            Param {
+                name: "max_objects",
+                required: false,
+                summary: "Refuse the whole selection above this count, including objects already at the value",
+                kind: ParamKind::PropertyCap,
             },
             Param {
                 name: "dry_run",
@@ -9823,6 +9840,11 @@ pub enum CommandError {
     NotFound(String),
     /// The edit would exceed a fixed limit.
     CapExceeded(String),
+    /// The selection exceeds the caller's limit; none of the objects were edited.
+    PropertyCap {
+        matched: usize,
+        max_objects: usize,
+    },
     /// A checked relation edit could not be approved or requires explicit review.
     RelationRefused {
         reason: &'static str,
@@ -9884,7 +9906,7 @@ impl CommandError {
             Self::Unavailable(_) | Self::RelationRefused { .. } => ErrorCode::Unavailable,
             Self::StaleRevision { .. } | Self::StaleAnnotation { .. } => ErrorCode::StaleRevision,
             Self::NotFound(_) => ErrorCode::NotFound,
-            Self::CapExceeded(_) => ErrorCode::CapExceeded,
+            Self::CapExceeded(_) | Self::PropertyCap { .. } => ErrorCode::CapExceeded,
             Self::VersionMismatch { .. } => ErrorCode::VersionMismatch,
             Self::OutOfScope { .. } => ErrorCode::OutOfScope,
             // Published as `invalid_params`, as before; `details.references` is the added part.
@@ -9902,6 +9924,9 @@ impl CommandError {
             Self::OutOfScope { command } => json!({"command": command, "scope": SessionScope::ReadOnly.as_str()}),
             Self::StaleAnnotation { current, part_instances } => json!({"current_revision":current,"part_instances":part_instances}),
             Self::CopperCollision { blockers } => json!({"blockers": blockers}),
+            Self::PropertyCap { matched, max_objects } => {
+                json!({"matched":matched,"changed":0,"already_ok":0,"refused":matched,"max_objects":max_objects})
+            }
             Self::ClassReferenced { references, .. } => json!({"references": references}),
             Self::InvalidValue { reason, .. } => json!({"reason": reason}),
             Self::InvalidObjects { reason, objects, .. } => {
@@ -9938,6 +9963,7 @@ impl std::fmt::Display for CommandError {
                 "`{command}` was requested with command API version {stated}, but this session runs version {current}; refresh the command catalog"
             ),
             Self::OutOfScope { command } => write!(f, "`{command}` cannot run in a read-only session"),
+            Self::PropertyCap { matched, max_objects } => write!(f, "{matched} objects match, exceeding max_objects ({max_objects})"),
             Self::StaleAnnotation { current, part_instances } => {
                 write!(f, "annotation preview is stale at revision {current}; preview again")?;
                 if !part_instances.is_empty() {
@@ -12268,7 +12294,7 @@ impl Session {
     /// publishes nothing and returns no created IDs. A dry run of `project.set_variant_overrides` or
     /// `project.set_variant_substitution` returns its preview as `execute` does, which carries no
     /// project inspection. `pcb.apply_update` adds `board_update_result` as `execute` does.
-    /// `pcb.set_property` returns `{revision, set_property}` for both preview and apply.
+    /// `pcb.set_property` returns `{revision, set_property, property_edit}` for both preview and apply.
     /// `pcb.place_footprint_array` returns `placement` and `courtyard_overlaps` alongside the
     /// revision; its dry run returns the preview without publishing any changes.
     /// Every other command returns the revision from [`Self::apply`].

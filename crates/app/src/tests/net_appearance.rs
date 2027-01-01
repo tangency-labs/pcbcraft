@@ -67,6 +67,44 @@ fn wire_properties_author_net_appearance_through_one_form() {
     assert_eq!(pcbcraft_engine::persistence::encode_documents(h.state().session.snapshot().unwrap()).unwrap(), saved);
 }
 
+/// A single wire and a single net label both name their net's classes, and an assignment made
+/// elsewhere appears without reselecting.
+#[test]
+fn single_wire_and_label_properties_list_the_nets_classes() {
+    let mut h = harness();
+    h.run();
+    assert!(h.query_by_label("None assigned").is_some());
+    let app = h.state_mut();
+    let wire = app.session.project().unwrap().wires()[0].id();
+    let at = app.session.project().unwrap().wires()[0].endpoints()[0];
+    let at = app.session.project().unwrap().endpoint_position(at).unwrap();
+    let revision = app.session.revision();
+    app.run(pcbcraft_engine::net_labels::ADD, &json!({"name":"TXD0","style":"local","x_nm":at.x_nm,"y_nm":at.y_nm,"expected_revision":revision}));
+    for name in ["RGMII", "Unused", "Fast"] {
+        app.run(pcbcraft_engine::net_classes::CREATE, &json!({"name":name,"rules":{},"expected_revision":app.session.revision()}));
+    }
+    let project = app.session.snapshot().unwrap();
+    let ids: Vec<_> = project.net_classes().definitions.iter().filter(|class| class.name != "Unused").map(|class| class.id).collect();
+    let endpoint = project.wires()[0].endpoints()[0];
+    let target = project.net_class_target_for_endpoint(project.sheet_target(), endpoint).unwrap().unwrap();
+    app.run(nets::SET_CLASSES, &json!({"target":target,"classes":ids,"expected_revision":app.session.revision()}));
+    assert!(app.message.is_none(), "{:?}", app.message);
+    let label = app.session.project().unwrap().net_labels()[0].id;
+    h.run();
+    assert!(h.query_by_label("Fast, RGMII").is_some());
+
+    h.state_mut().views.active.schematic.selection = Selection::one_net_label(label);
+    h.run();
+    assert!(h.query_by_label("Net label").is_some());
+    assert!(h.query_by_label("Fast, RGMII").is_some());
+    h.state_mut().run("edit.undo", &Value::Null);
+    h.run();
+    assert!(h.query_by_label("None assigned").is_some());
+    h.state_mut().views.active.schematic.selection = Selection::one_wire(wire);
+    h.run();
+    assert!(h.query_by_label("None assigned").is_some());
+}
+
 /// Save both channels through the form, which makes both checkboxes start checked next time.
 fn seed_both_channels(h: &mut Harness<'_, PcbApp>) {
     click(h, "Set wire color");
