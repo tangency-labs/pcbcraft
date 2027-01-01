@@ -666,3 +666,154 @@ fn classification_covers_every_electrical_type() {
     assert_eq!(open, [ElectricalType::OpenCollector, ElectricalType::OpenEmitter]);
     assert_eq!(push_pull, [ElectricalType::Output, ElectricalType::PowerOut]);
 }
+
+/// Build a one-pin open-collector symbol with optional `internal_pull` and `pull_resistance_range`.
+fn pull_spec_symbol(id: &str, internal_pull: Option<&str>, pull_range: Option<(Option<u64>, Option<u64>)>) -> String {
+    let mut terminal = json!({"id": "1", "electrical_type": "open_collector"});
+    if let Some(pull) = internal_pull {
+        terminal["internal_pull"] = json!(pull);
+    }
+    if let Some((min, max)) = pull_range {
+        let mut range = json!({});
+        if let Some(min) = min {
+            range["min_ohms"] = json!(min);
+        }
+        if let Some(max) = max {
+            range["max_ohms"] = json!(max);
+        }
+        terminal["pull_resistance_range"] = range;
+    }
+    json!({
+        "format": "pcbcraft-symbol/1",
+        "id": id,
+        "revision": 1,
+        "name": format!("Test {id}"),
+        "reference_prefix": "U",
+        "default_value": id,
+        "terminals": [terminal],
+        "units": [{
+            "id": "main",
+            "drawing": [{"type": "circle", "center_nm": [0, -1_905_000], "radius_nm": 635_000}],
+            "pins": [{"terminal": "1", "at_nm": [0, 0]}]
+        }]
+    })
+    .to_string()
+}
+
+fn load_pull_spec_session() -> Session {
+    let mut session = Session::default();
+    session.apply("project.new", &json!({})).unwrap();
+    let library = json!({
+        "format": "pcbcraft-library/1",
+        "id": "pull-spec-test",
+        "name": "Pull Spec Test",
+        "license": "MIT OR Apache-2.0"
+    })
+    .to_string();
+    let documents = json!({
+        "library.json": library,
+        "symbols/oc-plain.json": pull_spec_symbol("oc-plain", None, None),
+        "symbols/oc-internal-up.json": pull_spec_symbol("oc-internal-up", Some("up"), None),
+        "symbols/oc-internal-down.json": pull_spec_symbol("oc-internal-down", Some("down"), None),
+        "symbols/oc-internal-none.json": pull_spec_symbol("oc-internal-none", Some("none"), None),
+        "symbols/oc-range-1k-10k.json": pull_spec_symbol("oc-range-1k-10k", None, Some((Some(1_000), Some(10_000)))),
+    });
+    session.execute(library::sources::LOAD, &json!({"source": "pull-spec", "documents": documents})).unwrap();
+    session
+}
+
+/// An active `internal_pull` (`up` or `down`) clears `missing_pull`; `none` or omitted still warns.
+#[test]
+fn internal_pull_clears_missing_pull_finding() {
+    for (symbol_id, expected) in [
+        ("oc-plain", 1),
+        ("oc-internal-none", 1),
+        ("oc-internal-up", 0),
+        ("oc-internal-down", 0),
+    ] {
+        let mut session = load_pull_spec_session();
+        let pin = place_from(&mut session, "pull-spec-test", symbol_id, at(0, 0), None);
+        let input = place_pin(&mut session, ElectricalType::Input, at(PITCH_NM, 0));
+        connect(&mut session, &pin, "1", &input, "1");
+        let report = current(&session);
+        assert_eq!(report.findings.len(), expected, "{symbol_id}");
+        assert_eq!(report.range_findings.len(), 0, "{symbol_id}");
+        assert_eq!(report.total_findings, expected, "{symbol_id}");
+    }
+}
+
+/// Opt-in pull resistance range check: 47 kOhm on a 1–10 kOhm pin warns naming `47 kOhm` and
+/// `1 kOhm to 10 kOhm`; 4.7 kOhm passes; unparseable value reports clearly; pins without a range
+/// never warn on 47 kOhm or 200 kOhm.
+#[test]
+fn pull_resistance_range_opt_in_and_value_checks() {
+    let mut session = load_pull_spec_session();
+    let pin = place_from(&mut session, "pull-spec-test", "oc-range-1k-10k", at(0, 0), None);
+    let resistor = place_part(&mut session, "resistor", at(PITCH_NM, 0), None);
+    connect(&mut session, &pin, "1", &resistor, "1");
+    let far = pin_position(&session, None, &resistor, 1);
+    place_rail(&mut session, "vcc", far, None);
+
+    // 47 kOhm is outside 1 kOhm to 10 kOhm.
+    let component_id = session.project().unwrap().symbols().iter().find(|s| s.id() == resistor).unwrap().component;
+    apply(&mut session, crate::SET_COMPONENT_VALUE, json!({"component": format!("component-{component_id}"), "value": "47k"}));
+    let out = current(&session);
+    assert_eq!(out.findings.len(), 0);
+    assert_eq!(out.range_findings.len(), 1);
+    assert_eq!(out.total_findings, 1);
+    let finding = &out.range_findings[0];
+    assert_eq!(finding.rule, RANGE_RULE_ID);
+    assert_eq!(finding.issue, RangeIssue::OutOfRange);
+    assert_eq!(finding.measured_display.as_deref(), Some("47 kOhm"));
+    assert_eq!(finding.required_display, "1 kOhm to 10 kOhm");
+    assert!(finding.message.contains("47 kOhm"), "{}", finding.message);
+    assert!(finding.message.contains("1 kOhm to 10 kOhm"), "{}", finding.message);
+
+    // Save/reopen preserves pin pull_resistance_range and the range finding.
+    let docs = encode_documents(session.snapshot().unwrap()).unwrap();
+    let reopened = decode_documents(&docs).unwrap();
+    let reopened_report = check(&reopened, session.revision());
+    assert_eq!(reopened_report.range_findings.len(), 1);
+    assert_eq!(reopened_report.range_findings[0].measured_display.as_deref(), Some("47 kOhm"));
+
+    // Waive the range finding; changing resistor value to 100k makes the waiver stale.
+    let key = finding.key.clone();
+    apply(&mut session, erc::waivers::WAIVE, json!({"finding": {"key": key}, "reason": "Reviewed high-Z bus"}));
+    let waived = erc::run(session.project().unwrap(), session.revision());
+    assert_eq!(waived.missing_pull().unwrap().total_findings, 0);
+    assert_eq!(waived.waived.len(), 1);
+    apply(&mut session, crate::SET_COMPONENT_VALUE, json!({"component": format!("component-{component_id}"), "value": "100k"}));
+    let stale = erc::run(session.project().unwrap(), session.revision());
+    assert_eq!(stale.missing_pull().unwrap().range_findings.len(), 1);
+    assert_eq!(stale.stale_waivers.len(), 1);
+    assert_eq!(stale.stale_waivers[0].status, erc::waivers::Stale::Changed);
+
+    // 4.7 kOhm is within 1 kOhm to 10 kOhm and passes.
+    apply(&mut session, crate::SET_COMPONENT_VALUE, json!({"component": format!("component-{component_id}"), "value": "4.7k"}));
+    let ok = current(&session);
+    assert_eq!(ok.total_findings, 0);
+
+    // Undo restores the 100k out-of-range warning.
+    session.apply("edit.undo", &json!({})).unwrap();
+    assert_eq!(current(&session).range_findings.len(), 1);
+
+    // Unparseable resistor value on a ranged pin is reported clearly.
+    apply(&mut session, crate::SET_COMPONENT_VALUE, json!({"component": format!("component-{component_id}"), "value": "TBD"}));
+    let bad = current(&session);
+    assert_eq!(bad.range_findings.len(), 1);
+    assert_eq!(bad.range_findings[0].issue, RangeIssue::UnparseableValue);
+    assert!(bad.range_findings[0].measured_ohms.is_none());
+
+    // A pin with NO declared pull range never warns on 47 kOhm or 200 kOhm.
+    for value in ["47k", "200k"] {
+        let mut s = load_pull_spec_session();
+        let plain = place_from(&mut s, "pull-spec-test", "oc-plain", at(0, 0), None);
+        let r = place_part(&mut s, "resistor", at(PITCH_NM, 0), None);
+        connect(&mut s, &plain, "1", &r, "1");
+        let far = pin_position(&s, None, &r, 1);
+        place_rail(&mut s, "vcc", far, None);
+        let cid = s.project().unwrap().symbols().iter().find(|sym| sym.id() == r).unwrap().component;
+        apply(&mut s, crate::SET_COMPONENT_VALUE, json!({"component": format!("component-{cid}"), "value": value}));
+        assert_eq!(current(&s).total_findings, 0, "unranged pin should not warn for {value}");
+    }
+}

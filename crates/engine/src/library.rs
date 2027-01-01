@@ -374,6 +374,10 @@ struct TerminalFile {
     electrical_type: ElectricalType,
     #[serde(default, deserialize_with = "alternate_list")]
     alternates: Option<Vec<crate::schematic::AlternatePinFunction>>,
+    #[serde(default)]
+    internal_pull: Option<crate::schematic::InternalPull>,
+    #[serde(default)]
+    pull_resistance_range: Option<crate::schematic::PullResistanceRange>,
 }
 
 /// Preserve omission so older symbol envelopes can reject a present list.
@@ -615,6 +619,9 @@ fn parse_symbol_mode(value: Value, draft: bool, project_origin: bool) -> Result<
                 return Err(format!("Terminal {} repeats its primary name as an alternate.", terminal.id));
             }
         }
+        if let Some(range) = &terminal.pull_resistance_range {
+            range.validate(&terminal.id)?;
+        }
     }
     if file.units.is_empty() || file.units.len() > 32 || (format_version < 4 && file.units.len() != 1) {
         return Err("formats 1–3 require one unit; formats 4–13 support 1 to 32 units".into());
@@ -666,6 +673,8 @@ fn parse_symbol_mode(value: Value, draft: bool, project_origin: bool) -> Result<
                 name: terminal.name.clone(),
                 electrical_type: terminal.electrical_type,
                 alternates: terminal.alternates.clone().unwrap_or_default(),
+                internal_pull: terminal.internal_pull,
+                pull_resistance_range: terminal.pull_resistance_range,
             });
         }
         if unit.drawing.len() > MAX_SHAPES {
@@ -879,6 +888,8 @@ pub(crate) fn saved_copy(definition: &SymbolDefinition) -> SavedSymbol<'_> {
                 name: pin.name.as_deref(),
                 electrical_type: pin.electrical_type,
                 alternates: &pin.alternates,
+                internal_pull: pin.internal_pull,
+                pull_resistance_range: pin.pull_resistance_range,
             })
             .collect(),
         units: definition
@@ -944,6 +955,10 @@ struct SavedTerminal<'a> {
     electrical_type: ElectricalType,
     #[serde(skip_serializing_if = "<[crate::schematic::AlternatePinFunction]>::is_empty")]
     alternates: &'a [crate::schematic::AlternatePinFunction],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    internal_pull: Option<crate::schematic::InternalPull>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pull_resistance_range: Option<crate::schematic::PullResistanceRange>,
 }
 
 #[derive(Serialize)]

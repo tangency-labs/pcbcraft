@@ -164,6 +164,59 @@ pub struct AlternatePinFunction {
     pub electrical_type: ElectricalType,
 }
 
+/// Optional internal pull resistor declared on a symbol pin.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InternalPull {
+    None,
+    Up,
+    Down,
+}
+
+impl InternalPull {
+    /// Whether this pin declares an active internal pull-up or pull-down.
+    pub const fn is_active(self) -> bool {
+        matches!(self, Self::Up | Self::Down)
+    }
+
+    /// Stable serialized name of this internal pull setting.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Up => "up",
+            Self::Down => "down",
+        }
+    }
+}
+
+/// Optional inclusive expected pull-resistance range declared on a symbol pin, in ohms.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PullResistanceRange {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_ohms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_ohms: Option<u64>,
+}
+
+impl PullResistanceRange {
+    /// Require at least one positive bound and a non-reversed inclusive interval.
+    pub fn validate(&self, terminal: &str) -> Result<(), String> {
+        if self.min_ohms.is_none() && self.max_ohms.is_none() {
+            return Err(format!("Terminal {terminal}: pull_resistance_range requires min_ohms or max_ohms."));
+        }
+        if self.min_ohms == Some(0) || self.max_ohms == Some(0) {
+            return Err(format!("Terminal {terminal}: pull_resistance_range bounds must be positive."));
+        }
+        if let (Some(min), Some(max)) = (self.min_ohms, self.max_ohms)
+            && min > max
+        {
+            return Err(format!("Terminal {terminal}: pull_resistance_range min_ohms ({min}) exceeds max_ohms ({max})."));
+        }
+        Ok(())
+    }
+}
+
 /// One pin of a symbol: its number, geometry, primary function and declared alternatives.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PinDefinition {
@@ -174,6 +227,10 @@ pub struct PinDefinition {
     pub electrical_type: ElectricalType,
     /// Declared alternatives, shared across every appearance of this terminal.
     pub alternates: Vec<AlternatePinFunction>,
+    /// Optional internal pull resistor declared on this terminal.
+    pub internal_pull: Option<InternalPull>,
+    /// Optional expected external pull-resistance range in ohms.
+    pub pull_resistance_range: Option<PullResistanceRange>,
     /// None preserves legacy definitions whose pin leads are separate drawing strokes.
     pub appearance: Option<PinAppearance>,
 }

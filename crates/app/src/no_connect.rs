@@ -384,6 +384,7 @@ fn rule_label(rule: &str) -> &'static str {
         label_names::LOCAL_GLOBAL => "Same name used by local and global labels",
         label_names::LONE_GLOBAL => "Global label used only once",
         erc::missing_pull::RULE_ID => "Open-collector/emitter net has no pull resistor",
+        erc::missing_pull::RANGE_RULE_ID => "Pull resistor outside declared range",
         "single_pin_net" => "Net has only one pin",
         "passive_only_net" => "Net has only passive pins",
         "bus_unnamed" => "Bus has no label",
@@ -517,6 +518,12 @@ impl<'a> Rows<'a> {
                 let positions = finding.open_pins.iter().flat_map(|pin| &pin.appearances).map(Navigation::from).collect();
                 row(label, summary, positions, finding.rule)
             }
+            Finding::PullResistanceRange(finding) => {
+                let label = finding.net_name.clone();
+                let summary = format!("{} (warning)", finding.message);
+                let positions = finding.appearances.iter().map(Navigation::from).collect();
+                row(label, summary, positions, finding.rule)
+            }
             Finding::NetPopulation(finding) => {
                 let label = finding.net_name.clone();
                 let summary = if finding.rule == erc::SINGLE_PIN_NET.id {
@@ -595,6 +602,7 @@ impl<'a> Rows<'a> {
         }
         if let Some(check) = report.missing_pull() {
             rows.extend(check.findings.iter().map(|found| self.open(&found.key, None, &Finding::MissingPull(found.clone()))));
+            rows.extend(check.range_findings.iter().map(|found| self.open(&found.key, None, &Finding::PullResistanceRange(found.clone()))));
         }
         for check in [report.single_pin_net(), report.passive_only_net()].into_iter().flatten() {
             rows.extend(check.findings.iter().map(|found| self.open(&found.key, None, &Finding::NetPopulation(found.clone()))));
@@ -822,7 +830,7 @@ impl PcbApp {
                     + ran.multiple_net_names().map_or(0, |report| report.findings.len())
                     + ran.label_names().map_or(0, |report| report.findings.len())
                     + ratings.map_or(0, |report| report.findings.len())
-                    + ran.missing_pull().map_or(0, |report| report.findings.len())
+                    + ran.missing_pull().map_or(0, |report| report.findings.len() + report.range_findings.len())
                     + ran.single_pin_net().map_or(0, |report| report.findings.len())
                     + ran.passive_only_net().map_or(0, |report| report.findings.len());
                 ui.label(format!("Showing {shown_markers} marker records and {shown_findings} findings."));
