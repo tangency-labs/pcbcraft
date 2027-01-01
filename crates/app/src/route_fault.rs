@@ -2,10 +2,14 @@
 //! the Matching groups report. The engine reports the place with the member
 //! (`pcb.matching_group_report`, `faults`); this module only selects, frames and draws it.
 
-use crate::{PcbApp, board_drc::finding_selection, editor_view::ViewId};
+use crate::{
+    PcbApp,
+    board_drc::finding_selection,
+    editor_view::{ViewId, Workspace},
+};
 use egui::Rect;
 use pcbcraft_engine::{
-    board::{clipboard::BoardSelection, view::BoardTarget},
+    board::{clipboard::BoardSelection, correspondence::Source, view::BoardTarget},
     schematic::Point,
 };
 use serde::Deserialize;
@@ -36,13 +40,16 @@ pub(crate) struct Mark {
     revision: u64,
     /// What the mark selected; choosing anything else dismisses it.
     selection: BoardSelection,
+    /// The inspected pads and symbols when the mark was set; picking a pad changes only these.
+    inspection: Vec<Source>,
 }
 
 impl Mark {
     /// The places to draw while `target` is the marked board at the same `revision` and
-    /// `selection` is still what the mark selected; otherwise none.
-    pub(crate) fn places(&self, target: BoardTarget, revision: u64, selection: &BoardSelection) -> &[(Vec<Point>, bool)] {
-        if self.target == target && self.revision == revision && self.selection == *selection { &self.places } else { &[] }
+    /// `selection` and `inspection` are still what the mark left selected; otherwise none.
+    pub(crate) fn places(&self, target: BoardTarget, revision: u64, selection: &BoardSelection, inspection: &[Source]) -> &[(Vec<Point>, bool)] {
+        let applies = self.target == target && self.revision == revision && self.selection == *selection && self.inspection == inspection;
+        if applies { &self.places } else { &[] }
     }
 }
 
@@ -60,11 +67,11 @@ impl PcbApp {
     /// Mark where the measurement of a report `row` stops on the board of view `id`: select the
     /// copper and pads involved, as far as the view's selection filters allow, frame them with
     /// the fault's points, and keep the points marked until Escape, another selection or a board
-    /// change. Does nothing when `id` is not the active view, when it no longer shows a board,
-    /// or when the row names no place. The project never changes.
+    /// change. Does nothing when `id` is not the active view, when it does not show a board
+    /// (a schematic view keeps its board's target), or when the row names no place. The project never changes.
     pub(crate) fn show_route_fault(&mut self, id: ViewId, row: &Value) {
         let faults = faults(row);
-        if self.views.active.id() != id || faults.is_empty() {
+        if self.views.active.id() != id || self.views.active.workspace != Workspace::Board || faults.is_empty() {
             return;
         }
         let Some(target) = self.views.active.board.target else { return };
@@ -87,12 +94,13 @@ impl PcbApp {
         let revision = self.session.revision();
         let Some(project) = self.session.project() else { return };
         let view = &mut self.views.active;
-        view.board.filter_hint = filters.excluded_hint(crate::editor_view::Workspace::Board, excluded);
+        view.board.filter_hint = filters.excluded_hint(Workspace::Board, excluded);
         view.board.route_fault = Some(Mark {
             places: faults.into_iter().map(|fault| (fault.points, fault.kind == "gap")).collect(),
             target,
             revision,
             selection: crate::board_clipboard::selection(&view.board, project),
+            inspection: view.inspection.clone(),
         });
         view.camera.request_frame(bounds);
     }

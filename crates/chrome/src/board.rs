@@ -715,7 +715,7 @@ pub fn route_fault(p: &Painter, points: &[Pos2], joined: bool) {
             ring(a + (b - a) / 2., 12. + a.distance(b) / 2.);
             return;
         }
-        p.extend(egui::Shape::dashed_line(&[a, b], stroke, 6., 4.));
+        p.extend(clipped_dashes(a, b, p.clip_rect(), stroke, [6., 4.]));
     }
     for &at in points {
         ring(at, 9.);

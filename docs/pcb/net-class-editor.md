@@ -221,7 +221,8 @@ closes the window, selects the copper and pads involved, brings them into view a
 marks the spot: both open ends of a gap with a line between them, or the points where
 extra copper meets the path. Escape, another selection or a board change removes the
 mark. The button waits until a changed draft is applied or discarded, because closing
-the window would drop it.
+the window would drop it. It is also unavailable when the window was opened from a
+schematic view.
 
 **Apply** and **Remove group** each run one revision-checked
 `matching_groups.create`, `matching_groups.update` or `matching_groups.remove`

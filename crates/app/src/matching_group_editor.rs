@@ -592,8 +592,9 @@ fn selected_members(ui: &mut egui::Ui, edit: &mut Edit, scope: &str) {
 /// deviation, status and, while the draft lists a pair, the pair's own skew, published as
 /// `report:<key>` rows. Selecting a row selects that member and shows its details below the
 /// table. Over a changed draft of a saved group, a note says the values are the saved group's.
-/// Returns true when the designer asks to see on the board why the selected member is not measured.
-fn report_section(ui: &mut egui::Ui, edit: &mut Edit, enabled: bool, scope: &str) -> bool {
+/// Returns true when the designer asks to see on the board why the selected member is not measured,
+/// which needs the window to have been opened from a board view (`on_board`).
+fn report_section(ui: &mut egui::Ui, edit: &mut Edit, enabled: bool, on_board: bool, scope: &str) -> bool {
     let mut shown = false;
     form::section(ui, "Report", |ui| {
         if edit.changed() && edit.current().is_some() {
@@ -636,10 +637,14 @@ fn report_section(ui: &mut egui::Ui, edit: &mut Edit, enabled: bool, scope: &str
                 if crate::route_fault::located(edit.member_report(&member)) {
                     // Showing it closes the window, which would drop an unsaved draft.
                     let show = ui
-                        .horizontal(|ui| controls::named_button(ui, !edit.changed(), "Show on board", format!("{scope}:show_fault")))
+                        .horizontal(|ui| controls::named_button(ui, on_board && !edit.changed(), "Show on board", format!("{scope}:show_fault")))
                         .inner
                         .on_hover_text("Close this window and mark where the route cannot be measured")
-                        .on_disabled_hover_text("Apply or discard the changes first");
+                        .on_disabled_hover_text(if on_board {
+                            "Apply or discard the changes first"
+                        } else {
+                            "Open Matching groups from the board to mark the place"
+                        });
                     shown = show.clicked();
                 }
             }
@@ -769,6 +774,7 @@ impl PcbApp {
     pub(super) fn matching_groups_dialog(&mut self, ctx: &egui::Context, mut edit: Box<Edit>) {
         let Some(view) = self.views.view(edit.source.view()) else { return };
         let input = view.input(&self.session);
+        let on_board = view.workspace == crate::editor_view::Workspace::Board;
         let mut current =
             view.accepts(edit.source, &self.session) && self.session.project().is_some_and(|project| std::ptr::eq(project, edit.project.as_ref()));
         if !current
@@ -815,7 +821,7 @@ impl PcbApp {
                 columns(ui, to_top, |ui, part| match part {
                     Part::Groups => group_list(ui, &edit, enabled, dirty, &scope, &mut actions),
                     Part::Setup => group_form(ui, &mut edit, enabled, preparing, &scope, &mut actions),
-                    Part::Report => actions.show_fault |= report_section(ui, &mut edit, enabled, &scope),
+                    Part::Report => actions.show_fault |= report_section(ui, &mut edit, enabled, on_board, &scope),
                 });
             });
         });
