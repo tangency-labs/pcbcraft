@@ -55,10 +55,17 @@ impl Catalog {
     /// As [`Catalog::model_asset`], telling a mismatch from missing bytes: when no library
     /// supplies matching bytes but at least one holds bytes that differ, the error is
     /// [`ModelAssetError::Mismatch`]; otherwise it is [`ModelAssetError::Missing`].
+    ///
+    /// Any library may supply the bytes, but only the record's own is expected to. A refusal from
+    /// another library is left out of the error, which says instead when the record's own library
+    /// is absent or was loaded without model files.
     pub fn verified_model_asset(&self, record: &ModelRecord) -> Result<Arc<[u8]>, ModelAssetError> {
         let mut problems = Vec::new();
         let mut mismatch = false;
+        let mut loaded = false;
         for (_, source) in self.sources.iter().filter(|(id, _)| self.source_available(id)) {
+            let own = source.library() == record.library;
+            loaded |= own;
             let Some(ModelReader(read)) = &source.model_reader else { continue };
             match read(record) {
                 Ok(bytes)
@@ -70,10 +77,15 @@ impl Catalog {
                     mismatch = true;
                     problems.push(format!("{} has bytes that differ from the record", source.library()));
                 }
-                Err(error) => problems.push(format!("{}: {error}", source.library())),
+                Err(error) if own => problems.push(format!("{}: {error}", source.library())),
+                Err(_) => {}
             }
         }
-        let message = if problems.is_empty() { "no installed library folder holds them".into() } else { problems.join("; ") };
+        let message = match (problems.is_empty(), loaded) {
+            (false, _) => problems.join("; "),
+            (true, true) => format!("library {} is loaded without its 3D model files", record.library),
+            (true, false) => format!("library {} is not available", record.library),
+        };
         Err(if mismatch { ModelAssetError::Mismatch(message) } else { ModelAssetError::Missing(message) })
     }
 }
