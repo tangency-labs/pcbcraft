@@ -204,8 +204,23 @@ impl BoardView<'_> {
         self.fill_reporting(&mut |_| {})
     }
 
+    /// [`Self::fill_for_check`] using at most `workers` native threads on a cache miss
+    /// (`0` requests available cores, capped at 16; WebAssembly always runs single-threaded).
+    ///
+    /// # Errors
+    /// Returns why the fill failed, that pours were removed, or that the fill changed meanwhile.
+    pub fn fill_for_check_with_workers(self, workers: usize) -> Result<Arc<Fill>, String> {
+        self.fill_reporting_with_workers(workers, &mut |_| {})
+    }
+
     /// Use the same fill slot in a headless consumer that reports zone completion.
     pub(super) fn fill_reporting(self, report: &mut dyn FnMut(usize)) -> Result<Arc<Fill>, String> {
+        self.fill_reporting_with_workers(super::super::parallel::default_worker_count(), report)
+    }
+
+    /// Refuses suppressed pours and reuses a populated fill slot; the worker budget and progress
+    /// callback apply only on a cache miss. A result whose source changed meanwhile is refused.
+    fn fill_reporting_with_workers(self, workers: usize, report: &mut dyn FnMut(usize)) -> Result<Arc<Fill>, String> {
         let project = self.project();
         let (slot, authority, stamp) = {
             let mut cache = project.board_fill.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -218,7 +233,7 @@ impl BoardView<'_> {
         let result = match slot.get() {
             Some(result) => result.clone(),
             None => {
-                let calculated = compute_cancellable(self, None, report);
+                let calculated = compute_cancellable_with_workers(self, workers, None, report);
                 slot.get_or_init(|| calculated).clone()
             }
         };

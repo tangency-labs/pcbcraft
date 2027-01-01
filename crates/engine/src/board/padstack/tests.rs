@@ -878,3 +878,91 @@ fn board_local_windowed_paste_override_needs_board_format_67() {
     raised.insert(path, text.replacen(PAD_OVERRIDE_BOARD_FORMAT, WINDOWED_PASTE_BOARD_FORMAT, 1).into_bytes());
     assert!(decode_documents(&raised).unwrap_err().contains("format 67 requires one"));
 }
+
+/// A refused `properties` value names every missing property, the unreadable one or the broken
+/// geometry rule, and changes nothing (#2189).
+#[test]
+fn a_refused_pad_names_the_problem() {
+    use crate::{board::track::tests::view, persistence::encode_packed};
+    use serde_json::json;
+
+    let (mut session, id, _) = place_windowed(windowed_resistor());
+    let default = view(&session).pad_properties(&id, "1").unwrap().default.clone();
+    let mut pad = serde_json::to_value(&default).unwrap();
+    pad.as_object_mut().unwrap().remove("pad_stack");
+    pad.as_object_mut().unwrap().remove("corner_radius_nm");
+    pad["shape"] = json!("rectangle");
+    let revision = session.revision();
+    let saved = encode_packed(session.snapshot().unwrap()).unwrap();
+    let mut refusal = |properties: serde_json::Value| {
+        let params = json!({"footprint":id,"pad":"1","properties":properties,"expected_revision":revision});
+        match session.apply(SET_PAD_PROPERTIES, &params) {
+            Err(crate::CommandError::InvalidParams(message)) => message,
+            other => panic!("{other:?}"),
+        }
+    };
+    assert_eq!(
+        refusal(json!({"width_nm":700_000,"number":"1"})),
+        "`properties` must describe the complete pad; missing: center, height_nm, rotation, shape, copper"
+    );
+    assert_eq!(refusal(json!("pad")), "`properties` must be an object with the complete pad, or null to reset it");
+    let cases = [
+        (json!({"colour":"red"}), "pad: colour: unknown field"),
+        (json!({"shape":"star"}), "pad: shape: unknown variant `star`"),
+        (json!({"width_nm":"wide"}), "pad: width_nm: invalid type"),
+        (json!({"center":{"x_nm":0}}), "pad: center: missing field `y_nm`"),
+        (json!({"width_nm":0}), "from 1 to 100000000"),
+        (json!({"rotation":360}), "rotation from 0 to 359"),
+        (json!({"shape":"rounded_rectangle"}), "needs corner_radius_nm"),
+        (json!({"shape":"circle","width_nm":500_000,"height_nm":600_000}), "equal width_nm and height_nm"),
+        (json!({"corner_radius_nm":10_000}), "only a rounded_rectangle takes"),
+        (json!({"drill_nm":300_000}), "needs copper all_copper"),
+        (json!({"copper":"all_copper"}), "needs drill_nm or plated_slot"),
+        (json!({"copper":"all_copper","drill_nm":90_000_000}), "enclose the hole"),
+        (json!({"pad_stack":{}}), "pad_stack has an empty"),
+        (
+            json!({"pad_stack":{"mounting_mask":{"kind":"omitted"}},"machining":[{"kind":"counterbore","side":"mounting","diameter_nm":600_000,"depth_nm":100_000}]}),
+            "machining needs drill_nm",
+        ),
+    ];
+    for (change, expected) in cases {
+        let mut properties = pad.clone();
+        for (name, value) in change.as_object().unwrap() {
+            properties[name] = value.clone();
+        }
+        let message = refusal(properties);
+        assert!(message.starts_with("`properties` must describe a") && message.contains(expected), "{change}: {message}");
+    }
+    // These describe a valid pad, but not a replacement for this one.
+    let differing = [
+        ("number", json!({"number":"2"})),
+        ("center", json!({"center":{"x_nm":default.center.x_nm + 1,"y_nm":default.center.y_nm}})),
+        ("copper", json!({"copper":"all_copper","drill_nm":300_000})),
+    ];
+    for (name, change) in differing {
+        let mut properties = pad.clone();
+        for (name, value) in change.as_object().unwrap() {
+            properties[name] = value.clone();
+        }
+        assert_eq!(refusal(properties), format!("`properties` must keep the {name} of the pad in the footprint definition"));
+    }
+    assert_eq!(encode_packed(session.snapshot().unwrap()).unwrap(), saved);
+}
+
+/// Discovery names every pad property a client can send, and its example is a valid pad.
+#[test]
+fn the_properties_description_covers_every_pad_property() {
+    use serde_json::json;
+
+    let unknown = serde_json::from_value::<crate::board::definition::RectPad>(json!({"?":0})).unwrap_err().to_string();
+    let names: Vec<_> = unknown.split('`').skip(3).step_by(2).collect();
+    assert!(names.len() >= 15 && names.contains(&"pad_stack"), "{unknown}");
+    let command = crate::command(SET_PAD_PROPERTIES).unwrap().to_json();
+    let described = command["params"]["properties"]["properties"]["description"].as_str().unwrap();
+    for name in names {
+        assert!(described.contains(name), "{name} is not described");
+    }
+    assert!(described.contains("90 degrees is 90000"), "{described}");
+    let (_, example) = described.split_once("Example: ").unwrap();
+    assert_eq!(check_properties(&serde_json::from_str(example).unwrap()), Ok(()));
+}

@@ -166,18 +166,53 @@ impl BoardView<'_> {
     /// copper islands: K-1 edges for K unjoined islands, none once copper joins every terminal.
     /// Unplaced or unmapped terminals are reported separately, without phantom endpoints.
     pub fn ratsnest(self) -> Result<Ratsnest, String> {
+        self.ratsnest_with_workers(super::parallel::default_worker_count())
+    }
+
+    /// Resolve copper contacts and independent nets with at most `workers` native threads.
+    /// WebAssembly runs serially; output is always in accepted net order.
+    pub fn ratsnest_with_workers(self, workers: usize) -> Result<Ratsnest, String> {
         self.require_no_teardrops()?;
         if !self.has_accepted_connectivity() {
             return Err("board has no accepted connectivity".into());
         }
-        let copper = if self.ratsnest_uses_copper() { self.copper()? } else { super::track::Copper::default() };
-        self.ratsnest_with_copper(&copper)
+        let copper = if self.ratsnest_uses_copper() { self.copper_with_workers(workers)? } else { super::track::Copper::default() };
+        self.ratsnest_with_copper_and_workers(&copper, workers)
     }
 
     /// Reuse completed copper connectivity when checking the same immutable snapshot.
-    /// The non-cooperative build never yields; a pending poll is reported as an error, not a panic.
     pub(super) fn ratsnest_with_copper(self, copper: &super::track::Copper) -> Result<Ratsnest, String> {
-        let mut work = std::pin::pin!(self.build_ratsnest::<false>(copper, None));
+        self.poll_ratsnest(copper, None)
+    }
+
+    /// Falls back to serial when there is too little work; otherwise keeps board and baseline provenance and returns results and errors in net order.
+    pub(super) fn ratsnest_with_copper_and_workers(self, copper: &super::track::Copper, workers: usize) -> Result<Ratsnest, String> {
+        let count = self.project().board.baseline.as_ref().map_or(0, |base| base.nets.len());
+        let active = super::parallel::effective_workers(workers, count, 32);
+        if active <= 1 {
+            return self.ratsnest_with_copper(copper);
+        }
+        let nets: Vec<_> = (0..count).collect();
+        // A jumper-bearing chunk can scan the full baseline to rule out cross-net groups.
+        // Keep that cost to at most one scan per chunk and at most `active` chunks in total.
+        let chunk = count.div_ceil(active);
+        let partials = super::parallel::map_chunks(active, count, chunk, |start, end| self.poll_ratsnest(copper, Some(&nets[start..end])));
+        let mut chunks = partials.into_iter();
+        // Seed the aggregate from a validated chunk so board and baseline provenance stay intact.
+        let Some(first) = chunks.next() else { return self.ratsnest_with_copper(copper) };
+        let mut result = first?;
+        for chunk in chunks {
+            let chunk = chunk?;
+            result.lines.extend(chunk.lines);
+            result.missing.extend(chunk.missing);
+            result.terminal_count += chunk.terminal_count;
+        }
+        Ok(result)
+    }
+
+    /// The non-cooperative build never yields; a pending poll is reported as an error, not a panic.
+    fn poll_ratsnest(self, copper: &super::track::Copper, nets: Option<&[usize]>) -> Result<Ratsnest, String> {
+        let mut work = std::pin::pin!(self.build_ratsnest::<false>(copper, nets));
         match work.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
             Poll::Ready(result) => result,
             Poll::Pending => Err("ratsnest computation unexpectedly suspended".into()),

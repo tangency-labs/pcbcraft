@@ -161,6 +161,44 @@ class OutputRecipeSchemaTests(unittest.TestCase):
             with self.subTest(rejected=params):
                 self.assertFalse(self.export_validator.is_valid(params))
 
+    def test_published_export_fabrication_schema_excludes_recipe_with_neutral_net_names(self):
+        """Published `pcb.export_fabrication` rejects recipe + neutral_net_names=true while keeping false and inline valid."""
+        board = "01234567-89ab-4cde-8fab-0123456789ab"
+        recipe_id = "11111111-1111-4111-8111-111111111111"
+        configuration = {
+            "name": "Prototype",
+            "board": board,
+            "units": "mm",
+            "file_stem": "prototype",
+            "gerber_layers": [],
+            "drill": True,
+        }
+        accepted = [
+            {"neutral_net_names": False},
+            {"neutral_net_names": True},
+            {"board": board, "neutral_net_names": True},
+            {"configuration": None, "neutral_net_names": True},
+            {"configuration": configuration, "neutral_net_names": True},
+            {"configuration": configuration, "neutral_net_names": False},
+            {"recipe": recipe_id, "neutral_net_names": False},
+            {"recipe": recipe_id, "configuration": None, "neutral_net_names": False},
+        ]
+        rejected = [
+            {"recipe": recipe_id, "neutral_net_names": True},
+            {"board": board, "recipe": recipe_id, "neutral_net_names": True},
+            {"recipe": recipe_id, "configuration": None, "neutral_net_names": True},
+            {"recipe": recipe_id, "configuration": configuration, "neutral_net_names": False},
+            {"recipe": recipe_id, "configuration": configuration, "neutral_net_names": True},
+            {"neutral_net_names": None},
+            {"neutral_net_names": "true"},
+        ]
+        for params in accepted:
+            with self.subTest(accepted=params):
+                self.assertTrue(self.export_validator.is_valid(params))
+        for params in rejected:
+            with self.subTest(rejected=params):
+                self.assertFalse(self.export_validator.is_valid(params))
+
     def test_published_placement_columns_schema_matches_runtime_cases(self):
         """Published `placement_columns` in recipes and `pcb.export_assembly` accepts JLC layouts and rejects bad shapes."""
         jlc = [

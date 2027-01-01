@@ -1069,6 +1069,17 @@ impl Headless {
         self.session.model_catalog()
     }
 
+    /// Install a library the host has read, such as a folder with its 3D model files, as source
+    /// `id`. This is host setup, so it works in every scope and changes no project. It is refused
+    /// for the same reasons as `library.load_source`.
+    pub fn install_library_source(
+        &mut self,
+        id: &str,
+        source: std::sync::Arc<pcbcraft_engine::library::sources::NativeSource>,
+    ) -> Result<(), CommandError> {
+        self.session.install_library_source(id, source)
+    }
+
     /// Offer `file.save_as` through the host's storage writer. Discovery then lists it; an
     /// edit-scope session runs it and a read-only one refuses it with `out_of_scope`. Without
     /// this, `file.save_as` is refused like every other window command.
@@ -1414,7 +1425,7 @@ impl Headless {
 /// Run an operation against the supplied session. Its owner controls execution policy.
 /// Window commands and editor inspection fail with a reason instead of silently succeeding,
 /// because a bare session has no window to act on. Clipboard/export queries, provisional
-/// property, annotation and pair previews, relation commands, connection unroute and the KiCad
+/// property, annotation and pair previews, relation commands, unroute commands and the KiCad
 /// import's report retain their result data even when project inspection is suppressed.
 pub(crate) fn call_session(session: &mut Session, method: &str, params: &Value) -> Result<Value, Failure> {
     serve_session(session, method, params, COMMAND_API_VERSION)
@@ -1475,6 +1486,7 @@ fn should_execute_without_inspection(id: &str, params: &Value) -> bool {
                 | pcbcraft_engine::board::preroute::PREROUTE_CHECK
                 | pcbcraft_engine::board::replication::MATCH_BLOCK_TARGETS
                 | pcbcraft_engine::board::power::TRACK_CAPACITY
+                | pcbcraft_engine::board::power::CURRENT_NECKS
                 | pcbcraft_engine::board::region::INSPECT_REGION
                 | pcbcraft_engine::board::matching_objects::FIND_MATCHING
                 | pcbcraft_engine::board::power::VOLTAGE_DROP
@@ -1491,6 +1503,7 @@ fn should_execute_without_inspection(id: &str, params: &Value) -> bool {
                 | pcbcraft_engine::board::route::PLAN_ROUTE
                 | pcbcraft_engine::board::route_quality::ROUTE_QUALITY
                 | pcbcraft_engine::UNROUTE_CONNECTION
+                | pcbcraft_engine::UNROUTE_PART
                 | pcbcraft_engine::ESCAPE_PADS
                 | pcbcraft_engine::FANOUT_PADS
                 | pcbcraft_engine::STITCH_ZONES
