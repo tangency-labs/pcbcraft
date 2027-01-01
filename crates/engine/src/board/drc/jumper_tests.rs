@@ -58,6 +58,13 @@ fn two_pad_footprint(id: &str, pitch_nm: i64, jumpered: bool) -> Value {
     footprint_def("jumper-fixture", id, &[("1", -half, 0), ("2", half, 0)], groups)
 }
 
+/// One outlined board whose internal jumper joins distinct intended nets for the schema inventory.
+pub(super) fn report_board() -> Session {
+    let mut s = fixture(&two_pad_footprint("jumper-2", 5_000_000, true), &[["GND_A", "GND_B"]], true, true);
+    super::tests::outline(&mut s);
+    s
+}
+
 /// Use shared commands to place copies of one two-pad footprint, each with the given pin nets.
 fn fixture(footprint: &Value, names: &[[&str; 2]], setup: bool, accept: bool) -> Session {
     fixture_with_layers(footprint, names, setup.then_some(2), accept)
@@ -238,6 +245,7 @@ fn jumper_waiver_is_bound_to_the_reported_conflict() {
     super::tests::outline(&mut s);
     let board = view(&s).target.board;
     let before = s.check_design(&json!({})).unwrap();
+    super::finding_tests::validate_report(&before);
     let original = findings(&before)[0];
     let plain = encode_documents(s.snapshot().unwrap()).unwrap();
     let path = crate::persistence::test_board_path(&plain);
@@ -250,6 +258,7 @@ fn jumper_waiver_is_bound_to_the_reported_conflict() {
     assert!(waive(&mut s, &missing).is_err());
     waive(&mut s, original).unwrap();
     let accepted = s.check_design(&json!({})).unwrap();
+    super::finding_tests::validate_report(&accepted);
     assert_eq!(accepted["waived"][0]["finding"], *original);
     assert!(view(&s).etched_footprint_copper().is_err());
     let saved = encode_documents(s.snapshot().unwrap()).unwrap();
@@ -271,6 +280,7 @@ fn jumper_waiver_is_bound_to_the_reported_conflict() {
     let unbound = encode_documents(Arc::new(legacy)).unwrap();
     reader.open_snapshot(decode_documents(&unbound).unwrap());
     let stale = reader.check_design(&json!({})).unwrap();
+    super::finding_tests::validate_report(&stale);
     assert_eq!(stale["counts"]["jumper_nets"], 1);
     assert_eq!(stale["stale_waivers"][0]["status"], "nets_changed");
 
@@ -283,6 +293,7 @@ fn jumper_waiver_is_bound_to_the_reported_conflict() {
         .unwrap();
         accept_update(&mut s);
         let report = s.check_design(&json!({})).unwrap();
+        super::finding_tests::validate_report(&report);
         if name == "GND" {
             assert_eq!(report["stale_waivers"][0]["status"], "resolved", "{report}");
             let stale = encode_documents(s.snapshot().unwrap()).unwrap();
@@ -339,6 +350,17 @@ fn jumper_waiver_and_blind_via_share_one_board_format() {
     assert_eq!(record["format"], "pcbcraft-board/100");
     assert_eq!(record["rules"]["format"], "pcbcraft-rules/2");
     assert_eq!(encode_documents(decode_documents(&combined).unwrap()).unwrap(), combined);
+
+    limited.apply(crate::SET_REMOVAL_LIMIT, &json!({"board":board,"limit":4,"expected_revision":limited.revision()})).unwrap();
+    let with_limit = encode_documents(limited.snapshot().unwrap()).unwrap();
+    let limit_record: Value = serde_json::from_slice(&with_limit[&path]).unwrap();
+    assert_eq!(limit_record["format"], "pcbcraft-board/102");
+    assert_eq!(limit_record["removal_limit"], 4);
+    assert_eq!(limit_record["vias"][0]["span"], span);
+    assert_eq!(limit_record["rules"]["format"], "pcbcraft-rules/2");
+    assert_eq!(encode_documents(decode_documents(&with_limit).unwrap()).unwrap(), with_limit);
+    limited.apply("edit.undo", &Value::Null).unwrap();
+    assert_eq!(encode_documents(limited.snapshot().unwrap()).unwrap(), combined);
 
     let id = &reopened["waived"][0]["waiver"];
     s.apply(waivers::REMOVE_WAIVER, &json!({"board":board,"waiver":id,"expected_revision":s.revision()})).unwrap();
@@ -887,7 +909,7 @@ fn jumper_cursor_resumes_equal_anchor_order_and_marks_stale_on_shift() {
     };
 
     let mut base = build(1);
-    let full = base.execute(CHECK_DESIGN, &json!({})).unwrap()["design_check"].clone();
+    let full = base.execute(CHECK_DESIGN, &json!({"kinds":[]})).unwrap()["design_check"].clone();
     let violations = full["violations"].as_array().unwrap();
     let first_jumper_idx = violations.iter().position(|v| v["kind"] == "jumper_nets").unwrap();
     let pair = &violations[first_jumper_idx..];
@@ -935,4 +957,51 @@ fn jumper_cursor_resumes_equal_anchor_order_and_marks_stale_on_shift() {
     let mut plain = fixture(&two_pad_footprint("plain-only", 5_000_000, false), &[["GND_A", "GND_B"]], true, false);
     let plain_report = plain.execute(CHECK_DESIGN, &json!({"after": cursor, "limit": 1})).unwrap()["design_check"].clone();
     assert_eq!(plain_report["stale"], json!(true));
+
+    // Filtered jumper paging emits the compact jumper cursor, continues across equal-anchor rows
+    // in both sync and resumable checks, and fails closed on ordinal shift while preserving
+    // overall board totals and failing status.
+    let filter_params = json!({"kinds": ["jumper_nets"], "nets": ["LOCAL_A"], "limit": 1});
+    let filtered_first = base.execute(CHECK_DESIGN, &filter_params).unwrap()["design_check"].clone();
+    assert_eq!(filtered_first["violations"], json!([pair[0]]));
+    assert_eq!(filtered_first["total"], json!(2));
+    assert_eq!(filtered_first["overall"], full["overall"]);
+    assert_eq!(filtered_first["overall"]["passed"], json!(false));
+    let filtered_cursor = filtered_first["next"].as_str().expect("filtered jumper page must return next cursor").to_owned();
+    let parsed_filtered = Cursor::parse(&filtered_cursor).unwrap();
+    assert!(!parsed_filtered.compact(), "jumper_nets must use specialized compact tag, not oversized @finding replay");
+    assert_eq!(parsed_filtered.0.3.len(), 1);
+
+    let filtered_next_params = json!({
+        "kinds": ["jumper_nets"],
+        "nets": ["LOCAL_A"],
+        "after": filtered_cursor,
+        "limit": 1,
+        "fingerprint": filtered_first["fingerprint"]
+    });
+    let filtered_second = base.execute(CHECK_DESIGN, &filtered_next_params).unwrap()["design_check"].clone();
+    assert_eq!(filtered_second["violations"], json!([pair[1]]));
+    assert_eq!(filtered_second["offset"], json!(1));
+    assert_eq!(filtered_second["total"], json!(2));
+    assert_eq!(filtered_second["overall"], full["overall"]);
+    assert_eq!(filtered_second["stale"], json!(false));
+    assert!(filtered_second["next"].is_null());
+
+    let mut filtered_job = base.design_check_job(&filtered_next_params).unwrap();
+    assert!((0..1_000).any(|_| filtered_job.step(1)));
+    assert_eq!(json!(filtered_job.take_report().unwrap()), filtered_second);
+
+    let shifted_params = json!({"kinds": ["jumper_nets"], "nets": ["LOCAL_A"], "after": filtered_cursor, "limit": 1});
+    let shifted_filtered = shifted.execute(CHECK_DESIGN, &shifted_params).unwrap()["design_check"].clone();
+    assert_eq!(shifted_filtered["fingerprint"], filtered_first["fingerprint"]);
+    assert_eq!(shifted_filtered["stale"], json!(true));
+    assert_eq!(shifted_filtered["overall"], full["overall"]);
+    assert_eq!(shifted_filtered["overall"]["passed"], json!(false));
+
+    let empty_params = json!({"kinds": ["jumper_nets"], "nets": ["NO_SUCH_NET"], "limit": 1});
+    let empty_filtered = base.execute(CHECK_DESIGN, &empty_params).unwrap()["design_check"].clone();
+    assert_eq!(empty_filtered["violations"], json!([]));
+    assert_eq!(empty_filtered["total"], json!(0));
+    assert_eq!(empty_filtered["overall"], full["overall"]);
+    assert_eq!(empty_filtered["overall"]["passed"], json!(false));
 }

@@ -225,6 +225,29 @@ fn stage_parts(session: &mut Session, count: u64, assign: bool) -> Vec<u64> {
         .collect()
 }
 
+/// Keep a deferred addition across two selective accepts, then introduce a new change.
+#[test]
+fn compare_outstanding_agrees_with_mixed_revision_update() {
+    let mut session = initialized();
+    let ids = stage_parts(&mut session, 5, true);
+    let first = plan(&mut session);
+    let choices = &first["change_choices"];
+    edit(&mut session, APPLY_UPDATE, json!({"plan_token":first["plan_token"],"exclude_changes":[choices[2]["id"],choices[4]["id"]]}));
+    edit(&mut session, PLACE_RESISTOR, json!({"x_nm":100_000_000,"y_nm":0}));
+    let second = plan(&mut session);
+    edit(&mut session, APPLY_UPDATE, json!({"plan_token":second["plan_token"],"exclude_changes":[second["change_choices"][0]["id"]]}));
+    edit(&mut session, PLACE_RESISTOR, json!({"x_nm":120_000_000,"y_nm":0}));
+    let expected = plan(&mut session);
+    let before = session.snapshot().unwrap();
+    let comparison = crate::board::diff::design::outstanding(&before, before.board_target().unwrap()).unwrap();
+    assert_eq!(json!(comparison.changes), expected["changes"]);
+    assert_eq!(comparison.changes.components.len(), 3);
+    assert_eq!(comparison.changes.components[0].component(), ids[2]);
+    assert_eq!(comparison.changes.blockers.len(), 2);
+    assert_eq!(session.board_update_report().unwrap(), expected);
+    assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
+}
+
 /// Leave one of five independent changes pending across save/reopen, with exactly one undo step.
 #[test]
 fn selective_apply_leaves_one_of_five_pending() {
@@ -1604,3 +1627,223 @@ fn complete_report_limit_is_enforced_without_retaining_payload() {
 
 mod annotation;
 mod eligibility;
+mod relink;
+
+/// Build an accepted board of the requested size using only project, schematic and PCB commands.
+fn removal_fixture(accepted_parts: u64, connected: bool) -> Session {
+    let mut session = super::super::tests::fixture();
+    stage_parts(&mut session, accepted_parts - 2, true);
+    if connected {
+        let symbols = &session.project().unwrap().symbols;
+        let (first, second) = (symbols[0].id(), symbols[1].id());
+        edit(&mut session, CONNECT_PINS, json!({"from":{"symbol":first,"terminal":"1"},"to":{"symbol":second,"terminal":"1"}}));
+    }
+    edit(&mut session, INITIALIZE_UPDATE_BASELINE, json!({}));
+    session
+}
+
+/// Delete schematic symbols, leaving their accepted board predecessors pending review.
+fn stage_removals(session: &mut Session, count: usize) {
+    let symbols: Vec<_> = session.project().unwrap().symbols.iter().take(count).map(|symbol| symbol.id()).collect();
+    assert_eq!(symbols.len(), count);
+    for symbol in symbols {
+        edit(session, DELETE_SYMBOL, json!({"symbol":symbol}));
+    }
+}
+
+/// Removing 30% is refused through both Apply modes without confirmation, with no
+/// authored mutation. The same plan can be explicitly confirmed and undone in one step.
+#[test]
+fn removal_safety_refuses_thirty_percent_without_confirmation() {
+    let mut session = removal_fixture(40, false);
+    stage_removals(&mut session, 12);
+    let saved = encode_documents(session.snapshot().unwrap()).unwrap();
+    session.open_snapshot(decode_documents(&saved).unwrap());
+    let report = plan(&mut session);
+    let parts = report["removal_safety"]["parts"].as_array().unwrap();
+    assert_eq!(report["removal_safety"]["limit"], 10);
+    let accepted = session.project().unwrap().board.baseline.as_ref().unwrap();
+    let removed: Vec<_> = accepted
+        .components
+        .iter()
+        .filter(|(id, _)| !session.project().unwrap().components.contains_key(id))
+        .map(|(id, part)| (format!("component-{id}"), part.reference.clone()))
+        .collect();
+    assert_eq!(removed.len(), 12);
+    assert_eq!(parts.len(), removed.len());
+    for (part, (id, reference)) in parts.iter().zip(removed) {
+        assert_eq!(part["part_id"], id);
+        assert_eq!(part["reference"], reference);
+    }
+    let token = &report["plan_token"];
+    let revision = session.revision();
+    let before = session.snapshot().unwrap();
+    for mut params in [json!({}), json!({"exclude_changes":[]}), json!({"confirm_removals":false})] {
+        params["plan_token"] = token.clone();
+        params["expected_revision"] = json!(revision);
+        let error = session.apply(APPLY_UPDATE, &params).unwrap_err();
+        assert!(error.to_string().contains("remove 12 of 40 accepted parts (limit 10)"), "{error}");
+        assert_eq!(session.revision(), revision);
+        assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
+        assert_eq!(session.board_update_report().unwrap(), report);
+    }
+    edit(&mut session, APPLY_UPDATE, json!({"plan_token":token,"confirm_removals":true}));
+    assert_eq!(session.revision(), revision + 1);
+    let accepted = session.snapshot().unwrap();
+    assert_eq!(accepted.board.baseline.as_ref().unwrap().components.len(), 28);
+    assert!(accepted.board.footprints().is_empty());
+    assert!(session.cached_board_update().is_none());
+    let updated = encode_documents(accepted).unwrap();
+    assert_eq!(encode_documents(decode_documents(&updated).unwrap()).unwrap(), updated);
+    session.apply("edit.undo", &json!({})).unwrap();
+    assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), saved);
+}
+
+/// Both parameter validation and execution accept integer-valued JSON floats, not truncation or saturation.
+#[test]
+fn removal_limit_accepts_only_whole_numbers_in_range() {
+    let mut session = initialized();
+    for limit in [0, 11, u32::MAX, 10] {
+        edit(&mut session, crate::SET_REMOVAL_LIMIT, json!({"limit":f64::from(limit)}));
+        assert_eq!(plan(&mut session)["removal_safety"]["limit"], limit);
+    }
+    assert_eq!(session.project().unwrap().board.removal_limit, None);
+    let revision = session.revision();
+    for limit in [json!(-1.0), json!(11.5), json!(4294967296.0), json!(4294967296_u64), json!("11"), Value::Null] {
+        let result = session.apply(crate::SET_REMOVAL_LIMIT, &json!({"limit":limit,"expected_revision":revision}));
+        assert!(matches!(result, Err(CommandError::InvalidParams(_))), "limit: {limit}");
+        assert_eq!(session.revision(), revision);
+    }
+}
+
+/// The fixed limit survives reopening, while undo and reset recover the original bytes.
+#[test]
+fn removal_limit_round_trip_and_inclusive_boundary() {
+    let mut session = removal_fixture(44, false);
+    stage_removals(&mut session, 11);
+    let original = encode_documents(session.snapshot().unwrap()).unwrap();
+    assert_eq!(plan(&mut session)["removal_safety"]["limit"], 10);
+    edit(&mut session, crate::SET_REMOVAL_LIMIT, json!({"limit":11}));
+    let saved = encode_documents(session.snapshot().unwrap()).unwrap();
+    assert_ne!(original, saved);
+    session.apply("edit.undo", &json!({})).unwrap();
+    assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), original);
+    session.open_snapshot(decode_documents(&saved).unwrap());
+    assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), saved);
+    let report = plan(&mut session);
+    assert_eq!(report["removal_safety"]["limit"], 11);
+    edit(&mut session, APPLY_UPDATE, json!({"plan_token":report["plan_token"]}));
+    session.apply("edit.undo", &json!({})).unwrap();
+    edit(&mut session, crate::SET_REMOVAL_LIMIT, json!({"limit":10}));
+    assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), original);
+}
+
+/// Preview and Apply exclusions compose, and the reported list is precisely the reviewed subset.
+#[test]
+fn removal_safety_applies_only_the_retained_parts() {
+    let mut session = removal_fixture(6, false);
+    stage_removals(&mut session, 4);
+    edit(&mut session, crate::SET_REMOVAL_LIMIT, json!({"limit":2}));
+    let full = plan(&mut session);
+    let parts = full["removal_safety"]["parts"].as_array().unwrap();
+    assert_eq!(parts.len(), 4);
+    edit(&mut session, PREVIEW_UPDATE, json!({"exclude_changes":[parts[0]["choice"]]}));
+    let report = session.board_update_report().unwrap();
+    assert_eq!(report["removal_safety"]["parts"], json!(&parts[1..]));
+    let token = &report["plan_token"];
+    let error = session.apply(APPLY_UPDATE, &json!({"plan_token":token,"expected_revision":session.revision()})).unwrap_err();
+    assert!(error.to_string().contains("remove 3 of 6"), "{error}");
+    edit(&mut session, APPLY_UPDATE, json!({"plan_token":token,"exclude_changes":[parts[1]["choice"]]}));
+    let residual = plan(&mut session);
+    let pending = residual["removal_safety"]["parts"].as_array().unwrap();
+    assert_eq!(pending.len(), 2);
+    for (remaining, deferred) in pending.iter().zip(parts) {
+        assert_eq!(remaining["part_id"], deferred["part_id"]);
+    }
+}
+
+/// Count parts, not checkboxes. Deferring a shared choice omits both connected removals.
+#[test]
+fn removal_safety_counts_each_part_in_a_selected_group() {
+    let mut session = removal_fixture(20, true);
+    stage_removals(&mut session, 11);
+    let report = plan(&mut session);
+    let choices = &report["change_choices"];
+    let group = &choices[0]["id"];
+    assert_eq!(*group, choices[1]["id"]);
+    let revision = session.revision();
+    let error =
+        session.apply(APPLY_UPDATE, &json!({"plan_token":report["plan_token"],"exclude_changes":[],"expected_revision":revision})).unwrap_err();
+    assert!(error.to_string().contains("remove 11 of 20 accepted parts (limit 10)"), "{error}");
+    edit(&mut session, APPLY_UPDATE, json!({"plan_token":report["plan_token"],"exclude_changes":[group]}));
+    let residual = plan(&mut session);
+    assert_eq!(residual["removal_safety"]["parts"].as_array().unwrap().len(), 2);
+    assert_eq!(session.project().unwrap().board.footprints().len(), 2);
+}
+
+/// Editing the removal limit changes no copper, so boards with arcs or teardrops accept it,
+/// preserve that geometry across save/reopen, and undo cleanly back to the original bytes.
+#[test]
+fn removal_limit_can_be_edited_on_boards_with_arcs_and_teardrops() {
+    use crate::board::{arc, setup, teardrop};
+    use crate::{ADD_DRAWING, ADD_TRACKS, ADD_VIA, schematic::Point};
+
+    for arc in [true, false] {
+        let mut s = initialized();
+        edit(&mut s, crate::INITIALIZE_BOARD_SETUP, json!({"copper_layers":2,"resolve_existing_footprints":true}));
+        let board = s.project().unwrap().board_target().unwrap().board;
+        let layer = s.project().unwrap().board_setup().unwrap().copper_stack().next().unwrap().layer;
+        if arc {
+            let track = arc::ArcTrack {
+                id: Uuid::from_u128(0xa11c),
+                layer,
+                width_nm: 250_000,
+                center: Point { x_nm: 0, y_nm: 0 },
+                start: Point { x_nm: 5_000_000, y_nm: 0 },
+                end: Point { x_nm: 0, y_nm: 5_000_000 },
+                direction: arc::Direction::Clockwise,
+            };
+            edit(&mut s, arc::SET_ARCS, json!({"board":board,"arcs":[track]}));
+            assert_eq!(s.project().unwrap().board.arcs.len(), 1);
+        } else {
+            let outline = s.project().unwrap().board_setup().unwrap().layers().iter().find(|l| l.purpose == setup::LayerPurpose::Outline).unwrap().id;
+            let raw = [(-5_000_000, -5_000_000), (5_000_000, -5_000_000), (5_000_000, 5_000_000), (-5_000_000, 5_000_000)];
+            let corners = raw.map(|(x_nm, y_nm)| Point { x_nm, y_nm });
+            edit(&mut s, ADD_DRAWING, json!({"board":board,"layer":outline,"points":corners,"closed":true,"stroke_nm":10_000}));
+            let via_at = Point { x_nm: 0, y_nm: 0 };
+            let end = Point { x_nm: 600_000, y_nm: 0 };
+            edit(&mut s, ADD_VIA, json!({"board":board,"at":via_at,"via_diameter_nm":500_000,"via_drill_nm":300_000}));
+            edit(&mut s, ADD_TRACKS, json!({"board":board,"layer":layer,"width_nm":100_000,"points":[via_at,end]}));
+            let physical = s.project().unwrap().boards().next().unwrap();
+            let record = teardrop::Record {
+                id: Uuid::from_u128(0xd20f),
+                via: physical.vias()[0].id,
+                track: physical.tracks()[0].id,
+                parameters: teardrop::Parameters { length: teardrop::Length::Percent(20), max_length_nm: None, width_pct: 80, max_width_nm: None },
+            };
+            edit(&mut s, teardrop::EDIT_TEARDROPS, json!({"board":board,"edits":{"add":[record],"remove":[]}}));
+            assert_eq!(s.project().unwrap().board.teardrops, vec![record]);
+        }
+
+        let before = encode_documents(s.snapshot().unwrap()).unwrap();
+        edit(&mut s, crate::SET_REMOVAL_LIMIT, json!({"board":board,"limit":4}));
+        assert_eq!(s.project().unwrap().board.removal_limit, Some(4), "arc {arc}");
+        if arc {
+            assert_eq!(s.project().unwrap().board.arcs.len(), 1);
+        } else {
+            assert_eq!(s.project().unwrap().board.teardrops.len(), 1);
+        }
+        let saved = encode_documents(s.snapshot().unwrap()).unwrap();
+        let reopened = decode_documents(&saved).unwrap();
+        assert_eq!(reopened.board.removal_limit, Some(4), "arc {arc}");
+        if arc {
+            assert_eq!(reopened.board.arcs.len(), 1);
+        } else {
+            assert_eq!(reopened.board.teardrops.len(), 1);
+        }
+        assert_eq!(encode_documents(reopened).unwrap(), saved, "arc {arc}");
+
+        s.apply("edit.undo", &json!({})).unwrap();
+        assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), before, "arc {arc}");
+    }
+}

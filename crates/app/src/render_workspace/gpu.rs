@@ -21,7 +21,11 @@ use solidcore_record::Vec3;
 use solidcraft_viewport::vec::Bounds;
 use solidcraft_viewport_gpu::view::{GpuScene, Palette, PaletteIndex};
 
-pub(super) use crate::native_viewport::{Pipeline, paint, pipeline};
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) use crate::native_viewport::pipeline;
+#[cfg(target_arch = "wasm32")]
+pub(super) use crate::native_viewport::try_pipeline;
+pub(super) use crate::native_viewport::{Pipeline, paint};
 
 /// Pack the shared board surface triangles into SolidCraft's shaded viewport buffers.
 fn scene(
@@ -88,6 +92,14 @@ struct PackedPours {
 impl PreviewCache {
     /// Resolve the substrate once for this snapshot, including its drill openings.
     pub(super) fn new(project: &Arc<Project>, board: BoardView<'_>, revision: u64) -> Result<Self, String> {
+        let cache = Self::without_mesh_cache(project, board, revision)?;
+        #[cfg(not(target_arch = "wasm32"))]
+        let cache = Self { meshes: super::components::MeshCache::open(), ..cache };
+        Ok(cache)
+    }
+
+    /// Build the preview without opening or pruning the user's STEP cache.
+    pub(super) fn without_mesh_cache(project: &Arc<Project>, board: BoardView<'_>, revision: u64) -> Result<Self, String> {
         let (stock, thickness) = display_board(board, super::copper::CHORD_NM).map_err(|error| error.to_string())?;
         Ok(Self {
             project: Arc::downgrade(project),
@@ -98,7 +110,7 @@ impl PreviewCache {
             #[cfg(not(target_arch = "wasm32"))]
             openings: Arc::new(super::pick::Openings::new(board)),
             #[cfg(not(target_arch = "wasm32"))]
-            meshes: super::components::MeshCache::open(),
+            meshes: None,
             #[cfg(not(target_arch = "wasm32"))]
             bodies: None,
             slots: Slots::new(),

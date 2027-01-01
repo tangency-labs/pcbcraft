@@ -82,10 +82,18 @@ reader needs no installed font for this text. Pages with the same glyph-code
 assignment reuse a subset. Characters the face cannot draw appear as `?` while
 retaining their original search text.
 
+A title-block value too wide for its cell in this face, such as a long sheet
+name, prints smaller, down to 60 % of the template's size (at least 1 mm). Past
+that it is cut short and ends with `…`. A value on several lines is measured
+by its widest line, and only the lines too wide are cut. A shortened value
+still searches and copies as the whole value. A cell ends at the next ruled
+line or the next text on its row. Zone markers keep their size.
+
 ## Fitted parts and variants
 
-A part that the printed build does not fit is crossed out, and a note in the
-lower left corner of its sheet says what the cross means. In Base these are the
+A part that the printed build does not fit prints in a lighter ink, is crossed
+out, and carries a **DNP** tag after its reference, so it still reads in grayscale.
+A note in the lower left corner of its sheet says what the cross means. In Base these are the
 parts with **Do not populate**. A variant prints the values and fields it
 overrides or takes from a substituted part, and its name stands on every page.
 References to a part, such as `${VALUE}` or `${R1:VALUE}`, show the printed

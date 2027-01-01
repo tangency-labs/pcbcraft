@@ -21,13 +21,15 @@
 pub mod board;
 mod buses;
 mod drawings;
+mod flag_stubs;
 pub mod hierarchy;
+mod net_classes;
 mod notes;
 pub mod project_settings;
 pub mod symbol_library;
-mod symbols;
+pub(crate) mod symbols;
 mod text_variables;
-mod wiring;
+pub(crate) mod wiring;
 
 #[cfg(test)]
 mod tests;
@@ -38,13 +40,18 @@ use crate::schematic::{MAX_CENTER_NM, SymbolPlacement, Terminal, TextAlign, Wire
 use crate::sheets::page::{Orientation, Page, Paper, SET_PAGE};
 use crate::{CommandError, PLACE_SYMBOL, PLACE_UNIT, Project, Session, SheetTarget};
 use pcbcraft_kicad::Point;
-use pcbcraft_kicad::schematic::{Justify, LabelKind, Mirror, PlacedSymbol, Schematic};
+use pcbcraft_kicad::schematic::{Alternate, Electrical, Justify, LabelKind, Mirror, Pin, PlacedSymbol, Schematic};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 /// Replace the open project with one imported from a KiCad schematic's text. Undoable.
 pub const IMPORT: &str = "project.import_kicad_schematic";
+
+/// Replace the open project with one imported from KiCad files that the host read: a project
+/// file with its companions, a root schematic with its child sheets, or a standalone board.
+/// Hosts offer it under this name, and recovery records use it. Undoable.
+pub const IMPORT_FILES: &str = "file.import_kicad";
 
 /// The largest schematic text accepted, in bytes. Smaller than the reader's own bound so that
 /// the escaped JSON parameter fits every transport's 16 MiB message limit.
@@ -304,6 +311,33 @@ fn at(p: Point) -> Value {
     json!({"x_nm": p.x_nm, "y_nm": p.y_nm})
 }
 
+impl Session {
+    /// Adopt a finished import of KiCad files as one undo step and return the new revision.
+    /// The host reads and converts the files; the session takes the project as the importer
+    /// built it, so it is the project the same importer gives the desktop and the command line.
+    /// When the open project is the same document, as after importing the same files before, the
+    /// adopted copy keeps the session's reserved ID watermark, so a later save cannot give a
+    /// retired ID out again; an unrelated project is adopted unchanged. Either way the snapshot
+    /// is marked as a project replacement, as the other imports mark theirs, so a host that
+    /// saves in place asks for Save As until Undo returns to the opened project.
+    /// A read-only session refuses with `out_of_scope` and keeps its project. Nothing else can
+    /// fail, so a host that could not read or convert the files never reaches this call and the
+    /// open project, its revision and its history stay as they were.
+    pub fn adopt_kicad_import(&mut self, imported: &Imported) -> Result<u64, CommandError> {
+        if self.scope() != crate::SessionScope::Edit {
+            return Err(CommandError::OutOfScope { command: IMPORT_FILES });
+        }
+        let highest = imported.project.highest_id();
+        self.adopt_change(Arc::clone(&imported.project), highest);
+        // After the publish, so Undo restores the flag the opened project had.
+        self.project_replaced = true;
+        self.erc = None;
+        // The paths stay out of recovery records; the adopted project carries the result.
+        self.report_committed(IMPORT_FILES, &json!({}));
+        Ok(self.revision())
+    }
+}
+
 /// Import `text` as a new project named `name`. Fails, with every reason found, when the file
 /// can't be read or imported exactly; nothing outside the returned value changes either way.
 /// New IDs are seeded by `name` and `text`, so the same input gives the same project.
@@ -321,15 +355,17 @@ pub fn import_with_settings(text: &str, name: &str, settings: Option<&Value>) ->
     let schematic =
         pcbcraft_kicad::read_schematic(text).map_err(|e| CommandError::InvalidParams(format!("The KiCad schematic can't be read: {e}")))?;
     text_variables::validate_source(&schematic, settings, true)?;
-    let (mut imported, _) = import_sheet(schematic, name, None, &[], &mut PlacementState::default(), &mut |_| {}).map_err(Blocked::into_error)?;
+    let (mut imported, nets) = import_sheet(schematic, name, None, &[], &mut PlacementState::default(), &mut |_| {}).map_err(Blocked::into_error)?;
     text_variables::finish(&mut imported, settings)?;
+    hierarchy::check_shared_pins(&nets, &imported.project).map_err(|refusals| refusals.into_error(SCHEMATIC_REFUSED, &imported.report))?;
     Ok(imported)
 }
 
 type SheetNets = BTreeSet<BTreeSet<hierarchy::Contact>>;
 
 /// Import one sheet: as a new project, or into `scope`'s project at its sheet when part of a
-/// hierarchy, returning the project and, in a hierarchy, the sheet's nets as KiCad joins them.
+/// hierarchy, returning the project and the sheet's nets as KiCad joins them. The caller still
+/// has to run [`hierarchy::check_shared_pins`] on those nets.
 ///
 /// Every reason the file can't be imported exactly is gathered before anything is built and
 /// returned together as [`Blocked::Refused`], with what the import had left out or changed by
@@ -443,6 +479,8 @@ fn import_sheet(
     // pin number is checked when they are recognized. A refused symbol has no pins, so the
     // power-flag reasons below are complete only when every placed symbol converted.
     let pins = LibraryPins::new(&schematic, converted.keys().copied().chain(flags.iter().map(|f| f.lib_symbol.as_str())));
+    let mut functions = ChosenFunctions::default();
+    refuse_hidden_power_functions(schematic.symbols.iter().chain(&flags), &pins, &mut functions, &mut refusals);
     refuse_name_clashes(&schematic, &converted, hierarchical, &mut refusals);
     check_values(&schematic, &converted, &mut refusals, &mut report);
     // One sheet is the whole schematic here (sub-sheets are refused above), so a net that stays
@@ -482,6 +520,20 @@ fn import_sheet(
             Vec::new()
         }
     };
+    // Over the wire cap the file is refused below, so the scan is skipped rather than run on it.
+    if !segments.is_empty() && segments.len() <= MAX_WIRE_PIECES {
+        // Only the authored wiring counts: the stubs of moved sheet pins are checked on their own,
+        // and a moved pin still meets its wiring where the file put it.
+        let authored = if moved.is_empty() {
+            segments.clone()
+        } else {
+            let wires = &schematic.wires[..schematic.wires.len().saturating_sub(moved.len())];
+            wiring::segments(&wires.iter().map(|w| w.points.clone()).collect::<Vec<_>>()).unwrap_or_default()
+        };
+        let mut ports = interface_pins.clone();
+        ports.extend(moved.iter().map(|pin| pin.from));
+        refuse_unjoined_contacts(&schematic, &authored, &converted, &pins, (&ports, &interface_labels), &mut refusals)?;
+    }
     if !flags.is_empty() && segments.len() <= MAX_WIRE_PIECES {
         let interfaces = hierarchical.then_some(FlagInterfaces { pins: &interface_pins, labels: &interface_labels });
         match flags_that_join(&schematic, &flags, &segments, &converted, &pins, interfaces.as_ref())? {
@@ -512,10 +564,38 @@ fn import_sheet(
         return Err(Blocked::Refused(refusals, report));
     }
 
+    // Without its flag, a wire that only led to one would dangle, and its label would name nothing.
+    let entry_ends = bus_plan.entry_wire_ends();
+    let pruned = if flags.is_empty() {
+        None
+    } else {
+        let mut held: BTreeSet<Point> = entry_ends.iter().chain(&interface_pins).copied().collect();
+        held.extend(interface_labels.iter().map(|(_, at)| *at));
+        held.extend(moved.iter().flat_map(|pin| [pin.from, pin.to]));
+        for symbol in &schematic.symbols {
+            held.extend(pins_of(symbol, &pins)?.into_iter().map(|(_, at)| at));
+        }
+        let mut ends = BTreeSet::new();
+        for flag in &flags {
+            ends.extend(pins_of(flag, &pins)?.into_iter().map(|(_, at)| at));
+        }
+        flag_stubs::prune(&schematic, &segments, &ends, &held, &interface_labels)
+    };
+    // The nets are checked against the sheet as read, so leaving out a stub can never change them.
+    let (source, source_segments) = (&schematic, &segments);
+    let (schematic, segments) = match &pruned {
+        Some(pruned) => {
+            report.add("wire stubs that only led to a power flag left out", pruned.stubs);
+            report.add("labels that only named a left-out power flag's wire left out", pruned.labels);
+            (&pruned.schematic, &pruned.segments)
+        }
+        None => (&schematic, &segments),
+    };
+
     let mut builder = Builder::new(name, &converted, scope)?;
-    let placed = builder.place(&schematic, &converted, &pins, &poses, placement, &mut report, progress)?;
-    hierarchy::check_stubs(&schematic, moved, &placed, &interface_pins, &interface_labels)?;
-    builder.wire(&schematic, &segments, &placed, &converted, &pins, &bus_plan.entry_wire_ends(), &mut report, progress)?;
+    let placed = builder.place(schematic, &converted, &pins, &poses, placement, &mut report, progress)?;
+    hierarchy::check_stubs(schematic, moved, &placed, &interface_pins, &interface_labels)?;
+    builder.wire(schematic, segments, &placed, &converted, &pins, &entry_ends, &mut report, progress)?;
     progress(Progress::CheckSchematic);
     let room = crate::sheet_text::MAX_TEXTS.saturating_sub(builder.project()?.texts().len());
     builder.notes(&notes::notes(&schematic.texts, &schematic.text_boxes, room, &mut report))?;
@@ -524,22 +604,23 @@ fn import_sheet(
     builder.buses(&bus_plan, &mut report)?;
     builder.page(schematic.paper.as_ref(), &mut report)?;
     let project = builder.session.snapshot().ok_or_else(|| CommandError::InvalidParams("the imported project is missing".into()))?;
+    let project = select_functions(project, schematic, &placed, &pins, &mut functions, &mut report);
     let groups = if hierarchical {
         let sheet = builder.project()?;
         // The expected nets come from the authored wiring, without the stubs of moved pins.
         let without_stubs;
         let authored = if moved.is_empty() {
-            &segments
+            source_segments
         } else {
-            let wires = &schematic.wires[..schematic.wires.len().saturating_sub(moved.len())];
+            let wires = &source.wires[..source.wires.len().saturating_sub(moved.len())];
             without_stubs = wiring::segments(&wires.iter().map(|w| w.points.clone()).collect::<Vec<_>>())
                 .map_err(|_| CommandError::InvalidParams("a source wire is diagonal".into()))?;
             &without_stubs
         };
-        hierarchy::source_nets(&schematic, authored, &placed, &converted, &sheet, &interface_labels, moved)?
+        hierarchy::source_nets(source, authored, &placed, &converted, &sheet, &interface_labels, moved)?
     } else {
-        check_nets(&schematic, &segments, &placed, &converted, &project)?;
-        BTreeSet::new()
+        check_nets(source, source_segments, &placed, &converted, &project)?;
+        hierarchy::source_nets(source, source_segments, &placed, &converted, &project, &[], &[])?
     };
     Ok((Imported { project, report }, groups))
 }
@@ -809,6 +890,125 @@ fn refuse_body_styles(schematic: &Schematic, refusals: &mut Refusals) {
             symbol.lib_symbol.chars().take(80).collect::<String>()
         ));
     }
+}
+
+/// Finds the alternate functions placed symbols choose. A pin's functions are indexed when first
+/// asked for, so a pin with many, placed many times, is read through once.
+#[derive(Default)]
+struct ChosenFunctions<'a>(BTreeMap<*const Pin, BTreeMap<&'a str, &'a Alternate>>);
+
+impl<'a> ChosenFunctions<'a> {
+    /// The alternate function `symbol` chooses for `pin`, which it draws. As KiCad 10 does, run as
+    /// a black box, a choice the pin doesn't declare, or its own name, keeps the pin's own function.
+    fn of(&mut self, symbol: &PlacedSymbol, pin: &'a Pin) -> Option<&'a Alternate> {
+        let name = symbol.alternates.get(&pin.number).filter(|name| **name != pin.name)?;
+        let declared = self.0.entry(std::ptr::from_ref(pin)).or_insert_with(|| pin.alternates.iter().map(|a| (a.name.as_str(), a)).collect());
+        declared.get(name.as_str()).copied()
+    }
+}
+
+/// Refuse every placed symbol that sets a hidden pin to a power input function. KiCad 10, run as
+/// a black box, then joins the pin to a net named after it without any wire, as it does for a pin
+/// that is a hidden power input itself, which conversion refuses. `placed` includes the power
+/// flags, which are otherwise left out.
+fn refuse_hidden_power_functions<'a, 's>(
+    placed: impl Iterator<Item = &'s PlacedSymbol>,
+    pins: &LibraryPins<'a>,
+    functions: &mut ChosenFunctions<'a>,
+    refusals: &mut Refusals,
+) {
+    for symbol in placed.filter(|symbol| symbol.body_style == 1 && !symbol.alternates.is_empty()) {
+        for pin in pins.of(symbol).filter(|pin| pin.hidden) {
+            if let Some(function) = functions.of(symbol, pin).filter(|function| function.electrical == Electrical::PowerIn) {
+                refusals.add(format!(
+                    "{} sets hidden pin {} to the power input function `{}`, which joins a net by the pin's name; PCBCraft doesn't do that",
+                    symbol.reference,
+                    pin.number,
+                    symbols::shown(&function.name)
+                ));
+            }
+        }
+    }
+}
+
+/// `project` with each part `placed` on this sheet set to the alternate pin functions its symbols
+/// choose. A function the native part doesn't hold under that name and type keeps the pin's own,
+/// and the report names it. A part has one function per pin, so where its units show a shared pin
+/// differently, the first placed unit's is kept. A no-connect mark on a pin takes the type of the
+/// function chosen for it, as if set after the choice.
+fn select_functions<'a>(
+    project: Arc<Project>,
+    schematic: &Schematic,
+    placed: &[Placed],
+    pins: &LibraryPins<'a>,
+    functions: &mut ChosenFunctions<'a>,
+    report: &mut Report,
+) -> Arc<Project> {
+    let mut chosen: BTreeMap<u64, BTreeMap<String, String>> = BTreeMap::new();
+    for place in placed {
+        let (Some(symbol), Some(part)) = (schematic.symbols.get(place.source), project.components.get(&place.component)) else { continue };
+        // The part's own definition, which another sheet's copy of the symbol may have given it.
+        let native: BTreeMap<&str, _> =
+            part.definition.pins().iter().filter(|pin| !pin.alternates.is_empty()).map(|pin| (pin.number.as_str(), pin)).collect();
+        if native.is_empty() && symbol.alternates.is_empty() {
+            continue;
+        }
+        // The pins an earlier placed unit of the part draws; later placements have higher ordinals.
+        let units = project.units.range((place.component, String::new())..).take_while(|((component, _), _)| *component == place.component);
+        let drawn: BTreeSet<&str> = units
+            .filter(|(_, symbol)| **symbol < place.symbol)
+            .filter_map(|((_, unit), _)| part.definition.unit(unit))
+            .flat_map(|unit| unit.pins().iter().map(|pin| pin.number.as_str()))
+            .collect();
+        for pin in pins.of(symbol) {
+            let held = native.get(pin.number.as_str());
+            let choice = functions.of(symbol, pin);
+            if held.is_none() && choice.is_none() {
+                continue;
+            }
+            let function = choice
+                .and_then(symbols::native_alternate)
+                .filter(|(name, kind)| held.and_then(|pin| pin.alternate(name)).is_some_and(|alternate| alternate.electrical_type.as_str() == *kind));
+            let function = function.map(|(name, _)| name);
+            if let (Some(choice), None) = (choice, &function) {
+                let name = symbols::shown(&choice.name);
+                report.note(&format!("alternate function `{name}` chosen for {} pin {} left out", part.reference(), pin.number));
+            }
+            if drawn.contains(pin.number.as_str()) {
+                let first = chosen.get(&place.component).and_then(|choices| choices.get(&pin.number)).map(String::as_str);
+                if first.or_else(|| project.pin_function(part, &pin.number)) != function.as_deref() {
+                    report.note(&format!("function of {} pin {} that differs between its units taken from the first", part.reference(), pin.number));
+                }
+                continue;
+            }
+            if let Some(function) = function {
+                chosen.entry(place.component).or_default().insert(pin.number.clone(), function);
+            }
+        }
+    }
+    if chosen.is_empty() {
+        return project;
+    }
+    let mut next = Project::clone(&project);
+    for (component, choices) in chosen {
+        let Some(part) = project.components.get(&component) else { continue };
+        let count = choices.len();
+        let selections = Arc::make_mut(&mut next.pin_functions);
+        let mut all = selections.owner(component).cloned().unwrap_or_default();
+        all.extend(choices);
+        if selections.replace(component, all).is_err() {
+            report.add(&format!("alternate functions chosen for pins of {} left out, past a project's 4,096", part.reference()), count);
+            continue;
+        }
+        let pins = part.definition.pins().iter().filter(|pin| part.no_connects.contains_key(&pin.number));
+        let marked: Vec<_> = pins.map(|pin| (pin.number.clone(), next.effective_pin(part, pin).1)).collect();
+        if !marked.is_empty()
+            && let Some(part) = Arc::make_mut(&mut next.components).get_mut(&component)
+        {
+            part.no_connects.extend(marked);
+        }
+    }
+    Arc::new(next)
 }
 
 /// How many jumper pin groups a refusal names.
@@ -1406,7 +1606,7 @@ fn newest<T>(items: &[T], ordinal: impl Fn(&T) -> u64, before: u64) -> Option<&T
 }
 
 /// The loader's message for one file, from `library.list_sources`.
-fn diagnostic(list: &Value, file: &str) -> Option<String> {
+pub(crate) fn diagnostic(list: &Value, file: &str) -> Option<String> {
     let mut found = None;
     let mut visit = |value: &Value| {
         if value.get("file").and_then(Value::as_str) == Some(file) {
@@ -1430,8 +1630,8 @@ fn diagnostic(list: &Value, file: &str) -> Option<String> {
 struct UnitPins<'a> {
     /// Whether the symbol has at most one numbered unit, which every placement then shows.
     single: bool,
-    common: Vec<(&'a str, Point)>,
-    units: BTreeMap<u32, Vec<(&'a str, Point)>>,
+    common: Vec<&'a Pin>,
+    units: BTreeMap<u32, Vec<&'a Pin>>,
 }
 
 /// The pins of the library symbols an import places, read once each and borrowed from the
@@ -1454,8 +1654,7 @@ impl<'a> LibraryPins<'a> {
             let index = *by_drawing.entry(Arc::as_ptr(&library.units)).or_insert_with(|| {
                 let mut table = UnitPins { single: true, common: Vec::new(), units: BTreeMap::new() };
                 for unit in library.units.iter().filter(|unit| unit.style <= 1) {
-                    let pins = unit.pins.iter().map(|pin| (pin.number.as_str(), pin.at));
-                    if unit.unit == 0 { table.common.extend(pins) } else { table.units.entry(unit.unit).or_default().extend(pins) }
+                    if unit.unit == 0 { table.common.extend(&unit.pins) } else { table.units.entry(unit.unit).or_default().extend(&unit.pins) }
                 }
                 table.single = table.units.len() <= 1;
                 tables.push(table);
@@ -1468,22 +1667,72 @@ impl<'a> LibraryPins<'a> {
 
     /// The pins `symbol` shows, in its library's frame: the common ones, then the placed unit's,
     /// or for a single-unit symbol that unit's whatever is placed. None for a symbol not read.
-    fn of(&self, symbol: &PlacedSymbol) -> impl Iterator<Item = &(&'a str, Point)> {
+    fn of(&self, symbol: &PlacedSymbol) -> impl Iterator<Item = &'a Pin> {
         let table = self.by_name.get(symbol.lib_symbol.as_str()).and_then(|&i| self.tables.get(i));
         table.into_iter().flat_map(move |table| {
             let own = if table.single { table.units.values().next() } else { table.units.get(&symbol.unit) };
-            table.common.iter().chain(own.into_iter().flatten())
+            table.common.iter().chain(own.into_iter().flatten()).copied()
         })
     }
+}
+
+/// Refuse every wire end and converted pin that lies on another wire's middle without a
+/// junction dot or label there. KiCad leaves it unconnected, but a native wire joins what
+/// lands on it, so the file can't be imported exactly. Each refusal names the point; a pin
+/// also names its part. Sheet pins and hierarchical labels join anywhere, like labels.
+///
+/// # Errors
+///
+/// Fails when a placed pin lies out of range.
+fn refuse_unjoined_contacts(
+    schematic: &Schematic,
+    segments: &[wiring::Segment],
+    converted: &BTreeMap<&str, symbols::Converted>,
+    pins: &LibraryPins,
+    (interface_pins, interface_labels): (&[Point], &[(String, Point)]),
+    refusals: &mut Refusals,
+) -> Result<(), CommandError> {
+    let mm = |p: Point| format!("({} mm, {} mm)", exact_mm(p.x_nm), exact_mm(p.y_nm));
+    let mut cuts: BTreeSet<Point> = schematic.junctions.iter().map(|m| m.at).collect();
+    cuts.extend(schematic.labels.iter().map(|label| label.at));
+    cuts.extend(interface_pins.iter().copied());
+    cuts.extend(interface_labels.iter().map(|(_, at)| *at));
+    let ends: BTreeSet<Point> = segments.iter().flat_map(|(a, b)| [*a, *b]).collect();
+    for at in wiring::unjoined_contacts(segments, &ends, &cuts) {
+        refusals.add(format!("a wire ends on another wire's middle at {} without a junction dot, which KiCad leaves unconnected", mm(at)));
+    }
+    // Positions first; pins are named only for the points that are refused.
+    let placed = || schematic.symbols.iter().filter(|symbol| converted.contains_key(symbol.lib_symbol.as_str()));
+    let mut wanted: BTreeSet<Point> = BTreeSet::new();
+    for symbol in placed() {
+        wanted.extend(pins_of(symbol, pins)?.into_iter().map(|(_, at)| at));
+    }
+    let unjoined: BTreeSet<Point> = wiring::unjoined_contacts(segments, &wanted, &cuts).into_iter().collect();
+    if unjoined.is_empty() {
+        return Ok(());
+    }
+    let mut named: BTreeMap<Point, Vec<String>> = BTreeMap::new();
+    for symbol in placed() {
+        for (number, at) in pins_of(symbol, pins)?.into_iter().filter(|(_, at)| unjoined.contains(at)) {
+            named.entry(at).or_default().push(format!("{} pin {number}", symbol.reference));
+        }
+    }
+    for (at, pins) in named {
+        for pin in pins {
+            refusals.add(format!("{pin} sits on a wire's middle at {} without a junction dot, which KiCad leaves unconnected", mm(at)));
+        }
+    }
+    Ok(())
 }
 
 /// A placed symbol's pins and where KiCad connects them, from its library symbol's normal body
 /// style: the common unit's pins and the placed unit's. Fails when a pin lies out of range.
 fn pins_of(symbol: &PlacedSymbol, pins: &LibraryPins) -> Result<Vec<(String, Point)>, CommandError> {
     pins.of(symbol)
-        .map(|(number, at)| {
-            let at = kicad_pin_position(symbol, *at).ok_or_else(|| CommandError::InvalidParams(format!("{} lies out of range", symbol.reference)))?;
-            Ok(((*number).to_owned(), at))
+        .map(|pin| {
+            let at =
+                kicad_pin_position(symbol, pin.at).ok_or_else(|| CommandError::InvalidParams(format!("{} lies out of range", symbol.reference)))?;
+            Ok((pin.number.clone(), at))
         })
         .collect()
 }

@@ -58,6 +58,8 @@ impl PcbApp {
 
     /// Render a captured create/rename form or deletion confirmation, keeping engine validation
     /// errors editable. Cancel is inert; stale forms close without changing project or history.
+    /// The name opens focused and selected, so typing replaces the suggestion or current name;
+    /// with an empty name OK is disabled and Enter submits nothing.
     pub(super) fn sheet_dialog(&mut self, ctx: &egui::Context, mut edit: Edit) {
         let deletion = edit.command == DELETE_SHEET;
         let scope = edit.scope();
@@ -73,23 +75,30 @@ impl PcbApp {
                 ui.label("This removes the sheet’s symbols, wires and connections to parent pins. For parts that lose their last placed symbol, footprints are removed now or, if already accepted, when you apply Update PCB. Child sheets become top-level sheets. You can undo the deletion.");
             } else {
                 let label = ui.label("Name");
-                let field = ui.add(egui::TextEdit::singleline(&mut edit.text).desired_width(f32::INFINITY)).labelled_by(label.id);
+                let field =
+                    ui.add(egui::TextEdit::singleline(&mut edit.text).desired_width(f32::INFINITY).hint_text("Sheet name")).labelled_by(label.id);
                 pcbcraft_chrome::automation::publish(ui, &field, format!("{scope}:name"));
                 if !edit.focused {
-                    field.request_focus();
+                    pcbcraft_chrome::controls::focus_and_select_all(ui, &field, &edit.text);
                     edit.focused = true;
                 }
                 submit = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                // A blocked Enter on an empty name keeps typing in the field.
+                if submit && edit.text.trim().is_empty() {
+                    field.request_focus();
+                }
             }
             if let Some(error) = &edit.error {
                 ui.label(shell::error(error.as_str()));
             }
             ui.horizontal(|ui| {
+                let named = deletion || !edit.text.trim().is_empty();
                 submit |=
-                    pcbcraft_chrome::controls::named_button(ui, true, if deletion { "Delete Sheet" } else { "OK" }, format!("{scope}:ok")).clicked();
+                    pcbcraft_chrome::controls::named_button(ui, named, if deletion { "Delete Sheet" } else { "OK" }, format!("{scope}:ok")).clicked();
                 cancel = pcbcraft_chrome::controls::named_button(ui, true, "Cancel", edit.dismiss_target()).clicked();
             });
         });
+        submit &= deletion || !edit.text.trim().is_empty();
         if submit {
             if !self.views.view(edit.source.view()).is_some_and(|view| view.control_input(&self.session) == Some(edit.source)) {
                 self.message = Some("View or project changed; reopen the sheet action to continue.".into());

@@ -328,3 +328,17 @@ fn inspection_reports_default_optional_fields_below_the_value() {
     assert_eq!(field["y_nm"].as_i64(), value["y_nm"].as_i64().map(|y| y + GRID_NM * 3 / 2));
     assert_eq!((&field["x_nm"], &field["vertical_align"]), (&value["x_nm"], &json!("top")));
 }
+
+/// Both commands that write component fields tell a client which keys the map takes (#2189).
+#[test]
+fn field_key_format_is_described_for_both_commands() {
+    let params = |id: &str| crate::command(id).unwrap().to_json()["params"]["properties"].clone();
+    let (symbol, part) = (params("schematic.set_symbol_fields"), params("part.set_fields"));
+    for fields in [&symbol["metadata"]["properties"]["fields"], &part["edits"]["items"]["properties"]["fields"]] {
+        let described = fields["description"].as_str().unwrap();
+        for (key, _) in STANDARD {
+            assert!(described.contains(key), "{key}: {described}");
+        }
+        assert!(described.contains("non-nil UUID in lowercase"), "{described}");
+    }
+}

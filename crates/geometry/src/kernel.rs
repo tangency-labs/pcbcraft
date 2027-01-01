@@ -42,11 +42,11 @@ pub(crate) fn cuboid(origin: [f64; 3], size: [f64; 3]) -> Result<KernelBody> {
     guard("cuboid", || solidcore_ops::make_box(origin, size).map(|b| KernelBody(b, Default::default())).map_err(|e| ops_error("cuboid", e)))
 }
 
-/// Extrude the resolved material regions after subtracting the union of round drill profiles
-/// in the same XY plane. Keep the circular boundaries analytic until tessellation.
+/// Extrude the resolved material regions after subtracting the union of the drill and slot
+/// profiles in the same XY plane, with overlapping openings joined first (see [`through`]).
+/// Keep the circular boundaries analytic until tessellation.
 pub(crate) fn substrate(regions: &[Region], drills: BTreeSet<RoundDrill>, slots: &[SlotDrill], thickness_nm: i64) -> Result<KernelBody> {
-    use solidcore_ops::{BooleanOp, prism};
-    use solidcore_record::{Loop2, Plane, Region2, Vec2};
+    use solidcore_record::{Loop2, Region2, Vec2};
 
     fn xy(BoardPoint([x, y]): BoardPoint) -> Vec2 {
         Vec2 { x: x as f64 / NM_PER_MM as f64, y: y as f64 / NM_PER_MM as f64 }
@@ -68,26 +68,23 @@ pub(crate) fn substrate(regions: &[Region], drills: BTreeSet<RoundDrill>, slots:
     guard("build board substrate", || {
         let regions: Vec<_> =
             regions.iter().map(|r| Region2 { outer: polygon(&r.outer, true), holes: r.holes.iter().map(|h| polygon(h, false)).collect() }).collect();
-        let mut drills: Vec<_> = drills
-            .into_iter()
-            .map(|d| Region2 { outer: Loop2::circle(xy(d.center), d.diameter_nm as f64 / (2.0 * NM_PER_MM as f64)), holes: Vec::new() })
-            .collect();
         let slots: BTreeSet<_> = slots.iter().copied().collect();
-        for slot in slots {
-            drills.extend(slot.profile()?.into_profiles());
-        }
-        let remaining = if drills.is_empty() {
-            regions
-        } else {
-            prism::planar_regions_boolean(&regions, &drills, BooleanOp::Subtract, prism::EXTRUDE_TOLERANCE)
-                .map_err(|e| ops_error("subtract board drills", e))?
-        };
-        if remaining.is_empty() {
-            return Err(GeometryError::new(ErrorCode::InvalidParams, "through drills remove all board material"));
-        }
-        prism::extrude_planar_regions(&Plane::XY, &remaining, 0.0, thickness_nm as f64 / NM_PER_MM as f64)
+        let openings =
+            drills.into_iter().map(through::Through::round).chain(slots.into_iter().map(through::Through::slot)).collect::<Result<Vec<_>>>()?;
+        through::cut(&regions, &openings, thickness_nm).map(|b| KernelBody(b, Default::default()))
+    })
+}
+
+/// Extrude planar material between two heights in millimetres, keeping its curves analytic.
+pub(crate) fn extrude(regions: &crate::planar::Regions, bottom: f64, top: f64) -> Result<KernelBody> {
+    use solidcore_ops::prism;
+    use solidcore_record::Plane;
+
+    let profiles = regions.clone().into_profiles();
+    guard("extrude planar material", || {
+        prism::extrude_planar_regions(&Plane::XY, &profiles, bottom, top)
             .map(|b| KernelBody(b, Default::default()))
-            .map_err(|e| ops_error("extrude board substrate", e))
+            .map_err(|e| ops_error("extrude planar material", e))
     })
 }
 
@@ -276,6 +273,8 @@ pub(crate) fn write_with<B, R>(
 /// What a file holds: its named bodies, their placements and the solid items refused.
 pub(crate) struct Read {
     pub(crate) bodies: Vec<(String, KernelBody)>,
+    /// Millimetres per file length unit of each body, in body order.
+    pub(crate) length_units: Vec<f64>,
     /// Each use of a body (index into `bodies`) with its matrix into the world frame, in
     /// millimetres.
     pub(crate) placements: Vec<(usize, [[f64; 4]; 4])>,
@@ -292,6 +291,7 @@ const BASE_EXPANSION_WORK: u64 = 10 * MAX_PLACEMENTS;
 /// bounding work amplification linearly in input size, including the pinned walk's link scans.
 const WORK_PER_ENTITY: u64 = 1_000;
 
+mod through;
 mod trims;
 
 /// The named bodies of a STEP text, where its product structure places them, and the solid items
@@ -346,9 +346,60 @@ pub(crate) fn read(text: &str, preview: bool) -> Result<Read> {
         }
         refused.sort_by_key(|r| r.entity);
         refused.dedup_by_key(|r| r.entity);
+        let length_units = length_units(&exchange, &body_of_item, bodies.len());
         let placements = placements(&exchange, structure, &body_of_item, bodies.len())?;
-        Ok(Read { bodies, placements, refused })
+        Ok(Read { bodies, length_units, placements, refused })
     })
+}
+
+/// The items and the context of a representation entity, by the rule the STEP reader uses to
+/// find a solid's units: a plain entity whose type ends in `REPRESENTATION`, or a complex one's
+/// `REPRESENTATION` record, else its first such record with three parameters. `None` for any
+/// other entity or one with no item list.
+fn representation(entity: &solidcore_step::p21::Entity) -> Option<(Vec<u64>, Option<u64>)> {
+    use solidcore_step::p21::Param;
+    let params = if entity.is_complex() {
+        let fallback = || entity.records.iter().find(|r| r.name.ends_with("REPRESENTATION") && r.params.len() >= 3).map(|r| r.params.as_slice());
+        entity.record("REPRESENTATION").or_else(fallback)?
+    } else if entity.name().ends_with("REPRESENTATION") {
+        entity.params()
+    } else {
+        return None;
+    };
+    let items = params.get(1)?.as_list()?.iter().filter_map(Param::as_ref_id).collect();
+    Some((items, params.get(2).and_then(Param::as_ref_id)))
+}
+
+/// Millimetres per file length unit of each read body, in body order, resolved as the reader
+/// resolved it when it scaled the body: an item takes the context of the first representation
+/// (in entity-number order) that lists it and names one, and a surface model's shells take the
+/// model's context. The factor comes from the reader's own unit resolution, so a body with no
+/// context or no usable length unit gives 1.0 (millimetres), as it was read.
+fn length_units(exchange: &solidcore_step::p21::Exchange, body_of_item: &BTreeMap<u64, usize>, count: usize) -> Vec<f64> {
+    let mut context_of: BTreeMap<u64, u64> = BTreeMap::new();
+    for entity in exchange.entities.values() {
+        if let Some((items, Some(context))) = representation(entity) {
+            for item in items {
+                context_of.entry(item).or_insert(context);
+            }
+        }
+    }
+    // Each item, then the pieces of each solid item, so a shared piece ends with the context
+    // the reader indexed for it.
+    let mut assigned: Vec<(u64, u64)> = context_of.iter().map(|(item, context)| (*item, *context)).collect();
+    for (&item, &context) in &context_of {
+        if exchange.get(item).is_some_and(|e| solidcore_step::topology::is_solid_item(e.name())) {
+            assigned.extend(solidcore_step::topology::items(exchange, item).into_iter().filter(|piece| *piece != item).map(|piece| (piece, context)));
+        }
+    }
+    let mut factors: BTreeMap<u64, f64> = BTreeMap::new();
+    let mut out = vec![solidcore_step::read::Units::default().len; count];
+    for (item, context) in assigned {
+        if let Some(slot) = body_of_item.get(&item).and_then(|body| out.get_mut(*body)) {
+            *slot = *factors.entry(context).or_insert_with(|| solidcore_step::units::context(exchange, context).units.len);
+        }
+    }
+    out
 }
 
 /// Every use of a read body in the world frame: the product structure's, then each body it does

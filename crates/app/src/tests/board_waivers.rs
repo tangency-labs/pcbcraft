@@ -42,6 +42,10 @@ fn a_finding_is_waived_with_a_reason_and_restored() {
     live_click(&mut h, &format!("board_drc:{view}:finding:{blocked}"));
     assert!(h.query_by_label("Waive…").is_none(), "a missing outline cannot be waived");
     live_click(&mut h, &format!("board_drc:{view}:finding:{index}"));
+    assert!(fully_visible(&h, "Waive…"), "clicking a finding keeps its Waive button in view");
+    let row = h.state().views.active.board.drc.report().unwrap().violations[index].message.clone();
+    let row = format!("Unconnected · {row}");
+    assert!(fully_visible(&h, &row), "the clicked finding stays in view beside its button");
     live_click(&mut h, &format!("board_drc:{view}:waive"));
     assert!(h.get_by_label("Waive").accesskit_node().is_disabled(), "a reason is required");
     live_click(&mut h, "dialog:waive_finding:cancel");
@@ -62,6 +66,7 @@ fn a_finding_is_waived_with_a_reason_and_restored() {
 
     let waiver = h.state().views.active.board.drc.report().unwrap().waived[0].waiver;
     live_click(&mut h, &format!("board_drc:{view}:waived:{waiver}"));
+    assert!(fully_visible(&h, "Remove waiver"), "clicking a waived finding keeps its Remove button in view");
     live_click(&mut h, &format!("board_drc:{view}:remove_waiver"));
     finish(&mut h);
     assert_eq!(counts(&h), (total, 0, 0));

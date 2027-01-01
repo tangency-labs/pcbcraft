@@ -75,7 +75,7 @@ impl PcbApp {
             let params = json!({"finding":draft.finding,"reason":draft.reason,"expected_revision":draft.revision});
             match self.run_project_command(WAIVE, &params, None) {
                 None => {
-                    self.run_erc_from(draft.source);
+                    self.run_erc_with(draft.source, draft.report.strict, draft.report.severities.lone_global_label);
                     return;
                 }
                 Some(error) => {

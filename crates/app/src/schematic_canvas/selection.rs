@@ -13,10 +13,12 @@ pub(crate) struct BoxDrag {
     pub button: PointerButton,
 }
 
-/// Pick enabled named-anchor ink, note lettering, the closest wire, symbol bodies or a drawing's
-/// line in that order. A broad symbol body box must not hide a wire that is visibly under the
-/// pointer, and a drawing never hides an electrical object drawn over or inside it.
-/// Disabled types are ignored before applying precedence.
+/// Pick enabled named-anchor ink, note lettering, the closest wire, symbol bodies, a
+/// hierarchical label, a sheet pin, a sheet symbol's body or title, or a drawing's line in that
+/// order. A broad symbol body box must not hide a wire that is visibly under the pointer, and a
+/// drawing never hides an electrical object drawn over or inside it. A sheet pin or
+/// hierarchical label over a sheet is that pin or label, not the sheet, as
+/// [`crate::hierarchy::hit`] decides. Disabled types are ignored before applying precedence.
 pub(super) fn at(
     ui: &egui::Ui,
     project: &Project,
@@ -43,6 +45,12 @@ pub(super) fn at(
         Selection::one_wire(wire)
     } else if let Some((symbol, _)) = filters.symbols.then(|| super::symbol_at(project, camera, canvas, point)).flatten() {
         Selection::one_symbol(symbol.id())
+    } else if let Some((kind, id, _)) = crate::hierarchy::hit(project, camera, ui.ctx(), canvas, point, filters) {
+        match kind {
+            crate::hierarchy::Kind::Sheet => Selection::one_sheet(id),
+            crate::hierarchy::Kind::Label => Selection::one_hierarchical_label(id),
+            crate::hierarchy::Kind::SheetPin => Selection::one_sheet_pin(id),
+        }
     } else if let Some(graphic) = filters.graphics.then(|| crate::sheet_graphics::at(project, camera, canvas, point)).flatten() {
         Selection::one_graphic(graphic.id)
     } else {
@@ -104,11 +112,12 @@ pub(super) fn excluded_in_box(ui: &egui::Ui, project: &Project, camera: &Camera,
     let hits = boxed(ui, project, camera, canvas, start, end, crate::selection_filters::Filters::ALL);
     [
         ("symbols", hits.symbols.is_empty()),
-        ("wires", hits.wires.is_empty()),
-        ("labels", hits.net_labels.is_empty()),
+        ("wires", hits.wires.is_empty() && hits.buses.is_empty() && hits.bus_entries.is_empty()),
+        ("labels", hits.net_labels.is_empty() && hits.hierarchical_labels.is_empty()),
         ("no_connects", hits.no_connects.is_empty()),
         ("text", hits.texts.is_empty()),
         ("graphics", hits.graphics.is_empty()),
+        ("sheets", hits.sheets.is_empty() && hits.sheet_pins.is_empty()),
     ]
     .into_iter()
     .filter_map(|(key, empty)| (!empty).then_some(key))
@@ -118,7 +127,12 @@ pub(super) fn excluded_in_box(ui: &egui::Ui, project: &Project, camera: &Camera,
 /// Window selection contains whole symbol bodies and complete wire paths; crossing selection
 /// touches bodies or actual orthogonal segments, never merely a wire's overall bounding box.
 /// Named-net anchors, including power/ground symbols, use their painted glyph/text bounds.
-/// Drawings are contained by their whole outline and crossed by any of its segments.
+/// Drawings, buses and bus entries are contained by all their points and crossed by any of
+/// their segments; buses and entries follow the Wires filter. A sheet symbol is contained by its
+/// whole outline and crossed by any part of it; its title and pins come along with it.
+/// Hierarchical labels use their painted marker and name, under the Labels filter. A sheet pin
+/// uses its stub and name, under the Sheets filter, and is listed only when its sheet symbol is
+/// not: a box that takes the sheet takes its pins with it.
 /// Disabled categories are excluded from both containment and crossing selection.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn boxed(
@@ -164,6 +178,24 @@ pub(super) fn boxed(
             hits.wires.insert(wire.id());
         }
     }
+    let polyline = |points: &[Pos2]| {
+        if crossing {
+            points.windows(2).any(|pair| segment_intersects(window, pair[0], pair[1]))
+        } else {
+            !points.is_empty() && points.iter().all(|point| window.contains(*point))
+        }
+    };
+    for bus in project.buses().iter().filter(|_| filters.wires) {
+        let points: Vec<_> = bus.points.iter().map(|&point| camera.screen(point, canvas)).collect();
+        if polyline(&points) {
+            hits.buses.insert(bus.object_id());
+        }
+    }
+    for entry in project.bus_entries().iter().filter(|_| filters.wires) {
+        if polyline(&[camera.screen(entry.at, canvas), camera.screen(entry.wire_end(), canvas)]) {
+            hits.bus_entries.insert(entry.object_id());
+        }
+    }
     for graphic in project.graphics().iter().filter(|_| filters.graphics) {
         let outline = crate::sheet_graphics::screen_outline(camera, canvas, graphic);
         let hit = if crossing {
@@ -173,6 +205,29 @@ pub(super) fn boxed(
         };
         if hit {
             hits.graphics.insert(graphic.object_id());
+        }
+    }
+    for block in project.sheet_symbols().iter().filter(|_| filters.sheets) {
+        let outline = crate::hierarchy::block_rect(project, block, camera, canvas);
+        if if crossing { window.intersects(outline) } else { window.contains_rect(outline) } {
+            hits.sheets.insert(format!("sheet-symbol-{}", block.id));
+        }
+    }
+    let inside = |bounds: Rect| if crossing { window.intersects(bounds) } else { bounds.is_finite() && window.contains_rect(bounds) };
+    for label in project.hierarchical_labels().iter().filter(|_| filters.labels) {
+        if inside(crate::hierarchy::bounds(ui.painter(), project, camera, canvas, crate::hierarchy::Kind::Label, label.id)) {
+            hits.hierarchical_labels.insert(format!("label-{}", label.id));
+        }
+    }
+    for block in project.sheet_symbols().iter().filter(|_| filters.sheets) {
+        // A box that took the sheet symbol takes its pins with it.
+        if hits.sheets.contains(&format!("sheet-symbol-{}", block.id)) {
+            continue;
+        }
+        for pin in project.sheet_pins(block) {
+            if inside(crate::hierarchy::bounds(ui.painter(), project, camera, canvas, crate::hierarchy::Kind::SheetPin, pin.label.id)) {
+                hits.sheet_pins.insert(format!("label-{}", pin.label.id));
+            }
         }
     }
     if filters.no_connects {

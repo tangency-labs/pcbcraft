@@ -63,6 +63,9 @@ pub(super) struct Edit {
     /// Wires visited by endpoint rewrites in `merge` and `merge_within`, so tests can bound
     /// that work independently of the comparison budget.
     rewrites: usize,
+    /// Free ends that `contacts` leaves off any pin they land on, so a move can be checked
+    /// without the connections its caller asked for.
+    held: BTreeSet<u64>,
 }
 
 /// Which wires of the project before an edit each wire of its candidate descends from. A wire
@@ -331,8 +334,9 @@ impl Edit {
     /// (a newly placed power terminal first captures its named contacts), and a two-pin part
     /// whose pins both lie on one straight run replaces that run between them, except where the run
     /// ends on a pin that `landing` leaves apart. Then moved pins
-    /// connect to the stationary pins they lie on, and moved free points attach to coincident
-    /// pins through `connect_pins`. Errors: an ambiguous contact, a
+    /// connect to the stationary pins they lie on, moved hierarchical labels and sheet pins join
+    /// the wires they land on ([`Self::connect_moved_hierarchy`]), and moved free points attach
+    /// to coincident pins through `connect_pins`. Errors: an ambiguous contact, a
     /// pin that joins two nets unless `landing` accepts it, a two-pin insertion that crosses a branch or meets overlapping wires, and any refusal of
     /// the capture, cut, merge or pin-connection steps.
     ///
@@ -424,7 +428,7 @@ impl Edit {
                             if let (Some(net), WireEndpoint::Terminal(pin)) = (net, *pin) {
                                 known.connect(net, pin, *at);
                             }
-                            self.merge(end, *pin)?;
+                            self.attach(end, *pin, *at)?;
                         }
                     }
                     query.invalidate();
@@ -438,7 +442,7 @@ impl Edit {
                         connections.get_or_insert_with(|| Connections::new(&self.project, before)).connect(net, pin, point);
                     }
                     let other = self.resolve(anchor)?;
-                    self.merge(other, pin)?;
+                    self.attach(other, pin, point)?;
                     query.invalidate();
                     mutated = true;
                 }
@@ -450,8 +454,12 @@ impl Edit {
         if let Some(connections) = connections {
             connections.review(landing)?;
         }
-        let moved_ends: Vec<_> =
-            super::junction_changes(&before.junctions, &self.project.junctions).into_iter().filter_map(|(id, at)| Some((id, at?))).collect();
+        self.connect_moved_hierarchy(before)?;
+        let moved_ends: Vec<_> = super::junction_changes(&before.junctions, &self.project.junctions)
+            .into_iter()
+            .filter(|(id, _)| !self.held.contains(id))
+            .filter_map(|(id, at)| Some((id, at?)))
+            .collect();
         self.connect_pins(moved_ends)?;
         Ok(())
     }
@@ -484,9 +492,7 @@ impl Edit {
     /// Store the zero-length wire of [`Self::link_pins`] between pins known to be on different nets.
     fn push_link(&mut self, a: WireEndpoint, b: WireEndpoint, at: Point) -> Result<(), CommandError> {
         self.attachments.check(at)?;
-        if self.project.wires.len() >= MAX_WIRES {
-            return Err(CommandError::CapExceeded("the schematic wire limit has been reached".into()));
-        }
+        crate::limits::check("wires", MAX_WIRES, self.project.wires.len() + 1).map_err(CommandError::CapExceeded)?;
         let ordinal = self.id()?;
         Arc::make_mut(&mut self.project.sheet_mut().wires).push(Wire { ordinal, endpoints: [a.min(b), a.max(b)], bends: None, locked: false });
         Ok(())
@@ -773,6 +779,7 @@ impl Edit {
             touched: BTreeSet::new(),
             lineage: Lineage::default(),
             rewrites: 0,
+            held: BTreeSet::new(),
         }
     }
 
@@ -879,9 +886,7 @@ impl Edit {
     /// Allocate one authored drawing route within the wire limit and prefer that gesture
     /// over older branch-free alternatives during local normalization.
     fn push_wire(&mut self, endpoints: [WireEndpoint; 2], path: &[Point]) -> Result<(), CommandError> {
-        if self.project.wires.len() >= MAX_WIRES {
-            return Err(CommandError::CapExceeded("the schematic wire limit has been reached".into()));
-        }
+        crate::limits::check("wires", MAX_WIRES, self.project.wires.len() + 1).map_err(CommandError::CapExceeded)?;
         let ordinal = self.id()?;
         let bends = super::interior(path)?;
         Arc::make_mut(&mut self.project.sheet_mut().wires).push(Wire { ordinal, endpoints, bends: Some(bends), locked: false });
@@ -909,9 +914,7 @@ impl Edit {
             None if path.first() == Some(&at) => return Ok(wire.endpoints[0]),
             None => return Ok(wire.endpoints[1]),
         };
-        if self.project.wires.len() >= MAX_WIRES {
-            return Err(CommandError::CapExceeded("the schematic wire limit has been reached".into()));
-        }
+        crate::limits::check("wires", MAX_WIRES, self.project.wires.len() + 1).map_err(CommandError::CapExceeded)?;
         let node = self.free(at)?;
         let ordinal = self.id()?;
         let wires = Arc::make_mut(&mut self.project.sheet_mut().wires);
@@ -924,6 +927,13 @@ impl Edit {
             self.preferred.insert(ordinal);
         }
         Ok(node)
+    }
+
+    /// Connect `pin` to the wire end `end` that it meets at `at`. A net label or hierarchical label
+    /// there already connects the pin by touching it, so the wire keeps that end. Any other end
+    /// is merged, which refuses a second fixed identity: a sheet pin does not connect by touch.
+    fn attach(&mut self, end: WireEndpoint, pin: WireEndpoint, at: Point) -> Result<(), CommandError> {
+        if matches!(end, WireEndpoint::NetLabel(_) | WireEndpoint::Label(_)) { self.attachments.check(at) } else { self.merge(end, pin).map(|_| ()) }
     }
 
     /// Merge coincident identities, retaining a pin over a junction and otherwise the older
@@ -1464,11 +1474,33 @@ impl Project {
         healing: impl Into<Healing>,
         connect_ends: &[u64],
     ) -> Result<Project, CommandError> {
-        let Healing { auto_heal, landing } = healing.into();
         if connect_ends.len() > 2 || (connect_ends.len() == 2 && connect_ends[0] == connect_ends[1]) {
             return Err(CommandError::InvalidParams("choose at most two distinct free ends".into()));
         }
+        self.healed_candidate(before, revision, healing.into(), connect_ends, &[])
+    }
+
+    /// Normalize changed routes as [`Project::healed`] does, but leave the free ends in `held`
+    /// off any pin they land on, so the result shows what the move does without connections
+    /// asked for at those ends.
+    pub(crate) fn healed_holding(&self, before: &Project, revision: u64, healing: impl Into<Healing>, held: &[u64]) -> Result<Project, CommandError> {
+        self.healed_candidate(before, revision, healing.into(), &[], held)
+    }
+
+    /// Heal the candidate for [`Project::healed_with_connections`] and
+    /// [`Project::healed_holding`]: join `connect_ends` to their contacts and keep the free ends
+    /// in `held` off automatic pin contacts.
+    fn healed_candidate(
+        &self,
+        before: &Project,
+        revision: u64,
+        healing: Healing,
+        connect_ends: &[u64],
+        held: &[u64],
+    ) -> Result<Project, CommandError> {
+        let Healing { auto_heal, landing } = healing;
         let mut edit = Edit::new(self, revision);
+        edit.held.extend(held.iter().copied());
         // Find each earlier route once: a per-wire scan of `before` is quadratic on every drag
         // frame. Wires are kept in ID order; any other order falls back to an index. Only
         // wires that changed or whose ends may have moved are routed and compared.
@@ -1489,9 +1521,12 @@ impl Project {
         if edit.touched.is_empty() && edit.project.wires.len() == self.wires.len() {
             return Ok(self.clone());
         }
+        let touched = edit.touched.clone();
         let mut next = edit.finish(auto_heal)?;
         if before.symbols.iter().flat_map(|s| s.terminals()).eq(next.symbols.iter().flat_map(|s| s.terminals()))
             && before.wires.iter().map(|w| (w.ordinal, w.endpoints)).eq(next.wires.iter().map(|w| (w.ordinal, w.endpoints)))
+            && !moved_route_meets_marker(before, &next, &touched)
+            && marker_contacts(before) == marker_contacts(&next)
         {
             next.sheet_mut().connectivity = before.connectivity.clone();
         }
@@ -1543,7 +1578,8 @@ impl Project {
     /// turns (0..=3); mirroring reflects left-to-right before that rotation. None preserves
     /// either value. Disconnection leaves old routes in place. Invalid bounds, orientation or
     /// contacts fail atomically, as does a move whose attached wires would follow their pins over
-    /// another net's label; an unchanged pose is a no-op. Attached wires keep the fixed labels and
+    /// another net's label, or a new orientation that would lay them along another net's wire or
+    /// over its pin; an unchanged pose is a no-op. Attached wires keep the fixed labels and
     /// power pins they passed through.
     #[allow(clippy::too_many_arguments)]
     pub fn transformed_symbol(
@@ -1566,6 +1602,7 @@ impl Project {
         }
         let rotation = rotation.unwrap_or(self.symbols[index].rotation);
         let mirrored = mirrored.unwrap_or(self.symbols[index].mirrored);
+        let turned = rotation != self.symbols[index].rotation || mirrored != self.symbols[index].mirrored;
         if rotation > 3 {
             return Err(CommandError::InvalidParams("symbol orientation must be 0 through 3 quarter turns".into()));
         }
@@ -1577,7 +1614,13 @@ impl Project {
         }
         let mut edit = Edit::new(self, revision);
         edit.pose_symbol(index, to, rotation, mirrored)?;
-        edit.project = edit.project.kept_anchor_routes(self)?;
+        edit.project = edit.project.carried_labels(self)?.kept_anchor_routes(self)?;
+        edit.keep_label_contacts(self, auto_heal)?;
+        // Only a new orientation can swap pins along their wires, so a plain drag skips this pass.
+        // It runs before healing, which would merge collinear runs and hide the overlap.
+        if turned {
+            edit.project.check_followed_crossings(self, &BTreeSet::new())?;
+        }
         let posed = if auto_heal && edit.touched.is_empty() {
             edit.project.sheet_mut().connectivity = Arc::default();
             edit.project
@@ -1586,6 +1629,7 @@ impl Project {
         };
         let moved = posed.healed(self, revision, healing)?;
         moved.check_followed_wires(self, &BTreeSet::new(), healing.landing)?;
+        moved.review_carried_labels(self, &BTreeSet::new(), healing.landing)?;
         Ok(moved)
     }
 }
@@ -1608,3 +1652,38 @@ impl crate::Session {
 
 #[cfg(test)]
 mod tests;
+
+/// Every pair of a wire marker, such as a net label, and a pin, sheet pin, label or other marker
+/// at the same point. These contacts join nets without a wire, so an edit that changes them
+/// needs a new graph even when every wire keeps its ends. Empty without markers.
+fn marker_contacts(project: &Project) -> BTreeSet<(WireEndpoint, WireEndpoint)> {
+    let mut markers: BTreeMap<(i64, i64), Vec<WireEndpoint>> = BTreeMap::new();
+    for (end, _, at, _) in project.wire_markers() {
+        markers.entry((at.x_nm, at.y_nm)).or_default().push(end);
+    }
+    if markers.is_empty() {
+        return BTreeSet::new();
+    }
+    let others = project.named_contact_endpoints().chain(project.wire_markers().map(|(end, _, at, _)| (end, at)));
+    others
+        .filter_map(|(end, at)| markers.get(&(at.x_nm, at.y_nm)).map(|here| (end, here)))
+        .flat_map(|(end, here)| here.iter().map(move |marker| (*marker, end)))
+        .filter(|(marker, end)| marker != end)
+        .collect()
+}
+
+/// Whether a `touched` wire, by ordinal, whose route `next` changed passes a wire marker, such
+/// as a net label, before or after the edit. A marker joins a route wherever the route lies, not
+/// through its endpoints, so the graph of `before` cannot be reused for such an edit even when
+/// every wire keeps its ends. Only the touched wires are routed, so a drag frame does not route
+/// the whole sheet. `before` and `next` must hold the same wires in the same order.
+fn moved_route_meets_marker(before: &Project, next: &Project, touched: &BTreeSet<u64>) -> bool {
+    let markers: Vec<Point> = next.wire_markers().map(|(_, _, at, _)| at).collect();
+    if markers.is_empty() || touched.is_empty() {
+        return false;
+    }
+    before.wires.iter().zip(next.wires.iter()).filter(|(old, _)| touched.contains(&old.ordinal)).any(|(old, new)| {
+        let (was, now) = (before.wire_path(old), next.wire_path(new));
+        was != now && markers.iter().any(|&at| super::path_contains_point(&was, at) || super::path_contains_point(&now, at))
+    })
+}

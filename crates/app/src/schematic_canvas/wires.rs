@@ -46,7 +46,24 @@ pub(crate) struct Draft {
     /// Last wire-appearance derivation, reused across camera-only repaints of the same snapshot.
     appearance_cache: RefCell<AppearanceCache>,
     pub(crate) horizontal_first: bool,
+    /// Enter was pressed this frame: finish the wire, or place the item that follows the pointer.
     pub(crate) finish_requested: bool,
+    /// Set for one frame when the Draw wire shortcut (W) was pressed, so the canvas treats it as
+    /// a primary click at the hovered pointer. `begin_wire` and the owner, after the canvas
+    /// frame, clear it.
+    pub(crate) click_requested: Option<KeyClick>,
+}
+
+/// How a Draw wire shortcut press acts on the schematic canvas during its frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum KeyClick {
+    /// W armed the Wire tool with no tool active. Over a spot where a plain click would start a
+    /// wire (pin lead, open wire end or label anchor) the wire starts there; elsewhere the tool
+    /// only stays armed.
+    Idle,
+    /// W was pressed with the Wire tool already active: it acts as a primary click at the pointer,
+    /// starting a wire, placing a corner or ending the wire on a target exactly as that click would.
+    Wire,
 }
 
 /// One view's derived wire appearances, tied to the immutable snapshot they came from. Keeping
@@ -68,6 +85,7 @@ impl Default for Draft {
             corners: Vec::new(),
             horizontal_first: true,
             finish_requested: false,
+            click_requested: None,
         }
     }
 }
@@ -455,7 +473,7 @@ pub(super) fn junction_ends(project: &Project) -> std::collections::BTreeMap<u64
 /// Paint resolved paths, including a disposable symbol move, and free-point markers. As in
 /// KiCad, a free point on one wire end is unconnected and drawn as a small open square; where two
 /// wire ends meet the route reads as continuous, so nothing is drawn; three or more get a filled
-/// junction dot.
+/// junction dot. A pin contributes one connection, including during symbol moves.
 /// Local selection takes precedence over a counterpart highlight for the thin outline color;
 /// neither changes connectivity or replaces the wire's saved ink and thickness.
 /// Ink matching any resolved surface (canvas, paper or surround) gets a contrasting underlay,
@@ -523,6 +541,25 @@ pub(super) fn paint(
             paint_stroked_route(painter, rect, camera, route, color, width);
         }
     }
+    let paint_dot = |pos: Pos2, wire: &Wire| {
+        let appearance = (!appearances.is_empty()).then(|| appearances.get(&wire.id())).flatten();
+        let ink = Stroke::new(wire_width(camera, appearance), wire_color(appearance));
+        let radius = junction_radius(ink.width);
+        let underlay = surface_underlay(ink, paper);
+        let outer_radius = underlay.map_or(radius, |stroke| radius + (stroke.width - ink.width) / 2.0);
+        if !rect.expand(outer_radius).contains(pos) {
+            return;
+        }
+        if let Some(underlay) = underlay {
+            painter.circle_filled(pos, outer_radius, underlay.color);
+        }
+        painter.circle_filled(pos, radius, ink.color);
+    };
+    for (pin, wire) in project.pin_junctions() {
+        if let Some(point) = position(pin) {
+            paint_dot(camera.screen(point, rect), wire);
+        }
+    }
     let ends = junction_ends(project);
     for (id, point) in project.junctions() {
         let pos = camera.screen(point, rect);
@@ -537,20 +574,7 @@ pub(super) fn paint(
                     paint_dangling(painter, pos, tokens.schematic_wire);
                 }
             }
-            Some((_, wire)) => {
-                let appearance = (!appearances.is_empty()).then(|| appearances.get(&wire.id())).flatten();
-                let ink = Stroke::new(wire_width(camera, appearance), wire_color(appearance));
-                let radius = junction_radius(ink.width);
-                let underlay = surface_underlay(ink, paper);
-                let outer_radius = underlay.map_or(radius, |stroke| radius + (stroke.width - ink.width) / 2.0);
-                if !rect.expand(outer_radius).contains(pos) {
-                    continue;
-                }
-                if let Some(underlay) = underlay {
-                    painter.circle_filled(pos, outer_radius, underlay.color);
-                }
-                painter.circle_filled(pos, radius, ink.color);
-            }
+            Some((_, wire)) => paint_dot(pos, wire),
         }
     }
 }
@@ -843,6 +867,8 @@ pub(super) fn paint_leg_preview(painter: &Painter, rect: Rect, camera: &Camera, 
 /// Pick a connection or free point; Ctrl bypasses the placement grid. Enter/double-click finishes.
 /// An unanchored tool waits for a click; Enter only finishes a draft that already has a start.
 /// The crosshair tracks the raw pointer while a marker shows the snapped point a click would use.
+/// A Draw wire shortcut press flagged as [`KeyClick::Wire`] counts as a primary click at the
+/// hovered pointer, unless a text field owns the keyboard or the pointer is off the canvas.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn pick(
     painter: &Painter,
@@ -857,8 +883,11 @@ pub(super) fn pick(
     paper: pcbcraft_chrome::paper::Appearance,
     hatch_unconfirmed_previews: bool,
 ) -> Option<(Anchor, bool)> {
-    let clicked = response.clicked_by(PointerButton::Primary);
-    let pointer = if clicked { response.interact_pointer_pos() } else { response.hover_pos() };
+    let primary = response.clicked_by(PointerButton::Primary);
+    let pointer = if primary { response.interact_pointer_pos() } else { response.hover_pos() };
+    // W while wiring is a click at the hovered pointer, routed through the same decisions below.
+    let keyed = draft.click_requested == Some(KeyClick::Wire) && !painter.ctx().egui_wants_keyboard_input() && pointer.is_some();
+    let clicked = primary || keyed;
     let target = preview(painter, rect, project, camera, start, draft, pointer, auto_heal, revision, paper, hatch_unconfirmed_previews);
     if response.hovered()
         && let Some(pointer) = pointer
