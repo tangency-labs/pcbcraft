@@ -89,8 +89,9 @@
   commands: up to 128 named builds per project, no board needed, each choosing fitted or not
   fitted per part over Base, picked as the build in the BOM table and supported in
   `pcb.export_assembly` and `pcb.export_fabrication`. Fabrication records the variant UUID
-  in the manifest and omits unfitted parts only from X3 assembly layers. Silkscreen,
-  paste and other bare-board files are unchanged. See
+  in the manifest and omits unfitted parts only from X3 assembly layers. Silkscreen
+  and other bare-board files are unchanged, and so is paste unless `skip_unfitted_paste`
+  asks for a stencil without the unfitted parts. See
   [assembly variants](../manufacturing/bom-and-placement.md#assembly-variants) and
   [fabrication through MCP](../manufacturing/fabrication-mcp.md#generate-fabrication-files).
 - A named placement origin can be board zero, the outline's lower-left corner or a fixed point.
@@ -133,6 +134,10 @@ including text from KiCad import, uses the same strokes in Layout and Gerbers, a
 Silkscreen, mask and paste artwork is included in the matching fabrication layer; documentation-layer
 graphics remain native board content. [Gerber X2 copper exports](../editor-guide.md#pcb-layout)
 include net and component ownership attributes and identify pins on outer copper.
+A recipe-free [`pcb.export_fabrication`](../manufacturing/fabrication-mcp.md) call
+can use neutral net names (`N1`, `N2`, …) without changing geometry or component
+and pin attributes. Output Setup offers **Replace Gerber net names** for a
+single ZIP. Both paths keep design names by default.
 The Gerber profile plots each closed Board Outline contour as a separate loop,
 including cutouts. Without footprint outline paths, Gerber omits open paths and
 plots curved outline edges as native arcs. Any footprint outline path, even a

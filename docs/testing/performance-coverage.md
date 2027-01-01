@@ -174,7 +174,9 @@ quantiles with no target yet. The [local regression gate](performance-testing.md
 on Linux, Windows or macOS and fails regressions above 20 % while rejecting
 confounded reports and actions measured in only one of them; shared-runner CI still enforces no wall-clock
 threshold, and dedicated three-platform performance CI remains a maintainer
-decision under #237. No envelope-size measurements are recorded here yet;
+decision under #237. The separate native [parallel DRC and connectivity scaling](performance-testing.md#parallel-drc-and-connectivity-scaling)
+diagnostic reports ratios on named hardware, including cold analytic zone fill for zoned
+inputs; it does not change those budgets. No envelope-size measurements are recorded here yet;
 the suite's rows stay **unmeasured** until a run on named hardware is added.
 
 No budget is relaxed by this change. The reference process's observed peak sampled

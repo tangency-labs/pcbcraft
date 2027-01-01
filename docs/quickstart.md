@@ -648,6 +648,10 @@ layout use **Layout → Board → Update PCB**. **Create board** explicitly adds
 the first PCB when needed. Existing footprints without recorded accepted state
 first require **Use current state**, which adopts today's schematic, packages and
 connections as the starting point rather than reconstructing earlier history.
+If a previously accepted board lost its schematic part IDs, enable **Relink by
+designator** to review exact, unambiguous matches without replacing compatible
+footprints. Leave it off for ordinary updates and recheck your choices after
+changing it.
 Review **Changes to Be Applied** and uncheck anything that should wait. Related
 rows are checked together. Missing packages and pad-override conflicts skip only
 the related choices; uncheck the removal of a locked footprint, or Update PCB
@@ -809,7 +813,9 @@ for mixed selections and indirect footprint/segment changes.
 
 To remove one arm from a routed connection without deleting the rest of the net,
 use [`pcb.unroute_connection`](mcp.md) through MCP. Start with `dry_run: true`
-to see which tracks and vias would be removed.
+to see which tracks and vias would be removed. To preview or remove eligible
+arms from all the assigned pads of one footprint in a single edit, use
+[`pcb.unroute_part`](pcb-layout-workflow.md#unroute-a-part).
 
 ## Try the same project through MCP
 

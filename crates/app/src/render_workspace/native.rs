@@ -197,6 +197,18 @@ struct LiveTrace {
 impl LiveTrace {
     const SETTLE: Duration = Duration::from_millis(650);
 
+    /// Pair the visible texture with its picking surface, falling back to raster for a changed pose.
+    fn presentation(&self, pose: raytrace::Pose, force_raster: bool) -> (pick::CopperPass, Option<&egui::TextureHandle>) {
+        if !force_raster
+            && self.submitted == Some(pose)
+            && let Some(texture) = &self.texture
+        {
+            (pick::CopperPass::Traced, Some(texture))
+        } else {
+            (pick::CopperPass::Raster, None)
+        }
+    }
+
     fn clear_frames(&mut self) {
         *self = Self { enabled: self.enabled, ..Self::default() };
     }
@@ -480,6 +492,13 @@ impl State {
     /// replacement rebuilds. The substrate hides what is behind it unless it is hidden itself.
     #[cfg(not(target_arch = "wasm32"))]
     fn pick_at(&self, canvas: Rect, pointer: egui::Pos2) -> Option<u64> {
+        self.hit_at(canvas, pointer, false).map(|hit| hit.0)
+    }
+
+    /// Probe exposed lands even on modeled parts. Ordinary selection keeps the cheaper
+    /// body-first path and only resolves pad geometry for parts without bodies.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn hit_at(&self, canvas: Rect, pointer: egui::Pos2, probe: bool) -> Option<(u64, Option<usize>)> {
         let substrate = self.substrate()?;
         let (board, source) = self.displayed_frame()?;
         let frame = source.request;
@@ -490,10 +509,10 @@ impl State {
             f64::from(canvas.height()),
         );
         let bodied = self.bodies.as_deref().map(Bodies::footprints).unwrap_or_default();
-        let unbodied: BTreeSet<String> =
-            board.footprint_ids().filter(|id| pick::footprint_number(id).is_some_and(|footprint| !bodied.contains(&footprint))).collect();
-        let pads = pick::pad_faces(board, &self.stock, self.copper_pass, frame.visible_layers, frame.visibility, &source.inspection, &unbodied);
-        pick::pick(
+        let candidates: BTreeSet<String> =
+            board.footprint_ids().filter(|id| probe || pick::footprint_number(id).is_some_and(|footprint| !bodied.contains(&footprint))).collect();
+        let pads = pick::pad_faces(board, &self.stock, self.copper_pass, frame.visible_layers, frame.visibility, &source.inspection, &candidates);
+        pick::nearest(
             origin,
             direction,
             self.bodies.as_deref(),
@@ -536,6 +555,16 @@ impl State {
     fn selection_frame(&self, highlight: &BTreeSet<u64>) -> Option<Bounds> {
         let bounds = pick::union(&self.selection_boxes(highlight));
         (!bounds.is_empty()).then_some(bounds)
+    }
+
+    /// Queue the same camera operation for a Browser result and Zoom to Selection.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn frame_parts(&mut self, parts: BTreeSet<u64>) {
+        self.fit = false;
+        self.partial_fit = None;
+        self.frame = Some(parts);
+        self.zoom_notice = None;
+        self.trace.clear_frames();
     }
 
     /// The worker repaints on the next upload. Wait for it rather than losing a zoom
@@ -863,11 +892,7 @@ impl PcbApp {
         if state.selection_frame(&highlight).is_none() {
             return Err("The 3D view has not shown the selected parts yet".into());
         }
-        state.fit = false;
-        state.partial_fit = None;
-        state.frame = Some(highlight);
-        state.zoom_notice = None;
-        state.trace.clear_frames();
+        state.frame_parts(highlight);
         self.repaint_editors(ctx);
         Ok(())
     }
@@ -1291,6 +1316,8 @@ impl PcbApp {
         let mut clicked = None;
         let mut frame_selection = false;
         let probe = self.views.net_probe_for(id, &self.session).and_then(|probe| probe.board_membership.map(|index| (index, probe.name.clone())));
+        #[cfg(not(target_arch = "wasm32"))]
+        let mut component_choice = None;
         let mut net_choice = None;
         let Some(view) = self.views.view_mut(id) else { return };
         let (Some(state), nav_toggle) = (view.render.as_mut(), &mut view.nav_toggle) else { return };
@@ -1324,6 +1351,10 @@ impl PcbApp {
             let (rect, toggle, board_choice) =
                 chrome::boards_card(ui, panel_id.with("browser"), browser_area, state.browser_collapsed, &boards, state.target, |ui| {
                     if let Some(board) = snapshot.as_ref().and_then(|project| state.target.and_then(|target| project.board_view(target))) {
+                        #[cfg(not(target_arch = "wasm32"))]
+                        if let Some(project) = snapshot.as_deref() {
+                            component_choice = state.inspector.components.show(ui, project, board, self.session.revision());
+                        }
                         let emphasis = state.net_emphasis(state.inspection.net, &self.session);
                         net_choice = state.inspector.show(ui, board, self.session.revision(), probe.as_ref(), emphasis);
                     }
@@ -1579,17 +1610,32 @@ impl PcbApp {
             let pose = raytrace::Pose::for_viewport(state.camera, pixels);
             #[cfg(not(target_arch = "wasm32"))]
             let has_selection = {
-                state.copper_pass = if !state.inspection.active()
-                    && !navigating
-                    && state.trace.submitted == Some(pose)
-                    && let Some(texture) = &state.trace.texture
-                {
+                let (pass, texture) = state.trace.presentation(pose, navigating || state.inspection.active());
+                if let Some(texture) = texture {
                     painter.image(texture.id(), image_rect, Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)), egui::Color32::WHITE);
-                    pick::CopperPass::Traced
                 } else {
                     gpu::paint(ui, canvas, &state.camera, bounds, state.key, scene, pipeline);
-                    pick::CopperPass::Raster
-                };
+                }
+                // Fit and scroll can invalidate a traced frame on the same input pass as a probe.
+                state.copper_pass = pass;
+                if focused
+                    && !blocked
+                    && ui.is_enabled()
+                    && !dragging
+                    && ui.input(|input| input.focused && !input.pointer.any_down())
+                    && !ui.ctx().egui_wants_keyboard_input()
+                    && !egui::Popup::is_any_open(ui.ctx())
+                    && let Some(pos) = ui.input(|input| input.pointer.hover_pos())
+                    && ui.rect_contains_pointer(canvas)
+                    && !cards.iter().any(|rect| rect.contains(pos))
+                    && self.keymap.consume(ui.ctx(), crate::keymap::VIEW_HIGHLIGHT_NET)
+                {
+                    if state.preview_current(&self.session) {
+                        net_choice = Some(state.hit_at(canvas, pos, true).and_then(|hit| hit.1));
+                    } else {
+                        self.message = Some("Wait for the 3D preview to update before probing a pad.".into());
+                    }
+                }
                 let boxes = state.selection_boxes(&highlight);
                 for outline in selection_outlines(canvas, &state.camera, &scene_bounds, &boxes) {
                     painter.add(egui::Shape::convex_polygon(outline, tokens.accent.gamma_multiply(0.2), egui::Stroke::new(1.5, tokens.accent)));
@@ -1710,6 +1756,24 @@ impl PcbApp {
                 }
             }
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(placement) = component_choice
+            && let Some(number) = pick::footprint_number(&placement)
+        {
+            let parts = BTreeSet::from([number]);
+            if !state.preview_current(&self.session) || state.selection_frame(&parts).is_none() {
+                self.message = Some("This component is hidden or its preview is still loading.".into());
+            } else {
+                state.frame_parts(parts);
+                if self.views.render_edit_selection(id, &self.session).is_ok()
+                    && let Err(error) =
+                        self.views.select_from_render(id, BTreeSet::from([placement]), &self.session, self.preferences.selection_follow)
+                {
+                    self.message = Some(error);
+                }
+                self.repaint_editors(ui.ctx());
+            }
+        }
         if focused && let Some(host) = self.views.hosts.get_mut(&host) {
             let cards = [browser, models, layers_panel, filters_panel];
             host.workspace_cards.extend(cards.into_iter().filter(Rect::is_positive));
@@ -1788,12 +1852,15 @@ impl PcbApp {
             if !input.modifiers.is_none() {
                 return None;
             }
+            // Leave rebound probe keys in the event queue for the canvas hit test.
+            let available =
+                |key| cfg!(target_arch = "wasm32") || !self.keymap.matches_key_event(crate::keymap::VIEW_HIGHLIGHT_NET, key, egui::Modifiers::NONE);
             for (key, view) in VIEW_SHORTCUTS {
-                if consume_unmodified_key(input, key) {
+                if available(key) && consume_unmodified_key(input, key) {
                     return Some(RenderShortcut::Orient(view));
                 }
             }
-            consume_unmodified_key(input, egui::Key::F).then_some(RenderShortcut::Fit)
+            (available(egui::Key::F) && consume_unmodified_key(input, egui::Key::F)).then_some(RenderShortcut::Fit)
         });
         match action {
             Some(RenderShortcut::Orient(view)) => {
@@ -2795,7 +2862,8 @@ mod tests {
         for include_locked in [true, false] {
             app.views.view_mut(layout).unwrap().filters.include_locked = include_locked;
             for modifier in [egui::Modifiers::SHIFT, egui::Modifiers::COMMAND] {
-                app.views.probe_update_parts(layout, board, &BTreeSet::from([part]), &app.session);
+                let parts = BTreeSet::from([part]);
+                app.views.probe_update_parts(layout, board, &parts, &parts, &app.session);
                 assert_eq!(app.views.render_highlight(render, &app.session), BTreeSet::from([pick::footprint_id(front)]));
                 app.click_render(&ctx, render, canvas, point, modifier).unwrap();
                 let expected = if modifier.shift { BTreeSet::from([pick::footprint_id(back)]) } else { BTreeSet::new() };
@@ -3721,6 +3789,20 @@ mod tests {
         assert!(state.fit, "F should request a 3D view fit");
         assert_eq!(state.camera, before_fit, "Fit should preserve orientation");
         assert_eq!(state.orientation(), Some("front"));
+
+        // The host runs fixed shortcuts before render_pane consumes the probe event.
+        let original = h.state().keymap.clone();
+        let app = h.state_mut();
+        app.keymap.bind(crate::keymap::VIEW_HIGHLIGHT_NET, "F", true).unwrap();
+        app.views.view_mut(render).unwrap().render.as_mut().unwrap().fit = false;
+        let key = egui::Event::Key { key: egui::Key::F, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE };
+        let mut output = Context::default().run_ui(egui::RawInput { focused: true, events: vec![key], ..Default::default() }, |ui| {
+            app.render_shortcuts(ui.ctx());
+            assert!(app.keymap.consume(ui.ctx(), crate::keymap::VIEW_HIGHLIGHT_NET));
+        });
+        output.textures_delta.clear();
+        assert!(!app.views.view(render).unwrap().render.as_ref().unwrap().fit);
+        app.keymap = original;
 
         // Modified chords must not trigger named-view or fit shortcuts.
         h.state_mut().views.view_mut(render).unwrap().render.as_mut().unwrap().fit = false;

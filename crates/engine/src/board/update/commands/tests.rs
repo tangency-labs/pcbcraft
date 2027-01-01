@@ -1627,6 +1627,7 @@ fn complete_report_limit_is_enforced_without_retaining_payload() {
 
 mod annotation;
 mod eligibility;
+mod relink;
 
 /// Build an accepted board of the requested size using only project, schematic and PCB commands.
 fn removal_fixture(accepted_parts: u64, connected: bool) -> Session {

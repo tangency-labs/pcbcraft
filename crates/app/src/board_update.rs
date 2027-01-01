@@ -1,5 +1,5 @@
 //! Review one captured schematic-to-board change set without granting stale approval authority.
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::{Dialog, PcbApp, ViewId, ViewInput, editor_view::DocumentTarget};
 use pcbcraft_chrome::{pcb_update as form, shell};
@@ -35,6 +35,7 @@ pub(super) struct Edit {
     stale: bool,
     error: Option<String>,
     place_new_footprints: bool,
+    relink_by_designator: bool,
     groups: form::Groups,
     excluded: BTreeSet<u32>,
     limit_draft: String,
@@ -42,7 +43,16 @@ pub(super) struct Edit {
     confirm_removals: bool,
     selection_needs_review: bool,
     report: Vec<ReportRow>,
+    relinks: Vec<Relink>,
     revealed: Option<(usize, Vec<String>)>,
+}
+
+/// A proposed relink kept with the frozen report, because Apply consumes the preview.
+#[derive(Clone, Copy, Debug)]
+struct Relink {
+    component: u64,
+    previous: u64,
+    choice: ChangeChoice,
 }
 
 /// Frozen report text and the part instances it describes, independently of approval.
@@ -108,6 +118,16 @@ impl Edit {
         limit.is_some_and(|limit| self.limit_is_saved(limit) && (self.confirm_removals || self.selected_removals <= limit))
     }
 
+    /// Map live parts to the prior IDs that still own their footprints. Before Apply that is
+    /// every proposed relink; afterwards only those the update skipped.
+    fn prior_owners(&self) -> BTreeMap<u64, u64> {
+        self.relinks
+            .iter()
+            .filter(|relink| self.phase != Phase::Applied || relink.choice.blocked_by.is_some() || self.excluded.contains(&relink.choice.id))
+            .map(|relink| (relink.component, relink.previous))
+            .collect()
+    }
+
     /// Changed chooser or project inputs invalidate a successful update result. Preserve the
     /// explicit creation/adoption steps, which capture their inputs when the user accepts them.
     pub(super) fn invalidate_review(&mut self) {
@@ -144,6 +164,7 @@ impl PcbApp {
             stale: false,
             error: None,
             place_new_footprints: true,
+            relink_by_designator: false,
             groups: form::Groups::default(),
             excluded: BTreeSet::new(),
             limit_draft: String::new(),
@@ -151,6 +172,7 @@ impl PcbApp {
             confirm_removals: false,
             selection_needs_review: false,
             report: Vec::new(),
+            relinks: Vec::new(),
             revealed: None,
         };
         if edit.phase == Phase::Review {
@@ -177,7 +199,9 @@ impl PcbApp {
         }
         let board = edit.board.ok_or("Create a board before reviewing changes.")?;
         let source = self.views.view(edit.source.view()).and_then(|view| view.input(&self.session)).ok_or("The source pane is unavailable.")?;
-        self.session.apply(PREVIEW_UPDATE, &json!({"board":board.board,"expected_revision":source.revision})).map_err(|error| error.to_string())?;
+        self.session
+            .apply(PREVIEW_UPDATE, &json!({"board":board.board,"expected_revision":source.revision,"relink_by_designator":edit.relink_by_designator}))
+            .map_err(|error| error.to_string())?;
         let preview = self.session.cached_board_update().ok_or("The update preview is unavailable. Review again.")?;
         edit.plan = Some(preview.plan_token);
         edit.source = source;
@@ -188,6 +212,7 @@ impl PcbApp {
         edit.selection_needs_review = false;
         edit.revealed = None;
         edit.report = report_entries(&preview);
+        edit.relinks = relinks(&preview);
         edit.phase = Phase::Review;
         Ok(())
     }
@@ -301,6 +326,10 @@ impl PcbApp {
                         }
                     }
                     Phase::Review => {
+                        if pcbcraft_chrome::controls::checkbox(ui, &mut edit.relink_by_designator, "Relink by designator").changed() {
+                            action = Action::Review;
+                        }
+                        ui.label("For lost IDs only. Changing this option starts a fresh review and resets unchecked choices.");
                         if let Some(preview) = preview.as_ref().filter(|_| current_plan) {
                             form::options(ui, &mut edit.place_new_footprints);
                             let safety = preview.removal_safety;
@@ -383,7 +412,7 @@ impl PcbApp {
                 ui.label(shell::error(error));
             }
         });
-        if response.primary {
+        if response.primary && !matches!(action, Action::Review) {
             action = match edit.phase {
                 Phase::Create => Action::Create,
                 Phase::Initialize => Action::Initialize,
@@ -403,8 +432,10 @@ impl PcbApp {
             if (current_plan || (edit.phase == Phase::Applied && source_current))
                 && let (Some(board), Some(row)) = (edit.board, edit.report.get(index))
             {
-                edit.revealed = project.as_deref().map(|p| (index, affected_parts(p, board, &row.parts, preview.as_ref())));
-                self.views.probe_update_parts(edit.source.view(), board, &row.parts, &self.session);
+                let relinks = edit.prior_owners();
+                let board_parts = board_parts_for(&row.parts, &relinks);
+                edit.revealed = project.as_deref().map(|p| (index, affected_parts(p, board, &row.parts, &relinks, preview.as_ref())));
+                self.views.probe_update_parts(edit.source.view(), board, &row.parts, &board_parts, &self.session);
                 self.repaint_editors(ctx);
             }
             self.dialog = Dialog::BoardUpdate(edit);
@@ -644,6 +675,7 @@ fn report_entries(preview: &BoardUpdatePreview<'_>) -> Vec<ReportRow> {
         let (id, verb) = match change {
             ComponentChange::Added { component } => (*component, "Add footprint"),
             ComponentChange::Removed { component } => (*component, "Remove footprint"),
+            ComponentChange::Relinked { component, .. } => (*component, "Relink footprint for"),
             ComponentChange::Definition { component } => (*component, "Update symbol definition for"),
             ComponentChange::Package { component } => (*component, "Replace footprint for"),
             ComponentChange::Mapping { component } => (*component, "Update pin mapping for"),
@@ -709,19 +741,48 @@ fn report_entries(preview: &BoardUpdatePreview<'_>) -> Vec<ReportRow> {
     rows
 }
 
+/// Capture proposed relinks with their choices, which lead the engine's component-ordered list.
+fn relinks(preview: &BoardUpdatePreview<'_>) -> Vec<Relink> {
+    preview
+        .changes
+        .components
+        .iter()
+        .zip(preview.change_choices)
+        .filter_map(|(change, &choice)| match *change {
+            ComponentChange::Relinked { previous_part_instance, component } => Some(Relink { component, previous: previous_part_instance, choice }),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Resolve the current physical owner IDs on the board for a set of report part IDs.
+fn board_parts_for(parts: &BTreeSet<u64>, relinks: &BTreeMap<u64, u64>) -> BTreeSet<u64> {
+    parts.iter().map(|part| relinks.get(part).copied().unwrap_or(*part)).collect()
+}
+
 /// Resolve locations only on a reveal gesture. The modal covers the centered canvas,
 /// so show each affected unit and its current physical placement in the review too.
-fn affected_parts(project: &Project, board: BoardTarget, parts: &BTreeSet<u64>, preview: Option<&BoardUpdatePreview<'_>>) -> Vec<String> {
+fn affected_parts(
+    project: &Project,
+    board: BoardTarget,
+    parts: &BTreeSet<u64>,
+    relinks: &BTreeMap<u64, u64>,
+    preview: Option<&BoardUpdatePreview<'_>>,
+) -> Vec<String> {
     let Some(view) = project.board_view(board) else { return Vec::new() };
     let sheets: std::collections::HashMap<_, _> = project.sheets().map(|sheet| (sheet.target, sheet.name)).collect();
     let coords = |at: pcbcraft_engine::schematic::Point| format!("X {:.2}  Y {:.2} mm", at.x_nm as f64 / 1e6, at.y_nm as f64 / 1e6);
-    let mut placements = std::collections::BTreeMap::new();
-    for id in view.footprints_for_parts(parts) {
+    let board_parts = board_parts_for(parts, relinks);
+    let mut placements = BTreeMap::new();
+    for id in view.footprints_for_parts(&board_parts) {
         if let (Some(part), Some(at)) = (view.footprint_part(&id), view.footprint_anchor(&id)) {
             placements.insert(part, format!("PCB  {}", coords(at)));
         }
     }
-    let location = |part: &u64| placements.get(part).map_or("Not placed on PCB", String::as_str);
+    let location = |part: &u64| {
+        let owner = relinks.get(part).unwrap_or(part);
+        placements.get(owner).map_or("Not placed on PCB", String::as_str)
+    };
     let mut lines = Vec::new();
     let mut missing = parts.clone();
     for (sheet, part, unit) in view.sheet_symbols().filter(|(_, part, _)| parts.contains(part)) {

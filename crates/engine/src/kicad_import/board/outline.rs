@@ -220,7 +220,7 @@ fn repair_joins(paths: &mut [OutlinePath]) -> usize {
 }
 
 /// Decode exact endpoints and approximate only curves, preserving endpoint joins at source positions.
-fn path(edge: &Edge) -> Result<OutlinePath, &'static str> {
+pub(super) fn path(edge: &Edge) -> Result<OutlinePath, &'static str> {
     let xy = |point: pcbcraft_kicad::Point| BoardPoint([point.x_nm, point.y_nm]);
     let (points, closed) = match *edge {
         Edge::Line(start, end) => (vec![xy(start), xy(end)], false),

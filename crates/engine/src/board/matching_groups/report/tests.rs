@@ -1662,6 +1662,53 @@ fn design_check_lists_unmeasured_members_and_unsettled_targets() {
     assert_eq!(report["counts"]["matching_group_unchecked"], 2);
 }
 
+/// Unsupported pad counts leave no addresses, but the member's board net names are still known.
+#[test]
+fn design_check_filters_addressless_net_and_pair_members() {
+    let (mut session, nets) = pad_nets(4);
+    route(&mut session, &nets[3], 3_000_000);
+    let pair = make_pair(&mut session, nets[0].net, nets[1].net);
+    session
+        .execute(
+            CREATE,
+            &json!({"expected_revision":session.revision(),"name":"USB","members":[
+                {"kind":"net","net":nets[2].net},{"kind":"net","net":nets[3].net},{"kind":"pair","pair":pair}],
+                "tolerance":{"kind":"absolute","length_nm":100_000}}),
+        )
+        .unwrap();
+    // Leave one pad on each pair side and on the single net, keeping a measured target.
+    let removed: Vec<_> = view(&session)
+        .footprints()
+        .filter(|f| f.pads.iter().any(|pad| nets[..3].iter().any(|net| net.ends[0] == pad.center)))
+        .map(|f| f.id)
+        .collect();
+    assert_eq!(removed.len(), 3);
+    session.execute(crate::board::clipboard::DELETE, &json!({"items":{"footprints":removed},"expected_revision":session.revision()})).unwrap();
+    let all = session.check_design(&json!({"kinds":["matching_group_unchecked"]})).unwrap();
+    assert_eq!(all["total"], 2, "{all:#}");
+    assert_eq!(all["overall"]["counts"]["matching_group_unchecked"], 2);
+    assert_eq!(all["overall"]["passed"], false);
+    let findings = matching_findings(&all);
+    assert!(findings.iter().all(|finding| finding["items"] == json!([]) && finding.get("nets").is_none()));
+    for (index, net) in nets.iter().enumerate() {
+        let name = crate::board::route_length::measure_two_pad_net(session.project().unwrap(), view(&session), net.net).name.unwrap();
+        let params = json!({"kinds":["matching_group_unchecked"],"severities":["warning"],"nets":[name]});
+        let report = session.check_design(&params).unwrap();
+        assert_eq!(report["overall"], all["overall"]);
+        if index == 3 {
+            assert_eq!(report["total"], 0);
+        } else {
+            assert_eq!(report["total"], 1, "{report:#}");
+            let label = if index == 2 { format!("net {name}") } else { "pair USB_D".to_owned() };
+            let finding = &report["violations"][0];
+            assert!(findings.contains(finding) && finding["message"].as_str().unwrap().contains(&label));
+        }
+        let mut job = session.design_check_job(&params).unwrap();
+        while !job.step(64) {}
+        assert_eq!(json!(job.take_report().unwrap()), report);
+    }
+}
+
 /// The findings follow the report's verdicts without copper: with no member measured an
 /// absolute group and each member are unchecked; with one member unmeasured only that member
 /// is, and measured members still waiting on it give no finding; a proven mismatch is a length

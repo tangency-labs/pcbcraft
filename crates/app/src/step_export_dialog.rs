@@ -18,7 +18,7 @@ use std::{
 };
 
 use crate::{Dialog, PcbApp, ViewId, board_outputs, dialog_target, render_workspace::step_export};
-use pcbcraft_chrome::{automation, controls, shell};
+use pcbcraft_chrome::{automation, controls, properties, shell};
 use pcbcraft_engine::board::output_recipe;
 
 /// The form's choices.
@@ -99,12 +99,25 @@ impl PcbApp {
         let body = |ui: &mut egui::Ui, edit: &mut Box<Edit>| {
             ui.add_enabled_ui(edit.running.is_none(), |ui| {
                 let options = &mut edit.options;
+                if let Some(project) = self.session.project()
+                    && !project.assembly_variants().is_empty()
+                {
+                    let mut choices = vec![("", "Base".to_owned())];
+                    choices.extend(project.assembly_variants().iter().map(|build| (build.name.as_str(), build.name.clone())));
+                    let mut name = options.variant.clone().unwrap_or_default();
+                    properties::named_choice(ui, "Variant", "step_variant", &mut name, &choices, dialog_target!("step_export", "variant"));
+                    options.variant = (!name.is_empty()).then_some(name);
+                }
                 let components = controls::checkbox(ui, &mut options.include_components, "Component models");
                 automation::publish(ui, &components, dialog_target!("step_export", "components"));
                 let copper = controls::checkbox(ui, &mut options.include_copper, "Outer copper layers");
                 automation::publish(ui, &copper, dialog_target!("step_export", "copper"));
-                let dnp = controls::checkbox(ui, &mut options.exclude_dnp, "Leave out do-not-populate parts");
-                automation::publish(ui, &dnp, dialog_target!("step_export", "exclude_dnp"));
+                if options.variant.is_some() {
+                    ui.label("Only parts fitted in this variant are included.");
+                } else {
+                    let dnp = controls::checkbox(ui, &mut options.exclude_dnp, "Leave out do-not-populate parts");
+                    automation::publish(ui, &dnp, dialog_target!("step_export", "exclude_dnp"));
+                }
                 ui.label("Export origin (mm, +Y up, +Z above board)");
                 ui.horizontal(|ui| {
                     for (axis, nm) in ["X", "Y", "Z"].into_iter().zip(&mut options.origin_nm) {
@@ -141,7 +154,7 @@ impl PcbApp {
         }
         if export {
             edit.error = None;
-            match self.start_step_export(ctx, edit.options) {
+            match self.start_step_export(ctx, edit.options.clone()) {
                 Ok(running) => edit.running = Some(running),
                 Err(error) => edit.error = Some(error),
             }
