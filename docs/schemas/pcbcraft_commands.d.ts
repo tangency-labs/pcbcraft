@@ -2094,6 +2094,7 @@ export interface CommandSignatures {
       }>;
       "track": string;
     }>;
+    "round_joints"?: boolean;
     "segment_widths_nm"?: Array<number>;
     "via_diameter_nm"?: number;
     "via_drill_nm"?: number;
@@ -5815,6 +5816,7 @@ export interface CommandSignatures {
     "dry_run"?: boolean;
     "expected_revision": number;
     "ids": Array<string>;
+    "max_objects"?: number;
     "property": ("width_nm" | "diameter_nm" | "drill_nm" | "locked");
     "value": (number | boolean);
   }): unknown;

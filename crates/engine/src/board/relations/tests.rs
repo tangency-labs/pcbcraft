@@ -2162,7 +2162,7 @@ fn a_eco_compat_exact_base_command_contracts() {
                 now["params"]["required"] = json!(["netlist"]);
             }
             board::track::ADD_TRACKS => {
-                for flag in ["remove_loops", "remove_vias", "dry_run"] {
+                for flag in ["remove_loops", "remove_vias", "dry_run", "round_joints"] {
                     assert_eq!(props.remove(flag), Some(json!({"type": "boolean"})), "{flag}");
                 }
                 // The optional corner radius of a new route (#910).
