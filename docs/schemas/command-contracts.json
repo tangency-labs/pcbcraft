@@ -36934,6 +36934,121 @@
         "type": "object"
       }
     },
+    "rules.apply_template": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "acceptance": {
+            "pattern": "^[0-9a-f]{64}$",
+            "type": "string"
+          },
+          "apply_looser_limits": {
+            "type": "boolean"
+          },
+          "bindings": {
+            "additionalProperties": false,
+            "properties": {
+              "boards": {
+                "additionalProperties": {
+                  "format": "uuid",
+                  "type": "string"
+                },
+                "type": "object"
+              },
+              "net_classes": {
+                "additionalProperties": {
+                  "oneOf": [
+                    {
+                      "format": "uuid",
+                      "type": "string"
+                    },
+                    {
+                      "additionalProperties": false,
+                      "properties": {
+                        "create": {
+                          "maxLength": 200,
+                          "minLength": 1,
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "create"
+                      ],
+                      "type": "object"
+                    }
+                  ]
+                },
+                "type": "object"
+              },
+              "nets": {
+                "additionalProperties": {
+                  "format": "uuid",
+                  "type": "string"
+                },
+                "type": "object"
+              },
+              "scoped_rules": {
+                "additionalProperties": {
+                  "oneOf": [
+                    {
+                      "format": "uuid",
+                      "type": "string"
+                    },
+                    {
+                      "additionalProperties": false,
+                      "properties": {
+                        "create": {
+                          "maxLength": 200,
+                          "minLength": 1,
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "create"
+                      ],
+                      "type": "object"
+                    }
+                  ]
+                },
+                "type": "object"
+              }
+            },
+            "type": "object"
+          },
+          "board": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "expected_revision": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "remove_missing": {
+            "type": "boolean"
+          },
+          "template": {
+            "properties": {
+              "format": {
+                "const": "pcbcraft-rule-template/1",
+                "type": "string"
+              }
+            },
+            "required": [
+              "format",
+              "net_classes",
+              "scoped_rules"
+            ],
+            "type": "object"
+          }
+        },
+        "required": [
+          "expected_revision",
+          "template",
+          "acceptance"
+        ],
+        "type": "object"
+      }
+    },
     "rules.create": {
       "params": {
         "additionalProperties": false,
@@ -37569,6 +37684,111 @@
         },
         "required": [
           "document"
+        ],
+        "type": "object"
+      }
+    },
+    "rules.preview_template_apply": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "apply_looser_limits": {
+            "type": "boolean"
+          },
+          "bindings": {
+            "additionalProperties": false,
+            "properties": {
+              "boards": {
+                "additionalProperties": {
+                  "format": "uuid",
+                  "type": "string"
+                },
+                "type": "object"
+              },
+              "net_classes": {
+                "additionalProperties": {
+                  "oneOf": [
+                    {
+                      "format": "uuid",
+                      "type": "string"
+                    },
+                    {
+                      "additionalProperties": false,
+                      "properties": {
+                        "create": {
+                          "maxLength": 200,
+                          "minLength": 1,
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "create"
+                      ],
+                      "type": "object"
+                    }
+                  ]
+                },
+                "type": "object"
+              },
+              "nets": {
+                "additionalProperties": {
+                  "format": "uuid",
+                  "type": "string"
+                },
+                "type": "object"
+              },
+              "scoped_rules": {
+                "additionalProperties": {
+                  "oneOf": [
+                    {
+                      "format": "uuid",
+                      "type": "string"
+                    },
+                    {
+                      "additionalProperties": false,
+                      "properties": {
+                        "create": {
+                          "maxLength": 200,
+                          "minLength": 1,
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "create"
+                      ],
+                      "type": "object"
+                    }
+                  ]
+                },
+                "type": "object"
+              }
+            },
+            "type": "object"
+          },
+          "board": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "remove_missing": {
+            "type": "boolean"
+          },
+          "template": {
+            "properties": {
+              "format": {
+                "const": "pcbcraft-rule-template/1",
+                "type": "string"
+              }
+            },
+            "required": [
+              "format",
+              "net_classes",
+              "scoped_rules"
+            ],
+            "type": "object"
+          }
+        },
+        "required": [
+          "template"
         ],
         "type": "object"
       }

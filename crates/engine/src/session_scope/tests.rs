@@ -188,6 +188,10 @@ fn catalog_reads_succeed_and_authoring_commands_are_refused() {
             }
             crate::rule_set::EXPORT => json!({"board":board,"name":"Review rules"}),
             crate::rule_set::EXPORT_TEMPLATE => json!({"board":board}),
+            crate::rule_set::PREVIEW_TEMPLATE => {
+                let template = control.execute(crate::rule_set::EXPORT_TEMPLATE, &json!({})).unwrap()["template"].clone();
+                json!({"board":board,"template":template,"bindings":{"net_classes":{"0":class}}})
+            }
             crate::rule_set::PREVIEW => {
                 let document = control.execute(crate::rule_set::EXPORT, &json!({})).unwrap()["rule_set"].clone();
                 json!({"board":board,"document":document})

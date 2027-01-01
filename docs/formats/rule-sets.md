@@ -29,12 +29,16 @@ pcbcraft-cli rules diff before.json after.json [--json]
 pcbcraft-cli rules export source.pc rules.csv --csv
 pcbcraft-cli rules preview target.pc rules.csv --csv [--remove-missing] [--looser]
 pcbcraft-cli rules import target.pc rules.csv target-with-rules.pc --csv [--remove-missing] [--looser]
+pcbcraft-cli rules export source.pc template.json --template
+pcbcraft-cli rules preview target.pc template.json --template [--bindings bindings.json] [--remove-missing] [--looser]
+pcbcraft-cli rules import target.pc template.json target-with-rules.pc --template [--bindings bindings.json] [--remove-missing] [--looser]
 ```
 
 `import` writes a new project and never changes the one it reads. `preview` and `import` list every
 difference, and exit with 3 when the import is refused. Add `--remove-missing` or `--looser` for the
-options below (`remove_missing` and `apply_looser_limits`), and `--csv` for the versioned CSV
-format below. `diff` compares two rule set files
+options below (`remove_missing` and `apply_looser_limits`), `--csv` for the versioned CSV format
+below, or `--template` (with optional `--bindings FILE`) to apply a rule template by explicit
+reference. `diff` compares two rule set files
 without opening a project and lists each changed rule once; add `--json` for the structured output.
 
 Through MCP, as one Undo step in the open project:
@@ -64,8 +68,66 @@ pcbcraft-cli rules export source.pc template.json --template
 ```
 
 Over MCP, run `rules.export_template` with an optional `board` and save the returned `template`
-object. Both exports are read-only. A template is **not** an importable rule set: the references
-have no destination yet. Use ordinary export if you need to preview, import or diff rule sets.
+object. Both exports are read-only. A template is **not** a bound rule set: its local slots have
+no destination until you bind them explicitly when applying the template.
+
+### Applying a template by reference
+
+A template is applied only by explicit reference — never by name or position matching:
+
+```sh
+pcbcraft-cli rules preview target.pc template.json --template --bindings bindings.json
+pcbcraft-cli rules import target.pc template.json target-with-rules.pc --template --bindings bindings.json
+```
+
+Over MCP:
+
+1. Run `rules.preview_template_apply` with `template`, optional `bindings` (needed whenever the
+   template has net classes, scoped rules, active net slots, or extra board slots), and optional
+   `remove_missing` / `apply_looser_limits`. Nothing changes yet. The preview returns:
+   - `mapping`: resolved destination references for `boards`, `net_classes`, `nets` and `scoped_rules`;
+   - `rows`: flat change rows (including `kept` tighter limits and their `reason`);
+   - `diff`: structured per-rule net change diff (`entries` listing each added, changed or removed
+     board, net class and scoped rule once with `fields`, plus `summary`);
+   - `unresolved` and `errors`: every missing, inactive, out-of-range or duplicate binding or
+     validation error;
+   - `acceptance`: SHA-256 digest bound to this template, bindings, options and board state, or
+     `null` when refused.
+2. Run `rules.apply_template` with the same `template`, `bindings`, options, `expected_revision`
+   and `acceptance`. All accepted changes commit in one Undo step. A `{"create": "<Name>"}` target
+   requests a fresh record ID on every apply rather than matching an existing record by name. To
+   re-apply as a no-op on an unchanged project (empty diff, no Undo step), replace any `create`
+   targets with the resulting destination UUIDs and request a fresh preview first.
+
+`bindings` maps canonical zero-based slot keys to destination references:
+
+```json
+{
+  "boards": {"0": "<target board UUID>"},
+  "net_classes": {
+    "0": "<existing class UUID>",
+    "1": {"create": "High speed"}
+  },
+  "nets": {"0": "<active persistent net UUID>"},
+  "scoped_rules": {
+    "0": {"create": "High-speed width"}
+  }
+}
+```
+
+- Board slot `0` defaults to the addressed board when omitted; if supplied, it must match the
+  addressed board. Any higher board slot referenced by a scoped rule must bind to an existing
+  board UUID.
+- Net class and scoped rule slots bind to an existing UUID (preserving the destination record's
+  display name and electrical intent) or `{"create": "<Name>"}` to allocate a fresh UUID on apply.
+- Net slots bind only to active persistent net UUIDs.
+- Duplicate target UUIDs across slots in the same section, unbound slots, extra unused slots,
+  missing/inactive targets, contradictory combined limits, or in-use class removals are refused
+  without changing the project.
+
+### Template document format
+
+An exported template (`pcbcraft-rule-template/1`) looks like this:
 
 ```json
 {
@@ -292,14 +354,17 @@ and what uses it. Parallel run limits do not depend on this option.
 
 ## Commands
 
-`rules.export_set`, `rules.export_template`, `rules.preview_set_import`, `rules.import_set`,
-`rules.export_csv`, `rules.preview_csv_import` and `rules.import_csv` take an optional `board`, and
-need a project with a board. `rules.diff` compares two documents directly and needs no open project.
+`rules.export_set`, `rules.export_template`, `rules.preview_template_apply`, `rules.apply_template`,
+`rules.preview_set_import`, `rules.import_set`, `rules.export_csv`, `rules.preview_csv_import` and
+`rules.import_csv` take an optional `board`, and need a project with a board. `rules.diff` compares
+two documents directly and needs no open project.
 
 | Command | Parameters | Returns |
 | --- | --- | --- |
 | `rules.export_set` | `name`, the project's name when omitted | `revision` and `rule_set` |
 | `rules.export_template` | No extra parameters | `revision` and `template` |
+| `rules.preview_template_apply` | `template`, `bindings`, `remove_missing`, `apply_looser_limits` | Slot `mapping`, `rows`, structured `diff` (`entries` and `summary`), `unresolved`, `errors` and `acceptance`. Edits nothing |
+| `rules.apply_template` | The same, with `acceptance` and `expected_revision` | The project, as other edits do |
 | `rules.preview_set_import` | `document`, `remove_missing`, `apply_looser_limits` | The preview below. Edits nothing |
 | `rules.import_set` | The same, with `acceptance` and `expected_revision` | The project, as other edits do |
 | `rules.diff` | `before` and `after` documents | `revision`, `mapping`, `entries` (each changed rule once, with `fields`) and `summary` (`added`, `changed`, `removed`) |
@@ -307,7 +372,7 @@ need a project with a board. `rules.diff` compares two documents directly and ne
 | `rules.preview_csv_import` | `csv`, `remove_missing`, `apply_looser_limits` | The preview below (including `class_memberships` rows). Edits nothing |
 | `rules.import_csv` | The same, with `acceptance` and `expected_revision` | The project, as other edits do |
 
-Read-only sessions can export and preview JSON and CSV, and diff JSON rule sets.
+Read-only sessions can export and preview JSON, template and CSV imports, and diff JSON rule sets.
 
 | Field of the preview | Meaning |
 | --- | --- |

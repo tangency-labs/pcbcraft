@@ -378,7 +378,7 @@ impl References<'_> {
 
 /// Combine the class lists: matched classes are merged, the others stay or are removed as
 /// `remove` decides, and new ones are added. The result is in ascending ID order.
-fn merge_classes(
+pub(super) fn merge_classes(
     current: &[Definition],
     file: &[ClassRules],
     rows: &mut Vec<Row>,
@@ -406,7 +406,7 @@ fn merge_classes(
 
 /// Combine the scoped rule lists as [`merge_classes`] combines classes, except that a missing rule
 /// that limits something is removed only with `loosen`.
-fn merge_rules(
+pub(super) fn merge_rules(
     current: &[Arc<Rule>],
     file: &[ScopedRule],
     rows: &mut Vec<Row>,
@@ -510,20 +510,20 @@ fn merge_memberships(
 }
 
 /// The combined rules, before they are checked against the project.
-struct Next {
-    classes: Vec<Definition>,
+pub(super) struct Next {
+    pub(super) classes: Vec<Definition>,
     /// `None` leaves the project's scoped rules alone.
-    rules: Option<Vec<Arc<Rule>>>,
+    pub(super) rules: Option<Vec<Arc<Rule>>>,
     /// `None` leaves the board's rules alone.
-    board: Option<BoardRules>,
+    pub(super) board: Option<BoardRules>,
     /// `None` leaves the project's net-class memberships alone.
-    memberships: Option<Registry>,
+    pub(super) memberships: Option<Registry>,
 }
 
 impl Next {
     /// One message for each removed class that nets, remaining rules or schematic directives still
     /// use, naming both.
-    fn removed_classes_in_use(&self, project: &Project) -> Vec<String> {
+    pub(super) fn removed_classes_in_use(&self, project: &Project) -> Vec<String> {
         let remaining: BTreeSet<Uuid> = self.classes.iter().map(|class| class.id).collect();
         let rules = self.rules.as_deref().unwrap_or(project.design_rules());
         let registry = self.memberships.as_ref().unwrap_or(&project.net_registry);
@@ -562,7 +562,7 @@ impl Next {
 
     /// Check the combined values of the board and of each class. Kept limits can contradict the
     /// file's other values; nothing is adjusted to make them fit.
-    fn invalid_values(&self) -> Vec<String> {
+    pub(super) fn invalid_values(&self) -> Vec<String> {
         let board =
             self.board.as_ref().and_then(|board| board.validate().err()).map(|error| format!("The combined board rules are not valid: {error}"));
         let classes = self.classes.iter().filter_map(|class| {
@@ -573,7 +573,7 @@ impl Next {
 
     /// Put the combined rules into a copy of `project` and run the checks of a saved project.
     /// Returns `None` when every record stays as it is.
-    fn apply(self, project: &Project, board_rule_id: Uuid) -> Result<Option<Project>, String> {
+    pub(super) fn apply(self, project: &Project, board_rule_id: Uuid) -> Result<Option<Project>, String> {
         let mut saved_classes = project.net_classes().definitions.clone();
         saved_classes.sort_by_key(|class| class.id);
         let classes = (self.classes != saved_classes).then_some(self.classes);

@@ -475,3 +475,147 @@ fn rules_csv_export_preview_and_import_round_trip_with_memberships() {
     assert!(after.contains(&format!("net_class,{power_id},Power,")), "{after}");
     assert!(after.contains(&format!("class_membership,{target_net},,,{power_id}")), "{after}");
 }
+
+/// `pcbcraft-cli rules preview|import --template [--bindings FILE]` applies a slot-based template
+/// strictly by explicit destination reference, refuses unbound or invalid inputs without writing
+/// output or modifying the source project, and validates flag combinations.
+#[test]
+fn rules_template_preview_and_import_apply_by_reference() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = |name: &str| dir.path().join(name);
+
+    let mut source = project(Some(250_000));
+    class(&mut source, "PrivatePower");
+    let src_class = source.project().unwrap().net_classes().definitions[0].id;
+    let src_rule = json!({
+        "name": "PrivateRule",
+        "kind": "min_track_width_nm",
+        "scope": { "net_classes": [src_class] },
+        "value_nm": 400_000,
+        "priority": 1,
+        "enabled": { "live": true, "full": true }
+    });
+    source.apply("rules.create", &json!({"definition":src_rule,"expected_revision":source.revision()})).unwrap();
+    save(&source, &path("source.pc"));
+
+    let mut target = project(None);
+    class(&mut target, "TargetSupply");
+    let dst_class = target.project().unwrap().net_classes().definitions[0].id;
+    let target_bytes = save(&target, &path("target.pc"));
+
+    // Export template (contains no names or UUIDs).
+    let export = run(dir.path(), &["rules", "export", "source.pc", "template.json", "--template"]);
+    assert!(export.status.success(), "{}", text(&export.stderr));
+
+    // Invalid flag combinations exit with usage code 2.
+    assert_eq!(run(dir.path(), &["rules", "preview", "target.pc", "template.json", "--bindings", "b.json"]).status.code(), Some(2));
+    assert_eq!(run(dir.path(), &["rules", "preview", "target.pc", "template.json", "--template", "--csv"]).status.code(), Some(2));
+    assert_eq!(run(dir.path(), &["rules", "preview", "target.pc", "template.json", "--template", "--bindings"]).status.code(), Some(2));
+
+    // Without bindings, slots are unresolved -> exit code 3, no output written.
+    let unbound = run(dir.path(), &["rules", "preview", "target.pc", "template.json", "--template"]);
+    assert_eq!(unbound.status.code(), Some(3), "{}", text(&unbound.stderr));
+    assert!(text(&unbound.stdout).contains("refused:"), "{}", text(&unbound.stdout));
+    let unbound_import = run(dir.path(), &["rules", "import", "target.pc", "template.json", "out.pc", "--template"]);
+    assert_eq!(unbound_import.status.code(), Some(3), "{}", text(&unbound_import.stderr));
+    assert!(!path("out.pc").exists());
+    assert_eq!(fs::read(path("target.pc")).unwrap(), target_bytes);
+
+    // Explicit bindings map slot 0 -> existing TargetSupply class and create a new scoped rule.
+    let bindings = json!({
+        "net_classes": { "0": dst_class },
+        "scoped_rules": { "0": { "create": "TargetWidthRule" } }
+    });
+    fs::write(path("bindings.json"), serde_json::to_vec_pretty(&bindings).unwrap()).unwrap();
+
+    let preview = run(dir.path(), &["rules", "preview", "target.pc", "template.json", "--template", "--bindings", "bindings.json"]);
+    assert!(preview.status.success(), "{}", text(&preview.stderr));
+    let preview_out = text(&preview.stdout);
+    assert!(preview_out.contains("bound: net class slot 0 -> \"TargetSupply\""), "{preview_out}");
+    assert!(preview_out.contains("bound: design rule slot 0 -> create \"TargetWidthRule\""), "{preview_out}");
+    assert!(preview_out.contains("summary: 2 added, 0 changed, 0 removed"), "{preview_out}");
+    assert_eq!(fs::read(path("target.pc")).unwrap(), target_bytes);
+
+    let import = run(dir.path(), &["rules", "import", "target.pc", "template.json", "out.pc", "--template", "--bindings", "bindings.json"]);
+    assert!(import.status.success(), "{}", text(&import.stderr));
+    assert_eq!(fs::read(path("target.pc")).unwrap(), target_bytes);
+
+    // Verify applied project kept TargetSupply's name, applied board clearance, and created TargetWidthRule.
+    let saved_out = decode_packed(&fs::read(path("out.pc")).unwrap()).unwrap().project;
+    let out_board = saved_out.board_view(saved_out.board_target().unwrap()).unwrap();
+    assert_eq!(out_board.effective_rules().values.clearance_nm, 250_000);
+    assert_eq!(saved_out.net_classes().get(dst_class).unwrap().name, "TargetSupply");
+    assert_eq!(saved_out.design_rules().len(), 1);
+    assert_eq!(saved_out.design_rules()[0].name, "TargetWidthRule");
+    assert_eq!(saved_out.design_rules()[0].scope.net_classes.as_deref(), Some(&[dst_class][..]));
+}
+
+/// Template preview identifies each changed, added, or removed net class and design rule by its
+/// template slot and/or destination UUID so same-named records remain unambiguous.
+#[test]
+fn rules_template_preview_identifies_same_named_rules_by_slot_and_uuid() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = |name: &str| dir.path().join(name);
+
+    let mut target = project(None);
+    let create_rule = |session: &mut Session, value_nm: i64| -> String {
+        let before: std::collections::BTreeSet<_> = session.project().unwrap().design_rules().iter().map(|r| r.id).collect();
+        let def = json!({
+            "name": "SharedWidth",
+            "kind": "min_track_width_nm",
+            "scope": {},
+            "value_nm": value_nm,
+            "priority": 1,
+            "enabled": { "live": true, "full": true }
+        });
+        session.apply("rules.create", &json!({"definition":def,"expected_revision":session.revision()})).unwrap();
+        session.project().unwrap().design_rules().iter().find(|r| !before.contains(&r.id)).unwrap().id.to_string()
+    };
+    let rule_a = create_rule(&mut target, 200_000);
+    let rule_b = create_rule(&mut target, 200_000);
+    let rule_c = create_rule(&mut target, 180_000);
+    save(&target, &path("target.pc"));
+
+    // Template binds slot 0 -> rule_a (unchanged) and slot 1 -> rule_b (value tightened), while
+    // leaving same-named rule_c unbound so `--remove-missing --looser` removes it without a slot.
+    let template = json!({
+        "format": "pcbcraft-rule-template/1",
+        "net_classes": [],
+        "scoped_rules": [
+            {
+                "kind": "min_track_width_nm",
+                "scope": {},
+                "value_nm": 200_000,
+                "priority": 1,
+                "enabled": { "live": true, "full": true }
+            },
+            {
+                "kind": "min_track_width_nm",
+                "scope": {},
+                "value_nm": 350_000,
+                "priority": 1,
+                "enabled": { "live": true, "full": true }
+            }
+        ]
+    });
+    let bindings = json!({
+        "scoped_rules": {
+            "0": rule_a,
+            "1": rule_b
+        }
+    });
+    fs::write(path("template.json"), serde_json::to_vec_pretty(&template).unwrap()).unwrap();
+    fs::write(path("bindings.json"), serde_json::to_vec_pretty(&bindings).unwrap()).unwrap();
+
+    let preview = run(
+        dir.path(),
+        &["rules", "preview", "target.pc", "template.json", "--template", "--bindings", "bindings.json", "--remove-missing", "--looser"],
+    );
+    assert!(preview.status.success(), "{}", text(&preview.stderr));
+    let out = text(&preview.stdout);
+    let expected_changed = format!("changed: design rule \"SharedWidth\" [slot 1, {rule_b}], value_nm: 200000 -> 350000");
+    let expected_removed = format!("removed: design rule \"SharedWidth\" [{rule_c}]");
+    assert!(out.contains(&expected_changed), "{out}");
+    assert!(out.contains(&expected_removed), "{out}");
+    assert!(!out.lines().any(|line| line.starts_with("changed:") && line.contains(&rule_a)), "{out}");
+}

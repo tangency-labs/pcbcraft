@@ -30,6 +30,7 @@ mod diff;
 mod merge;
 mod plan;
 mod template;
+mod template_apply;
 #[cfg(test)]
 mod tests;
 
@@ -38,6 +39,11 @@ pub use diff::{DiffChange, DiffEntry, DiffMappedBy, DiffMapping, DiffMappingEntr
 pub use merge::{Change, Row, Section};
 pub use plan::{MappedBy, Mapping, MappingEntry, Options, Unresolved};
 pub use template::{RuleTemplate, TEMPLATE_FORMAT};
+pub use template_apply::{
+    SlotTarget, TemplateBindings, TemplateDiff, TemplateDiffEntry, TemplateMappedBy, TemplateMapping, TemplateRow, TemplateSection,
+    TemplateSlotMapping, TemplateUnresolved,
+};
+pub(crate) use template_apply::{bindings_schema, template_schema};
 
 /// Rule sets without drill or slot extensions or net scopes.
 pub const FORMAT: &str = "pcbcraft-rule-set/1";
@@ -51,6 +57,10 @@ pub const MAX_BYTES: usize = 1_048_576;
 pub const EXPORT: &str = "rules.export_set";
 /// Export the rules with local slots instead of project identities.
 pub const EXPORT_TEMPLATE: &str = "rules.export_template";
+/// Compare a rule template and explicit slot bindings with the open board without editing.
+pub const PREVIEW_TEMPLATE: &str = "rules.preview_template_apply";
+/// Apply a previewed rule template by explicit slot bindings in one undo step.
+pub const APPLY_TEMPLATE: &str = "rules.apply_template";
 /// Compare a rule set with the open project without changing it.
 pub const PREVIEW: &str = "rules.preview_set_import";
 /// Apply a previewed rule set as one undo step.

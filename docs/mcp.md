@@ -976,8 +976,9 @@ document. `rules.preview_set_import` compares such a document with the open proj
 without opening a project; see [Rule sets](formats/rule-sets.md). `rules.export_csv`,
 `rules.preview_csv_import` and `rules.import_csv` provide the same preview-and-apply workflow in
 versioned CSV (`pcbcraft-rules-csv/1`) including active net-class memberships. To share rules without object
-names or IDs, use `rules.export_template` and save its [template](formats/rule-sets.md#templates-without-object-names)
-object instead. Its slots are not bound to a project, so it cannot be imported as a rule set.
+names or IDs, use `rules.export_template` and apply the saved [template](formats/rule-sets.md#templates-without-object-names)
+by explicit slot reference with `rules.preview_template_apply` (returning slot mappings, change rows,
+a per-rule diff and an acceptance digest) and `rules.apply_template` (one undo step).
 
 `pcb.route_pair` routes both tracks of a saved differential pair along one
 centerline at multiples of 45°, `width_nm` wide and `gap_nm` apart edge to edge,

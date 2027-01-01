@@ -137,17 +137,58 @@ pub fn diff(before: &RuleSet, after: &RuleSet) -> RuleSetDiff {
     let before_classes = before.net_classes.as_deref().unwrap_or_default();
     let after_classes = after.net_classes.as_deref().unwrap_or_default();
     let (class_mapping, class_map) = match_classes(before_classes, after_classes);
+    build_diff(before, after, before_classes, after_classes, class_mapping, &class_map)
+}
 
+/// Compare two validated rule-set documents from the same board strictly by exact record ID,
+/// never falling back to name matching. Used for template-apply diffs where newly created classes
+/// must never be paired by name against removed classes.
+pub(super) fn diff_by_id(before: &RuleSet, after: &RuleSet) -> RuleSetDiff {
+    let before_classes = before.net_classes.as_deref().unwrap_or_default();
+    let after_classes = after.net_classes.as_deref().unwrap_or_default();
+    let known: BTreeSet<Uuid> = before_classes.iter().map(|class| class.id).collect();
+    let mut class_mapping = Vec::with_capacity(after_classes.len() + before_classes.len());
+    let mut class_map = ClassMap::default();
+    for class in after_classes {
+        if known.contains(&class.id) {
+            class_map.pair(class.id, class.id);
+            class_mapping.push(DiffMappingEntry {
+                name: Some(class.name.clone()),
+                before: Some(class.id),
+                after: Some(class.id),
+                by: DiffMappedBy::Id,
+            });
+        } else {
+            class_mapping.push(DiffMappingEntry { name: Some(class.name.clone()), before: None, after: Some(class.id), by: DiffMappedBy::Added });
+        }
+    }
+    for class in before_classes {
+        if !class_map.paired_before.contains(&class.id) {
+            class_mapping.push(DiffMappingEntry { name: Some(class.name.clone()), before: Some(class.id), after: None, by: DiffMappedBy::Removed });
+        }
+    }
+    build_diff(before, after, before_classes, after_classes, class_mapping, &class_map)
+}
+
+/// Assemble a [`RuleSetDiff`] given precomputed class pairings.
+fn build_diff(
+    before: &RuleSet,
+    after: &RuleSet,
+    before_classes: &[ClassRules],
+    after_classes: &[ClassRules],
+    class_mapping: Vec<DiffMappingEntry>,
+    class_map: &ClassMap,
+) -> RuleSetDiff {
     let before_rules = before.scoped_rules.as_deref().unwrap_or_default();
     let after_rules = after.scoped_rules.as_deref().unwrap_or_default();
     let rule_mapping = match_rules(before_rules, after_rules);
 
     let mut entries = Vec::new();
-    if let Some(board) = diff_board(before, after, &class_map) {
+    if let Some(board) = diff_board(before, after, class_map) {
         entries.push(board);
     }
-    entries.extend(diff_classes(before_classes, after_classes, &class_map));
-    entries.extend(diff_scoped_rules(before_rules, after_rules, before.source_board, after.source_board, &class_map));
+    entries.extend(diff_classes(before_classes, after_classes, class_map));
+    entries.extend(diff_scoped_rules(before_rules, after_rules, before.source_board, after.source_board, class_map));
 
     let mut summary = DiffSummary::default();
     for entry in &entries {

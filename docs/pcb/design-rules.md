@@ -173,7 +173,9 @@ To turn off live checking only, update the rule with `"enabled":{"live":false,"f
 ### Reusing rules on another project
 
 `rules.export_set` returns the design rules with the board rules and net classes as one file,
-`rules.import_set` applies such a file to another project, `rules.export_csv` /
+`rules.import_set` applies such a file to another project, `rules.export_template` /
+`rules.preview_template_apply` / `rules.apply_template` share and apply slot-based templates by
+explicit reference with a change diff, `rules.export_csv` /
 `rules.preview_csv_import` / `rules.import_csv` exchange rules together with active class
 memberships in versioned CSV, and `rules.diff` compares two rule set
 files. See [Rule sets](../formats/rule-sets.md).

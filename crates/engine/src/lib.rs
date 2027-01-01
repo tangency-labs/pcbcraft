@@ -684,6 +684,10 @@ enum ParamKind {
     FabricationProfile,
     /// A complete rule set document.
     RuleSet,
+    /// A complete rule template document.
+    RuleTemplate,
+    /// Explicit destination bindings for a rule template's local slots.
+    RuleTemplateBindings,
     /// A versioned rules and class memberships CSV document.
     RuleCsv,
     TestPointTarget,
@@ -1260,6 +1264,8 @@ impl ParamKind {
             Self::DxfUnits => json!({"type":"string","enum":["mm","inch"]}),
             Self::FabricationProfile => board::drc::capability::profile_schema(),
             Self::RuleSet => rule_set::document_schema(),
+            Self::RuleTemplate => rule_set::template_schema(),
+            Self::RuleTemplateBindings => rule_set::bindings_schema(),
             Self::RuleCsv => json!({"type":"string","maxLength":rule_set::MAX_BYTES}),
             Self::TestPointTarget => board::test_points::target_schema(),
             Self::PlacedPadProperties => {
@@ -2368,6 +2374,10 @@ impl ParamKind {
             Self::FabricationProfile => Err("must be a fabrication profile document"),
             Self::RuleSet if value.is_object() => Ok(()),
             Self::RuleSet => Err("must be a rule set document"),
+            Self::RuleTemplate if value.is_object() => Ok(()),
+            Self::RuleTemplate => Err("must be a rule template document"),
+            Self::RuleTemplateBindings if value.is_object() => Ok(()),
+            Self::RuleTemplateBindings => Err("must be a template bindings object"),
             Self::RuleCsv if value.as_str().is_some_and(|s| s.len() <= rule_set::MAX_BYTES) => Ok(()),
             Self::RuleCsv => Err("must be UTF-8 CSV text of at most 1 MiB"),
             Self::ParallelRuns if board::rules::parse_parallel_runs(value).is_ok() => Ok(()),
@@ -3403,6 +3413,18 @@ const RULE_SET: Param = Param {
     name: "document",
     summary: "A complete pcbcraft-rule-set/1 document, /2 with drill or slot limits, or /3 with net scopes",
     kind: ParamKind::RuleSet,
+};
+const RULE_TEMPLATE: Param = Param {
+    required: true,
+    name: "template",
+    summary: "A complete pcbcraft-rule-template/1 document with zero-based local slots",
+    kind: ParamKind::RuleTemplate,
+};
+const RULE_TEMPLATE_BINDINGS: Param = Param {
+    required: false,
+    name: "bindings",
+    summary: "Explicit map from template slots (boards, net_classes, nets, scoped_rules) to existing UUIDs or {\"create\": \"<name>\"}",
+    kind: ParamKind::RuleTemplateBindings,
 };
 const RULE_CSV: Param =
     Param { required: true, name: "csv", summary: "A versioned pcbcraft-rules-csv/1 UTF-8 CSV document of at most 1 MiB", kind: ParamKind::RuleCsv };
@@ -7424,6 +7446,26 @@ evaluates one width or gap trial; returns one status, the method block, the cove
         params: &[BOARD],
     },
     Command {
+        id: rule_set::PREVIEW_TEMPLATE,
+        title: "Preview Rule Template Apply",
+        summary: "Preview applying a rule template by explicit reference. Compares pcbcraft-rule-template/1 and slot bindings with the open board without editing, returning slot mappings, per-rule diff, change rows, unresolved references and the acceptance digest.",
+        params: &[BOARD, RULE_TEMPLATE, RULE_TEMPLATE_BINDINGS, RULE_SET_REMOVE_MISSING, RULE_SET_APPLY_LOOSER],
+    },
+    Command {
+        id: rule_set::APPLY_TEMPLATE,
+        title: "Apply Rule Template",
+        summary: "Apply a previewed rule template in one undo step. Give the preview's template, bindings, options and acceptance digest. Tighter existing limits on the board, classes and scoped rules are kept unless apply_looser_limits is on.",
+        params: &[
+            BOARD,
+            EXPECTED_REVISION,
+            RULE_TEMPLATE,
+            RULE_TEMPLATE_BINDINGS,
+            RULE_SET_REMOVE_MISSING,
+            RULE_SET_APPLY_LOOSER,
+            Param { name: "acceptance", required: true, summary: "Acceptance digest from the template preview", kind: ParamKind::LibraryDigest },
+        ],
+    },
+    Command {
         id: rule_set::PREVIEW,
         title: "Preview Rule Set Import",
         summary: "Compare a rule set with a board and its project without editing. Returns what each ID in the document maps to, every added, changed, removed or kept value, the references without a match, and the acceptance digest rules.import_set needs.",
@@ -11265,6 +11307,8 @@ impl Session {
             // A rule set belongs to one board as well.
             | rule_set::EXPORT
             | rule_set::EXPORT_TEMPLATE
+            | rule_set::PREVIEW_TEMPLATE
+            | rule_set::APPLY_TEMPLATE
             | rule_set::PREVIEW
             | rule_set::IMPORT
             | rule_set::EXPORT_CSV
@@ -11986,6 +12030,10 @@ impl Session {
         if id == rule_set::EXPORT_TEMPLATE {
             self.validate_project_command(id, params)?;
             return self.export_rule_template(params);
+        }
+        if id == rule_set::PREVIEW_TEMPLATE {
+            self.validate_project_command(id, params)?;
+            return self.preview_rule_template(params);
         }
         if id == rule_set::PREVIEW {
             self.validate_project_command(id, params)?;
@@ -13132,6 +13180,8 @@ impl Session {
                 | board::matching_groups::report::REPORT
                 | rule_set::EXPORT
                 | rule_set::EXPORT_TEMPLATE
+                | rule_set::PREVIEW_TEMPLATE
+                | rule_set::APPLY_TEMPLATE
                 | rule_set::PREVIEW
                 | rule_set::IMPORT
                 | rule_set::EXPORT_CSV
@@ -13177,6 +13227,8 @@ impl Session {
                 | design_rules::KINDS
                 | rule_set::EXPORT
                 | rule_set::EXPORT_TEMPLATE
+                | rule_set::PREVIEW_TEMPLATE
+                | rule_set::APPLY_TEMPLATE
                 | rule_set::PREVIEW
                 | rule_set::IMPORT
                 | rule_set::EXPORT_CSV
@@ -13671,6 +13723,10 @@ impl Session {
             rule_set::EXPORT_TEMPLATE => {
                 self.export_rule_template(params)?;
             }
+            rule_set::PREVIEW_TEMPLATE => {
+                self.preview_rule_template(params)?;
+            }
+            rule_set::APPLY_TEMPLATE => self.apply_rule_template(params)?,
             rule_set::PREVIEW => {
                 self.preview_rule_set(params)?;
             }

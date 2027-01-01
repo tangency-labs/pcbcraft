@@ -235,6 +235,31 @@ class RuleTemplateSchemaTests(unittest.TestCase):
             with self.subTest(path=path, value=value):
                 self.assertFalse(self.accepts(changed(self.full, path, value)))
 
+    def test_template_apply_command_contracts(self):
+        """rules.preview_template_apply and rules.apply_template contracts accept valid params."""
+        commands = read(CONTRACTS)["commands"]
+        for cmd in ("rules.preview_template_apply", "rules.apply_template"):
+            params = commands[cmd]["params"]
+            validator = Draft202012Validator(params)
+            base = {
+                "template": self.full,
+                "bindings": {
+                    "boards": {"0": str(uuid.UUID(int=1))},
+                    "net_classes": {
+                        "0": str(uuid.UUID(int=2)),
+                        "1": {"create": "High speed"},
+                    },
+                    "nets": {"0": str(uuid.UUID(int=3))},
+                    "scoped_rules": {"0": {"create": "Wide tracks"}},
+                },
+            }
+            if cmd == "rules.apply_template":
+                base["expected_revision"] = 1
+                base["acceptance"] = "a" * 64
+            validator.validate(base)
+            self.assertFalse(validator.is_valid({**base, "bindings": {"unknown": {}}}))
+            self.assertFalse(validator.is_valid({**base, "bindings": {"net_classes": {"0": {"create": ""}}}}))
+
 
 if __name__ == "__main__":
     unittest.main()
