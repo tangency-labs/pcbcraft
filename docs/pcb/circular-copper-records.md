@@ -200,8 +200,8 @@ checking them against routed copper, straight or curved, so run DRC after it.
 
 These edits are still refused on a board with arcs:
 
-- merging tracks (`pcb.merge_tracks`) and unrouting a connection
-  (`pcb.unroute_connection`);
+- merging tracks (`pcb.merge_tracks`) and unrouting (`pcb.unroute_connection`,
+  `pcb.unroute_part`);
 - the voltage-drop context (`pcb.voltage_drop_context`), which is a query;
 - teardrops, because a board cannot hold arcs and teardrops together;
 - `pcb.move_items` with `preserve_contacts: true`;

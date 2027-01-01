@@ -209,7 +209,7 @@ fn a_move_onto_an_arc_of_another_net_is_refused() {
 fn commands_without_arc_support_keep_their_refusal() {
     let mut refusing: Vec<_> = crate::catalog().iter().map(|command| command.id).filter(|id| lacks_support(id)).collect();
     refusing.sort_unstable();
-    assert_eq!(refusing, ["pcb.edit_teardrops", "pcb.merge_tracks", "pcb.unroute_connection", "pcb.voltage_drop_context"]);
+    assert_eq!(refusing, ["pcb.edit_teardrops", "pcb.merge_tracks", "pcb.unroute_connection", "pcb.unroute_part", "pcb.voltage_drop_context"]);
 
     let (mut s, arc) = fixture();
     s.apply(SET_ARCS, &params(&s, &[arc])).unwrap();
@@ -220,6 +220,7 @@ fn commands_without_arc_support_keep_their_refusal() {
     for (command, request) in [
         (crate::MERGE_TRACKS, json!({"board":board,"tracks":[one,two]})),
         (crate::UNROUTE_CONNECTION, json!({"board":board,"from":end(&left, "2"),"to":end(&middle, "2")})),
+        (crate::UNROUTE_PART, json!({"board":board,"footprint":left})),
         (VOLTAGE_DROP_CONTEXT, json!({"board":board,"track":one})),
         (EDIT_TEARDROPS, json!({"board":board,"edits":{"add":[],"remove":[one]}})),
     ] {

@@ -210,13 +210,13 @@ pub(super) fn preview(project: &Project, symbol: &str, layouts: Layouts) -> Opti
     project.with_field_layout(symbol, layouts).ok()
 }
 
-/// Rotate one visible field about its existing anchor without changing offsets or other fields.
+/// Rotate one visible field a quarter turn about its existing anchor without changing offsets or other fields.
 /// Keeping automatic placement implicit prevents a rotation from creating a position override.
-pub(crate) fn rotated(project: &Project, drag: &Drag) -> Option<Layouts> {
+pub(crate) fn rotated(project: &Project, drag: &Drag, turn: pcbcraft_engine::schematic::QuarterTurn) -> Option<Layouts> {
     let symbol = project.symbols().iter().find(|symbol| symbol.id() == drag.symbol)?;
     let mut layouts = symbol.field_layout.clone();
     let layout = layouts.entry(drag.field.clone()).or_default();
-    layout.rotation = (layout.rotation + 90) % 360;
+    layout.rotation = turn.degrees(layout.rotation);
     pcbcraft_engine::schematic::fields::validate_layouts(&layouts, &project.component(symbol)?.metadata).ok()?;
     Some(layouts)
 }

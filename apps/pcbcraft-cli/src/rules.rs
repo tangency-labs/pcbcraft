@@ -12,18 +12,29 @@ use std::{
 use pcbcraft_engine::{
     Session, SessionScope,
     persistence::prepare_opened,
-    rule_set::{DIFF, EXPORT, EXPORT_TEMPLATE, IMPORT, MAX_BYTES, PREVIEW, RuleSet, RuleTemplate},
+    rule_set::{
+        DIFF, EXPORT, EXPORT_CSV, EXPORT_TEMPLATE, IMPORT, IMPORT_CSV, MAX_BYTES, PREVIEW, PREVIEW_CSV, RuleCsvDocument, RuleSet, RuleTemplate,
+    },
 };
 use serde_json::{Value, json};
 
 use crate::{merge, new_output::NewOutput};
 
-/// Read the options after the paths: `--remove-missing` and `--looser`, each at most once, as the
-/// parameters of the import commands. Anything else gives `None`.
-fn options(options: &[OsString]) -> Option<Value> {
-    let (mut remove_missing, mut looser) = (false, false);
+/// Export formats supported by `pcbcraft-cli rules export`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ExportFormat {
+    Json,
+    Template,
+    Csv,
+}
+
+/// Read the options after the paths: `--csv`, `--remove-missing` and `--looser`, each at most once,
+/// as the format switch and parameters of the import commands. Anything else gives `None`.
+fn options(options: &[OsString]) -> Option<(bool, Value)> {
+    let (mut csv, mut remove_missing, mut looser) = (false, false, false);
     for option in options {
         let switch = match option.to_str()? {
+            "--csv" => &mut csv,
             "--remove-missing" => &mut remove_missing,
             "--looser" => &mut looser,
             _ => return None,
@@ -32,7 +43,7 @@ fn options(options: &[OsString]) -> Option<Value> {
             return None;
         }
     }
-    Some(json!({"remove_missing": remove_missing, "apply_looser_limits": looser}))
+    Some((csv, json!({"remove_missing": remove_missing, "apply_looser_limits": looser})))
 }
 
 /// Run `rules` with the arguments after it. `None` when they are not understood; the inner result
@@ -40,20 +51,21 @@ fn options(options: &[OsString]) -> Option<Value> {
 pub fn run(args: &[OsString]) -> Option<Result<bool, String>> {
     match args {
         [action, project, output, rest @ ..] if action == "export" => {
-            let template = match rest {
-                [] => false,
-                [flag] if flag == "--template" => true,
+            let format = match rest {
+                [] => ExportFormat::Json,
+                [flag] if flag == "--template" => ExportFormat::Template,
+                [flag] if flag == "--csv" => ExportFormat::Csv,
                 _ => return None,
             };
-            Some(export(Path::new(project), Path::new(output), template).map(|()| true))
+            Some(export(Path::new(project), Path::new(output), format).map(|()| true))
         }
         [action, project, rules, rest @ ..] if action == "preview" => {
-            let params = options(rest)?;
-            Some(compare(Path::new(project), Path::new(rules), None, params))
+            let (csv, params) = options(rest)?;
+            Some(compare(Path::new(project), Path::new(rules), None, csv, params))
         }
         [action, project, rules, output, rest @ ..] if action == "import" => {
-            let params = options(rest)?;
-            Some(compare(Path::new(project), Path::new(rules), Some(Path::new(output)), params))
+            let (csv, params) = options(rest)?;
+            Some(compare(Path::new(project), Path::new(rules), Some(Path::new(output)), csv, params))
         }
         [action, before, after, rest @ ..] if action == "diff" => {
             let as_json = match rest {
@@ -68,16 +80,29 @@ pub fn run(args: &[OsString]) -> Option<Result<bool, String>> {
 }
 
 /// Write the rules of `project` to the new file `output`. The project is never changed.
-fn export(project: &Path, output: &Path, template: bool) -> Result<(), String> {
+fn export(project: &Path, output: &Path, format: ExportFormat) -> Result<(), String> {
     let (snapshot, folder) =
         pcbcraft_storage::preview_with_folder_root(project).map_err(|error| format!("could not open {}: {error}", project.display()))?;
     let destination = NewOutput::bind(output, folder.as_ref(), "rules output")?;
     let mut session = Session::with_scope(SessionScope::ReadOnly);
     session.open_snapshot(snapshot);
-    let (command, field) = if template { (EXPORT_TEMPLATE, "template") } else { (EXPORT, "rule_set") };
-    let reply = session.execute(command, &json!({})).map_err(|error| error.to_string())?;
-    let bytes = serde_json::to_vec(&reply[field]).map_err(|error| error.to_string())?;
-    let document = if template { RuleTemplate::decode(&bytes)?.encode()? } else { RuleSet::decode(&bytes)?.encode()? };
+    let document = match format {
+        ExportFormat::Json => {
+            let reply = session.execute(EXPORT, &json!({})).map_err(|error| error.to_string())?;
+            let bytes = serde_json::to_vec(&reply["rule_set"]).map_err(|error| error.to_string())?;
+            RuleSet::decode(&bytes)?.encode()?
+        }
+        ExportFormat::Template => {
+            let reply = session.execute(EXPORT_TEMPLATE, &json!({})).map_err(|error| error.to_string())?;
+            let bytes = serde_json::to_vec(&reply["template"]).map_err(|error| error.to_string())?;
+            RuleTemplate::decode(&bytes)?.encode()?
+        }
+        ExportFormat::Csv => {
+            let reply = session.execute(EXPORT_CSV, &json!({})).map_err(|error| error.to_string())?;
+            let text = reply["csv"].as_str().ok_or("rules.export_csv did not return CSV text")?;
+            RuleCsvDocument::decode(text.as_bytes())?.encode()?.into_bytes()
+        }
+    };
     destination.write(&document)?;
     print(&format!("Rules written to {}\n", output.display()))
 }
@@ -85,14 +110,21 @@ fn export(project: &Path, output: &Path, template: bool) -> Result<(), String> {
 /// Compare the file `rules` with `project` and print every difference. With an `output`, a new
 /// project with the rules is written there, unless the import is refused. Returns whether the rules
 /// can be imported. The input project is never changed.
-fn compare(project: &Path, rules: &Path, output: Option<&Path>, mut params: Value) -> Result<bool, String> {
+fn compare(project: &Path, rules: &Path, output: Option<&Path>, csv: bool, mut params: Value) -> Result<bool, String> {
     let (snapshot, folder): (_, Option<PathBuf>) = merge::open(project)?;
     let destination = output.map(|output| merge::outside_folders(output, [(project, folder)])).transpose()?;
-    let document = read(rules).map_err(|error| format!("could not read {}: {error}", rules.display()))?;
-    params["document"] = serde_json::to_value(document).map_err(|error| error.to_string())?;
+    let (preview_cmd, import_cmd) = if csv {
+        let document = read_csv(rules).map_err(|error| format!("could not read {}: {error}", rules.display()))?;
+        params["csv"] = json!(document);
+        (PREVIEW_CSV, IMPORT_CSV)
+    } else {
+        let document = read(rules).map_err(|error| format!("could not read {}: {error}", rules.display()))?;
+        params["document"] = serde_json::to_value(document).map_err(|error| error.to_string())?;
+        (PREVIEW, IMPORT)
+    };
     let mut session = Session::default();
     session.open_snapshot(prepare_opened(snapshot).map_err(|error| format!("could not read {}: {error}", project.display()))?);
-    let review = session.execute(PREVIEW, &params).map_err(|error| error.to_string())?;
+    let review = session.execute(preview_cmd, &params).map_err(|error| error.to_string())?;
     print(&describe(&review))?;
     if review["acceptance"].is_null() {
         return Ok(false);
@@ -100,11 +132,23 @@ fn compare(project: &Path, rules: &Path, output: Option<&Path>, mut params: Valu
     if let (Some(output), Some(destination)) = (output, destination) {
         params["acceptance"] = review["acceptance"].clone();
         params["expected_revision"] = review["revision"].clone();
-        session.apply(IMPORT, &params).map_err(|error| error.to_string())?;
+        session.apply(import_cmd, &params).map_err(|error| error.to_string())?;
         merge::create(session.snapshot().ok_or("no project is open")?, &destination)?;
         print(&format!("Project with the rules written to {}\n", output.display()))?;
     }
     Ok(true)
+}
+
+/// Escape terminal control characters in error messages that may quote untrusted file text.
+fn escape_controls(error: String) -> String {
+    error.chars().fold(String::with_capacity(error.len()), |mut text, letter| {
+        if letter.is_control() {
+            text.extend(letter.escape_default());
+        } else {
+            text.push(letter);
+        }
+        text
+    })
 }
 
 /// Read a rule set file, without reading more than it may hold. The message about a bad file can
@@ -113,16 +157,15 @@ fn read(path: &Path) -> Result<RuleSet, String> {
     let mut bytes = Vec::new();
     let limit = u64::try_from(MAX_BYTES).unwrap_or(u64::MAX).saturating_add(1);
     File::open(path).and_then(|file| file.take(limit).read_to_end(&mut bytes)).map_err(|error| error.to_string())?;
-    RuleSet::decode(&bytes).map_err(|error| {
-        error.chars().fold(String::with_capacity(error.len()), |mut text, letter| {
-            if letter.is_control() {
-                text.extend(letter.escape_default());
-            } else {
-                text.push(letter);
-            }
-            text
-        })
-    })
+    RuleSet::decode(&bytes).map_err(escape_controls)
+}
+
+/// Read a rules CSV file without exceeding [`MAX_BYTES`], returning its canonical text.
+fn read_csv(path: &Path) -> Result<String, String> {
+    let mut bytes = Vec::new();
+    let limit = u64::try_from(MAX_BYTES).unwrap_or(u64::MAX).saturating_add(1);
+    File::open(path).and_then(|file| file.take(limit).read_to_end(&mut bytes)).map_err(|error| error.to_string())?;
+    RuleCsvDocument::decode(&bytes).and_then(|doc| doc.encode()).map_err(escape_controls)
 }
 
 /// Add the values of a whole record below its row, one line for each field. Nested fields are
@@ -155,18 +198,24 @@ fn describe(review: &Value) -> String {
         text.push_str("No differences.\n");
     }
     for row in rows {
-        let holder = match (row["section"].as_str(), row["name"].as_str()) {
-            (Some("net_classes"), Some(name)) => format!("net class \"{name}\""),
-            (Some("scoped_rules"), Some(name)) => format!("design rule \"{name}\""),
-            _ => "board".to_owned(),
-        };
         let change = row["change"].as_str().unwrap_or_default();
-        let _ = write!(text, "{change}: {holder}");
-        if let Some(field) = row["field"].as_str() {
-            let _ = match change {
-                "kept" if row["before"] == row["after"] => write!(text, ", {field} stays {}", row["before"]),
-                _ => write!(text, ", {field}: {} -> {}", row["before"], row["after"]),
+        if row["section"].as_str() == Some("class_memberships") {
+            let net = row["id"].as_str().unwrap_or_default();
+            let class = row["field"].as_str().unwrap_or_default();
+            let _ = write!(text, "{change}: net {net}, class {class}");
+        } else {
+            let holder = match (row["section"].as_str(), row["name"].as_str()) {
+                (Some("net_classes"), Some(name)) => format!("net class \"{name}\""),
+                (Some("scoped_rules"), Some(name)) => format!("design rule \"{name}\""),
+                _ => "board".to_owned(),
             };
+            let _ = write!(text, "{change}: {holder}");
+            if let Some(field) = row["field"].as_str() {
+                let _ = match change {
+                    "kept" if row["before"] == row["after"] => write!(text, ", {field} stays {}", row["before"]),
+                    _ => write!(text, ", {field}: {} -> {}", row["before"], row["after"]),
+                };
+            }
         }
         if let Some(reason) = row["reason"].as_str() {
             let _ = write!(text, " ({reason})");

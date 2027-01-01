@@ -103,6 +103,8 @@ impl Fixture {
         let component = session.project().unwrap().components().next().unwrap().id();
         apply(&mut session, PLACE_ASSIGNED_FOOTPRINT, json!({"component": component, "x_nm": 5_000_000, "y_nm": 5_000_000}));
 
+        apply(&mut session, "project.create_variant", json!({"variant": "11110000-0000-4000-8000-000000000001", "name": "Full"}));
+
         let project = session.project().unwrap();
         let board = project.board_view(project.board_target().unwrap()).unwrap();
         let reference = board.footprints().next().unwrap().reference.into_owned();
@@ -172,6 +174,16 @@ fn export_step_reads_models_from_a_library_folder() {
     let stdout = text(&output.stdout);
     assert!(stdout.contains("the board and 0 component(s)"), "{stdout}");
     assert!(stdout.contains(&format!("No 3D model was written for {} (", fixture.reference)), "{stdout}");
+}
+
+/// A named assembly variant reads its fitted parts' models from the library folder too.
+#[test]
+fn a_variant_reads_models_from_a_library_folder() {
+    let fixture = Fixture::new();
+    let output = fixture.run(&["export-step", "board.pc", "variant.step", "--variant", "Full", "--library", "lib"], "");
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    assert!(text(&output.stdout).contains("the board and 1 component(s)"), "{}", text(&output.stdout));
+    assert!(!text(&output.stdout).contains("No 3D model"), "{}", text(&output.stdout));
 }
 
 /// A headless session started with the flag lists the library and exports its model; one started
