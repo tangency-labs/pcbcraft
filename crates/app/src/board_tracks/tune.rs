@@ -217,12 +217,6 @@ impl TuneTool {
         (self.target.as_ref().map(ids).unwrap_or_default(), hovered.map(ids).unwrap_or_default())
     }
 
-    /// Why the picked track or pair cannot be tuned.
-    #[cfg(test)]
-    pub(crate) fn refusal_for_test(&self) -> Option<&str> {
-        self.off.as_deref()
-    }
-
     /// Whether a dry run was requested, so a meander is or will be previewed.
     #[cfg(test)]
     pub(crate) fn previewing_for_test(&self) -> bool {

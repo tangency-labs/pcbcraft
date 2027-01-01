@@ -181,9 +181,9 @@ fn two_selected_tracks_of_a_pair_are_the_target_over_a_closer_one() {
     hover(&mut h, at(4_000_000, -4_000_000));
     h.key_press(Key::Num7);
     h.run_steps(4);
-    let refusal = h.state().views.active.board.tracks.tune.refusal_for_test().map(str::to_owned);
-    assert!(refusal.as_deref().is_some_and(|reason| reason.contains("pair is locked")), "{refusal:?}");
+    let refusal = "Tune length · A track of this pair is locked. Unlock it to tune the pair.";
+    assert!(h.query_by_label(refusal).is_some(), "the status bar says why");
     assert!(armed(&h) && on(&h).0.is_empty());
     hover(&mut h, at(4_000_000, -2_000_000));
-    assert_eq!(h.state().views.active.board.tracks.tune.refusal_for_test(), None, "a track that can be tuned clears it");
+    assert!(h.query_by_label(refusal).is_none(), "a track that can be tuned clears it");
 }
