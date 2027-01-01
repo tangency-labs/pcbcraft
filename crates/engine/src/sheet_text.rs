@@ -248,8 +248,9 @@ fn optional<T: serde::de::DeserializeOwned>(params: &Value, key: &str, current: 
 impl Session {
     /// Place, edit or delete one note as a single undo step. The text is tidied by
     /// [`normalize`] first. Unknown or foreign IDs, invalid text and stale revisions leave the
-    /// snapshot intact; an unchanged edit records nothing.
-    pub(crate) fn edit_text(&mut self, command: &str, params: &Value) -> Result<(), CommandError> {
+    /// snapshot intact; an unchanged edit records nothing. Returns the new note for
+    /// `schematic.place_text` once the edit has committed, and `None` for an edit or a delete.
+    pub(crate) fn edit_text(&mut self, command: &str, params: &Value) -> Result<Option<Created>, CommandError> {
         self.check_revision(params)?;
         let mut project = self.open_project()?.clone();
         let index = if command == ADD {
@@ -264,6 +265,7 @@ impl Session {
                     .ok_or_else(|| CommandError::NotFound("unknown text on this sheet".into()))?,
             )
         };
+        let mut created = None;
         match index {
             Some(index) if command == DELETE => {
                 Arc::make_mut(&mut project.sheet_mut().texts).remove(index);
@@ -286,14 +288,17 @@ impl Session {
                 };
                 text.validate().map_err(CommandError::InvalidParams)?;
                 match index {
-                    Some(index) if project.texts[index] == text => return Ok(()),
+                    Some(index) if project.texts[index] == text => return Ok(None),
                     Some(index) => Arc::make_mut(&mut project.sheet_mut().texts)[index] = text,
-                    None => Arc::make_mut(&mut project.sheet_mut().texts).push(text),
+                    None => {
+                        created = Some(Created::Text(text.id));
+                        Arc::make_mut(&mut project.sheet_mut().texts).push(text);
+                    }
                 }
             }
         }
         self.change(project)?;
-        Ok(())
+        Ok(created)
     }
 }
 

@@ -290,8 +290,11 @@ after selecting the nets. Definition editors use
 metadata uses `definition` as the object key.
 
 In **Analyze → ERC**, `erc_report:report:REVISION:label:INDEX:show` navigates to the
-first placement of a visible, unwaived label-name warning. `INDEX` is zero-based
-within `result.label_names.findings` for that report.
+first placement of a visible, unwaived label-name finding. `INDEX` is zero-based
+within `result.label_names.findings` for that report. `erc_report:lone_global_label`
+selects the lone global label severity for the next run through
+`erc_report:lone_global_label:ignore`, `erc_report:lone_global_label:warning`, or
+`erc_report:lone_global_label:error`; the choice applies on `erc_report:run_again`.
 
 Review footers have `board_update:primary`, `board_update:close`,
 `annotation_review:primary`, and `annotation_review:close` targets.

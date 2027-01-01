@@ -539,8 +539,8 @@ impl PcbApp {
     }
 
     /// Frame the addressed view on its own selection: the selected objects on its schematic
-    /// sheet, including a selected sheet symbol or hierarchical label, the selected objects on
-    /// its board, or in a 3D render pane the parts it highlights. Label names are measured as
+    /// sheet, including selected sheet symbols, hierarchical labels and sheet pins, the selected objects on
+    /// its board, or in a 3D render pane the parts it highlights. Label, pin and sheet names are measured as
     /// drawn, so a long or offset name stays in view. This is view state only; the project, its
     /// history and other views stay unchanged. Fails, leaving the camera alone, when the view
     /// closed or shows no sheet or board, when nothing in it is selected, or before its first paint.
@@ -562,11 +562,24 @@ impl PcbApp {
         } else {
             let painter = ctx.debug_painter();
             let (selection, hierarchy) = (&view.schematic.selection, view.schematic.selected_hierarchy);
+            use crate::hierarchy::Kind;
+            // The picked sheet symbol, hierarchical label or sheet pin and those in the item selection.
+            let sheets = project.sheet_symbols().iter().map(|block| (Kind::Sheet, block.id, &selection.sheets));
+            let ports = project.hierarchical_labels().iter().map(|label| (Kind::Label, label.id, &selection.hierarchical_labels));
+            let pins = project.sheet_symbols().iter().flat_map(|block| project.sheet_pins(block));
+            let pins = pins.map(|pin| (Kind::SheetPin, pin.label.id, &selection.sheet_pins));
+            let named: Vec<_> = sheets
+                .chain(ports)
+                .chain(pins)
+                .filter(|(kind, id, chosen)| chosen.contains(&kind.object_id(*id)))
+                .map(|(kind, id, _)| (kind, id))
+                .chain(hierarchy)
+                .collect();
             let measure = |camera: &crate::canvas_camera::Camera| {
                 let labels = project.net_labels().iter().filter(|label| selection.net_labels.contains(&label.object_id()));
                 labels
                     .map(|label| crate::net_labels::bounds(&project, &painter, camera, egui::Rect::ZERO, label))
-                    .chain(hierarchy.map(|(kind, id)| crate::hierarchy::bounds(&painter, &project, camera, egui::Rect::ZERO, kind, id)))
+                    .chain(named.iter().map(|&(kind, id)| crate::hierarchy::bounds(&painter, &project, camera, egui::Rect::ZERO, kind, id)))
                     .fold(camera.selection_bounds(&project, selection), egui::Rect::union)
             };
             // Label names appear only above a zoom threshold and label outlines keep a minimum
@@ -692,6 +705,7 @@ mod live {
         /// Qualified terminal/pad addresses, distinct from editable owner selections.
         Inspection,
         NetHighlight,
+        ConnectivityTarget,
         /// A list of distinct footprint IDs.
         Footprints,
         /// Persistent document/object UUID, resolved against the addressed view before acting.
@@ -890,6 +904,7 @@ mod live {
                     json!({"type": "object", "properties": {"x_nm": coordinate, "y_nm": coordinate}, "required": ["x_nm", "y_nm"], "additionalProperties": false})
                 }
                 Self::NetHighlight => crate::net_highlight::Request::schema(),
+                Self::ConnectivityTarget => pcbcraft_engine::board::connectivity_selection::Target::schema(),
                 Self::Inspection => {
                     json!({"type":"array","maxItems":crate::inspection_selection::MAX_TARGETS,"uniqueItems":true,"items":pcbcraft_engine::board::correspondence::Source::schema()})
                 }
@@ -902,7 +917,13 @@ mod live {
                     buses["maxItems"] = json!(pcbcraft_engine::buses::MAX_BUSES);
                     let mut bus_entries = ids.clone();
                     bus_entries["maxItems"] = json!(pcbcraft_engine::buses::MAX_ENTRIES);
-                    json!({"type": "object", "properties": {"symbols": ids, "wires": ids, "net_labels": labels, "graphics": graphics, "buses": buses, "bus_entries": bus_entries, "no_connects": pcbcraft_engine::selection::Selection::marker_schema()}, "required": ["symbols", "wires"], "additionalProperties": false})
+                    let mut sheets = ids.clone();
+                    sheets["maxItems"] = json!(pcbcraft_engine::sheets::MAX_SHEETS);
+                    let mut hierarchical_labels = ids.clone();
+                    hierarchical_labels["maxItems"] = json!(pcbcraft_engine::hierarchy::MAX_LABELS);
+                    let mut sheet_pins = ids.clone();
+                    sheet_pins["maxItems"] = json!(pcbcraft_engine::selection::MAX_SHEET_PINS);
+                    json!({"type": "object", "properties": {"symbols": ids, "wires": ids, "net_labels": labels, "graphics": graphics, "buses": buses, "bus_entries": bus_entries, "sheets": sheets, "hierarchical_labels": hierarchical_labels, "sheet_pins": sheet_pins, "no_connects": pcbcraft_engine::selection::Selection::marker_schema()}, "required": ["symbols", "wires"], "additionalProperties": false})
                 }
                 Self::Footprints => ids,
             }
@@ -981,6 +1002,7 @@ mod live {
                 }
                 Self::Inspection => crate::inspection_selection::parse(value).is_ok(),
                 Self::NetHighlight => return crate::net_highlight::Request::parse(value).map(|_| ()),
+                Self::ConnectivityTarget => pcbcraft_engine::board::connectivity_selection::Target::parse(value).is_ok(),
                 Self::Selection => Selection::parse(value).is_some(),
                 Self::Footprints => footprints(value).is_some(),
             };
@@ -1029,6 +1051,7 @@ mod live {
                 Self::Point => "must be a point with whole-nanometre x_nm and y_nm within the schematic bounds".to_owned(),
                 Self::Inspection => "must be a bounded list of distinct qualified terminal or pad addresses".into(),
                 Self::NetHighlight => "must specify one net source or clear".into(),
+                Self::ConnectivityTarget => "must specify one board pad, copper UUID or net index".into(),
                 Self::Selection => "must contain unique symbol, wire and optional named-net anchor or drawing ID lists".to_owned(),
                 Self::Footprints => "must be a list of distinct footprint IDs".to_owned(),
             })
@@ -2305,9 +2328,30 @@ mod live {
             ],
         },
         WindowCommand {
+            id: "view.select_connectivity",
+            title: "Select Connected Copper",
+            summary: "Select connected copper in a PCB pane. Pad and routed targets select one connected copper island including ready pours, unsplit zones select their component (split zones are refused), and net targets select the whole net, inspecting pads without selecting whole footprints.",
+            params: &[
+                VIEW,
+                Param { name: "target", summary: "Board pad, copper UUID or net membership", required: true, kind: Kind::ConnectivityTarget },
+                Param {
+                    name: "expected_revision",
+                    summary: "Current project revision",
+                    required: true,
+                    kind: Kind::Integer { min: 0, max: i64::MAX, step: 1 },
+                },
+                Param {
+                    name: "history_root_revision",
+                    summary: "Current project opening",
+                    required: true,
+                    kind: Kind::Integer { min: 0, max: i64::MAX, step: 1 },
+                },
+            ],
+        },
+        WindowCommand {
             id: "view.select",
             title: "Select",
-            summary: "Replace a schematic view's selection with these symbols, wires, named-net anchors and no-connect markers, as clicking does. Empty lists clear it. Other views highlight it under the Follow selection setting. PCB views take view.select_footprints.",
+            summary: "Replace a schematic view's selection with these symbols, wires, named-net anchors, sheet symbols, hierarchical labels, sheet pins and no-connect markers, as clicking does. Empty lists clear it. Other views highlight it under the Follow selection setting. PCB views take view.select_footprints.",
             params: &[VIEW, Param { name: "items", summary: "IDs from inspect_project", required: true, kind: Kind::Selection }],
         },
         WindowCommand {
@@ -3249,6 +3293,8 @@ mod live {
                 entry["selected_bus"] = json!(view.schematic.selected_bus().map(crate::bus::Item::object_id));
                 if view.workspace == Workspace::Board && !view.auxiliary() {
                     entry["board"]["target"] = json!(view.board.target);
+                    entry["board"]["edit_selection"] = json!(view.board.target.and_then(|target| app.session.project()?.board_view(target))
+                        .map(|board| crate::board_clipboard::selection_in(&view.board, board)));
                     // The armed routing tool, as `drawing_tool` names the drawing one: `track`
                     // (Route › Track), `via`, `pair`, `track_group`, `tune`, `follow_circle`, `radius` or null.
                     let tracks = &view.board.tracks;
@@ -3854,6 +3900,14 @@ mod live {
                         params["history_root_revision"].as_u64().ok_or("The project opening is required.")?,
                         params["expected_revision"].as_u64().ok_or("The result revision is required.")?,
                     )?;
+                }
+                ("view.select_connectivity", Some((id, _)), _) => {
+                    if params["expected_revision"].as_u64() != Some(self.session.revision())
+                        || params["history_root_revision"].as_u64() != Some(self.session.history_root_revision())
+                    {
+                        return Err("Connectivity selection requires the current project revision and opening.".into());
+                    }
+                    self.select_connectivity(id, pcbcraft_engine::board::connectivity_selection::Target::parse(&params["target"])?)?;
                 }
                 ("view.highlight_net", Some((id, _)), _) => {
                     if params["expected_revision"].as_u64() != Some(self.session.revision())
@@ -4891,6 +4945,32 @@ mod live {
             assert_eq!(schema["properties"]["bus_entries"]["maxItems"], json!(pcbcraft_engine::buses::MAX_ENTRIES));
             let select = CATALOG.iter().find(|command| command.id == "view.select").unwrap();
             let items = json!({"symbols":[],"wires":[],"buses":["bus-1"],"bus_entries":["bus-entry-2"]});
+            assert!(select.check(&json!({"view":0,"items":items})).is_ok());
+            assert!(pcbcraft_engine::selection::Selection::parse(&items).is_some());
+        }
+
+        /// The published selection schema lists sheet symbols with the limit `Selection::parse`
+        /// enforces, so a client can select them for group moves and deletes (#2113).
+        #[test]
+        fn selection_schema_lists_sheet_symbols() {
+            let schema = Kind::Selection.schema();
+            assert_eq!(schema["properties"]["sheets"]["maxItems"], json!(pcbcraft_engine::sheets::MAX_SHEETS));
+            let select = CATALOG.iter().find(|command| command.id == "view.select").unwrap();
+            let items = json!({"symbols":[],"wires":[],"sheets":["sheet-symbol-3"]});
+            assert!(select.check(&json!({"view":0,"items":items})).is_ok());
+            assert!(pcbcraft_engine::selection::Selection::parse(&items).is_some());
+        }
+
+        /// The published selection schema lists hierarchical labels and sheet pins with the limits
+        /// `Selection::parse` enforces, so a client can select them for group moves and deletes
+        /// (#2123).
+        #[test]
+        fn selection_schema_lists_hierarchical_labels_and_sheet_pins() {
+            let schema = Kind::Selection.schema();
+            assert_eq!(schema["properties"]["hierarchical_labels"]["maxItems"], json!(pcbcraft_engine::hierarchy::MAX_LABELS));
+            assert_eq!(schema["properties"]["sheet_pins"]["maxItems"], json!(pcbcraft_engine::selection::MAX_SHEET_PINS));
+            let select = CATALOG.iter().find(|command| command.id == "view.select").unwrap();
+            let items = json!({"symbols":[],"wires":[],"hierarchical_labels":["label-3"],"sheet_pins":["label-4"]});
             assert!(select.check(&json!({"view":0,"items":items})).is_ok());
             assert!(pcbcraft_engine::selection::Selection::parse(&items).is_some());
         }

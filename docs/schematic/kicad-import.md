@@ -318,6 +318,13 @@ A class clearance below the board default can't loosen it, so those nets keep th
 and the report names the class. Differential-pair and microvia sizes are left out. A net
 with a single pad and no name can't hold a class and is counted in the report.
 
+### Silkscreen clearance
+
+Choosing a `.kicad_pro` also carries the board's minimum silkscreen clearance into the board's
+silkscreen settings, so the design check measures silkscreen to pads and solder-mask openings
+against the source board's limit, 0 included. A project file without the setting keeps
+PCBcraft's 0.25 mm. A value that isn't a distance from 0 to 10 mm is left out and reported.
+
 ### Project library
 
 **Project → KiCad import** groups symbols, footprints, generic parts,
@@ -434,6 +441,13 @@ keeps its fill without the outline. Successful repairs and unsupported contours
 appear in the import report, which names the footprint for polygons that came
 from one.
 
+Lines, arcs, rectangles and circles drawn on the board's silkscreen import as
+board drawings with their face, position, stroke and fill. An arc stays an exact
+arc when a circle with a whole-nanometre centre fits it, as nearly all do. Other
+arcs and filled circles become short straight pieces within 10 µm. Dashed or hatched styles,
+rounded rectangle corners, curves, and shapes past the board drawing limits are
+left out. The import report counts both by kind.
+
 Standalone regular stroke text on either silkscreen face imports as editable
 board text, preserving its anchor, rotation, size, justification, and mirror
 setting. When board editing is enabled, select a label in PCB Layout to edit
@@ -531,7 +545,7 @@ file, sheet occurrence, and contact coordinates.
 | Placed symbols, rotated by quarter turns and mirrored | Placed parts and units in the same pose |
 | References and units from the instance records (KiCad 7 and later) or `symbol_instances` (KiCad 6) | Part references; units of one reference share a part. A unit placed twice under one reference (a copy) becomes a second part with a new reference, as do unannotated (`R?`) and invalid references; each is reported |
 | Value, Datasheet, Description and other fields; DNP, in-BOM, on-board, exclude-from-simulation and in-position-files flags (each as the placed symbol says) | Value, standard and custom fields, and the part's fitting attributes. Reference and Value retain their visibility, position, size, horizontal alignment, and supported rotation; *in position files: no* becomes *exclude from position files*. The Footprint field is kept as a `KiCad footprint` field; assigning footprints is separate work |
-| Power symbols | Schematic markers whose power terminal joins the global net their Value names. They are excluded from PCB package review and the BOM. In a hierarchy, KiCad 10’s local power symbols use sheet-scoped named anchors. The standalone import reports conversion of a local power symbol to a global one on its single sheet. Power flags (`PWR_FLAG`: a power symbol whose one pin is a power output) only drive KiCad's electrical rules check and are left out, reported; flags sitting on crossings without a dot, so that alone or together they join those wires, refuse the file instead |
+| Power symbols | Schematic markers whose power terminal joins the global net their Value names. They are excluded from PCB package review and the BOM. In a hierarchy, KiCad 10’s local power symbols use sheet-scoped named anchors. The standalone import reports conversion of a local power symbol to a global one on its single sheet. Power flags (`PWR_FLAG`: a power symbol whose one pin is a power output) only drive KiCad's electrical rules check and are left out, reported. A wire that only led to a flag goes with it, up to the next pin, label or wire, and so does a label then left on nothing, unless it is all that joins a name on its sheet to the global net; the report counts both. Flags sitting on crossings without a dot, so that alone or together they join those wires, refuse the file instead |
 | Child sheet symbols, parent pins and hierarchical labels | Native sheet occurrences, exact parent pin positions and separate child-side anchors. Repeated labels on a child port become local anchors for that port. A sheet symbol narrower than 10.16 mm or shorter than 7.62 mm, the native minimum, is enlarged to it from its top-left corner, and the report names it with its old and new size. Pins keep their edge and their offset along it; a pin on a right or bottom edge that grew moves out with the edge and gets a short wire back to where its source wiring ends. When that wire would touch a wire, symbol pin, label, junction, no-connect mark or sheet pin not already on the pin's source net, the file is refused, naming the sheet symbol and pin, so that enlarging never changes the connections. The check connects each sheet's wiring once for all its moved pins and refuses the file as too large past a fixed amount of work. The report also says when the grown symbol covers other items on its sheet, kept text and text boxes included |
 | Wires, junction dots, local and global labels | Native wire routes, junctions and net labels with their source text size; a global label keeps its [shape](net-labels.md#global-label-shapes), and one with an unknown shape is placed with the plain outline and reported |
 | No-connect marks on pins or wire ends | No-connect intent on that terminal or wire end |

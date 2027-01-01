@@ -278,6 +278,15 @@ pub fn execute_reporting(request: &str, report: &mut dyn FnMut(usize)) -> String
         .unwrap_or_else(|_| "{\"version\":1,\"source\":\"\",\"result\":{\"Err\":\"Fill response encoding failed\"}}".into())
 }
 
+impl Fill {
+    /// Encode complete same-build fill geometry, connectivity and diagnostics for exact comparison.
+    /// This is the ephemeral worker representation, not a native document format.
+    pub fn comparison_bytes(&self) -> Result<Vec<u8>, String> {
+        // Compare payloads with a fixed source tag, independent of any worker request.
+        serde_json::to_vec(&encode_fill(self, "comparison")?).map_err(|e| e.to_string())
+    }
+}
+
 /// Round display-mesh coordinates to whole nanometres (matching the canvas) so every value is
 /// an exact integer in `f64` and survives JSON transport without floating-point drift or `-0.0`.
 fn canonical_mesh(mesh: &DisplayMesh) -> Result<DisplayMesh, String> {

@@ -93,6 +93,13 @@ rounded to 0.01 mm. Neither operation writes files or changes the project or
 revision. Without `format`, `execute` returns the file text and does not build a ZIP;
 with `format: "zip"` it returns [the archive](#get-the-fabrication-zip).
 
+Without a saved `recipe`, pass `neutral_net_names: true` to replace nonempty copper
+`.N` values (including current zone pours) with `N1`, `N2`, … in ascending order of
+the original net names. Geometry, component and pin attributes are unchanged; this
+does not anonymize the project or change an IPC-D-356A test netlist. The manifest
+records `neutral_net_names: true`, not the mapping. Omission or `false` preserves
+design names and leaves the marker out.
+
 Pass optional `configuration` with the [content of an output recipe](../formats/native-project-storage.md#authored-output-recipes)
 to generate the same selection as Output Setup. The configuration addresses a
 physical board, supplies the filename stem, lists the Gerber layer UUIDs,

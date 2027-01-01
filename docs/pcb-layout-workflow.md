@@ -324,6 +324,7 @@ use the open board geometry, including edits before Save.
 ## PCB operations
 
 - <a name="unroute-one-connection"></a>[Unroute one connection](pcb/unroute.md)
+- <a name="unroute-a-part"></a>[Unroute a part](pcb/unroute.md#unroute-a-part)
 - <a name="set-pitch-distribution"></a>[Set-pitch distribution](pcb/set-pitch-distribution.md)
 - <a name="align-to-a-reference-footprint"></a>[Align to a reference footprint](pcb/align-to-reference-footprint.md)
 - <a name="match-repeated-blocks"></a>[Match repeated blocks](pcb/match-repeated-blocks.md)

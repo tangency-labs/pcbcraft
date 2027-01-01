@@ -48,7 +48,7 @@ fn clearance_fixture(n: usize, overlap: bool) -> (Session, BoardGeometry) {
     let view = project.board_view(project.board_target().unwrap()).unwrap();
     let copper = Copper { tracks: view.tracks().iter().enumerate().map(|(i, track)| (track.id, i)).collect(), ..Copper::default() };
     let members = (0..n).map(|i| vec![i]).collect();
-    let geometry = BoardGeometry::from_islands(view, Vec::new(), copper, members);
+    let geometry = BoardGeometry::from_islands(view, Vec::new(), copper, members, 1);
     session.open_snapshot(Arc::new(project));
     (session, geometry)
 }

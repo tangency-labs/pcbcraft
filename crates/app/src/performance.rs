@@ -11,6 +11,7 @@ pub mod curved_outline;
 mod envelope;
 pub mod erc;
 mod fixture;
+pub mod parallel;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod pointer;
 #[cfg(not(target_arch = "wasm32"))]
@@ -753,7 +754,7 @@ mod tests {
         }
         assert_eq!(row("routing_input")["samples"], 12, "six route pointer moves per iteration");
         let unmeasured: Vec<_> = report["unmeasured"].as_array().unwrap().iter().map(|item| item.as_str().unwrap()).collect();
-        for prefix in ["memory", "window routing input", "valid visible preview"] {
+        for prefix in ["memory", "multi-core speedup of DRC, pour fill and connectivity", "window routing input", "valid visible preview"] {
             assert!(unmeasured.iter().any(|item| item.starts_with(prefix)), "{prefix} missing from {unmeasured:?}");
         }
     }
@@ -1080,5 +1081,123 @@ mod tests {
     #[test]
     fn merge_timing_native_envelope_v1() {
         crate::live_control::measure_envelope_v1_native_merge();
+    }
+
+    /// Parallel scaling harness verifies byte-equal DRC JSON and identical copper/ratsnest
+    /// results across thread counts without inventing pour measurements on unzoned fixtures.
+    #[test]
+    fn parallel_harness_verifies_identical_results_and_reports_speedup() {
+        let artifact = generate("reference-v1", "test").unwrap();
+        let report = parallel::run(&artifact, environment(), 2, 8).unwrap();
+        assert_eq!(report["schema"], parallel::SCHEMA);
+        assert_eq!(report["requested_threads"], 8);
+        assert_eq!(report["pour_fill"]["status"], "no_authored_zones");
+        let scaling = report["scaling"].as_array().unwrap();
+        assert_eq!(scaling.len(), 3);
+        for row in scaling {
+            assert_eq!(row["identical_results"], true);
+            assert!(row["target_speedup"].is_null(), "the reference recipe does not have an eight-core target");
+        }
+        assert_eq!(parallel::run(&artifact, environment(), 0, 8), Err("parallel iterations must be between 1 and 1000".into()));
+        for threads in [0, 257] {
+            assert_eq!(parallel::run(&artifact, environment(), 1, threads), Err("parallel thread count must be between 1 and 256".into()));
+        }
+    }
+
+    /// Extend `reference-v1` with a board outline and one front copper zone over the
+    /// discrete footprints so parallel tests exercise cold pour and cold copper scaling.
+    fn zoned_reference() -> String {
+        use pcbcraft_engine::board::{
+            drawing::ADD_DRAWING,
+            setup::{LayerPurpose, Side},
+            zones::ADD_ZONE,
+        };
+        let mut artifact = load_artifact(&generate("reference-v1", "test").unwrap()).unwrap();
+        let mut author = Session::default();
+        author.open_snapshot(decode_packed(&artifact.project).unwrap().project);
+        let (outline, front_copper, anchor) = {
+            let project = author.project().unwrap();
+            let view = project.board_view(artifact.board).unwrap();
+            let layers = view.layers();
+            let outline = layers.iter().find(|layer| layer.purpose == LayerPurpose::Outline).unwrap().id;
+            let front_copper = layers.iter().find(|layer| layer.purpose == LayerPurpose::Copper && layer.side == Some(Side::Front)).unwrap().id;
+            let nets = project.inspect_net_registry().unwrap();
+            let anchor = nets["nets"][0]["anchor"].clone();
+            (outline, front_copper, anchor)
+        };
+        let board = artifact.board.board;
+        let outline_points = [(-10, -10), (130, -10), (130, 50), (-10, 50)].map(|(x, y)| Point { x_nm: x * 1_000_000, y_nm: y * 1_000_000 });
+        fixture::apply(&mut author, ADD_DRAWING, json!({"board":board,"layer":outline,"points":outline_points,"closed":true})).unwrap();
+        let zone_points = [(-4, -4), (24, -4), (24, 6), (-4, 6)].map(|(x, y)| Point { x_nm: x * 1_000_000, y_nm: y * 1_000_000 });
+        let target = json!({"kind":"derived","anchor":anchor});
+        fixture::apply(&mut author, ADD_ZONE, json!({"board":board,"layer":front_copper,"points":zone_points,"target":target})).unwrap();
+        artifact.project = pcbcraft_engine::persistence::encode_packed(author.snapshot().unwrap()).unwrap();
+        artifact.project_sha256 = digest(&artifact.project);
+        artifact.recipe = "reference-v1-zoned".into();
+        serde_json::to_string(&artifact).unwrap()
+    }
+
+    /// Parallel scaling harness measures cold pour, cold copper/ratsnest connectivity and
+    /// warm DRC on zoned fixtures without letting a warmed fill cache short-circuit copper.
+    #[test]
+    fn parallel_harness_measures_cold_pour_and_cold_copper_on_zoned_fixture() {
+        let artifact_json = zoned_reference();
+        let artifact = load_artifact(&artifact_json).unwrap();
+        let project = decode_packed(&artifact.project).unwrap().project;
+        let view = project.board_view(artifact.board).unwrap();
+        assert!(view.filled_zones().is_none(), "zoned fixture must decode with a cold fill slot");
+        let cold_copper = view.copper_with_workers(1).unwrap();
+        assert_eq!(view.copper_with_workers(4).unwrap(), cold_copper);
+        let fill = view.fill_for_check_with_workers(1).unwrap();
+        assert!(fill.zones.iter().any(|zone| !zone.islands.is_empty()), "zoned fixture must produce copper fill");
+        assert_ne!(fill.copper, cold_copper, "zoned fixture must distinguish cold copper from filled copper");
+
+        let report = parallel::run(&artifact_json, environment(), 2, 4).unwrap();
+        assert_eq!(report["schema"], "pcbcraft-parallel-performance/1");
+        assert_eq!(report["schema"], parallel::SCHEMA);
+        assert_eq!(report["geometry"]["zones"], 1);
+        assert_eq!(report["requested_threads"], 4);
+        assert_eq!(report["pour_fill"]["status"], "measured");
+        let scaling = report["scaling"].as_array().unwrap();
+        let operations: Vec<_> = scaling.iter().map(|row| row["operation"].as_str().unwrap()).collect();
+        assert_eq!(operations, vec!["drc", "connectivity.copper", "connectivity.ratsnest", "pour"]);
+        for row in scaling {
+            assert_eq!(row["identical_results"], true);
+            assert!(row["target_speedup"].is_null());
+        }
+        let metrics = report["metrics"].as_array().unwrap();
+        for operation in ["drc", "connectivity.copper", "connectivity.ratsnest", "pour"] {
+            for arm in ["1_thread", "multi_thread"] {
+                let id = format!("{operation}.{arm}");
+                let metric = metrics.iter().find(|metric| metric["id"] == id).unwrap_or_else(|| panic!("missing metric {id}"));
+                assert_eq!(metric["samples_ms"].as_array().unwrap().len(), 2, "expected two samples for {id}");
+            }
+        }
+    }
+
+    /// Envelope-board 8-thread vs 1-thread scaling check; run in release mode to measure
+    /// wall-clock speedup on the target host without gating debug CI.
+    #[test]
+    #[ignore = "envelope-v1 multi-core scaling benchmark; run in release mode"]
+    fn envelope_parallel_drc_and_connectivity_scaling() {
+        let artifact = generate("envelope-pour-v1", "release measurement").unwrap();
+        let env = Environment {
+            revision: std::env::var("PERF_REVISION").unwrap_or_else(|_| "unknown".into()),
+            hardware: std::env::var("PERF_HOST").or_else(|_| std::env::var("HOSTNAME")).unwrap_or_else(|_| "unknown".into()),
+            os: std::env::consts::OS.into(),
+            runtime: "native".into(),
+            compiler: "unknown".into(),
+            profile: if cfg!(debug_assertions) { "debug" } else { "release" }.into(),
+            power: "unknown".into(),
+            notes: String::new(),
+        };
+        let report = parallel::run(&artifact, env, 3, 8).unwrap();
+        println!("{report}");
+        assert_eq!(report["schema"], parallel::SCHEMA);
+        assert_eq!(report["pour_fill"]["status"], "measured");
+        assert_eq!(report["scaling"].as_array().unwrap().len(), 4);
+        for row in report["scaling"].as_array().unwrap() {
+            assert_eq!(row["identical_results"], true);
+        }
     }
 }
