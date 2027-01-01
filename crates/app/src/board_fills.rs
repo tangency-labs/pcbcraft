@@ -20,6 +20,8 @@ use std::collections::BTreeSet;
 mod warnings;
 use warnings::Pattern;
 pub(super) use warnings::legend;
+#[cfg(test)]
+pub(crate) use warnings::{LEGEND_BG, legend_rect};
 
 /// PCB and 3D panes share the board's existing fill owner and worker.
 fn fill_target(view: &crate::editor_view::EditorView) -> Option<BoardTarget> {
@@ -274,24 +276,84 @@ impl crate::PcbApp {
     }
 }
 
+/// What the Pour Inspector temporarily emphasizes on the 2D canvas.
+#[derive(Clone, Copy, Debug)]
+pub(super) enum Highlight<'a> {
+    /// Whole `(zone, layer)` pour highlight from the pour table.
+    Pour(uuid::Uuid, uuid::Uuid),
+    /// Single retained copper patch within its exact completed fill result.
+    Island { identity: &'a pcbcraft_engine::board::fill::FillIdentity, zone: uuid::Uuid, layer: uuid::Uuid, zone_index: usize, island_index: usize },
+}
+
+/// Screen-space bounding rectangle covering a focused island's projected copper bounds, its
+/// highlight halo stroke, and its optional verified copper-point marker on `canvas`.
+pub(crate) fn island_painted_rect(
+    camera: &Camera,
+    canvas: egui::Rect,
+    bounds_nm: [f64; 4],
+    location: Option<Point>,
+    screen_edges: &[[egui::Pos2; 2]],
+) -> Option<egui::Rect> {
+    let mut copper = egui::Rect::NOTHING;
+    let [left, top, right, bottom] = bounds_nm;
+    if left.is_finite() && top.is_finite() && right.is_finite() && bottom.is_finite() {
+        let a = camera.screen(Point { x_nm: left.floor() as i64, y_nm: top.floor() as i64 }, canvas);
+        let b = camera.screen(Point { x_nm: right.ceil() as i64, y_nm: bottom.ceil() as i64 }, canvas);
+        copper = copper.union(egui::Rect::from_two_pos(a, b));
+    }
+    for &[a, b] in screen_edges {
+        copper = copper.union(egui::Rect::from_two_pos(a, b));
+    }
+    let mut painted = if copper.is_finite() { copper.expand(pcbcraft_chrome::board::ISLAND_HIGHLIGHT_EDGE_PAD) } else { egui::Rect::NOTHING };
+    if let Some(location) = location {
+        let at = camera.screen(location, canvas);
+        painted = painted.union(egui::Rect::from_center_size(at, egui::Vec2::splat(2.0 * pcbcraft_chrome::board::ISLAND_HIGHLIGHT_MARKER_RADIUS)));
+    }
+    painted.is_finite().then_some(painted)
+}
+
+/// Extract the exact boundary edges (outer contour and hole contours) of one triangulated
+/// retained copper patch in board nanometres. Edges belonging to a single triangle lie on the
+/// patch boundary; shared interior triangle edges cancel out.
+pub(crate) fn island_boundary_edges(mesh: &pcbcraft_geometry::planar::DisplayMesh) -> Vec<[[f64; 2]; 2]> {
+    let mut counts: std::collections::HashMap<(u32, u32), u32> = std::collections::HashMap::with_capacity(mesh.triangles.len() * 2);
+    let len = mesh.vertices_nm.len() as u32;
+    for &[a, b, c] in &mesh.triangles {
+        if a >= len || b >= len || c >= len {
+            continue;
+        }
+        for (u, v) in [(a, b), (b, c), (c, a)] {
+            let key = if u < v { (u, v) } else { (v, u) };
+            *counts.entry(key).or_insert(0) += 1;
+        }
+    }
+    let mut edges = Vec::new();
+    for ((u, v), count) in counts {
+        if count == 1 {
+            edges.push([mesh.vertices_nm[u as usize], mesh.vertices_nm[v as usize]]);
+        }
+    }
+    edges
+}
+
 /// One fill paint pass relative to the view's active layer. With `on_active` it covers only
 /// zones on `active`; otherwise only the others, which is every zone when the view has no active
 /// layer. With `dim_inactive` and an active layer, the zones off it are dimmed like other
-/// inactive copper. When `highlighted` names a `(zone, layer)` pair from the Pour Inspector,
-/// that pour is emphasized (and drawn even if its layer is hidden) while other visible fills
-/// step back.
+/// inactive copper. When `highlighted` names a pour or single retained island from the Pour
+/// Inspector, only that target is emphasized (and drawn even if its layer is hidden) while other
+/// visible fills step back.
 #[derive(Clone, Copy, Debug)]
-pub(super) struct Pass {
+pub(super) struct Pass<'a> {
     pub(super) active: Option<uuid::Uuid>,
     pub(super) on_active: bool,
     pub(super) dim_inactive: bool,
-    pub(super) highlighted: Option<(uuid::Uuid, uuid::Uuid)>,
+    pub(super) highlighted: Option<Highlight<'a>>,
 }
 
 /// Paint only a ready fill of this exact source. Mesher triangles carry no electrical
 /// authority; non-highlighted zones on hidden copper layers do not leak fill into the visible
-/// canvas, while an explicitly highlighted pour from the Pour Inspector is temporarily shown
-/// over the hidden-layer filter.
+/// canvas, while an explicitly highlighted pour or patch from the Pour Inspector is temporarily
+/// shown over the hidden-layer filter.
 ///
 /// The canvas calls this once per side of the active layer so active copper is painted last;
 /// see [`Pass`] for which zones each call paints and when they are dimmed.
@@ -304,38 +366,61 @@ pub(super) fn paint(
     hidden: &BTreeSet<String>,
     appearance: &crate::board_appearance::Appearance,
     palette: Option<&std::collections::BTreeMap<uuid::Uuid, egui::Color32>>,
-    pass: Pass,
+    pass: Pass<'_>,
     focus: Option<crate::board_appearance::CopperFocus<'_>>,
 ) -> BTreeSet<Pattern> {
     let mut patterns = BTreeSet::new();
     let Pass { active, on_active, dim_inactive, highlighted } = pass;
-    let Some((_, fill)) = view.completed_zone_fill() else { return patterns };
+    let Some((live_identity, fill)) = view.completed_zone_fill_identity() else { return patterns };
+    let active_highlight = match highlighted {
+        Some(Highlight::Island { identity, zone, layer, zone_index, island_index })
+            if *identity == live_identity
+                && fill.zones.get(zone_index).is_some_and(|z| z.id == zone && z.layer == layer && island_index < z.islands.len()) =>
+        {
+            Some(Highlight::Island { identity, zone, layer, zone_index, island_index })
+        }
+        Some(Highlight::Pour(zone, layer)) => Some(Highlight::Pour(zone, layer)),
+        _ => None,
+    };
     let layers = view.layers();
     for (z, zone) in fill.zones.iter().enumerate() {
         let on = Some(zone.layer) == active;
-        let is_highlighted = highlighted == Some((zone.id, zone.layer));
-        if on != on_active || (!is_highlighted && hidden.contains(&zone.layer.to_string())) {
+        if on != on_active {
+            continue;
+        }
+        let zone_hidden = hidden.contains(&zone.layer.to_string());
+        let zone_has_highlight = match active_highlight {
+            Some(Highlight::Pour(id, layer)) => id == zone.id && layer == zone.layer,
+            Some(Highlight::Island { zone_index, .. }) => zone_index == z,
+            None => false,
+        };
+        if zone_hidden && !zone_has_highlight {
             continue;
         }
         let Some(layer) = layers.iter().find(|l| l.id == zone.layer) else { continue };
         let base = palette.and_then(|palette| palette.get(&zone.net)).copied().unwrap_or_else(|| appearance.color(view, layer));
         let inactive = dim_inactive && !on && active.is_some();
-        let color = match (highlighted, focus) {
-            (Some(_), _) if is_highlighted => pcbcraft_chrome::board::copper_emphasis(base, Some(true)).gamma_multiply(0.58),
-            (Some(_), _) => pcbcraft_chrome::board::copper_emphasis(base.gamma_multiply(0.32), Some(false)),
-            (None, Some(focus)) => {
-                let ink = pcbcraft_chrome::board::copper_emphasis(base, inactive.then_some(false));
-                pcbcraft_chrome::board::copper_emphasis(ink, Some(focus.contains_zone(zone.net))).gamma_multiply(0.32)
-            }
-            (None, None) => pcbcraft_chrome::board::copper_emphasis(base.gamma_multiply(0.32), inactive.then_some(false)),
-        };
-        let dimmed = highlighted.map_or(inactive, |_| !is_highlighted);
-        let warning_ink = pcbcraft_chrome::board::copper_emphasis(egui::Color32::WHITE, dimmed.then_some(false)).gamma_multiply(if is_highlighted {
-            0.90
-        } else {
-            0.66
-        });
         for (i, island) in zone.islands.iter().enumerate() {
+            let is_highlighted = match active_highlight {
+                Some(Highlight::Pour(id, layer)) => id == zone.id && layer == zone.layer,
+                Some(Highlight::Island { zone_index, island_index, .. }) => zone_index == z && island_index == i,
+                None => false,
+            };
+            if zone_hidden && !is_highlighted {
+                continue;
+            }
+            let color = match (active_highlight, focus) {
+                (Some(_), _) if is_highlighted => pcbcraft_chrome::board::copper_emphasis(base, Some(true)).gamma_multiply(0.58),
+                (Some(_), _) => pcbcraft_chrome::board::copper_emphasis(base.gamma_multiply(0.32), Some(false)),
+                (None, Some(focus)) => {
+                    let ink = pcbcraft_chrome::board::copper_emphasis(base, inactive.then_some(false));
+                    pcbcraft_chrome::board::copper_emphasis(ink, Some(focus.contains_zone(zone.net))).gamma_multiply(0.32)
+                }
+                (None, None) => pcbcraft_chrome::board::copper_emphasis(base.gamma_multiply(0.32), inactive.then_some(false)),
+            };
+            let dimmed = active_highlight.map_or(inactive, |_| !is_highlighted);
+            let warning_ink = pcbcraft_chrome::board::copper_emphasis(egui::Color32::WHITE, dimmed.then_some(false))
+                .gamma_multiply(if is_highlighted { 0.90 } else { 0.66 });
             let mut mesh = egui::Mesh::default();
             mesh.vertices = island
                 .mesh

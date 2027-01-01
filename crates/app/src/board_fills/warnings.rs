@@ -71,16 +71,68 @@ impl Pattern {
     }
 }
 
-/// Only list warnings painted by this frame's two visible-layer passes. No input capture.
-pub(crate) fn legend(p: &Painter, rect: Rect, patterns: &std::collections::BTreeSet<Pattern>) {
-    if patterns.is_empty() {
-        return;
+/// Backdrop fill for the canvas copper warning legend.
+pub(crate) const LEGEND_BG: Color32 = Color32::from_black_alpha(220);
+
+const LEGEND_MARGIN: f32 = 8.0;
+const LEGEND_WIDTH: f32 = 180.0;
+const LEGEND_ROW_HEIGHT: f32 = 22.0;
+const LEGEND_PAD_Y: f32 = 8.0;
+const LEGEND_AVOID_GAP: f32 = 4.0;
+
+/// Compute the canvas-space rectangle for the copper warning legend.
+///
+/// Outside focused island review (`avoid == None`), this returns the standard top-left legend
+/// placement. While reviewing a focused island (`avoid == Some(bounds)`), it keeps the standard
+/// top-left placement when that stays clear of the island's projected copper, highlight halo and
+/// marker; otherwise it relocates to the first corner of the uncovered canvas (or full canvas)
+/// that fits inside `rect` without intersecting `avoid` or any covering card in `cards`, or
+/// returns `None` to omit the legend when no non-intersecting visible placement exists.
+pub(crate) fn legend_rect(rect: Rect, pattern_count: usize, avoid: Option<Rect>, cards: &[Rect]) -> Option<Rect> {
+    if pattern_count == 0 {
+        return None;
     }
-    let size = vec2(180., 8. + 22. * patterns.len() as f32);
-    let panel = Rect::from_min_size(rect.left_top() + vec2(8., 8.), size);
-    p.rect_filled(panel, 4., Color32::from_black_alpha(220));
+    let size = vec2(LEGEND_WIDTH, LEGEND_PAD_Y + LEGEND_ROW_HEIGHT * pattern_count as f32);
+    let default_panel = Rect::from_min_size(rect.left_top() + vec2(LEGEND_MARGIN, LEGEND_MARGIN), size);
+    let Some(avoid) = avoid.filter(|bounds| bounds.is_finite()) else {
+        return Some(default_panel);
+    };
+    let keep_out = avoid.expand(LEGEND_AVOID_GAP);
+    if !default_panel.intersects(keep_out) {
+        return Some(default_panel);
+    }
+
+    let corners_of = |area: Rect| {
+        [
+            Rect::from_min_size(area.left_top() + vec2(LEGEND_MARGIN, LEGEND_MARGIN), size),
+            Rect::from_min_size(pos2(area.right() - LEGEND_MARGIN - size.x, area.top() + LEGEND_MARGIN), size),
+            Rect::from_min_size(pos2(area.left() + LEGEND_MARGIN, area.bottom() - LEGEND_MARGIN - size.y), size),
+            Rect::from_min_size(pos2(area.right() - LEGEND_MARGIN - size.x, area.bottom() - LEGEND_MARGIN - size.y), size),
+        ]
+    };
+    let valid = |candidate: Rect| {
+        rect.contains_rect(candidate)
+            && !candidate.intersects(keep_out)
+            && cards.iter().all(|card| !card.is_positive() || !card.intersects(candidate))
+    };
+
+    let clear = pcbcraft_chrome::workspace::catalog::uncovered(rect, cards);
+    if clear.is_positive()
+        && let Some(candidate) = corners_of(clear).into_iter().find(|&candidate| valid(candidate))
+    {
+        return Some(candidate);
+    }
+    corners_of(rect).into_iter().find(|&candidate| valid(candidate))
+}
+
+/// Only list warnings painted by this frame's two visible-layer passes. No input capture.
+pub(crate) fn legend(p: &Painter, rect: Rect, patterns: &std::collections::BTreeSet<Pattern>, avoid: Option<Rect>, cards: &[Rect]) {
+    let Some(panel) = legend_rect(rect, patterns.len(), avoid, cards) else {
+        return;
+    };
+    p.rect_filled(panel, 4., LEGEND_BG);
     for (index, pattern) in patterns.iter().enumerate() {
-        let sample = Rect::from_min_size(panel.min + vec2(6., 7. + index as f32 * 22.), vec2(24., 16.));
+        let sample = Rect::from_min_size(panel.min + vec2(6., 7. + index as f32 * LEGEND_ROW_HEIGHT), vec2(24., 16.));
         p.image(pattern.texture(p).id(), sample, Rect::from_min_max(pos2(0., 0.), pos2(1.5, 1.)), Color32::WHITE);
         p.text(sample.right_center() + vec2(6., 0.), Align2::LEFT_CENTER, pattern.label(), FontId::proportional(13.), Color32::WHITE);
     }

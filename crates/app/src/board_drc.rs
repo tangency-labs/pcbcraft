@@ -259,6 +259,16 @@ pub(super) struct Drc {
     deferred_frame_hint: bool,
     /// The cursor trail of the outstanding request, kept with its result when it completes.
     requested: Vec<Cursor>,
+    /// Opt-in supplemental Pour island warnings section inside the DRC card (off by default).
+    pub(super) show_pour_island_warnings: bool,
+    /// Whether the supplemental section was on when last shown, and the island it had selected.
+    /// A change scrolls its rows into view, since a short card has them below the fold.
+    pour_rows_seen: (bool, Option<crate::board_panels::pour_inspector::IslandTarget>),
+    /// Layout passes left in which to keep those rows in view while the cards settle.
+    reveal_pour_rows: u8,
+    /// A pour island jump took over the camera, so layout changes must not reframe the finding
+    /// focused earlier. Focusing a finding again clears this.
+    island_framed: bool,
 }
 
 impl Default for Drc {
@@ -298,8 +308,25 @@ impl Default for Drc {
             hidden_layers_synced: None,
             deferred_frame_hint: false,
             requested: Vec::new(),
+            show_pour_island_warnings: false,
+            pour_rows_seen: (false, None),
+            reveal_pour_rows: 0,
+            island_framed: false,
         }
     }
+}
+
+/// Read-only snapshot of the current fill's disconnected copper island review passed to the
+/// optional supplemental section of the DRC card. Never alters DRC report data or pass status.
+pub(super) struct PourIslandWarnings<'a> {
+    pub(super) has_zones: bool,
+    pub(super) fill_state: crate::board_panels::pour_inspector::FillState,
+    pub(super) authority: Option<&'a crate::board_panels::pour_inspector::FillAuthority>,
+    pub(super) counts: crate::board_panels::pour_inspector::IslandCounts,
+    pub(super) entries: &'a [crate::board_panels::pour_inspector::IslandReviewEntry],
+    pub(super) incomplete_zones: &'a [crate::board_panels::pour_inspector::IncompleteZone],
+    pub(super) review_epoch: u64,
+    pub(super) focused: Option<&'a crate::board_panels::pour_inspector::IslandTarget>,
 }
 
 /// What a person did in the card this frame.
@@ -319,6 +346,8 @@ pub(super) enum Action {
         board: BoardTarget,
         items: Vec<String>,
     },
+    /// Jump to one disconnected copper island from the opt-in supplemental review section.
+    FocusPourIsland(crate::board_panels::pour_inspector::IslandTarget),
     /// Ask for a reason to accept the finding at this global position.
     Waive {
         index: usize,
@@ -809,6 +838,7 @@ impl Drc {
     /// Record read-only cues for the most recently focused finding.
     fn set_focus_hints(&mut self, index: usize, hidden_layers_hint: Option<String>, hidden_layers: &BTreeSet<String>, deferred_frame_hint: bool) {
         self.focus = Some(index);
+        self.island_framed = false;
         if let Some(reveal) = &mut self.reveal {
             if reveal.index == index && reveal.awaiting_focus {
                 reveal.awaiting_focus = false;
@@ -1077,6 +1107,17 @@ impl Drc {
         self.run(session, target)
     }
 
+    /// Let a pour island jump own the camera: the finding keeps its focus and marker, but layout
+    /// changes no longer pull the view back to it.
+    pub(super) fn yield_frame_to_island(&mut self) {
+        self.island_framed = true;
+    }
+
+    /// Whether layout changes should reframe the focused finding.
+    pub(super) fn follows_layout(&self) -> bool {
+        !self.island_framed
+    }
+
     /// Global match index when the card is open and a finding has focus, even if collapsed.
     pub(super) fn focused(&self) -> Option<usize> {
         self.open.then_some(self.focus).flatten()
@@ -1107,6 +1148,7 @@ impl Drc {
     /// and Next page buttons, published as `board_drc:{view}:page:previous` and `:next`; they are
     /// disabled at the ends and while a check is running. A focused finding that can be waived
     /// offers `board_drc:{view}:waive`; the waived findings and stale waivers follow the findings.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn show(
         &mut self,
         ui: &Ui,
@@ -1115,6 +1157,7 @@ impl Drc {
         board: Option<BoardTarget>,
         unit: units::Unit,
         view: crate::ViewId,
+        pour_islands: PourIslandWarnings<'_>,
     ) -> Action {
         self.manual_fold = false;
         let previous_fold_controls = std::mem::take(&mut self.fold_controls);
@@ -1346,6 +1389,35 @@ impl Drc {
                     self.reveal = None;
                     self.reveal_waiver = 0;
                 }
+                // Optional supplemental Pour island warnings section (off by default).
+                // Place it above the findings list when the board has pours or the user opted in
+                // so the opt-in toggle stays reachable without shrinking the findings list on
+                // boards without copper pours. Never alters native DRC report schema, counts,
+                // pass status, waivers or cursors.
+                let pour_above = pour_islands.has_zones || self.show_pour_island_warnings;
+                let pour_authority_matches = pour_islands.authority.is_some_and(|auth| {
+                    auth.opening == session.history_root_revision()
+                        && auth.revision == ran.source.revision()
+                        && ran.source.matches_fill(&auth.identity)
+                });
+                if pour_above {
+                    show_pour_island_warnings(
+                        ui,
+                        max_body,
+                        body_top,
+                        unit,
+                        view,
+                        &pour_islands,
+                        pour_authority_matches,
+                        &mut self.show_pour_island_warnings,
+                        &mut self.pour_rows_seen,
+                        &mut self.reveal,
+                        &mut self.reveal_waiver,
+                        &mut self.reveal_pour_rows,
+                        &mut action,
+                    );
+                }
+
                 // Manual page turns and new filters start at the first row, even after
                 // stepping backwards scrolled this page to its last finding. Size the inner
                 // scroll area from the card's maximum body height, not its drawn height, which
@@ -1479,6 +1551,9 @@ impl Drc {
                 if close || !matches!(action, Action::None | Action::Focus { .. }) {
                     self.reveal = None;
                 }
+                if scroll_to.is_some() || matches!(action, Action::Focus { .. } | Action::FocusItems { .. }) {
+                    self.reveal_pour_rows = 0;
+                }
                 if scroll_to.is_some() {
                     if let Some(row_rect) = target_row {
                         let inner_fits = shown.inner_rect.height() <= outer_clip.height() + 0.5;
@@ -1522,6 +1597,25 @@ impl Drc {
                     self.manual_fold = true;
                     self.reveal = None;
                     self.reveal_waiver = 0;
+                    self.reveal_pour_rows = 0;
+                }
+
+                if !pour_above {
+                    show_pour_island_warnings(
+                        ui,
+                        max_body,
+                        body_top,
+                        unit,
+                        view,
+                        &pour_islands,
+                        pour_authority_matches,
+                        &mut self.show_pour_island_warnings,
+                        &mut self.pour_rows_seen,
+                        &mut self.reveal,
+                        &mut self.reveal_waiver,
+                        &mut self.reveal_pour_rows,
+                        &mut action,
+                    );
                 }
                 if short {
                     details(ui);
@@ -1564,6 +1658,141 @@ impl Drc {
             action = Action::Cancel { cancel_deferred_frame: true };
         }
         action
+    }
+}
+
+/// Render the optional supplemental Pour island warnings toggle and list inside the DRC card.
+/// Never alters native DRC report schema, counts, pass status, waivers or cursors.
+#[allow(clippy::too_many_arguments)]
+fn show_pour_island_warnings(
+    ui: &mut Ui,
+    max_body: f32,
+    body_top: f32,
+    unit: units::Unit,
+    view: crate::ViewId,
+    pour_islands: &PourIslandWarnings<'_>,
+    authority_matches: bool,
+    show_warnings: &mut bool,
+    pour_rows_seen: &mut (bool, Option<crate::board_panels::pour_inspector::IslandTarget>),
+    reveal: &mut Option<Reveal>,
+    reveal_waiver: &mut u8,
+    reveal_pour_rows: &mut u8,
+    action: &mut Action,
+) {
+    let toggle = pcbcraft_chrome::controls::checkbox(ui, show_warnings, "Pour island warnings (supplemental)");
+    automation::publish(ui, &toggle, format!("board_drc:{}:pour_islands:toggle", view.0));
+    let opted_in = *show_warnings && !pour_rows_seen.0;
+    if opted_in || (pour_islands.focused.is_some() && pour_islands.focused != pour_rows_seen.1.as_ref()) {
+        *reveal = None;
+        *reveal_waiver = 0;
+        *reveal_pour_rows = 4;
+    }
+    if pour_rows_seen.0 != *show_warnings || pour_islands.focused != pour_rows_seen.1.as_ref() {
+        *pour_rows_seen = (*show_warnings, pour_islands.focused.cloned());
+    }
+    if *show_warnings {
+        ui.label(shell::dim("Supplemental review from current fill — not a DRC violation."));
+        if !pour_islands.has_zones {
+            ui.label(shell::dim("No copper pours on this board."));
+        } else {
+            match &pour_islands.fill_state {
+                crate::board_panels::pour_inspector::FillState::Unfilled => {
+                    ui.label(shell::dim("Copper pours are removed — fill status unknown."));
+                }
+                crate::board_panels::pour_inspector::FillState::Pending => {
+                    ui.label(shell::dim("Copper fill pending — island warnings unavailable."));
+                }
+                crate::board_panels::pour_inspector::FillState::Unavailable(_) => {
+                    ui.label(shell::dim("Copper fill unavailable — island warnings unavailable."));
+                }
+                crate::board_panels::pour_inspector::FillState::Ready if !authority_matches => {
+                    ui.label(shell::dim("Fill authority does not match this DRC check. Run DRC again to review current island warnings."));
+                }
+                crate::board_panels::pour_inspector::FillState::Ready => {
+                    let flagged = pour_islands.counts.flagged();
+                    let incomplete = pour_islands.incomplete_zones.len();
+                    match (flagged, incomplete) {
+                        (0, 0) => {
+                            ui.label("0 pour island warnings (supplemental).");
+                        }
+                        (n, 0) => {
+                            ui.label(format!(
+                                "{n} pour island warning{} (supplemental): {}",
+                                if n == 1 { "" } else { "s" },
+                                pour_islands.counts.summary_parts()
+                            ));
+                        }
+                        (0, inc) => {
+                            let noun = if inc == 1 { "pour is" } else { "pours are" };
+                            ui.label(shell::error(format!(
+                                "Pour island review incomplete (supplemental): {inc} {noun} unavailable — cannot confirm zero islands."
+                            )));
+                        }
+                        (n, inc) => {
+                            let noun = if inc == 1 { "pour" } else { "pours" };
+                            ui.label(format!(
+                                "{n} pour island warning{} (supplemental, partial): {} · {inc} {noun} unavailable.",
+                                if n == 1 { "" } else { "s" },
+                                pour_islands.counts.summary_parts()
+                            ));
+                        }
+                    }
+                    if incomplete > 0
+                        && let Some(first) = pour_islands.incomplete_zones.first()
+                    {
+                        let more = if incomplete > 1 { format!(" (+{} more)", incomplete - 1) } else { String::new() };
+                        ui.label(shell::dim(format!("Unavailable fill — {}: {}{more}", first.net, first.message)));
+                    }
+                    if pour_islands.counts.indirect_connected > 0 {
+                        ui.label(shell::dim(format!(
+                            "{} additional retained {} connected indirectly (not flagged).",
+                            pour_islands.counts.indirect_connected,
+                            if pour_islands.counts.indirect_connected == 1 { "patch is" } else { "patches are" }
+                        )));
+                    }
+                    if !pour_islands.entries.is_empty() {
+                        let count = pour_islands.entries.len() as f32;
+                        let wanted = (count * 24. + (count - 1.) * ui.spacing().item_spacing.y).min(144.);
+                        // Keep two rows usable on a short card, which scrolls as a whole.
+                        let left = max_body - (ui.next_widget_position().y - body_top);
+                        let height = left.clamp(wanted.min(56.), wanted);
+                        let shown = egui::ScrollArea::vertical()
+                            .id_salt(("board_drc_pour_islands", view.0))
+                            .max_height(height)
+                            .min_scrolled_height(height)
+                            .auto_shrink([false, true])
+                            .show_rows(ui, 24.0, pour_islands.entries.len(), |ui, range| {
+                                for idx in range {
+                                    let entry = &pour_islands.entries[idx];
+                                    let selected = pour_islands.focused == Some(&entry.target);
+                                    let row_text = entry.drc_row_text(unit);
+                                    ui.push_id(("drc_pour_island", view.0, pour_islands.review_epoch, idx), |ui| {
+                                        let row = ui.add_sized(
+                                            [ui.available_width().max(1.0), 24.0],
+                                            egui::Button::selectable(selected, row_text).truncate(),
+                                        );
+                                        row.widget_info(|| {
+                                            egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), selected, entry.accessible_label(unit))
+                                        });
+                                        automation::publish(ui, &row, format!("board_drc:{}:pour_island:{idx}", view.0));
+                                        if row.clicked() {
+                                            *reveal = None;
+                                            *reveal_waiver = 0;
+                                            *action = Action::FocusPourIsland(entry.target.clone());
+                                        }
+                                    });
+                                }
+                            });
+                        if *reveal_pour_rows > 0 {
+                            *reveal_pour_rows -= 1;
+                            ui.scroll_to_rect_animation(shown.inner_rect, None, egui::style::ScrollAnimation::none());
+                            ui.ctx().request_repaint();
+                        }
+                    }
+                }
+            }
+        }
+        ui.separator();
     }
 }
 
@@ -1767,8 +1996,9 @@ impl crate::PcbApp {
             self.select_board_items(editable);
             self.views.active.board.filter_hint = filters.excluded_hint(crate::editor_view::Workspace::Board, excluded);
         }
-        // A frame that a design check finding still waited for is replaced by this one.
+        // A frame that a design check finding or Pour Inspector still waited for is replaced by this one.
         self.views.active.board.drc.clear_deferred_frame_hint();
+        self.views.active.board.pour_inspector.clear_deferred_frame_hint();
         let camera = &mut self.views.active.camera;
         if !bounds.is_finite() {
             camera.center_on(at);
@@ -1826,6 +2056,7 @@ impl crate::PcbApp {
         }
         // The report highlight replaces the selection broadcast, so peers do not follow it.
         self.views.probe_drc_finding(source, board, index, &self.session);
+        self.views.active.board.pour_inspector.clear_deferred_frame_hint();
         let camera = &mut self.views.active.camera;
         let deferred_frame = if bounds.is_finite() {
             if camera.frame_bounds(bounds) { false } else { camera.request_frame(bounds) }

@@ -32,6 +32,38 @@ impl PartialEq for SlotStamp {
 
 impl Eq for SlotStamp {}
 
+/// Opaque identity of one exact completed copper fill result.
+/// Two values match only when they describe the same board, fill authority, slot allocation,
+/// generation, and immutable `Fill` instance. Never serialized; an island index is valid only
+/// alongside its `FillIdentity`.
+#[derive(Clone, Debug)]
+pub struct FillIdentity {
+    pub(in crate::board) board: BoardTarget,
+    pub(in crate::board) authority: Weak<()>,
+    pub(in crate::board) stamp: SlotStamp,
+    pub(in crate::board) fill: Weak<Fill>,
+}
+
+impl FillIdentity {
+    /// Board target that owns this fill result.
+    pub fn board(&self) -> BoardTarget {
+        self.board
+    }
+
+    /// Slot generation of this fill result, scoped to its board fill cache.
+    pub fn generation(&self) -> u64 {
+        self.stamp.generation
+    }
+}
+
+impl PartialEq for FillIdentity {
+    fn eq(&self, other: &Self) -> bool {
+        self.board == other.board && self.authority.ptr_eq(&other.authority) && self.stamp == other.stamp && self.fill.ptr_eq(&other.fill)
+    }
+}
+
+impl Eq for FillIdentity {}
+
 /// All per-check fill authority and work originate from one cache observation. A missing
 /// worker means pours were suppressed or no authored zones need fill, never a failed lookup.
 pub(in crate::board) struct CheckerFill {
@@ -192,6 +224,20 @@ impl BoardView<'_> {
         let cache = self.project().board_fill.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let fill = cache.current_result(self.project())?.as_ref().ok()?;
         (fill.board == self.target).then(|| (cache.generation, fill.clone()))
+    }
+
+    /// Capture a successful fill together with its exact opaque identity (board, fill authority,
+    /// slot stamp, and `Fill` instance). Returns `None` when pours are removed, pending, failed,
+    /// or belong to another board.
+    pub fn completed_zone_fill_identity(self) -> Option<(FillIdentity, Arc<Fill>)> {
+        let cache = self.project().board_fill.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let fill = cache.current_result(self.project())?.as_ref().ok()?;
+        if fill.board != self.target {
+            return None;
+        }
+        let identity =
+            FillIdentity { board: self.target, authority: Arc::downgrade(&cache.authority), stamp: cache.stamp(), fill: Arc::downgrade(fill) };
+        Some((identity, fill.clone()))
     }
 
     /// Drain the same calculation synchronously for explicit headless checking/refill. UI

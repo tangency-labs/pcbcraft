@@ -24,12 +24,26 @@ pub struct IslandConnectivity {
     pub status: IslandStatus,
     pub direct_pad: bool,
     pub direct_via: bool,
+    /// Distinct same-net pad terminals directly contacting this retained patch.
+    pub direct_pads: usize,
+    /// Distinct same-net or unassigned non-unknown vias directly contacting this retained patch.
+    pub direct_vias: usize,
+    /// Distinct same-net pad terminals reachable anywhere in this patch's copper group.
+    pub group_pads: usize,
+    /// Distinct vias reachable anywhere in this patch's copper group.
+    pub group_vias: usize,
 }
 
 impl IslandConnectivity {
     /// Tracks, arcs and overlap with another pour do not count as local pads or vias.
     pub fn no_direct_pad_or_via(self) -> bool {
         !self.direct_pad && !self.direct_via
+    }
+
+    /// True when this patch has no direct pad or via contact itself, yet its physical group
+    /// reaches at least one pad or via indirectly (through tracks, arcs, or overlapping pours).
+    pub fn indirect_only(self) -> bool {
+        self.no_direct_pad_or_via() && (self.group_pads > 0 || self.group_vias > 0)
     }
 }
 
@@ -42,6 +56,7 @@ struct Group<'a> {
     unknown: bool,
     pads: BTreeSet<&'a Terminal>,
     via: bool,
+    vias: usize,
 }
 
 impl Group<'_> {
@@ -195,11 +210,14 @@ pub(super) fn classify(fill: &mut Fill, view: BoardView<'_>, lands: &[track::Lan
                     group.pads.insert(&land.key);
                 }
             }
-            group.via |= nodes.via(node);
+            if nodes.via(node) {
+                group.via = true;
+                group.vias += 1;
+            }
         }
     }
-    for (zone, components) in fill.zones.iter().zip(&fill.island_components) {
-        for &component in components {
+    for (zone, partition) in fill.zones.iter().zip(&fill.island_components) {
+        for &component in &partition.components {
             let group = groups.entry(component).or_default();
             if matches!(component, IslandComponent::Copper(_)) && group.net.is_none() {
                 group.unknown = true;
@@ -208,28 +226,44 @@ pub(super) fn classify(fill: &mut Fill, view: BoardView<'_>, lands: &[track::Lan
         }
     }
     let winners = references(&groups);
-    fill.connectivity = fill
-        .zones
-        .iter()
-        .zip(&fill.island_components)
-        .map(|(zone, components)| {
-            let reference = winners.get(&zone.net).copied();
-            zone.islands
-                .iter()
-                .zip(components)
-                .map(|(island, &component)| {
-                    let group = &groups[&component];
-                    let status = group.status(component, reference);
-                    let direct_pad = island.contacts.iter().any(|&node| node < lands.len() && nodes.nets[node] == Some(zone.net));
-                    let direct_via = island
-                        .contacts
-                        .iter()
-                        .any(|&node| nodes.via(node) && nodes.nets[node].is_none_or(|net| net == zone.net) && !nodes.unknown[node]);
-                    IslandConnectivity { component, status, direct_pad, direct_via }
-                })
-                .collect()
-        })
-        .collect();
+    for (zone, partition) in fill.zones.iter().zip(&mut fill.island_components) {
+        let reference = winners.get(&zone.net).copied();
+        partition.connectivity = zone
+            .islands
+            .iter()
+            .zip(&partition.components)
+            .map(|(island, &component)| {
+                let group = &groups[&component];
+                let status = group.status(component, reference);
+                let mut direct_pad_keys = BTreeSet::new();
+                let mut direct_via_nodes = BTreeSet::new();
+                for &node in &island.contacts {
+                    if node < lands.len() && nodes.nets[node] == Some(zone.net) {
+                        direct_pad_keys.insert(&lands[node].key);
+                    } else if nodes.via(node) && nodes.nets[node].is_none_or(|net| net == zone.net) && !nodes.unknown[node] {
+                        direct_via_nodes.insert(node);
+                    }
+                }
+                let direct_pads = direct_pad_keys.len();
+                let direct_vias = direct_via_nodes.len();
+                IslandConnectivity {
+                    component,
+                    status,
+                    direct_pad: direct_pads > 0,
+                    direct_via: direct_vias > 0,
+                    direct_pads,
+                    direct_vias,
+                    group_pads: group.pads.len(),
+                    group_vias: group.vias,
+                }
+            })
+            .collect();
+        if worker {
+            // Worker groups are display evidence only, not native graph evidence for
+            // ratsnest previews or reference checks.
+            partition.components = Vec::new();
+        }
+    }
     Ok(())
 }
 

@@ -2352,6 +2352,7 @@ impl PcbApp {
         let mut compare_focus = None;
         let mut fold_relayout = false;
         if board && board_panel.is_some() {
+            use crate::workspace_panels::POURS;
             use pcbcraft_chrome::workspace::panels::Position;
             // Respect the same window-edge vs focused-pane preference as the other cards.
             let drc = &mut self.views.active.board.drc;
@@ -2371,7 +2372,36 @@ impl PcbApp {
                 }
                 canvas
             };
-            let drc_area = below_cards(panel_canvas, drc.panel.position());
+            let position = drc.panel.position();
+            let mut drc_area = below_cards(panel_canvas, position);
+            // A right-docked Pour Inspector takes its column's spare height. When that leaves too
+            // little room for DRC below it, dock DRC beside the column instead—excluding any
+            // left-docked cards so the relocated DRC card never covers Browser or Layers controls.
+            if position == Position::Right
+                && drc.lower_strip(panel_canvas).is_none()
+                && slot_panels[POURS].position() == Position::Right
+                && cards[POURS].is_positive()
+                && drc_area.height() < 220.
+            {
+                let gap = if compact { 0. } else { 8. };
+                let left_bound = slot_panels
+                    .iter()
+                    .zip(cards)
+                    .filter(|(panel, rect)| panel.position() == Position::Left && rect.is_positive())
+                    .map(|(_, rect)| rect.right() + gap)
+                    .fold(panel_canvas.left(), f32::max);
+                let right_bound = slot_panels
+                    .iter()
+                    .zip(cards)
+                    .filter(|(panel, rect)| panel.position() == Position::Right && rect.is_positive())
+                    .map(|(_, rect)| rect.left() - gap)
+                    .reduce(f32::min);
+                if let Some(beside) = right_bound.filter(|right| right - left_bound >= 300.) {
+                    drc_area = panel_canvas;
+                    drc_area.min.x = left_bound;
+                    drc_area.max.x = beside;
+                }
+            }
             let target = self.views.active.board.target;
             let view = self.views.active.id();
             if self.views.active.board.drc.refresh_hidden_layers_hint(
@@ -2381,8 +2411,26 @@ impl PcbApp {
             ) {
                 ui.ctx().request_repaint();
             }
-            let drc = &mut self.views.active.board.drc;
-            let action = drc.show(ui, drc_area, &self.session, target, self.preferences.units, view);
+            if self.views.active.board.drc.open {
+                self.refresh_pour_island_review();
+            }
+            let has_zones =
+                self.session.project().and_then(|project| target.and_then(|t| project.board_view(t))).is_some_and(|board| !board.zones().is_empty());
+            let action = {
+                let board_state = &mut self.views.active.board;
+                let pour_islands = crate::board_drc::PourIslandWarnings {
+                    has_zones,
+                    fill_state: board_state.pour_inspector.fill_state(),
+                    authority: board_state.pour_inspector.current_authority(),
+                    counts: board_state.pour_inspector.island_counts(),
+                    entries: board_state.pour_inspector.island_entries(),
+                    incomplete_zones: board_state.pour_inspector.incomplete_zones(),
+                    review_epoch: board_state.pour_inspector.review_epoch(),
+                    focused: board_state.pour_inspector.focused_island.as_ref(),
+                };
+                board_state.drc.show(ui, drc_area, &self.session, target, self.preferences.units, view, pour_islands)
+            };
+            let drc = &self.views.active.board.drc;
             // A manual fold can change a side card's natural height (on the next pass for
             // bulk buttons below the list). Keep the new Fit area, not a new camera position.
             fold_relayout = (drc.manual_fold || folded_last_pass)
@@ -2403,6 +2451,11 @@ impl PcbApp {
                     let deferred = self.views.active.board.target == Some(board) && self.views.active.camera.has_pending_frame();
                     self.views.active.board.drc.set_deferred_frame_hint(deferred);
                     self.repaint_editors(ui.ctx());
+                }
+                crate::board_drc::Action::FocusPourIsland(island_target) => {
+                    if self.focus_pour_island(island_target, true) {
+                        self.repaint_editors(ui.ctx());
+                    }
                 }
                 crate::board_drc::Action::Waive { index } => self.open_waive(index),
                 crate::board_drc::Action::RemoveWaiver { board, waiver } => self.remove_waiver(board, waiver),
@@ -2627,11 +2680,16 @@ impl PcbApp {
                 }
                 pcbcraft_chrome::automation::region(ui, format!("canvas:{}", id.0), uncovered, matches!(self.dialog, Dialog::None));
                 if self.views.view(id).is_some_and(|view| view.workspace == Workspace::Board) {
+                    let snapshot = self.session.snapshot();
+                    let opening = self.session.history_root_revision();
+                    let revision = self.session.revision();
                     if let Some(view) = self.views.view_mut(id) {
                         let invalidated = view.board.drc.invalidate_stale_deferred_frame(&self.session, view.board.target);
                         if invalidated {
                             view.cancel_board_pending_frame();
                         }
+                        let board_view = snapshot.as_deref().and_then(|p| view.board.target.and_then(|t| p.board_view(t)));
+                        let pi_invalidated = view.discard_stale_pour_inspector_deferred_frame(opening, revision, board_view);
                         let drc = &mut view.board.drc;
                         // Match Camera::set_uncovered: a stationary floating card can leave the same
                         // clear strip on screen while a resize moves the canvas projection origin.
@@ -2644,11 +2702,12 @@ impl PcbApp {
                         if changed
                             && !fold_relayout
                             && !pending
+                            && drc.follows_layout()
                             && uncovered.is_positive()
                             && let Some(index) = drc.focused()
                             && let Some(target) = view.board.target
                             && let Some(items) = drc.finding_items(&self.session, target, index)
-                            && let Some(board) = self.session.project().and_then(|p| p.board_view(target))
+                            && let Some(board) = board_view
                         {
                             let bounds = view.camera.board_finding_bounds(board, items);
                             if bounds.is_finite() {
@@ -2657,8 +2716,12 @@ impl PcbApp {
                                 view.camera.center_on(at);
                             }
                         }
-                        let cleared = !view.camera.has_pending_frame() && view.board.drc.clear_deferred_frame_hint();
-                        if invalidated || settled || cleared {
+                        let drc_cleared = !view.camera.has_pending_frame() && view.board.drc.clear_deferred_frame_hint();
+                        let pi_hint_changed = view
+                            .board
+                            .pour_inspector
+                            .sync_deferred_frame_hint(view.camera.pending_frame_token(), view.camera.pending_frame_cannot_fit());
+                        if invalidated || pi_invalidated || settled || drc_cleared || pi_hint_changed {
                             ui.ctx().request_repaint();
                         }
                     }

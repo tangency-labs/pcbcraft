@@ -226,6 +226,9 @@ pub(super) struct Overlays<'a> {
     /// Changes since an earlier version of the board.
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) compare: Option<crate::board_compare::Overlay>,
+    /// Workspace cards covering this canvas in the current frame, used to keep the copper
+    /// warning legend clear of both cards and any focused island review target.
+    pub(super) canvas_cards: &'a [Rect],
     /// The canvas only draws this board, so saved teardrops do not stop it.
     pub(super) read_only: bool,
 }
@@ -1004,12 +1007,13 @@ pub(super) fn show(
     let pour_highlight = state.pour_inspector.active_highlight().filter(|hl| {
         project.zones().iter().any(|zone| zone.id == hl.zone && zone.on_layer(hl.layer)) && project.layers().iter().any(|layer| layer.id == hl.layer)
     });
-    let fill_pass = |on_active| crate::board_fills::Pass {
-        active: active_copper,
-        on_active,
-        dim_inactive,
-        highlighted: pour_highlight.map(|key| (key.zone, key.layer)),
-    };
+    let fill_highlight = state.pour_inspector.active_canvas_highlight().filter(|hl| {
+        let (zone, layer) = match *hl {
+            crate::board_fills::Highlight::Pour(zone, layer) | crate::board_fills::Highlight::Island { zone, layer, .. } => (zone, layer),
+        };
+        project.zones().iter().any(|z| z.id == zone && z.on_layer(layer)) && project.layers().iter().any(|l| l.id == layer)
+    });
+    let fill_pass = |on_active| crate::board_fills::Pass { active: active_copper, on_active, dim_inactive, highlighted: fill_highlight };
     let zone_painter = if focus.is_some() { &p } else { &context };
     let mut pour_warnings =
         crate::board_fills::paint(zone_painter, rect, camera, project, &state.hidden_layers, appearance, palette, fill_pass(false), focus);
@@ -1148,7 +1152,26 @@ pub(super) fn show(
             .max_by_key(|layer| Some(*layer) == active_copper)?;
         Some(crate::board_panels::pour_inspector::PourKey { zone: id, layer })
     });
-    if let Some(hl) = hovered.or(pour_highlight)
+    let mut focused_island_bounds = None;
+    if hovered.is_none()
+        && let Some((entry, edges)) = state.pour_inspector.active_island_edges()
+        && project.completed_zone_fill_identity().is_some_and(|(id, _)| id == entry.target.authority.identity)
+        && let Some(layer) = project.layers().into_iter().find(|layer| layer.id == entry.target.key.layer)
+    {
+        let base = palette.and_then(|palette| palette.get(&entry.net_id)).copied().unwrap_or_else(|| appearance.color(project, &layer));
+        let screen_edges: Vec<[egui::Pos2; 2]> = edges
+            .iter()
+            .map(|&[a, b]| {
+                [
+                    camera.screen(Point { x_nm: a[0].round() as i64, y_nm: a[1].round() as i64 }, rect),
+                    camera.screen(Point { x_nm: b[0].round() as i64, y_nm: b[1].round() as i64 }, rect),
+                ]
+            })
+            .collect();
+        let marker = entry.location.map(|location| camera.screen(location, rect));
+        board::island_highlight_edges(&p, &screen_edges, marker, base);
+        focused_island_bounds = crate::board_fills::island_painted_rect(camera, rect, entry.bounds_nm, entry.location, &screen_edges);
+    } else if let Some(hl) = hovered.or(pour_highlight)
         && let Some(zone) = project.zones().iter().find(|zone| zone.id == hl.zone && zone.on_layer(hl.layer))
         && let Some(layer) = project.layers().into_iter().find(|layer| layer.id == hl.layer)
     {
@@ -1581,7 +1604,13 @@ pub(super) fn show(
     crate::decoupling_ties::paint(&p, rect, camera, unit, project.decoupling_shown(footprints, &state.selection, shown_at));
     crate::board_measure::paint(ui, rect, camera, project, &state.measure, unit);
     crate::board_dimension::paint(ui, rect, camera, &state.dimension);
-    crate::board_fills::legend(&p, rect, &pour_warnings);
+    if focused_island_bounds.is_none()
+        && let Some(entry) = state.pour_inspector.active_island()
+        && project.completed_zone_fill_identity().is_some_and(|(id, _)| id == entry.target.authority.identity)
+    {
+        focused_island_bounds = crate::board_fills::island_painted_rect(camera, rect, entry.bounds_nm, entry.location, &[]);
+    }
+    crate::board_fills::legend(&p, rect, &pour_warnings, focused_island_bounds, overlays.canvas_cards);
     if footprints.is_empty()
         && project.zones().is_empty()
         && project.drawings().is_empty()

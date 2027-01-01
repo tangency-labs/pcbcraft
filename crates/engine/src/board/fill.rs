@@ -35,8 +35,8 @@ pub(crate) mod reference;
 mod templates;
 pub mod worker;
 pub(super) use cache::CheckerFill;
-pub use cache::FillJob;
 pub(crate) use cache::{Cache, CapturedZoneFill, Observation as FillObservation, SlotStamp};
+pub use cache::{FillIdentity, FillJob};
 pub use connectivity::{IslandConnectivity, IslandStatus};
 use cuts::{Cuts, near};
 pub use inspect::{ZoneMetrics, summarize_fill};
@@ -151,6 +151,20 @@ pub enum IslandComponent {
     Floating(usize),
 }
 
+/// Keep the graph partition and its display classification together per zone. Geometry-only
+/// consumers can collect components without needing to construct display data.
+#[derive(Clone, Debug)]
+struct ZonePartition {
+    components: Vec<IslandComponent>,
+    connectivity: Vec<IslandConnectivity>,
+}
+
+impl FromIterator<IslandComponent> for ZonePartition {
+    fn from_iter<T: IntoIterator<Item = IslandComponent>>(iter: T) -> Self {
+        Self { components: iter.into_iter().collect(), connectivity: Vec::new() }
+    }
+}
+
 /// One complete derived result for one immutable board input. Snapshot authority lives in
 /// the job/cache owner, so the result cannot keep a project/cache reference cycle alive.
 #[derive(Clone, Debug)]
@@ -160,8 +174,7 @@ pub struct Fill {
     pub problems: Vec<Problem>,
     pub copper: Copper,
     pub(crate) members: Vec<Vec<usize>>,
-    island_components: Vec<Vec<IslandComponent>>,
-    connectivity: Vec<Vec<IslandConnectivity>>,
+    island_components: Vec<ZonePartition>,
 }
 
 impl Fill {
@@ -169,12 +182,16 @@ impl Fill {
     /// Legacy graph consumers retain their native-only evidence. For both native and isolated
     /// fills, read the display partition via [`Self::island_connectivity`] instead.
     pub fn island_component(&self, zone: usize, island: usize) -> Option<IslandComponent> {
-        self.island_components.get(zone)?.get(island).copied()
+        self.island_components.get(zone)?.components.get(island).copied()
     }
 
     /// Read the modeled connectivity of a retained island without doing graph work.
     pub fn island_connectivity(&self, zone: usize, island: usize) -> Option<IslandConnectivity> {
-        self.connectivity.get(zone)?.get(island).copied()
+        self.island_components.get(zone)?.connectivity.get(island).copied()
+    }
+
+    fn connectivity(&self) -> impl Iterator<Item = &[IslandConnectivity]> {
+        self.island_components.iter().map(|zone| zone.connectivity.as_slice())
     }
 }
 
@@ -373,6 +390,105 @@ fn board_from_outline(outline: &super::drc::Outline, clearance_nm: i64) -> Resul
 /// outlines never substitute for it.
 fn board_with_error(view: BoardView<'_>) -> Result<(Regions, i64), String> {
     board_from_outline(&view.outline_edges(), view.effective_rules().values.edge_clearance_nm)
+}
+
+/// Choose a verified point strictly on one retained island's copper, never in a hole or void.
+/// Bounding-box centers, mesh centroids and analytic boundary-normal probes are only candidates:
+/// each candidate is checked against the exact analytic region (`contains == Ok(Some(true))`)
+/// before acceptance. Returns `None` when no verified integer-nanometre interior witness exists.
+pub fn island_point(island: &Island) -> Option<Point> {
+    const MAX_TRIANGLE_PROBES: usize = 64;
+    const MAX_BOUNDARY_EDGES: usize = 64;
+    const INWARD_STEPS_NM: [f64; 9] = [1.0, 2.0, 5.0, 10.0, 50.0, 250.0, 1_000.0, 10_000.0, 100_000.0];
+
+    let inside = |point| matches!(island.region.contains(point), Ok(Some(true)));
+    if let Some([left, top, right, bottom]) = island.region.bounds_nm() {
+        let center = [((left + right) / 2.0).round() as i64, ((top + bottom) / 2.0).round() as i64];
+        if inside(center) {
+            return Some(Point { x_nm: center[0], y_nm: center[1] });
+        }
+    }
+    if let Some([x_nm, y_nm]) = mesh_center([(&island.region, &island.mesh)]) {
+        return Some(Point { x_nm, y_nm });
+    }
+    // Thin or sharply curved slivers may have centroids slightly outside an arc edge; probe
+    // interior barycentric points of the largest triangles before falling back to analytic edges.
+    let mut ranked: Vec<(f64, [[f64; 2]; 3])> = island
+        .mesh
+        .triangles
+        .iter()
+        .filter_map(|triangle| {
+            let a = *island.mesh.vertices_nm.get(triangle[0] as usize)?;
+            let b = *island.mesh.vertices_nm.get(triangle[1] as usize)?;
+            let c = *island.mesh.vertices_nm.get(triangle[2] as usize)?;
+            let area = ((b[0] - a[0]) * (c[1] - a[1]) - (c[0] - a[0]) * (b[1] - a[1])).abs();
+            (area > 0.0).then_some((area, [a, b, c]))
+        })
+        .collect();
+    ranked.sort_by(|a, b| b.0.total_cmp(&a.0));
+    for (_, [a, b, c]) in ranked.into_iter().take(MAX_TRIANGLE_PROBES) {
+        for weights in [[0.5, 0.25, 0.25], [0.25, 0.5, 0.25], [0.25, 0.25, 0.5]] {
+            let x_nm = (a[0] * weights[0] + b[0] * weights[1] + c[0] * weights[2]).round() as i64;
+            let y_nm = (a[1] * weights[0] + b[1] * weights[1] + c[1] * weights[2]).round() as i64;
+            if inside([x_nm, y_nm]) {
+                return Some(Point { x_nm, y_nm });
+            }
+        }
+    }
+    // Analytic interior witness: step inward along the exact outer contour normals (outer loops
+    // are oriented with positive signed area, so the left normal points strictly into copper).
+    if let Ok(boundaries) = island.region.boundaries() {
+        let edge_start = |edge: Edge| match edge {
+            Edge::Line { start_nm } | Edge::Arc { start_nm, .. } => start_nm,
+        };
+        let mut tested = 0usize;
+        for boundary in boundaries {
+            let len = boundary.outer.len();
+            if len == 0 {
+                continue;
+            }
+            let stride = (len / MAX_BOUNDARY_EDGES).max(1);
+            for index in (0..len).step_by(stride) {
+                if tested >= MAX_BOUNDARY_EDGES {
+                    break;
+                }
+                tested += 1;
+                let (origin, inward) = match boundary.outer[index] {
+                    Edge::Line { start_nm } => {
+                        let end_nm = edge_start(boundary.outer[(index + 1) % len]);
+                        let dx = end_nm[0] - start_nm[0];
+                        let dy = end_nm[1] - start_nm[1];
+                        let length = dx.hypot(dy);
+                        if !length.is_finite() || length <= 0.0 {
+                            continue;
+                        }
+                        ([(start_nm[0] + end_nm[0]) * 0.5, (start_nm[1] + end_nm[1]) * 0.5], [-dy / length, dx / length])
+                    }
+                    Edge::Arc { start_nm, center_nm, radius_nm, sweep_rad } => {
+                        if !radius_nm.is_finite() || radius_nm <= 0.0 || !sweep_rad.is_finite() || sweep_rad == 0.0 {
+                            continue;
+                        }
+                        let start = (start_nm[1] - center_nm[1]).atan2(start_nm[0] - center_nm[0]);
+                        let mid = start + sweep_rad * 0.5;
+                        let (sin_m, cos_m) = mid.sin_cos();
+                        let sign = sweep_rad.signum();
+                        ([center_nm[0] + radius_nm * cos_m, center_nm[1] + radius_nm * sin_m], [-sign * cos_m, -sign * sin_m])
+                    }
+                };
+                for step in INWARD_STEPS_NM {
+                    let x_nm = (origin[0] + inward[0] * step).round() as i64;
+                    let y_nm = (origin[1] + inward[1] * step).round() as i64;
+                    if inside([x_nm, y_nm]) {
+                        return Some(Point { x_nm, y_nm });
+                    }
+                }
+            }
+            if tested >= MAX_BOUNDARY_EDGES {
+                break;
+            }
+        }
+    }
+    None
 }
 
 /// The board material a zone with board-edge clearance `edge_nm` may fill: `board` moved in by
@@ -1040,15 +1156,7 @@ fn compute_cancellable_with_workers(
     let (geometry, copper, members) = BoardGeometry::try_with_physical_islands_with_workers(view, workers)?;
     let root = |node: usize| geometry.items[node].island;
     let objects = obstacles(view, &geometry)?;
-    let mut fill = Fill {
-        board: view.target,
-        zones: Vec::new(),
-        problems: Vec::new(),
-        copper,
-        members,
-        island_components: Vec::new(),
-        connectivity: Vec::new(),
-    };
+    let mut fill = Fill { board: view.target, zones: Vec::new(), problems: Vec::new(), copper, members, island_components: Vec::new() };
     if view.zones().is_empty() {
         join_contacts(&geometry.members, root, &mut fill, canceled)?;
         return Ok(Arc::new(fill));
@@ -1191,15 +1299,7 @@ pub(in crate::board) async fn compute_incremental(view: BoardView<'_>, canceled:
     let (geometry, copper, members) = BoardGeometry::try_with_physical_islands_with_workers(view, 1)?;
     let root = |node: usize| geometry.items[node].island;
     let objects = obstacles(view, &geometry)?;
-    let mut fill = Fill {
-        board: view.target,
-        zones: Vec::new(),
-        problems: Vec::new(),
-        copper,
-        members,
-        island_components: Vec::new(),
-        connectivity: Vec::new(),
-    };
+    let mut fill = Fill { board: view.target, zones: Vec::new(), problems: Vec::new(), copper, members, island_components: Vec::new() };
     if view.zones().is_empty() {
         join_contacts_incremental(&geometry.members, root, &mut fill, canceled).await?;
         return Ok(Arc::new(fill));
@@ -1505,15 +1605,7 @@ pub(super) fn preview_copper(view: BoardView<'_>, ready: &Fill) -> Result<Copper
     let (geometry, copper, members) = BoardGeometry::try_with_physical_islands(view)?;
     // Direct pad contacts need no persistent zone-net lookup on a zero-zone fill.
     let membership = if ready.zones.is_empty() { BTreeMap::new() } else { persistent_memberships(view)? };
-    let mut fill = Fill {
-        board: view.target,
-        zones: ready.zones.clone(),
-        problems: Vec::new(),
-        copper,
-        members,
-        island_components: Vec::new(),
-        connectivity: Vec::new(),
-    };
+    let mut fill = Fill { board: view.target, zones: ready.zones.clone(), problems: Vec::new(), copper, members, island_components: Vec::new() };
     for zone in &mut fill.zones {
         for island in &mut zone.islands {
             island.contacts.clear();

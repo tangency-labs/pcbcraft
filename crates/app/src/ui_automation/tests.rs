@@ -1726,6 +1726,50 @@ fn finish_card_check(h: &mut Harness<'_, PcbApp>) {
     assert!(!h.state().views.active.board.drc.pending(), "checker did not complete");
 }
 
+/// Follow the island walkthrough through live controls on an unsaved example. A small pour in
+/// the clear corner of Sensor node leaves a floating ring on each side, with no pad in the hole.
+#[test]
+fn named_island_warning_opens_the_holed_patch_in_the_pour_inspector() {
+    let mut h = ready();
+    h.state_mut().session.open_snapshot(crate::example_projects::find("sensor-node").unwrap().decode().unwrap());
+    h.run();
+    command(&mut h, "app.set_workspace", json!({"workspace":"board"})).unwrap();
+    h.run();
+    let revision = h.state().session.revision();
+    let view = h.state().views.active.id().0;
+    let um = |x: i64, y: i64| json!({"x_nm":x*1000,"y_nm":y*1000});
+    let zone = h.state().session.project().unwrap().boards().next().unwrap().zones()[0].id;
+    let params = json!({
+        "expected_revision":revision, "zone":zone,
+        "points":[um(13000,-12500),um(19000,-12500),um(19000,-8500),um(13000,-8500)],
+        "holes":[[um(14000,-11500),um(17000,-11500),um(17000,-9500),um(14000,-9500)]],
+        "options":{"priority":0,"thermal_gap_nm":300000,"spoke_width_nm":300000,"connection":"solid",
+            "min_island_area_nm2":0,"remove_unconnected_islands":false,"min_width_nm":0}
+    });
+    command(&mut h, "pcb.set_zone", params).unwrap();
+    h.state_mut().session.execute("pcb.refill_zones", &json!({})).unwrap();
+    for panel in ["properties", "selection_filters", "browser", "layers"] {
+        command(&mut h, "window.set_panel", json!({"window":0,"panel":panel,"open":false})).unwrap();
+    }
+    h.run();
+    let before = h.state().session.revision();
+    click_handle(&mut h, "tab:Analyze");
+    click_handle(&mut h, "toolbar:Checks:DRC");
+    finish_card_check(&mut h);
+    click_handle(&mut h, &format!("board_drc:{view}:pour_islands:toggle"));
+    click_handle(&mut h, &format!("board_drc:{view}:pour_island:0"));
+    let inspector = &h.state().views.active.board.pour_inspector;
+    assert!(inspector.open && inspector.islands_expanded);
+    assert_eq!(inspector.island_entries().len(), 2);
+    let (entry, edges) = inspector.active_island_edges().unwrap();
+    assert_eq!(entry.status_label(), "Floating");
+    assert_eq!(entry.area_text(), "18.00 mm²");
+    assert!(!edges.is_empty());
+    let marker = entry.location.unwrap();
+    assert!(!(14_000_000..=17_000_000).contains(&marker.x_nm) || !(-11_500_000..=-9_500_000).contains(&marker.y_nm));
+    assert_eq!(h.state().session.revision(), before);
+}
+
 /// The DRC card pages through more findings than one listing holds. Previous and Next page are
 /// live targets disabled at the ends; each page lists the same findings as `pcb.check_design`
 /// with that offset, with the engine's total. Row targets use the global finding position, so

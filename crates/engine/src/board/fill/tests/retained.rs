@@ -15,8 +15,8 @@ fn retained_connectivity_matches_incremental_fill_without_meshes() {
             break result.unwrap();
         }
     };
-    assert!(!actual.connectivity.is_empty());
-    assert_eq!(actual.connectivity, compute(board).unwrap().connectivity);
+    assert!(actual.connectivity().next().is_some());
+    assert!(actual.connectivity().eq(compute(board).unwrap().connectivity()));
 }
 
 /// A single back pour reaches two front pads on the left, one on the right and nothing
@@ -28,13 +28,14 @@ fn retained_connectivity_follows_a_real_bridge_across_zones_and_layers() {
     let v = view(&s);
     let zone = v.zones()[0].clone();
     let initial = v.fill_for_check().unwrap();
-    assert_eq!(initial.connectivity[0].len(), 3);
+    let first = initial.connectivity().next().unwrap();
+    assert_eq!(first.len(), 3);
     for (via, status) in vias.iter().zip([IslandStatus::Connected, IslandStatus::Connected, IslandStatus::Split]) {
-        let info = initial.connectivity[0].iter().find(|info| info.component == IslandComponent::Copper(initial.copper.vias[via])).unwrap();
+        let info = first.iter().find(|info| info.component == IslandComponent::Copper(initial.copper.vias[via])).unwrap();
         assert_eq!(info.status, status);
         assert!(!info.direct_pad && info.direct_via);
     }
-    assert!(initial.connectivity[0].iter().any(|info| info.status == IslandStatus::Floating && info.no_direct_pad_or_via()));
+    assert!(first.iter().any(|info| info.status == IslandStatus::Floating && info.no_direct_pad_or_via()));
     let before = crate::persistence::encode_documents(s.snapshot().unwrap()).unwrap();
     let pad = obstacles(v, &BoardGeometry::new(v)).unwrap().into_iter().find(|o| o.pad && o.net == Some(zone.net)).unwrap();
     let target = v.net_class_target_for_copper(&pad.object.name).unwrap().unwrap();
@@ -50,18 +51,18 @@ fn retained_connectivity_follows_a_real_bridge_across_zones_and_layers() {
     let info = joined.island_connectivity(bridge, 0).unwrap();
     assert!(info.no_direct_pad_or_via());
     assert_eq!(info.status, IslandStatus::Connected);
-    assert_eq!(joined.connectivity.iter().flatten().filter(|info| info.status == IslandStatus::Connected).count(), 3);
+    assert_eq!(joined.connectivity().flatten().filter(|info| info.status == IslandStatus::Connected).count(), 3);
     let drc = serde_json::to_value(v.check_design(v.effective_rules().values)).unwrap();
     let ratsnest = v.ratsnest().unwrap();
     let mut job = s.prepare_zone_fill(v.target, true).unwrap();
     let response = worker::execute(&job.worker_request().unwrap());
     let browser = job.accept_worker_response(&response).unwrap().unwrap();
-    assert_eq!(browser.connectivity, joined.connectivity);
+    assert!(browser.connectivity().eq(joined.connectivity()));
     assert_eq!(v.ratsnest().unwrap(), ratsnest);
     assert_eq!(serde_json::to_value(v.check_design(v.effective_rules().values)).unwrap(), drc);
     s.apply("edit.undo", &json!({})).unwrap();
     assert_eq!(crate::persistence::encode_documents(s.snapshot().unwrap()).unwrap(), before);
-    assert_eq!(view(&s).fill_for_check().unwrap().connectivity, initial.connectivity);
+    assert!(view(&s).fill_for_check().unwrap().connectivity().eq(initial.connectivity()));
 }
 
 /// Three single-pad groups tied across the whole board. Each pour touches only a track;
@@ -94,14 +95,15 @@ fn retained_connectivity_counts_off_fill_terminals_and_not_track_contacts() {
         .unwrap();
     let v = view(&s);
     let fill = compute(v).unwrap();
+    let first = fill.connectivity().next().unwrap();
     for (i, (name, _)) in pads.iter().enumerate() {
         let (id, number) = name.split_once(':').unwrap();
         let root = fill.copper.pads[&(id.to_owned(), number.to_owned())];
-        let info = fill.connectivity[0].iter().find(|info| info.component == IslandComponent::Copper(root)).unwrap();
+        let info = first.iter().find(|info| info.component == IslandComponent::Copper(root)).unwrap();
         assert!(info.no_direct_pad_or_via());
         assert_eq!(info.status, if i == 0 { IslandStatus::Connected } else { IslandStatus::Split });
     }
-    let isolated = fill.connectivity[0].iter().find(|info| info.direct_via).unwrap();
+    let isolated = first.iter().find(|info| info.direct_via).unwrap();
     assert_eq!(isolated.status, IslandStatus::Split);
     assert!(!isolated.direct_pad);
 }
@@ -161,7 +163,15 @@ fn retained_connectivity_rejects_damaged_worker_partition_before_publication() {
         assert!(job.accept_worker_response(&bad.to_string()).is_err(), "case {case}");
         assert!(v.completed_zone_fill().is_none());
     }
-    assert_eq!(job.accept_worker_response(&response).unwrap().unwrap().connectivity, compute(v).unwrap().connectivity);
+    assert!(job.accept_worker_response(&response).unwrap().unwrap().connectivity().eq(compute(v).unwrap().connectivity()));
+    // Verify direct vs indirect contact counts and group totals match across native and worker.
+    let native = compute(v).unwrap();
+    let first = native.connectivity().next().unwrap();
+    let connected = first.iter().find(|info| info.status == IslandStatus::Connected).unwrap();
+    assert!(connected.direct_pad && connected.direct_pads >= 1 && connected.group_pads >= 1 && !connected.indirect_only());
+    let floating = first.iter().find(|info| info.status == IslandStatus::Floating).unwrap();
+    assert_eq!((floating.direct_pads, floating.direct_vias, floating.group_pads, floating.group_vias), (0, 0, 0, 0));
+    assert!(!floating.indirect_only());
 
     // Valid curved-coordinate fills round-trip through the digest without floating-point drift,
     // and still reject a display-mesh swap or perturbation.
@@ -179,5 +189,113 @@ fn retained_connectivity_rejects_damaged_worker_partition_before_publication() {
     cislands[1]["mesh"] = m0;
     assert!(cjob.accept_worker_response(&cbad.to_string()).is_err());
     assert!(cv.completed_zone_fill().is_none());
-    assert_eq!(cjob.accept_worker_response(&cresponse).unwrap().unwrap().connectivity, compute(cv).unwrap().connectivity);
+    assert!(cjob.accept_worker_response(&cresponse).unwrap().unwrap().connectivity().eq(compute(cv).unwrap().connectivity()));
+}
+
+/// `island_point` always lands on retained copper for both disjoint islands and holed ring patches
+/// whose bounding-box center falls inside the central void.
+#[test]
+fn island_point_stays_on_retained_copper_for_holed_and_disjoint_patches() {
+    let mut s = two_islands(false);
+    let v = view(&s);
+    let zone = v.zones()[0].clone();
+    let rect = |left, right, top, bottom| {
+        [[left, top], [right, top], [right, bottom], [left, bottom]].map(|[x, y]: [i64; 2]| Point { x_nm: x * 1_000_000, y_nm: y * 1_000_000 })
+    };
+    // Punch a large central cutout inside the right disjoint board region [35..65, -5..35] so
+    // its bounding-box center (50, 15) lies strictly inside the central void.
+    let points = rect(-5, 65, -5, 35);
+    let holes = [rect(42, 58, 5, 25)];
+    let options = Options { connection: Connection::Solid, ..Options::default() };
+    s.apply(crate::board::zones::SET_ZONE, &json!({"zone":zone.id,"points":points,"holes":holes,"options":options,"expected_revision":s.revision()}))
+        .unwrap();
+    let v = view(&s);
+    let fill = v.fill_for_check().unwrap();
+    assert!(fill.zones[0].islands.len() >= 2, "expected disjoint patches");
+    let mut saw_void_center = false;
+    for island in &fill.zones[0].islands {
+        let [left, top, right, bottom] = island.region.bounds_nm().unwrap();
+        let bbox_center = [((left + right) / 2.0).round() as i64, ((top + bottom) / 2.0).round() as i64];
+        if island.region.contains(bbox_center).unwrap() == Some(false) {
+            saw_void_center = true;
+        }
+        let pt = island_point(island).expect("retained island must yield a point on copper");
+        assert_eq!(island.region.contains([pt.x_nm, pt.y_nm]).unwrap(), Some(true), "island_point must lie strictly on retained copper");
+    }
+    assert!(saw_void_center, "fixture must exercise a holed patch whose bounding-box center is in a void");
+}
+
+/// `FillIdentity` and `CheckSource::matches_fill` reject same-revision refills, removal, and
+/// undo/redo transitions so no island index survives across distinct fill results.
+#[test]
+fn fill_identity_invalidates_on_same_revision_refill_unfill_and_history_steps() {
+    let mut s = two_islands(false);
+    let target = view(&s).target;
+    let rev0 = s.revision();
+    assert_eq!(s.execute(REFILL_ZONES, &json!({"board":target.board})).unwrap()["zone_fill"]["result"]["state"], "ready");
+    let (id1, _) = view(&s).completed_zone_fill_identity().expect("ready fill identity");
+
+    let mut check = s.design_check_job(&json!({"board":target.board})).unwrap();
+    while !check.step(256) {}
+    let source1 = check.source().clone();
+    assert!(source1.is_current(&s));
+    assert!(source1.matches_fill(&id1));
+
+    // Refill at the exact same authored revision -> new FillIdentity, old DRC source no longer matches.
+    assert_eq!(s.execute(REFILL_ZONES, &json!({"board":target.board})).unwrap()["zone_fill"]["result"]["state"], "ready");
+    assert_eq!(s.revision(), rev0, "refill must not change authored revision");
+    let (id2, _) = view(&s).completed_zone_fill_identity().expect("refilled identity");
+    assert_ne!(id1, id2, "same-revision refill must produce a distinct FillIdentity");
+    assert!(!source1.matches_fill(&id1), "old fill source is no longer current after refill");
+    assert!(!source1.matches_fill(&id2), "old DRC check must not match new fill authority");
+
+    // Remove pours -> no completed identity.
+    s.execute(UNFILL_ZONES, &json!({"board":target.board})).unwrap();
+    assert!(view(&s).completed_zone_fill_identity().is_none());
+
+    // Refill again, then edit + undo + redo -> each step yields a fresh identity.
+    s.execute(REFILL_ZONES, &json!({"board":target.board})).unwrap();
+    let (id3, _) = view(&s).completed_zone_fill_identity().expect("re-poured identity");
+    assert_ne!(id2, id3);
+
+    let zone = view(&s).zones()[0].clone();
+    let mut opts = zone.options.clone();
+    opts.priority = zone.options.priority + 1;
+    s.apply(crate::board::zones::SET_ZONE, &json!({"zone":zone.id,"options":opts,"expected_revision":s.revision()})).unwrap();
+    assert!(view(&s).completed_zone_fill_identity().is_none(), "edit invalidates previous fill");
+    s.execute(REFILL_ZONES, &json!({"board":target.board})).unwrap();
+    let (id_edit, _) = view(&s).completed_zone_fill_identity().unwrap();
+    assert_ne!(id3, id_edit);
+
+    s.apply("edit.undo", &json!({})).unwrap();
+    s.execute(REFILL_ZONES, &json!({"board":target.board})).unwrap();
+    let (id_undo, _) = view(&s).completed_zone_fill_identity().unwrap();
+    assert_ne!(id_edit, id_undo);
+    assert_ne!(id3, id_undo);
+
+    s.apply("edit.redo", &json!({})).unwrap();
+    s.execute(REFILL_ZONES, &json!({"board":target.board})).unwrap();
+    let (id_redo, _) = view(&s).completed_zone_fill_identity().unwrap();
+    assert_ne!(id_undo, id_redo);
+}
+
+/// Thin curved ring whose bounding-box center falls in a void and whose mesh offers no interior
+/// triangles still yields an analytically verified point on retained copper; a degenerate region
+/// with no strictly interior integer point returns `None` rather than fabricating a coordinate.
+#[test]
+fn island_point_uses_analytic_witness_for_thin_ring_and_none_without_interior() {
+    let outer = Regions::circle([0, 0], 2_000_000).unwrap();
+    let inner = Regions::circle([0, 0], 1_998_000).unwrap();
+    let ring = outer.boolean(&inner, Operation::Difference).unwrap();
+    assert_eq!(ring.contains([0, 0]).unwrap(), Some(false), "ring bbox center must lie in void");
+
+    let ring_island = Island { region: ring.clone(), mesh: DisplayMesh { vertices_nm: Vec::new(), triangles: Vec::new() }, contacts: Vec::new() };
+    let witness = island_point(&ring_island).expect("analytic boundary witness must locate retained ring copper");
+    assert_eq!(ring.contains([witness.x_nm, witness.y_nm]).unwrap(), Some(true), "witness must lie strictly inside retained ring");
+
+    // A region with no strictly interior integer-nanometre point returns None rather than
+    // substituting a void or boundary center.
+    let empty_island =
+        Island { region: Regions::default(), mesh: DisplayMesh { vertices_nm: Vec::new(), triangles: Vec::new() }, contacts: Vec::new() };
+    assert_eq!(island_point(&empty_island), None);
 }

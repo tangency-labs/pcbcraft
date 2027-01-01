@@ -563,6 +563,75 @@ The Pour Inspector has its own panel, so Properties stays visible while it is op
 the right above Selection filters by default, and can dock left or float. Drag its edge to
 make it wider, or float it and drag its edges to resize it; the overview grows with the panel.
 
+### Reviewing disconnected islands
+
+Below the whole-pour table, the Pour Inspector shows counts and an expandable read-only
+**Island review** built from the exact current-fill connectivity classification used to mark
+retained copper on the 2D canvas. It never recalculates connectivity from zone outlines,
+direct contact counts or mesh proximity.
+
+- **Classification & contacts**: Lists **Floating**, **Split**, **Unanchored** and **Unknown**
+  retained patches with their net, copper layer, pour label, status, plain-English reason,
+  area in mm², a verified coordinate strictly on retained copper (never the center of a cutout
+  or void, disclosing **location unavailable** and omitting the point marker if no verified
+  interior point exists), and direct versus indirect pad/via contact counts. Retained patches that reach the
+  net's reference group indirectly through tracks, arcs or overlapping copper are distinguished
+  from genuinely isolated material and are not flagged.
+- **Deterministic order, incomplete fills & virtualization**: Rows are ordered deterministically by copper stack
+  layer, pour priority and UUID, and island position, and rendered through a virtualized scroll
+  area so long lists remain bounded. When a completed fill skips one or more zones (for example
+  because a zone's net is unavailable or ambiguous), both the Pour Inspector and DRC supplemental
+  section report an incomplete fill rather than claiming zero islands while still listing valid
+  flagged patches. Each island target is bound to its exact fill result;
+  pending, failed, stale, canceled or removed fills, same-revision refills, edits, undo, redo
+  and board switches invalidate prior targets rather than jumping to stale geometry or implying
+  zero problems.
+- **Framing, stepping & keyboard behavior**: Click or keyboard-activate any island row, or use
+  **Previous** / **Next** (or Up/Down while an island review control has focus), to step once
+  through every affected patch in either direction before wrapping. Whole-pour Up/Down stepping
+  stays unchanged when stepping the pour table. Activation switches the active copper layer and
+  frames and highlights just that single patch—including in mirrored **Bottom view** and narrow
+  viewports (where a deferred frame queues with a clear cue until panels clear)—without editing
+  the board, changing selection or unhiding hidden layers (a hidden-layer cue is shown instead).
+  Keys are never intercepted while another field, popup or canvas tool owns input, leaving you
+  free to place stitching vias manually.
+- **Optional DRC card warnings**: Inside the **DRC** card, **Pour island warnings (supplemental)**
+  is off by default. Opting in shows the current count and the same review list alongside a DRC
+  check only when the board, revision and fill authority match. The section is clearly labeled
+  as supplemental review, not a native DRC violation, and leaves the DRC report schema, native
+  counts, pass status, filters, cursors, waivers, ordinary finding shortcuts and ratsnest
+  unchanged.
+
+#### Walkthrough: review disconnected islands from DRC and Pour Inspector
+
+1. **Fill the board.** Start with a zone that retains disconnected copper, such as the
+   [split pour](#reading-the-2d-copper-warnings). Choose **Layout → Board → Pour copper**
+   and wait for the fill to finish.
+2. **Find the warnings.** Choose **Analyze → Checks → DRC**. In the DRC card, turn on
+   **Pour island warnings (supplemental)**. Look for the warning count above the list.
+   These are not DRC violations. If the card says the fill no longer matches the check,
+   run DRC again after the fill finishes.
+3. **Select a patch.** Click a warning or focus it and press **Enter**. The Pour Inspector
+   opens, expands **Island review** and focuses that patch. To start without DRC, choose
+   **View → Panels → Pours**, expand **Island review** and select a row.
+4. **Compare the patch with the board.** Below the list, check the net, layer, pour, status
+   and reason. Compare the displayed area in mm² and the pad and via contacts with the
+   highlighted patch. The area is rounded; very small patches can show **< 0.01 mm²**.
+   The marker points to retained copper, not the center of a cutout. If the details say
+   **Copper point: unavailable**, there is no point marker.
+5. **Step through the remaining patches.** Use **Previous** or **Next**. The active layer
+   follows the patch. A hidden layer stays hidden; look for the layer cue. If the view is too
+   narrow to frame the patch, close a panel or widen the window. Reviewing a patch makes no
+   edits. If you add a stitching via yourself, refill and run DRC again to check the result.
+
+For the [PCBcraft walkthrough captures in PR #2252](https://github.com/tangency-labs/pcbcraft/pull/2252),
+we use an unsaved copy of **Sensor node** with unconnected island removal off. The example
+pour is a 6 × 4 mm rectangle with a 3 × 2 mm cutout, away from pads and vias on both layers.
+Look for two **Floating** warnings. The first patch has **18.00 mm²** of copper, not the
+24 mm² of its outer rectangle. **Next** takes you to the same shape on the other layer.
+
+![Layout illustration: Pour Inspector in wide and narrow windows](island-review-layouts.svg)
+
 ### Fill geometry
 
 Pass `geometry: true` to `pcb.inspect_zone_fill` to read where the copper is.

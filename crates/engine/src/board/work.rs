@@ -29,6 +29,13 @@ impl Source {
     pub(crate) fn fill_current(&self) -> bool {
         self.snapshot.fill_source_current(self.target, &self.fill_authority, self.fill_slot_stamp.as_ref())
     }
+    /// Whether `fill` belongs to the exact board, fill authority and slot captured by this source.
+    pub fn matches_fill(&self, fill: &super::fill::FillIdentity) -> bool {
+        self.target == fill.board
+            && std::ptr::eq(Arc::as_ptr(&self.fill_authority), fill.authority.as_ptr())
+            && self.fill_slot_stamp.as_ref() == Some(&fill.stamp)
+            && self.fill_current()
+    }
     /// Session identity survives edits and is independent of snapshot freshness.
     pub(crate) fn belongs_to(&self, session: &Session) -> bool {
         Arc::ptr_eq(&self.session, &session.clearance_identity)
