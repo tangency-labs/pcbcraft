@@ -368,11 +368,11 @@ fn a_target_is_dropped_when_its_layer_is_not_active() {
 /// while the tool is armed; dropping the target, or the tool, forgets it with any unlatched click.
 #[test]
 fn an_unadopted_dry_run_waits_for_a_repaint() {
-    let mut tool = TuneTool { tool: true, awaiting: true, click: true, ..TuneTool::default() };
+    let mut tool = TuneTool { tool: true, awaiting: true, click: Some(Pos2::ZERO), ..TuneTool::default() };
     assert!(tool.awaiting_preview());
     tool.drop_target();
     assert!(!tool.awaiting_preview());
-    assert!(!tool.click);
+    assert!(tool.click.is_none());
     tool.awaiting = true;
     tool.cancel();
     assert!(!tool.awaiting_preview(), "a disarmed tool waits for nothing");
