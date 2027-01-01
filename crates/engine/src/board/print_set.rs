@@ -222,13 +222,19 @@ impl Field {
         }
     }
 
-    pub(super) fn resolve(&self, project: &Project, page: usize) -> Result<String, CommandError> {
+    /// Literals were validated on input. Check the current property value against the same
+    /// destination limit at export, independently of the length of its name.
+    fn resolve(&self, project: &Project, page: usize, max: usize) -> Result<String, CommandError> {
         match self {
             Self::Literal(text) => Ok(text.clone()),
-            Self::Binding { property } => project
-                .parameter_value(crate::parameters::Scope::Project, None, property)
-                .filter(|value| line(value, MAX_NOTES))
-                .ok_or_else(|| CommandError::Unavailable(format!("Print set page {page}: missing, empty or invalid project property {property}."))),
+            Self::Binding { property } => {
+                let value = project.parameter_value(crate::parameters::Scope::Project, None, property);
+                value.filter(|value| line(value, max)).ok_or_else(|| {
+                    CommandError::Unavailable(format!(
+                        "Print set page {page}: project property {property} must supply a trimmed, nonempty line of at most {max} characters."
+                    ))
+                })
+            }
         }
     }
 }
@@ -241,6 +247,24 @@ pub struct TitleBlock {
     pub revision: Option<Field>,
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present_field")]
     pub notes: Option<Field>,
+}
+
+/// Title block text ready for layout, with no property lookups left to the renderer.
+pub(super) struct ResolvedTitleBlock {
+    pub(super) title: String,
+    pub(super) revision: Option<String>,
+    pub(super) notes: Option<String>,
+}
+
+impl TitleBlock {
+    /// Resolve against one project snapshot, refusing missing or invalid values before layout.
+    pub(super) fn resolve(&self, project: &Project, page: usize) -> Result<ResolvedTitleBlock, CommandError> {
+        Ok(ResolvedTitleBlock {
+            title: self.title.resolve(project, page, MAX_TITLE)?,
+            revision: self.revision.as_ref().map(|field| field.resolve(project, page, MAX_REVISION)).transpose()?,
+            notes: self.notes.as_ref().map(|field| field.resolve(project, page, MAX_NOTES)).transpose()?,
+        })
+    }
 }
 
 fn present_field<'de, D: de::Deserializer<'de>>(deserializer: D) -> Result<Option<Field>, D::Error> {

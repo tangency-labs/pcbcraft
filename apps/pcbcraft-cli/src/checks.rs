@@ -229,7 +229,7 @@ pub fn export(project: &Path, recipe: &OsStr, output: &Path) -> Result<(), Strin
 /// editor saves. In this read-only session a copper zone fill is poured in memory first; a page
 /// that names a layer the board does not have is refused with the layer's ID.
 pub fn print_set(project: &Path, wanted: &OsStr, output: &Path) -> Result<(), String> {
-    let (session, folder) = open(project)?;
+    let (session, folder) = open(&crate::resolve_folder_input(project)?)?;
     let destination = NewOutput::bind(output, folder.as_ref(), "print set output")?;
     let sets = session.project().ok_or("no project is open")?.print_sets();
     let (id, name) = find_saved(sets.iter().map(|set| (set.id.to_string(), set.content.name.clone())).collect(), wanted, "print set")?;

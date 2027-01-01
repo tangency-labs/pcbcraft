@@ -133,8 +133,8 @@ enum Printed {
     PrintSet,
 }
 
-/// Draw the fields using the existing Craft form and selection controls. Returns the drawing whose
-/// **Generate** button was clicked; both buttons are enabled only when `idle`.
+/// Draw the Craft form and return the requested fabrication drawing, assembly drawing or saved
+/// print set. Generation requires `idle`; a print set must also be selected to generate its PDF.
 fn form(ui: &mut Ui, draft: &mut Draft, idle: bool) -> Option<Printed> {
     let mut picked = draft.recipe;
     let recipe_keys: Vec<_> = draft.recipes.iter().map(|entry| entry.id.to_string()).collect();
@@ -756,9 +756,9 @@ impl PcbApp {
         Ok(())
     }
 
-    /// Draw the form's board with the functions behind `pcb.export_fabrication_drawing` and
-    /// `pcb.export_assembly_drawing`, the latter with the chosen notes layer and build, then hand
-    /// the PDF to the export slot. A refusal returns the engine's reason; nothing is saved or edited.
+    /// Hand the export slot a fabrication drawing, an assembly drawing with the chosen notes layer
+    /// and build, or the selected saved print-set PDF. Use the same engine paths as the export
+    /// commands. A refusal returns the reason without saving or editing the project.
     fn generate_drawing(&mut self, ctx: &Context, draft: &Draft, printed: Printed) -> Result<(), String> {
         let project = self.session.project().ok_or("No project is open.")?;
         let board = project.board_view(draft.board).ok_or("The board is no longer available.")?;

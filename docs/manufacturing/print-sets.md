@@ -30,8 +30,9 @@ takes `print_set` (a UUID; a new UUID creates a set), `content` (the complete se
   - `title_block`: `title` (1–80 characters), with optional `revision` (1–32) and
     `notes` (1–240), each a trimmed single line. Instead of a literal string, any
     field can bind to a project parameter, for example `{"property":"Name"}` or
-    `{"property":"Revision"}`. Values come from the project snapshot at export;
-    literal text is never expanded. A missing, blank or invalid value stops export.
+    `{"property":"Revision"}`. At export, the current project value must meet the
+    same length and text limits as a literal in that field. A missing, blank or
+    invalid value stops export. Literal text is never expanded.
 
 For example, replace the sample board and layer IDs with IDs from your project:
 

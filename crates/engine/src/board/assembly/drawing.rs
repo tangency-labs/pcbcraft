@@ -318,6 +318,9 @@ struct SelectedPrintPart<'a> {
 }
 
 impl PrintPart {
+    /// Use the body and label computed with mounting-side Fabrication artwork only if the
+    /// default layer is selected. For an unfitted part, span the shared outlines and selected
+    /// layer paths with a cross, falling back to the label position when there are no points.
     fn selected(&self, selected_layers: &[Uuid], default_layer: Option<Uuid>) -> SelectedPrintPart<'_> {
         let has_default = default_layer.is_some_and(|id| selected_layers.contains(&id));
         let (outlines, label) = if has_default { &self.shared_with_layer } else { &self.shared_without_layer };
@@ -357,6 +360,9 @@ pub(in crate::board) struct PrintParts {
 }
 
 impl PrintParts {
+    /// Pair board positions in nanometres with stroke radii in paper points. Allow half
+    /// the 0.5 pt width for outlines and selected layer paths (including opposite-face artwork),
+    /// half the 1.2 pt width for crosses, and no extra radius around the scaled label corners.
     pub(in crate::board) fn measure(
         &self,
         side: Side,
@@ -401,6 +407,8 @@ impl PrintParts {
         Ok(())
     }
 
+    /// Draw paths keyed to this layer from either face. Only `include_shared`, set for the
+    /// first Fabrication layer on this side of the page, adds shared outlines, crosses and labels.
     pub(in crate::board) fn draw(&self, target: PrintLayer<'_>, page: &mut Page, map: impl Fn(Point) -> [f64; 2]) -> Result<(), PdfError> {
         let default_layer = self.default_fabrication[usize::from(target.side == Side::Back)];
         for part in self.parts.iter().filter(|part| part.side == target.side) {
@@ -439,6 +447,8 @@ impl PrintParts {
 }
 
 impl BoardView<'_> {
+    /// Refuse ambiguous schematic references on placements, then any footprint still awaiting
+    /// removal by Update PCB because its part was removed or excluded from the board.
     fn check_assembly_labels(self) -> Result<(), CommandError> {
         check_labels(self.project())?;
         let removed: Vec<_> =
@@ -452,6 +462,8 @@ impl BoardView<'_> {
         Ok(())
     }
 
+    /// Prepare the base build for measuring and drawing. Ambiguous schematic labels and pending
+    /// removals prevent printing; do-not-populate parts are marked as unfitted, not removed.
     pub(in crate::board) fn print_parts(self) -> Result<PrintParts, CommandError> {
         self.check_assembly_labels()?;
         let layers = self.layers();

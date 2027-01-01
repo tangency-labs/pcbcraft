@@ -430,6 +430,32 @@ fn missing_or_unplotted_layer_is_refused_with_its_id() {
     assert!(unknown.contains("no print set"), "{unknown}");
 }
 
+/// A binding prints exactly like a literal at the field limit. A later parameter edit can
+/// exceed that limit without editing the set, so export must check the value again.
+#[test]
+fn bound_title_block_values_obey_the_literal_limits() {
+    let (mut s, layers) = fixture();
+    for (field, limit) in [("title", 80), ("revision", 32), ("notes", 240)] {
+        let mut content = two_pages(&s, &layers);
+        let value = "i".repeat(limit);
+        apply(&mut s, "parameter.set", json!({"scope":"project","name":"Release","value":value}));
+        content["pages"][0]["title_block"][field] = json!(value);
+        set(&mut s, ID, &content).unwrap();
+        let literal = export(&mut s, ID).unwrap().1;
+
+        content["pages"][0]["title_block"][field] = json!({"property":"Release"});
+        set(&mut s, ID, &content).unwrap();
+        assert_eq!(export(&mut s, ID).unwrap().1, literal, "{field}");
+
+        let longer = "i".repeat(limit + 1);
+        apply(&mut s, "parameter.set", json!({"scope":"project","name":"Release","value":longer}));
+        let error = export(&mut s, ID).unwrap_err().to_string();
+        assert!(error.contains("page 1") && error.contains("Release") && error.contains(&format!("{limit} characters")), "{field}: {error}");
+        content["pages"][0]["title_block"][field] = json!(longer);
+        assert!(set(&mut s, ID, &content).is_err(), "{field}");
+    }
+}
+
 #[test]
 fn mixed_pages_keep_identity_and_bind_only_selected_fields() {
     let (mut s, layers) = fixture();

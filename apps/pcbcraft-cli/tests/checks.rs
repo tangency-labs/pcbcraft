@@ -494,6 +494,18 @@ fn print_set_writes_the_saved_set_as_a_pdf() {
     let written = fs::read(dir.path().join("by-name.pdf")).unwrap();
     assert!(written.starts_with(b"%PDF-"));
     assert_eq!(fs::read(dir.path().join("by-id.pdf")).unwrap(), written, "the same bytes on every run");
+    let folder = dir.path().join("board");
+    pcbcraft_storage::conversion::create(session.snapshot().unwrap(), &folder, pcbcraft_storage::conversion::encoding_for(&folder)).unwrap();
+    let child = folder.join("child");
+    fs::create_dir(&child).unwrap();
+    let before = contents(&folder);
+    for (cwd, input, output) in [(&folder, ".", "../current.pdf"), (&child, "..", "../../parent.pdf")] {
+        let result = run(cwd, &["print-set", input, "Review set", output]);
+        assert!(result.status.success(), "{}", text(&result.stderr));
+        assert_eq!(fs::read(cwd.join(output)).unwrap(), written);
+    }
+    assert_eq!(contents(&folder), before);
+
     let drawn = reader(&dir.path().join("board.pc")).print_set_document(&json!({"print_set": set})).unwrap();
     assert_eq!((drawn.bytes, drawn.pages.len()), (written, 2), "the command's document");
     assert_eq!(fs::read(dir.path().join("board.pc")).unwrap(), saved);

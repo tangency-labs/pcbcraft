@@ -73,6 +73,8 @@ struct View {
 }
 
 impl View {
+    /// Convert Y-up output nanometres to PDF points. Mirroring reflects X across the
+    /// vertical midline of the fitted bounds; Y still increases towards the top of the page.
     fn map(&self, [x, y]: [f64; 2]) -> [f64; 2] {
         let x = if self.mirrored { self.max[0] - x } else { x - self.min[0] };
         [self.offset[0] + x * self.scale, self.offset[1] + (y - self.min[1]) * self.scale]
@@ -138,6 +140,8 @@ enum Artwork {
 }
 
 impl Artwork {
+    /// Extend the output bounds in nanometres by half the pen width around each stroke or
+    /// grown polygon vertex on both axes. Unstroked rings need only their vertices.
     fn include(&self, low: &mut [f64; 2], high: &mut [f64; 2]) {
         let mut include = |points: &[[f64; 2]], radius: f64| {
             for point in points {
@@ -153,6 +157,9 @@ impl Artwork {
         }
     }
 
+    /// Map vertices and scale pen widths to paper points. Stroke open paths (repeat a lone
+    /// point for a round dot), close and fill grown polygons with their stroke, and fill area
+    /// rings together without a stroke using the even-odd rule to preserve holes.
     fn draw(&self, page: &mut Page, view: &View) {
         let map = |point| view.map(point);
         match self {
@@ -744,8 +751,8 @@ impl BoardView<'_> {
             let [left, bottom] = [MARGIN, MARGIN];
             let [right, top] = [paper[0] - MARGIN, MARGIN + TITLE_BAND];
             page.path([[left, bottom], [right, bottom], [right, top], [left, top]], FRAME_WIDTH, true, Fill::None);
-            let block = &spec.title_block;
-            let title = block.title.resolve(self.project(), number)?;
+            let block = spec.title_block.resolve(self.project(), number)?;
+            let title = block.title;
             let side = match spec.side {
                 PageSide::Top => "Top side, viewed from above (not mirrored)",
                 PageSide::Bottom => "Bottom side, viewed from below (mirrored)",
@@ -755,8 +762,8 @@ impl BoardView<'_> {
                 Scale::Ratio { drawing, board } => format!("Scale {drawing}:{board}"),
             };
             let mut identity = format!("Project: {}    Print set: {}", one_line(project.as_str()), content.name);
-            if let Some(revision) = &block.revision {
-                identity.push_str(&format!("    Revision: {}", revision.resolve(self.project(), number)?));
+            if let Some(revision) = block.revision {
+                identity.push_str(&format!("    Revision: {revision}"));
             }
             let names: Vec<_> = resolved.iter().map(|(layer, _)| one_line(layer.name.as_str())).collect();
             let mut lines = vec![
@@ -765,8 +772,8 @@ impl BoardView<'_> {
                 (FIELD_SIZE, format!("Page {number} of {total}    {side}    {scale_text}")),
                 (FIELD_SIZE, format!("Layers: {}", names.join(", "))),
             ];
-            if let Some(notes) = &block.notes {
-                lines.push((FIELD_SIZE, format!("Notes: {}", notes.resolve(self.project(), number)?)));
+            if let Some(notes) = block.notes {
+                lines.push((FIELD_SIZE, format!("Notes: {notes}")));
             }
             lines.push((FIELD_SIZE, format!("Board: {} x {} mm", super::mm(outline.width_nm, 6), super::mm(outline.height_nm, 6))));
             sheet_fields(&mut page, right - left - 2. * PADDING, &lines, number)?;
