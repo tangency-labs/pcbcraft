@@ -117,6 +117,7 @@ pub(super) fn fit(report: &mut Report, limit: usize) {
             RuleResult::MissingPullCheck(r) => trim(&mut r.findings, &mut excess, &mut r.truncated),
             RuleResult::SinglePinNetCheck(r) | RuleResult::PassiveOnlyNetCheck(r) => trim(&mut r.findings, &mut excess, &mut r.truncated),
             RuleResult::LabelNames(r) => trim(&mut r.findings, &mut excess, &mut r.truncated),
+            RuleResult::BoundaryDirection(r) => trim(&mut r.findings, &mut excess, &mut r.truncated),
         }
         run.truncated = run.result.truncated();
     }

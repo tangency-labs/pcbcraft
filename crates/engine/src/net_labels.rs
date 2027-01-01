@@ -299,7 +299,12 @@ impl Project {
     /// names and hierarchy joined across sheets. The net registry is not an input, so the result
     /// stays valid when only the registry changes.
     pub(crate) fn build_net_topology(&self, source_page: Option<(usize, usize)>) -> Connectivity {
-        self.build_topology(source_page, None)
+        self.build_topology(source_page, true, None)
+    }
+
+    /// Keep both endpoints but omit interface edges; boundary ERC analyzes those edges separately.
+    pub(crate) fn boundary_cut_connectivity(&self) -> Connectivity {
+        self.build_topology(None, false, None)
     }
 
     /// Placement trials must filter individual contacts, even at coincident markers.
@@ -308,12 +313,21 @@ impl Project {
         source_page: Option<(usize, usize)>,
         mut include: impl FnMut(WireEndpoint, WireEndpoint) -> bool,
     ) -> Connectivity {
-        self.build_topology(source_page, Some(&mut include))
+        self.build_topology(source_page, true, Some(&mut include))
     }
 
+    /// Build project connectivity with optional boundary linking and contact filtering.
+    ///
+    /// When the project needs no cross-sheet or named-net resolution, returns local wire
+    /// connectivity directly. Otherwise links each sheet pin to its child hierarchical label when
+    /// `link_boundaries` is `true`, or adds a self-link `[SheetPin, SheetPin]` when `false` so
+    /// boundary endpoints stay indexed without joining parent and child nets across the boundary,
+    /// then joins local/global named links (applying `source_page` and optional placement `filter`)
+    /// and assigns authored net names.
     fn build_topology(
         &self,
         source_page: Option<(usize, usize)>,
+        link_boundaries: bool,
         mut filter: Option<&mut dyn FnMut(WireEndpoint, WireEndpoint) -> bool>,
     ) -> Connectivity {
         let (symbols, wires) = crate::phase_timing::timed("inputs", || {
@@ -332,7 +346,10 @@ impl Project {
                 continue;
             };
             for block in project.sheet_symbols() {
-                links.extend(project.sheet_pins(block).map(|pin| [WireEndpoint::SheetPin(pin.label.id), WireEndpoint::Label(pin.label.id)]));
+                links.extend(project.sheet_pins(block).map(|pin| {
+                    let (pin, label) = (WireEndpoint::SheetPin(pin.label.id), WireEndpoint::Label(pin.label.id));
+                    if link_boundaries { [pin, label] } else { [pin, pin] }
+                }));
             }
             project.collect_sheet_named_links(source_page, &mut links, &mut filter, |end, name, global| {
                 names.insert(end, (u8::from(!global), name.to_owned()));

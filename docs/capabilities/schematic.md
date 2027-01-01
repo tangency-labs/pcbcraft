@@ -261,10 +261,13 @@ exact name used by local and global labels (`label_names`; bus and hierarchical 
 excluded). It can also flag a global label used only once: choose Warning or Error for **Lone
 global label** in the ERC dialog and run again, or set the run's severity through MCP (default
 Ignore). **Show** navigates to the first listed placement.
+The `boundary_direction` rule checks pins reachable from each distinct side of a
+sheet boundary without counting the interface as a physical driver. If another path
+joins the two sides, it checks the shared net once per boundary. **Show** goes to the pin.
 The read-only [power tree](../schematic/power-tree.md) (**Analyze → Power Tree**, `schematic.power_tree`)
 follows supplies through converters to loads and shows voltage rating findings beside the parts.
 Independent parent sheet-pin mismatch checks, missing power drivers,
-boundary direction checks, duplicate child sheet-name checks, project storage, GUI grid editing
+duplicate child sheet-name checks, project storage, GUI grid editing
 and incremental scheduling remain follow-up work (#47/#245/#243).
 
 [Shared readable net names](../schematic/net-labels.md#generated-names-and-copper-labels)

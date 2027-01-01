@@ -970,7 +970,7 @@ fn erc_dialog_current_state_lists_the_session_report() {
     let check = report.no_connect().unwrap();
     assert_eq!((check.total_markers, check.total_findings), (1, 3));
     h.get_by_label(&format!(
-        "Revision {revision} · No-connect and unconnected pins · Bus names and entries · Unmatched hierarchical labels · Undriven input nets · Conflicting drivers · Pin-type and interface conflicts · Capacitor polarity · Nets with several names · Missing pull resistors · Single-pin nets · Label name conflicts"
+        "Revision {revision} · No-connect and unconnected pins · Bus names and entries · Unmatched hierarchical labels · Undriven input nets · Conflicting drivers · Pin-type and interface conflicts · Capacitor polarity · Nets with several names · Missing pull resistors · Single-pin nets · Label name conflicts · Hierarchy boundary direction"
     ));
     h.get_by_label("No-connect markers: 1 · Findings: 3");
     assert!(h.query_by_label("No problems found.").is_none());
@@ -1010,7 +1010,7 @@ fn erc_dialog_shows_current_pin_conflicts_only() {
     assert_eq!((conflicts.error_count, conflicts.warning_count), (1, 0));
     let revision = ran.revision;
     h.get_by_label(&format!(
-        "Revision {revision} · No-connect and unconnected pins · Bus names and entries · Unmatched hierarchical labels · Undriven input nets · Conflicting drivers · Pin-type and interface conflicts · Capacitor polarity · Nets with several names · Missing pull resistors · Single-pin nets · Label name conflicts"
+        "Revision {revision} · No-connect and unconnected pins · Bus names and entries · Unmatched hierarchical labels · Undriven input nets · Conflicting drivers · Pin-type and interface conflicts · Capacitor polarity · Nets with several names · Missing pull resistors · Single-pin nets · Label name conflicts · Hierarchy boundary direction"
     ));
     let label = format!("error · output:output · {}", conflicts.findings[0].net);
     h.get_by_label_contains(&label);
@@ -1881,6 +1881,92 @@ fn erc_dialog_lists_hierarchy_pairing_findings_and_navigates() {
     open_erc(&mut h);
     h.get_by_label("No-connect markers: 0 · Findings: 0");
     h.get_by_label("No problems found.");
+}
+
+/// Boundary direction findings appear in the ERC dialog with their pin, interface, path and side,
+/// without a Remove marker button, and Show navigates to the conflicting pin's sheet and position.
+#[test]
+fn erc_dialog_lists_boundary_direction_findings_and_navigates_to_pin() {
+    use pcbcraft_engine::{
+        DRAW_WIRE, PLACE_SYMBOL,
+        hierarchy::{ADD_LABEL, CREATE_CHILD},
+        library::sources::{LOAD, symbol_digest},
+    };
+    let mut app = PcbApp::default();
+    app.parts.open = false;
+    app.properties_open = false;
+    app.run("project.new", &json!({}));
+    app.run(
+        LOAD,
+        &json!({"source":"erc-boundary","documents":{
+            "library.json":include_str!("../../../../examples/native-parts/library.json"),
+            "symbols/dual-amplifier.json":include_str!("../../../../examples/native-parts/symbols/dual-amplifier.json"),
+        }}),
+    );
+    let main = app.session.project().unwrap().sheet_target();
+    app.run(CREATE_CHILD, &json!({"sheet": main.id(), "name": "Power", "x_nm": 50_800_000, "y_nm": 0, "expected_revision": app.session.revision()}));
+    let power = app.session.project().unwrap().sheets().find(|sheet| sheet.name == "Power").unwrap().target;
+    app.run(
+        ADD_LABEL,
+        &json!({"sheet": power.id(), "name": "SIG", "direction": "input", "x_nm": 2_540_000, "y_nm": 0, "expected_revision": app.session.revision()}),
+    );
+    let label_id = app.session.project().unwrap().for_sheet(power).unwrap().hierarchical_labels()[0].id;
+    let definition = app.session.libraries().latest_symbol("parts-demo", "dual-amplifier").unwrap();
+    let digest = symbol_digest(&definition).unwrap();
+    app.run(
+        PLACE_SYMBOL,
+        &json!({
+            "sheet": power.id(),
+            "library": "parts-demo",
+            "definition": "dual-amplifier",
+            "definition_revision": 1,
+            "definition_digest": digest,
+            "unit": "a",
+            "x_nm": 25_400_000,
+            "y_nm": -25_400_000,
+            "expected_revision": app.session.revision()
+        }),
+    );
+    let (terminal, from_at, to_at) = {
+        let sheet = app.session.project().unwrap().for_sheet(power).unwrap();
+        let terminal = sheet.symbols()[0].terminals().into_iter().find(|t| t.number() == "1").unwrap();
+        let from_at = sheet.terminal_position(terminal).unwrap();
+        let to_at = sheet.hierarchical_labels()[0].at;
+        (terminal, from_at, to_at)
+    };
+    app.run(
+        DRAW_WIRE,
+        &json!({
+            "sheet": power.id(),
+            "from": terminal.inspect(),
+            "to": {"label": format!("label-{label_id}")},
+            "bends": [{"x_nm": from_at.x_nm, "y_nm": to_at.y_nm}],
+            "expected_revision": app.session.revision()
+        }),
+    );
+    assert!(app.message.is_none(), "{:?}", app.message);
+
+    let mut h = Harness::builder().with_size(egui::vec2(1400., 900.)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    h.run();
+    open_erc(&mut h);
+    h.get_by_label("No-connect markers: 0 · Findings: 6");
+    h.get_by_label("Pin conflicts · Errors: 1 · Warnings: 0");
+    h.get_by_label("U1 pin 1 · SIG (Main/Power, child side) · Pin conflicts with sheet boundary direction");
+    assert!(h.query_by_label("Remove marker").is_none());
+    click(&mut h, "Show U1 pin 1 · SIG (Main/Power, child side)");
+    assert!(matches!(h.state().dialog, Dialog::None));
+    assert_eq!(h.state().views.active.target(), Some(crate::editor_view::DocumentTarget::Sheet(power)));
+    let rect = h.state().views.active.camera.schematic_rect().unwrap();
+    assert!(rect.contains(h.state().views.active.camera.screen(from_at, rect)), "Show reveals the conflicting pin");
+
+    // Re-running Show once Power's viewport geometry has settled centers directly on the pin (not the label).
+    open_erc(&mut h);
+    click(&mut h, "Show U1 pin 1 · SIG (Main/Power, child side)");
+    assert!(matches!(h.state().dialog, Dialog::None));
+    let mut expected_camera = h.state().views.active.camera.clone();
+    expected_camera.center_on(from_at);
+    assert_eq!(h.state().views.active.camera.center(), expected_camera.center(), "Show centers on the conflicting pin");
+    assert_ne!(h.state().views.active.camera.center(), to_at);
 }
 
 /// A run whose only finding a waiver accepts says how many findings were waived instead of

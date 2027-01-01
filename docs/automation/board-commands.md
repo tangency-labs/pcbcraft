@@ -504,6 +504,11 @@ The rules, in this order, are:
   `names` in byte order and 16 `placements` per name (`source`, `sheet`,
   `object`, `at`). `total_findings`, `total_errors`, `total_names` and
   `total_placements` count omitted entries; `truncated` flags shortened lists.
+- `boundary_direction`: `result.boundary_direction` reports `boundary_direction_conflict`
+  findings with severity, child path, name, direction, side, pin and boundary positions,
+  part, terminal and the deciding table cell. It keeps up to 256 details and returns
+  exact `total_findings` and `total_errors` even when `truncated`. A local conflict
+  can appear both here as a pin finding and in `pin_conflict` as a type pair.
 
 Two runs on one revision in the same mode and with equal severities return
 identical bytes.

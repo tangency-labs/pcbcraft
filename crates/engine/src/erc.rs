@@ -19,6 +19,7 @@
 //! The eleventh and twelfth rules ([`net_population`]) check single-pin and optionally passive-only nets.
 //! The thirteenth checks case differences and local/global name reuse ([`Project::check_label_names`]),
 //! and, when its severity is raised from the default `ignore`, a global label used only once.
+//! The fourteenth checks component pins against sheet boundary directions ([`boundary_direction::check`]).
 //! Severities a run uses are part of its report.
 //! A run leaves out findings that a waiver of the project accepts and lists them apart ([`waivers`]);
 //! `schematic.check_no_connects` ignores waivers and still reports them.
@@ -29,6 +30,7 @@ use serde_json::{Value, json};
 use std::sync::Arc;
 use waivers::{Screen, StaleWaiver, Waived};
 
+pub mod boundary_direction;
 mod budget;
 pub mod capacitor_polarity;
 pub mod conflict_table;
@@ -203,6 +205,9 @@ pub const PASSIVE_ONLY_NET: Rule = Rule {
 /// Warn about look-alike spellings and local/global label reuse.
 pub const LABEL_NAMES: Rule = Rule { id: "label_names", title: "Label name conflicts", evaluate: label_names_rule };
 
+/// Check pins reachable from either side of a sheet boundary against its direction.
+pub const BOUNDARY_DIRECTION: Rule = Rule { id: "boundary_direction", title: "Hierarchy boundary direction", evaluate: boundary_direction_rule };
+
 /// The registry, in evaluation and report order. Later rules append here.
 static RULES: &[Rule] = &[
     NO_CONNECT,
@@ -218,6 +223,7 @@ static RULES: &[Rule] = &[
     SINGLE_PIN_NET,
     PASSIVE_ONLY_NET,
     LABEL_NAMES,
+    BOUNDARY_DIRECTION,
 ];
 
 /// Every registered rule, in the order a run evaluates and reports them.
@@ -280,6 +286,10 @@ fn label_names_rule(project: &Project, _revision: u64, _: bool, severities: &Sev
     RuleResult::LabelNames(label_names::evaluate(project, severities, screen))
 }
 
+fn boundary_direction_rule(project: &Project, revision: u64, _: bool, _: &Severities, screen: &mut Screen) -> RuleResult {
+    RuleResult::BoundaryDirection(boundary_direction::screen(project, revision, screen))
+}
+
 /// The output of one rule, in that rule's existing result shape.
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -310,42 +320,46 @@ pub enum RuleResult {
     PassiveOnlyNetCheck(net_population::Report),
     /// Label-name findings: case differences, local/global reuse and optional lone global labels.
     LabelNames(label_names::Report),
+    /// Pin conflicts on either side of a sheet boundary.
+    BoundaryDirection(boundary_direction::Report),
 }
 
 impl RuleResult {
     /// Exact finding count for this rule, including findings beyond the detailed list.
-    pub fn total_findings(&self) -> usize {
+    pub fn total_findings(&self) -> u64 {
         match self {
-            Self::NoConnectCheck(report) => report.total_findings,
-            Self::BusCheck(report) => report.total_findings,
-            Self::HierarchyPairing(report) => report.total_findings,
-            Self::UndrivenInputCheck(report) => report.total_findings,
-            Self::MultiplyDrivenCheck(report) => report.total_findings,
-            Self::PinConflictCheck(report) => report.total_findings,
-            Self::VoltageRating(report) => report.total_findings,
-            Self::CapacitorPolarity(report) => report.total_findings,
-            Self::MultipleNetNamesCheck(report) => report.total_findings,
-            Self::MissingPullCheck(report) => report.total_findings,
-            Self::SinglePinNetCheck(report) | Self::PassiveOnlyNetCheck(report) => report.total_findings,
-            Self::LabelNames(report) => report.total_findings,
+            Self::NoConnectCheck(report) => report.total_findings as u64,
+            Self::BusCheck(report) => report.total_findings as u64,
+            Self::HierarchyPairing(report) => report.total_findings as u64,
+            Self::UndrivenInputCheck(report) => report.total_findings as u64,
+            Self::MultiplyDrivenCheck(report) => report.total_findings as u64,
+            Self::PinConflictCheck(report) => report.total_findings as u64,
+            Self::VoltageRating(report) => report.total_findings as u64,
+            Self::CapacitorPolarity(report) => report.total_findings as u64,
+            Self::MultipleNetNamesCheck(report) => report.total_findings as u64,
+            Self::MissingPullCheck(report) => report.total_findings as u64,
+            Self::SinglePinNetCheck(report) | Self::PassiveOnlyNetCheck(report) => report.total_findings as u64,
+            Self::LabelNames(report) => report.total_findings as u64,
+            Self::BoundaryDirection(report) => report.total_findings,
         }
     }
 
     /// How many of [`Self::total_findings`] are errors rather than warnings, including findings
     /// beyond the detailed list. Every unmatched hierarchical label is an error.
-    pub fn total_errors(&self) -> usize {
+    pub fn total_errors(&self) -> u64 {
         match self {
-            Self::NoConnectCheck(report) => report.total_errors,
-            Self::BusCheck(report) => report.total_errors,
-            Self::HierarchyPairing(report) => report.total_findings,
+            Self::NoConnectCheck(report) => report.total_errors as u64,
+            Self::BusCheck(report) => report.total_errors as u64,
+            Self::HierarchyPairing(report) => report.total_findings as u64,
             Self::UndrivenInputCheck(_) => 0,
-            Self::MultiplyDrivenCheck(report) => report.total_errors,
-            Self::PinConflictCheck(report) => report.error_count,
-            Self::VoltageRating(report) => report.total_errors,
-            Self::CapacitorPolarity(report) => report.total_findings,
-            Self::MultipleNetNamesCheck(report) => report.total_errors,
+            Self::MultiplyDrivenCheck(report) => report.total_errors as u64,
+            Self::PinConflictCheck(report) => report.error_count as u64,
+            Self::VoltageRating(report) => report.total_errors as u64,
+            Self::CapacitorPolarity(report) => report.total_findings as u64,
+            Self::MultipleNetNamesCheck(report) => report.total_errors as u64,
             Self::MissingPullCheck(_) | Self::SinglePinNetCheck(_) | Self::PassiveOnlyNetCheck(_) => 0,
-            Self::LabelNames(report) => report.total_errors,
+            Self::LabelNames(report) => report.total_errors as u64,
+            Self::BoundaryDirection(report) => report.total_errors,
         }
     }
 
@@ -364,6 +378,7 @@ impl RuleResult {
             Self::MissingPullCheck(report) => report.truncated,
             Self::SinglePinNetCheck(report) | Self::PassiveOnlyNetCheck(report) => report.truncated,
             Self::LabelNames(report) => report.truncated,
+            Self::BoundaryDirection(report) => report.truncated,
         }
     }
 
@@ -446,6 +461,14 @@ impl RuleResult {
             _ => None,
         }
     }
+
+    /// Return the boundary direction report for this rule only.
+    pub fn boundary_direction(&self) -> Option<&boundary_direction::Report> {
+        match self {
+            Self::BoundaryDirection(report) => Some(report),
+            _ => None,
+        }
+    }
 }
 
 /// One rule's entry in a report.
@@ -453,7 +476,7 @@ impl RuleResult {
 pub struct RuleRun {
     pub rule: &'static str,
     pub title: &'static str,
-    pub total_findings: usize,
+    pub total_findings: u64,
     pub truncated: bool,
     pub result: RuleResult,
 }
@@ -470,7 +493,7 @@ pub struct Report {
     pub severities: Severities,
     pub rules: Vec<RuleRun>,
     /// Findings that count: those a waiver covers are only in `waived`.
-    pub total_findings: usize,
+    pub total_findings: u64,
     /// Accepted findings with their reasons, in rule order.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub waived: Vec<Waived>,
@@ -500,7 +523,7 @@ impl Report {
     }
 
     /// How many findings of every rule are errors; the rest of `total_findings` are warnings.
-    pub fn total_errors(&self) -> usize {
+    pub fn total_errors(&self) -> u64 {
         self.rules.iter().map(|run| run.result.total_errors()).sum()
     }
 
@@ -576,6 +599,11 @@ impl Report {
             RuleResult::PassiveOnlyNetCheck(report) => Some(report),
             _ => None,
         })
+    }
+
+    /// The boundary direction rule's report.
+    pub fn boundary_direction(&self) -> Option<&boundary_direction::Report> {
+        self.rules.iter().find_map(|run| run.result.boundary_direction())
     }
 }
 

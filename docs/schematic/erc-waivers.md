@@ -40,6 +40,7 @@ for example, keeps its voltage rating waiver.
 | Voltage rating | The rating field and percentage, the rating, the limit and the applied voltage |
 | Net with more than one name | Every power, global and local name on the net, and which conflicting names come from power symbols |
 | Case-only, local/global or lone global label finding | Each participating spelling, its source, sheet and object, including placements omitted from the list |
+| Hierarchy boundary direction | The interface name, direction and side, the pin's electrical type, and the conflict severity |
 
 Moving or renumbering parts does not change a circuit. Waivers also work for findings that the
 report counts but does not list.

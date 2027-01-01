@@ -659,6 +659,9 @@ fn classification_covers_every_electrical_type_exhaustively() {
     assert_eq!(receiver_count, 1);
 }
 
+/// Verifies all 21 unordered physical driver pairs against the conflict table, checking per-rule
+/// and shared `u64` error totals, identical save/reopen results, unchanged snapshot and inspected
+/// session state across ERC runs, and stale-report and finding updates across undo/redo.
 #[test]
 fn driver_pairs_use_the_table_and_leave_the_snapshot_and_history_intact() {
     use ElectricalType::{Bidirectional, OpenCollector, OpenEmitter, Output, PowerOut, TriState};
@@ -701,7 +704,7 @@ fn driver_pairs_use_the_table_and_leave_the_snapshot_and_history_intact() {
         assert_eq!(check.revision, session.revision());
         assert_eq!(check.total_findings, usize::from(expected != "ok"), "{left:?}:{right:?}");
         assert_eq!(check.total_errors, usize::from(expected == "error"));
-        assert_eq!(report.total_errors(), 2 * check.total_errors);
+        assert_eq!(report.total_errors(), 2 * check.total_errors as u64);
         let reopened = crate::persistence::decode_documents(&encode_documents(before).unwrap()).unwrap();
         let rerun = erc::multiply_driven::check(&reopened, check.revision);
         assert_eq!(serde_json::to_value(check).unwrap(), serde_json::to_value(rerun).unwrap());

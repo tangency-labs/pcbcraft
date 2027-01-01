@@ -11,6 +11,9 @@ pairs).
 > model, its documented rationale, and the per-net `pin_conflict` ERC rule in
 > `crates/engine/src/erc/pin_conflict.rs` (evaluated by `schematic.run_erc`).
 > `multiply_driven` separately summarizes driver conflicts once per resolved net.
+> `boundary_direction` uses the defaults to check pins on each distinct side of a
+> placed interface. If the sides remain connected after cutting the interface,
+> [one check covers the shared net](hierarchical-sheets.md).
 > Project-file storage and editing commands, the per-pin "electrical type not
 > set" warning for connected `unspecified` pins and the GUI grid editor remain
 > follow-up work under [#47](https://github.com/tangency-labs/pcbcraft/issues/47).

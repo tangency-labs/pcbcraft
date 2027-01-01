@@ -96,6 +96,7 @@ pub enum Finding {
     NetPopulation(super::net_population::Finding),
     /// A case-only or local/global label conflict.
     LabelNames(super::label_names::Finding),
+    BoundaryDirection(super::boundary_direction::Finding),
 }
 
 impl From<super::undriven_input::Finding> for Finding {
@@ -150,7 +151,26 @@ impl<'a> Screen<'a> {
     /// Whether a waiver without its finding so far, or a finding to record, is left to look for.
     /// Otherwise [`Self::covers`] is false for every finding, and a rule can skip working out keys.
     pub(crate) fn watches(&self) -> bool {
-        self.probe.is_some() || !self.open.is_empty()
+        (self.probe.is_some() && self.circuit.is_none()) || !self.open.is_empty()
+    }
+
+    /// Keys without a sheet scope currently watched by open waivers or an unresolved probe.
+    pub(crate) fn watched_keys(&self) -> impl Iterator<Item = &'a str> + '_ {
+        self.open
+            .iter()
+            .filter(|(waiver, _)| waiver.finding.sheet.is_none())
+            .map(|(waiver, _)| waiver.finding.key.as_str())
+            .chain(self.probe.filter(|_| self.circuit.is_none()).into_iter().filter(|id| id.sheet.is_none()).map(|id| id.key.as_str()))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn probing(finding: &'a FindingId) -> Self {
+        Self { probe: Some(finding), ..Self::default() }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn probed_circuit(&self) -> Option<&str> {
+        self.circuit.as_deref()
     }
 
     /// Whether a waiver covers this finding, so it must not be counted. `circuit` describes what

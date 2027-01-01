@@ -591,8 +591,9 @@ Choose **Show** to navigate to a no-connect, unmatched label or pin-conflict fin
 **Show pin conflict** opens the sheet and centers on the first participating pin, sheet pin
 or hierarchical label. For a component pin it also selects the symbol. The row summarizes
 the severity, conflicting types, net, endpoint count and reason; hover over it for the full text.
-The report also includes the participating pins or interfaces. Parent sheet-pin
-mismatch, boundary direction and power-driver checks are not part of this report.
+The report also includes the participating pins or interfaces. ERC checks component
+pins against sheet boundary directions; **Show** on a boundary finding navigates to
+the conflicting pin. Parent sheet-pin mismatch and power-driver checks are not part of this report.
 See the [identity and storage contract](schematic/no-connect-markers.md).
 
 **Analyze → Power Tree** opens a card that follows each supply through its converters to

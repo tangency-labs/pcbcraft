@@ -609,9 +609,17 @@ fn erc_run_and_report_are_shared_with_mcp() {
     assert_eq!(ran["erc_report"]["rules"][1]["rule"], "bus");
     assert_eq!(ran["erc_report"]["rules"][2]["rule"], "hierarchy_pairing");
     assert_eq!(ran["erc_report"]["rules"][2]["total_findings"], 0);
+    assert_eq!(ran["erc_report"]["rules"][3]["rule"], "undriven_input");
+    assert_eq!(ran["erc_report"]["rules"][4]["rule"], "multiply_driven");
     assert_eq!(ran["erc_report"]["rules"][5]["rule"], "pin_conflict");
     assert_eq!(ran["erc_report"]["rules"][6]["rule"], "voltage_rating");
     assert_eq!(ran["erc_report"]["rules"][7]["rule"], "capacitor_polarity");
+    assert_eq!(ran["erc_report"]["rules"][8]["rule"], "multiple_net_names");
+    assert_eq!(ran["erc_report"]["rules"][9]["rule"], "missing_pull");
+    assert_eq!(ran["erc_report"]["rules"][10]["rule"], "single_pin_net");
+    assert_eq!(ran["erc_report"]["rules"][11]["rule"], "passive_only_net");
+    assert_eq!(ran["erc_report"]["rules"][12]["rule"], "label_names");
+    assert_eq!(ran["erc_report"]["rules"][13]["rule"], "boundary_direction");
     crate::backend::call_session(&mut s, "engine.execute", &json!({"command":"project.rename","params":{"name":"Changed"},"inspect":false})).unwrap();
     assert_eq!(
         call(&mut s, erc::REPORT),
@@ -663,6 +671,93 @@ fn erc_commands_report_hierarchy_pairing_findings_through_mcp() {
     assert_eq!(finding["name"], "EN");
     assert_eq!(finding["child"]["sheet"]["path"], "Power");
     assert!(finding.get("parent").is_none());
+}
+
+/// Boundary direction findings are returned through the shared `schematic.run_erc` and
+/// `schematic.erc_report` MCP commands without editing the project.
+#[test]
+fn erc_commands_report_boundary_direction_findings_through_mcp() {
+    use pcbcraft_engine::{
+        DRAW_WIRE, PLACE_SYMBOL, erc,
+        hierarchy::{ADD_LABEL, CREATE_CHILD},
+        library::sources::{LOAD, symbol_digest},
+    };
+    let mut s = Session::default();
+    s.apply("project.new", &json!({})).unwrap();
+    s.execute(
+        LOAD,
+        &json!({"source":"erc-boundary","documents":{
+            "library.json":include_str!("../../../examples/native-parts/library.json"),
+            "symbols/dual-amplifier.json":include_str!("../../../examples/native-parts/symbols/dual-amplifier.json"),
+        }}),
+    )
+    .unwrap();
+    let main = s.project().unwrap().sheet_target();
+    s.apply(CREATE_CHILD, &json!({"sheet": main.id(), "name": "Power", "x_nm": 50_800_000, "y_nm": 0, "expected_revision": s.revision()})).unwrap();
+    let child = s.project().unwrap().sheets().find(|sheet| sheet.name == "Power").unwrap().target;
+    s.apply(
+        ADD_LABEL,
+        &json!({"sheet": child.id(), "name": "SIG", "direction": "input", "x_nm": 2_540_000, "y_nm": 0, "expected_revision": s.revision()}),
+    )
+    .unwrap();
+    let label_id = s.project().unwrap().for_sheet(child).unwrap().hierarchical_labels()[0].id;
+    let definition = s.libraries().latest_symbol("parts-demo", "dual-amplifier").unwrap();
+    let digest = symbol_digest(&definition).unwrap();
+    s.apply(
+        PLACE_SYMBOL,
+        &json!({
+            "sheet": child.id(),
+            "library": "parts-demo",
+            "definition": "dual-amplifier",
+            "definition_revision": 1,
+            "definition_digest": digest,
+            "unit": "a",
+            "x_nm": 25_400_000,
+            "y_nm": -25_400_000,
+            "expected_revision": s.revision()
+        }),
+    )
+    .unwrap();
+    let (terminal, from_at, to_at) = {
+        let sheet = s.project().unwrap().for_sheet(child).unwrap();
+        let terminal = sheet.symbols()[0].terminals().into_iter().find(|t| t.number() == "1").unwrap();
+        let from_at = sheet.terminal_position(terminal).unwrap();
+        let to_at = sheet.hierarchical_labels()[0].at;
+        (terminal, from_at, to_at)
+    };
+    s.apply(
+        DRAW_WIRE,
+        &json!({
+            "sheet": child.id(),
+            "from": terminal.inspect(),
+            "to": {"label": format!("label-{label_id}")},
+            "bends": [{"x_nm": from_at.x_nm, "y_nm": to_at.y_nm}],
+            "expected_revision": s.revision()
+        }),
+    )
+    .unwrap();
+
+    let call = |s: &mut Session, command: &str| {
+        crate::backend::call_session(s, "engine.execute", &json!({"command": command, "params": {}, "inspect": false})).unwrap()
+    };
+    let before = s.snapshot().unwrap();
+    let revision = s.revision();
+    let ran = call(&mut s, erc::RUN);
+    assert_eq!(s.revision(), revision);
+    assert!(std::sync::Arc::ptr_eq(&before, &s.snapshot().unwrap()));
+    assert_eq!(call(&mut s, erc::REPORT), ran);
+    assert_eq!(ran["erc_report"]["rules"][13]["rule"], "boundary_direction");
+    assert_eq!(ran["erc_report"]["rules"][13]["total_findings"], 1);
+    let finding = &ran["erc_report"]["rules"][13]["result"]["boundary_direction"]["findings"][0];
+    assert_eq!(finding["rule"], erc::boundary_direction::BOUNDARY_DIRECTION_CONFLICT);
+    assert_eq!(finding["severity"], "error");
+    assert_eq!(finding["name"], "SIG");
+    assert_eq!(finding["path"], "Main/Power");
+    assert_eq!(finding["side"], "child");
+    assert_eq!(finding["cell"], "output:interface_output");
+    assert_eq!(finding["terminal"], "1");
+    assert_eq!(finding["pin"]["sheet"], json!(child));
+    assert_eq!(finding["boundary"]["sheet"], json!(child));
 }
 
 /// Multiple-net-names findings (`SDA` wired to `I2C_DATA`) are returned through `schematic.run_erc`

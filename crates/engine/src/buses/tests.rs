@@ -251,6 +251,7 @@ fn unnamed_bus_is_one_warning() {
             "single_pin_net",
             "passive_only_net",
             "label_names",
+            "boundary_direction",
         ]
     );
 }

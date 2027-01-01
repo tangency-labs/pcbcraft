@@ -130,6 +130,12 @@ impl From<&erc::hierarchy_pairing::Appearance> for Navigation {
     }
 }
 
+impl From<&erc::boundary_direction::Appearance> for Navigation {
+    fn from(at: &erc::boundary_direction::Appearance) -> Self {
+        Self { sheet: at.sheet, selection: Selection::default(), at: at.at }
+    }
+}
+
 /// What a row offers for the project's waivers.
 enum Waiver {
     /// Accept this finding with a reason.
@@ -137,7 +143,6 @@ enum Waiver {
     /// Drop the waiver of this finding, which has this reason.
     Remove(FindingId, String),
 }
-
 /// One bounded display row uses an optional marker target for removal and sheet positions for navigation.
 struct Row {
     target: Option<Attachment>,
@@ -386,6 +391,7 @@ fn rule_label(rule: &str) -> &'static str {
         erc::missing_pull::RULE_ID => "Open-collector/emitter net has no pull resistor",
         "single_pin_net" => "Net has only one pin",
         "passive_only_net" => "Net has only passive pins",
+        erc::boundary_direction::BOUNDARY_DIRECTION_CONFLICT => "Pin conflicts with sheet boundary direction",
         "bus_unnamed" => "Bus has no label",
         "bus_label_conflict" => "Bus labels name different members",
         "bus_entry_unlabeled" => "Wire at the bus entry has no name",
@@ -527,6 +533,21 @@ impl<'a> Rows<'a> {
                 let positions = finding.pins.iter().flat_map(|pin| &pin.appearances).map(Navigation::from).collect();
                 row(label, summary, positions, finding.rule)
             }
+            Finding::BoundaryDirection(finding) => {
+                let label = format!(
+                    "{} pin {} · {} ({}, {} side)",
+                    finding.reference,
+                    finding.terminal,
+                    finding.name,
+                    finding.path,
+                    match finding.side {
+                        erc::boundary_direction::Side::Parent => "parent",
+                        erc::boundary_direction::Side::Child => "child",
+                    }
+                );
+                let summary = format!("{label} · {}", rule_label(finding.rule));
+                row(label, summary, vec![Navigation::from(&finding.pin)], finding.rule)
+            }
         }
     }
 
@@ -623,6 +644,9 @@ impl<'a> Rows<'a> {
                 issue: None,
                 waiver: None,
             }));
+        }
+        if let Some(boundary) = report.boundary_direction() {
+            rows.extend(boundary.findings.iter().map(|found| self.open(&found.key, None, &Finding::BoundaryDirection(found.clone()))));
         }
         rows.extend(report.waived.iter().map(|waived| self.waived(waived)));
         rows.extend(report.stale_waivers.iter().map(|stale| self.stale(stale)));
@@ -793,7 +817,7 @@ impl PcbApp {
                         let shortened = if ran.waived_truncated { " (list shortened)" } else { "" };
                         ui.label(format!("Waived: {waived}{shortened} · Stale waivers: {stale}"));
                     }
-                    if ran.total_findings + total_markers + not_checked + unchecked_polarity + waived + stale == 0 {
+                    if ran.total_findings == 0 && [total_markers, not_checked, unchecked_polarity, waived, stale] == [0; 5] {
                         ui.label("No problems found.");
                     }
                 }
@@ -815,16 +839,17 @@ impl PcbApp {
                 let shown_findings = no_connect.map_or(0, |report| report.findings.len() + report.wire_findings.len())
                     + ran.bus().map_or(0, |report| report.findings.len())
                     + pairing.map_or(0, |report| report.findings.len())
+                    + ran.undriven_input().map_or(0, |report| report.findings.len())
                     + conflicts.map_or(0, |report| report.findings.len())
                     + ran.multiply_driven().map_or(0, |report| report.findings.len())
-                    + ran.undriven_input().map_or(0, |report| report.findings.len())
                     + polarity.map_or(0, |report| report.findings.len())
                     + ran.multiple_net_names().map_or(0, |report| report.findings.len())
                     + ran.label_names().map_or(0, |report| report.findings.len())
                     + ratings.map_or(0, |report| report.findings.len())
                     + ran.missing_pull().map_or(0, |report| report.findings.len())
                     + ran.single_pin_net().map_or(0, |report| report.findings.len())
-                    + ran.passive_only_net().map_or(0, |report| report.findings.len());
+                    + ran.passive_only_net().map_or(0, |report| report.findings.len())
+                    + ran.boundary_direction().map_or(0, |report| report.findings.len());
                 ui.label(format!("Showing {shown_markers} marker records and {shown_findings} findings."));
                 // Unchecked parts are not findings, so their own list says when it is cut short.
                 if let Some(ratings) = ratings.filter(|report| report.not_checked.len() < report.total_not_checked) {

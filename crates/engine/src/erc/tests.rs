@@ -33,6 +33,7 @@ fn registry_order_is_fixed_and_runs_follow_it() {
             "single_pin_net",
             "passive_only_net",
             "label_names",
+            "boundary_direction",
         ]
     );
     assert_eq!(rules()[0].title, "No-connect and unconnected pins");
@@ -56,6 +57,7 @@ fn registry_order_is_fixed_and_runs_follow_it() {
     assert!(!report.rules[3].truncated);
     assert_eq!(report.rules[4].title, "Conflicting drivers");
     assert_eq!(report.rules[4].total_findings, 0);
+    assert!(!report.rules[4].truncated);
     assert_eq!(report.rules[5].title, rules()[5].title);
     assert_eq!(report.rules[5].total_findings, 0);
     assert!(!report.rules[5].truncated);
@@ -81,6 +83,9 @@ fn registry_order_is_fixed_and_runs_follow_it() {
     assert_eq!(report.rules[12].title, "Label name conflicts");
     assert_eq!(report.rules[12].total_findings, 0);
     assert!(!report.rules[12].truncated);
+    assert_eq!(report.rules[13].title, "Hierarchy boundary direction");
+    assert_eq!(report.rules[13].total_findings, 0);
+    assert!(!report.rules[13].truncated);
     assert_eq!((report.total_findings, report.total_errors()), (3, 0), "an open pin, a dangling end and a single-pin net");
     assert_eq!(report.project, s.project().unwrap().id());
     assert_eq!(report.revision, s.revision());

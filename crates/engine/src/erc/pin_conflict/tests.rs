@@ -470,8 +470,9 @@ fn power_symbols_act_as_net_labels_not_power_in_pins() {
     assert_eq!(clean.total_findings, 0, "power symbols must not produce power_in:tri_state warnings: {:?}", clean.findings);
 
     // Only GND has a physical pin; neither the supply declaration nor a sheet port counts.
-    let population = run(session.project().unwrap(), session.revision());
-    let single = population.single_pin_net().unwrap();
+    let initial = run(session.project().unwrap(), session.revision());
+    assert_eq!(initial.boundary_direction().unwrap().total_findings, 0);
+    let single = initial.single_pin_net().unwrap();
     assert_eq!(single.total_findings, 1);
     assert_eq!(single.findings[0].total_pins, 1);
     assert_eq!(single.findings[0].pins[0].target.terminal, "HIZ");
@@ -503,6 +504,21 @@ fn power_symbols_act_as_net_labels_not_power_in_pins() {
             other => panic!("expected component pin endpoint, got {other:?}"),
         }
     }
+
+    // 4) A second +3V3 symbol joins V+ to the sheet pin. Only the physical input conflicts.
+    let rail = place_power_symbol(&mut session, parent, "3v3", "+3V3", 25_400_000, 45_720_000);
+    let vpos = pin_of(&session, parent, opamp_idx, "V+");
+    let anchor = pin_of(&session, parent, rail, "1");
+    wire_endpoints(&mut session, parent, WireEndpoint::Terminal(vpos), WireEndpoint::Terminal(anchor));
+    let project = session.project().unwrap();
+    let checked = run(project, session.revision());
+    let boundary = checked.boundary_direction().unwrap();
+    assert_eq!((boundary.total_findings, boundary.total_errors), (1, 0));
+    let warning = &boundary.findings[0];
+    assert_eq!(warning.severity, "warning");
+    assert_eq!(warning.cell, "power_in:interface_tri_state");
+    assert_eq!(warning.part, project.for_sheet(parent).unwrap().symbols()[opamp_idx].component_id());
+    assert_eq!(warning.terminal, "V+");
 }
 
 /// The same logical terminal placed across multiple units of one part counts once (no false
@@ -722,7 +738,7 @@ fn report_truncates_at_max_findings_with_exact_totals() {
     assert!(pin_report.findings.iter().all(|f| !f.members_truncated), "truncation must be driven by MAX_FINDINGS, not members");
     assert_eq!(erc_report.rules[5].rule, RULE_ID);
     assert!(erc_report.rules[5].truncated);
-    assert_eq!(erc_report.rules[5].total_findings, NET_COUNT * 22);
+    assert_eq!(erc_report.rules[5].total_findings, NET_COUNT as u64 * 22);
 }
 
 /// A net with more than `MAX_FINDING_MEMBERS` conflicting pins reports exact counts while
