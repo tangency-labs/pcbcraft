@@ -966,3 +966,58 @@ fn oversized_property_preview_keeps_counts_in_the_step_truncation_marker() {
     assert!(json_byte_len(&outcome.steps[0]["result"]) <= MAX_STEP_RESULT_BYTES);
     before.assert_unchanged(&session);
 }
+
+#[test]
+fn query_property_edits_in_batch_see_scratch_state_and_roll_back_on_refusal() {
+    use crate::board::track::tests::{copper_layers, route, routed_fixture, view};
+    let mut session = routed_fixture();
+    let layer = copper_layers(&session)[0];
+    let point = |x_nm| crate::schematic::Point { x_nm, y_nm: 30_000_000 };
+    route(&mut session, layer, &[point(0), point(2_000_000), point(4_000_000)]).unwrap();
+    let at = crate::schematic::Point { x_nm: 0, y_nm: 40_000_000 };
+    session.execute(crate::ADD_VIA, &json!({"at":at,"expected_revision":session.revision()})).unwrap();
+    let before = SnapshotState::capture(&session);
+
+    // Step 1 widens all tracks via query; step 2 locks tracks and vias via query; step 3 repeats
+    // step 1 against the scratch state and sees already_ok == 2, changed == 0.
+    let mut params = json!({
+        "dry_run": true,
+        "expected_revision": before.revision,
+        "steps": [
+            {"command": SET_PROPERTY, "args": {"query": "kind = \"track\"", "property": "width_nm", "value": 400_000}},
+            {"command": SET_PROPERTY, "args": {"query": "kind = \"track\" or kind = \"via\"", "property": "locked", "value": true}},
+            {"command": SET_PROPERTY, "args": {"query": "kind = \"track\"", "property": "width_nm", "value": 400_000}}
+        ]
+    });
+    let preview = execute_batch(&mut session, &params).unwrap();
+    before.assert_unchanged(&session);
+    assert_eq!(preview.steps[0]["result"]["property_edit"], json!({"matched":2,"changed":2,"already_ok":0,"refused":0}));
+    assert_eq!(preview.steps[1]["result"]["property_edit"], json!({"matched":3,"changed":3,"already_ok":0,"refused":0}));
+    assert_eq!(preview.steps[2]["result"]["property_edit"], json!({"matched":2,"changed":0,"already_ok":2,"refused":0}));
+
+    params["dry_run"] = json!(false);
+    let applied = execute_batch(&mut session, &params).unwrap();
+    assert!(applied.committed);
+    assert_eq!(applied.steps, preview.steps);
+    assert_eq!(session.undo.len(), before.undo + 1);
+    assert!(view(&session).tracks().iter().all(|t| t.width_nm == 400_000 && t.locked));
+    assert!(view(&session).vias()[0].locked);
+    session.execute("edit.undo", &json!({})).unwrap();
+    assert_same_content(&before.project, &session.snapshot().unwrap());
+
+    // Step 2 matches a via for width_nm -> refused and rolls back step 1, leaving step 3 not_run.
+    let before = SnapshotState::capture(&session);
+    let failing = json!({
+        "expected_revision": before.revision,
+        "steps": [
+            {"command": SET_PROPERTY, "args": {"query": "kind = \"track\"", "property": "width_nm", "value": 400_000}},
+            {"command": SET_PROPERTY, "args": {"query": "true", "property": "width_nm", "value": 400_000}},
+            {"command": "project.rename", "args": {"name": "Not run"}}
+        ]
+    });
+    let err = execute_batch(&mut session, &failing).unwrap_err();
+    assert_eq!(err.code, ErrorCode::InvalidParams);
+    assert_eq!(err.details["failed_step"], 1);
+    assert_eq!(err.details["steps"][2]["not_run"], true);
+    before.assert_unchanged(&session);
+}

@@ -701,9 +701,13 @@ Library documents are read once at startup; restart the session after changing t
 
 ### Set one property on many objects
 
-`pcb.set_property` sets one `property` to one `value` on every track and via in `ids`,
-in one undo step. `ids` lists 1 to 65536 unique UUIDs from
-`project.boards[].tracks` and `.vias`.
+`pcb.set_property` sets one `property` to one `value` on tracks and vias selected by
+either `ids` or `query` (never both), in one undo step. `ids` lists 1 to 65536 unique
+UUIDs from `project.boards[].tracks` and `.vias`. `query` is a
+[board object query](../design/object-queries.md) evaluated against the same board and
+revision that the edit applies to, after `expected_revision` is checked (and, inside
+an [ordered batch](#ordered-batches), against the scratch transaction's current state
+after earlier steps).
 
 | `property` | Applies to | `value` |
 | --- | --- | --- |
@@ -717,11 +721,28 @@ in one undo step. `ids` lists 1 to 65536 unique UUIDs from
   "property": "width_nm", "value": 400000, "max_objects": 2, "dry_run": true, "expected_revision": 12}}
 ```
 
+```json
+{"command": "pcb.set_property", "params": {"query": "kind = \"track\" and layer = \"F.Cu\"",
+  "property": "width_nm", "value": 400000, "dry_run": true, "expected_revision": 12}}
+```
+
+`query` is limited to 16384 UTF-8 bytes before tokenization (the JSON Schema
+`maxLength` of 16384 is a coarse character bound; multibyte text over 16384 UTF-8
+bytes is still refused). Syntax, unknown/ambiguous selector, and unsupported-predicate
+errors return `invalid_params` with the zero-based UTF-8 byte offset. If a query
+matches any object kind that does not have the requested property (such as circular
+arcs or vias for `width_nm`, tracks or arcs for `diameter_nm`/`drill_nm`, or arcs for
+`locked`), the whole request is refused with `invalid_params` naming the unsupported
+counts and suggesting a `kind` filter. A valid query that matches zero objects
+succeeds with `matched: 0, changed: 0, already_ok: 0, refused: 0` and leaves
+revision, Undo and Redo unchanged (an empty `ids` list stays `invalid_params`).
+
 Use `max_objects` (optional, integer 0 to 65536) to limit the **whole selection**,
-not just the objects that would change. Omitting it leaves the 65536-ID limit.
-Once the IDs and their properties are resolved, exceeding the limit refuses the
-edit before resizing or locking anything. For example, a limit of 1 on the two
-tracks above returns `cap_exceeded` with these `details`:
+not just the objects that would change, whether selected by `ids` or `query`.
+Omitting it leaves the 65536-ID limit (or board limits for a query).
+Once the selection and property applicability are resolved, exceeding the limit
+refuses the edit before resizing or locking anything. For example, a limit of 1 on
+the two tracks above returns `cap_exceeded` with these `details`:
 
 ```json
 {"matched": 2, "changed": 0, "already_ok": 0, "refused": 2, "max_objects": 1}
@@ -740,10 +761,13 @@ The edit is refused whole, with nothing changed, if an ID is unknown or repeated
 object does not have the property, a via's drill would not be smaller than its diameter,
 resized copper would join two different nets, or a resized object is locked. With
 `dry_run` true the same checks run and nothing changes. Circular arc tracks are not
-accepted. On boards with active teardrops, the browser can change `locked` without
-regenerating copper, but cannot change widths, diameters or drills. An open editor
-prepares the edit off the editor thread, and headless [ordered batches](#ordered-batches)
-accept it as a step.
+accepted as edit targets, though boards containing arcs allow edits whose `ids` or
+`query` selects only supported kinds. On boards with active teardrops, `query`
+selections (and boards with unsupported copper geometry) are refused with
+`unavailable` rather than returning partial matches; with explicit `ids`, the browser
+can change `locked` without regenerating copper, but cannot change widths, diameters
+or drills. An open editor prepares the edit (including query evaluation) off the
+editor thread, and headless [ordered batches](#ordered-batches) accept it as a step.
 
 ### Blind and buried vias
 

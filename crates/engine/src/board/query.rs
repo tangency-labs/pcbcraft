@@ -93,6 +93,57 @@ impl fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
+/// Evaluate a board copper query against an explicit project snapshot without session state.
+/// Shares syntax parsing, binding, teardrop/geometry guards, net membership resolution and row
+/// scanning with [`Session::query_board_objects`].
+pub(crate) fn evaluate(project: &Project, target: BoardTarget, text: &str) -> Result<Vec<ObjectMatch>, Error> {
+    let syntax = query::parse(text).map_err(Error::Syntax)?;
+    evaluate_parsed(project, target, &syntax)
+}
+
+/// Bind a parsed query to the target board in this snapshot. Both reads and property edits
+/// reject the whole query on binding errors, active teardrops or unsupported geometry.
+fn evaluate_parsed(project: &Project, target: BoardTarget, syntax: &query::Query) -> Result<Vec<ObjectMatch>, Error> {
+    let board = project.board_view(target).ok_or(Error::UnknownBoard)?;
+    let layers = board.layers();
+    let mut context = Context { board, layers: Catalog::default(), nets: None };
+    for layer in &layers {
+        context.layers.insert(layer.name.clone(), layer.id);
+    }
+    let predicate = context.bind(&syntax.expression)?;
+    board.require_no_teardrops().map_err(|_| Error::UnsupportedTeardrops)?;
+    let copper: Vec<_> = layers.iter().filter(|layer| layer.purpose == LayerPurpose::Copper).map(|layer| layer.id).collect();
+    let membership = match context.nets {
+        Some((_, intent)) if !board.tracks().is_empty() || !board.arc_tracks().is_empty() || !board.vias().is_empty() => {
+            board.copper_query_memberships(&intent).map_err(|_| Error::UnsupportedGeometry)?
+        }
+        _ => {
+            lands(board).iter().try_for_each(Land::validate_material).map_err(|_| Error::UnsupportedGeometry)?;
+            for arc in board.arc_tracks() {
+                super::arc::geometry::ArcGeometry::from_track(arc).map_err(|_| Error::UnsupportedGeometry)?;
+            }
+            BTreeMap::new()
+        }
+    };
+    let tracks = board.tracks().iter().map(|track| Row {
+        object: ObjectMatch { kind: ObjectKind::Track, id: track.id },
+        layers: std::slice::from_ref(&track.layer),
+        net: membership.get(&track.id).copied(),
+    });
+    let arcs = board.arc_tracks().iter().map(|arc| Row {
+        object: ObjectMatch { kind: ObjectKind::Arc, id: arc.id },
+        layers: std::slice::from_ref(&arc.layer),
+        net: membership.get(&arc.id).copied(),
+    });
+    let spans: Vec<_> = board.vias().iter().map(super::track::Via::span_layers).collect();
+    let vias = board.vias().iter().zip(&spans).map(|(via, span)| Row {
+        object: ObjectMatch { kind: ObjectKind::Via, id: via.id },
+        layers: span.as_deref().unwrap_or(&copper),
+        net: membership.get(&via.id).copied(),
+    });
+    Ok(matching(&predicate, tracks.chain(arcs).chain(vias)))
+}
+
 impl Session {
     /// Filter the addressed board's routed copper (straight tracks, circular arcs and vias)
     /// without edits, selection changes or history. Accepts bounded query text rather than a
@@ -103,47 +154,11 @@ impl Session {
     pub fn query_board_objects(&self, target: BoardTarget, text: &str) -> Result<Matches, Error> {
         let syntax = query::parse(text).map_err(Error::Syntax)?;
         let snapshot = self.snapshot().ok_or(Error::UnknownBoard)?;
-        let board = snapshot.board_view(target).ok_or(Error::UnknownBoard)?;
-        let layers = board.layers();
-        let mut context = Context { board, layers: Catalog::default(), nets: None };
-        for layer in &layers {
-            context.layers.insert(layer.name.clone(), layer.id);
-        }
-        let predicate = context.bind(&syntax.expression)?;
-        board.require_no_teardrops().map_err(|_| Error::UnsupportedTeardrops)?;
-        let copper: Vec<_> = layers.iter().filter(|layer| layer.purpose == LayerPurpose::Copper).map(|layer| layer.id).collect();
-        let membership = match context.nets {
-            Some((_, intent)) if !board.tracks().is_empty() || !board.arc_tracks().is_empty() || !board.vias().is_empty() => {
-                board.copper_query_memberships(&intent).map_err(|_| Error::UnsupportedGeometry)?
-            }
-            _ => {
-                lands(board).iter().try_for_each(Land::validate_material).map_err(|_| Error::UnsupportedGeometry)?;
-                for arc in board.arc_tracks() {
-                    super::arc::geometry::ArcGeometry::from_track(arc).map_err(|_| Error::UnsupportedGeometry)?;
-                }
-                BTreeMap::new()
-            }
-        };
-        let tracks = board.tracks().iter().map(|track| Row {
-            object: ObjectMatch { kind: ObjectKind::Track, id: track.id },
-            layers: std::slice::from_ref(&track.layer),
-            net: membership.get(&track.id).copied(),
-        });
-        let arcs = board.arc_tracks().iter().map(|arc| Row {
-            object: ObjectMatch { kind: ObjectKind::Arc, id: arc.id },
-            layers: std::slice::from_ref(&arc.layer),
-            net: membership.get(&arc.id).copied(),
-        });
-        let spans: Vec<_> = board.vias().iter().map(super::track::Via::span_layers).collect();
-        let vias = board.vias().iter().zip(&spans).map(|(via, span)| Row {
-            object: ObjectMatch { kind: ObjectKind::Via, id: via.id },
-            layers: span.as_deref().unwrap_or(&copper),
-            net: membership.get(&via.id).copied(),
-        });
+        let objects = evaluate_parsed(&snapshot, target, &syntax)?;
         Ok(Matches {
             board: target,
             revision: self.revision(),
-            objects: matching(&predicate, tracks.chain(arcs).chain(vias)),
+            objects,
             snapshot: Arc::downgrade(&snapshot),
             session: Arc::downgrade(&self.clearance_identity),
         })

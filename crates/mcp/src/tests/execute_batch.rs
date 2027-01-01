@@ -438,6 +438,42 @@ fn property_counts_and_cap_errors_reach_compact_and_batch_clients() {
 }
 
 #[test]
+fn query_property_edit_returns_counts_with_inspect_false_and_in_batch() {
+    use pcbcraft_engine::{ADD_VIA, INITIALIZE_BOARD_SETUP, SET_PROPERTY};
+    let mut s = server();
+    let mut execute = |command: &str, params: Value| body(&call(&mut s, "execute", json!({"command":command,"params":params,"inspect":false})));
+    let new = execute("project.new", json!({"create_board":true}));
+    let setup = execute(INITIALIZE_BOARD_SETUP, json!({"copper_layers":2,"expected_revision":new["revision"]}));
+    let via = execute(ADD_VIA, json!({"at":{"x_nm":0,"y_nm":0},"expected_revision":setup["revision"]}));
+    let rev = via["revision"].as_u64().unwrap();
+
+    let preview =
+        execute(SET_PROPERTY, json!({"query":"kind = \"via\"","property":"diameter_nm","value":800_000,"dry_run":true,"expected_revision":rev}));
+    assert_eq!(preview["revision"], rev);
+    assert_eq!(preview["property_edit"], json!({"matched":1,"changed":1,"already_ok":0,"refused":0}));
+
+    let applied =
+        execute(SET_PROPERTY, json!({"query":"kind = \"via\"","property":"diameter_nm","value":800_000,"dry_run":false,"expected_revision":rev}));
+    assert_eq!(applied["revision"], rev + 1);
+    assert_eq!(applied["property_edit"], json!({"matched":1,"changed":1,"already_ok":0,"refused":0}));
+
+    let batch = body(&call(
+        &mut s,
+        EXECUTE_BATCH,
+        json!({
+            "expected_revision": rev + 1,
+            "steps": [
+                {"command": SET_PROPERTY, "args": {"query": "kind = \"track\"", "property": "width_nm", "value": 300_000}},
+                {"command": SET_PROPERTY, "args": {"query": "kind = \"via\"", "property": "locked", "value": true}}
+            ]
+        }),
+    ));
+    assert_eq!(batch["committed"], true);
+    assert_eq!(batch["steps"][0]["result"]["property_edit"], json!({"matched":0,"changed":0,"already_ok":0,"refused":0}));
+    assert_eq!(batch["steps"][1]["result"]["property_edit"], json!({"matched":1,"changed":1,"already_ok":0,"refused":0}));
+}
+
+#[test]
 fn batch_caps_encoded_mcp_success_and_failure_without_losing_step_status() {
     let mut s = server();
     call(&mut s, "execute", json!({"command": "project.new", "params": {}}));

@@ -5694,15 +5694,22 @@ export interface CommandSignatures {
       "y_nm": number;
     });
   }): unknown;
-  "pcb.set_property"(options: {
+  "pcb.set_property"(options: ({
     "board"?: string;
     "dry_run"?: boolean;
     "expected_revision": number;
-    "ids": Array<string>;
+    "ids"?: Array<string>;
     "max_objects"?: number;
     "property": ("width_nm" | "diameter_nm" | "drill_nm" | "locked");
+    "query"?: string;
     "value": (number | boolean);
-  }): unknown;
+  } & ({
+    "ids": Array<string>;
+    "query"?: never;
+  } | {
+    "ids"?: never;
+    "query": string;
+  }))): unknown;
   "pcb.set_removal_limit"(options: {
     "board"?: string;
     "expected_revision": number;
