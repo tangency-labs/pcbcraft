@@ -158,9 +158,12 @@ their summed thin-wall capacity meets the target (equality suffices). If short,
 keep the installed set and add copies of its smallest drill (`additional_drill_nm`).
 This estimates count, not placement feasibility or actual branch currents.
 
-A graph refusal (including over 4096 copper objects on a net), missing fill,
-unsupported inputs or unrepresentable counts leave `vias_unchecked_reason`
-on the row. The graph assumes intact copper, so a net with vias is also left
+A graph refusal (including over 4096 copper objects on a net), unsupported
+inputs or unrepresentable counts leave `vias_unchecked_reason` on the row.
+Missing fill leaves via counts unchecked only if the net owns an authored
+zone. Nets without zones can be sized without a fill snapshot.
+
+The graph assumes intact copper, so a net with vias is also left
 unchecked when any of its copper meets a non-plated drill, slot or recess on
 that layer, crosses a closed board outline or cut-out, or lies off the board. This
 includes edge-plated pads. An unsupported post-machined recess anywhere on the
