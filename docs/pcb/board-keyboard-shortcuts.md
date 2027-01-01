@@ -73,9 +73,9 @@ shared focus gates still apply.
 
 | Key | Action | Conditions |
 | --- | --- | --- |
-| X | Route tracks | Over a pad, a track or a via, the route starts there at once, as with a click; elsewhere the key only arms the tool. Active layer must be visible copper; no footprint transform in progress. Drops drawing, zone and measure tools first. This is routing, not the schematic's mirror |
-| 6 | Route differential pair | Same conditions as X. Over a pad of a saved pair, the pair starts there at once. Arms **Route › Pair**, which starts on a pad of a saved differential pair; see [Interactive pair routing](route-planning.md#interactive-pair-routing) |
-| Shift+X | Route track group | Same conditions as X. Over a pad with a net, that pad is picked at once. Arms **Route › Track group**, which routes several nets side by side; see [Interactive group routing](route-planning.md#interactive-group-routing) |
+| X | Route tracks | Over a pad, a track or a via, the route starts there at once, as with a click; elsewhere the key only arms the tool. Over a pad with copper only on another layer, that layer becomes active, as with a click. Active layer must be visible copper; no footprint transform in progress. Drops drawing, zone and measure tools first. This is routing, not the schematic's mirror |
+| 6 | Route differential pair | Same conditions as X. Over a pad of a saved pair with copper on the active layer, the pair starts there at once. The start is refused with the reason when the pad’s partner is missing or could be one of several. Arms **Route › Pair**, which starts on a pad of a saved differential pair; see [Interactive pair routing](route-planning.md#interactive-pair-routing) |
+| Shift+X | Route track group | Same conditions as X. Over a pad with a net and copper on the active layer, that pad is picked at once, and a click on it straight after keeps it. Arms **Route › Track group**, which routes several nets side by side; see [Interactive group routing](route-planning.md#interactive-group-routing) |
 | Ctrl+Shift+X | Place via | Board must have two copper layers and no footprint transform in progress; places vias at clicks until Esc |
 | G | Next matching group | Only while **Route › Tune length** is armed, for a track or pair in several matching groups; see [Tune length tool](length-tuning.md#tune-length-tool). Esc leaves the tool |
 | Ctrl+Shift+M (desktop) | Measure | Same transform gate; starts the distance ruler and drops other gestures. In a browser use Analyze → Measure |

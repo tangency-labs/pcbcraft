@@ -6,7 +6,7 @@ use crate::{
     editor_view::ViewInput,
     preferences::RoutingPreferences,
 };
-use egui::{PointerButton, Pos2, Rect, Response, Ui};
+use egui::{PointerButton, Pos2, Rect, Response, Ui, Vec2};
 use pcbcraft_chrome::{
     MenuItem,
     menu::{self, MenuIcon},
@@ -733,8 +733,9 @@ pub(super) struct State {
     contact: Option<pcbcraft_engine::board::movement::ContactPreview>,
     /// D over a segment: drag it with its attached neighbors stretching.
     pub(super) drag_segment_requested: bool,
-    /// The key that armed the current route tool also asked for its first pick.
-    start_requested: bool,
+    /// The key that armed the current route tool also asked for its first pick, this far from the
+    /// middle of the canvas.
+    start_requested: Option<Vec2>,
     segment: Option<SegmentDrag>,
     /// Paths submitted by a segment drag, painted until the engine applies them.
     committed_paths: Vec<Replacement>,
@@ -822,7 +823,7 @@ impl Default for State {
             moving: None,
             contact: None,
             drag_segment_requested: false,
-            start_requested: false,
+            start_requested: None,
             segment: None,
             committed_paths: Vec::new(),
             committed_move: None,
@@ -879,8 +880,9 @@ pub(super) struct KeyRequests {
     move_copper: bool,
     select_connected: bool,
     drag_segment: bool,
-    /// Make the armed route tool's first pick at the pointer.
-    start: bool,
+    /// Make the armed route tool's first pick this far from the middle of the canvas. The canvas can
+    /// have moved since the key was pressed, as arming a tool can make the ribbon taller.
+    start: Option<Vec2>,
 }
 
 impl State {
@@ -899,7 +901,7 @@ impl State {
             move_copper: std::mem::take(&mut self.move_requested),
             select_connected: std::mem::take(&mut self.connected_requested),
             drag_segment: std::mem::take(&mut self.drag_segment_requested),
-            start: std::mem::take(&mut self.start_requested),
+            start: self.start_requested.take(),
         }
     }
 
@@ -1240,9 +1242,12 @@ impl State {
     }
     /// Ask the route, pair or track group tool that its key just armed to make its first pick at the
     /// pointer, as a click there would. Over a spot without copper to start on, the tool only stays
-    /// armed. Does nothing when no such tool is armed or a route is already in progress.
-    pub(super) fn start_at_pointer(&mut self) {
-        self.start_requested = (self.tool && self.draft.is_none()) || self.pair.tool || self.bundle.tool;
+    /// armed. Does nothing when no such tool is armed or a route is already in progress, or when the
+    /// pointer is not over `canvas`, where the board was last painted.
+    pub(super) fn start_at_pointer(&mut self, ctx: &egui::Context, canvas: Option<Rect>) {
+        let armed = (self.tool && self.draft.is_none()) || self.pair.tool || self.bundle.tool;
+        let canvas = canvas.filter(|canvas| armed && ctx.rect_contains_pointer(egui::LayerId::background(), *canvas));
+        self.start_requested = canvas.and_then(|canvas| Some(ctx.pointer_hover_pos()? - canvas.center()));
     }
     /// Arm Place › Via with no authored changes; each click captures the current revision.
     pub(super) fn start_via(&mut self) {
@@ -2838,8 +2843,8 @@ pub(super) fn interact(
         // Routing owns this gesture, so a release that exceeded the generic click tolerance
         // still fixes a vertex. Other canvas tools retain their ordinary drag behavior.
         let clicked = response.clicked() || response.drag_stopped_by(PointerButton::Primary);
-        let key_start = start && !clicked && action.is_none() && state.draft.is_none();
-        let place = clicked || key_start;
+        let key_start = start.filter(|_| !clicked && action.is_none() && state.draft.is_none()).map(|aimed| rect.center() + aimed);
+        let place = clicked || key_start.is_some();
         let released = ((clicked && action.is_none()) || action == Some(RouteAction::Finish))
             .then(|| {
                 ui.input(|input| {
@@ -2857,7 +2862,7 @@ pub(super) fn interact(
         } else {
             response.hover_pos()
         };
-        let pointer = pointer.filter(|point| rect.contains(*point));
+        let pointer = key_start.or_else(|| pointer.filter(|point| rect.contains(*point)));
         let click_modifiers = released.map_or_else(|| ui.input(|input| input.modifiers), |(_, modifiers)| modifiers);
         let snap_to_grid = !click_modifiers.ctrl;
         let shift_place = places_next_section(click_modifiers, routing);
@@ -3037,7 +3042,7 @@ pub(super) fn interact(
                 // that layer active, the way a via does mid-route.
                 let pad_start = if contact.is_none() { other_layer_pad_start(pointer, camera, rect, view, layer, hidden) } else { Ok(None) };
                 // Unlike a click, the tool's key never starts at a free point.
-                if key_start && contact.is_none() && matches!(pad_start, Ok(None)) {
+                if key_start.is_some() && contact.is_none() && matches!(pad_start, Ok(None)) {
                     return out;
                 }
                 let started = pad_start.and_then(|switched| {
