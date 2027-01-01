@@ -144,6 +144,8 @@ pub(crate) struct TuneTool {
     selected: Vec<Uuid>,
     /// The tool's key asks to pick the track under the pointer.
     pub(super) pick: bool,
+    /// Where that key was pressed, from the middle of the canvas, which can have moved since.
+    pub(super) aimed: Option<Vec2>,
     /// The track under the pointer while there is no target, and what a click on it would pick.
     hover: Option<(ViewInput, Uuid, Result<Target, String>)>,
     /// Why the track that was last picked cannot be tuned, while the pointer is on it, or why the
@@ -207,6 +209,7 @@ impl TuneTool {
         self.target = None;
         self.selected.clear();
         self.pick = false;
+        self.aimed = None;
         self.hover = None;
         self.off = None;
         self.choice = 0;
@@ -297,7 +300,7 @@ impl TuneTool {
     /// shown meander, with its label, and stop awaiting it. Does nothing without a target.
     fn adopt(&mut self, params: Value, report: &Value) {
         let Some(target) = &self.target else { return };
-        let (command, _) = command_for(&target.copper, true);
+        let (command, _) = command_for(&target.copper);
         let report = &report[if command == TUNE_PAIR_LENGTH { "tune_pair_length" } else { "tune_track_length" }];
         let paths: Vec<Vec<Point>> = match &target.copper {
             Copper::Track(_) => vec![drawn_path(report)],
@@ -679,10 +682,10 @@ fn drawn_path(report: &Value) -> Vec<Point> {
 }
 
 /// The command and the copper part of its parameters for `copper`. A single track gets half-circle
-/// bumps when `round`; a pair's tracks keep 45-degree corners.
-fn command_for(copper: &Copper, round: bool) -> (&'static str, Value) {
+/// bumps; a pair's tracks keep 45-degree corners.
+fn command_for(copper: &Copper) -> (&'static str, Value) {
     match copper {
-        Copper::Track(track) => (TUNE_TRACK_LENGTH, json!({"track": track.id, "corners": if round { "round" } else { "chamfer" }})),
+        Copper::Track(track) => (TUNE_TRACK_LENGTH, json!({"track": track.id, "corners": "round"})),
         Copper::Pair { pair, positive, negative } => {
             (TUNE_PAIR_LENGTH, json!({"pair": pair, "positive_track": positive.id, "negative_track": negative.id}))
         }
@@ -973,7 +976,7 @@ fn settle_click(state: &mut State, out: &mut Interaction) {
     if let Some(params) = params.as_object_mut() {
         params.remove("dry_run");
     }
-    let (command, _) = command_for(&target.copper, true);
+    let (command, _) = command_for(&target.copper);
     out.command = Some(Command::new(target.source, command, params));
 }
 
@@ -1082,6 +1085,7 @@ pub(super) fn prepare_preview(
     let rect = response.rect;
     let mut click = std::mem::take(&mut state.tune.click);
     let pick = std::mem::take(&mut state.tune.pick);
+    let aimed = state.tune.aimed.take().map(|aimed| rect.center() + aimed);
     if state.preparation.committing() || state.tune.pending.is_some() {
         return;
     }
@@ -1089,7 +1093,7 @@ pub(super) fn prepare_preview(
     let pointer = menu_anchor(response).or_else(|| response.hover_pos()).filter(|point| rect.contains(*point));
     let tune = &mut state.tune;
     if tune.target.is_none() {
-        find_target((pointer, pick || click), (camera, rect), view, tune, (layer, source), connectivity);
+        find_target((aimed.or(pointer), pick || click), (camera, rect), view, tune, (layer, source), connectivity);
         click = false;
     }
     if tune.target.is_none() {
@@ -1119,8 +1123,7 @@ pub(super) fn prepare_preview(
     };
     let side = tune.side_for(offset, width_nm);
     let Some(target) = &tune.target else { return };
-    // A board with teardrops takes no arcs.
-    let (command, copper) = command_for(&target.copper, view.teardrops().is_empty());
+    let (command, copper) = command_for(&target.copper);
     let member = target.member.map(|member| json!(member));
     let group = tune.group().map(|group| group.id);
     let options = Options {
