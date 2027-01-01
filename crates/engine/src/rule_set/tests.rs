@@ -2202,3 +2202,230 @@ fn template_apply_refuses_invalid_bindings_unresolved_slots_bad_acceptance_and_r
     assert_eq!(dst.project().unwrap().board.rules, before.board.rules);
     assert_eq!(dst.project().unwrap().design_rules().len(), before.design_rules().len());
 }
+
+/// Net classes and scoped design rules enforce UUID uniqueness only within their own catalogs, so
+/// a valid project can contain a class and a rule with the same UUID. Template preview must keep
+/// their reverse slot lookups separate in both `rows` and `diff`, and leave board entries and
+/// unbound removals without a `slot`.
+#[test]
+fn template_apply_keeps_class_and_rule_slots_separate_when_uuids_match() {
+    let mut dst = empty();
+    let dst_board = board(&dst);
+    let shared_id = Uuid::from_u128(0x1111_2222_3333_4444_5555_6666_7777_8888);
+    let removed_class_id = Uuid::from_u128(0x9999_aaaa_bbbb_cccc_dddd_eeee_ffff_0001);
+
+    // Seed destination via normal rule-set import so both catalogs hold the exact same UUIDs.
+    let seed = json!({
+        "format": FORMAT,
+        "name": "Seed",
+        "source_board": dst_board,
+        "board": { "values": Values { clearance_nm: 150_000, ..Values::default() } },
+        "net_classes": [
+            { "id": shared_id, "name": "SharedClass", "rules": { "clearance_nm": 200_000 } },
+            { "id": removed_class_id, "name": "RemovedClass", "rules": { "clearance_nm": 180_000 } }
+        ],
+        "scoped_rules": [
+            {
+                "id": removed_class_id,
+                "name": "RuleSharingRemovedClassId",
+                "kind": "min_track_width_nm",
+                "scope": {},
+                "value_nm": 200_000,
+                "priority": 1,
+                "enabled": { "live": true, "full": true }
+            },
+            {
+                "id": shared_id,
+                "name": "RuleSharingClassId",
+                "kind": "min_track_width_nm",
+                "scope": {},
+                "value_nm": 250_000,
+                "priority": 2,
+                "enabled": { "live": true, "full": true }
+            }
+        ]
+    });
+    let seed_preview = dst.execute(PREVIEW, &json!({"document":seed})).unwrap();
+    edit(&mut dst, IMPORT, json!({"document":seed,"acceptance":seed_preview["acceptance"]})).unwrap();
+
+    // Bind net class slot 0 -> shared_id and scoped rule slot 1 -> shared_id (while rule slot 0
+    // binds to removed_class_id, and the class with removed_class_id is left unbound and removed).
+    let template = json!({
+        "format": TEMPLATE_FORMAT,
+        "board": { "values": Values { clearance_nm: 220_000, ..Values::default() } },
+        "net_classes": [
+            { "rules": { "clearance_nm": 350_000 } }
+        ],
+        "scoped_rules": [
+            {
+                "kind": "min_track_width_nm",
+                "scope": {},
+                "value_nm": 300_000,
+                "priority": 1,
+                "enabled": { "live": true, "full": true }
+            },
+            {
+                "kind": "min_track_width_nm",
+                "scope": {},
+                "value_nm": 450_000,
+                "priority": 2,
+                "enabled": { "live": true, "full": true }
+            }
+        ]
+    });
+    let bindings = json!({
+        "net_classes": { "0": shared_id },
+        "scoped_rules": { "0": removed_class_id, "1": shared_id }
+    });
+
+    let review = dst.execute(PREVIEW_TEMPLATE, &json!({"template":template,"bindings":bindings,"remove_missing":true})).unwrap();
+    assert!(review["acceptance"].is_string(), "{review}");
+
+    let row_list = review["rows"].as_array().unwrap();
+    let board_row = row_list.iter().find(|r| r["section"] == "board").unwrap();
+    assert!(board_row.get("slot").is_none(), "board row must not have a slot: {board_row}");
+    let class_change_row = row_list.iter().find(|r| r["section"] == "net_classes" && r["id"] == shared_id.to_string()).unwrap();
+    assert_eq!(class_change_row["slot"], 0, "class row must keep slot 0: {class_change_row}");
+    let class_remove_row = row_list.iter().find(|r| r["section"] == "net_classes" && r["id"] == removed_class_id.to_string()).unwrap();
+    assert!(class_remove_row.get("slot").is_none(), "unbound removed class must have no slot: {class_remove_row}");
+    let rule_slot0_row = row_list.iter().find(|r| r["section"] == "scoped_rules" && r["id"] == removed_class_id.to_string()).unwrap();
+    assert_eq!(rule_slot0_row["slot"], 0, "{rule_slot0_row}");
+    let rule_slot1_row = row_list.iter().find(|r| r["section"] == "scoped_rules" && r["id"] == shared_id.to_string()).unwrap();
+    assert_eq!(rule_slot1_row["slot"], 1, "{rule_slot1_row}");
+
+    let entries = review["diff"]["entries"].as_array().unwrap();
+    let board_diff = entries.iter().find(|e| e["section"] == "board").unwrap();
+    assert!(board_diff.get("slot").is_none(), "board diff must not have a slot: {board_diff}");
+    let class_diff = entries.iter().find(|e| e["section"] == "net_classes" && e["id"] == shared_id.to_string()).unwrap();
+    assert_eq!(class_diff["slot"], 0, "class diff must keep slot 0: {class_diff}");
+    let class_removed_diff = entries.iter().find(|e| e["section"] == "net_classes" && e["id"] == removed_class_id.to_string()).unwrap();
+    assert!(class_removed_diff.get("slot").is_none(), "unbound removed class diff must have no slot: {class_removed_diff}");
+    let rule_slot0_diff = entries.iter().find(|e| e["section"] == "scoped_rules" && e["id"] == removed_class_id.to_string()).unwrap();
+    assert_eq!(rule_slot0_diff["slot"], 0, "{rule_slot0_diff}");
+    let rule_slot1_diff = entries.iter().find(|e| e["section"] == "scoped_rules" && e["id"] == shared_id.to_string()).unwrap();
+    assert_eq!(rule_slot1_diff["slot"], 1, "{rule_slot1_diff}");
+}
+
+/// Preview sanitization must rewrite stand-in UUIDs only in ID and reference positions
+/// (`id`, `clearance_to` keys, `parallel_runs` classes, `scope.net_classes`), leaving legal
+/// display names untouched even when a display name equals a preview stand-in UUID.
+#[test]
+fn template_apply_sanitizes_only_reference_positions_and_preserves_uuid_like_names() {
+    let mut dst = empty();
+    set_board(&mut dst, Values::default(), json!({}));
+    let existing_class = class(&mut dst, "Existing", json!({"clearance_nm":200_000}));
+    rule(&mut dst, "ExistingScopedRule", json!({}));
+    let existing_rule = dst.project().unwrap().design_rules()[0].id;
+    let first_stand_in = Uuid::from_u128(0xffff_ffff_ffff_ffff_0000_0000_0000_0001).to_string();
+    let second_stand_in = Uuid::from_u128(0xffff_ffff_ffff_ffff_0000_0000_0000_0002).to_string();
+
+    let template = json!({
+        "format": TEMPLATE_FORMAT,
+        "board": {
+            "values": Values::default(),
+            "parallel_runs": [
+                { "classes": [0, null], "layers": "same", "gap_nm": 300_000, "length_nm": 20_000_000 }
+            ]
+        },
+        "net_classes": [
+            { "rules": { "clearance_nm": 250_000 } },
+            { "rules": { "clearance_nm": 200_000 }, "clearance_to": { "0": 500_000 } }
+        ],
+        "scoped_rules": [
+            {
+                "kind": "min_track_width_nm",
+                "scope": { "net_classes": [0] },
+                "value_nm": 300_000,
+                "priority": 1,
+                "enabled": { "live": true, "full": true }
+            },
+            {
+                "kind": "clearance_nm",
+                "scope": {},
+                "value_nm": 250_000,
+                "priority": 1,
+                "enabled": { "live": true, "full": true }
+            },
+            {
+                "kind": "clearance_nm",
+                "scope": { "net_classes": [0] },
+                "value_nm": 400_000,
+                "priority": 1,
+                "enabled": { "live": true, "full": true }
+            }
+        ]
+    });
+    let bindings = json!({
+        "net_classes": {
+            "0": { "create": first_stand_in },
+            "1": existing_class
+        },
+        "scoped_rules": {
+            "0": { "create": first_stand_in },
+            "1": { "create": second_stand_in },
+            "2": existing_rule
+        }
+    });
+
+    let preview = dst.execute(PREVIEW_TEMPLATE, &json!({"template":template,"bindings":bindings,"apply_looser_limits":true})).unwrap();
+    assert!(preview["acceptance"].is_string(), "{preview}");
+    assert_eq!(preview["mapping"]["net_classes"][0]["name"], first_stand_in);
+    assert_eq!(preview["mapping"]["scoped_rules"][0]["name"], first_stand_in);
+    assert_eq!(preview["mapping"]["scoped_rules"][1]["name"], second_stand_in);
+
+    // Check flat rows: literal UUID-shaped names survive while ID/reference positions sanitize.
+    let row_list = preview["rows"].as_array().unwrap();
+    let created_class_row = row_list.iter().find(|r| r["section"] == "net_classes" && r["slot"] == 0).unwrap();
+    assert!(created_class_row["id"].is_null(), "{created_class_row}");
+    assert_eq!(created_class_row["name"], first_stand_in, "{created_class_row}");
+    assert!(created_class_row["after"]["id"].is_null(), "{created_class_row}");
+    assert_eq!(created_class_row["after"]["name"], first_stand_in, "{created_class_row}");
+    assert!(row_list.iter().any(|r| r["section"] == "net_classes" && r["slot"] == 1 && r["field"] == "clearance_to.slot:0"), "{preview}");
+    let board_run_row = row_list.iter().find(|r| r["section"] == "board" && r["field"] == "parallel_runs").unwrap();
+    assert_eq!(board_run_row["after"]["classes"], json!(["slot:0", null]), "{board_run_row}");
+    let rule0_row = row_list.iter().find(|r| r["section"] == "scoped_rules" && r["slot"] == 0).unwrap();
+    assert!(rule0_row["after"]["id"].is_null(), "{rule0_row}");
+    assert_eq!(rule0_row["after"]["name"], first_stand_in, "{rule0_row}");
+    assert_eq!(rule0_row["after"]["scope"]["net_classes"], json!(["slot:0"]), "{rule0_row}");
+    let rule1_row = row_list.iter().find(|r| r["section"] == "scoped_rules" && r["slot"] == 1).unwrap();
+    assert!(rule1_row["after"]["id"].is_null(), "{rule1_row}");
+    assert_eq!(rule1_row["after"]["name"], second_stand_in, "{rule1_row}");
+    let rule2_scope_row = row_list.iter().find(|r| r["section"] == "scoped_rules" && r["slot"] == 2 && r["field"] == "scope").unwrap();
+    assert_eq!(rule2_scope_row["after"]["net_classes"], json!(["slot:0"]), "{rule2_scope_row}");
+
+    // Check structured diff entries: literal names survive while ID/reference positions sanitize.
+    let entries = preview["diff"]["entries"].as_array().unwrap();
+    let created_class_diff = entries.iter().find(|e| e["section"] == "net_classes" && e["slot"] == 0).unwrap();
+    assert!(created_class_diff["id"].is_null(), "{created_class_diff}");
+    assert_eq!(created_class_diff["name"], first_stand_in, "{created_class_diff}");
+    assert!(created_class_diff["after"]["id"].is_null(), "{created_class_diff}");
+    assert_eq!(created_class_diff["after"]["name"], first_stand_in, "{created_class_diff}");
+    let existing_class_diff = entries.iter().find(|e| e["section"] == "net_classes" && e["slot"] == 1).unwrap();
+    assert_eq!(existing_class_diff["after"]["clearance_to"]["slot:0"], 500_000, "{existing_class_diff}");
+    assert_eq!(existing_class_diff["fields"][0]["field"], "clearance_to.slot:0", "{existing_class_diff}");
+    let board_diff = entries.iter().find(|e| e["section"] == "board").unwrap();
+    assert_eq!(board_diff["after"]["parallel_runs"][0]["classes"], json!(["slot:0", null]), "{board_diff}");
+    assert_eq!(board_diff["fields"][0]["after"]["classes"], json!(["slot:0", null]), "{board_diff}");
+    let rule0_diff = entries.iter().find(|e| e["section"] == "scoped_rules" && e["slot"] == 0).unwrap();
+    assert!(rule0_diff["after"]["id"].is_null(), "{rule0_diff}");
+    assert_eq!(rule0_diff["after"]["name"], first_stand_in, "{rule0_diff}");
+    assert_eq!(rule0_diff["after"]["scope"]["net_classes"], json!(["slot:0"]), "{rule0_diff}");
+    let rule1_diff = entries.iter().find(|e| e["section"] == "scoped_rules" && e["slot"] == 1).unwrap();
+    assert!(rule1_diff["after"]["id"].is_null(), "{rule1_diff}");
+    assert_eq!(rule1_diff["after"]["name"], second_stand_in, "{rule1_diff}");
+    let rule2_diff = entries.iter().find(|e| e["section"] == "scoped_rules" && e["slot"] == 2).unwrap();
+    assert_eq!(rule2_diff["after"]["scope"]["net_classes"], json!(["slot:0"]), "{rule2_diff}");
+    let rule2_scope_field = rule2_diff["fields"].as_array().unwrap().iter().find(|f| f["field"] == "scope").unwrap();
+    assert_eq!(rule2_scope_field["after"]["net_classes"], json!(["slot:0"]), "{rule2_scope_field}");
+
+    // Apply and confirm the saved project records keep the exact literal display names.
+    let apply_params = json!({"template":template,"bindings":bindings,"apply_looser_limits":true,"acceptance":preview["acceptance"]});
+    edit(&mut dst, APPLY_TEMPLATE, apply_params).unwrap();
+    let applied_class = named(&dst, &first_stand_in);
+    assert_ne!(applied_class.id.to_string(), first_stand_in);
+    let applied_rules = dst.project().unwrap().design_rules();
+    assert!(applied_rules.iter().any(|r| r.name == first_stand_in && r.scope.net_classes.as_deref() == Some(&[applied_class.id][..])));
+    assert!(applied_rules.iter().any(|r| r.name == second_stand_in));
+    let updated_existing = applied_rules.iter().find(|r| r.id == existing_rule).unwrap();
+    assert_eq!(updated_existing.scope.net_classes.as_deref(), Some(&[applied_class.id][..]));
+}

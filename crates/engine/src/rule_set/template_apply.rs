@@ -24,7 +24,7 @@ use crate::{
     nets::{self, State},
 };
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 
@@ -477,11 +477,34 @@ struct ResolvedSlots {
     rules: BTreeMap<usize, ResolvedRecord>,
     mapping: TemplateMapping,
     unresolved: Vec<TemplateUnresolved>,
-    stand_in_labels: BTreeMap<String, String>,
-    stand_in_slots: BTreeMap<Uuid, usize>,
-    bound_slots: BTreeMap<Uuid, usize>,
+    stand_in_class_labels: BTreeMap<String, String>,
+    stand_in_class_ids: BTreeSet<Uuid>,
+    stand_in_rule_ids: BTreeSet<Uuid>,
+    bound_class_slots: BTreeMap<Uuid, usize>,
+    bound_rule_slots: BTreeMap<Uuid, usize>,
     created_class_slots: Vec<usize>,
     created_rule_slots: Vec<usize>,
+}
+
+impl ResolvedSlots {
+    /// Whether `id` in `section` is a preview-only stand-in UUID allocated for a `create` target.
+    fn is_stand_in(&self, section: Section, id: Uuid) -> bool {
+        match section {
+            Section::NetClasses => self.stand_in_class_ids.contains(&id),
+            Section::ScopedRules => self.stand_in_rule_ids.contains(&id),
+            Section::Board | Section::ClassMemberships => false,
+        }
+    }
+
+    /// Return the template slot bound to `id` within `section`, leaving board rows and unbound
+    /// removals without a slot even if another section binds a record with the same UUID.
+    fn bound_slot(&self, section: Section, id: Uuid) -> Option<usize> {
+        match section {
+            Section::NetClasses => self.bound_class_slots.get(&id).copied(),
+            Section::ScopedRules => self.bound_rule_slots.get(&id).copied(),
+            Section::Board | Section::ClassMemberships => None,
+        }
+    }
 }
 
 /// Resolve every board, class, net, and scoped-rule slot in `template` strictly from `bindings`.
@@ -580,9 +603,11 @@ fn resolve_slots(
     let catalog = project.net_classes();
     let mut classes = BTreeMap::new();
     let mut used_class_ids = BTreeMap::new();
-    let mut stand_in_labels = BTreeMap::new();
-    let mut stand_in_slots = BTreeMap::new();
-    let mut bound_slots = BTreeMap::new();
+    let mut stand_in_class_labels = BTreeMap::new();
+    let mut stand_in_class_ids = BTreeSet::new();
+    let mut stand_in_rule_ids = BTreeSet::new();
+    let mut bound_class_slots = BTreeMap::new();
+    let mut bound_rule_slots = BTreeMap::new();
     let mut created_class_slots = Vec::new();
     for (&slot, target_ref) in &bindings.net_classes {
         if slot >= template.net_classes.len() {
@@ -630,7 +655,7 @@ fn resolve_slots(
                         });
                     } else {
                         classes.insert(slot, ResolvedRecord { id: existing.id, name: existing.name.clone() });
-                        bound_slots.insert(existing.id, slot);
+                        bound_class_slots.insert(existing.id, slot);
                         mapping.net_classes.push(TemplateSlotMapping {
                             slot,
                             name: Some(existing.name.clone()),
@@ -644,10 +669,10 @@ fn resolve_slots(
                 let id = ids.class_id(slot);
                 created_class_slots.push(slot);
                 if is_preview {
-                    stand_in_labels.insert(id.to_string(), format!("slot:{slot}"));
-                    stand_in_slots.insert(id, slot);
+                    stand_in_class_labels.insert(id.to_string(), format!("slot:{slot}"));
+                    stand_in_class_ids.insert(id);
                 }
-                bound_slots.insert(id, slot);
+                bound_class_slots.insert(id, slot);
                 classes.insert(slot, ResolvedRecord { id, name: name.clone() });
                 mapping.net_classes.push(TemplateSlotMapping {
                     slot,
@@ -758,7 +783,7 @@ fn resolve_slots(
                         });
                     } else {
                         rules.insert(slot, ResolvedRecord { id: existing.id, name: existing.name.clone() });
-                        bound_slots.insert(existing.id, slot);
+                        bound_rule_slots.insert(existing.id, slot);
                         mapping.scoped_rules.push(TemplateSlotMapping {
                             slot,
                             name: Some(existing.name.clone()),
@@ -772,10 +797,9 @@ fn resolve_slots(
                 let id = ids.rule_id(slot);
                 created_rule_slots.push(slot);
                 if is_preview {
-                    stand_in_labels.insert(id.to_string(), format!("slot:{slot}"));
-                    stand_in_slots.insert(id, slot);
+                    stand_in_rule_ids.insert(id);
                 }
-                bound_slots.insert(id, slot);
+                bound_rule_slots.insert(id, slot);
                 rules.insert(slot, ResolvedRecord { id, name: name.clone() });
                 mapping.scoped_rules.push(TemplateSlotMapping {
                     slot,
@@ -794,9 +818,11 @@ fn resolve_slots(
         rules,
         mapping,
         unresolved,
-        stand_in_labels,
-        stand_in_slots,
-        bound_slots,
+        stand_in_class_labels,
+        stand_in_class_ids,
+        stand_in_rule_ids,
+        bound_class_slots,
+        bound_rule_slots,
         created_class_slots,
         created_rule_slots,
     }
@@ -864,64 +890,136 @@ fn translate_rule(slot: usize, rule: &Scoped, resolved: &ResolvedSlots) -> Optio
     })
 }
 
-/// Replace preview stand-in UUIDs inside a field name (such as `clearance_to.<stand_in>`) with
-/// deterministic `slot:<n>` labels.
-fn sanitize_field(field: String, labels: &BTreeMap<String, String>) -> String {
+/// Replace preview stand-in class UUIDs inside a field name (such as `clearance_to.<stand_in>`)
+/// with deterministic `slot:<n>` labels.
+fn sanitize_field(field: String, class_labels: &BTreeMap<String, String>) -> String {
     if let Some(rest) = field.strip_prefix("clearance_to.")
-        && let Some(label) = labels.get(rest)
+        && let Some(label) = class_labels.get(rest)
     {
         return format!("clearance_to.{label}");
     }
     field
 }
 
-/// Recursively replace preview stand-in UUIDs inside serialized preview values so placeholder
-/// IDs never leak into preview JSON or acceptance digests.
-fn sanitize_value(value: Value, labels: &BTreeMap<String, String>, strip_record_id: bool) -> Value {
-    if labels.is_empty() {
-        return value;
-    }
-    match value {
-        Value::String(text) => Value::String(labels.get(&text).cloned().unwrap_or(text)),
-        Value::Array(items) => Value::Array(items.into_iter().map(|item| sanitize_value(item, labels, false)).collect()),
-        Value::Object(map) => {
-            let mut out = Map::with_capacity(map.len());
-            for (key, val) in map {
-                let clean_key = labels.get(&key).cloned().unwrap_or(key);
-                let clean_val = if strip_record_id && clean_key == "id" && val.as_str().is_some_and(|text| labels.contains_key(text)) {
-                    Value::Null
-                } else {
-                    sanitize_value(val, labels, false)
-                };
-                out.insert(clean_key, clean_val);
-            }
-            Value::Object(out)
+/// Replace preview stand-in class UUIDs in a serialized [`ParallelRun`]'s `classes` array.
+fn sanitize_parallel_run(value: &mut Value, class_labels: &BTreeMap<String, String>) {
+    let Some(classes) = value.get_mut("classes").and_then(Value::as_array_mut) else {
+        return;
+    };
+    for item in classes {
+        if let Some(text) = item.as_str()
+            && let Some(label) = class_labels.get(text)
+        {
+            *item = Value::String(label.clone());
         }
-        other => other,
     }
 }
 
+/// Replace preview stand-in class UUIDs in a serialized [`Scope`]'s `net_classes` array.
+fn sanitize_scope(value: &mut Value, class_labels: &BTreeMap<String, String>) {
+    let Some(net_classes) = value.get_mut("net_classes").and_then(Value::as_array_mut) else {
+        return;
+    };
+    for item in net_classes {
+        if let Some(text) = item.as_str()
+            && let Some(label) = class_labels.get(text)
+        {
+            *item = Value::String(label.clone());
+        }
+    }
+}
+
+/// Replace preview stand-in UUIDs only in ID/reference positions of a serialized whole record
+/// (`BoardRules`, `ClassRules`, or `ScopedRule`), leaving display names and other text intact.
+fn sanitize_record(mut value: Value, section: Section, is_stand_in: bool, class_labels: &BTreeMap<String, String>) -> Value {
+    let Some(obj) = value.as_object_mut() else {
+        return value;
+    };
+    match section {
+        Section::Board => {
+            if !class_labels.is_empty()
+                && let Some(runs) = obj.get_mut("parallel_runs").and_then(Value::as_array_mut)
+            {
+                for run in runs {
+                    sanitize_parallel_run(run, class_labels);
+                }
+            }
+        }
+        Section::NetClasses => {
+            if is_stand_in && obj.contains_key("id") {
+                obj.insert("id".to_owned(), Value::Null);
+            }
+            if !class_labels.is_empty()
+                && let Some(clearances) = obj.get_mut("clearance_to").and_then(Value::as_object_mut)
+            {
+                let old = std::mem::take(clearances);
+                for (key, val) in old {
+                    let clean_key = class_labels.get(&key).cloned().unwrap_or(key);
+                    clearances.insert(clean_key, val);
+                }
+            }
+        }
+        Section::ScopedRules => {
+            if is_stand_in && obj.contains_key("id") {
+                obj.insert("id".to_owned(), Value::Null);
+            }
+            if !class_labels.is_empty()
+                && let Some(scope) = obj.get_mut("scope")
+            {
+                sanitize_scope(scope, class_labels);
+            }
+        }
+        Section::ClassMemberships => {}
+    }
+    value
+}
+
+/// Replace preview stand-in class UUIDs only in ID/reference positions of a serialized field value,
+/// leaving display names and scalar values intact.
+fn sanitize_field_value(mut value: Value, section: Section, field: &str, class_labels: &BTreeMap<String, String>) -> Value {
+    if class_labels.is_empty() {
+        return value;
+    }
+    match (section, field) {
+        (Section::Board, "parallel_runs") => sanitize_parallel_run(&mut value, class_labels),
+        (Section::ScopedRules, "scope") => sanitize_scope(&mut value, class_labels),
+        _ => {}
+    }
+    value
+}
+
 /// Convert a flat merge [`Row`] into a [`TemplateRow`], replacing stand-in UUIDs with `id: null`
-/// and `slot: Some(n)`.
+/// and `slot: Some(n)` only in ID/reference positions.
 fn sanitize_row(row: Row, resolved: &ResolvedSlots) -> TemplateRow {
-    let is_stand_in = resolved.stand_in_slots.contains_key(&row.id);
-    let slot = resolved.bound_slots.get(&row.id).copied();
-    let strip_id = is_stand_in && row.field.is_none();
+    let is_stand_in = resolved.is_stand_in(row.section, row.id);
+    let slot = resolved.bound_slot(row.section, row.id);
+    let (field, before, after) = match row.field {
+        None => (
+            None,
+            sanitize_record(row.before, row.section, is_stand_in, &resolved.stand_in_class_labels),
+            sanitize_record(row.after, row.section, is_stand_in, &resolved.stand_in_class_labels),
+        ),
+        Some(raw_field) => {
+            let before = sanitize_field_value(row.before, row.section, &raw_field, &resolved.stand_in_class_labels);
+            let after = sanitize_field_value(row.after, row.section, &raw_field, &resolved.stand_in_class_labels);
+            (Some(sanitize_field(raw_field, &resolved.stand_in_class_labels)), before, after)
+        }
+    };
     TemplateRow {
         section: row.section,
         name: row.name,
         id: (!is_stand_in).then_some(row.id),
         slot,
         change: row.change,
-        field: row.field.map(|field| sanitize_field(field, &resolved.stand_in_labels)),
-        before: sanitize_value(row.before, &resolved.stand_in_labels, strip_id),
-        after: sanitize_value(row.after, &resolved.stand_in_labels, strip_id),
+        field,
+        before,
+        after,
         reason: row.reason,
     }
 }
 
 /// Compute the structured per-rule [`TemplateDiff`] between the project before and after applying
-/// the candidate, with preview stand-in IDs sanitized.
+/// the candidate, with preview stand-in IDs sanitized only in ID/reference positions.
 fn build_template_diff(project: &Project, candidate: &Project, target: BoardTarget, resolved: &ResolvedSlots) -> Result<TemplateDiff, String> {
     let before_view = project.board_view(target).ok_or_else(|| "board unavailable".to_owned())?;
     let after_view = candidate.board_view(target).ok_or_else(|| "board unavailable".to_owned())?;
@@ -932,16 +1030,16 @@ fn build_template_diff(project: &Project, candidate: &Project, target: BoardTarg
         .entries
         .into_iter()
         .map(|entry| {
-            let is_stand_in = resolved.stand_in_slots.contains_key(&entry.id);
-            let slot = resolved.bound_slots.get(&entry.id).copied();
+            let is_stand_in = resolved.is_stand_in(entry.section, entry.id);
+            let slot = resolved.bound_slot(entry.section, entry.id);
             let fields = entry
                 .fields
                 .into_iter()
-                .map(|field| FieldDiff {
-                    field: sanitize_field(field.field, &resolved.stand_in_labels),
-                    change: field.change,
-                    before: sanitize_value(field.before, &resolved.stand_in_labels, false),
-                    after: sanitize_value(field.after, &resolved.stand_in_labels, false),
+                .map(|field| {
+                    let before = sanitize_field_value(field.before, entry.section, &field.field, &resolved.stand_in_class_labels);
+                    let after = sanitize_field_value(field.after, entry.section, &field.field, &resolved.stand_in_class_labels);
+                    let field_name = sanitize_field(field.field, &resolved.stand_in_class_labels);
+                    FieldDiff { field: field_name, change: field.change, before, after }
                 })
                 .collect();
             TemplateDiffEntry {
@@ -950,8 +1048,8 @@ fn build_template_diff(project: &Project, candidate: &Project, target: BoardTarg
                 id: (!is_stand_in).then_some(entry.id),
                 slot,
                 change: entry.change,
-                before: sanitize_value(entry.before, &resolved.stand_in_labels, is_stand_in),
-                after: sanitize_value(entry.after, &resolved.stand_in_labels, is_stand_in),
+                before: sanitize_record(entry.before, entry.section, is_stand_in, &resolved.stand_in_class_labels),
+                after: sanitize_record(entry.after, entry.section, is_stand_in, &resolved.stand_in_class_labels),
                 fields,
             }
         })

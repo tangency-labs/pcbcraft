@@ -94,8 +94,10 @@ Over MCP:
    - `acceptance`: SHA-256 digest bound to this template, bindings, options and board state, or
      `null` when refused.
 2. Run `rules.apply_template` with the same `template`, `bindings`, options, `expected_revision`
-   and `acceptance`. All accepted changes commit in one Undo step; re-applying with the same
-   bindings produces an empty diff and adds no Undo step.
+   and `acceptance`. All accepted changes commit in one Undo step. A `{"create": "<Name>"}` target
+   requests a fresh record ID on every apply rather than matching an existing record by name. To
+   re-apply as a no-op on an unchanged project (empty diff, no Undo step), replace any `create`
+   targets with the resulting destination UUIDs and request a fresh preview first.
 
 `bindings` maps canonical zero-based slot keys to destination references:
 
@@ -122,6 +124,10 @@ Over MCP:
 - Duplicate target UUIDs across slots in the same section, unbound slots, extra unused slots,
   missing/inactive targets, contradictory combined limits, or in-use class removals are refused
   without changing the project.
+
+### Template document format
+
+An exported template (`pcbcraft-rule-template/1`) looks like this:
 
 ```json
 {

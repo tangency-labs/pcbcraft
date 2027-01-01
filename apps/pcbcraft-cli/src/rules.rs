@@ -261,6 +261,7 @@ fn list_values(text: &mut String, path: &str, value: &Value) {
 /// because the file adds a check, shows both values like a change does.
 fn describe(review: &Value) -> String {
     let mut text = String::new();
+    let is_template = review["mapping"]["boards"].is_array();
     let rows = review["rows"].as_array().map(Vec::as_slice).unwrap_or_default();
     if rows.is_empty() {
         text.push_str("No differences.\n");
@@ -272,11 +273,25 @@ fn describe(review: &Value) -> String {
             let class = row["field"].as_str().unwrap_or_default();
             let _ = write!(text, "{change}: net {net}, class {class}");
         } else {
-            let holder = match (row["section"].as_str(), row["name"].as_str()) {
+            let mut holder = match (row["section"].as_str(), row["name"].as_str()) {
                 (Some("net_classes"), Some(name)) => format!("net class \"{name}\""),
                 (Some("scoped_rules"), Some(name)) => format!("design rule \"{name}\""),
                 _ => "board".to_owned(),
             };
+            if is_template && matches!(row["section"].as_str(), Some("net_classes" | "scoped_rules")) {
+                match (row["slot"].as_u64(), row["id"].as_str()) {
+                    (Some(slot), Some(id)) => {
+                        let _ = write!(holder, " [slot {slot}, {id}]");
+                    }
+                    (Some(slot), None) => {
+                        let _ = write!(holder, " [slot {slot}]");
+                    }
+                    (None, Some(id)) => {
+                        let _ = write!(holder, " [{id}]");
+                    }
+                    (None, None) => {}
+                }
+            }
             let _ = write!(text, "{change}: {holder}");
             if let Some(field) = row["field"].as_str() {
                 let _ = match change {
