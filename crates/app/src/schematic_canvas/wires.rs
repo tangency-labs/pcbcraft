@@ -232,7 +232,7 @@ impl ReshapeDrag {
             (Reshape::Junction(id), Anchor::Existing(_) | Anchor::Split { .. }) => project.attached(*id, to, revision, auto_heal).ok(),
             (_, Anchor::Free(point)) => project
                 .reshaped(&self.edit, point)
-                .and_then(|next| next.healed_with_connections(project, revision, auto_heal, &self.connection_ends()))
+                .and_then(|next| next.healed_reshape(project, revision, auto_heal, &self.edit, &self.connection_ends()))
                 .ok(),
             _ => None,
         }

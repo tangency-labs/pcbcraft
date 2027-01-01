@@ -675,7 +675,9 @@ to the segment when its ends are anchored. It uses the same
 geometry as the canvas preview and commits one undo step. Optional `connect_ends` names
 up to two of that wire’s degree-one junction IDs to join to exact stationary pin or wire contacts;
 ordinary geometry-only commands omit it. A leg or corner move (`schematic.move_wire_segment`,
-`schematic.move_wire_corner`) that would heal the wire onto another net's wire is refused with a
+`schematic.move_wire_corner`) that brings the wire onto an unconnected pin connects it, as drawing
+a wire there does; `schematic.move_items` does the same for a selected wire unless `connect_pins`
+is false. A leg or corner move onto another net's wire or pin is refused with a
 `joins_nets` error listing the nets, and changes nothing; draw a wire between them to connect
 them on purpose. These commands are available in
 headless MCP and through the live desktop connection.

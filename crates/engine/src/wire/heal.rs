@@ -98,6 +98,27 @@ impl Lineage {
     }
 }
 
+/// Wires moved over stationary pins in one edit, which connect to those pins.
+#[derive(Default)]
+struct Passing {
+    /// Ordinals of the wires.
+    wires: BTreeSet<u64>,
+    /// Connect only pins that are on no net yet, so passing a pin never joins two nets.
+    unconnected_only: bool,
+}
+
+impl Passing {
+    /// The wire whose leg or corner `edit` slides. Moving a junction reshapes every attached wire
+    /// and connects only where the junction lands, so it passes none.
+    fn slid(edit: &super::Reshape) -> Self {
+        let wires = match edit {
+            super::Reshape::Segment { wire, .. } | super::Reshape::Corner { wire, .. } => super::parse_id(wire, "wire-").into_iter().collect(),
+            super::Reshape::Junction(_) => BTreeSet::new(),
+        };
+        Self { wires, unconnected_only: false }
+    }
+}
+
 /// Remove repeated, redundant collinear and doubled-back points without changing the endpoints.
 fn simplify(path: &mut Vec<Point>) {
     simplify_keeping(path, &[]);
@@ -518,6 +539,33 @@ impl Edit {
     /// therefore grows with the pins on the route, not with the wires on the sheet times the
     /// attachments.
     pub(super) fn connect_drawn_pins(&mut self) -> Result<(), CommandError> {
+        let drawn = self.preferred.iter().copied().collect();
+        self.connect_route_pins(drawn, &|_, _, _| false)
+    }
+
+    /// Connect the stationary pins that the moved routes of `passing` now pass through and did
+    /// not in `before`, as [`Self::connect_drawn_pins`] does for a drawn route. Pins that moved
+    /// themselves are left to [`Self::contacts`], and a pin under a free end that this edit keeps
+    /// apart is left alone.
+    fn connect_passed_pins(&mut self, before: &Project, passing: &Passing) -> Result<(), CommandError> {
+        if passing.wires.is_empty() {
+            return Ok(());
+        }
+        let old: BTreeMap<u64, Vec<Point>> =
+            before.wires.iter().filter(|wire| passing.wires.contains(&wire.ordinal)).map(|wire| (wire.ordinal, before.wire_path(wire))).collect();
+        let held: Vec<Point> = self.held.iter().filter_map(|id| self.project.junctions.get(id).copied()).collect();
+        let nets = passing.unconnected_only.then(|| before.connectivity());
+        self.connect_route_pins(passing.wires.iter().copied().collect(), &|wire, pin, at| {
+            before.endpoint_position(pin) != Some(at)
+                || held.contains(&at)
+                || old.get(&wire).is_none_or(|path| super::path_contains_point(path, at))
+                || nets.is_some_and(|nets| nets.net_index_for_endpoint(pin).is_some())
+        })
+    }
+
+    /// The attachment pass of [`Self::connect_drawn_pins`] for the routes `drawn`, leaving out
+    /// each pin for which `skip` (given the route's wire ordinal, the pin and its point) holds.
+    fn connect_route_pins(&mut self, drawn: Vec<u64>, skip: &dyn Fn(u64, WireEndpoint, Point) -> bool) -> Result<(), CommandError> {
         // A named marker already joins coincident pins and the routes through its anchor.
         let named: BTreeSet<_> = self
             .project
@@ -534,7 +582,6 @@ impl Edit {
             .map(|(pin, at)| (WireEndpoint::Terminal(pin), at))
             .filter(|(_, at)| !named.contains(&(at.x_nm, at.y_nm)))
             .collect();
-        let drawn: Vec<u64> = self.preferred.iter().copied().collect();
         for id in drawn {
             let Some(wire) = self.project.wires.iter().find(|w| w.ordinal == id).cloned() else {
                 continue;
@@ -551,7 +598,7 @@ impl Edit {
                 self.compare()?;
                 // A pin where the drawn route crosses itself is ambiguous there; leave it alone
                 // even after other pins split the route into pieces that each pass it once.
-                if path.windows(2).any(|s| on_segment(at, s[0], s[1])) && locate(&path, at).is_ok() {
+                if path.windows(2).any(|s| on_segment(at, s[0], s[1])) && locate(&path, at).is_ok() && !skip(id, pin, at) {
                     hits.push((pin, at));
                 }
             }
@@ -1461,35 +1508,61 @@ impl Project {
     /// `false` for `healing` still connects exact contacts, but preserves route geometry;
     /// [`Healing`] also chooses what happens to pins that land on other pins.
     pub fn healed(&self, before: &Project, revision: u64, healing: impl Into<Healing>) -> Result<Project, CommandError> {
-        self.healed_with_connections(before, revision, healing, &[])
+        self.healed_candidate(before, revision, healing.into(), &[], &[], &Passing::default())
     }
 
-    /// Normalize changed routes and optionally join explicitly requested free ends to exact
-    /// stationary pin or wire contacts. Ordinary geometry moves do not request these connections.
-    /// Accept at most two distinct degree-one ends; ambiguous targets fail the entire candidate.
-    pub fn healed_with_connections(
+    /// Normalize a [`Project::reshaped`] candidate as [`Project::healed`] does, and connect the
+    /// stationary pins that a slid leg or corner now passes through, as drawing the wire there
+    /// would. Pins the wire already passed without connecting stay apart. The explicitly
+    /// requested free ends in `connect_ends`, at most two distinct degree-one ends, join exact
+    /// stationary pin or wire contacts; an ambiguous target fails the entire candidate. The
+    /// result can join nets; the command refuses that, a preview shows it.
+    pub fn healed_reshape(
         &self,
         before: &Project,
         revision: u64,
-        healing: impl Into<Healing>,
+        auto_heal: bool,
+        edit: &super::Reshape,
         connect_ends: &[u64],
     ) -> Result<Project, CommandError> {
         if connect_ends.len() > 2 || (connect_ends.len() == 2 && connect_ends[0] == connect_ends[1]) {
             return Err(CommandError::InvalidParams("choose at most two distinct free ends".into()));
         }
-        self.healed_candidate(before, revision, healing.into(), connect_ends, &[])
+        self.healed_candidate(before, revision, auto_heal.into(), connect_ends, &[], &Passing::slid(edit))
     }
 
-    /// Normalize changed routes as [`Project::healed`] does, but leave the free ends in `held`
+    /// Complete a moved selection as [`Project::healed`] does, and connect the stationary pins
+    /// without a net that one of the selected `wires` now passes through, unless `healing`
+    /// leaves landing pins apart.
+    pub(crate) fn healed_selection(
+        &self,
+        before: &Project,
+        revision: u64,
+        healing: Healing,
+        wires: &BTreeSet<String>,
+    ) -> Result<Project, CommandError> {
+        let wires = if healing.landing.connect_pins { wires.iter().filter_map(|id| super::parse_id(id, "wire-")).collect() } else { BTreeSet::new() };
+        self.healed_candidate(before, revision, healing, &[], &[], &Passing { wires, unconnected_only: true })
+    }
+
+    /// Complete a slid wire as [`Project::healed_reshape`] does, but leave the free ends in `held`
     /// off any pin they land on, so the result shows what the move does without connections
     /// asked for at those ends.
-    pub(crate) fn healed_holding(&self, before: &Project, revision: u64, healing: impl Into<Healing>, held: &[u64]) -> Result<Project, CommandError> {
-        self.healed_candidate(before, revision, healing.into(), &[], held)
+    pub(crate) fn healed_holding(
+        &self,
+        before: &Project,
+        revision: u64,
+        auto_heal: bool,
+        edit: &super::Reshape,
+        held: &[u64],
+    ) -> Result<Project, CommandError> {
+        self.healed_candidate(before, revision, auto_heal.into(), &[], held, &Passing::slid(edit))
     }
 
-    /// Heal the candidate for [`Project::healed_with_connections`] and
+    /// Heal the candidate for [`Project::healed`], [`Project::healed_reshape`] and
     /// [`Project::healed_holding`]: join `connect_ends` to their contacts and keep the free ends
-    /// in `held` off automatic pin contacts.
+    /// in `held` off automatic pin contacts. Then connect the pins that the routes in `passing`
+    /// came to lie on.
     fn healed_candidate(
         &self,
         before: &Project,
@@ -1497,6 +1570,7 @@ impl Project {
         healing: Healing,
         connect_ends: &[u64],
         held: &[u64],
+        passing: &Passing,
     ) -> Result<Project, CommandError> {
         let Healing { auto_heal, landing } = healing;
         let mut edit = Edit::new(self, revision);
@@ -1518,6 +1592,7 @@ impl Project {
         }
         edit.connect_wire_ends(connect_ends)?;
         edit.contacts(before, landing)?;
+        edit.connect_passed_pins(before, passing)?;
         if edit.touched.is_empty() && edit.project.wires.len() == self.wires.len() {
             return Ok(self.clone());
         }

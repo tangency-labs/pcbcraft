@@ -82,7 +82,7 @@ fn with_wire_room(project: &Arc<Project>) -> Result<Arc<Project>, Box<dyn Error>
 
 /// Drag four ways across the oversized sheet, one snapped grid step to four steps from home in
 /// turn: a mid-sheet symbol (`transformed_symbol`), the same one held on another symbol's pin, a selected trunk leg (`Selection::transformed`)
-/// and a segment reshape of that leg (`reshaped` then `healed_with_connections`), all with
+/// and a segment reshape of that leg (`reshaped` then `healed_reshape`), all with
 /// auto-heal on. The first step of each drag warms up and is not sampled. Every build requires
 /// each step to yield a valid candidate within `MAX_ROUTES_PER_FRAME` routes, plus one pass over
 /// the sheet's wires while the symbol is held on a pin; only release
@@ -146,13 +146,13 @@ fn drag_preview_frames_on_an_oversized_sheet() -> Result<(), Box<dyn Error>> {
     }
     report("wire_move", &project, samples, failed, routes, MAX_ROUTES_PER_FRAME);
 
-    // Segment drag: Tool::Reshape previews `reshaped` followed by `healed_with_connections`.
+    // Segment drag: Tool::Reshape previews `reshaped` followed by `healed_reshape`.
     let edit = Reshape::Segment { wire: leg, at };
     let (mut samples, mut failed, mut routes) = (Vec::new(), 0, 0);
     for step in 0..=steps() {
         let to = crate::schematic::Point { x_nm: at.x_nm + offsets(step), y_nm: at.y_nm };
         let (elapsed, ok, built) =
-            frame(|| project.reshaped(&edit, to).and_then(|next| next.healed_with_connections(&project, revision, true, &[])).ok());
+            frame(|| project.reshaped(&edit, to).and_then(|next| next.healed_reshape(&project, revision, true, &edit, &[])).ok());
         failed += usize::from(!ok);
         routes = routes.max(built);
         if step > 0 {

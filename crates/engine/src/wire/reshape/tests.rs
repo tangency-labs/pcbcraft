@@ -269,6 +269,74 @@ fn one_wired_net() -> (Session, Vec<String>) {
     (session, symbols)
 }
 
+/// The pins of symbol `id` that no wire or name connects.
+fn bare(session: &Session, id: &str) -> Vec<String> {
+    let project = session.project().unwrap();
+    let nets = project.connectivity();
+    let symbol = project.symbols().iter().find(|symbol| symbol.id() == id).unwrap();
+    symbol.terminals().into_iter().filter(|pin| nets.net_index_for(*pin).is_none()).map(|pin| pin.number().to_string()).collect()
+}
+
+/// Sliding a leg, or moving the whole wire as a selection, onto an unconnected pin connects it, as
+/// drawing the wire there does: the drawing and the netlist agree (#967). One Undo restores both.
+#[test]
+fn a_wire_moved_onto_an_unconnected_pin_connects_it() {
+    for selection in [false, true] {
+        let (mut session, symbols) = one_wired_net();
+        run(&mut session, PLACE_SYMBOL, json!({"definition": "resistor", "rotation": 90, "x_nm": 10 * GRID_NM, "y_nm": -12 * GRID_NM})).unwrap();
+        let project = session.project().unwrap();
+        let (wire, above) = (project.wires()[0].id(), project.symbols().last().unwrap());
+        let (id, pin) = (above.id(), above.pins().into_iter().max_by_key(|at| at.y_nm).unwrap());
+        assert_eq!(bare(&session, &id).len(), 2);
+        let before = session.snapshot().unwrap();
+        if selection {
+            run(&mut session, crate::MOVE_ITEMS, json!({"items": {"wires": [wire]}, "dx_nm": 0, "dy_nm": pin.y_nm})).unwrap();
+        } else {
+            run(&mut session, crate::MOVE_WIRE_SEGMENT, json!({"wire": wire, "at": at(10, 0), "to": pin})).unwrap();
+        }
+        assert_eq!(bare(&session, &id).len(), 1, "selection {selection}");
+        let project = session.project().unwrap();
+        assert_eq!(project.connectivity().nets.len(), 1);
+        assert_eq!(project.connectivity().nets[0].len(), 3);
+        assert_eq!(bare(&session, &symbols[0]), ["1"]);
+        session.apply("edit.undo", &Value::Null).unwrap();
+        assert_eq!(session.project().unwrap().wires(), before.wires());
+        assert_eq!(bare(&session, &id).len(), 2);
+    }
+}
+
+/// Moving a selected wire with `connect_pins: false` leaves the pin it crosses apart, and so does
+/// a later slide of another leg, which brings the wire onto no new pin.
+#[test]
+fn a_moved_wire_can_be_kept_off_the_pins_it_crosses() {
+    let (mut session, _) = one_wired_net();
+    run(&mut session, PLACE_SYMBOL, json!({"definition": "resistor", "rotation": 90, "x_nm": 10 * GRID_NM, "y_nm": -12 * GRID_NM})).unwrap();
+    let project = session.project().unwrap();
+    let (wire, above) = (project.wires()[0].id(), project.symbols().last().unwrap());
+    let (id, pin) = (above.id(), above.pins().into_iter().max_by_key(|at| at.y_nm).unwrap());
+    run(&mut session, crate::MOVE_ITEMS, json!({"items": {"wires": [wire]}, "dx_nm": 0, "dy_nm": pin.y_nm, "connect_pins": false})).unwrap();
+    assert_eq!(bare(&session, &id).len(), 2);
+    run(&mut session, crate::MOVE_WIRE_SEGMENT, json!({"wire": wire, "at": at(4, -4), "to": at(6, -4)})).unwrap();
+    assert_eq!(bare(&session, &id).len(), 2);
+}
+
+/// Sliding a leg onto a pin of another net is refused and changes nothing (#967).
+#[test]
+fn a_slide_onto_another_nets_pin_is_refused() {
+    let (mut session, symbols) = one_wired_net();
+    let second = json!({"from": {"symbol": symbols[2], "terminal": "2"}, "to": at(4, 26), "bends": []});
+    run(&mut session, DRAW_WIRE, second).unwrap();
+    let project = session.project().unwrap();
+    let pin = project.symbols()[2].pins().into_iter().max_by_key(|at| at.x_nm).unwrap();
+    let wire = project.wires()[0].id();
+    let snapshot = session.snapshot().unwrap();
+    // The second wire runs on downwards from the pin, so the slid leg meets only the pin.
+    let error = run(&mut session, crate::MOVE_WIRE_SEGMENT, json!({"wire": wire, "at": at(10, 0), "to": {"x_nm": 10 * GRID_NM, "y_nm": pin.y_nm}}))
+        .unwrap_err();
+    assert!(matches!(&error, CommandError::JoinsNets { .. }), "{error}");
+    assert!(Arc::ptr_eq(&snapshot, &session.snapshot().unwrap()));
+}
+
 /// Asking to connect a free end that has nothing to connect to does not license the slide: the
 /// leg that lands on another net's wire is still refused (#1959).
 #[test]

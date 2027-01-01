@@ -516,6 +516,8 @@ impl Selection {
     /// the existing stretching behavior. Zero displacement never detaches or allocates IDs.
     /// Validation, attachment checks and optional healing finish before a candidate is returned;
     /// a candidate whose unselected wires would follow their pins over another net's label is refused.
+    /// A selected wire connects to the unconnected pins it comes to lie on, when `healing` connects
+    /// landing pins.
     /// A followed wire keeps the fixed labels and power pins it passed through, and a connected
     /// grab that would pull a selected label off a wire left behind is refused.
     /// Moved sheet pins, of selected sheet symbols or selected on their own, that would land on
@@ -551,7 +553,7 @@ impl Selection {
         }
         let healing = healing.into();
         let moved = if disconnect { moved } else { moved.kept_label_contacts(&base, revision, healing.auto_heal)? };
-        let next = moved.healed(&base, revision, healing)?;
+        let next = moved.healed_selection(&base, revision, healing, &self.wires)?;
         if !disconnect {
             self.check_labels_on_pins(&base, &next, "Grabbing")?;
         }
