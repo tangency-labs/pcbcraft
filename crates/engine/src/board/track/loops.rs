@@ -890,12 +890,17 @@ impl<'a> Strand<'a> {
 struct KeptStubs {
     locked: Vec<Uuid>,
     wider: Vec<Uuid>,
+    /// Stubs removed inside a pad or via that stays. They come back alone, before the rest of
+    /// the removals, when copper turns out to depend on one.
+    landed: Vec<Uuid>,
 }
 
 /// One topological junction vertex after merging touching ports.
 #[derive(Default)]
 struct Vertex {
     has_pad: bool,
+    /// Island pad indices of the vertex.
+    pads: Vec<usize>,
     has_added: bool,
     has_displaced: bool,
     old_vias: Vec<usize>,
@@ -1582,6 +1587,7 @@ impl IslandContext<'_> {
             let v = vert_of(p, &mut post_graph.uf, &mut verts);
             if let Some(vert) = verts.get_mut(v) {
                 vert.has_pad = true;
+                vert.pads.push(p);
             }
         }
         for (local_vi, &is_added) in via_is_added.iter().enumerate() {
@@ -1910,7 +1916,7 @@ impl IslandContext<'_> {
             return Ok(IslandOutcome { kept_locked, kept_narrower, kept_vias, ..IslandOutcome::default() });
         }
 
-        let kept_stubs = self.remove_stubs_async(&stubs, &verts, &edges, &adj, &removed_sub_edges, &mut outcome).await;
+        let mut kept_stubs = self.remove_stubs_async(&stubs, &verts, &edges, &adj, &removed_sub_edges, &mut outcome).await;
 
         // Verify exact surviving-copper connectivity and split-tail isolation before publishing
         // removals: if deleting the planned old chains or split spans would split any surviving
@@ -1919,25 +1925,33 @@ impl IslandContext<'_> {
         // a deleted end cap or a removed middle span), or if a rounded split tail would create a
         // new contact with copper outside this island, keep the old copper on this island.
         if !outcome.removed_tracks.is_empty() || !outcome.removed_vias.is_empty() || !outcome.planned_splits.is_empty() {
-            let mut safe = verify_surviving_connectivity_async(
-                n_pads,
-                n_vias,
-                n_items,
-                lands,
-                tracks,
-                vias,
-                island_lands,
-                island_tracks,
-                island_vias,
-                &contours,
-                &bounds,
-                &layers,
-                &pad_ties,
-                index.as_ref(),
-                &mut post_add_item_uf,
-                &outcome,
-            )
-            .await;
+            let mut safe = loop {
+                let safe = verify_surviving_connectivity_async(
+                    n_pads,
+                    n_vias,
+                    n_items,
+                    lands,
+                    tracks,
+                    vias,
+                    island_lands,
+                    island_tracks,
+                    island_vias,
+                    &contours,
+                    &bounds,
+                    &layers,
+                    &pad_ties,
+                    index.as_ref(),
+                    &mut post_add_item_uf,
+                    &outcome,
+                )
+                .await;
+                if safe || kept_stubs.landed.is_empty() {
+                    break safe;
+                }
+                for id in kept_stubs.landed.drain(..) {
+                    outcome.removed_tracks.remove(&id);
+                }
+            };
             if safe && !outcome.planned_splits.is_empty() {
                 safe = verify_split_tails_clear_external_copper_async(
                     lands,
@@ -1975,7 +1989,10 @@ impl IslandContext<'_> {
     /// Remove the `stubs` at vertices that lost every track, via and pad with the planned chains;
     /// such a stub, for example a small corner arc, is part of the removed path. Copper of the new
     /// route over the stub does not keep it: the stub's old neighbors are gone, so it leads nowhere.
-    /// Returns the ones that must stay. One left without contact cancels the island's removals.
+    /// At a pad or via that stays, a stub inside that land goes too when it continued a removed
+    /// track and no old track still ends on it ([`Self::remove_landed_stubs_async`]).
+    /// Returns the ones that must stay, and those removed inside a land. One left without contact
+    /// cancels the island's removals.
     async fn remove_stubs_async(
         &self,
         stubs: &BTreeMap<usize, Vec<usize>>,
@@ -1997,7 +2014,22 @@ impl IslandContext<'_> {
                 yield_unit().await;
             }
             let (Some(vert), Some(neighbors)) = (verts.get(vertex), adj.get(vertex)) else { continue };
-            let mut used = vert.has_pad || vert.has_displaced;
+            let via_stays = |&local: &usize| {
+                self.island_vias.get(local).and_then(|&index| self.vias.get(index)).filter(|via| !outcome.removed_vias.contains(&via.id))
+            };
+            let mut stays = Vec::new();
+            for local in &vert.old_vias {
+                steps = steps.saturating_add(1);
+                if steps.is_multiple_of(WORK_CHUNK) {
+                    yield_unit().await;
+                }
+                stays.extend(via_stays(local));
+            }
+            if !vert.has_displaced && (vert.has_pad || !stays.is_empty()) {
+                self.remove_landed_stubs_async(stubs, vert, &stays, neighbors, edges, removed_sub_edges, &mut kept, outcome, &mut steps).await;
+                continue;
+            }
+            let mut used = vert.has_displaced;
             let mut lost_track = false;
             for &(edge, _) in neighbors {
                 if used {
@@ -2020,19 +2052,6 @@ impl IslandContext<'_> {
             if used || !lost_track {
                 continue;
             }
-            for &local in &vert.old_vias {
-                steps = steps.saturating_add(1);
-                if steps.is_multiple_of(WORK_CHUNK) {
-                    yield_unit().await;
-                }
-                if self.island_vias.get(local).and_then(|&index| self.vias.get(index)).is_some_and(|via| !outcome.removed_vias.contains(&via.id)) {
-                    used = true;
-                    break;
-                }
-            }
-            if used {
-                continue;
-            }
             for &local in stubs {
                 steps = steps.saturating_add(1);
                 if steps.is_multiple_of(WORK_CHUNK) {
@@ -2041,16 +2060,99 @@ impl IslandContext<'_> {
                 let Some(stub) = strand(local) else {
                     continue;
                 };
-                if self.is_protected_track(stub, false) {
-                    kept.locked.push(stub.id());
-                } else if stub.width_nm() > self.new_width_nm {
-                    kept.wider.push(stub.id());
-                } else {
-                    outcome.removed_tracks.insert(stub.id());
-                }
+                self.remove_stub(stub, &mut kept, outcome);
             }
         }
         kept
+    }
+
+    /// Remove `stub` unless it is protected or wider than the new route, which `kept` then
+    /// records. Returns whether it was removed.
+    fn remove_stub(&self, stub: &Strand<'_>, kept: &mut KeptStubs, outcome: &mut IslandOutcome) -> bool {
+        if self.is_protected_track(stub, false) {
+            kept.locked.push(stub.id());
+            false
+        } else if stub.width_nm() > self.new_width_nm {
+            kept.wider.push(stub.id());
+            false
+        } else {
+            outcome.removed_tracks.insert(stub.id())
+        }
+    }
+
+    /// Remove the `stubs` at a vertex whose pads or `vias` stay, so a re-route leaves no piece of
+    /// the old track under the new one. Such a stub goes when its centerline ends lie in one of
+    /// those lands, a removed track ended on it, and no old track that stays ends at that same
+    /// point. Removing one can release the next, so the scan repeats until nothing changes.
+    #[allow(clippy::too_many_arguments)]
+    async fn remove_landed_stubs_async(
+        &self,
+        stubs: &[usize],
+        vert: &Vertex,
+        vias: &[&Via],
+        neighbors: &[(usize, usize)],
+        edges: &[Edge],
+        removed_sub_edges: &BTreeMap<usize, BTreeSet<usize>>,
+        kept: &mut KeptStubs,
+        outcome: &mut IslandOutcome,
+        steps: &mut usize,
+    ) {
+        let strand = |local: usize| self.island_tracks.get(local).and_then(|&index| self.tracks.get(index));
+        let key = |layer: Uuid, point: Point| (layer, point.x_nm, point.y_nm);
+        let (mut released, mut held) = (BTreeSet::new(), BTreeSet::new());
+        for &(edge, _) in neighbors {
+            *steps = steps.saturating_add(1);
+            if steps.is_multiple_of(WORK_CHUNK) {
+                yield_unit().await;
+            }
+            let Some(edge) = edges.get(edge).filter(|edge| !edge.is_added) else { continue };
+            let Some(track) = strand(edge.track_local) else { continue };
+            let lost = removed_sub_edges.get(&edge.track_local).is_some_and(|subs| subs.contains(&edge.sub_index));
+            let ends = track.ends().map(|end| key(track.layer(), end));
+            if lost { released.extend(ends) } else { held.extend(ends) }
+        }
+        if released.is_empty() {
+            return;
+        }
+        let in_land = |layer: Uuid, point: Point| {
+            let spot = super::round_end(point, 0.);
+            vias.iter().any(|via| via.reaches(layer) && super::linear_copper_touches(&super::round_end(via.at, via.diameter_nm as f64 / 2.), &spot))
+                || vert
+                    .pads
+                    .iter()
+                    .filter_map(|&pad| self.island_lands.get(pad).and_then(|&index| self.lands.get(index)))
+                    .any(|land| land.layers.contains(&layer) && super::linear_copper_touches(&land.contour(), &spot))
+        };
+        let mut waiting: Vec<&Strand<'_>> = Vec::new();
+        for &local in stubs {
+            *steps = steps.saturating_add(1);
+            if steps.is_multiple_of(WORK_CHUNK) {
+                yield_unit().await;
+            }
+            waiting.extend(strand(local).filter(|stub| stub.ends().iter().all(|&end| in_land(stub.layer(), end))));
+        }
+        loop {
+            let mut changed = false;
+            let mut rest = Vec::new();
+            for stub in waiting {
+                *steps = steps.saturating_add(1);
+                if steps.is_multiple_of(WORK_CHUNK) {
+                    yield_unit().await;
+                }
+                let ends = stub.ends().map(|end| key(stub.layer(), end));
+                if !ends.iter().any(|end| released.contains(end) && !held.contains(end)) {
+                    rest.push(stub);
+                } else if self.remove_stub(stub, kept, outcome) {
+                    kept.landed.push(stub.id());
+                    released.extend(ends);
+                    changed = true;
+                }
+            }
+            if !changed {
+                return;
+            }
+            waiting = rest;
+        }
     }
 
     /// Compress one `added`-containing block into junction-to-junction chains and solve it in
