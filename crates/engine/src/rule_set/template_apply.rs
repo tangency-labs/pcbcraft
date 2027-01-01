@@ -840,12 +840,18 @@ fn translate_class(slot: usize, class: &Class, resolved: &ResolvedSlots) -> Opti
 fn translate_rule(slot: usize, rule: &Scoped, resolved: &ResolvedSlots) -> Option<ScopedRule> {
     let record = resolved.rules.get(&slot)?;
     let Selectors { boards, net_classes, nets } = &rule.scope;
-    let boards = boards.as_ref().map(|slots| slots.iter().map(|slot| resolved.boards.get(slot).copied()).collect::<Option<Vec<_>>>()).transpose()?;
-    let net_classes = net_classes
-        .as_ref()
-        .map(|slots| slots.iter().map(|slot| resolved.classes.get(slot).map(|record| record.id)).collect::<Option<Vec<_>>>())
-        .transpose()?;
-    let nets = nets.as_ref().map(|slots| slots.iter().map(|slot| resolved.nets.get(slot).copied()).collect::<Option<Vec<_>>>()).transpose()?;
+    let boards = match boards {
+        Some(slots) => Some(slots.iter().map(|slot| resolved.boards.get(slot).copied()).collect::<Option<Vec<_>>>()?),
+        None => None,
+    };
+    let net_classes = match net_classes {
+        Some(slots) => Some(slots.iter().map(|slot| resolved.classes.get(slot).map(|record| record.id)).collect::<Option<Vec<_>>>()?),
+        None => None,
+    };
+    let nets = match nets {
+        Some(slots) => Some(slots.iter().map(|slot| resolved.nets.get(slot).copied()).collect::<Option<Vec<_>>>()?),
+        None => None,
+    };
     let mut scope = Scope { boards, net_classes, nets };
     scope.normalize();
     Some(ScopedRule {

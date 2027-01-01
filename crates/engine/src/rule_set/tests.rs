@@ -2134,7 +2134,8 @@ fn template_apply_refuses_invalid_bindings_unresolved_slots_bad_acceptance_and_r
     });
     let good_review = dst.execute(PREVIEW_TEMPLATE, &json!({"template":template,"bindings":good_bindings})).unwrap();
     let acceptance = good_review["acceptance"].as_str().unwrap().to_owned();
-    let set_review = dst.execute(PREVIEW, &json!({"document":export(&mut dst)})).unwrap();
+    let exported_dst = export(&mut dst);
+    let set_review = dst.execute(PREVIEW, &json!({"document":exported_dst})).unwrap();
     let set_acceptance = set_review["acceptance"].as_str().unwrap().to_owned();
     assert_ne!(acceptance, set_acceptance);
     assert!(
