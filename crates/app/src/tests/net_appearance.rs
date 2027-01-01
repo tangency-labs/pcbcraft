@@ -91,12 +91,12 @@ fn single_wire_and_label_properties_list_the_nets_classes() {
     assert!(app.message.is_none(), "{:?}", app.message);
     let label = app.session.project().unwrap().net_labels()[0].id;
     h.run();
-    assert!(h.query_by_label("RGMII, Fast").is_some());
+    assert!(h.query_by_label("Fast, RGMII").is_some());
 
     h.state_mut().views.active.schematic.selection = Selection::one_net_label(label);
     h.run();
     assert!(h.query_by_label("Net label").is_some());
-    assert!(h.query_by_label("RGMII, Fast").is_some());
+    assert!(h.query_by_label("Fast, RGMII").is_some());
     h.state_mut().run("edit.undo", &Value::Null);
     h.run();
     assert!(h.query_by_label("None assigned").is_some());

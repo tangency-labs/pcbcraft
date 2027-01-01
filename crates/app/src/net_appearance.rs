@@ -46,7 +46,7 @@ pub(super) struct Inspector {
 struct Edit {
     target: ClassTarget,
     saved: Option<Appearance>,
-    /// Names of the net's assigned classes, in catalog order.
+    /// Names of the net's assigned classes, in alphabetical order.
     classes: Vec<String>,
     use_color: bool,
     use_width: bool,
@@ -128,11 +128,14 @@ impl Edit {
     }
 }
 
-/// The names of a net's assigned classes in catalog order. Two classes with one name are told
+/// The names of a net's assigned classes in alphabetical order, since the catalog is ordered by
+/// random IDs. Two classes with one name are told
 /// apart as in the Rules window.
 fn class_names(project: &Project, values: &PropertyValues) -> Vec<String> {
     let classes = project.net_classes().definitions.iter().filter(|class| values.classes.contains(&class.id));
-    classes.map(|class| crate::net_class_editor::class_label(project, class)).collect()
+    let mut names: Vec<_> = classes.map(|class| crate::net_class_editor::class_label(project, class)).collect();
+    names.sort_by_cached_key(|name| (name.to_lowercase(), name.clone()));
+    names
 }
 
 /// The names of the classes assigned to the net at one schematic endpoint. `None` when the
