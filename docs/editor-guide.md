@@ -720,7 +720,8 @@ A segment target creates a branch automatically. Ambiguous contacts are refused.
 Moving or placing a part onto a wire connects its touching pins; placing a two-pin part
 across one straight run removes the span between its pins, inserting it without a short.
 Drawing a wire through a placed pin connects that pin too, splitting the new wire there, so
-the result does not depend on which came first. A straight wire drawn through both pins of a
+the result does not depend on which came first. So does sliding a leg or corner, or moving a
+selected wire, onto an unconnected pin. A straight wire drawn through both pins of a
 two-pin part is cut between them, as placing the part on the wire does, so the part is not
 shorted. This holds when one of its pins is already joined to another part's pin at the same
 point: that join stays, and the wire connects through it. Drawing through two unjoined pins
