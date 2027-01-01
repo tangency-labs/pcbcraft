@@ -2234,10 +2234,8 @@ mod tests {
         let top = session.project().unwrap().board_view(target).unwrap().layers().into_iter().find(|layer| layer.name == "Top").unwrap().id;
         let outline = LiveChecks { outline: true, ..Default::default() };
 
-        let mut drc = Drc::default();
-        drc.open = true;
+        let mut drc = Drc { open: true, pause_queue: true, ..Default::default() };
         drc.configure_live(true, outline);
-        drc.pause_queue = true;
 
         let fail_in_flight = |drc: &mut Drc, session: &Session, schedule_failure: Option<jobs::ScheduleFailure>, message: &str| {
             assert!(drc.waiting);
