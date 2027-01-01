@@ -4,6 +4,7 @@
 use super::{MAX_LISTED, NetRow};
 use crate::board::{
     fill::Fill,
+    parallel::default_worker_count,
     power::voltage_drop::{
         BarrelCapacity, VIA_PLATING_RANGE_NM,
         graph::{BoardCopper, ZoneCopper, topology_in},
@@ -76,6 +77,11 @@ fn size(mut drills: Vec<i64>, current: f64, rise: f64) -> Option<Sizing> {
     Some(Sizing { required: required?, smallest_drill_nm, pessimistic, optimistic })
 }
 
+/// Count checked transitions and shortfalls in `rows` and append a `via_count` finding to
+/// `findings` for each shortfall, even beyond the `MAX_LISTED / 2` transitions returned.
+/// Preparation failure marks all mapped rows unchecked. Unsupported machining, cut copper,
+/// uncertain topology or missing inputs leave the affected net unchecked with a reason.
+/// If sizing fails for one transition, record the reason but still count the others.
 pub(super) fn scan(
     view: BoardView<'_>,
     presentation: &CopperPresentation,
@@ -90,7 +96,7 @@ pub(super) fn scan(
     }
     let lookup: BTreeMap<_, _> = view.vias().iter().map(|via| (via.id, via)).collect();
     let memberships = by_membership.iter().map(|(&member, &index)| (rows[index].net, member)).collect();
-    let prepared = BoardCopper::prepare_with_fill(view, fill).and_then(|mut copper| {
+    let prepared = BoardCopper::prepare_with_fill_and_workers(view, fill, default_worker_count()).and_then(|mut copper| {
         let via_nets = copper.index_via_nets(&memberships)?;
         Ok((copper, via_nets))
     });
@@ -199,6 +205,7 @@ mod tests {
         assert_eq!(size(vec![120_000; 5], 5.0 * small.pessimistic, 10.0).unwrap().required, 5);
     }
 
+    /// Invalid current, rise, drill or an unrepresentable count must not produce an estimate.
     #[test]
     fn unsupported_barrels_and_counts_are_not_sized() {
         for invalid in [0.0, -1.0, f64::NAN, f64::INFINITY] {

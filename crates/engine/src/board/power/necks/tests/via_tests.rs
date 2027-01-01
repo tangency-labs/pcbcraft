@@ -40,6 +40,8 @@ fn link(session: &mut Session, layer: Uuid, start: i64, end: i64) {
         .unwrap();
 }
 
+/// The front track alone gives no transitions. Separate back tracks give two single-via
+/// shortfalls; joining them gives one parallel transition that meets the target.
 #[test]
 fn only_vias_parallel_on_both_sides_clear_the_shortfall() {
     let mut session = routed_fixture();
@@ -99,6 +101,8 @@ fn only_vias_parallel_on_both_sides_clear_the_shortfall() {
     assert_eq!(detail["source"], json!({"net":net}));
 }
 
+/// An unloaded inner stub leaves one through transition. Connecting a second via to the
+/// stub splits the first barrel into two transitions and adds a third on the branch.
 #[test]
 fn unloaded_inner_stub_does_not_split_a_through_barrel_but_a_branch_does() {
     let mut session = crate::board::ratsnest::tests::fixture();
