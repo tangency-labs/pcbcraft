@@ -36,7 +36,8 @@ impl Project {
             if path == old || !crossed(&path) {
                 continue;
             }
-            let Some(bends) = self.detour(before, index, &path, &crossed) else { continue };
+            // Detours made so far are in the way of this one, so two nets never share a stretch.
+            let Some(bends) = next.as_ref().unwrap_or(self).detour(before, index, &path, &crossed) else { continue };
             let next = next.get_or_insert_with(|| self.clone());
             Arc::make_mut(&mut next.sheet_mut().wires)[index].bends = bends;
         }

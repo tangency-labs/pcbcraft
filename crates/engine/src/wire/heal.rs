@@ -82,6 +82,13 @@ impl Lineage {
         self.0.get(&wire).cloned().unwrap_or_else(|| BTreeSet::from([wire]))
     }
 
+    /// The `wires` themselves and every piece cut from one of them so far, each with the wire it
+    /// comes from.
+    fn pieces(&self, wires: &BTreeSet<u64>) -> BTreeMap<u64, u64> {
+        let cut = self.0.iter().filter_map(|(&piece, sources)| Some((piece, *sources.intersection(wires).next()?)));
+        cut.chain(wires.iter().map(|&wire| (wire, wire))).collect()
+    }
+
     /// Record that `piece` was cut from `wire`, so it descends from exactly what `wire` does.
     fn split(&mut self, wire: u64, piece: u64) {
         let sources = self.sources(wire);
@@ -540,13 +547,15 @@ impl Edit {
     /// attachments.
     pub(super) fn connect_drawn_pins(&mut self) -> Result<(), CommandError> {
         let drawn = self.preferred.iter().copied().collect();
-        self.connect_route_pins(drawn, &|_, _, _| false)
+        self.connect_route_pins(drawn, &|_, _, _, _| false)
     }
 
     /// Connect the stationary pins that the moved routes of `passing` now pass through and did
     /// not in `before`, as [`Self::connect_drawn_pins`] does for a drawn route. Pins that moved
     /// themselves are left to [`Self::contacts`], and a pin under a free end that this edit keeps
-    /// apart is left alone.
+    /// apart is left alone. [`Self::contacts`] may have cut a moved wire, so each of its pieces is
+    /// followed. When only pins without a net connect, a pin that this edit has already joined to
+    /// another net no longer counts as one.
     fn connect_passed_pins(&mut self, before: &Project, passing: &Passing) -> Result<(), CommandError> {
         if passing.wires.is_empty() {
             return Ok(());
@@ -555,17 +564,19 @@ impl Edit {
             before.wires.iter().filter(|wire| passing.wires.contains(&wire.ordinal)).map(|wire| (wire.ordinal, before.wire_path(wire))).collect();
         let held: Vec<Point> = self.held.iter().filter_map(|id| self.project.junctions.get(id).copied()).collect();
         let nets = passing.unconnected_only.then(|| before.connectivity());
-        self.connect_route_pins(passing.wires.iter().copied().collect(), &|wire, pin, at| {
+        let sources = self.lineage.pieces(&passing.wires);
+        self.connect_route_pins(sources.keys().copied().collect(), &|project, wire, pin, at| {
             before.endpoint_position(pin) != Some(at)
                 || held.contains(&at)
-                || old.get(&wire).is_none_or(|path| super::path_contains_point(path, at))
-                || nets.is_some_and(|nets| nets.net_index_for_endpoint(pin).is_some())
+                || sources.get(&wire).and_then(|source| old.get(source)).is_none_or(|path| super::path_contains_point(path, at))
+                || nets.is_some_and(|nets| nets.net_index_for_endpoint(pin).is_some() || project.wired_apart(pin, wire))
         })
     }
 
     /// The attachment pass of [`Self::connect_drawn_pins`] for the routes `drawn`, leaving out
-    /// each pin for which `skip` (given the route's wire ordinal, the pin and its point) holds.
-    fn connect_route_pins(&mut self, drawn: Vec<u64>, skip: &dyn Fn(u64, WireEndpoint, Point) -> bool) -> Result<(), CommandError> {
+    /// each pin for which `skip` (given the candidate so far, the route's wire ordinal, the pin and
+    /// its point) holds.
+    fn connect_route_pins(&mut self, drawn: Vec<u64>, skip: &dyn Fn(&Project, u64, WireEndpoint, Point) -> bool) -> Result<(), CommandError> {
         // A named marker already joins coincident pins and the routes through its anchor.
         let named: BTreeSet<_> = self
             .project
@@ -598,7 +609,7 @@ impl Edit {
                 self.compare()?;
                 // A pin where the drawn route crosses itself is ambiguous there; leave it alone
                 // even after other pins split the route into pieces that each pass it once.
-                if path.windows(2).any(|s| on_segment(at, s[0], s[1])) && locate(&path, at).is_ok() && !skip(id, pin, at) {
+                if path.windows(2).any(|s| on_segment(at, s[0], s[1])) && locate(&path, at).is_ok() && !skip(&self.project, id, pin, at) {
                     hits.push((pin, at));
                 }
             }
@@ -1543,6 +1554,16 @@ impl Project {
     ) -> Result<Project, CommandError> {
         let wires = if healing.landing.connect_pins { wires.iter().filter_map(|id| super::parse_id(id, "wire-")).collect() } else { BTreeSet::new() };
         self.healed_candidate(before, revision, healing, &[], &[], &Passing { wires, unconnected_only: true })
+    }
+
+    /// Whether a wire ends on `pin` and the wire `ordinal` is not on that wire's net.
+    fn wired_apart(&self, pin: WireEndpoint, ordinal: u64) -> bool {
+        if !self.wires.iter().any(|wire| wire.endpoints.contains(&pin)) {
+            return false;
+        }
+        let graph = crate::schematic::Connectivity::build(&self.symbols, &self.wires);
+        let net = self.wires.iter().find(|wire| wire.ordinal == ordinal).and_then(|wire| graph.net_index_for_endpoint(wire.endpoints[0]));
+        net.is_none() || graph.net_index_for_endpoint(pin) != net
     }
 
     /// Complete a slid wire as [`Project::healed_reshape`] does, but leave the free ends in `held`

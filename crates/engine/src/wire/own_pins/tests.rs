@@ -101,3 +101,29 @@ fn a_dragged_part_keeps_its_wire_off_its_free_pin() {
         }
     }
 }
+
+/// Two parts dragged past their wires' free ends together: each wire goes around its own part, and
+/// the second one also keeps clear of the first one's detour, so the two nets stay apart.
+#[test]
+fn two_wires_led_aside_in_one_move_stay_on_their_own_nets() {
+    let mut session = Session::default();
+    session.apply("project.new", &json!({"name": "Two parts"})).unwrap();
+    for (x, y) in [(0, 0), (0, 4), (30, -2)] {
+        run(&mut session, PLACE_SYMBOL, json!({"definition": "resistor", "x_nm": x * GRID_NM, "y_nm": y * GRID_NM})).unwrap();
+    }
+    let ids: Vec<_> = session.project().unwrap().symbols().iter().map(|symbol| symbol.id()).collect();
+    for (id, y) in [(&ids[0], 0), (&ids[1], 4)] {
+        let to = json!({"x_nm": 16 * GRID_NM, "y_nm": y * GRID_NM});
+        run(&mut session, crate::DRAW_WIRE, json!({"from": {"symbol": id, "terminal": "2"}, "to": to, "bends": []})).unwrap();
+    }
+    for auto_heal in [true, false] {
+        let group = json!({"items": {"symbols": ids[..2]}, "dx_nm": 30 * GRID_NM, "dy_nm": 0, "auto_heal": auto_heal});
+        run(&mut session, MOVE_ITEMS, group).unwrap();
+        let project = session.project().unwrap();
+        let nets = project.connectivity();
+        let net = |symbol: usize| nets.net_index_for(project.symbols()[symbol].terminals()[1]);
+        assert!(net(0).is_some() && net(1).is_some());
+        assert_ne!(net(0), net(1), "auto_heal {auto_heal}: {:?}", routes(&session));
+        session.apply("edit.undo", &Value::Null).unwrap();
+    }
+}

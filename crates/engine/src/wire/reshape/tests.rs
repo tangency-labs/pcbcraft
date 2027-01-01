@@ -305,6 +305,52 @@ fn a_wire_moved_onto_an_unconnected_pin_connects_it() {
     }
 }
 
+/// Two selected wires of different nets that come to cross on one unconnected pin: the pin joins
+/// one of them, and the nets stay apart.
+#[test]
+fn two_wires_moved_onto_one_unconnected_pin_keep_their_nets_apart() {
+    let mut session = Session::default();
+    session.apply("project.new", &json!({"name": "Shared pin"})).unwrap();
+    for (x, y, rotation) in [(0, 0, 0), (10, -12, 90), (10, 24, 90)] {
+        let place = json!({"definition": "resistor", "rotation": rotation, "x_nm": x * GRID_NM, "y_nm": y * GRID_NM});
+        run(&mut session, PLACE_SYMBOL, place).unwrap();
+    }
+    run(&mut session, DRAW_WIRE, json!({"from": at(4, 0), "to": at(20, 0), "bends": []})).unwrap();
+    run(&mut session, DRAW_WIRE, json!({"from": at(10, -8), "to": at(10, 6), "bends": []})).unwrap();
+    let project = session.project().unwrap();
+    let ids: Vec<_> = project.symbols().iter().map(|symbol| symbol.id()).collect();
+    let wires: Vec<_> = project.wires().iter().map(|wire| wire.id()).collect();
+    assert_eq!(wires.len(), 2);
+    assert_eq!(bare(&session, &ids[2]).len(), 2);
+    run(&mut session, crate::MOVE_ITEMS, json!({"items": {"symbols": ids[..2], "wires": wires}, "dx_nm": 0, "dy_nm": 20 * GRID_NM})).unwrap();
+    assert_eq!(bare(&session, &ids[2]).len(), 1);
+    let project = session.project().unwrap();
+    let nets = project.connectivity();
+    let net = |symbol: usize| project.symbols()[symbol].terminals().into_iter().find_map(|pin| nets.net_index_for(pin));
+    assert!(net(0).is_some() && net(1).is_some());
+    assert_ne!(net(0), net(1));
+}
+
+/// A selected wire that a pin moved with it cuts in two still connects the unconnected pins that
+/// its second piece comes to lie on.
+#[test]
+fn a_moved_wire_cut_by_a_moved_pin_connects_the_pins_on_both_pieces() {
+    let mut session = Session::default();
+    session.apply("project.new", &json!({"name": "Cut wire"})).unwrap();
+    for (x, y, rotation) in [(-4, 0, 0), (0, -2, 90), (10, 14, 90)] {
+        let place = json!({"definition": "resistor", "rotation": rotation, "x_nm": x * GRID_NM, "y_nm": y * GRID_NM});
+        run(&mut session, PLACE_SYMBOL, place).unwrap();
+    }
+    run(&mut session, DRAW_WIRE, json!({"from": at(0, 0), "to": at(20, 0), "bends": []})).unwrap();
+    let project = session.project().unwrap();
+    let ids: Vec<_> = project.symbols().iter().map(|symbol| symbol.id()).collect();
+    let wire = project.wires()[0].id();
+    run(&mut session, crate::MOVE_ITEMS, json!({"items": {"symbols": [ids[1]], "wires": [wire]}, "dx_nm": 0, "dy_nm": 10 * GRID_NM})).unwrap();
+    assert_eq!(bare(&session, &ids[1]).len(), 1);
+    assert_eq!(bare(&session, &ids[2]).len(), 1);
+    assert_eq!(session.project().unwrap().connectivity().nets.len(), 1);
+}
+
 /// Moving a selected wire with `connect_pins: false` leaves the pin it crosses apart, and so does
 /// a later slide of another leg, which brings the wire onto no new pin.
 #[test]
