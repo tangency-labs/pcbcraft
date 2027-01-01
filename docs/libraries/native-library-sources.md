@@ -617,6 +617,11 @@ terminals may carry names.
 | **Symbol-only without a footprint** | Allowed, including appended units and new terminals, while existing units and connections stay unchanged. |
 | **Symbol-only with a footprint** | Allowed only when the appended unit introduces no new terminals (for example, another appearance of existing terminals). Appended terminals are refused, naming the unmapped terminal(s). |
 
+A footprint placed directly on the board counts even without a separate assignment,
+including a two-pad marker. If a native part has such a placement but no selected
+package, choose a package before adopting new terminals. The update cannot infer a
+package mapping from the placement.
+
 Generic-part updates allow a new name, a newer compatible revision of the
 part's own symbol (redrawn and/or with appended units under the rules above, with
 package mappings for any added terminals), and new 3D models or

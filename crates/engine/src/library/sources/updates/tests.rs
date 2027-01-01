@@ -1234,6 +1234,48 @@ fn adoption_with_a_footprint_takes_only_units_that_show_existing_terminals() {
     state.assert_unchanged(&session);
 }
 
+/// Place the built-in footprint directly on the first symbol, without a package assignment or
+/// an accepted baseline. On reopen its mapping must match the schematic itself.
+fn place_direct_footprint(session: &mut Session, definition: &str) {
+    let project = session.snapshot().unwrap();
+    let board = project.board_target().unwrap().board;
+    let symbol = project.symbols()[0].id();
+    session
+        .apply(
+            crate::PLACE_FOOTPRINT,
+            &json!({"board":board,"symbol":symbol,"definition":definition,"pin_1_pad":1,"x_nm":0,"y_nm":0,"expected_revision":session.revision()}),
+        )
+        .unwrap();
+    let placed = session.snapshot().unwrap();
+    assert!(placed.package_assignments().is_empty());
+    assert!(placed.board.baseline.is_none());
+}
+
+/// Both a marker and a physical footprint constrain the symbol even without an assignment.
+#[test]
+fn adoption_checks_direct_footprints_before_adding_symbol_terminals() {
+    for definition in ["generic-through-hole-2", "resistor-0402"] {
+        let (mut session, instances) = redrawn(1, |later| append_unit(later, "unit-b", "3"));
+        session.apply("pcb.create_board", &json!({"expected_revision":session.revision()})).unwrap();
+        place_direct_footprint(&mut session, definition);
+        let state = AdoptionState::capture(&session);
+        let error = session.execute(PREVIEW_ADOPTION, &json!({"instances":instances,"expected_revision":session.revision()})).unwrap_err();
+        assert!(error.to_string().contains("adds terminal 3"), "{definition}: {error}");
+        state.assert_unchanged(&session);
+
+        let (mut session, instances) = redrawn(1, |later| append_unit(later, "unit-b", "2"));
+        session.apply("pcb.create_board", &json!({"expected_revision":session.revision()})).unwrap();
+        place_direct_footprint(&mut session, definition);
+        let before = session.snapshot().unwrap();
+        let changes = adopt(&mut session, &instances);
+        assert_eq!(changes[0]["added_terminals"], json!([]));
+        let after = session.snapshot().unwrap();
+        assert_eq!(after.board.footprints(), before.board.footprints());
+        let saved = encode_documents(after).unwrap();
+        assert_eq!(encode_documents(decode_documents(&saved).unwrap()).unwrap(), saved);
+    }
+}
+
 /// Appending a unit never excuses another connection or pin-name change: each is refused with
 /// its existing reason and leaves no edit.
 #[test]
@@ -1889,8 +1931,8 @@ fn multipad_footprint(library: &str, id: &str, revision: u32, pad_count: usize) 
 }
 
 /// Multi-package native part fixture: two variants (`soic` with 3 pads, `qfn` with 4 pads) where
-/// pads 3 and 4 start explicitly unconnected, and `count` instances placed with package `soic`.
-fn multipackage_part_fixture(create_board: bool, count: i64) -> (Session, Documents, Value, PartDefinition, Vec<String>) {
+/// pads 3 and 4 start explicitly unconnected. A null package leaves the choice open.
+fn multipackage_part_fixture(create_board: bool, count: i64, package: Option<&str>) -> (Session, Documents, Value, PartDefinition, Vec<String>) {
     use crate::{library::sources::part_digest, part_instances::PLACE_PART};
 
     let library = "part-units";
@@ -1946,7 +1988,7 @@ fn multipackage_part_fixture(create_board: bool, count: i64) -> (Session, Docume
                     "definition": part.id,
                     "definition_revision": 1,
                     "definition_digest": digest,
-                    "package": "soic",
+                    "package": package,
                     "x_nm": index * 25_400_000,
                     "y_nm": 0,
                     "expected_revision": session.revision()
@@ -1964,7 +2006,7 @@ fn multipackage_part_fixture(create_board: bool, count: i64) -> (Session, Docume
 /// placed onto the same part, offline save/reopen stays byte-stable, and Undo/Redo restore bytes.
 #[test]
 fn adoption_appends_a_unit_and_terminal_to_a_native_part_and_maps_unconnected_pads() {
-    let (mut session, mut documents, mut sym_r2, mut part_r2, instances) = multipackage_part_fixture(false, 2);
+    let (mut session, mut documents, mut sym_r2, mut part_r2, instances) = multipackage_part_fixture(false, 2, Some("soic"));
     let symbols: Vec<_> = session.snapshot().unwrap().symbols().iter().map(|symbol| symbol.id()).collect();
     session
         .apply(
@@ -2018,6 +2060,42 @@ fn adoption_appends_a_unit_and_terminal_to_a_native_part_and_maps_unconnected_pa
     check_additive_history_and_placement(&mut session, before, &instances[0]);
 }
 
+/// A direct placement cannot inherit a mapping from an unselected package. Another instance
+/// with neither a placement nor a package can still adopt the fully mapped revision.
+#[test]
+fn adoption_checks_direct_footprints_before_adding_native_terminals() {
+    for definition in ["generic-through-hole-2", "resistor-0402"] {
+        let (mut session, documents, symbol, part, instances) = multipackage_part_fixture(true, 2, None);
+        place_direct_footprint(&mut session, definition);
+        load_mapped_revision(&mut session, documents, symbol, part);
+        let state = AdoptionState::capture(&session);
+        let error = session.execute(PREVIEW_ADOPTION, &json!({"instances":instances,"expected_revision":session.revision()})).unwrap_err();
+        let message = error.to_string();
+        assert!(message.contains("adds terminal 3") && message.contains("Choose a package first"), "{definition}: {message}");
+        state.assert_unchanged(&session);
+
+        let changes = adopt(&mut session, &instances[1..]);
+        assert_eq!(changes[0]["added_terminals"], json!(["3"]));
+        let saved = encode_documents(session.snapshot().unwrap()).unwrap();
+        assert_eq!(encode_documents(decode_documents(&saved).unwrap()).unwrap(), saved);
+    }
+}
+
+/// Load the revision that maps new terminal 3 to the spare third pad of both packages.
+fn load_mapped_revision(session: &mut Session, mut documents: Documents, mut symbol: Value, mut part: PartDefinition) {
+    symbol["revision"] = json!(2);
+    append_unit(&mut symbol, "unit-b", "3");
+    part.revision = 2;
+    part.symbol = Some(Reference { library: "part-units".into(), id: "divider".into(), revision: 2 });
+    for pkg in part.packages.values_mut() {
+        pkg.mapping.insert("3".into(), vec!["3".into()]);
+        pkg.unconnected_pads.retain(|pad| pad != "3");
+    }
+    documents.insert("symbols/divider-r2.json".into(), symbol.to_string());
+    documents.insert("parts/divider-r2.json".into(), part.encode().unwrap());
+    session.execute(LOAD, &json!({"source": "part-units", "documents": documents})).unwrap();
+}
+
 /// On an initialized board with an accepted baseline, adopting a native part revision that adds a
 /// terminal updates desired package intent (`board.assignments`) without silently mutating the
 /// placed footprint; `pcb.preview_update` / `pcb.apply_update` then reconciles the new pin map.
@@ -2028,7 +2106,7 @@ fn adoption_native_part_with_initialized_board_updates_desired_assignment_withou
         update::{APPLY_UPDATE, PREVIEW_UPDATE},
     };
 
-    let (mut session, mut documents, mut sym_r2, mut part_r2, instances) = multipackage_part_fixture(true, 1);
+    let (mut session, documents, symbol, part, instances) = multipackage_part_fixture(true, 1, Some("soic"));
     let preview = session.execute(PREVIEW_UPDATE, &json!({"expected_revision": session.revision()})).unwrap()["board_update_preview"].clone();
     session.apply(APPLY_UPDATE, &json!({"plan_token": preview["plan_token"], "expected_revision": session.revision()})).unwrap();
     session
@@ -2038,17 +2116,7 @@ fn adoption_native_part_with_initialized_board_updates_desired_assignment_withou
         )
         .unwrap();
 
-    sym_r2["revision"] = json!(2);
-    append_unit(&mut sym_r2, "unit-b", "3");
-    part_r2.revision = 2;
-    part_r2.symbol = Some(Reference { library: "part-units".into(), id: "divider".into(), revision: 2 });
-    for pkg in part_r2.packages.values_mut() {
-        pkg.mapping.insert("3".into(), vec!["3".into()]);
-        pkg.unconnected_pads.retain(|pad| pad != "3");
-    }
-    documents.insert("symbols/divider-r2.json".into(), sym_r2.to_string());
-    documents.insert("parts/divider-r2.json".into(), part_r2.encode().unwrap());
-    session.execute(LOAD, &json!({"source": "part-units", "documents": documents})).unwrap();
+    load_mapped_revision(&mut session, documents, symbol, part);
 
     let before = session.snapshot().unwrap();
     let original = encode_documents(before.clone()).unwrap();
@@ -2087,7 +2155,7 @@ fn adoption_native_part_with_initialized_board_updates_desired_assignment_withou
 /// edit and keeps package assignments and board pointers untouched.
 #[test]
 fn adoption_native_part_appends_unit_without_new_terminals_keeps_assignments_unchanged() {
-    let (mut session, mut documents, mut sym_r2, mut part_r2, instances) = multipackage_part_fixture(false, 1);
+    let (mut session, mut documents, mut sym_r2, mut part_r2, instances) = multipackage_part_fixture(false, 1, Some("soic"));
     sym_r2["revision"] = json!(2);
     append_unit(&mut sym_r2, "unit-b", "2");
     part_r2.revision = 2;
@@ -2116,7 +2184,7 @@ fn adoption_native_part_appends_unit_without_new_terminals_keeps_assignments_unc
 fn adoption_refuses_invalid_native_part_additive_unit_revisions() {
     type PartEdit = fn(&mut Documents, &mut Value, &mut PartDefinition);
     let run_refused = |edit: PartEdit| -> String {
-        let (mut session, mut documents, mut sym_r2, mut part_r2, instances) = multipackage_part_fixture(false, 1);
+        let (mut session, mut documents, mut sym_r2, mut part_r2, instances) = multipackage_part_fixture(false, 1, Some("soic"));
         sym_r2["revision"] = json!(2);
         part_r2.revision = 2;
         part_r2.symbol = Some(Reference { library: "part-units".into(), id: "divider".into(), revision: 2 });
