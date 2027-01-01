@@ -4066,6 +4066,8 @@ impl PcbApp {
                     2 => self.start_route_pair(),
                     _ => self.start_route_tune(),
                 }
+                // As a click does, so the board stays where the pointer aimed at it.
+                self.views.active.camera.cancel_zoom();
                 let canvas = self.views.active.camera.painted_rect();
                 self.views.active.board.tracks.start_at_pointer(ctx, canvas);
             }
