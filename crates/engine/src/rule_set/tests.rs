@@ -2163,7 +2163,9 @@ fn template_apply_refuses_invalid_bindings_unresolved_slots_bad_acceptance_and_r
     );
 
     // 6. Malformed bindings (duplicate keys, leading-zero slot key, nil UUID, blank create name, >1 MiB).
-    assert!(TemplateBindings::decode(br#"{"nets":{"0":"00000000-0000-0000-0000-000000000001","0":"00000000-0000-0000-0000-000000000002"}}"#).is_err());
+    assert!(
+        TemplateBindings::decode(br#"{"nets":{"0":"00000000-0000-0000-0000-000000000001","0":"00000000-0000-0000-0000-000000000002"}}"#).is_err()
+    );
     assert!(TemplateBindings::decode(br#"{"nets":{"01":"00000000-0000-0000-0000-000000000001"}}"#).is_err());
     assert!(TemplateBindings::decode(br#"{"nets":{"0":"00000000-0000-0000-0000-000000000000"}}"#).is_err());
     assert!(TemplateBindings::decode(br#"{"net_classes":{"0":{"create":"   "}}}"#).is_err());
