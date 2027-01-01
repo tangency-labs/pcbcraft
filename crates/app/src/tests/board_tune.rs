@@ -1,5 +1,6 @@
 //! Route › Tune length through real canvas input: which track is the target, and when it changes.
 use super::board_pair_route::pair_board;
+use super::board_track_group::press_as_the_canvas_moves;
 use super::board_tracks::{at, layer_named, routable, tracks};
 use super::*;
 use pcbcraft_engine::{ADD_TRACKS, SET_COPPER_LOCKED, schematic::Point};
@@ -107,35 +108,18 @@ fn seven_over_a_track_picks_it() {
     assert_eq!(on(&h).0, [near], "not {far}");
 }
 
-/// Arming the tool can make the ribbon taller, which moves the board on screen. 7 still picks the
-/// track that was under the pointer when it was pressed.
+/// Arming the tool can move the board on screen, for example when its settings make the ribbon taller.
+/// 7 still picks the track that was under the pointer when it was pressed.
 #[test]
-fn seven_picks_the_track_it_was_pressed_on_when_the_ribbon_grows() {
+fn seven_picks_the_track_it_was_pressed_on_when_the_canvas_moves() {
     let (mut h, near, _) = two_tracks();
-    let canvas = |h: &Harness<'_, PcbApp>| h.state().views.active.camera.painted_rect().unwrap();
-    let mut moved = 0;
-    for width in (700..1600).step_by(50) {
-        h.set_size(egui::vec2(width as f32, 900.));
-        h.run_steps(4);
-        let before = canvas(&h);
-        // The ribbon pushes the board down, so the track then leaves a pointer near its upper edge.
-        let aimed = at(&h, p(4_000_000, -90_000));
-        if !before.contains(aimed) {
-            continue;
-        }
-        h.hover_at(aimed);
-        h.run_steps(4);
-        h.key_press(Key::Num7);
-        h.run_steps(4);
-        assert_eq!(on(&h).0, [near], "at {width}");
-        moved += usize::from((canvas(&h).center() - before.center()).length() > 1.);
-        for _ in 0..2 {
-            h.key_press(Key::Escape);
-            h.run_steps(4);
-        }
-        assert!(!armed(&h), "at {width}");
-    }
-    assert!(moved > 0, "no width made the ribbon grow");
+    let track = p(4_000_000, 0);
+    let aimed = at(&h, track);
+    h.hover_at(aimed);
+    h.run_steps(4);
+    press_as_the_canvas_moves(&mut h, Modifiers::NONE, Key::Num7);
+    assert!(at(&h, track).distance(aimed) > 100., "the track left the pointer");
+    assert_eq!(on(&h).0, [near]);
 }
 
 /// The selected track is the target, also with the pointer over another one. Two unrelated tracks
