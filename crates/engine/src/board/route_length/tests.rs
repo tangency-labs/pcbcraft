@@ -553,7 +553,7 @@ fn unrouted_pad_is_not_connected() {
     assert!(path.get("length_nm").is_none());
     let (fault, far) = (&path["fault"], center(&session, &spare));
     assert_eq!((&fault["kind"], &fault["points"][1]), (&json!("gap"), &json!(far)), "{fault}");
-    assert_eq!(fault["pads"], json!([super::pad_value(&spare)]), "the pad without copper");
+    assert_eq!(fault["pads"], json!([spare]), "the pad without copper");
 }
 
 /// A track that stops short of the pad is a gap from its open end to the pad, and two ends that
