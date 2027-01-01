@@ -651,6 +651,9 @@ To start the MCP server from the repository root, run
 `cargo run --locked -p pcbcraft-cli -- mcp`. To connect an MCP client, point it
 at `pcbcraft-cli mcp`. Pass
 `--project path/to/project.json` (or a folder or `.pc`) after `mcp` to start with a saved snapshot.
+Pass `--library path/to/library` to load a native library folder beside the
+bundled libraries, and repeat it for each folder; see
+[library folders](#load-library-folders).
 Set `PCBCRAFT_MCP_TIMING=<file>` to record opt-in per-phase call timing as JSON
 Lines, and run `pcbcraft-cli timing-summary <file>` to print the per-run
 summary ([per-phase call timing](../mcp.md#per-phase-call-timing)). The
@@ -672,6 +675,29 @@ read-only `resolve_counterparts` tool returns complete pin/pad sets and explicit
 unavailable states at a captured revision; see [pin/pad correspondence](../formats/pin-pad-correspondence.md)
 for qualified addresses and the versioned response. `cross_probe` retains its
 singular compatibility response.
+
+### Load library folders
+
+A headless session starts with the bundled libraries and does not read the
+libraries added in the desktop app. Name each native library folder it needs:
+
+```sh
+pcbcraft-cli mcp --project path/to/project.pc --library path/to/my-library
+```
+
+The folder's items can be searched and placed like those from
+`library.load_source`, and `library.list_sources` lists it as `native-1`,
+`native-2` and so on, in the order given. Unlike `library.load_source`, which
+takes document text, the folder also supplies the 3D model files in its
+`models/assets/`, which [`pcb.export_step`](#board-assembly-step) and embedding
+need. The option works with `--read-only`, and never writes to the folder. It
+cannot be combined with `--connect`, `--connection-file` or `--recovery`: an open
+editor uses its own libraries.
+
+A folder that is missing, is not a library or conflicts with another named folder
+or a bundled library stops startup with status 1 and the reason on stderr. An item file
+that cannot be read is a warning on stderr and a problem in `library.list_sources`.
+Library documents are read once at startup; restart the session after changing them.
 
 ### Set one property on many objects
 
@@ -1473,7 +1499,9 @@ occurrence name in `reference` and placement ID in `footprint`), `excluded` and
 `unbound` parts, `copper_layers`, `origin_nm`, `thickness_nm`, `bytes` and
 `path`. A board without an outline or a declared
 finished thickness is refused with `unavailable` and the reason; a read-only
-session refuses the command with `out_of_scope`. See
+session refuses the command with `out_of_scope`. Parts whose models come from your
+own library are `unbound` unless the session was started with that
+[library folder](#load-library-folders). See
 [Board assembly STEP export](../pcb/step-export.md).
 
 ## Ordered batches
