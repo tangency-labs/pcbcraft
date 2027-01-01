@@ -4065,7 +4065,8 @@ impl PcbApp {
                     2 => self.start_route_pair(),
                     _ => self.start_route_tune(),
                 }
-                self.views.active.board.tracks.start_at_pointer();
+                let canvas = self.views.active.camera.painted_rect();
+                self.views.active.board.tracks.start_at_pointer(ctx, canvas);
             }
             if !self.views.active.board.editing_footprint() {
                 let remove = self.keymap.consume(ctx, keymap::BOARD_REMOVE_POURS);

@@ -1426,8 +1426,8 @@ pub(super) fn interact(
     // The tool owns this gesture, so a release beyond the click tolerance still places.
     let place = action.is_none() && (response.clicked() || response.drag_stopped_by(PointerButton::Primary));
     // The tool's key picks the start pads under the pointer.
-    let key_start = keys.start && action.is_none() && !place && state.pair.draft.is_none();
-    if !place && !key_start {
+    let key_start = keys.start.filter(|_| action.is_none() && !place && state.pair.draft.is_none()).map(|aimed| rect.center() + aimed);
+    if !place && key_start.is_none() {
         return out;
     }
     let released = ui.input(|input| {
@@ -1436,8 +1436,8 @@ pub(super) fn interact(
             _ => None,
         })
     });
-    let clicked = if key_start { response.hover_pos() } else { released.map(|(pos, _)| pos).or_else(|| response.interact_pointer_pos()) };
-    let Some(pointer) = clicked.filter(|point| pointer_over_canvas(response, *point)) else {
+    let clicked = || released.map(|(pos, _)| pos).or_else(|| response.interact_pointer_pos()).filter(|point| pointer_over_canvas(response, *point));
+    let Some(pointer) = key_start.or_else(clicked) else {
         return out;
     };
     let snap_to_grid = !released.map_or_else(|| ui.input(|input| input.modifiers.ctrl), |(_, modifiers)| modifiers.ctrl);
@@ -1445,7 +1445,7 @@ pub(super) fn interact(
     let Some(draft) = &state.pair.draft else {
         // Start on a pad of a saved pair, or explain why not. The key away from any pad only arms the tool.
         let hit = pad_at(pointer, camera, rect, view, layer_id);
-        if key_start && hit.is_none() {
+        if key_start.is_some() && hit.is_none() {
             return out;
         }
         let started = hit
