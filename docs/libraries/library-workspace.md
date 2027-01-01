@@ -31,6 +31,13 @@ model. In the schematic's Parts Catalog, choose the size you need and enter
 the resistance or capacitance. You can still choose the plain symbol if the
 package is undecided.
 
+The 0402 LED and the 2.54 mm pin headers (1x02, 1x03, 1x04, 1x06, 1x08 and
+2x03) come as complete parts in the same way. Choose **LED 0402 (1005 metric)**
+or, for example, **Pin header 1x04, 2.54 mm** to get the body along with the
+symbol and footprint. A symbol you placed earlier without a part keeps its
+footprint and stays without a body. The LED body carries no polarity mark, so
+check its direction on the silkscreen: the bar is at the cathode.
+
 Set **Type** to **3D model** to browse the individual bodies. These models use nominal
 dimensions. For enclosure clearance, check the exact part height against its
 datasheet or import the manufacturer's STEP file.
