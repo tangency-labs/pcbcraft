@@ -54,6 +54,9 @@ fn place(s: &mut Session, sheet: SheetTarget, x_nm: i64) -> u64 {
     s.project().unwrap().for_sheet(sheet).unwrap().symbols().last().unwrap().ordinal
 }
 
+/// Resolve the schematic position of a hierarchical `label` or `sheet_pin` endpoint JSON object.
+///
+/// Panics if `endpoint` does not name a `label-<id>` hierarchical label or sheet pin on `sheet`.
 fn endpoint_position(s: &Session, sheet: SheetTarget, endpoint: &Value) -> Point {
     let project = s.project().unwrap().for_sheet(sheet).unwrap();
     if let Some(id) = endpoint["label"].as_str().and_then(|v| v.strip_prefix("label-")).and_then(|n| n.parse::<u64>().ok()) {
@@ -65,6 +68,7 @@ fn endpoint_position(s: &Session, sheet: SheetTarget, endpoint: &Value) -> Point
     }
 }
 
+/// Draw a wire from `from` to `to`, inserting one orthogonal corner bend when both coordinates differ.
 fn wire_orthogonal(s: &mut Session, sheet: SheetTarget, from: Value, from_at: Point, to: Value, to_at: Point) {
     let mut bends = Vec::new();
     if from_at.x_nm != to_at.x_nm && from_at.y_nm != to_at.y_nm {
@@ -324,6 +328,9 @@ fn net_labels_and_globals_reach_pins_while_single_cut_isolates_sides() {
     assert_eq!(report.findings, before_bypass.findings);
 }
 
+/// Parallel hierarchical labels joining the same parent and child nets check the shared net once
+/// on the receiving side (`Side::Parent` for `input`, `Side::Child` for `output`), avoiding a
+/// self-conflict while still reporting a custom warning cell once per label on that side.
 #[test]
 fn parallel_labels_carry_a_single_driver_without_reporting_it_as_a_conflict() {
     for direction in ["input", "output"] {

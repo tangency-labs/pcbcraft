@@ -316,6 +316,14 @@ impl Project {
         self.build_topology(source_page, true, Some(&mut include))
     }
 
+    /// Build project connectivity with optional boundary linking and contact filtering.
+    ///
+    /// When the project needs no cross-sheet or named-net resolution, returns local wire
+    /// connectivity directly. Otherwise links each sheet pin to its child hierarchical label when
+    /// `link_boundaries` is `true`, or adds a self-link `[SheetPin, SheetPin]` when `false` so
+    /// boundary endpoints stay indexed without joining parent and child nets across the boundary,
+    /// then joins local/global named links (applying `source_page` and optional placement `filter`)
+    /// and assigns authored net names.
     fn build_topology(
         &self,
         source_page: Option<(usize, usize)>,

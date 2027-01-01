@@ -46,6 +46,7 @@ pub enum Side {
 }
 
 impl Side {
+    /// Return the lowercase side token (`"parent"` or `"child"`) used in finding keys and waiver circuits.
     fn as_str(self) -> &'static str {
         match self {
             Self::Parent => "parent",
@@ -169,6 +170,11 @@ enum EulerRanges {
 }
 
 impl EulerRanges {
+    /// Return the total count of pins with `kind_idx` across the stored half-open Euler ranges.
+    ///
+    /// Preconditions: `prefix` is a non-decreasing prefix-sum table with `kind_idx < PIN_KIND_COUNT`,
+    /// every stored interval `[lo, hi)` satisfies `lo <= hi < prefix.len()`, and the two intervals
+    /// in `EulerRanges::Two` are disjoint so pins are not double-counted.
     fn count(self, prefix: &[[usize; PIN_KIND_COUNT]], kind_idx: usize) -> usize {
         match self {
             Self::Empty => 0,
@@ -177,6 +183,9 @@ impl EulerRanges {
         }
     }
 
+    /// Return `true` when Euler position `pos` falls inside any stored half-open interval `[lo, hi)`.
+    ///
+    /// Intervals with `lo >= hi` are treated as empty and match no positions.
     fn contains(self, pos: usize) -> bool {
         match self {
             Self::Empty => false,
@@ -185,6 +194,9 @@ impl EulerRanges {
         }
     }
 
+    /// Invoke `f(lo, hi)` in order for each non-empty half-open interval (`lo < hi`).
+    ///
+    /// Empty ranges (`EulerRanges::Empty` or any interval with `lo >= hi`) are skipped.
     fn for_each(self, mut f: impl FnMut(usize, usize)) {
         match self {
             Self::Empty => {}
@@ -493,6 +505,13 @@ struct ParsedKey<'a> {
     terminal: &'a str,
 }
 
+/// Parse a `boundary_direction_conflict/<sheet-uuid>/label-<id>/<side>/component-<ordinal>/<terminal>`
+/// finding key into its structured fields for targeted waiver screening.
+///
+/// Returns `None` if the key lacks the `boundary_direction_conflict/` prefix, has fewer than six
+/// `/`-separated segments, contains an invalid sheet UUID, lacks a valid `label-<u64>` or
+/// `component-<u64>` segment, or uses a side token other than `"parent"` or `"child"`. Everything
+/// after the fifth `/` is preserved verbatim as `terminal`.
 fn parse_finding_key(key: &str) -> Option<ParsedKey<'_>> {
     let rest = key.strip_prefix(BOUNDARY_DIRECTION_CONFLICT)?.strip_prefix('/')?;
     let (sheet_str, rest) = rest.split_once('/')?;
@@ -510,10 +529,12 @@ fn parse_finding_key(key: &str) -> Option<ParsedKey<'_>> {
     Some(ParsedKey { child_sheet, label, side, part_ordinal, terminal })
 }
 
+/// Format the stable finding key for one conflicting pin on a boundary side.
 fn finding_key(pair: &BoundaryPair, side: Side, pin: NetPin<'_>) -> String {
     format!("{BOUNDARY_DIRECTION_CONFLICT}/{}/label-{}/{}/{}/{}", pair.child.sheet.id(), pair.label, side.as_str(), pin.placed.part.id(), pin.number)
 }
 
+/// Build one detailed `Finding`, falling back to the symbol origin if pin geometry is unavailable.
 fn make_finding(
     pair: &BoundaryPair,
     side: Side,
@@ -549,10 +570,27 @@ fn make_finding(
     }
 }
 
+/// Evaluate boundary directions against `table`, applying waiver screening from `screen`.
 fn screen_with(project: &Project, revision: u64, table: &ConflictTable, screen: &mut Screen<'_>) -> Report {
     screen_with_work(project, revision, table, screen).0
 }
 
+/// Evaluate all sheet boundaries against `table` under `screen`, returning the report and test
+/// work counters.
+///
+/// Returns an empty report immediately when the project has no sheet boundaries. Otherwise builds
+/// the boundary-cut graph and bridge-block Euler forest once, deduplicating logical pins per
+/// component and skipping power-symbol terminals. Non-bridge edges with both endpoints present
+/// check only the receiving side (`Side::Child` for `Direction::Output`, `Side::Parent` otherwise)
+/// so a bypassed net is not counted against its own driver.
+///
+/// Per-side conflict and error totals come from Euler prefix sums. When `screen.watches()` is true,
+/// only parsed watched keys for each `(child_sheet, label, side)` face are checked against
+/// `screen.covers`: each covered conflict decrements `side_conflicts` (and `side_errors` for
+/// `ConflictSeverity::Error`) by one and skips detail emission, while uncovered, probe-only,
+/// stale/changed, `Ok`, or out-of-range watched candidates leave the counts unchanged. Each side is
+/// then accumulated via `Report::record_side`, retaining at most `MAX_FINDINGS` lowest-ordered
+/// uncovered findings while keeping `total_findings`, `total_errors`, and `truncated` exact.
 fn screen_with_work(project: &Project, revision: u64, table: &ConflictTable, screen: &mut Screen<'_>) -> (Report, WorkCounts) {
     let mut report = Report { project: project.id(), revision, findings: Vec::new(), total_findings: 0, total_errors: 0, truncated: false };
     let mut work = WorkCounts::new();

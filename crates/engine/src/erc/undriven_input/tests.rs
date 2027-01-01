@@ -659,6 +659,9 @@ fn classification_covers_every_electrical_type_exhaustively() {
     assert_eq!(receiver_count, 1);
 }
 
+/// Verifies all 21 unordered physical driver pairs against the conflict table, checking per-rule
+/// and shared `u64` error totals, identical save/reopen results, unchanged snapshot and inspected
+/// session state across ERC runs, and stale-report and finding updates across undo/redo.
 #[test]
 fn driver_pairs_use_the_table_and_leave_the_snapshot_and_history_intact() {
     use ElectricalType::{Bidirectional, OpenCollector, OpenEmitter, Output, PowerOut, TriState};
