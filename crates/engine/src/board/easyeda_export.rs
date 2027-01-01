@@ -145,7 +145,7 @@ impl BoardView<'_> {
             .iter()
             .filter_map(|stratum| match stratum {
                 Stratum::Copper { layer, .. } => setup.layers().iter().find(|record| record.id == *layer && record.purpose == LayerPurpose::Copper),
-                Stratum::Dielectric { .. } => None,
+                Stratum::Dielectric { .. } | Stratum::ThermalDielectric { .. } | Stratum::MetalBase { .. } => None,
             })
             .map(|record| (record.id, record.name.clone()))
             .collect();

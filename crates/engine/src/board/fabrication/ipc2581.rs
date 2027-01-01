@@ -481,11 +481,15 @@ impl BoardView<'_> {
     ///
     /// # Errors
     ///
-    /// Refuses what the Gerber export refuses, a board in more than one piece, a board whose
-    /// parts no longer match the schematic, whose bill of materials would be wrong, and duplicate
-    /// references in the exported bill of materials or placements.
+    /// Returns [`CommandError::Unavailable`] for a metal-base stackup, which this export cannot
+    /// describe yet. Also refuses what the Gerber export refuses, a board in more than one piece,
+    /// a board whose parts no longer match the schematic, whose bill of materials would be wrong,
+    /// and duplicate references in the exported bill of materials or placements.
     fn ipc2581(self, variant: Option<&assembly::variants::Variant>) -> Result<Export, CommandError> {
         let project = self.project();
+        if self.setup().is_some_and(|setup| setup.has_metal_base()) {
+            return Err(CommandError::Unavailable("IPC-2581 export does not yet support a metal-base stackup.".into()));
+        }
         assembly::unsynchronized(project)?;
         // The drill layers below cross the whole board, so they cannot hold a blind or buried hole.
         self.require_through_vias("IPC-2581 export").map_err(CommandError::Unavailable)?;
@@ -859,6 +863,7 @@ impl<'a> Sheet<'a> {
             let (layer, weight) = match stratum {
                 Stratum::Copper { base_copper, .. } => (copper.next().map(|(_, name)| name), base_copper.and_then(|foil| foil.weight_milli_oz)),
                 Stratum::Dielectric { .. } => (dielectrics.next(), None),
+                Stratum::MetalBase { .. } | Stratum::ThermalDielectric { .. } => (None, None),
             };
             let (kind, facts) = stated_facts(setup, stratum);
             let Some(layer) = layer.filter(|_| !facts.is_empty() || weight.is_some()) else {
@@ -934,6 +939,7 @@ impl<'a> Sheet<'a> {
                     };
                     stack.push((name, function, "INTERNAL"));
                 }
+                Stratum::MetalBase { .. } | Stratum::ThermalDielectric { .. } => continue,
             }
         }
         stack.extend(face(false));
@@ -974,6 +980,7 @@ impl<'a> Sheet<'a> {
             let layer = match stratum {
                 Stratum::Copper { .. } => copper.next().map(|(_, name)| name),
                 Stratum::Dielectric { .. } => dielectrics.next(),
+                Stratum::MetalBase { .. } | Stratum::ThermalDielectric { .. } => None,
             };
             let Some(layer) = layer else { continue };
             let tolerance = length(tolerance_nm(stratum).unwrap_or(0));
@@ -1241,6 +1248,7 @@ fn stated_facts(setup: &BoardSetup, stratum: &Stratum) -> (&'static str, Vec<Str
             return ("INSTRUCTION", foil.into_iter().chain(weight).chain(least).collect());
         }
         Stratum::Dielectric { material, construction, .. } => (construction, material.clone()),
+        Stratum::MetalBase { .. } | Stratum::ThermalDielectric { .. } => return ("INSTRUCTION", Vec::new()),
     };
     let named = |wanted: &Option<MaterialRef>| {
         let known = setup.materials().iter().find(|known| Some(known.reference()) == *wanted)?;
@@ -1299,7 +1307,10 @@ fn characterized_materials(setup: &BoardSetup) -> Vec<&Material> {
 /// The stated tolerance on a stratum's thickness.
 fn tolerance_nm(stratum: &Stratum) -> Option<i64> {
     match stratum {
-        Stratum::Copper { thickness_tolerance_nm, .. } | Stratum::Dielectric { thickness_tolerance_nm, .. } => *thickness_tolerance_nm,
+        Stratum::Copper { thickness_tolerance_nm, .. }
+        | Stratum::Dielectric { thickness_tolerance_nm, .. }
+        | Stratum::MetalBase { thickness_tolerance_nm, .. }
+        | Stratum::ThermalDielectric { thickness_tolerance_nm, .. } => *thickness_tolerance_nm,
     }
 }
 

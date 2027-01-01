@@ -14589,6 +14589,109 @@
                             "id"
                           ],
                           "type": "object"
+                        },
+                        {
+                          "additionalProperties": false,
+                          "properties": {
+                            "id": {
+                              "format": "uuid",
+                              "type": "string"
+                            },
+                            "kind": {
+                              "const": "thermal_dielectric"
+                            },
+                            "material": {
+                              "additionalProperties": false,
+                              "properties": {
+                                "id": {
+                                  "format": "uuid",
+                                  "type": "string"
+                                },
+                                "revision": {
+                                  "maximum": 4294967295,
+                                  "minimum": 1,
+                                  "type": "integer"
+                                }
+                              },
+                              "required": [
+                                "id",
+                                "revision"
+                              ],
+                              "type": "object"
+                            },
+                            "thickness_nm": {
+                              "maximum": 100000000,
+                              "minimum": 1,
+                              "type": "integer"
+                            },
+                            "thickness_tolerance_nm": {
+                              "maximum": 100000000,
+                              "minimum": 0,
+                              "type": "integer"
+                            }
+                          },
+                          "required": [
+                            "kind",
+                            "id",
+                            "material",
+                            "thickness_nm"
+                          ],
+                          "type": "object"
+                        },
+                        {
+                          "additionalProperties": false,
+                          "properties": {
+                            "id": {
+                              "format": "uuid",
+                              "type": "string"
+                            },
+                            "kind": {
+                              "const": "metal_base"
+                            },
+                            "material": {
+                              "additionalProperties": false,
+                              "properties": {
+                                "id": {
+                                  "format": "uuid",
+                                  "type": "string"
+                                },
+                                "revision": {
+                                  "maximum": 4294967295,
+                                  "minimum": 1,
+                                  "type": "integer"
+                                }
+                              },
+                              "required": [
+                                "id",
+                                "revision"
+                              ],
+                              "type": "object"
+                            },
+                            "metal": {
+                              "enum": [
+                                "aluminium",
+                                "copper"
+                              ]
+                            },
+                            "thickness_nm": {
+                              "maximum": 100000000,
+                              "minimum": 1,
+                              "type": "integer"
+                            },
+                            "thickness_tolerance_nm": {
+                              "maximum": 100000000,
+                              "minimum": 0,
+                              "type": "integer"
+                            }
+                          },
+                          "required": [
+                            "kind",
+                            "id",
+                            "metal",
+                            "material",
+                            "thickness_nm"
+                          ],
+                          "type": "object"
                         }
                       ]
                     },
@@ -17852,10 +17955,18 @@
             "type": "string"
           },
           "copper_layers": {
-            "maximum": 64,
-            "minimum": 2,
-            "multipleOf": 2,
-            "type": "integer"
+            "oneOf": [
+              {
+                "const": 1,
+                "type": "integer"
+              },
+              {
+                "maximum": 64,
+                "minimum": 2,
+                "multipleOf": 2,
+                "type": "integer"
+              }
+            ]
           },
           "expected_revision": {
             "minimum": 0,
@@ -18822,6 +18933,109 @@
                           "required": [
                             "kind",
                             "id"
+                          ],
+                          "type": "object"
+                        },
+                        {
+                          "additionalProperties": false,
+                          "properties": {
+                            "id": {
+                              "format": "uuid",
+                              "type": "string"
+                            },
+                            "kind": {
+                              "const": "thermal_dielectric"
+                            },
+                            "material": {
+                              "additionalProperties": false,
+                              "properties": {
+                                "id": {
+                                  "format": "uuid",
+                                  "type": "string"
+                                },
+                                "revision": {
+                                  "maximum": 4294967295,
+                                  "minimum": 1,
+                                  "type": "integer"
+                                }
+                              },
+                              "required": [
+                                "id",
+                                "revision"
+                              ],
+                              "type": "object"
+                            },
+                            "thickness_nm": {
+                              "maximum": 100000000,
+                              "minimum": 1,
+                              "type": "integer"
+                            },
+                            "thickness_tolerance_nm": {
+                              "maximum": 100000000,
+                              "minimum": 0,
+                              "type": "integer"
+                            }
+                          },
+                          "required": [
+                            "kind",
+                            "id",
+                            "material",
+                            "thickness_nm"
+                          ],
+                          "type": "object"
+                        },
+                        {
+                          "additionalProperties": false,
+                          "properties": {
+                            "id": {
+                              "format": "uuid",
+                              "type": "string"
+                            },
+                            "kind": {
+                              "const": "metal_base"
+                            },
+                            "material": {
+                              "additionalProperties": false,
+                              "properties": {
+                                "id": {
+                                  "format": "uuid",
+                                  "type": "string"
+                                },
+                                "revision": {
+                                  "maximum": 4294967295,
+                                  "minimum": 1,
+                                  "type": "integer"
+                                }
+                              },
+                              "required": [
+                                "id",
+                                "revision"
+                              ],
+                              "type": "object"
+                            },
+                            "metal": {
+                              "enum": [
+                                "aluminium",
+                                "copper"
+                              ]
+                            },
+                            "thickness_nm": {
+                              "maximum": 100000000,
+                              "minimum": 1,
+                              "type": "integer"
+                            },
+                            "thickness_tolerance_nm": {
+                              "maximum": 100000000,
+                              "minimum": 0,
+                              "type": "integer"
+                            }
+                          },
+                          "required": [
+                            "kind",
+                            "id",
+                            "metal",
+                            "material",
+                            "thickness_nm"
                           ],
                           "type": "object"
                         }
@@ -21899,6 +22113,109 @@
                           "required": [
                             "kind",
                             "id"
+                          ],
+                          "type": "object"
+                        },
+                        {
+                          "additionalProperties": false,
+                          "properties": {
+                            "id": {
+                              "format": "uuid",
+                              "type": "string"
+                            },
+                            "kind": {
+                              "const": "thermal_dielectric"
+                            },
+                            "material": {
+                              "additionalProperties": false,
+                              "properties": {
+                                "id": {
+                                  "format": "uuid",
+                                  "type": "string"
+                                },
+                                "revision": {
+                                  "maximum": 4294967295,
+                                  "minimum": 1,
+                                  "type": "integer"
+                                }
+                              },
+                              "required": [
+                                "id",
+                                "revision"
+                              ],
+                              "type": "object"
+                            },
+                            "thickness_nm": {
+                              "maximum": 100000000,
+                              "minimum": 1,
+                              "type": "integer"
+                            },
+                            "thickness_tolerance_nm": {
+                              "maximum": 100000000,
+                              "minimum": 0,
+                              "type": "integer"
+                            }
+                          },
+                          "required": [
+                            "kind",
+                            "id",
+                            "material",
+                            "thickness_nm"
+                          ],
+                          "type": "object"
+                        },
+                        {
+                          "additionalProperties": false,
+                          "properties": {
+                            "id": {
+                              "format": "uuid",
+                              "type": "string"
+                            },
+                            "kind": {
+                              "const": "metal_base"
+                            },
+                            "material": {
+                              "additionalProperties": false,
+                              "properties": {
+                                "id": {
+                                  "format": "uuid",
+                                  "type": "string"
+                                },
+                                "revision": {
+                                  "maximum": 4294967295,
+                                  "minimum": 1,
+                                  "type": "integer"
+                                }
+                              },
+                              "required": [
+                                "id",
+                                "revision"
+                              ],
+                              "type": "object"
+                            },
+                            "metal": {
+                              "enum": [
+                                "aluminium",
+                                "copper"
+                              ]
+                            },
+                            "thickness_nm": {
+                              "maximum": 100000000,
+                              "minimum": 1,
+                              "type": "integer"
+                            },
+                            "thickness_tolerance_nm": {
+                              "maximum": 100000000,
+                              "minimum": 0,
+                              "type": "integer"
+                            }
+                          },
+                          "required": [
+                            "kind",
+                            "id",
+                            "metal",
+                            "material",
+                            "thickness_nm"
                           ],
                           "type": "object"
                         }
@@ -31543,6 +31860,109 @@
                           "required": [
                             "kind",
                             "id"
+                          ],
+                          "type": "object"
+                        },
+                        {
+                          "additionalProperties": false,
+                          "properties": {
+                            "id": {
+                              "format": "uuid",
+                              "type": "string"
+                            },
+                            "kind": {
+                              "const": "thermal_dielectric"
+                            },
+                            "material": {
+                              "additionalProperties": false,
+                              "properties": {
+                                "id": {
+                                  "format": "uuid",
+                                  "type": "string"
+                                },
+                                "revision": {
+                                  "maximum": 4294967295,
+                                  "minimum": 1,
+                                  "type": "integer"
+                                }
+                              },
+                              "required": [
+                                "id",
+                                "revision"
+                              ],
+                              "type": "object"
+                            },
+                            "thickness_nm": {
+                              "maximum": 100000000,
+                              "minimum": 1,
+                              "type": "integer"
+                            },
+                            "thickness_tolerance_nm": {
+                              "maximum": 100000000,
+                              "minimum": 0,
+                              "type": "integer"
+                            }
+                          },
+                          "required": [
+                            "kind",
+                            "id",
+                            "material",
+                            "thickness_nm"
+                          ],
+                          "type": "object"
+                        },
+                        {
+                          "additionalProperties": false,
+                          "properties": {
+                            "id": {
+                              "format": "uuid",
+                              "type": "string"
+                            },
+                            "kind": {
+                              "const": "metal_base"
+                            },
+                            "material": {
+                              "additionalProperties": false,
+                              "properties": {
+                                "id": {
+                                  "format": "uuid",
+                                  "type": "string"
+                                },
+                                "revision": {
+                                  "maximum": 4294967295,
+                                  "minimum": 1,
+                                  "type": "integer"
+                                }
+                              },
+                              "required": [
+                                "id",
+                                "revision"
+                              ],
+                              "type": "object"
+                            },
+                            "metal": {
+                              "enum": [
+                                "aluminium",
+                                "copper"
+                              ]
+                            },
+                            "thickness_nm": {
+                              "maximum": 100000000,
+                              "minimum": 1,
+                              "type": "integer"
+                            },
+                            "thickness_tolerance_nm": {
+                              "maximum": 100000000,
+                              "minimum": 0,
+                              "type": "integer"
+                            }
+                          },
+                          "required": [
+                            "kind",
+                            "id",
+                            "metal",
+                            "material",
+                            "thickness_nm"
                           ],
                           "type": "object"
                         }

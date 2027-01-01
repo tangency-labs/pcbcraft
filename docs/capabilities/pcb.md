@@ -502,8 +502,12 @@
   page or through `pcb.set_board_setup` (board format 59 or later, setup profile 6).
 - Sourced thermal conductivity, thermal expansion, dielectric strength and CTI material reports with
   read-only technical details and at least board format 25/setup profile 3 persistence.
-- Validated layer catalog and uniform rigid stackup, custom materials, sourced Tg/Dk/Df reports,
+- Validated layer catalog and rigid stackup, custom materials, sourced Tg/Dk/Df reports,
   core/prepreg plies, undo and offline persistence through headless commands.
+- [Single-copper metal-base stacks](../pcb/board-materials.md#single-copper-metal-base) with a
+  pinned thermal insulator and aluminium or copper substrate. Board Setup and its shared commands
+  can edit, save and reopen the stack. Fabrication emits front artwork and the outline; metal-base
+  drilling and core isolation are not supported.
 - System clipboard copy/cut/paste and duplicate across panes/windows/instances for mixed footprints,
   outlines, tracks and vias, excluding selections with active footprint locks, explicit
   schematic/layer choices, cut relocation, rotation and atomic undo.

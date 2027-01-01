@@ -980,6 +980,42 @@ fn working_documents_preserves_lock_bytes_after_refused_delete() {
     assert_eq!(encode_documents(decode_documents(&rewritten).unwrap()).unwrap(), rewritten);
 }
 
+/// Both desktop formats reopen a saved metal-base board without a pending upgrade. An
+/// unrelated schematic edit must keep the actual source board bytes, not re-encode them.
+#[test]
+fn metal_base_reopens_current_and_preserves_board_bytes_on_schematic_save() {
+    let dir = tempfile::tempdir().unwrap();
+    let snapshot = crate::project_files::metal_base_test_snapshot();
+    let board_path = snapshot.board_document_path().unwrap();
+    let mut original = encode_documents(snapshot).unwrap();
+    assert_eq!(serde_json::from_slice::<serde_json::Value>(&original[&board_path]).unwrap()["format"], "pcbcraft-board/103");
+    original.get_mut(&board_path).unwrap().extend_from_slice(b"\n \t");
+    let root = dir.path().join("metal-base");
+    let archive = dir.path().join("metal-base.pc");
+    folder::save(&root, None, &original, &mut |_| Ok(())).unwrap();
+    fs::write(&archive, encode_packed_documents(original.clone()).unwrap()).unwrap();
+
+    for target in [&root, &archive] {
+        let reopened = load(target).unwrap();
+        assert!(!reopened.target.needs_upgrade(), "current metal-base project at {target:?}");
+        assert_eq!(reopened.target.documents().unwrap()[&board_path], original[&board_path]);
+        let snapshot = reopened.snapshot.clone();
+        save_target(snapshot.clone(), Some(&snapshot), reopened.target, &mut |_| panic!("unchanged Save must not stage")).unwrap();
+
+        let reopened = load(target).unwrap();
+        let previous = reopened.snapshot;
+        let mut session = Session::default();
+        session.open_snapshot(previous.clone());
+        apply(&mut session, pcbcraft_engine::sheets::CREATE_SHEET, json!({"name":"Another sheet"}));
+        save_target(session.snapshot().unwrap(), Some(&previous), reopened.target, &mut |_| Ok(())).unwrap();
+
+        let saved = load(target).unwrap();
+        assert!(!saved.target.needs_upgrade());
+        assert_eq!(saved.snapshot.sheets().count(), previous.sheets().count() + 1);
+        assert_eq!(saved.target.documents().unwrap()[&board_path], original[&board_path]);
+    }
+}
+
 /// An authored zone hole selects a current non-default board format. No-op native Save keeps
 /// the original archive; neither folder nor archive Save rewrites the board for a sheet edit.
 #[test]

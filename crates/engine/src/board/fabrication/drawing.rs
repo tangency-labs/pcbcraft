@@ -10,7 +10,7 @@ use crate::{
     board::{
         drawing::Drawing,
         materials::{Construction, MaterialRef, PrepregPly},
-        setup::{BoardSetup, Side, Stratum, ThicknessBasis},
+        setup::{BaseMetal, BoardSetup, Side, Stratum, ThicknessBasis},
         view::BoardView,
     },
     library_graphics::Fill,
@@ -296,8 +296,8 @@ fn drill_table(tools: &[Tool]) -> Table {
 }
 
 /// The name of an embedded material.
-fn material_name(setup: &BoardSetup, reference: &Option<MaterialRef>) -> Option<String> {
-    let reference = reference.as_ref()?;
+fn material_name(setup: &BoardSetup, reference: Option<&MaterialRef>) -> Option<String> {
+    let reference = reference?;
     setup.materials().iter().find(|material| material.reference() == *reference).map(|material| material.name.clone())
 }
 
@@ -311,10 +311,10 @@ fn dielectric(setup: &BoardSetup, construction: Option<&Construction>, label: Op
     match construction {
         None => words([label.cloned(), None]),
         Some(Construction::Core { material, glass_construction }) => {
-            format!("Core: {}", words([material_name(setup, material).or_else(|| label.cloned()), glass_construction.clone()]))
+            format!("Core: {}", words([material_name(setup, material.as_ref()).or_else(|| label.cloned()), glass_construction.clone()]))
         }
         Some(Construction::Prepreg { plies }) => {
-            let ply = |ply: &PrepregPly| words([material_name(setup, &ply.material).or_else(|| label.cloned()), ply.glass_style.clone()]);
+            let ply = |ply: &PrepregPly| words([material_name(setup, ply.material.as_ref()).or_else(|| label.cloned()), ply.glass_style.clone()]);
             let plies: Vec<_> = plies.iter().map(ply).collect();
             let groups: Vec<_> = plies
                 .chunk_by(|a, b| a == b)
@@ -369,9 +369,25 @@ fn stackup_table(setup: Option<&BoardSetup>) -> Table {
                     stated(*thickness_nm).into(),
                     tolerance(*thickness_tolerance_nm).into(),
                 ],
+                Stratum::ThermalDielectric { material, thickness_nm, thickness_tolerance_nm, .. }
+                | Stratum::MetalBase { material, thickness_nm, thickness_tolerance_nm, .. } => {
+                    let name = match stratum {
+                        Stratum::MetalBase { metal: BaseMetal::Aluminium, .. } => "Aluminium base",
+                        Stratum::MetalBase { metal: BaseMetal::Copper, .. } => "Copper base",
+                        _ => "Thermal dielectric",
+                    };
+                    vec![
+                        name.into(),
+                        material_name(setup, Some(material)).unwrap_or_else(|| UNKNOWN.to_owned()).into(),
+                        stated(Some(*thickness_nm)).into(),
+                        tolerance(*thickness_tolerance_nm).into(),
+                    ]
+                }
             });
         }
-        rows.push(mask(Side::Back, "Bottom solder mask"));
+        if !setup.has_metal_base() || setup.solder_mask(Side::Back).is_some() {
+            rows.push(mask(Side::Back, "Bottom solder mask"));
+        }
     } else {
         rows.push(vec![UNKNOWN.into(), "".into(), "".into(), "".into()]);
     }

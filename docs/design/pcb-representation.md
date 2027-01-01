@@ -128,14 +128,15 @@ Represent the stackup as an ordered construction of copper and dielectric
 strata. Copper strata reference layer IDs. Dielectric strata have their own IDs,
 optional material information and thickness. Structured material reports and
 core/prepreg construction now accompany the legacy descriptive material label.
-A stackup profile has a stable ID;
-the first board has one uniform rigid profile. Region assignments and additional
-profiles are a later extension for flex/rigid-flex, not an inferred capability
-of the initial model.
+A board has one stackup profile with a stable ID. A rigid stack alternates
+copper and dielectric; the [single-copper metal-base variant](../pcb/board-materials.md#single-copper-metal-base)
+adds a distinct thermal insulator and structural substrate after front copper.
+The substrate does not identify a routable layer. Region assignments and
+additional profiles remain a later extension for flex/rigid-flex.
 
 Thickness is an exact integer length when specified. An unspecified value stays
 unknown rather than becoming zero or an invented material property. The sum of
-known copper and dielectric thicknesses is the laminate thickness only when all
+all stratum thicknesses is the laminate thickness only when all
 its constituents are known. The stackup's separate [finished board thickness,
 tolerance and declared minimum](../pcb/board-materials.md#copper-strata-and-board-thickness)
 are declarations, not inferred from or checked against that sum. Surface-coating

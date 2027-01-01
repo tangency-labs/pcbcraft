@@ -1417,7 +1417,7 @@ impl ParamKind {
             Self::NetTarget => {
                 json!({"oneOf":[Self::Terminal.schema(),hierarchy_endpoint_schema("net_label"),hierarchy_endpoint_schema("label"),hierarchy_endpoint_schema("sheet_pin"),nets::anchor_schema()]})
             }
-            Self::CopperLayers => json!({"type":"integer", "minimum":2,"maximum":64,"multipleOf":2}),
+            Self::CopperLayers => json!({"oneOf":[{"type":"integer","const":1},{"type":"integer","minimum":2,"maximum":64,"multipleOf":2}]}),
             Self::AutoHeal | Self::ConnectPins => json!({"type":"boolean","default":true}),
             Self::Disconnect | Self::KeepConnected | Self::KeepWires | Self::StrictErc => json!({"type":"boolean","default":false}),
             Self::Junctions => json!({"type":"array","maxItems":2,"uniqueItems":true,"items":Self::JunctionId.schema()}),
@@ -2740,7 +2740,7 @@ impl ParamKind {
                 Ok(())
             }
             Self::BoardSetup | Self::ReferenceIntent | Self::SilkscreenSettings if value.is_object() => Ok(()),
-            Self::CopperLayers if value.as_u64().is_some_and(|n| (2..=64).contains(&n) && n.is_multiple_of(2)) => Ok(()),
+            Self::CopperLayers if value.as_u64().is_some_and(|n| n == 1 || ((2..=64).contains(&n) && n.is_multiple_of(2))) => Ok(()),
             Self::AutoHeal | Self::ConnectPins | Self::Disconnect | Self::KeepConnected | Self::KeepWires | Self::StrictErc if value.is_boolean() => {
                 Ok(())
             }
@@ -2883,7 +2883,7 @@ impl ParamKind {
             Self::NetId => Err("must identify a persistent net by UUID"),
             Self::NetTarget => Err("must identify a terminal, net label or hierarchical port"),
             Self::BoardSetup | Self::ReferenceIntent | Self::SilkscreenSettings => Err("must contain a settings object"),
-            Self::CopperLayers => Err("must select an even copper-layer count from 2 through 64"),
+            Self::CopperLayers => Err("must select 1 (with a metal-base setup) or an even copper-layer count from 2 through 64"),
             Self::AutoHeal | Self::ConnectPins | Self::Disconnect | Self::KeepConnected | Self::KeepWires | Self::StrictErc => {
                 Err("must be a boolean")
             }
@@ -5429,10 +5429,15 @@ const CATALOG: &[Command] = &[
     Command {
         id: INITIALIZE_BOARD_SETUP,
         title: "Initialize Board Setup",
-        summary: "Create stable layers and a rigid stackup. Existing placements require explicit binding resolution; thickness and materials remain unspecified. Undoable.",
+        summary: "Create stable layers and a rigid stackup, or install a supplied rigid or metal-base setup. Existing placements require explicit binding resolution; default rigid thickness and materials remain unspecified. Undoable.",
         params: &[
             BOARD,
-            Param { required: true, name: "copper_layers", summary: "Even copper-layer count from 2 through 64", kind: ParamKind::CopperLayers },
+            Param {
+                required: true,
+                name: "copper_layers",
+                summary: "1 (with a metal-base setup) or an even copper-layer count from 2 through 64",
+                kind: ParamKind::CopperLayers,
+            },
             Param {
                 required: false,
                 name: "resolve_existing_footprints",
@@ -14779,6 +14784,9 @@ impl Session {
         }
         if !defer_net_reconciliation {
             phase_timing::timed("reconcile", || reconcile(&mut project, source))?;
+        }
+        if source.is_none_or(|previous| !Arc::ptr_eq(&previous.board, &project.board)) {
+            project.board.validate_placement_surfaces().map_err(CommandError::InvalidParams)?;
         }
         Ok((project, highest))
     }

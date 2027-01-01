@@ -593,6 +593,11 @@ impl StackupFacts {
                         facts.stratum_layers.push(None);
                         facts.strata.push(*thickness_nm);
                     }
+                    crate::board::setup::Stratum::ThermalDielectric { thickness_nm, .. }
+                    | crate::board::setup::Stratum::MetalBase { thickness_nm, .. } => {
+                        facts.stratum_layers.push(None);
+                        facts.strata.push(Some(*thickness_nm));
+                    }
                 }
             }
         }

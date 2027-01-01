@@ -400,7 +400,9 @@ consistent and never joining different nets. The result's `fence` object reports
 `fence.net` is the shielding net UUID, or `null` if the target is an unregistered derived
 anchor and the request only previews or places no vias. Preview checks the same document
 size limit as apply. Applying the preview at the same revision uses the same coordinates.
-Boards with teardrops or unfilled zones return `unavailable`.
+A board with fewer than two copper layers returns `invalid_params`, for a preview as well,
+before checking teardrops or zone fill. Otherwise, boards with teardrops or unfilled zones
+return `unavailable`.
 
 `pcb.stitch_zones` takes `board`, `expected_revision`, `zones` (two or more zone
 UUIDs of one active net on at least two copper layers), `pitch_nm` (larger than the

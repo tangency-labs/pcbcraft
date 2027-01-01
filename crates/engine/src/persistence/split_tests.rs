@@ -1,4 +1,5 @@
 //! Acceptance tests for split-document ownership, migration and portable packaging.
+use super::documents::METAL_BASE_BOARD_FORMAT;
 use super::*;
 use crate::{DELETE_SYMBOL, DELETE_WIRE, DRAW_WIRE, MOVE_SYMBOL, PLACE_FOOTPRINT, PLACE_SYMBOL, ROTATE_SYMBOL, SET_SYMBOL_FIELDS, Session};
 use serde_json::{Value, json};
@@ -1570,7 +1571,7 @@ fn newer_document_formats_are_refused_as_newer() {
     let newest = |path: &str| match path {
         ENTRY_POINT => VARIANT_MODEL_STORAGE_PROJECT_FORMAT,
         path if path.ends_with("/instances.json") => CURRENT_INSTANCES_FORMAT,
-        path if path.ends_with("/board.json") => super::documents::REMOVAL_LIMIT_BOARD_FORMAT,
+        path if path.ends_with("/board.json") => METAL_BASE_BOARD_FORMAT,
         path if path.starts_with("sheets/") => super::documents::DRAWING_LOCK_SHEET_FORMAT,
         path if path.starts_with("library/symbols/") => crate::library::SYMBOL_FORMAT_V13,
         path if path.starts_with("library/footprints/") => *crate::board::definition::FORMATS.last().unwrap(),
@@ -1603,10 +1604,10 @@ fn newer_document_formats_are_refused_as_newer() {
     let board = board_path(&saved);
     let mut extended = saved.clone();
     edit(&mut extended, &board, |value| {
-        value["format"] = json!("pcbcraft-board/103");
+        value["format"] = json!("pcbcraft-board/104");
         value["field_from_the_future"] = json!(true);
     });
-    assert_eq!(decode_documents(&extended).unwrap_err(), newer(&board, "pcbcraft-board/103", super::documents::REMOVAL_LIMIT_BOARD_FORMAT));
+    assert_eq!(decode_documents(&extended).unwrap_err(), newer(&board, "pcbcraft-board/104", METAL_BASE_BOARD_FORMAT));
 
     // Retired or skipped older numbers keep their own refusal.
     let mut skipped = saved.clone();

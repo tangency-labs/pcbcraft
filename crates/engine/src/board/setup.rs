@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use super::{
-    materials::{self, Construction, Material},
+    materials::{self, Construction, Material, MaterialRef},
     reference_intent::{ReferenceBinding, ReferenceIntent},
     silkscreen::Settings,
 };
@@ -158,6 +158,23 @@ pub enum Stratum {
         #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
         thickness_nm: Option<i64>,
     },
+    /// Finished insulation separating the conductor from the metal substrate.
+    ThermalDielectric {
+        id: Uuid,
+        material: MaterialRef,
+        thickness_nm: i64,
+        #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+        thickness_tolerance_nm: Option<i64>,
+    },
+    /// The final substrate is structural metal, not a routed copper layer.
+    MetalBase {
+        id: Uuid,
+        metal: BaseMetal,
+        material: MaterialRef,
+        thickness_nm: i64,
+        #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+        thickness_tolerance_nm: Option<i64>,
+    },
 }
 
 impl Stratum {
@@ -165,6 +182,7 @@ impl Stratum {
     pub fn thickness_nm(&self) -> Option<i64> {
         match self {
             Self::Copper { thickness_nm, .. } | Self::Dielectric { thickness_nm, .. } => *thickness_nm,
+            Self::ThermalDielectric { thickness_nm, .. } | Self::MetalBase { thickness_nm, .. } => Some(*thickness_nm),
         }
     }
 
@@ -177,19 +195,29 @@ impl Stratum {
             Self::Dielectric { material, construction, thickness_tolerance_nm, thickness_nm, .. } => {
                 material.is_some() || construction.is_some() || thickness_tolerance_nm.is_some() || thickness_nm.is_some()
             }
+            Self::ThermalDielectric { .. } | Self::MetalBase { .. } => true,
         }
     }
 
     /// Compare only physical membership and order, excluding editable thickness/material data.
-    fn identity(&self) -> (bool, Uuid) {
-        match self {
-            Self::Copper { layer, .. } => (true, *layer),
-            Self::Dielectric { id, .. } => (false, *id),
-        }
+    fn identity(&self) -> (std::mem::Discriminant<Self>, Uuid) {
+        let id = match self {
+            Self::Copper { layer, .. } => *layer,
+            Self::Dielectric { id, .. } | Self::ThermalDielectric { id, .. } | Self::MetalBase { id, .. } => *id,
+        };
+        (std::mem::discriminant(self), id)
     }
 }
 
-/// One rigid stackup profile, ordered from front to back. Surface coatings are not strata: the
+/// The substrate metal is explicit, not inferred from the material name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BaseMetal {
+    Aluminium,
+    Copper,
+}
+
+/// One stackup profile, ordered from front to back. Surface coatings are not strata: the
 /// optional front and back solder mask entries sit outside the alternating copper/dielectric list.
 /// The finished board thickness is declared separately from the strata: it covers plating,
 /// coatings and fabrication variation, so it is never derived from the laminate sum.
@@ -231,6 +259,11 @@ impl Stackup {
             front_solder_mask: None,
             back_solder_mask: None,
         }
+    }
+
+    /// Check for authored metal-base strata; validation then requires the complete construction.
+    fn contains_metal_base_strata(&self) -> bool {
+        self.strata.iter().any(|stratum| matches!(stratum, Stratum::ThermalDielectric { .. } | Stratum::MetalBase { .. }))
     }
 
     /// Retain declarations and named groups around new strata, dropping only removed layer IDs.
@@ -304,7 +337,12 @@ impl TryFrom<SetupRecords> for BoardSetup {
             return Err(format!("board setup requires 2 to {MAX_LAYERS} layers"));
         }
         let count = records.stackup.strata.len();
-        if !(3..=2 * MAX_COPPER - 1).contains(&count) || count % 2 != 1 {
+        let metal_base = records.stackup.contains_metal_base_strata();
+        if metal_base {
+            if !matches!(records.stackup.strata.as_slice(), [Stratum::Copper { .. }, Stratum::ThermalDielectric { .. }, Stratum::MetalBase { .. }]) {
+                return Err("metal-base stackup requires one front copper, one thermal dielectric and one final metal base".to_owned());
+            }
+        } else if !(3..=2 * MAX_COPPER - 1).contains(&count) || count % 2 != 1 {
             return Err("rigid stackup requires alternating copper and dielectric strata, starting and ending with copper".to_owned());
         }
         let mut ids = BTreeSet::new();
@@ -397,6 +435,18 @@ impl TryFrom<SetupRecords> for BoardSetup {
                         }
                     }
                 }
+                Stratum::ThermalDielectric { id, material, thickness_nm, thickness_tolerance_nm }
+                | Stratum::MetalBase { id, material, thickness_nm, thickness_tolerance_nm, .. }
+                    if metal_base =>
+                {
+                    unique_id(&mut ids, *id)?;
+                    if !material_keys.contains(material) {
+                        return Err("metal-base and thermal dielectric strata require an existing pinned material revision".to_owned());
+                    }
+                    if !symmetric_tolerance(*thickness_tolerance_nm, Some(*thickness_nm)) {
+                        return Err("metal-base and thermal dielectric tolerances must keep thickness positive and at most 100 mm".to_owned());
+                    }
+                }
                 _ => return Err("rigid stackup must alternate copper and dielectric strata".to_owned()),
             }
         }
@@ -469,6 +519,13 @@ impl BoardSetup {
     /// deliberately before reduction. The declared board thickness and solder mask entries are kept.
     /// Adoption validates drawings.
     pub fn with_copper_count(&self, count: u64) -> Result<Self, CommandError> {
+        if self.has_metal_base() {
+            return if count == 1 {
+                Ok(self.clone())
+            } else {
+                Err(CommandError::InvalidParams("replace the complete construction to change a metal-base copper-layer count".into()))
+            };
+        }
         let mut preset = Self::preset(count)?;
         let old: Vec<_> = self.stackup.strata.iter().step_by(2).cloned().collect();
         if old.len() == count as usize {
@@ -572,6 +629,16 @@ impl BoardSetup {
         &self.materials
     }
 
+    /// Whether this construction has one front copper layer and a non-routing metal substrate.
+    pub fn has_metal_base(&self) -> bool {
+        self.stackup.contains_metal_base_strata()
+    }
+
+    /// Number of actual copper layers; dielectric and metal substrate strata are not copper.
+    pub fn copper_layer_count(&self) -> u64 {
+        self.stackup.strata.iter().filter(|stratum| matches!(stratum, Stratum::Copper { .. })).count() as u64
+    }
+
     /// Whether this setup includes thermal conductivity, thermal expansion, dielectric
     /// strength or tracking reports on a material.
     pub(crate) fn requires_report_format(&self) -> bool {
@@ -630,7 +697,7 @@ impl BoardSetup {
     pub fn copper_stack(&self) -> impl Iterator<Item = CopperFacts> + '_ {
         self.stackup.strata.iter().filter_map(|stratum| match stratum {
             Stratum::Copper { layer, .. } => self.copper(*layer),
-            Stratum::Dielectric { .. } => None,
+            _ => None,
         })
     }
 
@@ -649,12 +716,12 @@ impl BoardSetup {
         &self.layers
     }
 
-    /// The current uniform rigid construction, with physical order retained.
+    /// The current physical construction, with stratum order retained.
     pub fn stackup(&self) -> &Stackup {
         &self.stackup
     }
 
-    /// Sum copper and dielectric thickness only when all constituents are specified.
+    /// Sum all physical strata only when every thickness is specified.
     /// This is laminate thickness, not a finished-board or manufacturing guarantee.
     pub fn laminate_thickness_nm(&self) -> Option<i64> {
         self.stackup.strata.iter().map(Stratum::thickness_nm).sum()
@@ -755,6 +822,16 @@ impl BoardSetup {
             "role":{"type":"string", "enum":["signal","plane","mixed"]}, "base_copper":base_copper,
             "thickness_tolerance_nm":stack_tolerance, "thickness_basis":{"type":"string", "enum":["nominal","minimum"]}
         }});
+        let mut thermal = json!({"type":"object", "additionalProperties":false, "required":["kind","id","material","thickness_nm"], "properties":{
+            "kind":{"const":"thermal_dielectric"}, "id":id, "material":materials::schema::reference(),
+            "thickness_nm":thickness, "thickness_tolerance_nm":tolerance
+        }});
+        let mut metal = thermal.clone();
+        metal["required"] = json!(["kind", "id", "metal", "material", "thickness_nm"]);
+        metal["properties"]["kind"] = json!({"const":"metal_base"});
+        metal["properties"]["metal"] = json!({"enum":["aluminium","copper"]});
+        // The union lists the accepted stratum kinds; stackup positional order is checked at runtime.
+        thermal["description"] = json!("The insulating stratum between the front copper and metal base.");
         json!({"type":"object", "additionalProperties":false, "required":["layers","stackup"], "properties": {
             "materials":materials::schema::catalog(),
             "layers":{"type":"array", "minItems":2, "maxItems":MAX_LAYERS, "items":{
@@ -773,7 +850,7 @@ impl BoardSetup {
                         "kind":{"const":"dielectric"}, "id":id, "material":name, "thickness_nm":thickness,
                         "construction":materials::schema::construction(),
                         "thickness_tolerance_nm":tolerance
-                    }}
+                    }}, thermal, metal
                 ]}}
             }}
         }})
@@ -840,7 +917,7 @@ impl Session {
         let count = params["copper_layers"].as_u64().unwrap_or_default();
         let setup = if let Some(value) = params.get("setup") {
             let setup: BoardSetup = serde_json::from_value(value.clone()).map_err(|e| CommandError::InvalidParams(e.to_string()))?;
-            if setup.stackup.strata.len().div_ceil(2) as u64 != count {
+            if setup.copper_layer_count() != count {
                 return Err(CommandError::InvalidParams("setup must match the requested copper-layer count".into()));
             }
             setup
@@ -950,6 +1027,7 @@ impl Session {
             let mut project = project.clone();
             let board = Arc::make_mut(&mut project.board);
             board.setup = Some(setup.clone());
+            board.validate_placement_surfaces().map_err(CommandError::InvalidParams)?;
             if silk_changed {
                 board.silkscreen = *silkscreen;
             }
@@ -969,6 +1047,7 @@ impl Session {
                 Arc::make_mut(&mut project.board).vias = vias;
             }
             crate::board::arc::validate(&project, &project.board.arcs).map_err(CommandError::InvalidParams)?;
+            crate::board::zones::validate_pour_keepouts(&project).map_err(CommandError::InvalidParams)?;
             return Ok(Some((project, reference_only)));
         }
         Ok(None)

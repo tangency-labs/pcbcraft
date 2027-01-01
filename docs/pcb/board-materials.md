@@ -1,14 +1,16 @@
 # Board materials and dielectric construction
 
-The engine stores project-local material definitions and their use in a uniform
-rigid stackup. `pcb.set_board_setup` validates and adopts the complete candidate
+The engine stores project-local material definitions and their use in one physical
+stackup. `pcb.set_board_setup` validates and adopts the complete candidate
 with the caller's `expected_revision`, so construction, material references and
 dimensions change in one undo step. The command is shared by GUI and MCP.
 **Layout → Board → Setup** or **Layers → Board setup…** opens the Craft settings
 form with Board editor layers, Physical stackup, Materials, Silkscreen and Profiles pages.
 
-Copper count accepts every even number from 2 through 64, including initial setup
-and later count changes. Surface and surviving inner-layer identities remain stable.
+Rigid presets accept every even copper count from 2 through 64. Explicit rigid
+setup documents also accept valid alternating stacks with odd counts of at least
+three. A single-copper [metal-base construction](#single-copper-metal-base) is
+separate. Surface and surviving inner-layer identities remain stable.
 Populated-board changes require explicit front/all-copper binding consent; the GUI
 supplies it when Apply is chosen after showing the changed pad-span behavior.
 Occupied drawing layers cannot be removed. Reductions that would discard authored
@@ -360,6 +362,36 @@ and keep roles and the board thickness. **Physical stackup** edits copper roles,
 per-row thickness tolerances, finished board thickness and its tolerance. It keeps
 base copper, thickness basis and unedited dimensions when applying other edits.
 
+## Single-copper metal base
+
+Pass a complete `setup` to `pcb.initialize_board_setup` (with
+`copper_layers: 1`), `pcb.preview_board_setup`, `pcb.set_board_setup` or
+`pcb.create_board`. In `stackup.strata`, specify one
+front `copper`, one `thermal_dielectric` and one final `metal_base`, in that
+order. These stratum kinds define the construction; there is no separate
+stackup discriminator. The even-count `pcb.initialize_board_setup` command
+remains a rigid preset entry point. The last stratum names its `metal`
+(`aluminium` or `copper`); it is not a copper routing layer even when the metal
+is copper. The two added strata have their own stable IDs, positive finished
+`thickness_nm`, optional symmetric tolerance and an exact `material` revision
+reference. The laminate thickness includes the base. Referenced thermal
+conductivity and dielectric strength are existing sourced material reports,
+not manufacturing defaults or isolation requirements. Their absence means
+unknown; breakdown voltage is not scaled to the insulation thickness.
+
+There is no back copper. Back placements, tracks or zones on a missing copper
+layer, and vias needing two copper layers are refused. Retained back-side
+technical artwork is documentation only; fabrication emits front artwork and
+the outline. IPC-2581 export refuses a metal-base stack rather than describing it
+as a rigid stack. Metal-base fabrication refuses drilled features until appropriate
+tooling and clearances can be expressed. No core-connected pad or core-isolation
+rule is applied. Convert an unoccupied setup through the shared setup command or
+the Board Setup form, which can switch between rigid and single-copper metal-base
+construction, choose the base metal and pinned materials, and edit thicknesses and
+tolerances. Importing a profile of the same construction can also stage base metal
+and material pin changes; profile import cannot switch between rigid and
+metal-base layouts.
+
 ## Solder mask entries
 
 The stackup can record the solder mask over the front and back copper as surface
@@ -408,6 +440,8 @@ inspection reports them under `board.setup.stackup`.
 
 ## Persistence and limits
 
+Single-copper metal-base stacks use `pcbcraft-board/103` regardless of other optional records.
+For rigid stacks, the following format rules apply.
 Saves use the [current board format](../formats/native-project-storage.md#current-board-records)
 for all supported stackups, including those with materials, copper roles,
 thickness qualifiers, and thermal or insulation reports. A stackup with a solder
@@ -500,9 +534,10 @@ overrides, mask artwork, mechanical slot openings and every via face that its
 UUID.
 
 The Profiles page exports named `.pcsetup.json` snapshots as
-`pcbcraft-setup-profile/6`. Stack extensions, solder mask entries, thermal and
-insulation reports, and named layer groups are optional. Clearing those records keeps the same
-format. The reader still accepts historical profiles /1, /2, /3 and /5 under
+`pcbcraft-setup-profile/6` for rigid stacks or `pcbcraft-setup-profile/7` for
+single-copper metal-base stacks. Stack extensions, solder mask entries, thermal and insulation reports,
+and named layer groups are optional in both. Clearing those optional records
+keeps the same format. The reader still accepts historical profiles /1, /2, /3 and /5 under
 their original rules.
 
 Each profile has an independent UUID and positive revision, a complete

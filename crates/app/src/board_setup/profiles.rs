@@ -328,7 +328,7 @@ impl Edit {
         properties::section(ui, "Current settings");
         form::card(ui, |ui| {
             form::field(ui, "Copper layers", |ui| {
-                ui.label(self.candidate.setup.stackup().strata.len().div_ceil(2).to_string());
+                ui.label(self.candidate.setup.copper_layer_count().to_string());
             });
             let total = self
                 .candidate

@@ -16,6 +16,9 @@ use crate::{
 /// The caller supplies the file timestamp; this pure function performs no I/O and edits no setup.
 pub(super) fn export(setup: &BoardSetup, timestamp: &str) -> Result<Export, CommandError> {
     timestamp_valid(timestamp)?;
+    if setup.has_metal_base() {
+        return Err(invalid("strict IPC-2581 stackup exchange does not support metal-base stacks"));
+    }
     let stack = setup.stackup();
     let finished = known(stack.finished_thickness_nm, "finished board thickness")?;
     let tolerance = known(stack.finished_thickness_tolerance_nm, "finished board tolerance")?;
@@ -110,6 +113,9 @@ pub(super) fn export(setup: &BoardSetup, timestamp: &str) -> Result<Export, Comm
                 };
                 (dielectric_name(setup, index), function, "INTERNAL")
             }
+            Stratum::ThermalDielectric { .. } | Stratum::MetalBase { .. } => {
+                return Err(invalid("strict IPC-2581 stackup exchange does not support metal-base stacks"));
+            }
         };
         if name.matches(':').count() > 1 {
             return Err(invalid("layer name cannot be represented as an IPC-2581 qualified name"));
@@ -153,6 +159,9 @@ pub(super) fn export(setup: &BoardSetup, timestamp: &str) -> Result<Export, Comm
                     }
                     _ => {}
                 }
+            }
+            Stratum::ThermalDielectric { .. } | Stratum::MetalBase { .. } => {
+                return Err(invalid("strict IPC-2581 stackup exchange does not support metal-base stacks"));
             }
         }
         xml.end("StackupLayer")?;
@@ -283,10 +292,13 @@ fn dimensions(key: &'static str, value: i64, tolerance: i64) -> Vec<(&'static st
     vec![(key, decimal(value, 6)), ("tolPlus", decimal(tolerance, 6)), ("tolMinus", decimal(tolerance, 6))]
 }
 
-/// Read the tolerance shared by the two physical stratum variants.
+/// Read the symmetric thickness tolerance a stratum records, `None` when it is not specified.
 fn stratum_tolerance(stratum: &Stratum) -> Option<i64> {
     match stratum {
-        Stratum::Copper { thickness_tolerance_nm, .. } | Stratum::Dielectric { thickness_tolerance_nm, .. } => *thickness_tolerance_nm,
+        Stratum::Copper { thickness_tolerance_nm, .. }
+        | Stratum::Dielectric { thickness_tolerance_nm, .. }
+        | Stratum::ThermalDielectric { thickness_tolerance_nm, .. }
+        | Stratum::MetalBase { thickness_tolerance_nm, .. } => *thickness_tolerance_nm,
     }
 }
 

@@ -13,6 +13,8 @@ const STACK_FORMAT: &str = "pcbcraft-setup-profile/2";
 /// Adds thermal conductivity, thermal expansion, dielectric strength and tracking reports and
 /// may carry every version 2 field.
 const REPORT_FORMAT: &str = "pcbcraft-setup-profile/3";
+/// Adds the single-copper metal-base construction.
+const METAL_BASE_FORMAT: &str = "pcbcraft-setup-profile/7";
 /// Authored layer groups; derived physical and role groups remain computed.
 const GROUP_FORMAT: &str = "pcbcraft-setup-profile/5";
 /// Portable exports use one format with optional stack fields, reports and named groups.
@@ -31,6 +33,11 @@ fn historical_format_for(setup: &BoardSetup) -> &'static str {
     }
 }
 
+/// Pick the current envelope for this construction without changing rigid exports.
+fn write_format_for(setup: &BoardSetup) -> &'static str {
+    if setup.has_metal_base() { METAL_BASE_FORMAT } else { CURRENT_FORMAT }
+}
+
 /// A self-contained, named setup profile. Applying copies its values into an explicitly addressed
 /// board; it does not create an automatic link or claim fabrication/routing rule qualification.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -46,7 +53,8 @@ pub struct SetupProfile {
 impl SetupProfile {
     /// Capture a new shareable snapshot without changing board or material identities.
     pub fn new(name: String, setup: BoardSetup, silkscreen: Settings) -> Result<Self, String> {
-        let profile = Self { format: CURRENT_FORMAT.into(), id: crate::fresh_id().map_err(|e| e.to_string())?, revision: 1, name, setup, silkscreen };
+        let profile =
+            Self { format: write_format_for(&setup).into(), id: crate::fresh_id().map_err(|e| e.to_string())?, revision: 1, name, setup, silkscreen };
         profile.validate()?;
         Ok(profile)
     }
@@ -59,15 +67,15 @@ impl SetupProfile {
         let raw: serde_json::Value = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
         if let Some(groups) = raw["setup"]["stackup"].get("layer_groups") {
             match profile.format.as_str() {
-                CURRENT_FORMAT if groups.as_array().is_some_and(Vec::is_empty) => {
+                CURRENT_FORMAT | METAL_BASE_FORMAT if groups.as_array().is_some_and(Vec::is_empty) => {
                     return Err("Setup profile layer_groups must be omitted when empty.".into());
                 }
-                CURRENT_FORMAT | GROUP_FORMAT => {}
-                _ => return Err("The layer_groups field requires setup profile version 5 or 6.".into()),
+                CURRENT_FORMAT | METAL_BASE_FORMAT | GROUP_FORMAT => {}
+                _ => return Err("The layer_groups field requires setup profile version 5, 6 or 7.".into()),
             }
         }
         if raw["silkscreen"].get("text_readability").is_some() {
-            if profile.format != CURRENT_FORMAT {
+            if !matches!(profile.format.as_str(), CURRENT_FORMAT | METAL_BASE_FORMAT) {
                 return Err(format!("Silkscreen text_readability requires setup profile format {CURRENT_FORMAT}."));
             }
             if profile.silkscreen.text_readability.is_default() {
@@ -81,8 +89,9 @@ impl SetupProfile {
     pub fn encode(&self) -> Result<Vec<u8>, String> {
         self.validate()?;
         let mut profile = Cow::Borrowed(self);
-        if self.format != CURRENT_FORMAT {
-            profile.to_mut().format = CURRENT_FORMAT.into();
+        let format = write_format_for(&self.setup);
+        if self.format != format {
+            profile.to_mut().format = format.into();
         }
         let mut bytes = serde_json::to_vec_pretty(profile.as_ref()).map_err(|e| e.to_string())?;
         bytes.push(b'\n');
@@ -94,19 +103,22 @@ impl SetupProfile {
     /// Validate typed setup and silkscreen for every profile. Historical headers also enforce their
     /// released requirements for stack fields, reports and named groups, and refuse solder mask entries.
     fn validate(&self) -> Result<(), String> {
-        if !matches!(self.format.as_str(), FORMAT | STACK_FORMAT | REPORT_FORMAT | GROUP_FORMAT | CURRENT_FORMAT)
+        if !matches!(self.format.as_str(), FORMAT | STACK_FORMAT | REPORT_FORMAT | GROUP_FORMAT | CURRENT_FORMAT | METAL_BASE_FORMAT)
             || self.id.is_nil()
             || self.revision == 0
         {
             return Err("Unsupported or invalid setup profile identity/version.".into());
         }
-        if self.format != CURRENT_FORMAT && self.setup.has_solder_mask() {
+        if self.setup.has_metal_base() != (self.format == METAL_BASE_FORMAT) {
+            return Err("Metal-base construction requires setup profile version 7, which requires a metal base.".into());
+        }
+        if !matches!(self.format.as_str(), CURRENT_FORMAT | METAL_BASE_FORMAT) && self.setup.has_solder_mask() {
             return Err(format!("Solder mask stackup entries require setup profile format {CURRENT_FORMAT}."));
         }
-        if self.format != CURRENT_FORMAT && !self.silkscreen.text_readability.is_default() {
+        if !matches!(self.format.as_str(), CURRENT_FORMAT | METAL_BASE_FORMAT) && !self.silkscreen.text_readability.is_default() {
             return Err(format!("Silkscreen text_readability requires setup profile format {CURRENT_FORMAT}."));
         }
-        if self.format != CURRENT_FORMAT && self.format != historical_format_for(&self.setup) {
+        if !matches!(self.format.as_str(), CURRENT_FORMAT | METAL_BASE_FORMAT) && self.format != historical_format_for(&self.setup) {
             return Err(if self.setup.requires_group_format() || self.format == GROUP_FORMAT {
                 "User layer groups require setup profile version 5, which requires at least one group."
             } else if self.setup.requires_report_format() || self.format == REPORT_FORMAT {
@@ -132,17 +144,23 @@ impl BoardSetup {
     /// The profile's declared finished board thickness, tolerance, minimum and solder mask entries
     /// replace the board's, so a profile without a mask clears it.
     /// The profile replaces the target group's list with its own (even if empty) and rebases member IDs.
+    /// Switching substrate construction requires a complete setup edit.
     pub fn with_profile(&self, profile: &SetupProfile) -> Result<Self, CommandError> {
         profile.validate().map_err(CommandError::InvalidParams)?;
         let incoming = &profile.setup;
-        let target = self.with_copper_count(incoming.stackup.strata.len().div_ceil(2) as u64)?;
+        if self.has_metal_base() != incoming.has_metal_base() {
+            return Err(CommandError::InvalidParams("Profile construction differs; replace the complete board setup to switch construction.".into()));
+        }
+        let target = self.with_copper_count(incoming.copper_layer_count())?;
         let mut ids = BTreeMap::new();
         for (source, destination) in incoming.stackup.strata.iter().zip(&target.stackup.strata) {
             match (source, destination) {
                 (Stratum::Copper { layer: a, .. }, Stratum::Copper { layer: b, .. }) => {
                     ids.insert(*a, *b);
                 }
-                (Stratum::Dielectric { id: a, .. }, Stratum::Dielectric { id: b, .. }) => {
+                (Stratum::Dielectric { id: a, .. }, Stratum::Dielectric { id: b, .. })
+                | (Stratum::ThermalDielectric { id: a, .. }, Stratum::ThermalDielectric { id: b, .. })
+                | (Stratum::MetalBase { id: a, .. }, Stratum::MetalBase { id: b, .. }) => {
                     ids.insert(*a, *b);
                 }
                 _ => return Err(CommandError::InvalidParams("Profile stackup topology is incompatible.".into())),
@@ -173,7 +191,9 @@ impl BoardSetup {
         for stratum in &mut strata {
             match stratum {
                 Stratum::Copper { layer, .. } => *layer = ids.get(layer).copied().unwrap_or(*layer),
-                Stratum::Dielectric { id, .. } => *id = ids.get(id).copied().unwrap_or(*id),
+                Stratum::Dielectric { id, .. } | Stratum::ThermalDielectric { id, .. } | Stratum::MetalBase { id, .. } => {
+                    *id = ids.get(id).copied().unwrap_or(*id);
+                }
             }
         }
         let mut materials = target.materials.clone();

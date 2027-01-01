@@ -177,6 +177,10 @@ pub struct Manifest {
     /// The member list was explicitly configured and may describe a partial package.
     #[serde(default, skip_serializing_if = "is_false")]
     pub selected_outputs: bool,
+    /// A default export of a single-copper metal-base board, whose complete file set has no
+    /// bottom copper and no drill files. Rigid and explicitly selected packages omit it.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub metal_base: bool,
     /// Nonempty Gerber net names were replaced; the mapping stays private.
     #[serde(default, skip_serializing_if = "is_false")]
     pub neutral_net_names: bool,
@@ -194,7 +198,7 @@ pub struct Manifest {
     pub test_netlist_origin: Option<OriginRecord>,
 }
 
-/// Omit the selection marker from legacy default manifests.
+/// Omit an unset marker, so a default rigid manifest keeps its legacy form.
 fn is_false(value: &bool) -> bool {
     !value
 }
@@ -221,6 +225,7 @@ impl Manifest {
         Self {
             generator_version: env!("CARGO_PKG_VERSION").into(),
             selected_outputs,
+            metal_base: false,
             neutral_net_names: false,
             variant: None,
             skip_unfitted_paste: false,
@@ -1252,6 +1257,8 @@ impl BoardView<'_> {
     /// Ambiguous routed copper and routed copper on boards with circular tracks omit .N rather
     /// than acquiring an arbitrary or incomplete net name.
     /// Straight slots are routed in the drill file for their plating.
+    /// Metal-base boards emit only front artwork and refuse drilled features until metal-base
+    /// drilling has a manufacturing profile; exporting them as conventional plated holes is unsafe.
     pub fn fabrication(self) -> Result<Fabrication, String> {
         self.fabrication_selection(Selection::default(), Build::default())
     }
@@ -1363,7 +1370,8 @@ impl BoardView<'_> {
     /// Write the chosen fabrication files, recording the plots when `plots` is given. Refuses a board
     /// with machining the files cannot describe before writing any. Blind and buried vias get a
     /// plated drill file for each pair of copper layers they run between, and copper only on the
-    /// layers they reach.
+    /// layers they reach. Refuse a selection that produces no files after board-specific omissions
+    /// and optional test netlist and assembly output.
     async fn write_fabrication(
         self,
         selection: Selection<'_>,
@@ -1382,6 +1390,18 @@ impl BoardView<'_> {
         }
         let etched_copper = if has_copper { self.etched_footprint_copper()? } else { Vec::new() };
         let board = &self.project().board;
+        let has_plated_slots =
+            board.footprints().iter().filter_map(|footprint| board.definition_for(footprint)).any(|definition| definition.has_plated_slots());
+        let metal_base = self.setup().is_some_and(super::setup::BoardSetup::has_metal_base);
+        if metal_base
+            && (has_plated_slots
+                || !self.vias().is_empty()
+                || self.footprints().flat_map(|footprint| footprint.pads).any(|pad| pad.drill_nm.is_some() || pad.plated_slot.is_some()))
+        {
+            return Err(
+                "Metal-base drill tooling and clearance are not supported; remove drilled features before generating fabrication outputs.".into()
+            );
+        }
         let setup = self.setup().ok_or("Initialize the board setup before generating fabrication outputs.")?;
         let copper: Vec<_> = setup.layers().iter().filter(|layer| layer.purpose == LayerPurpose::Copper).collect();
         let order = copper_order(setup);
@@ -1425,9 +1445,16 @@ impl BoardView<'_> {
         let (mut plated, mut spans, mut non_plated) = if selection.drill() {
             let (through, spans) = self.plated_drill_files(&order)?;
             (through, spans, self.non_plated_drill_hits()?)
+        } else if metal_base {
+            (BTreeMap::new(), BTreeMap::new(), self.non_plated_drill_hits()?)
         } else {
             (BTreeMap::new(), BTreeMap::new(), BTreeMap::new())
         };
+        if metal_base && (!non_plated.is_empty() || !layout.holes.is_empty()) {
+            return Err(
+                "Metal-base drill tooling and clearance are not supported; remove drilled features before generating fabrication outputs.".into()
+            );
+        }
         if panel.is_some() && selection.drill() {
             for hits in plated.values_mut().chain(spans.values_mut().flat_map(BTreeMap::values_mut)).chain(non_plated.values_mut()) {
                 let original = std::mem::take(hits);
@@ -1615,7 +1642,7 @@ impl BoardView<'_> {
         let [front, back] = aperture_copper_faces(setup);
         for (side, label, layer) in [("Top", "Mask_Top", front), ("Bot", "Mask_Bottom", back)] {
             let surface = if side == "Top" { Side::Front } else { Side::Back };
-            if !selection.purpose(&layers, LayerPurpose::Mask, Some(surface)) {
+            if (metal_base && surface == Side::Back) || !selection.purpose(&layers, LayerPurpose::Mask, Some(surface)) {
                 continue;
             }
             let mut gerber = Gerber::for_layout(frame, &layout, recording);
@@ -1657,7 +1684,7 @@ impl BoardView<'_> {
         }
         for (side, label, layer) in [("Top", "Paste_Top", front), ("Bot", "Paste_Bottom", back)] {
             let surface = if side == "Top" { Side::Front } else { Side::Back };
-            if !selection.purpose(&layers, LayerPurpose::Paste, Some(surface)) {
+            if (metal_base && surface == Side::Back) || !selection.purpose(&layers, LayerPurpose::Paste, Some(surface)) {
                 continue;
             }
             let mut gerber = Gerber::for_layout(frame, &layout, recording);
@@ -1679,7 +1706,7 @@ impl BoardView<'_> {
 
         // Ucamco Gerber 2026.05 §5.6.3 assigns glue spots to their own positive layer.
         for (side, position, label) in [(Side::Front, "Top", "Adhesive_Top"), (Side::Back, "Bot", "Adhesive_Bottom")] {
-            if !selection.purpose(&layers, LayerPurpose::Adhesive, Some(side)) {
+            if (metal_base && side == Side::Back) || !selection.purpose(&layers, LayerPurpose::Adhesive, Some(side)) {
                 continue;
             }
             let mut glue = Gerber::for_layout(frame, &layout, recording);
@@ -1695,7 +1722,7 @@ impl BoardView<'_> {
         }
 
         for (side, position, label) in [(Side::Front, "Top", "Silkscreen_Top"), (Side::Back, "Bot", "Silkscreen_Bottom")] {
-            if !selection.purpose(&layers, LayerPurpose::Silkscreen, Some(side)) {
+            if (metal_base && side == Side::Back) || !selection.purpose(&layers, LayerPurpose::Silkscreen, Some(side)) {
                 continue;
             }
             let mut silk = Gerber::for_layout(frame, &layout, recording);
@@ -1739,7 +1766,7 @@ impl BoardView<'_> {
         }
         let all = [1, order.len()];
         let drill_chart = DrillChart::new(&plated, &spans, &non_plated);
-        let drill_census = if selection.drill() {
+        let drill_census = if selection.drill() && !metal_base {
             let mut pth = drill_file(frame, &frame_id, DrillPlating::Plated, all, all[1], plated);
             let mut npth = (!non_plated.is_empty()).then(|| drill_file(frame, &frame_id, DrillPlating::NonPlated, all, all[1], non_plated));
             drill_hook(&mut pth, &mut npth);
@@ -1774,6 +1801,9 @@ impl BoardView<'_> {
             // Same snapshot, origin and frame identity as the files above, so one package reads
             // back registered; a refusal here discards the whole set.
             files.extend(self.part_layers_in(origin, base, Some(&frame_id), true, snapshot_header, build.variant)?.files);
+        }
+        if files.is_empty() {
+            return Err("The selected fabrication outputs produce no files for this board. Select front copper or the board outline.".into());
         }
         if panel.is_some() {
             mark_panel_copies(&mut files, frame, &layout.copies);
@@ -2402,6 +2432,7 @@ impl Captured {
     async fn inline(view: BoardView<'_>, selection: Selection<'_>, build: Build<'_>, neutral: bool) -> Result<Self, CommandError> {
         let fabrication = view.write_fabrication(selection, build, neutral, None, |_, _| {}).await.map_err(CommandError::Unavailable)?;
         let mut manifest = Manifest::from_outputs(&fabrication.files, selection.content().is_some());
+        manifest.metal_base = !manifest.selected_outputs && view.setup().is_some_and(super::setup::BoardSetup::has_metal_base);
         build.record(&mut manifest);
         manifest.neutral_net_names = neutral;
         manifest.set_fabrication_origin(fabrication.origin.record().map_err(CommandError::Unavailable)?);

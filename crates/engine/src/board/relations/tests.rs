@@ -596,7 +596,7 @@ fn a_format_early_relation_headers_follow_the_one_switch() {
         let bare = edited(&plain, &|board| board["format"] = json!(RELATIONS_BOARD_FORMAT));
         assert_eq!(decode(&bare).unwrap_err(), format!("{path}: board format 96 requires a relations record"));
         for newer in [&docs, &plain] {
-            let raised = edited(newer, &|board| board["format"] = json!("pcbcraft-board/103"));
+            let raised = edited(newer, &|board| board["format"] = json!("pcbcraft-board/104"));
             assert!(decode(&raised).unwrap_err().contains("newer"));
         }
         // The waiver format keeps reference dimensions, and is written ahead of format 96.
@@ -2087,6 +2087,40 @@ fn a_eco_compat_exact_base_command_contracts() {
             assert_eq!(props.remove("preview"), Some(json!({"type":"string","pattern":"^[0-9a-f]{64}$"})));
         }
         let props = now["params"]["properties"].as_object_mut().unwrap();
+        if matches!(
+            name.as_str(),
+            board::identity::CREATE_BOARD | crate::INITIALIZE_BOARD_SETUP | crate::PREVIEW_BOARD_SETUP | crate::SET_BOARD_SETUP
+        ) {
+            let strata = props["setup"]["properties"]["stackup"]["properties"]["strata"]["items"]["oneOf"].as_array_mut().unwrap();
+            let metal_base = strata.pop().unwrap();
+            let thermal_dielectric = strata.pop().unwrap();
+            assert_eq!(thermal_dielectric["properties"]["kind"]["const"], "thermal_dielectric");
+            assert_eq!(metal_base["properties"]["kind"]["const"], "metal_base");
+            if name == crate::INITIALIZE_BOARD_SETUP {
+                let copper_layers = &props["copper_layers"];
+                assert_eq!(
+                    *copper_layers,
+                    json!({"oneOf": [{"type": "integer", "const": 1}, {"type": "integer", "minimum": 2, "maximum": 64, "multipleOf": 2}]})
+                );
+                let allows = |n: i64| {
+                    copper_layers["oneOf"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .filter(|arm| {
+                            arm.get("const").and_then(Value::as_i64).is_none_or(|c| n == c)
+                                && arm.get("minimum").and_then(Value::as_i64).is_none_or(|m| n >= m)
+                                && arm.get("maximum").and_then(Value::as_i64).is_none_or(|m| n <= m)
+                                && arm.get("multipleOf").and_then(Value::as_i64).is_none_or(|m| n % m == 0)
+                        })
+                        .count()
+                        == 1
+                };
+                assert!(allows(1) && allows(2) && allows(4) && allows(64));
+                assert!(!allows(0) && !allows(3) && !allows(5) && !allows(63) && !allows(65));
+                props.insert("copper_layers".into(), copper_layers["oneOf"][1].clone());
+            }
+        }
         // Optional choices for pins that land on other pins or on another net (#967).
         if let Some(connect_pins) = props.remove("connect_pins") {
             assert_eq!(connect_pins, json!({"type": "boolean", "default": true}), "{name}");

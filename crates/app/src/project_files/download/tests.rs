@@ -252,6 +252,29 @@ fn unchanged_download_advances_the_instances_header() {
     assert_eq!(baseline.unchanged(&reopened).as_deref(), Some(&current));
 }
 
+/// Current metal-base downloads reuse unchanged and unrelated-to-edit source bytes.
+#[test]
+fn metal_base_download_preserves_board_bytes_on_schematic_edit() {
+    let snapshot = crate::project_files::metal_base_test_snapshot();
+    let board_path = snapshot.board_document_path().unwrap();
+    let mut original = encode_documents(snapshot).unwrap();
+    original.get_mut(&board_path).unwrap().extend_from_slice(b"\n \t");
+    let saved = decode_documents(&original).unwrap();
+    let original = Arc::new(original);
+    let baseline = original_for_project(saved.clone(), original.clone(), &saved).unwrap();
+    assert!(Arc::ptr_eq(&baseline.unchanged(&saved).unwrap(), &original));
+
+    let mut session = Session::default();
+    session.open_snapshot(saved.clone());
+    session.apply(pcbcraft_engine::sheets::CREATE_SHEET, &json!({"name":"Another sheet","expected_revision":session.revision()})).unwrap();
+    let edited = session.snapshot().unwrap();
+    let sheet_count = saved.sheets().count();
+    let baseline = original_for_project(saved, original.clone(), &edited).unwrap();
+    let downloaded = encode(edited, Some(baseline));
+    assert_eq!(decode_documents(&downloaded).unwrap().sheets().count(), sheet_count + 1);
+    assert_eq!(downloaded[&board_path], original[&board_path]);
+}
+
 /// Browser downloads migrate a historical board with or without an unrelated edit,
 /// and subsequent exports keep the current format when groups are added.
 #[test]

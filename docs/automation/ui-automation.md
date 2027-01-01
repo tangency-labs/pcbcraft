@@ -123,17 +123,24 @@ Groups expose `board_layers:VIEW_ID:group:KEY`, for example `group:copper`.
 
 In Board Setup, use `board_setup:page:KEY` to open a page. Open
 `board_setup:page` first when the compact chooser is present. On Layers or
-Physical stackup, open `board_setup:copper_count` and choose a number with
+Physical stackup, open `board_setup:construction` to choose
+`board_setup:construction:rigid` or `board_setup:construction:metal_base`.
+On rigid boards, open `board_setup:copper_count` and choose a number with
 `board_setup:copper_count:4`, for example. Catalog rows use
 `board_setup:layer:LAYER_ID:name` and `board_setup:layer:LAYER_ID:use`.
 The footer exposes `button:Apply board setup` and `button:Cancel`. Other
 pages can have a different primary action, such as `button:Apply board defaults`.
 
 On Physical stackup, copper rows use
-`board_setup:stackup:copper:LAYER_ID` and dielectric rows use
-`board_setup:stackup:dielectric:STRATUM_ID`. Append `:select` to open row
+`board_setup:stackup:copper:LAYER_ID`, rigid dielectric rows use
+`board_setup:stackup:dielectric:STRATUM_ID`, thermal dielectric rows use
+`board_setup:stackup:thermal_dielectric:STRATUM_ID`, and metal-base rows use
+`board_setup:stackup:metal_base:STRATUM_ID`. Append `:select` to open row
 details or `:thickness` to edit the thickness. The selected row exposes
-`:tolerance` for copper or dielectric thickness tolerance. Finished board values use
+its available detail fields, including `:base_metal` (`:aluminium` or
+`:copper`), `:material` (with `:MATERIAL_ID:REVISION` choices), and
+`:tolerance` for copper, dielectric, thermal-dielectric, or metal-base thickness
+tolerance. Finished board values use
 `board_setup:stackup:finished_thickness` and `board_setup:stackup:finished_tolerance`.
 Layer memberships use
 `board_setup:stackup:group:GROUP_ID:member:LAYER_ID`. Silkscreen fields use

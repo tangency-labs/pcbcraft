@@ -12,7 +12,7 @@ fn text(max: usize) -> Value {
 }
 
 /// Address one exact revision of a project-local material.
-fn reference() -> Value {
+pub(crate) fn reference() -> Value {
     json!({"type":"object","additionalProperties":false,"required":["id","revision"],"properties":{
         "id":{"type":"string","format":"uuid"},"revision":{"type":"integer","minimum":1,"maximum":u32::MAX}
     }})

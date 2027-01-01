@@ -1766,7 +1766,8 @@ project opening. Toggle layers to compare the plotted copper, mask openings,
 paste, silkscreen, outline and drill hits. Drill layers list tool diameters
 and hit counts. Preflight checks the included files and reports empty outlines
 and open ends. Packages generated with the default export command are also
-checked for required copper, outline and plated drill files. Select an open
+checked for required copper, outline and plated drill files; a single-copper
+metal-base package needs only its top copper and outline. Select an open
 outline finding to center on an endpoint. **Check connectivity** compares the package's copper with
 the schematic nets and lists opens, shorts and missing pads; select one to center on its
 first pad, when that pad has plotted copper marks. The check needs the desktop app; in the

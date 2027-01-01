@@ -112,6 +112,22 @@ fn the_stackup_states_board_setup_and_marks_the_unknown() {
     assert_eq!(line(&stated.bytes, &names[1])[1], "Copper");
 }
 
+/// For an aluminium and a copper base, the stackup table lists a `Thermal dielectric` row 0.1 mm
+/// thick, then an `Aluminium base` or `Copper base` row 1.5 mm thick that names its material.
+#[test]
+fn metal_base_drawing_names_the_substrate_and_thermal_dielectric() {
+    let s = fixture();
+    for (metal, label) in [(BaseMetal::Aluminium, "Aluminium base"), (BaseMetal::Copper, "Copper base")] {
+        let setup = view(&s).setup().unwrap().with_metal_base(metal).unwrap();
+        let rows = stackup_table(Some(&setup)).rows;
+        assert!(matches!(&rows[2][0], Cell::Text(text) if text == "Thermal dielectric"));
+        assert!(matches!(&rows[2][2], Cell::Text(text) if text == "0.1"));
+        assert!(matches!(&rows[3][0], Cell::Text(text) if text == label));
+        assert!(matches!(&rows[3][1], Cell::Text(text) if text != UNKNOWN));
+        assert!(matches!(&rows[3][2], Cell::Text(text) if text == "1.5"));
+    }
+}
+
 /// A thickness without a tolerance says so, in the stackup and for the whole board. The solder mask has
 /// no tolerance to state.
 #[test]

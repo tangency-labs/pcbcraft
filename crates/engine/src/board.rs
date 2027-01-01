@@ -693,6 +693,15 @@ impl Board {
             .ok()?;
         self.footprints.get(index)
     }
+
+    /// A metal-base substrate has no back copper for component-side pads. Reject back placements
+    /// at the document boundary so placement, flip, clipboard, and reload apply the same rule.
+    pub(crate) fn validate_placement_surfaces(&self) -> Result<(), String> {
+        if self.setup.as_ref().is_some_and(setup::BoardSetup::has_metal_base) && self.footprints().iter().any(|footprint| footprint.bottom) {
+            return Err("back-side footprints require back copper, which a single-copper metal-base board does not have".into());
+        }
+        Ok(())
+    }
     /// Resolve only the exact pinned definition; missing revisions never use the current catalog.
     pub(crate) fn definition_for(&self, footprint: &Footprint) -> Option<&definition::FootprintDefinition> {
         self.definitions.get(&footprint.key()?).map(Arc::as_ref)

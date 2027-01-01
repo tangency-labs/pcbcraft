@@ -48,7 +48,8 @@ impl CopperSelector {
     pub fn resolve(self, order: &[Uuid], bottom: bool) -> Option<Uuid> {
         let offset = match self {
             Self::Mounting => 0,
-            Self::Opposite => order.len().checked_sub(1)?,
+            Self::Opposite if order.len() >= 2 => order.len() - 1,
+            Self::Opposite => return None,
             Self::Inner { index } if index > 0 && usize::from(index) + 1 < order.len() => usize::from(index),
             Self::Inner { .. } => return None,
         };
@@ -468,14 +469,24 @@ impl PlatedPadStack {
         let CopperLayers::Resolved { layers, .. } = CopperLayers::resolve(Some(setup), CopperBinding::AllCopper, bottom) else {
             return Err("the plated padstack needs a configured copper stackup");
         };
-        let opposite_layer = if bottom { layers.first() } else { layers.last() }.copied().ok_or("the copper stackup has no layers")?;
+        if layers.is_empty() {
+            return Err("the copper stackup has no layers");
+        }
         let transform = |point: Point| super::placed_point(origin, rotation, bottom, point);
+        let opposite_land = match self.opposite_land.as_ref() {
+            Some(land) => {
+                let opposite_layer =
+                    CopperSelector::Opposite.resolve(&layers, bottom).ok_or("an opposite copper land requires at least two copper layers")?;
+                Some((opposite_layer, land.place_with_pose(self.center, &transform, rotation, bottom)))
+            }
+            None => None,
+        };
         Ok(ResolvedPlatedPadStack {
             layers,
             drill_center: transform(self.center),
             drill_nm: self.drill_nm,
             default_land: self.default_land.place_with_pose(self.center, &transform, rotation, bottom),
-            opposite_land: self.opposite_land.as_ref().map(|land| (opposite_layer, land.place_with_pose(self.center, &transform, rotation, bottom))),
+            opposite_land,
         })
     }
 }
@@ -667,13 +678,21 @@ pub(crate) fn validate_footprint(
             .inherit(definition.and_then(|definition| definition.process).unwrap_or_default());
         process.validate_apertures(pad).map_err(|why| format!("Footprint {} pad {number} process opening: {why}", footprint.id))?;
     }
-    if has_padstacks || footprint.pad_overrides.values().any(|pad| pad.pad_stack.as_ref().is_some_and(|stack| !stack.copper.is_empty())) {
+    if has_padstacks
+        || footprint
+            .pad_overrides
+            .values()
+            .any(|pad| pad.opposite_copper.is_some() || pad.pad_stack.as_ref().is_some_and(|stack| !stack.copper.is_empty()))
+    {
         for default in definition.into_iter().flat_map(|definition| &definition.pads) {
             let pad = footprint.pad_overrides.get(&default.number).unwrap_or(default);
-            if let Some(stack) = &pad.pad_stack
-                && !stack.copper.is_empty()
-                && !order.is_some_and(|order| stack.copper.iter().all(|entry| entry.layer.resolve(order, footprint.bottom).is_some()))
-            {
+            let stack_invalid = pad.pad_stack.as_ref().is_some_and(|stack| {
+                !stack.copper.is_empty()
+                    && !order.is_some_and(|order| stack.copper.iter().all(|entry| entry.layer.resolve(order, footprint.bottom).is_some()))
+            });
+            let opposite_invalid =
+                pad.opposite_copper.is_some() && !order.is_some_and(|order| CopperSelector::Opposite.resolve(order, footprint.bottom).is_some());
+            if stack_invalid || opposite_invalid {
                 return Err(format!("Footprint {} pad {} needs a compatible copper stackup", footprint.id, pad.number));
             }
         }
@@ -707,9 +726,12 @@ pub(super) fn validate_topology_change(board: &super::Board, before: &BoardSetup
     for footprint in board.footprints() {
         for pad in board.definition_for(footprint).into_iter().flat_map(|definition| &definition.pads) {
             let effective = footprint.pad_overrides.get(&pad.number).unwrap_or(pad);
-            if effective.pad_stack.as_ref().is_some_and(|stack| {
+            let stack_moved = effective.pad_stack.as_ref().is_some_and(|stack| {
                 stack.copper.iter().any(|entry| entry.layer.resolve(&old, footprint.bottom) != entry.layer.resolve(&new, footprint.bottom))
-            }) {
+            });
+            let opposite_moved = effective.opposite_copper.is_some()
+                && CopperSelector::Opposite.resolve(&old, footprint.bottom) != CopperSelector::Opposite.resolve(&new, footprint.bottom);
+            if stack_moved || opposite_moved {
                 return Err(format!(
                     "The stackup change would move a copper land on footprint {} pad {} to a different layer",
                     footprint.id, pad.number

@@ -336,7 +336,7 @@ impl super::Edit {
         }
         properties::section(ui, "Material families");
         let mut starter = None;
-        let can_use = candidate.setup.stackup().strata.len() == 3;
+        let can_use = candidate.setup.copper_layer_count() == 2;
         ui.columns(2, |columns| {
             use pcbcraft_engine::board::materials::StarterMaterial;
             for (i, family) in StarterMaterial::ALL.into_iter().enumerate() {
@@ -379,11 +379,12 @@ impl super::Edit {
         for material in &candidate.materials {
             ui.push_id((material.id, material.revision), |ui| {
                 form::card(ui, |ui| {
-                    let used = candidate.constructions.iter().any(|construction| match construction {
-                        Some(Construction::Core { material: Some(reference), .. }) => *reference == material.reference(),
-                        Some(Construction::Prepreg { plies }) => plies.iter().any(|ply| ply.material == Some(material.reference())),
-                        _ => false,
-                    });
+                    let used = candidate.pinned_materials.iter().flatten().any(|reference| *reference == material.reference())
+                        || candidate.constructions.iter().any(|construction| match construction {
+                            Some(Construction::Core { material: Some(reference), .. }) => *reference == material.reference(),
+                            Some(Construction::Prepreg { plies }) => plies.iter().any(|ply| ply.material == Some(material.reference())),
+                            _ => false,
+                        });
                     form::material_heading(ui, &material.name, material.family.as_deref(), used);
                     let handle = format!("board_setup:materials:{}:{}", material.id, material.revision);
                     if !used && can_use {

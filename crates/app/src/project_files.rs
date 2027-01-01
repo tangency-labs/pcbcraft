@@ -50,6 +50,20 @@ fn pick_if_active(
     if cancelled.load(std::sync::atomic::Ordering::Relaxed) { None } else { pick() }
 }
 
+/// Build a current-layout metal-base project for the desktop and browser save tests.
+#[cfg(test)]
+fn metal_base_test_snapshot() -> Arc<Project> {
+    use pcbcraft_engine::{INITIALIZE_BOARD_SETUP, SET_BOARD_SETUP, board::setup::BaseMetal};
+    use serde_json::json;
+
+    let mut session = Session::default();
+    session.apply("project.new", &json!({"name":"Metal-base save","create_board":true})).unwrap();
+    session.apply(INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":session.revision()})).unwrap();
+    let setup = session.project().unwrap().board_setup().unwrap().with_metal_base(BaseMetal::Aluminium).unwrap();
+    session.apply(SET_BOARD_SETUP, &json!({"setup":setup,"expected_revision":session.revision()})).unwrap();
+    let snapshot = session.snapshot().unwrap();
+    Arc::new(snapshot.with_board_folders(".").unwrap().with_sheet_occurrences().unwrap())
+}
 /// Read a template without writing to it: no save lock is taken and an interrupted save is not
 /// recovered, so choosing a template and then cancelling the form leaves its files as they were.
 /// A path without a final name, such as a folder ending in `..`, is resolved first, as File ›

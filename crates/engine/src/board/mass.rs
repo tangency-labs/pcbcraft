@@ -200,7 +200,7 @@ impl BoardView<'_> {
             .iter()
             .filter_map(|stratum| match stratum {
                 Stratum::Copper { layer, thickness_nm, .. } => Some((*layer, *thickness_nm)),
-                Stratum::Dielectric { .. } => None,
+                Stratum::Dielectric { .. } | Stratum::ThermalDielectric { .. } | Stratum::MetalBase { .. } => None,
             })
             .map(|(layer, thickness_nm)| {
                 let name = layers.iter().find(|entry| entry.id == layer).map_or_else(String::new, |entry| entry.name.clone());
@@ -236,6 +236,10 @@ impl BoardView<'_> {
         let Some(stackup) = self.setup().map(super::setup::BoardSetup::stackup) else {
             return Err("The board has no stackup. Set it up in Board Setup.".into());
         };
+        // A structural metal sheet cannot be weighed with the laminate density.
+        if stackup.strata.iter().any(|stratum| matches!(stratum, Stratum::MetalBase { .. })) {
+            return Err("Mass estimation does not support metal-base stackups.".into());
+        }
         let sum = |copper: bool| -> Option<i64> {
             let strata = stackup.strata.iter().filter(|stratum| matches!(stratum, Stratum::Copper { .. }) == copper);
             strata.map(Stratum::thickness_nm).sum()

@@ -527,9 +527,10 @@ fn is_exclusive_required_one_of(old: &Map<String, Value>, new: &Map<String, Valu
 }
 
 /// Whether `new_object` widens `old` into a pure `oneOf` keeping `old` verbatim as one arm and
-/// adding only arms whose JSON `type` is disjoint from `old`'s `type` (`integer` overlaps
-/// `number`). Every value `old` accepted then matches that one arm and no other. A `default` on
-/// `old` disqualifies the widening so default-value semantics are not moved.
+/// adding only arms that are disjoint from `old` — either by JSON `type` (`integer` overlaps
+/// `number`) or by a numeric `const` outside `old`'s numeric bounds. Every value `old` accepted
+/// then matches that one arm and no other. A `default` on `old` disqualifies the widening so
+/// default-value semantics are not moved.
 fn is_disjoint_type_one_of_widening(old: &Value, old_object: &Map<String, Value>, new_object: &Map<String, Value>) -> bool {
     if has_default(old) || new_object.len() != 1 {
         return false;
@@ -546,14 +547,30 @@ fn is_disjoint_type_one_of_widening(old: &Value, old_object: &Map<String, Value>
             matched_old += 1;
             continue;
         }
-        let Some(arm_types) = arm.as_object().and_then(|obj| types(obj.get("type"))).filter(|set| !set.is_empty()) else {
+        let Some(arm_object) = arm.as_object() else {
             return false;
         };
-        if types_overlap(&old_types, &arm_types) {
+        let Some(arm_types) = types(arm_object.get("type")).filter(|set| !set.is_empty()) else {
+            return false;
+        };
+        if types_overlap(&old_types, &arm_types) && !is_disjoint_numeric_const(old_object, arm_object) {
             return false;
         }
     }
     matched_old == 1
+}
+
+/// Whether `arm` fixes a numeric `const` that falls strictly outside `old`'s numeric bounds, so
+/// no value accepted by `old` can also match `arm`.
+fn is_disjoint_numeric_const(old: &Map<String, Value>, arm: &Map<String, Value>) -> bool {
+    use std::cmp::Ordering;
+    let Some(value) = arm.get("const").filter(|value| value.is_number()) else {
+        return false;
+    };
+    old.get("minimum").is_some_and(|bound| number_order(value, bound) == Some(Ordering::Less))
+        || old.get("exclusiveMinimum").is_some_and(|bound| matches!(number_order(value, bound), Some(Ordering::Less | Ordering::Equal)))
+        || old.get("maximum").is_some_and(|bound| number_order(value, bound) == Some(Ordering::Greater))
+        || old.get("exclusiveMaximum").is_some_and(|bound| matches!(number_order(value, bound), Some(Ordering::Greater | Ordering::Equal)))
 }
 
 /// Whether two JSON Schema `type` sets can match a common JSON value (`integer` is a subset of `number`).

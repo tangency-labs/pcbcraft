@@ -80,7 +80,9 @@ impl NpthStack {
                     let tolerance = if *thickness_basis == Some(ThicknessBasis::Minimum) { 0 } else { thickness_tolerance_nm.unwrap_or(0) };
                     (Some(*layer), tolerance)
                 }
-                Stratum::Dielectric { thickness_tolerance_nm, .. } => (None, thickness_tolerance_nm.unwrap_or(0)),
+                Stratum::Dielectric { thickness_tolerance_nm, .. }
+                | Stratum::ThermalDielectric { thickness_tolerance_nm, .. }
+                | Stratum::MetalBase { thickness_tolerance_nm, .. } => (None, thickness_tolerance_nm.unwrap_or(0)),
             };
             let thickness = stratum
                 .thickness_nm()
@@ -540,6 +542,7 @@ mod tests {
                     *thickness_nm = Some(930_000);
                     None
                 }
+                Stratum::ThermalDielectric { .. } | Stratum::MetalBase { .. } => None,
             })
             .collect();
         board.setup = Some(setup.with_physical_stackup(stack, setup.materials().to_vec()).unwrap());

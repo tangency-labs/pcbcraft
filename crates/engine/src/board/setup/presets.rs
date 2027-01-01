@@ -1,9 +1,39 @@
 //! Original editable starting stackups, independent of any manufacturer's qualified construction.
-use super::{BoardSetup, SetupRecords, Stratum};
+use super::{BaseMetal, BoardSetup, Layer, LayerPurpose, SetupRecords, Side, Stratum};
 use crate::{
     CommandError,
-    board::materials::{Construction, StarterMaterial},
+    board::materials::{Construction, Material, StarterMaterial},
 };
+
+const THERMAL_TEMPLATE_ID: u128 = 0x37b7872a6a174cab8b68000000000005;
+const ALUMINIUM_TEMPLATE_ID: u128 = 0x37b7872a6a174cab8b68000000000006;
+const COPPER_BASE_TEMPLATE_ID: u128 = 0x37b7872a6a174cab8b68000000000007;
+
+fn metal_base_template(id: u128, name: &str, family: &str) -> Material {
+    Material {
+        id: uuid::Uuid::from_u128(id),
+        revision: 1,
+        name: name.into(),
+        family: Some(family.into()),
+        manufacturer: None,
+        product: None,
+        source: None,
+        tg: Vec::new(),
+        dielectric: Vec::new(),
+        thermal_conductivity: Vec::new(),
+        cte: Vec::new(),
+        dielectric_strength: Vec::new(),
+        cti: Vec::new(),
+    }
+}
+
+/// Select the stable starter material pin for the declared substrate, without inventing reports.
+fn base_metal_template(metal: BaseMetal) -> Material {
+    match metal {
+        BaseMetal::Aluminium => metal_base_template(ALUMINIUM_TEMPLATE_ID, "Aluminium base", "Aluminium"),
+        BaseMetal::Copper => metal_base_template(COPPER_BASE_TEMPLATE_ID, "Copper base", "Copper"),
+    }
+}
 
 /// Two-layer starting choices use nominal foil thickness and a chosen finished laminate total.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -31,7 +61,7 @@ impl BoardSetup {
     /// Copper tolerance, basis and base copper describe the replaced values, so they are cleared;
     /// roles, the declared finished board thickness and solder mask entries are kept.
     pub fn with_starting_stackup(&self, preset: StackupPreset) -> Result<Self, CommandError> {
-        if self.stackup.strata.len() != 3 {
+        if self.copper_layer_count() != 2 {
             return Err(CommandError::InvalidParams("starting stackup presets require two copper layers".into()));
         }
         let family = if preset == StackupPreset::HighTgOneOz { StarterMaterial::HighTgFr4 } else { StarterMaterial::Fr4 };
@@ -52,6 +82,9 @@ impl BoardSetup {
                     *label = Some(material.name.clone());
                     *construction = Some(Construction::Core { material: Some(material.reference()), glass_construction: None });
                 }
+                Stratum::ThermalDielectric { .. } | Stratum::MetalBase { .. } => {
+                    return Err(CommandError::InvalidParams("starting stackup presets require a rigid stackup".into()));
+                }
             }
         }
         let materials = retain_template(&self.materials, material)?;
@@ -66,7 +99,7 @@ impl BoardSetup {
     pub fn with_starting_material(&self, family: StarterMaterial) -> Result<Self, CommandError> {
         let material = family.create()?;
         let mut stackup = self.stackup.clone();
-        if self.stackup.strata.len() == 3
+        if self.copper_layer_count() == 2
             && let Stratum::Dielectric { material: label, construction, .. } = &mut stackup.strata[1]
         {
             *label = Some(material.name.clone());
@@ -81,8 +114,8 @@ impl BoardSetup {
     /// Select an existing immutable pin for a two-layer core without changing dimensions or
     /// manufacturing reports. Unknown references and multilayer-wide replacement are rejected.
     pub fn with_core_material(&self, reference: crate::board::materials::MaterialRef) -> Result<Self, CommandError> {
-        if self.stackup.strata.len() != 3 {
-            return Err(CommandError::InvalidParams("choose materials per dielectric on multilayer boards".into()));
+        if self.copper_layer_count() != 2 {
+            return Err(CommandError::InvalidParams("choose materials per stratum outside a two-layer rigid stackup".into()));
         }
         let material = self
             .materials
@@ -95,6 +128,117 @@ impl BoardSetup {
             *construction = Some(Construction::Core { material: Some(reference), glass_construction: None });
         }
         Self::try_from(SetupRecords { materials: self.materials.clone(), layers: self.layers.clone(), stackup }).map_err(CommandError::InvalidParams)
+    }
+}
+
+impl BoardSetup {
+    /// Stage a single-copper metal-base stackup, retaining the front copper layer identity,
+    /// non-copper layers and existing pinned materials. Built-in uncharacterized templates are
+    /// pinned for the thermal dielectric and metal substrate without inventing supplier specs.
+    pub fn with_metal_base(&self, metal: BaseMetal) -> Result<Self, CommandError> {
+        if self.has_metal_base() {
+            let mut strata = self.stackup.strata.clone();
+            let mut materials = self.materials.clone();
+            for stratum in &mut strata {
+                if let Stratum::MetalBase { metal: current, material, .. } = stratum {
+                    if *current == metal {
+                        return Ok(self.clone());
+                    }
+                    let old_default = base_metal_template(*current).reference();
+                    *current = metal;
+                    if *material == old_default {
+                        let next = base_metal_template(metal);
+                        materials = retain_template(&materials, next.clone())?;
+                        *material = next.reference();
+                    }
+                }
+            }
+            return Self::try_from(SetupRecords { materials, layers: self.layers.clone(), stackup: self.stackup.with_strata(strata) })
+                .map_err(CommandError::InvalidParams);
+        }
+        let front_layer = self
+            .layers
+            .iter()
+            .find(|l| l.purpose == LayerPurpose::Copper && l.side == Some(Side::Front))
+            .cloned()
+            .ok_or_else(|| CommandError::InvalidParams("front copper layer is missing".into()))?;
+        let front = match self.stackup.strata.first().cloned() {
+            Some(Stratum::Copper { layer, thickness_nm, role, base_copper, thickness_tolerance_nm, thickness_basis }) if layer == front_layer.id => {
+                Stratum::Copper { layer, thickness_nm: thickness_nm.or(Some(35_000)), role, base_copper, thickness_tolerance_nm, thickness_basis }
+            }
+            _ => Stratum::Copper {
+                layer: front_layer.id,
+                thickness_nm: Some(35_000),
+                role: None,
+                base_copper: None,
+                thickness_tolerance_nm: None,
+                thickness_basis: None,
+            },
+        };
+        let thermal = metal_base_template(THERMAL_TEMPLATE_ID, "Thermal dielectric", "Thermal dielectric");
+        let base = base_metal_template(metal);
+        let materials = retain_template(&self.materials, thermal.clone())?;
+        let materials = retain_template(&materials, base.clone())?;
+        let layers: Vec<_> = self.layers.iter().filter(|l| l.purpose != LayerPurpose::Copper || l.id == front_layer.id).cloned().collect();
+        let strata = vec![
+            front,
+            Stratum::ThermalDielectric { id: crate::fresh_id()?, material: thermal.reference(), thickness_nm: 100_000, thickness_tolerance_nm: None },
+            Stratum::MetalBase { id: crate::fresh_id()?, metal, material: base.reference(), thickness_nm: 1_500_000, thickness_tolerance_nm: None },
+        ];
+        Self::try_from(SetupRecords { materials, layers, stackup: self.stackup.with_strata(strata) }).map_err(CommandError::InvalidParams)
+    }
+
+    /// Return a metal-base draft to a two-layer rigid stackup, retaining the front copper layer
+    /// identity, non-copper layers and pinned materials. Rigid setups are returned unchanged.
+    pub fn with_rigid(&self) -> Result<Self, CommandError> {
+        if !self.has_metal_base() {
+            return Ok(self.clone());
+        }
+        let front_layer = self
+            .layers
+            .iter()
+            .find(|l| l.purpose == LayerPurpose::Copper && l.side == Some(Side::Front))
+            .cloned()
+            .ok_or_else(|| CommandError::InvalidParams("front copper layer is missing".into()))?;
+        let front = match self.stackup.strata.first().cloned() {
+            Some(stratum @ Stratum::Copper { layer, .. }) if layer == front_layer.id => stratum,
+            _ => Stratum::Copper {
+                layer: front_layer.id,
+                thickness_nm: None,
+                role: None,
+                base_copper: None,
+                thickness_tolerance_nm: None,
+                thickness_basis: None,
+            },
+        };
+        let bottom_id = crate::fresh_id()?;
+        let name_taken = |candidate: &str| self.layers.iter().any(|l| l.name.eq_ignore_ascii_case(candidate));
+        let bottom_name = if !name_taken("Bottom") {
+            "Bottom".to_owned()
+        } else if !name_taken("Bottom copper") {
+            "Bottom copper".to_owned()
+        } else {
+            (2u32..)
+                .map(|index| format!("Bottom copper {index}"))
+                .find(|candidate| !name_taken(candidate))
+                .ok_or_else(|| CommandError::InvalidParams("could not allocate a unique bottom copper layer name".into()))?
+        };
+        let mut layers = self.layers.clone();
+        layers.push(Layer { id: bottom_id, name: bottom_name, purpose: LayerPurpose::Copper, side: Some(Side::Back) });
+        let strata = vec![
+            front,
+            Stratum::Dielectric { id: crate::fresh_id()?, material: None, construction: None, thickness_tolerance_nm: None, thickness_nm: None },
+            Stratum::Copper {
+                layer: bottom_id,
+                thickness_nm: None,
+                role: None,
+                base_copper: None,
+                thickness_tolerance_nm: None,
+                thickness_basis: None,
+            },
+        ];
+        Self::try_from(SetupRecords { materials: self.materials.clone(), layers, stackup: self.stackup.with_strata(strata) })
+            .map_err(CommandError::InvalidParams)
     }
 }
 

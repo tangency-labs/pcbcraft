@@ -1549,8 +1549,8 @@ fn with_derived_apertures(
 pub(super) fn opposite_land(footprint: &super::Footprint, pad: &super::definition::RectPad, layers: &CopperLayers) -> Option<(Uuid, PadLand)> {
     let land = pad.opposite_copper.as_ref()?;
     let CopperLayers::Resolved { layers, .. } = layers else { return None };
-    let layer = if footprint.bottom { layers.first() } else { layers.last() }?;
-    Some((*layer, land.place_on(pad.center, footprint)))
+    let layer = super::padstack::CopperSelector::Opposite.resolve(layers, footprint.bottom)?;
+    Some((layer, land.place_on(pad.center, footprint)))
 }
 
 /// Resolve rectangle corners from immutable local geometry, preserving exact odd dimensions

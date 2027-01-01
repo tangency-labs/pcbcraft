@@ -2939,6 +2939,116 @@ fn named_stackup_fields_validate_before_applying() {
     }
 }
 
+/// Metal-base construction and stratum detail controls work through named live automation handles.
+#[test]
+fn named_metal_base_board_setup_switches_edits_and_undoes() {
+    use pcbcraft_engine::{
+        INITIALIZE_BOARD_SETUP,
+        board::setup::{BaseMetal, Stratum},
+        persistence::encode_documents,
+    };
+
+    for (width, compact, theme) in [(1600., false, crate::ThemeChoice::Dark), (700., true, crate::ThemeChoice::Light)] {
+        let mut h = ready();
+        h.set_size(egui::vec2(width, 1050.));
+        h.state_mut().preferences.theme = theme;
+        h.state_mut().run("project.new", &json!({"create_board":true}));
+        let revision = h.state().session.revision();
+        h.state_mut().run(INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":revision}));
+        let ctx = h.ctx.clone();
+        let view = h.state().views.active.id().0;
+        h.state_mut().run_window_command(&ctx, "view.set_workspace", &json!({"view":view,"workspace":"board"})).unwrap();
+        h.state_mut().browser.open = false;
+        h.run();
+        assert!(h.state().session.project().unwrap().board_setup().is_some());
+        let revision = h.state().session.revision();
+        let before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+        let view = h.state().views.active.id().0;
+
+        click_handle(&mut h, &format!("board_layers:{view}:setup"));
+        if compact {
+            click_handle(&mut h, "board_setup:page");
+        }
+        click_handle(&mut h, "board_setup:page:stackup");
+        click_handle(&mut h, "board_setup:construction");
+        click_handle(&mut h, "board_setup:construction:metal_base");
+        assert!(command(&mut h, "ui.at", json!({"window":0,"handle":"board_setup:copper_count"})).is_err());
+        assert!(command(&mut h, "ui.at", json!({"window":0,"handle":"board_setup:stackup:preset"})).unwrap_err().contains("disabled"));
+        assert!(command(&mut h, "ui.at", json!({"window":0,"handle":"board_setup:stackup:target_thickness"})).is_err());
+        assert!(command(&mut h, "ui.at", json!({"window":0,"handle":"board_setup:stackup:fit"})).is_err());
+
+        let thermal_rows = command(&mut h, "ui.handles", json!({"window":0,"prefix":"board_setup:stackup:thermal_dielectric:"})).unwrap();
+        let thermal = thermal_rows["handles"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|row| row["name"].as_str())
+            .find_map(|name| name.strip_suffix(":select"))
+            .expect("thermal dielectric row handle")
+            .to_owned();
+        let metal_rows = command(&mut h, "ui.handles", json!({"window":0,"prefix":"board_setup:stackup:metal_base:"})).unwrap();
+        let metal = metal_rows["handles"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|row| row["name"].as_str())
+            .find_map(|name| name.strip_suffix(":select"))
+            .expect("metal base row handle")
+            .to_owned();
+
+        click_handle(&mut h, &format!("{thermal}:select"));
+        replace_named_text(&mut h, &format!("{thermal}:thickness"), "0.15 mm");
+        let thermal_tol = format!("{thermal}:tolerance");
+        if command(&mut h, "ui.at", json!({"window":0,"handle":&thermal_tol})).is_err() {
+            command(&mut h, "ui.scroll", json!({"window":0,"target":{"handle":"board_setup:construction"},"delta_x":0,"delta_y":-480})).unwrap();
+            assert_eq!(finish(&mut h)["state"], "completed");
+            h.run();
+        }
+        replace_named_text(&mut h, &thermal_tol, "0.02 mm");
+
+        let metal_select = format!("{metal}:select");
+        if command(&mut h, "ui.at", json!({"window":0,"handle":&metal_select})).is_err() {
+            command(&mut h, "ui.scroll", json!({"window":0,"target":{"handle":&thermal_tol},"delta_x":0,"delta_y":480})).unwrap();
+            assert_eq!(finish(&mut h)["state"], "completed");
+            h.run();
+        }
+        click_handle(&mut h, &metal_select);
+        let base_metal = format!("{metal}:base_metal");
+        if command(&mut h, "ui.at", json!({"window":0,"handle":&base_metal})).is_err() {
+            command(&mut h, "ui.scroll", json!({"window":0,"target":{"handle":&metal_select},"delta_x":0,"delta_y":-480})).unwrap();
+            assert_eq!(finish(&mut h)["state"], "completed");
+            h.run();
+        }
+        click_handle(&mut h, &base_metal);
+        click_handle(&mut h, &format!("{base_metal}:copper"));
+
+        let material = format!("{metal}:material");
+        click_handle(&mut h, &material);
+        let choices = command(&mut h, "ui.handles", json!({"window":0,"prefix":format!("{material}:")})).unwrap();
+        assert!(!choices["handles"].as_array().unwrap().is_empty(), "pinned material options should be discoverable");
+        command(&mut h, "ui.key", json!({"window":0,"key":"Escape"})).unwrap();
+        assert_eq!(finish(&mut h)["state"], "completed");
+        h.run();
+
+        assert_eq!(h.state().session.revision(), revision);
+        click_handle(&mut h, "button:Apply board setup");
+        assert!(matches!(h.state().dialog, crate::Dialog::None));
+
+        let setup = h.state().session.project().unwrap().board_setup().unwrap();
+        assert!(setup.has_metal_base());
+        assert_eq!(setup.copper_layer_count(), 1);
+        assert!(matches!(
+            setup.stackup().strata.get(1),
+            Some(Stratum::ThermalDielectric { thickness_nm: 150_000, thickness_tolerance_nm: Some(20_000), .. })
+        ));
+        assert!(matches!(setup.stackup().strata.get(2), Some(Stratum::MetalBase { metal: BaseMetal::Copper, .. })));
+        assert_eq!(h.state().session.revision(), revision + 1);
+
+        h.state_mut().session.apply("edit.undo", &json!({})).unwrap();
+        assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+    }
+}
+
 /// Numeric presets and custom sizes change the active view without editing the board.
 #[test]
 fn named_routing_sizes_use_presets_and_custom_dimensions() {

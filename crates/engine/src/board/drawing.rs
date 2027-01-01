@@ -532,11 +532,17 @@ impl Drawings {
         if let Some(setup) = &project.board.setup {
             reserved.insert(setup.stackup().id);
             for stratum in &setup.stackup().strata {
-                if let Stratum::Dielectric { id, construction, .. } = stratum {
-                    reserved.insert(*id);
-                    if let Some(construction) = construction {
-                        reserved.extend(construction.ply_ids());
+                match stratum {
+                    Stratum::Dielectric { id, construction, .. } => {
+                        reserved.insert(*id);
+                        if let Some(construction) = construction {
+                            reserved.extend(construction.ply_ids());
+                        }
                     }
+                    Stratum::ThermalDielectric { id, .. } | Stratum::MetalBase { id, .. } => {
+                        reserved.insert(*id);
+                    }
+                    Stratum::Copper { .. } => {}
                 }
             }
         }

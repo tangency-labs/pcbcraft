@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 mod enums;
 mod integers;
+mod metal_base;
 mod solder_mask;
 
 /// The board header written while the stackup records a solder mask entry.
