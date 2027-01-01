@@ -135,6 +135,11 @@ can tell a trackpad from a wheel:
 | Linux, Wayland | By its precise scroll units inside a finger gesture, so a high-resolution mouse wheel still zooms. |
 | Linux, X11, and the browser build | Not detected; a trackpad behaves like a wheel there. Set **Scrolling** to **Pans** instead. |
 
+On Wayland, the first two-finger scroll after a mouse wheel scroll zooms instead
+of panning. Lift your fingers and scroll again, and it pans. The windowing
+library reports that one gesture without its start
+([SolidCraft issue 46187](https://github.com/tangency-labs/solidcraft/issues/46187)).
+
 The **Horizontal pan** and **Vertical pan** rows' **Reversed** checkboxes each
 flip one axis of scroll panning, whether the scroll comes from a mouse wheel or
 a trackpad; both are off by default and apply whenever the scroll pans, through
