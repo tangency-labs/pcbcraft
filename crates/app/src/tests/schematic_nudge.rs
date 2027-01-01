@@ -209,6 +209,8 @@ fn an_arrow_in_the_frame_of_m_shifts_the_pickup() {
             h.state_mut().select(Selection::one_symbol(symbol));
         }
         hover_canvas(&mut h);
+        let canvas = h.get_by_label("Schematic canvas").rect();
+        let under_pointer = h.state().views.active.camera.snap(canvas.center(), canvas);
         let revision = h.state().session.revision();
         for cancel in [true, false] {
             for (key, pressed) in [(Key::M, true), (Key::ArrowRight, true), (Key::M, false), (Key::ArrowRight, false)] {
@@ -225,6 +227,8 @@ fn an_arrow_in_the_frame_of_m_shifts_the_pickup() {
                 assert_eq!((h.state().session.revision(), first_symbol(&h)), (revision, origin), "group {group}");
             } else if group {
                 assert_eq!(first_symbol(&h), shifted(origin, step, 0), "the arrow shifted the group");
+            } else {
+                assert_eq!(first_symbol(&h), shifted(under_pointer, step, 0), "the arrow shifted the symbol from the pointer");
             }
         }
     }
