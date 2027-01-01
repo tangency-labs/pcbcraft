@@ -8,7 +8,7 @@ use egui::{Key, Painter, Pos2, Rect, Response, Ui};
 use pcbcraft_chrome::{MenuItem, Tokens, shell, units};
 use pcbcraft_engine::{
     Project, SheetTarget,
-    schematic::{GRID_NM, MirrorAxis, Point, TextAlign},
+    schematic::{GRID_NM, MirrorAxis, Point, QuarterTurn, TextAlign},
     selection::Selection,
     sheet_text::{self as engine, Text},
 };
@@ -20,7 +20,7 @@ use std::sync::Arc;
 pub(super) enum Action {
     Properties,
     Move,
-    Rotate,
+    Rotate(QuarterTurn),
     Mirror(MirrorAxis),
     Delete,
 }
@@ -252,8 +252,8 @@ pub(super) fn input(
         {
             return Some(Some(Click::TextCancel));
         }
-        if keymap.consume(ui.ctx(), crate::keymap::SCHEMATIC_ROTATE) {
-            return Some(Some(Click::TextRotate));
+        if let Some(turn) = keymap.consume_schematic_turn(ui.ctx()) {
+            return Some(Some(Click::TextRotate(turn)));
         }
         if (response.clicked() || place)
             && let Some(at) = pointer
@@ -314,7 +314,18 @@ pub(super) fn input(
                 for (name, icon, key, action) in [
                     ("Properties…", ToolIcon::Settings, keymap.display_or_empty(crate::keymap::SCHEMATIC_EDIT), Action::Properties),
                     ("Move", ToolIcon::Move, keymap.display_or_empty(crate::keymap::SCHEMATIC_MOVE), Action::Move),
-                    ("Rotate", ToolIcon::Rotate, keymap.display_or_empty(crate::keymap::SCHEMATIC_ROTATE), Action::Rotate),
+                    (
+                        "Rotate",
+                        ToolIcon::Rotate,
+                        keymap.display_or_empty(crate::keymap::SCHEMATIC_ROTATE),
+                        Action::Rotate(QuarterTurn::Counterclockwise),
+                    ),
+                    (
+                        "Rotate Clockwise",
+                        ToolIcon::Rotate,
+                        keymap.display_or_empty(crate::keymap::SCHEMATIC_ROTATE_CW),
+                        Action::Rotate(QuarterTurn::Clockwise),
+                    ),
                     (
                         "Mirror X",
                         ToolIcon::Mirror,
@@ -347,7 +358,8 @@ pub(super) fn input(
     for (action_id, action) in [
         (crate::keymap::SCHEMATIC_EDIT, Action::Properties),
         (crate::keymap::SCHEMATIC_MOVE, Action::Move),
-        (crate::keymap::SCHEMATIC_ROTATE, Action::Rotate),
+        (crate::keymap::SCHEMATIC_ROTATE_CW, Action::Rotate(QuarterTurn::Clockwise)),
+        (crate::keymap::SCHEMATIC_ROTATE, Action::Rotate(QuarterTurn::Counterclockwise)),
         (crate::keymap::SCHEMATIC_MIRROR_X, Action::Mirror(MirrorAxis::Horizontal)),
         (crate::keymap::SCHEMATIC_MIRROR_Y, Action::Mirror(MirrorAxis::Vertical)),
     ] {
@@ -411,8 +423,8 @@ impl PcbApp {
                     disconnect: true,
                 });
             }
-            Action::Rotate => {
-                text.rotation = (text.rotation + 90) % 360;
+            Action::Rotate(turn) => {
+                text.rotation = turn.degrees(text.rotation);
                 self.commit_text(source, text);
             }
             Action::Mirror(axis) => self.run(

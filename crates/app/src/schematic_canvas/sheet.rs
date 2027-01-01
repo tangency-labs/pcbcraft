@@ -202,6 +202,8 @@ impl Sheet<'_> {
             tool,
             overlay.pointer,
             overlay.selected_hierarchy,
+            overlay.selected,
+            overlay.moving_selection(),
             hatch,
             overlay.preview_selection,
             overlay.preview_hierarchy,

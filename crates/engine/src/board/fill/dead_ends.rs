@@ -48,6 +48,7 @@ pub(super) fn find(
     foreign: usize,
     pads: &[Thermal],
     rules: &Rules<'_>,
+    workers: usize,
     canceled: Option<&AtomicBool>,
 ) -> Result<Vec<DeadEnd>, String> {
     let reach = Reach::new(rules.min_width_nm);
@@ -61,7 +62,7 @@ pub(super) fn find(
             }
         }
     }
-    let results = batch::ordered(&doubtful, |&(pad, direction)| {
+    let results = batch::ordered(&doubtful, workers, |&(pad, direction)| {
         check_cancel(canceled)?;
         let found = examine(stock, cuts, &pads[pad], direction, rules, &reach, canceled);
         // Only cancellation stops the pour: a refused examination leaves the spoke as drawn.
