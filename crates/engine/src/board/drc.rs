@@ -20,6 +20,7 @@ use super::{
         ArcEdge, Contour, arc_bounds, arc_horizontal_crossings, arcs_meet, arcs_meet_except, point_on_arc, point_on_segment, segment_meets_arc,
         segment_meets_arc_except,
     },
+    pair_index::{Hit, Search},
     track::Land,
     update::TerminalKey,
     view::BoardView,
@@ -28,7 +29,10 @@ use crate::{CommandError, Session, schematic::Point};
 use pcbcraft_geometry::planar::Regions;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 use uuid::Uuid;
 
 /// Check the addressed board against explicit rules; returns a report and edits nothing.
@@ -172,6 +176,13 @@ impl Fingerprint {
         let digest = Sha256::digest(bytes);
         for (lane, chunk) in self.0.iter_mut().zip(digest.as_chunks::<8>().0) {
             *lane = lane.wrapping_add(u64::from_be_bytes(*chunk));
+        }
+    }
+
+    /// Combine two order-independent finding digests.
+    fn merge(&mut self, other: Self) {
+        for (lane, rhs) in self.0.iter_mut().zip(other.0) {
+            *lane = lane.wrapping_add(rhs);
         }
     }
 
@@ -689,13 +700,16 @@ fn tied(a: &Key, b: &Key) -> bool {
 }
 
 /// Count every finding while retaining at most [`Page::retained`] of them: the smallest keys,
-/// or in cursor mode the smallest keys after the cursor. Memory for listed detail is therefore
-/// bounded by [`MAX_RETAINED`] whatever the board's finding count or the requested position.
+/// or in cursor mode the smallest keys after the cursor. Each accumulator retains at most
+/// [`MAX_RETAINED`] entries after insertion and trimming. Parallel phases run in sequence,
+/// with at most one chunk per active worker plus the caller's accumulator: at most
+/// `(16 + 1) * MAX_RETAINED` retained entries, plus one transient insertion per accumulator.
 #[derive(Default)]
 struct Findings {
     overall_counts: BTreeMap<Kind, usize>,
     filter: Option<Filter>,
-    net_items: BTreeSet<String>,
+    /// Shared read-only with worker buffers once [`Self::prepare`] has built it.
+    net_items: Arc<BTreeSet<String>>,
     row: usize,
     membership: usize,
     listed: BTreeMap<Key, Violation>,
@@ -736,7 +750,7 @@ impl Findings {
                 let exact = self.membership == 0 && item.net.as_ref().is_some_and(|name| names.contains(name));
                 let member = item.intended_nets.get(self.membership).and_then(|id| geometry.intent.names.get(id));
                 if exact || member.is_some_and(|label| names.contains(label)) {
-                    self.net_items.insert(item.name.clone());
+                    Arc::make_mut(&mut self.net_items).insert(item.name.clone());
                 } else if self.membership + 1 < item.intended_nets.len() && !geometry.intent.names.is_empty() {
                     self.membership += 1;
                     continue;
@@ -744,7 +758,7 @@ impl Findings {
             } else {
                 let zone = &zones[self.row - geometry.items.len()];
                 if view.project().borrowed_electrical_connectivity().active_net_name(zone.net).is_some_and(|name| names.contains(name)) {
-                    self.net_items.insert(zone.id.to_string());
+                    Arc::make_mut(&mut self.net_items).insert(zone.id.to_string());
                 }
             }
             self.row += 1;
@@ -840,6 +854,44 @@ impl Findings {
                 self.listed.pop_last();
             }
         }
+    }
+
+    /// An empty buffer for one chunk of a parallel phase, applying this check's page and review
+    /// filter. Waivers stay with the caller, so phases that a waiver could match run serially.
+    fn worker(&self) -> Self {
+        Self { filter: self.filter.clone(), net_items: Arc::clone(&self.net_items), ..Self::new(self.page.clone()) }
+    }
+
+    /// Merge a buffer from [`Self::worker`] into this one, preserving the board-wide outcome,
+    /// exact matching totals, per-kind counts, fingerprint and the canonical retained page.
+    ///
+    /// Board-level outline findings (`NoOutline`, `AmbiguousOutline`) are emitted serially before
+    /// parallel chunking, and cursor-mode pages stay serial, so worker buffers never carry them.
+    fn merge(&mut self, other: Self) {
+        debug_assert!(!other.overall_counts.contains_key(&Kind::NoOutline));
+        debug_assert!(!other.overall_counts.contains_key(&Kind::AmbiguousOutline) && other.ambiguous_outlines.is_empty());
+        debug_assert!(other.page.after.is_none() && other.before == 0 && !other.stale_compact);
+        self.fingerprint.merge(other.fingerprint);
+        let retained = self.page.retained();
+        // Chunks arrive in discovery order, but their retained keys are already sorted
+        // and may have gaps. Ordinals count earlier matches of the same kind, so rebase each
+        // by this buffer's count of that kind before adding the worker's counts.
+        for (mut key, violation) in other.listed {
+            key.4 += self.counts.get(&key.0).copied().unwrap_or_default();
+            if self.listed.len() < retained || self.listed.last_key_value().is_some_and(|(last, _)| key < *last) {
+                self.listed.insert(key, violation);
+                if self.listed.len() > retained {
+                    self.listed.pop_last();
+                }
+            }
+        }
+        for (kind, count) in other.counts {
+            *self.counts.entry(kind).or_default() += count;
+        }
+        for (kind, count) in other.overall_counts {
+            *self.overall_counts.entry(kind).or_default() += count;
+        }
+        self.total += other.total;
     }
 
     /// Finish either checker with the advisory from its exact board snapshot. Both sections
@@ -1315,6 +1367,13 @@ impl BoardView<'_> {
     /// [`MAX_LISTED`] in canonical order (kind, position, items).
     /// The board's saved hole-spacing, solder-mask and parallel-run rules, if any, still apply.
     pub fn check_design(self, rules: Rules) -> Report {
+        self.check_design_with_workers(rules, super::parallel::default_worker_count())
+    }
+
+    /// Check this board against `rules` using at most `workers` native threads (`0` requests available
+    /// cores, capped at 16; WebAssembly runs single-threaded). Results are deterministic
+    /// and identical across worker counts.
+    pub fn check_design_with_workers(self, rules: Rules, workers: usize) -> Report {
         let mut effective = self.effective_rules();
         let supplied = json!(rules);
         let base = json!(effective.values);
@@ -1324,7 +1383,7 @@ impl BoardView<'_> {
             }
         }
         effective.values = rules;
-        self.check_design_resolved(effective, Page::default())
+        self.check_filtered(effective, Page::default(), None, workers).0
     }
 
     /// Clearance findings of routed copper, pads and openings that involve an object for which
@@ -1399,8 +1458,8 @@ impl BoardView<'_> {
     /// Stream the board's matching group findings into `found`, measured against the checker's
     /// zone `fill` (`None`: no completed fill, so zones take part by their authored outlines).
     /// See [`Self::push_matching_group_findings`].
-    fn check_matching_groups(self, fill: Option<std::sync::Arc<super::fill::Fill>>, found: &mut Findings) {
-        if let Some(evaluation) = self.matching_group_evaluation(fill) {
+    fn check_matching_groups(self, fill: Option<std::sync::Arc<super::fill::Fill>>, workers: usize, found: &mut Findings) {
+        if let Some(evaluation) = self.matching_group_evaluation_with_workers(fill, workers) {
             Self::push_matching_group_findings(&evaluation, found);
         }
     }
@@ -1429,26 +1488,46 @@ impl BoardView<'_> {
 
     /// Sync and incremental checks retain identical request provenance and object policy.
     /// Every finding is computed and counted; only `page` of the canonical order is listed.
+    #[cfg(test)]
     pub(super) fn check_design_resolved(self, effective: super::rules::Effective, page: Page) -> Report {
         self.check_design_with_connectivity(effective, page).0
     }
 
     /// Return the actual edge and missing-terminal counts from the same ratsnest used by DRC.
     pub(super) fn check_design_with_connectivity(self, effective: super::rules::Effective, page: Page) -> (Report, Option<ConnectivityCounts>) {
-        self.check_filtered(effective, page, None)
+        self.check_filtered(effective, page, None, super::parallel::default_worker_count())
     }
 
-    /// Apply optional review criteria before paging without changing the board outcome or
-    /// ratsnest counts. Replay a recovered oversized boundary once; unsupported geometry
-    /// yields an incomplete report and no connectivity counts.
-    fn check_filtered(self, effective: super::rules::Effective, page: Page, filter: Option<Filter>) -> (Report, Option<ConnectivityCounts>) {
+    /// Run all synchronous design checks and return the paginated report alongside connectivity
+    /// counts from the same ratsnest. Optional review criteria apply before paging without
+    /// changing the board outcome or ratsnest counts. A recovered oversized cursor boundary is
+    /// replayed once.
+    ///
+    /// Parallel geometry preparation, zone fill, clearance, ratsnest, outline, courtyard, and
+    /// matching-group phases use at most `workers` native threads (`0` requests available cores,
+    /// capped at 16); `workers == 1`, small workloads, cursor-paginated or waiver-matched DRC
+    /// phases, and WebAssembly run sequentially on the calling thread.
+    ///
+    /// If post-machining, pad-group geometry, teardrop, or arc/copper preparation fails, returns
+    /// early via `unsupported_geometry` with a single `UnsupportedGeometry` finding (no partial
+    /// findings) and `None` for connectivity counts. Connectivity counts are also `None` when the
+    /// ratsnest cannot be built (for example, missing accepted connectivity or unresolved pad
+    /// material), in which case `UnconnectedUnavailable` is recorded for boards with footprints
+    /// without aborting the remaining checks.
+    fn check_filtered(
+        self,
+        effective: super::rules::Effective,
+        page: Page,
+        filter: Option<Filter>,
+        workers: usize,
+    ) -> (Report, Option<ConnectivityCounts>) {
         let rules = effective.values;
         let mut found = Findings { filter, ..Findings::with_waivers(page.clone(), self) };
-        let geometry = match self
+        let (geometry, copper) = match self
             .require_post_machining_support()
             .and_then(|()| self.require_pad_group_geometry_support())
             .and_then(|()| self.require_no_teardrops())
-            .and_then(|()| BoardGeometry::try_with_arcs(self))
+            .and_then(|()| BoardGeometry::try_with_arcs_and_copper_with_workers(self, workers))
         {
             Ok(geometry) => geometry,
             Err(message) => return (self.unsupported_geometry(&effective, page, found.filter, message), None),
@@ -1457,7 +1536,7 @@ impl BoardView<'_> {
         let class_rules = capture_class_rules(self, &geometry, &effective, &mut found);
         let holes = holes::board_holes(self);
         let items = &geometry.items;
-        let (fill, problems) = super::fill::diagnostics_with_fill(self, &geometry, rules);
+        let (fill, problems) = super::fill::diagnostics_with_fill_with_workers(self, &geometry, rules, workers);
         Self::add_zone_problems(problems, &mut found);
         self.check_dimensions(rules, class_rules.as_ref(), &mut found);
         self.check_plated_rings(&geometry.lands, rules, class_rules.as_ref(), &mut found);
@@ -1466,13 +1545,18 @@ impl BoardView<'_> {
         self.check_shorts(&geometry.lands, members, items, &mut found);
 
         // Physical island short diagnostics remain independent of the strict clearance rule.
-        for decision in geometry.clearance_pairs(rules.clearance_nm, class_rules.as_ref()) {
-            if let Some(finding) = clearance_finding(&geometry, decision) {
-                found.push(finding);
-            }
-        }
+        check_clearance_with_workers(&geometry, rules.clearance_nm, class_rules.as_ref(), workers, &mut found);
 
-        let ratsnest = self.ratsnest();
+        // Reuse the connectivity this check already resolved instead of rebuilding it. As in
+        // `ratsnest()`, a captured fill supplies its copper, and otherwise unresolved pad
+        // material leaves the ratsnest unavailable without failing the rest of the check.
+        let ratsnest = if self.tracks().is_empty() && self.vias().is_empty() && self.arc_tracks().is_empty() && self.zones().is_empty() {
+            self.ratsnest_with_workers(workers)
+        } else if let Some(fill) = &fill {
+            self.ratsnest_with_copper_and_workers(&fill.copper, workers)
+        } else {
+            geometry.lands.iter().try_for_each(Land::validate_material).and_then(|()| self.ratsnest_with_copper_and_workers(&copper, workers))
+        };
         let connectivity = ratsnest.as_ref().ok().map(|result| ConnectivityCounts { airwires: result.lines.len(), missing: result.missing.len() });
         push_unrouted(self, ratsnest, &mut found);
 
@@ -1481,8 +1565,8 @@ impl BoardView<'_> {
             Ok(keepouts) => Self::check_copper_keepouts(keepouts, &geometry, 0..items.len(), &mut found),
             Err(message) => Self::rule_area_error(message.clone(), &mut found),
         }
-        Self::check_outline(&self.outline_edges(), &geometry, 0..items.len(), rules, class_rules.as_ref(), &mut found);
-        self.check_courtyards(keepouts.as_ref().ok(), &mut found);
+        Self::check_outline_with_workers(&self.outline_edges(), &geometry, rules, class_rules.as_ref(), workers, &mut found);
+        self.check_courtyards_with_workers(keepouts.as_ref().ok(), workers, &mut found);
         let mut silk = silkscreen::Capture::new(self);
         for footprint in self.footprints() {
             silk.footprint(self, &footprint);
@@ -1498,10 +1582,10 @@ impl BoardView<'_> {
         let mut parallel = parallel::ParallelCheck::new(self, &geometry, class_rules.as_ref(), &effective.parallel_runs);
         while !parallel.step(self, &geometry, 4096, &mut found) {}
         self.decoupling_violations().into_iter().for_each(|finding| found.push(finding));
-        self.check_matching_groups(fill, &mut found);
+        self.check_matching_groups(fill, workers, &mut found);
 
         if let Some(page) = found.replay() {
-            return self.check_filtered(effective, page, found.filter);
+            return self.check_filtered(effective, page, found.filter, workers);
         }
         (found.finish(self, effective, class_rules), connectivity)
     }
@@ -2114,7 +2198,45 @@ impl BoardView<'_> {
         context: Option<&super::class_rules::Context>,
         found: &mut Findings,
     ) {
-        let Outline { drawn, polygons, ambiguous, edges, .. } = outline;
+        if Self::check_outline_shape(outline, !range.is_empty(), found) {
+            Self::check_outline_items(outline, geometry, range, rules, context, found);
+        }
+    }
+
+    /// [`Self::check_outline`] over every item, using at most `workers` native threads for the
+    /// per-item part. Small boards, cursor pages and boards with a matching waiver stay serial.
+    fn check_outline_with_workers(
+        outline: &Outline,
+        geometry: &BoardGeometry,
+        rules: Rules,
+        context: Option<&super::class_rules::Context>,
+        workers: usize,
+        found: &mut Findings,
+    ) {
+        let total = geometry.items.len();
+        if !Self::check_outline_shape(outline, total > 0, found) {
+            return;
+        }
+        let active_workers = super::parallel::effective_workers(workers, total, 512);
+        if active_workers <= 1 || found.page.after.is_some() || found.waivers.has_any(&[Kind::OutsideBoard, Kind::EdgeClearance]) {
+            Self::check_outline_items(outline, geometry, 0..total, rules, context, found);
+            return;
+        }
+        let seed = &*found;
+        let partials = super::parallel::map_chunks(active_workers, total, total.div_ceil(active_workers), |start, end| {
+            let mut local = seed.worker();
+            Self::check_outline_items(outline, geometry, start..end, rules, context, &mut local);
+            local
+        });
+        for local in partials {
+            found.merge(local);
+        }
+    }
+
+    /// Report the outline's own problems. Returns false when no closed contour exists to check
+    /// items against; that is a finding only when the board has items or a drawn outline.
+    fn check_outline_shape(outline: &Outline, has_items: bool, found: &mut Findings) -> bool {
+        let Outline { drawn, polygons, ambiguous, .. } = outline;
         if let Some((at, ids, message)) = &outline.cutout_error {
             found.push(Violation {
                 origin: Origin::Standard,
@@ -2128,7 +2250,7 @@ impl BoardView<'_> {
             });
         }
         if polygons.is_empty() {
-            if !range.is_empty() || *drawn {
+            if has_items || *drawn {
                 found.push(Violation {
                     origin: Origin::Standard,
                     kind: Kind::NoOutline,
@@ -2140,7 +2262,7 @@ impl BoardView<'_> {
                     measure: None,
                 });
             }
-            return;
+            return false;
         }
         for (at, drawings) in ambiguous {
             found.push(Violation {
@@ -2154,6 +2276,19 @@ impl BoardView<'_> {
                 measure: None,
             });
         }
+        true
+    }
+
+    /// Check the copper and mechanical items in `range` against a closed Board Outline.
+    fn check_outline_items(
+        outline: &Outline,
+        geometry: &BoardGeometry,
+        range: std::ops::Range<usize>,
+        rules: Rules,
+        context: Option<&super::class_rules::Context>,
+        found: &mut Findings,
+    ) {
+        let edges = &outline.edges;
         for index in range {
             let item = &geometry.items[index];
             let subject = if item.mechanical { "Non-plated hole" } else { "Copper" };
@@ -2204,21 +2339,44 @@ impl BoardView<'_> {
     /// Report same-side footprints whose courtyard interiors overlap, through the checker shared
     /// with the resumable job. Touching courtyards pass; unsupported geometry is compared by its
     /// bounds and reported as conservative. Pairs follow placement order.
-    fn check_courtyards(self, keepouts: Option<&CopperKeepouts>, found: &mut Findings) {
+    fn check_courtyards_with_workers(self, keepouts: Option<&CopperKeepouts>, workers: usize, found: &mut Findings) {
         let courtyards: Vec<_> = self.footprints().filter_map(|footprint| courtyard::Courtyard::capture(&footprint)).collect();
-        for (i, a) in courtyards.iter().enumerate() {
-            if let Some(keepouts) = keepouts {
-                a.check_rule_areas(self, keepouts, found);
+        let active_workers = super::parallel::effective_workers(workers, courtyards.len(), 64);
+        // Footprint rule areas are checked in the serial loop only.
+        let has_rule_areas = keepouts.is_some_and(|areas| areas.has(Restriction::Footprints));
+        if active_workers > 1 && found.page.after.is_none() && !has_rule_areas && !found.waivers.has_any(&[Kind::CourtyardOverlap]) {
+            let chunk = courtyards.len().div_ceil(active_workers);
+            let seed = &*found;
+            let partials = super::parallel::map_chunks(active_workers, courtyards.len(), chunk, |start, end| {
+                let mut local = seed.worker();
+                for i in start..end {
+                    let a = &courtyards[i];
+                    for b in &courtyards[i + 1..] {
+                        if let Some(violation) = a.overlap(b) {
+                            local.push(violation);
+                        }
+                    }
+                }
+                local
+            });
+            for local in partials {
+                found.merge(local);
             }
-            for b in &courtyards[i + 1..] {
-                if let Some(violation) = a.overlap(b) {
-                    found.push(violation);
+        } else {
+            for (i, a) in courtyards.iter().enumerate() {
+                if let Some(keepouts) = keepouts {
+                    a.check_rule_areas(self, keepouts, found);
+                }
+                for b in &courtyards[i + 1..] {
+                    if let Some(violation) = a.overlap(b) {
+                        found.push(violation);
+                    }
                 }
             }
         }
     }
 
-    /// The `courtyard_overlap` findings of [`Self::check_courtyards`] for pairs that include at
+    /// The `courtyard_overlap` findings of [`Self::check_courtyards_with_workers`] for pairs that include at
     /// least one `moved` placement, without footprint rule areas. Each pair keeps the earlier
     /// placement first, so items, message and point equal the design check's finding for that
     /// pair. Only moved courtyards are resolved up front;
@@ -2281,6 +2439,54 @@ impl BoardView<'_> {
             }
         }
         found
+    }
+}
+
+/// Evaluate all copper/mechanical clearance pairs across `workers` native threads, sharing one
+/// immutable four-axis bounds index and merging bounded per-worker findings deterministically.
+fn check_clearance_with_workers(
+    geometry: &BoardGeometry,
+    clearance_nm: i64,
+    class_rules: Option<&super::class_rules::Context>,
+    workers: usize,
+    found: &mut Findings,
+) {
+    let items = &geometry.items;
+    let active_workers = super::parallel::effective_workers(workers, items.len(), 256);
+    if active_workers <= 1 || found.page.after.is_some() || found.waivers.has_any(&[Kind::Clearance]) {
+        for decision in geometry.clearance_pairs(clearance_nm, class_rules) {
+            if let Some(finding) = clearance_finding(geometry, decision) {
+                found.push(finding);
+            }
+        }
+        return;
+    }
+    let (index, broad_clearance) = geometry.clearance_index(clearance_nm, class_rules);
+    let chunk = items.len().div_ceil(active_workers);
+    let seed = &*found;
+    let partials = super::parallel::map_chunks(active_workers, items.len(), chunk, |start, end| {
+        let mut local = seed.worker();
+        let mut search = Search::default();
+        for source in start..end {
+            index.begin(&mut search, broad_clearance);
+            loop {
+                match index.next(source, &mut search) {
+                    Hit::Pending => continue,
+                    Hit::Done => break,
+                    Hit::Candidate(lower) => {
+                        if let Some(decision) = geometry.clearance_decision(lower, source, clearance_nm, class_rules)
+                            && let Some(finding) = clearance_finding(geometry, decision)
+                        {
+                            local.push(finding);
+                        }
+                    }
+                }
+            }
+        }
+        local
+    });
+    for local in partials {
+        found.merge(local);
     }
 }
 
@@ -3084,8 +3290,15 @@ impl Session {
     /// `overall.total` may be nonzero even with zero matches. Omitting all lists preserves
     /// the v1 report, where `counts` and `total` already cover the entire board.
     pub fn check_design(&self, params: &Value) -> Result<Value, CommandError> {
+        self.check_design_with_workers(params, super::parallel::default_worker_count())
+    }
+
+    /// [`Self::check_design`] using at most `workers` native threads (`0` requests available
+    /// cores, capped at 16; WebAssembly always runs single-threaded). Read-only: changes nothing
+    /// and leaves undo untouched.
+    pub fn check_design_with_workers(&self, params: &Value, workers: usize) -> Result<Value, CommandError> {
         let (view, effective, page, filter) = self.design_check_inputs(params)?;
-        Ok(json!(view.check_filtered(effective, page, filter).0))
+        Ok(json!(view.check_filtered(effective, page, filter, workers).0))
     }
 
     /// Refuse a design check's bad board address or rules without running the check, so the
@@ -3146,6 +3359,8 @@ mod mask_bridge_tests;
 mod mask_tests;
 #[cfg(test)]
 mod parallel_tests;
+#[cfg(test)]
+pub(crate) mod parallel_workers_tests;
 
 pub(super) mod courtyard;
 pub(super) mod curved_outline;

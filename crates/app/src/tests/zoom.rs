@@ -460,9 +460,12 @@ fn zoom_to_selection_keeps_a_long_hierarchical_label_name_in_view() {
     h.state_mut().views.active.camera.set_zoom(0.1);
     let hidden = extent(&h).1.width();
     assert!((hidden - shown / 10.0).abs() < shown / 200.0, "{hidden} is a tenth of {shown}");
-    for start in [0.1, 1.0, 8.0] {
+    // Picked by a plain click, then as the item selection a box or a Ctrl click makes.
+    for (start, item) in [(0.1, false), (1.0, false), (8.0, false), (1.0, true), (8.0, true)] {
         h.state_mut().views.active.camera.set_zoom(start);
-        h.state_mut().views.active.schematic.selected_hierarchy = Some((crate::hierarchy::Kind::Label, label));
+        let schematic = &mut h.state_mut().views.active.schematic;
+        schematic.selected_hierarchy = (!item).then_some((crate::hierarchy::Kind::Label, label));
+        schematic.selection = if item { crate::Selection::one_hierarchical_label(label) } else { Default::default() };
         h.run();
         h.state_mut().run_window_command(&ctx, "view.zoom_to_selection", &json!({"view":view.0})).unwrap();
         h.run();

@@ -616,6 +616,41 @@ fn a_global_label_joins_the_power_symbol_of_its_name_on_another_sheet() {
     assert!(error.contains("the name `VCC` is used by a global label and a power symbol"), "{error}");
 }
 
+/// X1 has the local label `VCC`, which only the flagged global label of that name joins to X2's
+/// net on another sheet, so that label stays when its flag and stub go (#2129).
+#[test]
+fn a_flagged_global_label_that_joins_a_local_name_stays() {
+    const LIBRARY: &str = r##"(generator_version "10.0") (lib_symbols
+        (symbol "Fixture:Tap" (property "Reference" "X")
+            (symbol "Tap_1_1" (pin passive line (at 0 0 0) (length 2.54) (number "1"))))
+        (symbol "power:PWR_FLAG" (power) (property "Reference" "#FLG")
+            (symbol "PWR_FLAG_1_1" (pin power_out line (at 0 0 0) (length 0) (name "pwr") (number "1")))))"##;
+    let tap = |reference: &str, marker: &str| {
+        format!(
+            r#"{LIBRARY} (symbol (lib_id "Fixture:Tap") (at 60 60 0) (unit 1) (property "Reference" "{reference}") (property "Value" "V"))
+            ({marker} "VCC" (at 60 60 0))"#
+        )
+    };
+    let flagged = r##"(global_label "VCC" (at 80 60 0)) (wire (pts (xy 80 60) (xy 85 60)))
+        (symbol (lib_id "power:PWR_FLAG") (at 85 60 0) (unit 1) (property "Reference" "#FLG01") (property "Value" "PWR_FLAG"))"##;
+    for (marker, kept) in [("label", 1), ("global_label", 0)] {
+        let root = project(&format!("{} {flagged} {}", tap("X1", marker), block(A, "second.kicad_sch")));
+        let second = format!("(kicad_sch {})", tap("X2", "global_label"));
+        let sheets = load("root.kicad_sch", |file, _| Ok(if file == "root.kicad_sch" { root.clone() } else { second.clone() })).unwrap();
+        let imported = import(&sheets, "Flagged names").unwrap_or_else(|error| panic!("{marker}: {error}"));
+        let project = imported.project;
+        assert!(imported.report.notes().any(|(what, count)| what.starts_with("wire stubs") && count == 1), "{marker}");
+        let first = project.for_sheet(project.sheets().next().unwrap().target).unwrap();
+        assert_eq!((first.wires().len(), first.net_labels().len()), (0, 1 + kept), "{marker}");
+        let graph = project.electrical_connectivity();
+        let net = |part: &str| {
+            let placed = project.all_symbols().find(|symbol| project.reference(symbol) == part).unwrap();
+            graph.net_index_for(placed.terminals()[0]).unwrap()
+        };
+        assert_eq!(net("X1"), net("X2"), "{marker}");
+    }
+}
+
 #[test]
 fn joining_power_flags_are_refused_with_only_hierarchical_contacts() {
     const FLAG: &str = r##"(lib_symbols

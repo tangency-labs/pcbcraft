@@ -199,8 +199,8 @@ impl Project {
     /// symbol it did not touch before. Labels do not follow a symbol that turns or mirrors in
     /// place, and both kinds connect a pin at their anchor, so a label left on one pin's old
     /// position can land on another pin of the same part and join two nets without warning.
-    /// Net labels in `moved` move with the edit; hierarchical labels are never part of a
-    /// selection, so they always stay. A label that already names the pin's net in `before`
+    /// Net labels and hierarchical labels whose object IDs are in `moved` move with the edit and
+    /// are not checked. A label that already names the pin's net in `before`
     /// changes nothing and is allowed. So is a label on another symbol's pin, where `landing`
     /// connects touching pins: that pair was reviewed as a pin contact. `posed` lists symbol
     /// indices shared by both snapshots.
@@ -226,7 +226,7 @@ impl Project {
                 if at == from || stationary.contains(&(at.x_nm, at.y_nm)) {
                     continue;
                 }
-                // Contact net labels that stay put, then hierarchical labels, which always do.
+                // Contact net labels that stay put, then hierarchical labels that do.
                 let texts = self
                     .net_labels()
                     .iter()
@@ -235,6 +235,7 @@ impl Project {
                 let ports = self
                     .hierarchical_labels()
                     .iter()
+                    .filter(|label| !moved.contains(&format!("label-{}", label.id)))
                     .map(|label| ("Hierarchical label", label.name.as_str(), label.at, WireEndpoint::Label(label.id)));
                 let landed = texts
                     .chain(ports)

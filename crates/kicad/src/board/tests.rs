@@ -442,6 +442,38 @@ fn omitted_silkscreen_styles_do_not_consume_supported_polygon_capacity() {
     assert!(matches!(read_board(&format!("(kicad_pcb (version 20260206) {full}{polygon})")), Err(Error::TooLarge(_))));
 }
 
+/// Lines, arcs, rectangles and circles on the silkscreen keep their face, stroke and fill, and one
+/// in an unsupported style is counted by kind (#2191).
+#[test]
+fn reads_board_silkscreen_shapes_and_counts_unsupported_ones() {
+    let stroke = r#"(stroke (width 0.2) (type solid))"#;
+    let source = format!(
+        r#"(kicad_pcb (version 20260206)
+        (gr_line (start 10 5) (end 10 7) {stroke} (layer "F.SilkS"))
+        (gr_arc (start 0 0) (mid 1 -1) (end 2 0) {stroke} (layer "B.SilkS"))
+        (gr_rect (start 0 0) (end 3 2) (stroke (width 0) (type solid)) (fill yes) (layer "F.SilkS"))
+        (gr_circle (center 5 5) (end 6 5) (width 0.1) (layer "F.SilkS"))
+        (gr_line (start 0 0) (end 1 0) (stroke (width 0.2) (type dash)) (layer "F.SilkS"))
+        (gr_arc (start 0 0) (end 1 0) (angle 90) (width 0.1) (layer "F.SilkS"))
+        (gr_rect (start 0 0) (end 3 2) (radius 0.5) {stroke} (layer "F.SilkS"))
+        (gr_circle (center 5 5) (end 6 5) {stroke} (fill hatch) (layer "F.SilkS"))
+        (gr_curve (pts (xy 0 0) (xy 1 1) (xy 2 1) (xy 3 0)) {stroke} (layer "F.SilkS"))
+        (gr_line (start 0 0) (end 1 0) {stroke} (layer "Dwgs.User")))"#
+    );
+    let board = read_board(&source).unwrap();
+    let shapes: Vec<_> = board.silk_shapes.iter().map(|shape| (shape.bottom, shape.filled, shape.stroke_nm)).collect();
+    assert_eq!(shapes, [(false, false, Some(200_000)), (true, false, Some(200_000)), (false, true, None), (false, false, Some(100_000))]);
+    assert!(matches!(
+        board.silk_shapes.iter().map(|shape| &shape.edge).collect::<Vec<_>>()[..],
+        [Edge::Line(..), Edge::Arc(..), Edge::Rectangle(..), Edge::Circle(..)]
+    ));
+    for kind in ["line", "arc", "rectangle", "circle"] {
+        let note = format!("board silkscreen {kind} left out: unsupported source geometry or style");
+        assert!(board.notes.iter().any(|(found, count)| found == note && count == 1), "{kind}");
+    }
+    assert!(board.notes.iter().any(|(note, count)| note == "other board silkscreen graphics left out" && count == 1));
+}
+
 /// Select board-level outline records and reject unsupported shapes even on otherwise valid boards.
 #[test]
 fn parses_edge_cuts_by_layer() {
