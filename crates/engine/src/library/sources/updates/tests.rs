@@ -1147,10 +1147,7 @@ fn check_additive_history_and_placement(session: &mut Session, before: Arc<crate
     assert_eq!(unplaced_units(&reopened), [(json!(instance), json!("unit-b"))]);
     assert_eq!(encode_documents(reopened).unwrap(), saved);
     offline
-        .apply(
-            crate::PLACE_UNIT,
-            &json!({"component":instance,"unit":"unit-b","x_nm":0,"y_nm":25_400_000,"expected_revision":offline.revision()}),
-        )
+        .apply(crate::PLACE_UNIT, &json!({"component":instance,"unit":"unit-b","x_nm":0,"y_nm":25_400_000,"expected_revision":offline.revision()}))
         .unwrap();
     let placed = offline.snapshot().unwrap();
     assert_eq!(placed.components().count(), 2);

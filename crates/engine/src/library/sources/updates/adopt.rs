@@ -522,7 +522,8 @@ async fn prepare_project(
                     let mut owners = BTreeSet::new();
                     for footprint in project.board.footprints() {
                         meter.charge(1).await;
-                        if footprint.library.is_some() && footprint.mapping.is_some()
+                        if footprint.library.is_some()
+                            && footprint.mapping.is_some()
                             && let Some(owner) = footprint.schematic_owner()
                         {
                             owners.insert(owner);
