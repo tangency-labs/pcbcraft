@@ -598,7 +598,7 @@ fn a_corner_cut_does_not_go_with_round_bumps() {
 #[test]
 fn round_bumps_start_close_to_a_harmless_end() {
     const MM: i64 = 1_000_000;
-    // The least length of a 0.15 mm wide segment along +x that holds a bump on its right, toward +y.
+    // The least length of a 0.15 mm wide segment along +x that holds a whole half-circle bump on its right, toward +y.
     // The route comes from a pad well above it over the point `before`, relative to the segment.
     let shortest = |before: (i64, i64), via: bool| -> i64 {
         (24..=52)
@@ -616,7 +616,8 @@ fn round_bumps_start_close_to_a_harmless_end() {
                     s.apply(crate::board::track::ADD_VIA, &json!({"at":start,"expected_revision":s.revision()})).unwrap();
                 }
                 let track = view(&s).tracks().iter().find(|t| (t.start, t.end) == (start, end)).unwrap().id;
-                let params = json!({"track":track,"corners":"round","spacing_nm":450_000,"side":"right","amplitude_max_nm":900_000,
+                let params = json!({"track":track,"corners":"round","spacing_nm":450_000,"side":"right",
+                    "amplitude_min_nm":600_000,"amplitude_max_nm":900_000,
                     "add_length_nm":10 * MM,"at_most":true});
                 match tune(&mut s, params) {
                     Ok(_) => true,
