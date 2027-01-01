@@ -567,9 +567,11 @@ pub(super) fn meets_elsewhere(segment: &PadContour, bump: &PadContour, object: &
 /// measured on short chords along it, so the points move with the contact, and copper it meets at
 /// its base and again farther round gives two stretches.
 fn bump_contacts(bump: &PadContour, other: &PadContour, width_nm: i64) -> Vec<Vec<Point>> {
-    const CHORDS: usize = 16;
     let Some(arc) = bump.arc_geometry() else { return vec![vec![contact(bump, other)]] };
-    let step = arc.sweep() / CHORDS as f64 * if arc.direction() == crate::board::arc::Direction::Clockwise { 1. } else { -1. };
+    // No longer than the track is wide, so that a break between two contacts shows however large the
+    // arc is.
+    let chords = ((arc.radius() * arc.sweep() / width_nm as f64).ceil() as usize).clamp(16, 2048);
+    let step = arc.sweep() / chords as f64 * if arc.direction() == crate::board::arc::Direction::Clockwise { 1. } else { -1. };
     let ((cx, cy), start) = (arc.center(), arc.start_point());
     let from = (start.y_nm as f64 - cy).atan2(start.x_nm as f64 - cx);
     let at = |index: usize| {
@@ -578,7 +580,7 @@ fn bump_contacts(bump: &PadContour, other: &PadContour, width_nm: i64) -> Vec<Ve
     };
     // A chord runs this far inside its arc, so it is that much wider, to touch all that the arc does.
     let inside = arc.radius() * (1. - (step / 2.).cos());
-    let chords: Vec<(f64, Point)> = (0..CHORDS)
+    let chords: Vec<(f64, Point)> = (0..chords)
         .map(|index| PadContour::capsule(at(index), at(index + 1), width_nm as f64 / 2. + inside))
         .map(|chord| (chord.gap(other), contact(&chord, other)))
         .collect();

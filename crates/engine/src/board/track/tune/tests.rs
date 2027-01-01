@@ -434,6 +434,31 @@ fn a_contact_with_an_arc_is_measured_on_the_arc() {
     assert!((crossing.x_nm - 2_000_000).abs() <= 250_000 && (crossing.y_nm - 763_932).abs() <= 250_000, "{crossing:?}");
 }
 
+/// Two contacts with an arc stay apart however large the arc is for its width: a spur runs from the
+/// start of a 10 mm quarter circle, 10 um wide, to a point 12 degrees round it, and is 55 um off it in
+/// between. A spur that stays on the arc is one contact.
+#[test]
+fn contacts_with_a_large_thin_arc_stay_apart() {
+    use crate::board::arc::{ArcTrack, Direction};
+    const WIDTH: i64 = 10_000;
+    let at = |x_nm, y_nm| Point { x_nm, y_nm };
+    let arc = ArcTrack {
+        id: Uuid::from_u128(0xa2c),
+        layer: Uuid::from_u128(1),
+        width_nm: WIDTH,
+        center: at(0, 10_000_000),
+        start: at(0, 0),
+        end: at(10_000_000, 10_000_000),
+        direction: Direction::Clockwise,
+    };
+    let arc = PadContour::circular(&arc).unwrap();
+    let spur = |end| PadContour::capsule(at(0, 0), end, WIDTH as f64 / 2.);
+    let stretches = bump_contacts(&arc, &spur(at(2_079_117, 218_524)), WIDTH);
+    assert_eq!(stretches.len(), 2, "{stretches:?}");
+    assert!(stretches[1].iter().all(|contact| contact.x_nm > 1_500_000), "{stretches:?}");
+    assert_eq!(bump_contacts(&arc, &spur(at(100_000, 500)), WIDTH).len(), 1);
+}
+
 /// Left and right are seen looking from the segment's start point to its end point on screen,
 /// y down: on the fixture's horizontal segment, the side named `away` puts every new vertex
 /// below the line (larger y), away from the pads above it.
