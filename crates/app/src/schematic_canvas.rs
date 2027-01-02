@@ -1535,12 +1535,11 @@ pub(crate) fn show(
     // would start a wire, start it there instead so the next click places the first corner. With
     // the Wire tool already active, `wires::pick` handles W as a click instead.
     if matches!(tool, Some(Tool::Wire { start: None, .. }))
-        && draft.click_requested == Some(KeyClick::Idle)
-        && response.contains_pointer()
+        && let Some((KeyClick::Idle, aimed)) = draft.click_requested
         && !ui.ctx().egui_wants_keyboard_input()
         && !ui.input(|input| input.modifiers.shift || input.modifiers.ctrl || input.modifiers.command)
-        && let Some(pointer) = response.hover_pos()
-        && let Some((anchor, _)) = click_wire_start(ui, project, camera, rect, pointer, filters, sources, draft, revision, selected, &appearances)
+        && let Some((anchor, _)) =
+            click_wire_start(ui, project, camera, rect, rect.center() + aimed, filters, sources, draft, revision, selected, &appearances)
     {
         return Some(Click::StartWire(anchor));
     }

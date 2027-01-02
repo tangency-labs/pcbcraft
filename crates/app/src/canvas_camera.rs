@@ -210,6 +210,15 @@ impl Camera {
         self.painted_rect
     }
 
+    /// Where `pointer`, given by a key press, is on the canvas as last painted, from its middle: the
+    /// canvas can move before the key is handled, for example when arming a tool makes the ribbon
+    /// taller. `None` off the canvas or over something that floats on it.
+    pub(crate) fn aim(&self, ctx: &egui::Context, pointer: Option<Pos2>) -> Option<Vec2> {
+        let canvas = self.painted_rect?;
+        let pointer = pointer.filter(|pos| canvas.contains(*pos) && ctx.layer_id_at(*pos) == Some(egui::LayerId::background()))?;
+        Some(pointer - canvas.center())
+    }
+
     /// Current display zoom and screen-space pan offset (transient presentation only).
     pub(crate) fn view_transform(&self) -> (f32, Vec2) {
         (self.zoom, self.offset)

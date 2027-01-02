@@ -1371,12 +1371,13 @@ impl PcbApp {
 
     /// Apply the Draw wire shortcut (W) to the active schematic view. With the Wire tool already
     /// active, W keeps the route in progress and flags [`schematic_canvas::KeyClick::Wire`], so the
-    /// canvas handles it as a primary click at the pointer: it starts a wire, places a corner or ends
+    /// canvas handles it as a primary click: it starts a wire, places a corner or ends
     /// the wire on a target. With no tool active it arms the tool and flags
     /// [`schematic_canvas::KeyClick::Idle`], so a hovered wire start begins the wire there. With
-    /// another tool active it replaces that tool and only arms. Outside the schematic workspace it
-    /// does nothing, so no flag waits for a later frame.
-    fn draw_wire_shortcut(&mut self) {
+    /// another tool active it replaces that tool and only arms. Both act where the key was pressed,
+    /// `aimed` ([`schematic_canvas::Camera::aim`]); off the canvas nothing is flagged. Outside the
+    /// schematic workspace it does nothing, so no flag waits for a later frame.
+    fn draw_wire_shortcut(&mut self, aimed: Option<egui::Vec2>) {
         if self.views.active.workspace != Workspace::Schematic {
             return;
         }
@@ -1388,7 +1389,7 @@ impl PcbApp {
         if click != Some(schematic_canvas::KeyClick::Wire) {
             self.begin_wire();
         }
-        self.views.active.schematic.wire_draft.click_requested = click;
+        self.views.active.schematic.wire_draft.click_requested = click.zip(aimed);
     }
 
     /// Start a new project, first asking whether to save any unsaved changes it would replace.
@@ -4131,8 +4132,8 @@ impl PcbApp {
                 }
                 // As a click does, so the board stays where the pointer aimed at it.
                 self.views.active.camera.cancel_zoom();
-                let canvas = self.views.active.camera.painted_rect();
-                self.views.active.board.tracks.start_at_pointer(ctx, canvas, pointer);
+                let aimed = self.views.active.camera.aim(ctx, pointer);
+                self.views.active.board.tracks.start_at_pointer(aimed);
             }
             if !self.views.active.board.editing_footprint() {
                 let remove = self.keymap.consume(ctx, keymap::BOARD_REMOVE_POURS);
@@ -4397,8 +4398,10 @@ impl PcbApp {
             if self.session.available(PLACE_SYMBOL) && self.keymap.consume(ctx, keymap::SCHEMATIC_ADD_SYMBOL) {
                 self.parts.focus_search();
             }
-            if self.session.available(CONNECT_PINS) && self.keymap.consume(ctx, keymap::SCHEMATIC_DRAW_WIRE) {
-                self.draw_wire_shortcut();
+            if self.session.available(CONNECT_PINS)
+                && let Some((_, _, pointer)) = ctx.input_mut(|input| self.keymap.consume_any_with_pointer(input, &[keymap::SCHEMATIC_DRAW_WIRE]))
+            {
+                self.draw_wire_shortcut(self.views.active.camera.aim(ctx, pointer));
             } else if self.views.active.workspace == Workspace::Schematic
                 && !self.views.active.is_simulation()
                 && self.session.available(pcbcraft_engine::buses::DRAW)

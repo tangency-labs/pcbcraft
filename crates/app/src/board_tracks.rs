@@ -1246,14 +1246,12 @@ impl State {
         self.corner_radius_editing = false;
         self.selected.clear();
     }
-    /// Ask the route, pair, track group or tune tool that its key just armed to make its first pick at
-    /// `pointer`, where the key was pressed, as a click there would. Over a spot without copper to
-    /// start on, the tool only stays armed. Does nothing when no such tool is armed or a route is
-    /// already in progress, or when `pointer` is not over `canvas`, where the board was last painted;
-    /// the tune tool then still takes the selected track.
-    pub(super) fn start_at_pointer(&mut self, ctx: &egui::Context, canvas: Option<Rect>, pointer: Option<Pos2>) {
-        let pointer = pointer.filter(|pos| ctx.layer_id_at(*pos) == Some(egui::LayerId::background()));
-        let aimed = canvas.zip(pointer).filter(|(canvas, pos)| canvas.contains(*pos)).map(|(canvas, pos)| pos - canvas.center());
+    /// Ask the route, pair, track group or tune tool that its key just armed to make its first pick
+    /// where the key was pressed ([`Camera::aim`]), as a click there would. Over a spot without
+    /// copper to start on, the tool only stays armed. Does nothing when no such tool is armed or a
+    /// route is already in progress, or when the key was pressed off the board; the tune tool then
+    /// still takes the selected track.
+    pub(super) fn start_at_pointer(&mut self, aimed: Option<Vec2>) {
         let armed = (self.tool && self.draft.is_none()) || self.pair.tool || self.bundle.tool;
         self.start_requested = aimed.filter(|_| armed);
         self.tune.aimed = aimed.filter(|_| self.tune.tool);

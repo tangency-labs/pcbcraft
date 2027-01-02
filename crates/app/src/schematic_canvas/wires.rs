@@ -1,4 +1,4 @@
-use egui::{Color32, Painter, PointerButton, Pos2, Rect, Response, Shape, Stroke};
+use egui::{Color32, Painter, PointerButton, Pos2, Rect, Response, Shape, Stroke, Vec2};
 use pcbcraft_chrome::{Tokens, theme};
 use pcbcraft_engine::{
     Project,
@@ -49,9 +49,9 @@ pub(crate) struct Draft {
     /// Enter was pressed this frame: finish the wire, or place the item that follows the pointer.
     pub(crate) finish_requested: bool,
     /// Set for one frame when the Draw wire shortcut (W) was pressed, so the canvas treats it as
-    /// a primary click at the hovered pointer. `begin_wire` and the owner, after the canvas
-    /// frame, clear it.
-    pub(crate) click_requested: Option<KeyClick>,
+    /// a primary click where the key was pressed, given from the middle of the canvas
+    /// ([`Camera::aim`]). `begin_wire` and the owner, after the canvas frame, clear it.
+    pub(crate) click_requested: Option<(KeyClick, Vec2)>,
 }
 
 /// How a Draw wire shortcut press acts on the schematic canvas during its frame.
@@ -61,7 +61,7 @@ pub(crate) enum KeyClick {
     /// wire (pin lead, open wire end or label anchor) the wire starts there; elsewhere the tool
     /// only stays armed.
     Idle,
-    /// W was pressed with the Wire tool already active: it acts as a primary click at the pointer,
+    /// W was pressed with the Wire tool already active: it acts as a primary click where it was pressed,
     /// starting a wire, placing a corner or ending the wire on a target exactly as that click would.
     Wire,
 }
@@ -867,8 +867,8 @@ pub(super) fn paint_leg_preview(painter: &Painter, rect: Rect, camera: &Camera, 
 /// Pick a connection or free point; Ctrl bypasses the placement grid. Enter/double-click finishes.
 /// An unanchored tool waits for a click; Enter only finishes a draft that already has a start.
 /// The crosshair tracks the raw pointer while a marker shows the snapped point a click would use.
-/// A Draw wire shortcut press flagged as [`KeyClick::Wire`] counts as a primary click at the
-/// hovered pointer, unless a text field owns the keyboard or the pointer is off the canvas.
+/// A Draw wire shortcut press flagged as [`KeyClick::Wire`] counts as a primary click where the key
+/// was pressed, unless a text field owns the keyboard.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn pick(
     painter: &Painter,
@@ -884,10 +884,13 @@ pub(super) fn pick(
     hatch_unconfirmed_previews: bool,
 ) -> Option<(Anchor, bool)> {
     let primary = response.clicked_by(PointerButton::Primary);
-    let pointer = if primary { response.interact_pointer_pos() } else { response.hover_pos() };
-    // W while wiring is a click at the hovered pointer, routed through the same decisions below.
-    let keyed = draft.click_requested == Some(KeyClick::Wire) && !painter.ctx().egui_wants_keyboard_input() && pointer.is_some();
-    let clicked = primary || keyed;
+    // W while wiring is a click where it was pressed, routed through the same decisions below.
+    let keyed = draft
+        .click_requested
+        .filter(|(click, _)| *click == KeyClick::Wire && !painter.ctx().egui_wants_keyboard_input())
+        .map(|(_, aimed)| rect.center() + aimed);
+    let pointer = if primary { response.interact_pointer_pos() } else { keyed.or_else(|| response.hover_pos()) };
+    let clicked = primary || keyed.is_some();
     let target = preview(painter, rect, project, camera, start, draft, pointer, auto_heal, revision, paper, hatch_unconfirmed_previews);
     if response.hovered()
         && let Some(pointer) = pointer
