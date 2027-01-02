@@ -74,7 +74,74 @@ pub(crate) fn parse_shape(spelling: &str) -> Option<Shape> {
 fn text_layout<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<schematic::fields::Layout>, D::Error> {
     schematic::fields::Layout::deserialize(d).map(Some)
 }
+/// Where an automatic local or bus name sits in label space: this far along the label and one grid
+/// step above it, or below it once mirrored.
+const NAME_ALONG_NM: i64 = schematic::GRID_NM * 4 / 10;
+/// A label-space offset turned to a label's `rotation` in sheet axes (positive y points down).
+fn turned(at: Point, rotation: u16) -> Point {
+    let Point { x_nm: x, y_nm: y } = at;
+    let (x_nm, y_nm) = match rotation {
+        90 => (y, x.saturating_neg()),
+        180 => (x.saturating_neg(), y.saturating_neg()),
+        270 => (y.saturating_neg(), x),
+        _ => (x, y),
+    };
+    Point { x_nm, y_nm }
+}
 impl Label {
+    /// The explicit layout that draws a local or bus label's name where it is drawn without one.
+    /// Names run towards the anchor on a label turned by 180 degrees and away from it otherwise.
+    pub fn automatic_text(&self) -> schematic::fields::Layout {
+        schematic::fields::Layout {
+            offset: Some(Point { x_nm: NAME_ALONG_NM, y_nm: -schematic::GRID_NM }),
+            align: if self.rotation == 180 { schematic::TextAlign::End } else { schematic::TextAlign::Start },
+            ..Default::default()
+        }
+    }
+    /// Turn the label to `rotation`. A name that [`Self::mirror`] put on the other side of a local
+    /// or bus label keeps its side and is aligned for the new rotation, so it still runs clear of
+    /// the anchor. Any other authored layout is left as it is.
+    pub fn set_rotation(&mut self, rotation: u16) {
+        self.rotation = rotation;
+        let automatic = self.automatic_text();
+        if self.style.global() {
+            return;
+        }
+        if let Some(text) = &mut self.text {
+            let beside = text.offset.is_some_and(|at| at.x_nm == NAME_ALONG_NM && at.y_nm.abs() == schematic::GRID_NM);
+            if beside && *text == (schematic::fields::Layout { offset: text.offset, align: text.align, ..automatic.clone() }) {
+                text.align = automatic.align;
+            }
+        }
+    }
+    /// Reflect the label across one screen axis about its anchor, which stays where it is. The
+    /// label flips its direction along the axis; a name placed by offset, and the name of every
+    /// local or bus label, moves to its mirrored place, still reading the same way. A tag is
+    /// symmetric across its own direction, so that mirror leaves it unchanged. The same mirror
+    /// twice restores the label; a name back at its automatic place carries no layout again.
+    pub fn mirror(&mut self, axis: schematic::MirrorAxis) {
+        let (from, horizontal) = (self.rotation, axis == schematic::MirrorAxis::Horizontal);
+        let automatic = self.automatic_text();
+        self.rotation = (if horizontal { 540 - from % 360 } else { 360 - from % 360 }) % 360;
+        let mut text = match (&self.text, self.style.global()) {
+            (None, true) => return,
+            (Some(text), true) if text.offset.is_none() => return,
+            (Some(text), _) => text.clone(),
+            (None, false) => automatic.clone(),
+        };
+        let at = turned(text.offset.or(automatic.offset).unwrap_or_default(), from);
+        let at = if horizontal { Point { x_nm: at.x_nm.saturating_neg(), ..at } } else { Point { y_nm: at.y_nm.saturating_neg(), ..at } };
+        text.offset = Some(turned(at, (360 - self.rotation) % 360));
+        // A name lying along the mirrored axis swaps which end sits on its offset.
+        if (text.rotation % 180 == 0) == horizontal {
+            text.align = match text.align {
+                schematic::TextAlign::Start => schematic::TextAlign::End,
+                schematic::TextAlign::End => schematic::TextAlign::Start,
+                schematic::TextAlign::Middle => schematic::TextAlign::Middle,
+            };
+        }
+        self.text = (self.style.global() || text != self.automatic_text()).then_some(text);
+    }
     /// Stable command identity independent of the displayed name.
     pub fn object_id(&self) -> String {
         format!("net-label-{}", self.id)

@@ -532,3 +532,72 @@ fn save_name_adoption_invalidates_only_changed_electrical_erc() {
         assert_eq!(s.erc_report().is_none(), variable);
     }
 }
+
+/// Where a label's name is drawn: its offset from the anchor in sheet axes, and its alignment.
+fn name_place(label: &Label) -> ((i64, i64), schematic::TextAlign) {
+    let text = label.text.clone().unwrap_or_else(|| label.automatic_text());
+    let at = turned(text.offset.unwrap(), label.rotation);
+    ((at.x_nm, at.y_nm), text.align)
+}
+
+/// X and Y reflect a local or bus name about an anchor that stays put, off the grid too, from
+/// every rotation; the same key twice restores the label. X then Y from the automatic place is the
+/// automatic place of the opposite rotation, which needs no stored layout.
+#[test]
+fn mirroring_a_lone_label_reflects_its_name_and_keeps_its_anchor() {
+    use schematic::{MirrorAxis, TextAlign};
+    for (style, rotation) in [Style::Local, Style::Bus].into_iter().flat_map(|style| [0, 90, 180, 270].map(|rotation| (style, rotation))) {
+        let mut s = Session::default();
+        s.apply("project.new", &json!({"name":"Mirror"})).unwrap();
+        let name = if style == Style::Bus { "D[0..7]" } else { "SIG" };
+        apply(&mut s, ADD, json!({"name":name,"style":style,"x_nm":G + 1000,"y_nm":3 * G - 500,"rotation":rotation}));
+        let before = s.project().unwrap().net_labels()[0].clone();
+        let ((x, y), align) = name_place(&before);
+        let swapped = if align == TextAlign::Start { TextAlign::End } else { TextAlign::Start };
+        let mirror = |s: &mut Session, axis: MirrorAxis| {
+            apply(s, MIRROR_ITEMS, json!({"items":{"symbols":[],"wires":[],"net_labels":[before.object_id()]},"axis":axis.as_str()}));
+            s.project().unwrap().net_labels()[0].clone()
+        };
+        for (axis, place) in [(MirrorAxis::Horizontal, ((-x, y), swapped)), (MirrorAxis::Vertical, ((x, -y), align))] {
+            let once = mirror(&mut s, axis);
+            assert_eq!((once.at, name_place(&once)), (before.at, place), "{style:?} {rotation} {axis:?}");
+            assert_eq!(mirror(&mut s, axis), before, "{style:?} {rotation} {axis:?} twice");
+        }
+        mirror(&mut s, MirrorAxis::Horizontal);
+        let both = mirror(&mut s, MirrorAxis::Vertical);
+        assert_eq!(name_place(&both), ((-x, -y), swapped), "{style:?} {rotation}");
+        if rotation % 180 == 0 {
+            assert_eq!((both.rotation, both.text), (180 - rotation, None));
+        }
+    }
+}
+
+/// A turned label keeps its name on the side a mirror chose, aligned to run clear of the anchor;
+/// a layout authored in another way is not touched.
+#[test]
+fn turning_a_mirrored_label_realigns_its_name() {
+    use schematic::{MirrorAxis, TextAlign};
+    let mut label = Label { id: 1, name: "SIG".into(), style: Style::Local, shape: None, at: Point { x_nm: 0, y_nm: 0 }, rotation: 0, text: None };
+    label.mirror(MirrorAxis::Vertical);
+    assert_eq!(name_place(&label), ((NAME_ALONG_NM, G), TextAlign::Start));
+    label.set_rotation(90);
+    assert_eq!(name_place(&label), ((G, -NAME_ALONG_NM), TextAlign::Start));
+    label.set_rotation(180);
+    assert_eq!(name_place(&label), ((-NAME_ALONG_NM, -G), TextAlign::End));
+    let own = schematic::fields::Layout { offset: Some(Point { x_nm: 5 * G, y_nm: 0 }), ..Default::default() };
+    label.text = Some(own.clone());
+    label.set_rotation(0);
+    assert_eq!(label.text, Some(own));
+}
+
+/// A global tag flips along its own direction only. Its name follows unless it is placed by hand.
+#[test]
+fn mirroring_a_global_label_flips_its_direction() {
+    use schematic::MirrorAxis;
+    let tag = Label { id: 1, name: "GND".into(), style: Style::Global, shape: None, at: Point { x_nm: 0, y_nm: 0 }, rotation: 0, text: None };
+    let mut label = tag.clone();
+    label.mirror(MirrorAxis::Vertical);
+    assert_eq!(label, tag);
+    label.mirror(MirrorAxis::Horizontal);
+    assert_eq!(label, Label { rotation: 180, ..tag });
+}

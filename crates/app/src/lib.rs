@@ -1831,7 +1831,8 @@ impl PcbApp {
             return;
         }
         let selection = &self.views.active.schematic.selection;
-        if selection.len() > 1 || selection.single_text().is_some() || selection.single_graphic().is_some() {
+        if selection.len() > 1 || selection.single_text().is_some() || selection.single_net_label().is_some() || selection.single_graphic().is_some()
+        {
             self.run(
                 pcbcraft_engine::MIRROR_ITEMS,
                 &json!({"items":self.views.active.schematic.selection,"axis":axis.as_str(),"expected_revision":self.session.revision()}),
@@ -3524,7 +3525,12 @@ impl PcbApp {
             (Some(Tool::NetLabel { .. }), Click::NetLabelCommit(label)) => self.commit_net_label(source, label),
             (Some(Tool::NetLabel { .. }), Click::NetLabelCancel) => self.views.active.schematic.tool = None,
             (Some(Tool::NetLabel { mut label, revision, drag, nudge, .. }), Click::NetLabelRotate(rotation, turn)) => {
-                label.rotation = turn.degrees(rotation);
+                label.set_rotation(turn.degrees(rotation));
+                self.views.active.schematic.tool = Some(Tool::NetLabel { label, revision, drag, orient_to_pin: false, nudge });
+            }
+            (Some(Tool::NetLabel { mut label, revision, drag, nudge, .. }), Click::NetLabelMirror(rotation, axis)) => {
+                label.set_rotation(rotation);
+                label.mirror(axis);
                 self.views.active.schematic.tool = Some(Tool::NetLabel { label, revision, drag, orient_to_pin: false, nudge });
             }
             (None, Click::NetLabelDrag(label, offset)) => {

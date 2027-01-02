@@ -838,7 +838,7 @@ impl Selection {
     /// same even step: a repeated mirror reuses the pivot even for half-grid positions. A lone
     /// note mirrors about its exact anchor, so the lettering flips sides and the anchor stays
     /// put, and a lone drawing mirrors about its exact center, so it flips in place even off the
-    /// grid.
+    /// grid. A lone net label likewise mirrors about its exact anchor and keeps its contacts.
     fn doubled_pivot(&self, project: &Project, axis: MirrorAxis) -> Result<i64, CommandError> {
         let coordinate = |point: Point| match axis {
             MirrorAxis::Horizontal => point.x_nm,
@@ -852,7 +852,7 @@ impl Selection {
                 .ok_or_else(|| CommandError::InvalidParams("mirror exceeds schematic coordinate bounds".to_owned()));
         }
         let sum = Self::doubled_span(&self.pivot_points(project), coordinate)?;
-        if self.single_graphic().is_some() {
+        if self.single_graphic().is_some() || self.single_net_label().is_some() {
             return Ok(sum);
         }
         repose::round_doubled(sum)
@@ -865,7 +865,7 @@ impl Selection {
     /// return, and the pivot of the second mirror can differ. A selected wire with an end that
     /// stays put can move the second pivot too, since its route is part of the group's box and
     /// changes as the other end moves. Symbols compose the reflection with their pose as Mirror Symbol does,
-    /// named-net anchors flip their text direction, hierarchical labels flip their facing
+    /// net labels flip their direction and reflect their names, hierarchical labels flip their facing
     /// across the axis, loose sheet pins land on the outline grid point nearest their reflected
     /// position, and buses and entries reflect rigidly; wires and refusals follow
     /// [`Self::reposed`]. Sheet symbols have no mirrored form, so a selection holding one is

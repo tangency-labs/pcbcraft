@@ -229,6 +229,8 @@ pub(crate) enum Click {
     NetLabelDrag(pcbcraft_engine::net_labels::Label, Vec2),
     NetLabelCancel,
     NetLabelRotate(u16, QuarterTurn),
+    /// X or Y on a label preview drawn at this rotation.
+    NetLabelMirror(u16, pcbcraft_engine::schematic::MirrorAxis),
     TextCommit(pcbcraft_engine::sheet_text::Text),
     TextAction(pcbcraft_engine::sheet_text::Text, crate::sheet_text::Action),
     TextCancel,
