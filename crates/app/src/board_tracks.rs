@@ -1250,7 +1250,7 @@ impl State {
         let aimed = canvas.zip(pointer).filter(|(canvas, pos)| canvas.contains(*pos)).map(|(canvas, pos)| pos - canvas.center());
         let armed = (self.tool && self.draft.is_none()) || self.pair.tool || self.bundle.tool;
         self.start_requested = aimed.filter(|_| armed);
-        (self.tune.pick, self.tune.aimed) = (self.tune.tool, aimed.filter(|_| self.tune.tool));
+        self.tune.aimed = aimed.filter(|_| self.tune.tool);
     }
     /// Arm Place › Via with no authored changes; each click captures the current revision.
     pub(super) fn start_via(&mut self) {
