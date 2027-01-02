@@ -137,6 +137,36 @@ fn highlighted_net_properties_show_net_name_and_all_aliases_on_hover() {
     assert_eq!(painted(&h), 1, "hovering the highlighted net name lists every electrical alias");
 }
 
+/// A one-pin unnamed stub keeps its read-only net identity but has no appearance target to edit.
+#[test]
+fn one_pin_stub_properties_show_unconnected_without_appearance_editing() {
+    let mut app = PcbApp::default();
+    app.start_new_project_in(Workspace::Schematic);
+    app.run("project.new", &json!({}));
+    app.parts.open = false;
+    app.browser.open = false;
+    app.properties_open = true;
+    app.run(PLACE_RESISTOR, &json!({"x_nm":0,"y_nm":0,"expected_revision":app.session.revision()}));
+    let terminal = app.session.project().unwrap().symbols()[0].terminals()[0];
+    let at = app.session.project().unwrap().terminal_position(terminal).unwrap();
+    app.run(
+        pcbcraft_engine::DRAW_WIRE,
+        &json!({
+            "from": terminal.inspect(),
+            "to": {"x_nm": at.x_nm - 10_160_000, "y_nm": at.y_nm},
+            "bends": [],
+            "expected_revision": app.session.revision(),
+        }),
+    );
+    let wire = app.session.project().unwrap().wires()[0].id();
+    app.views.active.schematic.selection = Selection::one_wire(wire);
+    let mut h = Harness::builder().with_size(egui::vec2(1200., 900.)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    h.run();
+
+    assert!(h.query_by_label("Unconnected").is_some(), "the stub still shows its graph identity");
+    assert!(h.query_by_label("Net appearance").is_none(), "unsupported appearance targets stay hidden");
+}
+
 /// A single wire and a single net label both name their net's classes, and an assignment made
 /// elsewhere appears without reselecting.
 #[test]
