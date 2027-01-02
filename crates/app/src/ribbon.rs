@@ -482,6 +482,7 @@ impl Action {
                     && app.views.active.schematic.tool.is_none()
                     && (app.views.active.schematic.selection.single_symbol().is_some()
                         || app.views.active.schematic.selection.single_text().is_some()
+                        || app.views.active.schematic.selection.single_net_label().is_some()
                         || app.views.active.schematic.selection.single_graphic().is_some()
                         // Sheet symbols have no mirrored form; hierarchical labels and sheet pins
                         // mirror with the group.

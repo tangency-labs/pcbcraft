@@ -568,3 +568,67 @@ fn deleting_the_last_label_warns_in_the_status_bar() {
     h.run();
     assert!(h.query_by_label_contains("no longer has a label").is_none());
 }
+
+/// Y on a label preview puts its name below the wire before it is placed, and X and Y on the placed
+/// label mirror it again; its anchor never moves. A moved label mirrored back loses its stored layout's effect.
+#[test]
+fn x_and_y_mirror_a_net_label_while_placing_and_after() {
+    let mut h = editor(1400.);
+    h.state_mut().parts.set_repeat(false);
+    h.key_press(Key::L);
+    h.run();
+    h.get_by_label("Net name").type_text("CLK");
+    h.run();
+    h.key_press(Key::Enter);
+    h.run();
+    let anchor = Point { x_nm: 0, y_nm: 0 };
+    let screen = at(&h, anchor);
+    h.hover_at(screen);
+    h.run();
+    assert!(label_ink(&h, "CLK").0.y < screen.y);
+    h.key_press(Key::Y);
+    h.run();
+    assert!(label_ink(&h, "CLK").0.y > screen.y, "the preview's name goes below the wire");
+    h.key_press(Key::Enter);
+    h.run();
+    assert_eq!(h.state().message, None);
+    let side = |h: &Harness<'_, PcbApp>| {
+        assert_eq!(h.state().session.project().unwrap().net_labels()[0].at, anchor);
+        let ink = label_ink(h, "CLK").0 - screen;
+        (ink.x > 0., ink.y > 0.)
+    };
+    assert_eq!(side(&h), (true, true));
+    h.hover_at(label_ink(&h, "CLK").0);
+    h.run();
+    h.key_press(Key::X);
+    h.run();
+    assert_eq!(side(&h), (false, true));
+    h.hover_at(label_ink(&h, "CLK").0);
+    h.run();
+    h.key_press(Key::Y);
+    h.run();
+    assert_eq!(side(&h), (false, false));
+    let id = h.state().session.project().unwrap().net_labels()[0].id;
+    h.state_mut().select(pcbcraft_engine::selection::Selection::one_net_label(id));
+    h.run();
+    h.state_mut().mirror_selected(pcbcraft_engine::schematic::MirrorAxis::Horizontal);
+    h.run();
+    assert_eq!(side(&h), (true, false), "the ribbon's Mirror X acts on the selected label");
+
+    // A move preview mirrored back to the automatic place replaces the stored layout.
+    h.state_mut().mirror_selected(pcbcraft_engine::schematic::MirrorAxis::Vertical);
+    h.run();
+    assert!(h.state().session.project().unwrap().net_labels()[0].text.is_some());
+    h.hover_at(label_ink(&h, "CLK").0);
+    h.run();
+    h.key_press(Key::M);
+    h.run();
+    h.hover_at(screen);
+    h.run();
+    h.key_press(Key::Y);
+    h.run();
+    h.key_press(Key::Enter);
+    h.run();
+    assert_eq!(side(&h), (true, false));
+    assert_eq!(h.state().session.project().unwrap().net_labels()[0].text, None);
+}

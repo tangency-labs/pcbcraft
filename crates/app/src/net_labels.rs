@@ -8,7 +8,7 @@ use pcbcraft_chrome::{MenuItem, Tokens, net_label as chrome, shell};
 use pcbcraft_engine::{
     Project, SheetTarget,
     net_labels::{self as engine, Label, Style},
-    schematic::{Point, QuarterTurn, TextAlign, WireEndpoint},
+    schematic::{MirrorAxis, Point, QuarterTurn, TextAlign, WireEndpoint},
 };
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
@@ -20,6 +20,8 @@ pub(super) enum Action {
     EditText,
     Move,
     Rotate(QuarterTurn),
+    /// X or Y: the label flips about its anchor and its name moves to the other side.
+    Mirror(MirrorAxis),
     Delete,
 }
 
@@ -313,6 +315,11 @@ pub(super) fn input(
         if let Some(turn) = keymap.consume_schematic_turn(ui.ctx()) {
             return Some(Some(Click::NetLabelRotate(placement.map_or(label.rotation, |pose| pose.rotation), turn)));
         }
+        for (key, axis) in [(crate::keymap::SCHEMATIC_MIRROR_X, MirrorAxis::Horizontal), (crate::keymap::SCHEMATIC_MIRROR_Y, MirrorAxis::Vertical)] {
+            if keymap.consume(ui.ctx(), key) {
+                return Some(Some(Click::NetLabelMirror(placement.map_or(label.rotation, |pose| pose.rotation), axis)));
+            }
+        }
         if drag.is_some() && ui.input(|i| i.pointer.button_released(egui::PointerButton::Primary)) {
             return Some(Some(if response.contains_pointer() {
                 placement.map(|pose| Click::NetLabelCommit(pose.apply(label))).unwrap_or(Click::NetLabelCancel)
@@ -405,6 +412,8 @@ pub(super) fn input(
                     ("Move", ToolIcon::Move, Action::Move),
                     ("Rotate", ToolIcon::Rotate, Action::Rotate(QuarterTurn::Counterclockwise)),
                     ("Rotate Clockwise", ToolIcon::Rotate, Action::Rotate(QuarterTurn::Clockwise)),
+                    ("Mirror X", ToolIcon::Mirror, Action::Mirror(MirrorAxis::Horizontal)),
+                    ("Mirror Y", ToolIcon::MirrorVertical, Action::Mirror(MirrorAxis::Vertical)),
                     ("Delete Net Label", ToolIcon::Delete, Action::Delete),
                 ] {
                     let row = MenuItem::new(name).tool_icon(icon);
@@ -429,6 +438,8 @@ pub(super) fn input(
         (crate::keymap::SCHEMATIC_MOVE, Action::Move),
         (crate::keymap::SCHEMATIC_ROTATE_CW, Action::Rotate(QuarterTurn::Clockwise)),
         (crate::keymap::SCHEMATIC_ROTATE, Action::Rotate(QuarterTurn::Counterclockwise)),
+        (crate::keymap::SCHEMATIC_MIRROR_X, Action::Mirror(MirrorAxis::Horizontal)),
+        (crate::keymap::SCHEMATIC_MIRROR_Y, Action::Mirror(MirrorAxis::Vertical)),
     ] {
         if keymap.consume(ui.ctx(), action_id) {
             return Some(Some(Click::NetLabelAction(label, action)));
@@ -501,9 +512,13 @@ impl PcbApp {
                 });
             }
             Action::Rotate(turn) => {
-                label.rotation = turn.degrees(label.rotation);
+                label.set_rotation(turn.degrees(label.rotation));
                 self.commit_net_label(source, label);
             }
+            Action::Mirror(axis) => self.run(
+                pcbcraft_engine::MIRROR_ITEMS,
+                &json!({"items":pcbcraft_engine::selection::Selection::one_net_label(label.id),"axis":axis.as_str(),"expected_revision":source.revision}),
+            ),
             Action::Delete => self.run(engine::DELETE, &json!({"id":label.object_id(),"expected_revision":source.revision})),
         }
     }
@@ -520,6 +535,12 @@ impl PcbApp {
         let mut params = json!({"name":label.name,"style":label.style,"x_nm":label.at.x_nm,"y_nm":label.at.y_nm,"rotation":label.rotation,"expected_revision":source.revision});
         if let Some(text) = &label.text {
             params["text"] = json!(text);
+        } else if label.id != 0 && !label.style.global() {
+            // Omitting the layout would keep the stored one, which a mirror of the preview cleared.
+            let stored = self.views.active.snapshot(&self.session);
+            if stored.is_some_and(|project| project.net_labels().iter().any(|old| old.id == label.id && old.text.is_some())) {
+                params["text"] = json!(label.automatic_text());
+            }
         }
         if label.id != 0 {
             params["id"] = json!(label.object_id());
@@ -789,9 +810,13 @@ fn label_fields(ui: &mut Ui, edit: &mut Edit, focus: bool) -> bool {
             &format!("{scope}:rotation"),
         );
         edit.orient_to_pin = rotation == "auto";
-        edit.label.rotation = rotation.parse().unwrap_or(0);
+        edit.label.set_rotation(rotation.parse().unwrap_or(0));
     } else {
-        form::named_rotation(ui, &mut edit.label.rotation, &format!("{scope}:rotation"));
+        let mut rotation = edit.label.rotation;
+        form::named_rotation(ui, &mut rotation, &format!("{scope}:rotation"));
+        if rotation != edit.label.rotation {
+            edit.label.set_rotation(rotation);
+        }
     }
     let position_enter = if edit.label.id != 0 {
         let x = form::named_text(ui, "X", &mut edit.x, format!("{scope}:x"));

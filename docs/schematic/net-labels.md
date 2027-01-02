@@ -20,9 +20,13 @@ Type the name, which starts empty (**Place** stays unavailable until it has
 one), set the scope, choose Place and click its electrical anchor. **Auto
 (follow pin)** faces the preview away from a snapped pin. Choose a fixed angle
 in the form or press **R** to turn the preview and keep that angle for placement.
+**X** mirrors a label left to right about its anchor and **Y** top to bottom, on the
+preview as on a placed label, so a local or bus name can run either way above or below
+its wire. The name stays readable, the anchor and wiring stay put, and the same key
+twice restores the label. A global tag only flips along its own direction.
 Default global-label text stays upright on horizontal labels. Escape cancels
 the preview. E opens an existing label's properties with its name selected.
-M picks up the complete label, R rotates it and Delete removes it. A held drag
+M picks up the complete label, R rotates it, X and Y mirror it and Delete removes it. A held drag
 moves the complete label; cancellation leaves the document unchanged.
 
 [![Place net label form with Net name, Scope, Rotation, and Place controls.](../book/images/label-form.png)](../book/images/label-form.png)

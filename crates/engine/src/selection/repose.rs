@@ -39,13 +39,12 @@ impl Repose {
         }
     }
 
-    /// A net label's counterclockwise text angle in degrees after the transform: a horizontal
-    /// mirror gives 180 − angle, a vertical one 360 − angle, and a turn adds or subtracts 90.
-    fn label_degrees(self, degrees: u16) -> u16 {
+    /// Transform a net label's direction and name about its own anchor, as X, Y and R do on a
+    /// single label; the caller moves the anchor.
+    fn label(self, label: &mut crate::net_labels::Label) {
         match self {
-            Self::Mirror { axis: MirrorAxis::Horizontal, .. } => (540 - degrees % 360) % 360,
-            Self::Mirror { axis: MirrorAxis::Vertical, .. } => (360 - degrees % 360) % 360,
-            Self::Turn { turn, .. } => turn.degrees(degrees),
+            Self::Mirror { axis, .. } => label.mirror(axis),
+            Self::Turn { turn, .. } => label.set_rotation(turn.degrees(label.rotation)),
         }
     }
 
@@ -294,7 +293,7 @@ impl Selection {
         for label in Arc::make_mut(&mut next.sheet_mut().net_labels) {
             if self.net_labels.contains(&label.object_id()) {
                 label.at = map(label.at)?;
-                label.rotation = repose.label_degrees(label.rotation);
+                repose.label(label);
             }
         }
         for text in Arc::make_mut(&mut next.sheet_mut().texts) {
