@@ -468,6 +468,7 @@ impl PcbApp {
         ];
         let mut action = None;
         let mut acquisition = None;
+        let mut import_kicad = false;
         #[cfg(not(target_arch = "wasm32"))]
         let mut connect_provider = None;
         let mut authoring_action = None;
@@ -593,12 +594,20 @@ impl PcbApp {
                         (
                             2,
                             "Share",
-                            vec![(
-                                "Export",
-                                ToolIcon::Shared("export"),
-                                "Export library as a bundle file",
-                                idle && project.is_none() && source.is_some(),
-                            )],
+                            vec![
+                                (
+                                    "Export",
+                                    ToolIcon::Shared("export"),
+                                    "Export library as a bundle file",
+                                    idle && project.is_none() && source.is_some(),
+                                ),
+                                (
+                                    "Import",
+                                    ToolIcon::Shared("import"),
+                                    if crate::IN_BROWSER { "Import: Needs the desktop app" } else { "Import symbols from another library format" },
+                                    !crate::IN_BROWSER,
+                                ),
+                            ],
                         ),
                         (3, "Project", vec![updates]),
                     ] {
@@ -615,7 +624,18 @@ impl PcbApp {
                                 menu_check: None,
                             })
                             .collect();
-                        if let Some(index) = workspace::ribbon_group(ui, title, &entries) {
+                        let mut import_opened = false;
+                        let picked = workspace::ribbon_group_with_popups(ui, title, &entries, &[], |_ui, index, trigger| {
+                            if (group, index) == (2, 1) && !crate::IN_BROWSER {
+                                import_opened = trigger.clicked();
+                                egui::Popup::menu(trigger).frame(menu::frame()).show(|ui| {
+                                    import_kicad |= chrome::import_choices(ui);
+                                });
+                            }
+                        });
+                        // Import opens its own menu; from the group's caption menu it goes on
+                        // to the one format there is.
+                        if let Some(index) = picked.filter(|_| !import_opened) {
                             authoring_action = Some((group, index));
                         }
                     }
@@ -637,7 +657,7 @@ impl PcbApp {
         let opening_connection = connect_provider.is_some();
         #[cfg(target_arch = "wasm32")]
         let opening_connection = false;
-        if acquisition.is_some() || opening_connection || authoring_action.is_some() || action.is_some() {
+        if acquisition.is_some() || opening_connection || import_kicad || authoring_action.is_some() || action.is_some() {
             self.library_editors.notice = None;
         }
         #[cfg(not(target_arch = "wasm32"))]
@@ -647,6 +667,12 @@ impl PcbApp {
         if let Some(folder) = acquisition {
             self.message = self.acquire_library(ui.ctx(), None, folder, None).err();
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        if import_kicad {
+            self.message = self.open_kicad_import(ui.ctx(), None).err();
+        }
+        #[cfg(target_arch = "wasm32")]
+        let _ = import_kicad;
         // Tools are addressed by (group, index within the group) as listed above.
         if authoring_action == Some((2, 0)) {
             action = Some(Action::Export);
@@ -682,6 +708,8 @@ impl PcbApp {
                         self.message = self.begin_library_item_delete(ui.ctx(), &source, &key).err();
                     }
                 }
+                #[cfg(not(target_arch = "wasm32"))]
+                (2, 1) => self.message = self.open_kicad_import(ui.ctx(), None).err(),
                 (3, 0) => self.start_library_updates(ui.ctx()),
                 _ => {}
             }
@@ -722,6 +750,18 @@ impl PcbApp {
             state.compact = 1;
             state.part_document = None;
             state.adoption = None;
+            state.sync_preview();
+        }
+    }
+
+    /// Select the item `key` of `source` in the active Library pane, listed among its kind, or
+    /// only the source when the catalog no longer has the item.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn select_library_item(&mut self, source: String, key: Option<Key>) {
+        self.select_library_source(None, source);
+        if let (Some(state), Some(key)) = (self.views.active.library.as_mut(), key) {
+            state.kind = kind_index(key.kind);
+            state.selected = Some(key);
             state.sync_preview();
         }
     }

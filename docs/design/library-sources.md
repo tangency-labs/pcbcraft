@@ -316,7 +316,7 @@ above, so symbol-only and footprint-only libraries are normal.
 | --- | --- |
 | Bundled Basic components and Power | Implemented, through the shared native loader |
 | Native folder | Personal sources implemented; the rest under [#92](https://github.com/tangency-labs/pcbcraft/issues/92) |
-| KiCad library (`.kicad_sym`, `.pretty`) | Symbol library reading and per-symbol conversion implemented in the engine ([KiCad symbol libraries](../libraries/kicad-symbol-libraries.md)); the source, browsing and footprints proposed below |
+| KiCad library (`.kicad_sym`, `.pretty`) | Importing symbols into a native library is implemented ([KiCad symbol libraries](../libraries/kicad-symbol-libraries.md)); the connected source and footprints are proposed below |
 | Vendor download (zip of KiCad files) | Proposed below |
 | Generator (for example a connector family) | Proposed: produces native records from explicit inputs |
 | Git repository | [#93](https://github.com/tangency-labs/pcbcraft/issues/93) |

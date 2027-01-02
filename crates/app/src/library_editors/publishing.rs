@@ -15,6 +15,8 @@ use std::sync::{
 
 #[cfg(not(target_arch = "wasm32"))]
 use pcbcraft_engine::authoring::publishing::Publication;
+#[cfg(not(target_arch = "wasm32"))]
+use pcbcraft_engine::kicad_import::symbol_library::import::publication;
 
 /// Both document types pass validated captures through one immutable host publisher.
 #[cfg(not(target_arch = "wasm32"))]
@@ -255,7 +257,23 @@ pub(crate) struct Publisher {
     resume_model: Option<Box<ModelImport>>,
     /// The summary of the last KiCad symbol import, until the next one starts.
     #[cfg(not(target_arch = "wasm32"))]
-    kicad_import: Option<Value>,
+    pub(super) kicad_import: Option<Value>,
+    /// That the last KiCad symbol import wrote symbols the catalog couldn't reload.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) kicad_refresh_error: Option<String>,
+    /// How many symbols the running KiCad import has begun to write.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) kicad_progress: usize,
+    /// Counts the KiCad symbol imports and verifications started, so the window that started
+    /// one doesn't take another's summary for its own.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) kicad_job: u64,
+    /// The **Import from KiCad…** window while its **New library…** form or folder picker is open.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) kicad_window: Option<Box<super::kicad_import::State>>,
+    /// The destination of the last import from that window, offered again by the next one.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) kicad_into: Option<String>,
     /// The ticket of the running `app.library_import_model` job, if the running job is one.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) model_job: Option<u64>,
@@ -268,6 +286,16 @@ pub(crate) struct Publisher {
     pub(crate) model_outcome: Option<(u64, Result<Value, String>)>,
 }
 impl Publisher {
+    /// Stand in for a KiCad import that is writing `request`'s symbol and doesn't end: its
+    /// capture waits for the next frame. Dropping the result is a worker that died meanwhile.
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(super) fn hold_kicad_import(&mut self, request: Request) -> impl Sized + use<> {
+        let (send, receive) = mpsc::sync_channel(1);
+        assert!(send.send(Event::Prepared(request)).is_ok());
+        self.pending = Some(receive);
+        send
+    }
+
     /// Live inspection exposes retry ownership and portable addresses, never host filesystem paths.
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn inspect(&self) -> Value {
@@ -864,61 +892,95 @@ impl PcbApp {
     /// ([`verify_kicad_symbol`]); another uncertain publication refuses.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn import_kicad_symbols(&mut self, ctx: &Context, params: &Value) -> Result<(), String> {
-        use pcbcraft_engine::kicad_import::symbol_library::import::publication;
-        if self.library_editors.busy() || self.library_sources.busy() || self.library_mutation_busy() {
-            return Err("Finish the current library operation first.".into());
-        }
-        if let Some(recovery) = self.library_editors.publisher.recovery.clone() {
-            if !matches!(recovery.prepared, Capture::KicadSymbol(_)) {
-                return Err("Verify the previous uncertain publication before importing KiCad symbols.".into());
-            }
-            let result = self.library_editors.publisher.start(ctx, move |_| Ok(verify_kicad_symbol(recovery)));
-            if result.is_ok() {
-                self.message = None;
-                // The summary named this symbol as unconfirmed; the notice now reports it.
-                self.library_editors.publisher.kicad_import = None;
-                self.library_editors.notice = Some("Verifying the unconfirmed KiCad symbol…".into());
-            }
-            return result;
+        if self.verify_kicad_symbols(ctx)? {
+            return Ok(());
         }
         let choices = publication::parse_choices(&params["symbols"])?;
         let source = params["source"].as_str().ok_or("A destination source is required.")?.to_owned();
+        let file = std::path::PathBuf::from(params["path"].as_str().ok_or("A KiCad symbol library path is required.")?);
+        if !kicad_import::is_symbol_library(&file) {
+            return Err("Choose a .kicad_sym file or a .kicad_symdir folder.".into());
+        }
+        self.start_kicad_import(ctx, source, choices, params["dry_run"] == true, move || kicad_import::Opened::read(&file).map(Arc::new))
+    }
+
+    /// Verify the symbol an earlier KiCad import left unconfirmed, if there is one; `false` when
+    /// there is none and an import can start. Refuses while another library operation runs or
+    /// another uncertain publication is open.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn verify_kicad_symbols(&mut self, ctx: &Context) -> Result<bool, String> {
+        self.kicad_import_allowed()?;
+        let Some(recovery) = self.library_editors.publisher.recovery.clone() else { return Ok(false) };
+        if !matches!(recovery.prepared, Capture::KicadSymbol(_)) {
+            return Err("Verify the previous uncertain publication before importing KiCad symbols.".into());
+        }
+        self.library_editors.publisher.start(ctx, move |_| Ok(verify_kicad_symbol(recovery)))?;
+        self.message = None;
+        // The summary named this symbol as unconfirmed; the notice now reports it.
+        self.library_editors.publisher.kicad_import = None;
+        self.library_editors.publisher.kicad_refresh_error = None;
+        self.library_editors.publisher.kicad_progress = 0;
+        self.library_editors.publisher.kicad_job += 1;
+        self.library_editors.notice = Some("Verifying the unconfirmed KiCad symbol…".into());
+        Ok(true)
+    }
+
+    /// Refuse a KiCad import or its verification while another library operation runs. A folder
+    /// being deleted stays registered until its worker ends, so writing now could lose symbols.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn kicad_import_allowed(&self) -> Result<(), String> {
+        if self.library_editors.busy() || self.library_sources.busy() || self.library_mutation_busy() {
+            return Err("Finish the current library operation first.".into());
+        }
+        Ok(())
+    }
+
+    /// Import `choices` of the KiCad library that `open` gives into the writable `source`, or
+    /// only report what that would do. `open` runs on the publication worker: the command reads
+    /// the library there, and the window hands over the one it shows.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn start_kicad_import(
+        &mut self,
+        ctx: &Context,
+        source: String,
+        choices: Vec<publication::Choice>,
+        dry_run: bool,
+        open: impl FnOnce() -> Result<Arc<kicad_import::Opened>, String> + Send + 'static,
+    ) -> Result<(), String> {
+        self.kicad_import_allowed()?;
         if !self.writable_libraries().iter().any(|(id, _)| *id == source) {
             return Err("Choose an available writable native folder library.".into());
         }
-        let file = std::path::PathBuf::from(params["path"].as_str().ok_or("A KiCad symbol library path is required.")?);
-        let kicad = |path: &std::path::Path| path.extension().is_some_and(|extension| extension == "kicad_sym" || extension == "kicad_symdir");
-        if !kicad(&file) {
-            return Err("Choose a .kicad_sym file or a .kicad_symdir folder.".into());
-        }
+        let (library, path) = self.registered_library(&source)?;
+        // Revisions whose files are gone still count, as for a 3D model import.
+        let remembered = self.session.libraries().highest_revisions(&library, sources::Kind::Symbol);
+        let generation = self.session.libraries().generation();
+        let target = KicadTarget { source, path, library, generation, dry_run };
+        self.library_editors.publisher.start(ctx, move |send| {
+            let opened = open()?;
+            let (destination, manifest) = kicad_import::open_destination(std::path::Path::new(&target.path), &target.library)?;
+            let outcomes = publication::prepare(&opened.library, &opened.file_name, &choices, &destination, &remembered, &manifest)?;
+            publication::check_size(destination.size(), outcomes.iter().map(|(_, outcome)| outcome))?;
+            drop((opened, destination));
+            Ok(publish_kicad_symbols(target, outcomes, send))
+        })?;
+        self.message = None;
+        self.library_editors.publisher.kicad_import = None;
+        self.library_editors.publisher.kicad_refresh_error = None;
+        self.library_editors.publisher.kicad_progress = 0;
+        self.library_editors.publisher.kicad_job += 1;
+        self.library_editors.notice = Some(if dry_run { "Checking KiCad symbols…" } else { "Importing KiCad symbols…" }.into());
+        Ok(())
+    }
+
+    /// The library ID and registered folder of the loaded source `source`.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn registered_library(&self, source: &str) -> Result<(String, String), String> {
         let loaded = self.session.libraries().inspect();
         let entry = loaded.as_array().into_iter().flatten().find(|entry| entry["source"] == source).ok_or("Library is unavailable.")?;
         let library = entry["library"].as_str().ok_or("Missing library identity.")?.to_owned();
         let path = self.library_sources.registered.iter().find(|r| r.source == source).ok_or("Missing library registration.")?.path.clone();
-        // Revisions whose files are gone still count, as for a 3D model import.
-        let remembered = self.session.libraries().highest_revisions(&library, sources::Kind::Symbol);
-        let generation = self.session.libraries().generation();
-        let target = KicadTarget { source, path, library: library.clone(), generation, dry_run: params["dry_run"] == true };
-        let dry_run = target.dry_run;
-        let result = self.library_editors.publisher.start(ctx, move |send| {
-            let (kicad, root) = pcbcraft_storage::kicad::load_symbol_library(&file)?;
-            let file_name = root.file_name().and_then(|name| name.to_str()).ok_or("The KiCad library's name is not UTF-8.")?.to_owned();
-            let folder = std::path::Path::new(&target.path);
-            let manifest = pcbcraft_storage::library::publishing::read_manifest(folder)?;
-            if engine::destination(&manifest)? != library {
-                return Err("Destination library changed; refresh before importing.".into());
-            }
-            let destination = pcbcraft_storage::library::load(folder)?;
-            let outcomes = publication::prepare(&kicad, &file_name, &choices, &destination, &remembered, &manifest)?;
-            drop((kicad, destination));
-            Ok(publish_kicad_symbols(target, outcomes, send))
-        });
-        if result.is_ok() {
-            self.message = None;
-            self.library_editors.publisher.kicad_import = None;
-            self.library_editors.notice = Some(if dry_run { "Checking KiCad symbols…" } else { "Importing KiCad symbols…" }.into());
-        }
-        result
+        Ok((library, path))
     }
 
     /// Adopt the end of a KiCad symbol import: keep its summary for inspection, install the
@@ -956,7 +1018,9 @@ impl PcbApp {
             match self.adopt_published_source(&target.source, &target.path, target.generation, refresh) {
                 Ok(()) => adopted = true,
                 Err(error) => {
-                    notice.push_str(&format!(" Refresh failed: {error}. The symbols are saved; refresh the source without importing again."))
+                    let warning = format!("Refresh failed: {error}. The symbols are saved; refresh the source without importing again.");
+                    notice.push_str(&format!(" {warning}"));
+                    self.library_editors.publisher.kicad_refresh_error = Some(warning);
                 }
             }
         }
@@ -1182,9 +1246,13 @@ impl PcbApp {
             {
                 self.dialog = Dialog::ModelImport(draft);
             }
+            self.resume_kicad_window();
             let Some(receive) = self.library_editors.publisher.pending.as_ref() else { return };
             let result = match receive.try_recv() {
                 Ok(Event::Prepared(request)) => {
+                    if matches!(request.prepared, Capture::KicadSymbol(_)) {
+                        self.library_editors.publisher.kicad_progress += 1;
+                    }
                     self.library_editors.publisher.recovery = Some(request);
                     ctx.request_repaint();
                     return;
@@ -1360,6 +1428,9 @@ impl PcbApp {
                 Ok(Completion::Created { source, path, parsed, generation, return_to }) => {
                     match self.adopt_published_source(&source, &path, generation, Ok(parsed)) {
                         Ok(()) => {
+                            if let Some(window) = &mut self.library_editors.publisher.kicad_window {
+                                window.import_into(source.clone());
+                            }
                             if let Some(mut draft) = return_to
                                 && let Some(revision) = self.library_editors.document_revision(draft.document)
                             {
@@ -1618,25 +1689,39 @@ fn collection_id(name: &str) -> String {
 }
 
 /// Publish the new symbols of a prepared KiCad import into `target`, one after the other, and
-/// summarize every chosen symbol. Each symbol's capture reaches the UI before it is written, so
-/// a stopped worker leaves it verifiable. A symbol whose write fails before it is visible is
-/// `not_written` and the next one is tried; one that may be visible without durable
-/// confirmation is `unconfirmed` and ends the import, leaving the rest `not_attempted`. A dry
-/// run writes nothing and reports the new symbols as `new`.
+/// summarize every chosen symbol. They share one
+/// [`Batch`](pcbcraft_storage::library::publishing::Batch), so the library is read once and stays
+/// locked meanwhile. When the library can't be opened, or the new symbols don't fit into it
+/// together any more, all of them are `not_written`. Each symbol's capture reaches the UI
+/// before it is written, so a stopped worker leaves it verifiable. A symbol whose write fails
+/// before it is visible is `not_written` and the next one is tried; one that may be visible
+/// without durable confirmation is `unconfirmed` and ends the import, leaving the rest
+/// `not_attempted`. A dry run writes nothing and reports the new symbols as `new`.
 #[cfg(not(target_arch = "wasm32"))]
 fn publish_kicad_symbols(
     target: KicadTarget,
     outcomes: Vec<(String, pcbcraft_engine::kicad_import::symbol_library::import::publication::Outcome)>,
     send: &mpsc::SyncSender<Event>,
 ) -> Completion {
-    use pcbcraft_engine::kicad_import::symbol_library::import::publication::Outcome;
-    use pcbcraft_storage::library::publishing::{Failure, publish};
+    use pcbcraft_engine::kicad_import::symbol_library::import::publication::{Outcome, check_size};
+    use pcbcraft_storage::library::publishing::{Batch, Failure};
+    // Only for a write with something new. Another publisher may have filled the library since
+    // the import was prepared, so the size is checked again now that it is locked.
+    let manifest = outcomes.iter().find_map(|(_, outcome)| match outcome {
+        Outcome::New(prepared) if !target.dry_run => Some(prepared.manifest()),
+        _ => None,
+    });
+    let mut batch = manifest.map(|manifest| {
+        let batch = Batch::open(std::path::Path::new(&target.path), manifest)?;
+        check_size(batch.size(), outcomes.iter().map(|(_, outcome)| outcome))?;
+        Ok::<_, String>(batch)
+    });
     let (mut symbols, mut written, mut unconfirmed, mut stopped) = (Vec::new(), false, None, false);
     for (name, outcome) in outcomes {
         let mut entry = outcome.inspect();
         entry["name"] = json!(name);
         if let Outcome::New(prepared) = outcome
-            && !target.dry_run
+            && let Some(opened) = &mut batch
         {
             let request = Request {
                 document: 0,
@@ -1649,7 +1734,11 @@ fn publish_kicad_symbols(
             if stopped {
                 entry["status"] = json!("not_attempted");
             } else {
-                match publish(std::path::Path::new(&target.path), &request.prepared) {
+                let result = match opened {
+                    Ok(batch) => batch.publish(&request.prepared),
+                    Err(error) => Err(Failure::BeforeWrite(error.clone())),
+                };
+                match result {
                     Ok(()) => {
                         entry["status"] = json!("imported");
                         written = true;
@@ -1669,6 +1758,8 @@ fn publish_kicad_symbols(
         }
         symbols.push(entry);
     }
+    // Release the library before it is read again and before an unconfirmed symbol is verified.
+    drop(batch);
     let refresh = written.then(|| reload_library(&target.path, &target.library));
     Completion::KicadImported { target, symbols, refresh, unconfirmed }
 }

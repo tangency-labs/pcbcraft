@@ -3,14 +3,78 @@
 PCBcraft can read KiCad symbol libraries, index them for search, convert their
 symbols one at a time into native symbols and import chosen symbols into a
 writable native library
-([#338](https://github.com/tangency-labs/pcbcraft/issues/338)). The import runs
-through the `app.library_import_kicad_symbols` command; see
-[importing symbols](#importing-symbols). Choosing symbols in an
-**Import from KiCad…** window follows in a later step. Persistent connections to
-external sources are left to a later connector framework; see the
+([#338](https://github.com/tangency-labs/pcbcraft/issues/338)). On desktop,
+**Parts Library › Share › Import › From KiCad…** opens a window to do so; see
+[importing symbols from KiCad](#importing-symbols-from-kicad). Agents use the
+`app.library_import_kicad_symbols` command; see
+[the import command](#the-import-command). Footprints and 3D models aren't
+imported yet. Persistent connections to external sources are left to a later
+connector framework; see the
 [library sources model](../design/library-sources.md#kicad-libraries-and-vendor-downloads).
 
 The original files are only read, never changed.
+
+## Importing symbols from KiCad
+
+The import needs the desktop app and a writable folder library to import into.
+**New library…** in the window makes one.
+
+1. In **Parts Library**, open **Share › Import** and choose **From KiCad…**.
+2. Click **Choose…** and pick a **Library file (.kicad_sym)** or a **Folder of
+   libraries**, such as KiCad's own `symbols` folder. A folder lists the
+   libraries in it: search by name and click one to open it, or press
+   <kbd>Enter</kbd>. **Libraries | Symbols** at the top goes back to the list and
+   keeps your selection until you open another library. Libraries in subfolders
+   aren't listed. A `.kicad_symdir` folder is one library and opens directly, also
+   when you pick a file inside it.
+3. Search by name, description, keywords or footprint. Every word you type must
+   match. Click a row, or press <kbd>↑</kbd> and <kbd>↓</kbd>, to see the symbol
+   in the preview. This doesn't select it.
+4. Tick the symbols to import, or click **Select all** for all listed ones. After
+   a click on a row, <kbd>Space</kbd> ticks the previewed symbol and
+   <kbd>Ctrl</kbd>+<kbd>A</kbd> all listed ones; they do nothing here while the
+   search field or a button has the keyboard. One import takes at
+   most 500 symbols.
+5. Choose the library under **Into**. Imported symbols take its license, shown
+   beside it, so pick a library whose license fits the KiCad library's.
+6. Check the **Status** column, then click **Import**. The line below the table
+   counts the symbols being written, and closing the window doesn't stop them.
+   The window stays open; **Show in Parts Library** goes to the first imported
+   symbol.
+
+![The Import from KiCad window with a library open, three symbols selected and the preview of one of them.](../book/images/import-from-kicad.png)
+
+The status is worked out for every selected symbol and for the one in the
+preview, without writing anything:
+
+| Status | What the import does |
+| --- | --- |
+| **New** | Imports it |
+| **In library** | Skips it; the library already has the same symbol |
+| **Differs** | Skips it; the library has a different symbol under the same ID |
+| **Can't import** | Skips it; the preview and the tooltip say why |
+
+For a symbol that differs, **KiCad | In library** shows either version, and
+**Import as a copy** imports it under another ID. The library's own symbol is
+never changed.
+
+A PCBcraft library holds at most 32 MiB and 8,192 files. When the new symbols among
+those selected don't fit any more, the line below the table says how much they
+take and how much is left, and **Import** stays off. Select fewer, or make
+another library: symbols of large microcontrollers can take tens of kilobytes
+each, so a library per KiCad library works best. All of KiCad's
+`MCU_ST_STM32H7` takes 38.6 MiB and needs two.
+
+The **Can't import** filter lists the symbols that are known not to import: those
+the library can't be read for, and those a selection or preview has refused so
+far. Some refusals, such as a jumper pin group, show only then.
+
+The window keeps the library as it was read until you close the window or open
+another. What you preview is what is imported, even if KiCad saves the file
+meanwhile. Open it again to see changes.
+
+**KiCad footprint** in the preview is for information only. Recent libraries
+aren't remembered.
 
 ## Reading a library
 
@@ -141,7 +205,12 @@ A symbol is refused, with a reason that names what stopped it, when:
   pins the native format can't hold, hidden power pins on ordinary symbols,
   alternate body styles that connect differently, or a symbol too large.
 
-## Importing symbols
+## The import command
+
+The window and agents import through the same worker. An agent can open the
+window with `app.library_open_kicad_import`, with the `path` of a library to
+read at once, and use its controls as `ui.handles` targets named
+`kicad_symbol_import:*`; see [live MCP](../mcp.md#live-mcp-in-the-desktop-editor).
 
 `app.library_import_kicad_symbols` imports chosen symbols of a KiCad library into
 a registered writable native library, in the desktop app:
@@ -176,6 +245,11 @@ Each imported symbol is an ordinary native symbol in format
 `Device.kicad_sym:R`. The path is never stored. Like every native symbol, it
 takes the destination library's license, so choose a destination whose license
 fits the KiCad library's.
+
+The new symbols must fit into the destination together, which holds at most
+32 MiB and 8,192 files. Otherwise the whole import is refused, as is a dry run,
+with what they take and what is left. The destination is read once and stays
+locked until the import ends, so another publication into it is refused meanwhile.
 
 An existing symbol never gets a new revision from an import, so changes made to
 it after an earlier import are kept. Two symbols count as the same when only

@@ -258,3 +258,37 @@ fn an_id_remembered_without_its_files_is_refused() {
     let again = prepare(&library, FILE, &[choose("R_TEST")], &NativeSource::load(&documents).unwrap(), &remembered, &manifest).unwrap();
     assert_eq!(again[0].1.inspect()["status"], "available");
 }
+
+/// New symbols must fit beside what the destination holds; the message says by how much not.
+#[test]
+fn new_symbols_must_fit_into_the_destination() {
+    let (files, bytes) = (10, 32 << 20);
+    assert_eq!(fits((9, bytes - 5), (1, 5), (files, bytes)), Ok(()));
+    let error = fits((1, bytes - (1 << 20)), (2, (1 << 20) + 1), (files, bytes)).unwrap_err();
+    assert_eq!(error, "The new symbols take 1.1 MiB, but this library has 1.0 MiB left of 32 MiB. Choose fewer symbols or another library.");
+    let error = fits((9, 0), (2, 5), (files, bytes)).unwrap_err();
+    assert_eq!(error, "The new symbols take 2 files, but this library has room for 1 of 10. Choose fewer symbols or another library.");
+    // No other library would take them either.
+    let error = fits((1, 0), (2, bytes + 1), (files, bytes)).unwrap_err();
+    assert_eq!(error, "The new symbols take 32.1 MiB, but a library holds at most 32 MiB. Choose fewer symbols.");
+    // Nothing to write fits also into a library that is over its limit.
+    assert_eq!(fits((files + 1, bytes + 1), (0, 0), (files, bytes)), Ok(()));
+}
+
+/// Only new symbols count, with the exact text that is published.
+#[test]
+fn only_new_symbols_count_against_the_size() {
+    let (manifest, mut documents) = empty();
+    let library = KicadSymbolLibrary::packed(KICAD10).unwrap();
+    let choices = [choose("R_TEST")];
+    let before = NativeSource::load(&documents).unwrap();
+    assert_eq!(before.size(), (1, manifest.len()));
+    let outcomes = prepare(&library, FILE, &choices, &before, &BTreeMap::new(), &manifest).unwrap();
+    assert_eq!(check_size(before.size(), outcomes.iter().map(|(_, outcome)| outcome)), Ok(()));
+    publish(&mut documents, &outcomes);
+    let after = NativeSource::load(&documents).unwrap();
+    assert_eq!(after.size(), (2, documents.values().map(String::len).sum()));
+    let again = prepare(&library, FILE, &choices, &after, &BTreeMap::new(), &manifest).unwrap();
+    assert!(matches!(again[0].1, Outcome::Available { .. }));
+    assert_eq!(check_size(after.size(), again.iter().map(|(_, outcome)| outcome)), Ok(()));
+}

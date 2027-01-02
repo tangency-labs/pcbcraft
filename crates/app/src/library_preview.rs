@@ -330,6 +330,16 @@ pub(super) fn workspace_symbol_sized(
     });
 }
 
+/// One unit of a symbol with several, by position; a position past the end shows the default
+/// unit. Navigation and controls are those of [`workspace_symbol`].
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn symbol_unit(ui: &mut egui::Ui, definition: &pcbcraft_engine::schematic::SymbolDefinition, unit: usize, camera: &mut Camera) {
+    workspace_geometry(ui, "Symbol preview", false, camera, None, |painter, rect, camera| {
+        let unit = definition.units().get(unit).unwrap_or(definition.default_unit());
+        crate::schematic_canvas::paint_part_preview(painter, unit, None, rect, camera.zoom, camera.pan);
+    });
+}
+
 /// Draw the exact footprint revision without creating or changing a board placement.
 pub(super) fn workspace_footprint(ui: &mut egui::Ui, definition: &FootprintDefinition, camera: &mut Camera) {
     workspace_footprint_sized(ui, definition, camera, None);

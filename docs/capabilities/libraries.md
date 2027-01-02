@@ -347,7 +347,10 @@ In the desktop app, `app.library_import_kicad_symbols` imports chosen symbols of
 a KiCad symbol library (`.kicad_sym` or `.kicad_symdir`) by path into a writable
 native library on a worker thread. Each new symbol records its KiCad origin;
 symbols the destination already holds are reported and never replaced; see
-[importing symbols](../libraries/kicad-symbol-libraries.md#importing-symbols).
+[the import command](../libraries/kicad-symbol-libraries.md#the-import-command).
+**Parts Library › Share › Import › From KiCad…** searches, previews and imports
+symbols in a window, which `app.library_open_kicad_import` opens; see
+[importing symbols from KiCad](../libraries/kicad-symbol-libraries.md#importing-symbols-from-kicad).
 
 [Lifecycle assertions](../libraries/native-library-sources.md#lifecycle-assertions) are separate
 publisher records. With the publishing source loaded, projects can preview, adopt

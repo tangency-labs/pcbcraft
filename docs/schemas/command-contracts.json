@@ -46079,6 +46079,21 @@
       },
       "scope": "window"
     },
+    "app.library_open_kicad_import": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "path": {
+            "maxLength": 4096,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [],
+        "type": "object"
+      },
+      "scope": "window"
+    },
     "app.library_pin_remap": {
       "params": {
         "additionalProperties": false,

@@ -53,6 +53,7 @@ pub mod settings;
 pub mod shell;
 pub mod shortcuts;
 pub mod supply_tree;
+pub mod symbol_import;
 pub mod theme;
 pub mod theme_picker;
 mod titlebar;

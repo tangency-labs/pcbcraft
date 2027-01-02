@@ -296,6 +296,11 @@ fn describe(dialog: &Dialog) -> Option<Description> {
         Dialog::NewLibrary(_) => ("new_library", Some("New library"), fixed("new_native_library:cancel")),
         #[cfg(not(target_arch = "wasm32"))]
         Dialog::ModelImport(_) => ("model_import", Some("Import 3D model"), fixed("model_import:cancel")),
+        #[cfg(not(target_arch = "wasm32"))]
+        Dialog::KicadSymbolImport(_) => {
+            use crate::library_editors::kicad_import::{SCOPE, TITLE};
+            (SCOPE, Some(TITLE), owned(format!("{SCOPE}:cancel")))
+        }
         Dialog::SaveChanges(_) => ("save_changes", None, fixed("file:unsaved:cancel")),
         Dialog::Recovery => ("recovery", Some("Recover unsaved work"), fixed("startup_recovery:keep")),
         Dialog::SaveEncoding => {
@@ -532,6 +537,7 @@ mod tests {
             | Dialog::FootprintModel(_)
             | Dialog::StepExport(_)
             | Dialog::ModelImport(_)
+            | Dialog::KicadSymbolImport(_)
             | Dialog::ReplacePackage(_) => Checked::Source,
         }
     }

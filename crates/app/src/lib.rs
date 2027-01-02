@@ -582,6 +582,9 @@ enum Dialog {
     /// Import 3D model… after a STEP file was picked.
     #[cfg(not(target_arch = "wasm32"))]
     ModelImport(Box<library_editors::publishing::ModelImport>),
+    /// Import from KiCad…: browse a KiCad symbol library and import chosen symbols.
+    #[cfg(not(target_arch = "wasm32"))]
+    KicadSymbolImport(Box<library_editors::kicad_import::State>),
     /// Asks whether to save unsaved changes before closing, New Project or Open.
     SaveChanges(unsaved::Then),
     Recovery,
@@ -4549,6 +4552,8 @@ impl PcbApp {
             Dialog::NewLibrary(draft) => self.new_library_dialog(ctx, draft),
             #[cfg(not(target_arch = "wasm32"))]
             Dialog::ModelImport(draft) => self.model_import_dialog(ctx, draft),
+            #[cfg(not(target_arch = "wasm32"))]
+            Dialog::KicadSymbolImport(state) => self.kicad_symbol_import_dialog(ctx, state),
             Dialog::PasteOptions(draft) => self.paste_options_dialog(ctx, draft),
             Dialog::BoardPasteOptions(draft) => self.board_paste_options_dialog(ctx, draft),
             Dialog::ExternalPasteOptions(draft) => self.external_paste_options_dialog(ctx, draft),

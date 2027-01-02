@@ -1614,6 +1614,11 @@ impl NativeSource {
             + history.items.iter().map(|(k, hash)| k.library.len() + k.id.len() + hash.len()).sum::<usize>()
             + history.assertions.iter().map(|(a, hash)| a.library.len() + a.id.len() + hash.len()).sum::<usize>()
     }
+    /// The number of its documents and their bytes, as [`check_documents`] bounds them with
+    /// [`MAX_FILES`] and [`MAX_SOURCE_BYTES`].
+    pub fn size(&self) -> (usize, usize) {
+        (self.documents.len(), self.documents.values().map(String::len).sum())
+    }
     /// Per-file schema and adapter diagnostics; catalog conflicts are added during inspection.
     pub fn problems(&self) -> &[String] {
         &self.problems
