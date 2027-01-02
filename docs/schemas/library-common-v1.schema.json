@@ -1045,6 +1045,23 @@
         }
       }
     },
+    "internal_pull": {
+      "enum": ["none", "up", "down"]
+    },
+    "pull_resistance_range": {
+      "type": "object",
+      "additionalProperties": false,
+      "minProperties": 1,
+      "properties": {
+        "min_ohms": { "$ref": "#/$defs/pull_resistance_ohms" },
+        "max_ohms": { "$ref": "#/$defs/pull_resistance_ohms" }
+      }
+    },
+    "pull_resistance_ohms": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 18446744073709551615
+    },
     "terminal": {
       "type": "object",
       "additionalProperties": false,
@@ -1061,6 +1078,12 @@
           "minLength": 1,
           "maxLength": 32,
           "pattern": "^[^\\u0000-\\u001f\\u007f-\\u009f]*(?![\\s\\S])"
+        },
+        "internal_pull": {
+          "$ref": "#/$defs/internal_pull"
+        },
+        "pull_resistance_range": {
+          "$ref": "#/$defs/pull_resistance_range"
         },
         "electrical_type": {
           "enum": [

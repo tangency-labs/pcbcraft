@@ -34,6 +34,8 @@ fn fixture(extra_lands: i32) -> (PcbApp, u64, Documents, PinMapEdit) {
                         name: Some(format!("IO{n}")),
                         electrical_type: if n == 3 { ElectricalType::Input } else { ElectricalType::Output },
                         alternates: Vec::new(),
+                        internal_pull: None,
+                        pull_resistance_range: None,
                         at: Point { x_nm: -5_080_000, y_nm: i64::from(n - 2) * 1_270_000 },
                         appearance: None,
                     },

@@ -146,6 +146,14 @@ pub enum Primitive {
         electrical_type: ElectricalType,
         #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "library::authored_alternates")]
         alternates: Vec<crate::schematic::AlternatePinFunction>,
+        /// A built-in pull (`up` or `down`) satisfies the missing-pull check on this net.
+        /// Omission leaves the setting unspecified; explicit `none` declares no pull. Neither holds the net.
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::persistence::present")]
+        internal_pull: Option<crate::schematic::InternalPull>,
+        /// Inclusive limits in ohms for external pulls, checked independently of `internal_pull`.
+        /// Omit this field to skip resistance checks for this pin.
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::persistence::present")]
+        pull_resistance_range: Option<crate::schematic::PullResistanceRange>,
         at: Point,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         appearance: Option<crate::schematic::PinAppearance>,
@@ -244,11 +252,13 @@ impl Primitive {
                     height_max_nm: artwork.height_max_nm,
                 },
             },
-            Self::Pin { number, name, electrical_type, alternates, at: p, appearance } => Self::Pin {
+            Self::Pin { number, name, electrical_type, alternates, internal_pull, pull_resistance_range, at: p, appearance } => Self::Pin {
                 number: number.clone(),
                 name: name.clone(),
                 electrical_type: *electrical_type,
                 alternates: alternates.clone(),
+                internal_pull: *internal_pull,
+                pull_resistance_range: *pull_resistance_range,
                 at: at(*p)?,
                 appearance: appearance.clone(),
             },
@@ -727,6 +737,8 @@ impl Item {
                     name: Some("IN".into()),
                     electrical_type: ElectricalType::Passive,
                     alternates: Vec::new(),
+                    internal_pull: None,
+                    pull_resistance_range: None,
                     at: point(-5_080_000, 0),
                     appearance: Some(crate::schematic::PinAppearance::default()),
                 },
@@ -739,6 +751,8 @@ impl Item {
                     name: Some("OUT".into()),
                     electrical_type: ElectricalType::Passive,
                     alternates: Vec::new(),
+                    internal_pull: None,
+                    pull_resistance_range: None,
                     at: point(5_080_000, 0),
                     appearance: Some(crate::schematic::PinAppearance { orientation: crate::schematic::PinOrientation::Left, ..Default::default() }),
                 },
@@ -866,6 +880,8 @@ impl Item {
                         name: pin.name.clone(),
                         electrical_type: pin.electrical_type,
                         alternates: pin.alternates.clone(),
+                        internal_pull: pin.internal_pull,
+                        pull_resistance_range: pin.pull_resistance_range,
                         at: pin.offset,
                         appearance: pin.appearance.clone().or_else(|| fork.then(|| operations::legacy_pin(unit, pin, &mut consumed)).flatten()),
                     },
@@ -1118,13 +1134,19 @@ impl Item {
                 let mut drawing = Vec::new();
                 for object in objects.values() {
                     drawing.extend(match object {
-                        Primitive::Pin { number, name, electrical_type, alternates, at: point, appearance } => {
+                        Primitive::Pin { number, name, electrical_type, alternates, internal_pull, pull_resistance_range, at: point, appearance } => {
                             let mut terminal = json!({"id":number,"electrical_type":electrical_type});
                             if let Some(name) = name {
                                 terminal["name"] = json!(name);
                             }
                             if !alternates.is_empty() {
                                 terminal["alternates"] = json!(alternates);
+                            }
+                            if let Some(pull) = internal_pull {
+                                terminal["internal_pull"] = json!(pull);
+                            }
+                            if let Some(range) = pull_resistance_range {
+                                terminal["pull_resistance_range"] = json!(range);
                             }
                             if let Some(previous) = terminal_map.insert(number.clone(), terminal.clone()) {
                                 if previous != terminal {
@@ -2055,25 +2077,7 @@ impl Session {
                     };
                     return Ok((Planned::NoChange, record));
                 }
-                let metadata: BTreeMap<_, _> = next
-                    .objects
-                    .values()
-                    .filter_map(|object| match object {
-                        Primitive::Pin { number, name, electrical_type, alternates, .. } => {
-                            Some((number.clone(), (name.clone(), *electrical_type, alternates.clone())))
-                        }
-                        _ => None,
-                    })
-                    .collect();
-                for object in next.other_units.values_mut().flat_map(|objects| objects.values_mut()) {
-                    if let Primitive::Pin { number, name, electrical_type, alternates, .. } = object
-                        && let Some((shared_name, shared_type, shared_alternates)) = metadata.get(number)
-                    {
-                        *name = shared_name.clone();
-                        *electrical_type = *shared_type;
-                        alternates.clone_from(shared_alternates);
-                    }
-                }
+                pin_edit::sync_inactive_units(&mut next);
                 if !matches!(
                     next.format.as_str(),
                     PIN_FUNCTION_FORMAT
@@ -2313,19 +2317,35 @@ fn generate_units(item: &mut Item, pins: &[pin_table::PlannedPin], cursor: &mut 
     if item.kind != Kind::Symbol {
         return Err("Symbol generation from a pin table requires a symbol document.".into());
     }
+    // The import table does not describe pulls. Retain them by logical terminal ID,
+    // including terminals that move between units or were only in an inactive unit.
+    let pulls: BTreeMap<_, _> = item
+        .objects
+        .values()
+        .chain(item.other_units.values().flat_map(BTreeMap::values))
+        .filter_map(|object| match object {
+            Primitive::Pin { number, internal_pull, pull_resistance_range, .. } => Some((number, (*internal_pull, *pull_resistance_range))),
+            _ => None,
+        })
+        .collect();
     let mut drawings = Vec::new();
     for unit in pin_table::layout_units(pins)? {
         let mut objects = BTreeMap::new();
         let primitives = unit
             .pins
             .into_iter()
-            .map(|pin| Primitive::Pin {
-                number: pin.number,
-                name: pin.name,
-                electrical_type: pin.electrical_type,
-                alternates: Vec::new(),
-                at: pin.at,
-                appearance: Some(pin.appearance),
+            .map(|pin| {
+                let (internal_pull, pull_resistance_range) = pulls.get(&pin.number).copied().unwrap_or_default();
+                Primitive::Pin {
+                    number: pin.number,
+                    name: pin.name,
+                    electrical_type: pin.electrical_type,
+                    alternates: Vec::new(),
+                    internal_pull,
+                    pull_resistance_range,
+                    at: pin.at,
+                    appearance: Some(pin.appearance),
+                }
             })
             .chain(std::iter::once(Primitive::Rectangle { min: unit.body_min, max: unit.body_max }));
         for primitive in primitives {
@@ -2655,6 +2675,8 @@ mod tests {
                         name,
                         electrical_type,
                         alternates: Vec::new(),
+                        internal_pull: None,
+                        pull_resistance_range: None,
                         at: Point { x_nm: 500_000_001, y_nm: 0 },
                         appearance: None
                     }
@@ -2666,13 +2688,10 @@ mod tests {
     }
     /// Replace pin 1 (object 1) of a new symbol draft with a copy at `at`.
     fn move_pin(s: &mut Session, at: Point) -> Result<u64, String> {
-        let Primitive::Pin { number, name, electrical_type, alternates, appearance, .. } = s.snapshot().objects[&1].clone() else {
-            panic!("pin expected")
-        };
-        s.execute(
-            s.revision(),
-            Action::Replace { object: 1, primitive: Primitive::Pin { number, name, electrical_type, alternates, at, appearance } },
-        )
+        let mut primitive = s.snapshot().objects[&1].clone();
+        let Primitive::Pin { at: point, .. } = &mut primitive else { panic!("pin expected") };
+        *point = at;
+        s.execute(s.revision(), Action::Replace { object: 1, primitive })
     }
     /// An edit beyond the format-5 pin grid or reach moves a draft to the smallest format that
     /// holds it in the same Undo step; symbols that still fit keep their format and bytes.

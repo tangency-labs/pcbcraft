@@ -1161,6 +1161,52 @@ fn check_driver_row(kind: &str, summary: &str) {
     assert_eq!(h.state().views.active.schematic.selection.single_symbol(), Some(symbols[0].as_str()));
 }
 
+/// The range row navigates to the pin that declared the limit, not the resistor or the supply.
+#[test]
+fn pull_range_dialog_and_live_report_navigate_to_the_ranged_pin() {
+    use pcbcraft_engine::{CONNECT_PINS, PLACE_SYMBOL, SET_SYMBOL_FIELDS, library::sources};
+    let mut app = PcbApp::default();
+    app.parts.open = false;
+    app.properties_open = false;
+    app.run("project.new", &json!({}));
+    let library = json!({"format":"pcbcraft-library/1","id":"pull-fixture","name":"Pull fixture","license":"MIT OR Apache-2.0"});
+    let symbol = json!({
+        "format":"pcbcraft-symbol/1","id":"bus-pin","revision":1,"name":"Bus pin",
+        "reference_prefix":"U","default_value":"Bus",
+        "terminals":[{"id":"1","electrical_type":"open_collector","pull_resistance_range":{"min_ohms":1000,"max_ohms":10000}}],
+        "units":[{"id":"main","drawing":[{"type":"circle","center_nm":[0,-1_905_000],"radius_nm":635_000}],
+                 "pins":[{"terminal":"1","at_nm":[0,0]}]}]
+    });
+    app.run(sources::LOAD, &json!({"source":"custom","documents":{"library.json":library.to_string(),"symbols/bus-pin.json":symbol.to_string()}}));
+    let pin = app.session.libraries().latest_symbol("pull-fixture", "bus-pin").unwrap();
+    app.place_catalog_symbol(&pin, json!({"x_nm":0,"y_nm":0,"expected_revision":app.session.revision()}));
+    app.run(PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":25_400_000,"y_nm":0,"expected_revision":app.session.revision()}));
+    let symbols = app.session.project().unwrap().symbols();
+    let (id, resistor, far) = (symbols[0].id(), symbols[1].id(), symbols[1].pins()[1]);
+    app.run(SET_SYMBOL_FIELDS, &json!({"symbol":resistor,"reference":"R1","value":"47k","expected_revision":app.session.revision()}));
+    app.run(
+        CONNECT_PINS,
+        &json!({"from":{"symbol":id,"terminal":"1"},"to":{"symbol":resistor,"terminal":"1"},"expected_revision":app.session.revision()}),
+    );
+    let rail = app.session.libraries().latest_symbol("power", "vcc").unwrap();
+    app.place_catalog_symbol(&rail, json!({"x_nm":far.x_nm,"y_nm":far.y_nm,"expected_revision":app.session.revision()}));
+    assert!(app.message.is_none(), "{:?}", app.message);
+    let mut h = Harness::builder().with_size(egui::vec2(1400., 900.)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    h.run();
+    open_erc(&mut h);
+    let (shown, _) = h.state().session.erc_report().unwrap();
+    let finding = &shown.missing_pull().unwrap().range_findings[0];
+    assert!(finding.message.contains("47 kOhm"));
+    h.get_by_label(&format!("{} (warning)", finding.message));
+    let ctx = h.ctx.clone();
+    let request = json!({"method":"engine.execute","params":{"command":pcbcraft_engine::erc::REPORT,"params":{},"inspect":false}});
+    let mut editor = crate::live_control::LiveEditor { app: h.state_mut(), ctx: &ctx };
+    let read = pcbcraft_mcp::live::call_editor(&mut editor, &request).unwrap();
+    assert_eq!(read["erc_report"], json!(&*shown));
+    click(&mut h, &format!("Show {}", finding.net_name));
+    assert_eq!(h.state().views.active.schematic.selection.single_symbol(), Some(id.as_str()));
+}
+
 /// A schematic with nothing to report says so plainly instead of showing an empty list.
 #[test]
 fn erc_dialog_empty_state_says_no_problems_found() {

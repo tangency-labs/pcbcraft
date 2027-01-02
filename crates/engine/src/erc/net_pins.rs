@@ -25,6 +25,7 @@ pub struct NetPin {
 pub(super) struct LogicalPin<'a> {
     part: &'a PartInstance,
     pin_number: &'a str,
+    definition: &'a PinDefinition,
     pub(super) electrical_type: ElectricalType,
 }
 
@@ -70,6 +71,26 @@ impl<'a> PinIndex<'a> {
         self.pins.get(&(component, terminal.number())).copied()
     }
 
+    /// Collect all sheet positions in one traversal, retaining only requested logical pins.
+    pub(super) fn locations(&self, project: &Project, wanted: impl IntoIterator<Item = Order>) -> Locations {
+        let mut locations: Locations = wanted.into_iter().map(|order| (order, Vec::new())).collect();
+        for sheet in project.sheets() {
+            let Some(view) = project.for_sheet(sheet.target) else { continue };
+            for symbol in view.symbols() {
+                for (pin, at) in symbol.unit_definition().pins().iter().zip(symbol.pins()) {
+                    let Some(index) = self.index(symbol.component, &pin.number) else { continue };
+                    let Some(items) = locations.get_mut(&(symbol.component, index)) else { continue };
+                    let appearance = no_connect::Appearance { sheet: sheet.target, symbol: symbol.id(), at };
+                    items.push((sheet.target, symbol.ordinal, appearance));
+                }
+            }
+        }
+        for items in locations.values_mut() {
+            items.sort_by_key(|(sheet, symbol, _)| (sheet.id(), *symbol));
+        }
+        locations
+    }
+
     /// The logical pin index of one of a part's terminal numbers.
     fn index(&self, component: u64, number: &str) -> Option<usize> {
         self.pins.get(&(component, number)).map(|&(_, index, _)| index)
@@ -77,7 +98,7 @@ impl<'a> PinIndex<'a> {
 }
 
 /// Where each of the wanted terminals is drawn, with the sheet and symbol it is ordered by.
-type Locations = BTreeMap<Order, Vec<(SheetTarget, u64, no_connect::Appearance)>>;
+pub(super) type Locations = BTreeMap<Order, Vec<(SheetTarget, u64, no_connect::Appearance)>>;
 
 pub(super) struct Net {
     pub key: String,
@@ -122,8 +143,14 @@ fn describe(selected: Vec<(Order, LogicalPin<'_>)>, locations: &Locations) -> Ve
 
 /// What a waiver of a net's finding depends on: the names of the net, and every pin on it with its
 /// type. Part references and the order of pins in a symbol are left out.
-fn circuit(names: &[String], pins: &BTreeMap<Order, LogicalPin<'_>>) -> Vec<String> {
-    let mut pins: Vec<String> = pins.values().map(|pin| format!("{}/{} {}", pin.part.id(), pin.pin_number, pin.electrical_type.as_str())).collect();
+fn circuit(rule: &str, names: &[String], pins: &BTreeMap<Order, LogicalPin<'_>>) -> Vec<String> {
+    let mut pins: Vec<String> = pins
+        .values()
+        .map(|pin| {
+            let identity = format!("{}/{} {}", pin.part.id(), pin.pin_number, pin.electrical_type.as_str());
+            if rule == super::missing_pull::RULE_ID { super::missing_pull::with_pull_spec(identity, pin.definition) } else { identity }
+        })
+        .collect();
     pins.sort();
     waivers::counted(names, pins)
 }
@@ -147,24 +174,7 @@ pub(super) fn findings<C: Clone, F: Into<waivers::Finding>>(
     };
     let net_ids = project.persistent_net_ids().unwrap_or_else(|_| vec![None; electrical.nets.len()]);
     let pins = PinIndex::new(project);
-    let locate = |wanted: Vec<Order>| {
-        let mut locations: Locations = wanted.into_iter().map(|order| (order, Vec::new())).collect();
-        for sheet in project.sheets() {
-            let Some(view) = project.for_sheet(sheet.target) else { continue };
-            for symbol in view.symbols() {
-                for (pin, at) in symbol.unit_definition().pins().iter().zip(symbol.pins()) {
-                    let Some(index) = pins.index(symbol.component, &pin.number) else { continue };
-                    let Some(items) = locations.get_mut(&(symbol.component, index)) else { continue };
-                    let appearance = no_connect::Appearance { sheet: sheet.target, symbol: symbol.id(), at };
-                    items.push((sheet.target, symbol.ordinal, appearance));
-                }
-            }
-        }
-        for items in locations.values_mut() {
-            items.sort_by_key(|(sheet, symbol, _)| (sheet.id(), *symbol));
-        }
-        locations
-    };
+    let locate = |wanted: Vec<Order>| pins.locations(project, wanted);
     let (mut total_findings, mut total_errors) = (0, 0);
     let mut ranked = BTreeMap::new();
     for (index, terminals) in electrical.nets.iter().enumerate() {
@@ -178,6 +188,7 @@ pub(super) fn findings<C: Clone, F: Into<waivers::Finding>>(
             logical_pins.entry((part.ordinal, pin_index)).or_insert_with(|| LogicalPin {
                 part,
                 pin_number: &pin.number,
+                definition: pin,
                 electrical_type: project.effective_pin(part, pin).1,
             });
         }
@@ -196,7 +207,7 @@ pub(super) fn findings<C: Clone, F: Into<waivers::Finding>>(
             let pins = describe(selected, &locations);
             build(class.clone(), Net { key: key.clone(), id: net_id, name: electrical.net_name(index), names: names.to_vec(), pins, total }).into()
         };
-        if screen.covers(&key, None, || circuit(names, &logical_pins), waived) {
+        if screen.covers(&key, None, || circuit(rule, names, &logical_pins), waived) {
             continue;
         }
         total_findings += 1;

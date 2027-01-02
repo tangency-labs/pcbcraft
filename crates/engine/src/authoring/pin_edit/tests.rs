@@ -136,6 +136,41 @@ fn edit_pins_keeps_a_shared_terminal_consistent_across_units() {
     assert!(error.contains("same name and type"), "{error}");
 }
 
+/// Pull settings belong to the logical terminal, not just the edited appearance.
+#[test]
+fn shared_pull_settings_survive_unit_edits_and_table_regeneration() {
+    use crate::authoring::pin_table::{Delimiter, preview};
+    use crate::schematic::{InternalPull, PullResistanceRange};
+
+    let mut session = Session::new(Item::new(Kind::Symbol).unwrap(), true).unwrap();
+    let first = session.snapshot().unit.clone();
+    let (object, mut primitive) = pins(&session.snapshot().objects)["1"].clone();
+    session.execute(session.revision(), Action::AddUnit { unit: "unit-b".into() }).unwrap();
+    session.execute(session.revision(), Action::Insert { primitive: primitive.clone() }).unwrap();
+    let range = Some(PullResistanceRange { min_ohms: None, max_ohms: Some(10_000) });
+    let Primitive::Pin { internal_pull, pull_resistance_range, .. } = &mut primitive else { panic!() };
+    *internal_pull = Some(InternalPull::Down);
+    *pull_resistance_range = range;
+    let changes = vec![PinChange::Replace { unit: first, object, primitive }];
+    session.execute(session.revision(), Action::EditPins { changes }).unwrap();
+    let item = Item::decode(&session.snapshot().encode().unwrap()).unwrap();
+    let definition = item.symbol().unwrap();
+    assert_eq!(definition.units().len(), 2);
+    for unit in definition.units() {
+        let pin = unit.pins().iter().find(|pin| pin.number == "1").unwrap();
+        assert_eq!(pin.internal_pull, Some(InternalPull::Down));
+        assert_eq!(pin.pull_resistance_range, range);
+    }
+    let csv = "Number,Name,Type,Unit,Side\n1,SIG,input,bank,left\n3,NEW,input,bank,right\n";
+    let pins = preview(csv, Delimiter::Comma, true, None).into_import_plan(0).unwrap().pins;
+    session.execute(session.revision(), Action::GenerateFromPinTable { pins }).unwrap();
+    let regenerated = session.snapshot().symbol().unwrap();
+    let old = regenerated.pins().iter().find(|pin| pin.number == "1").unwrap();
+    assert_eq!((old.internal_pull, old.pull_resistance_range), (Some(InternalPull::Down), range));
+    let new = regenerated.pins().iter().find(|pin| pin.number == "3").unwrap();
+    assert_eq!((new.internal_pull, new.pull_resistance_range), (None, None));
+}
+
 /// Renaming a shared terminal in one unit while only moving its appearance in another unit is one
 /// edit, not a conflict: the moved appearance takes the new name and keeps its new position.
 #[test]

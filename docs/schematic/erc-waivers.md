@@ -35,7 +35,9 @@ for example, keeps its voltage rating waiver.
 | Bus without a name, or with labels that disagree | Its joined bus lines and label texts |
 | Bus entry | The names on its wire and the members of its bus |
 | Hierarchical label without a parent | The label's name and direction |
-| Net with undriven inputs, conflicting drivers, open-collector/emitter pins without a pull resistor (`missing_pull`), a single pin (`single_pin_net`), or only passive pins (`passive_only_net`) | The names of the net, and every pin on it with its electrical type |
+| Net with undriven inputs, conflicting drivers, a single pin (`single_pin_net`), or only passive pins (`passive_only_net`) | The names of the net, and every pin on it with its electrical type |
+| Open-collector/emitter pins without a pull (`missing_pull`) | Net names and pins, including electrical types and declared pull settings |
+| External pull outside a declared range or with unreadable value (`pull_resistance_range`) | Signal and supply net names and pins, their electrical types and pull settings, and the resistor's authored value |
 | Pin types or interfaces that conflict | The names of the net, and every pin and interface on it with its electrical type. A conflict with an interface covers its sheet only |
 | Voltage rating | The rating field and percentage, the rating, the limit and the applied voltage |
 | Net with more than one name | Every power, global and local name on the net, and which conflicting names come from power symbols |

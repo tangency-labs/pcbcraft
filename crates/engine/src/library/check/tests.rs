@@ -77,6 +77,8 @@ fn fixture() -> Fixture {
             at: Point { y_nm: 2_540_000, ..at },
             appearance,
             alternates,
+            internal_pull: None,
+            pull_resistance_range: None,
         };
         symbol_editor.execute(symbol_editor.revision(), Action::Insert { primitive }).unwrap();
     }

@@ -92,6 +92,8 @@ pub enum Finding {
     MultipleNetNames(super::multiple_net_names::Finding),
     /// A net with open-collector or open-emitter pins that lacks a pull resistor or other drive.
     MissingPull(super::missing_pull::Finding),
+    /// A recognised pull resistor whose value is outside a pin's declared pull-resistance range.
+    PullResistanceRange(super::missing_pull::RangeFinding),
     /// A single-pin net (`single_pin_net`) or strict-only passive-only net (`passive_only_net`) finding.
     NetPopulation(super::net_population::Finding),
     /// A case-only or local/global label conflict.
@@ -151,6 +153,11 @@ impl<'a> Screen<'a> {
     /// Otherwise [`Self::covers`] is false for every finding, and a rule can skip working out keys.
     pub(crate) fn watches(&self) -> bool {
         self.probe.is_some() || !self.open.is_empty()
+    }
+
+    /// Keys a grouped check must still inspect beyond its detail limit, including a new waiver probe.
+    pub(super) fn watched_keys(&self) -> impl Iterator<Item = &str> {
+        self.open.iter().map(|(waiver, _)| &waiver.finding).chain(self.probe).filter(|id| id.sheet.is_none()).map(|id| id.key.as_str())
     }
 
     /// Whether a waiver covers this finding, so it must not be counted. `circuit` describes what

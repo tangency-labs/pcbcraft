@@ -112,7 +112,7 @@ impl Session {
 
 /// Project a definition through its native saved form. Each unit keeps its native `id` and
 /// `drawing`; its `pins` become flat rows from [`pin_row`], and the redundant terminal table is
-/// dropped because every row repeats its terminal's name, type and alternates.
+/// dropped because every row repeats its terminal's name, type, alternates and pull settings.
 fn describe(definition: &SymbolDefinition) -> Result<Value, CommandError> {
     let mut native = serde_json::to_value(crate::library::saved_copy(definition)).map_err(|error| CommandError::InvalidParams(error.to_string()))?;
     if let Some(object) = native.as_object_mut() {
@@ -135,7 +135,7 @@ fn describe(definition: &SymbolDefinition) -> Result<Value, CommandError> {
 /// legacy pins without a native appearance, whose leads are ordinary drawing strokes.
 fn pin_row(pin: &PinDefinition, terminal: &PinDefinition) -> Value {
     let appearance = pin.appearance.as_ref();
-    json!({
+    let mut row = json!({
         "number": pin.number,
         "name": terminal.name,
         "electrical_type": terminal.electrical_type.as_str(),
@@ -145,5 +145,12 @@ fn pin_row(pin: &PinDefinition, terminal: &PinDefinition) -> Value {
         "length_nm": appearance.map(|appearance| appearance.length_nm),
         "appearance": appearance,
         "alternates": terminal.alternates,
-    })
+    });
+    if let Some(pull) = terminal.internal_pull {
+        row["internal_pull"] = json!(pull);
+    }
+    if let Some(range) = terminal.pull_resistance_range {
+        row["pull_resistance_range"] = json!(range);
+    }
+    row
 }

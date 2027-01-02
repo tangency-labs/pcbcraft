@@ -19,6 +19,8 @@ fn pin(number: &str, at: Point, orientation: pcbcraft_engine::schematic::PinOrie
         name: None,
         electrical_type: ElectricalType::Passive,
         alternates: Vec::new(),
+        internal_pull: None,
+        pull_resistance_range: None,
         at,
         appearance: Some(pcbcraft_engine::schematic::PinAppearance { orientation, ..Default::default() }),
     }

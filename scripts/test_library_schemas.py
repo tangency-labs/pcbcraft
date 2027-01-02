@@ -250,6 +250,30 @@ class LibrarySchemaTests(unittest.TestCase):
             del old["category"]
             self.checks[checker.FORMATS[old["format"]]].validate(old)
 
+    def test_terminal_pull_settings(self):
+        # Common terminals (1–4), alternate functions (5) and exact pins (6 and later).
+        for version in (1, 5, 6):
+            with self.subTest(version=version):
+                symbol = copy.deepcopy(self.symbol)
+                symbol["format"] = f"pcbcraft-symbol/{version}"
+                if version == 1:
+                    del symbol["category"]
+                validator = self.checks[checker.FORMATS[symbol["format"]]]
+                validator.validate(symbol)
+                terminal = symbol["terminals"][0]
+                for direction, bounds in (("none", {"min_ohms": 1}), ("down", {"max_ohms": 10000}),
+                                          ("up", {"min_ohms": 1000, "max_ohms": 10000})):
+                    terminal.update(internal_pull=direction, pull_resistance_range=bounds)
+                    validator.validate(symbol)
+                for invalid in ("sideways", None):
+                    terminal["internal_pull"] = invalid
+                    self.assertFalse(validator.is_valid(symbol))
+                del terminal["internal_pull"]
+                for invalid in (None, {}, {"min_ohms": 0}, {"max_ohms": -1}, {"min_ohms": 1.5},
+                                {"min_ohms": 1, "max_ohms": None}, {"max_ohms": 2**64}, {"ohms": 1}):
+                    terminal["pull_resistance_range"] = invalid
+                    self.assertFalse(validator.is_valid(symbol))
+
     def test_multiunit_extension_is_versioned_and_bounded(self):
         symbol = checker.read_json(ROOT / "examples/native-parts/symbols/dual-amplifier.json")
         self.checks[checker.FORMATS["pcbcraft-symbol/4"]].validate(symbol)

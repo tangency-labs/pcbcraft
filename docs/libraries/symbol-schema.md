@@ -139,6 +139,28 @@ letters have no separate lock. Inspection includes false explicitly, and
 without changing any library symbol schema. Manual reference edits remain
 available; automatic annotation itself is not implemented.
 
+## Pull resistors
+
+In symbol formats 1–13, put pull settings on a logical terminal, not on a
+unit's drawing of that pin. For example:
+
+```json
+{
+  "id": "1",
+  "electrical_type": "open_collector",
+  "internal_pull": "up",
+  "pull_resistance_range": {"min_ohms": 1000, "max_ohms": 10000}
+}
+```
+
+`internal_pull` can be `up`, `down` or `none` (the default). An active pull
+satisfies the `missing_pull` ERC check on the net. Independently, an optional
+`pull_resistance_range` checks recognized **external** pulls. Supply one or
+both inclusive bounds as positive integers in ohms. The native reader also
+checks that the minimum does not exceed the maximum. In the example, a
+47 kOhm external pull warns and a 4.7 kOhm pull passes. A missing or unreadable
+value warns when a range is present. Omit the range to skip value checks.
+
 ## Alternate pin functions
 
 A logical terminal may declare `"alternates": [{"name":"ADC_IN","electrical_type":"input"}]`

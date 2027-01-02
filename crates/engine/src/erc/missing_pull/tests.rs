@@ -403,8 +403,27 @@ fn selected_open_function_counts_on_existing_wiring() {
 #[test]
 fn pull_on_a_child_sheet_is_seen_through_the_hierarchy() {
     let mut session = pin_session();
-    let parent = session.project().unwrap().sheet_target();
     place_pin(&mut session, ElectricalType::OpenCollector, at(0, 0));
+    let report = child_pull(session);
+    assert_eq!(report.total_findings, 0, "the child-sheet pull-up holds the parent net");
+}
+
+#[test]
+fn range_warning_on_parent_reports_unparseable_child_pull() {
+    let mut session = load_pull_spec_session();
+    let parent = session.project().unwrap().sheet_target();
+    let pin = place_from(&mut session, "pull-spec-test", "oc-range-1k-10k", at(0, 0), None);
+    let report = child_pull(session);
+    assert!(report.findings.is_empty());
+    assert_eq!(report.total_findings, 1);
+    let row = &report.range_findings[0];
+    assert_eq!(row.issue, RangeIssue::UnparseableValue, "the bundled resistor defaults to R");
+    assert_eq!(row.appearances[0].sheet, parent);
+    assert_eq!(row.appearances[0].symbol, pin);
+}
+
+fn child_pull(mut session: Session) -> Report {
+    let parent = session.project().unwrap().sheet_target();
     apply(&mut session, CREATE_CHILD, json!({"sheet": parent.id(), "name": "PullSheet", "x_nm": 38_100_000, "y_nm": 0}));
     let child = session.project().unwrap().sheets().nth(1).unwrap().target;
     apply(&mut session, ADD_LABEL, json!({"sheet": child.id(), "name": "SIG", "direction": "input", "x_nm": 0, "y_nm": 0}));
@@ -438,7 +457,7 @@ fn pull_on_a_child_sheet_is_seen_through_the_hierarchy() {
 
     let far = pin_position(&session, Some(child), &resistor, 1);
     place_rail(&mut session, "vcc", far, Some(child));
-    assert_eq!(current(&session).total_findings, 0, "the child-sheet pull-up holds the parent net");
+    current(&session)
 }
 
 /// A high-fan-out open net keeps exact totals when its pin details are capped.
@@ -665,4 +684,300 @@ fn classification_covers_every_electrical_type() {
     let push_pull = erc::ConnectionKind::PIN_TYPES.into_iter().filter(|&kind| is_push_pull(kind)).collect::<Vec<_>>();
     assert_eq!(open, [ElectricalType::OpenCollector, ElectricalType::OpenEmitter]);
     assert_eq!(push_pull, [ElectricalType::Output, ElectricalType::PowerOut]);
+}
+
+/// Build a one-pin open-collector symbol with optional `internal_pull` and `pull_resistance_range`.
+fn pull_spec_symbol(id: &str, internal_pull: Option<&str>, pull_range: Option<(Option<u64>, Option<u64>)>) -> String {
+    let mut terminal = json!({"id": "1", "electrical_type": "open_collector"});
+    if let Some(pull) = internal_pull {
+        terminal["internal_pull"] = json!(pull);
+    }
+    if let Some((min, max)) = pull_range {
+        let mut range = json!({});
+        if let Some(min) = min {
+            range["min_ohms"] = json!(min);
+        }
+        if let Some(max) = max {
+            range["max_ohms"] = json!(max);
+        }
+        terminal["pull_resistance_range"] = range;
+    }
+    json!({
+        "format": "pcbcraft-symbol/1",
+        "id": id,
+        "revision": 1,
+        "name": format!("Test {id}"),
+        "reference_prefix": "U",
+        "default_value": id,
+        "terminals": [terminal],
+        "units": [{
+            "id": "main",
+            "drawing": [{"type": "circle", "center_nm": [0, -1_905_000], "radius_nm": 635_000}],
+            "pins": [{"terminal": "1", "at_nm": [0, 0]}]
+        }]
+    })
+    .to_string()
+}
+
+#[test]
+fn pull_spec_requires_valid_bounds_and_direction() {
+    for bounds in [(None, None), (Some(0), None), (None, Some(0)), (Some(11), Some(10))] {
+        assert!(library::parse_symbol(&pull_spec_symbol("invalid", None, Some(bounds))).is_err());
+    }
+    for bounds in [(Some(1), None), (None, Some(10)), (Some(10), Some(10))] {
+        library::parse_symbol(&pull_spec_symbol("valid", None, Some(bounds))).unwrap();
+    }
+    assert!(library::parse_symbol(&pull_spec_symbol("invalid", Some("sideways"), None)).is_err());
+    for (field, invalid) in [
+        ("internal_pull", Value::Null),
+        ("internal_pull", json!({"up": null})),
+        ("pull_resistance_range", Value::Null),
+        ("pull_resistance_range", json!([1, 10])),
+        ("pull_resistance_range", json!({"min_ohms": 1, "max_ohms": null})),
+        ("pull_resistance_range", json!({"min_ohms": 1, "extra": 10})),
+    ] {
+        let mut symbol: Value = serde_json::from_str(&pull_spec_symbol("invalid", None, None)).unwrap();
+        symbol["terminals"][0][field] = invalid;
+        assert!(library::parse_symbol(&symbol.to_string()).is_err(), "{symbol}");
+    }
+}
+
+fn load_pull_spec_session() -> Session {
+    // Keep the normal fixture's input, output and power test symbols available too.
+    let mut session = pin_session();
+    let library = json!({
+        "format": "pcbcraft-library/1",
+        "id": "pull-spec-test",
+        "name": "Pull Spec Test",
+        "license": "MIT OR Apache-2.0"
+    })
+    .to_string();
+    let documents = json!({
+        "library.json": library,
+        "symbols/oc-plain.json": pull_spec_symbol("oc-plain", None, None),
+        "symbols/oc-internal-up.json": pull_spec_symbol("oc-internal-up", Some("up"), None),
+        "symbols/oc-internal-down.json": pull_spec_symbol("oc-internal-down", Some("down"), None),
+        "symbols/oc-internal-none.json": pull_spec_symbol("oc-internal-none", Some("none"), None),
+        "symbols/oc-both.json": pull_spec_symbol("oc-both", Some("up"), Some((Some(1_000), Some(10_000)))),
+        "symbols/oc-range-1k-10k.json": pull_spec_symbol("oc-range-1k-10k", None, Some((Some(1_000), Some(10_000)))),
+    });
+    session.execute(library::sources::LOAD, &json!({"source": "pull-spec", "documents": documents})).unwrap();
+    session
+}
+
+/// An active `internal_pull` (`up` or `down`) clears `missing_pull`; `none` or omitted still warns.
+#[test]
+fn internal_pull_clears_missing_pull_finding() {
+    for (symbol_id, expected) in [("oc-plain", 1), ("oc-internal-none", 1), ("oc-internal-up", 0), ("oc-internal-down", 0)] {
+        let mut session = load_pull_spec_session();
+        let pin = place_from(&mut session, "pull-spec-test", symbol_id, at(0, 0), None);
+        let input = place_pin(&mut session, ElectricalType::Input, at(PITCH_NM, 0));
+        connect(&mut session, &pin, "1", &input, "1");
+        let report = current(&session);
+        assert_eq!(report.findings.len(), expected, "{symbol_id}");
+        assert_eq!(report.range_findings.len(), 0, "{symbol_id}");
+        assert_eq!(report.total_findings, expected, "{symbol_id}");
+        let docs = encode_documents(session.snapshot().unwrap()).unwrap();
+        assert_eq!(check(&decode_documents(&docs).unwrap(), session.revision()).total_findings, expected, "{symbol_id}");
+    }
+}
+
+/// A drawing-only edit keeps the internal pull and the independent external requirement.
+#[test]
+fn pull_settings_survive_symbol_edit_draft_and_project_copy() {
+    use crate::authoring::{Item, Primitive};
+    use library::sources::{APPLY_LOCAL_SYMBOL, READ_SYMBOL};
+
+    let mut session = load_pull_spec_session();
+    let pin = place_from(&mut session, "pull-spec-test", "oc-both", at(0, 0), None);
+    let resistor = place_part(&mut session, "resistor", at(PITCH_NM, 0), None);
+    connect(&mut session, &pin, "1", &resistor, "1");
+    let project = session.project().unwrap();
+    let placed = project.symbols().iter().find(|s| s.id() == pin).unwrap();
+    let instance = placed.component_id();
+    let pinned = &placed.definition;
+    let mut fork = Item::from_symbol(pinned).unwrap();
+    let mut edit = Item::edit_symbol(pinned).unwrap();
+    let bounds = json!({"min_ohms": 1000, "max_ohms": 10000});
+    for draft in [&mut edit, &mut fork] {
+        let drawing = draft.objects.values_mut().find(|object| matches!(object, Primitive::Circle { .. })).unwrap();
+        *drawing = drawing.translated(at(1_270_000, 0)).unwrap();
+        let reopened = Item::decode(&draft.encode().unwrap()).unwrap();
+        for native in [draft.native().unwrap(), reopened.export_native().unwrap()] {
+            assert_eq!(native["terminals"][0]["internal_pull"], "up");
+            assert_eq!(native["terminals"][0]["pull_resistance_range"], bounds);
+        }
+    }
+    let params = json!({"instances":[instance], "item":fork, "expected_revision":session.revision()});
+    let copied = session.execute(APPLY_LOCAL_SYMBOL, &params).unwrap();
+    assert_eq!(copied["applied"], true);
+    assert_eq!(copied["delta"]["changed_pin_count"], 0);
+    assert_eq!(copied["delta"]["drawing_changed_units"], json!(["main"]));
+    let read = session.execute(READ_SYMBOL, &json!({"symbol":pin})).unwrap();
+    let row = &read["definition"]["units"][0]["pins"][0];
+    assert_eq!(row["internal_pull"], "up");
+    assert_eq!(row["pull_resistance_range"], bounds);
+    // The resistor is still floating: only the internal pull can satisfy the net.
+    assert_eq!(current(&session).total_findings, 0);
+    let docs = encode_documents(session.snapshot().unwrap()).unwrap();
+    assert_eq!(check(&decode_documents(&docs).unwrap(), session.revision()).total_findings, 0);
+
+    let far = pin_position(&session, None, &resistor, 1);
+    place_rail(&mut session, "vcc", far, None);
+    set_value(&mut session, &resistor, "47k");
+    let docs = encode_documents(session.snapshot().unwrap()).unwrap();
+    let report = check(&decode_documents(&docs).unwrap(), session.revision());
+    assert_eq!(report.total_findings, 1);
+    assert_eq!(report.range_findings[0].measured_display.as_deref(), Some("47 kOhm"));
+}
+
+/// Change a placed resistor's value without changing its reference.
+fn set_value(session: &mut Session, symbol: &str, value: &str) {
+    let project = session.project().unwrap();
+    let sym = project.symbols().iter().find(|s| s.id() == symbol).unwrap();
+    let reference = project.components().find(|c| c.ordinal == sym.component).unwrap().reference().to_owned();
+    apply(session, crate::SET_SYMBOL_FIELDS, json!({"symbol": symbol, "reference": reference, "value": value}));
+}
+
+/// Tying the ranged pin directly to VCC turns its pull-down into a rail-to-rail load.
+#[test]
+fn pull_range_ignores_resistors_between_supplies() {
+    let mut session = load_pull_spec_session();
+    let pin = place_from(&mut session, "pull-spec-test", "oc-range-1k-10k", at(0, 0), None);
+    let resistor = place_part(&mut session, "resistor", at(PITCH_NM, 0), None);
+    connect(&mut session, &pin, "1", &resistor, "1");
+    set_value(&mut session, &resistor, "47k");
+    let far = pin_position(&session, None, &resistor, 1);
+    place_rail(&mut session, "gnd", far, None);
+    assert_eq!(current(&session).range_findings[0].issue, RangeIssue::OutOfRange);
+
+    let near = pin_position(&session, None, &pin, 0);
+    place_rail(&mut session, "vcc", near, None);
+    let report = current(&session);
+    assert!(report.range_findings.is_empty());
+    assert_eq!(report.total_findings, 0);
+}
+
+/// Opt-in pull resistance range check: 47 kOhm on a 1–10 kOhm pin warns naming `47 kOhm` and
+/// `1 kOhm to 10 kOhm`; 4.7 kOhm passes; unparseable value reports clearly; pins without a range
+/// never warn on 47 kOhm or 200 kOhm.
+#[test]
+fn pull_resistance_range_opt_in_and_value_checks() {
+    let mut session = load_pull_spec_session();
+    let pin = place_from(&mut session, "pull-spec-test", "oc-range-1k-10k", at(0, 0), None);
+    let resistor = place_part(&mut session, "resistor", at(PITCH_NM, 0), None);
+    connect(&mut session, &pin, "1", &resistor, "1");
+    let far = pin_position(&session, None, &resistor, 1);
+    place_rail(&mut session, "vcc", far, None);
+
+    // 47 kOhm is outside 1 kOhm to 10 kOhm.
+    set_value(&mut session, &resistor, "47k");
+    let out = current(&session);
+    assert_eq!(out.findings.len(), 0);
+    assert_eq!(out.range_findings.len(), 1);
+    assert_eq!(out.total_findings, 1);
+    let finding = &out.range_findings[0];
+    assert_eq!(finding.rule, RANGE_RULE_ID);
+    assert_eq!(finding.issue, RangeIssue::OutOfRange);
+    assert_eq!(finding.measured_display.as_deref(), Some("47 kOhm"));
+    assert_eq!(finding.required_display, "1 kOhm to 10 kOhm");
+    assert!(finding.message.contains("47 kOhm"), "{}", finding.message);
+    assert!(finding.message.contains("1 kOhm to 10 kOhm"), "{}", finding.message);
+
+    assert_eq!(finding.appearances[0].symbol, pin);
+    let result = session.execute(erc::RUN, &json!({})).unwrap();
+    let rule = result["erc_report"]["rules"].as_array().unwrap().iter().find(|r| r["rule"] == RULE_ID).unwrap();
+    assert_eq!(rule["result"]["missing_pull_check"]["range_findings"][0], json!(finding));
+
+    // Save/reopen preserves pin pull_resistance_range and the range finding.
+    let docs = encode_documents(session.snapshot().unwrap()).unwrap();
+    let reopened = decode_documents(&docs).unwrap();
+    let reopened_report = check(&reopened, session.revision());
+    assert_eq!(reopened_report.range_findings.len(), 1);
+    assert_eq!(reopened_report.range_findings[0].measured_display.as_deref(), Some("47 kOhm"));
+
+    let project = session.project().unwrap();
+    let target = project.no_connect_target(project.symbols()[0].terminals()[0]).unwrap();
+    apply(&mut session, crate::no_connect::SET, json!({"target": target, "marked": true}));
+    let marked = erc::run(session.project().unwrap(), session.revision());
+    assert_eq!(marked.no_connect().unwrap().markers[0].issues, ["no_connect_connected"]);
+    assert_eq!(marked.missing_pull().unwrap().range_findings[0].key, finding.key);
+    session.apply("edit.undo", &json!({})).unwrap();
+
+    // Waive the range finding; changing resistor value to 100k makes the waiver stale.
+    let key = finding.key.clone();
+    apply(&mut session, erc::waivers::WAIVE, json!({"finding": {"key": key}, "reason": "Reviewed high-Z bus"}));
+    let waived = erc::run(session.project().unwrap(), session.revision());
+    assert_eq!(waived.missing_pull().unwrap().total_findings, 0);
+    assert_eq!(waived.waived.len(), 1);
+    let docs = encode_documents(session.snapshot().unwrap()).unwrap();
+    let reopened = decode_documents(&docs).unwrap();
+    assert_eq!(erc::run(&reopened, session.revision()).waived.len(), 1);
+    // Even with no space for rows, honour waivers and keep exact unwaived totals.
+    let index = PinIndex::new(&reopened);
+    let mut screen = Screen::new(reopened.erc_waivers());
+    let pulls = analyze_pulls(&reopened, &index).external;
+    let (rows, total) = range::findings(&reopened, &index, pulls.clone(), &mut screen, 0);
+    assert!(rows.is_empty());
+    assert_eq!((total, screen.finish().0.len()), (0, 1));
+    assert_eq!(range::findings(&reopened, &index, pulls, &mut Screen::default(), 0).1, 1);
+    for (field, value) in [("pull_resistance_range", json!({"max_ohms": 20_000})), ("internal_pull", json!("up"))] {
+        let mut changed = docs.clone();
+        let path = "library/symbols/pull-spec-test/oc-range-1k-10k.r1.json";
+        let mut saved: Value = serde_json::from_slice(&changed[path]).unwrap();
+        saved["terminals"][0][field] = value;
+        changed.insert(path.into(), serde_json::to_vec(&saved).unwrap());
+        let after = erc::run(&decode_documents(&changed).unwrap(), session.revision());
+        assert_eq!(after.stale_waivers[0].status, erc::waivers::Stale::Changed, "{field}");
+        assert_eq!(after.missing_pull().unwrap().total_findings, 1);
+    }
+    let extra = place_pin(&mut session, ElectricalType::Input, at(0, PITCH_NM));
+    connect(&mut session, &pin, "1", &extra, "1");
+    let changed = erc::run(session.project().unwrap(), session.revision());
+    assert_eq!(changed.stale_waivers.len(), 1);
+    assert_eq!(changed.missing_pull().unwrap().total_findings, 1);
+    session.apply("edit.undo", &json!({})).unwrap();
+    assert_eq!(erc::run(session.project().unwrap(), session.revision()).waived.len(), 1);
+    set_value(&mut session, &resistor, "100k");
+    let stale = erc::run(session.project().unwrap(), session.revision());
+    assert_eq!(stale.missing_pull().unwrap().range_findings.len(), 1);
+    assert_eq!(stale.stale_waivers.len(), 1);
+    assert_eq!(stale.stale_waivers[0].status, erc::waivers::Stale::Changed);
+
+    // 4.7 kOhm is within 1 kOhm to 10 kOhm and passes.
+    set_value(&mut session, &resistor, "4.7k");
+    let ok = current(&session);
+    assert_eq!(ok.total_findings, 0);
+
+    // Undo restores the 100k out-of-range warning.
+    session.apply("edit.undo", &json!({})).unwrap();
+    assert_eq!(current(&session).range_findings.len(), 1);
+
+    for value in ["1k", "10k"] {
+        set_value(&mut session, &resistor, value);
+        assert_eq!(current(&session).total_findings, 0, "inclusive bound {value}");
+    }
+    for value in ["0", "999.9999999999999999", "10000.000000000000001"] {
+        set_value(&mut session, &resistor, value);
+        assert_eq!(current(&session).range_findings[0].issue, RangeIssue::OutOfRange, "{value}");
+    }
+
+    // Unparseable resistor value on a ranged pin is reported clearly.
+    set_value(&mut session, &resistor, "TBD");
+    let bad = current(&session);
+    assert_eq!(bad.range_findings.len(), 1);
+    assert_eq!(bad.range_findings[0].issue, RangeIssue::UnparseableValue);
+    assert!(bad.range_findings[0].measured_ohms.is_none());
+
+    // A pin with NO declared pull range never warns on 47 kOhm or 200 kOhm.
+    for value in ["47k", "200k"] {
+        let mut s = load_pull_spec_session();
+        let plain = place_from(&mut s, "pull-spec-test", "oc-plain", at(0, 0), None);
+        let r = place_part(&mut s, "resistor", at(PITCH_NM, 0), None);
+        connect(&mut s, &plain, "1", &r, "1");
+        let far = pin_position(&s, None, &r, 1);
+        place_rail(&mut s, "vcc", far, None);
+        set_value(&mut s, &r, value);
+        assert_eq!(current(&s).total_findings, 0, "unranged pin should not warn for {value}");
+    }
 }

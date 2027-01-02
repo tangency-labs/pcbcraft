@@ -177,7 +177,12 @@ fn same_symbol_header(a: &SymbolDefinition, b: &SymbolDefinition, compare_proven
 }
 
 fn same_saved_terminal(a: &crate::schematic::PinDefinition, b: &crate::schematic::PinDefinition) -> bool {
-    a.number == b.number && a.name == b.name && a.electrical_type == b.electrical_type && a.alternates == b.alternates
+    a.number == b.number
+        && a.name == b.name
+        && a.electrical_type == b.electrical_type
+        && a.alternates == b.alternates
+        && a.internal_pull == b.internal_pull
+        && a.pull_resistance_range == b.pull_resistance_range
 }
 
 fn same_saved_unit_pin(a: &crate::schematic::PinDefinition, b: &crate::schematic::PinDefinition) -> bool {
