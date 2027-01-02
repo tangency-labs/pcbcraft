@@ -93,6 +93,8 @@ pub(crate) enum Tool {
         definition: Arc<SymbolDefinition>,
         unit: String,
         component: Option<String>,
+        /// Whether the component's other units follow this one. False for a unit chosen by itself.
+        all_units: bool,
         part: Option<pcbcraft_engine::part_instances::Selection>,
         value: String,
         revision: u64,

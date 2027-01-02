@@ -446,8 +446,14 @@ widths, and each divider is the live target `dialog:column_divider:catalog_parts
 
 **Repeat placement**, enabled by default for new settings, keeps the chosen part or power symbol
 active after each placement, preserving its rotation until **Esc**. With it off,
-one placement finishes the tool. Each instance has its own undo step, and the
+one placed part finishes the tool. Each instance has its own undo step, and the
 choice is retained when switching catalog presentations or restoring an arrangement.
+
+A part with several units is placed one unit per click: after `U1 A` the tool holds
+`U1 B`, and the status bar names the unit. **Repeat placement** starts the next part when every
+unit is placed. **Esc** stops earlier; place the units that are left from **Existing part units**
+in the Parts Catalog or **Place unit** in Properties.
+
 The active placement's right-click menu also offers **Repeat placement**, **Rotate**
 and **Cancel**. Placement commits on the primary press, so motion before releasing
 cannot turn a quick placement into a discarded drag.
