@@ -8,9 +8,10 @@
 use super::{Key, Kind};
 use crate::{
     CommandError, Session,
-    schematic::{PinDefinition, SymbolDefinition},
+    schematic::{PinDefinition, SymbolDefinition, SymbolPlacement},
 };
 use serde_json::{Value, json};
+use std::sync::Arc;
 
 #[cfg(test)]
 mod tests;
@@ -21,6 +22,27 @@ pub const MAX_REPLY_BYTES: usize = 4 << 20;
 
 /// The library address parameters, all required together when `symbol` is absent.
 const LIBRARY_ADDRESS: [&str; 3] = ["library", "definition", "definition_revision"];
+
+/// Which of the two address forms the parameters of `library.read_symbol` use.
+enum Address<'a> {
+    /// A placed symbol ID.
+    Placed(&'a str),
+    /// One loaded catalog record.
+    Library,
+}
+
+/// Decide between the two address forms, refusing neither, both and a partial library address.
+fn address(params: &Value) -> Result<Address<'_>, CommandError> {
+    let library_fields = LIBRARY_ADDRESS.iter().filter(|name| params.get(**name).is_some_and(|value| !value.is_null())).count();
+    match (params.get("symbol").and_then(Value::as_str), library_fields) {
+        (Some(symbol), 0) => Ok(Address::Placed(symbol)),
+        (None, 3) => Ok(Address::Library),
+        (Some(_), _) => {
+            Err(CommandError::InvalidParams("Give either `symbol` or `library`, `definition` and `definition_revision`, not both.".into()))
+        }
+        (None, _) => Err(CommandError::InvalidParams("Give `symbol`, or all of `library`, `definition` and `definition_revision`.".into())),
+    }
+}
 
 impl Session {
     /// Return one symbol definition without changing the project, history or catalog.
@@ -37,18 +59,9 @@ impl Session {
     /// placed symbol or an unavailable catalog record. `CapExceeded` when the reply would exceed
     /// [`MAX_REPLY_BYTES`].
     pub(crate) fn read_symbol(&self, params: &Value) -> Result<Value, CommandError> {
-        let library_fields = LIBRARY_ADDRESS.iter().filter(|name| params.get(**name).is_some_and(|value| !value.is_null())).count();
-        let reply = match (params.get("symbol").and_then(Value::as_str), library_fields) {
-            (Some(symbol), 0) => self.read_placed_symbol(symbol)?,
-            (None, 3) => self.read_library_symbol(params)?,
-            (Some(_), _) => {
-                return Err(CommandError::InvalidParams(
-                    "Give either `symbol` or `library`, `definition` and `definition_revision`, not both.".into(),
-                ));
-            }
-            (None, _) => {
-                return Err(CommandError::InvalidParams("Give `symbol`, or all of `library`, `definition` and `definition_revision`.".into()));
-            }
+        let reply = match address(params)? {
+            Address::Placed(symbol) => self.read_placed_symbol(symbol)?,
+            Address::Library => self.read_library_symbol(params)?,
         };
         let size = serde_json::to_vec(&reply).map_err(|error| CommandError::InvalidParams(error.to_string()))?.len();
         if size > MAX_REPLY_BYTES {
@@ -60,13 +73,35 @@ impl Session {
         Ok(reply)
     }
 
-    /// Read the definition pinned by one placed unit, searching every sheet of the open project.
-    /// Symbol IDs are unique across sheets, so no sheet parameter is needed.
-    fn read_placed_symbol(&self, id: &str) -> Result<Value, CommandError> {
+    /// The definition that `library.read_symbol` describes for the same address parameters, and
+    /// the unit that a placed symbol shows. `params` holds only address parameters and is checked
+    /// like the command's. Nothing changes.
+    ///
+    /// # Errors
+    /// The address errors of `library.read_symbol`: `InvalidParams`, `Unavailable` or `NotFound`.
+    pub fn addressed_symbol(&self, params: &Value) -> Result<(Arc<SymbolDefinition>, Option<String>), CommandError> {
+        let command = crate::command(super::READ_SYMBOL).ok_or_else(|| CommandError::Unknown(super::READ_SYMBOL.to_owned()))?;
+        crate::check_params(command, params)?;
+        match address(params)? {
+            Address::Placed(symbol) => {
+                self.placed_symbol(symbol).map(|placement| (placement.definition.clone(), Some(placement.unit_id().to_owned())))
+            }
+            Address::Library => self.library_symbol(params).map(|(definition, _)| (definition, None)),
+        }
+    }
+
+    /// Find one placed unit on any sheet of the open project. Symbol IDs are unique across sheets,
+    /// so no sheet parameter is needed.
+    fn placed_symbol(&self, id: &str) -> Result<&SymbolPlacement, CommandError> {
         let project = self.project().ok_or_else(|| CommandError::Unavailable("no project is open".into()))?;
         let unknown = || CommandError::NotFound(format!("No placed symbol {id} in the open project."));
         let ordinal = crate::schematic::parse_symbol_id(id).ok_or_else(unknown)?;
-        let placement = project.all_symbols().find(|placement| placement.ordinal == ordinal).ok_or_else(unknown)?;
+        project.all_symbols().find(|placement| placement.ordinal == ordinal).ok_or_else(unknown)
+    }
+
+    /// Read the definition pinned by one placed unit.
+    fn read_placed_symbol(&self, id: &str) -> Result<Value, CommandError> {
+        let placement = self.placed_symbol(id)?;
         Ok(json!({
             "revision": self.revision(),
             "source": "project",
@@ -80,9 +115,9 @@ impl Session {
         }))
     }
 
-    /// Read one exact, unambiguous loaded catalog revision. Conflicting copies are refused
-    /// rather than resolved to either source.
-    fn read_library_symbol(&self, params: &Value) -> Result<Value, CommandError> {
+    /// Find one exact, unambiguous loaded catalog revision and its license. Conflicting copies are
+    /// refused rather than resolved to either source.
+    fn library_symbol(&self, params: &Value) -> Result<(Arc<SymbolDefinition>, String), CommandError> {
         let revision = params["definition_revision"]
             .as_u64()
             .and_then(|revision| u32::try_from(revision).ok())
@@ -101,10 +136,16 @@ impl Session {
         }
         let item = catalog.item(&key).map_err(CommandError::NotFound)?;
         let definition = item.symbol().ok_or_else(|| CommandError::NotFound(format!("{}/{} is not a symbol.", key.library, key.id)))?;
+        Ok((definition, item.license.clone()))
+    }
+
+    /// Read one exact loaded catalog revision.
+    fn read_library_symbol(&self, params: &Value) -> Result<Value, CommandError> {
+        let (definition, license) = self.library_symbol(params)?;
         Ok(json!({
             "revision": self.revision(),
             "source": "library",
-            "license": item.license,
+            "license": license,
             "definition": describe(&definition)?,
         }))
     }

@@ -1,4 +1,4 @@
-//! Pictures of a schematic sheet made without a window, through the editor's own painters.
+//! Pictures of a schematic sheet or a symbol definition made without a window, through the editor's own painters.
 
 use super::*;
 use crate::{board_snapshot::Image, canvas_camera::REGION_LIMIT_NM};
@@ -54,6 +54,108 @@ fn paint(painter: &Painter, project: &Project, camera: &Camera, rect: Rect) {
         Display { opacity: 0, outside_paper: false, appearance: pcbcraft_chrome::paper::Appearance::default(), hatch_unconfirmed_previews: false };
     let appearances = Draft::default().appearances(project, 0, true);
     sheet::Sheet { painter, project, camera, rect, display, appearances: &appearances }.saved();
+}
+
+/// Default size in pixels of a symbol picture.
+pub const DEFAULT_SYMBOL_SIZE: [u32; 2] = [800, 600];
+/// A small symbol is enlarged to at most this many pixels per grid step.
+const MAX_SYMBOL_STEP: f32 = 40.0;
+/// Free space around a symbol and its text, in grid steps.
+const SYMBOL_MARGIN: f32 = 1.0;
+/// The part of the fitting scale given up in each pass of [`fit_symbol`].
+const FIT_SLACK: f32 = 0.01;
+
+/// One unit of a symbol definition and what its picture shows.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SymbolSnapshot {
+    pub image: Image,
+    /// The area the image covers, from its top left corner to its bottom right one, in the
+    /// definition's coordinates: y runs down and the symbol's center is the origin.
+    pub region: [Point; 2],
+    /// Whether the scale is large enough for pin names, pin numbers, fields and other text.
+    pub symbol_text: bool,
+}
+
+/// Paint one unit of `definition` as the schematic editor shows a new, unturned placement of it:
+/// with its pins, its reference as `R?`, its default value and its visible fields. The whole unit
+/// and its text are fitted into the image.
+///
+/// The theme is set for the calling thread, so do not call this on an editor's thread.
+///
+/// # Errors
+/// Refuses a unit the definition does not have, and an image size outside
+/// [`crate::board_snapshot::check_size`]'s limits.
+pub fn render_symbol(definition: &Arc<SymbolDefinition>, unit: &str, size: [u32; 2], dark: bool) -> Result<SymbolSnapshot, String> {
+    let layout = definition.defaults.clone().unwrap_or_default().field_layout;
+    let symbol = SymbolPlacement::preview_unit(definition.clone(), unit, 0, layout).ok_or_else(|| {
+        let units: Vec<_> = definition.units().iter().map(|unit| unit.unit_id()).collect();
+        format!("the symbol has no unit `{unit}`; its units are {}", units.join(", "))
+    })?;
+    let reference = format!("{}?", definition.reference_prefix());
+    let mut shown = [Point { x_nm: 0, y_nm: 0 }; 2];
+    let mut step = 0.0;
+    let image = crate::offscreen::render(size, dark, |ui| {
+        let (painter, rect) = (ui.painter(), ui.max_rect());
+        let extent;
+        (step, extent) = fit_symbol(painter, &symbol, &reference, rect.size());
+        let center = rect.center() - extent.center().to_vec2() * step;
+        shown = [rect.min, rect.max].map(|corner| {
+            let at = (corner - center) / step * GRID;
+            Point { x_nm: at.x.round() as i64, y_nm: at.y.round() as i64 }
+        });
+        painter.rect_filled(rect, 0.0, pcbcraft_chrome::paper::Appearance::default().fill());
+        paint_definition(painter, &symbol, &reference, center, step);
+    })?;
+    Ok(SymbolSnapshot { image, region: shown, symbol_text: step >= theme::SCHEMATIC_MIN_GRID_SPACING })
+}
+
+/// Paint an unturned unit around `center` as a sheet shows an unselected placement, with its
+/// definition's default value and fields.
+fn paint_definition(painter: &Painter, symbol: &SymbolPlacement, reference: &str, center: Pos2, step: f32) {
+    let ink = Tokens::drawing().text;
+    let paper = pcbcraft_chrome::paper::Appearance::default().fill();
+    let stroke = Stroke::new(theme::SCHEMATIC_SYMBOL_STROKE, ink);
+    paint_symbol(painter, symbol.unit_definition().graphics(), center, step, 0, false, stroke, paper);
+    let defaults = symbol.definition.defaults.clone().unwrap_or_default();
+    let content = fields::Content { reference, value: symbol.definition.default_value(), metadata: &defaults.metadata };
+    fields::paint_labels(painter, symbol, content, center, step, ink);
+}
+
+/// The largest scale found at which a symbol and its text fit into `size`, in points per grid step,
+/// and its [`symbol_extent`] at exactly that scale. Some text keeps a minimum size, so each smaller
+/// scale is measured again. Every pass shrinks by at least [`FIT_SLACK`], and below the scale where
+/// the editor draws text the extent no longer changes, so the search ends.
+fn fit_symbol(painter: &Painter, symbol: &SymbolPlacement, reference: &str, size: Vec2) -> (f32, Rect) {
+    let mut step = MAX_SYMBOL_STEP;
+    loop {
+        let extent = symbol_extent(painter, symbol, reference, step);
+        let fitting = (size.x / extent.width()).min(size.y / extent.height());
+        if fitting >= step {
+            return (step, extent);
+        }
+        step = fitting * (1.0 - FIT_SLACK);
+    }
+}
+
+/// The area that an unturned symbol covers with its strokes, pins and text drawn at `step`, with
+/// [`SYMBOL_MARGIN`] around it, in grid steps from its center.
+fn symbol_extent(painter: &Painter, symbol: &SymbolPlacement, reference: &str, step: f32) -> Rect {
+    let unit = symbol.unit_definition();
+    let defaults = symbol.definition.defaults.clone().unwrap_or_default();
+    let content = fields::Content { reference, value: symbol.definition.default_value(), metadata: &defaults.metadata };
+    let mut text = fields::label_bounds(painter, symbol, content, step);
+    if let Some(font) = drawing_text_font(step) {
+        for shape in &unit.drawing {
+            let Shape::Text(at, words, align) = shape else { continue };
+            let galley = pcbcraft_chrome::canvas_text::layout_no_wrap(painter, words.clone(), font.clone(), egui::Color32::WHITE);
+            text = text.union(text_anchor(*align, 0, false).anchor_size(grid_pos(*at) * step, galley.size()));
+        }
+    }
+    let mut extent = grid_bounds(unit, 0, false).union(Rect::from_pos(Pos2::ZERO));
+    if text.is_positive() {
+        extent = extent.union(text / step);
+    }
+    extent.expand(SYMBOL_MARGIN)
 }
 
 #[cfg(test)]

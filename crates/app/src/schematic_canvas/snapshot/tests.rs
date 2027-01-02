@@ -257,3 +257,108 @@ fn a_region_off_the_sheet_is_refused() {
         assert!(refused.contains("within 1000 mm"), "{refused}");
     }
 }
+
+/// A drawn shape without its place on the screen: its kind, colours, widths, text and size.
+fn appearance(shape: &egui::Shape) -> String {
+    match shape {
+        egui::Shape::Text(text) => format!("text {:?} {:?} {:?}", text.galley.text(), text.galley.size(), text.angle),
+        other => {
+            let bounds = other.visual_bounding_rect();
+            format!("{:?} {:.0} {:.0}", std::mem::discriminant(other), bounds.width(), bounds.height())
+        }
+    }
+}
+
+/// For every bundled symbol, the picture of its definition has the shapes that a sheet paints for a
+/// new placement of it, in
+/// the same order.
+#[test]
+fn a_symbol_picture_paints_what_a_new_placement_shows() {
+    for definition in pcbcraft_engine::library::basic_components().symbols().iter().map(|symbol| symbol.id.as_str()) {
+        let mut s = Session::default();
+        s.apply("project.new", &json!({"name": "Symbol"})).unwrap();
+        run(&mut s, "schematic.place_symbol", json!({"definition": definition, "x_nm": 0, "y_nm": 0}));
+        let project = s.snapshot().unwrap();
+        let placed = &project.symbols()[0];
+        let rect = Rect::from_min_size(Pos2::ZERO, vec2(1600., 1600.));
+        let mut camera = Camera::default();
+        camera.frame_sheet(&project, Some([Point { x_nm: -80 * MM, y_nm: -80 * MM }, Point { x_nm: 80 * MM, y_nm: 80 * MM }]), rect, 4.0);
+        let step = camera.unit_step();
+        let draw = |paint: &dyn Fn(&Painter)| {
+            let ctx = egui::Context::default();
+            ctx.begin_pass(begin(&ctx));
+            paint(&ctx.layer_painter(egui::LayerId::background()).with_clip_rect(rect));
+            shapes(ctx.end_pass()).iter().map(|shape| appearance(&shape.shape)).collect::<Vec<_>>()
+        };
+        let editor = draw(&|painter| super::paint(painter, &project, &camera, rect));
+        let reference = project.component(placed).unwrap().reference().to_owned();
+        let picture = draw(&|painter| paint_definition(painter, placed, &reference, rect.center(), step));
+        assert!(picture.len() > 3, "{definition}: {picture:?}");
+        assert!(editor.windows(picture.len()).any(|shapes| shapes == picture), "{definition}: {picture:?}\n{editor:?}");
+    }
+}
+
+/// Every pin of every bundled unit is inside the picture, whose region uses the
+/// definition's coordinates.
+#[test]
+fn every_bundled_symbol_is_framed_whole() {
+    let definitions = pcbcraft_engine::library::basic_components().symbols();
+    assert!(definitions.len() > 20);
+    for definition in definitions {
+        for unit in definition.units() {
+            let picture = render_symbol(definition, unit.unit_id(), [200, 150], false).unwrap();
+            let [min, max] = picture.region;
+            assert!(
+                unit.pins()
+                    .iter()
+                    .all(|pin| { (min.x_nm..=max.x_nm).contains(&pin.offset.x_nm) && (min.y_nm..=max.y_nm).contains(&pin.offset.y_nm) }),
+                "{} {}: {:?}",
+                definition.id,
+                unit.unit_id(),
+                picture.region
+            );
+            let (width, height) = ((max.x_nm - min.x_nm) as f64, (max.y_nm - min.y_nm) as f64);
+            assert!((width / height - 200. / 150.).abs() < 1e-3, "{}", definition.id);
+        }
+    }
+}
+
+/// A small picture says that it has no text, and an unknown unit is refused with the known ones.
+#[test]
+fn a_symbol_picture_reports_missing_text_and_units() {
+    let definition = pcbcraft_engine::library::basic_components().symbol("resistor").unwrap();
+    let unit = definition.unit_id();
+    assert!(render_symbol(definition, unit, DEFAULT_SYMBOL_SIZE, false).unwrap().symbol_text);
+    assert!(!render_symbol(definition, unit, [20, 20], false).unwrap().symbol_text);
+    let refused = render_symbol(definition, "gate-z", [20, 20], false).unwrap_err();
+    assert!(refused.contains("gate-z") && refused.contains(unit), "{refused}");
+    assert!(render_symbol(definition, unit, [0, 20], false).is_err());
+}
+
+/// Long drawing text, whose font has a minimum size, still fits at the scale that is painted. When
+/// no readable scale fits it, the picture says that it has no text.
+#[test]
+fn long_drawing_text_fits_at_the_painted_scale() {
+    let file = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../libraries/basic-components/symbols/op-amp.json"));
+    let manifest = json!({"format": "pcbcraft-library/1", "id": "long-text", "name": "Long text", "license": "CC0-1.0"}).to_string();
+    let mut readable = Vec::new();
+    for length in [1, 8, 16] {
+        let long = file.replace(r#""text": "+""#, &format!(r#""text": "{}""#, "W".repeat(length)));
+        let library = pcbcraft_engine::library::Library::load(&manifest, &[("op-amp.json", &long)]);
+        let definition = library.symbols().first().unwrap_or_else(|| panic!("{:?}", library.problems()));
+        let symbol = SymbolPlacement::preview_unit(definition.clone(), "main", 0, Default::default()).unwrap();
+        for size in [vec2(800., 600.), vec2(120., 600.), vec2(300., 60.)] {
+            let ctx = egui::Context::default();
+            ctx.begin_pass(begin(&ctx));
+            let painter = ctx.layer_painter(egui::LayerId::background());
+            let (step, extent) = fit_symbol(&painter, &symbol, "U?", size);
+            assert_eq!(symbol_extent(&painter, &symbol, "U?", step), extent, "{length} {size:?}");
+            assert!(extent.width() * step <= size.x && extent.height() * step <= size.y, "{length} {size:?}: {extent:?} at {step}");
+            let _ = shapes(ctx.end_pass());
+            let picture = render_symbol(definition, "main", [size.x as u32, size.y as u32], false).unwrap();
+            assert_eq!(picture.symbol_text, step >= theme::SCHEMATIC_MIN_GRID_SPACING, "{length} {size:?}");
+            readable.push(picture.symbol_text);
+        }
+    }
+    assert!(readable.contains(&true) && readable.contains(&false), "{readable:?}");
+}

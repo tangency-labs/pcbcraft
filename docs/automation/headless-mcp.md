@@ -1468,6 +1468,25 @@ zone), `removed` or `unavailable` (the fill failed, or a zone's net no longer
 exists). `region` always holds board coordinates, so for the bottom side the left
 edge of the image is `region.max.x_nm`.
 
+`library.render_symbol` draws one symbol definition, so a symbol can be checked
+before or after it is placed. The picture shows it as the editor draws a new,
+unturned placement: body, pins, pin names and numbers, the reference as `R?`, the
+default value and the fields that are visible by default. It takes `theme`, `width`
+and `height` as above, 800 × 600 pixels by default, and the address of
+[`library.read_symbol`](../libraries/native-library-sources.md):
+
+| Parameter | Meaning |
+| --- | --- |
+| `library`, `definition`, `definition_revision` | One loaded library record. No open project is needed. |
+| `symbol` | A placed symbol ID instead. Draws the definition pinned in the project, without the instance's own text or rotation. |
+| `unit` | Unit ID. The placed symbol's unit or the definition's first one by default. |
+
+The whole unit and its text are always fitted into the image. The result names
+the drawn `unit` and all `units`, and gives the `region` in the definition's
+coordinates, the same as the pin positions from `library.read_symbol`. When a
+large symbol leaves too little room for text, `symbol_text` is `false`: request a
+larger image.
+
 Personal settings, such as a custom paper colour or layer colours, are not used.
 For a board picture in 3D see [`pcb.render_snapshot`](../pcb/board-3d-view.md), and for the
 live editor window [`ui.screenshot`](ui-automation.md).

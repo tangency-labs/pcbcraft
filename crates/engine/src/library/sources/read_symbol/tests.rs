@@ -118,3 +118,32 @@ fn unknown_and_malformed_addresses_are_refused() {
     }
     assert_eq!(session.revision(), revision);
 }
+
+/// Drawing hosts get the definition that the command describes: the pinned one and its unit for a
+/// placed symbol, the loaded one for a record, and the command's errors otherwise.
+#[test]
+fn an_addressed_symbol_is_the_one_the_command_describes() {
+    let mut session = Session::default();
+    let record = json!({"library":"basic-components","definition":"inductor","definition_revision":2});
+    let (loaded, unit) = session.addressed_symbol(&record).unwrap();
+    assert_eq!((loaded.id.as_str(), loaded.revision(), unit), ("inductor", 2, None));
+    session.apply("project.new", &json!({})).unwrap();
+    session.apply(PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":0,"y_nm":0,"expected_revision":session.revision()})).unwrap();
+    let placed = session.project().unwrap().symbols()[0].clone();
+    let (pinned, unit) = session.addressed_symbol(&json!({"symbol":placed.id()})).unwrap();
+    assert!(Arc::ptr_eq(&pinned, &placed.definition));
+    assert_eq!(unit.as_deref(), Some(placed.unit_id()));
+    let mut with_null = record.clone();
+    with_null["symbol"] = Value::Null;
+    for params in [
+        json!({}),
+        with_null,
+        json!({"symbol":"not-a-symbol"}),
+        json!({"symbol":placed.id(),"unit":"main"}),
+        json!({"symbol":"symbol-999"}),
+        json!({"library":"basic-components","definition":"none","definition_revision":1}),
+    ] {
+        let error = session.addressed_symbol(&params).unwrap_err();
+        assert_eq!(error.code(), session.execute(READ_SYMBOL, &params).unwrap_err().code(), "{params}");
+    }
+}

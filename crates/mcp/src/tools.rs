@@ -861,7 +861,7 @@ fn text_with_warnings(result: &Value, warnings: Vec<Value>) -> Value {
     })
 }
 
-/// Run `execute` on the backend. A screenshot or headless board or sheet picture becomes image content.
+/// Run `execute` on the backend. A screenshot or headless board, sheet or symbol picture becomes image content.
 /// Otherwise the first text part is the command's result. A warned success appends
 /// `{"warnings": [...]}` as a second text part and returns `{"result": ..., "warnings": [...]}`
 /// as the structured result, so a client that reads only `structuredContent` still sees the
@@ -872,7 +872,13 @@ fn execute(backend: &mut dyn Backend, args: &Value, recorder: &mut Recorder<'_>)
         if let Some(version) = args.get("version") {
             request["version"] = version.clone();
         }
-        (request, matches!(args["command"].as_str(), Some("ui.screenshot" | "pcb.render_snapshot" | "pcb.render_layout" | "schematic.render_sheet")))
+        (
+            request,
+            matches!(
+                args["command"].as_str(),
+                Some("ui.screenshot" | "pcb.render_snapshot" | "pcb.render_layout" | "schematic.render_sheet" | "library.render_symbol")
+            ),
+        )
     });
     let executed = on_backend(backend, recorder, |backend| backend.execute(request));
     measure(recorder, serialize_slot, || match executed {
