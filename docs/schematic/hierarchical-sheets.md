@@ -242,7 +242,8 @@ on their own. The reply lists:
   on different sheets, so this is reported, not refused);
 - the wires and junctions that would travel, and the `cut_wires` with one end on
   each side. Wires follow their ends: a wire travels when both ends do, and a
-  junction travels only when every wire meeting it leads inside. A wire with an
+  junction travels only when every wire meeting it leads inside or to a net label
+  left behind, whose wire is cut at the label. A wire with an
   end outside is cut even when it is selected, and a selected wire with neither
   end inside is listed in `staying_wires`; selected no-connect markers whose pin
   or wire end stays are listed in `staying_no_connects`;

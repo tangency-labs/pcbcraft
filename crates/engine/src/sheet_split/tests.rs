@@ -1001,3 +1001,62 @@ fn split_wires_keep_their_order_through_a_save_and_reopen() {
     let reopened = crate::persistence::decode_documents(&documents).unwrap();
     assert_eq!(encode_documents(reopened).unwrap(), documents);
 }
+
+/// A net label left behind does not hold back the junction its wire leads to: the junction moves
+/// with the parts, the wire keeps its route, and the port stands where the label is. A part left
+/// behind on the same junction still holds it.
+#[test]
+fn a_junction_whose_other_branch_is_a_net_label_travels() {
+    for outside_part in [false, true] {
+        let mut s = Session::default();
+        s.apply("project.new", &json!({})).unwrap();
+        let sheet = s.project().unwrap().sheet_target();
+        let row = 10 * GRID_NM;
+        let parts = [resistor(&mut s, 0, 0), resistor(&mut s, 0, row)];
+        let start = terminal(&parts[1], "2");
+        let at = s.project().unwrap().endpoint_position(start).unwrap();
+        let node = Point { x_nm: at.x_nm + 10 * GRID_NM, y_nm: at.y_nm };
+        apply(&mut s, DRAW_WIRE, json!({"from":start.inspect(),"to":node,"bends":[],"auto_heal":false}));
+        let id = s.project().unwrap().junctions().find(|(_, point)| *point == node).unwrap().0;
+        let junction = WireEndpoint::Junction(id);
+        route(&mut s, sheet, terminal(&parts[0], "2"), junction);
+        // The label sits above and to the left, so its wire bends on the way to the junction.
+        let named = Point { x_nm: -30 * GRID_NM, y_nm: -row };
+        apply(&mut s, net_labels::ADD, json!({"name":"SIG","style":"local","x_nm":named.x_nm,"y_nm":named.y_nm}));
+        let name = WireEndpoint::NetLabel(s.project().unwrap().net_labels()[0].id);
+        route(&mut s, sheet, name, junction);
+        let wire = s.project().unwrap().wires().last().unwrap().id();
+        if outside_part {
+            let other = resistor(&mut s, at.x_nm + 40 * GRID_NM, row);
+            route(&mut s, sheet, terminal(&other, "1"), junction);
+        }
+        let project = s.project().unwrap();
+        let path = |project: &Project| project.wires().iter().find(|row| row.id() == wire).map(|row| project.wire_path(row));
+        let before = path(project).unwrap();
+        assert!(before.len() > 2, "{before:?}");
+
+        let items = json!({"symbols":parts,"wires":[]});
+        let report = s.execute(PREVIEW, &json!({"items":items,"name":"Tee"})).unwrap();
+        let junctions = if outside_part { json!([]) } else { json!([format!("junction-{id}")]) };
+        assert_eq!(report["split_preview"]["junctions"], junctions);
+
+        apply(&mut s, SPLIT, json!({"items":items,"name":"Tee"}));
+        let project = s.project().unwrap();
+        let child = project.for_sheet(sheet_named(&s, "Tee")).unwrap();
+        let parent = project.for_sheet(sheet).unwrap();
+        let [port] = child.hierarchical_labels() else { panic!("one port label") };
+        assert_eq!(port.name, "SIG");
+        assert_eq!(port.at, if outside_part { node } else { named });
+        assert_eq!(parent.net_labels().len(), 1);
+        assert_eq!(parent.junctions().any(|(other, _)| other == id), outside_part);
+        if !outside_part {
+            let after = path(&child).unwrap();
+            assert!(after == before || after.iter().rev().eq(before.iter()), "{after:?} {before:?}");
+        }
+        let net = net_of(&s, name);
+        assert!(net.is_some());
+        for part in &parts {
+            assert_eq!(net_of(&s, terminal(part, "2")), net);
+        }
+    }
+}
