@@ -735,7 +735,7 @@ async fn check_substitutions(project: &Project, candidate: &Project, id: u64, me
             && let Some(reason) = variants::terminal_mismatch(candidate, after, substitute)
         {
             return Err(format!(
-                "{} ({}): the update breaks the substitution in assembly variant {} ({reason}). Clear or update the substitution with {} first.",
+                "{} ({}): the update breaks the substitution in assembly variant {} ({reason}). Clear it with {} (substitute: null), preview and apply the library update (and any pending Update PCB step), then set a compatible substitute again.",
                 before.reference(),
                 before.id(),
                 variant.name,

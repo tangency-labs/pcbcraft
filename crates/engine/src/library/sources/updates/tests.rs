@@ -2130,10 +2130,25 @@ fn adoption_refuses_only_newly_broken_assembly_substitutions() {
     state.project.export_variant("Lite").unwrap();
     let error = session.execute(PREVIEW_ADOPTION, &json!({"instances": instances, "expected_revision": session.revision()})).unwrap_err();
     let message = error.to_string();
-    for detail in [instances[1].as_str(), "Lite", "terminal 3", SET_VARIANT_SUBSTITUTION] {
+    for detail in [instances[1].as_str(), "Lite", "terminal 3", SET_VARIANT_SUBSTITUTION, "substitute: null"] {
         assert!(message.contains(detail), "{message}");
     }
+    assert!(!message.contains("Clear or update"), "{message}");
     state.assert_unchanged(&session);
+
+    // Clearing the substitution lets the same batch adoption succeed, and Lite stays exportable.
+    session
+        .apply(
+            SET_VARIANT_SUBSTITUTION,
+            &json!({"variant": variant, "component": instances[1], "substitute": Value::Null, "expected_revision": session.revision()}),
+        )
+        .unwrap();
+    let cleared = adopt(&mut session, &instances);
+    assert_eq!(cleared[0]["added_terminals"], json!(["3"]));
+    assert_eq!(cleared[1]["added_terminals"], json!(["3"]));
+    session.project().unwrap().export_variant("Lite").unwrap();
+    session.apply("edit.undo", &Value::Null).unwrap();
+    session.apply("edit.undo", &Value::Null).unwrap();
 
     // Updating just the other instance leaves Lite usable.
     adopt(&mut session, &instances[..1]);

@@ -626,8 +626,10 @@ but the board has no accepted baseline, open **Update PCB** and choose
 **Update PCB** again to apply the mapping to the board.
 
 If adding a terminal would break a compatible assembly variant substitution,
-Preview names the variant and the missing terminal. Clear or update that
-substitution before trying again.
+Preview names the variant and the missing terminal. To adopt the update, clear
+the substitution with `project.set_variant_substitution` (`substitute: null`),
+preview and apply the library update, apply any pending board update in
+**Update PCB**, and then set a compatible substitute again.
 
 Generic-part updates allow a new name, a newer compatible revision of the
 part's own symbol (redrawn and/or with appended units under the rules above, with
