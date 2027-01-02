@@ -444,16 +444,109 @@ fn w_over_a_newer_label_anchor_on_older_label_ink_starts_a_wire() {
     );
 }
 
+/// Press W in the same frame as `after`, which follows it, and let the canvas settle.
+fn press_w_then(h: &mut Harness<'_, PcbApp>, after: egui::Pos2) {
+    let press = egui::Event::Key { key: Key::W, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE };
+    h.input_mut().events.extend([press, egui::Event::PointerMoved(after)]);
+    h.run_steps(4);
+    h.key_up(Key::W);
+    h.run();
+}
+
+/// W acts where the pointer was when it was pressed, also when the pointer moves on in the same
+/// frame: it starts a wire at the pin, places the corner and ends the wire there. Pressed outside
+/// the canvas it starts nothing where the pointer comes in.
+#[test]
+fn w_acts_where_the_pointer_was_at_the_press() {
+    use pcbcraft_engine::{
+        schematic::{GRID_NM, Point, WireEndpoint},
+        wire::Anchor,
+    };
+    let mut h = editor();
+    let revision = h.state().session.revision();
+    h.state_mut().run(pcbcraft_engine::PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":0,"y_nm":0,"expected_revision":revision}));
+    h.run();
+    let canvas = h.get_by_label("Schematic canvas").rect();
+    let before = h.state().session.snapshot().unwrap();
+    let symbol = &before.symbols()[0];
+    let (terminal, pin) = (symbol.terminals()[0], symbol.pins()[0]);
+    let (dx, dy) = ((pin.x_nm - symbol.position.x_nm).signum(), (pin.y_nm - symbol.position.y_nm).signum());
+    let out = |point: Point, steps: i64| Point { x_nm: point.x_nm + dx * steps * GRID_NM, y_nm: point.y_nm + dy * steps * GRID_NM };
+    let aside = |point: Point, steps: i64| Point { x_nm: point.x_nm + dy * steps * GRID_NM, y_nm: point.y_nm + dx * steps * GRID_NM };
+    let screen = |h: &Harness<'_, PcbApp>, point: Point| h.state().views.active.camera.screen(point, canvas);
+    let start = |h: &Harness<'_, PcbApp>| match &h.state().views.active.schematic.tool {
+        Some(Tool::Wire { start, .. }) => *start,
+        other => panic!("the wire tool is armed: {other:?}"),
+    };
+
+    let on_pin = screen(&h, pin);
+    h.hover_at(egui::pos2(on_pin.x, 2.));
+    h.run();
+    press_w_then(&mut h, on_pin);
+    assert_eq!(start(&h), None, "pressed outside the canvas");
+    h.key_press(Key::Escape);
+    h.run();
+
+    h.hover_at(on_pin);
+    h.run();
+    let away = screen(&h, out(pin, 12));
+    press_w_then(&mut h, away);
+    assert_eq!(start(&h), Some(Anchor::Existing(WireEndpoint::Terminal(terminal))), "pressed on the pin");
+
+    let corner = out(pin, 4);
+    h.hover_at(screen(&h, corner));
+    h.run();
+    press_w_then(&mut h, away);
+    let fixed = h.state().views.active.schematic.wire_draft.fixed_prefix().map(<[Point]>::to_vec);
+    assert_eq!(fixed.as_ref().and_then(|path| path.last()), Some(&corner), "W placed the corner where it was pressed: {fixed:?}");
+    h.hover_at(screen(&h, aside(corner, 6)));
+    h.run();
+    h.key_press(Key::Enter);
+    h.run();
+    assert_eq!(h.state().message, None);
+    let project = h.state().session.snapshot().unwrap();
+    let [wire] = project.wires() else { panic!("one wire: {}", project.wires().len()) };
+    let path = project.wire_path(wire);
+    assert!(path.contains(&corner), "the corner is where W was pressed, {corner:?}: {path:?}");
+}
+
 /// A Draw wire press the pane has not consumed is dropped when the pane loses input, so it cannot
 /// start or advance a wire after focus returns.
 #[test]
 fn a_pending_w_press_is_dropped_when_the_pane_loses_input() {
     let mut h = editor();
     for click in [crate::schematic_canvas::KeyClick::Idle, crate::schematic_canvas::KeyClick::Wire] {
-        h.state_mut().views.active.schematic.wire_draft.click_requested = Some(click);
+        h.state_mut().views.active.schematic.wire_draft.click_requested = Some((click, pcbcraft_engine::schematic::Point { x_nm: 0, y_nm: 0 }));
         h.state_mut().views.suspend();
         assert_eq!(h.state().views.active.schematic.wire_draft.click_requested, None);
     }
+}
+
+/// W starts the wire at the pin it was pressed on also when Pan mode moves the sheet with the
+/// pointer in the same frame.
+#[test]
+fn w_starts_at_the_pin_while_the_sheet_pans() {
+    use pcbcraft_engine::{schematic::WireEndpoint, wire::Anchor};
+    let mut h = editor();
+    let revision = h.state().session.revision();
+    h.state_mut().run(pcbcraft_engine::PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":0,"y_nm":0,"expected_revision":revision}));
+    h.run();
+    let canvas = h.get_by_label("Schematic canvas").rect();
+    let pin = symbol_pin(&h, 0);
+    let terminal = h.state().session.project().unwrap().symbols()[0].terminals()[0];
+    let on_pin = h.state().views.active.camera.screen(pin, canvas);
+    h.state_mut().views.active.nav_toggle.active = Some(crate::nav_mode::NavMode::Pan);
+    h.hover_at(on_pin);
+    h.run();
+    assert_eq!(h.state().views.active.camera.screen(pin, canvas), on_pin);
+    press_w_then(&mut h, on_pin + egui::vec2(80., 40.));
+    let moved = h.state().views.active.camera.screen(pin, canvas) - on_pin;
+    assert!((moved - egui::vec2(80., 40.)).length() < 1., "the sheet follows the pointer: {moved:?}");
+    assert!(
+        matches!(&h.state().views.active.schematic.tool, Some(Tool::Wire { start: Some(Anchor::Existing(WireEndpoint::Terminal(at))), .. }) if *at == terminal),
+        "{:?}",
+        h.state().views.active.schematic.tool
+    );
 }
 
 /// The model position of pin `index` on the first placed symbol.

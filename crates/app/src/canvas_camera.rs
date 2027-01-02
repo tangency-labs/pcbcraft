@@ -210,6 +210,16 @@ impl Camera {
         self.painted_rect
     }
 
+    /// The place on the sheet or board that `pointer`, given by a key press, was over as last
+    /// painted. The canvas can move on screen before the key is handled: arming a tool can make the
+    /// ribbon taller, and the view can pan or zoom in the same frame. `None` off the canvas or over
+    /// something that floats on it.
+    pub(crate) fn aim(&self, ctx: &egui::Context, pointer: Option<Pos2>) -> Option<Point> {
+        let canvas = self.painted_rect?;
+        let pointer = pointer.filter(|pos| canvas.contains(*pos) && ctx.layer_id_at(*pos) == Some(egui::LayerId::background()))?;
+        Some(self.unsnapped(pointer, canvas))
+    }
+
     /// Current display zoom and screen-space pan offset (transient presentation only).
     pub(crate) fn view_transform(&self) -> (f32, Vec2) {
         (self.zoom, self.offset)

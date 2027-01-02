@@ -114,9 +114,9 @@ pub(crate) struct TuneTool {
     /// The tracks selected when the tool was armed, the target if they are one straight track or
     /// both tracks of a pair.
     selected: Vec<Uuid>,
-    /// Where the tool's key was pressed, to pick the track there: from the middle of the canvas, which
-    /// can have moved since. `None` when that was outside the canvas.
-    pub(super) aimed: Option<Vec2>,
+    /// The place on the board where the tool's key was pressed, to pick the track there. `None` when
+    /// that was outside the canvas.
+    pub(super) aimed: Option<Point>,
     /// The track under the pointer while there is no target, and what a click on it would pick.
     hover: Option<(ViewInput, Uuid, Result<Target, String>)>,
     /// Why the track that was last picked cannot be tuned, while the pointer is on it, or why the
@@ -909,7 +909,7 @@ pub(super) fn prepare_preview(
     // The place of the release counts, also when the pointer moved on in the same frame.
     let clicked = state.tune.click.take();
     let mut click = clicked.is_some();
-    let aimed = state.tune.aimed.take().map(|aimed| rect.center() + aimed);
+    let aimed = state.tune.aimed.take().map(|aimed| camera.screen(aimed, rect));
     if state.preparation.committing() || state.tune.pending.is_some() {
         return;
     }
