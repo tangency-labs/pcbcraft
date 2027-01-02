@@ -1061,6 +1061,7 @@ impl PcbApp {
     /// follows the pointer at once and its dialog opens after the click. A hierarchical label
     /// opens its dialog first, as a net label does: OK there starts the named preview.
     pub(super) fn begin_hierarchy(&mut self, kind: Kind) {
+        self.views.active.schematic.next_label = None;
         if self.views.active.snapshot(&self.session).is_none() {
             return;
         }

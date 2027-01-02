@@ -3966,6 +3966,11 @@ impl PcbApp {
             }
         }
         if self.parts.is_modal() || !matches!(self.dialog, Dialog::None) {
+            // Another tool's form ends the offer of a next label. Repeated placement opens the
+            // hierarchical form by itself, and Enter stays ready after that one is dismissed.
+            if !matches!(self.dialog, Dialog::None | Dialog::Hierarchy(_)) || self.parts.is_modal() {
+                self.views.active.schematic.next_label = None;
+            }
             return;
         }
         if ctx.egui_wants_keyboard_input() && !pcbcraft_chrome::workspace::browser_has_keyboard_focus(ctx) {

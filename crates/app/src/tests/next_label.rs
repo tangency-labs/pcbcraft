@@ -166,3 +166,25 @@ fn held_enter_and_later_work_start_no_label() {
     press(&mut h, Key::Enter);
     assert!(matches!(h.state().dialog, Dialog::None));
 }
+
+/// A form of another tool ends the offer even when it is dismissed: Enter then opens nothing (#2284).
+#[test]
+fn another_tools_form_ends_the_offer() {
+    for key in [Key::T, Key::H] {
+        let mut h = editor(false);
+        hover(&mut h, 4, 4);
+        h.state_mut().begin_net_label(Style::Local);
+        h.run();
+        name(&mut h, "SIG");
+        press(&mut h, Key::Enter);
+        assert!(h.state().views.active.schematic.next_label.is_some());
+        press(&mut h, key);
+        assert!(!matches!(h.state().dialog, Dialog::None), "{key:?} opens its form");
+        press(&mut h, Key::Escape);
+        assert!(matches!(h.state().dialog, Dialog::None), "{key:?}: {:?}", h.state().dialog);
+        hover(&mut h, 4, 8);
+        press(&mut h, Key::Enter);
+        assert!(matches!(h.state().dialog, Dialog::None), "{key:?}: {:?}", h.state().dialog);
+        assert_eq!(net_names(&h).len(), 1);
+    }
+}
