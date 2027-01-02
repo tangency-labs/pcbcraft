@@ -1871,8 +1871,8 @@ your browser for the saved ZIP.
 
 To trace a whole net across schematic and PCB panes, press **Backtick** over a
 schematic wire or a visible PCB pad, track or via. In the schematic's **Net Inspector**,
-click the net name to highlight it. Properties shows the highlighted net's resolved name;
-hover it to see every electrical alias. The schematic highlights its wires, labels and
+click the net name to highlight it. With nothing selected, Properties shows the highlighted
+net's resolved name; hover it to see every electrical alias. The schematic highlights its wires, labels and
 pins, while visible pads, routed copper, zone outlines and pours on the PCB brighten in their layer colors.
 With **Follow selection** enabled, the receiving pane brings an off-screen
 net into view in the chosen direction. Zoom, keyboard focus and edit selection
