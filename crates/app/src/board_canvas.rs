@@ -1581,7 +1581,7 @@ pub(super) fn show(
     crate::decoupling_ties::paint(&p, rect, camera, unit, project.decoupling_shown(footprints, &state.selection, shown_at));
     crate::board_measure::paint(ui, rect, camera, project, &state.measure, unit);
     crate::board_dimension::paint(ui, rect, camera, &state.dimension);
-    crate::board_fills::legend(&p, rect, &pour_warnings);
+    crate::board_fills::legend(&p, rect, camera.uncovered_in(rect), &pour_warnings);
     if footprints.is_empty()
         && project.zones().is_empty()
         && project.drawings().is_empty()
