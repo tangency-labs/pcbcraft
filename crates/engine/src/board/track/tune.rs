@@ -6,7 +6,7 @@
 //! matching-group member's target as `pcb.matching_group_report` computes it),
 //! takes the default spacing from the clearance rule, refuses a meander whose bumps would come
 //! within clearance of other copper or the board edge, and reports the result.
-use super::meander::{self, Layout, Side, Spec};
+use super::meander::{self, Corners, Layout, PathArc, Side, Spec};
 use super::*;
 use crate::{
     board::{
@@ -560,18 +560,33 @@ pub(super) fn joins_through(object: &clearance::Object) -> bool {
     matches!(object.kind, clearance::ObjectKind::Pad | clearance::ObjectKind::Via)
 }
 
+/// The outline of each piece of a path of width `width_nm` on `layer`: straight between its points,
+/// except for the `arcs`. Fails for an arc that does not resolve.
+pub(super) fn outlines(points: &[Point], arcs: &[PathArc], layer: Uuid, width_nm: i64) -> Result<Vec<PadContour>, CommandError> {
+    let curved: BTreeMap<usize, &PathArc> = arcs.iter().map(|arc| (arc.segment, arc)).collect();
+    points
+        .windows(2)
+        .enumerate()
+        .map(|(segment, pair)| match curved.get(&segment) {
+            Some(&&PathArc { center, direction, .. }) => {
+                let id = crate::fresh_id()?;
+                PadContour::circular(&crate::board::arc::ArcTrack { id, layer, width_nm, center, start: pair[0], end: pair[1], direction })
+            }
+            None => Ok(PadContour::capsule(pair[0], pair[1], width_nm as f64 / 2.)),
+        })
+        .collect()
+}
+
 /// The first copper the segment touches now, other than what `skip` names, that the tuned path
-/// `points` of width `width_nm` no longer touches: copper that joins the segment partway
+/// with the outline `pieces` no longer touches: copper that joins the segment partway
 /// along, where a bump lifts the track off it. Mechanical openings are not copper contacts and
 /// may be left. `None` when the path still meets all of it.
 pub(super) fn left_behind(
     query: &clearance::ClearanceQuery,
     touching: &BTreeSet<usize>,
     skip: impl Fn(usize) -> bool,
-    points: &[Point],
-    width_nm: i64,
+    pieces: &[PadContour],
 ) -> Option<usize> {
-    let pieces: Vec<PadContour> = points.windows(2).map(|pair| PadContour::capsule(pair[0], pair[1], width_nm as f64 / 2.)).collect();
     touching
         .iter()
         .copied()
@@ -585,8 +600,41 @@ pub(super) fn left_behind(
 /// one track width of it is the same junction, as a spur at a bump's base is.
 pub(super) fn meets_elsewhere(segment: &PadContour, bump: &PadContour, object: &clearance::Object, width_nm: i64) -> bool {
     let joint = contact(segment, &object.contour);
-    let contact = contact(bump, &object.contour);
-    ((contact.x_nm - joint.x_nm) as f64).hypot((contact.y_nm - joint.y_nm) as f64) > width_nm as f64
+    let away = |at: &Point| ((at.x_nm - joint.x_nm) as f64).hypot((at.y_nm - joint.y_nm) as f64) > width_nm as f64;
+    bump_contacts(bump, &object.contour, width_nm).iter().any(|stretch| stretch.iter().all(away))
+}
+
+/// Where a bump's piece meets `other`, as [`contact`], one list for each unbroken stretch of the
+/// piece that touches it, or the one point where they come nearest when none does. An arc is
+/// measured on short chords along it, so the points move with the contact, and copper it meets at
+/// its base and again farther round gives two stretches.
+fn bump_contacts(bump: &PadContour, other: &PadContour, width_nm: i64) -> Vec<Vec<Point>> {
+    let Some(arc) = bump.arc_geometry() else { return vec![vec![contact(bump, other)]] };
+    // No longer than the track is wide, so that a break between two contacts shows however large the
+    // arc is.
+    let chords = ((arc.radius() * arc.sweep() / width_nm as f64).ceil() as usize).clamp(16, 2048);
+    let step = arc.sweep() / chords as f64 * if arc.direction() == crate::board::arc::Direction::Clockwise { 1. } else { -1. };
+    let ((cx, cy), start) = (arc.center(), arc.start_point());
+    let from = (start.y_nm as f64 - cy).atan2(start.x_nm as f64 - cx);
+    let at = |index: usize| {
+        let angle = from + step * index as f64;
+        Point { x_nm: (cx + arc.radius() * angle.cos()).round() as i64, y_nm: (cy + arc.radius() * angle.sin()).round() as i64 }
+    };
+    // A chord runs this far inside its arc, so it is that much wider, to touch all that the arc does.
+    let inside = arc.radius() * (1. - (step / 2.).cos());
+    let chords: Vec<(f64, Point)> = (0..chords)
+        .map(|index| PadContour::capsule(at(index), at(index + 1), width_nm as f64 / 2. + inside))
+        .map(|chord| (chord.gap(other), contact(&chord, other)))
+        .collect();
+    let stretches: Vec<Vec<Point>> = chords
+        .chunk_by(|a, b| (a.0 <= 0.) == (b.0 <= 0.))
+        .filter(|stretch| stretch[0].0 <= 0.)
+        .map(|stretch| stretch.iter().map(|(_, at)| *at).collect())
+        .collect();
+    if stretches.is_empty() {
+        return chords.iter().min_by(|a, b| a.0.total_cmp(&b.0)).map(|(_, at)| vec![*at]).into_iter().collect();
+    }
+    stretches
 }
 
 /// Where a straight track contour meets or comes nearest to `other`. A circular track is measured
@@ -602,6 +650,163 @@ fn contact(straight: &PadContour, other: &PadContour) -> Point {
         direction: arc.direction(),
     };
     straight.gap_midpoint_to_arc(edge)
+}
+
+/// Straight track to keep at the start and end of `spec`'s segment so that the nearest leg of a round
+/// bump stays `spacing_nm` from what the segment joins there: at most one pitch, and nothing where
+/// the route just goes straight on or bends away from the bumps. Copper in `touching` that does not
+/// reach an end is left to the checks on the finished meander.
+fn leads(spec: &Spec, query: &clearance::ClearanceQuery, touching: &BTreeSet<usize>) -> (i64, i64) {
+    const STEPS: i64 = 20;
+    let pitch = spec.width_nm + spec.spacing_nm;
+    let radius = pitch as f64 / 2.;
+    // What the bump's side runs from and to, along and across the segment from where the bump begins.
+    let height = spec.amplitude_max_nm as f64;
+    let reach = Corners::Round.reach(spec.amplitude_max_nm, (pitch + 1) / 2) as f64;
+    let (foot, shoulder) = if height < pitch as f64 { ((reach, height / 2.), (2. * reach, height)) } else { ((radius, radius), (radius, height)) };
+    let half = spec.width_nm as f64 / 2.;
+    let signs: &[f64] = match spec.side {
+        Side::Left => &[1.],
+        Side::Right => &[-1.],
+        Side::Both => &[1., -1.],
+    };
+    let (dx, dy) = ((spec.end.x_nm - spec.start.x_nm) as f64, (spec.end.y_nm - spec.start.y_nm) as f64);
+    let length = dx.hypot(dy).max(1.);
+    let (ux, uy) = (dx / length, dy / length);
+    let lead = |end: Point, inward: f64| {
+        // `along` runs into the segment from this end; `across` is positive on the left of the segment.
+        let place = |along: f64, across: f64| Point {
+            x_nm: end.x_nm + (along * inward * ux + across * uy).round() as i64,
+            y_nm: end.y_nm + (along * inward * uy - across * ux).round() as i64,
+        };
+        let tip = PadContour::capsule(end, end, half);
+        let near: Vec<_> = touching.iter().filter_map(|&other| query.objects().get(other)).filter(|object| object.contour.gap(&tip) <= 0.).collect();
+        let clear = |lead: i64| {
+            let along = lead as f64;
+            signs.iter().all(|sign| {
+                let leg = PadContour::capsule(place(along + foot.0, sign * foot.1), place(along + shoulder.0, sign * shoulder.1), half);
+                // The bump's side of this end, starting where a track straight on has its edge.
+                let reach = 4. * pitch as f64;
+                let beside = PadContour::capsule(
+                    place(-reach, sign * (reach + spec.width_nm as f64)),
+                    place(reach, sign * (reach + spec.width_nm as f64)),
+                    reach,
+                );
+                near.iter().all(|object| {
+                    let turns_in = joins_through(object) || object.contour.gap(&beside) <= 0.;
+                    !turns_in || object.contour.gap(&leg) >= spec.spacing_nm as f64
+                })
+            })
+        };
+        (0..STEPS).map(|step| pitch * step / STEPS).find(|&lead| clear(lead)).unwrap_or(pitch)
+    };
+    (lead(spec.start, 1.), lead(spec.end, -1.))
+}
+
+/// The segment being tuned and the copper around it, for [`check_clear`].
+struct Placed<'a> {
+    view: BoardView<'a>,
+    query: &'a clearance::ClearanceQuery,
+    /// The segment's object in `query`.
+    index: usize,
+    track: &'a Track,
+    spacing_nm: i64,
+    /// The objects in `query` the segment already touches.
+    touching: &'a BTreeSet<usize>,
+}
+
+/// Check a planned meander's bumps against other copper and the board edge. Refuses, naming the
+/// object, a meander that lifts the track off copper joined partway along, comes within the
+/// clearance of another net or within the spacing of same-net copper, meets copper the segment
+/// already joins in a second place, or comes within the edge clearance.
+fn check_clear(placed: &Placed<'_>, plan: &meander::Meander) -> Result<(), CommandError> {
+    let Placed { view, query, index, track, spacing_nm: spacing, touching } = *placed;
+    let source = &query.objects()[index];
+    let nets = &source.intended_nets;
+    let pieces = outlines(&plan.points, &plan.arcs, track.layer, track.width_nm)?;
+    let outline = view.outline_edges();
+    let baseline = query.authority().rules().values;
+    if let Some(joined) = left_behind(query, touching, |_| false, &pieces) {
+        return Err(CommandError::InvalidParams(format!(
+            "{} joins the segment partway along, and the meander would lift the track off it; set from_nm and to_nm to keep the bumps clear of it",
+            describe(view, &query.objects()[joined])
+        )));
+    }
+    // An arc is never the segment's own copper, even where both its ends are on the line.
+    let bumps =
+        pieces.iter().zip(plan.points.windows(2)).filter(|(piece, pair)| piece.arc_geometry().is_some() || !on_line(track.start, track.end, pair));
+    for (contour, _) in bumps {
+        let probe = query.probe(contour, &[track.layer], Some(index))?;
+        // The edge clearance is the net class's when it has one, as in DRC.
+        let edge_clearance = probe.probe_rules.as_ref().map_or(baseline, |applied| applied.hard_values(baseline)).edge_clearance_nm;
+        let decisions = probe.decisions;
+        if let Some(decision) = blocking(query, &decisions, &source.intended_nets) {
+            return Err(CommandError::InvalidParams(format!(
+                "the meander would {}, inside the {} nm clearance; lower amplitude_max_nm, change side, set from_nm and to_nm or tune another segment",
+                approach(decision.gap_nm, &describe(view, &query.objects()[decision.second])),
+                decision.clearance_nm
+            )));
+        }
+        for decision in decisions {
+            let object = &query.objects()[decision.second];
+            // A pad or via the segment already joins would join a bump that reaches into it
+            // too, and the route would then cut through its copper to that bump, so the
+            // measured length would not grow by the planned amount.
+            if decision.touches && touching.contains(&decision.second) && joins_through(object) {
+                return Err(CommandError::InvalidParams(format!(
+                    "the meander would reach into {}, which the segment already joins, so the route would bypass part of the meander; set from_nm and to_nm to keep the bumps clear of it",
+                    describe(view, object)
+                )));
+            }
+            // A track the segment already joins may meet a bump only where it joins now.
+            if decision.touches
+                && touching.contains(&decision.second)
+                && !joins_through(object)
+                && meets_elsewhere(&source.contour, contour, object, track.width_nm)
+            {
+                return Err(CommandError::InvalidParams(format!(
+                    "the meander would touch {} away from where the segment joins it, making a second route; set from_nm and to_nm to keep the bumps clear of it",
+                    describe(view, object)
+                )));
+            }
+        }
+        // Same-net copper is searched out to the spacing, which can exceed the clearance
+        // the probe above reaches. Only copper sharing the track's one net counts: two
+        // pieces of unassigned copper are not the same net.
+        for other in query.candidates_within(contour, &[track.layer], spacing as f64)? {
+            let object = &query.objects()[other];
+            if other == index || touching.contains(&other) || nets.len() != 1 || object.intended_nets != *nets {
+                continue;
+            }
+            let gap = contour.gap(&object.contour);
+            if gap < spacing as f64 {
+                return Err(CommandError::InvalidParams(format!(
+                    "the meander would {}, inside the {spacing} nm spacing",
+                    approach(gap, &format!("same-net {}", describe(view, object)))
+                )));
+            }
+        }
+        if !outline.allows_copper(contour, edge_clearance) {
+            return Err(CommandError::InvalidParams(format!(
+                "the meander would leave the board or come within the {edge_clearance} nm edge clearance"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// The `near_nm` that the `fit` layout puts its bumps closest to. Refuses it with another layout, and
+/// `at_most` with `fit`, which looks for the height that reaches a given length.
+pub(super) fn fit_near(params: &Value, at_most: bool) -> Result<Option<i64>, CommandError> {
+    let fit = params["layout"] == "fit";
+    if at_most && fit {
+        return Err(CommandError::InvalidParams("layout fit needs the exact length; use at_most with spread or packed".into()));
+    }
+    let near = params.get("near_nm").filter(|near| !near.is_null()).map(|_| param(params, "near_nm")).transpose()?;
+    if near.is_some() && !fit {
+        return Err(CommandError::InvalidParams("near_nm goes with layout fit; use from_nm and to_nm with the others".into()));
+    }
+    Ok(near)
 }
 
 /// Plan one tune against the snapshot a copper job captured, on the job's worker: resolve the
@@ -622,6 +827,7 @@ pub(crate) fn plan(source: &crate::board::work::Source, params: &Value) -> Resul
         return Err(CommandError::InvalidParams("target, from and to describe a target_length_nm measurement".into()));
     }
     let at_most = at_most(params, modes[0])?;
+    let near = fit_near(params, at_most)?;
     let required =
         || requested.ok_or_else(|| CommandError::InvalidParams("track is required unless group and member name a signal path member".into()));
     let (add, target) = match modes {
@@ -674,101 +880,57 @@ pub(crate) fn plan(source: &crate::board::work::Source, params: &Value) -> Resul
     };
     let side: Side = params.get("side").map(|_| param(params, "side")).transpose()?.unwrap_or_default();
     let layout: Layout = params.get("layout").map(|_| param(params, "layout")).transpose()?.unwrap_or_default();
+    let corners: Corners = params.get("corners").map(|_| param(params, "corners")).transpose()?.unwrap_or_default();
+    if corners == Corners::Round && present("chamfer_nm") {
+        return Err(CommandError::InvalidParams("chamfer_nm goes with corners chamfer; round bumps take their radius from the spacing".into()));
+    }
     let mut spec = Spec {
         start: track.start,
         end: track.end,
         width_nm: track.width_nm,
         spacing_nm: spacing,
+        corners,
         chamfer_nm: params.get("chamfer_nm").map(|_| param(params, "chamfer_nm")).transpose()?,
         amplitude_min_nm: params.get("amplitude_min_nm").map(|_| param(params, "amplitude_min_nm")).transpose()?,
         amplitude_max_nm: param(params, "amplitude_max_nm")?,
+        bump_pitch_nm: params.get("bump_pitch_nm").map(|_| param(params, "bump_pitch_nm")).transpose()?,
         from_nm: params.get("from_nm").map(|_| param(params, "from_nm")).transpose()?,
         to_nm: params.get("to_nm").map(|_| param(params, "to_nm")).transpose()?,
+        leads_nm: None,
         side,
         layout,
         add_nm: add,
         max_points: MAX_PATH_POINTS,
     };
-    if at_most {
-        spec.add_nm = meander::at_most(&spec, add).map_err(CommandError::InvalidParams)?;
-    }
-    let add = spec.add_nm;
-    let plan = meander::plan(&spec).map_err(CommandError::InvalidParams)?;
-
     // Copper the segment already touches (its end pads, a via) may stay touching it.
     let source = &query.objects()[index];
     let touching: BTreeSet<usize> =
         query.probe(&source.contour, &source.layers, Some(index))?.decisions.iter().filter(|d| d.touches).map(|d| d.second).collect();
-    let outline = view.outline_edges();
-    let baseline = query.authority().rules().values;
-    if let Some(joined) = left_behind(&query, &touching, |_| false, &plan.points, track.width_nm) {
-        return Err(CommandError::InvalidParams(format!(
-            "{} joins the segment partway along, and the meander would lift the track off it; set from_nm and to_nm to keep the bumps clear of it",
-            describe(view, &query.objects()[joined])
-        )));
+    // Without a net the tracks joined there need their clearance from the bumps.
+    let short_leads = corners == Corners::Round && nets.len() == 1;
+    spec.leads_nm = short_leads.then(|| leads(&spec, &query, &touching));
+    if at_most {
+        spec.add_nm = meander::at_most(&spec, add).map_err(CommandError::InvalidParams)?;
     }
-    for pair in plan.points.windows(2).filter(|pair| !on_line(track.start, track.end, pair)) {
-        let contour = PadContour::capsule(pair[0], pair[1], track.width_nm as f64 / 2.);
-        let probe = query.probe(&contour, &[track.layer], Some(index))?;
-        // The edge clearance is the net class's when it has one, as in DRC.
-        let edge_clearance = probe.probe_rules.as_ref().map_or(baseline, |applied| applied.hard_values(baseline)).edge_clearance_nm;
-        let decisions = probe.decisions;
-        if let Some(decision) = blocking(&query, &decisions, &source.intended_nets) {
-            return Err(CommandError::InvalidParams(format!(
-                "the meander would {}, inside the {} nm clearance; lower amplitude_max_nm, change side, set from_nm and to_nm or tune another segment",
-                approach(decision.gap_nm, &describe(view, &query.objects()[decision.second])),
-                decision.clearance_nm
-            )));
-        }
-        for decision in decisions {
-            let object = &query.objects()[decision.second];
-            // A pad or via the segment already joins would join a bump that reaches into it
-            // too, and the route would then cut through its copper to that bump, so the
-            // measured length would not grow by the planned amount.
-            if decision.touches && touching.contains(&decision.second) && joins_through(object) {
-                return Err(CommandError::InvalidParams(format!(
-                    "the meander would reach into {}, which the segment already joins, so the route would bypass part of the meander; set from_nm and to_nm to keep the bumps clear of it",
-                    describe(view, object)
-                )));
-            }
-            // A track the segment already joins may meet a bump only where it joins now.
-            if decision.touches
-                && touching.contains(&decision.second)
-                && !joins_through(object)
-                && meets_elsewhere(&source.contour, &contour, object, track.width_nm)
-            {
-                return Err(CommandError::InvalidParams(format!(
-                    "the meander would touch {} away from where the segment joins it, making a second route; set from_nm and to_nm to keep the bumps clear of it",
-                    describe(view, object)
-                )));
-            }
-        }
-        // Same-net copper is searched out to the spacing, which can exceed the clearance
-        // the probe above reaches. Only copper sharing the track's one net counts: two
-        // pieces of unassigned copper are not the same net.
-        for other in query.candidates_within(&contour, &[track.layer], spacing as f64)? {
-            let object = &query.objects()[other];
-            if other == index || touching.contains(&other) || nets.len() != 1 || object.intended_nets != nets {
-                continue;
-            }
-            let gap = contour.gap(&object.contour);
-            if gap < spacing as f64 {
-                return Err(CommandError::InvalidParams(format!(
-                    "the meander would {}, inside the {spacing} nm spacing",
-                    approach(gap, &format!("same-net {}", describe(view, object)))
-                )));
-            }
-        }
-        if !outline.allows_copper(&contour, edge_clearance) {
-            return Err(CommandError::InvalidParams(format!(
-                "the meander would leave the board or come within the {edge_clearance} nm edge clearance"
-            )));
-        }
-    }
+    let add = spec.add_nm;
+    let placed = Placed { view, query: &query, index, track: &track, spacing_nm: spacing, touching: &touching };
+    let attempt = |spec: &Spec| -> Result<_, CommandError> {
+        let plan = meander::plan(spec).map_err(CommandError::InvalidParams)?;
+        check_clear(&placed, &plan)?;
+        Ok(plan)
+    };
+    let plan = if layout == Layout::Fit {
+        meander::fitting(&spec, near, |spec| short_leads.then(|| leads(spec, &query, &touching)), attempt)
+    } else {
+        attempt(&spec)
+    }?;
     drop(query);
 
     let dry_run = params["dry_run"].as_bool() == Some(true);
     let mut replace = json!({"tracks": [id], "points": plan.points, "dry_run": dry_run});
+    if !plan.arcs.is_empty() {
+        replace["arcs"] = json!(plan.arcs);
+    }
     for key in ["board", "expected_revision"] {
         if let Some(value) = params.get(key) {
             replace[key] = value.clone();
@@ -793,13 +955,18 @@ pub(crate) fn plan(source: &crate::board::work::Source, params: &Value) -> Resul
         "bumps": plan.bumps,
         "amplitude_nm": {"min": plan.amplitude_nm.0, "max": plan.amplitude_nm.1},
         "pitch_nm": plan.pitch_nm,
-        "chamfer_nm": plan.chamfer_nm,
+        "bump_pitch_nm": plan.bump_pitch_nm,
+        "corners": corners,
+        "chamfer_nm": (corners == Corners::Chamfer).then_some(plan.chamfer_nm),
+        "radius_nm": (corners == Corners::Round).then_some(plan.chamfer_nm),
         "spacing_nm": spacing,
         "spacing_from": spacing_from,
         "segment": {"start": track.start, "end": track.end},
         "segment_length_nm": track.length_nm(),
         // The new path, so a live preview can draw exactly what the replacement places.
         "points": plan.points,
+        // Its curved pieces: the piece from the point at `segment` to the next is an arc.
+        "arcs": plan.arcs,
         "from_nm": params.get("from_nm").cloned().unwrap_or(json!(0)),
         "to_nm": params.get("to_nm").cloned().unwrap_or(json!(track.length_nm())),
         "requested_added_nm": add,

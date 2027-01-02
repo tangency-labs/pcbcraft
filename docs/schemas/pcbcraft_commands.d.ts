@@ -6095,15 +6095,17 @@ export interface CommandSignatures {
     "amplitude_min_nm"?: number;
     "at_most"?: boolean;
     "board"?: string;
+    "bump_pitch_nm"?: number;
     "chamfer_nm"?: number;
     "dry_run"?: boolean;
     "expected_revision": number;
     "group"?: string;
-    "layout"?: ("spread" | "packed");
+    "layout"?: ("spread" | "packed" | "fit");
     "member"?: {
       "kind": "pair";
       "pair": string;
     };
+    "near_nm"?: number;
     "negative_track": string;
     "pair": string;
     "positive_track": string;
@@ -6135,7 +6137,9 @@ export interface CommandSignatures {
     "amplitude_min_nm"?: number;
     "at_most"?: boolean;
     "board"?: string;
+    "bump_pitch_nm"?: number;
     "chamfer_nm"?: number;
+    "corners"?: ("chamfer" | "round");
     "dry_run"?: boolean;
     "expected_revision": number;
     "from"?: {
@@ -6144,7 +6148,7 @@ export interface CommandSignatures {
     };
     "from_nm"?: number;
     "group"?: string;
-    "layout"?: ("spread" | "packed");
+    "layout"?: ("spread" | "packed" | "fit");
     "member"?: ({
       "from"?: never;
       "kind": "net";
@@ -6162,6 +6166,7 @@ export interface CommandSignatures {
         "pad": string;
       };
     });
+    "near_nm"?: number;
     "side"?: ("left" | "right" | "both");
     "spacing_nm"?: number;
     "target"?: ({

@@ -438,6 +438,40 @@ fn bumps_on_both_sides_packed_keep_the_gap() {
     check_tuned(&f.s, &reply, original, 5);
 }
 
+/// The `fit` layout moves a pair's bump past a track that stands below the middle of the run, to the
+/// side nearest `near_nm`, and both tracks still keep their ends, the gap and the skew. The packed
+/// layout, which stays in the middle, is refused there.
+#[test]
+fn the_fit_layout_moves_a_pairs_bump_past_an_obstacle() {
+    let (mut f, tracks) = routed();
+    draw(&mut f, &[p(15 * MM, 6_800_000), p(15 * MM, 12 * MM)]);
+    let asked = |extra: Value| {
+        let mut params = tuning(f.pair, tracks, json!({"add_length_nm":2_200_000,"amplitude_max_nm":20 * MM}));
+        params.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        params
+    };
+    let (packed, middle) = (asked(json!({"layout":"packed"})), asked(json!({"layout":"fit"})));
+    let ends = [0, 16 * MM].map(|near| asked(json!({"layout":"fit","near_nm":near})));
+    let capped = asked(json!({"layout":"fit","at_most":true}));
+    assert!(tune(&mut f.s, packed).unwrap_err().to_string().contains("clearance"));
+    assert!(tune(&mut f.s, capped).unwrap_err().to_string().contains("layout fit needs the exact length"));
+    let original = [(p(7 * MM, 5_800_000), p(23 * MM, 5_800_000)), (p(7 * MM, 6_200_000), p(23 * MM, 6_200_000))];
+    let mut centre = |params: Value| {
+        let reply = tune(&mut f.s, params).unwrap();
+        let report = &reply["tune_pair_length"];
+        assert!(report["error_nm"].as_i64().unwrap().abs() <= 1_000, "{report:#}");
+        check_tuned(&f.s, &reply, original, 5);
+        let points: Vec<Point> = serde_json::from_value(report["negative"]["points"].clone()).unwrap();
+        let off: Vec<i64> = points.iter().filter(|point| point.y_nm > 7 * MM).map(|point| point.x_nm).collect();
+        f.s.apply("edit.undo", &json!({})).unwrap();
+        (off.iter().min().unwrap() + off.iter().max().unwrap()) / 2
+    };
+    let middle = centre(middle);
+    let [start, end] = ends.map(&mut centre);
+    assert!(start < 11 * MM && end > 19 * MM, "{start} {end}");
+    assert!((middle - 15 * MM).abs() < (start - 15 * MM).abs().min((end - 15 * MM).abs()), "{middle} is beside the obstacle");
+}
+
 /// A positive-net spur meeting the positive track where its first bump leaves the line stays,
 /// although that bump crosses the old negative track: both old tracks leave the probe before
 /// it combines the nets it touches, so the spur is not taken for a short to the negative net.

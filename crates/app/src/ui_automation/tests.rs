@@ -5032,14 +5032,22 @@ fn named_tune_tool_and_its_options() {
     let prefix = format!("routing_size:{view}:tune_");
     let handles = command(&mut h, "ui.handles", json!({"window":0,"prefix":prefix})).unwrap();
     let names: Vec<_> = handles["handles"].as_array().unwrap().iter().filter_map(|target| target["name"].as_str()).collect();
-    for field in ["spacing", "sides"] {
+    for field in ["spacing", "min_height", "max_height", "pitch", "sides"] {
         assert!(names.contains(&format!("{prefix}{field}").as_str()), "{handles}");
     }
     replace_named_text(&mut h, &format!("{prefix}spacing"), "0.3 mm");
     command(&mut h, "ui.key", json!({"window":0,"key":"Enter"})).unwrap();
     assert_eq!(finish(&mut h)["state"], "completed");
     h.run();
-    assert_eq!(h.state().views.active.board.tracks.tune.spacing_nm, Some(300_000));
+    assert_eq!(h.state().views.active.board.tracks.tune.spacing.value_nm, Some(300_000));
+    for (field, text) in [("min_height", "0.1 mm"), ("max_height", "0.8 mm"), ("pitch", "2 mm")] {
+        replace_named_text(&mut h, &format!("{prefix}{field}"), text);
+        command(&mut h, "ui.key", json!({"window":0,"key":"Enter"})).unwrap();
+        assert_eq!(finish(&mut h)["state"], "completed");
+        h.run();
+    }
+    let tune = &h.state().views.active.board.tracks.tune;
+    assert_eq!((tune.min_height.value_nm, tune.max_height.value_nm, tune.pitch.value_nm), (Some(100_000), Some(800_000), Some(2_000_000)));
     click_handle(&mut h, &format!("{prefix}sides"));
     click_handle(&mut h, &format!("{prefix}sides:both"));
     assert!(h.state().views.active.board.tracks.tune.both_sides);

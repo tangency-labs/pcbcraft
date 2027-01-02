@@ -35027,6 +35027,11 @@
             "format": "uuid",
             "type": "string"
           },
+          "bump_pitch_nm": {
+            "maximum": 987300000,
+            "minimum": 0,
+            "type": "integer"
+          },
           "chamfer_nm": {
             "maximum": 987300000,
             "minimum": 0,
@@ -35046,7 +35051,8 @@
           "layout": {
             "enum": [
               "spread",
-              "packed"
+              "packed",
+              "fit"
             ],
             "type": "string"
           },
@@ -35070,6 +35076,11 @@
                 "type": "object"
               }
             ]
+          },
+          "near_nm": {
+            "maximum": 987300000,
+            "minimum": 0,
+            "type": "integer"
           },
           "negative_track": {
             "format": "uuid",
@@ -35274,10 +35285,22 @@
             "format": "uuid",
             "type": "string"
           },
+          "bump_pitch_nm": {
+            "maximum": 987300000,
+            "minimum": 0,
+            "type": "integer"
+          },
           "chamfer_nm": {
             "maximum": 987300000,
             "minimum": 0,
             "type": "integer"
+          },
+          "corners": {
+            "enum": [
+              "chamfer",
+              "round"
+            ],
+            "type": "string"
           },
           "dry_run": {
             "type": "boolean"
@@ -35316,7 +35339,8 @@
           "layout": {
             "enum": [
               "spread",
-              "packed"
+              "packed",
+              "fit"
             ],
             "type": "string"
           },
@@ -35390,6 +35414,11 @@
                 "type": "object"
               }
             ]
+          },
+          "near_nm": {
+            "maximum": 987300000,
+            "minimum": 0,
+            "type": "integer"
           },
           "side": {
             "enum": [

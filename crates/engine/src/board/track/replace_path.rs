@@ -4,8 +4,8 @@
 //! shared copper preparation validates the board as it will be after the replacement: the
 //! new copper must not join another net or enter a footprint rule area that forbids it, and
 //! publication is one undo step.
-use super::*;
-use crate::board::clearance::index::Tree;
+use super::{meander::PathArc, *};
+use crate::board::{arc::ArcTrack, clearance::index::Tree};
 
 /// Replace one connected run of track segments with a new polyline between the same two free
 /// ends, in one undo step.
@@ -98,12 +98,16 @@ fn resolve_run(tracks: &[Track], ids: &[Uuid]) -> Result<Run, CommandError> {
 /// and width, which one contact check covers, each run keeping only the contacts its own old
 /// tracks touched; their reports are listed under `runs`. `tracks`
 /// is re-sorted by UUID after each run, since [`resolve_run`] looks tracks up by binary search.
+///
+/// A length tuning with half circles also passes `arcs`, beside `points`: the pieces of the path
+/// that are circular ([`PathArc`]), by ascending segment. They become circular tracks, returned in
+/// [`Replaced::arcs`] for the caller to add; this key is internal too.
 pub(super) fn replace(project: &Project, tracks: &mut Vec<Track>, params: &Value, added: &mut BTreeSet<Uuid>) -> Result<Replaced, CommandError> {
     let dry_run = params["dry_run"].as_bool() == Some(true);
     let Some(runs) = params.get("runs") else {
         let run = replace_run(project, tracks, params, dry_run, added)?;
-        let contacts = ContactCheck::new(&[(run.old.as_slice(), run.points.as_slice())], run.run_layer, run.layer, run.width_nm);
-        return Ok(Replaced { report: json!({"replace_track_path": run.report}), origins: run.origins, contacts });
+        let contacts = ContactCheck::new(vec![(run.old, run.shapes)], run.run_layer, run.layer);
+        return Ok(Replaced { report: json!({"replace_track_path": run.report}), origins: run.origins, arcs: run.arcs, contacts });
     };
     let runs: Vec<Value> = serde_json::from_value(runs.clone()).map_err(|_| CommandError::InvalidParams("`runs` must be a list of runs".into()))?;
     let mut done: Vec<RunReplacement> = Vec::with_capacity(runs.len());
@@ -119,8 +123,10 @@ pub(super) fn replace(project: &Project, tracks: &mut Vec<Track>, params: &Value
     if done.iter().any(|run| (run.run_layer, run.layer, run.width_nm) != (first.run_layer, first.layer, first.width_nm)) {
         return Err(CommandError::InvalidParams("the runs must share one layer and width".into()));
     }
-    let pairs: Vec<(&[Track], &[Point])> = done.iter().map(|run| (run.old.as_slice(), run.points.as_slice())).collect();
-    let contacts = ContactCheck::new(&pairs, first.run_layer, first.layer, first.width_nm);
+    let (run_layer, layer) = (first.run_layer, first.layer);
+    let sides = done.iter_mut().map(|run| (std::mem::take(&mut run.old), std::mem::take(&mut run.shapes))).collect();
+    let contacts = ContactCheck::new(sides, run_layer, layer);
+    let arcs = done.iter_mut().flat_map(|run| std::mem::take(&mut run.arcs)).collect();
     let mut origins: Option<BTreeMap<Uuid, Uuid>> = None;
     for run in &mut done {
         if let Some(map) = run.origins.take() {
@@ -128,17 +134,20 @@ pub(super) fn replace(project: &Project, tracks: &mut Vec<Track>, params: &Value
         }
     }
     let reports: Vec<Value> = done.into_iter().map(|run| run.report).collect();
-    Ok(Replaced { report: json!({"replace_track_path": {"dry_run": dry_run, "runs": reports}}), origins, contacts })
+    Ok(Replaced { report: json!({"replace_track_path": {"dry_run": dry_run, "runs": reports}}), origins, arcs, contacts })
 }
 
 /// One run replaced by [`replace_run`]: its report, the origin map of a carried authored net,
-/// the removed tracks, and the new path with its layer and width for the contact check.
+/// the removed tracks, and the new path's circular tracks, and its outline with its layer and width
+/// for the contact check.
 struct RunReplacement {
     report: Value,
     origins: Option<BTreeMap<Uuid, Uuid>>,
     old: Vec<Track>,
     run_layer: Uuid,
-    points: Vec<Point>,
+    arcs: Vec<ArcTrack>,
+    /// The outline of each piece of the new path.
+    shapes: Vec<PadContour>,
     layer: Uuid,
     width_nm: i64,
 }
@@ -183,16 +192,30 @@ fn replace_run(
         (None, None) => return Err(CommandError::InvalidParams("the run mixes track widths; pass `width_nm` for the new path".into())),
     };
     let assigned = authored_net(project, &run.order)?;
-    validate_counts(tracks.len() - run.order.len() + points.len() - 1, project.board.vias.len()).map_err(CommandError::InvalidParams)?;
+    let curved: Vec<PathArc> = if params.get("arcs").is_some() { param(params, "arcs")? } else { Vec::new() };
+    let curved: BTreeMap<usize, PathArc> = curved.into_iter().map(|arc| (arc.segment, arc)).collect();
+    // Curved pieces become circular tracks, which have a limit of their own.
+    let straight = (0..points.len() - 1).filter(|segment| !curved.contains_key(segment)).count();
+    validate_counts(tracks.len() - run.order.len() + straight, project.board.vias.len()).map_err(CommandError::InvalidParams)?;
     let removed: BTreeSet<Uuid> = run.order.iter().copied().collect();
     let old: Vec<Track> = tracks.iter().filter(|track| removed.contains(&track.id)).cloned().collect();
     tracks.retain(|track| !removed.contains(&track.id));
     let mut path = Vec::with_capacity(points.len() - 1);
-    for pair in points.windows(2) {
+    let mut arcs = Vec::with_capacity(curved.len());
+    let mut shapes = Vec::with_capacity(points.len() - 1);
+    for (segment, pair) in points.windows(2).enumerate() {
         let id = crate::fresh_id()?;
         added.insert(id);
         path.push(id);
-        tracks.push(Track { id, locked: false, layer, width_nm, start: pair[0], end: pair[1] });
+        let (start, end) = (pair[0], pair[1]);
+        if let Some(PathArc { center, direction, .. }) = curved.get(&segment).copied() {
+            let arc = ArcTrack { id, layer, width_nm, center, start, end, direction };
+            shapes.push(PadContour::circular(&arc)?);
+            arcs.push(arc);
+        } else {
+            shapes.push(PadContour::capsule(start, end, width_nm as f64 / 2.));
+            tracks.push(Track { id, locked: false, layer, width_nm, start, end });
+        }
     }
     let origins = assigned.map(|original| path.iter().map(|&fragment| (fragment, original)).collect());
     let report = json!({
@@ -203,7 +226,7 @@ fn replace_run(
         "layer": layer,
         "width_nm": width_nm,
     });
-    Ok(RunReplacement { report, origins, old, run_layer: run.layer, points, layer, width_nm })
+    Ok(RunReplacement { report, origins, old, run_layer: run.layer, arcs, shapes, layer, width_nm })
 }
 
 /// The replacement's reply and, when the run carries a board-authored net, the origin map that
@@ -212,6 +235,8 @@ pub(super) struct Replaced {
     pub(super) report: Value,
     /// New segment ID to a run segment carrying the shared authored net.
     pub(super) origins: Option<BTreeMap<Uuid, Uuid>>,
+    /// The new path's circular tracks, not yet on the board.
+    pub(super) arcs: Vec<ArcTrack>,
     /// The budgeted check that the new path keeps the run's copper contacts.
     pub(super) contacts: ContactCheck,
 }
@@ -249,7 +274,7 @@ fn boxes_meet(a: [f64; 4], b: [f64; 4]) -> bool {
     a[0] <= b[2] && b[0] <= a[2] && a[1] <= b[3] && b[1] <= a[3]
 }
 
-/// Round-ended outlines of straight segments of one width, with a bounds index over them.
+/// Round-ended outlines of track pieces, with a bounds index over them.
 struct Segments {
     shapes: Vec<PadContour>,
     /// The run each shape belongs to, by index into the replaced runs.
@@ -258,9 +283,9 @@ struct Segments {
 }
 
 impl Segments {
-    /// Index the capsules of `segments`, each with its own half width and the run it belongs to.
-    fn new(segments: impl Iterator<Item = (Point, Point, f64, usize)>) -> Self {
-        let (shapes, runs): (Vec<PadContour>, Vec<usize>) = segments.map(|(a, b, half, run)| (PadContour::capsule(a, b, half), run)).unzip();
+    /// Index the outlines of `segments`, each with the run it belongs to.
+    fn new(segments: impl Iterator<Item = (PadContour, usize)>) -> Self {
+        let (shapes, runs): (Vec<PadContour>, Vec<usize>) = segments.unzip();
         let index = Tree::new(shapes.iter().map(PadContour::bounds).collect());
         Self { shapes, runs, index }
     }
@@ -335,21 +360,23 @@ pub(super) struct ContactCheck {
 }
 
 impl ContactCheck {
-    /// Prepare the check for `runs`, each its old tracks on `run_layer` and its new path on
-    /// `layer` at `width_nm`: one run for an ordinary replacement, one per track when a pair is
+    /// Prepare the check for `runs`, each its old tracks on `run_layer` and the outlines of its new
+    /// path on `layer`: one run for an ordinary replacement, one per track when a pair is
     /// replaced together. A contact belongs to the run whose old track touched it first in the
     /// scan and counts as kept only when that run's own new path touches it, so one track's new
     /// path never stands in for the other's. Builds only the two segment indexes; no board item
     /// is scanned yet.
-    fn new(runs: &[(&[Track], &[Point])], run_layer: Uuid, layer: Uuid, width_nm: i64) -> Self {
-        let old_segments =
-            Segments::new(runs.iter().enumerate().flat_map(|(run, (old, _))| old.iter().map(move |t| (t.start, t.end, t.width_nm as f64 / 2., run))));
-        let reach = old_segments.reach().unwrap_or_default();
-        let new = Segments::new(
-            runs.iter().enumerate().flat_map(|(run, (_, points))| points.windows(2).map(move |pair| (pair[0], pair[1], width_nm as f64 / 2., run))),
+    fn new(runs: Vec<(Vec<Track>, Vec<PadContour>)>, run_layer: Uuid, layer: Uuid) -> Self {
+        let old_segments = Segments::new(
+            runs.iter()
+                .enumerate()
+                .flat_map(|(run, (old, _))| old.iter().map(move |t| (PadContour::capsule(t.start, t.end, t.width_nm as f64 / 2.), run))),
         );
+        let reach = old_segments.reach().unwrap_or_default();
+        let ids = runs.iter().flat_map(|(old, _)| old.iter().map(|t| t.id)).collect();
+        let new = Segments::new(runs.into_iter().enumerate().flat_map(|(run, (_, shapes))| shapes.into_iter().map(move |shape| (shape, run))));
         Self {
-            run: runs.iter().flat_map(|(old, _)| old.iter().map(|t| t.id)).collect(),
+            run: ids,
             run_layer,
             old: old_segments,
             reach,

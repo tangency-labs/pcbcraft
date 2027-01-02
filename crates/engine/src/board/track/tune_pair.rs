@@ -22,7 +22,7 @@
 //! projection onto the track's own line, or by the track's own end when that lies within
 //! [`SNAP_NM`], so a path joins its unchanged ends without a short kink. This is plain plane
 //! geometry; no other tool's code is used.
-use super::meander::{self, Layout, Side, Spec};
+use super::meander::{self, Corners, Layout, Side, Spec};
 use super::pair_route::geometry;
 use super::tune::{self as single, TunePlan};
 use super::*;
@@ -363,7 +363,9 @@ fn check_lane(
         query.probe(&source.contour, &source.layers, Some(lane.index))?.decisions.iter().filter(|d| d.touches).map(|d| d.second).collect();
     let outline = view.outline_edges();
     let baseline = query.authority().rules().values;
-    if let Some(joined) = single::left_behind(query, &touching, |index| pair_indexes.contains(&index), points, track.width_nm) {
+    if let Some(joined) =
+        single::left_behind(query, &touching, |index| pair_indexes.contains(&index), &single::outlines(points, &[], track.layer, track.width_nm)?)
+    {
         return Err(CommandError::InvalidParams(format!(
             "{} joins the {} track partway along, and its meander would lift the track off it; change side or tune another run",
             single::describe(view, &query.objects()[joined]),
@@ -448,6 +450,7 @@ pub(crate) fn plan(source: &Source, params: &Value) -> Result<TunePlan, CommandE
         return Err(CommandError::InvalidParams("group and member must be given together".into()));
     }
     let at_most = single::at_most(params, modes[0])?;
+    let near = single::fit_near(params, at_most)?;
     let project = source.snapshot.as_ref();
     let view = project.board_view(source.target).ok_or_else(|| CommandError::Unavailable("Board unavailable.".into()))?;
     let pair_id: Uuid = param(params, "pair")?;
@@ -507,11 +510,14 @@ pub(crate) fn plan(source: &Source, params: &Value) -> Result<TunePlan, CommandE
         end: Point { x_nm: run_nm, y_nm: 0 },
         width_nm: width_nm + pitch_nm.round() as i64,
         spacing_nm: spacing,
+        corners: Corners::Chamfer,
         chamfer_nm: params.get("chamfer_nm").map(|_| param(params, "chamfer_nm")).transpose()?,
         amplitude_min_nm: params.get("amplitude_min_nm").map(|_| param(params, "amplitude_min_nm")).transpose()?,
         amplitude_max_nm: param(params, "amplitude_max_nm")?,
+        bump_pitch_nm: params.get("bump_pitch_nm").map(|_| param(params, "bump_pitch_nm")).transpose()?,
         from_nm: None,
         to_nm: None,
+        leads_nm: None,
         side,
         layout,
         add_nm: add,
@@ -527,16 +533,6 @@ pub(crate) fn plan(source: &Source, params: &Value) -> Result<TunePlan, CommandE
         spec.add_nm = meander::at_most(&spec, add).map_err(stretch)?;
     }
     let add = spec.add_nm;
-    let plan = meander::plan(&spec).map_err(stretch)?;
-    let mitres = geometry::mitres(&plan.points);
-    for left in [pitch_nm / 2., -pitch_nm / 2.] {
-        geometry::check_bends(&plan.points, &mitres, left, 2.).map_err(|tight| {
-            CommandError::InvalidParams(format!(
-                "the corner cut is too small for the pair: the inner track would vanish at meander segment {} ({} nm, needs {} nm); raise chamfer_nm or leave it unset",
-                tight.segment, tight.length_nm, tight.needed_nm
-            ))
-        })?;
-    }
     let positive_start = lanes[0].track.start;
     let origin = (
         positive_start.x_nm as f64 + run.from_nm * run.direction.0 + run.offset_nm / 2. * run.normal.0,
@@ -554,50 +550,69 @@ pub(crate) fn plan(source: &Source, params: &Value) -> Result<TunePlan, CommandE
         let (x, y) = rotate(x, y);
         Point { x_nm: (origin.0 + x).round() as i64, y_nm: (origin.1 + y).round() as i64 }
     };
-    // Each vertex moves to the mitre point `left` to the left of the centerline; `lane_path`
-    // rounds it away from the centerline vertex.
-    let offset = |left: f64| -> Vec<OffsetVertex> {
-        plan.points
-            .iter()
-            .zip(&mitres)
-            .map(|(point, mitre)| {
-                let (cx, cy) = centre(point);
-                let (ox, oy) = rotate(mitre.0 * left, mitre.1 * left);
-                ((cx, cy), (cx + ox, cy + oy))
-            })
-            .collect()
+    // One height: its centerline meander and both tracks' new paths, checked.
+    let attempt = |spec: &Spec| -> Result<_, CommandError> {
+        let plan = meander::plan(spec).map_err(stretch)?;
+        let mitres = geometry::mitres(&plan.points);
+        for left in [pitch_nm / 2., -pitch_nm / 2.] {
+            geometry::check_bends(&plan.points, &mitres, left, 2.).map_err(|tight| {
+                CommandError::InvalidParams(format!(
+                    "the corner cut is too small for the pair: the inner track would vanish at meander segment {} ({} nm, needs {} nm); raise chamfer_nm or leave it unset",
+                    tight.segment, tight.length_nm, tight.needed_nm
+                ))
+            })?;
+        }
+        // Each vertex moves to the mitre point `left` to the left of the centerline; `lane_path`
+        // rounds it away from the centerline vertex.
+        let offset = |left: f64| -> Vec<OffsetVertex> {
+            plan.points
+                .iter()
+                .zip(&mitres)
+                .map(|(point, mitre)| {
+                    let (cx, cy) = centre(point);
+                    let (ox, oy) = rotate(mitre.0 * left, mitre.1 * left);
+                    ((cx, cy), (cx + ox, cy + oy))
+                })
+                .collect()
+        };
+        // The positive track lies -offset/2 to the left of the centerline, the negative +offset/2.
+        // Rounding can tilt a segment of either track toward the other by a fraction of a
+        // nanometre, so the negative track moves out a whole nanometre at a time until the two new
+        // paths are nowhere closer than the original tracks, rounded down to a whole nanometre.
+        let positive_path = lane_path(&lanes[0].track, &run, &offset(-run.offset_nm / 2.));
+        let floor_nm = run.least_pitch_nm.floor();
+        let mut negative_path = None;
+        for widened in 0..=MAX_WIDENING_NM {
+            let left = run.offset_nm / 2. + run.offset_nm.signum() * widened as f64;
+            if geometry::check_bends(&plan.points, &mitres, left, 2.).is_err() {
+                break;
+            }
+            let path = lane_path(&lanes[1].track, &run, &offset(left));
+            if closest_approach(&positive_path, &path) >= floor_nm - 1e-6 {
+                negative_path = Some(path);
+                break;
+            }
+        }
+        let negative_path = negative_path.ok_or_else(|| {
+            CommandError::InvalidParams(format!(
+                "rounding the meander to whole nanometres would bring the two tracks closer than their {floor_nm:.0} nm centre-to-centre distance; change amplitude_max_nm, chamfer_nm or the spacing"
+            ))
+        })?;
+        let paths = [positive_path, negative_path];
+        if let Some(path) = paths.iter().find(|path| path.len() > MAX_PATH_POINTS) {
+            return Err(CommandError::InvalidParams(format!("the meander needs {} path points; a path holds at most {MAX_PATH_POINTS}", path.len())));
+        }
+        let pair_indexes = [lanes[0].index, lanes[1].index];
+        for (lane, path) in lanes.iter().zip(&paths) {
+            check_lane(view, &query, lane, path, pair_indexes, spacing)?;
+        }
+        Ok((plan, paths))
     };
-    // The positive track lies -offset/2 to the left of the centerline, the negative +offset/2.
-    // Rounding can tilt a segment of either track toward the other by a fraction of a
-    // nanometre, so the negative track moves out a whole nanometre at a time until the two new
-    // paths are nowhere closer than the original tracks, rounded down to a whole nanometre.
-    let positive_path = lane_path(&lanes[0].track, &run, &offset(-run.offset_nm / 2.));
-    let floor_nm = run.least_pitch_nm.floor();
-    let mut negative_path = None;
-    for widened in 0..=MAX_WIDENING_NM {
-        let left = run.offset_nm / 2. + run.offset_nm.signum() * widened as f64;
-        if geometry::check_bends(&plan.points, &mitres, left, 2.).is_err() {
-            break;
-        }
-        let path = lane_path(&lanes[1].track, &run, &offset(left));
-        if closest_approach(&positive_path, &path) >= floor_nm - 1e-6 {
-            negative_path = Some(path);
-            break;
-        }
-    }
-    let negative_path = negative_path.ok_or_else(|| {
-        CommandError::InvalidParams(format!(
-            "rounding the meander to whole nanometres would bring the two tracks closer than their {floor_nm:.0} nm centre-to-centre distance; change amplitude_max_nm, chamfer_nm or the spacing"
-        ))
-    })?;
-    let paths = [positive_path, negative_path];
-    if let Some(path) = paths.iter().find(|path| path.len() > MAX_PATH_POINTS) {
-        return Err(CommandError::InvalidParams(format!("the meander needs {} path points; a path holds at most {MAX_PATH_POINTS}", path.len())));
-    }
-    let pair_indexes = [lanes[0].index, lanes[1].index];
-    for (lane, path) in lanes.iter().zip(&paths) {
-        check_lane(view, &query, lane, path, pair_indexes, spacing)?;
-    }
+    let (plan, paths) = if layout == Layout::Fit {
+        meander::fitting(&spec, near.map(|near| (near - run.from_nm.round() as i64).max(0)), |_| None, attempt)
+    } else {
+        attempt(&spec)
+    }?;
     drop(query);
 
     let dry_run = params["dry_run"].as_bool() == Some(true);
@@ -646,6 +661,7 @@ pub(crate) fn plan(source: &Source, params: &Value) -> Result<TunePlan, CommandE
         "bumps": plan.bumps,
         "amplitude_nm": {"min": plan.amplitude_nm.0, "max": plan.amplitude_nm.1},
         "pitch_nm": plan.pitch_nm,
+        "bump_pitch_nm": plan.bump_pitch_nm,
         "chamfer_nm": plan.chamfer_nm,
         "spacing_nm": spacing,
         "spacing_from": spacing_from,
