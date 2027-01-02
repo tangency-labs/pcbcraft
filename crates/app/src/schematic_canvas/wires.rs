@@ -1,4 +1,4 @@
-use egui::{Color32, Painter, PointerButton, Pos2, Rect, Response, Shape, Stroke, Vec2};
+use egui::{Color32, Painter, PointerButton, Pos2, Rect, Response, Shape, Stroke};
 use pcbcraft_chrome::{Tokens, theme};
 use pcbcraft_engine::{
     Project,
@@ -49,9 +49,9 @@ pub(crate) struct Draft {
     /// Enter was pressed this frame: finish the wire, or place the item that follows the pointer.
     pub(crate) finish_requested: bool,
     /// Set for one frame when the Draw wire shortcut (W) was pressed, so the canvas treats it as
-    /// a primary click where the key was pressed, given from the middle of the canvas
+    /// a primary click at the place on the sheet where the key was pressed
     /// ([`Camera::aim`]). `begin_wire` and the owner, after the canvas frame, clear it.
-    pub(crate) click_requested: Option<(KeyClick, Vec2)>,
+    pub(crate) click_requested: Option<(KeyClick, Point)>,
 }
 
 /// How a Draw wire shortcut press acts on the schematic canvas during its frame.
@@ -888,7 +888,7 @@ pub(super) fn pick(
     let keyed = draft
         .click_requested
         .filter(|(click, _)| *click == KeyClick::Wire && !painter.ctx().egui_wants_keyboard_input())
-        .map(|(_, aimed)| rect.center() + aimed);
+        .map(|(_, aimed)| camera.screen(aimed, rect));
     let pointer = if primary { response.interact_pointer_pos() } else { keyed.or_else(|| response.hover_pos()) };
     let clicked = primary || keyed.is_some();
     let target = preview(painter, rect, project, camera, start, draft, pointer, auto_heal, revision, paper, hatch_unconfirmed_previews);

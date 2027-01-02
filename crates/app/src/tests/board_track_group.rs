@@ -63,6 +63,24 @@ pub(super) fn press_as_the_canvas_moves(h: &mut Harness<'_, PcbApp>, modifiers: 
     h.run_steps(4);
 }
 
+/// X picks the pad it was pressed on also when Pan mode moves the board with the pointer in the same
+/// frame.
+#[test]
+fn a_tool_key_picks_the_pad_while_the_board_pans() {
+    let mut h = pair_board(true);
+    let left = footprint_at(&h, 0);
+    let pad = pad_center(&h, &left, "1");
+    let on = at(&h, pad);
+    h.state_mut().views.active.nav_toggle.active = Some(crate::nav_mode::NavMode::Pan);
+    h.hover_at(on);
+    h.run();
+    let press = egui::Event::Key { key: Key::X, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE };
+    h.input_mut().events.extend([press, egui::Event::PointerMoved(on + egui::vec2(80., 40.))]);
+    h.run_steps(4);
+    assert!((at(&h, pad) - on).length() > 50., "the board follows the pointer");
+    assert_eq!(h.state().views.active.board.tracks.fixed_route_points(), Some(&[pad][..]), "{:?}", h.state().message);
+}
+
 /// Arming a tool can move the board on screen, for example when its settings make the ribbon taller.
 /// The first pick of X, 6 and Shift+X is still the pad that was under the pointer when the key was
 /// pressed.

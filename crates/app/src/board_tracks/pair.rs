@@ -1426,7 +1426,7 @@ pub(super) fn interact(
     // The tool owns this gesture, so a release beyond the click tolerance still places.
     let place = action.is_none() && (response.clicked() || response.drag_stopped_by(PointerButton::Primary));
     // The tool's key picks the start pads under the pointer.
-    let key_start = keys.start.filter(|_| action.is_none() && !place && state.pair.draft.is_none()).map(|aimed| rect.center() + aimed);
+    let key_start = keys.start.filter(|_| action.is_none() && !place && state.pair.draft.is_none()).map(|aimed| camera.screen(aimed, rect));
     if !place && key_start.is_none() {
         return out;
     }

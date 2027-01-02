@@ -1261,7 +1261,7 @@ pub(super) fn interact(
         && action.is_none()
         && !place
         && state.bundle.draft.is_none()
-        && let Some(hit) = Uuid::parse_str(layer).ok().and_then(|layer_id| pad_at(rect.center() + aimed, camera, rect, view, layer_id))
+        && let Some(hit) = Uuid::parse_str(layer).ok().and_then(|layer_id| pad_at(camera.screen(aimed, rect), camera, rect, view, layer_id))
     {
         let pad = hit.pad.clone();
         out.error = pick(state, view, source, layer, hit).err();

@@ -210,13 +210,14 @@ impl Camera {
         self.painted_rect
     }
 
-    /// Where `pointer`, given by a key press, is on the canvas as last painted, from its middle: the
-    /// canvas can move before the key is handled, for example when arming a tool makes the ribbon
-    /// taller. `None` off the canvas or over something that floats on it.
-    pub(crate) fn aim(&self, ctx: &egui::Context, pointer: Option<Pos2>) -> Option<Vec2> {
+    /// The place on the sheet or board that `pointer`, given by a key press, was over as last
+    /// painted. The canvas can move on screen before the key is handled: arming a tool can make the
+    /// ribbon taller, and the view can pan or zoom in the same frame. `None` off the canvas or over
+    /// something that floats on it.
+    pub(crate) fn aim(&self, ctx: &egui::Context, pointer: Option<Pos2>) -> Option<Point> {
         let canvas = self.painted_rect?;
         let pointer = pointer.filter(|pos| canvas.contains(*pos) && ctx.layer_id_at(*pos) == Some(egui::LayerId::background()))?;
-        Some(pointer - canvas.center())
+        Some(self.unsnapped(pointer, canvas))
     }
 
     /// Current display zoom and screen-space pan offset (transient presentation only).

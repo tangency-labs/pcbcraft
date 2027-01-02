@@ -1377,7 +1377,7 @@ impl PcbApp {
     /// another tool active it replaces that tool and only arms. Both act where the key was pressed,
     /// `aimed` ([`schematic_canvas::Camera::aim`]); off the canvas nothing is flagged. Outside the
     /// schematic workspace it does nothing, so no flag waits for a later frame.
-    fn draw_wire_shortcut(&mut self, aimed: Option<egui::Vec2>) {
+    fn draw_wire_shortcut(&mut self, aimed: Option<pcbcraft_engine::schematic::Point>) {
         if self.views.active.workspace != Workspace::Schematic {
             return;
         }

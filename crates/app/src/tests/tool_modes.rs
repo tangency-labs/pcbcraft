@@ -514,10 +514,37 @@ fn w_acts_where_the_pointer_was_at_the_press() {
 fn a_pending_w_press_is_dropped_when_the_pane_loses_input() {
     let mut h = editor();
     for click in [crate::schematic_canvas::KeyClick::Idle, crate::schematic_canvas::KeyClick::Wire] {
-        h.state_mut().views.active.schematic.wire_draft.click_requested = Some((click, egui::Vec2::ZERO));
+        h.state_mut().views.active.schematic.wire_draft.click_requested = Some((click, pcbcraft_engine::schematic::Point { x_nm: 0, y_nm: 0 }));
         h.state_mut().views.suspend();
         assert_eq!(h.state().views.active.schematic.wire_draft.click_requested, None);
     }
+}
+
+/// W starts the wire at the pin it was pressed on also when Pan mode moves the sheet with the
+/// pointer in the same frame.
+#[test]
+fn w_starts_at_the_pin_while_the_sheet_pans() {
+    use pcbcraft_engine::{schematic::WireEndpoint, wire::Anchor};
+    let mut h = editor();
+    let revision = h.state().session.revision();
+    h.state_mut().run(pcbcraft_engine::PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":0,"y_nm":0,"expected_revision":revision}));
+    h.run();
+    let canvas = h.get_by_label("Schematic canvas").rect();
+    let pin = symbol_pin(&h, 0);
+    let terminal = h.state().session.project().unwrap().symbols()[0].terminals()[0];
+    let on_pin = h.state().views.active.camera.screen(pin, canvas);
+    h.state_mut().views.active.nav_toggle.active = Some(crate::nav_mode::NavMode::Pan);
+    h.hover_at(on_pin);
+    h.run();
+    assert_eq!(h.state().views.active.camera.screen(pin, canvas), on_pin);
+    press_w_then(&mut h, on_pin + egui::vec2(80., 40.));
+    let moved = h.state().views.active.camera.screen(pin, canvas) - on_pin;
+    assert!((moved - egui::vec2(80., 40.)).length() < 1., "the sheet follows the pointer: {moved:?}");
+    assert!(
+        matches!(&h.state().views.active.schematic.tool, Some(Tool::Wire { start: Some(Anchor::Existing(WireEndpoint::Terminal(at))), .. }) if *at == terminal),
+        "{:?}",
+        h.state().views.active.schematic.tool
+    );
 }
 
 /// The model position of pin `index` on the first placed symbol.

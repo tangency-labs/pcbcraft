@@ -1539,7 +1539,7 @@ pub(crate) fn show(
         && !ui.ctx().egui_wants_keyboard_input()
         && !ui.input(|input| input.modifiers.shift || input.modifiers.ctrl || input.modifiers.command)
         && let Some((anchor, _)) =
-            click_wire_start(ui, project, camera, rect, rect.center() + aimed, filters, sources, draft, revision, selected, &appearances)
+            click_wire_start(ui, project, camera, rect, camera.screen(aimed, rect), filters, sources, draft, revision, selected, &appearances)
     {
         return Some(Click::StartWire(anchor));
     }

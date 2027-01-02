@@ -6,7 +6,7 @@ use crate::{
     editor_view::ViewInput,
     preferences::RoutingPreferences,
 };
-use egui::{PointerButton, Pos2, Rect, Response, Ui, Vec2};
+use egui::{PointerButton, Pos2, Rect, Response, Ui};
 use pcbcraft_chrome::{
     MenuItem,
     menu::{self, MenuIcon},
@@ -734,9 +734,9 @@ pub(super) struct State {
     contact: Option<pcbcraft_engine::board::movement::ContactPreview>,
     /// D over a segment: drag it with its attached neighbors stretching.
     pub(super) drag_segment_requested: bool,
-    /// The key that armed the current route tool also asked for its first pick, this far from the
-    /// middle of the canvas.
-    start_requested: Option<Vec2>,
+    /// The key that armed the current route tool also asked for its first pick, at this place on
+    /// the board.
+    start_requested: Option<Point>,
     segment: Option<SegmentDrag>,
     /// Paths submitted by a segment drag, painted until the engine applies them.
     committed_paths: Vec<Replacement>,
@@ -881,9 +881,9 @@ pub(super) struct KeyRequests {
     move_copper: bool,
     select_connected: bool,
     drag_segment: bool,
-    /// Make the armed route tool's first pick this far from the middle of the canvas. The canvas can
-    /// have moved since the key was pressed, as arming a tool can make the ribbon taller.
-    start: Option<Vec2>,
+    /// Make the armed route tool's first pick at this place on the board, which can have moved on
+    /// screen since the key was pressed ([`Camera::aim`]).
+    start: Option<Point>,
 }
 
 impl State {
@@ -1251,7 +1251,7 @@ impl State {
     /// copper to start on, the tool only stays armed. Does nothing when no such tool is armed or a
     /// route is already in progress, or when the key was pressed off the board; the tune tool then
     /// still takes the selected track.
-    pub(super) fn start_at_pointer(&mut self, aimed: Option<Vec2>) {
+    pub(super) fn start_at_pointer(&mut self, aimed: Option<Point>) {
         let armed = (self.tool && self.draft.is_none()) || self.pair.tool || self.bundle.tool;
         self.start_requested = aimed.filter(|_| armed);
         self.tune.aimed = aimed.filter(|_| self.tune.tool);
@@ -2860,7 +2860,7 @@ pub(super) fn interact(
         // Routing owns this gesture, so a release that exceeded the generic click tolerance
         // still fixes a vertex. Other canvas tools retain their ordinary drag behavior.
         let clicked = response.clicked() || response.drag_stopped_by(PointerButton::Primary);
-        let key_start = start.filter(|_| !clicked && action.is_none() && state.draft.is_none()).map(|aimed| rect.center() + aimed);
+        let key_start = start.filter(|_| !clicked && action.is_none() && state.draft.is_none()).map(|aimed| camera.screen(aimed, rect));
         let place = clicked || key_start.is_some();
         let released = ((clicked && action.is_none()) || action == Some(RouteAction::Finish))
             .then(|| {
