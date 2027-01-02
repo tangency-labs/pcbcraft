@@ -752,7 +752,7 @@ under them alone.
 Moving a whole wire onto a part also connects an exactly touching endpoint to its pin.
 `schematic.draw_wire` with both ends at one point and no bends joins two touching pins, or a
 pin and the wire end or wire point under it, and reports when they are already connected.
-Drags move by the grid's snapped travel, so an off-grid wire retains its offset until attached. Release to commit one undoable edit;
+Drags move by the grid's snapped travel, so an off-grid wire retains its offset until attached. A segment or corner that is off the grid while both ends of its wire are on it lands on the grid instead. Release to commit one undoable edit;
 **Esc**, releasing outside the sheet, or an edit made meanwhile cancels it. Multi-item
 selections and explicit **Select Wire** selections still move whole routes. Agents use `schematic.move_wire_segment`,
 `schematic.move_wire_corner` and `schematic.move_junction`. For an explicit connection, use
