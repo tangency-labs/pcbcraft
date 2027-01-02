@@ -6,6 +6,7 @@ use egui_kittest::{Harness, kittest::Queryable};
 use pcbcraft_engine::{
     ADD_TRACKS, ASSIGN_FOOTPRINT, CONNECT_PINS, INITIALIZE_BOARD_SETUP, INITIALIZE_UPDATE_BASELINE, PLACE_ASSIGNED_FOOTPRINT, PLACE_RESISTOR,
     board::{
+        correspondence::{PadTarget, Source},
         matching_groups::Refusal,
         setup::{LayerPurpose, Side},
     },
@@ -690,4 +691,106 @@ fn typing_keeps_the_field_focused_while_the_message_changes() {
     }
     let draft = &window(h).draft;
     assert_eq!((draft.name.as_str(), draft.tolerance.text.as_str()), ("RX", "0.5 mm"));
+}
+
+/// Show on board closes the window and marks both ends of a broken route, selecting nothing for
+/// a plain gap. Escape dismisses the mark, and so does repairing the route. A measured member
+/// offers no such button, and a changed draft disables it.
+#[test]
+fn show_on_board_marks_the_gap_of_an_unmeasured_member() {
+    let mut fixture = fixture();
+    let (net, target) = (fixture.nets[4], fixture.target);
+    let broken = json!({"kind": "net", "net": net});
+    let whole = json!({"kind": "pair", "pair": fixture.pairs[0]});
+    let h = &mut fixture.h;
+    edit(
+        h,
+        matching_groups::CREATE,
+        json!({"board": target.board, "name": "BUS", "members": [broken, whole], "tolerance": {"kind": "absolute", "length_nm": MM}}),
+    );
+    // The level track of the last net: both uprights stay, so their tops are the open ends.
+    let (level, ends) = {
+        let board = h.state().session.project().unwrap().board_view(target).unwrap();
+        let track = board.tracks().iter().filter(|track| track.start.x_nm != track.end.x_nm).max_by_key(|track| track.start.x_nm).unwrap();
+        (track.id, BTreeSet::from([(track.start.x_nm, track.start.y_nm), (track.end.x_nm, track.end.y_nm)]))
+    };
+    edit(h, pcbcraft_engine::DELETE_TRACKS, json!({"tracks": [level]}));
+    h.run();
+
+    let scope = open(h);
+    let group = window(h).groups[0].id;
+    click(h, &format!("{scope}:group:{group}"));
+    click(h, &format!("{scope}:report:{}", member_key(&serde_json::from_value(whole).unwrap())));
+    assert!(!painted(h, &format!("{scope}:show_fault")), "a measured member has no fault");
+    click(h, &format!("{scope}:report:{}", member_key(&serde_json::from_value(broken).unwrap())));
+    click(h, &format!("{scope}:show_fault"));
+    assert!(matches!(h.state().dialog, Dialog::None), "{:?}", h.state().dialog);
+
+    let marked = |h: &Harness<'_, PcbApp>| -> Vec<(BTreeSet<(i64, i64)>, bool)> {
+        let app = h.state();
+        let board = &app.views.active.board;
+        let selection = crate::board_clipboard::selection(board, app.session.project().unwrap());
+        board.route_fault.as_ref().map_or_else(Vec::new, |mark| {
+            mark.places(target, app.session.revision(), &selection, &app.views.active.inspection)
+                .iter()
+                .map(|(points, joined)| (points.iter().map(|at| (at.x_nm, at.y_nm)).collect(), *joined))
+                .collect()
+        })
+    };
+    assert_eq!(marked(h), [(ends.clone(), true)], "both open ends, joined by a line");
+    let canvas = h.ctx.content_rect();
+    for (x_nm, y_nm) in &ends {
+        let at = h.state().views.active.camera.screen(Point { x_nm: *x_nm, y_nm: *y_nm }, canvas);
+        assert!(canvas.contains(at), "{at:?} is in view");
+    }
+    h.run();
+    assert_eq!(marked(h).len(), 1, "the mark stays over later frames");
+
+    // Inspecting a pad changes no editing selection, and still dismisses the mark.
+    let view = h.state().views.active.id();
+    let pad = {
+        let board = h.state().session.project().unwrap().board_view(target).unwrap();
+        let footprint = board.footprints().next().unwrap();
+        pcbcraft_engine::board::Pad::parse(&footprint.id.to_string(), "1").unwrap()
+    };
+    let pad = Source::Pad(PadTarget { board: target, pad });
+    h.state_mut().views.active.filters.pads = true;
+    h.state_mut().select_inspection(view, vec![pad], "add").unwrap();
+    h.run();
+    assert!(h.state().views.active.board.route_fault.is_none(), "another selection dismisses the mark");
+
+    let scope = open(h);
+    click(h, &format!("{scope}:report:{}", member_key(&Member::Net { net })));
+    click(h, &format!("{scope}:show_fault"));
+    assert_eq!(marked(h).len(), 1);
+    h.key_press(egui::Key::Escape);
+    h.run();
+    assert!(h.state().views.active.board.route_fault.is_none(), "Escape dismisses the mark");
+
+    let scope = open(h);
+    click(h, &format!("{scope}:report:{}", member_key(&Member::Net { net })));
+    click(h, &format!("{scope}:show_fault"));
+    assert_eq!(marked(h).len(), 1);
+    h.state_mut().run("edit.undo", &Value::Null);
+    h.run();
+    assert!(h.state().views.active.board.route_fault.is_none(), "a repaired route drops the mark");
+}
+
+/// A schematic view keeps the target of the board it last showed. Show on board neither marks
+/// that board nor moves the schematic's camera.
+#[test]
+fn show_on_board_leaves_a_schematic_view_alone() {
+    let mut fixture = fixture();
+    let h = &mut fixture.h;
+    h.state_mut().views.active.workspace = crate::editor_view::Workspace::Schematic;
+    h.run();
+    let app = h.state_mut();
+    assert!(app.views.active.board.target.is_some());
+    let row = json!({"faults": [{"kind": "gap", "points": [{"x_nm": 0, "y_nm": 0}, {"x_nm": MM, "y_nm": 0}], "pads": [], "objects": []}]});
+    let origin = |app: &PcbApp| app.views.active.camera.screen(Point { x_nm: 0, y_nm: 0 }, egui::Rect::ZERO);
+    let (view, before) = (app.views.active.id(), origin(app));
+    app.show_route_fault(view, &row);
+    assert!(app.views.active.board.route_fault.is_none());
+    h.run();
+    assert_eq!(origin(h.state()), before);
 }

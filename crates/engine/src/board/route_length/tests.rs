@@ -551,6 +551,56 @@ fn unrouted_pad_is_not_connected() {
     let path = &reply["route_length"]["path"];
     assert_eq!(path["status"], "not_connected");
     assert!(path.get("length_nm").is_none());
+    let (fault, far) = (&path["fault"], center(&session, &spare));
+    assert_eq!((&fault["kind"], &fault["points"][1]), (&json!("gap"), &json!(far)), "{fault}");
+    assert_eq!(fault["pads"], json!([spare]), "the pad without copper");
+}
+
+/// A track that stops short of the pad is a gap from its open end to the pad, and two ends that
+/// stop short of each other are a gap between those ends.
+#[test]
+fn a_gap_is_given_by_its_two_nearest_ends() {
+    let mut session = routed_fixture();
+    let layer = copper_layers(&session)[0];
+    let (_, pads, target) = net_pads(&session);
+    let (from, to) = (pads[0].1.clone(), pads[2].1.clone());
+    let (a, b) = (center(&session, &from), center(&session, &to));
+    let add = |session: &mut Session, points: &[Point]| {
+        let board = view(session).target.board;
+        let params = json!({"board":board,"layer":layer,"width_nm":200_000,"points":points,"expected_revision":session.revision()});
+        session.apply(crate::ADD_TRACKS, &params).unwrap();
+    };
+    let (turn, open) = (Point { x_nm: a.x_nm, y_nm: a.y_nm + 5_000_000 }, Point { x_nm: b.x_nm - 2_000_000, y_nm: b.y_nm + 5_000_000 });
+    add(&mut session, &[a, turn, open]);
+    let reply = measure(&mut session, &target, Some((&from, &to))).unwrap();
+    let fault = &reply["route_length"]["path"]["fault"];
+    assert_eq!((&fault["kind"], &fault["points"]), (&json!("gap"), &json!([open, b])), "{fault}");
+    let other = Point { x_nm: open.x_nm + 400_000, y_nm: open.y_nm };
+    add(&mut session, &[b, Point { x_nm: b.x_nm, y_nm: open.y_nm }, other]);
+    let reply = measure(&mut session, &target, Some((&from, &to))).unwrap();
+    let fault = &reply["route_length"]["path"]["fault"];
+    assert_eq!((&fault["points"], &fault["pads"]), (&json!([open, other]), &json!([])), "{fault}");
+}
+
+/// Two parallel uprights are equally far apart at their pads and at their tops; the gap is at the
+/// tops, where the copper stops.
+#[test]
+fn a_gap_between_parallel_pieces_is_at_their_open_ends() {
+    let mut session = routed_fixture();
+    let layer = copper_layers(&session)[0];
+    let (_, pads, target) = net_pads(&session);
+    let (from, to) = (pads[0].1.clone(), pads[2].1.clone());
+    let mut tops = Vec::new();
+    for pad in [&from, &to] {
+        let at = center(&session, pad);
+        let top = Point { x_nm: at.x_nm, y_nm: at.y_nm + 5_000_000 };
+        let board = view(&session).target.board;
+        let params = json!({"board":board,"layer":layer,"width_nm":200_000,"points":[at, top],"expected_revision":session.revision()});
+        session.apply(crate::ADD_TRACKS, &params).unwrap();
+        tops.push(top);
+    }
+    let reply = measure(&mut session, &target, Some((&from, &to))).unwrap();
+    assert_eq!(reply["route_length"]["path"]["fault"]["points"], json!(tops), "{}", reply["route_length"]["path"]);
 }
 
 /// A second route between the same pads makes the length ambiguous.
@@ -577,6 +627,14 @@ fn parallel_routes_are_ambiguous() {
     assert_eq!(path["status"], "ambiguous");
     assert!(path["reasons"][0].as_str().unwrap().contains("parallel"));
     assert!(path.get("length_nm").is_none());
+    let fault = &path["fault"];
+    assert_eq!(fault["kind"], "parallel");
+    // The second route crosses the first one's bottom leg, so the first loop runs from the pad to there.
+    let crossing = Point { x_nm: a.x_nm + 1_000_000, y_nm: a.y_nm - 3_000_000 };
+    let mut points: Vec<Point> = serde_json::from_value(fault["points"].clone()).unwrap();
+    points.sort_by_key(|point| (point.x_nm, point.y_nm));
+    assert_eq!(points, [a, crossing], "{fault}");
+    assert_eq!(fault["objects"].as_array().unwrap().len(), 2, "one side of that loop is the extra copper: {fault}");
 }
 
 /// Pads joined only through a filled pour have no routed length: ambiguous.

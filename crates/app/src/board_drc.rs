@@ -1580,7 +1580,7 @@ fn page_range(report: &Report) -> String {
 /// pads and mechanical openings select their owning footprint; track, circular track, via, zone
 /// and board graphic UUIDs select those objects. Unknown or malformed addresses are skipped, so a
 /// finding never selects unrelated objects.
-fn finding_selection(items: &[String], board: BoardView<'_>) -> BoardSelection {
+pub(super) fn finding_selection(items: &[String], board: BoardView<'_>) -> BoardSelection {
     let mut selection = BoardSelection::default();
     let mut ids = BTreeSet::new();
     for item in items {

@@ -1651,8 +1651,15 @@ impl PcbApp {
             return;
         };
         let markers = view.board.drc.markers(view.board.target, &self.session);
+        // Taken while the canvas borrows the view's state; put back below while it still applies.
+        let fault = view.board.route_fault.take();
+        let fault_places = fault.as_ref().map_or(&[][..], |fault| {
+            fault.places(project.target, self.session.revision(), &crate::board_clipboard::selection_in(&view.board, project), &view.inspection)
+        });
+        let fault_applies = !fault_places.is_empty();
         let overlays = crate::board_canvas::Overlays {
             drc: &markers,
+            route_fault: fault_places,
             counterparts: &counterparts,
             #[cfg(not(target_arch = "wasm32"))]
             reference: view
@@ -1730,6 +1737,7 @@ impl PcbApp {
                 })
             })
             .inner;
+        view.board.route_fault = fault.filter(|_| fault_applies);
         let pair = &mut view.board.tracks.pair;
         if pair.fixed_count() > fixed && pair.notice.take().is_some_and(|notice| self.message.as_ref() == Some(&notice)) {
             self.message = None;

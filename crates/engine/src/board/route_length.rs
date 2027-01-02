@@ -9,6 +9,8 @@
 //! through a pour, parallel routes, unplaceable contacts — are explicit statuses
 //! with reasons, never guesses.
 
+mod fault;
+
 use super::{
     power::{
         pad_name, resolve_net_membership, resolve_net_membership_using,
@@ -176,6 +178,11 @@ fn unmeasured(status: &str, reasons: Vec<String>) -> Value {
     json!({"status": status, "reasons": reasons})
 }
 
+/// [`unmeasured`] with the place on the board that stops the measurement (see [`fault`]).
+fn unmeasured_at(status: &str, reason: &str, fault: Value) -> Value {
+    json!({"status": status, "reasons": [reason], "fault": fault})
+}
+
 /// One edge of the compacted path graph: its ends and the topology edge it came from.
 type PathEdge = (usize, usize, usize);
 
@@ -197,8 +204,8 @@ type PathEdge = (usize, usize, usize);
 /// A measured report lists every path object in `objects`, so internal callers (matching-group
 /// members, the length tuner) see the whole path; a command reply caps the list with
 /// [`cap_path_objects`], and `object_total` keeps the full count.
-fn path_report(topology: &mut Topology, from: &str, to: &str, layers: &[(Uuid, String)]) -> Result<Value, CommandError> {
-    path_walk(topology, from, to, layers).map(|(report, _)| report)
+fn path_report(view: BoardView<'_>, topology: &mut Topology, from: &str, to: &str, layers: &[(Uuid, String)]) -> Result<Value, CommandError> {
+    path_walk(view, topology, from, to, layers).map(|(report, _)| report)
 }
 
 /// One track, arc or via barrel step of a measured path, in walking order.
@@ -215,7 +222,13 @@ pub(crate) struct WalkedEdge {
 
 /// [`path_report`] with the steps of a measured path in walking order; the steps are empty
 /// unless the report is `measured`.
-fn path_walk(topology: &mut Topology, from: &str, to: &str, layers: &[(Uuid, String)]) -> Result<(Value, Vec<WalkedEdge>), CommandError> {
+fn path_walk(
+    view: BoardView<'_>,
+    topology: &mut Topology,
+    from: &str,
+    to: &str,
+    layers: &[(Uuid, String)],
+) -> Result<(Value, Vec<WalkedEdge>), CommandError> {
     let indexed: Vec<PathEdge> = topology.edges.iter().enumerate().map(|(index, edge)| (edge.from, edge.to, index)).collect();
     let (node_count, edges, pads) = topology.compact(indexed);
     let (Some(&source), Some(&sink)) = (pads.get(from), pads.get(to)) else {
@@ -240,7 +253,8 @@ fn path_walk(topology: &mut Topology, from: &str, to: &str, layers: &[(Uuid, Str
         names.entry(*node).or_default().push(name.as_str());
         names
     });
-    let touches_zone = |names: &[String]| names.iter().any(|name| topology.zone_touched.contains(name));
+    let zone_touched = topology.zone_touched.clone();
+    let touches_zone = |names: &[String]| names.iter().any(|name| zone_touched.contains(name));
 
     // Shortest copper route by length.
     let mut distance = vec![f64::INFINITY; node_count];
@@ -280,19 +294,13 @@ fn path_walk(topology: &mut Topology, from: &str, to: &str, layers: &[(Uuid, Str
             }
             names
         };
-        if touches_zone(&names_of(source)) && touches_zone(&names_of(sink)) {
-            return Ok((
-                unmeasured(
-                    "ambiguous",
-                    vec![
-                        "the copper at both pads touches a same-net zone, so they may be connected only through a pour, which has no routed length"
-                            .into(),
-                    ],
-                ),
-                Vec::new(),
-            ));
+        let sides = [names_of(source), names_of(sink)];
+        if sides.iter().all(|names| touches_zone(names)) {
+            let reason = "the copper at both pads touches a same-net zone, so they may be connected only through a pour, which has no routed length";
+            return Ok((unmeasured_at("ambiguous", reason, fault::zone(&zone_touched, sides.iter().flatten())), Vec::new()));
         }
-        return Ok((unmeasured("not_connected", vec!["no routed copper joins the two pads".into()]), Vec::new()));
+        let gap = fault::gap(view, topology, &edges, &adjacency, [(source, from), (sink, to)]);
+        return Ok((unmeasured_at("not_connected", "no routed copper joins the two pads", gap), Vec::new()));
     }
 
     // The path from source to sink as (edge, entered-from node) in walking order.
@@ -322,7 +330,7 @@ fn path_walk(topology: &mut Topology, from: &str, to: &str, layers: &[(Uuid, Str
     // Copper hanging off each junction: stubs at interior junctions, and any
     // component that reaches a second junction is a parallel route.
     let mut visited = vec![false; edges.len()];
-    let mut parallel = false;
+    let mut parallel: Option<(BTreeSet<usize>, Vec<Uuid>)> = None;
     let mut stubs: Vec<Value> = Vec::new();
     let mut stub_objects: Vec<String> = Vec::new();
     let mut stub_count = 0;
@@ -337,7 +345,7 @@ fn path_walk(topology: &mut Topology, from: &str, to: &str, layers: &[(Uuid, Str
             let mut barrel_spans: BTreeMap<Uuid, (Uuid, Uuid)> = BTreeMap::new();
             let mut objects: Vec<Uuid> = Vec::new();
             let mut reached_pads: Vec<String> = Vec::new();
-            let mut reconnects = false;
+            let mut meets: BTreeSet<usize> = BTreeSet::from([node]);
             let mut pending = vec![start];
             visited[start] = true;
             while let Some(index) = pending.pop() {
@@ -352,7 +360,9 @@ fn path_walk(topology: &mut Topology, from: &str, to: &str, layers: &[(Uuid, Str
                 }
                 for end in [from, to] {
                     if let Some(&other) = path_position.get(&end) {
-                        reconnects |= other != position;
+                        if other != position {
+                            meets.insert(end);
+                        }
                         continue;
                     }
                     reached_pads.extend(pad_names.get(&end).into_iter().flatten().map(|name| (*name).to_owned()));
@@ -364,7 +374,9 @@ fn path_walk(topology: &mut Topology, from: &str, to: &str, layers: &[(Uuid, Str
                     }
                 }
             }
-            parallel |= reconnects;
+            if parallel.is_none() && meets.len() > 1 {
+                parallel = Some((meets, objects.clone()));
+            }
             let barrel_nm =
                 barrel_spans.values().try_fold(0_i64, |total, (upper, lower)| topology.stackup.distance(*upper, *lower).map(|height| total + height));
             // Every branch joins the zone check: two end-pad branches touching one
@@ -389,14 +401,9 @@ fn path_walk(topology: &mut Topology, from: &str, to: &str, layers: &[(Uuid, Str
             }
         }
     }
-    if parallel {
-        return Ok((
-            unmeasured(
-                "ambiguous",
-                vec!["parallel or overlapping copper joins two points of the path, so the routed length between the pads is not unique".into()],
-            ),
-            Vec::new(),
-        ));
+    if let Some((meets, objects)) = parallel {
+        let reason = "parallel or overlapping copper joins two points of the path, so the routed length between the pads is not unique";
+        return Ok((unmeasured_at("ambiguous", reason, fault::parallel(topology, &edges, &meets, &objects)), Vec::new()));
     }
     let path_objects: Vec<Uuid> = steps.iter().map(|(index, _)| topology.edges[edges[*index].2].object).fold(Vec::new(), |mut objects, object| {
         if objects.last() != Some(&object) {
@@ -407,10 +414,8 @@ fn path_walk(topology: &mut Topology, from: &str, to: &str, layers: &[(Uuid, Str
     let path_pads = path_nodes.iter().flat_map(|(_, node)| pad_names.get(node).into_iter().flatten().map(|name| (*name).to_owned()));
     let zone_check: Vec<String> = path_objects.iter().map(Uuid::to_string).chain(path_pads).chain(stub_objects).collect();
     if touches_zone(&zone_check) {
-        return Ok((
-            unmeasured("ambiguous", vec!["the path or copper branching from it touches a same-net zone, which has no routed length".into()]),
-            Vec::new(),
-        ));
+        let reason = "the path or copper branching from it touches a same-net zone, which has no routed length";
+        return Ok((unmeasured_at("ambiguous", reason, fault::zone(&zone_touched, &zone_check)), Vec::new()));
     }
 
     // Measured: per-layer lengths and the vias crossed, in walking order.
@@ -590,6 +595,9 @@ pub(crate) struct MemberLength {
     /// A signal path's nets in walking order, each with its own routed length; empty for a net,
     /// a pair, or a path whose series chain could not be chosen.
     pub segments: Vec<PathSegment>,
+    /// Where on the board the measurement stops, one entry per unmeasured net with a known place
+    /// (see [`fault`]); empty when measured.
+    pub faults: Vec<Value>,
 }
 
 /// One net a signal path crosses, as `pcb.measure_signal_path` reports it in `segments`.
@@ -652,6 +660,7 @@ impl MemberLength {
             nets: Vec::new(),
             pair: None,
             segments: Vec::new(),
+            faults: Vec::new(),
         }
     }
 }
@@ -713,7 +722,7 @@ pub(crate) fn measure_two_pad_net_walk_in(
     let (from, to) = (from.clone(), to.clone());
     let ends = vec![pad_value(&from), pad_value(&to)];
     let layers = stackup_layers(view, &topology);
-    let (path, walked) = match path_walk(&mut topology, &from, &to, &layers) {
+    let (path, walked) = match path_walk(view, &mut topology, &from, &to, &layers) {
         Ok(walked) => walked,
         Err(error) => return (MemberLength::missing(name, "unsupported", vec![error.to_string()], ends), Vec::new()),
     };
@@ -725,7 +734,8 @@ pub(crate) fn measure_two_pad_net_walk_in(
         _ => "unsupported",
     };
     if status != "measured" {
-        return (MemberLength::missing(name, status, reasons, ends), Vec::new());
+        let faults = fault_of(&path).into_iter().collect();
+        return (MemberLength { faults, ..MemberLength::missing(name, status, reasons, ends) }, Vec::new());
     }
     let member = MemberLength {
         name,
@@ -741,8 +751,14 @@ pub(crate) fn measure_two_pad_net_walk_in(
         nets: vec![net],
         pair: None,
         segments: Vec::new(),
+        faults: Vec::new(),
     };
     (member, walked)
+}
+
+/// The place a path report gives for its missing measurement.
+fn fault_of(path: &Value) -> Option<Value> {
+    path.get("fault").filter(|fault| !fault.is_null()).cloned()
 }
 
 /// The object UUIDs a path report lists in `objects`.
@@ -811,6 +827,7 @@ pub(crate) fn measure_path_member(
         },
         pair: None,
         segments: segments.iter().copied().map(PathSegment::from_report).collect(),
+        faults: segments.iter().copied().filter_map(fault_of).collect(),
     }
 }
 
@@ -934,7 +951,7 @@ pub(crate) fn measure_routes(project: &Project, params: &Value) -> Result<Value,
     let net = net_report(&topology, &layers);
     let path = match &ends {
         Some((from, to)) => {
-            let mut path = path_report(&mut topology, from, to, &layers)?;
+            let mut path = path_report(view, &mut topology, from, to, &layers)?;
             path["from"] = params["from"].clone();
             path["to"] = params["to"].clone();
             path

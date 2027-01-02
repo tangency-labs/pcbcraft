@@ -185,7 +185,7 @@ impl Evaluation<'_> {
 /// resolved together in one traversal that shares the accepted terminal index, rather than one
 /// resolution per name. A name whose placement or pad is gone is left out; where a placement has
 /// two pads of one number, the first one gives the centre.
-pub(super) fn pad_centers(view: BoardView<'_>, names: &BTreeSet<String>) -> BTreeMap<String, Point> {
+pub(crate) fn pad_centers(view: BoardView<'_>, names: &BTreeSet<String>) -> BTreeMap<String, Point> {
     let footprints: BTreeSet<String> = names.iter().filter_map(|name| name.split_once(':')).map(|(footprint, _)| footprint.to_owned()).collect();
     let mut centers = BTreeMap::new();
     for footprint in view.footprints_for_ids(&footprints) {
@@ -243,13 +243,21 @@ fn member_pads(member: &Member, length: Option<&MemberLength>) -> Vec<String> {
     }
 }
 
-/// Where a member's finding points and the objects it names: the first of its pads that can be
-/// found (the board origin when none can), and its pads followed by the tracks, arcs and vias of
-/// its measured route.
+/// Where a member's finding points and the objects it names: the place that stops its measurement
+/// when one is known, otherwise the first of its pads that can be found (the board origin when
+/// none can), and its pads followed by the tracks, arcs and vias of its measured route or of
+/// that place.
 fn member_place(member: &Member, length: Option<&MemberLength>, locate: &dyn Fn(&str) -> Option<Point>) -> (Point, Vec<String>) {
     let pads = member_pads(member, length);
-    let at = pads.iter().find_map(|pad| locate(pad.as_str())).unwrap_or(Point { x_nm: 0, y_nm: 0 });
-    let objects = length.map(|length| length.objects.iter().map(ToString::to_string).collect::<Vec<_>>()).unwrap_or_default();
+    let faults = length.map_or(&[][..], |length| &length.faults);
+    let at = faults
+        .iter()
+        .find_map(|fault| serde_json::from_value(fault["points"][0].clone()).ok())
+        .or_else(|| pads.iter().find_map(|pad| locate(pad.as_str())))
+        .unwrap_or(Point { x_nm: 0, y_nm: 0 });
+    let measured = length.into_iter().flat_map(|length| length.objects.iter().map(ToString::to_string));
+    let stopped = faults.iter().filter_map(|fault| fault["objects"].as_array()).flatten().filter_map(|object| object.as_str().map(str::to_owned));
+    let objects: Vec<String> = measured.chain(stopped).collect();
     (at, pads.into_iter().chain(objects).collect())
 }
 

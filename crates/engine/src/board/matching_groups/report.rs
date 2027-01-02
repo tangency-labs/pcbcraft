@@ -114,6 +114,7 @@ pub(crate) fn evaluate(group: &MatchingGroup, lengths: &BTreeMap<Member, MemberL
                 "net_name": measurement.and_then(|length| length.name.clone()),
                 "status": measurement.map_or("unavailable", |length| length.status),
                 "reasons": measurement.map_or_else(Vec::new, |length| length.reasons.clone()),
+                "faults": measurement.map_or_else(Vec::new, |length| length.faults.clone()),
                 "pads": measurement.map_or_else(Vec::new, |length| length.pads.clone()),
                 "length_nm": own,
                 "with_vias_nm": measurement.and_then(|length| length.with_vias_nm),
@@ -217,6 +218,7 @@ pub(crate) fn pair_length(pair: &Pair, positive: MemberLength, negative: MemberL
         nets: if measured { positive.nets.iter().chain(&negative.nets).copied().collect() } else { Vec::new() },
         pair: Some(detail),
         segments: Vec::new(),
+        faults: positive.faults.iter().chain(&negative.faults).cloned().collect(),
     }
 }
 
@@ -245,6 +247,7 @@ fn measure_pair(
             nets: Vec::new(),
             pair: Some(json!({"name": null, "skew_nm": null, "positive": null, "negative": null})),
             segments: Vec::new(),
+            faults: Vec::new(),
         };
     };
     let measure = |net| crate::board::route_length::measure_two_pad_net_in(project, view, copper, counterparts, net);

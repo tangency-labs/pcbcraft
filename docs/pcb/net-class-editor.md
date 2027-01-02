@@ -214,8 +214,15 @@ the draft differs. Hover over a row, or select it, to read what failed and the
 measurement reasons. All values come from
 [`pcb.matching_group_report`](../formats/matching-groups.md#evaluating-groups).
 Columns widen to fit their values; a narrow window scrolls the table sideways
-rather than shortening them. The window does not highlight copper on the
-canvas.
+rather than shortening them.
+
+When a selected member is **Not measured** and the place is known, **Show on board**
+closes the window, selects the copper and pads involved, brings them into view and
+marks the spot: both open ends of a gap with a line between them, or the points where
+extra copper meets the path. Escape, another selection or a board change removes the
+mark. The button waits until a changed draft is applied or discarded, because closing
+the window would drop it. It is also unavailable when the window was opened from a
+schematic view.
 
 **Apply** and **Remove group** each run one revision-checked
 `matching_groups.create`, `matching_groups.update` or `matching_groups.remove`

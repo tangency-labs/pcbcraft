@@ -699,6 +699,29 @@ pub fn drc_marker(p: &Painter, at: Pos2, focused: bool) {
     }
 }
 
+/// Mark where a route measurement stops: a ring at each of `points`, and when they are `joined`
+/// (the two ends of a gap) a dashed line between them. Ends closer together than their rings
+/// share one ring around both, so a tiny gap stays visible at its centre.
+pub fn route_fault(p: &Painter, points: &[Pos2], joined: bool) {
+    let s = canvas_scheme::active();
+    let ring = |at: Pos2, radius: f32| {
+        p.circle_stroke(at, radius, Stroke::new(4., s.background));
+        p.circle_stroke(at, radius, Stroke::new(2., s.drc_error));
+    };
+    if let (true, &[a, b]) = (joined, points) {
+        let stroke = Stroke::new(1.5, s.drc_error);
+        if a.distance(b) < 24. {
+            p.line_segment([a, b], stroke);
+            ring(a + (b - a) / 2., 12. + a.distance(b) / 2.);
+            return;
+        }
+        p.extend(clipped_dashes(a, b, p.clip_rect(), stroke, [6., 4.]));
+    }
+    for &at in points {
+        ring(at, 9.);
+    }
+}
+
 /// The stroke of a test point ring, over its halo.
 pub fn test_point_stroke() -> Stroke {
     Stroke::new(2., Tokens::get().accent)

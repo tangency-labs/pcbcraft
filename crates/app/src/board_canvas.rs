@@ -214,6 +214,8 @@ impl FootprintCache {
 #[derive(Default)]
 pub(super) struct Overlays<'a> {
     pub(super) drc: &'a [(Point, bool)],
+    /// The places marked by [`crate::route_fault::Mark`], and whether a line joins each one's points.
+    pub(super) route_fault: &'a [(Vec<Point>, bool)],
     /// Exact lands of another view's pin/pad inspection, lit like this view's inspected lands.
     pub(super) counterparts: &'a [pcbcraft_engine::board::correspondence::Source],
     #[cfg(not(target_arch = "wasm32"))]
@@ -1454,6 +1456,10 @@ pub(super) fn show(
         if rect.contains(at) {
             board::drc_marker(mechanical_context, at, *focused);
         }
+    }
+    for (points, joined) in overlays.route_fault {
+        let points: Vec<_> = points.iter().map(|at| camera.screen(*at, rect)).collect();
+        board::route_fault(mechanical_context, &points, *joined);
     }
     #[cfg(not(target_arch = "wasm32"))]
     if let Some(location) = overlays.reference {
