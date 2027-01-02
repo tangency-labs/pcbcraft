@@ -2999,7 +2999,7 @@ impl PcbApp {
                         } else {
                             "Move sheet · Esc to cancel"
                         }),
-                        Tool::NetLabel { .. } => dim("Place net label · R to rotate · Esc to cancel"),
+                        Tool::NetLabel { .. } => dim("Place net label · R rotate · X/Y mirror · Esc to cancel"),
                         Tool::Text { .. } => dim("Place text · R to rotate · Esc to cancel"),
                         Tool::Graphic { draft: sheet_graphics::Draft::Handle { .. }, .. } => dim("Reshape drawing · Esc to cancel"),
                         Tool::Graphic { draft: sheet_graphics::Draft::Draw { kind: sheet_graphics::Kind::Line, points }, .. } => {
