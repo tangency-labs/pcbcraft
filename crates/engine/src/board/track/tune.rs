@@ -11,7 +11,7 @@ use super::*;
 use crate::{
     board::{
         clearance,
-        matching_groups::{self, Member, Tolerance},
+        matching_groups::{self, MatchingGroup, Member, Tolerance},
         power::voltage_drop::graph::BoardCopper,
         route_length::{
             self,
@@ -71,7 +71,7 @@ pub(crate) fn default_tune_track(
     project: &Project,
     view: BoardView<'_>,
     copper: &BoardCopper<'_>,
-    group: &matching_groups::MatchingGroup,
+    group: &MatchingGroup,
     lengths: &BTreeMap<Member, route_length::MemberLength>,
     member: &Member,
 ) -> Result<TuneTrack, String> {
@@ -139,7 +139,7 @@ pub(crate) fn default_tune_track(
 fn unlisted_sibling_nets(
     project: &Project,
     view: BoardView<'_>,
-    group: &matching_groups::MatchingGroup,
+    group: &MatchingGroup,
     lengths: &BTreeMap<Member, route_length::MemberLength>,
     member: &Member,
 ) -> BTreeSet<Uuid> {
@@ -371,7 +371,7 @@ fn group_baseline(project: &Project, board: BoardTarget, params: &Value, track: 
             ));
         }
     };
-    let (target_nm, tolerance_nm) = group_target(id, &report, length_nm)?;
+    let (target_nm, tolerance_nm) = group_target(group, &report, &lengths, length_nm)?;
     if let Some(shared) = moving_target(group, &lengths, &member, length_nm, tolerance_nm, &[track]) {
         return Err(CommandError::InvalidParams(format!(
             "track {track} is, or may be, also on the longer member {}, which would lengthen by the same amount; tune a segment that only this member uses",
@@ -449,12 +449,57 @@ fn whole_piece(pieces: &BTreeMap<Uuid, usize>, track: Uuid) -> Result<(), Comman
     }
 }
 
-/// The target and tolerance of group `id` from its `report` row, for a member measured at
+/// The first reason `length` is missing. A pair also carries notes about a side that was measured,
+/// so its reason comes from the side that was not; the other reasons are used when neither side
+/// explains it, as for a pair that needs review.
+fn missing_reason(length: &route_length::MemberLength) -> Option<&str> {
+    let side = length.pair.as_ref().and_then(|pair| {
+        let side = ["positive", "negative"].into_iter().map(|side| &pair[side]).find(|side| side["status"] != "measured")?;
+        side["reasons"][0].as_str()
+    });
+    side.or_else(|| length.reasons.first().map(String::as_str))
+}
+
+/// Why `group` has no target: its reference, or for a longest-member target the first unmeasured
+/// member, by name with the reason its length is missing ([`missing_reason`]), and how many other members are
+/// not measured either.
+fn missing_target(group: &MatchingGroup, lengths: &BTreeMap<Member, route_length::MemberLength>, reference: bool) -> String {
+    let describe = |member: &Member| {
+        let length = lengths.get(member);
+        let label = matching_groups::findings::member_label(member, length);
+        match length.and_then(missing_reason) {
+            Some(reason) => format!("{label} is not measured ({reason})"),
+            None => format!("{label} is not measured"),
+        }
+    };
+    if reference {
+        return group
+            .reference
+            .as_ref()
+            .map_or_else(|| "it has no reference member".to_owned(), |member| format!("its reference {}", describe(member)));
+    }
+    let mut unmeasured = group.members.iter().filter(|member| lengths.get(member).is_none_or(|length| length.status != "measured"));
+    let first = unmeasured.next().map_or_else(|| "a member is not measured".to_owned(), describe);
+    let more = match unmeasured.count() {
+        0 => String::new(),
+        1 => ", 1 other member is not measured either".to_owned(),
+        count => format!(", {count} other members are not measured either"),
+    };
+    format!("{first}{more}, so the longest member is not known")
+}
+
+/// The target and tolerance of `group` from its `report` row, for a member measured at
 /// `length_nm`. Refuses a group without a target (its reference is not measured, or an absolute
 /// group has an unmeasured member, so its longest member is not known), a member already within
 /// the tolerance of the target, and a member longer than the target by more than the tolerance,
-/// since a meander only adds length.
-pub(super) fn group_target(id: Uuid, report: &Value, length_nm: i64) -> Result<(i64, i64), CommandError> {
+/// since a meander only adds length. A missing target is explained with the group's name and the
+/// unmeasured member that stands in the way ([`missing_target`]).
+pub(super) fn group_target(
+    group: &MatchingGroup,
+    report: &Value,
+    lengths: &BTreeMap<Member, route_length::MemberLength>,
+    length_nm: i64,
+) -> Result<(i64, i64), CommandError> {
     let unmeasured = report["unmeasured"].as_u64().unwrap_or_default();
     let basis = &report["target"]["basis"];
     let target_nm = match report["target"]["length_nm"].as_i64() {
@@ -463,12 +508,9 @@ pub(super) fn group_target(id: Uuid, report: &Value, length_nm: i64) -> Result<(
     };
     let Some(target_nm) = target_nm else {
         return Err(CommandError::InvalidParams(format!(
-            "matching group {id} has no target length: {}",
-            if basis == "reference" {
-                "its reference member is missing or not measured".to_owned()
-            } else {
-                format!("{unmeasured} member(s) are not measured, so the longest member is not known")
-            }
+            "matching group {} has no target length: {}",
+            group.name,
+            missing_target(group, lengths, basis == "reference")
         )));
     };
     let tolerance_nm = report["tolerance"]["length_nm"].as_i64().unwrap_or_default();
@@ -492,7 +534,7 @@ pub(super) fn group_target(id: Uuid, report: &Value, length_nm: i64) -> Result<(
 /// copper when one is a net and another a path through it. A member whose object list is cut
 /// short counts as sharing the tracks, since that cannot be ruled out.
 pub(super) fn moving_target(
-    group: &matching_groups::MatchingGroup,
+    group: &MatchingGroup,
     lengths: &BTreeMap<Member, route_length::MemberLength>,
     member: &Member,
     length_nm: i64,
