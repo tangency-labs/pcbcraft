@@ -26,6 +26,7 @@ pub use heal::{Healing, Landing, normalized_path};
 mod join;
 pub use join::WireJoin;
 mod junction;
+mod own_pins;
 pub use junction::{Branch, DetachPreview, Heading, JunctionInspection, MIN_DETACH_BRANCHES, Side};
 mod reshape;
 pub use reshape::Reshape;

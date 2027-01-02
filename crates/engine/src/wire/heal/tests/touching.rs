@@ -498,7 +498,8 @@ fn crossing_wires_do_not_cost_a_run_its_pins() {
     for (from, to) in [(-20, 4), (-30, 12)] {
         draw(&mut s, p(from, -6), p(from, 6));
         let wire = s.project().unwrap().wires().last().unwrap().id();
-        run(&mut s, crate::MOVE_WIRE_SEGMENT, json!({"wire":wire,"at":p(from,3),"to":p(to,3)}));
+        // Moved as a selection, a wire crosses a pin that has a net without joining it.
+        run(&mut s, crate::MOVE_ITEMS, json!({"items":{"symbols":[],"wires":[wire]},"dx_nm":p(to - from,0).x_nm,"dy_nm":0}));
     }
     assert!(joined(&s, pin(&s, 0, 2), pin(&s, 1, 1)));
     let error = refused(&mut s, |s| resistor(s, p(8, 0), json!({"connect_pins":false})));
@@ -514,6 +515,9 @@ fn accepting_a_landing_does_not_accept_a_wire_swept_over_the_marker() {
     resistor(&mut s, p(-16, 10), json!({})).unwrap();
     label(&mut s, "GND", p(4, 0));
     let params = json!({"from":pin(&s,1,2).inspect(),"to":p(2,20),"bends":[p(2,10)]});
+    run(&mut s, DRAW_WIRE, params);
+    // Both pins are wired: a wire would be led around an unconnected pin and miss the marker.
+    let params = json!({"from":pin(&s,1,1).inspect(),"to":p(-24,10),"bends":[]});
     run(&mut s, DRAW_WIRE, params);
     let error = refused(&mut s, |s| move_to(s, 1, p(8, 0), json!({"auto_heal":false,"join_nets":true})));
     assert!(error.to_string().contains("would run through GND"), "{error}");

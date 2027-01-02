@@ -681,7 +681,9 @@ to the segment when its ends are anchored. It uses the same
 geometry as the canvas preview and commits one undo step. Optional `connect_ends` names
 up to two of that wire’s degree-one junction IDs to join to exact stationary pin or wire contacts;
 ordinary geometry-only commands omit it. A leg or corner move (`schematic.move_wire_segment`,
-`schematic.move_wire_corner`) that would heal the wire onto another net's wire is refused with a
+`schematic.move_wire_corner`) that brings the wire onto an unconnected pin connects it, as drawing
+a wire there does; `schematic.move_items` does the same for a selected wire unless `connect_pins`
+is false. A leg or corner move onto another net's wire or pin is refused with a
 `joins_nets` error listing the nets, and changes nothing; draw a wire between them to connect
 them on purpose. These commands are available in
 headless MCP and through the live desktop connection.
@@ -724,7 +726,10 @@ A segment target creates a branch automatically. Ambiguous contacts are refused.
 Moving or placing a part onto a wire connects its touching pins; placing a two-pin part
 across one straight run removes the span between its pins, inserting it without a short.
 Drawing a wire through a placed pin connects that pin too, splitting the new wire there, so
-the result does not depend on which came first. A straight wire drawn through both pins of a
+the result does not depend on which came first. So does sliding a leg or corner, or moving a
+selected wire, onto an unconnected pin. When a part is turned, mirrored or moved so that its wire
+would cross one of its own unconnected pins, the wire goes around that pin instead
+where there is room. A straight wire drawn through both pins of a
 two-pin part is cut between them, as placing the part on the wire does, so the part is not
 shorted. This holds when one of its pins is already joined to another part's pin at the same
 point: that join stays, and the wire connects through it. Drawing through two unjoined pins

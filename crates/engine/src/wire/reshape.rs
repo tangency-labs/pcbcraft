@@ -262,16 +262,17 @@ impl Session {
             }
         }
         let reshaped = project.reshaped(edit, to)?;
-        let next = reshaped.healed_with_connections(project, self.revision(), super::auto_heal(params), &connections)?;
+        let next = reshaped.healed_reshape(project, self.revision(), super::auto_heal(params), edit, &connections)?;
         // Sliding a leg or corner is not a request to connect: one that heals onto another net's
-        // wire is refused like any other unreviewed join (#1959). Only the free ends asked to
+        // wire, or comes to lie on another net's pin, is refused like any other unreviewed join
+        // (#1959, #967); a pin on no net connects. Only the free ends asked to
         // connect may join nets, so the check runs on the same move without those requests,
         // and those ends are kept off the pins they land on, which they asked to reach.
         // Junction and free-end moves connect as before.
         if matches!(edit, Reshape::Segment { .. } | Reshape::Corner { .. }) {
             if connections.is_empty() {
                 refuse_joined_nets(project, &next, None)?;
-            } else if let Ok(unrequested) = reshaped.healed_holding(project, self.revision(), super::auto_heal(params), &connections) {
+            } else if let Ok(unrequested) = reshaped.healed_holding(project, self.revision(), super::auto_heal(params), edit, &connections) {
                 refuse_joined_nets(project, &unrequested, None)?;
                 // A net the move itself put on a requested end's wire would be joined through
                 // the requested contacts too, which nobody asked for.
