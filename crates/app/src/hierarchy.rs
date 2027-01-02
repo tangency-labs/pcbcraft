@@ -117,6 +117,8 @@ pub(super) struct Drag {
     /// Picked up by a key or Move rather than a drag: a click on the canvas places it, so the
     /// release of the click that picked it up does not.
     pub pickup: bool,
+    /// Arrow-key travel added to the snapped pointer, in nanometres (see `Tool::nudge`).
+    pub nudge: Point,
 }
 
 impl Drag {
@@ -126,7 +128,7 @@ impl Drag {
     /// A pin gesture puts `at` on the nearest grid point of the outline, so the preview slides
     /// along an edge and jumps to another edge as the pointer crosses over.
     pub fn geometry(&self, project: &Project, camera: &Camera, rect: Rect, pointer: Pos2) -> Geometry {
-        let point = camera.snap(pointer, rect);
+        let point = crate::schematic_canvas::nudged(camera.snap(pointer, rect), self.nudge);
         if self.pin.is_some() {
             // The release passes the preview, whose block keeps the size the moved pin grew.
             let block = project.sheet_symbols().iter().find(|s| s.id == self.block.id).unwrap_or(&self.block);
@@ -237,7 +239,9 @@ pub(super) fn paint(
     let tokens = Tokens::drawing();
     let step = camera.unit_step();
     let moving = match tool {
-        Some(Tool::Hierarchy { kind, id, offset, .. }) => Some((*kind, *id, pointer.map(|p| camera.snap(p + *offset, rect)))),
+        Some(Tool::Hierarchy { kind, id, offset, nudge, .. }) => {
+            Some((*kind, *id, pointer.map(|p| crate::schematic_canvas::nudged(camera.snap(p + *offset, rect), *nudge))))
+        }
         _ => None,
     };
     let (resizing_sheet, moving_pin) = match tool {
@@ -519,7 +523,15 @@ pub(super) fn selects_pin(
 
 /// A gesture that moves the pin with label ID `pin` of `block`, by a drag, a key or Move.
 fn pin_gesture(project: &Project, block: &engine::SheetSymbol, pin: &engine::SheetPin<'_>, pickup: bool) -> Drag {
-    Drag { block: block.clone(), start: pin.at, size: project.sheet_symbol_size(block), corner: None, pin: Some(pin.label.id), pickup }
+    Drag {
+        block: block.clone(),
+        start: pin.at,
+        size: project.sheet_symbol_size(block),
+        corner: None,
+        pin: Some(pin.label.id),
+        pickup,
+        nudge: crate::schematic_canvas::NO_NUDGE,
+    }
 }
 
 /// A pin gesture grabbed at `pointer`, by a drag or (`pickup`) the Move/Grab key.
@@ -721,7 +733,8 @@ pub(super) fn input(
         }
         return Some(None);
     }
-    if let Some(Tool::Hierarchy { offset, held, new_label, .. }) = tool {
+    if let Some(Tool::Hierarchy { offset, held, nudge, new_label, .. }) = tool {
+        let place = |p: Pos2| crate::schematic_canvas::nudged(camera.snap(p + *offset, rect), *nudge);
         // A held drag ends with the gesture, so a later release cannot drop it.
         if *held && (!enabled || ui.input(|i| i.events.iter().any(|event| matches!(event, egui::Event::WindowFocused(false))))) {
             return Some(Some(Click::HierarchyCancel));
@@ -736,12 +749,12 @@ pub(super) fn input(
         }
         if *held {
             if ui.input(|i| i.pointer.button_released(egui::PointerButton::Primary)) {
-                let at = ui.input(|i| i.pointer.hover_pos()).filter(|p| rect.contains(*p)).map(|p| camera.snap(p + *offset, rect));
+                let at = ui.input(|i| i.pointer.hover_pos()).filter(|p| rect.contains(*p)).map(place);
                 return Some(Some(at.map_or(Click::HierarchyCancel, Click::HierarchyPlace)));
             }
             return Some(None);
         }
-        let point = response.hover_pos().map(|p| camera.snap(p + *offset, rect));
+        let point = response.hover_pos().map(place);
         response.clone().on_hover_cursor(egui::CursorIcon::Crosshair);
         return Some(
             point
@@ -813,6 +826,7 @@ pub(super) fn input(
                     corner,
                     pin: None,
                     pickup: false,
+                    nudge: crate::schematic_canvas::NO_NUDGE,
                 };
                 return Some(Some(Click::GrabSheetGesture(Box::new(drag))));
             }
@@ -1053,8 +1067,15 @@ impl PcbApp {
             self.begin_hierarchy_edit(source, kind, None, Point { x_nm: 0, y_nm: 0 });
             return;
         }
-        self.views.active.schematic.tool =
-            Some(Tool::Hierarchy { kind, id: None, offset: Vec2::ZERO, revision: self.session.revision(), held: false, new_label: None });
+        self.views.active.schematic.tool = Some(Tool::Hierarchy {
+            kind,
+            id: None,
+            offset: Vec2::ZERO,
+            revision: self.session.revision(),
+            held: false,
+            new_label: None,
+            nudge: crate::schematic_canvas::NO_NUDGE,
+        });
     }
 
     /// Navigate the originating pane; each view keeps its own sheet and camera.
@@ -1100,8 +1121,15 @@ impl PcbApp {
                 }
             }
             Action::Move => {
-                self.views.active.schematic.tool =
-                    Some(Tool::Hierarchy { kind, id: Some(id), offset: Vec2::ZERO, revision: source.revision, held: false, new_label: None });
+                self.views.active.schematic.tool = Some(Tool::Hierarchy {
+                    kind,
+                    id: Some(id),
+                    offset: Vec2::ZERO,
+                    revision: source.revision,
+                    held: false,
+                    new_label: None,
+                    nudge: crate::schematic_canvas::NO_NUDGE,
+                });
             }
             Action::Delete => {
                 self.run(
@@ -1280,6 +1308,7 @@ impl PcbApp {
         };
         if let Some(view) = self.views.view_mut(edit.source.view()) {
             view.schematic.tool = Some(Tool::Hierarchy {
+                nudge: crate::schematic_canvas::NO_NUDGE,
                 kind: Kind::Label,
                 id: None,
                 offset: Vec2::ZERO,
@@ -1475,7 +1504,15 @@ mod tests {
         let accent = Tokens::drawing().accent;
         assert_ne!(accent, Tokens::dark().accent, "the drawing takes the theme's accent");
         let project = crate::example_projects::find("sensor-node").unwrap().decode().unwrap();
-        let tool = Tool::Hierarchy { kind: Kind::Label, id: None, offset: Vec2::ZERO, revision: 0, held: false, new_label: None };
+        let tool = Tool::Hierarchy {
+            kind: Kind::Label,
+            id: None,
+            offset: Vec2::ZERO,
+            revision: 0,
+            held: false,
+            new_label: None,
+            nudge: crate::schematic_canvas::NO_NUDGE,
+        };
         let mut output = ctx.run_ui(Default::default(), |ui| {
             let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(400., 300.));
             paint(

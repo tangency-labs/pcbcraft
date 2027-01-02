@@ -245,6 +245,7 @@ impl MovePlan {
 }
 /// The original undo entry of successive canvas nudge steps. Kept by the input owner;
 /// the session still checks revision and undo-tip identity on every attempted repeat.
+/// Board nudges and schematic arrow nudges (`schematic.move_items`) share it.
 #[derive(Debug)]
 pub struct NudgeBurst {
     origin: Arc<Project>,
@@ -252,11 +253,12 @@ pub struct NudgeBurst {
 }
 
 impl NudgeBurst {
-    /// Apply the ordinary board move (or reference-offset) command, extending only this burst's
-    /// exact undo tip. Keep the original below the history bound, even when a repeat is refused.
+    /// Apply the ordinary board move (or reference-offset) command, or the schematic group move,
+    /// extending only this burst's exact undo tip. Keep the original below the history bound,
+    /// even when a repeat is refused. Any other command is refused without applying it.
     pub fn step(state: &mut Option<Self>, session: &mut Session, command: &str, params: &Value) -> Result<u64, CommandError> {
-        if !matches!(command, MOVE_ITEMS | crate::SET_FOOTPRINT_REFERENCE_OFFSET) {
-            return Err(invalid("Not a board nudge command."));
+        if !matches!(command, MOVE_ITEMS | crate::SET_FOOTPRINT_REFERENCE_OFFSET | crate::MOVE_ITEMS) {
+            return Err(invalid("Not a nudge command."));
         }
         let before = session.revision();
         let origin = if let Some(burst) = state.take()

@@ -177,6 +177,7 @@ mod requirement_input;
 mod ribbon;
 mod rule_diagram;
 mod schematic_canvas;
+mod schematic_nudge;
 #[cfg(not(target_arch = "wasm32"))]
 pub use board_canvas::snapshot as layout_snapshot;
 #[cfg(not(target_arch = "wasm32"))]
@@ -1311,6 +1312,7 @@ impl PcbApp {
         self.views.active.schematic.tool = Some(Tool::PlaceSymbol {
             unit: definition.unit_id().to_owned(),
             component: None,
+            all_units: true,
             part: None,
             value: definition.default_value().to_owned(),
             definition,
@@ -1327,6 +1329,32 @@ impl PcbApp {
         }
         if let Some(Tool::PlaceSymbol { value, .. }) = &mut self.views.active.schematic.tool {
             *value = placement.value;
+        }
+    }
+
+    /// Arm the placement tool for what follows a unit placed from the catalog: the same
+    /// component's next unplaced unit, or a new component once all are placed and Repeat placement
+    /// is on. `component` is the one the unit was added to, or `None` when the placement created
+    /// it. Leaves the tool alone if the placement after `revision` was refused.
+    fn continue_placement(&mut self, placement: parts_browser::Placement, component: Option<String>, turns: u8, revision: u64) {
+        if self.message.is_some() || self.session.revision() <= revision {
+            return;
+        }
+        // Component IDs only grow, so a component that was just created is the last one.
+        let next = self.session.project().and_then(|project| {
+            let component = component.or_else(|| project.components().last().map(|part| part.id()))?;
+            let unit = project.available_units(&component).first()?.unit_id().to_owned();
+            Some((component, unit))
+        });
+        if next.is_none() && !self.parts.repeats() {
+            return;
+        }
+        self.begin_template(placement);
+        if let Some(Tool::PlaceSymbol { component, unit, turns: rotation, .. }) = &mut self.views.active.schematic.tool {
+            *rotation = turns;
+            if let Some((owner, next)) = next {
+                (*component, *unit) = (Some(owner), next);
+            }
         }
     }
 
@@ -1659,6 +1687,7 @@ impl PcbApp {
                         revision,
                         disconnect: matches!(action, SymbolAction::DisconnectMove),
                         pickup: true,
+                        nudge: crate::schematic_canvas::NO_NUDGE,
                     });
                 }
             }
@@ -2989,7 +3018,11 @@ impl PcbApp {
                             dim(format!("Place hierarchical label {} · R rotate · X/Y mirror · Esc to cancel", label.name))
                         }
                         Tool::Hierarchy { .. } => dim("Hierarchical sheet or label · Esc to cancel"),
-                        Tool::PlaceSymbol { definition, .. } => dim(format!("Place {} · R rotate · Esc to cancel", definition.name)),
+                        Tool::PlaceSymbol { definition, unit, component, .. } => {
+                            let owner = component.as_ref().and_then(|id| self.session.project()?.components().find(|part| part.id() == *id));
+                            let name = owner.map_or_else(|| definition.name.clone(), |part| format!("{} {}", part.reference(), unit.to_uppercase()));
+                            dim(format!("Place {name} · R rotate · Esc to cancel"))
+                        }
                         Tool::Move { disconnect: true, .. } => dim("Disconnect and move symbol · R rotate · Esc cancel"),
                         Tool::Move { pickup: true, .. } => dim("Grab symbol · R rotate · Click or Enter to place · Esc cancel"),
                         Tool::Move { .. } => dim("Move symbol · R rotate · Esc cancel"),
@@ -3119,10 +3152,10 @@ impl PcbApp {
     /// D opens a component's saved datasheet
     /// through the host without publishing an engineering edit.
     fn canvas(&mut self, ui: &mut Ui) {
-        let snapshot = self.views.active.snapshot(&self.session);
-        let sources = snapshot.as_deref().map(|project| self.views.active.source_labels(project)).unwrap_or_default();
+        let mut snapshot = self.views.active.snapshot(&self.session);
+        let mut sources = snapshot.as_deref().map(|project| self.views.active.source_labels(project)).unwrap_or_default();
         let label = if self.views.is_split() { format!("Schematic canvas {}", self.views.active.id().0 + 1) } else { "Schematic canvas".to_owned() };
-        let source = self.views.active.input(&self.session);
+        let mut source = self.views.active.input(&self.session);
         // Web wheel events reach the canvas before it gains keyboard focus. Native windows
         // still require OS focus so an inactive host cannot act on canvas input.
         let navigation_enabled = ui.is_enabled()
@@ -3139,13 +3172,28 @@ impl PcbApp {
         if !input_enabled && matches!(self.views.active.schematic.tool, Some(Tool::BoxSelect { .. })) {
             self.views.active.schematic.tool = None;
         }
+        // With a pickup key in the same frame, the arrow waits for the pickup and shifts that.
+        let picking_up = self.schematic_pickup_pending(ui);
+        let mut canvas_rect = egui::Rect::NOTHING;
         let click = ui
             .push_id(self.views.active.widget_id(), |ui| {
                 shell::canvas(ui, |ui| {
+                    canvas_rect = ui.available_rect_before_wrap();
                     if snapshot.as_deref().is_some()
                         && let Some(point) = pointer_on_canvas(ui, &self.views.active.camera)
                     {
                         self.pointer_next = Some(point);
+                    }
+                    // Arrow travel reaches a move in progress before the canvas reads its tool.
+                    // An idle nudge edits the project, so this frame draws and reads the result.
+                    let revision = self.session.revision();
+                    if !picking_up {
+                        self.schematic_nudge(ui, canvas_rect, input_enabled);
+                    }
+                    if self.session.revision() != revision {
+                        snapshot = self.views.active.snapshot(&self.session);
+                        sources = snapshot.as_deref().map(|project| self.views.active.source_labels(project)).unwrap_or_default();
+                        source = self.views.active.input(&self.session);
                     }
                     // The view sync after the shortcuts resets the draft unless a wire is being
                     // drawn, so the placing Enter joins it here.
@@ -3305,6 +3353,9 @@ impl PcbApp {
                             }
                         }
                     }
+                    if picking_up && self.views.active.schematic.tool.is_some() {
+                        self.schematic_nudge(ui, canvas_rect, input_enabled);
+                    }
                     if let Some(project) = snapshot.as_deref() {
                         if self.schematic_clipboard_canvas(ui, project, &label, input_enabled) {
                             return None;
@@ -3397,6 +3448,11 @@ impl PcbApp {
             }
             // Selection can change after the other pane was painted, without a document edit.
             self.repaint_editors(ui.ctx());
+            // The canvas itself picks up for G and for M over a label or sheet; arrows the
+            // preview above did not take shift that pickup.
+            if picking_up && self.views.active.schematic.tool.is_some() {
+                self.schematic_nudge(ui, canvas_rect, input_enabled);
+            }
         }
     }
 
@@ -3468,14 +3524,19 @@ impl PcbApp {
             }
             (Some(Tool::NetLabel { .. }), Click::NetLabelCommit(label)) => self.commit_net_label(source, label),
             (Some(Tool::NetLabel { .. }), Click::NetLabelCancel) => self.views.active.schematic.tool = None,
-            (Some(Tool::NetLabel { mut label, revision, drag, .. }), Click::NetLabelRotate(rotation, turn)) => {
+            (Some(Tool::NetLabel { mut label, revision, drag, nudge, .. }), Click::NetLabelRotate(rotation, turn)) => {
                 label.rotation = turn.degrees(rotation);
-                self.views.active.schematic.tool = Some(Tool::NetLabel { label, revision, drag, orient_to_pin: false });
+                self.views.active.schematic.tool = Some(Tool::NetLabel { label, revision, drag, orient_to_pin: false, nudge });
             }
             (None, Click::NetLabelDrag(label, offset)) => {
                 self.select(Selection::one_net_label(label.id));
-                self.views.active.schematic.tool =
-                    Some(Tool::NetLabel { label, revision: source.revision, drag: Some(offset), orient_to_pin: false });
+                self.views.active.schematic.tool = Some(Tool::NetLabel {
+                    label,
+                    revision: source.revision,
+                    drag: Some(offset),
+                    orient_to_pin: false,
+                    nudge: crate::schematic_canvas::NO_NUDGE,
+                });
             }
             (None, Click::NetLabelAction(label, action)) => self.net_label_action(source, label, action),
             (Some(Tool::Text { .. }), Click::TextCommit(text)) => self.commit_text(source, text),
@@ -3536,9 +3597,9 @@ impl PcbApp {
                 }
             }
             (Some(Tool::Hierarchy { kind, id, new_label, .. }), Click::HierarchyPlace(at)) => self.hierarchy_place(source, kind, id, new_label, at),
-            (Some(Tool::Hierarchy { kind, id, offset, revision, held, new_label: Some(mut label) }), Click::HierarchyFacing(facing)) => {
+            (Some(Tool::Hierarchy { kind, id, offset, revision, held, new_label: Some(mut label), nudge }), Click::HierarchyFacing(facing)) => {
                 label.orientation = facing;
-                self.views.active.schematic.tool = Some(Tool::Hierarchy { kind, id, offset, revision, held, new_label: Some(label) });
+                self.views.active.schematic.tool = Some(Tool::Hierarchy { kind, id, offset, revision, held, new_label: Some(label), nudge });
             }
             (Some(Tool::Hierarchy { .. }), Click::HierarchyCancel) => self.views.active.schematic.tool = None,
             (None, Click::HierarchyLabelDrag(id, offset)) => {
@@ -3551,27 +3612,25 @@ impl PcbApp {
                     revision: source.revision,
                     held: true,
                     new_label: None,
+                    nudge: crate::schematic_canvas::NO_NUDGE,
                 });
             }
             (None, Click::HierarchyAction(kind, id, action)) => self.hierarchy_action(source, kind, id, action),
             (None, Click::HierarchyClipboard(kind, id, action, ctx)) => self.hierarchy_clipboard_action(&ctx, kind, id, action),
-            (Some(Tool::PlaceSymbol { definition, unit, component, part, value, revision, turns }), Click::Place(point)) => {
+            (Some(Tool::PlaceSymbol { definition, unit, component, all_units, part, value, revision, turns }), Click::Place(point)) => {
                 self.views.active.schematic.tool = None;
                 let mut params =
                     json!({"x_nm": point.x_nm, "y_nm": point.y_nm, "expected_revision": revision, "rotation": u16::from(turns) * 90, "unit":unit});
-                if let Some(component) = component {
+                let placement = parts_browser::Placement { definition, value, part };
+                if let Some(component) = &component {
                     params["component"] = json!(component);
                     self.run(pcbcraft_engine::PLACE_UNIT, &params);
                 } else {
-                    params["value"] = json!(value);
-                    self.place_native_template(
-                        &parts_browser::Placement { definition: definition.clone(), value: value.clone(), part: part.clone() },
-                        params,
-                    );
-                    if self.parts.repeats() && self.message.is_none() && self.session.revision() > revision {
-                        self.views.active.schematic.tool =
-                            Some(Tool::PlaceSymbol { definition, unit, component: None, part, value, revision: self.session.revision(), turns });
-                    }
+                    params["value"] = json!(placement.value);
+                    self.place_native_template(&placement, params);
+                }
+                if all_units {
+                    self.continue_placement(placement, component, turns, revision);
                 }
             }
             (Some(Tool::Wire { revision, start: None }), Click::WirePoint(anchor, _)) => {
@@ -3606,8 +3665,15 @@ impl PcbApp {
             }
             (None | Some(Tool::Wire { start: None, .. }), Click::Grab(symbol, offset, pickup)) => {
                 self.select(Selection::one_symbol(symbol.id()));
-                self.views.active.schematic.tool =
-                    Some(Tool::Move { symbol, turns: 0, offset, revision: self.session.revision(), disconnect: false, pickup });
+                self.views.active.schematic.tool = Some(Tool::Move {
+                    symbol,
+                    turns: 0,
+                    offset,
+                    revision: self.session.revision(),
+                    disconnect: false,
+                    pickup,
+                    nudge: crate::schematic_canvas::NO_NUDGE,
+                });
             }
             (None, Click::StartBox(drag)) => {
                 self.views.active.schematic.tool = Some(Tool::BoxSelect { drag, revision: self.session.revision() });
@@ -3671,9 +3737,7 @@ impl PcbApp {
                     &placement,
                     json!({"x_nm": point.x_nm, "y_nm": point.y_nm, "expected_revision": revision, "value":placement.value}),
                 );
-                if self.parts.repeats() && self.message.is_none() && self.session.revision() > revision {
-                    self.begin_template(placement);
-                }
+                self.continue_placement(placement, None, 0, revision);
             }
 
             (None, Click::WireEdit(action, leg)) => self.edit_wire(action, &leg),

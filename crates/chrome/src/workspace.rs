@@ -1505,6 +1505,19 @@ pub fn info_strip(ui: &mut egui::Ui, icon: ToolIcon, text: &str) -> egui::Respon
         .response
 }
 
+/// The height [`canvas_heading`] centres on: the Browser header's, which sits at the edge gap of the
+/// current Panel style.
+fn canvas_heading_center(ctx: &egui::Context, canvas: Rect) -> f32 {
+    let inset = if PanelStyle::compact(ctx) { f32::from(COMPACT_MARGIN.top) } else { FLOATING_MARGIN };
+    canvas.top() + edge_gap(ctx) + FLOATING_HEADER / 2.0 + inset
+}
+
+/// The lower edge of the band at the top of `canvas` that [`canvas_heading`] draws in. Other canvas
+/// labels stay below it.
+pub fn canvas_heading_bottom(ctx: &egui::Context, canvas: Rect) -> f32 {
+    canvas_heading_center(ctx, canvas) + FLOATING_HEADER / 2.0
+}
+
 /// Keep document labels clear of edge panels, using the displayed workspace's canvas ink.
 /// With `backing`, each text gets a rounded patch of that colour first, so grid marks and
 /// drawing beneath never run through it; pass the canvas fill the ink was chosen for.
@@ -1522,9 +1535,7 @@ pub fn canvas_heading(
     backing: Option<Color32>,
 ) {
     let t = Tokens::get();
-    // Centre on the Browser header, which sits at the edge gap of the current Panel style.
-    let inset = if PanelStyle::compact(p.ctx()) { f32::from(COMPACT_MARGIN.top) } else { FLOATING_MARGIN };
-    let y = canvas.top() + edge_gap(p.ctx()) + FLOATING_HEADER / 2.0 + inset;
+    let y = canvas_heading_center(p.ctx(), canvas);
     let left = if left_panel.y_range().contains(y) { left_panel.right() + FLOATING_GAP } else { canvas.left() + FLOATING_GAP };
     let right = if right_panel.y_range().contains(y) { right_panel.left() - FLOATING_GAP } else { canvas.right() - FLOATING_GAP };
     let count_galley = p.layout_no_wrap(count.to_owned(), FontId::proportional(t.font_body), ink[1]);

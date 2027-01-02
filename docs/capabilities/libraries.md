@@ -8,6 +8,8 @@
   global-terminal roles and editable instance defaults.
 - 30 Basic components symbols, 11 Power symbols and two independent Simulation source symbols.
 - 22 original SMD and plated-header footprint definitions.
+- 15 complete generic parts with original STEP bodies: 0402 to 1206 chip resistors and capacitors,
+  an 0402 LED and six 2.54 mm pin headers.
 - Saved built-in library switches and configurable typed placement filters.
 - Native generic part/package/MPN selection, typed exact/min/max/range/one-of requirements with
   canonical units and compatibility findings, and complete pinned dependencies survive offline
@@ -265,8 +267,9 @@ footprint draft from the same inputs (pads, fabrication outline, courtyard and
 silkscreen with a pin 1 mark) and returns it unsaved for `library.prepare_publication`;
 see [the footprint library guide](../libraries/footprint-library.md#footprints-generated-from-a-land-pattern).
 Instead of typed dimensions it takes a built-in preset for 0402, 0603, 0805 and 1206 chip
-resistors and capacitors; read-only `library.land_pattern_presets` lists them with their
-[data sheet sources](../libraries/footprint-library.md#chip-package-presets).
+resistors and capacitors, SOIC-8, -14 and -16, TSSOP-14, -16 and -20, SOT-23-6 and
+TSOP-6; read-only `library.land_pattern_presets` lists them with their
+[data sheet sources](../libraries/footprint-library.md#package-presets).
 Symbol **Library → Remap pins…** and live `app.library_pin_remap` preview explicit
 pin renumbering with separate draft names and pinned-before-number names/nets/native
 package-pad evidence before an effective

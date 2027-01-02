@@ -37,7 +37,12 @@ Wire legs referencing the same electrical endpoint, such as a junction or symbol
 terminal, also connect without a named contact; a geometric crossing alone creates
 no connection.
 Connected movement of a local or global label retains touching wires, with fixed
-pins connected by a wire leg. Local names join only within their sheet, including hierarchical
+pins connected by a wire leg. A part that is grabbed takes along each local,
+global or hierarchical label that touches only its pins. A label that something else
+holds, such as another pin or a wire that does not move along, stays and is joined to the
+moved pin by a wire leg, and so is any label on a part that is rotated or mirrored; the
+leg goes away when the pin returns to the label. **M** leaves the labels behind.
+Local names join only within their sheet, including hierarchical
 interfaces. Global labels and definition-declared power terminals join matching
 global names across sheets. Names are case-sensitive, so GND and gnd are distinct.
 A local label joins that connection when a matching global name exists on its sheet.
@@ -206,8 +211,10 @@ electrical rules check report what does not fit:
 | `bus_entry_several_buses` | error | The entry's bus end touches buses that are not joined. |
 | `bus_entry_several_nets` | error | The entry's wire end touches several nets, such as two wires crossing without a junction. |
 
-Labels that list the same members in another order agree. Open bus ends and
-open entry ends show the dangling-end mark.
+Labels that list the same members in another order agree. When conflicting
+labels are ranges of the same bus name with different widths, such as `D[0..7]`
+and `D[0..15]`, the `bus_label_conflict` finding names both labels and their
+widths. Open bus ends and open entry ends show the dangling-end mark.
 
 `schematic.draw_bus` takes `points`; `schematic.set_bus` replaces a bus's points
 and `schematic.delete_bus` removes it. `schematic.place_bus_entry` takes the bus

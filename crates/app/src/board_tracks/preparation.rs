@@ -294,6 +294,10 @@ impl Preparation {
         let corner = |corner: &Value| Some((usize::try_from(corner["vertex"].as_u64()?).ok()?, corner["radius_nm"].as_i64()?));
         report.get("reduced_corners")?.as_array()?.iter().map(corner).collect()
     }
+    /// The rounded joints of the latest route, once it is validated.
+    pub(super) fn joint_preview(&self) -> Option<pcbcraft_engine::board::track::preparation::JointPreview> {
+        self.ready.as_ref().filter(|ready| self.wanted.as_ref().is_some_and(|w| w.key == ready.key)).and_then(|ready| ready.edit.joint_preview())
+    }
     /// A retained canvas path can differ from the geometry the current worker validated.
     pub(super) fn ready_route_points_match(&self, points: &[Point], radius: Option<i64>) -> bool {
         self.ready

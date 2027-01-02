@@ -323,7 +323,7 @@ impl Selection {
             }
             next.validate_hierarchy().map_err(CommandError::InvalidParams)?;
         }
-        self.place_sheet_pins(project, &mut next, map, repose.verb())?;
+        self.place_sheet_pins(project, &mut next, |block, from| Ok(project.sheet_pin_target(block, map(from)?)), repose.verb())?;
         self.map_buses(&mut next, map, |direction| repose.bus(direction))?;
         let junctions = self.route_junctions(&base);
         for (id, point) in Arc::make_mut(&mut next.sheet_mut().junctions) {
@@ -347,6 +347,7 @@ impl Selection {
         // Unselected wires that follow the transformed pins keep the fixed labels they passed.
         let next = next.kept_anchor_routes_except(project, &self.wires)?;
         self.check_selected_label_contacts(project, &next, repose.verb())?;
+        let next = next.kept_label_contacts(project, revision, false)?;
         let next = next.healed(&base, revision, crate::wire::Healing { auto_heal: false, landing })?;
         // `base` already has the transformed symbols, so their pins land against the original sheet.
         let transformed = poses.iter().filter_map(|&(index, ..)| project.symbols().get(index)).map(|symbol| symbol.ordinal).collect();

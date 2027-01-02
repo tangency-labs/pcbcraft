@@ -2839,7 +2839,7 @@ fn standalone_rule_modal_stays_in_its_detached_source_host() {
     assert_eq!(h.state().rule_dialog_host(), Some(HostId(1)));
     child_rect(&peer, "New class");
     assert!(h.query_by_label("New class").is_none());
-    let at = child_rect(&peer, "Cancel").center();
+    let at = child_rect(&peer, "Close").center();
     child_click_at(&mut h, &peer, at);
     assert!(matches!(h.state().dialog, Dialog::None));
     assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
