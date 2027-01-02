@@ -222,6 +222,71 @@ fn conflicting_labels_are_reported_once() {
     assert_eq!(report.total_findings, 1);
     assert_eq!(report.findings[0].rule, "bus_label_conflict");
     assert_eq!(report.findings[0].names, [label, other.object_id()]);
+    assert_eq!(report.findings[0].message, None);
+}
+
+/// Joining a bus labeled D[0..7] to one labeled D[0..15] reports one bus_label_conflict error
+/// whose message names both labels and their widths; matching D[0..7] labels on the same bus
+/// report none, and non-width conflicts keep no width-mismatch message.
+#[test]
+fn bus_width_conflict_names_both_labels_and_widths() {
+    let mut s = session();
+    apply(&mut s, DRAW, json!({"points":[point(0, 0), point(20 * G, 0)]}));
+    apply(&mut s, DRAW, json!({"points":[point(20 * G, 0), point(40 * G, 0)]}));
+    apply(&mut s, net_labels::ADD, json!({"name":"D[0..7]","style":"bus","x_nm":0,"y_nm":0}));
+    let narrow = s.project().unwrap().net_labels().last().unwrap().clone();
+    apply(&mut s, net_labels::ADD, json!({"name":"D[0..15]","style":"bus","x_nm":40 * G,"y_nm":0}));
+    let wide = s.project().unwrap().net_labels().last().unwrap().clone();
+
+    let report = s.project().unwrap().check_buses(&mut Default::default());
+    assert_eq!(report.total_findings, 1);
+    assert_eq!(report.total_errors, 1);
+    let finding = &report.findings[0];
+    assert_eq!((finding.rule, finding.severity), ("bus_label_conflict", "error"));
+    assert_eq!(finding.names, [narrow.object_id(), wide.object_id()]);
+    assert_eq!(finding.message.as_deref(), Some("Bus labels D[0..7] (8 members) and D[0..15] (16 members) have different widths"));
+
+    let erc = erc::run(s.project().unwrap(), s.revision());
+    assert_eq!(
+        erc.bus().unwrap().findings[0].message.as_deref(),
+        Some("Bus labels D[0..7] (8 members) and D[0..15] (16 members) have different widths")
+    );
+    let ran = s.execute(erc::RUN, &json!({})).unwrap();
+    assert_eq!(
+        ran["erc_report"]["rules"][1]["result"]["bus_check"]["findings"][0]["message"],
+        "Bus labels D[0..7] (8 members) and D[0..15] (16 members) have different widths"
+    );
+
+    // Same bus name with equal width but disjoint members keeps the generic label-conflict form.
+    apply(&mut s, net_labels::SET, json!({"id":wide.object_id(),"name":"D[8..15]","style":"bus","x_nm":40 * G,"y_nm":0}));
+    let disjoint = s.project().unwrap().check_buses(&mut Default::default());
+    assert_eq!(disjoint.total_findings, 1);
+    assert_eq!(disjoint.findings[0].rule, "bus_label_conflict");
+    assert_eq!(disjoint.findings[0].message, None);
+    let ran_disjoint = s.execute(erc::RUN, &json!({})).unwrap();
+    assert!(ran_disjoint["erc_report"]["rules"][1]["result"]["bus_check"]["findings"][0].get("message").is_none());
+
+    // A reversed duplicate of D[0..7] alongside D[0..15] still describes the 8-vs-16 width mismatch,
+    // while a third distinct width falls back to the generic label-conflict finding.
+    apply(&mut s, net_labels::SET, json!({"id":wide.object_id(),"name":"D[0..15]","style":"bus","x_nm":40 * G,"y_nm":0}));
+    apply(&mut s, net_labels::ADD, json!({"name":"D[7..0]","style":"bus","x_nm":20 * G,"y_nm":0}));
+    let third = s.project().unwrap().net_labels().last().unwrap().clone();
+    assert_eq!(
+        s.project().unwrap().check_buses(&mut Default::default()).findings[0].message.as_deref(),
+        Some("Bus labels D[0..7] (8 members) and D[0..15] (16 members) have different widths")
+    );
+    apply(&mut s, net_labels::SET, json!({"id":third.object_id(),"name":"D[0..3]","style":"bus","x_nm":20 * G,"y_nm":0}));
+    assert_eq!(s.project().unwrap().check_buses(&mut Default::default()).findings[0].message, None);
+    apply(&mut s, net_labels::DELETE, json!({"id":third.object_id()}));
+
+    // Two D[0..7] labels on the same joined bus agree and produce no finding.
+    apply(&mut s, net_labels::SET, json!({"id":wide.object_id(),"name":"D[0..7]","style":"bus","x_nm":40 * G,"y_nm":0}));
+    assert_eq!(inspect(&mut s)["groups"][0]["status"], "named");
+    let matching = s.project().unwrap().check_buses(&mut Default::default());
+    assert_eq!(matching.total_findings, 0);
+    assert!(matching.findings.is_empty());
+    let ran_matching = s.execute(erc::RUN, &json!({})).unwrap();
+    assert_eq!(ran_matching["erc_report"]["rules"][1]["total_findings"], 0);
 }
 
 /// Without a label the bus carries no members: one warning at the bus, none per entry.

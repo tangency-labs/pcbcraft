@@ -164,7 +164,8 @@ the same `VCC` net name, which can be changed before placement.
    preview and **Esc** cancels it. **Repeat placement** keeps placing copies with
    the same rotation and is enabled by default for new settings. Toggle it in the
    expanded catalog's bottom action bar or the active tool's right-click menu,
-   then press **Esc** to stop.
+   then press **Esc** to stop. A part with several units places the next unit with
+   each click.
    Double-clicking a result or pressing **Enter**
    also starts placement; dragging a result onto the canvas places it directly.
    Overlapping drawings show an amber count badge with references on hover.

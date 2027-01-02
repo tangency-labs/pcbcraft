@@ -549,3 +549,24 @@ fn a_corner_cut_does_not_go_with_round_bumps() {
     let params = json!({"track":middle,"corners":"round","chamfer_nm":50_000,"add_length_nm":3_000_000,"amplitude_max_nm":3_000_000,"side":away});
     assert!(tune(&mut s, params).unwrap_err().contains("chamfer_nm goes with corners chamfer"));
 }
+
+/// A pair's reason comes from the side without a length, not from a note about the measured one;
+/// with both sides measured, as for a pair that needs review, the pair's own first reason is given.
+#[test]
+fn a_missing_pair_length_is_explained_by_its_unmeasured_side() {
+    use crate::{
+        board::{matching_groups::report::pair_length, route_length::MemberLength},
+        nets::{Pair, PairState},
+    };
+    let side = |status: &'static str, reason: &str| MemberLength::missing(None, status, vec![reason.to_owned()], Vec::new());
+    let mut pair =
+        Pair { id: Uuid::from_u128(1), positive: Uuid::from_u128(2), negative: Uuid::from_u128(3), name: "D".into(), state: PairState::Active {} };
+    let note = || side("measured", "a via barrel has no known height");
+    let open = || side("not_connected", "no routed copper joins the two pads");
+    for length in [pair_length(&pair, note(), open()), pair_length(&pair, open(), note())] {
+        assert_eq!(missing_reason(&length), Some("no routed copper joins the two pads"), "{:?}", length.reasons);
+    }
+    pair.state = PairState::NeedsReview { reason: "renamed".into() };
+    assert_eq!(missing_reason(&pair_length(&pair, note(), note())), Some("the pair needs review: renamed"));
+    assert_eq!(missing_reason(&open()), Some("no routed copper joins the two pads"));
+}

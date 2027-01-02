@@ -35,6 +35,9 @@ pub(super) struct Edit {
     x: String,
     y: String,
     units: pcbcraft_chrome::units::Unit,
+    /// The net's class names, read once per draft because that builds the net graph. The outer
+    /// `None` is not read yet; the inner one is a label without a supported net.
+    classes: Option<Option<Vec<String>>>,
 }
 
 impl Edit {
@@ -48,7 +51,7 @@ impl Edit {
         let x = pcbcraft_chrome::units::edit_label(label.at.x_nm, units);
         let y = pcbcraft_chrome::units::edit_label(label.at.y_nm, units);
         let orient_to_pin = label.id == 0;
-        Self { source, sheet, label, orient_to_pin, error: None, focused: false, x, y, units }
+        Self { source, sheet, label, orient_to_pin, error: None, focused: false, x, y, units, classes: None }
     }
 
     /// Parse both axes and text together so invalid appearance cannot partially rename a net.
@@ -489,7 +492,13 @@ impl PcbApp {
                 self.dialog = Dialog::NetLabel(Box::new(edit));
             }
             Action::Move => {
-                self.views.active.schematic.tool = Some(Tool::NetLabel { label, revision: source.revision, drag: None, orient_to_pin: false });
+                self.views.active.schematic.tool = Some(Tool::NetLabel {
+                    label,
+                    revision: source.revision,
+                    drag: None,
+                    orient_to_pin: false,
+                    nudge: crate::schematic_canvas::NO_NUDGE,
+                });
             }
             Action::Rotate(turn) => {
                 label.rotation = turn.degrees(label.rotation);
@@ -519,7 +528,13 @@ impl PcbApp {
         self.run(if label.id == 0 { engine::ADD } else { engine::SET }, &params);
         self.views.active.schematic.tool = None;
         if repeat && self.message.is_none() && self.session.revision() > source.revision {
-            self.views.active.schematic.tool = Some(Tool::NetLabel { label: next, revision: self.session.revision(), drag: None, orient_to_pin });
+            self.views.active.schematic.tool = Some(Tool::NetLabel {
+                label: next,
+                revision: self.session.revision(),
+                drag: None,
+                orient_to_pin,
+                nudge: crate::schematic_canvas::NO_NUDGE,
+            });
         }
     }
     /// Place starts a new marker preview; Apply commits an existing marker edit once.
@@ -573,8 +588,13 @@ impl PcbApp {
                     edit.error = engine::bus::members(&label.name).err().map(|reason| format!("Enter a bus name such as D[0..7]: {reason}."));
                 }
                 Ok(label) if label.id == 0 => {
-                    self.views.active.schematic.tool =
-                        Some(Tool::NetLabel { label, revision: edit.source.revision, drag: None, orient_to_pin: edit.orient_to_pin });
+                    self.views.active.schematic.tool = Some(Tool::NetLabel {
+                        label,
+                        revision: edit.source.revision,
+                        drag: None,
+                        orient_to_pin: edit.orient_to_pin,
+                        nudge: crate::schematic_canvas::NO_NUDGE,
+                    });
                     return;
                 }
                 Ok(label) => match self.apply_label_edit(&edit, label) {
@@ -639,7 +659,7 @@ impl PcbApp {
                     let response = pcbcraft_chrome::controls::button(ui, "Reset changes");
                     pcbcraft_chrome::automation::publish(ui, &response, format!("{scope}:reset"));
                     if response.clicked() {
-                        edit = current.clone();
+                        edit = Edit { classes: edit.classes.take(), ..current.clone() };
                     }
                 }
                 let response = pcbcraft_chrome::controls::button(ui, "More properties ↗");
@@ -650,6 +670,13 @@ impl PcbApp {
                         ui.add_enabled_ui(edit.read().as_ref() == Ok(&current.label), |ui| pcbcraft_chrome::controls::button(ui, "Net rules…")).inner;
                     pcbcraft_chrome::automation::publish(ui, &response, format!("{scope}:net_rules"));
                     net_rules = response.clicked();
+                    let classes = edit.classes.get_or_insert_with(|| {
+                        let endpoint = WireEndpoint::NetLabel(id);
+                        crate::net_appearance::endpoint_class_names(self.session.project()?, edit.sheet, endpoint)
+                    });
+                    if let Some(names) = classes {
+                        crate::net_appearance::class_row(ui, names);
+                    }
                 }
             },
         );

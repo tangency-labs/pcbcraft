@@ -1,5 +1,6 @@
 """Check upstream and fork runner choices across release and CI workflows."""
 import ast
+from itertools import product
 import re
 import unittest
 
@@ -9,6 +10,10 @@ from test_pages_gate import jobs, WORKFLOW, WEB_BUILD
 def runner(block, ref, variables, stage_pages=False, repository="tangency-labs/pcbcraft", matrix=None, event="push", linux_runner=""):
     """Evaluate the workflow's literal or bounded branch/variable runner expression."""
     value = re.search(r"^    runs-on: (.+)$", block, re.MULTILINE)[1]
+    return evaluate(value, ref, variables, stage_pages, repository, matrix, event, linux_runner)
+
+
+def evaluate(value, ref, variables, stage_pages, repository, matrix, event, linux_runner):
     if not value.startswith("${{"):
         return value
     expression = value[3:-2].strip().replace("github.ref", repr(ref)).replace("inputs.stage-pages", repr(stage_pages))
@@ -28,6 +33,40 @@ def runner(block, ref, variables, stage_pages=False, repository="tangency-labs/p
 
 class ReleaseRunnerTests(unittest.TestCase):
     """Exercise actual runner expressions with release, main and pull-request contexts."""
+
+    def test_only_shared_host_jobs_queue_together(self):
+        local = dict(CI_RUNNER_LINUX_NATIVE="pcbcraft-linux", CI_RUNNER_MACOS="pcbcraft-mac",
+                     CI_RUNNER_MACOS_RELEASE="pcbcraft-mac")
+        contexts = product(("travle1/pcbcraft", "tangency-labs/pcbcraft"), (True, False),
+                           ("push", "workflow_dispatch", "pull_request"), ("main", "release", "topic"))
+        for repo, configured, event, branch in contexts:
+            hosted = set()
+            for filename, job, platforms in (
+                ("ci.yml", "linux-tests", [""]),
+                ("ci.yml", "macos-tests", [""]),
+                ("release.yml", "tests", ["linux", "macos", "windows"]),
+                ("desktop-preview.yml", "package", ["linux-x86_64", "macos-universal", "windows-x64"]),
+            ):
+                block = jobs(WORKFLOW.with_name(filename))[job]
+                self.assertIn("      queue: max", block)
+                group = re.search(r"^      group: (.+)$", block, re.MULTILINE)[1]
+                # Expand the hosted job key without allowing function calls in the evaluator.
+                fallback = re.search(r"format\('([^']+)', github.run_id(, matrix.platform)?\)", group)
+                for platform in platforms:
+                    with self.subTest(repo=repo, event=event, job=job, platform=platform,
+                                      branch=branch, configured=configured):
+                        matrix = dict(platform=platform, runner="upstream", hosted="hosted")
+                        args = ("refs/heads/" + branch, local if configured else {}, False, repo, matrix,
+                                event, "pcbcraft-linux-packages" if configured else "")
+                        key = fallback[1].format(123, platform if fallback[2] else "")
+                        actual = evaluate(group.replace(fallback[0], repr(key)), *args)
+                        label = runner(block, *args)
+                        if repo == "travle1/pcbcraft" and label.startswith("pcbcraft-"):
+                            self.assertEqual(actual, "pcbcraft-local-native")
+                        else:
+                            self.assertNotEqual(actual, "pcbcraft-local-native")
+                            self.assertNotIn(actual, hosted)
+                            hosted.add(actual)
 
     def test_release_uses_blacksmith_except_native_desktop_smoke(self):
         for workflow in (WORKFLOW, WEB_BUILD, WORKFLOW.with_name("release.yml"), WORKFLOW.with_name("pages-release.yml")):
@@ -133,6 +172,21 @@ class ReleaseRunnerTests(unittest.TestCase):
             self.assertIn("CARGO_TARGET_DIR=$HOME/pcbcraft-target", block)
         self.assertIn("ubuntu:22.04", package)
         self.assertNotIn('"target/release/$program"', package)
+
+    def test_linux_package_runner_builds_one_crate_at_a_time(self):
+        package = jobs(WORKFLOW.with_name("desktop-preview.yml"))["package"]
+        setup = package.split("- name: Prepare persistent Linux package directory", 1)[1].split("\n      - ", 1)[0]
+        self.assertIn("if: runner.environment == 'self-hosted' && runner.name == 'pcbcraft-linux-packages'", setup)
+        self.assertIn('echo "CARGO_BUILD_JOBS=1" >> "$GITHUB_ENV"', setup)
+        self.assertEqual(package.count("CARGO_BUILD_JOBS="), 1)
+
+    def test_only_self_hosted_mac_packages_tune_artifact_uploads(self):
+        package = jobs(WORKFLOW.with_name("desktop-preview.yml"))["package"]
+        setup = package.split("- name: Prepare persistent Mac build directory", 1)[1].split("\n      - ", 1)[0]
+        self.assertIn("if: runner.os == 'macOS' && runner.environment == 'self-hosted'", setup)
+        self.assertIn('echo "ACTIONS_ARTIFACT_UPLOAD_CONCURRENCY=1" >> "$GITHUB_ENV"', setup)
+        self.assertIn('echo "ACTIONS_ARTIFACT_UPLOAD_TIMEOUT_MS=2100000" >> "$GITHUB_ENV"', setup)
+        self.assertNotIn("ACTIONS_ARTIFACT_UPLOAD_", package.replace(setup, ""))
 
     def test_mac_parallelism_controls(self):
         ci = jobs(WORKFLOW)["macos-tests"]

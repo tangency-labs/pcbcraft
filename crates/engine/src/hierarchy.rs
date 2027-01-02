@@ -283,14 +283,34 @@ impl Project {
     /// is long enough to hold a grid point between its corners. A point more than `i64::MAX` nm
     /// from every candidate can saturate their squared distances, and then gets the first edge's.
     pub fn sheet_pin_target(&self, block: &SheetSymbol, point: Point) -> Option<Point> {
+        self.outline_target(block, point, Point { x_nm: 0, y_nm: 0 })
+    }
+
+    /// Where a sheet pin of `block` at `from` goes when its group is translated to `to`. As
+    /// [`Self::sheet_pin_target`], except that the edge the pin is on and the one opposite it
+    /// count whole grid steps from `from`: a pin off the grid, as on a sheet moved by a finer
+    /// snap, slides by whole steps and stays where it is when moved straight away from its edge.
+    pub(crate) fn shifted_sheet_pin_target(&self, block: &SheetSymbol, from: Point, to: Point) -> Option<Point> {
+        let side = from.x_nm == block.at.x_nm || from.x_nm == block.at.x_nm.saturating_add(self.sheet_symbol_size(block).x_nm);
+        let phase = if side { Point { x_nm: 0, y_nm: from.y_nm } } else { Point { x_nm: from.x_nm, y_nm: 0 } };
+        self.outline_target(block, to, phase)
+    }
+
+    /// The point strictly inside one edge of `block`'s outline nearest to `point`, among those a
+    /// whole number of grid steps from `phase` along their edge. `None` and ties are as in
+    /// [`Self::sheet_pin_target`].
+    fn outline_target(&self, block: &SheetSymbol, point: Point, phase: Point) -> Option<Point> {
         const G: i64 = schematic::GRID_NM;
         let size = self.sheet_symbol_size(block);
         let (left, top) = (block.at.x_nm, block.at.y_nm);
         let (right, bottom) = (left.saturating_add(size.x_nm), top.saturating_add(size.y_nm));
-        // The grid point nearest `value` between the first one after `start` and the last one before `end`.
-        let along = |value: i64, start: i64, end: i64| {
+        // The grid point nearest `value` between the first one after `start` and the last one
+        // before `end`, on a grid through `phase`.
+        let along = |value: i64, start: i64, end: i64, phase: i64| {
+            let offset = phase.rem_euclid(G);
+            let (value, start, end) = (value.saturating_sub(offset), start.saturating_sub(offset), end.saturating_sub(offset));
             let (first, last) = (start.div_euclid(G) * G + G, (end - 1).div_euclid(G) * G);
-            (first <= last).then(|| (value.clamp(first, last) + G / 2).div_euclid(G) * G)
+            (first <= last).then(|| (value.clamp(first, last) + G / 2).div_euclid(G) * G + offset)
         };
         let distance = |candidate: &Point| {
             let (dx, dy) = (i128::from(candidate.x_nm) - i128::from(point.x_nm), i128::from(candidate.y_nm) - i128::from(point.y_nm));
@@ -298,10 +318,10 @@ impl Project {
             dx.saturating_mul(dx).saturating_add(dy.saturating_mul(dy))
         };
         [
-            along(point.y_nm, top, bottom).map(|y_nm| Point { x_nm: left, y_nm }),
-            along(point.y_nm, top, bottom).map(|y_nm| Point { x_nm: right, y_nm }),
-            along(point.x_nm, left, right).map(|x_nm| Point { x_nm, y_nm: top }),
-            along(point.x_nm, left, right).map(|x_nm| Point { x_nm, y_nm: bottom }),
+            along(point.y_nm, top, bottom, phase.y_nm).map(|y_nm| Point { x_nm: left, y_nm }),
+            along(point.y_nm, top, bottom, phase.y_nm).map(|y_nm| Point { x_nm: right, y_nm }),
+            along(point.x_nm, left, right, phase.x_nm).map(|x_nm| Point { x_nm, y_nm: top }),
+            along(point.x_nm, left, right, phase.x_nm).map(|x_nm| Point { x_nm, y_nm: bottom }),
         ]
         .into_iter()
         .flatten()

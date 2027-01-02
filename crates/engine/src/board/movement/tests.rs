@@ -150,3 +150,36 @@ fn a_physical_short_refuses_the_entire_mixed_group() {
     assert!(edit(&mut s, MOVE_ITEMS, json!({"items":selection,"dx_nm":z.x_nm-a.x_nm,"dy_nm":z.y_nm-a.y_nm})).is_err());
     assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
 }
+
+/// Schematic arrow nudges share the burst: successive `schematic.move_items` steps of a symbol
+/// leave one undo entry that restores the original position, a fresh burst starts a new entry,
+/// and a command that is not a nudge is refused without applying it.
+#[test]
+fn schematic_nudge_burst_is_one_undo_step() {
+    let mut s = Session::default();
+    s.apply("project.new", &json!({"name":"Nudge"})).unwrap();
+    edit(&mut s, PLACE_RESISTOR, json!({"x_nm":0,"y_nm":0})).unwrap();
+    let project = s.project().unwrap();
+    let (symbol, start) = (project.symbols()[0].id(), project.symbols()[0].position);
+    let undo = s.undo.len();
+    let mut burst = None;
+    let step = |s: &mut Session, burst: &mut Option<NudgeBurst>, dx: i64| {
+        let params = json!({"items":{"symbols":[symbol],"wires":[]},"dx_nm":dx,"dy_nm":0,"expected_revision":s.revision()});
+        NudgeBurst::step(burst, s, crate::MOVE_ITEMS, &params)
+    };
+    for _ in 0..3 {
+        step(&mut s, &mut burst, 1_270_000).unwrap();
+    }
+    assert_eq!(s.project().unwrap().symbols()[0].position, Point { x_nm: start.x_nm + 3 * 1_270_000, y_nm: start.y_nm });
+    assert_eq!(s.undo.len(), undo + 1, "one held key is one undo step");
+    let revision = s.revision();
+    let refused = NudgeBurst::step(&mut burst, &mut s, crate::DELETE_ITEMS, &json!({"items":{"symbols":[symbol],"wires":[]}}));
+    assert!(refused.is_err());
+    assert_eq!(s.revision(), revision);
+    s.execute("edit.undo", &Value::Null).unwrap();
+    assert_eq!(s.project().unwrap().symbols()[0].position, start);
+    s.execute("edit.redo", &Value::Null).unwrap();
+    let mut fresh = None;
+    step(&mut s, &mut fresh, 1_270_000).unwrap();
+    assert_eq!(s.undo.len(), undo + 2, "a new press starts a new undo step");
+}

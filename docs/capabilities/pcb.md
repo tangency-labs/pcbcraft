@@ -621,7 +621,8 @@
 - **File → Export STEP…**, `pcbcraft-cli export-step` and headless MCP `pcb.export_step` write
   the [board assembly as STEP](../pcb/step-export.md): the board solid, each placed footprint's
   bound model named by reference designator and, optionally, the outer copper. Do-not-populate
-  parts can be left out; parts without a readable model are listed. A board without an outline
+  parts can be left out; parts without a readable model are listed. The CLI and headless MCP read
+  models from your own library folders with `--library`. A board without an outline
   is refused, and the same project gives the same bytes.
 
 ### Remaining scope
