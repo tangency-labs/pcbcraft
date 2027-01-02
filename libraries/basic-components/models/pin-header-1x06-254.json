@@ -1,0 +1,19 @@
+{
+  "format": "pcbcraft-model/1",
+  "library": "basic-components",
+  "id": "pin-header-1x06-254",
+  "revision": 1,
+  "name": "Pin header 1x06, 2.54 mm",
+  "license": "MIT OR Apache-2.0",
+  "source": {
+    "kind": "original",
+    "reference": "https://www.harwin.com/products/M20-9990345",
+    "locator": "scripts/generate-passive-models.py, M20 series, 0.64 mm square pins, 3.0 mm tail, 2.54 mm insulator, 8.64 mm above the board"
+  },
+  "redistribution": "allowed",
+  "geometry": {
+    "kind": "step",
+    "sha256": "482473eb00460ed3a212b4ef311b992f5dfea2f3a61feba4502a71dea303e88d",
+    "size_bytes": 26876
+  }
+}

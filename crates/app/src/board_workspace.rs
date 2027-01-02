@@ -564,6 +564,7 @@ impl PcbApp {
         let route_shortcut = self.keymap.display_or_empty(crate::keymap::BOARD_ROUTE);
         let pair_shortcut = self.keymap.display_or_empty(crate::keymap::BOARD_ROUTE_PAIR);
         let group_shortcut = self.keymap.display_or_empty(crate::keymap::BOARD_ROUTE_GROUP);
+        let tune_shortcut = self.keymap.display_or_empty(crate::keymap::BOARD_TUNE_LENGTH);
         let via_shortcut = self.keymap.display_or_empty(crate::keymap::BOARD_VIA);
         let tools = [
             RibbonTool {
@@ -636,7 +637,7 @@ impl PcbApp {
                 icon: ToolIcon::Tune,
                 label: "Tune length",
                 description: "Lengthen a straight track or differential pair with a meander",
-                shortcut: "",
+                shortcut: &tune_shortcut,
                 enabled: enabled && self.can_route() && !editing && !self.views.active.board.tracks.committing(),
                 active: self.views.active.board.tracks.tune.tool,
                 menu_check: None,

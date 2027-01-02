@@ -575,6 +575,8 @@ pub(super) struct SchematicState {
     pub(super) text_edit: Option<crate::inline_text::Edit>,
     pub(super) datasheet_requested: bool,
     pub(super) move_requested: bool,
+    /// The held arrow key and undo step of an idle-selection nudge.
+    pub(super) nudge: crate::schematic_nudge::State,
     /// Enter was pressed this frame while an item followed the pointer; the canvas places it.
     pub(super) place_requested: bool,
     /// Status-bar hint after the last click or box reached only objects the filters exclude.
@@ -2094,6 +2096,7 @@ impl EditorView {
         self.board.clipboard = crate::board_clipboard::State::default();
         self.board.movement.cancel();
         self.board.nudge = Default::default();
+        self.schematic.nudge = Default::default();
         self.board.drawing.cancel();
         self.board.zones.cancel();
         self.board.tracks.cancel();

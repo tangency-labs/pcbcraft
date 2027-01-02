@@ -992,7 +992,7 @@ pub(crate) const COMMANDS: [Command; 32] = [
             },
             Param {
                 name: "footprint",
-                summary: "New footprint id and display name, gull-wing body_length limits (nm), optional reference_prefix (at most 4 UTF-8 bytes) and default_value (at most 256 UTF-8 bytes)",
+                summary: "New footprint id and display name, gull-wing body_length limits (nm) unless a preset sets them, optional reference_prefix (at most 4 UTF-8 bytes) and default_value (at most 256 UTF-8 bytes)",
                 required: true,
                 kind: ParamKind::LandPatternFootprint,
             },
@@ -1001,7 +1001,7 @@ pub(crate) const COMMANDS: [Command; 32] = [
     Command {
         id: LAND_PATTERN_PRESETS,
         title: "List land pattern package presets",
-        summary: "List built-in chip package presets for land pattern footprints. Returns each preset's id, revision, name, license, dimension limits (nm) and data sheet source. Read-only; needs no project.",
+        summary: "List built-in chip, SOIC, TSSOP and SOT-23-6 package presets for land pattern footprints. Returns each preset's id, revision, name, license, dimension limits (nm) and data sheet source. Read-only; needs no project.",
         params: &[],
     },
     Command {

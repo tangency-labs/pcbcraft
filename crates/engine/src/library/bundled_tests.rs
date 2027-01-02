@@ -449,3 +449,46 @@ fn basic_chip_parts_place_with_their_symbol_pads_and_step_geometry() {
     }
     assert_eq!(s.project().unwrap().placed_models().len(), 8);
 }
+
+/// The built-in header and LED parts join the symbols and footprints people already place by hand, with
+/// the same pads, so choosing the part only adds its body.
+#[test]
+fn basic_header_and_led_parts_place_with_their_pads_and_step_geometry() {
+    let mut s = Session::default();
+    s.apply("project.new", &json!({"create_board":true})).unwrap();
+    let parts = [
+        ("smd-led-0402", "0402", "led", "led-0402", "chip-led-0402"),
+        ("pin-header-1x02-254", "1x02", "connector", "header-1x02-254", "pin-header-1x02-254"),
+        ("pin-header-1x03-254", "1x03", "header-3", "header-1x03-254", "pin-header-1x03-254"),
+        ("pin-header-1x04-254", "1x04", "header-4", "header-1x04-254", "pin-header-1x04-254"),
+        ("pin-header-1x06-254", "1x06", "header-6", "header-1x06-254", "pin-header-1x06-254"),
+        ("pin-header-1x08-254", "1x08", "header-8", "header-1x08-254", "pin-header-1x08-254"),
+        ("pin-header-2x03-254", "2x03", "header-2x3", "header-2x03-254", "pin-header-2x03-254"),
+    ];
+    for (row, (id, package, symbol, footprint, model)) in parts.into_iter().enumerate() {
+        let reference = parts::Reference { library: "basic-components".into(), id: id.into(), revision: 1 };
+        let resolved = s.libraries().resolve_part(&reference).unwrap();
+        let drawing = resolved.schematic_symbol().unwrap();
+        assert_eq!((drawing.id.as_str(), resolved.footprints[package].id.as_str()), (symbol, footprint));
+        let latest = s.libraries().latest_symbol("basic-components", symbol).unwrap();
+        assert_eq!(drawing.revision(), latest.revision(), "{id} uses the current symbol");
+        let record = resolved.models.values().next().unwrap();
+        assert_eq!(record.id, model);
+        assert!(s.libraries().model_asset(record).is_ok());
+        for (terminal, pads) in &resolved.definition.packages[package].mapping {
+            // LED pad 1 is the cathode, the symbol's second terminal.
+            let expected = match (symbol, terminal.as_str()) {
+                ("led", "1") => "2",
+                ("led", "2") => "1",
+                (_, terminal) => terminal,
+            };
+            assert_eq!(pads, &[expected], "{id} terminal {terminal}");
+        }
+        let digest = sources::part_digest(resolved);
+        let y = i64::try_from(row).unwrap() * 30_000_000;
+        s.apply(crate::part_instances::PLACE_PART,&json!({"library":"basic-components","definition":id,"definition_revision":1,"package":package,"definition_digest":digest,"x_nm":0,"y_nm":y,"expected_revision":s.revision()})).unwrap();
+        let component = s.project().unwrap().components().last().unwrap().id();
+        s.apply(crate::PLACE_ASSIGNED_FOOTPRINT, &json!({"component":component,"x_nm":0,"y_nm":y,"expected_revision":s.revision()})).unwrap();
+    }
+    assert_eq!(s.project().unwrap().placed_models().len(), parts.len());
+}

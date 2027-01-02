@@ -109,6 +109,7 @@ and View commands are inactive there. Assistant commands require desktop Assista
 | Route track | X | X | text |
 | Route differential pair | 6 | 6 | text |
 | Route track group | Shift+X | Shift+X | text |
+| Tune length | 7 | 7 | text |
 | Place via | Ctrl+Shift+X | Cmd+Shift+X | cancel · canvas only |
 | Measure distance | Ctrl+Shift+M | Cmd+Shift+M | pass · Off · profile / responsive mode |
 | Pour copper | B | B | text |

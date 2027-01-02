@@ -452,8 +452,9 @@ impl<'a> Rows<'a> {
                 // A label conflict lists the labels by identity, which says nothing here.
                 let named = !finding.names.is_empty() && finding.rule != "bus_label_conflict";
                 let names = if named { format!(" ({})", finding.names.join(", ")) } else { String::new() };
+                let detail = finding.message.as_deref().unwrap_or_else(|| rule_label(finding.rule));
                 let position = Navigation { sheet: finding.sheet, selection: Selection::default(), at: finding.at };
-                row(label.into(), format!("{label} · {}{names}", rule_label(finding.rule)), vec![position], finding.rule)
+                row(label.into(), format!("{label} · {detail}{names}"), vec![position], finding.rule)
             }
             Finding::HierarchyPairing(finding) => {
                 let label = format!("{} ({})", finding.name, finding.child.sheet.path);

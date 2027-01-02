@@ -726,6 +726,12 @@ impl Camera {
         false
     }
 
+    /// The part of `canvas` that no card covers, as last given to [`Self::set_uncovered`]. `None`
+    /// before that, as in an offscreen picture, and when the cards leave no room.
+    pub(crate) fn uncovered_in(&self, canvas: Rect) -> Option<Rect> {
+        self.uncovered.map(|rect| rect.translate(canvas.center().to_vec2()).intersect(canvas)).filter(|rect| rect.is_positive())
+    }
+
     /// The canvas offset that puts the drawing's origin at the middle of the uncovered part.
     fn uncovered_center(&self) -> Vec2 {
         self.uncovered.map_or(Vec2::ZERO, |rect| rect.center().to_vec2())

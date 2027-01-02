@@ -52,7 +52,7 @@ pub struct FootprintRequest {
     /// Display name shown in libraries; never used as identity.
     pub name: String,
     /// Body length `D` along the lead rows of a gull-wing package. Chips take none: their body
-    /// length is the lead span.
+    /// length is the lead span. Gull-wing presets bring their own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub body_length: Option<Limits>,
     /// Reference designator prefix, such as `R` or `U`; `U` when omitted.
@@ -83,23 +83,34 @@ pub struct GeneratedFootprint {
 /// `body_length`, body limits that are reversed or outside 1 nm to 100 mm, or an identity,
 /// name or prefix the native footprint validation refuses.
 pub fn generate(input: &LandPatternInput, request: &FootprintRequest) -> Result<GeneratedFootprint, String> {
-    build(input, request, None)
+    build(input, request, request.body_length, None)
 }
 
 /// Generate a footprint draft from the built-in package preset `preset` names.
 ///
 /// The draft equals [`generate()`] with the preset's dimensions typed in; its source text and the
-/// reply also name the preset. Errors are an unknown preset ID and any [`generate()`] refusal.
+/// reply also name the preset. Errors are an unknown preset ID, a `body_length` for a preset that
+/// has its own, and any [`generate()`] refusal.
 pub fn generate_from_preset(preset: &PresetRequest, request: &FootprintRequest) -> Result<GeneratedFootprint, String> {
     let found = presets::find(&preset.id)?;
     let input = found.input(preset.density, preset.fabrication_tolerance_nm, preset.placement_tolerance_nm);
-    build(&input, request, Some(found))
+    let body_length = match (found.dimensions.body_length, request.body_length) {
+        (Some(_), Some(_)) => return Err(format!("land pattern preset {:?} sets the body length; omit body_length", found.id)),
+        (own, requested) => own.or(requested),
+    };
+    build(&input, request, body_length, Some(found))
 }
 
-/// Build the draft for `input`, recording the preset it came from, if any.
-fn build(input: &LandPatternInput, request: &FootprintRequest, preset: Option<&Preset>) -> Result<GeneratedFootprint, String> {
+/// Build the draft for `input` and the gull-wing body length, recording the preset they came from,
+/// if any. `body_length` replaces the request's own.
+fn build(
+    input: &LandPatternInput,
+    request: &FootprintRequest,
+    body_length: Option<Limits>,
+    preset: Option<&Preset>,
+) -> Result<GeneratedFootprint, String> {
     let pattern = calculate(input)?;
-    let (body_x, body_y) = body(input, request)?;
+    let (body_x, body_y) = body(input, body_length)?;
     let mut primitives: Vec<Primitive> = pattern.lands.iter().map(pad).collect();
     primitives.push(rect(GraphicPurpose::Fabrication, nominal(body_x), nominal(body_y)));
     let (court_x, court_y) = courtyard_half_extents(&pattern, body_x, body_y);
@@ -191,16 +202,18 @@ pub(crate) fn validate_request_value(value: &Value) -> Result<FootprintRequest, 
     Ok(request)
 }
 
-/// The body limits across (X) and along (Y) the land rows, refusing fields of the wrong family.
-fn body(input: &LandPatternInput, request: &FootprintRequest) -> Result<(Limits, Limits), String> {
+/// The body limits across (X) and along (Y) the land rows. Refuses a `body_length` for a chip, a
+/// gull-wing package without `body_width` or `body_length`, and limits that are reversed or
+/// outside 1 nm to 100 mm.
+pub(super) fn body(input: &LandPatternInput, body_length: Option<Limits>) -> Result<(Limits, Limits), String> {
     let (body_x, body_y) = match input.family {
-        PackageFamily::Chip if request.body_length.is_some() => {
+        PackageFamily::Chip if body_length.is_some() => {
             return Err("a chip footprint takes no body_length: its body length is the lead span".into());
         }
         PackageFamily::Chip => (input.lead_span, input.terminal_width),
         PackageFamily::GullWing => (
             input.body_width.ok_or("a gull-wing footprint needs the input's body_width")?,
-            request.body_length.ok_or("a gull-wing footprint needs a body_length")?,
+            body_length.ok_or("a gull-wing footprint needs a body_length")?,
         ),
     };
     for (name, limits) in [("body width", body_x), ("body length", body_y)] {

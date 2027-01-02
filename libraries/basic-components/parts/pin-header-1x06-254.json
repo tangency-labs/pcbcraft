@@ -1,0 +1,56 @@
+{
+  "format": "pcbcraft-part/7",
+  "library": "basic-components",
+  "id": "pin-header-1x06-254",
+  "revision": 1,
+  "name": "Pin header 1x06, 2.54 mm",
+  "license": "MIT OR Apache-2.0",
+  "source": {
+    "kind": "original",
+    "reference": "PCBcraft",
+    "locator": "Basic components"
+  },
+  "symbol": {
+    "library": "basic-components",
+    "id": "header-6",
+    "revision": 2
+  },
+  "packages": {
+    "1x06": {
+      "name": "1x06",
+      "footprint": {
+        "library": "basic-components",
+        "id": "header-1x06-254",
+        "revision": 1
+      },
+      "mapping": {
+        "1": [
+          "1"
+        ],
+        "2": [
+          "2"
+        ],
+        "3": [
+          "3"
+        ],
+        "4": [
+          "4"
+        ],
+        "5": [
+          "5"
+        ],
+        "6": [
+          "6"
+        ]
+      },
+      "model": {
+        "kind": "library",
+        "definition": {
+          "library": "basic-components",
+          "id": "pin-header-1x06-254",
+          "revision": 1
+        }
+      }
+    }
+  }
+}

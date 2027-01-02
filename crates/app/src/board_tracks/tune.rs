@@ -5,9 +5,10 @@
 //! same command with `expected_revision`, so the canvas and MCP clients place the same meander in
 //! one undo step.
 //!
-//! **Target.** A straight, unlocked track on the active layer highlights under the pointer and
-//! stays the target while the pointer moves away from it, until the pointer is over another
-//! track. A track of a saved differential pair takes the pair's other track with it: the parallel
+//! **Target.** The straight track selected before the tool starts, or the one under the pointer
+//! when its key starts it, is the target. Otherwise the straight track under the pointer is only
+//! outlined and a click picks it, so crossing other tracks previews nothing. The target stays,
+//! whatever the pointer passes over, until the meander is placed or Escape lets it go. A track of a saved differential pair takes the pair's other track with it: the parallel
 //! track of the other net beside it on the same layer, along at least [`MIN_OVERLAP_SHARE`] of
 //! its length, both highlighted and tuned together.
 //!
@@ -110,7 +111,16 @@ pub(crate) struct TuneTool {
     /// The view input of this frame, captured by [`interact`] for the preview.
     source: Option<ViewInput>,
     target: Option<Target>,
-    /// Why the track under the pointer cannot be tuned.
+    /// The tracks selected when the tool was armed, the target if they are one straight track or
+    /// both tracks of a pair.
+    selected: Vec<Uuid>,
+    /// Where the tool's key was pressed, to pick the track there: from the middle of the canvas, which
+    /// can have moved since. `None` when that was outside the canvas.
+    pub(super) aimed: Option<Vec2>,
+    /// The track under the pointer while there is no target, and what a click on it would pick.
+    hover: Option<(ViewInput, Uuid, Result<Target, String>)>,
+    /// Why the track that was last picked cannot be tuned, while the pointer is on it, or why the
+    /// selection cannot, until the pointer reaches a track that can.
     off: Option<String>,
     /// Which of the target's groups sets the length; G steps it.
     choice: usize,
@@ -122,7 +132,7 @@ pub(crate) struct TuneTool {
     /// A click on the canvas this frame, which [`prepare_preview`] latches onto the request it
     /// builds at the click's position, so a pointer that moved in the same frame does not place
     /// the previous frame's meander.
-    click: bool,
+    click: Option<Pos2>,
     /// A dry run was requested that the preview has not adopted yet, so the host repaints once it
     /// answers even while the pointer is still.
     awaiting: bool,
@@ -139,10 +149,12 @@ pub(crate) struct TuneTool {
 }
 
 impl TuneTool {
-    /// Arm the tool with no target, in `unit` for the label. Spacing and side choices stay.
-    pub(super) fn start(&mut self, unit: Unit) {
+    /// Arm the tool on the `selected` tracks, in `unit` for the label; without any it waits for a
+    /// pick. Spacing and side choices stay.
+    pub(super) fn start(&mut self, unit: Unit, selected: Vec<Uuid>) {
         self.cancel();
         self.tool = true;
+        self.selected = selected;
         self.unit = unit;
         (self.editing, self.edited) = (false, false);
     }
@@ -156,12 +168,15 @@ impl TuneTool {
     /// Forget the target and everything previewed for it, keeping the tool armed.
     fn drop_target(&mut self) {
         self.target = None;
+        self.selected.clear();
+        self.aimed = None;
+        self.hover = None;
         self.off = None;
         self.choice = 0;
         self.requested = None;
         self.shown = None;
         self.pending = None;
-        self.click = false;
+        self.click = None;
         self.awaiting = false;
     }
 
@@ -171,11 +186,39 @@ impl TuneTool {
         self.tool && self.awaiting
     }
 
-    /// Escape leaves the tool. Returns false when it was not armed.
+    /// Escape lets the target go, so another track can be picked; without a target it leaves the
+    /// tool. Returns false when it was not armed.
     pub(super) fn escape(&mut self) -> bool {
         let armed = self.tool;
-        self.cancel();
+        if armed && self.target.is_some() {
+            self.drop_target();
+        } else {
+            self.cancel();
+        }
         armed
+    }
+
+    /// Make `picked` the target, or keep why it cannot be tuned for the label.
+    fn pick(&mut self, picked: Result<Target, String>) {
+        self.drop_target();
+        match picked {
+            Ok(target) => self.target = Some(target),
+            Err(reason) => self.off = Some(reason),
+        }
+    }
+
+    /// The copper the armed tool is on: its target, or while there is none what a click would pick.
+    #[cfg(test)]
+    pub(crate) fn tracks_for_test(&self) -> (Vec<Uuid>, Vec<Uuid>) {
+        let ids = |target: &Target| target.copper.tracks().iter().map(|track| track.id).collect::<Vec<_>>();
+        let hovered = self.hover.as_ref().and_then(|(_, _, target)| target.as_ref().ok());
+        (self.target.as_ref().map(ids).unwrap_or_default(), hovered.map(ids).unwrap_or_default())
+    }
+
+    /// Whether a dry run was requested, so a meander is or will be previewed.
+    #[cfg(test)]
+    pub(crate) fn previewing_for_test(&self) -> bool {
+        self.requested.is_some()
     }
 
     /// The published meander replaced the target's tracks; the tool stays armed for the next one.
@@ -233,9 +276,11 @@ impl TuneTool {
 
     /// What the status bar says while the tool is armed.
     pub(crate) fn prompt(&self) -> String {
-        let groups = self.target.as_ref().map_or(0, |target| target.groups.len());
-        let next = if groups > 1 { " · G next group" } else { "" };
-        format!("Tune length · Point at a straight track, then move to one side to raise the meander · Click to add it{next} · Esc leave")
+        let Some(target) = &self.target else {
+            return "Tune length · Click the straight track to lengthen · Esc leave".into();
+        };
+        let next = if target.groups.len() > 1 { " · G next group" } else { "" };
+        format!("Tune length · Move to one side of {} to raise the meander · Click to add it{next} · Esc another track", target.name)
     }
 
     /// Accept a spacing typed in the ribbon: empty text or `auto` (any case) leaves it to the
@@ -607,6 +652,11 @@ fn lengths(text: &str, unit: Unit) -> String {
 /// `None` for any other reason.
 fn advice(reason: &str, unit: Unit) -> Option<String> {
     let nm = |text: &str| text.strip_suffix(" nm").unwrap_or(text).parse::<i64>().ok().map(|nm| length(nm, unit));
+    if let Some((_, rest)) = reason.split_once(" nm long; one bump needs at least ")
+        && let Some((least, _)) = rest.split_once(" nm")
+    {
+        return Some(format!("One bump needs {} of straight track: lower the spacing or tune a longer track", nm(least)?));
+    }
     if let Some(rest) = reason.strip_prefix("amplitude_max_nm ")
         && let Some((_, least)) = rest.split_once(" is below the minimum amplitude ")
     {
@@ -679,7 +729,7 @@ pub(super) fn interact(
     }
     let tune = &mut state.tune;
     // A click not latched by the previous frame's preview is not carried into this one.
-    tune.click = false;
+    tune.click = None;
     tune.source = source.filter(|_| enabled || popup_suspended);
     if tune.target.as_ref().is_some_and(|target| stale(target, tune.source, active)) && !state.preparation.committing() {
         state.preparation.cancel();
@@ -715,10 +765,10 @@ pub(super) fn interact(
         }
         return out;
     }
-    if response.clicked() && state.tune.target.is_some() {
-        // The preview builds the request at the click's position later this frame and latches it;
-        // the next frame settles it.
-        state.tune.click = true;
+    if response.clicked() {
+        // Without a target the click picks the track there. Otherwise the preview builds the request
+        // at the click's position later this frame and latches it; the next frame settles it.
+        state.tune.click = crate::canvas_camera::pointer_release(response, PointerButton::Primary).or_else(|| response.interact_pointer_pos());
         ui.ctx().request_repaint();
     }
     out
@@ -753,8 +803,95 @@ fn settle_click(state: &mut State, out: &mut Interaction) {
     out.command = Some(Command::new(target.source, command, params));
 }
 
-/// Pick the target under the pointer and request the dry run for the pointer's height and side on
+/// The target the tracks `selected` before the tool started make: one straight track on `layer`, or
+/// the two side-by-side tracks of a pair ([`selected_pair`]). `None` for any other selection, such as
+/// a whole net, which does not say which segment to tune. A refusal is the reason why the selected
+/// track or pair cannot be tuned.
+fn preselected(
+    view: BoardView<'_>,
+    connectivity: Option<&Connectivity>,
+    selected: &[Uuid],
+    layer: Uuid,
+    source: ViewInput,
+) -> Option<Result<Target, String>> {
+    let straight = |id: &Uuid| view.tracks().iter().find(|track| track.id == *id && track.layer == layer && track.start != track.end);
+    match selected {
+        // A pair's track selected alone stands for the pair.
+        [only] => Some(resolve(view, connectivity, straight(only)?, source)),
+        [first, second] => selected_pair(view, connectivity?, [straight(first)?, straight(second)?], source),
+        _ => None,
+    }
+}
+
+/// The pair target of two selected `tracks`: they are on the two nets of one saved pair and run side
+/// by side ([`partner_track`], from either track). Other tracks of the pair do not matter, even ones
+/// that are closer. `None` when the two are not such a pair; a refusal when one of them is locked.
+fn selected_pair(view: BoardView<'_>, connectivity: &Connectivity, tracks: [&Track; 2], source: ViewInput) -> Option<Result<Target, String>> {
+    let [first, second] = tracks;
+    let (pair, role) = pair_for_membership(view, connectivity.copper_membership(&first.id)?).ok()??;
+    if connectivity.copper_membership(&second.id)? != pair.partner(role) {
+        return None;
+    }
+    let other = match role {
+        PairRole::Positive => PairRole::Negative,
+        PairRole::Negative => PairRole::Positive,
+    };
+    partner_track(first, role, [second]).or_else(|| partner_track(second, other, [first]))?;
+    Some(pair_target(source, first, second, role, &pair.name, pair.id, &view.inspect_matching_groups()))
+}
+
+/// While the tool has no target: take the selection it was started with, outline the track under the
+/// pointer, and pick that one when `pick` (a click, or the tool's key). A reason why a track cannot
+/// be tuned stays while the pointer is on that track; one for the selection stays until the pointer
+/// reaches a track that can be tuned.
+fn find_target(
+    (pointer, pick): (Option<Pos2>, bool),
+    (camera, rect): (&Camera, egui::Rect),
+    view: BoardView<'_>,
+    tune: &mut TuneTool,
+    (layer, source): (Uuid, ViewInput),
+    connectivity: Option<&Connectivity>,
+) {
+    let selected = std::mem::take(&mut tune.selected);
+    if let Some(picked) = preselected(view, connectivity, &selected, layer, source) {
+        tune.pick(picked);
+        return;
+    }
+    let hovered = pointer.and_then(|pointer| {
+        let at = camera.unsnapped(pointer, rect);
+        let distance = |track: &Track| segment_distance_nm(at, track.start, track.end);
+        view.tracks()
+            .iter()
+            .filter(|track| track.layer == layer && track.start != track.end && hit(pointer, camera, rect, track))
+            .min_by(|a, b| distance(a).total_cmp(&distance(b)))
+    });
+    let Some(track) = hovered else {
+        // The reason for a refused selection stays until the pointer reaches a track.
+        if tune.hover.take().is_some() {
+            tune.off = None;
+        }
+        return;
+    };
+    if tune.hover.as_ref().is_none_or(|(seen, id, _)| (*seen, *id) != (source, track.id)) {
+        let picked = resolve(view, connectivity, track, source);
+        // Reaching a track that is refused too keeps the reason for the selection.
+        let keep = tune.hover.is_none() && picked.is_err();
+        tune.off = tune.off.take().filter(|_| keep);
+        tune.hover = Some((source, track.id, picked));
+    }
+    if pick && let Some((_, _, picked)) = tune.hover.clone() {
+        let hover = tune.hover.clone();
+        tune.pick(picked);
+        if tune.target.is_none() {
+            // Kept, so the reason stays until the pointer leaves the track.
+            tune.hover = hover;
+        }
+    }
+}
+
+/// Find the target while there is none ([`find_target`]) and request the dry run for the pointer's height and side on
 /// the view's copper worker, adopting the preview once it answers the latest request. A click
+/// that picks the target places nothing. Any other click
 /// this frame (set by [`interact`]) is latched onto the request built here, at the click's
 /// position, and is dropped when there is none (the pointer on the track itself, or outside the
 /// canvas). A pointer outside the canvas keeps the last request; nothing new is requested while a
@@ -769,38 +906,19 @@ pub(super) fn prepare_preview(
     connectivity: Option<&Connectivity>,
 ) {
     let rect = response.rect;
-    let click = std::mem::take(&mut state.tune.click);
+    // The place of the release counts, also when the pointer moved on in the same frame.
+    let clicked = state.tune.click.take();
+    let mut click = clicked.is_some();
+    let aimed = state.tune.aimed.take().map(|aimed| rect.center() + aimed);
     if state.preparation.committing() || state.tune.pending.is_some() {
         return;
     }
     let (Some(source), Some(layer)) = (state.tune.source, active.and_then(|layer| Uuid::parse_str(layer).ok())) else { return };
-    let Some(pointer) = menu_anchor(response).or_else(|| response.hover_pos()).filter(|point| rect.contains(*point)) else { return };
+    let pointer = clicked.or_else(|| menu_anchor(response)).or_else(|| response.hover_pos()).filter(|point| rect.contains(*point));
     let tune = &mut state.tune;
-    let hovered =
-        view.tracks().iter().filter(|track| track.layer == layer && track.start != track.end && hit(pointer, camera, rect, track)).min_by(|a, b| {
-            let distance = |track: &Track| segment_distance_nm(camera.unsnapped(pointer, rect), track.start, track.end);
-            distance(a).total_cmp(&distance(b))
-        });
-    if let Some(track) = hovered
-        && !tune.target.as_ref().is_some_and(|target| target.copper.tracks().iter().any(|own| own.id == track.id))
-    {
-        let previous = tune.target.as_ref().map(|target| target.copper.clone());
-        match resolve(view, connectivity, track, source) {
-            Ok(target) => {
-                if previous.as_ref() != Some(&target.copper) {
-                    tune.choice = 0;
-                    tune.shown = None;
-                }
-                tune.target = Some(target);
-                tune.off = None;
-            }
-            Err(reason) => {
-                tune.drop_target();
-                tune.off = Some(reason);
-            }
-        }
-    } else if hovered.is_none() && tune.target.is_none() {
-        tune.off = None;
+    if tune.target.is_none() {
+        find_target((aimed.or(pointer), aimed.is_some() || click), (camera, rect), view, tune, (layer, source), connectivity);
+        click = false;
     }
     let Some(target) = &tune.target else {
         tune.awaiting = false;
@@ -809,6 +927,7 @@ pub(super) fn prepare_preview(
         }
         return;
     };
+    let Some(pointer) = pointer else { return };
     let at = camera.unsnapped(pointer, rect);
     let offset = target.copper.offset_nm(at);
     let (command, copper) = command_for(&target.copper);
@@ -839,7 +958,7 @@ pub(super) fn prepare_preview(
     }
 }
 
-/// Paint the tool: the target's tracks highlighted, the meander [`TuneTool::visible`] allows
+/// Paint the tool: without a target the tracks a click would pick, outlined and named; with one, its tracks highlighted, the meander [`TuneTool::visible`] allows
 /// (dimmed while a newer request is planned; none after a refusal, so no earlier meander stays
 /// behind the refusal) with the highlight along it in place of the straight tracks it replaces,
 /// and the label beside the pointer, in the refusal colour with [`TuneTool::refusal`] when the
@@ -875,8 +994,17 @@ pub(super) fn paint(painter: &egui::Painter, response: &Response, camera: &Camer
             }
         }
     }
+    let hovered = tune.hover.as_ref().filter(|_| tune.target.is_none()).and_then(|(_, _, target)| target.as_ref().ok());
+    if let Some(target) = hovered {
+        for track in target.copper.tracks() {
+            let ends = vec![camera.screen(track.start, rect), camera.screen(track.end, rect)];
+            pcbcraft_chrome::board::selection_halo(painter, ends, false, width_px(camera, rect, track.width_nm), selection);
+        }
+    }
     let Some(pointer) = pointer else { return };
-    if let Some(reason) = tune.refusal(state.preparation.refusal()) {
+    if let Some(target) = hovered.filter(|_| tune.off.is_none()) {
+        label_at(painter, pointer, &format!("{} · click to tune", target.name));
+    } else if let Some(reason) = tune.refusal(state.preparation.refusal()) {
         refusal_at(painter, pointer, &reason);
     } else if let Some(shown) = tune.shown.as_ref().filter(|_| tune.requested.is_some()) {
         // The last validated label stays while a newer request is planned, as its meander does.

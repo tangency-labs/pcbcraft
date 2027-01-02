@@ -1,0 +1,347 @@
+{
+  "format": "pcbcraft-land-pattern-presets/2",
+  "presets": [
+    {
+      "id": "soic-8",
+      "revision": 1,
+      "name": "SOIC-8, 3.9 x 4.9 mm, 1.27 mm pitch",
+      "license": "MIT OR Apache-2.0",
+      "dimensions": {
+        "family": "gull_wing",
+        "lead_span": {
+          "min_nm": 5800000,
+          "max_nm": 6190000
+        },
+        "terminal_length": {
+          "min_nm": 410000,
+          "max_nm": 1270000
+        },
+        "terminal_width": {
+          "min_nm": 310000,
+          "max_nm": 510000
+        },
+        "body_width": {
+          "min_nm": 3810000,
+          "max_nm": 3980000
+        },
+        "body_length": {
+          "min_nm": 4810000,
+          "max_nm": 5000000
+        },
+        "pitch_nm": 1270000,
+        "pin_count": 8
+      },
+      "source": {
+        "manufacturer": "Texas Instruments",
+        "document": "LM358 data sheet, SLOS068AB",
+        "edition": "October 2024",
+        "page": 54,
+        "table": "Package outline D0008A, 4214825/C"
+      }
+    },
+    {
+      "id": "soic-14",
+      "revision": 1,
+      "name": "SOIC-14, 3.9 x 8.65 mm, 1.27 mm pitch",
+      "license": "MIT OR Apache-2.0",
+      "dimensions": {
+        "family": "gull_wing",
+        "lead_span": {
+          "min_nm": 5800000,
+          "max_nm": 6200000
+        },
+        "terminal_length": {
+          "min_nm": 400000,
+          "max_nm": 1270000
+        },
+        "terminal_width": {
+          "min_nm": 310000,
+          "max_nm": 510000
+        },
+        "body_width": {
+          "min_nm": 3800000,
+          "max_nm": 4000000
+        },
+        "body_length": {
+          "min_nm": 8550000,
+          "max_nm": 8750000
+        },
+        "pitch_nm": 1270000,
+        "pin_count": 14
+      },
+      "source": {
+        "manufacturer": "Texas Instruments",
+        "document": "SN74HC00 data sheet, SCLS181H",
+        "edition": "August 2021",
+        "page": 35,
+        "table": "Package outline D0014A, 4220718/A"
+      }
+    },
+    {
+      "id": "soic-16",
+      "revision": 1,
+      "name": "SOIC-16, 3.9 x 9.9 mm, 1.27 mm pitch",
+      "license": "MIT OR Apache-2.0",
+      "dimensions": {
+        "family": "gull_wing",
+        "lead_span": {
+          "min_nm": 5800000,
+          "max_nm": 6200000
+        },
+        "terminal_length": {
+          "min_nm": 400000,
+          "max_nm": 1250000
+        },
+        "terminal_width": {
+          "min_nm": 350000,
+          "max_nm": 490000
+        },
+        "body_width": {
+          "min_nm": 3800000,
+          "max_nm": 4000000
+        },
+        "body_length": {
+          "min_nm": 9800000,
+          "max_nm": 10000000
+        },
+        "pitch_nm": 1270000,
+        "pin_count": 16
+      },
+      "source": {
+        "manufacturer": "onsemi",
+        "document": "Mechanical case outline 98ASB42566B",
+        "edition": "Issue M, 18 October 2024",
+        "page": 1,
+        "table": "Case 751B; limits of E, E1 and D calculated from BSC and the profile tolerances bbb and aaa"
+      }
+    },
+    {
+      "id": "soic-16-wide",
+      "revision": 1,
+      "name": "SOIC-16 wide, 7.5 x 10.3 mm, 1.27 mm pitch",
+      "license": "MIT OR Apache-2.0",
+      "dimensions": {
+        "family": "gull_wing",
+        "lead_span": {
+          "min_nm": 9970000,
+          "max_nm": 10630000
+        },
+        "terminal_length": {
+          "min_nm": 400000,
+          "max_nm": 1270000
+        },
+        "terminal_width": {
+          "min_nm": 310000,
+          "max_nm": 510000
+        },
+        "body_width": {
+          "min_nm": 7400000,
+          "max_nm": 7600000
+        },
+        "body_length": {
+          "min_nm": 10100000,
+          "max_nm": 10500000
+        },
+        "pitch_nm": 1270000,
+        "pin_count": 16
+      },
+      "source": {
+        "manufacturer": "Texas Instruments",
+        "document": "SN74HC595 data sheet, SCLS041J",
+        "edition": "October 2021",
+        "page": 31,
+        "table": "Package outline DW0016A, 4220721/A"
+      }
+    },
+    {
+      "id": "tssop-14",
+      "revision": 1,
+      "name": "TSSOP-14, 4.4 x 5 mm, 0.65 mm pitch",
+      "license": "MIT OR Apache-2.0",
+      "dimensions": {
+        "family": "gull_wing",
+        "lead_span": {
+          "min_nm": 6200000,
+          "max_nm": 6600000
+        },
+        "terminal_length": {
+          "min_nm": 500000,
+          "max_nm": 750000
+        },
+        "terminal_width": {
+          "min_nm": 170000,
+          "max_nm": 300000
+        },
+        "body_width": {
+          "min_nm": 4300000,
+          "max_nm": 4500000
+        },
+        "body_length": {
+          "min_nm": 4900000,
+          "max_nm": 5100000
+        },
+        "pitch_nm": 650000,
+        "pin_count": 14
+      },
+      "source": {
+        "manufacturer": "Texas Instruments",
+        "document": "SN74HC00 data sheet, SCLS181H",
+        "edition": "August 2021",
+        "page": 32,
+        "table": "Package outline PW0014A, 4220202/B"
+      }
+    },
+    {
+      "id": "tssop-16",
+      "revision": 1,
+      "name": "TSSOP-16, 4.4 x 5 mm, 0.65 mm pitch",
+      "license": "MIT OR Apache-2.0",
+      "dimensions": {
+        "family": "gull_wing",
+        "lead_span": {
+          "min_nm": 6200000,
+          "max_nm": 6600000
+        },
+        "terminal_length": {
+          "min_nm": 500000,
+          "max_nm": 750000
+        },
+        "terminal_width": {
+          "min_nm": 170000,
+          "max_nm": 300000
+        },
+        "body_width": {
+          "min_nm": 4300000,
+          "max_nm": 4500000
+        },
+        "body_length": {
+          "min_nm": 4900000,
+          "max_nm": 5100000
+        },
+        "pitch_nm": 650000,
+        "pin_count": 16
+      },
+      "source": {
+        "manufacturer": "Texas Instruments",
+        "document": "SN74HC595 data sheet, SCLS041J",
+        "edition": "October 2021",
+        "page": 37,
+        "table": "Package outline PW0016A, 4220204/B"
+      }
+    },
+    {
+      "id": "tssop-20",
+      "revision": 1,
+      "name": "TSSOP-20, 4.4 x 6.5 mm, 0.65 mm pitch",
+      "license": "MIT OR Apache-2.0",
+      "dimensions": {
+        "family": "gull_wing",
+        "lead_span": {
+          "min_nm": 6200000,
+          "max_nm": 6600000
+        },
+        "terminal_length": {
+          "min_nm": 500000,
+          "max_nm": 750000
+        },
+        "terminal_width": {
+          "min_nm": 190000,
+          "max_nm": 300000
+        },
+        "body_width": {
+          "min_nm": 4300000,
+          "max_nm": 4500000
+        },
+        "body_length": {
+          "min_nm": 6400000,
+          "max_nm": 6600000
+        },
+        "pitch_nm": 650000,
+        "pin_count": 20
+      },
+      "source": {
+        "manufacturer": "Texas Instruments",
+        "document": "SN74HC245 data sheet, SCLS131F",
+        "edition": "August 2022",
+        "page": 22,
+        "table": "Package outline PW0020A, 4220206/A"
+      }
+    },
+    {
+      "id": "sot-23-6",
+      "revision": 1,
+      "name": "SOT-23-6, 1.55 x 2.85 mm, 0.95 mm pitch",
+      "license": "MIT OR Apache-2.0",
+      "dimensions": {
+        "family": "gull_wing",
+        "lead_span": {
+          "min_nm": 2500000,
+          "max_nm": 3100000
+        },
+        "terminal_length": {
+          "min_nm": 200000,
+          "max_nm": 600000
+        },
+        "terminal_width": {
+          "min_nm": 200000,
+          "max_nm": 500000
+        },
+        "body_width": {
+          "min_nm": 1300000,
+          "max_nm": 1800000
+        },
+        "body_length": {
+          "min_nm": 2700000,
+          "max_nm": 3000000
+        },
+        "pitch_nm": 950000,
+        "pin_count": 6
+      },
+      "source": {
+        "manufacturer": "onsemi",
+        "document": "Mechanical case outline 98AON34321E",
+        "edition": "Issue B, 29 February 2012",
+        "page": 1,
+        "table": "Case 527AJ"
+      }
+    },
+    {
+      "id": "tsop-6",
+      "revision": 1,
+      "name": "TSOP-6, 1.5 x 3 mm, 0.95 mm pitch",
+      "license": "MIT OR Apache-2.0",
+      "dimensions": {
+        "family": "gull_wing",
+        "lead_span": {
+          "min_nm": 2500000,
+          "max_nm": 3000000
+        },
+        "terminal_length": {
+          "min_nm": 200000,
+          "max_nm": 600000
+        },
+        "terminal_width": {
+          "min_nm": 250000,
+          "max_nm": 500000
+        },
+        "body_width": {
+          "min_nm": 1300000,
+          "max_nm": 1700000
+        },
+        "body_length": {
+          "min_nm": 2900000,
+          "max_nm": 3100000
+        },
+        "pitch_nm": 950000,
+        "pin_count": 6
+      },
+      "source": {
+        "manufacturer": "onsemi",
+        "document": "Mechanical case outline 98ASB14888C",
+        "edition": "Issue W, 26 February 2024",
+        "page": 1,
+        "table": "Case 318G"
+      }
+    }
+  ]
+}

@@ -218,8 +218,8 @@ net identities produce no conductive fill and remain explicit findings.
 
 ### Reading the 2D copper warnings
 
-Desktop and browser use the same canvas legend. It lists only warnings on
-shown pours. These marks describe **retained** material, not islands in the
+Desktop and browser use the same canvas legend, at the bottom left of the part of the
+canvas that no panel covers. It lists only warnings on shown pours. These marks describe **retained** material, not islands in the
 removal report. They do not change the pour, airwires, design checks or Gerbers.
 
 - **Plain copper** reaches the reference group for that net.

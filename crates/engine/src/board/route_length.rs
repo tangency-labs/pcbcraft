@@ -637,7 +637,7 @@ impl PathSegment {
 
 impl MemberLength {
     /// A net that could not be measured, with its status and reasons.
-    fn missing(name: Option<String>, status: &'static str, reasons: Vec<String>, pads: Vec<Value>) -> Self {
+    pub(crate) fn missing(name: Option<String>, status: &'static str, reasons: Vec<String>, pads: Vec<Value>) -> Self {
         Self {
             name,
             status,

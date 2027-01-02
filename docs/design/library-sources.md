@@ -23,7 +23,9 @@ manager's implementation details each get their own design (see
   (`libraries/power`) are embedded at build time (see
   [symbol-library.md](../libraries/symbol-library.md)). Basic components also holds a small set of
   original [SMD footprint definitions](../libraries/footprint-library.md): 0402/0603
-  resistors and capacitors, an 0402 LED, SOT-23 and a plated two-pin header.
+  resistors and capacitors, an 0402 LED, SOT-23 and a plated two-pin header. Chip resistors and
+  capacitors, the 0402 LED and the 2.54 mm pin headers are also complete parts with original STEP
+  bodies, written by `scripts/generate-passive-models.py` from the dimensions each record cites.
 - **Exact copies pinned into projects.** A project keeps a full copy of every
   symbol and footprint it uses, so it opens without the library (see
   [native-project-storage.md](../formats/native-project-storage.md)). Opening does not adopt

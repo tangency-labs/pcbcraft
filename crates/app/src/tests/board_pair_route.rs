@@ -200,6 +200,42 @@ fn start_pair_at(h: &mut Harness<'_, PcbApp>, origin: Point) {
     assert_eq!(h.state().views.active.board.tracks.pair.fixed_centerline(), Some([origin].as_slice()));
 }
 
+/// 6 over a pad of a saved pair starts that pair without a click; elsewhere it only arms the tool.
+#[test]
+fn six_over_a_pair_pad_starts_the_pair() {
+    let mut h = pair_board(true);
+    let left = footprint_at(&h, 0);
+    let pad = pad_center(&h, &left, "2");
+    for (point, started) in [(p(0, -5_080_000), false), (pad, true)] {
+        let pos = at(&h, point);
+        h.hover_at(pos);
+        h.run();
+        h.key_press(Key::Num6);
+        h.run();
+        let pair = &h.state().views.active.board.tracks.pair;
+        assert_eq!((pair.tool, pair.fixed_centerline().is_some(), h.state().message.as_ref()), (true, started, None));
+    }
+}
+
+/// A held X that repeats in the same frame as a fresh 6 does not swallow it.
+#[test]
+fn a_repeated_x_does_not_hide_six_in_the_same_frame() {
+    let mut h = pair_board(true);
+    let pos = at(&h, p(0, -5_080_000));
+    h.hover_at(pos);
+    h.run();
+    h.key_down(Key::X);
+    h.run();
+    assert!(h.state().views.active.board.tracks.tool, "X arms Route");
+    // egui marks a second press of a held key as a repeat.
+    for key in [Key::X, Key::Num6] {
+        h.input_mut().events.push(egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE });
+    }
+    h.run();
+    let prompt = "Route pair · Click a pad of a saved differential pair · Esc cancel";
+    assert!(h.query_by_label(prompt).is_some(), "6 arms Route › Pair");
+}
+
 /// Where the pair joins above the left part, then on up, across and down into the right part.
 const VERTICES: [(i64, i64); 3] = [(0, -1_270_000), (0, -2_540_000), (PITCH, -2_540_000)];
 

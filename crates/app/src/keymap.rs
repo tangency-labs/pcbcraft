@@ -86,6 +86,8 @@ pub const BOARD_ROUTE: &str = "board.route";
 pub const BOARD_ROUTE_PAIR: &str = "board.route_pair";
 /// Start Route › Track group, which routes several nets side by side.
 pub const BOARD_ROUTE_GROUP: &str = "board.route_group";
+/// Start Route › Tune length, which adds a meander to a straight track or pair.
+pub const BOARD_TUNE_LENGTH: &str = "board.tune_length";
 pub const BOARD_VIA: &str = "board.via";
 pub const BOARD_MEASURE: &str = "board.measure";
 pub const BOARD_POUR_COPPER: &str = "board.pour_copper";
@@ -341,13 +343,14 @@ const fn read_only(id: &'static str, section: &'static str, label: &'static str,
 /// Actions whose default shortcut came after users could save their own, with the scope it applies
 /// in. On load, a saved shortcut of another action that uses such a default keeps it, and the newer
 /// action starts unbound until the chord is free again.
-const NEWER_DEFAULTS: [(&str, Scope); 14] = [
+const NEWER_DEFAULTS: [(&str, Scope); 15] = [
     (SCHEMATIC_DRAW_BUS, Scope::Schematic),
     (BOARD_NEXT_FINDING, Scope::Board),
     (BOARD_PREVIOUS_FINDING, Scope::Board),
     (BOARD_TOGGLE_LOOP_REMOVAL, Scope::Board),
     (BOARD_ROUTE_PAIR, Scope::Board),
     (BOARD_ROUTE_GROUP, Scope::Board),
+    (BOARD_TUNE_LENGTH, Scope::Board),
     (BOARD_ROUTE_OFFSET, Scope::Board),
     (BOARD_RADIUS_UP, Scope::Board),
     (BOARD_RADIUS_DOWN, Scope::Board),
@@ -410,6 +413,7 @@ pub const SHORTCUTS: &[ShortcutSpec] = &[
     spec(BOARD_ROUTE, "Board", "Route track", &["X"], Scope::Board),
     spec(BOARD_ROUTE_PAIR, "Board", "Route differential pair", &["6"], Scope::Board),
     spec(BOARD_ROUTE_GROUP, "Board", "Route track group", &["Shift+X"], Scope::Board),
+    spec(BOARD_TUNE_LENGTH, "Board", "Tune length", &["7"], Scope::Board),
     spec(BOARD_VIA, "Board", "Place via", &["Ctrl+Shift+X"], Scope::Board),
     spec(BOARD_MEASURE, "Board", "Measure distance", &["Ctrl+Shift+M"], Scope::Board),
     spec(BOARD_POUR_COPPER, "Board", "Pour copper", &["B"], Scope::Board),
@@ -1160,9 +1164,26 @@ impl Keymap {
         self.consume_any_with_repeat_on(input, ids, WINDOWS)
     }
 
+    /// [`Self::consume_any_with_repeat`] that also returns where the pointer was when the key was
+    /// pressed, or `None` when it was outside the window. The pointer can move on in the same frame.
+    pub(crate) fn consume_any_with_pointer(&self, input: &mut egui::InputState, ids: &[&str]) -> Option<(usize, bool, Option<egui::Pos2>)> {
+        let (event_index, id_index, repeat) = self.find_any(input, ids, WINDOWS)?;
+        let pointer = pointer_before(input, event_index);
+        take_key_event(input, event_index);
+        Some((id_index, repeat, pointer))
+    }
+
+    /// Platform-parameterized [`Self::consume_any_with_repeat`].
     fn consume_any_with_repeat_on(&self, input: &mut egui::InputState, ids: &[&str], windows: bool) -> Option<(usize, bool)> {
+        let (event_index, id_index, repeat) = self.find_any(input, ids, windows)?;
+        take_key_event(input, event_index);
+        Some((id_index, repeat))
+    }
+
+    /// Find the first pressed key event matching any action in `ids`: its index in `input.events`,
+    /// the action's index in `ids` and whether it is a repeat. Changes nothing.
+    fn find_any(&self, input: &egui::InputState, ids: &[&str], windows: bool) -> Option<(usize, usize, bool)> {
         let mut altgr = altgr_at_start(input);
-        let mut matched = None;
         for (index, event) in input.events.iter().enumerate() {
             let egui::Event::Key { key, pressed, repeat, modifiers, .. } = event else {
                 continue;
@@ -1181,19 +1202,10 @@ impl Keymap {
             let normalized = if Modifier::of(*key).is_some() { raw } else { with_altgr(raw, altgr, windows) };
             let chord_key = ChordKey { key: *key, pressed: true, repeat: *repeat, raw, modifiers: normalized };
             if let Some(id_index) = ids.iter().position(|id| self.matches_chord_key(id, chord_key)) {
-                matched = Some((index, id_index, *repeat));
-                break;
+                return Some((index, id_index, *repeat));
             }
         }
-        let (event_index, id_index, repeat) = matched?;
-        // Keep an AltRight transition as a repeat event, as `consume_with` does, so later scans
-        // keep the AltGr history of earlier keys.
-        if let Some(egui::Event::Key { key: egui::Key::AltRight, repeat: kept, .. }) = input.events.get_mut(event_index) {
-            *kept = true;
-        } else {
-            input.events.remove(event_index);
-        }
-        Some((id_index, repeat))
+        None
     }
 
     /// Consume the first pressed key event matching `id` in `input`.
@@ -2156,6 +2168,27 @@ fn suppress_altgr_key(key: egui::Key, raw: egui::Modifiers, altgr: bool, windows
 /// and remain available as `Ctrl+Alt` commands while typing.
 fn is_text_producing_key(key: egui::Key) -> bool {
     matches!(key, egui::Key::Space | egui::Key::IntlBackslash) || (egui::Key::Colon..=egui::Key::Z).contains(&key)
+}
+
+/// Remove the key event at `index`. An AltRight transition is kept as a repeat event, as
+/// [`Keymap::consume_with`] does, so later scans keep the AltGr history of earlier keys.
+fn take_key_event(input: &mut egui::InputState, index: usize) {
+    if let Some(egui::Event::Key { key: egui::Key::AltRight, repeat, .. }) = input.events.get_mut(index) {
+        *repeat = true;
+    } else {
+        input.events.remove(index);
+    }
+}
+
+/// Where the pointer was just before the event at `index`: its last place earlier in this frame,
+/// or else where the previous frame left it. `None` when it was outside the window.
+fn pointer_before(input: &egui::InputState, index: usize) -> Option<egui::Pos2> {
+    let earlier = input.events.iter().take(index).rev().find_map(|event| match event {
+        egui::Event::PointerMoved(pos) | egui::Event::PointerButton { pos, .. } => Some(Some(*pos)),
+        egui::Event::PointerGone => Some(None),
+        _ => None,
+    });
+    earlier.unwrap_or_else(|| input.pointer.latest_pos().map(|latest| latest - input.pointer.delta()))
 }
 
 /// Whether `AltRight` was already down before the frame's first event.

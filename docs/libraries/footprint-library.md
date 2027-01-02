@@ -235,10 +235,10 @@ limit are shown in exact nanometers.
 
 The read-only `library.generate_land_pattern_footprint` command builds a new
 footprint draft from the same `input` (`board::land_pattern::generate`), or from
-a built-in [package preset](#chip-package-presets) in its place. The
+a built-in [package preset](#package-presets) in its place. The
 `footprint` parameter names it: an explicit `id` and display `name`, never
-derived from each other; `body_length` limits along the lead rows, required for
-`gull_wing` and refused for `chip`; and optional `reference_prefix` (default
+derived from each other; `body_length` limits along the lead rows, required for a
+`gull_wing` `input` and refused for `chip` and for presets; and optional `reference_prefix` (default
 `U`, at most 4 bytes in UTF-8) and `default_value` (default the name, at most 256
 bytes). A gull-wing `input` must include
 `body_width`. The reply has `standard_edition`, `pattern`, the authoring
@@ -268,7 +268,7 @@ values before round-off:
 The source summary records the editions, table and density level, and the preset with
 its data sheet when one was used. The Footprint Editor dialog is not available yet.
 
-### Chip package presets
+### Package presets
 
 The read-only `library.land_pattern_presets` command lists built-in packages whose
 dimension limits were read from a manufacturer's data sheet. It takes no parameters
@@ -285,6 +285,19 @@ and needs no open project. Each preset has an `id`, `revision`, `name`, `license
 | `chip-capacitor-1608` | 0603 | the same, code DB |
 | `chip-capacitor-2012` | 0805 | the same, code EA |
 | `chip-capacitor-3216` | 1206 | the same, code FB |
+| `soic-8` | SOIC-8, 1.27 mm pitch | TI LM358 data sheet SLOS068AB, page 54, drawing D0008A |
+| `soic-14` | SOIC-14, 1.27 mm pitch | TI SN74HC00 data sheet SCLS181H, page 35, drawing D0014A |
+| `soic-16` | SOIC-16, 1.27 mm pitch | onsemi 98ASB42566B issue M, case 751B |
+| `soic-16-wide` | SOIC-16 with a 7.5 mm body, 1.27 mm pitch | TI SN74HC595 data sheet SCLS041J, page 31, drawing DW0016A |
+| `tssop-14` | TSSOP-14, 0.65 mm pitch | TI SN74HC00 data sheet SCLS181H, page 32, drawing PW0014A |
+| `tssop-16` | TSSOP-16, 0.65 mm pitch | TI SN74HC595 data sheet SCLS041J, page 37, drawing PW0016A |
+| `tssop-20` | TSSOP-20, 0.65 mm pitch | TI SN74HC245 data sheet SCLS131F, page 22, drawing PW0020A |
+| `sot-23-6` | SOT-23-6, 0.95 mm pitch | onsemi 98AON34321E issue B, case 527AJ |
+| `tsop-6` | TSOP-6, 0.95 mm pitch | onsemi 98ASB14888C issue W, case 318G |
+
+The `soic-16` drawing gives the lead span, body width and body length only as basic
+dimensions. Their limits are calculated from the drawing's profile tolerances, and the
+preset's `source` says so.
 
 To use one, pass `preset` instead of `input` to
 `library.generate_land_pattern_footprint`. Density and process tolerances stay part
@@ -303,20 +316,49 @@ of the request:
 ```
 
 The reply also names the `preset` with its `revision`. The draft is the same as with
-the preset's dimensions typed into `input`. A request with both `input` and `preset`,
+the preset's dimensions typed in. A request with both `input` and `preset`,
 or with neither, is refused, and so is an unknown preset ID.
 
-A preset describes the cited series, not every part of that size. Thicker capacitors
-of the same size code can have wider limits, for example; compare the limits with
+The SOIC, TSSOP, SOT-23-6 and TSOP-6 presets also set the pitch, pin count, body width
+and `body_length`, so leave `body_length` out of `footprint`:
+
+```json
+{
+  "preset": {
+    "id": "soic-14",
+    "density": "b",
+    "fabrication_tolerance_nm": 100000,
+    "placement_tolerance_nm": 50000
+  },
+  "footprint": {"id": "soic-14", "name": "SOIC-14"}
+}
+```
+
+SOIC foot lengths have wide limits, and the standard's equations turn them into long
+lands. At density level B with the tolerances above, the `soic-14` lands reach about
+0.65 mm further under the body on each side than TI's example board layout; the outer
+ends and the land width agree within 0.05 mm.
+
+Presets for packages with an exposed pad and for SOT-23 with 3 or 5 pins are not
+available yet.
+
+A preset describes the cited series or drawing, not every part of that size. Thicker
+capacitors of the same size code can have wider limits, and another manufacturer's SOIC
+can have a different foot length, for example; compare the limits with
 your part's data sheet and type them into `input` when they differ.
 
-The presets are compiled in from `libraries/land-pattern-presets/chip.json`, in the
-format `pcbcraft-land-pattern-presets/1`: an object with `format` and `presets`. This
-version describes `chip` packages only.
+The presets are compiled in from `chip.json` and `gull-wing.json` in
+`libraries/land-pattern-presets`. Each file is an object with `format` and `presets`.
+Format `pcbcraft-land-pattern-presets/1` describes `chip` packages only;
+`pcbcraft-land-pattern-presets/2` adds `body_width`, `body_length`, `pitch_nm` and
+`pin_count` for `gull_wing` packages, which need all four. The command reply lists the
+presets of both files as format 2.
 IDs are unique and stay fixed; a corrected dimension raises `revision`. `source.page`
-is the page number printed in the document. Unknown fields, missing source fields,
-dimensions the calculator refuses and a `nominal_length_nm` more than 10% of itself
-outside the `lead_span` limits make the whole file invalid. Your own preset files can't
+is the page number printed in the document, or the page counted from the start where
+none is printed. Unknown fields, missing source fields,
+dimensions the calculator refuses, a `nominal_length_nm` more than 10% of itself
+outside the `lead_span` limits and a lead row longer than the maximum `body_length` make
+the whole file invalid. Your own preset files can't
 be loaded yet.
 
 ## Definition and placement contract
