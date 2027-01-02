@@ -129,7 +129,7 @@ impl Label {
             (Some(text), _) => text.clone(),
             (None, false) => automatic.clone(),
         };
-        let at = turned(text.offset.or(automatic.offset).unwrap_or_default(), from);
+        let at = turned(text.offset.or(automatic.offset).unwrap_or(Point { x_nm: 0, y_nm: 0 }), from);
         let at = if horizontal { Point { x_nm: at.x_nm.saturating_neg(), ..at } } else { Point { y_nm: at.y_nm.saturating_neg(), ..at } };
         text.offset = Some(turned(at, (360 - self.rotation) % 360));
         // A name lying along the mirrored axis swaps which end sits on its offset.
