@@ -275,8 +275,9 @@ fn plan(project: &Project, items: &Selection, name: String) -> Result<Preview, C
         }
     }
 
-    // A junction travels when every wire meeting it leads to a selected anchor or another
-    // travelling junction, and its routes reach the selection. A wire travels when both of
+    // A junction travels when every wire meeting it leads to a selected anchor, a net label or
+    // another travelling junction, and its routes reach the selection. A net label that stays
+    // only names the net, so its wire is cut at the label and the port takes the label's place. A wire travels when both of
     // its ends travel and is cut when only one does, so no route is stranded on either side.
     let mut branches: BTreeMap<u64, Vec<WireEndpoint>> = BTreeMap::new();
     for wire in project.wires() {
@@ -293,6 +294,7 @@ fn plan(project: &Project, items: &Selection, name: String) -> Result<Preview, C
     while let Some(id) = pending.pop() {
         let leaves = neighbours(id).iter().any(|end| match end {
             WireEndpoint::Junction(other) => !travelling.contains(other),
+            WireEndpoint::NetLabel(_) => false,
             _ => !inside.contains(end),
         });
         if leaves && travelling.remove(&id) {
