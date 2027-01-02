@@ -52,7 +52,13 @@ fn delete_drops_a_new_item_that_follows_the_pointer() {
         ("hierarchical label", |h| name_label(h, Key::H)),
         ("net label", |h| name_label(h, Key::L)),
         ("sheet", |h| h.state_mut().begin_hierarchy(hierarchy::Kind::Sheet)),
-        ("text note", |h| h.state_mut().begin_text()),
+        ("text note", |h| {
+            h.state_mut().begin_text();
+            h.run();
+            h.event(egui::Event::Text("Note".into()));
+            h.run();
+            click(h, "Place");
+        }),
         ("bus entry", |h| h.state_mut().begin_bus_entry()),
         ("ground symbol", |h| {
             h.get_by_label("Place menu").scroll_to_me();
