@@ -1995,9 +1995,12 @@ impl Catalog {
             .ok_or_else(|| self.unavailable_reason(&key))
     }
 
-    /// Whether the exact item can be used, so an error can say that an address names another kind.
-    pub(crate) fn has(&self, reference: &Reference, kind: Kind) -> bool {
-        self.exact(reference, kind).is_ok()
+    /// Whether an exact address can be used only as `other`: there is a usable item of that kind, and
+    /// no item of `kind`, not even a conflicting or refused one, whose own problem counts more.
+    pub(crate) fn only_as(&self, reference: &Reference, kind: Kind, other: Kind) -> bool {
+        let key = Key { library: reference.library.clone(), kind, id: reference.id.clone(), revision: reference.revision };
+        let absent = !self.conflicts.contains(&key) && !self.index.contains_key(&key) && self.refusal(&key).is_none();
+        absent && self.exact(reference, other).is_ok()
     }
 
     /// Explain why an exact revision is not in the index. When an enabled, available source
@@ -2006,15 +2009,19 @@ impl Catalog {
     /// missing revision.
     fn unavailable_reason(&self, key: &Key) -> String {
         let missing = format!("Unavailable {:?} {}/{} r{}", key.kind, key.library, key.id, key.revision);
-        let reason = self
-            .sources
-            .iter()
-            .filter(|(id, _)| !self.unavailable.contains(*id) && !self.disabled_builtin.contains(*id))
-            .find_map(|(_, source)| source.rejection(key));
-        match reason {
+        match self.refusal(key) {
             Some(reason) => format!("{missing}: {reason}"),
             None => format!("{missing}."),
         }
+    }
+
+    /// The diagnostic of a file in an enabled, available source that declared this identity but
+    /// failed validation.
+    fn refusal(&self, key: &Key) -> Option<&str> {
+        self.sources
+            .iter()
+            .filter(|(id, _)| !self.unavailable.contains(*id) && !self.disabled_builtin.contains(*id))
+            .find_map(|(_, source)| source.rejection(key))
     }
 
     /// Resolve a category and reject conflicting meanings for shared namespaced field identities.

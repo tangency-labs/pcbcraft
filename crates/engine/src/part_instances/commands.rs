@@ -8,7 +8,7 @@ use crate::{
             Reference, Requirement,
             tolerance::{self, TOLERANCE},
         },
-        sources::{Kind, manufacturer_digest, part_digest},
+        sources::{Kind, manufacturer_digest, part_digest, symbol_digest},
     },
     schematic::{self, Point},
 };
@@ -220,7 +220,9 @@ impl Session {
     /// Why [`crate::PLACE_SYMBOL`] found no symbol at an address. A part there is placed by another
     /// command, which the message names.
     pub(crate) fn unknown_symbol(&self, library: &str, id: &str, revision: Option<u32>) -> String {
-        let part = revision.is_some_and(|revision| self.libraries.has(&Reference { library: library.into(), id: id.into(), revision }, Kind::Part));
+        let part = revision
+            .map(|revision| Reference { library: library.into(), id: id.into(), revision })
+            .is_some_and(|reference| self.libraries.only_as(&reference, Kind::Symbol, Kind::Part));
         if part { format!("{library}/{id} is a part, not a symbol; place it with {PLACE_PART}") } else { "unknown symbol definition".into() }
     }
 
@@ -238,10 +240,25 @@ impl Session {
     /// The reverse of [`Self::unknown_symbol`]: `reason` why there is no part, unless a symbol has
     /// that address.
     fn unknown_part(&self, reference: &Reference, reason: String) -> String {
-        if !self.libraries.has(reference, Kind::Part) && self.libraries.has(reference, Kind::Symbol) {
+        if self.libraries.only_as(reference, Kind::Part, Kind::Symbol) {
             format!("{}/{} is a symbol, not a part; place it with {}", reference.library, reference.id, crate::PLACE_SYMBOL)
         } else {
             reason
+        }
+    }
+
+    /// The reverse of [`Self::changed_symbol`]: why `digest` does not fit the part at an address.
+    fn changed_part(&self, reference: &Reference, digest: Option<&str>) -> String {
+        let symbol = self.libraries.symbol(&reference.library, &reference.id, reference.revision);
+        if digest.is_some() && symbol.and_then(|symbol| symbol_digest(&symbol).ok()).as_deref() == digest {
+            format!(
+                "the digest is that of the symbol {}/{}, not of the part; place the symbol with {}",
+                reference.library,
+                reference.id,
+                crate::PLACE_SYMBOL
+            )
+        } else {
+            "Part or one of its dependencies changed; inspect the catalog again.".into()
         }
     }
 
@@ -256,7 +273,7 @@ impl Session {
         let resolved =
             self.libraries.resolve_part(&reference).map_err(|reason| CommandError::InvalidParams(self.unknown_part(&reference, reason)))?.clone();
         if params["definition_digest"].as_str() != Some(part_digest(&resolved).as_str()) {
-            return Err(CommandError::InvalidParams("Part or one of its dependencies changed; inspect the catalog again.".into()));
+            return Err(CommandError::InvalidParams(self.changed_part(&reference, params["definition_digest"].as_str())));
         }
         let package = (resolved.definition.packages.len() == 1).then(|| resolved.definition.packages.keys().next().cloned()).flatten();
         let mut selection =

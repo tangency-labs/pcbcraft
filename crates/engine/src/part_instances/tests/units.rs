@@ -53,6 +53,13 @@ fn a_record_of_the_other_kind_is_refused_with_the_command_that_places_it() {
     assert!(error.contains("the part parts-demo/dual-amplifier") && error.contains(PLACE_PART), "{error}");
     let error = refused(&mut session, crate::PLACE_SYMBOL, &part, json!({"definition_digest":"0".repeat(64)}));
     assert!(error.contains("symbol content changed"), "{error}");
+    // And the part is found when the digest is the symbol's.
+    let symbol = session.libraries.symbol("parts-demo", "dual-amplifier", 1).unwrap();
+    let digest = sources::symbol_digest(&symbol).unwrap();
+    let error = refused(&mut session, PLACE_PART, &part, json!({"definition_digest":digest}));
+    assert!(error.contains("the symbol parts-demo/dual-amplifier") && error.contains(crate::PLACE_SYMBOL), "{error}");
+    let error = refused(&mut session, PLACE_PART, &part, json!({"definition_digest":"0".repeat(64)}));
+    assert!(error.contains("Part or one of its dependencies changed"), "{error}");
 
     let reference = Reference { library: "basic-components".into(), id: "smd-capacitor-0402".into(), revision: 1 };
     let digest = sources::part_digest(session.libraries.resolve_part(&reference).unwrap());
@@ -72,6 +79,48 @@ fn a_record_of_the_other_kind_is_refused_with_the_command_that_places_it() {
     assert_eq!(session.revision(), revision);
     assert!(session.project().unwrap().all_symbols().next().is_none());
     place(&mut session, &part, json!({})).unwrap();
+}
+
+/// A conflicting or refused record keeps its own reason, also when a usable record of the other kind
+/// has the same address: the hint would hide what is wrong.
+#[test]
+fn a_broken_record_is_not_taken_for_one_of_the_other_kind() {
+    let library = include_str!("../../../../../examples/native-parts/library.json");
+    let symbol = include_str!("../../../../../examples/native-parts/symbols/dual-amplifier.json");
+    let part = include_str!("../../../../../examples/native-parts/parts/dual-amplifier.json");
+    let edited = |text: &str, edit: fn(&mut Json)| {
+        let mut value: Json = serde_json::from_str(text).unwrap();
+        edit(&mut value);
+        value.to_string()
+    };
+
+    let (mut session, params) = amplifier();
+    let other = edited(part, |part| part["name"] = json!("Another amplifier"));
+    session.execute(sources::LOAD, &json!({"source":"native-other","documents":{"library.json":library,"parts/dual-amplifier.json":other}})).unwrap();
+    let error = place(&mut session, &params, json!({})).unwrap_err().to_string();
+    assert!(!error.contains(crate::PLACE_SYMBOL), "{error}");
+
+    let (mut session, params) = amplifier();
+    let refused = edited(part, |part| part["packages"] = json!("none"));
+    session
+        .execute(
+            sources::LOAD,
+            &json!({"source":"native-units","documents":{"library.json":library,"symbols/dual-amplifier.json":symbol,"parts/dual-amplifier.json":refused}}),
+        )
+        .unwrap();
+    assert!(session.libraries.symbol("parts-demo", "dual-amplifier", 1).is_some());
+    let error = place(&mut session, &params, json!({})).unwrap_err().to_string();
+    assert!(error.contains("Unavailable Part parts-demo/dual-amplifier r1: "), "{error}");
+
+    let (mut session, params) = amplifier();
+    let other = edited(symbol, |symbol| symbol["name"] = json!("Another amplifier"));
+    session
+        .execute(sources::LOAD, &json!({"source":"native-other","documents":{"library.json":library,"symbols/dual-amplifier.json":other}}))
+        .unwrap();
+    let mut params = params.clone();
+    params["expected_revision"] = json!(session.revision());
+    let error = session.execute(crate::PLACE_SYMBOL, &params).unwrap_err().to_string();
+    assert!(error.contains("unknown symbol definition"), "{error}");
 }
 
 /// No two placed symbol bodies share any area.
