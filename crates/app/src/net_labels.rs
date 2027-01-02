@@ -54,6 +54,12 @@ impl Edit {
         Self { source, sheet, label, orient_to_pin, error: None, focused: false, x, y, units, classes: None }
     }
 
+    /// Start from a fixed rotation instead of facing the pin under the label.
+    pub(crate) fn keep_rotation(&mut self, rotation: u16) {
+        self.label.rotation = rotation;
+        self.orient_to_pin = false;
+    }
+
     /// Parse both axes and text together so invalid appearance cannot partially rename a net.
     fn read(&self) -> Result<Label, String> {
         let mut label = self.label.clone();
@@ -472,6 +478,7 @@ impl PcbApp {
     /// Open a captured form. A new marker has ID zero until the engine allocates its identity,
     /// and it starts with an empty name for the person to type; Place stays disabled until then.
     pub(super) fn begin_net_label(&mut self, style: Style) {
+        self.views.active.schematic.next_label = None;
         self.select(Default::default());
         let Some(source) = self.views.active.input(&self.session) else {
             return;
@@ -527,7 +534,13 @@ impl PcbApp {
         }
         self.run(if label.id == 0 { engine::ADD } else { engine::SET }, &params);
         self.views.active.schematic.tool = None;
-        if repeat && self.message.is_none() && self.session.revision() > source.revision {
+        if self.message.is_some() || self.session.revision() <= source.revision {
+            return;
+        }
+        if label.id == 0 {
+            self.offer_next_label(crate::next_label::Kind::Net { style: label.style, rotation: (!orient_to_pin).then_some(label.rotation) });
+        }
+        if repeat {
             self.views.active.schematic.tool = Some(Tool::NetLabel {
                 label: next,
                 revision: self.session.revision(),

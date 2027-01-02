@@ -183,6 +183,12 @@ pub(super) struct Edit {
 }
 
 impl Edit {
+    /// Start a new label's preview with the direction and facing of the one placed before it.
+    pub(crate) fn face(&mut self, direction: Direction, orientation: PinOrientation) {
+        self.direction = direction;
+        self.orientation = Some(orientation);
+    }
+
     /// The live target prefix `hierarchy:<view>:<sheet>:<sheet|label>:<object|new>` of this
     /// form's controls.
     fn scope(&self) -> String {
@@ -1055,6 +1061,7 @@ impl PcbApp {
     /// follows the pointer at once and its dialog opens after the click. A hierarchical label
     /// opens its dialog first, as a net label does: OK there starts the named preview.
     pub(super) fn begin_hierarchy(&mut self, kind: Kind) {
+        self.views.active.schematic.next_label = None;
         if self.views.active.snapshot(&self.session).is_none() {
             return;
         }
@@ -1254,7 +1261,8 @@ impl PcbApp {
 
     /// Add the named label at `at` on the source view's sheet. After a refusal the reason stays
     /// in the status bar and nothing repeats; after a success with repeated placement on, the
-    /// dialog opens for the next label with an empty name.
+    /// dialog opens for the next label with an empty name. Enter opens it too, when repeating is
+    /// off or that dialog was dismissed.
     fn place_new_label(&mut self, source: ViewInput, label: NewLabel, at: Point) {
         let Some(project) = self.views.active.snapshot(&self.session) else {
             return;
@@ -1271,7 +1279,11 @@ impl PcbApp {
                 "expected_revision":source.revision
             }),
         );
-        if !self.parts.repeats() || self.message.is_some() || self.session.revision() <= source.revision {
+        if self.message.is_some() || self.session.revision() <= source.revision {
+            return;
+        }
+        self.offer_next_label(crate::next_label::Kind::Hierarchical { direction: label.direction, orientation: label.orientation });
+        if !self.parts.repeats() {
             return;
         }
         let Some(next) = self.views.active.input(&self.session) else {
@@ -1279,8 +1291,7 @@ impl PcbApp {
         };
         self.begin_hierarchy_edit(next, Kind::Label, None, Point { x_nm: 0, y_nm: 0 });
         if let Dialog::Hierarchy(edit) = &mut self.dialog {
-            edit.direction = label.direction;
-            edit.orientation = Some(label.orientation);
+            edit.face(label.direction, label.orientation);
         }
     }
 
