@@ -497,6 +497,8 @@ fn w_acts_where_the_pointer_was_at_the_press() {
     h.hover_at(screen(&h, corner));
     h.run();
     press_w_then(&mut h, away);
+    let fixed = h.state().views.active.schematic.wire_draft.fixed_prefix().map(<[Point]>::to_vec);
+    assert_eq!(fixed.as_ref().and_then(|path| path.last()), Some(&corner), "W placed the corner where it was pressed: {fixed:?}");
     h.hover_at(screen(&h, aside(corner, 6)));
     h.run();
     h.key_press(Key::Enter);
