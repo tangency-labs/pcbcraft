@@ -336,7 +336,7 @@ and `body_length`, so leave `body_length` out of `footprint`:
 
 SOIC foot lengths have wide limits, and the standard's equations turn them into long
 lands. At density level B with the tolerances above, the `soic-14` lands reach about
-0.65 mm further under the body on each side than TI's example board layout; the outer
+0.44 mm further under the body on each side than TI's example board layout; the outer
 ends and the land width agree within 0.05 mm.
 
 Presets for packages with an exposed pad and for SOT-23 with 3 or 5 pins are not
