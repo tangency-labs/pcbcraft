@@ -579,6 +579,8 @@ pub(super) struct SchematicState {
     pub(super) nudge: crate::schematic_nudge::State,
     /// Enter was pressed this frame while an item followed the pointer; the canvas places it.
     pub(super) place_requested: bool,
+    /// The label just placed, whose next one Enter starts.
+    pub(super) next_label: Option<crate::next_label::Offer>,
     /// Status-bar hint after the last click or box reached only objects the filters exclude.
     pub(super) filter_hint: Option<String>,
 }

@@ -102,6 +102,7 @@ mod net_appearance;
 #[cfg(not(target_arch = "wasm32"))]
 mod net_inspector_query;
 mod net_labels;
+mod next_label;
 mod no_connect;
 mod optional_board;
 mod panel_docking;

@@ -132,6 +132,7 @@ mod net_highlight;
 mod net_inspector;
 mod net_join;
 mod net_labels;
+mod next_label;
 mod no_connect;
 #[cfg(not(target_arch = "wasm32"))]
 mod offscreen;
@@ -4302,6 +4303,10 @@ impl PcbApp {
                 ..Modifiers::NONE
             };
             if ctx.input_mut(|i| i.consume_key(wire_keys, Key::Escape)) {
+                // Dropping a repeated copy keeps Enter ready for the next label; Esc again ends that.
+                if !matches!(self.views.active.schematic.tool, Some(Tool::NetLabel { .. })) {
+                    self.views.active.schematic.next_label = None;
+                }
                 // Cancel an anchored wire before leaving drawing mode; other tools exit at once.
                 match self.views.active.schematic.tool.take() {
                     Some(Tool::Wire { start: Some(_), .. }) => self.begin_wire(),
@@ -4321,20 +4326,13 @@ impl PcbApp {
                     None => self.select(Selection::default()),
                 }
             }
+            if self.take_next_label(ctx) {
+                return;
+            }
             // Enter places the item that follows the pointer. Read here, before any dialog, so the
             // Enter that confirms a form cannot also place; repeats of a held key are dropped.
             if self.views.active.schematic.tool.as_ref().is_some_and(Tool::places_on_click) {
-                self.views.active.schematic.place_requested = ctx.input_mut(|i| {
-                    let mut fresh = false;
-                    i.events.retain(|event| match event {
-                        egui::Event::Key { key: Key::Enter, pressed: true, repeat, modifiers, .. } if modifiers.is_none() => {
-                            fresh |= !repeat;
-                            false
-                        }
-                        _ => true,
-                    });
-                    fresh
-                });
+                self.views.active.schematic.place_requested = next_label::fresh_enter(ctx);
             }
             if let Some(Tool::Wire { start, .. }) = &mut self.views.active.schematic.tool {
                 if ctx.input_mut(|i| i.consume_key(wire_keys, Key::Space)) {
